@@ -7,8 +7,9 @@
 //!
 //! The entities follow the CAx-IF recommended practice for semantic PMI in AP242:
 //! - a datum feature is a `DATUM_FEATURE` (a shape aspect of the part) with one
-//!   `GEOMETRIC_ITEM_SPECIFIC_USAGE` per face, tied to its `DATUM` by a `SHAPE_ASPECT_RELATIONSHIP`;
-//! - a tolerance's controlled feature is a `SHAPE_ASPECT` with one usage per face;
+//!   `GEOMETRIC_ITEM_SPECIFIC_USAGE` per face or edge, tied to its `DATUM` by a
+//!   `SHAPE_ASPECT_RELATIONSHIP`;
+//! - a tolerance's controlled feature is a `SHAPE_ASPECT` with one usage per face or edge;
 //! - a tolerance with datums names a `DATUM_SYSTEM` of `DATUM_REFERENCE_COMPARTMENT`s, primary first;
 //! - a diameter or spherical zone is a `TOLERANCE_ZONE` with its `TOLERANCE_ZONE_FORM`;
 //! - Ⓜ and Ⓛ are `GEOMETRIC_TOLERANCE_WITH_MODIFIERS` on the tolerance and simple datum
@@ -40,7 +41,7 @@ pub struct PmiEdge {
     pub edge: usize,
 }
 
-/// A face or an edge a dimension measures to.
+/// A face or an edge of a datum feature, a toleranced feature or a dimensioned feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PmiItem {
     Face(PmiFace),
@@ -68,8 +69,8 @@ impl PmiMaterial {
 pub struct PmiDatum {
     /// The datum's letters (`A`, `AB`).
     pub label: String,
-    /// The faces of its datum feature, at least one.
-    pub faces: Vec<PmiFace>,
+    /// The faces or edges of its datum feature, at least one.
+    pub items: Vec<PmiItem>,
 }
 
 /// One compartment of a datum system, primary first.
@@ -160,7 +161,7 @@ pub enum PmiZone {
     SphericalDiameter,
 }
 
-/// A geometric tolerance on faces.
+/// A geometric tolerance on faces or edges.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PmiTolerance {
     pub kind: PmiToleranceKind,
@@ -172,8 +173,8 @@ pub struct PmiTolerance {
     pub material: Option<PmiMaterial>,
     /// Primary, secondary and tertiary, as many as it has (at most three).
     pub datums: Vec<PmiDatumRef>,
-    /// The toleranced faces, at least one.
-    pub faces: Vec<PmiFace>,
+    /// The toleranced faces or edges, at least one.
+    pub items: Vec<PmiItem>,
 }
 
 /// The size a `DIMENSIONAL_SIZE` gives, written as its name.
@@ -379,9 +380,6 @@ pub fn write_pmi(text: &str, records: &[&Brep], face_ids: &[Vec<u64>], edge_ids:
         }
         last
     };
-    let face_usages = |out: &mut Lines, aspect: u64, faces: &[PmiFace]| -> Result<u64> {
-        usages(out, aspect, &faces.iter().copied().map(PmiItem::Face).collect::<Vec<_>>())
-    };
     let length = |v: f64| -> Result<String> {
         if !(v.is_finite() && v > 0.0) {
             return Err(invalid(format!("{v} is not a positive length")));
@@ -404,7 +402,7 @@ pub fn write_pmi(text: &str, records: &[&Brep], face_ids: &[Vec<u64>], edge_ids:
             return Err(invalid(format!("datum `{}` is empty or repeated", d.label)));
         }
         let feature = out.add(&format!("DATUM_FEATURE({},'',{},.T.)", string(&d.label), r(pds)));
-        face_usages(&mut out, feature, &d.faces)?;
+        usages(&mut out, feature, &d.items)?;
         let datum = out.add(&format!("DATUM({},'',{},.F.,{})", string(&d.label), r(pds), string(&d.label)));
         out.add(&format!("SHAPE_ASPECT_RELATIONSHIP('','',{},{})", r(feature), r(datum)));
         datums.insert(&d.label, datum);
@@ -421,7 +419,7 @@ pub fn write_pmi(text: &str, records: &[&Brep], face_ids: &[Vec<u64>], edge_ids:
             return Err(invalid(format!("tolerance `{}` ({}) takes no datum", t.name, t.kind.entity())));
         }
         let aspect = out.add(&format!("SHAPE_ASPECT('','',{},.T.)", r(pds)));
-        face_usages(&mut out, aspect, &t.faces)?;
+        usages(&mut out, aspect, &t.items)?;
         let magnitude = out.add(&length(t.value_mm)?);
         let system = if t.datums.is_empty() {
             None
