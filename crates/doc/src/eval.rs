@@ -5128,9 +5128,38 @@ impl EvalKey {
         constructions: &[usize],
         components: &ComponentDigests,
     ) -> EvalKey {
+        Self::with_components(doc, vals, f, fp, ctx, shared, st, steps, constructions, components, &FeatureComponents::new(doc))
+    }
+
+    /// [`EvalKey::new`] with the pass's [`FeatureComponents`], built once rather than for each
+    /// feature. A key of another document than the set's (the capture stepper's copy of the
+    /// design) maps that document's timeline itself, as [`EvalKey::new`] does.
+    #[allow(clippy::too_many_arguments)]
+    fn with_components(
+        doc: &Document,
+        vals: &BTreeMap<String, Value>,
+        f: &Feature,
+        fp: u64,
+        ctx: u64,
+        shared: u64,
+        st: &ModelState,
+        steps: &ImportDigests,
+        constructions: &[usize],
+        components: &ComponentDigests,
+        feature_components: &FeatureComponents,
+    ) -> EvalKey {
+        // The set of another document would search this one's timeline for each body read: a
+        // join reading many bodies would cost its timeline for each of them.
+        let own;
+        let feature_components = if std::ptr::eq(doc, feature_components.doc) {
+            feature_components
+        } else {
+            own = FeatureComponents::new(doc);
+            &own
+        };
         // A frame member is built turned by the Rotate steps after it.
         let local = fingerprint(doc, 0, f, vals, false, steps)
-            ^ placement_digest(doc, f, Some(st), &FeatureComponents::new(doc))
+            ^ placement_digest(doc, f, Some(st), feature_components)
             ^ construct_digest(doc, vals, f, Some(st), constructions)
             ^ turns_digest(doc, vals, f).unwrap_or(0)
             ^ blend_suppressed_makers_digest(doc, f).unwrap_or(0)
@@ -9214,7 +9243,19 @@ impl Model {
                     continue;
                 }
                 // The same feature on the same inputs: its earlier result.
-                let mut key = EvalKey::new(eval_doc, vals, f, fp, ctx, shared_ctx, &state, &self.import_digests, &constructions, &component_digests);
+                let mut key = EvalKey::with_components(
+                    eval_doc,
+                    vals,
+                    f,
+                    fp,
+                    ctx,
+                    shared_ctx,
+                    &state,
+                    &self.import_digests,
+                    &constructions,
+                    &component_digests,
+                    &components,
+                );
                 // A check that refused this feature's bodies on these inputs after its evaluation
                 // returned: it fails as it would have failed there.
                 if let Some(c) = carried.as_ref().filter(|c| c.id == f.id && c.key == key.whole) {
@@ -9484,7 +9525,19 @@ impl Model {
                         &components,
                     );
                     prev_fp = fp;
-                    key = EvalKey::new(eval_doc, vals, f, fp, ctx, shared_ctx, &state, &self.import_digests, &constructions, &component_digests);
+                    key = EvalKey::with_components(
+                        eval_doc,
+                        vals,
+                        f,
+                        fp,
+                        ctx,
+                        shared_ctx,
+                        &state,
+                        &self.import_digests,
+                        &constructions,
+                        &component_digests,
+                        &components,
+                    );
                 }
                 let reads = key
                     .reads
@@ -15324,6 +15377,32 @@ fn bends_round_the_material(body: &Body, face: usize, p: Vec3) -> bool {
 /// of a cylinder's or cone's side), as a fraction of the other: far under any real bend.
 const CURVATURE_ROUNDING: f64 = 1e-9;
 
+/// Whether `p` is in the air over a mouth of `b` ([`over_a_mouth`]). A point beyond the body's
+/// exact box grown by [`mouth_reach`] is over none, so it is not classified. A box that is empty
+/// or not finite, or a body whose box is not known, is asked as before.
+fn over_a_mouth_of(b: &ModelBody, p: Vec3) -> bool {
+    if let Ok(bb) = b.body.exact_bounds()
+        && !bb.is_empty()
+        && bb.min.is_finite()
+        && bb.max.is_finite()
+        && !bb.inflated(mouth_reach(b)).contains(p)
+    {
+        return false;
+    }
+    #[cfg(test)]
+    hole_start_tests::count();
+    matches!(b.body.classify_point(p), Ok(kernel::PointClass::Outside)) && over_a_mouth(&b.body, p)
+}
+
+/// How far from the exact box of `b` a point over one of its mouths may lie. [`over_a_mouth`]
+/// takes a point within the body's tolerance of its drop onto a flat face, the drop lying inside
+/// the face's outer loop (so in the box) or on that loop, within the loop's own tolerance of an
+/// edge or a vertex (in the box too). Twice the larger of the body's tolerance and its display
+/// tolerance covers both distances.
+fn mouth_reach(b: &ModelBody) -> f64 {
+    2.0 * b.body.tolerance().max(b.display_tol()).max(1e-9)
+}
+
 /// The surface start and whether it was moved to a face ahead of the given point. A correction
 /// from a picked display facet to its exact face does not count as moving the hole.
 fn hole_surface_start(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> (Vec3, bool) {
@@ -15339,9 +15418,7 @@ fn hole_surface_start(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> (Vec3
     }
     // A start in the plane of a flat face, inside its outer loop, is on that face even over an
     // opening in it (a pocket's mouth): it starts there, not on the floor below (#23613).
-    if p.is_finite()
-        && hole_targets(st, f).iter().any(|b| matches!(b.body.classify_point(p), Ok(kernel::PointClass::Outside)) && over_a_mouth(&b.body, p))
-    {
+    if p.is_finite() && hole_targets(st, f).iter().any(|b| over_a_mouth_of(b, p)) {
         return (p, false);
     }
     let (anywhere, on_boundary) = hole_on_surface_hit(st, p, dir, &[], true);
@@ -31536,8 +31613,16 @@ mod chain_tests {
 }
 
 #[cfg(test)]
+#[path = "eval_hole_start_tests.rs"]
+mod hole_start_tests;
+
+#[cfg(test)]
 #[path = "eval_cost_tests.rs"]
 pub(crate) mod cost_tests;
+
+#[cfg(test)]
+#[path = "eval_key_components_tests.rs"]
+mod eval_key_components_tests;
 
 #[cfg(test)]
 #[path = "eval_import_fingerprint_tests.rs"]

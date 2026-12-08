@@ -6717,6 +6717,10 @@ pub struct Document {
     /// Weld graphics, independent of timeline features and bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::weld::deserialize_records")]
     pub welds: Vec<crate::weld::WeldRecord>,
+    /// Bend notes (RFC 0025, §4.6): where each shows a sheet-metal bend's note, whose text is
+    /// read from the bend. Off until asked for (`sheet.bend_notes.add`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bend_notes: Vec<crate::bend_notes::BendNote>,
     /// What was hidden when the design was saved. A session takes it from here when the design
     /// opens and keeps the live state itself (`browser.visibility`: saved, and undone like any
     /// other change), so a document in a session leaves this empty; the session puts it back when
@@ -7047,6 +7051,7 @@ impl Document {
             .chain(self.notes.iter().map(|n| n.id))
             .chain(self.annotations.ids())
             .chain(self.welds.iter().map(|w| w.id))
+            .chain(self.bend_notes.iter().map(|n| n.id))
             .chain(a.joints.iter().map(|j| j.id))
             .chain(a.contact_sets.iter().map(|c| c.id))
             .chain(a.studies.iter().map(|s| s.id))
@@ -7124,6 +7129,7 @@ impl Document {
             notes: Vec::new(),
             annotations: Default::default(),
             welds: Vec::new(),
+            bend_notes: Vec::new(),
             visibility: Visibility::default(),
             drawings: Vec::new(),
             plugin_data: Default::default(),
@@ -8274,17 +8280,23 @@ impl Document {
     /// Remove model parameters not referenced by any dimension, feature or other parameter.
     pub fn prune_model_params(&mut self) {
         let used = self.referenced_names();
-        self.params.retain(|p| !p.model || used.contains(&p.name));
+        self.params.retain(|p| {
+            #[cfg(test)]
+            if p.model {
+                crate::prune_params_tests::count_lookup();
+            }
+            !p.model || used.contains(&p.name)
+        });
     }
 
-    fn referenced_names(&self) -> Vec<String> {
-        let mut used: Vec<String> = Vec::new();
+    pub(crate) fn referenced_names(&self) -> std::collections::HashSet<String> {
+        let mut used = std::collections::HashSet::new();
         for rule in &self.configs.rules {
             used.extend(rule.parameter_references());
         }
         for (index, column) in self.configs.columns.iter().enumerate() {
             if let crate::config::Column::Param(name) = column {
-                used.push(name.clone());
+                used.insert(name.clone());
                 for row in &self.configs.rows {
                     if let Some(value) = row.cells.get(index) {
                         used.extend(expr::references(value));
@@ -8310,7 +8322,7 @@ impl Document {
         used.extend(self.assembly.study_curve_exprs().into_iter().flat_map(expr::references).filter(|name| name != "step" && name != "t"));
         for study in &self.assembly.studies {
             for pk in &study.params {
-                used.push(pk.name.clone());
+                used.insert(pk.name.clone());
                 used.extend(expr::references(&pk.value));
             }
         }
