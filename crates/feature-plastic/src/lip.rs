@@ -7,8 +7,8 @@ use cad_values::{Loop2, Plane, Region2, Seg2, Vec3};
 use solidcore_record::brep::{Brep, Curve, Frame, Surface};
 use solidcraft_geom::Ring;
 use solidcraft_kernel::affine::loop_crosses_itself;
-use solidcraft_math::det::DetMath;
 pub use solidcraft_kernel::api::LipRefusal;
+use solidcraft_math::det::DetMath;
 use solidcraft_math::prelude::*;
 
 use solidcore_record::brep::history::{Change, FaceOrigin, FaceProv};
