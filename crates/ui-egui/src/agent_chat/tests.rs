@@ -10969,6 +10969,143 @@ fn assistant_follow_opened_tabs_controls_background_opening_without_stealing_act
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn assistant_follow_opened_tabs_off_keeps_active_tab_on_document_activate_and_tab_cycle() {
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+    app.preferences.agent_follow_opened_tabs = false;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    let doc_a = app.session.document_id.clone();
+
+    let mut second = solidcraft_engine::Session::default();
+    second.execute("solid.box", &boxed(50.0)["params"]).unwrap();
+    let doc_b = second.document_id.clone();
+    crate::documents::open_tab(&mut app, second).unwrap();
+    crate::documents::switch(&mut app, 0);
+    assert_eq!(app.docs.active, 0);
+
+    send(&mut app, &ctx, "activate and cycle in background".into());
+    let activated = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": doc_b}}));
+    assert_eq!(activated["ok"], true, "{activated}");
+    assert_eq!(activated["result"]["document_id"], json!(doc_b));
+    assert_eq!(app.docs.active, 0, "document.activate must keep the active tab when follow-opened-tabs is off");
+    assert_eq!(app.session.document_id, doc_a);
+    assert!(busy_other_tab(&app).is_some());
+
+    let built = chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(120.0));
+    assert_eq!(built["ok"], true, "{built}");
+    assert_eq!(app.session.doc.features.len(), 1, "active tab 0 stays untouched");
+    assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), 2, "background tab 1 received the box");
+
+    let cycled = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "view.next_tab", "params": {}}));
+    assert_eq!(cycled["ok"], true, "{cycled}");
+    assert_eq!(app.docs.active, 0, "view.next_tab must not steal the active tab");
+    assert!(busy_other_tab(&app).is_none(), "target wrapped back to tab 0");
+
+    let back = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "view.previous_tab", "params": {}}));
+    assert_eq!(back["ok"], true, "{back}");
+    assert_eq!(app.docs.active, 0, "view.previous_tab must not steal the active tab");
+    assert!(busy_other_tab(&app).is_some(), "target wrapped back to tab 1");
+
+    ended(&script, "");
+    frame(&mut app);
+    crate::documents::switch(&mut app, 1);
+    assert_eq!(app.session.doc.features.len(), 2);
+    assert_eq!(app.session.undo.len(), 2, "pre-turn box plus one merged Assistant turn entry");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_follow_opened_tabs_off_opens_in_background_with_file_operations_wait_and_on_blank_tab() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-follow-off-wait-blank-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let first_path = dir.join("first.solidcraft");
+    let next_path = dir.join("next.solidcraft");
+    save_box_design(&first_path, 20.0);
+    save_box_design(&next_path, 90.0);
+
+    // 1. `file_operations_wait = true` must not pull Assistant-opened designs to the foreground.
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_follow_opened_tabs = false;
+    app.preferences.file_operations_wait = true;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    app.run("file.save_as", json!({"path": first_path})).unwrap();
+    let origin_doc = app.session.document_id.clone();
+
+    send(&mut app, &ctx, "open next while file_operations_wait is on".into());
+    let resp = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "doc.open", "params": {"path": next_path}, "allow_paths": [dir]}));
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!((app.docs.count(), app.docs.active), (2, 0));
+    assert_eq!(app.session.document_id, origin_doc);
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(130.0))["ok"], true);
+    assert_eq!(app.session.doc.features.len(), 1);
+    assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), 2);
+    ended(&script, "");
+    frame(&mut app);
+
+    // 2. Even on a blank active tab, `agent_follow_opened_tabs = false` opens the design behind.
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_follow_opened_tabs = false;
+    let blank_doc = app.session.document_id.clone();
+
+    send(&mut app, &ctx, "open next behind blank tab".into());
+    let resp = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "doc.open", "params": {"path": next_path}, "allow_paths": [dir]}));
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!((app.docs.count(), app.docs.active), (2, 0));
+    assert_eq!(app.session.document_id, blank_doc);
+    assert!(app.session.doc.features.is_empty(), "blank active tab stays blank");
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(150.0))["ok"], true);
+    assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), 2);
+    ended(&script, "");
+    frame(&mut app);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_follow_opened_tabs_off_background_chat_opens_without_stealing_active_tab() {
+    let (mut app, _script_a, ctx) = app_with_script();
+    let (tx_a, rx_a) = channel();
+    app.agent_chat.tools_rx = Some(rx_a);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_follow_opened_tabs = false;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    send(&mut app, &ctx, "open new tab from background".into());
+
+    let mut tab_b = solidcraft_engine::Session::default();
+    tab_b.execute("solid.box", &boxed(50.0)["params"]).unwrap();
+    let doc_b = tab_b.document_id.clone();
+    crate::documents::open_tab(&mut app, tab_b).unwrap();
+    assert_eq!(app.docs.active, 1);
+
+    let new_tab = ask(&tx_a, "engine.execute", json!({"command": "file.new", "params": {"new_tab": true}}));
+    let mut reply = None;
+    for _ in 0..10 {
+        frame(&mut app);
+        if let Ok(r) = new_tab.try_recv() {
+            reply = Some(r);
+            break;
+        }
+    }
+    let reply = reply.expect("background file.new replied");
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(app.docs.count(), 3);
+    assert_eq!(app.docs.active, 1, "active tab index stays on user's tab");
+    assert_eq!(app.session.document_id, doc_b, "user's active design remains shown and undisturbed");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn probe_missing_agents_queues_uncached_entries_and_respects_active_probe() {
     let mut app = app_with_endpoints();
     app.preferences.agents.push(agents::AgentConfig {
