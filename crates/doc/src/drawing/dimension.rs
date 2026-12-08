@@ -2821,36 +2821,24 @@ impl<'a> Picker<'a> {
                     .filter_map(|(i, b)| {
                         let frame = self.doc.body_frame_at(b, self.path).ok()?;
                         let back = mat_inverse(&frame)?;
-                        Some((i, b, frame, apply_point(&back, *p)))
+                        Some((i, b, apply_point(&back, *p)))
                     })
                     .collect();
                 let exact_tol = point_tolerance(*p);
-                let ref_size = bodies.iter().map(|(_, b, _, _)| b.body.size()).fold(0.0_f64, f64::max);
-                let mut found: Vec<(usize, usize)> = Vec::new();
-                for tier_tol in [exact_tol, (ref_size * 1e-4 + 1e-9).max(exact_tol)] {
-                    let mut hits: Vec<(usize, usize, f64)> = Vec::new();
-                    for &(i, b, frame, local) in &bodies {
-                        let tol = tier_tol.min(pick_tolerance(b));
-                        for f in 0..b.body.face_count() {
-                            if let Ok(Some(q)) = b.body.point_lies_on_face(f, local, tol) {
-                                hits.push((i, f, apply_point(&frame, q).dist(*p)));
-                            }
-                        }
-                    }
-                    if !hits.is_empty() {
-                        let best = hits.iter().map(|(_, _, d)| *d).fold(f64::INFINITY, f64::min);
-                        found = hits.into_iter().filter(|(_, _, d)| *d <= best + exact_tol).map(|(i, f, _)| (i, f)).collect();
-                        break;
+                let ref_size = bodies.iter().map(|(_, b, _)| b.body.size()).fold(0.0_f64, f64::max);
+                let reach = (ref_size * 1e-4 + 1e-9).max(exact_tol);
+                let mut hits: Vec<(usize, usize, f64)> = Vec::new();
+                for &(i, b, local) in &bodies {
+                    if let Ok(near) = b.body.faces_within(local, reach.min(pick_tolerance(b))) {
+                        hits.extend(near.into_iter().map(|(f, d)| (i, f, d)));
                     }
                 }
-                if found.is_empty() {
-                    for &(i, b, _, local) in &bodies {
-                        if let Some(f) = face_index_at(b, local) {
-                            found.push((i, f));
-                        }
-                    }
+                if !hits.is_empty() {
+                    let best = hits.iter().map(|(_, _, d)| *d).fold(f64::INFINITY, f64::min);
+                    hits.into_iter().filter(|(_, _, d)| *d <= best + exact_tol).map(|(i, f, _)| (i, f)).collect()
+                } else {
+                    bodies.into_iter().filter_map(|(i, b, local)| face_index_at(b, local).map(|f| (i, f))).collect()
                 }
-                found
             }
         };
         match on.as_slice() {
