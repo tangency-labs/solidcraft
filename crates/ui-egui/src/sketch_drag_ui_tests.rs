@@ -552,7 +552,7 @@ fn a_shown_tangent_handle_is_stored_and_turned_by_a_drag() {
         solidcraft_engine::view::spline_tangent_guides(sk, sk.curve_index("s1").unwrap())
     };
     assert_eq!(shown.len(), 4, "a guide at each fit point");
-    assert!(shown.iter().all(|g| g.point.is_some()), "the dense tangent rows provide stored handle points");
+    assert!(shown.iter().all(|g| g.point.is_none()), "shown, not stored");
     let stored = |h: &Harness| {
         let sk = h.app.session.doc.sketch(sid).expect("the sketch");
         match &sk.curves[sk.curve_index("s1").unwrap()].kind {
@@ -562,8 +562,7 @@ fn a_shown_tangent_handle_is_stored_and_turned_by_a_drag() {
             _ => panic!("a fit spline"),
         }
     };
-    let before_handles = stored(&h);
-    assert_eq!(before_handles.len(), 4);
+    assert!(stored(&h).is_empty());
     let undo = h.app.session.undo.len();
     let target = shown[1].handle + Vec2::new(-3.0, 8.0);
     let a = screen(&mut h, shown[1].handle.x, shown[1].handle.y);
@@ -574,11 +573,11 @@ fn a_shown_tangent_handle_is_stored_and_turned_by_a_drag() {
     assert!(h.app.viewport.point_drag.is_some(), "the drag is under way");
     release(&mut h, b);
     let handles = stored(&h);
-    assert_eq!(handles.len(), 4, "the dense tangent rows remain stored");
+    assert_eq!(handles.len(), 4, "the drag stored the handles");
     assert!(point(&h, &handles[1]).dist(target) < 0.1, "{:?}", point(&h, &handles[1]));
     assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for storing and turning");
     run(&mut h, "edit.undo", json!({}));
-    assert_eq!(stored(&h), before_handles, "undo restores the previous handle positions");
+    assert!(stored(&h).is_empty(), "undo gives back the spline without handles");
 }
 
 /// #23697: while dragging sketch geometry, viewport hover picking and hover highlights stay off

@@ -1146,9 +1146,11 @@ fn spline_fit5(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let c =
-            sk.add_curve(CurveKind::Spline { pts: pts.clone(), control: false, degree: 5, periodic: false, nurbs: None, handles: Vec::new() }, None)?;
-        if let Some(curve) = sk.curves.get_mut(c) {
-            curve.differentiability = Some(differentiability);
+            sk.add_curve(CurveKind::Spline { pts: pts.clone(), control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None)?;
+        sk.convert_cubic_fit_point_spline_to_polynomial(c).map_err(|error| bad(cmd, error.to_string()))?;
+        sk.change_fit_point_spline_degree(&[c], 5).map_err(|error| bad(cmd, error.to_string()))?;
+        if differentiability > 2 {
+            sk.change_fit_point_spline_differentiability(&[c], differentiability).map_err(|error| bad(cmd, error.to_string()))?;
         }
         if let Some(derivative_tips) = &derivative_tips {
             let handles = match sk.curves.get(c).map(|curve| &curve.kind) {
@@ -1456,12 +1458,12 @@ fn spline_handles(s: &mut Session, p: &Value) -> Result<Value> {
 fn spline_reset_handles(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.spline.reset_handles";
     let id = str_(p, "curve").ok_or_else(|| bad(cmd, "`curve` must be a spline id"))?.to_string();
-    let ((), info) = edit(s, p, cmd, false, |sk, _| {
+    let (removed, info) = edit(s, p, cmd, false, |sk, _| {
         let c = sk.curve_index(&id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
         super::sketch_group::refuse_members(sk, std::slice::from_ref(&id), cmd)?;
-        let handles = match sk.curves.get(c) {
+        let (handles, polynomial) = match sk.curves.get(c) {
             Some(curve) => match &curve.kind {
-                CurveKind::Spline { control: false, handles, .. } => handles.clone(),
+                CurveKind::Spline { control: false, handles, .. } => (handles.clone(), curve.is_polynomial_fit_point_spline()),
                 _ => return Err(bad(cmd, format!("`{id}` is not a fit-point spline"))),
             },
             None => return Err(bad(cmd, format!("unknown curve `{id}`"))),
@@ -1480,12 +1482,22 @@ fn spline_reset_handles(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("`{id}` has no editable derivative handles to reset")));
         }
         let derivative_points: std::collections::BTreeSet<usize> = handles.iter().flatten().copied().collect();
-        sk.reset_spline_derivative_handles(c).map_err(|error| bad(cmd, error.to_string())).map(|()| {
-            sk.remove_curves(&guides);
+        let removed: Vec<String> = if polynomial {
+            Vec::new()
+        } else {
+            handles.iter().flatten().filter_map(|handle| sk.points.get(*handle).map(|point| point.id.clone())).collect()
+        };
+        sk.reset_spline_derivative_handles(c).map_err(|error| bad(cmd, error.to_string()))?;
+        sk.remove_curves(&guides);
+        if polynomial {
             sk.constraints.retain(|constraint| !derivative_points.iter().any(|point| constraint.kind.refers_to_point(*point)));
-        })
+        }
+        if removed.iter().any(|handle| sk.resolve_point(handle).is_some()) {
+            return Err(bad(cmd, format!("`{id}`'s tangent handles could not be removed")));
+        }
+        Ok(removed)
     })?;
-    let reply = SplineResetHandlesResult { curve: id, removed: Vec::new(), sketch: info, param_warnings: Vec::new() };
+    let reply = SplineResetHandlesResult { curve: id, removed, sketch: info, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
@@ -1982,14 +1994,25 @@ mod blend_tests {
                 assert!(a.point_at(t).dist(b.point_at(t)) < 1e-9, "click-only shape differs at {t}");
             }
         }
-        let dragged = ids(&run(
-            &mut s,
-            "sketch.spline.fit_point_5",
-            json!({
-                "points": points, "tangent_handles": [[0., 5.], null, null]
-            }),
-        )["curves"])[0]
-            .clone();
+        let mut derivative_handles = {
+            let sk = sketch(&s);
+            let spline = sk.curve_index(&quintic).unwrap();
+            let CurveKind::Spline { handles, .. } = &sk.curves[spline].kind else { panic!("expected a polynomial spline") };
+            handles
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|handle| {
+                            let point = sk.point(*handle).unwrap();
+                            [point.x, point.y]
+                        })
+                        .collect()
+                })
+                .collect::<Vec<Vec<[f64; 2]>>>()
+        };
+        derivative_handles[0][0] = [0., 5.];
+        let dragged =
+            ids(&run(&mut s, "sketch.spline.fit_point_5", json!({"points": points, "derivative_handles": derivative_handles}))["curves"])[0].clone();
         let sk = sketch(&s);
         let c = sk.exact_segs(sk.curve_index(&dragged).unwrap()).unwrap();
         let d = c[0].derivatives(0., 1).unwrap()[0];
@@ -2124,7 +2147,7 @@ mod blend_tests {
         assert!(crate::view::sketch_curve_visible(&sketch(&s), index));
     }
 
-    /// #6502: Reset derivative values while retaining the spline's dense handle points.
+    /// #6502: Reset legacy tangent handles and restore the natural spline.
     #[test]
     fn reset_tangent_handles_gives_back_the_spline_through_its_fit_points() {
         let mut s = new_sketch();
@@ -2152,12 +2175,15 @@ mod blend_tests {
         };
 
         let reset = run(&mut s, "sketch.spline.reset_handles", json!({"curve": spline_id}));
-        assert_eq!(reset["removed"].as_array().map(Vec::len), Some(0), "{reset}");
+        assert_eq!(reset["removed"].as_array().map(Vec::len), Some(4), "{reset}");
         let sk = sketch(&s);
         let CurveKind::Spline { pts, handles, .. } = &sk.curves[sk.curve_index(&spline_id).unwrap()].kind else { panic!("a fit spline") };
-        assert_eq!(handles.len(), pts.len(), "dense handle rows remain attached");
+        assert!(handles.is_empty(), "legacy tangent handles are removed");
         assert!(sk.curves.iter().all(|c| c.spline_handle_of.is_none()), "no tangent lines left");
-        assert!(reset["removed"].as_array().unwrap().is_empty(), "no derivative point ids are removed");
+        assert!(
+            reset["removed"].as_array().unwrap().iter().all(|h| sk.resolve_point(h.as_str().unwrap()).is_none()),
+            "removed handle points are gone"
+        );
         assert_eq!(sk.points.len(), points);
         assert_eq!(sk.constraints.len(), constraints, "the guide's dimension went with it");
         let fit_after: Vec<Vec2> = pts.iter().map(|p| sk.point(*p).unwrap()).collect();
@@ -2167,8 +2193,8 @@ mod blend_tests {
         run(&mut s, "edit.undo", json!({}));
         let sk = sketch(&s);
         assert!(
-            matches!(&sk.curves[sk.curve_index(&spline_id).unwrap()].kind, CurveKind::Spline { pts, handles, .. } if handles.len() == pts.len()),
-            "undo restores the guide and handle state"
+            matches!(&sk.curves[sk.curve_index(&spline_id).unwrap()].kind, CurveKind::Spline { handles, .. } if handles.len() == 4),
+            "undo restores the guide and handles"
         );
     }
 
@@ -2177,8 +2203,8 @@ mod blend_tests {
         let mut s = new_sketch();
         let spline_id = ids(&run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [8, 6], [17, 2], [25, 10]]}))["curves"])[0].clone();
         assert!(
-            matches!(&sketch(&s).curves[sketch(&s).curve_index(&spline_id).unwrap()].kind, CurveKind::Spline { pts, handles, .. } if handles.len() == pts.len()),
-            "dense handle rows exist from creation"
+            matches!(&sketch(&s).curves[sketch(&s).curve_index(&spline_id).unwrap()].kind, CurveKind::Spline { handles, .. } if handles.is_empty()),
+            "no handles until asked"
         );
         let given = run(&mut s, "sketch.spline.handles", json!({"curve": spline_id}));
         assert_eq!(given["handles"].as_array().map(Vec::len), Some(4), "{given}");

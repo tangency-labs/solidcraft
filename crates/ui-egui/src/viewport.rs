@@ -4977,7 +4977,7 @@ fn preview_handle_at(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<PreviewSpl
         let Some(curve) = ss.sketch.curve_index(id) else { continue };
         let Some(curve_data) = ss.sketch.curves.get(curve) else { continue };
         for guide in solidcraft_engine::view::spline_tangent_guides(&ss.sketch, curve) {
-            if guide.point.is_none() {
+            if guide.point.is_some() {
                 continue;
             }
             for (end, mirrored) in [(guide.handle, false), (guide.mirror, true)] {
@@ -5092,11 +5092,10 @@ fn alt_spline_target_at(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<AltSpli
     let mut best_handle: Option<(u8, f32, u8, AltSplineTarget)> = None;
     for id in &selected {
         let Some(curve) = ss.sketch.curve_index(id) else { continue };
-        if !editable_fit_spline(&ss.sketch, curve) {
-            continue;
-        }
         let Some(curve_data) = ss.sketch.curves.get(curve) else { continue };
-        if let CurveKind::Spline { degree, .. } = &curve_data.kind {
+        if editable_fit_spline(&ss.sketch, curve)
+            && let CurveKind::Spline { degree, .. } = &curve_data.kind
+        {
             let max_order = usize::from(degree.saturating_sub(1)) / 2;
             for order in 2..=max_order {
                 for guide in solidcraft_engine::view::spline_derivative_guides(&ss.sketch, curve, order) {
@@ -5160,6 +5159,36 @@ fn alt_spline_target_at(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<AltSpli
                     1,
                     AltSplineTarget::Tangent { curve: id.clone(), fit_point: guide.fit_index, mirrored, rotate_arm },
                 );
+            }
+        }
+    }
+    // A solver-computed higher derivative can sit exactly at its fit point, so its tip has no
+    // visible arm. Even when the spline is unselected, Alt-dragging that coincident point should
+    // take the derivative control before the general curve-reparameterization gesture.
+    for (curve, item) in ss.sketch.curves.iter().enumerate() {
+        if selected.contains(&item.id) || !editable_fit_spline(&ss.sketch, curve) {
+            continue;
+        }
+        let CurveKind::Spline { degree, .. } = &item.kind else { continue };
+        let max_order = usize::from(degree.saturating_sub(1)) / 2;
+        for order in 2..=max_order {
+            for guide in solidcraft_engine::view::spline_derivative_guides(&ss.sketch, curve, order) {
+                if guide.point.is_none() {
+                    continue;
+                }
+                let (Some(fit), Some(tip)) = (proj.to_screen(ss.plane.to_world(guide.fit)), proj.to_screen(ss.plane.to_world(guide.handle))) else {
+                    continue;
+                };
+                let distance = screen_point_distance(tip, at);
+                if screen_point_distance(fit, tip) <= 0.5 && distance < 8.0 {
+                    offer_alt_spline_handle(
+                        &mut best_handle,
+                        0,
+                        distance,
+                        0,
+                        AltSplineTarget::Derivative { curve: item.id.clone(), fit_point: guide.fit_index, order, rotate_arm: false },
+                    );
+                }
             }
         }
     }
@@ -7196,9 +7225,12 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             selected_handles.extend(selected_spline_higher_derivative_handles(&ss.sketch, &s.selection));
         }
         let locked_points = ss.sketch.locked_points();
-        for (p, locked) in ss.sketch.points.iter().zip(locked_points.iter().copied()) {
+        for (point_index, (p, locked)) in ss.sketch.points.iter().zip(locked_points.iter().copied()).enumerate() {
             // A finished sketch does not draw its own origin point.
-            if (move_points && p.id == "origin") || !visible.takes(p) || shown.as_ref().is_some_and(|f| !f.takes(p)) {
+            if (move_points && p.id == "origin")
+                || (!visible.takes(p) && !selected_handles.contains(&point_index))
+                || shown.as_ref().is_some_and(|f| !f.takes(p))
+            {
                 continue;
             }
             if let Some(sp) = proj.to_screen(ss.plane.to_world(p.pos)) {
@@ -7281,6 +7313,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     for sid in sketches.clone().into_iter().filter(|_| !crate::render_workspace::active(app)) {
         let Some(ss) = st.sketch(sid) else { continue };
         let active = crate::sketch_view::active_sketch(app) == Some(sid);
+        let shown_splines = if active { shown_spline_handles(active_tool, &ss.sketch, &s.selection).0 } else { std::collections::HashSet::new() };
         let bonus = if active { 2.0 } else { 0.0 };
         let tier = |own: bool| u8::from(!(active && own));
         // Trim / Extend / Break edit free curves; projected edges under the same click should
@@ -7300,7 +7333,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             )
         });
         for (i, c) in ss.sketch.curves.iter().enumerate() {
-            if !solidcraft_engine::view::sketch_curve_visible(&ss.sketch, i) {
+            let shown_tangent_guide = active && c.spline_handle_of.as_deref().is_some_and(|parent| shown_splines.contains(parent));
+            if !solidcraft_engine::view::sketch_curve_visible(&ss.sketch, i) && !shown_tangent_guide {
                 continue;
             }
             let straight = matches!(c.kind, CurveKind::Line { .. });
@@ -7310,6 +7344,28 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             // still offers both.
             let helper = if c.construction || c.centerline { 0.5 } else { 0.0 };
             let linked_penalty = if trim_prefers_free && !own { 3.5 } else { 0.0 };
+            if shown_tangent_guide {
+                let Some((a, b)) = solidcraft_engine::view::spline_handle_display_line(&ss.sketch, i) else { continue };
+                let (a, b) = (ss.plane.to_world(a), ss.plane.to_world(b));
+                let (Some(screen_a), Some(screen_b)) = (proj.to_screen(a), proj.to_screen(b)) else { continue };
+                let dd = seg_dist(pos, screen_a, screen_b) - bonus + helper + linked_penalty;
+                if dd < 6.0 {
+                    curve_near = curve_near.min(dd);
+                    let wants_c = bestc.wants((tier, dd));
+                    let wants_s = wants_straight_line && straight && best_straight.wants((tier, dd));
+                    if wants_c || wants_s {
+                        let point = ray_segment_closest(o, d, a, b);
+                        let hit = Hit::SketchCurve { sketch: sid, id: c.id.clone(), straight, point, ink_frame: None };
+                        if wants_c {
+                            bestc.offer((tier, dd), hit.clone());
+                        }
+                        if wants_s {
+                            best_straight.offer((tier, dd), hit);
+                        }
+                    }
+                }
+                continue;
+            }
             let parts = crate::sketch_display::curve_sample(app, sid, i, &ss.plane, proj).parts.clone();
             for part in &parts {
                 let pts: Vec<(Pos2, Vec3)> = part.iter().filter_map(|q| proj.to_screen(*q).map(|sp| (sp, *q))).collect();
@@ -14952,7 +15008,7 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
                 preview_ends.extend([a, b]);
             }
             if show_derivatives {
-                painter.text(b + vec2(4.0, -4.0), egui::Align2::LEFT_BOTTOM, "1", egui::FontId::proportional(11.0), t.sketch_construction);
+                painter.text(b + vec2(4.0, -4.0), egui::Align2::LEFT_BOTTOM, "1", egui::FontId::proportional(t.font_small), t.sketch_construction);
             }
         }
         if show_derivatives {
@@ -14973,7 +15029,7 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
                         b + vec2(4.0, -4.0),
                         egui::Align2::LEFT_BOTTOM,
                         order.to_string(),
-                        egui::FontId::proportional(11.0),
+                        egui::FontId::proportional(t.font_small),
                         t.sketch_construction,
                     );
                 }
@@ -16914,7 +16970,7 @@ mod tests {
             let pointer_near_mirror = *mirror + Vec2::new(0.25, -0.5);
             let mirror_mapping = point_drag_mapping(&sketch, id, *mirror, pointer_near_mirror, &selection);
             assert_eq!(mirror_mapping.scale, Vec2::new(-1.0, -1.0));
-            assert!((mirror_mapping.apply(*mirror) - handle_position).length() < 1e-9);
+            assert!((mirror_mapping.apply(pointer_near_mirror) - handle_position).length() < 1e-9);
 
             let pointer_near_handle = handle_position + Vec2::new(-0.25, 0.5);
             let handle_mapping = point_drag_mapping(&sketch, id, handle_position, pointer_near_handle, &selection);
@@ -16922,7 +16978,7 @@ mod tests {
             assert!((handle_mapping.apply(pointer_near_handle) - handle_position).length() < 1e-9);
             let motion = Vec2::new(2.0, -3.0);
             assert!((handle_mapping.apply(pointer_near_handle + motion) - (handle_position + motion)).length() < 1e-9);
-            assert!((mirror_mapping.apply(*mirror + motion) - (handle_position - motion)).length() < 1e-9);
+            assert!((mirror_mapping.apply(pointer_near_mirror + motion) - (handle_position - motion)).length() < 1e-9);
         }
 
         // #25717: selecting a tangent handle line, its midpoint, or a handle point keeps its
@@ -17003,7 +17059,10 @@ mod tests {
                 let CurveKind::Spline { pts, handles, .. } = &sk.curves[sk.curve_index(&curve).unwrap()].kind else { panic!("fit spline") };
                 let derivative = handles.get(fit_index).and_then(|row| row.get(1)).expect("stored second derivative");
                 let handle = sk.points[*derivative].id.as_str();
-                assert_eq!(app.viewport.point_drag.as_ref().map(|drag| drag.0.as_str()), Some(handle), "{selected}: Alt drag took the fit point");
+                assert!(
+                    matches!(app.viewport.alt_spline_drag.as_ref(), Some(AltSplineDrag::Derivative { handle: active, .. }) if active.as_str() == handle),
+                    "{selected}: Alt drag did not take the higher derivative handle"
+                );
                 assert_ne!(handle, fit_id);
                 assert_eq!(sk.point(pts[fit_index]), Some(fit_position), "{selected}: fit point moved");
                 assert!(sk.point(*derivative).is_some_and(|tip| tip.dist(fit_position) > 1e-3), "{selected}: handle did not move");

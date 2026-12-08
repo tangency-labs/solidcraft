@@ -44,22 +44,29 @@ struct Reduction {
 }
 
 impl Reduction {
-    fn apply(&self, joint: &mut Joint, n: usize, from_left: bool) {
-        let side = if from_left { joint.lo } else { joint.hi };
-        for row in 0..n {
-            for col in 0..n {
-                for k in 0..n {
-                    joint.diag[row][col] =
-                        joint.diag[row][col].sub(side[row][k].mul(self.matrix[k][col]));
+    fn apply(&self, joint: &mut Joint, n: usize, from_left: bool) -> Option<()> {
+        let side = if from_left { &joint.lo } else { &joint.hi };
+        for (side_row, (diag_row, rhs_row)) in side.iter().take(n).zip(
+            joint
+                .diag
+                .iter_mut()
+                .take(n)
+                .zip(joint.rhs.iter_mut().take(n)),
+        ) {
+            for (col, diag) in diag_row.iter_mut().take(n).enumerate() {
+                for (k, coefficient) in side_row.iter().copied().take(n).enumerate() {
+                    let reduced = self.matrix.get(k)?.get(col)?;
+                    *diag = diag.sub(coefficient.mul(*reduced));
                 }
             }
-            for axis in 0..2 {
-                for k in 0..n {
-                    joint.rhs[row][axis] =
-                        joint.rhs[row][axis].sub(side[row][k].mul(self.offset[k][axis]));
+            for (axis, rhs) in rhs_row.iter_mut().enumerate() {
+                for (k, coefficient) in side_row.iter().copied().take(n).enumerate() {
+                    let offset = self.offset.get(k)?.get(axis)?;
+                    *rhs = rhs.sub(coefficient.mul(*offset));
                 }
             }
         }
+        Some(())
     }
 }
 
@@ -67,42 +74,62 @@ impl Reduction {
 /// A pivot that cannot be proved nonzero leaves the corresponding interval unclassified.
 fn reduce(mut coefficients: Matrix, link: Matrix, rhs: Vectors, n: usize) -> Option<Reduction> {
     let mut out = [[I::ZERO; RHS_COLUMNS]; MAX_BLOCK];
-    for row in 0..n {
-        out[row][..MAX_BLOCK].copy_from_slice(&link[row]);
-        out[row][MAX_BLOCK..].copy_from_slice(&rhs[row]);
+    for (out_row, (link_row, rhs_row)) in out.iter_mut().zip(link.iter().zip(rhs.iter())).take(n) {
+        for (target, source) in out_row.iter_mut().take(MAX_BLOCK).zip(link_row) {
+            *target = *source;
+        }
+        for (target, source) in out_row.iter_mut().skip(MAX_BLOCK).zip(rhs_row) {
+            *target = *source;
+        }
     }
     for col in 0..n {
-        let pivot_size = |row: usize| {
-            let x = coefficients[row][col];
+        let pivot_size = |row: &[I; MAX_BLOCK]| {
+            let Some(x) = row.get(col) else {
+                return 0.0;
+            };
             if x.is_finite() && (x.lo > 0.0 || x.hi < 0.0) {
                 x.lo.abs().min(x.hi.abs())
             } else {
                 0.0
             }
         };
-        let pivot = (col..n).max_by(|&a, &b| pivot_size(a).total_cmp(&pivot_size(b)))?;
-        if pivot_size(pivot) == 0.0 {
+        let pivot = coefficients
+            .iter()
+            .take(n)
+            .enumerate()
+            .skip(col)
+            .max_by(|(_, a), (_, b)| pivot_size(a).total_cmp(&pivot_size(b)))?
+            .0;
+        if pivot_size(coefficients.get(pivot)?) == 0.0 {
             return None;
         }
         coefficients.swap(pivot, col);
         out.swap(pivot, col);
-        let scale = coefficients[col][col];
-        for k in col..n {
-            coefficients[col][k] = coefficients[col][k].div(scale);
+        let scale = *coefficients.get(col)?.get(col)?;
+        for coefficient in coefficients.get_mut(col)?.iter_mut().take(n).skip(col) {
+            *coefficient = coefficient.div(scale);
         }
-        for k in 0..RHS_COLUMNS {
-            out[col][k] = out[col][k].div(scale);
+        for value in out.get_mut(col)?.iter_mut() {
+            *value = value.div(scale);
         }
-        for row in 0..n {
-            if row == col {
+        let pivot_coefficients = *coefficients.get(col)?;
+        let pivot_values = *out.get(col)?;
+        for (row_index, (coefficient_row, value_row)) in coefficients
+            .iter_mut()
+            .zip(out.iter_mut())
+            .take(n)
+            .enumerate()
+        {
+            if row_index == col {
                 continue;
             }
-            let factor = coefficients[row][col];
-            for k in col + 1..n {
-                coefficients[row][k] = coefficients[row][k].sub(factor.mul(coefficients[col][k]));
+            let factor = *coefficient_row.get(col)?;
+            for (k, coefficient) in coefficient_row.iter_mut().enumerate().take(n).skip(col + 1) {
+                let pivot_value = pivot_coefficients.get(k)?;
+                *coefficient = coefficient.sub(factor.mul(*pivot_value));
             }
-            for k in 0..RHS_COLUMNS {
-                out[row][k] = out[row][k].sub(factor.mul(out[col][k]));
+            for (value, pivot_value) in value_row.iter_mut().zip(pivot_values.iter()) {
+                *value = value.sub(factor.mul(*pivot_value));
             }
         }
     }
@@ -110,9 +137,19 @@ fn reduce(mut coefficients: Matrix, link: Matrix, rhs: Vectors, n: usize) -> Opt
         matrix: Matrix::default(),
         offset: Vectors::default(),
     };
-    for row in 0..n {
-        reduced.matrix[row].copy_from_slice(&out[row][..MAX_BLOCK]);
-        reduced.offset[row].copy_from_slice(&out[row][MAX_BLOCK..]);
+    for ((matrix_row, offset_row), out_row) in reduced
+        .matrix
+        .iter_mut()
+        .zip(reduced.offset.iter_mut())
+        .zip(out.iter())
+        .take(n)
+    {
+        for (target, source) in matrix_row.iter_mut().zip(out_row.iter().take(MAX_BLOCK)) {
+            *target = *source;
+        }
+        for (target, source) in offset_row.iter_mut().zip(out_row.iter().skip(MAX_BLOCK)) {
+            *target = *source;
+        }
     }
     Some(reduced)
 }
@@ -123,7 +160,7 @@ fn binomial(n: usize, k: usize) -> f64 {
 }
 
 fn signed(n: usize) -> f64 {
-    if n.is_multiple_of(2) {
+    if n & 1 == 0 {
         1.0
     } else {
         -1.0
@@ -150,8 +187,10 @@ fn unit_response(d: usize, r: usize, k: usize, from_end: bool, at_end: bool) -> 
 
 fn powers(h: I) -> [I; CONTROL_COUNT] {
     let mut powers = [I::point(1.0); CONTROL_COUNT];
-    for order in 1..CONTROL_COUNT {
-        powers[order] = powers[order - 1].mul(h);
+    let mut previous = I::point(1.0);
+    for slot in powers.iter_mut().skip(1) {
+        previous = previous.mul(h);
+        *slot = previous;
     }
     powers
 }
@@ -192,20 +231,29 @@ impl Family {
             if row.len() != m || row.iter().any(|tip| !super::bounded(*tip)) {
                 return bad("invalid derivative tips for span hit search");
             }
-            let mut data = [point(Vec2::ZERO); MAX_BLOCK + 1];
-            data[0] = point(p);
+            let origin = point(p);
+            let mut data = [origin; MAX_BLOCK + 1];
             let endpoint = i == 0 || i + 1 == points.len();
             for (k, tip) in row.iter().copied().enumerate().map(|(k, tip)| (k + 1, tip)) {
                 if endpoint || k <= m - hidden {
-                    let factor = 3.0_f64.powi(k as i32)
+                    let factor = crate::math::det::powi(3.0, k as i32)
                         * if i + 1 == points.len() {
                             signed(k)
                         } else {
                             1.0
                         };
                     let components = point(tip);
-                    for axis in 0..2 {
-                        data[k][axis] = components[axis].sub(data[0][axis]).mul(I::point(factor));
+                    let Some(data_row) = data.get_mut(k) else {
+                        return bad("derivative tip order exceeds the fit spline degree");
+                    };
+                    for (axis, component) in components.iter().copied().enumerate() {
+                        let Some(target) = data_row.get_mut(axis) else {
+                            return bad("derivative tip component is missing");
+                        };
+                        let Some(base) = origin.get(axis) else {
+                            return bad("fit point component is missing");
+                        };
+                        *target = component.sub(*base).mul(I::point(factor));
                     }
                 }
             }
@@ -243,7 +291,9 @@ impl Family {
                 return Ok(None);
             };
             if let Some(left) = &family.left {
-                left.apply(&mut row, hidden, true);
+                if left.apply(&mut row, hidden, true).is_none() {
+                    return Ok(None);
+                }
             }
             let Some(left) = reduce(row.diag, row.hi, row.rhs, hidden) else {
                 return Ok(None);
@@ -255,7 +305,9 @@ impl Family {
                 return Ok(None);
             };
             if let Some(right) = &family.right {
-                right.apply(&mut row, hidden, false);
+                if right.apply(&mut row, hidden, false).is_none() {
+                    return Ok(None);
+                }
             }
             let Some(right) = reduce(row.diag, row.lo, row.rhs, hidden) else {
                 return Ok(None);
@@ -267,7 +319,7 @@ impl Family {
 
     fn joint(&self, index: usize, edited: Option<I>) -> Option<Joint> {
         let left = index.checked_sub(1)?;
-        let outer = self.values.len() - 1;
+        let outer = self.values.len().checked_sub(1)?;
         let m = (self.degree - 1) / 2;
         let mut row = Joint::default();
         for (side, s) in [(0, left), (1, index)] {
@@ -283,22 +335,24 @@ impl Family {
                 for end in 0..2 {
                     let fit = s + end;
                     let data = self.values.get(fit)?;
+                    let datum_basis = self.basis.get(r)?.get(side)?.get(end)?;
                     for k in 0..=m {
-                        let a = self.basis[r][side][end][k]
-                            .mul(sign)
-                            .mul(h_powers[order - k]);
+                        let a = datum_basis.get(k)?.mul(sign).mul(*h_powers.get(order - k)?);
                         if fit > 0 && fit < outer && k > m - self.hidden {
-                            let target = if fit < index {
-                                &mut row.lo
-                            } else if fit == index {
-                                &mut row.diag
-                            } else {
-                                &mut row.hi
+                            let target = match fit.cmp(&index) {
+                                std::cmp::Ordering::Less => &mut row.lo,
+                                std::cmp::Ordering::Equal => &mut row.diag,
+                                std::cmp::Ordering::Greater => &mut row.hi,
                             };
-                            target[r][m - k] = target[r][m - k].add(a);
+                            let target_row = target.get_mut(r)?;
+                            let target_value = target_row.get_mut(m - k)?;
+                            *target_value = target_value.add(a);
                         } else {
-                            for axis in 0..2 {
-                                row.rhs[r][axis] = row.rhs[r][axis].sub(a.mul(data[k][axis]));
+                            let data_row = data.get(k)?;
+                            let rhs_row = row.rhs.get_mut(r)?;
+                            for (axis, component) in data_row.iter().copied().enumerate() {
+                                let rhs = rhs_row.get_mut(axis)?;
+                                *rhs = rhs.sub(a.mul(component));
                             }
                         }
                     }
@@ -309,7 +363,7 @@ impl Family {
     }
 
     fn controls(&self, h: I) -> Option<Controls> {
-        let end = self.span + 1;
+        let end = self.span.checked_add(1)?;
         let m = (self.degree - 1) / 2;
         let mut a = *self.values.get(self.span)?;
         let mut b = *self.values.get(end)?;
@@ -325,10 +379,10 @@ impl Family {
                 None
             };
             if let (Some(row), Some(left)) = (&mut first, &self.left) {
-                left.apply(row, self.hidden, true);
+                left.apply(row, self.hidden, true)?;
             }
             if let (Some(row), Some(right)) = (&mut second, &self.right) {
-                right.apply(row, self.hidden, false);
+                right.apply(row, self.hidden, false)?;
             }
             let first = if let Some(row) = first {
                 Some(reduce(row.diag, row.hi, row.rhs, self.hidden)?)
@@ -337,21 +391,25 @@ impl Family {
             };
             if let Some(row) = &mut second {
                 if let Some(first) = &first {
-                    first.apply(row, self.hidden, true);
+                    first.apply(row, self.hidden, true)?;
                 }
                 let second = reduce(row.diag, Matrix::default(), row.rhs, self.hidden)?;
                 for j in 0..self.hidden {
-                    b[m - j] = second.offset[j];
+                    let index = m.checked_sub(j)?;
+                    *b.get_mut(index)? = *second.offset.get(j)?;
                 }
             }
             if let Some(first) = first {
                 for j in 0..self.hidden {
-                    a[m - j] = first.offset[j];
+                    let index = m.checked_sub(j)?;
+                    *a.get_mut(index)? = *first.offset.get(j)?;
                     if end + 1 < self.values.len() {
+                        let matrix_row = first.matrix.get(j)?;
                         for k in 0..self.hidden {
-                            for axis in 0..2 {
-                                a[m - j][axis] =
-                                    a[m - j][axis].sub(first.matrix[j][k].mul(b[m - k][axis]));
+                            let coefficient = *matrix_row.get(k)?;
+                            let b_value = b.get(m.checked_sub(k)?)?;
+                            for (axis, value) in a.get_mut(index)?.iter_mut().enumerate() {
+                                *value = value.sub(coefficient.mul(*b_value.get(axis)?));
                             }
                         }
                     }
@@ -365,12 +423,19 @@ impl Family {
         for j in 0..=m {
             for k in 0..=j {
                 let weight = I::point(binomial(j, k))
-                    .mul(h_powers[k])
+                    .mul(*h_powers.get(k)?)
                     .div(denominator(k));
+                let left_value = a.get(k)?;
+                let right_value = b.get(k)?;
+                let right_index = self.degree.checked_sub(j)?;
                 for axis in 0..2 {
-                    controls[j][axis] = controls[j][axis].add(weight.mul(a[k][axis]));
-                    controls[self.degree - j][axis] = controls[self.degree - j][axis]
-                        .add(weight.mul(I::point(signed(k))).mul(b[k][axis]));
+                    let left_component = left_value.get(axis)?;
+                    let right_component = right_value.get(axis)?;
+                    let start_control = controls.get_mut(j)?.get_mut(axis)?;
+                    *start_control = start_control.add(weight.mul(*left_component));
+                    let end_control = controls.get_mut(right_index)?.get_mut(axis)?;
+                    *end_control =
+                        end_control.add(weight.mul(I::point(signed(k))).mul(*right_component));
                 }
             }
         }
@@ -378,8 +443,8 @@ impl Family {
     }
 }
 
-fn may_hit(controls: Controls, degree: usize, target: Vec2) -> bool {
-    let mut pending = vec![(controls, 0)];
+fn may_hit(controls: &Controls, degree: usize, target: Vec2) -> bool {
+    let mut pending = vec![(*controls, 0)];
     for _ in 0..MAX_LOCAL_BOXES {
         let Some((mut row, depth)) = pending.pop() else {
             return false;
@@ -387,26 +452,36 @@ fn may_hit(controls: Controls, degree: usize, target: Vec2) -> bool {
         if row
             .iter()
             .take(degree + 1)
-            .any(|p| !p[0].is_finite() || !p[1].is_finite())
+            .any(|point| match (point.first(), point.get(1)) {
+                (Some(x), Some(y)) => !x.is_finite() || !y.is_finite(),
+                _ => true,
+            })
         {
             return true;
         }
-        let hull = |axis: usize| {
+        let Some(first) = row.first() else {
+            return true;
+        };
+        let (Some(first_x), Some(first_y)) = (first.first().copied(), first.get(1).copied()) else {
+            return true;
+        };
+        let hull = |axis: usize, initial: I| {
             row.iter()
                 .take(degree + 1)
                 .skip(1)
-                .fold(row[0][axis], |hull, p| hull.hull(p[axis]))
+                .filter_map(|point| point.get(axis))
+                .fold(initial, |hull, p| hull.hull(*p))
         };
-        let x = hull(0);
-        let y = hull(1);
+        let x = hull(0, first_x);
+        let y = hull(1, first_y);
         if target.x < x.lo || target.x > x.hi || target.y < y.lo || target.y > y.hi {
             continue;
         }
-        // At this point subdivision in h is more effective than another split in u.
         let interval_width = |axis: usize| {
             row.iter()
                 .take(degree + 1)
-                .map(|p| p[axis].hi - p[axis].lo)
+                .filter_map(|point| point.get(axis))
+                .map(|value| value.hi - value.lo)
                 .fold(0.0, f64::max)
         };
         if depth == MAX_LOCAL_DEPTH
@@ -415,18 +490,41 @@ fn may_hit(controls: Controls, degree: usize, target: Vec2) -> bool {
         {
             return true;
         }
+        let (Some(start), Some(end)) = (row.first().copied(), row.get(degree).copied()) else {
+            return true;
+        };
         let mut left = [[I::ZERO; 2]; CONTROL_COUNT];
         let mut right = left;
-        left[0] = row[0];
-        right[degree] = row[degree];
+        let (Some(left_start), Some(right_end)) = (left.first_mut(), right.get_mut(degree)) else {
+            return true;
+        };
+        *left_start = start;
+        *right_end = end;
         for level in 1..=degree {
             for j in 0..=degree - level {
-                for axis in 0..2 {
-                    row[j][axis] = row[j][axis].add(row[j + 1][axis]).mul(I::point(0.5));
+                let Some(next) = row.get(j + 1).copied() else {
+                    return true;
+                };
+                let Some(current) = row.get_mut(j) else {
+                    return true;
+                };
+                for (axis, value) in current.iter_mut().enumerate() {
+                    let Some(other) = next.get(axis) else {
+                        return true;
+                    };
+                    *value = value.add(*other).mul(I::point(0.5));
                 }
             }
-            left[level] = row[0];
-            right[degree - level] = row[degree - level];
+            let (Some(left_value), Some(row_start), Some(right_value), Some(row_end)) = (
+                left.get_mut(level),
+                row.first(),
+                right.get_mut(degree - level),
+                row.get(degree - level),
+            ) else {
+                return true;
+            };
+            *left_value = *row_start;
+            *right_value = *row_end;
         }
         pending.push((right, depth + 1));
         pending.push((left, depth + 1));
@@ -467,12 +565,8 @@ impl SpanHitSearch {
         bounds: [f64; 2],
         target: Vec2,
     ) -> Result<Option<Self>> {
-        if !super::finite(target)
-            || !bounds[0].is_finite()
-            || !bounds[1].is_finite()
-            || bounds[0] <= 0.0
-            || bounds[1] <= bounds[0]
-        {
+        let [mut lo, end] = bounds;
+        if !super::finite(target) || !lo.is_finite() || !end.is_finite() || lo <= 0.0 || end <= lo {
             return bad("invalid span hit search bounds");
         }
         // A cursor on a fit endpoint hits the span for every interval.
@@ -481,28 +575,29 @@ impl SpanHitSearch {
         {
             return Ok(None);
         }
-        Ok(
-            Family::new(points, tips, degree, continuity, parameters, span)?.map(|family| {
-                let mut pending = Vec::new();
-                let [mut lo, end] = bounds;
-                let start = family.intervals.get(span).copied().unwrap_or(1.0);
-                while lo < end {
-                    let hi = (lo * 2.0).min(end);
-                    pending.push([lo, hi]);
-                    lo = hi;
-                }
-                let distance = |[lo, hi]: [f64; 2]| (lo.sqrt() * hi.sqrt() / start).ln().abs();
-                pending.sort_by(|&a, &b| distance(b).total_cmp(&distance(a)));
-                Self {
-                    family,
-                    target,
-                    pending,
-                    hits: Vec::new(),
-                    visited: 0,
-                    unresolved: false,
-                }
-            }),
-        )
+        let Some(family) = Family::new(points, tips, degree, continuity, parameters, span)? else {
+            return Ok(None);
+        };
+        let Some(start) = family.intervals.get(span).copied() else {
+            return bad("fit spline span interval is missing");
+        };
+        let mut pending = Vec::new();
+        while lo < end {
+            let hi = (lo * 2.0).min(end);
+            pending.push([lo, hi]);
+            lo = hi;
+        }
+        let distance =
+            |[lo, hi]: [f64; 2]| crate::math::det::ln(lo.sqrt() * hi.sqrt() / start).abs();
+        pending.sort_by(|&a, &b| distance(b).total_cmp(&distance(a)));
+        Ok(Some(Self {
+            family,
+            target,
+            pending,
+            hits: Vec::new(),
+            visited: 0,
+            unresolved: false,
+        }))
     }
 
     /// Advance by a bounded number of interval boxes, retaining all unresolved boxes.
@@ -521,7 +616,7 @@ impl SpanHitSearch {
                 return SpanHitProgress::Unresolved(std::mem::take(&mut self.hits));
             }
             let controls = self.family.controls(I { lo, hi });
-            if controls.is_some_and(|c| !may_hit(c, self.family.degree, self.target)) {
+            if controls.is_some_and(|c| !may_hit(&c, self.family.degree, self.target)) {
                 continue;
             }
             let mid = lo.sqrt() * hi.sqrt();

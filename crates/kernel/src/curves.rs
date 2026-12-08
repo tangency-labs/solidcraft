@@ -11,7 +11,9 @@ use solidcraft_kernel_api::record::brep::{Curve, Curve2};
 use solidcraft_kernel_api::record::projection::PlanarSpline;
 use solidcraft_kernel_api::record::{Plane, Seg2, Vec2};
 
-pub use solidcraft_kernel_api::curves::{CurveAt, CurveOrder, CurveRefused, CurveSample, FitSplineSpanHits, FitSplineSpanProgress, FitSplineSpanQuery};
+pub use solidcraft_kernel_api::curves::{
+    CurveAt, CurveOrder, CurveRefused, CurveSample, FitSplineSpanHits, FitSplineSpanProgress, FitSplineSpanQuery,
+};
 pub use solidcraft_kernel_api::record::curve_query::{
     Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlanePart, PlaneSection,
 };

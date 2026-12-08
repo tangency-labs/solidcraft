@@ -13,6 +13,9 @@ use crate::Result;
 
 pub use fit_kernel::{SpanHitProgress, SpanHitSearch};
 
+/// Exact Hermite spans and the solved dense derivative-handle rows.
+pub type FitPointSplineBezierOutput = (Vec<Vec<Vec2>>, Vec<Vec<Vec2>>);
+
 /// Prepare root isolation for the interval of one fit spline span.
 #[allow(clippy::too_many_arguments)]
 pub fn fit_spline_span_hits(
@@ -82,7 +85,7 @@ pub fn fit_point_spline_beziers_with_parameters(
     degree: usize,
     continuity: usize,
     parameters: &[f64],
-) -> Result<(Vec<Vec<Vec2>>, Vec<Vec<Vec2>>)> {
+) -> Result<FitPointSplineBezierOutput> {
     let points = points(fit_points);
     let tips: Vec<Vec<solidcore::math::Vec2>> = handle_tips
         .iter()

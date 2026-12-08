@@ -98,7 +98,6 @@ pub trait FitSplineSpanHits: Send {
     fn advance(&mut self) -> FitSplineSpanProgress;
 }
 
-
 /// The curves and fitting of one kernel ([`crate::OpKind::Curves`]).
 pub trait Curves: Backend {
     /// Where each piece (a curve over its interval) crosses `plane`, in the plane's coordinates.

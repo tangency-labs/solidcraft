@@ -3195,8 +3195,8 @@ impl Sketch {
         Ok(())
     }
 
-    /// Reset every editable derivative handle to its fit-point default while retaining the
-    /// dense point IDs used by geometry and solver-owned derivative caches.
+    /// Reset polynomial derivative handles while retaining their dense point IDs. Unparameterized
+    /// cubic fit splines discard their tangent rows instead.
     pub fn reset_spline_derivative_handles(&mut self, curve: usize) -> Result<()> {
         let (points, degree, periodic, differentiability, rows, polynomial) = match self.curves.get(curve) {
             Some(curve @ Curve { kind: CurveKind::Spline { pts, control: false, degree, periodic, handles, .. }, .. }) => {
@@ -3205,15 +3205,18 @@ impl Sketch {
             Some(_) => return Err(SketchError::Invalid("derivative handles can only be reset on a fit-point spline".into())),
             None => return Err(SketchError::Invalid("unknown spline".into())),
         };
+        if !polynomial {
+            let Some(Curve { kind: CurveKind::Spline { handles, .. }, .. }) = self.curves.get_mut(curve) else {
+                return Err(SketchError::Invalid("unknown spline".into()));
+            };
+            handles.clear();
+            return Ok(());
+        }
         let fit: Vec<Vec2> = points
             .iter()
             .map(|point| self.point(*point).ok_or_else(|| SketchError::Invalid("missing spline fit point".into())))
             .collect::<Result<_>>()?;
-        let defaults = if polynomial {
-            crate::curves::default_polynomial_fit_point_spline_handle_tips(&fit, degree, periodic)?
-        } else {
-            crate::curves::default_fit_point_spline_handle_tips(&fit, degree, periodic)?
-        };
+        let defaults = crate::curves::default_polynomial_fit_point_spline_handle_tips(&fit, degree, periodic)?;
         if rows.len() != defaults.len() {
             return Err(SketchError::Invalid("spline derivative rows do not match its fit points".into()));
         }
@@ -3813,8 +3816,8 @@ impl Sketch {
             .iter()
             .filter_map(|i| self.curves.get(*i))
             .flat_map(|c| match &c.kind {
-                _ if self.freeform_offsets.iter().any(|r| r.output == c.id) => c.kind.point_ids(),
-                CurveKind::Spline { handles, .. } => handles.iter().flatten().copied().collect()
+                _ if self.is_freeform_offset_output(&c.id) => c.kind.point_ids(),
+                CurveKind::Spline { handles, .. } => handles.iter().flatten().copied().collect(),
                 _ => Vec::new(),
             })
             .collect::<std::collections::BTreeSet<_>>();

@@ -19,6 +19,7 @@ const PIVOT_TOLERANCE: f64 = 1e-12;
 
 type Block = [[f64; MAX_BLOCK]; MAX_BLOCK];
 type VectorBlock = [Vec2; MAX_BLOCK];
+type BezierChain = Vec<Vec<Vec2>>;
 
 fn bad<T>(reason: &'static str) -> Result<T> {
     Err(SolidError::invalid_input(OP, reason))
@@ -145,11 +146,24 @@ pub fn elevate_bezier_control_points(controls: &[Vec2], target_degree: usize) ->
         let degree = elevated.len().saturating_sub(1);
         let divisor = (degree + 1) as f64;
         let mut next = vec![Vec2::ZERO; degree + 2];
-        next[0] = elevated[0];
-        next[degree + 1] = elevated[degree];
-        for index in 1..=degree {
+        let (Some(first), Some(last)) = (elevated.first().copied(), elevated.last().copied())
+        else {
+            return bad("Bezier controls are incomplete during degree elevation");
+        };
+        let Some(next_first) = next.first_mut() else {
+            return bad("elevated Bezier controls are incomplete");
+        };
+        *next_first = first;
+        let Some(next_last) = next.last_mut() else {
+            return bad("elevated Bezier controls are incomplete");
+        };
+        *next_last = last;
+        for (index, target) in next.iter_mut().enumerate().take(degree + 1).skip(1) {
+            let (Some(left), Some(right)) = (elevated.get(index - 1), elevated.get(index)) else {
+                return bad("Bezier controls are incomplete during degree elevation");
+            };
             let ratio = index as f64 / divisor;
-            next[index] = elevated[index - 1] * ratio + elevated[index] * (1.0 - ratio);
+            *target = *left * ratio + *right * (1.0 - ratio);
         }
         elevated = next;
     }
@@ -384,7 +398,7 @@ pub fn point_distance(a: Vec2, b: Vec2) -> Option<f64> {
     if !finite(a) || !finite(b) {
         return None;
     }
-    let distance = (a.x - b.x).hypot(a.y - b.y);
+    let distance = crate::math::det::hypot(a.x - b.x, a.y - b.y);
     distance.is_finite().then_some(distance)
 }
 
@@ -393,8 +407,8 @@ pub fn vectors_have_negative_dot(a: Vec2, b: Vec2) -> Option<bool> {
     if !finite(a) || !finite(b) {
         return None;
     }
-    let a_length = a.x.hypot(a.y);
-    let b_length = b.x.hypot(b.y);
+    let a_length = crate::math::det::hypot(a.x, a.y);
+    let b_length = crate::math::det::hypot(b.x, b.y);
     if !a_length.is_finite() || !b_length.is_finite() {
         return None;
     }
@@ -410,8 +424,8 @@ pub fn rotate_vector_between(from: Vec2, to: Vec2, vector: Vec2) -> Option<Vec2>
     if !finite(from) || !finite(to) || !finite(vector) {
         return None;
     }
-    let from_length = from.x.hypot(from.y);
-    let to_length = to.x.hypot(to.y);
+    let from_length = crate::math::det::hypot(from.x, from.y);
+    let to_length = crate::math::det::hypot(to.x, to.y);
     if !from_length.is_finite()
         || !to_length.is_finite()
         || from_length <= 1e-9
@@ -441,7 +455,7 @@ pub fn osculating_circle_acceleration(
     if !finite(fit) || !finite(pointer) || !finite(tangent) || !finite(current_acceleration) {
         return None;
     }
-    let speed = tangent.x.hypot(tangent.y);
+    let speed = crate::math::det::hypot(tangent.x, tangent.y);
     if !speed.is_finite() || speed <= 1e-9 {
         return None;
     }
@@ -494,19 +508,19 @@ fn hermite_controls(
             return bad("Hermite start derivative is missing");
         };
         let mut value = divided(
-            derivative * interval.powi(order as i32),
+            derivative * crate::math::det::powi(interval, order as i32),
             falling_factorial(degree, order),
         );
         for index in 0..order {
             let Some(control) = controls.get(index).copied() else {
                 return bad("Hermite start controls are incomplete");
             };
-            let sign = if (order - index).is_multiple_of(2) {
+            let sign = if ((order - index) & 1) == 0 {
                 1.0
             } else {
                 -1.0
             };
-            value = value - control * (sign * binomial(order, index));
+            value -= control * (sign * binomial(order, index));
         }
         let Some(control) = controls.get_mut(order) else {
             return bad("Hermite start control is missing");
@@ -519,17 +533,17 @@ fn hermite_controls(
             return bad("Hermite end derivative is missing");
         };
         let mut value = divided(
-            derivative * interval.powi(order as i32),
+            derivative * crate::math::det::powi(interval, order as i32),
             falling_factorial(degree, order),
         );
         for index in 0..order {
             let Some(control) = controls.get(degree - index).copied() else {
                 return bad("Hermite end controls are incomplete");
             };
-            let sign = if index.is_multiple_of(2) { 1.0 } else { -1.0 };
-            value = value - control * (sign * binomial(order, index));
+            let sign = if (index & 1) == 0 { 1.0 } else { -1.0 };
+            value -= control * (sign * binomial(order, index));
         }
-        if order.is_multiple_of(2) {
+        if (order & 1) == 0 {
             let Some(control) = controls.get_mut(degree - order) else {
                 return bad("Hermite end control is missing");
             };
@@ -565,17 +579,17 @@ fn endpoint_derivative(
             return bad("Bernstein endpoint control is missing");
         };
         let sign = if at_end {
-            if index.is_multiple_of(2) {
+            if (index & 1) == 0 {
                 1.0
             } else {
                 -1.0
             }
-        } else if (order - index).is_multiple_of(2) {
+        } else if ((order - index) & 1) == 0 {
             1.0
         } else {
             -1.0
         };
-        difference = difference + control * (sign * binomial(order, index));
+        difference += control * (sign * binomial(order, index));
     }
     let derivative = difference * falling_factorial(degree, order);
     if !finite(derivative) {
@@ -591,7 +605,8 @@ fn global_endpoint_derivative(
     at_end: bool,
     interval: f64,
 ) -> Result<Vec2> {
-    let value = endpoint_derivative(controls, degree, order, at_end)? / interval.powi(order as i32);
+    let value = endpoint_derivative(controls, degree, order, at_end)?
+        / crate::math::det::powi(interval, order as i32);
     if !bounded(value) {
         return bad("global Bernstein derivative is outside the supported range");
     }
@@ -599,7 +614,7 @@ fn global_endpoint_derivative(
 }
 
 fn handle_derivative(point: Vec2, tip: Vec2, order: usize, at_final_point: bool) -> Result<Vec2> {
-    let offset = if at_final_point && !order.is_multiple_of(2) {
+    let offset = if at_final_point && (order & 1) != 0 {
         point - tip
     } else {
         tip - point
@@ -614,7 +629,7 @@ fn derivative_handle_tip(
     at_final_point: bool,
 ) -> Result<Vec2> {
     let offset = divided(derivative, derivative_handle_divisor(order)?);
-    Ok(if at_final_point && !order.is_multiple_of(2) {
+    Ok(if at_final_point && (order & 1) != 0 {
         point - offset
     } else {
         point + offset
@@ -641,8 +656,7 @@ pub fn default_fit_point_spline_handle_tips(
     for (index, point) in points.iter().copied().enumerate() {
         let at_final = index + 1 == points.len();
         let span_index = if at_final {
-            let previous = index - 1;
-            previous
+            index.saturating_sub(1)
         } else {
             if points.get(index + 1).is_none() {
                 return bad("natural endpoint tangent has no adjacent fit point");
@@ -682,7 +696,7 @@ pub fn fit_point_spline_beziers_with_parameters(
     degree: usize,
     continuity: usize,
     parameters: &[f64],
-) -> Result<(Vec<Vec<Vec2>>, Vec<Vec<Vec2>>)> {
+) -> Result<(BezierChain, BezierChain)> {
     let m = degree_order(degree)?;
     validate_points(points)?;
     let intervals = validate_parameters(points, parameters)?;
@@ -972,26 +986,38 @@ fn continuity_right_hand_side(
     Ok(rhs)
 }
 
-fn matrix_product(left: &Block, right: &Block, size: usize) -> Block {
+fn matrix_product(left: &Block, right: &Block, size: usize) -> Result<Block> {
     let mut product = [[0.0; MAX_BLOCK]; MAX_BLOCK];
-    for row in 0..size {
-        for column in 0..size {
-            for inner in 0..size {
-                product[row][column] += left[row][inner] * right[inner][column];
+    for (row_index, product_row) in product.iter_mut().take(size).enumerate() {
+        let Some(left_row) = left.get(row_index) else {
+            return bad("continuity system matrix row is missing");
+        };
+        for (column, target) in product_row.iter_mut().take(size).enumerate() {
+            for (inner, left_value) in left_row.iter().copied().take(size).enumerate() {
+                let Some(right_value) = right.get(inner).and_then(|row| row.get(column)) else {
+                    return bad("continuity system matrix column is missing");
+                };
+                *target += left_value * *right_value;
             }
         }
     }
-    product
+    Ok(product)
 }
 
-fn matrix_vector_product(matrix: &Block, vector: &VectorBlock, size: usize) -> VectorBlock {
+fn matrix_vector_product(matrix: &Block, vector: &VectorBlock, size: usize) -> Result<VectorBlock> {
     let mut product = [Vec2::ZERO; MAX_BLOCK];
-    for row in 0..size {
-        for column in 0..size {
-            product[row] = product[row] + vector[column] * matrix[row][column];
+    for (row_index, target) in product.iter_mut().take(size).enumerate() {
+        let Some(matrix_row) = matrix.get(row_index) else {
+            return bad("continuity system matrix row is missing");
+        };
+        for (column, coefficient) in matrix_row.iter().copied().take(size).enumerate() {
+            let Some(value) = vector.get(column) else {
+                return bad("continuity system vector entry is missing");
+            };
+            *target += *value * coefficient;
         }
     }
-    product
+    Ok(product)
 }
 
 /// Solve a matrix of at most four rows against one or more right-hand sides.
@@ -1005,10 +1031,9 @@ fn solve_small(
         return bad("continuity system block has invalid dimensions");
     }
     let mut row_scales = [0.0; MAX_BLOCK];
-    for row in 0..size {
+    for (row_index, matrix_row) in matrix.iter().take(size).enumerate() {
         let mut scale: f64 = 0.0;
-        for column in 0..size {
-            let value = matrix[row][column];
+        for value in matrix_row.iter().take(size) {
             if !value.is_finite() {
                 return bad("continuity system matrix is outside the numeric range");
             }
@@ -1020,11 +1045,14 @@ fn solve_small(
         if scale == 0.0 {
             return singular(0.0);
         }
-        row_scales[row] = scale;
+        let Some(target) = row_scales.get_mut(row_index) else {
+            return bad("continuity system row scale is missing");
+        };
+        *target = scale;
     }
-    for row in 0..size {
-        for column in 0..rhs_columns {
-            if !rhs[row][column].is_finite() {
+    for rhs_row in rhs.iter().take(size) {
+        for value in rhs_row.iter().take(rhs_columns) {
+            if !value.is_finite() {
                 return bad("continuity system right-hand side is outside the numeric range");
             }
         }
@@ -1033,11 +1061,17 @@ fn solve_small(
     for column in 0..size {
         let mut pivot_row = column;
         let mut best_ratio = 0.0;
-        for row in column..size {
-            let ratio = matrix[row][column].abs() / row_scales[row];
+        for (row_index, matrix_row) in matrix.iter().enumerate().take(size).skip(column) {
+            let Some(value) = matrix_row.get(column) else {
+                return bad("continuity system pivot column is missing");
+            };
+            let Some(scale) = row_scales.get(row_index) else {
+                return bad("continuity system pivot scale is missing");
+            };
+            let ratio = value.abs() / scale;
             if ratio > best_ratio {
                 best_ratio = ratio;
-                pivot_row = row;
+                pivot_row = row_index;
             }
         }
         if !best_ratio.is_finite() {
@@ -1051,25 +1085,53 @@ fn solve_small(
             rhs.swap(pivot_row, column);
             row_scales.swap(pivot_row, column);
         }
-        let pivot = matrix[column][column];
+        let Some(pivot_values) = matrix.get(column).copied() else {
+            return bad("continuity system pivot row is missing");
+        };
+        let Some(rhs_pivot_values) = rhs.get(column).copied() else {
+            return bad("continuity system pivot right-hand side is missing");
+        };
+        let Some(pivot) = pivot_values.get(column).copied() else {
+            return bad("continuity system pivot is missing");
+        };
         if !pivot.is_finite() || pivot == 0.0 {
             return singular(pivot.abs());
         }
-        for row in column + 1..size {
-            let factor = matrix[row][column] / pivot;
+        for (row_index, matrix_row) in matrix.iter_mut().enumerate().take(size).skip(column + 1) {
+            let Some(entry) = matrix_row.get(column).copied() else {
+                return bad("continuity system elimination entry is missing");
+            };
+            let factor = entry / pivot;
             if !factor.is_finite() {
                 return bad("continuity system elimination is outside the numeric range");
             }
-            matrix[row][column] = 0.0;
-            for next_column in column + 1..size {
-                matrix[row][next_column] -= factor * matrix[column][next_column];
-                if !matrix[row][next_column].is_finite() {
+            let Some(pivot_entry) = matrix_row.get_mut(column) else {
+                return bad("continuity system elimination entry is missing");
+            };
+            *pivot_entry = 0.0;
+            for (next_column, target) in matrix_row
+                .iter_mut()
+                .enumerate()
+                .take(size)
+                .skip(column + 1)
+            {
+                let Some(pivot_value) = pivot_values.get(next_column) else {
+                    return bad("continuity system pivot row is incomplete");
+                };
+                *target -= factor * *pivot_value;
+                if !target.is_finite() {
                     return bad("continuity system elimination is outside the numeric range");
                 }
             }
-            for rhs_column in 0..rhs_columns {
-                rhs[row][rhs_column] -= factor * rhs[column][rhs_column];
-                if !rhs[row][rhs_column].is_finite() {
+            let Some(rhs_row) = rhs.get_mut(row_index) else {
+                return bad("continuity system right-hand-side row is missing");
+            };
+            for (rhs_column, target) in rhs_row.iter_mut().enumerate().take(rhs_columns) {
+                let Some(pivot_value) = rhs_pivot_values.get(rhs_column) else {
+                    return bad("continuity system pivot right-hand side is incomplete");
+                };
+                *target -= factor * *pivot_value;
+                if !target.is_finite() {
                     return bad("continuity system elimination is outside the numeric range");
                 }
             }
@@ -1077,13 +1139,32 @@ fn solve_small(
     }
 
     let mut solution = [[0.0; MAX_BLOCK]; MAX_BLOCK];
-    for rhs_column in 0..rhs_columns {
-        for row in (0..size).rev() {
-            let mut value = rhs[row][rhs_column];
-            for column in row + 1..size {
-                value -= matrix[row][column] * solution[column][rhs_column];
+    let Some(first_rhs_row) = rhs.first() else {
+        return bad("continuity system has no right-hand side");
+    };
+    for (rhs_column, _) in first_rhs_row.iter().take(rhs_columns).enumerate() {
+        for (row_index, matrix_row) in matrix.iter().take(size).enumerate().rev() {
+            let Some(rhs_row) = rhs.get(row_index) else {
+                return bad("continuity system right-hand-side row is missing");
+            };
+            let Some(mut value) = rhs_row.get(rhs_column).copied() else {
+                return bad("continuity system right-hand-side value is missing");
+            };
+            for (column, coefficient) in
+                matrix_row.iter().enumerate().take(size).skip(row_index + 1)
+            {
+                let Some(solution_value) = solution
+                    .get(column)
+                    .and_then(|row| row.get(rhs_column))
+                    .copied()
+                else {
+                    return bad("continuity system solution entry is missing");
+                };
+                value -= coefficient * solution_value;
             }
-            let pivot = matrix[row][row];
+            let Some(pivot) = matrix_row.get(row_index).copied() else {
+                return bad("continuity system pivot is missing");
+            };
             if !pivot.is_finite() || pivot == 0.0 {
                 return singular(pivot.abs());
             }
@@ -1091,7 +1172,13 @@ fn solve_small(
             if !result.is_finite() {
                 return bad("continuity solution is outside the numeric range");
             }
-            solution[row][rhs_column] = result;
+            let Some(target) = solution
+                .get_mut(row_index)
+                .and_then(|row| row.get_mut(rhs_column))
+            else {
+                return bad("continuity system solution entry is missing");
+            };
+            *target = result;
         }
     }
     Ok(solution)
@@ -1131,15 +1218,28 @@ fn solve_block_tridiagonal(
             let Some(previous_upper) = upper_reduced.get(index - 1) else {
                 return bad("continuity system reduction is incomplete");
             };
-            let correction = matrix_product(lower_block, previous_upper, size);
+            let correction = matrix_product(lower_block, previous_upper, size)?;
             let Some(previous_rhs) = rhs_reduced.get(index - 1) else {
                 return bad("continuity system right-hand-side reduction is incomplete");
             };
-            let rhs_correction = matrix_vector_product(lower_block, previous_rhs, size);
-            for row in 0..size {
-                vector[row] = vector[row] - rhs_correction[row];
-                for column in 0..size {
-                    matrix[row][column] -= correction[row][column];
+            let rhs_correction = matrix_vector_product(lower_block, previous_rhs, size)?;
+            for (row_index, (vector_value, correction_value)) in vector
+                .iter_mut()
+                .zip(rhs_correction.iter())
+                .take(size)
+                .enumerate()
+            {
+                *vector_value -= *correction_value;
+                let (Some(matrix_row), Some(correction_row)) =
+                    (matrix.get_mut(row_index), correction.get(row_index))
+                else {
+                    return bad("continuity system matrix row is missing");
+                };
+                for (column, value) in matrix_row.iter_mut().take(size).enumerate() {
+                    let Some(correction_value) = correction_row.get(column) else {
+                        return bad("continuity system matrix column is missing");
+                    };
+                    *value -= *correction_value;
                 }
             }
         }
@@ -1153,14 +1253,24 @@ fn solve_block_tridiagonal(
             [[0.0; MAX_BLOCK]; MAX_BLOCK]
         };
         let mut vector_rhs = [[0.0; MAX_BLOCK]; MAX_BLOCK];
-        for row in 0..size {
-            vector_rhs[row][0] = vector[row].x;
-            vector_rhs[row][1] = vector[row].y;
+        for (row_index, value) in vector.iter().copied().take(size).enumerate() {
+            let Some(rhs_row) = vector_rhs.get_mut(row_index) else {
+                return bad("continuity system right-hand-side row is missing");
+            };
+            for (target, component) in rhs_row.iter_mut().take(2).zip([value.x, value.y]) {
+                *target = component;
+            }
         }
         let solved_rhs = solve_small(matrix, vector_rhs, size, 2)?;
         let mut reduced_vector = [Vec2::ZERO; MAX_BLOCK];
-        for row in 0..size {
-            reduced_vector[row] = Vec2::new(solved_rhs[row][0], solved_rhs[row][1]);
+        for (row_index, target) in reduced_vector.iter_mut().take(size).enumerate() {
+            let Some(row) = solved_rhs.get(row_index) else {
+                return bad("continuity system right-hand-side row is missing");
+            };
+            let (Some(x), Some(y)) = (row.first(), row.get(1)) else {
+                return bad("continuity system right-hand-side components are missing");
+            };
+            *target = Vec2::new(*x, *y);
         }
         upper_reduced.push(reduced_upper);
         rhs_reduced.push(reduced_vector);
@@ -1174,26 +1284,27 @@ fn solve_block_tridiagonal(
         return bad("continuity system has no final solution row");
     };
     *last_solution = last_rhs;
-    for index in (0..rhs.len().saturating_sub(1)).rev() {
-        let Some(next) = solution.get(index + 1).copied() else {
-            return bad("continuity solution is incomplete");
-        };
-        let Some(reduced) = rhs_reduced.get(index).copied() else {
+    let mut next_solution = last_rhs;
+    let preceding_rows = solution.len().saturating_sub(1);
+    for (index, current) in solution.iter_mut().take(preceding_rows).enumerate().rev() {
+        let Some(reduced) = rhs_reduced.get(index) else {
             return bad("continuity right-hand side is incomplete");
         };
         let Some(coefficient) = upper_reduced.get(index) else {
             return bad("continuity upper block is incomplete");
         };
-        let product = matrix_vector_product(coefficient, &next, size);
-        let Some(current) = solution.get_mut(index) else {
-            return bad("continuity solution row is missing");
-        };
-        for slot in 0..size {
-            current[slot] = reduced[slot] - product[slot];
-            if !finite(current[slot]) {
+        let product = matrix_vector_product(coefficient, &next_solution, size)?;
+        for (slot, target) in current.iter_mut().take(size).enumerate() {
+            let (Some(reduced_value), Some(product_value)) = (reduced.get(slot), product.get(slot))
+            else {
+                return bad("continuity solution row is incomplete");
+            };
+            *target = *reduced_value - *product_value;
+            if !finite(*target) {
                 return bad("continuity solution is outside the numeric range");
             }
         }
+        next_solution = *current;
     }
     Ok(solution)
 }
