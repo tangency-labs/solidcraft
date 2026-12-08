@@ -4,8 +4,8 @@
 //! the plane past a seam at `x` is the strip from `x` on, laid flat: a point (s, z) on it is
 //! `foot + dir · side · (s - x) + axis · z`, a rigid placement, so profile curves stay exact there.
 use cad_values::Vec3;
-use solidcore_record::brep::Curve;
 use solidcraft_kernel::Body;
+use solidcraft_kernel::api::record::brep::Curve;
 use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::offset::Surf;
 use solidcraft_math::prelude::*;
