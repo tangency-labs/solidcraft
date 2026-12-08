@@ -21,6 +21,7 @@ macro_rules! planned {
 }
 
 pub(crate) mod annotation;
+pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;
 pub mod assembly_stability;
 mod bend_notes;
@@ -853,6 +854,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(notes::COMMANDS.iter());
     v.extend(bend_notes::COMMANDS.iter());
     v.extend(annotation::COMMANDS.iter());
+    v.extend(annotation_check::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
     v.extend(markups::COMMANDS.iter());
     v.extend(delete::COMMANDS.iter());

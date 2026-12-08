@@ -756,6 +756,7 @@ version = "0.1.0"
 dependencies = [
  "cad-nurbs",
  "cad-values",
+ "serde",
 ]
 
 [[package]]
@@ -6413,6 +6414,7 @@ dependencies = [
  "solidcraft-feature-cell-grid",
  "solidcraft-feature-drawing",
  "solidcraft-feature-fabrication",
+ "solidcraft-feature-forms",
  "solidcraft-feature-frames",
  "solidcraft-feature-holes",
  "solidcraft-feature-mesh-fit",
@@ -6477,6 +6479,7 @@ dependencies = [
  "solidcraft-feature-contact",
  "solidcraft-feature-drawing",
  "solidcraft-feature-fabrication",
+ "solidcraft-feature-forms",
  "solidcraft-feature-frames",
  "solidcraft-feature-holes",
  "solidcraft-feature-mesh-fit",
@@ -6574,6 +6577,17 @@ dependencies = [
  "solidcraft-kernel",
  "solidcraft-kernel-api",
  "solidcraft-math",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-forms"
+version = "0.58.1"
+dependencies = [
+ "cad-values",
+ "serde",
+ "serde_json",
+ "solidcraft-geom",
  "thiserror 2.0.21",
 ]
 
@@ -6774,6 +6788,7 @@ dependencies = [
  "solidcraft-cadmpeg",
  "solidcraft-color",
  "solidcraft-doc",
+ "solidcraft-feature-forms",
  "solidcraft-feature-holes",
  "solidcraft-feature-weld",
  "solidcraft-format",
@@ -6795,6 +6810,7 @@ dependencies = [
 name = "solidcraft-kernel"
 version = "0.58.1"
 dependencies = [
+ "cad-geom",
  "log",
  "solidcraft-kernel-api",
  "solidcraft-kernel-probe",
@@ -6805,7 +6821,9 @@ dependencies = [
 name = "solidcraft-kernel-api"
 version = "0.58.1"
 dependencies = [
+ "cad-geom",
  "cad-mesh",
+ "cad-refusals",
  "cad-values",
  "serde",
  "serde_json",
@@ -6847,6 +6865,7 @@ dependencies = [
  "solidcore-record",
  "solidcore-step",
  "solidcore-tess",
+ "solidcraft-feature-forms",
  "solidcraft-geom",
  "solidcraft-kernel-api",
  "solidcraft-kernel-probe",
@@ -6876,8 +6895,15 @@ dependencies = [
 name = "solidcraft-math"
 version = "0.58.1"
 dependencies = [
+ "cad-geom",
  "cad-values",
+ "either",
+ "memchr",
+ "num-traits",
  "serde",
+ "smallvec",
+ "syn 2.0.119",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -6965,6 +6991,7 @@ dependencies = [
 name = "solidcraft-sketch"
 version = "0.58.1"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "harfrust",
  "serde",
@@ -7053,6 +7080,7 @@ dependencies = [
  "solidcraft-engine",
  "solidcraft-feature-cell-grid",
  "solidcraft-feature-drawing",
+ "solidcraft-feature-forms",
  "solidcraft-feature-frames",
  "solidcraft-feature-weld",
  "solidcraft-gpu",

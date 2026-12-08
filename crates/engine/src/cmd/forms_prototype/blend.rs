@@ -1,7 +1,7 @@
 //! Blender interchange is pure Rust and uses the same transactional Form editor.
 use super::*;
 use crate::doc::forms::{Definition, Placement};
-use crate::geom::subdivision::primitives::Parameters;
+use solidcraft_feature_forms::primitives::Parameters;
 use solidcraft_io::blend::{Import, Object};
 use std::collections::BTreeSet;
 mod surface;
