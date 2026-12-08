@@ -18,12 +18,14 @@ pub(crate) fn segs(path: &[PathSpan]) -> Result<Vec<PathSeg>> {
     Ok(path.to_vec())
 }
 
+/// The options as the kernel interface takes them: the same type.
 pub(crate) fn options(c: &SweepControl) -> SweepOptions {
-    SweepOptions { orientation: c.orientation, twist: c.twist, scale: c.scale, rails: c.rails.clone(), rail_fit: c.rail_fit }
+    c.clone()
 }
 
+/// The options as this crate takes them: the same type.
 pub(crate) fn control(o: &SweepOptions) -> SweepControl {
-    SweepControl { orientation: o.orientation, twist: o.twist, scale: o.scale, rails: o.rails.clone(), rail_fit: o.rail_fit }
+    o.clone()
 }
 
 pub(crate) fn point_path(p: &PointPath) -> solidcraft_kernel_api::PointPath {

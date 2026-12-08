@@ -11,7 +11,7 @@ use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCor
 
 use super::body::{Body, SplitTool, refused};
 use super::unanswered;
-use crate::{PathSeg, RegionWithHistory, Result};
+use crate::{PathSeg, RegionWithHistory, Result, SweepControl};
 
 /// `body` with the corner at each vertex of `vertices` cut off by the plane through the points
 /// `distances` along its three straight edges.
@@ -1541,4 +1541,62 @@ pub fn boundary_patch(_boundaries: &[Boundary], _crown: f64, _samples: usize) ->
 /// Always, in the stub build.
 pub fn loft_blend(_sections: &[Vec<Frame>], _orders: [Continuity; 2], _crown: [f64; 2], _samples: usize) -> Result<Body> {
     refused("loft blend")
+}
+
+/// `sweep_with` with each run of lines that carry on one another in a straight line one wall,
+/// and each run of free-form segments that `one_curve` says are pieces of one curve (the spans of
+/// one spline or ellipse) swept as that curve into one wall, as `extrude_whole_sides` makes an
+/// extrusion's sides. A profile placed at stations (a twist, an end scale, rails, a direction) is
+/// swept as `sweep_with` sweeps it.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_whole_sides(
+    _plane: &Plane,
+    _region: &Region2,
+    _path: &[PathSeg],
+    _ctl: &SweepControl,
+    _one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
+) -> Result<Body> {
+    refused("sweep whole sides")
+}
+
+/// `sweep` with sweep options. The default options are exactly `sweep`; a twist, an end
+/// scale, guide rails or an orientation direction place the profile at stations along the path.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_with(_plane: &Plane, _region: &Region2, _path: &[PathSeg], _ctl: &SweepControl) -> Result<Body> {
+    refused("sweep with")
+}
+
+/// `sweep_sheet_points` with sweep options.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_sheet_points_with(_plane: &Plane, _chains: &[Vec<Seg2>], _path: &[Vec3], _ctl: &SweepControl) -> Result<Body> {
+    refused("sweep sheet points with")
+}
+
+/// `sweep_sheet_with` with each run of segments that `one_curve` says are pieces of one curve
+/// swept into one wall (`adapter::sweep_sheet_whole_curves`).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_sheet_whole_curves(
+    _plane: &Plane,
+    _chains: &[Vec<Seg2>],
+    _path: &[PathSeg],
+    _ctl: &SweepControl,
+    _one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
+) -> Result<Body> {
+    refused("sweep sheet whole curves")
+}
+
+/// `sweep_sheet` with sweep options (`adapter::sweep_sheet_with`).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_sheet_with(_plane: &Plane, _chains: &[Vec<Seg2>], _path: &[PathSeg], _ctl: &SweepControl) -> Result<Body> {
+    refused("sweep sheet with")
 }
