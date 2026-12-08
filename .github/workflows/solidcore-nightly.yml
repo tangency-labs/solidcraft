@@ -78,3 +78,48 @@ jobs:
           cargo test --profile goldens -p goldens --lib -- --ignored --exact
           solidcraft::tests::every_case_reaches_a_verdict_without_a_harness_error
           solidcraft::tests::deferrals_name_a_registered_unit
+
+  # det's pinned bits (#13866) where the platform's C libm differs from glibc's: macOS (aarch64),
+  # Windows (the MSVC CRT) and wasm32-wasip1 under wasmtime (a release pinned by its checksum).
+  # Linux runs the table with SolidCore's tests on every pull request.
+  det-bits:
+    name: det bits (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macOS
+            runner: blacksmith-6vcpu-macos-15
+          - platform: Windows
+            runner: blacksmith-8vcpu-windows-2025
+          - platform: wasm32
+            runner: blacksmith-4vcpu-ubuntu-2404
+    defaults:
+      run:
+        working-directory: solidcore
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain (solidcore/rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: det's pinned bits
+        if: matrix.platform != 'wasm32'
+        run: cargo test -p cad-geom --test det_bits --locked
+
+      - name: det's pinned bits on wasm32
+        if: matrix.platform == 'wasm32'
+        env:
+          WASMTIME: wasmtime-v48.0.11-x86_64-linux
+          WASMTIME_SHA256: 662d75719d9619feb70f4b365592c195dc9f62adf9707d4c7f10b0feac938192
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/$WASMTIME.tar.xz" \
+            "https://github.com/bytecodealliance/wasmtime/releases/download/v48.0.11/$WASMTIME.tar.xz"
+          echo "$WASMTIME_SHA256  $RUNNER_TEMP/$WASMTIME.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/$WASMTIME.tar.xz" -C "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/$WASMTIME:$PATH"
+          rustup target add wasm32-wasip1
+          cargo test -p cad-geom --test det_bits --target wasm32-wasip1 --locked
