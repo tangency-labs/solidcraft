@@ -656,6 +656,8 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
     // One case at a time from here: the confirming runs must not share the machine.
     let pr_one = o.with_cli(o.cli.as_deref().unwrap_or_default(), o.out.join("confirm"));
     let mut findings = Vec::new();
+    // Whether any case was graded on main's build of the base: the report's note says so.
+    let mut checked_any = false;
     let mut runs = Vec::new();
     for ((case, pr), b) in list.iter().zip(results).zip(&base_owned) {
         let (mut pr_runs, mut base_runs): (Vec<f64>, Vec<f64>) = (f(pr, "seconds").into_iter().collect(), f(b, "seconds").into_iter().collect());
@@ -675,7 +677,10 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
         let differs = !(finding.fails.is_empty() && finding.warns.is_empty() && finding.better.is_empty());
         if let Some(base_one) = base_one.as_ref().filter(|_| recheck && differs) {
             match on_base_build(base_one, &pr_one, case, &rel(case), pr, &mut pr_runs) {
-                Some((checked, base_first, runs_there)) => (finding, b, base_runs) = (checked, base_first, runs_there),
+                Some((checked, base_first, runs_there)) => {
+                    (finding, b, base_runs) = (checked, base_first, runs_there);
+                    checked_any = true;
+                }
                 None => unchecked(&mut finding, &rel(case)),
             }
         }
@@ -697,7 +702,7 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
     // Rechecked, every failure was measured on main's build of the base, alternating, not against
     // the recorded results; the explanation says so.
     let (mut md, mut pass) = verdict_with(&what, &findings, &accepted, list.len(), recorded && !recheck, blocking);
-    if recheck {
+    if checked_any {
         md = format!("{RECHECK_NOTE}\n\n{md}");
     }
     for c in unknown {
@@ -772,7 +777,8 @@ fn unchecked(finding: &mut Finding, case: &str) {
     let why = format!(
         ", not checked: the case did not run to its end on main's build of the base, so this may be main's own;          nothing is required, and `cargo xtask perf --area {area}` compares it with main on your machine"
     );
-    let moved: Vec<String> = finding.fails.drain(..).map(|m| format!("{m}{why}")).collect();
+    // An improvement on the recorded run is not checked either: it is shown as such, not counted.
+    let moved: Vec<String> = finding.fails.drain(..).chain(finding.better.drain(..)).map(|m| format!("{m}{why}")).collect();
     finding.warns.extend(moved);
 }
 
@@ -1246,9 +1252,9 @@ echo 'RESULT'
             .unwrap();
             recorded
         };
-        let run_against = |recorded_seconds: f64, pr: &[f64], base: &[f64], tag: &str| {
+        let run_on = |recorded_seconds: f64, pr: &[f64], base: &[f64], base_result: &Value, tag: &str| {
             let recorded = recorded_at(recorded_seconds, tag);
-            let (pr, base) = (fake_cli(&dir, &format!("pr-{tag}"), pr, &json!({})), fake_cli(&dir, &format!("base-{tag}"), base, &json!({})));
+            let (pr, base) = (fake_cli(&dir, &format!("pr-{tag}"), pr, &json!({})), fake_cli(&dir, &format!("base-{tag}"), base, base_result));
             let args = [
                 "--cli",
                 pr.as_str(),
@@ -1267,6 +1273,7 @@ echo 'RESULT'
             let runs = |cli: &str| std::fs::read_to_string(format!("{cli}.runs")).unwrap_or_default().trim().to_string();
             (verdict, runs(&pr), runs(&base))
         };
+        let run_against = |recorded_seconds: f64, pr: &[f64], base: &[f64], tag: &str| run_on(recorded_seconds, pr, base, &json!({}), tag);
         let run = |pr: &[f64], base: &[f64], tag: &str| run_against(1.0, pr, base, tag);
         // This change's slowdown: 3 s here, 1 s on the base build as in the recorded run.
         let (slow, pr_runs, base_runs) = run(&[3.0], &[1.0], "slow");
@@ -1295,6 +1302,16 @@ echo 'RESULT'
             "{faster_than_old}"
         );
         assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("5", "4"));
+        // Faster than the recorded run, where the base build does not run the case to its end: the
+        // improvement is shown as not checked, not counted as better, and with no case checked
+        // the report does not say that differences were graded on the base build.
+        let (unchecked_better, _, _) = run_on(9.0, &[3.0], &[1.0], &json!({"status": "error"}), "unchecked-better");
+        let unchecked_better = unchecked_better.unwrap();
+        assert!(!unchecked_better.contains(RECHECK_NOTE), "{unchecked_better}");
+        assert!(
+            unchecked_better.contains("0 better") && unchecked_better.contains(", not checked: the case did not run to its end"),
+            "{unchecked_better}"
+        );
         // As the recorded run: nothing to check, the base build never runs.
         let (same, pr_runs, base_runs) = run(&[1.0], &[1.0], "same");
         assert!(same.is_ok(), "{same:?}");
@@ -1312,6 +1329,9 @@ echo 'RESULT'
         assert!(f.fails.is_empty() && f.unchecked, "{f:?}");
         assert_eq!(f.warns.len(), 1);
         assert!(f.warns[0].starts_with("slower: 3.00 s vs 1.00 s (3.0×), not checked"), "{f:?}");
+        let mut faster = Finding { case: "a/b".into(), better: vec!["faster: 3.00 s vs 9.00 s".into()], ..Finding::default() };
+        unchecked(&mut faster, "a/b");
+        assert!(faster.better.is_empty() && faster.warns[0].starts_with("faster: 3.00 s vs 9.00 s, not checked"), "{faster:?}");
         // The warning keeps the way to see it on one's own machine, as a failure's explanation does.
         assert!(f.warns[0].ends_with("nothing is required, and `cargo xtask perf --area a` compares it with main on your machine"), "{f:?}");
         let accepted = BTreeMap::from([("a/b".to_string(), "4x the change needs it".to_string())]);
