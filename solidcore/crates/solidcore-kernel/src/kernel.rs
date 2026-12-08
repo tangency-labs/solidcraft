@@ -301,6 +301,7 @@ pub struct WorkCounters {
     line_solves: Cell<u64>,
     line_solves_at_limit: Cell<u64>,
     line_searches_reused: Cell<u64>,
+    point_classifiers_made: Cell<u64>,
     line_components: Cell<u64>,
     line_strips: Cell<u64>,
     line_strip_boxes: Cell<u64>,
@@ -619,6 +620,14 @@ impl WorkCounters {
     #[must_use]
     pub fn line_searches_reused(&self) -> u64 {
         self.line_searches_reused.get()
+    }
+
+    /// Point classifiers a body made for its point classifications (a copy of its B-rep and
+    /// the search structures on it, `solidcore_ops`' kept classifier): one while the body
+    /// stays as it was, one more after each change. Not the fork's.
+    #[must_use]
+    pub fn point_classifiers_made(&self) -> u64 {
+        self.point_classifiers_made.get()
     }
 
     /// Components of what the certified passes of a solve kept (`certified_line`,
@@ -958,6 +967,7 @@ impl WorkCounters {
         self.line_solves.set(0);
         self.line_solves_at_limit.set(0);
         self.line_searches_reused.set(0);
+        self.point_classifiers_made.set(0);
         self.line_components.set(0);
         self.line_strips.set(0);
         self.line_strip_boxes.set(0);
@@ -1388,6 +1398,12 @@ impl WorkCounters {
     pub(crate) fn add_line_search_reused(&self) {
         self.line_searches_reused
             .set(self.line_searches_reused.get().saturating_add(1));
+    }
+
+    /// Counts one point classifier a body made (`solidcore_ops`).
+    pub fn add_point_classifier_made(&self) {
+        self.point_classifiers_made
+            .set(self.point_classifiers_made.get().saturating_add(1));
     }
 
     /// Counts one crossing the certified line pass added.

@@ -1345,6 +1345,37 @@ impl<'a> BrepQuery<'a> {
         self.classify(
             k,
             Target::Own(b),
+            None,
+            point,
+            point_zone_tol_3d,
+            do_boundary_intersections,
+        )
+    }
+
+    /// (Not upstream) [`Self::point_3d_classify`] walking `cache`, a B-rep cache of `b` that
+    /// its caller keeps between points (made as [`Self::cache`] makes it, for `b` as it is
+    /// now), with the face surface caches `faces` holds from earlier solves of `b` unchanged
+    /// since, instead of the ones this query makes: the same class, without the trees of
+    /// every face made again for each point (#11615), as [`Self::first_face_hit_in`] does for
+    /// rays.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::point_3d_classify`].
+    pub fn point_3d_classify_in(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        cache: &BrepCache,
+        faces: &KeptFaceCaches,
+        point: Point3,
+        point_zone_tol_3d: f64,
+        do_boundary_intersections: bool,
+    ) -> Result<PointClassification<EntityRef>> {
+        self.classify(
+            k,
+            Target::Own(b),
+            Some((cache, faces)),
             point,
             point_zone_tol_3d,
             do_boundary_intersections,
@@ -1356,6 +1387,7 @@ impl<'a> BrepQuery<'a> {
         &self,
         k: &Kernel,
         mut target: Target<'_>,
+        kept: Option<(&BrepCache, &KeptFaceCaches)>,
         point: Point3,
         point_zone_tol_3d: f64,
         do_boundary_intersections: bool,
@@ -1366,6 +1398,12 @@ impl<'a> BrepQuery<'a> {
             keys,
             owner_of,
         } = identity;
+        // the caller's kept caches, else this query's own
+        let cache_of = |b: &Brep| match kept {
+            Some((cache, _)) => Ok(cache),
+            None => self.cache(k, b),
+        };
+        let faces = kept.map_or(&self.face_caches, |(_, faces)| faces);
 
         // init output
         let mut pc = PointClassification::new(point_zone_tol_3d);
@@ -1394,7 +1432,7 @@ impl<'a> BrepQuery<'a> {
                     preparation: None,
                     brep: b,
                     brep_id,
-                    cache: Some(self.cache(k, b)?),
+                    cache: Some(cache_of(b)?),
                     keys,
                     owner_of,
                 };
@@ -1407,16 +1445,8 @@ impl<'a> BrepQuery<'a> {
                 )?
             } else {
                 let b = target.mutable()?;
-                let cache = self.cache(k, b)?;
-                solve_mutable_brep_point_kept(
-                    k,
-                    b.into(),
-                    &identity,
-                    cache,
-                    &self.face_caches,
-                    point,
-                    options,
-                )?
+                let cache = cache_of(b)?;
+                solve_mutable_brep_point_kept(k, b.into(), &identity, cache, faces, point, options)?
             };
 
             // when the point is on a Brep Face
@@ -1455,7 +1485,7 @@ impl<'a> BrepQuery<'a> {
         // solves make are kept for the next, `bp2::ray_fire` on them)
         let mut fire = |direction: Vec3| -> Result<Option<Option<RegionId>>> {
             let b = target.mutable()?;
-            let fired = self.cache(k, b).and_then(|cache| {
+            let fired = cache_of(b).and_then(|cache| {
                 let bbox = self.bounding_box(k, b)?;
                 bp2::ray_fire_with_bbox_and_solver(
                     k,
@@ -1466,15 +1496,7 @@ impl<'a> BrepQuery<'a> {
                     point_zone_tol_3d,
                     None,
                     |b, point, options| {
-                        solve_mutable_brep_point_kept(
-                            k,
-                            b,
-                            &identity,
-                            cache,
-                            &self.face_caches,
-                            point,
-                            options,
-                        )
+                        solve_mutable_brep_point_kept(k, b, &identity, cache, faces, point, options)
                     },
                 )
             });
@@ -1740,6 +1762,7 @@ impl<'a, 'b> BrepClassifier<'a, 'b> {
         self.query.classify(
             k,
             target,
+            None,
             point,
             point_zone_tol_3d,
             do_boundary_intersections,
