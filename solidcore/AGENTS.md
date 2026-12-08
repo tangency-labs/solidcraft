@@ -136,7 +136,7 @@ request is green when they pass.
 **The results gate.** Every unit's cases (`fixtures/<unit>/`, upstream's `TestFiles`, each
 runner's seeded generator) run on solidcore in `crates/goldens`, and CI compares each result with
 main's own run of the same case (no outputs are committed; `crates/goldens/README.md`, "The
-results gate"). A case that breaks always fails. On a pull request, a case that built on main and
+results gate"). A case that breaks always fails, and so does a result body that turns unsound. On a pull request, a case that built on main and
 is refused now fails unless the body names it on a `New refusal: <unit>/<case>: <why>` line, and
 any other move fails unless the body says `Results change: yes` with the cases, why the new
 results are right, and pictures before and after for geometry. A speed-up or refactor moves

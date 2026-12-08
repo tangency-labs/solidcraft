@@ -15,6 +15,11 @@ run of the same cases**, in the results gate.
   tolerance below keeps main's line byte for byte), and `scripts/ci/results_diff.py`
   compares the two.
 * **Always fails:** a case that breaks (a harness error or a panic).
+* **Always fails, whatever the PR body says:** a result body that is not sound where main's
+  was, or a case that now builds into a body that is not sound. CI runs with `--soundness`:
+  every body the B-rep runners record is measured on a copy, and sound means the kernel's
+  level 2 check is clean and a manifold body has a positive volume (`src/soundness.rs`). The
+  line's `soundness` field holds the count; it is never compared as a result.
 * **Fails on a pull request:** a case that built on main and is refused now (an error, a
   rejection, a deferral, or a `status` array that was all zero and no longer is): valid input
   never becomes a refusal. If the change means it, each case gets its own PR body line,

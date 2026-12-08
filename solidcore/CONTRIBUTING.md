@@ -72,7 +72,8 @@ case, replacing the code they supersede. This page is the short version;
 Every unit's cases run on every pull request and CI compares each result with main's own run of
 the same case: nothing is committed or blessed (`crates/goldens/README.md`, "The results gate").
 
-- **A case that breaks** (a harness error or a panic) always fails.
+- **A case that breaks** (a harness error or a panic) always fails, and so does a result body
+  that is no longer sound (level 2 check clean, a manifold body of positive volume).
 - **Valid input never becomes a refusal.** A case that built on main and is refused now fails,
   unless your PR body names it on its own line: `New refusal: <unit>/<case>: <why>`.
 - **Moves are declared.** Any other moved, added or removed case fails unless the PR body has
