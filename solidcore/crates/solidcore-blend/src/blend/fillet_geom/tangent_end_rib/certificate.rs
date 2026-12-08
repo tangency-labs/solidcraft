@@ -66,8 +66,8 @@ use crate::error::Result;
 use crate::geom::certified::{next_down, next_up};
 use crate::geom::expansion::two_sum;
 use crate::geom::krawczyk::{
-    contraction_in, inverse_of_columns3, krawczyk, krawczyk_region, newton, plus_c_times, radii_in,
-    Linearised,
+    contraction, contraction_in, inverse_of_columns3, krawczyk, krawczyk_region, newton,
+    plus_c_times, radii_in, Linearised,
 };
 use crate::geom::vector3d::sqrt;
 use crate::kernel::Kernel;
@@ -95,7 +95,8 @@ const CONTRACTION_LEVELS: u32 = 4;
 
 /// The contraction at and past which a piece's box contracts weakly ([`CONTRACTION_LEVELS`]):
 /// the solves over the box ([`solve_over`]) enclose their solutions in `1 / (1 - q)` times
-/// their centre's step, more than twice it from here, and are refused from 1. On #25641's
+/// their centre's step, more than twice it from here, and from 1 hold only where the scaled
+/// norm contracts ([`contraction_of`]). `q` here is the plain maximum norm. On #25641's
 /// round a piece at `q = 0.991` was bounded at 0.26 against a tolerance of 4e-5; halved, its
 /// `q` is about half and the factor about 2.
 const CONTRACTED: f64 = 0.5;
@@ -924,17 +925,22 @@ impl Rib<'_, '_> {
     }
 
     /// `q = ||I − C J||` of the rib's Jacobian `J = [S_alpha, −E_u, −E_v]` over the piece `t`
-    /// (its root in the box `y`), `C` the inverse of `J` at the box's middle, in the norm
-    /// [`contraction_of`] takes, as [`solve_over`] takes it: the solves over the box hold
-    /// only below 1. `None` where `J` is not enclosed or its middle is singular.
+    /// (its root in the box `y`), `C` the inverse of `J` at the box's middle, in the plain
+    /// maximum norm: the halvings past [`LEVELS`] ([`CONTRACTION_LEVELS`], [`CONTRACTED`])
+    /// are measured in it. [`solve_over`] takes it where it is below 1, else the scaled norm
+    /// where that is smaller ([`contraction_of`]), so a piece's solves may hold here at
+    /// `q >= 1`; its halvings stay those of the plain norm. `None` where `J` is not enclosed
+    /// or its middle is singular.
     fn contraction_over(&self, t: Ivl, y: [Ivl; 3]) -> Option<f64> {
         let [a, u, v] = y;
         let s = self.fillet_over(self.sigma(t).0, a, 1)?;
         let e = partials_over(self.end, u, v, 1)?;
         let cols = [s(0, 1), neg(e.at(1, 0)), neg(e.at(0, 1))];
-        let mid = cols.map(|c| [c.x.mid(), c.y.mid(), c.z.mid()]);
-        let c = inverse_of_columns3(&mid)?;
-        let (_, q, _) = contraction_of(&c, cols, &mid);
+        let c = inverse_of_columns3(&cols.map(|c| [c.x.mid(), c.y.mid(), c.z.mid()]))?;
+        let cols = cols.map(arr);
+        let rows: [[Ivl; 3]; 3] =
+            core::array::from_fn(|r| cols.map(|col| col.get(r).copied().unwrap_or(ZERO)));
+        let (_, q) = contraction(&c, &rows);
         q.is_finite().then_some(q)
     }
 
