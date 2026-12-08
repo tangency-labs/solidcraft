@@ -10,9 +10,10 @@
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
+use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Curve, Loop, OrientedEdge, Shell, Surface};
-use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 
 use crate::body::Body;
 use crate::{KernelError, Result};
@@ -105,7 +106,7 @@ impl Faces {
 
     /// The outward unit normal of face `f` at `p` (a point within `accept` of its surface).
     pub(crate) fn normal_at(&self, f: usize, p: Vec3, accept: f64) -> Option<Vec3> {
-        let s = SurfaceEval::new(self.rec.faces.get(f)?.parameters()).ok()?;
+        let s = ExactSurface::new(self.rec.faces.get(f)?.parameters()).ok()?;
         let uv = s.project(p, None, accept)?;
         let (_, su, sv) = s.derivs(uv[0], uv[1])?;
         Some(su.cross(sv).normalized()? * self.side(f)?)
@@ -185,15 +186,12 @@ pub(crate) fn curve_derivative(c: &Curve, t: f64) -> Option<Vec3> {
             let i = (t.max(0.0).floor() as usize).min(last);
             v3(*points.get(i + 1)?) - v3(*points.get(i)?)
         }
-        Curve::Spline { .. } | Curve::RationalSpline { .. } => match CurveEval::new(c).ok()? {
-            CurveEval::Spline(s) => solidcraft_geom::tess::from_kernel(s.eval(t)?.1),
-            _ => return None,
-        },
+        Curve::Spline { .. } | Curve::RationalSpline { .. } => ExactCurve::read(c).ok()?.derivs(t)?.1,
         Curve::SurfaceIntersection { surfaces, leader, .. } => {
             // Along both surfaces: square to both normals, on the leader's side.
-            let p = CurveEval::new(c).ok()?.point(t)?;
+            let p = ExactCurve::read(c).ok()?.point(t)?;
             let normal = |s: &Surface| -> Option<Vec3> {
-                let e = SurfaceEval::new(s).ok()?;
+                let e = ExactSurface::new(s).ok()?;
                 let uv = e.project(p, None, f64::INFINITY)?;
                 let (_, su, sv) = e.derivs(uv[0], uv[1])?;
                 Some(su.cross(sv))
@@ -766,7 +764,9 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
     let mut parts: Vec<&Body> = vec![&open.sheet];
     parts.extend(patches.iter());
     let sewn = crate::stitch(&parts, 0.0)?;
-    let open_shells = sewn.validity();
+    // The volume's sign by which way the sewn shell faces, not by integrating it: half the
+    // time of the whole fillet ([`Body::validity_facing_out`], the same verdict).
+    let open_shells = sewn.validity_facing_out();
     if !open_shells.is_empty() {
         return Err(KernelError::Failed(format!("fillet: the G2 corners do not close the body: {}", open_shells.join("; "))));
     }
@@ -1321,7 +1321,7 @@ const TANGENT: f64 = crate::smooth_edges::ANGLE;
 /// The point halfway along edge `e`.
 fn edge_middle(rec: &Faces, e: usize) -> Option<Vec3> {
     let edge = rec.rec.edges.get(e)?;
-    CurveEval::new(edge.parameters()).ok().and_then(|c| c.point(0.5 * (edge.interval[0] + edge.interval[1])))
+    ExactCurve::read(edge.parameters()).ok().and_then(|c| c.point(0.5 * (edge.interval[0] + edge.interval[1])))
 }
 
 /// The point halfway along record edge `e` of `body`, if it has one.
