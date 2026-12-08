@@ -29819,10 +29819,6 @@ fn designed_world_reusing(doc: &Document, st: &ModelState) -> Result<ModelState>
     world
 }
 
-#[cfg(test)]
-#[path = "eval_construction_state_tests.rs"]
-mod construction_state_tests;
-
 /// The line a Move's turn picked on the edge or round face `about` turns about now: where `about`
 /// is in the model before the move, pointing the way the saved `axis` does, so the turn keeps its
 /// sense (#17974). `origin` and `axis` are the line saved when it was picked.
@@ -30807,7 +30803,7 @@ fn world_state_placed(
     let reused: Vec<_> = jobs.iter().map(|(b, bm, name)| placed_before.taken(b, bm, name)).collect();
     let fresh: Vec<_> = jobs.iter().zip(&reused).filter(|(_, r)| r.is_none()).map(|(job, _)| job).collect();
     #[cfg(test)]
-    construction_state_tests::count_placed(fresh.len());
+    cost_tests::construction_state::count_placed(fresh.len());
     let mut placed_fresh = kernel::map_on_threads(&fresh, 16, |(b, bm, name)| placed_before.placed(b, bm, name.clone())).into_iter();
     let mut moved = reused.into_iter().map(|r| match r {
         Some(placed) => Some(Ok(placed)),
