@@ -236,7 +236,8 @@ the number. Test:
 Surface Loft walls numbered before #22436 (#22855): a loft with one tangent end numbered its one
 wall (`F3:face:0`); it now names it after its section curve. A face saved as face 0 of a feature
 that numbers no face now is found as the one face that feature makes, when the saved pick lies on
-it. Several faces, or another number, ask to be picked again. Test:
+it. That face can come in pieces now (`F3:side:c1#1` to `#4`): the piece the pick lies on is found.
+Several faces, or another number, ask to be picked again. Test:
 `plane_tangent_keeps_a_tangent_loft_wall_saved_by_number` (`crates/engine/src/construct_tests.rs`).
 
 Round edge numbers (#14479): where a fillet or chamfer rounded one of several edges between the

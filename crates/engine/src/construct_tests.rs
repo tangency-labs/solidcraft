@@ -2438,6 +2438,11 @@ fn plane_tangent_keeps_a_tangent_loft_wall_saved_by_number() {
     run(&mut s, "construct.plane.tangent", saved.clone());
     let t = plane(&s, "T");
     assert!(on_plane(&t, Vec3::new(4.0, 0.0, 0.0)) && parallel(t.normal(), Vec3::X), "{t:?}");
+    // The wall comes in pieces round the circle: a pick on another piece finds that piece.
+    let across = json!({"face": {"type": "face", "at": [0, -4, 0], "name": "F3:face:0"}, "name": "V"});
+    run(&mut s, "construct.plane.tangent", across);
+    let v = plane(&s, "V");
+    assert!(on_plane(&v, Vec3::new(0.0, -4.0, 0.0)) && parallel(v.normal(), Vec3::Y), "{v:?}");
     let other = json!({"face": {"type": "face", "at": [4, 0, 0], "name": "F3:face:1"}, "name": "U"});
     let refused = s.execute("construct.plane.tangent", &other).unwrap_err().to_string();
     assert!(refused.contains("`F3:face:1` no longer exists as it was picked; reselect it"), "{refused}");
