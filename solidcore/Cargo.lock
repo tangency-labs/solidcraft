@@ -531,6 +531,7 @@ dependencies = [
  "serde_json",
  "solidcore",
  "solidcore-convert",
+ "solidcore-failure",
  "solidcore-record",
 ]
 

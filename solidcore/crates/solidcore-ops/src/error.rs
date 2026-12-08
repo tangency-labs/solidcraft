@@ -9,6 +9,19 @@ use std::borrow::Cow;
 
 pub use solidcore::error::ErrorClass;
 pub use solidcore::topology::brep::SolidTest;
+pub use solidcore_failure::{Bound, FitMeasure};
+
+/// What to do about a failure ([`Error::remedy`]), naming an edge by the index the error names
+/// it by.
+pub type Remedy = solidcore_failure::Remedy<usize>;
+
+/// The size that builds, where a failure names one ([`Remedy::Resize`]), naming an edge by the
+/// index the error names it by.
+pub type Fit = solidcore_failure::Fit<usize>;
+
+/// The part of the input to change ([`Remedy::ChangeInput`]), naming an edge by the index the
+/// error names it by.
+pub type InputChange = solidcore_failure::InputChange<usize>;
 
 /// SMLib's `SM_ERR_INVALID_INPUT`, the status of input the kernel refuses.
 pub const INVALID_INPUT: i32 = solidcore::error::SM_ERR_INVALID_INPUT;
@@ -754,6 +767,12 @@ impl Error {
             Error::BlendFailed { .. } => "BlendFailed",
             Error::Dome(..) => "Dome",
         }
+    }
+
+    /// What a caller can do about this error (RFC 0024 §5.4, §6.1).
+    #[must_use]
+    pub fn remedy(&self) -> Option<Remedy> {
+        None
     }
 }
 
@@ -2478,6 +2497,601 @@ mod no_answer_tests {
             SolidError::cancelled(OP),
         ] {
             assert_eq!(passed_status(&e), None, "{e:?}");
+        }
+    }
+}
+
+/// [`Error::remedy`]: every variant's remedy, as its doc comment says what a caller can do about
+/// it (RFC 0024 §13).
+#[cfg(test)]
+mod remedy_tests {
+    use super::*;
+    use solidcore::error::ErrorKind;
+
+    fn resize(fit: Option<Fit>) -> Option<Remedy> {
+        Some(Remedy::Resize { fit })
+    }
+
+    /// A resize to `size`, which meets the refusing check itself.
+    fn closed(size: f64, measure: FitMeasure, bound: Bound, edge: Option<usize>) -> Option<Remedy> {
+        resize(Some(Fit::closed(size, measure, bound, edge)))
+    }
+
+    /// A resize to short of `size`: the refusing check passes only short of it.
+    fn open(size: f64, measure: FitMeasure, bound: Bound) -> Option<Remedy> {
+        resize(Some(Fit::open(size, measure, bound, None)))
+    }
+
+    const UNSUPPORTED: Option<Remedy> = Some(Remedy::Unsupported);
+    const REPORT: Option<Remedy> = Some(Remedy::Report);
+    const SOME_SIZE: Option<Remedy> = Some(Remedy::Resize { fit: None });
+
+    fn offset(why: OffsetRefusal) -> Error {
+        Error::OffsetRefused { face: Some(4), why }
+    }
+
+    /// One row per variant, in the order of the enum, and a row for each part of a payload that
+    /// decides the remedy (a size named or not, a dome's, an offset's or a turn's reason).
+    #[allow(deprecated)] // the status variant has a remedy too: none
+    fn rows() -> Vec<(Error, Option<Remedy>)> {
+        use FitMeasure::{Distance, Radius, Setback, Wall};
+        let p = [1.0, 2.0, 3.0];
+        vec![
+            (Error::Status(INVALID_INPUT), None),
+            (
+                Error::Refused {
+                    operation: "op",
+                    reason: "why",
+                },
+                None,
+            ),
+            (Error::Argument, None),
+            (Error::Mesh("why".into()), None),
+            (Error::Empty, None),
+            // an intersection was missed: the kernel's fault
+            (Error::EmptyRefuted { at: p }, REPORT),
+            (Error::NotSolid, None),
+            (Error::NotSolidBecause(SolidTest::NotManifold), None),
+            // a blend's "larger than its faces allow" and a bead's "no leg builds" alike
+            (Error::NoRoom, None),
+            (
+                Error::WallLeavesNoRoom {
+                    wall: 2.0,
+                    needs: 3.0,
+                    deepest: Some(1.0),
+                    unproved: false,
+                },
+                SOME_SIZE,
+            ),
+            (Error::WallsTouch, UNSUPPORTED),
+            (
+                Error::TooLarge {
+                    size: 1.5,
+                    kind: FitKind::Distance,
+                    at: Some(p),
+                    face: None,
+                    why: None,
+                    builds: true,
+                },
+                closed(1.5, Distance, Bound::AtMost, None),
+            ),
+            (
+                Error::TooLarge {
+                    size: 1.5,
+                    kind: FitKind::Chord,
+                    at: None,
+                    face: None,
+                    why: Some(RoomReason::BallDoesNotFit),
+                    builds: false,
+                },
+                open(1.5, FitMeasure::Chord, Bound::AtMost),
+            ),
+            // 0: the estimate was built and refused, so no size is named
+            (
+                Error::TooLarge {
+                    size: 0.0,
+                    kind: FitKind::Radius,
+                    at: None,
+                    face: None,
+                    why: None,
+                    builds: false,
+                },
+                SOME_SIZE,
+            ),
+            (
+                Error::BlendNotCertified {
+                    halvings: 3,
+                    stations: 40,
+                },
+                None,
+            ),
+            (
+                Error::WallFolds {
+                    largest: Some(0.5),
+                    at: Some(p),
+                },
+                closed(0.5, Wall, Bound::AtMost, None),
+            ),
+            (
+                Error::WallFolds {
+                    largest: None,
+                    at: None,
+                },
+                SOME_SIZE,
+            ),
+            (Error::Unsupported("what"), UNSUPPORTED),
+            (
+                Error::CornerUnsupported {
+                    why: None,
+                    at: None,
+                },
+                UNSUPPORTED,
+            ),
+            (Error::FaceClosesToPoint { at: Some(p) }, None),
+            (Error::Dome(DomeRefusal::ReverseNotSupported), UNSUPPORTED),
+            (Error::Dome(DomeRefusal::NotStar), None),
+            (
+                Error::TurnRefused {
+                    room: false,
+                    why: "why".into(),
+                    at: None,
+                    side_edge: None,
+                    least_radius: None,
+                },
+                UNSUPPORTED,
+            ),
+            (
+                Error::TurnRefused {
+                    room: true,
+                    why: "why".into(),
+                    at: None,
+                    side_edge: Some(7),
+                    least_radius: Some(2.0),
+                },
+                None,
+            ),
+            (Error::CornerRefused { corner: 1 }, UNSUPPORTED),
+            (
+                Error::RoundsCross {
+                    at: vec![p],
+                    fit: Some(0.75),
+                },
+                closed(0.75, Radius, Bound::AtMost, None),
+            ),
+            (
+                Error::RoundsCross {
+                    at: vec![p],
+                    fit: None,
+                },
+                SOME_SIZE,
+            ),
+            (
+                Error::TaperEndUnsupported {
+                    vertex: 2,
+                    lean: Some(0.1),
+                },
+                UNSUPPORTED,
+            ),
+            (Error::FacesCloseAtBothEnds, None),
+            (
+                Error::RoomRunsOut {
+                    at: 0.5,
+                    largest: 1.25,
+                },
+                closed(1.25, Radius, Bound::AtMost, None),
+            ),
+            // a size that is not finite and positive names none
+            (
+                Error::RoomRunsOut {
+                    at: 0.5,
+                    largest: f64::NAN,
+                },
+                SOME_SIZE,
+            ),
+            (Error::NoEffect, None),
+            (Error::CurveDoesNotCut, None),
+            (Error::NotExact, None),
+            (Error::ToolStopsShort, None),
+            (
+                Error::BlendsNotFollowed {
+                    exact: true,
+                    why: "why".into(),
+                },
+                UNSUPPORTED,
+            ),
+            (
+                Error::BlendsNotFollowed {
+                    exact: false,
+                    why: "why".into(),
+                },
+                None,
+            ),
+            (Error::DraftCutsThrough { at: p, depth: 0.2 }, SOME_SIZE),
+            (
+                Error::Profile(solidcore::prism::profile::ProfileRefusal::FreeForm),
+                None,
+            ),
+            (
+                Error::Declined {
+                    kind: "Declined",
+                    words: "why".into(),
+                },
+                None,
+            ),
+            (Error::Degenerate, None),
+            (Error::UnsureRegion { region: 3 }, None),
+            (
+                Error::DraftCornerRefused {
+                    why: crate::sweep::CornerRefusal::WallCloses,
+                    at: Some(p),
+                },
+                UNSUPPORTED,
+            ),
+            (
+                Error::PathUndecided {
+                    piece: 1,
+                    check: crate::sweep::PathCheck::Gap,
+                },
+                None,
+            ),
+            (Error::PathGap { join: 0 }, None),
+            (
+                Error::SectionPastCorner {
+                    piece: 1,
+                    reach: 3.0,
+                    radius: 2.0,
+                },
+                SOME_SIZE,
+            ),
+            (Error::BoundaryGap { join: 0, gap: 0.1 }, None),
+            (
+                Error::NoCrossing {
+                    u: 0,
+                    v: 1,
+                    count: 2,
+                },
+                None,
+            ),
+            (
+                Error::NetworkGap {
+                    u: 0,
+                    v: 1,
+                    gap: 0.1,
+                },
+                None,
+            ),
+            (
+                Error::Boundary(
+                    solidcore::nurbs::network::NetworkSurfaceRefusal::TooManyPieces {
+                        curve: curve(),
+                    },
+                ),
+                None,
+            ),
+            (
+                Error::BoundarySource {
+                    curve: curve(),
+                    problem: solidcore::nurbs::network::sources::SourceRefusal::Apart,
+                },
+                None,
+            ),
+            (Error::PastTolerance { bound: 0.1 }, None),
+            (
+                Error::TooFar {
+                    largest: Some(4.0),
+                },
+                closed(4.0, Distance, Bound::AtMost, None),
+            ),
+            (Error::TooFar { largest: None }, SOME_SIZE),
+            (
+                Error::OffsetPastTolerance {
+                    tolerance: 0.01,
+                    worst: 0.02,
+                },
+                None,
+            ),
+            (
+                Error::RailPastTolerance {
+                    asked: 0.01,
+                    reached: 0.02,
+                    wires: 64,
+                },
+                None,
+            ),
+            (Error::Exception, None),
+            (
+                Error::Invariant {
+                    class: ErrorKind::PortInvariant,
+                    defect: true,
+                    operation: "op",
+                    reason: "why",
+                },
+                REPORT,
+            ),
+            (
+                Error::ContactUndecided {
+                    other: 0,
+                    lower: 0.1,
+                    upper: 0.2,
+                },
+                None,
+            ),
+            (Error::Cancelled, None),
+            (
+                Error::OutOfFuel {
+                    op: "fillet",
+                    spent: 10,
+                    limit: 10,
+                },
+                Some(Remedy::MoreFuel),
+            ),
+            (
+                Error::DefinitionNotCertified { face: 2, eps: 1e-6 },
+                None,
+            ),
+            (Error::Reentered, None),
+            (Error::ChangedMeanwhile, None),
+            (Error::NotOneFoot { found: 2 }, None),
+            (
+                Error::LoopLeftOpen(OpenLoop::EdgeOverreaches {
+                    needed: 0.1,
+                    limit: 0.01,
+                }),
+                None,
+            ),
+            (Error::Record("why".into()), None),
+            // a panic: the kernel's fault
+            (Error::Internal("fillet: panicked".into()), REPORT),
+            (Error::Unported("what"), UNSUPPORTED),
+            (
+                Error::EdgeNotBlendable {
+                    edge: 3,
+                    reason: Unblendable::Smooth,
+                },
+                None,
+            ),
+            (
+                Error::ContinuesInto {
+                    edge: 3,
+                    continues_into: 8,
+                },
+                Some(Remedy::ChangeInput {
+                    what: InputChange::AlsoBlend { edge: Some(8) },
+                }),
+            ),
+            (
+                Error::RoundTooSmall {
+                    edge: 3,
+                    turn: 0.01,
+                    tolerance: 1e-6,
+                    smallest: 0.2,
+                },
+                closed(0.2, Radius, Bound::AtLeast, Some(3)),
+            ),
+            (
+                Error::SeamMismatch {
+                    edge: 3,
+                    why: crate::surface_cvs::SeamMismatch::Unclamped { a: true },
+                },
+                None,
+            ),
+            (Error::EdgeLeftBehind { edge: 3 }, None),
+            (
+                Error::SetbackTooShort {
+                    vertex: Some(1),
+                    least: 2.5,
+                    at: None,
+                    builds: true,
+                    rails_cross: None,
+                },
+                closed(2.5, Setback, Bound::AtLeast, None),
+            ),
+            // past the rails' crossing: a setback must reach past `least`
+            (
+                Error::SetbackTooShort {
+                    vertex: None,
+                    least: 2.5,
+                    at: None,
+                    builds: false,
+                    rails_cross: Some(2.5),
+                },
+                open(2.5, Setback, Bound::AtLeast),
+            ),
+            (
+                Error::SetbackTooLong {
+                    vertex: 1,
+                    largest: 3.0,
+                },
+                open(3.0, Setback, Bound::AtMost),
+            ),
+            // an angle: no measure names it yet
+            (
+                Error::ChamferAngleTooLarge {
+                    edge: 3,
+                    angle: 1.2,
+                    largest: 1.0,
+                },
+                SOME_SIZE,
+            ),
+            (
+                offset(OffsetRefusal::NotCertified { distance: 1.0 }),
+                None,
+            ),
+            (
+                offset(OffsetRefusal::Collapses {
+                    distance: -2.0,
+                    radius: 1.5,
+                }),
+                open(1.5, Wall, Bound::AtMost),
+            ),
+            (
+                offset(OffsetRefusal::WallsMeetAcross {
+                    distance: 3.0,
+                    largest: 2.0,
+                }),
+                closed(2.0, Wall, Bound::AtMost, None),
+            ),
+            (
+                offset(OffsetRefusal::LoopsCross {
+                    crossing: solidcore::error::offset::LoopCrossing::LeaveNoWay,
+                }),
+                UNSUPPORTED,
+            ),
+            (
+                offset(OffsetRefusal::DistanceUnresolved {
+                    distance: 1e-9,
+                    resolution: 1e-6,
+                }),
+                closed(1e-6, Wall, Bound::AtLeast, None),
+            ),
+            (
+                offset(OffsetRefusal::ToleranceUnresolved { tolerance: 1e-14 }),
+                None,
+            ),
+            (offset(OffsetRefusal::SeamOpened), None),
+            (offset(OffsetRefusal::ExactCurveUncut), None),
+            (offset(OffsetRefusal::FacesApart), None),
+            (
+                offset(OffsetRefusal::PastSide { largest: 0.8 }),
+                closed(0.8, Distance, Bound::AtMost, None),
+            ),
+            (
+                offset(OffsetRefusal::FaceCloses { largest: 0.4 }),
+                open(0.4, Distance, Bound::AtMost),
+            ),
+            // an angle: no measure names it yet
+            (
+                offset(OffsetRefusal::DraftClosesWall { largest: 0.1 }),
+                SOME_SIZE,
+            ),
+            (offset(OffsetRefusal::DraftConeCloses), SOME_SIZE),
+            (offset(OffsetRefusal::DraftNeutralPlanePastApex), None),
+            (offset(OffsetRefusal::ReachUncertified), UNSUPPORTED),
+            (offset(OffsetRefusal::LoopGapUncertified), None),
+            (
+                offset(OffsetRefusal::SideMissesFace {
+                    side: Some(2),
+                    vertex: Some(5),
+                    clear: 0.1,
+                }),
+                UNSUPPORTED,
+            ),
+            (offset(OffsetRefusal::TangentGapUncertified), None),
+            (
+                offset(OffsetRefusal::FeatureOverhangsOpening { at: p }),
+                UNSUPPORTED,
+            ),
+            // any wall but exactly half the dome's radius
+            (
+                offset(OffsetRefusal::VoidsTouch {
+                    face: Some(1),
+                    at: p,
+                }),
+                SOME_SIZE,
+            ),
+            (
+                offset(OffsetRefusal::SeamIncidence {
+                    face: Some(1),
+                    ends: 3,
+                    rims: 2,
+                }),
+                UNSUPPORTED,
+            ),
+            (offset(OffsetRefusal::EdgeVanishes), UNSUPPORTED),
+            // the extension is the kernel's, not a size the caller asks
+            (
+                offset(OffsetRefusal::NotExtended {
+                    refusal: ExtendRefusal::PastPole,
+                    largest: Some(0.3),
+                }),
+                None,
+            ),
+            // the body built fails what the input did not: the kernel's fault
+            (
+                offset(OffsetRefusal::Unsound {
+                    what: Unsoundness::GeometryUnchecked,
+                }),
+                REPORT,
+            ),
+            (
+                offset(OffsetRefusal::Phrase {
+                    class: ErrorKind::Failed,
+                    defect: false,
+                    phrase: "why".into(),
+                }),
+                None,
+            ),
+            (
+                Error::BlendFailed {
+                    class: ErrorKind::FilletTooLarge,
+                    status: solidcore::error::SM_ERR,
+                    phrase: "why".into(),
+                },
+                SOME_SIZE,
+            ),
+            (Error::Datum(crate::datum::DatumRefusal::ParallelPlanes), None),
+            (
+                Error::Develop(crate::develop::DevelopRefusal {
+                    face: None,
+                    why: solidcore::develop::DevelopFailure::NotExactClass,
+                }),
+                None,
+            ),
+        ]
+    }
+
+    fn curve() -> solidcore::nurbs::network::CurveId {
+        solidcore::nurbs::network::CurveId {
+            family: solidcore::nurbs::network::Family::U,
+            index: 0,
+        }
+    }
+
+    /// Each variant's remedy, as its doc comment says; the rows name every variant.
+    #[test]
+    fn every_variant_says_what_to_do_about_it() {
+        let rows = rows();
+        for (e, remedy) in &rows {
+            assert_eq!(e.remedy(), *remedy, "{e:?}");
+        }
+        let mut names: Vec<_> = rows.iter().map(|(e, _)| e.name()).collect();
+        names.sort_unstable();
+        names.dedup();
+        // every name of `Error::name`: `WallLeavesNoRoom` shares `NoRoom`'s
+        assert_eq!(names.len(), 71, "{names:?}");
+    }
+
+    /// A variant that carries the kernel's kind has that kind's remedy, whatever the kind.
+    #[test]
+    fn a_carried_kernel_kind_gives_the_kinds_remedy() {
+        for class in [
+            ErrorKind::PortInvariant,
+            ErrorKind::OutOfFuel,
+            ErrorKind::FilletTooLarge,
+            ErrorKind::TangentContinuationEnd,
+            ErrorKind::RailLeavesFace,
+            ErrorKind::Failed,
+        ] {
+            let kind = class.remedy::<usize>(None);
+            let blend = Error::BlendFailed {
+                class,
+                status: solidcore::error::SM_ERR,
+                phrase: "why".into(),
+            };
+            let invariant = Error::Invariant {
+                class,
+                defect: class.is_defect(),
+                operation: "op",
+                reason: "why",
+            };
+            let phrase = offset(OffsetRefusal::Phrase {
+                class,
+                defect: class.is_defect(),
+                phrase: "why".into(),
+            });
+            for e in [blend, invariant, phrase] {
+                assert_eq!(e.remedy(), kind, "{e:?}");
+            }
         }
     }
 }

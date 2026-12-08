@@ -6212,6 +6212,7 @@ dependencies = [
  "serde",
  "solidcore",
  "solidcore-convert",
+ "solidcore-failure",
  "solidcore-record",
 ]
 
