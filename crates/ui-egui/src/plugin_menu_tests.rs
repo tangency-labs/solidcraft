@@ -3831,6 +3831,161 @@ mod native {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// #29069: a plugin panel action whose entry returns `invalid-input` (such as clicking an
+    /// action with no row picked) shows the refusal's reason as a plain status toast without the
+    /// error styling or Report… action, whereas a real plugin failure (such as a trap) keeps the
+    /// error toast and Report… prompt.
+    #[test]
+    fn panel_button_invalid_input_shows_plain_toast_without_report_action() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let folder = h.dir.join("sample");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (package, version) = solidcraft_engine::plugin::API.split_once('@').unwrap();
+        let invalid_input_return = "      i32.const 0 i32.const 1 i32.store8\n      i32.const 4 i32.const 4 i32.store8\n      i32.const 8 i32.const 4200 i32.store\n      i32.const 12 i32.const 3 i32.store\n      i32.const 16 i32.const 4216 i32.store\n      i32.const 20 i32.const 16 i32.store\n      i32.const 0\n      return";
+        let trap_return = "      i32.const 0 i32.const 1 i32.store8\n      i32.const 4 i32.const 5 i32.store8\n      i32.const 8 i32.const 4248 i32.store\n      i32.const 12 i32.const 4 i32.store\n      i32.const 0\n      return";
+        let source = include_str!("../../craft-plugin-wasm/src/ui_fixture.wat")
+            .replace("__PACKAGE__", package)
+            .replace("__VERSION__", version)
+            .replace("__COMMAND__", "inspect.measure")
+            .replace("__COMMAND_LEN__", "15")
+            .replace("__ARGS__", "{}")
+            .replace("__ARGS_LEN__", "2")
+            .replace(
+                "    (func $execute (;3;) (type 1) (param i32 i32 i32 i32) (result i32)\n      call $box",
+                &format!(
+                    "    (func $execute (;3;) (type 1) (param i32 i32 i32 i32) (result i32)\n      local.get 0 i32.load8_u i32.const 101 i32.eq\n      if\n{invalid_input_return}\n      end\n      local.get 0 i32.load8_u i32.const 99 i32.eq\n      if\n{trap_return}\n      end\n      global.get $selected\n      if\n{invalid_input_return}\n      end\n      call $box"
+                ),
+            )
+            .replacen(
+                "    (@producers",
+                "    (data (i32.const 4200) \"row\")\n    (data (i32.const 4216) \"pick a row first\")\n    (data (i32.const 4248) \"boom\")\n    (@producers",
+                1,
+            );
+        std::fs::write(folder.join("plugin.wasm"), wat::parse_str(&source).unwrap()).unwrap();
+        let event_schema = json!({"type":"object","properties":{"panel":{"type":"string"},"event":{"type":"string"},"path":{"type":"string"},"row":{"type":["string","null"]},"value":{"type":["object","string","null"]}}});
+        let manifest = json!({
+            "id": "sample",
+            "name": "Sample",
+            "version": "1",
+            "capabilities": ["commands@0.2", "ui@0.1"],
+            "runtime": {
+                "module": "plugin.wasm",
+                "commands": ["inspect.measure"],
+                "entries": [
+                    {"name": "make", "effect": "read", "input_schema": event_schema},
+                    {"name": "edit", "effect": "read", "input_schema": event_schema},
+                    {"name": "crash", "effect": "read", "input_schema": event_schema}
+                ],
+                "limits": {"fuel": 1_000_000, "memory_mib": 2, "deadline_ms": 5000},
+                "ui": {
+                    "ui_version": 1,
+                    "panels": [{
+                        "id": "jobs",
+                        "title": "Jobs",
+                        "zones": ["bottom"],
+                        "layout": {
+                            "root": 0,
+                            "nodes": [{
+                                "widget": {
+                                    "table": {
+                                        "bind": "/jobs",
+                                        "row_id": "id",
+                                        "columns": [{"key": "state", "label": "state", "unit": null}],
+                                        "select": "single",
+                                        "on_select": "make",
+                                        "on_edit": "make"
+                                    }
+                                }
+                            }]
+                        }
+                    }],
+                    "workspaces": []
+                }
+            }
+        });
+        std::fs::write(folder.join("plugin.json"), manifest.to_string()).unwrap();
+        h.app.session.plugin_state.plugins_dir = Some(h.dir.clone());
+        h.app.services.tickets_http = Some(Arc::new(|_, _| {}));
+        let inspected = h.app.run("plugin.inspect", json!({"path": folder.to_string_lossy()})).unwrap();
+        assert!(crate::issue_report::toast_offers_report(&h.app), "precondition: error toasts offer Report… here");
+
+        // The structured control-channel reply carries the invalid-input refusal details.
+        let (reply, _) =
+            h.call_queued("engine.execute", json!({"command": "sample.edit", "params": {"approval": inspected["approval"], "params": {}}}));
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(
+            reply["plugin_error"],
+            json!({"kind": "invalid_input", "plugin": "Sample", "field": "row", "reason": "pick a row first"}),
+            "{reply}"
+        );
+
+        fn has_text(shapes: &[egui::epaint::ClippedShape], needle: &str) -> bool {
+            fn in_shape(shape: &egui::Shape, needle: &str) -> bool {
+                match shape {
+                    egui::Shape::Text(text) => text.galley.job.text == needle,
+                    egui::Shape::Vec(list) => list.iter().any(|item| in_shape(item, needle)),
+                    _ => false,
+                }
+            }
+            shapes.iter().any(|clipped| in_shape(&clipped.shape, needle))
+        }
+
+        // Populate the docked panel table, then trigger its action so the guest returns
+        // invalid-input("row", "pick a row first"): shown as a plain toast with no Report… button.
+        let (initial, _) =
+            h.call_queued("engine.execute", json!({"command": "sample.make", "params": {"approval": inspected["approval"], "params": {}}}));
+        assert_eq!(initial["ok"], true, "{initial}");
+        h.app.status = None;
+        h.frames(3);
+        let row = crate::scenario::rect_of("plugin-panel:sample:jobs:row:op1").expect("docked panel row").center();
+        for pressed in [true, false] {
+            h.frame_with(crate::test_support::pointer(row, pressed));
+        }
+        settle(&mut h);
+        let (msg, _, is_error) = h.app.status.clone().expect("plain status toast for invalid-input");
+        assert_eq!(msg, "pick a row first");
+        assert!(!is_error, "invalid-input refusal must not be treated as an error toast");
+        h.frame();
+        assert!(has_text(&h.shapes, "pick a row first"), "the refusal reason is visible in the toast");
+        assert!(!has_text(&h.shapes, tr!("report.report_action")), "plain refusal toast must not offer Report…");
+        assert!(h.app.issue_report.draft.is_none());
+
+        // A real plugin trap from a panel action still raises an error toast offering Report….
+        h.app.status = None;
+        run_panel(&mut h.app, "sample.crash".into(), json!({"approval": inspected["approval"], "params": {}})).unwrap();
+        settle(&mut h);
+        let (msg, _, is_error) = h.app.status.clone().expect("error toast for plugin trap");
+        assert!(is_error, "plugin trap must remain an error toast: {msg}");
+        assert!(msg.contains("boom"), "trap reason stays visible: {msg}");
+        h.frame();
+        assert!(has_text(&h.shapes, tr!("report.report_action")), "real plugin trap error toast still offers Report…");
+
+        // Unit checks on panel_refusal_reason: unsupported is a plain refusal, blank reasons fall
+        // back to error text, and host-internal package/wire fields stay real errors.
+        assert_eq!(
+            panel_refusal_reason(&json!({"ok": false, "error": "Sample: nope", "plugin_error": {"kind": "unsupported", "reason": "not planar"}}))
+                .as_deref(),
+            Some("not planar")
+        );
+        assert_eq!(
+            panel_refusal_reason(
+                &json!({"ok": false, "error": "Sample: missing row", "plugin_error": {"kind": "invalid_input", "field": "row", "reason": "  "}})
+            )
+            .as_deref(),
+            Some("Sample: missing row")
+        );
+        for internal in ["component", "stack_bytes", "approval", "ui.panel", "ui.event", "ui_event"] {
+            assert_eq!(
+                panel_refusal_reason(
+                    &json!({"ok": false, "error": "bad", "plugin_error": {"kind": "invalid_input", "field": internal, "reason": "broken"}})
+                ),
+                None,
+                "internal field `{internal}` must stay a real error"
+            );
+        }
+    }
+
     #[test]
     fn interactive_guest_import_opens_the_same_prefilled_form_after_success() {
         let root = package("guest-form");
