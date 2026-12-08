@@ -13,7 +13,7 @@ use crate::nurbs::knots::Side;
 use crate::surface::surface::Surface;
 use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
+use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, LoopId};
 
 /// The operation a weld bead's failures name.
 pub const OP: &str = "blend::weld_bead";
@@ -58,6 +58,115 @@ pub fn dropped(
 ///
 /// Those of the classification and of the copy.
 pub fn face_holds(k: &Kernel, target: &mut Brep, face: FaceId, uv: Point2) -> Result<bool> {
+    holds_against(k, target, face, uv, None)
+}
+
+/// [`face_holds`] with the face's holes ignored ([`hole_loops`]): a toe over a hole is on the
+/// face (#24180 W19 item 2), a toe past the face's outer loop or inside a boss is not.
+///
+/// # Errors
+///
+/// Those of [`hole_loops`] and [`face_holds`].
+pub fn face_holds_over_holes(
+    k: &Kernel,
+    target: &mut Brep,
+    face: FaceId,
+    uv: Point2,
+) -> Result<bool> {
+    let holes = hole_loops(k, target, face)?;
+    face_holds_except(k, target, face, uv, &holes)
+}
+
+/// [`face_holds`] with the loops `holes` of `face` left out of the classification (the face's
+/// [`hole_loops`], found once by a caller that classifies many points); with none, exactly
+/// [`face_holds`].
+///
+/// # Errors
+///
+/// Those of the topology and of [`face_holds`].
+pub fn face_holds_except(
+    k: &Kernel,
+    target: &mut Brep,
+    face: FaceId,
+    uv: Point2,
+    holes: &[LoopId],
+) -> Result<bool> {
+    if holes.is_empty() {
+        return holds_against(k, target, face, uv, None);
+    }
+    let kept: Vec<LoopId> = crate::topology::face::p2::loops(target, face, false, None)?
+        .into_iter()
+        .filter(|l| !holes.contains(l))
+        .collect();
+    holds_against(k, target, face, uv, Some(&kept))
+}
+
+/// The loops of `face` that are holes (#24180 W19 item 2): not its outer loop, measured the
+/// way a hole is (clockwise in the face, `compute_loop_orientation` opposite: inside the outer
+/// loop and not round the surface's period, which reads as unknown), and every rim edge
+/// convex, the material falling away from the face (`is_convex_radial_sector`): a hole through
+/// the part, a blind hole or a pocket. A loop with a concave rim edge (a boss or stud standing
+/// on the face) is not one, nor is a loop whose orientation or convexity is not read (tangent,
+/// or a reading refused). The orientation and convexity are read on an exact copy of `b`, which
+/// is left as it came in.
+///
+/// # Errors
+///
+/// Those of the topology and of the copy; an unported or cancelled reading.
+pub fn hole_loops(k: &Kernel, b: &mut Brep, face: FaceId) -> Result<Vec<LoopId>> {
+    use crate::topology::edgeuse::p2::is_convex_radial_sector;
+    use crate::topology::face::p3::compute_loop_orientation;
+    use crate::topology::loopuse::{is_outer_loop, loop_edgeuses};
+    let mut inner = Vec::new();
+    for l in crate::topology::face::p2::loops(b, face, false, None)? {
+        if !is_outer_loop(b, l)? {
+            let rim = loop_edgeuses(b, l)?;
+            if !rim.is_empty() {
+                inner.push((l, rim));
+            }
+        }
+    }
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    b.with_rollback_untouched(
+        |copy| {
+            let mut holes = Vec::new();
+            'loops: for (l, rim) in inner {
+                match compute_loop_orientation(k, copy, face, l, None, false) {
+                    Ok(OrientType::Opposite) => {}
+                    Ok(_) => continue,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => continue,
+                }
+                for eu in rim {
+                    match is_convex_radial_sector(k, copy, eu, HOLE_RIM_SAMPLES, true, 0.0) {
+                        Ok(true) => {}
+                        Ok(false) => continue 'loops,
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        Err(_) => continue 'loops,
+                    }
+                }
+                holes.push(l);
+            }
+            Ok(holes)
+        },
+        |_| false,
+    )
+}
+
+/// Samples along each rim edge [`hole_loops`] reads its convexity at.
+const HOLE_RIM_SAMPLES: u64 = 8;
+
+/// [`face_holds`]' classification of `uv` on `face`, against `loops` of the face only when
+/// given (the others ignored), else against all of them.
+fn holds_against(
+    k: &Kernel,
+    target: &mut Brep,
+    face: FaceId,
+    uv: Point2,
+    loops: Option<&[LoopId]>,
+) -> Result<bool> {
     use crate::intersect::point_class::{PointClassType as C, PointClassification};
     use crate::query::face::p2::{point_classify, point_classify_prepared, PointClassifyOptions};
     let tolerance = crate::geom::tol::zone_tol3d(k, crate::geom::tol::USE_DEFAULT);
@@ -65,6 +174,8 @@ pub fn face_holds(k: &Kernel, target: &mut Brep, face: FaceId, uv: Point2) -> Re
     let options = || PointClassifyOptions {
         src_zone_tol_3d: zone,
         use_uv_classification: true,
+        tgt_loops_only: loops.is_some(),
+        tgt_loops: loops,
         ..PointClassifyOptions::default()
     };
     let mut classification = PointClassification::new(tolerance);
