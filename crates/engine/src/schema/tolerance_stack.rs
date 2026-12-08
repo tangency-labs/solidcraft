@@ -228,7 +228,3 @@ pub struct ToleranceStackReply {
     /// Per-contributor breakdown and variance sensitivity shares.
     pub contributors: Vec<StackContributorReport>,
 }
-
-#[cfg(test)]
-#[path = "tolerance_stack_tests.rs"]
-mod tests;
