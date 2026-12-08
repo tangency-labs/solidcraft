@@ -11,6 +11,7 @@
 //! conics. Unsupported native curves fail explicitly; mesh bodies retain polyline fitting.
 
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use std::collections::BTreeMap;
 
 use cad_values::{Plane, Seg2, Vec2, Vec3};
@@ -1502,7 +1503,7 @@ fn first_hits(
     let slack = 4.0 * target.display_tol();
     let mut kept = Vec::with_capacity(curves.len());
     for (curve, interval) in curves {
-        let eval = solidcraft_kernel::services::brep::eval::CurveEval::new(&curve).map_err(|e| DocError::Invalid(format!("projected curve: {e}")))?;
+        let eval = solidcraft_kernel::record_eval().curve(&curve).map_err(|e| DocError::Invalid(format!("projected curve: {e}")))?;
         let mid = eval.point(0.5 * (interval[0] + interval[1])).ok_or_else(|| DocError::Invalid("projected curve: no middle point".into()))?;
         let origin = mid - dir * reach;
         let front = mesh.raycast(origin, dir).is_some_and(|(t, _)| t < reach - slack);
@@ -3798,14 +3799,17 @@ fn planar_faces(body: &solidcraft_kernel::Body) -> Option<Vec<Option<Plane>>> {
 /// winding distinguishes holes from material: outer loops are CCW, inner loops CW in the face's
 /// natural B-rep frame. Neither a display triangle nor a display polyline decides this.
 fn hole_edges(body: &solidcraft_kernel::Body, face: usize, at: Vec3) -> Option<Vec<Vec3>> {
-    let record = body.record().faces.get(face)?;
-    let frame = match &record.surface {
+    // Only a plane's native frame is read: a free-form surface is never copied for it.
+    if solidcraft_kernel::face_label(body, face) != solidcraft_kernel::FaceLabel::Plane {
+        return None;
+    }
+    let frame = match body.face_exact(face)?.surface {
         solidcraft_kernel::api::record::brep::Surface::Plane { origin, u_axis, v_axis } => {
-            let o = Vec3::from(*origin);
-            (o, o + Vec3::from(*u_axis), o + Vec3::from(*v_axis))
+            let o = Vec3::from(origin);
+            (o, o + Vec3::from(u_axis), o + Vec3::from(v_axis))
         }
         solidcraft_kernel::api::record::brep::Surface::PlaneThrough { origin, u_point, v_point } => {
-            (Vec3::from(*origin), Vec3::from(*u_point), Vec3::from(*v_point))
+            (Vec3::from(origin), Vec3::from(u_point), Vec3::from(v_point))
         }
         _ => return None,
     };
@@ -3813,8 +3817,12 @@ fn hole_edges(body: &solidcraft_kernel::Body, face: usize, at: Vec3) -> Option<V
     let (u, v) = plane_point(native, at)?;
     let mut loops = Vec::new();
     let mut work = 0usize;
-    for lp in &record.loops {
-        let solidcraft_kernel::api::record::brep::Loop::Edges { edges } = lp else { continue };
+    let shapes = body.topology().face_loops(face)?;
+    let pcurves = body.face_pcurves(face).ok()?;
+    for (shape, edges) in shapes.iter().zip(&pcurves) {
+        if matches!(shape, solidcraft_kernel::api::topology::TopoLoop::Vertex(_)) {
+            continue;
+        }
         work = work.checked_add(edges.len())?;
         if work > HOLE_MAX_EDGES || edges.is_empty() || edges.len() > HOLE_MAX_LOOP_EDGES {
             return None;
@@ -3828,7 +3836,7 @@ fn hole_edges(body: &solidcraft_kernel::Body, face: usize, at: Vec3) -> Option<V
     // containing loop must be a positive material boundary. This also allows nested holes
     // and islands without relying on producer loop ordering.
     loops.sort_by(|a, b| a.0.abs().total_cmp(&b.0.abs()));
-    let containing: Vec<(f64, &[solidcraft_kernel::api::record::brep::OrientedEdge])> =
+    let containing: Vec<(f64, &[solidcraft_kernel::api::body_values::UsePcurve])> =
         loops.iter().filter(|(_, edges)| loop_contains(edges, u, v)).map(|(area, edges)| (*area, edges.as_slice())).collect();
     let (&(area, edges), enclosing) = containing.split_first()?;
     if area >= 0.0 || enclosing.first().is_none_or(|(outer_area, _)| *outer_area <= 0.0) {
@@ -3838,9 +3846,9 @@ fn hole_edges(body: &solidcraft_kernel::Body, face: usize, at: Vec3) -> Option<V
     edges
         .iter()
         .map(|used| {
-            let edge = body.record().edges.get(usize::try_from(used.edge).ok()?)?;
-            let [t0, t1] = edge.interval;
-            solidcraft_kernel::services::brep::eval::CurveEval::new(edge.parameters()).ok()?.point(t0.midpoint(t1)).filter(|p| p.is_finite())
+            let curve = body.edge_curve(usize::try_from(used.edge).ok()?)?;
+            let [t0, t1] = curve.interval();
+            curve.point(t0.midpoint(t1)).filter(|p| p.is_finite())
         })
         .collect::<Option<Vec<_>>>()
         .filter(|points| !points.is_empty())
@@ -3863,7 +3871,7 @@ fn plane_point(plane: Plane, at: Vec3) -> Option<(f64, f64)> {
 /// Signed area of an ordered B-rep loop, evaluated on its exact pcurve geometry.
 /// Homogeneous rational weights are retained: this does not flatten a rational circle to its
 /// control polygon or consult the display tessellation.
-fn loop_area(edges: &[solidcraft_kernel::api::record::brep::OrientedEdge]) -> Option<f64> {
+fn loop_area(edges: &[solidcraft_kernel::api::body_values::UsePcurve]) -> Option<f64> {
     let mut work = HOLE_MAX_AREA_WORK;
     let mut area = 0.0;
     for used in edges {
@@ -3878,7 +3886,7 @@ const HOLE_MAX_AREA_WORK: usize = 2_000_000;
 
 /// Area contributions of an edge's exact pcurve over its active parameter interval. Each
 /// polynomial piece of that curve becomes one Bézier, with every rational weight retained.
-fn pcurve_spans(used: &solidcraft_kernel::api::record::brep::OrientedEdge, work: &mut usize) -> Option<Vec<f64>> {
+fn pcurve_spans(used: &solidcraft_kernel::api::body_values::UsePcurve, work: &mut usize) -> Option<Vec<f64>> {
     use solidcraft_geom::bspline::{HPoint, insert_to_multiplicity, segment};
     let [t0, t1] = used.pcurve.interval()?;
     let (knots, control) = match &used.pcurve {
@@ -3976,7 +3984,7 @@ fn rational_area(control: &[solidcraft_geom::bspline::HPoint]) -> Option<f64> {
 
 /// Exact B-rep pcurve crossing containment. This follows the kernel's isoparametric face clipping:
 /// samples only bracket crossings; bisection then solves each one on the pcurve itself.
-fn loop_contains(edges: &[solidcraft_kernel::api::record::brep::OrientedEdge], u: f64, v: f64) -> bool {
+fn loop_contains(edges: &[solidcraft_kernel::api::body_values::UsePcurve], u: f64, v: f64) -> bool {
     let mut cuts = Vec::new();
     for used in edges {
         let Some([t0, t1]) = used.pcurve.interval() else { return false };
@@ -4584,35 +4592,46 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
     // over, its outline is its edges, which the stretches above already hold. Falling back to the
     // mesh for it fitted arcs that missed each other by thousandths of a millimetre, so a
     // letter's outline made no profile and could not be offset (#14987).
+    // Any other free-form face has its silhouette contoured by the kernel, and where that is an
+    // exact spline (a revolved spline's turned profile) it is read exactly. The mesh's outline
+    // was lines between its vertices: a revolved spline's outline came out as hundreds of short
+    // lines (#27331).
     let freeform_matters = def.report.freeform_faces.iter().any(|f| !extruded_along(rec, *f, n));
-    if freeform_matters || !def.report.unsupported_trims.is_empty() {
+    if !def.report.unsupported_trims.is_empty() {
         return None;
     }
+    let opts = hlr::Options { freeform: freeform_matters, ..opts };
     let view = hlr::View { x: plane.x, y: plane.y, d: n };
     let placed = hlr::Placement { body: 0, rotation: [Vec3::X, Vec3::Y, Vec3::Z], translation: Vec3::ZERO - plane.origin };
     let mut sils = Vec::new();
+    let mut exact = Vec::new();
     for s in hlr::silhouettes(def, &placed, &view, &opts).ok()? {
-        match s.accuracy {
-            solidcraft_geom::section::CurveAccuracy::Analytic => {
-                let pieces: Vec<LinkGeom> = s.geometry.iter().map(LinkGeom::from_seg).collect::<Option<_>>()?;
-                sils.extend(solidcraft_kernel::projection::tidy_silhouette(pieces.into_iter().map(outline_piece).collect()));
-            }
-            _ => {
-                let pts: Vec<Vec2> = s.points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
-                // A traced silhouette along an edge already in the outline (a round's end, where
-                // the view grazes the round) is that edge.
-                if pts.iter().all(|p| edges.iter().any(|g| solidcraft_kernel::projection::near(g, *p, size * 1e-6))) {
-                    continue;
-                }
-                let tol = size * 1e-5;
-                let mut fitted = Vec::new();
-                match as_spline(&pts, tol) {
-                    Some(sp) => fitted.push(sp),
-                    None => fit_chain(&pts, Some(tol), &mut fitted),
-                }
-                sils.extend(fitted.into_iter().map(outline_piece));
-            }
+        if let Some(e) = s.exact {
+            exact.push(e);
+            continue;
         }
+        if matches!(s.accuracy, solidcraft_geom::section::CurveAccuracy::Analytic) {
+            sils.extend(silhouette_pieces(&s, size, plane, body.body.planar_edges_tolerance())?);
+            continue;
+        }
+        // A free-form face's silhouette the kernel could only trace: the outline comes from the
+        // mesh, as for any free-form face before.
+        if freeform_matters && def.report.freeform_faces.contains(&s.face) {
+            return None;
+        }
+        let pts: Vec<Vec2> = s.points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+        // A traced silhouette along an edge already in the outline (a round's end, where the
+        // view grazes the round) is that edge.
+        if pts.iter().all(|p| edges.iter().any(|g| solidcraft_kernel::projection::near(g, *p, size * 1e-6))) {
+            continue;
+        }
+        sils.extend(fitted_run(&pts, size).into_iter().map(outline_piece));
+    }
+    // Exact spline silhouettes (a revolved spline's profile turned onto its outline), one per face
+    // of its surface, read exactly in the plane and one curve again where they run on into each
+    // other. Should one of them not be read exactly, the outline comes from the mesh.
+    if !exact.is_empty() {
+        sils.extend(exact_spline_outline(&exact.iter().collect::<Vec<_>>(), size, plane, body.body.planar_edges_tolerance())?);
     }
     // A silhouette ends where it meets an edge, on the face's trim: within its chords of the
     // edge's own end there. Edges come first, so their exact ends are the ones kept.
@@ -4620,6 +4639,142 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
     out.extend(sils);
     let out = solidcraft_kernel::projection::meet_at_shared_ends(out, 8.0 * def.report.max_trim_chord + size * 1e-7);
     Some(solidcraft_kernel::projection::drop_coincident(out, (size * 1e-9).max(1e-7)).into_iter().map(link_of_piece).collect())
+}
+
+/// The pieces of silhouette `s` of a body of size `size`, as outline pieces: an exact spline as
+/// its exact image in `plane` ([`exact_spline_silhouette`], read to `tol`); an analytic one as its
+/// lines and conic arcs, tidied by the kernel. `None` for a traced one, or when an analytic piece
+/// is not a sketch curve.
+fn silhouette_pieces(
+    s: &solidcraft_kernel::hlr::Silhouette,
+    size: f64,
+    plane: &Plane,
+    tol: f64,
+) -> Option<Vec<solidcraft_kernel::projection::OutlinePiece>> {
+    if let Some(exact) = exact_spline_silhouette(s, size, plane, tol) {
+        return Some(exact);
+    }
+    if matches!(s.accuracy, solidcraft_geom::section::CurveAccuracy::Analytic) {
+        let pieces: Vec<LinkGeom> = s.geometry.iter().map(LinkGeom::from_seg).collect::<Option<_>>()?;
+        return Some(solidcraft_kernel::projection::tidy_silhouette(pieces.into_iter().map(outline_piece).collect()));
+    }
+    None
+}
+
+/// A silhouette that is an exact spline in space ([`solidcraft_kernel::hlr::Silhouette::exact`]):
+/// the curve, the part of its parameter it runs over, and its two end points.
+type ExactSilhouette = (solidcraft_kernel::api::record::brep::Curve, [f64; 2], [Vec3; 2]);
+
+/// A silhouette that is an exact spline in space (a revolved spline's profile turned onto its
+/// outline) read exactly in `plane` to `tol`, as an edge is ([`exact_spline_outline`]). `None` for
+/// any other silhouette, or one the reading does not certify.
+fn exact_spline_silhouette(
+    s: &solidcraft_kernel::hlr::Silhouette,
+    size: f64,
+    plane: &Plane,
+    tol: f64,
+) -> Option<Vec<solidcraft_kernel::projection::OutlinePiece>> {
+    exact_spline_outline(&[s.exact.as_ref()?], size, plane, tol)
+}
+
+/// Exact spline silhouettes `exact` of a body of size `size` read exactly in `plane` to `tol`, as
+/// edges are: the same control points under the projection. The kernel places each curve with
+/// the plane's origin at its own, so it is read in the plane moved there. Their cubic Bézier
+/// pieces that run on into each other are then one spline ([`joined_cubic_runs`]): a profile
+/// split into faces, and a sketch spline kept as Bézier pieces, come out with as few control
+/// points as their smoothness allows, not three per span. A spline is split at knots where it
+/// holds more than a sketch spline does. `None` when one of them is not read exactly.
+fn exact_spline_outline(exact: &[&ExactSilhouette], size: f64, plane: &Plane, tol: f64) -> Option<Vec<solidcraft_kernel::projection::OutlinePiece>> {
+    use solidcraft_kernel::projection;
+    let at_origin = Plane { origin: Vec3::ZERO, ..*plane };
+    let mut pieces = Vec::new();
+    for (curve, range, ends) in exact {
+        pieces.extend(projection::project_curve(curve, *range, true, *ends, &at_origin, tol, &mut 262_144)?);
+    }
+    let mut out = Vec::new();
+    for piece in joined_cubic_runs(pieces, (size * 1e-9).max(1e-9)) {
+        let classified =
+            projection::classify_pieces(&at_origin, &[piece], solidcraft_sketch::MAX_SPLINE_POINTS, solidcraft_sketch::MAX_COORD).ok()?;
+        let geom = projection_links(classified).ok()?;
+        out.extend(projection::tidy_stretch(geom.into_iter().map(outline_piece).collect()));
+    }
+    Some(out)
+}
+
+/// `pieces` read in a plane, with the runs of cubic Bézier pieces that run on into each other one
+/// spline: the pieces handed to the kernel loose, which sorts them into the chains that run on
+/// smoothly (ends within `tol`, never round a corner) and joins each
+/// ([`solidcraft_kernel::curves::join_bezier_chains`]: the spans given the widths that keep the
+/// speed across each joint, then the knots the curve does not need taken out, the certified
+/// moves within `tol`). A spline whose every interior knot is held three times is its Bézier
+/// pieces. Other pieces stay as they are; a chain of one piece, or one the kernel does not join,
+/// stays its Bézier pieces.
+fn joined_cubic_runs(pieces: Vec<solidcraft_kernel::projection::PlanarPiece>, tol: f64) -> Vec<solidcraft_kernel::projection::PlanarPiece> {
+    use solidcraft_kernel::projection::{PlanarPiece, PlanarSpline};
+    // A piece as its cubic Bézier pieces, when it is one or a chain of them.
+    let beziers = |p: &PlanarPiece| -> Option<Vec<[Vec2; 4]>> {
+        match p {
+            PlanarPiece::Seg(Seg2::Cubic { p0, p1, p2, p3 }) => Some(vec![[*p0, *p1, *p2, *p3]]),
+            PlanarPiece::Spline(sp) => {
+                let n = sp.points.len();
+                let unweighted = sp.weights.iter().all(|w| *w == 1.0);
+                // Clamped, with each interior knot (knots[4..n]) held three times.
+                let held_three = |k: &[f64]| k.windows(2).all(|w| w[0] == w[1]);
+                let chain = sp.degree == 3
+                    && unweighted
+                    && n >= 4
+                    && (n - 1) % 3 == 0
+                    && sp.knots.len() == n + 4
+                    && held_three(&sp.knots[..4])
+                    && held_three(&sp.knots[n..])
+                    && sp.knots[4..n].chunks(3).all(|k| k.len() == 3 && held_three(k));
+                chain
+                    .then(|| (0..(n - 1) / 3).map(|i| [sp.points[3 * i], sp.points[3 * i + 1], sp.points[3 * i + 2], sp.points[3 * i + 3]]).collect())
+            }
+            _ => None,
+        }
+    };
+    let mut out = Vec::new();
+    let mut loose: Vec<[Vec2; 4]> = Vec::new();
+    for p in pieces {
+        match beziers(&p) {
+            Some(run) => loose.extend(run),
+            None => out.push(p),
+        }
+    }
+    let given: Vec<Vec<[f64; 2]>> = loose.iter().map(|b| b.iter().map(|p| [p.x, p.y]).collect()).collect();
+    for chain in solidcraft_kernel::curves::join_bezier_chains(&given, tol) {
+        match chain.curve {
+            Ok(solidcraft_kernel::api::record::brep::Curve::Spline { knots, points }) if chain.pieces.len() > 1 => {
+                out.push(PlanarPiece::Spline(PlanarSpline {
+                    degree: 3,
+                    knots,
+                    points: points.iter().map(|p| Vec2::new(p[0], p[1])).collect(),
+                    weights: Vec::new(),
+                }));
+            }
+            _ => out.extend(
+                chain
+                    .pieces
+                    .iter()
+                    .filter_map(|(i, _)| loose.get(*i))
+                    .map(|b| PlanarPiece::Seg(Seg2::Cubic { p0: b[0], p1: b[1], p2: b[2], p3: b[3] })),
+            ),
+        }
+    }
+    out
+}
+
+/// Curves through the points `pts` of a traced silhouette of a body of size `size`: one spline
+/// where one fits them, lines and arcs otherwise.
+fn fitted_run(pts: &[Vec2], size: f64) -> Vec<LinkGeom> {
+    let tol = size * 1e-5;
+    let mut fitted = Vec::new();
+    match as_spline(pts, tol) {
+        Some(sp) => fitted.push(sp),
+        None => fit_chain(pts, Some(tol), &mut fitted),
+    }
+    fitted
 }
 
 /// The ends of `g` (none for a closed curve or a point).
@@ -4644,23 +4799,33 @@ fn closed_by_silhouettes(body: &crate::ModelBody, plane: &Plane, face: usize, ge
     let tol = size * 1e-6;
     let ends: Vec<Vec2> = geom.iter().filter_map(piece_ends).flatten().collect();
     let open: Vec<Vec2> = ends.iter().copied().filter(|p| ends.iter().filter(|q| q.dist(*p) <= tol).count() == 1).collect();
-    if open.is_empty() || body.body.is_mesh() || body.body.planar_face(face).is_some() {
+    // A face bounded by seams alone (a sphere, a whole revolved spline) projects no edge: its
+    // outline is its silhouettes, every one of them (#27331).
+    let whole = geom.is_empty();
+    if (open.is_empty() && !whole) || body.body.is_mesh() || body.body.planar_face(face).is_some() {
         return geom;
     }
     let Some(def) = body.body.outline_prepared() else { return geom };
-    let opts = hlr::Options { trim_samples: solidcraft_kernel::OUTLINE_TRIM_SAMPLES, threads: OUTLINE_HLR_THREADS, ..hlr::Options::default() };
+    // A free-form face's silhouette is contoured, its ends within the trim's chords of the edges.
+    let freeform = def.report.freeform_faces.contains(&face);
+    let opts =
+        hlr::Options { trim_samples: solidcraft_kernel::OUTLINE_TRIM_SAMPLES, threads: OUTLINE_HLR_THREADS, freeform, ..hlr::Options::default() };
+    let reach = if freeform { tol.max(8.0 * def.report.max_trim_chord + size * 1e-7) } else { tol };
     let view = hlr::View { x: plane.x, y: plane.y, d: plane.normal() };
     let placed = hlr::Placement { body: 0, rotation: [Vec3::X, Vec3::Y, Vec3::Z], translation: Vec3::ZERO - plane.origin };
     let Ok(silhouettes) = hlr::silhouettes(def, &placed, &view, &opts) else { return geom };
-    let closes = |p: Vec2| open.iter().any(|q| q.dist(p) <= tol);
+    let closes = |p: Vec2| open.iter().any(|q| q.dist(p) <= reach);
     let mut sides = Vec::new();
     for s in silhouettes {
-        if s.face != face || !matches!(s.accuracy, solidcraft_geom::section::CurveAccuracy::Analytic) {
+        if s.face != face {
             continue;
         }
-        let Some(pieces) = s.geometry.iter().map(LinkGeom::from_seg).collect::<Option<Vec<_>>>() else { continue };
-        let pieces = solidcraft_kernel::projection::tidy_silhouette(pieces.into_iter().map(outline_piece).collect());
+        let Some(pieces) = silhouette_pieces(&s, size, plane, body.body.planar_edges_tolerance()) else { continue };
         let pieces: Vec<LinkGeom> = pieces.into_iter().map(link_of_piece).collect();
+        if whole {
+            sides.extend(pieces);
+            continue;
+        }
         let (Some(first), Some(last)) = (pieces.first().and_then(piece_ends), pieces.last().and_then(piece_ends)) else { continue };
         if closes(first[0]) && closes(last[1]) {
             sides.extend(pieces);
@@ -4671,7 +4836,7 @@ fn closed_by_silhouettes(body: &crate::ModelBody, plane: &Plane, face: usize, ge
     }
     let mut out: Vec<_> = geom.into_iter().map(outline_piece).collect();
     out.extend(sides.into_iter().map(outline_piece));
-    let out = solidcraft_kernel::projection::meet_at_shared_ends(out, tol);
+    let out = solidcraft_kernel::projection::meet_at_shared_ends(out, reach);
     solidcraft_kernel::projection::drop_coincident(out, (size * 1e-9).max(1e-7)).into_iter().map(link_of_piece).collect()
 }
 
@@ -6000,7 +6165,7 @@ mod exact_loop_tests {
     #[test]
     fn a_full_rational_circle_has_an_exact_signed_area() {
         let c = std::f64::consts::FRAC_1_SQRT_2;
-        let edge = solidcraft_kernel::api::record::brep::OrientedEdge {
+        let edge = solidcraft_kernel::api::body_values::UsePcurve {
             edge: 0,
             forward: true,
             pcurve: Curve2::RationalSpline {

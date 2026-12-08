@@ -404,6 +404,58 @@ fn empty_forms_draw_checking_and_worker_failure_status() {
 
 /// #23388: an entry's dialog leaves out the plugin's name, version and description, which say what
 /// the plugin does rather than this form; an entry whose schema has a description shows that.
+/// What the host's own checks find wrong is said at the field it is about, not in one line at
+/// the foot of the form: the required field Run waits for, until it is filled.
+/// An edit form whose required text was stored empty asks for it to be filled in, as a run form
+/// does, rather than calling the empty text out of range because of its `minLength`.
+#[test]
+fn an_edit_form_asks_for_an_empty_required_text() {
+    let mut h = box_and_pick_plugin();
+    let mut command = entry("label", "edit", json!([]));
+    command.input_schema = json!({"type":"object","required":["name"],"properties":{"name":{"type":"string","title":"Name","minLength":1}}});
+    h.app.plugin_menu.listed = vec![listed("labels", vec![command])];
+    open_form(&mut h.app, "labels", "label", &json!({"name":""})).unwrap();
+    checked_prefill(&h.app);
+    let errors = h.app.plugin_menu.dialog().unwrap().field_errors(&h.app);
+    assert_eq!(errors.get("name").map(String::as_str), Some(tr!("ui.plugin_dialog_missing", field = "Name").as_str()));
+}
+
+#[test]
+fn a_required_empty_field_says_so_at_the_field_until_it_is_filled() {
+    let mut h = crate::scenario::Harness::new();
+    let mut label = entry("label", "edit", json!([]));
+    label.input_schema = json!({
+        "type":"object",
+        "required":["name"],
+        "properties":{"name":{"type":"string","title":"Name"},"size":{"type":"number","title":"Size","default":3}}
+    });
+    h.app.plugin_menu.listed = vec![listed("labels", vec![label])];
+    h.app.plugin_menu.loaded = true;
+    open_entry(&mut h.app, 0, 0);
+    let mut dialog = h.app.plugin_menu.dialogs.pop().unwrap();
+    let missing = tr!("ui.plugin_dialog_missing", field = "Name");
+    let frame = |h: &mut crate::scenario::Harness, dialog: &mut EntryDialog| {
+        let mut output = None;
+        for _ in 0..2 {
+            output = Some(form_frame(&h.ctx, |ui| {
+                show_dialog(&mut h.app, ui.ctx(), dialog);
+            }));
+        }
+        output.unwrap()
+    };
+    let output = frame(&mut h, &mut dialog);
+    let y = |text: &str| crate::test_support::text_shapes(&output).filter(|t| t.galley.text().starts_with(text)).map(|t| t.pos.y).collect::<Vec<_>>();
+    let (message, name, size) = (y(&missing), y("Name"), y("Size"));
+    assert_eq!(message.len(), 1, "said once, at the field, not again at the foot: {message:?}");
+    assert!(name[0] < message[0] && message[0] < size[0], "between Name ({name:?}) and the next field ({size:?}): {message:?}");
+    assert_eq!(dialog.ready(&h.app), Err(missing.clone()), "Run stays off");
+
+    set_input(dialog.fields.as_mut().unwrap(), "name", Input::Text("Gear".into()));
+    let output = frame(&mut h, &mut dialog);
+    assert!(!crate::test_support::text_shapes(&output).any(|t| t.galley.text() == missing), "filled, it says nothing");
+    assert!(dialog.ready(&h.app).is_ok(), "Run is on");
+}
+
 #[test]
 fn entry_dialogs_show_the_entrys_purpose_not_the_plugins_about_line() {
     let mut h = crate::scenario::Harness::new();
