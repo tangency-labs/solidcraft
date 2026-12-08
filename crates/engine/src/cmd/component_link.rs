@@ -41,6 +41,7 @@ mod extract;
 #[path = "link_parameters.rs"]
 mod link_parameters;
 pub(super) use extract::extract as extract_component;
+pub(super) use extract::extract_for_split;
 pub(crate) use extract::unlinked;
 #[path = "component_link_tree.rs"]
 mod tree;
