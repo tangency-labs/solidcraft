@@ -1855,6 +1855,7 @@ impl crate::SolveApp {
         self.shell.browser = None;
         self.shell.history = None;
         self.shell.workspace_panels.clear();
+        crate::review_pins::register(self);
         self.publish_tab_accent(ui.ctx());
         crate::browser::publish_row_prefs(self, ui.ctx());
         let prepared = self.prepare_workspace_panels(ui, render_domain, true);
@@ -2000,7 +2001,9 @@ impl AppPanelRuntime {
                     column_index,
                     column_width: column.as_ref().map(|_| size.width),
                     weight: 1.0,
-                    preferred_extent,
+                    // A panel declared hidden claims its height when the plugin opens it; a remembered
+                    // extent here would block that claim.
+                    preferred_extent: preferred_extent.filter(|_| shown),
                     extent_priority: 0,
                 },
             });

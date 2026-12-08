@@ -1,7 +1,7 @@
 //! Real 3D drawing and triad input in a rotated second component occurrence.
 
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::geom::prelude::*;
 
 #[test]
@@ -83,7 +83,7 @@ fn sketch_tools_never_pick_another_sketchs_point() {
         );
         let (at, id) = crate::viewport::sketch_point_at(&h.app, &proj, pos).unwrap();
         assert!(id.is_none(), "sketch_3d={sketch_3d}: snapped to foreign point id {id:?}");
-        assert!(at.dist(solidcore_record::Vec2::new(10.0, 20.0)) < 0.5, "{at:?}");
+        assert!(at.dist(cad_values::Vec2::new(10.0, 20.0)) < 0.5, "{at:?}");
         if !sketch_3d {
             let before = h.app.session.world_state().unwrap().sketch(other).unwrap().sketch.clone();
             // A real 2D line click there creates nothing tied to the other sketch's point.
@@ -412,7 +412,7 @@ fn move_copy_triad_in_a_3d_sketch_lifts_and_moves_drawn_points() {
     h.step(&json!({"key":"Enter"})).unwrap();
     h.settle();
     let moved = h.app.session.model.state().sketch(sketch).unwrap().sketch.wires.iter().find(|w| w.id == wire.id).unwrap().fit[0];
-    assert!(moved.dist(solidcore_record::Vec3::new(15.0, 5.0, lift)) < 1e-6, "{moved:?}");
+    assert!(moved.dist(cad_values::Vec3::new(15.0, 5.0, lift)) < 1e-6, "{moved:?}");
 }
 
 /// In a flat sketch the triad moves things in the sketch plane: X and Y arrows, the XY square,
@@ -729,7 +729,7 @@ fn flat_move(units: &str) -> crate::scenario::Harness {
     h
 }
 
-fn move_triad_centre(h: &crate::scenario::Harness) -> solidcore_record::Vec3 {
+fn move_triad_centre(h: &crate::scenario::Harness) -> cad_values::Vec3 {
     let d = h.app.dialog.as_ref().unwrap();
     let pivot = crate::canvas::anchor(&h.app, d).unwrap().0;
     crate::canvas::sketch_move_triad(&h.app, d, pivot).unwrap().center
@@ -900,6 +900,68 @@ fn a_3d_control_point_drags_parallel_to_the_sketch_plane_in_one_undo_step() {
     assert_eq!(h.app.session.undo.len(), history + 1, "the drag is one undo step");
     h.app.run("edit.undo", json!({})).unwrap();
     assert!(wire(&h).fit[1].dist(Vec3::new(20.0, 10.0, 10.0)) < 1e-9);
+}
+
+/// #27651: seen along the sketch plane, a drawn 3D point drags in the plane of the view. From the
+/// front and from the right the XY sketch plane is edge-on: the end of a 3D line follows the pointer
+/// up and down (it used not to move at all). From the top it drags parallel to the sketch plane, as
+/// before, and keeps its height. Every target is inside the framed model, so the pointer stays on
+/// the view.
+#[test]
+fn a_3d_line_end_follows_the_pointer_when_the_sketch_plane_is_seen_edge_on() {
+    let (mut h, sketch) = box_and_3d_sketch("LineEndDrag");
+    h.app.run("sketch.line3d", json!({"points": [[0, 0, 0], [30, 0, 20]]})).unwrap();
+    let end = |h: &crate::scenario::Harness| h.app.session.model.state().sketch(sketch).unwrap().sketch.wires[0].fit[1];
+    let mut at = [30.0, 0.0, 20.0];
+    for (view, to) in [("front", [24.0, 0.0, 14.0]), ("right", [24.0, 6.0, 10.0]), ("top", [27.0, 8.0, 10.0])] {
+        h.call("ui.view", json!({"view": view}));
+        h.call("ui.view", json!({"view":"fit"}));
+        h.frames(3);
+        h.app.status = None;
+        let before = h.at(&json!({"world": at})).unwrap();
+        let after = h.at(&json!({"world": to})).unwrap();
+        let history = h.app.session.undo.len();
+        h.call("ui.drag", json!({"x0":before[0],"y0":before[1],"x1":after[0],"y1":after[1],"steps":8}));
+        assert!(end(&h).dist(Vec3::new(to[0], to[1], to[2])) < 1e-5, "{view}: {:?}", end(&h));
+        assert_eq!(h.app.session.undo.len(), history + 1, "{view}: the drag is one undo step");
+        at = to;
+    }
+    let start = h.app.session.model.state().sketch(sketch).unwrap().sketch.wires[0].fit[0];
+    assert!(start.dist(Vec3::ZERO) < 1e-9, "{start:?}");
+}
+
+/// #27651: where the drag of a drawn 3D point changes from the sketch plane to the plane of the
+/// view. The view looks along +Y, raised by `pitch` above the XY sketch plane, so the sine of the
+/// pitch is what `EDGE_ON` (0.25) is compared with.
+#[test]
+fn a_3d_line_end_keeps_its_height_until_the_view_is_nearly_edge_on() {
+    let (mut h, sketch) = box_and_3d_sketch("LineEndTilt");
+    h.app.run("sketch.line3d", json!({"points": [[0, 0, 0], [30, 0, 20]]})).unwrap();
+    let end = |h: &crate::scenario::Harness| h.app.session.model.state().sketch(sketch).unwrap().sketch.wires[0].fit[1];
+    let drag = |h: &mut crate::scenario::Harness, pitch: f64, from: [f64; 3], to: [f64; 3]| {
+        h.call("ui.camera", json!({"yaw": 0.0, "pitch": pitch}));
+        h.call("ui.view", json!({"view":"fit"}));
+        h.frames(3);
+        h.app.status = None;
+        let before = h.at(&json!({"world": from})).unwrap();
+        let after = h.at(&json!({"world": to})).unwrap();
+        h.call("ui.drag", json!({"x0":before[0],"y0":before[1],"x1":after[0],"y1":after[1],"steps":8}));
+    };
+    // Just above the limit (sin 0.27 = 0.267): parallel to the sketch plane, the height stays 20.
+    // The pointer goes straight into the depth of the plane, the direction the point moves
+    // farthest in: 6 mm for 6 sin(0.27) = 1.6 mm of pointer travel, under four times as far.
+    let steep = 0.27_f64;
+    drag(&mut h, steep, [30.0, 0.0, 20.0], [30.0, 6.0, 20.0]);
+    let kept = end(&h);
+    assert!(kept.dist(Vec3::new(30.0, 6.0, 20.0)) < 1e-5, "{kept:?}");
+    assert!(kept.dist(Vec3::new(30.0, 0.0, 20.0)) <= 4.0 * 6.0 * steep.sin(), "{kept:?}");
+    // Just below it (sin 0.24 = 0.238): the plane of the view. The view direction is
+    // (0, cos pitch, -sin pitch), so a move of dz in Z with dy = dz tan(pitch) in Y lies in it.
+    let flat = 0.24_f64;
+    let to = [26.0, 6.0 - 6.0 * flat.tan(), 14.0];
+    drag(&mut h, flat, [30.0, 6.0, 20.0], to);
+    let free = end(&h);
+    assert!(free.dist(Vec3::new(to[0], to[1], to[2])) < 1e-5, "{free:?}");
 }
 
 /// #22910: a click repeated on the point just taken adds nothing, so the curve is still drawn.

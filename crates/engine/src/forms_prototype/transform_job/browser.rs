@@ -1,13 +1,11 @@
 //! Bounded materialized Form target results for the browser compute worker.
 //! The page retains the command stamp and history; only the worker evaluates geometry.
 use super::*;
-use crate::geom::{
-    Mesh, MeshBufferLimits, MeshIndex, MeshIndexWire,
-    subdivision::{Cage, SurfacePreview, hierarchy::MAX_DEPTH},
-};
+use crate::geom::{Mesh, MeshBufferLimits, MeshIndex, MeshIndexWire};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_feature_forms::{Cage, SurfacePreview, hierarchy::MAX_DEPTH};
+use solidcraft_kernel::api::Vec3;
 use std::io::Write;
 
 const VERSION: u32 = 1;
@@ -136,7 +134,7 @@ fn bounded_cage(cage: &Cage) -> bool {
         && cage.vertex_creases.iter().all(|point| point.vertex < cage.points.len() && point.sharpness.is_finite())
 }
 fn bounded_definition(definition: &doc::forms::Definition, levels: usize) -> bool {
-    levels <= crate::geom::subdivision::MAX_LEVELS
+    levels <= solidcraft_feature_forms::MAX_LEVELS
         && bounded_cage(&definition.cage)
         && definition.parameters.path.len() <= MAX_POINTS
         && definition.hierarchy.as_ref().is_none_or(|h| {

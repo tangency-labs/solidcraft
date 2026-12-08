@@ -58,6 +58,7 @@
 //! | [`Refusal`]                  | `DevelopError` (typed: no strings)   |
 //! | [`tear_slit`]                | `crates/doc`'s `tear_slits`          |
 //! | [`inside_corner_slit`]       | `crates/doc`'s `slit_inside_corners` |
+//! | [`inside_corner_depth`]      | `crates/doc`'s `sheet_eval`          |
 //! | [`stretch_through`]          | `crates/doc`'s `slit_edge`           |
 //! | [`opening_corner_slit`]      | `crates/doc`'s `cut_opening_corners` |
 //! | [`opening_corner_apart`]     | `crates/doc`'s `cut_opening_corners` |
@@ -103,7 +104,7 @@ pub use corner_tail::{
     CornerTailParent, CornerTailWithHistory, retarget_corner_tail, retarget_corner_tail_with_history, set_back_past, set_back_past_with_history,
 };
 
-pub use fold::{Bent, Fold, fold};
+pub use fold::{Bent, Fold, fold, round_axis, same_axis};
 pub use holes::{Circle, note_beside, same_circle};
 pub use layout::{crossings, curve_through, develop};
 pub use meet::{overlap_across, rip_gap_limit, shared_edge_ways, zone_middle, zones_cross};
@@ -112,8 +113,8 @@ pub use refusal::{CornerTailRefusal, JointRefusal, PanelRefusal, Refusal, RuleRe
 pub use solidcraft_math::{Rigid2, Rigid3};
 
 pub use slit::{
-    ApartCorner, inside_corner_slit, opening_corner_apart, opening_corner_slit, slit_side_across, stretch_through, tear_slit, wall_beyond_slit,
-    wall_to_corner,
+    ApartCorner, inside_corner_depth, inside_corner_slit, opening_corner_apart, opening_corner_slit, slit_side_across, stretch_through, tear_slit,
+    wall_beyond_slit, wall_to_corner,
 };
 
 /// The most panels one development takes: a work limit, never a truncation.

@@ -9,9 +9,9 @@
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 
+use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::brep::Curve;
-use solidcore_record::{Plane, Vec3};
+use solidcraft_kernel::api::record::brep::Curve;
 use solidcraft_kernel::datum::DatumRefusal;
 use solidcraft_kernel::{self as kernel, FaceSurface};
 
@@ -794,7 +794,7 @@ fn face_edge_middles(st: &ModelState, of: &GeoRef) -> Option<Vec<Vec3>> {
         }
         let mid = kernel::edge_path(&b.body, e).ok().and_then(|segs| kernel::along_path(&segs, 0.5).ok().map(|(p, _)| p)).or_else(|| {
             let ed = edge?;
-            let c = solidcraft_geom::brep::eval::CurveEval::new(ed.parameters()).ok()?;
+            let c = solidcraft_kernel::services::brep::eval::CurveEval::new(ed.parameters()).ok()?;
             let [t0, t1] = ed.interval;
             c.point((t0 + t1) * 0.5)
         });
@@ -1120,7 +1120,7 @@ pub fn sketch_line_plane(st: &ModelState, line: &GeoRef) -> Result<GeoRef> {
     let GeoRef::SketchCurve { sketch, curve } = line else { return Err(bad("pick a sketch line")) };
     let ss = st.sketch(*sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
     if ss.sketch.wires.iter().any(|w| w.id == *curve) {
-        return Err(bad("a 3D sketch line has no sketch plane: pick a plane as well"));
+        return Err(bad("a 3D sketch line has no sketch plane: pick a line of a 2D sketch"));
     }
     Ok(GeoRef::SketchPlane { sketch: *sketch })
 }
@@ -1348,7 +1348,7 @@ fn resolve_path<'a>(ctx: &Ctx<'a>, g: &GeoRef, chain: bool) -> Result<PathRun<'a
                 let mut pieces = Vec::with_capacity(order.len());
                 for (edge, reversed) in order {
                     let e = record.edges.get(edge).ok_or_else(|| bad("an edge of the chain is gone"))?;
-                    let length = kernel::route::curves::arc_length(e.parameters(), Some(e.interval))
+                    let length = kernel::curves::arc_length(e.parameters(), Some(e.interval))
                         .ok()
                         .filter(|l| l.is_finite() && *l >= 0.0)
                         .ok_or_else(|| bad("an edge of the chain has no length"))?;
@@ -1749,20 +1749,15 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             }
             // Parallel planes parallel to a world plane give a midplane in that world plane's frame: its origin on the world axis
             // and not at the point the planes were picked, and its axes the world's. A sketch on it then keeps its world place (#18260).
-            let na = pa.normal();
-            let frame = if na.z.abs() > 1.0 - 1e-6 {
-                Some(Plane::XY)
-            } else if na.x.abs() > 1.0 - 1e-6 {
-                Some(Plane::YZ)
-            } else if na.y.abs() > 1.0 - 1e-6 {
-                Some(Plane::XZ)
-            } else {
-                None
-            };
-            Ok(match frame {
-                Some(frame) => frame.offset(m.origin.dot(frame.normal())),
-                None => m,
-            })
+            // Use the kernel's own parallelism check (`planes_meet`, linear in sin(angle)) rather than a cosine threshold,
+            // which snapped planes tilted by up to ~0.0014 rad (~0.08 deg) onto a world axis (#27437).
+            let frame = [Plane::XY, Plane::YZ, Plane::XZ]
+                .into_iter()
+                .find(|world| matches!(kernel::datum::planes_meet(&m, world), Err(kernel::KernelError::Datum(DatumRefusal::ParallelPlanes))));
+            match frame {
+                Some(frame) => Ok(kernel::datum::plane_through_point(&frame, m.origin)?),
+                None => Ok(m),
+            }
         }
         PlaneRef::TwoEdges { a, b } => kernel::datum::plane_through_lines(line(ctx, a)?, line(ctx, b)?).map_err(|e| worded(Asked::PlaneTwoEdges, e)),
         PlaneRef::AxisPoint { axis, point: at } => {
@@ -1891,7 +1886,7 @@ impl GeoRef {
                 for b in bodies(st) {
                     let tol = (b.body.size() * 1e-3).max(1e-3);
                     let rec = b.body.record();
-                    let ends_here = |e: &solidcore_record::brep::Edge| {
+                    let ends_here = |e: &solidcraft_kernel::api::record::brep::Edge| {
                         [e.vertices[0], e.vertices[1]]
                             .into_iter()
                             .filter_map(|v| rec.vertices.get(v as usize).map(|pt| Vec3::new(pt.point[0], pt.point[1], pt.point[2])))

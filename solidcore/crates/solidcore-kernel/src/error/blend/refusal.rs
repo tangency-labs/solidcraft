@@ -143,10 +143,12 @@ pub enum SetbackTooShortWhy {
     /// at the least scale of it, on a grid of thousandths, at which the fill is certified
     /// convex; with its ease it lies within the corner's rooms.
     ConvexFill,
-    /// It stops short of where the rails of the rounds beside one of the corner's edges cross
-    /// the edge ([`crate::blend::blend_setback::distances`]). `least` is the farthest they
-    /// cross it from the vertex. A setback of `least` passes this test only: the corner's
-    /// later tests may still refuse it.
+    /// It does not reach past where the rails of the rounds beside one of the corner's edges
+    /// cross the edge ([`crate::blend::blend_setback::distances`]; between planar faces one
+    /// at the crossing, to a millionth of it, is refused too: the rails would cross at their
+    /// ends). `least` is the farthest they cross it from the vertex, which a setback must be
+    /// more than. One just past it ([`crate::blend::blend_setback::past_crossing`]) passes
+    /// this test only: the corner's later tests may still refuse it.
     RailsCross,
 }
 

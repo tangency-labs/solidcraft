@@ -1045,6 +1045,50 @@ pub(crate) fn tick_feature_checks(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
+/// How long the window must go without input before a design that opened as another build's
+/// saved model is rebuilt beside it, and before the rebuild is taken (seconds).
+const OPEN_REBUILD_IDLE: f32 = 1.5;
+
+/// A design that opened as another build's saved model is the user's at once, while this build
+/// rebuilds it beside the window ([`solidcraft_engine::Session::settle_recheck`]): started once
+/// the window has been idle a moment (no input, no file being read or saved), so it never
+/// competes with what the user does first, and taken on an idle frame too. The running rebuild
+/// asks for no frames: it wakes the window once when it ends, and a body that came out
+/// differently is said on the status line with the feature that made it.
+pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
+    // Idle: no input of any kind (keys too, not only the pointer) and no file being read or
+    // written, for OPEN_REBUILD_IDLE since the last of them.
+    let (now, active) =
+        ctx.input(|i| (i.time, !i.events.is_empty() || i.pointer.any_down() || i.pointer.time_since_last_movement() < OPEN_REBUILD_IDLE));
+    let busy = active || app.file_load.busy() || app.saving.is_some();
+    let last = egui::Id::unique("sc_open_rebuild_last_activity");
+    if busy {
+        ctx.data_mut(|d| d.insert_temp(last, now));
+    }
+    // Stamped while nothing rebuilds too: the frame a file finished loading in is not idle.
+    if !app.session.rechecking() {
+        return;
+    }
+    let since = now - ctx.data(|d| d.get_temp::<f64>(last)).unwrap_or(f64::NEG_INFINITY);
+    if busy || since < f64::from(OPEN_REBUILD_IDLE) {
+        // Looked at again once the window could be idle.
+        ctx.request_repaint_after(std::time::Duration::from_secs_f32(OPEN_REBUILD_IDLE));
+        return;
+    }
+    app.session.begin_recheck();
+    let wake = ctx.clone();
+    app.session.on_recheck_end(std::sync::Arc::new(move || wake.request_repaint()));
+    let said = app.session.settle_recheck(false);
+    if !said.is_empty() {
+        app.set_status(said.join(" "), false);
+    }
+    if app.session.recheck_waiting() {
+        // A design edited while it rebuilt is rebuilt again from a later idle frame, which nothing
+        // else asks for.
+        ctx.request_repaint_after(std::time::Duration::from_secs_f32(OPEN_REBUILD_IDLE));
+    }
+}
+
 /// SMLib's check of an import's parts runs on after the design shows (#17697). When it ends,
 /// what it found joins the import's result, so its History chip warns, and a part to repair is
 /// said on the status line, once per import, in history order.
@@ -2256,7 +2300,7 @@ mod tests {
 
     #[test]
     fn construction_history_matches_the_tool_that_created_it() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_engine::doc::{
             FeatureKind, PlaneRef,
             construct::{AxisDef, GeoRef, PointDef},
@@ -3454,9 +3498,9 @@ mod tests {
             let names = solidcraft_engine::doc::naming::face_names(body);
             let index = names.iter().position(|name| solidcraft_engine::doc::persistent_name::made_by(name) == Some(hole)).unwrap();
             let plate = body.name.clone();
-            h.app.viewport.hover = Some(crate::viewport::Hit::Face { body: plate.clone(), index, point: solidcore_record::Vec3::ZERO });
+            h.app.viewport.hover = Some(crate::viewport::Hit::Face { body: plate.clone(), index, point: cad_values::Vec3::ZERO });
             assert_eq!(crate::timeline::hovered_feature(&h.app), Some(hole), "left={left}: hovering the hole's face finds the hole");
-            h.app.viewport.hover = Some(crate::viewport::Hit::Vertex { body: plate.clone(), point: solidcore_record::Vec3::ZERO });
+            h.app.viewport.hover = Some(crate::viewport::Hit::Vertex { body: plate.clone(), point: cad_values::Vec3::ZERO });
             assert_eq!(crate::timeline::hovered_feature(&h.app), Some(block), "left={left}: a vertex finds the feature that made its body");
             h.app.viewport.hover = None;
 
@@ -3486,7 +3530,7 @@ mod tests {
         let mut app = crate::SolveApp::new(solidcraft_engine::Session::new(doc), crate::Services::default());
         let world = crate::open_meshing::session_world(&app.session);
         let body = world.bodies.first().unwrap().name.clone();
-        let point = solidcore_record::Vec3::new(0.25, 0.25, 0.0);
+        let point = cad_values::Vec3::new(0.25, 0.25, 0.0);
         app.viewport.hover = Some(crate::viewport::Hit::Face { body: body.clone(), index: 0, point });
         assert_eq!(super::hovered_feature(&app), Some(imported));
         app.session.selection = vec![solidcraft_engine::Sel::Face { body, index: 0, point }];
