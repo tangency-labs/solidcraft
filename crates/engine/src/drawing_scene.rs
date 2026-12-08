@@ -2890,8 +2890,11 @@ fn assemble<D: Borrow<Drawn>>(
                     }
                 }
                 Err(LeftOut::TooManyRecords) => {
+                    // The counts show that the sheet is full, not that this view alone is too big.
                     status = Status::Failed(format!(
-                        "with its lines the sheet is more than a paper scene's {MAX_RECORDS} records: put it on another sheet, or choose a smaller scale"
+                        "its lines need {} records and the sheet already holds {} of a paper scene's {MAX_RECORDS}: put it on another sheet, or choose a smaller scale",
+                        group.records(),
+                        assembly.records
                     ));
                 }
                 // Named by the line it refuses, rather than a guess that another scale mends it.

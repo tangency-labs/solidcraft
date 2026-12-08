@@ -203,6 +203,18 @@ pub(crate) fn key(
     kernel_inputs: bool,
     write: impl FnOnce(&mut Digest) -> Option<()>,
 ) -> Option<ContentId> {
+    key_digest(k, proof, kernel_inputs, write).map(|d| d.finish())
+}
+
+/// [`key`]'s digest before it is finished, for a proof with several answers over the same
+/// content (each part of it): the caller writes what tells the parts apart and finishes each,
+/// so the content is digested once.
+pub(crate) fn key_digest(
+    k: &Kernel,
+    proof: Proof,
+    kernel_inputs: bool,
+    write: impl FnOnce(&mut Digest) -> Option<()>,
+) -> Option<Digest> {
     if !k.memoize_curve_caches {
         return None;
     }
@@ -217,7 +229,7 @@ pub(crate) fn key(
         }
     }
     write(&mut d)?;
-    Some(d.finish())
+    Some(d)
 }
 
 /// The key of `proof` on the debug text of `record` (which writes every double so that it reads

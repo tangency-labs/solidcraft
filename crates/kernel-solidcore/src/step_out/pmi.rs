@@ -18,6 +18,11 @@
 //!   between two, each with its nominal value in a `SHAPE_DIMENSION_REPRESENTATION` and its
 //!   deviations as a `PLUS_MINUS_TOLERANCE` of lower and upper limits, or its ISO 286 class as a
 //!   `PLUS_MINUS_TOLERANCE` of a `LIMITS_AND_FITS`;
+//! - an angle between two features is an `ANGULAR_LOCATION` with its value and limits as
+//!   plane angles in the export's angle unit, `.SMALL.` for an angle under 180°, `.LARGE.` for a
+//!   reflex one and `.EQUAL.` for a straight one;
+//! - a size whose feature is also a datum feature is one `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE`,
+//!   with its `DATUM` as a datum feature has;
 //! - a basic (theoretical) or reference (auxiliary) dimension has a `DESCRIPTIVE_REPRESENTATION_ITEM`
 //!   named `dimensional note` with that word in its value's representation.
 
@@ -44,11 +49,19 @@ pub struct PmiEdge {
     pub edge: usize,
 }
 
-/// A face or an edge of a datum feature, a toleranced feature or a dimensioned feature.
+/// A vertex the export wrote: input body index and the body's record vertex index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PmiVertex {
+    pub body: usize,
+    pub vertex: usize,
+}
+
+/// A face, an edge or a vertex of a datum feature, a toleranced feature or a dimensioned feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PmiItem {
     Face(PmiFace),
     Edge(PmiEdge),
+    Vertex(PmiVertex),
 }
 
 /// A material modifier, on a tolerance zone or a datum reference.
@@ -203,6 +216,9 @@ pub enum PmiMeasured {
     Size { size: PmiSize, items: Vec<PmiItem> },
     /// A linear distance between two features (`DIMENSIONAL_LOCATION`, `linear distance`).
     Distance { from: Vec<PmiItem>, to: Vec<PmiItem> },
+    /// An angle between two features (`ANGULAR_LOCATION`): the dimension's value and deviations
+    /// are radians.
+    Angle { from: Vec<PmiItem>, to: Vec<PmiItem> },
 }
 
 /// What kind of dimension it is, beside its plain toleranced value.
@@ -236,15 +252,18 @@ pub struct PmiFit {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PmiDimension {
     pub measured: PmiMeasured,
-    /// The nominal value, mm.
-    pub value_mm: f64,
-    /// The deviations from the nominal, mm, upper first (`+0.1 / -0.05` is `[0.1, -0.05]`);
+    /// The nominal value: mm, or radians for an angle (more than π for a reflex angle).
+    pub value: f64,
+    /// The deviations from the nominal, in the value's unit, upper first (`+0.1 / -0.05` is `[0.1, -0.05]`);
     /// none for a dimension the general tolerance covers.
     pub deviations: Option<[f64; 2]>,
     /// Basic or reference; none for a plain dimension.
     pub qualifier: Option<PmiQualifier>,
     /// Its ISO 286 class, for a dimension toleranced by one in place of deviations.
     pub fit: Option<PmiFit>,
+    /// The letters of the datum a size's feature also establishes: the size is then written as
+    /// one `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` with its `DATUM`, and frames may name the letters.
+    pub datum: Option<String>,
 }
 
 /// The semantic PMI to write with an export.
@@ -288,11 +307,12 @@ fn refs(ids: &[u64]) -> String {
     format!("({})", ids.iter().map(|id| r(*id)).collect::<Vec<_>>().join(","))
 }
 
-/// What the PMI points at in the export: the part's shape, its length unit, the representation
-/// each face is an item of and each representation's context.
+/// What the PMI points at in the export: the part's shape, its length and angle units, the
+/// representation each face is an item of and each representation's context.
 struct Anchors {
     pds: u64,
     mm: u64,
+    angle: Option<u64>,
     rep_of_face: BTreeMap<u64, u64>,
     context_of_rep: BTreeMap<u64, u64>,
 }
@@ -300,6 +320,7 @@ struct Anchors {
 fn anchors(ex: &Exchange) -> Result<Anchors> {
     let mut pds = Vec::new();
     let mut mm = None;
+    let mut angle = None;
     for (id, e) in &ex.entities {
         if e.name() == "PRODUCT_DEFINITION_SHAPE"
             && let Some(def) = e.params().get(2).and_then(Param::as_ref_id)
@@ -309,6 +330,9 @@ fn anchors(ex: &Exchange) -> Result<Anchors> {
         }
         if mm.is_none() && e.has("LENGTH_UNIT") && e.has("SI_UNIT") {
             mm = Some(*id);
+        }
+        if angle.is_none() && e.has("PLANE_ANGLE_UNIT") {
+            angle = Some(*id);
         }
     }
     let [pds] = pds.as_slice() else {
@@ -349,7 +373,7 @@ fn anchors(ex: &Exchange) -> Result<Anchors> {
             }
         }
     }
-    Ok(Anchors { pds: *pds, mm, rep_of_face, context_of_rep })
+    Ok(Anchors { pds: *pds, mm, angle, rep_of_face, context_of_rep })
 }
 
 fn collect_refs(params: &[Param], out: &mut Vec<u64>) {
@@ -363,12 +387,19 @@ fn collect_refs(params: &[Param], out: &mut Vec<u64>) {
 }
 
 /// The STEP text of a single-part export of `records` with `pmi` written into its DATA section
-/// (the text as it is when `pmi` is empty). `face_ids` and `edge_ids` are the export's own
-/// (`StepExport::face_ids`, `StepExport::edge_ids`). Refused, with nothing written, when a record names a face or edge the
+/// (the text as it is when `pmi` is empty). `face_ids`, `edge_ids` and `vertex_ids` are the
+/// export's own (`StepExport::face_ids`, `StepExport::edge_ids`, `StepExport::vertex_ids`). Refused, with nothing written, when a record names a face or edge the
 /// export did not write, a datum letter no datum of `pmi` has, a value that is not a positive
-/// length, deviations whose upper is below their lower, or a datum system its tolerance kind
+/// length or an angle between 0 and 360°, deviations whose upper is below their lower, or a datum system its tolerance kind
 /// cannot carry.
-pub fn write_pmi(text: &str, records: &[&Brep], face_ids: &[Vec<u64>], edge_ids: &[Vec<u64>], pmi: &StepPmi) -> Result<String> {
+pub fn write_pmi(
+    text: &str,
+    records: &[&Brep],
+    face_ids: &[Vec<u64>],
+    edge_ids: &[Vec<u64>],
+    vertex_ids: &[Vec<u64>],
+    pmi: &StepPmi,
+) -> Result<String> {
     if pmi.is_empty() {
         return Ok(text.to_owned());
     }
@@ -400,13 +431,29 @@ pub fn write_pmi(text: &str, records: &[&Brep], face_ids: &[Vec<u64>], edge_ids:
             (id, Some(rep)) => Ok((id, rep)),
         }
     };
+    // A vertex too, through the edges ending at it.
+    let vertex_of = |v: &PmiVertex| -> Result<(u64, u64)> {
+        let id = vertex_ids.get(v.body).and_then(|b| b.get(v.vertex)).copied().unwrap_or(0);
+        let rep = records.get(v.body).and_then(|b| {
+            b.edges
+                .iter()
+                .filter(|e| e.vertices.contains(&(v.vertex as u32)))
+                .flat_map(|e| &e.uses)
+                .find_map(|u| face_ids.get(v.body)?.get(u.face as usize).and_then(|f| at.rep_of_face.get(f)).copied())
+        });
+        match (id, rep) {
+            (0, _) | (_, None) => Err(invalid(format!("vertex {} of body {} was not written", v.vertex, v.body))),
+            (id, Some(rep)) => Ok((id, rep)),
+        }
+    };
     let item_of = |item: &PmiItem| match item {
         PmiItem::Face(f) => face_of(f),
         PmiItem::Edge(e) => edge_of(e),
+        PmiItem::Vertex(v) => vertex_of(v),
     };
-    // One usage per face or edge; the representation of the last one.
+    // One usage per face, edge or vertex; the representation of the last one.
     let usages = |out: &mut Lines, aspect: u64, items: &[PmiItem]| -> Result<u64> {
-        let mut last = Err(invalid("a datum feature, toleranced feature or dimensioned feature needs at least one face or edge"));
+        let mut last = Err(invalid("a datum feature, toleranced feature or dimensioned feature needs at least one face, edge or vertex"));
         for item in items {
             let (id, rep) = item_of(item)?;
             out.add(&format!("GEOMETRIC_ITEM_SPECIFIC_USAGE('','',{},{},{})", r(aspect), r(rep), r(id)));
@@ -420,14 +467,21 @@ pub fn write_pmi(text: &str, records: &[&Brep], face_ids: &[Vec<u64>], edge_ids:
         }
         Ok(format!("LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({}),{})", real(v), r(at.mm)))
     };
-    // A length as a representation item named `name` (a dimension's value or one of its limits).
-    let length_item = |v: f64, name: &str| {
-        format!(
+    // A length, or with `angle` a plane angle, as a representation item named `name` (a
+    // dimension's value or one of its limits). Records in alphabetical order.
+    let measure_item = |v: f64, angle: Option<u64>, name: &str| match angle {
+        None => format!(
             "(LENGTH_MEASURE_WITH_UNIT()MEASURE_REPRESENTATION_ITEM()MEASURE_WITH_UNIT(LENGTH_MEASURE({}),{})REPRESENTATION_ITEM({}))",
             real(v),
             r(at.mm),
             string(name)
-        )
+        ),
+        Some(unit) => format!(
+            "(MEASURE_REPRESENTATION_ITEM()MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE({}),{})PLANE_ANGLE_MEASURE_WITH_UNIT()REPRESENTATION_ITEM({}))",
+            real(v),
+            r(unit),
+            string(name)
+        ),
     };
 
     let mut datums: BTreeMap<&str, u64> = BTreeMap::new();
@@ -440,6 +494,103 @@ pub fn write_pmi(text: &str, records: &[&Brep], face_ids: &[Vec<u64>], edge_ids:
         let datum = out.add(&format!("DATUM({},'',{},.F.,{})", string(&d.label), r(pds), string(&d.label)));
         out.add(&format!("SHAPE_ASPECT_RELATIONSHIP('','',{},{})", r(feature), r(datum)));
         datums.insert(&d.label, datum);
+    }
+
+    // Dimensions before tolerances: a sized feature may establish a datum a frame names.
+    for d in &pmi.dimensions {
+        let aspect = |out: &mut Lines, items: &[PmiItem]| -> Result<(u64, u64)> {
+            let aspect = out.add(&format!("SHAPE_ASPECT('','',{},.T.)", r(pds)));
+            Ok((aspect, usages(out, aspect, items)?))
+        };
+        let (dimension, rep) = match &d.measured {
+            PmiMeasured::Size { size, items } => match &d.datum {
+                None => {
+                    let (aspect, rep) = aspect(&mut out, items)?;
+                    (out.add(&format!("DIMENSIONAL_SIZE({},{})", r(aspect), string(size.name()))), rep)
+                }
+                // One entity is both the datum feature and the size; its `applies_to` is derived
+                // (itself).
+                Some(label) => {
+                    if label.is_empty() || datums.contains_key(label.as_str()) {
+                        return Err(invalid(format!("datum `{label}` is empty or repeated")));
+                    }
+                    let feature =
+                        out.add(&format!("DIMENSIONAL_SIZE_WITH_DATUM_FEATURE({},'',{},.T.,*,{})", string(label), r(pds), string(size.name())));
+                    let rep = usages(&mut out, feature, items)?;
+                    let datum = out.add(&format!("DATUM({},'',{},.F.,{})", string(label), r(pds), string(label)));
+                    out.add(&format!("SHAPE_ASPECT_RELATIONSHIP('','',{},{})", r(feature), r(datum)));
+                    datums.insert(label, datum);
+                    (feature, rep)
+                }
+            },
+            PmiMeasured::Distance { .. } | PmiMeasured::Angle { .. } if d.datum.is_some() => {
+                return Err(invalid("only a size's feature can establish a datum"));
+            }
+            PmiMeasured::Distance { from, to } => {
+                let (from, rep) = aspect(&mut out, from)?;
+                let (to, _) = aspect(&mut out, to)?;
+                (out.add(&format!("DIMENSIONAL_LOCATION('linear distance','',{},{})", r(from), r(to))), rep)
+            }
+            PmiMeasured::Angle { from, to } => {
+                let v = d.value;
+                if !(v.is_finite() && v > 0.0 && v < std::f64::consts::TAU) {
+                    return Err(invalid(format!("{v} rad is not an angle between 0 and 360°")));
+                }
+                let selection = match v.total_cmp(&std::f64::consts::PI) {
+                    std::cmp::Ordering::Less => "SMALL",
+                    std::cmp::Ordering::Equal => "EQUAL",
+                    std::cmp::Ordering::Greater => "LARGE",
+                };
+                let (from, rep) = aspect(&mut out, from)?;
+                let (to, _) = aspect(&mut out, to)?;
+                (out.add(&format!("ANGULAR_LOCATION('angular location','',{},{},.{selection}.)", r(from), r(to))), rep)
+            }
+        };
+        let angle = match d.measured {
+            PmiMeasured::Angle { .. } => Some(at.angle.ok_or_else(|| invalid("the export has no plane angle unit"))?),
+            _ => {
+                length(d.value)?;
+                None
+            }
+        };
+        let context = at.context_of_rep.get(&rep).copied().ok_or_else(|| invalid("the representation of a dimensioned feature has no context"))?;
+        let has_tolerance = d.deviations.is_some() || d.fit.is_some();
+        if d.qualifier == Some(PmiQualifier::Theoretical) && has_tolerance {
+            return Err(invalid("a theoretical (basic) dimension has no tolerance"));
+        }
+        if d.deviations.is_some() && d.fit.is_some() {
+            return Err(invalid("a dimension has deviations or a fit, not both"));
+        }
+        if angle.is_some() && d.fit.is_some() {
+            return Err(invalid("an ISO 286 class is for a length, not an angle"));
+        }
+        let mut items = vec![out.add(&measure_item(d.value, angle, "nominal value"))];
+        if let Some(q) = d.qualifier {
+            items.push(out.add(&format!("DESCRIPTIVE_REPRESENTATION_ITEM('dimensional note',{})", string(q.word()))));
+        }
+        let shape = out.add(&format!("SHAPE_DIMENSION_REPRESENTATION('',{},{})", refs(&items), r(context)));
+        out.add(&format!("DIMENSIONAL_CHARACTERISTIC_REPRESENTATION({},{})", r(dimension), r(shape)));
+        if let Some([upper, lower]) = d.deviations {
+            if !(upper.is_finite() && lower.is_finite() && upper >= lower) {
+                return Err(invalid(format!("deviations +{upper} / {lower} are not an upper and a lower deviation")));
+            }
+            let lower = out.add(&measure_item(lower, angle, "lower limit"));
+            let upper = out.add(&measure_item(upper, angle, "upper limit"));
+            let range = out.add(&format!("TOLERANCE_VALUE({},{})", r(lower), r(upper)));
+            out.add(&format!("PLUS_MINUS_TOLERANCE({},{})", r(range), r(dimension)));
+        }
+        if let Some(fit) = &d.fit {
+            let letters = !fit.deviation.is_empty() && fit.deviation.len() <= 2 && fit.deviation.chars().all(|c| c.is_ascii_alphabetic());
+            let one_case = fit.deviation == fit.deviation.to_ascii_uppercase() || fit.deviation == fit.deviation.to_ascii_lowercase();
+            // ISO 286-1 grades: IT01, IT0 and IT1 to IT18.
+            let grade = fit.grade == "01" || fit.grade.parse::<u8>().is_ok_and(|g| g <= 18 && fit.grade == g.to_string());
+            if !(letters && one_case && grade) {
+                return Err(invalid(format!("`{}{}` is not an ISO 286 tolerance class", fit.deviation, fit.grade)));
+            }
+            let zone = if fit.deviation == fit.deviation.to_ascii_uppercase() { "hole" } else { "shaft" };
+            let class = out.add(&format!("LIMITS_AND_FITS({},'{zone}',{},'')", string(&fit.deviation), string(&fit.grade)));
+            out.add(&format!("PLUS_MINUS_TOLERANCE({},{})", r(class), r(dimension)));
+        }
     }
 
     for t in &pmi.tolerances {
@@ -496,59 +647,6 @@ pub fn write_pmi(text: &str, records: &[&Brep], face_ids: &[Vec<u64>], edge_ids:
         if let Some(form) = form {
             let form = out.add(&format!("TOLERANCE_ZONE_FORM({})", string(form)));
             out.add(&format!("TOLERANCE_ZONE('','',{},.F.,({}),{})", r(pds), r(tolerance), r(form)));
-        }
-    }
-
-    for d in &pmi.dimensions {
-        let aspect = |out: &mut Lines, items: &[PmiItem]| -> Result<(u64, u64)> {
-            let aspect = out.add(&format!("SHAPE_ASPECT('','',{},.T.)", r(pds)));
-            Ok((aspect, usages(out, aspect, items)?))
-        };
-        let (dimension, rep) = match &d.measured {
-            PmiMeasured::Size { size, items } => {
-                let (aspect, rep) = aspect(&mut out, items)?;
-                (out.add(&format!("DIMENSIONAL_SIZE({},{})", r(aspect), string(size.name()))), rep)
-            }
-            PmiMeasured::Distance { from, to } => {
-                let (from, rep) = aspect(&mut out, from)?;
-                let (to, _) = aspect(&mut out, to)?;
-                (out.add(&format!("DIMENSIONAL_LOCATION('linear distance','',{},{})", r(from), r(to))), rep)
-            }
-        };
-        length(d.value_mm)?;
-        let context = at.context_of_rep.get(&rep).copied().ok_or_else(|| invalid("the representation of a dimensioned feature has no context"))?;
-        let has_tolerance = d.deviations.is_some() || d.fit.is_some();
-        if d.qualifier == Some(PmiQualifier::Theoretical) && has_tolerance {
-            return Err(invalid("a theoretical (basic) dimension has no tolerance"));
-        }
-        if d.deviations.is_some() && d.fit.is_some() {
-            return Err(invalid("a dimension has deviations or a fit, not both"));
-        }
-        let mut items = vec![out.add(&length_item(d.value_mm, "nominal value"))];
-        if let Some(q) = d.qualifier {
-            items.push(out.add(&format!("DESCRIPTIVE_REPRESENTATION_ITEM('dimensional note',{})", string(q.word()))));
-        }
-        let shape = out.add(&format!("SHAPE_DIMENSION_REPRESENTATION('',{},{})", refs(&items), r(context)));
-        out.add(&format!("DIMENSIONAL_CHARACTERISTIC_REPRESENTATION({},{})", r(dimension), r(shape)));
-        if let Some([upper, lower]) = d.deviations {
-            if !(upper.is_finite() && lower.is_finite() && upper >= lower) {
-                return Err(invalid(format!("deviations +{upper} / {lower} are not an upper and a lower deviation")));
-            }
-            let lower = out.add(&length_item(lower, "lower limit"));
-            let upper = out.add(&length_item(upper, "upper limit"));
-            let range = out.add(&format!("TOLERANCE_VALUE({},{})", r(lower), r(upper)));
-            out.add(&format!("PLUS_MINUS_TOLERANCE({},{})", r(range), r(dimension)));
-        }
-        if let Some(fit) = &d.fit {
-            let letters = !fit.deviation.is_empty() && fit.deviation.len() <= 2 && fit.deviation.chars().all(|c| c.is_ascii_alphabetic());
-            let one_case = fit.deviation == fit.deviation.to_ascii_uppercase() || fit.deviation == fit.deviation.to_ascii_lowercase();
-            let grade = !fit.grade.is_empty() && fit.grade.len() <= 2 && fit.grade.chars().all(|c| c.is_ascii_digit());
-            if !(letters && one_case && grade) {
-                return Err(invalid(format!("`{}{}` is not an ISO 286 tolerance class", fit.deviation, fit.grade)));
-            }
-            let zone = if fit.deviation == fit.deviation.to_ascii_uppercase() { "hole" } else { "shaft" };
-            let class = out.add(&format!("LIMITS_AND_FITS({},'{zone}',{},'')", string(&fit.deviation), string(&fit.grade)));
-            out.add(&format!("PLUS_MINUS_TOLERANCE({},{})", r(class), r(dimension)));
         }
     }
 

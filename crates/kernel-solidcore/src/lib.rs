@@ -692,6 +692,7 @@ pub use step_out::PmiQualifier;
 pub use step_out::PmiSize;
 pub use step_out::PmiTolerance;
 pub use step_out::PmiToleranceKind;
+pub use step_out::PmiVertex;
 pub use step_out::PmiZone;
 pub use step_out::StepExport;
 pub use step_out::StepHeader;

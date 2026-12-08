@@ -50,6 +50,10 @@ impl Modelling for Solidcore {
         }
     }
 
+    fn mirror_symmetric(&self, parts: &[&Body], origin: Vec3, normal: Vec3) -> Result<Option<bool>> {
+        crate::ops::mirror_symmetric(parts, origin, normal).map(Some)
+    }
+
     fn boolean(&self, a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         crate::ops::boolean(a, b, op)
     }
