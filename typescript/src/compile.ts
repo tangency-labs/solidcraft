@@ -430,7 +430,8 @@ export class Compiler {
     const cs = p.countersink as Record<string, unknown> | undefined;
     if (cb) Object.assign(params, { type: "counterbore", cb_diameter: L(cb.d ?? cb.diameter, "counterbore.d"), cb_depth: L(cb.depth, "counterbore.depth") });
     if (cs) Object.assign(params, { type: "countersink", cs_diameter: L(cs.d ?? cs.diameter, "countersink.d"), cs_angle: this.ex(cs.angle ?? 90, "angle", "countersink.angle") });
-    if (p.direction !== undefined) params.direction = p.direction;
+    // A direction is unitless: a length parameter in it is divided by 1 mm.
+    if (p.direction !== undefined) params.direction = this.v3(p.direction, "hole.direction").map((c, i) => this.ex(c, "count", `hole.direction[${i}]`));
     params.name = this.featureName(n, cb ? "Counterbore hole" : cs ? "Countersink hole" : "Hole");
     await this.run("solid.hole", params, n);
     return params.name as string;
