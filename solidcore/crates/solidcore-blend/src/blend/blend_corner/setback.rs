@@ -91,8 +91,8 @@ use crate::blend::blend_corner::{BlendCorner, BlendCornerEvent};
 use crate::blend::blend_refusal::{BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy};
 use crate::blend::blend_setback::{
     bisect_thousandths, certified_scale, containment_kept, distances, fill_hole_counted,
-    fill_hole_probe, model_end_reversal, model_rounds, past_crossing, spring_curve, unequal_radii,
-    Edge, Face, FaceKind, FacePlane, Fill, FillStats, Probe, Round, SpringCurve,
+    fill_hole_probe, model_end_reversal, model_rounds, past_crossing, same_nurb_form, spring_curve,
+    unequal_radii, Edge, Face, FaceKind, FacePlane, Fill, FillStats, Probe, Round, SpringCurve,
 };
 use crate::blend::fillet_corner::p1::{face_by_two_edgeuses, test_g1_continuity};
 use crate::blend::fillet_corner::p3::{CornerPatchEnv, FilletCorner, FilletCornerKind};
@@ -3622,7 +3622,7 @@ fn keep_definition(
     // the certificate exactly where it keeps the fill as certified), and its containment
     // `worst` is certified already: where the definition holds those inputs number for
     // number, its refill is that same call, so it is not run a second time
-    if !definition.holds(k, faces, rounds)?
+    if !definition.holds(faces, rounds, |a, b| same_nurb_form(k, a, b))?
         && !definition.is_fill(&definition.refill(k, certified)?, &fill.patches)
     {
         return Err(defect(

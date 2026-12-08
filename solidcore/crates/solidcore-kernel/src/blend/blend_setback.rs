@@ -2423,6 +2423,22 @@ impl FillStats {
     }
 }
 
+/// Whether two round surfaces have the same NURBS form, number for number (degrees, knots,
+/// points and weights): all a setback fill's rule takes of a round's surface
+/// ([`SetbackFill::holds`](crate::surface::procedural_blend::corner::SetbackFill::holds)).
+/// False where either has none.
+///
+/// # Errors
+/// Those of making a surface's NURBS form.
+pub fn same_nurb_form(k: &Kernel, a: &Surface, b: &Surface) -> Result<bool> {
+    let ours = crate::topology::brep::p3::with_nurb(k, a)?;
+    let theirs = crate::topology::brep::p3::with_nurb(k, b)?;
+    Ok(match (ours, theirs) {
+        (Some(a), Some(b)) => crate::surface::procedural_blend::corner::same_form(&a, &b),
+        _ => false,
+    })
+}
+
 /// `SmBlendSetback::FillHoleProbe`: the G1 fill (order 1) probed as `probe` asks, or built
 /// (`probe.fill`). A probe that asks no fill returns an empty one.
 ///
