@@ -56,8 +56,8 @@ impl ExactCurve {
 
     /// The point at parameter `t` on the curve itself (not an interval's fraction); `None` for
     /// a parameter that is not finite or a point the curve does not give.
-    pub fn point(&self, t: f64) -> Option<[f64; 3]> {
-        self.0.point(t).map(|p| [p.x, p.y, p.z])
+    pub fn point(&self, t: f64) -> Option<Vec3> {
+        self.0.point(t).map(record_vec3)
     }
 
     /// The point and first derivative at parameter `t`; `None` for a traced intersection (its

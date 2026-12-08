@@ -4892,8 +4892,19 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
         let proof_notes = prove_for_export(s, &bodies)?;
         let state = s.doc.painted(&*s.world_state()?);
-        let (bytes, warnings, report) =
-            solidcraft_io::export_step_with_pmi(&state, &bodies, names.as_ref(), &name, &s.doc.metadata, &s.doc.annotations, &s.doc.units)?;
+        // The planes as the model is now (RFC 0025: worked out when read), so each dimension
+        // writes what it measures on the geometry exported; one whose geometry is gone is listed.
+        let mut now = s.doc.annotations.clone();
+        let mut gone = Vec::new();
+        for plane in &mut now.planes {
+            let fresh = super::annotation::plane_now(s, plane);
+            gone.extend(fresh.lost.iter().map(|id| format!("dimension {id} on {}: the model geometry it measures is gone", plane.name)));
+            plane.sketch = fresh.sketch;
+            plane.sketch.constraints.retain(|c| !fresh.lost.contains(&c.id));
+        }
+        let (bytes, warnings, mut report) =
+            solidcraft_io::export_step_with_pmi(&state, &bodies, names.as_ref(), &name, &s.doc.metadata, &now, &s.doc.units)?;
+        report.not_written.extend(gone);
         let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
         let mut reply = write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped)?;
         reply["pmi"] = serde_json::to_value(crate::schema::file::PmiWritten {
@@ -7788,6 +7799,23 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(opened.settle_recheck(true).is_empty());
         assert!(!opened.rechecking() && !opened.is_dirty());
         assert_eq!(volumes(&opened), volumes(&s));
+
+        // That build read the file otherwise (its exchange number differs), after a feature this
+        // build makes the same: the import is not evaluated again without the realign, the design
+        // is rebuilt whole.
+        let mut after = Session::default();
+        after.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "body_name": "Base"})).unwrap();
+        after.execute("file.insert_step", &json!({"path": step})).unwrap();
+        let mut read_otherwise = after.model.saved(&after.doc).unwrap();
+        let exchange = &mut read_otherwise.records["features"][1]["results"]["exchange"];
+        *exchange = json!(exchange.as_u64().unwrap() + 1);
+        let path = with_stale_model(dir.path(), "read-otherwise.sc", &after.doc, &read_otherwise);
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        assert_eq!(opened.model.recomputed, 0);
+        let _ = opened.settle_recheck(true);
+        assert_eq!(opened.model.recomputed, after.doc.features.len(), "rebuilt whole");
+        assert_eq!(volumes(&opened), volumes(&after));
     }
 
     /// An edit made before the rebuild beside the window lands keeps the model another build saved
