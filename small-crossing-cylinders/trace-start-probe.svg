@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="900" height="490" viewBox="0 0 900 490">
+  <title>trace-start-probe</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <rect id="background" x="0" y="0" width="900" height="490" fill="#ffffff"/>
+    <text transform="matrix(1 0 0 1 40 30)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="20" font-weight="bold" fill="#000000"><tspan x="0" y="0">main: a start on B&apos;s seam reads both domains</tspan></text>
+    <rect x="40" y="68" width="260" height="122" fill="#f0f0f0"/>
+    <rect x="300" y="68" width="120" height="122" fill="#dce9f5"/>
+    <line x1="300" y1="68" x2="300" y2="190" fill="none" stroke="#999999" stroke-width="1.5" stroke-miterlimit="10" stroke-dasharray="6 4"/>
+    <line x1="420" y1="68" x2="420" y2="190" fill="none" stroke="#999999" stroke-width="1.5" stroke-miterlimit="10" stroke-dasharray="6 4"/>
+    <text transform="matrix(1 0 0 1 300 60)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="middle"><tspan x="0" y="0">B&apos;s seam</tspan></text>
+    <text transform="matrix(1 0 0 1 420 60)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="middle"><tspan x="0" y="0">A&apos;s seam</tspan></text>
+    <text transform="matrix(1 0 0 1 360 86)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">8.1e-6 mm</tspan></text>
+    <text transform="matrix(1 0 0 1 170 90)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">outside B&apos;s domain</tspan></text>
+    <line x1="40" y1="130" x2="860" y2="130" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 860 122)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="end"><tspan x="0" y="0">the curve where the walls meet</tspan></text>
+    <line x1="300" y1="95" x2="481" y2="95" fill="none" stroke="#000000" stroke-width="1.5" stroke-miterlimit="10"/>
+    <polygon points="480,90 490,95 480,100" fill="#000000"/>
+    <text transform="matrix(1 0 0 1 500 99)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">first step: 10·√EFF_ZERO in UV</tspan></text>
+    <circle cx="300" cy="130" r="6" fill="#555555"/>
+    <text transform="matrix(1 0 0 1 290 152)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="end"><tspan x="0" y="0">start</tspan></text>
+    <text transform="matrix(1 0 0 1 360 157)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">never traced</tspan></text>
+    <line x1="300" y1="172" x2="149" y2="172" fill="none" stroke="#000000" stroke-width="1.5" stroke-miterlimit="10"/>
+    <polygon points="150,167 140,172 150,177" fill="#000000"/>
+    <text transform="matrix(1 0 0 1 40 215)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">The first step crosses A&apos;s seam, which counts as out of bounds, so the trace turns back, out of B&apos;s domain.</tspan></text>
+    <text transform="matrix(1 0 0 1 40 231)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">Every later step fails, and the short span between the seams leaves the loop open.</tspan></text>
+    <text transform="matrix(1 0 0 1 40 285)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="20" font-weight="bold" fill="#000000"><tspan x="0" y="0">This PR: only B&apos;s domain counts for a start on B&apos;s seam</tspan></text>
+    <rect x="40" y="323" width="260" height="122" fill="#f0f0f0"/>
+    <rect x="300" y="323" width="120" height="122" fill="#dce9f5"/>
+    <line x1="300" y1="323" x2="300" y2="445" fill="none" stroke="#999999" stroke-width="1.5" stroke-miterlimit="10" stroke-dasharray="6 4"/>
+    <line x1="420" y1="323" x2="420" y2="445" fill="none" stroke="#999999" stroke-width="1.5" stroke-miterlimit="10" stroke-dasharray="6 4"/>
+    <text transform="matrix(1 0 0 1 300 315)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="middle"><tspan x="0" y="0">B&apos;s seam</tspan></text>
+    <text transform="matrix(1 0 0 1 420 315)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="middle"><tspan x="0" y="0">A&apos;s seam</tspan></text>
+    <text transform="matrix(1 0 0 1 360 341)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">8.1e-6 mm</tspan></text>
+    <text transform="matrix(1 0 0 1 170 345)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">outside B&apos;s domain</tspan></text>
+    <line x1="40" y1="385" x2="860" y2="385" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 860 377)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="end"><tspan x="0" y="0">the curve where the walls meet</tspan></text>
+    <line x1="300" y1="350" x2="481" y2="350" fill="none" stroke="#000000" stroke-width="1.5" stroke-miterlimit="10"/>
+    <polygon points="480,345 490,350 480,355" fill="#000000"/>
+    <text transform="matrix(1 0 0 1 500 354)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">first step: still inside B&apos;s domain</tspan></text>
+    <circle cx="300" cy="385" r="6" fill="#555555"/>
+    <text transform="matrix(1 0 0 1 290 407)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="end"><tspan x="0" y="0">start</tspan></text>
+    <line x1="300" y1="427" x2="411" y2="427" fill="none" stroke="#000000" stroke-width="1.5" stroke-miterlimit="10"/>
+    <polygon points="410,422 420,427 410,432" fill="#000000"/>
+    <text transform="matrix(1 0 0 1 360 412)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">traced</tspan></text>
+    <text transform="matrix(1 0 0 1 40 470)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">Crossing A&apos;s seam is not out of bounds for this start, so the trace keeps its direction and closes the span.</tspan></text>
+    <text transform="matrix(1 0 0 1 220 188)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">turned back</tspan></text>
+  </g>
+</svg>
