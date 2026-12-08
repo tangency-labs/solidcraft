@@ -429,7 +429,7 @@ pub fn ease_surface_of(
     ramps: &[EaseRamp],
 ) -> Result<BSplineSurface> {
     let part = |s: &Surface| -> Result<BSplineSurface> {
-        Ok(crate::topology::brep::p3::with_nurb(k, s)?
+        Ok(nurb_form(k, s)?
             .ok_or_else(|| {
                 SolidError::blend(
                     OP,
@@ -1377,7 +1377,7 @@ fn round_jets(
     };
     // Copy, then SM_CAST_PTR(SmBSplineSurface, pCopy) (NER): an analytic round's NURB, a
     // procedural blend's net
-    let mut s = crate::topology::brep::p3::with_nurb(kernel, round.surface)?
+    let mut s = nurb_form(kernel, round.surface)?
         .ok_or_else(|| {
             Refusal::from(
                 Failure::new(
@@ -2431,12 +2431,19 @@ impl FillStats {
 /// # Errors
 /// Those of making a surface's NURBS form.
 pub fn same_nurb_form(k: &Kernel, a: &Surface, b: &Surface) -> Result<bool> {
-    let ours = crate::topology::brep::p3::with_nurb(k, a)?;
-    let theirs = crate::topology::brep::p3::with_nurb(k, b)?;
-    Ok(match (ours, theirs) {
+    Ok(match (nurb_form(k, a)?, nurb_form(k, b)?) {
         (Some(a), Some(b)) => crate::surface::procedural_blend::corner::same_form(&a, &b),
         _ => false,
     })
+}
+
+/// A round surface's NURBS form (the B-rep layer's `with_nurb`): this module's
+/// one way in to it.
+fn nurb_form<'a>(
+    k: &Kernel,
+    s: &'a Surface,
+) -> Result<Option<std::borrow::Cow<'a, BSplineSurface>>> {
+    crate::topology::brep::p3::with_nurb(k, s)
 }
 
 /// `SmBlendSetback::FillHoleProbe`: the G1 fill (order 1) probed as `probe` asks, or built
