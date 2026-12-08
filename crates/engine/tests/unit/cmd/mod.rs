@@ -18,6 +18,16 @@ pub(crate) mod cell_grid {
 }
 #[path = "."]
 pub(crate) mod component {
+    #[path = "."]
+    pub(crate) mod drag {
+        #[path = "component_drag_tests.rs"]
+        mod tests;
+    }
+    #[path = "."]
+    pub(crate) mod foreign {
+        #[path = "component_foreign_tests.rs"]
+        mod tests;
+    }
     #[path = "component_history_tests.rs"]
     mod history_tests;
 }
@@ -47,6 +57,11 @@ pub(crate) mod extrude_component {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod face {
+    #[path = "face_join_tests.rs"]
+    mod join_tests;
+}
+#[path = "."]
 pub(crate) mod fastener_rationalize {
     #[path = "fastener_rationalize_tests.rs"]
     mod tests;
@@ -70,6 +85,7 @@ pub(crate) mod features {
     mod single_hole_tests;
     mod stable_profiles_sides_tests;
     mod stacked_face_tests;
+    mod sweep_options_tests;
     mod sweep_rails_tests;
 }
 #[path = "."]
@@ -198,6 +214,11 @@ pub(crate) mod sketch_ends {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod sketch_links {
+    #[path = "sketch_placed_link_tests.rs"]
+    mod placed_tests;
+}
+#[path = "."]
 pub(crate) mod sketch_modify {
     mod offset_param_name_tests;
     #[path = "sketch_trim_path_tests.rs"]
@@ -207,6 +228,8 @@ pub(crate) mod sketch_modify {
 pub(crate) mod sketch_project {
     #[path = "sketch_project_edge_tests.rs"]
     mod edge_tests;
+    #[path = "sketch_model_plane_tests.rs"]
+    mod model_plane_tests;
     #[path = "sketch_project_side_tests.rs"]
     mod side_tests;
 }

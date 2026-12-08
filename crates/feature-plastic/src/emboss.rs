@@ -28,10 +28,9 @@ use solidcore_record::brep::history::Change;
 use solidcore_record::brep::{Brep, Curve, Curve2, Frame, Loop, Surface};
 use solidcraft_kernel::Body;
 use solidcraft_kernel::api::brep_values::face_edges;
+use solidcraft_kernel::api::forms as form;
 use solidcraft_kernel::assemble::{AFace, AUse, Assembly, AssemblyError};
 use solidcraft_kernel::offset::{Surf, surf_of};
-use solidcraft_kernel::services::brep::eval::{CurveEval, SurfaceEval};
-use solidcraft_kernel::services::brep::form;
 use solidcraft_kernel::{KernelError, Result, guard};
 use solidcraft_math::numbered::{NumberedLoop, NumberedRegion};
 use solidcraft_math::prelude::*;
@@ -88,10 +87,10 @@ fn wall_angles(b: &Brep, face: usize, o: Vec3, axis: Vec3, radial: Vec3, tangent
         // The wall spans the angles of the arc's ends about the angle of its middle (a whole
         // turn, from the seam, for a wall in one piece). The ends are measured: `interval` is on
         // the circle's NURBS form where it has one, whose parameter is not the angle.
-        let c = CurveEval::new(&e.curve).ok()?;
+        let point = |t: f64| curve_point(&e.curve, t).ok().flatten();
         let [t0, t1] = solidcraft_kernel::curves::edge_curve_interval(e)?;
-        let (p0, p1) = (c.point(t0)?, c.point(t1)?);
-        let am = angle(c.point(0.5 * (t0 + t1))?, o, axis, radial, tangent);
+        let (p0, p1) = (point(t0)?, point(t1)?);
+        let am = angle(point(0.5 * (t0 + t1))?, o, axis, radial, tangent);
         if p0.dist(p1) <= 1e-9 * (1.0 + p0.len()) {
             return Some((am - std::f64::consts::PI, am + std::f64::consts::PI));
         }
@@ -106,8 +105,30 @@ fn wall_angles(b: &Brep, face: usize, o: Vec3, axis: Vec3, radial: Vec3, tangent
 }
 
 /// The body's record, for the queries below (a mesh body has none).
+/// The point of `curve` at the parameter `t`, from the kernel ([`solidcraft_kernel::curves::curve_at`]):
+/// `None` where it has none there, refused where the kernel cannot evaluate the curve.
+fn curve_point(curve: &Curve, t: f64) -> std::result::Result<Option<Vec3>, solidcraft_kernel::curves::CurveRefused> {
+    Ok(solidcraft_kernel::curves::curve_at(curve, t, solidcraft_kernel::curves::CurveOrder::Point)?.map(|a| a.point()))
+}
+
 fn record(body: &Body) -> Result<Brep> {
     solidcraft_kernel::brep_record(body)
+}
+
+/// How many faces `body` has, read from its kernel rather than its record. A mesh body is
+/// refused as reading its record refuses it.
+fn brep_face_count(body: &Body) -> Result<usize> {
+    if body.is_mesh() {
+        return Err(KernelError::Invalid("native B-rep: mesh bodies are source blobs, not B-rep".into()));
+    }
+    Ok(body.face_count())
+}
+
+/// The analytic surface face `face` of `body` lies on, with its outward side, from the body's
+/// exact surface and side ([`Body::face_exact`], [`Body::face_sense`]): what [`surf_of`] reads
+/// from the record, without the record.
+fn face_surf(body: &Body, face: usize) -> Option<Surf> {
+    solidcraft_kernel::api::brep_values::surf_from(&body.face_exact(face)?.surface, body.face_sense(face)?)
 }
 
 /// Certify a tessellated pick and project it onto the cylinder used by emboss.
@@ -116,11 +137,10 @@ pub fn cylinder_emboss_anchor(body: &Body, face: usize, at: Vec3) -> Result<Vec3
         return Err(fail("invalid selected face point"));
     }
     guard("cylinder emboss anchor", || {
-        let rec = record(body)?;
-        if face >= rec.faces.len() {
+        if face >= brep_face_count(body)? {
             return Err(fail("selected face"));
         }
-        let Some(Surf::Cylinder { o, a, r, .. }) = surf_of(&rec, face) else {
+        let Some(Surf::Cylinder { o, a, r, .. }) = face_surf(body, face) else {
             return Err(fail("selected face is not a cylindrical wall"));
         };
         let w = at - o;
@@ -139,8 +159,7 @@ pub fn emboss_anchor(body: &Body, face: usize, at: Vec3) -> Result<Vec3> {
         return Err(refuse("invalid selected face point"));
     }
     guard("emboss anchor", || {
-        let rec = record(body)?;
-        if face >= rec.faces.len() {
+        if face >= brep_face_count(body)? {
             return Err(refuse("selected face"));
         }
         let near = (body.size() * 1e-3).max(1e-3);
@@ -150,7 +169,7 @@ pub fn emboss_anchor(body: &Body, face: usize, at: Vec3) -> Result<Vec3> {
             }
             Ok(c + w.normalized().ok_or_else(|| refuse("radial point"))? * r)
         };
-        match surf_of(&rec, face) {
+        match face_surf(body, face) {
             Some(Surf::Plane { n, d }) => {
                 let off = at.dot(n) - d;
                 if off.abs() > near {
@@ -496,11 +515,11 @@ pub fn has_cylinder_emboss_wall(body: &Body) -> Result<bool> {
         return Ok(false);
     }
     guard("cylinder emboss target", || {
-        let rec = record(body)?;
-        if rec.faces.len() > 50_000 {
+        let faces = brep_face_count(body)?;
+        if faces > 50_000 {
             return Err(fail("target search exceeds face work limit"));
         }
-        Ok((0..rec.faces.len()).any(|face| matches!(surf_of(&rec, face), Some(Surf::Cylinder { .. }))))
+        Ok((0..faces).any(|face| matches!(face_surf(body, face), Some(Surf::Cylinder { .. }))))
     })
 }
 
@@ -1237,14 +1256,15 @@ fn wall_outline(
                         Curve::Ellipse { frame, radii } => wave = Some(ellipse_on_wall(frame, *radii, o, axis, radial, tangent, r)?),
                         _ => {}
                     }
-                    let ev = CurveEval::new(&e.curve).map_err(|_| "edge curve".to_string())?;
+                    curve_point(&e.curve, 0.0).map_err(|_| "edge curve".to_string())?;
+                    let ev = |t: f64| curve_point(&e.curve, t).ok().flatten();
                     let [t0, t1] = solidcraft_kernel::curves::edge_curve_interval(e).ok_or("edge interval")?;
                     let n = 16;
                     let mut sum = 0.0;
-                    let mut prev = angle(ev.point(t0).ok_or("edge point")?, o, axis, radial, tangent);
+                    let mut prev = angle(ev(t0).ok_or("edge point")?, o, axis, radial, tangent);
                     for k in 1..=n {
                         let t = t0 + (t1 - t0) * f64::from(k) / f64::from(n);
-                        let a = angle(ev.point(t).ok_or("edge point")?, o, axis, radial, tangent);
+                        let a = angle(ev(t).ok_or("edge point")?, o, axis, radial, tangent);
                         sum += wrap_angle(a - prev);
                         prev = a;
                     }
@@ -1511,16 +1531,16 @@ impl OnForm {
         if breaks.windows(2).any(|w| ((w[1] - w[0]) - k).abs() > 1e-9 * k.abs().max(1.0)) {
             return None;
         }
-        let eval = SurfaceEval::new(nurbs).ok()?;
+        let point = |uv: [f64; 2]| solidcraft_kernel::evaluate::surface_at(nurbs, uv).ok().flatten();
         let mid = 0.5 * (v_lo + v_hi);
         let (fo, fx, fy) = (Vec3::from(frame.origin), Vec3::from(frame.x_axis), Vec3::from(frame.y_axis));
         let angle = |p: Vec3| (p - fo).dot(fy).atan2((p - fo).dot(fx));
-        let start = angle(eval.point([u0, mid])?);
-        let mut phi = (angle(eval.point([next, mid])?) - start).rem_euclid(std::f64::consts::TAU);
+        let start = angle(point([u0, mid])?);
+        let mut phi = (angle(point([next, mid])?) - start).rem_euclid(std::f64::consts::TAU);
         if (phi - QUARTER).abs() <= 1e-9 {
             phi = QUARTER;
         }
-        let (h_lo, h_hi) = ((eval.point([u0, v_lo])? - o).dot(axis), (eval.point([u0, v_hi])? - o).dot(axis));
+        let (h_lo, h_hi) = ((point([u0, v_lo])? - o).dot(axis), (point([u0, v_hi])? - o).dot(axis));
         let vk = (v_hi - v_lo) / (h_hi - h_lo);
         let v0 = v_lo - h_lo * vk;
         if !(phi > 1e-6 && phi <= QUARTER && k > 0.0 && vk.is_finite() && v0.is_finite()) {
@@ -1788,7 +1808,6 @@ impl Wrap {
     fn check_wall_form(&self, selected: &AFace, seg: Option<&Seg2>) -> Result<()> {
         let refuse = || fail("the wall's surface form is not one of equal circular arcs");
         let (Some(on), Some(nurbs), Some(seg)) = (self.wall_form, selected.nurbs.as_ref(), seg) else { return Err(refuse()) };
-        let eval = SurfaceEval::new(nurbs).map_err(|_| refuse())?;
         let c = seg.start();
         let (mut u, v) = (on.u0 + on.k * on.param(on.delta + on.sigma * c.x / self.r), on.v0 + on.vk * c.y);
         // Onto the face's own turn of a form on the quarter grid (four quarters to a turn); a
@@ -1798,7 +1817,7 @@ impl Wrap {
         {
             u -= ((u - u0) / (4.0 * on.k)).floor() * 4.0 * on.k;
         }
-        let hit = eval.point([u, v]).ok_or_else(refuse)?;
+        let hit = solidcraft_kernel::evaluate::surface_at(nurbs, [u, v]).map_err(|_| refuse())?.ok_or_else(refuse)?;
         if hit.dist(self.at(c, self.r)) > self.fit {
             return Err(refuse());
         }
@@ -2207,9 +2226,8 @@ fn face_axial_bounds(b: &Brep, face: usize, o: Vec3, axis: Vec3) -> Result<Optio
         let edge = b.edges.get(e as usize).ok_or_else(|| fail("edge"))?;
         match &edge.curve {
             Curve::Line { .. } => {
-                let c = CurveEval::new(edge.parameters()).map_err(|e| fail(&e.to_string()))?;
                 for t in edge.interval {
-                    let z = height(c.point(t).ok_or_else(|| fail("edge point"))?);
+                    let z = height(curve_point(edge.parameters(), t).map_err(|e| fail(&e.0))?.ok_or_else(|| fail("edge point"))?);
                     add(z, z)?;
                 }
             }
@@ -2951,6 +2969,26 @@ mod tests {
         let rec = record(body).unwrap();
         (0..rec.faces.len()).find(|f| surf_of(&rec, *f).is_some_and(&which)).unwrap()
     }
+
+    #[test]
+    fn the_face_reads_give_the_surfaces_the_record_gives() {
+        // Planes, a bore (concave cylinder) and an outer wall (convex cylinder): the body's own
+        // face reads give each face the surface and side its record gives, face for face.
+        let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(40., 40., 40.)).unwrap();
+        let tool = solidcraft_kernel::cylinder(Vec3::new(20., 0., 40.), Vec3::Y, 15., 40.).unwrap();
+        let trough = solidcraft_kernel::boolean(&block, &tool, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+        let rod = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 20., 40.).unwrap();
+        for body in [&block, &trough, &rod] {
+            let rec = record(body).unwrap();
+            assert_eq!(brep_face_count(body).unwrap(), rec.faces.len());
+            for f in 0..rec.faces.len() {
+                assert_eq!(format!("{:?}", face_surf(body, f)), format!("{:?}", surf_of(&rec, f)), "face {f}");
+            }
+        }
+        assert!(has_cylinder_emboss_wall(&trough).unwrap() && has_cylinder_emboss_wall(&rod).unwrap());
+        assert!(!has_cylinder_emboss_wall(&block).unwrap());
+    }
+
     fn square(h: f64) -> Region2 {
         Region2 { outer: Loop2::polygon(&[Vec2::new(-h, -h), Vec2::new(h, -h), Vec2::new(h, h), Vec2::new(-h, h)]), holes: vec![] }
     }
@@ -3193,7 +3231,7 @@ mod tests {
                     let rec = record(&result).unwrap();
                     let fit = rec.tolerance * 0.25;
                     for e in rec.edges.iter().filter(|e| matches!(e.curve, Curve::Spline { .. })) {
-                        let c = CurveEval::new(&e.curve).unwrap();
+                        let c = solidcraft_kernel::services::brep::eval::CurveEval::new(&e.curve).unwrap();
                         let off = (0..=200)
                             .map(|i| c.point(i as f64 / 200.).unwrap())
                             .map(|p| ((p.x.hypot(p.y) - r).abs()).min((p.x.hypot(p.y) - rr).abs()))

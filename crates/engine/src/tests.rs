@@ -222,38 +222,12 @@ mod weld_tests {
     }
 }
 
-/// A folder of the test's own, removed when dropped.
-pub(crate) struct Folder(pub std::path::PathBuf);
-
-impl Folder {
-    pub(crate) fn new(name: &str) -> Folder {
-        let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Folder(dir)
-    }
-    pub(crate) fn path(&self, file: &str) -> String {
-        self.0.join(file).to_str().unwrap().to_string()
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+// The helpers other modules' tests use: one file, also built by tests/integration.rs.
+#[path = "test_helpers.rs"]
+mod helpers;
+pub(crate) use helpers::*;
 
 pub(crate) mod mesh_convert;
-
-/// Writes `bytes` to an image file of its own for a test and returns its path: an image is given
-/// to `canvas.insert` and `canvas.decal` as a file, never as text.
-pub(crate) fn image_file(bytes: &[u8]) -> String {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-test-images-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(format!("{}.img", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    std::fs::write(&path, bytes).unwrap();
-    path.to_string_lossy().into_owned()
-}
 
 /// Counts the copies `Session::doc_mut` makes of a shared document.
 pub(crate) mod doc_copies {
@@ -271,12 +245,6 @@ pub(crate) mod doc_copies {
     pub fn take() -> usize {
         COUNT.with(|c| c.replace(0))
     }
-}
-
-/// A PNG's width and height (its IHDR).
-pub(crate) fn png_size(png: &[u8]) -> (u32, u32) {
-    let be = |i: usize| u32::from_be_bytes([png[i], png[i + 1], png[i + 2], png[i + 3]]);
-    (be(16), be(20))
 }
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
@@ -1517,41 +1485,6 @@ fn script_runs_commands() {
 /// Keys no command's contract allows, which [`hostile_params_never_panic`] gives every command
 /// with a contract alongside its own keys.
 const UNKNOWN_KEYS: [&str; 2] = ["", "not_a_key_of_any_command"];
-
-pub(crate) fn hostile_values() -> Vec<Value> {
-    vec![
-        Value::Null,
-        json!(true),
-        json!(-1),
-        json!(0),
-        json!(1e308),
-        json!(-1e308),
-        json!(""),
-        json!("nope"),
-        json!("1/0"),
-        json!("((((((((((1"),
-        json!("w = 20"),
-        json!("w ="),
-        json!("= 20"),
-        json!("mm = 5"),
-        json!("w = w"),
-        json!("w == 1/0"),
-        // Every value input reads `name = expression` (#4071).
-        json!("a = = 3"),
-        json!("é = 1e308 * 10"),
-        json!(format!("{} = 1", "n".repeat(5000))),
-        json!("7.85 g/cm³ * 1 kg^17"),
-        json!([]),
-        json!([1e308, -1e308]),
-        json!([0, 0, 0]),
-        json!([[0, 0], [0, 0]]),
-        json!(["origin", "origin"]),
-        json!({}),
-        json!({"x": 1}),
-        json!([{"point": [0, 0]}]),
-        json!([{"body": "Body1", "index": 999999}]),
-    ]
-}
 
 /// A copy of `s` as it stands: its design and model (sharing their bodies, as undo does), its
 /// undo and redo, its open sketch and the design it was entered from, and its log.
@@ -9870,6 +9803,39 @@ fn an_unequal_chamfer_beside_a_notch_at_a_spline_s_seam_builds() {
     assert!((removed - 84.15670).abs() < 0.002, "{removed}");
 }
 
+/// #14965: a rectangular frame with a 0.75 mm wall, 4.5 mm tall (a sketch of two nested
+/// rectangles extruded from z = 1), its inside vertical corner chamfered 1 mm, was refused as
+/// "1 mm is too large for this chamfer". A chamfer of a concave corner adds a triangular prism of
+/// legs 1 and 1 along the 4.5 mm edge, 2.25 mm^3, and one face; the four inside corners add four.
+#[test]
+fn a_chamfer_of_a_thin_frame_s_inside_corner_adds_its_prism() {
+    let frame = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 1, "name": "Frame"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-14.7, -10.55], "p1": [26.9, 12.05]}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-13.95, -9.8], "p1": [26.15, 11.3]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Frame", "distance": 4.5, "operation": "new", "body_name": "Frame"}));
+        s
+    };
+    // outer 41.6 x 22.6 less inner 40.1 x 21.1, 4.5 tall
+    let ring = (41.6 * 22.6 - 40.1 * 21.1) * 4.5;
+    let corners = [[-13.95, 11.3, 3.25], [26.15, 11.3, 3.25], [26.15, -9.8, 3.25], [-13.95, -9.8, 3.25]];
+    for picked in [&corners[..1], &corners[..]] {
+        let mut s = frame();
+        assert!(rel(volume(&mut s), ring) < 1e-9, "{}", volume(&mut s));
+        if let Err(e) = s.execute("solid.chamfer", &json!({"body": "Frame", "edges": picked, "distance": "1 mm"})) {
+            panic!("{} corners: {e}", picked.len());
+        }
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let body = &m["bodies"][0];
+        assert_eq!(body["closed"], json!(true), "{m}");
+        assert_eq!(body["faces"].as_u64(), Some(10 + picked.len() as u64), "{m}");
+        let want = ring + 2.25 * picked.len() as f64;
+        assert!(rel(volume(&mut s), want) < 1e-9, "{} corners: {} vs {want}", picked.len(), volume(&mut s));
+    }
+}
+
 /// #18823: a block whose front half slopes at 45 degrees, a groove down the slope (a cylinder of
 /// radius 3, its axis 2.5 above the slope) with both edges rounded 1 mm, and a slot slanted 65
 /// degrees in plan whose inner wall runs into the round and the groove. The wall's top edge, where
@@ -10270,6 +10236,36 @@ fn tapered_extrude_of_a_profile_mixing_lines_and_an_arc() {
     let (a0, p, k) = (7.4 * 9.2 + PI * 4.6 * 4.6 / 2.0, 2.0 * 7.4 + 9.2 + PI * 4.6, 2.0 + PI / 2.0);
     let expect = a0 * h + p * t * h * h / 2.0 + k * t * t * h.powi(3) / 3.0;
     assert!(rel(volume(&mut s), expect) < 1e-3, "{} vs {expect}", volume(&mut s));
+}
+
+/// #15679: a circle extruded 3 mm with an inward taper of 45° narrows by 3 mm over the 3 mm.
+/// Radius 2 reaches its axis 2 mm up and radius 3 at the far end: they were refused (the body
+/// was not closed, or the taper failed outright). Each is now its cone, π r² · r / 3, ending at
+/// its apex; radius 10 is the frustum π · 3 · (10² + 10 · 7 + 7²) / 3 and 45° outward from
+/// radius 2 the frustum π · 3 · (2² + 2 · 5 + 5²) / 3. The report's case, the radius 3 circle
+/// pulled down from the bottom of a 30 x 30 x 10 block and joined, adds its cone to the block.
+#[test]
+fn a_circle_extruded_with_a_45_degree_inward_taper_closes_to_a_cone() {
+    for (r, taper, expect) in [(2.0, -45.0, PI * 8.0 / 3.0), (3.0, -45.0, PI * 9.0), (10.0, -45.0, 219.0 * PI), (2.0, 45.0, 39.0 * PI)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": "3 mm", "taper": format!("{taper} deg"), "operation": "new", "body_name": "Tapered"}));
+        let got = volume(&mut s);
+        assert!(rel(got, expect) < 1e-6, "r {r} taper {taper}: {got} vs {expect}");
+        let state = s.model.state();
+        let body = &state.body("Tapered").unwrap().body;
+        assert!(body.validity().is_empty(), "r {r} taper {taper}: {:?}", body.validity());
+    }
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 10}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [15, 15], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "3 mm", "direction": "negative", "taper": "-45 deg", "operation": "join"}));
+    assert_eq!(s.model.state().bodies.len(), 1);
+    assert!(rel(volume(&mut s), 9000.0 + 9.0 * PI) < 1e-6, "{}", volume(&mut s));
 }
 
 /// A tapered extrude To a curved face ends on that face, as an untapered one does (#15820),
@@ -11390,23 +11386,6 @@ fn a_notched_half_torus_rounds_its_flat_face_loops() {
         let v = volume(&mut s);
         assert!((v - want).abs() < 0.2, "notch {with_notch}: volume {v}, want {want}");
     }
-}
-
-/// Shared W23 assembly fixture (#11773): run the same command script for BOM,
-/// balloon, drawing-view and table tests. Each `as` name maps to the occurrence
-/// returned by that step, so all four suites use one set of names and results.
-pub(crate) fn w23_assembly_sheet() -> (Session, std::collections::BTreeMap<String, u64>) {
-    let script: Value = serde_json::from_str(include_str!("../../../tests/fixtures/w23-assembly-sheet/assembly.json")).unwrap();
-    let mut session = Session::default();
-    let results = session.run_script(&script).unwrap();
-    let mut occurrences = std::collections::BTreeMap::new();
-    for (command, reply) in script["commands"].as_array().unwrap().iter().zip(results.iter()) {
-        if let Some(name) = command["as"].as_str() {
-            let id = reply["occurrence"].as_u64().unwrap_or_else(|| panic!("assembly step {name} did not return an occurrence"));
-            assert!(occurrences.insert(name.to_owned(), id).is_none(), "duplicate assembly fixture name: {name}");
-        }
-    }
-    (session, occurrences)
 }
 
 /// Regression (#27301): checkpoints clone undo/redo document snapshots without retaining
