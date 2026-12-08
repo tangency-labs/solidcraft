@@ -1440,8 +1440,8 @@ impl Ellipse {
         // Not upstream (WR-741): beyond the point term, the STEP point `o + rx cos(t) X +
         // ry sin(t) Y` carries rounding that grows with the radii, and an angle off by `d`
         // moves it by up to `max(|rx|, |ry|) d`. Counted in roundings (units of `u`):
-        // - the angle, relative to `|t|` in radians: test 2's is the longer chain, 11:
-        //   `atan2` (within an ulp, 2), `+ 2 pi` (2), `* (180 / pi)` (3), the periodic map
+        // - the angle, relative to `|t|` in radians: test 2's is the longer chain, 12:
+        //   `atan2` (det's, within 1.5 ulp, 3), `+ 2 pi` (2), `* (180 / pi)` (3), the periodic map
         //   into the domain (1) and `t * pi / 180` back (3); test 1's is the last 3;
         // - the evaluation, at most 10 relative to `max(|rx|, |ry|)`: `cos` or `sin` (within
         //   an ulp, 2), the products with the radius and the axis (2) and the two sums (6:
@@ -1449,10 +1449,10 @@ impl Ellipse {
         //   `|p|`, whose share is the point term's).
         // Test 1's NURB point is found from its STEP point (kept within `SM_EFF_ZERO (1 +
         // |p|)` of it, or inverted onto the NURB). So each test also allows
-        // `gamma_11 max(|rx|, |ry|) (1 + |t|)`.
+        // `gamma_12 max(|rx|, |ry|) (1 + |t|)`.
         let max_radius = self.radius_x.abs().max(self.radius_y.abs());
         let rounding =
-            |step_deg: f64| gamma(11) * max_radius * (1.0 + (step_deg * PI / 180.0).abs());
+            |step_deg: f64| gamma(12) * max_radius * (1.0 + (step_deg * PI / 180.0).abs());
         let smp_count = 5u32;
         for ii in 0..smp_count {
             // get equivalent Nurb and STEP params

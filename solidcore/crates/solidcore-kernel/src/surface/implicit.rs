@@ -3124,8 +3124,9 @@ fn recognise(k: &Kernel, kind: SupportKind, form: &BSplineSurface) -> Result<Opt
 /// a form whose parameter is not the analytic surface's (a reparametrised arc), nor the
 /// form's distance from the analytic surface: those are what the comparison proves.
 ///
-/// `u` is the unit roundoff, `gamma_n = n u / (1 - n u)`. Stated assumption: the libm
-/// `sin`, `cos`, `tan` and `atan2` are within one ulp (relative `2 u`).
+/// `u` is the unit roundoff, `gamma_n = n u / (1 - n u)`. Stated assumption: `det`'s `sin`,
+/// `cos` and `tan` are within one ulp (relative `2 u`), its `atan2` within relative `3 u`
+/// (measured up to `2.14 u`), which the `gamma_4` of the angle's rounding below covers.
 ///
 /// 1. **The form** (`Surface::eval`, Cox-de Boor then two blends): each basis value is a
 ///    nonnegative combination over `p` levels of at most 6 operations (two knot differences,

@@ -99,12 +99,21 @@ fn pi() -> Ivl {
     Ivl::new(PI, next_up(PI))
 }
 
-/// The value `v` of `cos`, `sin` or `atan2`, enclosed: the platform's libm returns them
-/// within one ulp of the true value (the convention of [`crate::geom::certified`]: two
-/// roundings), and one ulp of a normal `v` is at most `2u |v|` = `gamma(2) |v|` to first
-/// order; `f64::MIN_POSITIVE` covers a subnormal's ulp.
+/// The value `v` of `cos` or `sin`, enclosed: `det` returns them within one ulp of the true
+/// value (the convention of [`crate::geom::certified`]: two roundings), and one ulp of a
+/// normal `v` is at most `2u |v|` = `gamma(2) |v|` to first order; `f64::MIN_POSITIVE` covers
+/// a subnormal's ulp.
 fn libm(v: f64) -> Ivl {
     let e = gamma(2) * v.abs() + f64::MIN_POSITIVE;
+    Ivl::checked(v - e, v + e)
+}
+
+/// The value `v` of `atan2`, enclosed with three roundings, `gamma(3) |v|`: `det::atan2` (the
+/// libm crate's, FreeBSD's algorithm) rounds `y / x` before its arctangent and is off by up to
+/// 1.44 ulp, `2.14 u |v|`, on 300,000 sampled arguments, past the two roundings of `sin` and
+/// `cos` (#13866).
+fn libm_atan2(v: f64) -> Ivl {
+    let e = gamma(3) * v.abs() + f64::MIN_POSITIVE;
     Ivl::checked(v - e, v + e)
 }
 
@@ -221,7 +230,7 @@ impl FaceChart {
                     (px.hi, py.lo),
                     (px.hi, py.hi),
                 ] {
-                    let mut d = libm(det::atan2(cy, cx)) - Ivl::from(mid);
+                    let mut d = libm_atan2(det::atan2(cy, cx)) - Ivl::from(mid);
                     if d.mid() > PI {
                         d = d - two_pi();
                     } else if d.mid() < -PI {
