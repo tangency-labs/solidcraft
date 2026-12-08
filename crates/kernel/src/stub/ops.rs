@@ -1731,3 +1731,31 @@ pub fn open_stretches_among(
 ) -> Result<Vec<solidcraft_kernel_api::op_values::OpenStretch>> {
     refused("open stretches among")
 }
+
+/// The channel between two walls filled as `options` asks. The inner `Err` is a fill the channel
+/// cannot take, with the size that builds.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fill_channel(
+    _left: &[Seg2],
+    _right: &[Seg2],
+    _depth_normal: Option<Vec2>,
+    _options: &solidcraft_kernel_api::op_values::FillOptions,
+) -> Result<std::result::Result<solidcraft_kernel_api::op_values::ChannelFill, solidcraft_kernel_api::op_values::FillRefusal>> {
+    refused("channel fill")
+}
+
+/// `left` and `right` cut back to the line touching both from `up`'s side, the face `below` that
+/// line. The inner `Err` is a pair refused with a reason.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn bridge_walls(
+    _left: &Seg2,
+    _right: &Seg2,
+    _up: Vec2,
+    _below: f64,
+) -> Result<std::result::Result<solidcraft_kernel_api::op_values::BridgedWalls, solidcraft_kernel_api::op_values::FillRefusal>> {
+    refused("bridge walls")
+}

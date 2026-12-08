@@ -606,3 +606,225 @@ pub struct OpenStretch {
     /// The gap at its two ends, taken along the run from the run's own.
     pub gap: [f64; 2],
 }
+
+/// Which face of a channel fill something is about. A copy of solidcore's, which the adapter
+/// converts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FillSide {
+    /// The face (across the toes, the side the walls start from).
+    Face,
+    /// The second face, closing the far side between the wall ends.
+    Second,
+}
+
+/// How one side of a channel fill is closed between its toes. A copy of solidcore's, which the
+/// adapter converts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Contour {
+    /// A straight chord between the toes.
+    Flat,
+    /// An arc through the toes, its crest `height` off the chord, the toes sharp.
+    Convex {
+        /// The crest's height above the chord (> 0).
+        height: f64,
+    },
+    /// The convex arc with its toes blended: run out tangentially `overlap` past each toe.
+    ConvexBlended {
+        /// The crest's height above the chord (> 0).
+        height: f64,
+        /// How far the blend runs past each toe (>= 0; 0 is the plain convex face).
+        overlap: f64,
+    },
+    /// An arc through the toes dipping `depth` below the chord.
+    Concave {
+        /// How deep the arc dips below the chord (> 0).
+        depth: f64,
+    },
+}
+
+/// How a channel is filled: every option set (the caller gives the defaults). A copy of
+/// solidcore's, which the adapter converts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FillOptions {
+    /// The face's contour.
+    pub face: Contour,
+    /// The second face's contour, closing the far side between the wall ends; `None` for a
+    /// flat one. Used where the channel is open on the far side and filled whole.
+    pub second_face: Option<Contour>,
+    /// The depth (measured from the deeper toe along the depth normal, or from the chord);
+    /// `None` fills the whole channel.
+    pub depth: Option<f64>,
+}
+
+/// What a caller may want to report about a channel fill that built. A copy of solidcore's,
+/// which the adapter converts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum FillNote {
+    /// The depth asked for is deeper than the channel, which is closed where its walls meet:
+    /// the whole channel is filled, no deeper.
+    DeeperThanChannel {
+        /// The depth asked for.
+        asked: f64,
+        /// The channel's depth.
+        channel: f64,
+    },
+    /// The depth asked for is past where the channel opens on the far side: it is filled
+    /// whole.
+    DeeperThanOpening {
+        /// The depth asked for.
+        asked: f64,
+        /// The depth where the channel opens on the far side (the shallower wall end's depth).
+        opening: f64,
+    },
+    /// A face asked for no higher or deeper than the kernel's zone tolerance: built flat (no
+    /// arc builds that shallow).
+    BuiltFlat {
+        /// Which side.
+        side: FillSide,
+        /// The height or depth asked for.
+        asked: f64,
+    },
+    /// Blended toes asked with an overlap no longer than the kernel's zone tolerance: built with
+    /// sharp toes (the blend's end is one point with the toe), the crest at most half the chord.
+    SharpToes {
+        /// Which side.
+        side: FillSide,
+        /// The overlap asked for.
+        overlap: f64,
+        /// The height asked for.
+        asked: f64,
+        /// The sharp face's height: the one asked, at most half the chord where the blended face
+        /// allows more (a height at or below the zone tolerance is then built flat, with
+        /// [`FillNote::BuiltFlat`] too).
+        height: f64,
+    },
+    /// A concave contour dips below the chord between its toes.
+    BelowToes {
+        /// Which side.
+        side: FillSide,
+        /// How deep below the chord.
+        depth: f64,
+        /// How deep the face's lowest point lies below each toe's level, left then right:
+        /// along `depth_normal` where it is given, else below the chord (both `depth`).
+        below: [f64; 2],
+        /// `depth` over the channel's depth.
+        ratio: f64,
+    },
+}
+
+/// Why a channel fill cannot be built as asked. A copy of solidcore's, which the adapter
+/// converts; its words are solidcore's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum FillFailure {
+    /// A concave face `depth` deep reaches the section's other sides (a wall, the other face or
+    /// the bottom).
+    ConcaveFaceCrossesWall {
+        /// Which face.
+        side: FillSide,
+        /// The depth asked for.
+        depth: f64,
+    },
+    /// A concave face `depth` deep dips past half a circle, touching nothing.
+    ConcaveFaceTooDeep {
+        /// Which face.
+        side: FillSide,
+        /// The depth asked for.
+        depth: f64,
+    },
+    /// A face (convex or concave) `size` high or deep: past the kernel's zone tolerance, so not
+    /// built flat, but shallower than the smallest arc the profile builds on its chord.
+    FaceTooShallow {
+        /// Which face.
+        side: FillSide,
+        /// The height or depth asked for.
+        size: f64,
+    },
+    /// A convex face `height` high is past half a circle.
+    ConvexFaceTooHigh {
+        /// Which face.
+        side: FillSide,
+        /// The height asked for.
+        height: f64,
+    },
+    /// Blended toes the sides beyond the toes cannot take: no depth normal given, or sides at
+    /// two levels so far apart for the overlap and the height that a blend has no circle
+    /// tangent to its side and to the crest's arc.
+    BlendedToesOffChord {
+        /// Which face.
+        side: FillSide,
+    },
+    /// No line touches both walls from the side asked.
+    NoTouchingLine,
+    /// A face `below` under the line touching both walls reaches a wall's root or past it.
+    FaceBelowRoot {
+        /// How far below the line the face was asked for.
+        below: f64,
+    },
+}
+
+impl std::fmt::Display for FillFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = |side: FillSide| match side {
+            FillSide::Face => "face",
+            FillSide::Second => "second face",
+        };
+        match *self {
+            Self::ConcaveFaceCrossesWall { side, depth } => write!(f, "a concave {} {depth} deep reaches the section's other sides", name(side)),
+            Self::ConcaveFaceTooDeep { side, depth } => write!(f, "a concave {} {depth} deep is past half a circle", name(side)),
+            Self::FaceTooShallow { side, size } => {
+                write!(f, "a {} {size} high or deep is too shallow for an arc and past being built flat", name(side))
+            }
+            Self::ConvexFaceTooHigh { side, height } => write!(f, "a convex {} {height} high is past half a circle", name(side)),
+            Self::BlendedToesOffChord { side } => write!(
+                f,
+                "blended toes on a {} with no direction for the sides beyond its toes (no depth normal), or with sides at levels too far apart for a blend circle tangent to a side and the crest's arc",
+                name(side)
+            ),
+            Self::NoTouchingLine => write!(f, "no line touches both walls from the side asked"),
+            Self::FaceBelowRoot { below } => write!(f, "a face {below} below the line touching both walls reaches their root"),
+        }
+    }
+}
+
+/// A channel filled (`fill_channel`). A copy of solidcore's, which the adapter converts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelFill {
+    /// The filled section: one counter-clockwise loop, no holes.
+    pub region: crate::record::Region2,
+    /// How deep the channel reaches, measured as the depth is.
+    pub channel_depth: f64,
+    /// How deep it is filled.
+    pub filled_depth: f64,
+    /// Whether the channel is open on the far side.
+    pub through: bool,
+    /// What a caller may report.
+    pub notes: Vec<FillNote>,
+}
+
+/// Why `fill_channel` or `bridge_walls` refuses, and the size that builds where there is one.
+/// A copy of solidcore's, which the adapter converts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FillRefusal {
+    /// Why.
+    pub why: FillFailure,
+    /// The nearest size that builds (a face's height or depth), where there is one.
+    pub fit: Option<f64>,
+}
+
+/// Two walls cut back to the line touching both from one side (`bridge_walls`). A copy of
+/// solidcore's, which the adapter converts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BridgedWalls {
+    /// The left wall from its toe down to the root.
+    pub left: Vec<crate::record::Seg2>,
+    /// The right wall from its toe down to the root.
+    pub right: Vec<crate::record::Seg2>,
+    /// The toes, left then right.
+    pub toes: [crate::record::Vec2; 2],
+    /// The touching line's unit normal, on the asked side.
+    pub normal: crate::record::Vec2,
+    /// How far below the touching line the root lies.
+    pub depth: f64,
+}
