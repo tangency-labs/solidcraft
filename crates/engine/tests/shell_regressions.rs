@@ -94,6 +94,42 @@ fn sound(s: &Session) {
     }
 }
 
+/// #18091: a loft from a 100 × 50 rectangle with 5 mm rounded corners on XY up to a 120 × 70 one
+/// 100 mm above, guided by two rails through (±50, 0), (±40, 60) and (±60, 100) in XZ, shelled
+/// 2 mm with its top open, was refused ("Bad CurveCusp"). It shells into one closed sound body:
+/// the loft's nine faces left, each offset inward, and the rim between them (19 faces). The
+/// walls hold at most 2 mm times the outside they line, and the curved, narrowing inner walls
+/// a little less.
+#[test]
+fn a_shell_of_a_railed_loft_between_rounded_rectangles_builds() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bottom"}));
+    run(&mut s, "sketch.rectangle.rounded", json!({"p0": [-50, -25], "p1": [50, 25], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 100, "name": "Top"}));
+    run(&mut s, "sketch.rectangle.rounded", json!({"p0": [-60, -35], "p1": [60, 35], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Rails"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[50, 0], [40, 60], [60, 100]]}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[-50, 0], [-40, 60], [-60, 100]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let rails = json!([{"sketch": "Rails", "curves": ["s1"]}, {"sketch": "Rails", "curves": ["s2"]}]);
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Bottom"}, {"sketch": "Top"}], "rails": rails, "body_name": "Body1"}));
+    let solid = volume(&s);
+    let (outside, top) = {
+        let st = s.model.state();
+        let b = &st.bodies[0].body;
+        // the open top: 120 × 70 less its corners' (4 - pi) 5²
+        (solidcraft_kernel::measure(b).unwrap().area, 120.0 * 70.0 - (4.0 - std::f64::consts::PI) * 25.0)
+    };
+    run(&mut s, "solid.shell", json!({"body": "Body1", "faces": [[10, 9, 100]], "tangent_chain": true, "thickness": "2 mm"}));
+    sound(&s);
+    let m = s.execute("inspect.measure", &json!({})).unwrap();
+    assert_eq!(m["bodies"][0]["faces"], json!(19), "{m}");
+    let (got, most) = (volume(&s), 2.0 * (outside - top));
+    assert!(got < solid && got < most && got > 0.9 * most, "shell volume {got}: at most {most}, the loft {solid}");
+}
+
 /// A shell that opens no face (rig shell/4009): a closed hollow body, the void sealed inside. A
 /// 40 × 30 × 12.5 box with a 2.5 wall inside leaves a 35 × 25 × 7.5 void; grown 2.5 outside, the
 /// walls are a 45 × 35 × 17.5 box less the original.
