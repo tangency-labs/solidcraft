@@ -21,12 +21,12 @@ use crate::offset::{Surf, surf_of};
 /// runs on into, end to end), and its radius. The patch's ends are sections of the round, arcs
 /// of its radius, where it meets the round's next face; the round runs on across every such
 /// arc into faces of that radius (a cylinder, torus or sphere of it, or another free-form
-/// face), and never into a selected face or a plane. `None` where the patch has no such arc,
-/// or its arcs do not agree on one radius.
+/// face), and never into a selected face or a plane. `None` where the patch has no arc, or the
+/// round runs on into no face.
 fn later_round(body: &Body, rec: &Brep, del: &BTreeSet<usize>, patch: usize) -> Option<(BTreeSet<usize>, f64)> {
     let tol = crate::body::round_edge_tolerance_at(body.size());
     let carries = |g: usize| !del.contains(&g) && !matches!(surf_of(rec, g), Some(Surf::Plane { .. }));
-    // A section of the round: an arc between two faces that both may carry it on.
+    // The radius of edge `e` where it is an arc (a section of the round where it is the round's).
     let section = |e: usize| crate::surface_kind::edge_circle(body, e).map(|c| c.radius);
     // The patch's rails may be arcs too (along a support), but of larger radii: the round's
     // sections are the patch's smallest arcs, whatever lies across them.
