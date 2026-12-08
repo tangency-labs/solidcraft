@@ -104,6 +104,32 @@ fn overhang_report_excludes_exact_angle_limits_and_leaves_view_state_alone() {
 }
 
 #[test]
+fn overhang_report_checks_a_countersink_at_its_angle_limit() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":40,"width":40,"height":4,"body_name":"Plate"})).unwrap();
+    s.execute("solid.hole", &json!({"position":[20,20,0],"direction":[0,0,1],"diameter":4.5,"type":"countersink","cs_diameter":9,"cs_angle":90}))
+        .unwrap();
+
+    for (z, angle) in [(1, 45), (-1, 45), (-1, 44)] {
+        let report = s.execute("inspect.overhang.report", &json!({"body":"Plate","direction":[0,0,z],"angle":angle})).unwrap();
+        assert_eq!(report["complete"], true, "{report}");
+        assert_eq!(report["unchecked"], json!([]), "{report}");
+        assert_eq!(report["face_count"], 0, "{report}");
+        assert_eq!(report["total_area_mm2"], 0.0, "{report}");
+    }
+
+    let report = s.execute("inspect.overhang.report", &json!({"body":"Plate","direction":[0,0,1],"angle":44})).unwrap();
+    assert_eq!(report["complete"], true, "{report}");
+    assert_eq!(report["unchecked"], json!([]), "{report}");
+    assert_eq!(report["face_count"], 1, "{report}");
+    // Area of the 45° frustum with mouth radius 4.5 mm and throat radius 2.25 mm,
+    // less the 0.0001 mm build-plate band at its mouth.
+    let expected = std::f64::consts::PI * std::f64::consts::SQRT_2 * (4.4999_f64.powi(2) - 2.25_f64.powi(2));
+    assert!((report["total_area_mm2"].as_f64().unwrap() - expected).abs() < 0.02, "{report}");
+    assert!((report["steepest_angle_deg"].as_f64().unwrap() - 45.0).abs() < 1e-6, "{report}");
+}
+
+#[test]
 fn overhang_report_reads_the_curved_part_of_a_cylinder_and_its_extrema() {
     let mut s = Session::default();
     s.execute("solid.cylinder", &json!({"radius":2,"height":8,"axis":"X","base":[0,0,6],"body_name":"Duct"})).unwrap();

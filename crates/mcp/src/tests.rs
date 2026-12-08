@@ -2273,6 +2273,67 @@ fn execute_checks_its_expect_like_batch() {
     assert!(rel(volume(&mut s), 23000.0) < 1e-9);
 }
 
+/// Step mode: `delta` says what one command did. A 40 x 30 x 10 box is one new body of
+/// 12,000 mm³ with 6 faces and 12 edges. A Ø5 hole through its 10 mm takes π·2.5²·10 mm³ away
+/// and adds one cylindrical wall and three edges: the two circles where it meets the top and the
+/// bottom, and the wall's one seam line (a closed cylinder face carries a seam). A
+/// parameter change that makes the hole deeper than the box fails the hole, which the delta
+/// names. Reads keep no undo step and get no delta.
+#[test]
+fn execute_delta_reports_what_each_step_did() {
+    let mut s = server();
+    tool(&mut s, "set_parameter", json!({"name": "depth", "value": "10 mm"}));
+    let r = tool(
+        &mut s,
+        "execute",
+        json!({"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0]}, "verbose": false, "delta": true}),
+    );
+    let d = &r["delta"];
+    assert_eq!(d["valid"], true, "{d}");
+    assert_eq!(d["problems"], json!([]), "{d}");
+    assert_eq!(d["bodies"]["removed"], json!([]), "{d}");
+    assert_eq!(d["bodies"]["changed"], json!([]), "{d}");
+    let added = &d["bodies"]["added"][0];
+    assert_eq!(added["name"], "Body1", "{d}");
+    assert_eq!(added["closed"], true, "{d}");
+    assert!(rel(added["volume_mm3"].as_f64().unwrap(), 12000.0) < 1e-9, "{d}");
+    assert!(rel(added["area_mm2"].as_f64().unwrap(), 2.0 * (40.0 * 30.0 + 40.0 * 10.0 + 30.0 * 10.0)) < 1e-9, "{d}");
+    assert_eq!((added["faces"].as_u64(), added["edges"].as_u64()), (Some(6), Some(12)), "{d}");
+    assert_eq!(added["bbox"], json!({"min": [0.0, 0.0, 0.0], "max": [40.0, 30.0, 10.0]}), "{d}");
+    assert_eq!(d["total"]["bodies"], 1, "{d}");
+    assert!(rel(d["total"]["volume_change_mm3"].as_f64().unwrap(), 12000.0) < 1e-9, "{d}");
+
+    let hole = std::f64::consts::PI * 2.5 * 2.5 * 10.0;
+    let r = tool(
+        &mut s,
+        "call_command",
+        json!({"id": "solid.hole", "params": {"position": [10, 10, 10], "diameter": 5, "depth": "depth"}, "delta": true}),
+    );
+    let d = &r["delta"];
+    assert_eq!(d["valid"], true, "{d}");
+    assert_eq!(d["bodies"]["added"], json!([]), "{d}");
+    let changed = &d["bodies"]["changed"][0];
+    assert_eq!(changed["name"], "Body1", "{d}");
+    assert!(rel(changed["volume_change_mm3"].as_f64().unwrap(), -hole) < 1e-6, "{d}");
+    assert!(rel(changed["volume_mm3"].as_f64().unwrap(), 12000.0 - hole) < 1e-6, "{d}");
+    assert_eq!((changed["faces_change"].as_i64(), changed["edges_change"].as_i64()), (Some(1), Some(3)), "{d}");
+    assert!(changed.get("bbox").is_none(), "the box is where it was: {d}");
+    assert!(rel(d["total"]["volume_mm3"].as_f64().unwrap(), 12000.0 - hole) < 1e-6, "{d}");
+
+    let r = tool(&mut s, "execute", json!({"command": "inspect.measure", "params": {}, "delta": true}));
+    assert!(r.get("delta").is_none(), "a read keeps no undo step and gets no delta: {r}");
+
+    let r = tool(&mut s, "execute", json!({"command": "parameters.change", "params": {"name": "depth", "value": "0 mm"}, "delta": true}));
+    let d = &r["delta"];
+    assert_eq!(d["valid"], false, "{d}");
+    assert!(d["problems"].as_array().unwrap().iter().any(|p| p.as_str().unwrap().starts_with("Hole1 fails")), "{d}");
+
+    let before = volume(&mut s);
+    let r = raw_tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1}, "delta": "yes"}));
+    assert!(r["error"]["message"].as_str().unwrap().contains("`delta` must be of type \"boolean\""), "{r}");
+    assert!(rel(volume(&mut s), before) < 1e-12, "a refused delta runs nothing");
+}
+
 #[test]
 fn helper_sketches_can_be_hidden() {
     let mut s = server();
@@ -7644,6 +7705,30 @@ fn core_listing_is_short_and_reaches_every_tool() {
     assert!(text.contains("find_commands") && !text.contains("list_commands"), "{text}");
     let init = call(&mut server(), 2, "initialize", json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}));
     assert!(init["result"]["instructions"].as_str().unwrap().contains("list_commands"), "the full listing keeps its instructions");
+}
+
+/// An agent asked for a picture of the design finds this server's own `screenshot` in the default
+/// listing and the instructions, and it answers headless with the picture as an image block. With
+/// it left out, agents given a second server that lists a `screenshot` called that one instead.
+#[test]
+fn core_listing_offers_a_headless_picture() {
+    let mut s = core_server();
+    let listed = call(&mut s, 1, "tools/list", json!({}));
+    let shot = listed["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "screenshot").expect("screenshot is listed");
+    let description = shot["description"].as_str().unwrap();
+    assert!(description.starts_with("A picture of the SolidCraft design") && description.contains("no arguments"), "{description}");
+    assert!(shot["inputSchema"].get("required").is_none_or(|r| r.as_array().is_some_and(Vec::is_empty)), "nothing required: {shot}");
+    let init = call(&mut s, 2, "initialize", json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}));
+    assert!(init["result"]["instructions"].as_str().unwrap().contains("`screenshot {}`"));
+    tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"length": 40, "width": 30, "height": 20}}));
+    if renders() {
+        let r = raw_tool(&mut s, "screenshot", json!({}));
+        assert_ne!(r["result"]["isError"], json!(true), "{r}");
+        let image = &r["result"]["content"][0];
+        assert_eq!((image["type"].as_str(), image["mimeType"].as_str()), (Some("image"), Some("image/png")), "{r}");
+        let size: Value = serde_json::from_str(r["result"]["content"][1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!((size["width"].as_u64(), size["height"].as_u64(), size["source"].as_str()), (Some(960), Some(600), Some("model")), "{size}");
+    }
 }
 
 /// Connected external desktop clients get the six `assistant_*` tools alongside `CORE_TOOLS`,

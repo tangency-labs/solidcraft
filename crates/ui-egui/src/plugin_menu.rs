@@ -187,6 +187,9 @@ pub(crate) struct Field {
     hook: Option<solidcraft_engine::plugin::dialog::FieldPatch>,
     hook_baseline: Option<Input>,
     pub(crate) layout: Layout,
+    /// A length field's design units per millimetre, as the dialog last drew it: a length typed
+    /// into it while it has no number reads bare numbers in them.
+    pub(crate) length_scale: Option<f64>,
 }
 
 /// How a field sits in the dialog, from the layout annotations of `craft_plugin::layout`.
@@ -512,6 +515,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
             hook: None,
             hook_baseline: None,
             layout: Layout::default(),
+            length_scale: None,
         },
         input,
     ))
@@ -597,6 +601,7 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
             hook: None,
             hook_baseline: None,
             layout: Layout::default(),
+            length_scale: None,
         },
         Input::Selection(Vec::new()),
     ))
@@ -673,6 +678,15 @@ fn choices(p: &Map<String, Value>) -> Option<(Vec<String>, Vec<String>, Vec<Stri
     (!values.is_empty() && distinct.len() == values.len()).then_some((values, titles, images))
 }
 
+/// A number typed into a field that has none yet: a length in the design's units (millimetres
+/// for the plugin), else a plain number.
+fn typed_number(field: &Field, text: &str) -> Option<f64> {
+    match field.length_scale {
+        Some(scale) => crate::prefs::parse_length_mm(text, scale),
+        None => ui_kit::parse_number(text).filter(|n| n.is_finite()),
+    }
+}
+
 /// A scalar's current value, including partially filled forms, for sibling conditions.
 fn scalar_value(field: &Field, input: &Input) -> Option<Value> {
     match input {
@@ -682,7 +696,7 @@ fn scalar_value(field: &Field, input: &Input) -> Option<Value> {
         Input::Text(s) if !s.is_empty() || field.prefilled => Some(json!(s)),
         Input::Typed(s) => match field.kind {
             Kind::Integer { .. } => s.trim().parse::<i64>().ok().map(|n| json!(n)),
-            _ => ui_kit::parse_number(s).filter(|n| n.is_finite()).map(|n| json!(n)),
+            _ => typed_number(field, s).map(|n| json!(n)),
         },
         Input::Choice(Some(i)) => {
             if let Kind::Choice { values, .. } = &field.kind {
@@ -797,7 +811,7 @@ pub(crate) fn params(fields: &[(Field, Input)]) -> Result<Value, Problem> {
             (Kind::Integer { .. }, Input::Integer(n)) => Some(json!(n)),
             (Kind::Number { .. }, Input::Typed(text)) => match text.trim() {
                 "" => None,
-                t => Some(json!(ui_kit::parse_number(t).filter(|n| n.is_finite()).ok_or_else(invalid)?)),
+                t => Some(json!(typed_number(field, t).ok_or_else(invalid)?)),
             },
             (Kind::Integer { .. }, Input::Typed(text)) => match text.trim() {
                 "" => None,
@@ -3267,6 +3281,14 @@ fn follow_units(fields: &mut [(Field, Input)]) {
     }
 }
 
+/// Give each length field the design's units, which a length typed into it is read in.
+fn follow_length_units(fields: &mut [(Field, Input)], units: &str) {
+    let (scale, _) = crate::prefs::unit_scale(units);
+    for (field, _) in fields.iter_mut() {
+        field.length_scale = form_fields::is_length(field).then_some(scale);
+    }
+}
+
 /// What the host's own checks find wrong in a run form, at the field it is about, as the
 /// built-in dialogs say it: every value its schema refuses (`true`: drawn as an error), and the
 /// first required field still empty, the one Run waits for (`false`: drawn as a status). Hidden
@@ -3333,6 +3355,7 @@ fn body(
         }
         Some(fields) => {
             follow_units(fields);
+            follow_length_units(fields, &app.session.doc.units);
             ui.add_enabled_ui(editable, |ui| {
                 let mut picks = 0;
                 // Whether the fields under the last collapsible heading are folded away.
