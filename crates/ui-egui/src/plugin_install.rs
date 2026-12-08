@@ -37,6 +37,14 @@ pub fn available() -> bool {
     !cfg!(target_arch = "wasm32")
 }
 
+/// Whether this build installs plugins from an address: from a URL, a Workshop link or a plugin's
+/// GitHub update. Not in the Mac App Store build (the `mas` feature, issue #26091), where App
+/// Review guideline 2.5.2 bars downloading code that adds features; there plugins install from a
+/// `.zip` the user picks only. `plugin.install` refuses a `url` there too.
+pub fn from_addresses() -> bool {
+    solidcraft_engine::plugin::install::NETWORK_INSTALLS
+}
+
 /// Install plugin…: the file dialog for a `.zip`, then the question.
 pub fn start(app: &mut SolveApp) {
     if !available() {
@@ -52,6 +60,9 @@ pub fn start(app: &mut SolveApp) {
 /// The URL form starts the same background command and permission review as a local archive.
 fn show_url(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut url) = app.plugin_install.url.take() else { return };
+    if !from_addresses() {
+        return;
+    }
     let valid = !url.trim().is_empty() && !crate::plugins::busy(app);
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_plugin_install_url"), "import", tr!("plugin_install.url_title"))
         .actions(tr!("plugin_install.url_fetch"), tr!("plugin_install.cancel"), None)
@@ -579,6 +590,8 @@ mod tests {
         }
     }
 
+    // Install from URL…: every build but the Mac App Store one (`mas`).
+    #[cfg(not(feature = "mas"))]
     #[test]
     fn plugin_install_url_form_shows_repository_field_without_installing() {
         crate::i18n::install();

@@ -33,7 +33,7 @@
 //!   and each kind's PDF layer uses ObjectKind::layer, as in DXF. Empty
 //!   groups do not invent layers. Consecutive painted groups of the same kind
 //!   share one marked-content run; empty groups do not interrupt it. All present
-//!   layers start visible.
+//!   layers start visible, in a default configuration named `Layers`, which PDF/A needs.
 //!   Set [`PdfOptions::layers`] to false for the same vector marks without layers.
 //! - **Content size:** every append checks the cumulative byte limit before growing the
 //!   buffer, including inside a path/arc and the final graphics-state restore. Allocation
@@ -43,6 +43,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_2;
 use std::io::Write as _;
 
+use cad_values::{Seg2, Vec2};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use pdf_writer::{Date, Filter, Name, Pdf, Rect, Ref, TextStr};
@@ -52,7 +53,6 @@ use solidcraft_geom::paper::{
 };
 use solidcraft_geom::pixel_grid::{GridWindow, PixelGrid};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::{Seg2, Vec2};
 
 use self::text::{PageFonts, RunText, TextBook};
 use super::TEN_NANOMETRES;
@@ -157,6 +157,33 @@ pub fn paper_pdf_pages(scenes: &[Prepared], options: &PdfOptions) -> Result<(Vec
 /// [`paper_pdf_pages`], each page's pictures drawn from its own source in `pictures`. The pictures'
 /// deflated pixels count against the same allowance as the pages' content.
 pub fn paper_pdf_pages_with(scenes: &[Prepared], options: &PdfOptions, pictures: Option<PdfPictures<'_>>) -> Result<(Vec<u8>, Vec<PdfReport>)> {
+    paper_pdf_pages_with_metadata(scenes, options, pictures, None)
+}
+
+/// Document metadata beyond the Title and Producer: an XMP packet for the catalog's `Metadata`
+/// stream (ISO 32000-1 14.3.2, written uncompressed so any reader finds it) and extra Info
+/// dictionary entries, as an export's provenance stamp carries them
+/// ([`crate::export_stamp::ExportStamp`]).
+#[derive(Clone, Copy, Debug)]
+pub struct PdfMetadata<'a> {
+    pub xmp: &'a [u8],
+    /// (key, text): each key a PDF name of letters only.
+    pub info: &'a [(String, String)],
+}
+
+/// [`paper_pdf_pages_with`] with `metadata`. Without it the bytes are exactly those of
+/// [`paper_pdf_pages_with`]: the metadata stream takes the object number after the layers'.
+pub fn paper_pdf_pages_with_metadata(
+    scenes: &[Prepared],
+    options: &PdfOptions,
+    pictures: Option<PdfPictures<'_>>,
+    metadata: Option<PdfMetadata<'_>>,
+) -> Result<(Vec<u8>, Vec<PdfReport>)> {
+    if let Some(metadata) = metadata
+        && metadata.info.iter().any(|(key, _)| key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphabetic()))
+    {
+        return Err(IoError::Invalid("a sheet PDF's Info keys are letters only".into()));
+    }
     let title = options.title.as_deref().filter(|t| !t.is_empty());
     if title.is_some_and(|t| t.chars().count() > MAX_TITLE_CHARS) {
         return Err(IoError::Invalid(format!("a sheet PDF's title is at most {MAX_TITLE_CHARS} characters")));
@@ -199,11 +226,18 @@ pub fn paper_pdf_pages_with(scenes: &[Prepared], options: &PdfOptions, pictures:
     let info = refs.next()?;
     let painted_kinds = scenes.iter().flat_map(|scene| scene.groups()).filter(|group| painted(group, draws_pictures)).map(|group| group.kind);
     let layers = if options.layers { collect_layers(painted_kinds, &mut refs)? } else { Vec::new() };
+    let metadata_ref = match metadata {
+        Some(_) => Some(refs.next()?),
+        None => None,
+    };
 
     let mut pdf = Pdf::new();
     {
         let mut root = pdf.catalog(catalog);
         root.pages(tree);
+        if let Some(reference) = metadata_ref {
+            root.metadata(reference);
+        }
         if options.actual_size {
             // A drawing prints at its true size: a viewer that honours this starts its print
             // dialog at actual size, not shrunk to fit (ISO 32000-1, 12.2, table 150).
@@ -211,10 +245,12 @@ pub fn paper_pdf_pages_with(scenes: &[Prepared], options: &PdfOptions, pictures:
         }
         if !layers.is_empty() {
             // PDF 1.5 optional content: one group per used paper object kind.
-            // The default configuration orders all layers and starts them ON.
+            // The default configuration orders all layers and starts them ON. Its name is optional
+            // in plain PDF, but PDF/A-2 and -3 require one (ISO 19005-2/-3, 6.9; #21837).
             let mut properties = root.insert(Name(b"OCProperties")).dict();
             properties.insert(Name(b"OCGs")).array().items(layers.iter().map(|l| l.reference));
             let mut default = properties.insert(Name(b"D")).dict();
+            default.pair(Name(b"Name"), TextStr("Layers"));
             default.insert(Name(b"Order")).array().items(layers.iter().map(|l| l.reference));
             default.insert(Name(b"ON")).array().items(layers.iter().map(|l| l.reference));
             default.pair(Name(b"BaseState"), Name(b"ON"));
@@ -316,7 +352,15 @@ pub fn paper_pdf_pages_with(scenes: &[Prepared], options: &PdfOptions, pictures:
     if let Some(date) = date {
         doc.creation_date(date).modified_date(date);
     }
+    if let Some(metadata) = metadata {
+        for (key, value) in metadata.info {
+            doc.pair(Name(key.as_bytes()), TextStr(value));
+        }
+    }
     drop(doc);
+    if let (Some(reference), Some(metadata)) = (metadata_ref, metadata) {
+        pdf.metadata(reference, metadata.xmp);
+    }
     book.write(&mut pdf, &mut refs)?;
     for layer in &layers {
         let mut group = pdf.indirect(layer.reference).dict();
