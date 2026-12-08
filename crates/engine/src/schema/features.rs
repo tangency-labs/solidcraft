@@ -1335,7 +1335,9 @@ pub struct ChamferParams {
     /// The edges to bevel: a point on each, or `{body, index}`.
     pub edges: EdgeRefs,
     /// How far the bevel cuts back from the edge: along both faces, or along the first face when
-    /// `distance2` or `angle` is given.
+    /// `distance2` or `angle` is given. On the rim of a hole or a shaft that a modelled thread
+    /// crosses (no `distance2` or `angle`), the bevel cuts the whole rim, and the distance runs
+    /// from the circle of the thread's crests (the hole or the shaft as the thread left it).
     pub distance: LengthExpr,
     /// How far the bevel cuts back along the second face. Not with `angle`.
     #[serde(default)]
