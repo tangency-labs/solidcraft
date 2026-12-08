@@ -11766,7 +11766,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         }
                         // Clicking again on the same spot selects the next thing under it (not
                         // the second click of a double-click, which has its own actions).
-                        None if !pen_select && !add && !resp.double_clicked() && crate::select_other::cycle_click(app, &proj, p) => {}
+                        None if !pen_select && !add && !resp.double_clicked() && crate::select_other::cycle_click(app, &proj, p) => {
+                            // The face it cycled to shows its own dimensions (#6642).
+                            let sel = app.session.selection.last().cloned();
+                            crate::feature_dims::clicked(app, sel.as_ref(), None);
+                        }
                         None => {
                             // Clicking empty space clears the selection, and the woken centre
                             // sleeps with it (#16346): the cross in the ring must not outlive
@@ -11794,8 +11798,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                             let sel = picked.as_ref().map(|(_, sel)| sel.clone());
                             select(app, sel.clone(), add, allow_toggle);
                             if !add {
-                                // A click on a face shows the dimensions that made it (#6642).
-                                crate::feature_dims::face_clicked(app, sel.as_ref());
+                                // A click on a face shows the dimensions that made it, one on a
+                                // finished sketch that sketch's dimensions (#6642).
+                                let sketch = picked.as_ref().and_then(|(hit, _)| match hit {
+                                    Hit::SketchCurve { sketch, .. } | Hit::SketchPoint { sketch, .. } | Hit::Profile { sketch, .. } => Some(*sketch),
+                                    _ => None,
+                                });
+                                crate::feature_dims::clicked(app, sel.as_ref(), sketch);
                             }
                             if let Some((hit, _)) = picked {
                                 crate::brush_3d::remember_pick(app, &hit);
@@ -11836,6 +11845,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && (crate::sketch_modify_ui::double_click_pattern(app, p)
                 || crate::dim_view::double_click(app, p)
                 || crate::sketch_group_canvas::double_click(app, p)
+                // A feature's value: its first click opened the box to type in, and the second
+                // must not open the feature's window over it (#6642).
+                || crate::feature_dims::at(p)
                 || crate::dim_view::model_double_click(app, p));
         // Double-click a text (an outline or inside a letter; the first click selected it): edit it.
         if resp.double_clicked()
@@ -12267,6 +12279,19 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && crate::sketch_view::active_sketch(app).is_none()
         && !held
     {
+        // Alt held as a feature value's arrowhead is pressed drags it free of the dimension
+        // step (#6642), not a selection box.
+        if resp.drag_started_by(egui::PointerButton::Primary)
+            && mods.alt
+            && !(mods.shift || mods.command || mods.ctrl)
+            && !crate::dim_view::dragging()
+            && let Some(a) = ui.input(|i| i.pointer.press_origin())
+            && rect.contains(a)
+            && !crate::shell::covered(app, a)
+            && !axes.contains(a)
+        {
+            let _ = crate::feature_dims::drag_start(app, &proj, a);
+        }
         if resp.drag_started_by(egui::PointerButton::Primary)
             // Physical Ctrl on macOS is not the primary click-selection modifier, but must
             // still keep a modified drag from moving a part.
@@ -14102,6 +14127,8 @@ pub struct QuietMotion {
     hover: String,
     /// The joint glyphs drawn: one names its joint in a tooltip while the pointer is on it.
     glyphs: Vec<crate::dialogs_assembly::JointGlyph>,
+    /// The feature value or arrowhead under the pointer, which lights up (`feature_dims::under`).
+    feature_value: Option<(String, bool)>,
 }
 
 impl QuietMotion {
@@ -14146,7 +14173,8 @@ impl QuietMotion {
             return None;
         }
         let readout = crate::view_angles::readout_rect(ui.ctx(), rect).filter(|_| app.preferences.show_view_angles).unwrap_or(Rect::NOTHING);
-        Some(Self { rect, excluded: [axes, readout], proj, widgets, click, drag, hover: hover_drawn(&app.viewport.hover), glyphs })
+        let feature_value = ui.input(|i| i.pointer.hover_pos()).and_then(crate::feature_dims::under);
+        Some(Self { rect, excluded: [axes, readout], proj, widgets, click, drag, hover: hover_drawn(&app.viewport.hover), glyphs, feature_value })
     }
 }
 
@@ -14169,6 +14197,10 @@ pub fn follow_pointer_without_frame(app: &mut SolveApp, ctx: &egui::Context, pos
     }
     // A joint glyph's tooltip and a Joint Move handle's brightening are drawn by a frame.
     if crate::dialogs_assembly::joint_glyph_at(&q.glyphs, pos).is_some() || crate::joint_handles::owns_pointer(app, &q.proj, pos) {
+        return false;
+    }
+    // A feature value's or arrowhead's light and grab cursor change in a frame (#6642).
+    if crate::feature_dims::under(pos) != q.feature_value {
         return false;
     }
     let hits = ctx.widget_hits_at(pos);

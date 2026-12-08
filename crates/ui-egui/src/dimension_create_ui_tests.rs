@@ -2553,17 +2553,40 @@ fn edit_dimensions_shows_an_extrudes_distance_to_drag_or_type() {
     assert_eq!(h.app.viewport.edit_feature, None);
 }
 
-/// A plain click on a face shows the dimensions that made it, with nothing saved and no undo
-/// step: the extrude's Distance and its sketch's dimensions. A click on empty space hides them,
-/// and nothing shows while a command's window is open.
+/// The Selection mode menu's "Show dimensions on click" row, ticked or not.
+fn dimensions_on_click_row(h: &Harness) -> crate::ui_kit::Item {
+    crate::context_menu::items(&h.app, &crate::context_menu::Target::SelectionMode)
+        .into_iter()
+        .find(|i| i.id == "select.dimensions_on_click")
+        .expect("the Selection mode menu has the row")
+}
+
+/// Off by default, a plain click on a face only selects it. The Selection mode menu's row turns
+/// on that it also shows the dimensions that made it, with nothing saved and no undo step: the
+/// extrude's Distance and its sketch's dimensions. A click on empty space hides them, nothing
+/// shows while a command's window is open, and the row turns it off again.
 #[test]
 fn a_click_on_a_face_shows_the_dimensions_that_made_it() {
     crate::feature_dims::cancel();
     let (mut h, extrude) = plate_without_dimensions();
     h.call("ui.view", json!({"view":"iso"}));
     h.settle();
+    assert!(!crate::prefs::Prefs::default().dimensions_on_face_click, "off by default");
+    h.step(&json!({"click":{"world":[10.0, 5.0, 5.0]}})).unwrap();
+    h.settle();
+    assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Face { .. }]), "the face is selected");
+    assert_eq!(h.app.viewport.edit_feature, None, "and nothing more while it is off");
+
+    let row = dimensions_on_click_row(&h);
+    assert_eq!(row.checked, Some(false), "the row is not ticked");
+    h.app.run(&row.id, row.params.clone().unwrap_or_default()).unwrap();
+    assert!(h.app.preferences.dimensions_on_face_click, "the row turns it on");
+    assert_eq!(dimensions_on_click_row(&h).checked, Some(true), "and is ticked");
+
     let saved = h.app.session.doc.to_json();
     let undo = h.app.session.undo.len();
+    h.step(&json!({"click":{"world":[30.0, -40.0, 0.0]}})).unwrap();
+    h.settle();
     h.step(&json!({"click":{"world":[10.0, 5.0, 5.0]}})).unwrap();
     h.settle();
     assert_eq!(h.app.viewport.edit_feature, Some(extrude), "the top face's extrude");
@@ -2588,13 +2611,62 @@ fn a_click_on_a_face_shows_the_dimensions_that_made_it() {
     h.app.dialog = None;
     h.settle();
 
-    // Preferences › Sketch can turn it off: the click only selects.
-    assert!(crate::prefs::Prefs::default().dimensions_on_face_click, "on by default");
-    h.call("ui.prefs", json!({"dimensions_on_face_click": false}));
+    // A sketch picked (its row, or its curve or profile in the view) shows its own dimensions,
+    // with no feature's values.
+    let sketch = crate::context_menu::feature_and_sketch(&h.app, Some(extrude)).1.expect("the extrude's sketch");
+    crate::feature_dims::clicked(&mut h.app, Some(&solidcraft_engine::Sel::Feature { id: sketch }), None);
+    h.settle();
+    assert_eq!(h.app.viewport.edit_dimensions, Some(sketch), "the sketch's dimensions show");
+    assert_eq!(h.app.viewport.edit_feature, None, "and no feature's values");
+    assert_eq!(crate::dim_view::model_drawn().len(), 2);
+    crate::feature_dims::clicked(&mut h.app, None, Some(sketch));
+    assert_eq!(h.app.viewport.edit_dimensions, Some(sketch), "a click on one of its curves too");
+    crate::feature_dims::clicked(&mut h.app, None, None);
+    assert_eq!(h.app.viewport.edit_dimensions, None, "a click on nothing hides them");
+
+    // The row again turns it off: the click only selects.
+    let row = dimensions_on_click_row(&h);
+    h.app.run(&row.id, row.params.clone().unwrap_or_default()).unwrap();
+    assert!(!h.app.preferences.dimensions_on_face_click);
     h.step(&json!({"click":{"world":[10.0, 5.0, 5.0]}})).unwrap();
     h.settle();
     assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Face { .. }]), "the face is selected");
-    assert_eq!(h.app.viewport.edit_feature, None, "with the preference off a click shows nothing");
+    assert_eq!(h.app.viewport.edit_feature, None, "with it off a click shows nothing");
+}
+
+/// With the dimensions shown, a double-click on a feature value opens the box to type in, not
+/// the feature's window; and a command started during an arrowhead's drag gives the drag up.
+#[test]
+fn a_double_click_on_a_feature_value_opens_no_window_and_a_command_ends_its_drag() {
+    let (mut h, distance) = plate_values_shown();
+    let height = plate_height(&h);
+    let text = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).unwrap();
+    h.step(&json!({"click": [text.x, text.y], "double": true})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_none(), "no Extrude window opens");
+    assert!(crate::feature_dims::editing(), "the box to type in is open");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.settle();
+
+    let grip = crate::scenario::handle_at(&format!("feature_value:{distance}")).unwrap();
+    let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(grip)]);
+    h.frame_with(vec![button(grip, true)]);
+    let end = grip - egui::vec2(0.0, 40.0);
+    for k in 1..=4 {
+        h.frame_with(vec![egui::Event::PointerMoved(grip - egui::vec2(0.0, 10.0 * k as f32))]);
+    }
+    assert!(crate::feature_dims::dragging(), "the arrowhead is held");
+    h.app.start("solid.fillet");
+    h.frame_with(vec![button(end, false)]);
+    h.settle();
+    assert!(!crate::feature_dims::dragging());
+    assert_eq!(plate_height(&h), height, "the release after the command started changes nothing");
 }
 
 /// In an assembly a click on a component's face picks it and shows no dimensions: there a click
@@ -2609,6 +2681,7 @@ fn a_click_on_a_face_in_an_assembly_shows_dimensions_only_in_the_active_part() {
         h.app.run("component.activate", json!({"component": "root"})).unwrap();
     }
     assert!(solidcraft_engine::doc::drawing::template::is_assembly(&h.app.session.doc));
+    h.app.run("select.dimensions_on_click", json!({"on": true})).unwrap();
     h.call("ui.view", json!({"view":"iso"}));
     h.settle();
     h.step(&json!({"click":{"world":[10.0, 10.0, 10.0]}})).unwrap();

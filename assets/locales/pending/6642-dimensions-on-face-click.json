@@ -1,6 +1,26 @@
 {
+  "ar": {
+    "cmd.select_dimensions_on_click": "إظهار الأبعاد عند النقر",
+    "select.dimensions_on_click": "إظهار الأبعاد عند النقر"
+  },
   "en": {
-    "prefs.dimensions_on_face_click": "Click a face to show its dimensions",
-    "prefs.dimensions_on_face_click_help": "A click on a face shows the dimensions that made it, to drag or type. Off: a click only selects; Edit Dimensions in the face's menu still shows them."
+    "cmd.select_dimensions_on_click": "Show Dimensions on Click",
+    "select.dimensions_on_click": "Show dimensions on click"
+  },
+  "he": {
+    "cmd.select_dimensions_on_click": "הצגת מידות בלחיצה",
+    "select.dimensions_on_click": "הצגת מידות בלחיצה"
+  },
+  "ja": {
+    "cmd.select_dimensions_on_click": "クリックで寸法を表示",
+    "select.dimensions_on_click": "クリックで寸法を表示"
+  },
+  "vi": {
+    "cmd.select_dimensions_on_click": "Hiện kích thước khi nhấp",
+    "select.dimensions_on_click": "Hiện kích thước khi nhấp"
+  },
+  "zh": {
+    "cmd.select_dimensions_on_click": "单击时显示尺寸",
+    "select.dimensions_on_click": "单击时显示尺寸"
   }
 }

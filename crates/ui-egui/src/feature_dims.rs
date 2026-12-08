@@ -62,8 +62,7 @@ struct Line {
     base: Vec3,
     dir: Vec3,
     per: f64,
-    /// The profile point the line stands off from, and the offset it stands off by.
-    foot: Vec3,
+    /// How far the line stands off the profile.
     off: Vec3,
 }
 
@@ -88,6 +87,8 @@ struct Drag {
     press: f64,
     step: f64,
     live: f64,
+    /// The last move was free of the step (Alt), so the value keeps its full precision.
+    free: bool,
 }
 
 /// The box a click opened to type a value in.
@@ -96,14 +97,39 @@ struct Edit {
     feature: u64,
     input: Input,
     text: String,
+    /// The text the box opened with: Enter on it unchanged changes nothing.
+    opened: String,
     at: Pos2,
     focused: bool,
+}
+
+/// What one model view drew: each view (a tile of a split layout) keeps its own, so a click is
+/// tested against the values of the view it landed in.
+#[derive(Clone, Debug)]
+struct Drawn {
+    /// The view's rectangle on screen.
+    view: Rect,
+    /// The frame it was drawn in; older drawings (a view closed since) are dropped.
+    frame: u64,
+    shown: Vec<Shown>,
 }
 
 thread_local! {
     static DRAG: RefCell<Option<Drag>> = const { RefCell::new(None) };
     static EDIT: RefCell<Option<Edit>> = const { RefCell::new(None) };
-    static DRAWN: RefCell<Vec<Shown>> = const { RefCell::new(Vec::new()) };
+    static DRAWN: RefCell<Vec<Drawn>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Keep what the view `view` drew in `frame` (none: it drew nothing), dropping drawings older
+/// than the frame before.
+fn remember(view: Rect, frame: u64, shown: Vec<Shown>) {
+    DRAWN.with(|d| {
+        let mut d = d.borrow_mut();
+        d.retain(|x| x.view != view && x.frame.saturating_add(1) >= frame);
+        if !shown.is_empty() {
+            d.push(Drawn { view, frame, shown });
+        }
+    });
 }
 
 fn dot(a: Vec3, b: Vec3) -> f64 {
@@ -150,9 +176,11 @@ pub(crate) fn inputs(app: &SolveApp, id: u64) -> Vec<Input> {
     let doc = &app.session.doc;
     let Some(f) = doc.feature(id) else { return Vec::new() };
     let live = app.session.model.state().driven_params();
+    // By the feature's own parameter names: two features may share a display name.
+    let own = |name: &str| f.param_names.iter().any(|n| !n.is_empty() && n == name);
     doc.param_completion_rows_with(Some(&live))
         .into_iter()
-        .filter(|r| r.source == "feature" && !r.read_only && r.text.is_none() && r.feature.as_deref() == Some(f.name.as_str()))
+        .filter(|r| r.source == "feature" && !r.read_only && r.text.is_none() && own(&r.name))
         .filter_map(|r| {
             let kind = match r.unit.as_str() {
                 "deg" | "rad" | "°" => Kind::Angle,
@@ -199,13 +227,16 @@ fn extrude_lines(app: &SolveApp, proj: &Proj, id: u64, values: &[Input]) -> Vec<
         // The whole distance across both sides, or one side's (older designs): the line spans
         // both sides and its arrowhead moves on the positive one.
         let per = 1.0 / extent.convention.symmetric_half_distance(1.0);
-        lines.push(("Distance", Line { from: base - n * (d1 / per), base, dir: n, per, foot, off }));
+        lines.push(("Distance", Line { from: base - n * (d1 / per), base, dir: n, per, off }));
     } else {
-        lines.push(("Distance", Line { from: base, base, dir: n * side, per: 1.0, foot, off }));
-        // The second side goes the other way from wherever the first side went.
+        lines.push(("Distance", Line { from: base, base, dir: n * side, per: 1.0, off }));
+        // The second side's side, as the model puts it (`eval::second_side`): Direction fixes it,
+        // and only older designs (`second_follows_first`) turn it over with the first's sign.
         if value("Distance 2").is_some() && extent.to2.is_none() && !extent.through_all2 {
-            let first = if side * d1 < 0.0 { -1.0 } else { 1.0 };
-            lines.push(("Distance 2", Line { from: base, base, dir: n * -first, per: 1.0, foot, off }));
+            let negative = extent.direction == Direction::Negative;
+            let along = if extent.second_follows_first { side * d1 < 0.0 } else { negative };
+            let second = if along { 1.0 } else { -1.0 };
+            lines.push(("Distance 2", Line { from: base, base, dir: n * second, per: 1.0, off }));
         }
     }
     lines
@@ -240,11 +271,18 @@ fn list_anchor(app: &SolveApp, id: u64) -> Option<Vec3> {
     if first.is_some() {
         return first;
     }
-    let sketch = fields.get("sketch")?.as_u64()?;
     let st = crate::open_meshing::still_world(app);
-    let ss = st.sketch(sketch)?;
-    let points: Vec<_> = ss.profiles.iter().flat_map(|p| p.region.outer.polyline(1e-2)).collect();
-    (!points.is_empty()).then(|| ss.plane.to_world(points.iter().fold(cad_values::Vec2::ZERO, |a, p| a + *p) * (1.0 / points.len() as f64)))
+    let profile = fields.get("sketch").and_then(Value::as_u64).and_then(|sketch| {
+        let ss = st.sketch(sketch)?;
+        let points: Vec<_> = ss.profiles.iter().flat_map(|p| p.region.outer.polyline(1e-2)).collect();
+        (!points.is_empty()).then(|| ss.plane.to_world(points.iter().fold(cad_values::Vec2::ZERO, |a, p| a + *p) * (1.0 / points.len() as f64)))
+    });
+    // A primitive (a box, a sphere, a torus) has no sketch: the middle of the body it made.
+    profile.or_else(|| {
+        let bounds = st.bodies.iter().find(|b| b.feature == id)?.body.exact_bounds().ok()?;
+        let middle = (bounds.min + bounds.max) * 0.5;
+        [middle.x, middle.y, middle.z].iter().all(|v| v.is_finite()).then_some(middle)
+    })
 }
 
 /// The value as written beside its dimension, as a sketch dimension's is: the design's unit and
@@ -325,6 +363,8 @@ fn grip(tip: Pos2, toward: egui::Vec2) -> Pos2 {
 fn hit(pos: Pos2) -> Option<(Shown, bool)> {
     DRAWN.with(|d| {
         let d = d.borrow();
+        // The values of the view under the pointer, the newest drawing if two overlap.
+        let d = &d.iter().filter(|x| x.view.contains(pos)).max_by_key(|x| x.frame)?.shown;
         let arrow = d
             .iter()
             .filter_map(|s| s.tip.map(|(tip, toward)| (s, grip(tip, toward).distance(pos).min(tip.distance(pos)))))
@@ -333,6 +373,12 @@ fn hit(pos: Pos2) -> Option<(Shown, bool)> {
             .map(|(s, _)| (s.clone(), true));
         arrow.or_else(|| d.iter().rev().find(|s| s.text.expand(2.0).contains(pos)).map(|s| (s.clone(), false)))
     })
+}
+
+/// The feature value under `pos` (its parameter) and whether it is its arrowhead: what lights
+/// up there, which a pointer move must redraw when it changes.
+pub(crate) fn under(pos: Pos2) -> Option<(String, bool)> {
+    hit(pos).map(|(s, arrow)| (s.input.name, arrow))
 }
 
 /// Is a feature value or its arrowhead under `pos`?
@@ -351,7 +397,8 @@ pub(crate) fn drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
     EDIT.with(|e| *e.borrow_mut() = None);
     let start = s.input.value;
     DRAG.with(|d| {
-        *d.borrow_mut() = Some(Drag { feature, name: s.input.name, line, start, press: t, step: app.preferences.dimension_step_mm, live: start })
+        *d.borrow_mut() =
+            Some(Drag { feature, name: s.input.name, line, start, press: t, step: app.preferences.dimension_step_mm, live: start, free: false })
     });
     true
 }
@@ -371,6 +418,7 @@ pub(crate) fn drag_to(proj: &Proj, pos: Pos2, free: bool) {
             let v = snapped(d.start + (t - d.press) * d.line.per, d.step, free);
             if v.is_finite() {
                 d.live = v;
+                d.free = free;
             }
         }
     });
@@ -380,7 +428,13 @@ pub(crate) fn drag_to(proj: &Proj, pos: Pos2, free: bool) {
 pub(crate) fn drag_end(app: &mut SolveApp) {
     let Some(d) = DRAG.with(|d| d.borrow_mut().take()) else { return };
     if d.live != d.start {
-        let text = crate::length_input::model_drag(&app.session.doc, d.live, d.step, app.preferences.length_decimals);
+        // A snapped value is written to the step's decimals; a free (Alt) one in full, so letting
+        // go never moves the model from where the drag showed it.
+        let text = if d.free {
+            crate::length_input::model(&app.session.doc, d.live)
+        } else {
+            crate::length_input::model_drag(&app.session.doc, d.live, d.step, app.preferences.length_decimals)
+        };
         if let Err(e) = app.run("parameters.change", json!({"name": d.name, "expression": text})) {
             app.set_status(e.to_string(), true);
         }
@@ -394,18 +448,33 @@ pub(crate) fn cancel() {
 }
 
 /// A plain click picked `sel` in the view: a face shows the values of the feature that made it
-/// and the dimensions of that feature's sketch, as Edit Dimensions does (#6642); anything else
-/// hides them. Nothing shows while a window, a tool or a sketch is open. In an assembly (two or
-/// more components, `template::is_assembly`) a click on a component picks it to move and join,
-/// so only a face of the active component shows them; Edit Dimensions in a face's menu still
-/// shows any.
-pub(crate) fn face_clicked(app: &mut SolveApp, sel: Option<&solidcraft_engine::Sel>) {
+/// and the dimensions of that feature's sketch, as Edit Dimensions does (#6642); a finished
+/// sketch's curve, point or profile (`sketch`, the sketch the hit was on), or the sketch itself,
+/// shows that sketch's dimensions; anything else hides them. Nothing shows while a window, a
+/// tool or a sketch is open. In an assembly (two or more components, `template::is_assembly`) a
+/// click on a component picks it to move and join, so only a face or a sketch of the active
+/// component shows them; Edit Dimensions in a face's menu still shows any.
+pub(crate) fn clicked(app: &mut SolveApp, sel: Option<&solidcraft_engine::Sel>, sketch: Option<u64>) {
     if !app.preferences.dimensions_on_face_click || app.dialog.is_some() || app.tool.is_some() || app.session.active_sketch.is_some() {
         return;
     }
     let doc = &app.session.doc;
     let assembly = solidcraft_engine::doc::drawing::template::is_assembly(doc);
     let active = app.session.active_component;
+    // A finished sketch: its own dimensions, with no feature's values.
+    let picked_sketch = sketch.or(match sel {
+        Some(solidcraft_engine::Sel::Profile { sketch, .. }) => Some(*sketch),
+        Some(solidcraft_engine::Sel::Feature { id }) => Some(*id),
+        _ => None,
+    });
+    if let Some(s) =
+        picked_sketch.filter(|s| doc.sketch(*s).is_ok() && doc.feature(*s).is_some_and(|f| !f.suppressed && (!assembly || f.component == active)))
+    {
+        cancel();
+        app.viewport.edit_feature = None;
+        app.viewport.edit_dimensions = Some(s);
+        return;
+    }
     let shown = match sel {
         Some(solidcraft_engine::Sel::Face { body, index, .. }) => {
             let st = crate::open_meshing::still_world(app);
@@ -436,7 +505,13 @@ pub(crate) fn click(app: &mut SolveApp, pos: Pos2) -> bool {
         && let Some((s, _)) = hit(pos)
     {
         let at = s.text.left_center();
-        EDIT.with(|e| *e.borrow_mut() = Some(Edit { feature, text: s.input.expression.clone(), input: s.input, at, focused: false }));
+        // A bare stored length is millimetres: it opens with its unit, so it still reads as
+        // millimetres when the design's unit is another (`length_input::stored`).
+        let text = match s.input.kind {
+            Kind::Length => crate::length_input::stored(&app.session.doc, &s.input.expression),
+            _ => s.input.expression.clone(),
+        };
+        EDIT.with(|e| *e.borrow_mut() = Some(Edit { feature, opened: text.clone(), text, input: s.input, at, focused: false }));
         return true;
     }
     app.viewport.edit_dimensions.is_some() && crate::dim_view::model_text_at(pos) && crate::dim_view::model_double_click(app, pos)
@@ -466,28 +541,27 @@ pub(crate) fn set_text(text: &str) {
 
 /// The feature's values, their dimension lines and arrowheads, and the box a click opened.
 pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &Proj, hover: Option<Pos2>) {
+    let (view, frame) = (painter.clip_rect(), ui.ctx().cumulative_frame_nr());
     let Some((feature, shown)) = layout(app, painter, proj) else {
         cancel();
-        DRAWN.with(|d| d.borrow_mut().clear());
+        remember(view, frame, Vec::new());
         return;
     };
-    DRAWN.with(|d| *d.borrow_mut() = shown.clone());
+    remember(view, frame, shown.clone());
     let tk = Tokens::get();
     let drag = DRAG.with(|d| d.borrow().as_ref().map(|d| d.name.clone()));
     let under = hover.and_then(hit);
-    let rim = tk.sketch_halo;
     for s in &shown {
         let lit =
             drag.as_deref() == Some(s.input.name.as_str()) || (drag.is_none() && under.as_ref().is_some_and(|(u, _)| u.input.name == s.input.name));
         // The sketch dimensions' colour (the theme's, or the one Preferences sets), the accent
-        // while hovered or dragged, each line and mark over a rim in the theme's halo colour so
-        // it reads on any face.
+        // while hovered or dragged; no rim round the lines and marks.
         let colour = if lit { tk.accent } else { crate::prefs::dimension_colour(&app.preferences, false) };
         if let (Some(line), Some((tip, toward))) = (&s.line, s.tip) {
             let end = line.base + line.dir * (s.input.value / line.per);
             // Thin extension lines from the profile out to the dimension line, at both ends.
             let ext = |p: Vec3| proj.to_screen(p).zip(proj.to_screen(p + line.off * 1.25));
-            for p in [line.foot + (line.from - line.base), line.foot + (end - line.base)] {
+            for p in [line.from, end] {
                 if let Some((a, b)) = ext(p) {
                     painter.line_segment([a, b], Stroke::new(1.0, colour));
                 }
@@ -495,17 +569,16 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
             if let Some(start) = proj.to_screen(line.from + line.off) {
                 let run = [start, tip];
                 if start.distance(tip) > 0.5 {
-                    crate::icons::markers::rounded_rim_line(painter, &run, LINE_PX + 3.0, rim);
                     painter.line_segment(run, Stroke::new(LINE_PX, colour));
                 }
                 if start.distance(tip) > HANDLE_PX {
-                    painter.circle(start, LINE_PX + 1.5, colour, Stroke::new(1.5, rim));
+                    painter.circle_filled(start, LINE_PX + 1.5, colour);
                 }
             }
             // An expression's value has no handle to drag: a plain arrowhead marks its end.
             let handle = solidcraft_engine::doc::expr::is_literal(&s.input.expression);
             let len = if handle { HANDLE_PX } else { HANDLE_PX * 0.6 };
-            arrowhead(painter, tip, toward, len, colour, Stroke::new(1.5, rim));
+            arrowhead(painter, tip, toward, len, colour);
             if handle {
                 solidcraft_ui_registry::publish_handle(&format!("feature_value:{}", s.input.name), grip(tip, toward));
             }
@@ -528,16 +601,15 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
     edit_box(app, ui, feature);
 }
 
-/// A filled arrowhead `len` long with its tip at `tip`, pointing along `dir` (screen points),
-/// with `rim` round it.
-fn arrowhead(painter: &Painter, tip: Pos2, dir: egui::Vec2, len: f32, colour: Color32, rim: Stroke) {
+/// A filled arrowhead `len` long with its tip at `tip`, pointing along `dir` (screen points).
+fn arrowhead(painter: &Painter, tip: Pos2, dir: egui::Vec2, len: f32, colour: Color32) {
     let d = dir.normalized();
     if !d.is_finite() || d.length() < 0.5 {
         return;
     }
     let back = tip - d * len;
     let side = vec2(-d.y, d.x) * (len * 0.42);
-    painter.add(egui::Shape::convex_polygon(vec![tip, back + side, back - side], colour, rim));
+    painter.add(egui::Shape::convex_polygon(vec![tip, back + side, back - side], colour, Stroke::NONE));
 }
 
 /// The box a click opened: Enter changes the value, Escape or a click elsewhere closes it.
@@ -582,7 +654,7 @@ fn edit_box(app: &mut SolveApp, ui: &egui::Ui, feature: u64) {
     } else {
         EDIT.with(|e| *e.borrow_mut() = Some(edit.clone()));
     }
-    if apply && edit.text.trim() != edit.input.expression {
+    if apply && edit.text.trim() != edit.opened.trim() {
         let text = typed(app, &edit.input, &edit.text);
         if let Err(e) = app.run("parameters.change", json!({"name": edit.input.name, "expression": text})) {
             app.set_status(e.to_string(), true);

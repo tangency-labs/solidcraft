@@ -382,6 +382,9 @@ fn run(app: &mut SolveApp, ctx: &egui::Context, action: NavAction) {
         NavAction::Item { menu, item } if menu == SELECTION_MODE => match item.as_str() {
             "filters_reset" => crate::selection_mode::reset_filters(app),
             "shape:0" | "shape:1" => app.ui.lasso_select = item == "shape:1",
+            DIMENSIONS_ON_CLICK => {
+                let _ = app.run("select.dimensions_on_click", json!({}));
+            }
             _ => match item.strip_prefix("filter:") {
                 Some(filter) => crate::selection_mode::toggle_filter(app, filter),
                 None => {
@@ -488,6 +491,9 @@ fn menu(app: &SolveApp, id: &str, zoom: f32) -> Menu {
     }
 }
 
+/// The Selection mode menu's row that switches `select.dimensions_on_click`.
+const DIMENSIONS_ON_CLICK: &str = "dimensions_on_click";
+
 /// "What a click picks": the five modes that pick from the model, then sketch geometry. A pick
 /// runs `select.mode` and closes the menu.
 fn selection_menu(app: &SolveApp) -> Menu {
@@ -505,6 +511,10 @@ fn selection_menu(app: &SolveApp) -> Menu {
         entries.push(row);
     }
     entries.extend([ui_kit::Item::sep(), pick_filters_row(app)]);
+    // What a plain click on a face also does: show the dimensions that made it (#6642).
+    let mut row = menu_row(DIMENSIONS_ON_CLICK, app.tr_by_id("select.dimensions_on_click"), "", "nav:selection:dimensions_on_click");
+    row.checked = Some(app.preferences.dimensions_on_face_click);
+    entries.extend([ui_kit::Item::sep(), row]);
     Menu { entries, close_on_pick: true }
 }
 
