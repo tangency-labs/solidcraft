@@ -97,7 +97,7 @@ use super::p4::{
     create_coons_boundary_crvs, create_cross_boundary_deriv_crv, rotation_rate_of_change,
     sweep_cross_tangent_crv, CoonsBoundary, Mat3, ZSource,
 };
-use super::p5::{create_skin_srf_boundary_continuity, BoundaryContinuity, SkinBoundaryOptions};
+use super::p5::{skin_sweep_stations, BoundaryContinuity, SkinBoundaryOptions};
 
 const OP_SWEEP: &str = "nurbs::srf_adv::p6::create_sweep_scale";
 const OP_FILL: &str = "nurbs::srf_adv::p6::fill_n_sided_hole";
@@ -415,7 +415,7 @@ pub struct SweepTrace {
 
 /// Whether the first or the last control point of the placed sections stays within
 /// `MODEL_TOL` along the piece: the chord length G1 skinning rescales by is then no
-/// magnitude (`create_skin_srf_boundary_continuity` measures the same polygons).
+/// magnitude (`skin_sweep_stations` measures the same polygons).
 fn profile_end_is_fixed(sections: &[Curve]) -> Result<bool> {
     let mut first = Vec::new();
     let mut last = Vec::new();
@@ -933,7 +933,7 @@ fn sweep_scale(
                 ts: Some(sp.clone()),
                 kns: None,
             };
-            let s2 = create_skin_srf_boundary_continuity(&mut sects1, &mut o1)?;
+            let s2 = skin_sweep_stations(&mut sects1, &mut o1)?;
             let mut o2 = SkinBoundaryOptions {
                 der: Some([Some(ds1), Some(de1)]),
                 cmp: true,
@@ -946,7 +946,7 @@ fn sweep_scale(
                 ts: Some(sp.clone()),
                 kns: None,
             };
-            let s3 = create_skin_srf_boundary_continuity(&mut sects2, &mut o2)?;
+            let s3 = skin_sweep_stations(&mut sects2, &mut o2)?;
             join(&s2, &s3, Direction::U, MODEL_TOL)?
         } else {
             let ct10 =
@@ -999,7 +999,7 @@ fn sweep_scale(
                 ts,
                 kns: None,
             };
-            create_skin_srf_boundary_continuity(&mut sects1, &mut o)?
+            skin_sweep_stations(&mut sects1, &mut o)?
         };
 
         // Merge surfaces.
