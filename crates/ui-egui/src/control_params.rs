@@ -1,10 +1,10 @@
 //! The control methods' params as types. What a request leaves out is filled in or refused
 //! here, once, so the methods read plain values instead of testing every field.
 
+use cad_values::{Vec2, Vec3};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use solidcore_record::{Vec2, Vec3};
 
 /// Most points one `ui.worldToScreen` or `ui.sketchToScreen` answers.
 const MAX_POINTS: usize = 1000;
@@ -216,7 +216,7 @@ impl Drag {
     }
 }
 
-/// `ui.scroll {x, y, delta?, ctrl?, unit?}`: `unit` is checked where it is read, as `point` or `line`.
+/// `ui.scroll {x, y, delta?, ctrl?, alt?, hold_modifiers?, unit?}`: `unit` is checked where it is read, as `point` or `line`.
 #[derive(Deserialize)]
 pub(crate) struct Scroll {
     #[serde(flatten)]
@@ -224,6 +224,9 @@ pub(crate) struct Scroll {
     #[serde(default = "Scroll::default_delta")]
     pub delta: f64,
     pub ctrl: Option<bool>,
+    pub alt: Option<bool>,
+    #[serde(default)]
+    pub hold_modifiers: bool,
     #[serde(default, deserialize_with = "present")]
     pub unit: Option<Value>,
 }

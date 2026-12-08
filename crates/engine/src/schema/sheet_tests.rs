@@ -1231,7 +1231,7 @@ fn sheet_with_tab_sketch(param_check: ParamCheck) -> Session {
         panic!("{e}");
     }
     let plane = s.model.state().sketches.last().map(|ss| ss.plane).unwrap_or_else(|| panic!("no sketch"));
-    let (p0, p1) = (plane.to_local(solidcore_record::Vec3::new(30.0, 50.0, 2.5)), plane.to_local(solidcore_record::Vec3::new(70.0, 90.0, 2.5)));
+    let (p0, p1) = (plane.to_local(cad_values::Vec3::new(30.0, 50.0, 2.5)), plane.to_local(cad_values::Vec3::new(70.0, 90.0, 2.5)));
     for (id, p) in [("sketch.rectangle.two_point", json!({"p0": [p0.x, p0.y], "p1": [p1.x, p1.y]})), ("sketch.finish", json!({}))] {
         if let Err(e) = s.execute(id, &p) {
             panic!("{id}: {e}");
@@ -1251,7 +1251,7 @@ fn tab_replies_with_feature_result() {
         use solidcraft_geom::prelude::*;
         let s = sheet_with_tab_sketch(ParamCheck::Warn);
         let plane = s.model.state().sketches.last().map(|ss| ss.plane).unwrap_or_else(|| panic!("no sketch"));
-        let q = plane.to_local(solidcore_record::Vec3::new(50.0, 80.0, 2.5));
+        let q = plane.to_local(cad_values::Vec3::new(50.0, 80.0, 2.5));
         [q.x, q.y]
     };
     for p in [

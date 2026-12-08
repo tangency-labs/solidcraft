@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use solidcraft_doc::{Document, FeatureKind, Model, Visibility};
 
-use super::{OpenChecks, opened_design, read_design};
+use super::{OpenChecks, OpenedEvaluation, opened_design, read_design};
 use crate::params::bool_;
 use crate::{Result, Session};
 
@@ -39,6 +39,17 @@ pub struct OpenSteps {
     /// The design as a model cache another build computed has it, to show while it is
     /// evaluated here ([`Self::take_provisional`]).
     provisional: Option<Session>,
+    /// That cache, which the design keeps where its rebuild here differs from it
+    /// (`open_saved_model`).
+    stale: Option<solidcraft_doc::SavedModel>,
+    /// The model this build kept when it last rebuilt the design, or where it keeps the one this
+    /// open evaluates ([`OpenedEvaluation`]).
+    kept: Option<OpenedEvaluation>,
+    /// The model another build saved, taken as the design's: rebuilt beside the window once the
+    /// design is open ([`Session::settle_recheck`]).
+    taken: Option<solidcraft_doc::SavedModel>,
+    /// The model is one an earlier build kept here: rebuilt beside the window too.
+    kept_stale: bool,
 }
 
 impl OpenSteps {
@@ -65,6 +76,14 @@ impl OpenSteps {
         // A file with provenance must not adopt its excluded cache: the shield would then vouch
         // for geometry the signature does not cover.
         let signed = file.signed;
+        // The app's open: another build's model is taken as it is, as a window's `doc.open` takes it.
+        let mut kept = OpenedEvaluation::find(path, &doc, saved.is_some() || signed || !super::reuse_kept(p)?, true);
+        let kept_stale = kept.as_ref().is_some_and(|k| k.model.is_some() && !k.current);
+        let saved = saved.or_else(|| kept.as_mut().and_then(|k| k.model.take()));
+        let reused = kept.is_some() && saved.is_some();
+        // Another build's saved model is taken as it is, as a window's `doc.open` takes it.
+        let taken = !signed && saved.is_none() && file.stale.is_some() && super::stale_model_taken(&doc);
+        let (saved, file_stale, taken) = if taken { (None, None, file.stale) } else { (saved, file.stale, None) };
         let checked = OpenChecks {
             report: if verify { file.report } else { None },
             chain: chain.clone(),
@@ -76,12 +95,15 @@ impl OpenSteps {
         // A cache another build computed is shown while the design is evaluated, as `doc.open`
         // gives it; never for a signed file, whose signature does not cover a cache.
         let provisional =
-            file.stale.as_ref().filter(|_| !file.signed).and_then(|stale| Session::provisional_from(doc.clone(), stale)).map(|provisional| {
-                let mut provisional = provisional.located_with(Some(path), chain.clone());
-                provisional.disk = disk;
-                provisional
-            });
-        drop(file.stale);
+            file_stale.as_ref().filter(|_| !file.signed && !reused).and_then(|stale| Session::provisional_from(doc.clone(), stale)).map(
+                |provisional| {
+                    let mut provisional = provisional.located_with(Some(path), chain.clone());
+                    provisional.disk = disk;
+                    provisional
+                },
+            );
+        // A kept model was kept only where the rebuild matched the stale model: nothing to compare.
+        let stale = file_stale.filter(|_| !file.signed && !reused);
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         // What `Session::opened` does before it evaluates.
         solidcraft_io::vfs::install_checks();
@@ -90,7 +112,19 @@ impl OpenSteps {
         let marker = doc.marker;
         let stop = marker.unwrap_or(usize::MAX).min(doc.features.len());
         // A model saved under another check mode holds that mode's results: evaluated again.
-        let adopted = if signed { None } else { Session::saved_model(&doc, saved.as_ref()).filter(|model| model.validation() == validation) };
+        let adopted = if signed {
+            None
+        } else if taken.is_some() || kept_stale {
+            // Another build's model, taken as it is (its fingerprints are that build's).
+            saved
+                .as_ref()
+                .or(taken.as_ref())
+                .filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none())
+                .and_then(|model| Model::adopt_from_another_build(&doc, model).ok())
+                .filter(|model| model.validation() == validation && model.heals() == solidcraft_kernel::heals_tolerance_defects())
+        } else {
+            Session::saved_model(&doc, saved.as_ref()).filter(|model| model.validation() == validation)
+        };
         let steps = OpenSteps {
             path: path.to_string(),
             read_only,
@@ -106,6 +140,11 @@ impl OpenSteps {
             linked,
             linked_bodies,
             provisional,
+            stale,
+            // Kept again only when this open evaluates the design.
+            kept: kept.filter(|_| !reused),
+            taken,
+            kept_stale,
         };
         Ok(Some(steps))
     }
@@ -169,14 +208,27 @@ impl OpenSteps {
             self.model = under(s.validation());
             self.adopted = false;
         }
-        if !self.adopted {
+        let evaluated = !self.adopted;
+        if evaluated {
             // Every result is current: this takes them all and keeps the placement proof
             // `Session::opened` keeps.
             self.model.evaluate_shared(&self.doc);
         }
         let opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
             .located_with(Some(&self.path), self.checked.chain.clone());
-        opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked)
+        let keep = self.kept.filter(|_| evaluated).and_then(|kept| kept.prepare(&opened));
+        let rebuild = (self.taken.is_some() || self.kept_stale) && !evaluated;
+        // Another build's model that could not be taken after all (another check mode): the
+        // design was evaluated here, and is compared with it as an open that rebuilt first is.
+        let compare = self.stale.as_ref().or(self.taken.as_ref().filter(|_| evaluated));
+        let reply = opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, compare)?;
+        if let Some(keep) = keep {
+            keep.write(s);
+        }
+        if rebuild {
+            s.recheck = super::super::open_saved_model::Recheck::start(s.doc.clone(), self.taken, s.model.state(), s.validation());
+        }
+        Ok(reply)
     }
 }
 

@@ -60,9 +60,12 @@ pub struct Remote {
     echoed: Option<ParamCheck>,
 }
 
-/// Whether `method` with `params` is a pure read-only inspection query that should never wait
-/// behind an earlier pending/wedged request on the connection.
-fn is_read_only_query(method: &str, params: &Value) -> bool {
+/// Whether `method` with `params` is a lightweight metadata/status read-only query that may run on
+/// the same connection without waiting behind an earlier pending request. Matches
+/// `SolidCraft::is_read_only` on the control server; design-content inspections (`document.inspect`,
+/// `inspect.measure`, etc.) still wait for an earlier request on the same connection and only run
+/// concurrently when dispatched over a separate `server::side_call` connection.
+pub(crate) fn is_read_only_query(method: &str, params: &Value) -> bool {
     match method {
         "document.revision" | "document.selection" | "mcp.options" => true,
         "engine.execute" | "command" => params
