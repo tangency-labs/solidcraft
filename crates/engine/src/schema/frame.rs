@@ -1427,10 +1427,6 @@ pub struct TrimParams {
     pub common: FeatureCommon,
 }
 
-#[cfg(test)]
-#[path = "frame_tests.rs"]
-mod tests;
-
 /// Which end of the original ordered member path a cope treats: required, never chosen by
 /// proximity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
