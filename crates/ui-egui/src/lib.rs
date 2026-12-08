@@ -171,6 +171,7 @@ pub mod install;
 pub mod issue_report;
 pub mod joint_drag;
 pub(crate) mod joint_handles;
+pub(crate) mod joint_references;
 pub(crate) mod joint_symbols;
 pub(crate) mod keyboard_profiles;
 pub mod keymap;
@@ -4698,6 +4699,10 @@ impl SolveApp {
         v.extend(agent_chat::model_changes_targets(self));
         v.extend(sketch_text::highlighted(self));
         v.extend(sketch_text_move::highlighted(self));
+        // A picked joint lights the faces, edges and planes it uses (#27919).
+        if !self.tree.picked_joints.is_empty() {
+            v.extend(joint_references::references_of(self, self.tree.picked_joints.iter().copied()));
+        }
         v
     }
 
