@@ -6860,6 +6860,7 @@ version = "0.58.3"
 dependencies = [
  "cad-geom",
  "cad-mesh",
+ "cad-nurbs",
  "cad-refusals",
  "cad-values",
  "serde",

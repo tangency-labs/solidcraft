@@ -3,6 +3,7 @@
 //! approximation.
 
 use super::*;
+use crate::bridge::Continuity;
 
 /// The angle between two vectors, in degrees.
 fn angle_deg(a: Vec3, b: Vec3) -> f64 {

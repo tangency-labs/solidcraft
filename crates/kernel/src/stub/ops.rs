@@ -5,7 +5,7 @@
 //! cannot refuse answers a value no caller takes for an answer ([`super::unanswered`]).
 
 use solidcraft_kernel_api::history::History;
-use solidcraft_kernel_api::op_values::{LoftEndFrame, LoftPoint, LoftShape, LoftShown};
+use solidcraft_kernel_api::op_values::{Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, Taper};
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, Mesh, RailFit, TrimKeep};
 
@@ -1494,4 +1494,51 @@ pub fn loft_sheet_shaped(
 /// Always, in the stub build.
 pub fn loft_shown(_sections: &[(Plane, Vec<Seg2>)], _joins: &[Vec<bool>], _rails: &[Vec<Vec3>], _shape: &LoftShape) -> Result<Vec<LoftShown>> {
     refused("loft shown")
+}
+
+/// `crate::fillet` of `radius`, each edge whose round is too large for its faces tapered to
+/// fit instead, with the taper each edge took (`None`: the constant round).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_tapered(_body: &Body, _edges: &[Vec3], _radius: f64) -> Result<(Body, Vec<Option<Taper>>)> {
+    refused("fillet tapered")
+}
+
+/// Fillet one edge with the radius `spline` along it, its positions from the end nearest
+/// `start`. One end's radius may be zero.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_variable_spline(_body: &Body, _edge_at: Vec3, _start: Vec3, _spline: &RadiusSpline) -> Result<Body> {
+    refused("fillet variable spline")
+}
+
+/// Fillet a chain of edges joined end to end with one radius `spline` along the whole chain from
+/// its end nearest `start`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_variable_spline_chain(_body: &Body, _edges: &[Vec3], _start: Vec3, _spline: &RadiusSpline) -> Result<Body> {
+    refused("fillet variable spline chain")
+}
+
+/// A two-sided patch: one face that meets boundary `i` at the continuity its `order` asks for (G0 up
+/// to G3), with `samples` stations every boundary must carry and `crown` shaping the middle of the
+/// patch without touching any boundary condition (0 the plain blend, up to 3 fuller, down to -0.9
+/// flatter). Three or four boundaries are refused.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn boundary_patch(_boundaries: &[Boundary], _crown: f64, _samples: usize) -> Result<Body> {
+    refused("boundary patch")
+}
+
+/// A blend surface through `sections`, in order, that leaves the first and the last of them with
+/// the continuity their frames ask for.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_blend(_sections: &[Vec<Frame>], _orders: [Continuity; 2], _crown: [f64; 2], _samples: usize) -> Result<Body> {
+    refused("loft blend")
 }
