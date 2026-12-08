@@ -112,6 +112,8 @@ pub use solidcraft_kernel_api::face_sources::{CapSignature, FaceSource};
 pub use solidcraft_kernel_api::fit::{
     BlendFit, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note, without_fit_note,
 };
+/// The record's planar region boundaries and their history, as solidcore's adapter names them.
+pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
 pub use solidcraft_kernel_api::validation::Validation;
 pub use solidcraft_kernel_api::watch;
 /// kernel-api's value types the application names at the root, in every build: the same items the
