@@ -1516,19 +1516,14 @@ fn run_pick(app: &mut SolveApp, t: &Tool) -> bool {
             let params = {
                 let state = crate::open_meshing::session_world(&app.session);
                 let active = app.session.active_sketch;
-                let normal = |id: u64| {
-                    state.sketch(id).map(|ss| {
-                        let at = |x: f64, y: f64| ss.plane.to_world(Vec2::new(x, y));
-                        (at(1.0, 0.0) - at(0.0, 0.0)).cross(at(0.0, 1.0) - at(0.0, 0.0))
-                    })
-                };
+                let normal = |id: u64| state.sketch(id).map(|ss| ss.plane.normal());
                 // Another sketch's curve went in as its reference: its kind chooses the roles too,
                 // when the sketch lies parallel to this one. Seen at an angle its projection may be
                 // of another kind (a line square to this sketch projects to a point), so the pick
                 // then fits any role, as before.
                 solidcraft_engine::sketch_selection::symmetry_args_with(&k, active.and_then(|id| state.sketch(id)).map(|ss| &ss.sketch), &|id| {
                     let (n, m) = (normal(active?)?, normal(id)?);
-                    let parallel = n.cross(m).len() <= 1e-9 * n.len() * m.len();
+                    let parallel = solidcraft_kernel::directions_aligned(n.into(), m.into(), 1.0 - 1e-12, true);
                     state.sketch(id).filter(|_| parallel).map(|ss| &ss.sketch)
                 })
             };
