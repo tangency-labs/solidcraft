@@ -73,36 +73,8 @@ struct Shown {
     line: Option<Line>,
     /// The arrowhead's tip and which way it points on screen.
     tip: Option<(Pos2, egui::Vec2)>,
-    /// Around the value's words on screen: where a click opens the box to type in.
+    /// The value's box.
     text: Rect,
-    /// A value on a dimension line is written along the line, as on a drawing: the words'
-    /// top-left corner and the angle they are turned by (radians, kept readable). A listed
-    /// value is level at `text`.
-    along: Option<(Pos2, f32)>,
-}
-
-/// The words `size` long written along a line through `mid` running `toward` (screen points):
-/// turned to the line's angle, never upside down, standing `gap` off the line on the side the
-/// words' tops face. The words' top-left corner, their angle and the box around them.
-fn along_line(mid: Pos2, toward: egui::Vec2, size: egui::Vec2, gap: f32) -> Option<(Pos2, f32, Rect)> {
-    let mut angle = toward.y.atan2(toward.x);
-    if !angle.is_finite() {
-        return None;
-    }
-    let half = std::f32::consts::FRAC_PI_2;
-    if angle > half + 1e-3 {
-        angle -= std::f32::consts::PI;
-    } else if angle < -half - 1e-3 {
-        angle += std::f32::consts::PI;
-    }
-    let (sin, cos) = angle.sin_cos();
-    let turn = |v: egui::Vec2| vec2(v.x * cos - v.y * sin, v.x * sin + v.y * cos);
-    // The words' up, turned with them: their middle stands that far off the line.
-    let centre = mid + turn(vec2(0.0, -1.0)) * (size.y * 0.5 + gap);
-    let corner = centre - turn(size * 0.5);
-    let corners = [corner, corner + turn(vec2(size.x, 0.0)), corner + turn(size), corner + turn(vec2(0.0, size.y))];
-    let rect = Rect::from_points(&corners);
-    rect.is_finite().then_some((corner, angle, rect))
 }
 
 #[derive(Clone, Debug)]
@@ -364,9 +336,10 @@ fn layout(app: &SolveApp, painter: &Painter, proj: &Proj) -> Option<(u64, Vec<Sh
         let tip = if a.distance(b) >= STUB_PX { b } else { a + toward * STUB_PX };
         let galley = painter.layout_no_wrap(shown_text(app, &v, v.value), font.clone(), Color32::PLACEHOLDER);
         let mid = a + (tip - a) * 0.5;
-        // Written along the line, beside its middle, as on a drawing.
-        let Some((corner, angle, text)) = along_line(mid, toward, galley.size(), 3.0) else { continue };
-        out.push(Shown { input: v, line: Some(line.clone()), tip: Some((tip, toward)), text: text.expand(2.0), along: Some((corner, angle)) });
+        let across = vec2(-toward.y, toward.x);
+        let across = if across.x < 0.0 { -across } else { across };
+        let text = Align2::LEFT_CENTER.anchor_size(mid + across * 8.0, galley.size()).expand(2.0);
+        out.push(Shown { input: v, line: Some(line.clone()), tip: Some((tip, toward)), text });
     }
     if !listed.is_empty()
         && let Some(at) = list_anchor(app, id).and_then(|p| proj.to_screen(p))
@@ -375,7 +348,7 @@ fn layout(app: &SolveApp, painter: &Painter, proj: &Proj) -> Option<(u64, Vec<Sh
             let words = format!("{} {}", solidcraft_ui_text::tr_label(v.label), shown_text(app, &v, v.value));
             let galley = painter.layout_no_wrap(words, font.clone(), Color32::PLACEHOLDER);
             let text = Align2::RIGHT_CENTER.anchor_size(at + vec2(-LIST_PX, row as f32 * ROW_PX), galley.size()).expand(2.0);
-            out.push(Shown { input: v, line: None, tip: None, text, along: None });
+            out.push(Shown { input: v, line: None, tip: None, text });
         }
     }
     Some((id, out))
@@ -620,18 +593,16 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
                 solidcraft_ui_registry::publish_handle(&format!("feature_value:{}", s.input.name), grip(tip, toward));
             }
         }
-        let font = FontId::proportional(tk.font_caption * crate::prefs::dimension_text_scale(&app.preferences));
-        if let Some((corner, angle)) = s.along {
-            // On a dimension line: the value written along it, with no box.
-            let galley = painter.layout_no_wrap(shown_text(app, &s.input, s.input.value), font, colour);
-            painter.add(egui::epaint::TextShape::new(corner, galley, colour).with_angle(angle));
+        // A small value on a light backing, so it hides as little of the model as it can.
+        let words = if s.line.is_some() {
+            shown_text(app, &s.input, s.input.value)
         } else {
-            // A listed value on a light backing, so it reads on any face.
-            let words = format!("{} {}", solidcraft_ui_text::tr_label(s.input.label), shown_text(app, &s.input, s.input.value));
-            let galley = painter.layout_no_wrap(words, font, colour);
-            painter.rect_filled(s.text, 2.0, tk.panel.gamma_multiply(if lit { 0.9 } else { 0.6 }));
-            painter.galley(s.text.min + vec2(2.0, 2.0), galley, Color32::PLACEHOLDER);
-        }
+            format!("{} {}", solidcraft_ui_text::tr_label(s.input.label), shown_text(app, &s.input, s.input.value))
+        };
+        let galley =
+            painter.layout_no_wrap(words, FontId::proportional(tk.font_caption * crate::prefs::dimension_text_scale(&app.preferences)), colour);
+        painter.rect_filled(s.text, 2.0, tk.panel.gamma_multiply(if lit { 0.9 } else { 0.6 }));
+        painter.galley(s.text.min + vec2(2.0, 2.0), galley, Color32::PLACEHOLDER);
         solidcraft_ui_registry::publish_handle(&format!("feature_value_text:{}", s.input.name), s.text.center());
     }
     if drag.is_some() || under.as_ref().is_some_and(|(s, arrow)| *arrow && s.line.is_some()) {
@@ -711,25 +682,6 @@ mod tests {
         assert_eq!(snapped(12.34, 0.5, false), 12.5);
         assert_eq!(snapped(12.34, 1.0, true), 12.34);
         assert_eq!(snapped(12.34, 0.0, false), 12.34, "no step: as dragged");
-    }
-
-    #[test]
-    fn a_value_is_written_along_its_line_and_never_upside_down() {
-        let (mid, size) = (egui::pos2(100.0, 100.0), vec2(40.0, 10.0));
-        // A level line, either way: level words above it.
-        for toward in [vec2(1.0, 0.0), vec2(-1.0, 0.0)] {
-            let (_, angle, rect) = along_line(mid, toward, size, 3.0).unwrap();
-            assert!(angle.abs() < 1e-5, "{toward:?}: {angle}");
-            assert!((rect.width() - 40.0).abs() < 1e-3 && (rect.height() - 10.0).abs() < 1e-3, "{rect:?}");
-            assert!((rect.bottom() - 97.0).abs() < 1e-3 && (rect.center().x - 100.0).abs() < 1e-3, "above the line: {rect:?}");
-        }
-        // An upright line: the words run up it, beside it, and are as tall as they were wide.
-        let (_, angle, rect) = along_line(mid, vec2(0.0, -1.0), size, 3.0).unwrap();
-        assert!((angle + std::f32::consts::FRAC_PI_2).abs() < 1e-5, "{angle}");
-        assert!((rect.height() - 40.0).abs() < 1e-3 && rect.right() <= 97.0 + 1e-3, "{rect:?}");
-        // A line running down and left is read left to right.
-        let (_, angle, _) = along_line(mid, vec2(-1.0, 1.0), size, 3.0).unwrap();
-        assert!(angle.abs() <= std::f32::consts::FRAC_PI_2 + 1e-3, "{angle}");
     }
 
     #[test]
