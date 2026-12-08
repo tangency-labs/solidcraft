@@ -19,7 +19,7 @@ pub use solidcraft_kernel_api::body_values::{
 pub use solidcraft_kernel_api::face_surface::FaceSurface;
 use solidcraft_kernel_api::history::History;
 pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_name};
-pub use solidcraft_kernel_api::{Mesh, MeshTolerance};
+pub use solidcraft_kernel_api::{DisplayGuide, DisplayGuidePoint, GuidedMesh, Mesh, MeshTolerance};
 
 use super::{NO_KERNEL, unanswered};
 use crate::{KernelError, Result};
@@ -396,6 +396,14 @@ impl Body {
     /// Always, in the stub build: it meshes no body.
     pub fn mesh(&self, _tolerance: &MeshTolerance) -> Result<Mesh> {
         refused("a mesh of the body")
+    }
+
+    /// A mesh of the body with display paths `guides` laid along its triangles' sides.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it meshes no body.
+    pub fn mesh_with_guides(&self, _tolerance: &MeshTolerance, _guides: &[DisplayGuide]) -> Result<GuidedMesh> {
+        refused("a guided display mesh")
     }
 
     /// The body's modelling tolerance, as its kernel gives it; counted, and NaN, where it gives
