@@ -2613,12 +2613,11 @@ mod config_ui_tests {
         app.preferences.agent_visible_models.insert("api".into(), vec!["beta".into(), "custom/delta".into()]);
         assert_eq!(grouped_models(&app).iter().map(|(m, ..)| m.id.as_str()).collect::<Vec<_>>(), vec!["beta", "custom/delta"]);
         assert_eq!(listed_models(&app).iter().map(|(m, _)| m.id.as_str()).collect::<Vec<_>>(), vec!["beta"]);
+        let ctx = crate::fonts::test_context();
         draw_switcher(&mut app, &ctx, 420.0);
+        click_switcher_control(&mut app, &ctx, 420.0, "agent_chat:model");
         let other_group = format!("agent_chat:model:group:{}", tr!("ui.agent_chat_provider_other"));
         if solidcraft_ui_registry::handle_at("agent_chat:model:custom/delta").is_none() {
-            if solidcraft_ui_registry::handle_at(&other_group).is_none() {
-                click_switcher_control(&mut app, &ctx, 420.0, "agent_chat:model");
-            }
             click_switcher_control(&mut app, &ctx, 420.0, &other_group);
         }
         assert!(solidcraft_ui_registry::handle_at("agent_chat:model:custom/delta").is_some());
