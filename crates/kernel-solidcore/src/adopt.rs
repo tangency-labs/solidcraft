@@ -126,6 +126,10 @@ pub fn held_sheet<'a>(sheet: &'a Body, held: &dyn HeldBody) -> Option<&'a dyn He
 pub fn split_faces(made: Arc<dyn HeldBody>, body: &Body) -> Result<(Body, Vec<usize>)> {
     let split = made_from(made, body)?;
     let map = split_map(&split)?;
+    // What solidcore's split keeps beside the shape: the lines the faces were split along, so
+    // the pieces stay apart.
+    let history = split.history.clone().ok_or_else(|| crate::KernelError::Failed("a held split gives no history to map its faces by".into()))?;
+    let split = crate::splitface::with_split_boundary(split, body, &history)?;
     Ok((split, map))
 }
 
