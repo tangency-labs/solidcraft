@@ -292,13 +292,13 @@ impl MoveBound {
         }
     }
 
-    /// The bound [`crate::intersect::trace_refit`] reads: [`MoveBound::of`]; for an offset
-    /// sheet's net, the net's own; and for a
-    /// plane `O + u su X + v sv Y` (an offset of one is the plane moved along its constant
-    /// normal, at the same parameters) its exact bound, `|S_u| = |su| |X|` and
-    /// `|S_v| = |sv| |Y|` (rounded up) over every box: the partials are constant, and where
-    /// the plane clamps a point into its domain they are zero or one of these. Not used by
-    /// the drop, whose fix-up on a plane stays upstream's ([`MoveBound::of`] has none).
+    /// The bound for a refit ([`crate::intersect::trace_refit`]): [`MoveBound::of`]; for an
+    /// offset sheet's net, the net's own; and for a plane `O + u su X + v sv Y` (an offset of
+    /// one is the plane moved along its constant normal, at the same parameters) its exact
+    /// bound, `|S_u| = |su| |X|` and `|S_v| = |sv| |Y|` (rounded up) over every box: the
+    /// partials are constant, and where the plane clamps a point into its domain they are zero
+    /// or one of these. Not used by the drop, whose fix-up on a plane stays upstream's
+    /// ([`MoveBound::of`] has none).
     #[must_use]
     pub fn of_refit(k: &Kernel, surface: &Surface) -> Option<Self> {
         if let Some(bound) = Self::of(k, surface, 0.0) {
