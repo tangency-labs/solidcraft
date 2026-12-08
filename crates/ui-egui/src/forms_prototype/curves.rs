@@ -1,6 +1,6 @@
 //! Shared source-curve preparation and picking for Forms and Insert Point.
 use super::*;
-use solidcraft_kernel::services::forms_view_queries::{self, BoundsIndex, MAX_CURVES, Projection};
+use solidcraft_kernel::form_maths::{self, BoundsIndex, MAX_CURVES, Projection};
 
 type Curve = solidcraft_engine::doc::forms::EdgeCurve;
 pub(super) const HIT_PIXELS: f32 = 9.0;
@@ -212,7 +212,7 @@ pub(super) fn projection(proj: &Proj) -> Projection {
     Projection { matrix: proj.vp.0, origin: [proj.rect.left(), proj.rect.top()], size: [proj.rect.width(), proj.rect.height()] }
 }
 fn projections(curve: &Curve, projection: Projection, position: Pos2) -> impl Iterator<Item = (f32, f64, Vec3)> {
-    forms_view_queries::curve_hits(projection, [position.x, position.y], HIT_PIXELS, |fraction| curve.at(fraction).ok())
+    form_maths::curve_hits(projection, [position.x, position.y], HIT_PIXELS, |fraction| curve.at(fraction).ok()).into_iter()
 }
 #[cfg(test)]
 pub(super) fn project(curve: &Curve, proj: &Proj, position: Pos2) -> Option<(f64, Vec3)> {
