@@ -9423,3 +9423,136 @@ fn a_cut_tangent_to_a_flat_at_a_point_of_its_spline_outline_makes_one_vertex_the
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// solidcraft#28439: two large crossing cylinders whose radii differ by 4 parts in 10^9
+/// (5000 mm along X and 4999.99998 mm along Y, both 30000 mm long) intersect and cut cleanly
+/// without failing SMLib's `Test #36` ("Face Surface Seam has suspicious Edge near seam").
+#[test]
+fn large_near_equal_crossing_cylinders_intersect_and_cut() {
+    all_fixes();
+    let cyl = |base: [f64; 3], axis: [f64; 3], reference: [f64; 3], radius: f64| {
+        let seam = 0.6131;
+        let circle = Curve::Arc {
+            center: base,
+            axis,
+            reference,
+            radius,
+            start: seam,
+            end: seam + TAU,
+        };
+        extrude(&[circle], axis, 30_000.0, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let a = || {
+        cyl(
+            [-15_000.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            5_000.0,
+        )
+    };
+    let b = || {
+        cyl(
+            [0.0, -15_000.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            4_999.999_98,
+        )
+    };
+
+    let r_big = 5_000.0_f64;
+    let r_small = 4_999.999_98_f64;
+    let lo = 16.0 * (r_small * r_small * r_small) / 3.0;
+    let hi = 16.0 * (r_big * r_big * r_big) / 3.0;
+
+    let inter = boolean(a(), b(), BooleanOp::Intersect)
+        .unwrap_or_else(|e| {
+            panic!(
+                "intersect failed: {e} ({:?})",
+                session::take_failure_detail()
+            )
+        })
+        .expect("non-empty intersection");
+    let check_i = inter.check(CheckLevel::All).unwrap();
+    assert!(check_i.is_valid(), "intersect invalid: {check_i:?}");
+    let vol_i = volume(&inter);
+    assert!(
+        vol_i >= lo - 1.0 && vol_i <= hi + 1.0,
+        "intersect vol {vol_i} outside [{lo}, {hi}]"
+    );
+
+    let cut = boolean(a(), b(), BooleanOp::Subtract)
+        .unwrap_or_else(|e| panic!("cut failed: {e} ({:?})", session::take_failure_detail()))
+        .expect("non-empty cut");
+    let check_c = cut.check(CheckLevel::All).unwrap();
+    assert!(check_c.is_valid(), "cut invalid: {check_c:?}");
+    let vol_a = PI * r_big * r_big * 30_000.0;
+    let vol_c = volume(&cut);
+    let vol_tol = 1e-6 * vol_a;
+    assert!(
+        vol_c >= (vol_a - hi) - vol_tol && vol_c <= (vol_a - lo) + vol_tol,
+        "cut vol {vol_c} outside [{}, {}]",
+        vol_a - hi,
+        vol_a - lo
+    );
+
+    // Also verify the same pair shifted far from the origin and turned about Z at the origin.
+    let shift = [25_000.0, -30_000.0, 15_000.0];
+    let a_shifted = cyl(
+        [shift[0] - 15_000.0, shift[1], shift[2]],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        r_big,
+    );
+    let b_shifted = cyl(
+        [shift[0], shift[1] - 15_000.0, shift[2]],
+        [0.0, 1.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        r_small,
+    );
+    let inter_shifted = boolean(a_shifted, b_shifted, BooleanOp::Intersect)
+        .unwrap_or_else(|e| {
+            panic!(
+                "shifted intersect failed: {e} ({:?})",
+                session::take_failure_detail()
+            )
+        })
+        .expect("non-empty shifted intersection");
+    let check_s = inter_shifted.check(CheckLevel::All).unwrap();
+    assert!(check_s.is_valid(), "shifted intersect invalid: {check_s:?}");
+    let vol_s = volume(&inter_shifted);
+    assert!(
+        vol_s >= lo - 1.0 && vol_s <= hi + 1.0,
+        "shifted intersect vol {vol_s} outside [{lo}, {hi}]"
+    );
+
+    let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
+    let ax_z = [inv_s2, inv_s2, 0.0];
+    let ay_z = [-inv_s2, inv_s2, 0.0];
+    let a_rot = cyl(
+        [-15_000.0 * inv_s2, -15_000.0 * inv_s2, 0.0],
+        ax_z,
+        ay_z,
+        r_big,
+    );
+    let b_rot = cyl(
+        [15_000.0 * inv_s2, -15_000.0 * inv_s2, 0.0],
+        ay_z,
+        [-ax_z[0], -ax_z[1], 0.0],
+        r_small,
+    );
+    let inter_rot = boolean(a_rot, b_rot, BooleanOp::Intersect)
+        .unwrap_or_else(|e| {
+            panic!(
+                "rotated intersect failed: {e} ({:?})",
+                session::take_failure_detail()
+            )
+        })
+        .expect("non-empty rotated intersection");
+    let check_r = inter_rot.check(CheckLevel::All).unwrap();
+    assert!(check_r.is_valid(), "rotated intersect invalid: {check_r:?}");
+    let vol_r = volume(&inter_rot);
+    assert!(
+        vol_r >= lo - 1.0 && vol_r <= hi + 1.0,
+        "rotated intersect vol {vol_r} outside [{lo}, {hi}]"
+    );
+}
