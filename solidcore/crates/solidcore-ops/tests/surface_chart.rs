@@ -93,8 +93,14 @@ fn lower_point_round_trips_on_the_cylinder_and_refuses_off_surface() {
         );
     }
     // A point on the cylinder's axis is 5 mm off the wall: refused, not clamped to it.
-    assert_eq!(chart.lower_point([0.0, 0.0, 5.0]), Err(solidcore_ops::error::Error::Argument));
-    assert_eq!(chart.lower_point([100.0, 100.0, 100.0]), Err(solidcore_ops::error::Error::Argument));
+    assert_eq!(
+        chart.lower_point([0.0, 0.0, 5.0]),
+        Err(solidcore_ops::error::Error::Argument)
+    );
+    assert_eq!(
+        chart.lower_point([100.0, 100.0, 100.0]),
+        Err(solidcore_ops::error::Error::Argument)
+    );
 }
 
 #[test]

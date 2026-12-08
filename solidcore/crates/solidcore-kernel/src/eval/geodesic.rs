@@ -235,7 +235,13 @@ impl<'a> GeodesicSolver<'a> {
             return None;
         }
         let far = x0 + reach * dx;
-        let period = self.domain.period.get(axis).copied().flatten().unwrap_or(0.0);
+        let period = self
+            .domain
+            .period
+            .get(axis)
+            .copied()
+            .flatten()
+            .unwrap_or(0.0);
         let knots = self.knots.get(axis)?;
         let mut best: Option<(f64, f64)> = None;
         let mut take = |at: f64| {
@@ -251,7 +257,11 @@ impl<'a> GeodesicSolver<'a> {
                 if !(from.abs() <= MAX_TURNS && to.abs() <= MAX_TURNS) {
                     return None;
                 }
-                let (start, step) = if dx > 0.0 { (from.floor(), 1.0) } else { (from.ceil(), -1.0) };
+                let (start, step) = if dx > 0.0 {
+                    (from.floor(), 1.0)
+                } else {
+                    (from.ceil(), -1.0)
+                };
                 for i in 0..KNOT_COPIES {
                     let f = (kn + (start + step * f64::from(i)) * period - x0) / dx;
                     take(kn + (start + step * f64::from(i)) * period);
@@ -269,8 +279,12 @@ impl<'a> GeodesicSolver<'a> {
     /// The first knot a step from `s` to `next` crosses, as its fraction of the step, its axis and
     /// the knot's value.
     fn first_knot(&self, s: [f64; 4], next: [f64; 4], reach: f64) -> Option<(f64, usize, f64)> {
-        let u = self.knot_on_way(s[0], next[0], 0, reach).map(|(f, at)| (f, 0, at));
-        let v = self.knot_on_way(s[1], next[1], 1, reach).map(|(f, at)| (f, 1, at));
+        let u = self
+            .knot_on_way(s[0], next[0], 0, reach)
+            .map(|(f, at)| (f, 0, at));
+        let v = self
+            .knot_on_way(s[1], next[1], 1, reach)
+            .map(|(f, at)| (f, 1, at));
         match (u, v) {
             (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
             (a, b) => a.or(b),
@@ -683,17 +697,28 @@ mod tests {
             profile,
             origin: Vec3::ZERO,
             axis: Vec3::Z,
-            transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            transform: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
             swap: true,
         };
         let eval = SurfaceEval::Eval(
             surface,
-            Domain { range: [Some((0.0, std::f64::consts::TAU)), Some((0.0, 1.0))], period: [Some(std::f64::consts::TAU), None] },
+            Domain {
+                range: [Some((0.0, std::f64::consts::TAU)), Some((0.0, 1.0))],
+                period: [Some(std::f64::consts::TAU), None],
+            },
         );
         let solver = GeodesicSolver::new(&eval, 1e-9);
         let geodesic = solver.geodesic([0.0, 0.0], [0.0, 1.0]).expect("a meridian");
         let two = 2.0_f64.sqrt();
-        assert!((geodesic.length - two).abs() <= 1e-6, "length {}", geodesic.length);
+        assert!(
+            (geodesic.length - two).abs() <= 1e-6,
+            "length {}",
+            geodesic.length
+        );
         for sample in &geodesic.samples {
             assert!(sample[0].abs() <= 1e-6, "drifted in u: {sample:?}");
         }
