@@ -9752,9 +9752,9 @@ fn stretched_torus_file(turn: [[f64; 3]; 3]) -> String {
 /// area it has: 2π·30 times the ellipse's area π·8·16, 7680π², and 2π·30 times its perimeter,
 /// here Ramanujan's second formula π(a + b)(1 + 3h / (10 + √(4 − 3h))) with h = ((16 − 8) / 24)²
 /// = 1/9, whose error at this h is under 1e-9 of it. Before, the revolution was started on a
-/// half-plane fixed by the axis alone, its seam crossed the face and was not completed, and the
-/// face was measured on its trims past the surface's range: 14034 mm² for the seam turned
-/// 53.13° about the axis, 14503.6 mm² for the issue's turn.
+/// half-plane fixed by the axis alone, so its seam crossed the face. Where its completion then
+/// failed, the face kept its imported trims: the seam turned 0.001° about the axis still read
+/// right, but with the warning that its seams were not completed.
 #[test]
 fn a_stretched_torus_turned_off_its_seam_keeps_its_volume_and_area() {
     use std::f64::consts::PI;
@@ -9765,6 +9765,15 @@ fn a_stretched_torus_turned_off_its_seam_keeps_its_volume_and_area() {
     let s2 = std::f64::consts::FRAC_1_SQRT_2;
     let cases = [
         ("as built", [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+        // cos and sin of 0.001°
+        (
+            "seam turned 0.001°",
+            [
+                [0.999_999_999_847_691_3, -1.745_329_251_905_720_2e-5, 0.0],
+                [1.745_329_251_905_720_2e-5, 0.999_999_999_847_691_3, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+        ),
         ("seam turned 53.13°", [[0.6, -0.8, 0.0], [0.8, 0.6, 0.0], [0.0, 0.0, 1.0]]),
         ("seam turned 45°", [[s2, -s2, 0.0], [s2, s2, 0.0], [0.0, 0.0, 1.0]]),
         ("the issue's turn", [[0.6, -0.224, 0.768], [0.8, 0.168, -0.576], [0.0, 0.96, 0.28]]),
