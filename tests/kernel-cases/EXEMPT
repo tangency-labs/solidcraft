@@ -91,6 +91,7 @@ component.links                   component links
 component.list                    a listing
 component.metadata                component metadata
 component.metadata.set            component metadata
+component.mirror                  assemblies: occurrences placed at a part's mirror image (crates/engine/src/cmd/occurrence_tests.rs)
 component.paste_from_design       pastes the app's clipboard from another window, which no command fills (engine tests place it)
 component.physical_override       URDF mass and inertia: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
 component.properties              component properties
@@ -98,7 +99,7 @@ component.relink                  component links
 component.rename                  a component name
 component.replace_with_link       component links
 component.save_part               component links to a part file: save_part_writes_a_part_file_beside_the_design in crates/engine/src/cmd/component_extract.rs
-component.set_color               component colours: crates/engine/src/view_display_tests.rs and crates/engine/src/schema/component_tests.rs
+component.set_color               component colours: crates/engine/src/view_display_tests.rs and crates/engine/tests/unit/schema/component_tests.rs
 component.set_link_parameters     component links; tested in crates/engine/tests/unit/cmd/generator_tests.rs
 component.show_history            the History bar: which features it lists
 component.split_all               component links to part files: split_all_makes_a_linked_design_with_the_same_bodies_mass_and_joints in crates/engine/src/cmd/component_extract.rs
@@ -231,6 +232,7 @@ drawing.title_block.logo          a drawing: its tests in crates/engine/src/draw
 drawing.update                    a drawing: its tests in crates/engine/src/drawing_scene_tests.rs
 drawing.view.auxiliary            a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.view.base                 a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.view.break                drawing presentation: saved breaks and undo in crates/engine/src/cmd/drawing_break_tests.rs; projected geometry and SVG in crates/engine/src/drawing_scene_tests.rs
 drawing.view.copy_to_sheet        a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.view.detail               a drawing: its tests in crates/engine/src/drawing_scene_tests.rs and crates/engine/src/cmd/drawing*_tests.rs
 drawing.view.edit                 a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
@@ -720,7 +722,7 @@ surface.fillet                    tested in the engine: crates/engine/src/cmd/su
 surface.loft.handles              read-only query of what the app draws to edit a surface loft's shape (crates/ui-egui/tests/scenarios/surface_loft_outline_click_unpicks.json); builds no body
 surface.midsurface                tested in the engine: crates/engine/tests/unit/schema/surface_midsurface_tests.rs and crates/engine/tests/unit/midsurface_samples_tests.rs (the pairing and sheets in crates/doc/src/midsurface.rs tests)
 surface.midsurface_analyze        read-only analysis, no geometry made: crates/engine/tests/unit/schema/surface_midsurface_tests.rs (the analysis in crates/doc/src/midsurface.rs tests)
-surface.morph                     tested in the engine: crates/engine/src/cmd/surface_morph.rs (and solidcore deform:: unit tests in solidcore/crates/solidcore-kernel/src/deform/brep.rs)
+surface.morph                     tested in the engine: crates/engine/src/cmd/surface_morph.rs (and solidcore deform:: unit tests in solidcore/crates/solidcore-deform/src/deform/brep.rs)
 surface.offset_curve              a linked 3D sketch curve: crates/engine/tests/unit/cmd/surface_offset_curve_tests.rs (closed-form offsets) and the kernel's crates/kernel-solidcore/src/offset_curve_tests.rs
 tab.layout.apply                   manages an application view layout; no geometry, tested in the engine and UI
 tab.layout.list                    manages an application view layout; no geometry, tested in the engine and UI

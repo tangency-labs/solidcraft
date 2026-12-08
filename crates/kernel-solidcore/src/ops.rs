@@ -72,6 +72,23 @@ pub fn union_all(bodies: &[&Body]) -> Result<Body> {
     })
 }
 
+/// Whether the material of the B-rep solids `parts`, already placed in one frame, is its own
+/// mirror image in the plane through `origin` square to `normal`
+/// ([`solidcore_ops::symmetry::mirror_symmetric`]). A mesh body is refused.
+pub fn mirror_symmetric(parts: &[&Body], origin: Vec3, normal: Vec3) -> Result<bool> {
+    const WHAT: &str = "mirror symmetry";
+    let failed = |e| crate::body::ops_failure(WHAT, e);
+    let copies = parts
+        .iter()
+        .map(|b| {
+            let form = b.ops_body_result(WHAT, || KernelError::Invalid("a mesh body has no exact symmetry".into()))?;
+            form.0.copy().map_err(failed)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    solidcraft_smlib::start();
+    solidcore_ops::symmetry::mirror_symmetric(copies, [origin.x, origin.y, origin.z], [normal.x, normal.y, normal.z]).map_err(failed)
+}
+
 /// Whether B-rep bodies `a` and `b` are apart: their exact boxes, each grown by twice its
 /// record's tolerance (as [`union_apart`] takes them), do not meet. Never for a mesh body. The
 /// way to skip work on bodies that cannot meet: a mesh's box is not the body's.
@@ -301,7 +318,7 @@ pub(crate) fn inner_box(x: &Body) -> Option<solidcraft_geom::Aabb3> {
                 add_full_conic_extrema(&mut b, map_point(frame.origin), map_dir(frame.x_axis) * radii[0], map_dir(frame.y_axis) * radii[1]);
             }
             curve => {
-                if let Ok(eval) = solidcraft_kernel_services::brep::eval::CurveEval::new(curve) {
+                if let Ok(eval) = solidcore_ops::eval_curve::ExactCurve::read(curve) {
                     for i in 1..samples {
                         if let Some(p) = eval.point(t0 + (t1 - t0) * f64::from(i) / f64::from(samples)) {
                             let p = map_point([p.x, p.y, p.z]);
