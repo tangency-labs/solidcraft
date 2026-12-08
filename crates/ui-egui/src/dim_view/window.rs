@@ -1,6 +1,9 @@
 //! The dimension value window (Preferences › Sketch › Dimension values: In a window, #7246).
 //! Placing a dimension with the Dimension tool, or double-clicking one, opens a small window at
-//! its text, kept inside the view, instead of the box on the dimension:
+//! its text, kept inside the view, instead of the box on the dimension. So does double-clicking
+//! a dimension whose value names a user parameter, even with the preference on In the view
+//! (#26735): there the box would replace the parameter with the typed number and cut the link,
+//! while the window's rows change the parameter everywhere. The window holds:
 //! - the value field, which takes what the box takes (numbers, units, expressions, parameter
 //!   names, `w = 20`; a click on another dimension inserts its name);
 //! - arrows that step a plain number by the step preferences: a length by `dimension_step_mm`,
@@ -35,6 +38,17 @@ const AREA: &str = "sc_dim_window";
 /// The window is on (Preferences › Sketch).
 pub(super) fn on(app: &SolveApp) -> bool {
     app.preferences.dimension_input == DimensionInput::Window
+}
+
+/// Whether the open edit `e` edits in the window rather than the box: the preference says so
+/// (#7246), or the value names a user parameter (#26735). In the box a typed number replaces
+/// `corner_r` and cuts the dimension's link to the parameter and to every other dimension using
+/// it, with nothing said; the window's rows change the parameter everywhere, in one undo step,
+/// and its value field still takes anything the box takes, so breaking a link on purpose stays
+/// possible. A new dimension's value names no parameter yet (`draft`), and a drawing's text is
+/// no expression (`sheet`); both keep the preference's choice.
+pub(super) fn shows_window(app: &SolveApp, e: &Edit) -> bool {
+    on(app) || (e.draft.is_none() && e.sheet.is_none() && !parameter_rows(&app.session.doc, &e.param, &e.expr).is_empty())
 }
 
 /// What a step adds to a length (millimetres) and to an angle (degrees). A saved value outside
@@ -218,12 +232,12 @@ fn existing(
 /// Draw what the open window's value moves in the sketch, in the preview colour, over the sketch
 /// as it is. A value OK would refuse shows nothing.
 pub(super) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
-    if !on(app) {
-        return;
-    }
     let Some((param, (expr, changes), draft)) = EDIT.with(|edit| {
         let edit = edit.borrow();
         let e = edit.as_ref()?;
+        if !shows_window(app, e) {
+            return None;
+        }
         let draft = e.draft.as_ref().map(|d| (d.sketch, d.preview.clone(), d.error.is_some()));
         let changes = parameter_changes(&app.session.doc, &e.param, &e.expr, &e.params).unwrap_or_default();
         Some((e.param.clone(), (e.expr.clone(), changes), draft))
@@ -308,9 +322,10 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
     } else {
         crate::prefs::format_length(step_mm, &app.session.doc.units, app.preferences.length_decimals)
     };
+    let prefix = super::radial_prefix(app, e);
     let last = ctx.memory(|m| m.area_rect(area));
     let arrows = 2.0 * (t.form_close_size - t.space_4) + t.space_2;
-    let width = window_width(ctx, &e.expr, !rows.is_empty(), arrows);
+    let width = window_width(ctx, &e.expr, !rows.is_empty(), arrows, prefix.is_some());
     let guess = egui::vec2(width + t.space_6 * 2.0, t.control_height * 2.0 + t.space_6 * 3.0);
     let anchor = place(app, ctx, e.opened, at, last.map_or(guess, |r| r.size()));
     super::own_moved(ctx, e.opened);
@@ -354,12 +369,28 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     answer = Some(false);
                     escaped = true;
                 }
+                // The whole value is selected before the field reads its state, every frame until the
+                // person takes it over, so the first key replaces it (#25905, as in the in-viewport
+                // box, #11204): only on the first frame was not enough, since a frame without the
+                // keyboard collapses the field's selection to its caret.
+                if !e.owned {
+                    select_all(ctx, id, e);
+                    e.owned = ui.memory(|m| m.has_focus(id))
+                        && ui.input(|i| i.events.iter().any(|ev| matches!(ev, egui::Event::Key { pressed: true, .. })));
+                }
                 // The value, with its arrows at its right (the kit's own up and down arrows).
                 let (row, _) = ui.allocate_exact_size(egui::vec2(width, t.control_height), egui::Sense::hover());
                 let (r, up, down) = ui
                     .scope_builder(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
                         ui.spacing_mut().item_spacing.x = t.space_2;
-                        let field = egui::vec2((row.width() - arrows - t.space_2).max(t.space_24), t.control_height);
+                        let prefix_w = if let Some(prefix) = prefix {
+                            let mark = crate::ui_kit::text(ui, prefix, crate::ui_kit::Text::Inline);
+                            crate::scenario::publish_target("dimwin:radial_prefix", mark.rect);
+                            mark.rect.width() + t.space_2
+                        } else {
+                            0.0
+                        };
+                        let field = egui::vec2((row.width() - prefix_w - arrows - t.space_2).max(t.space_24), t.control_height);
                         let r = ui.allocate_ui(field, |ui| crate::ui_kit::cell_editor(ui, id, &mut e.expr, "", false)).inner;
                         crate::scenario::publish_target("dimwin:value", r.rect);
                         if r.has_focus() {
@@ -372,6 +403,8 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                         if r.changed() || completed {
                             e.create_variable = None;
                         }
+                        // What is typed or completed is the person's own caret from here on.
+                        e.owned |= r.changed() || completed;
                         let can_step = step(&e.expr, 1.0).is_some();
                         let tip = |id: &str| {
                             if can_step {
@@ -387,6 +420,8 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                         (r, up.clicked(), down.clicked())
                     })
                     .inner;
+                // A press into the field puts the caret where it landed, so typing goes there.
+                e.owned |= r.hovered() && ui.input(|i| i.pointer.any_pressed());
                 if up {
                     by += 1.0;
                 }
@@ -416,9 +451,6 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                 if let Some(error) = &row_error {
                     crate::ui_kit::text(ui, error, crate::ui_kit::Text::Report("dimension_parameter_error", true));
                 }
-                if e.fresh == FRESH {
-                    select_all(ctx, id, e);
-                }
                 // A click on a row's field gives it the keyboard; the value field does not take it back.
                 let on_row =
                     ctx.input(|i| i.pointer.any_click() && i.pointer.interact_pos().is_some_and(|p| row_state.rects.iter().any(|r| r.contains(p))));
@@ -426,8 +458,9 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                 let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let left = r.lost_focus() || row_state.lost;
                 let pointer_pos = ui.input(|i| i.pointer.interact_pos());
-                let in_viewport =
-                    pointer_pos.is_some_and(|p| app.viewport.rect.is_none_or(|view| view.contains(p)) && !crate::shell::covered(app, p));
+                let in_viewport = pointer_pos.is_some_and(|p| {
+                    app.viewport.rect.is_none_or(|view| view.contains(p)) && !crate::shell::covered(app, p) && !super::over_orientation_control(p)
+                });
                 let left_click_outside = !on_window && in_viewport && ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_clicked());
                 let press_on_reference = ui.input(|i| i.pointer.primary_pressed())
                     && pointer_pos.is_some_and(|p| super::hit_while_editing_active(p, &e.param, e.sketch.is_some()).is_some());
@@ -435,9 +468,15 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     left || (e.live.is_none() && (r.has_focus() || row_state.focused) && in_viewport && ui.input(|i| i.pointer.primary_pressed()));
                 let field = if left && enter {
                     Some(true)
-                } else if in_row && !left_click_outside {
+                } else if super::MENU_OVER_PLACEMENT.get() || (in_row && !left_click_outside) {
                     None
-                } else if e.fresh > 0 || on_window || grabbed || by != 0.0 || (lost_or_outside_press && press_on_reference) {
+                } else if e.fresh > 0
+                    || on_window
+                    || grabbed
+                    || by != 0.0
+                    || (lost_or_outside_press && press_on_reference)
+                    || (left && pointer_pos.is_some_and(super::over_orientation_control))
+                {
                     if !r.has_focus() {
                         r.request_focus();
                     }
@@ -459,7 +498,8 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     e.typed = true;
                     answer = Some(true);
                 }
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                // Esc with the view's menu open over the placement closes only the menu.
+                if !super::MENU_OVER_PLACEMENT.get() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     answer = Some(false);
                     escaped = true;
                 }
@@ -488,15 +528,16 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
 /// The window's inner width. With parameter rows under the value it widens, up to twice its
 /// usual width, so the value's whole expression shows instead of scrolling; without rows it
 /// keeps its usual width.
-fn window_width(ctx: &egui::Context, expr: &str, rows: bool, arrows: f32) -> f32 {
+fn window_width(ctx: &egui::Context, expr: &str, rows: bool, arrows: f32, has_prefix: bool) -> f32 {
     let t = Tokens::get();
-    let usual = t.space_24 * 8.0;
+    let usual = t.space_24 * 8.0 + if has_prefix { t.space_12 } else { 0.0 };
     if !rows {
         return usual;
     }
     let font = egui::FontId::monospace(t.font_label);
     let text = ctx.layer_painter(egui::LayerId::background()).layout_no_wrap(expr.to_owned(), font, egui::Color32::PLACEHOLDER).size().x;
-    let needed = text + 2.0 * t.form_inset + t.space_4 + arrows + t.space_2;
+    let extra = if has_prefix { t.space_12 } else { 0.0 };
+    let needed = text + 2.0 * t.form_inset + t.space_4 + arrows + t.space_2 + extra;
     if needed.is_finite() { needed.ceil().clamp(usual, usual * 2.0) } else { usual }
 }
 
