@@ -1654,6 +1654,13 @@ fn sketch_color(t: &Tokens, c: Rgb) -> [u8; 4] {
     }
 }
 
+/// The colour a sketch outline is drawn in over a body of colour `body`: `ink`, unless that is
+/// too close to the body's colour to read (#28149), then the theme's sketch colour that stands out
+/// most against it.
+fn outline_over_body(ink: [u8; 4], _body: Color32, _t: &Tokens) -> [u8; 4] {
+    ink
+}
+
 /// Something in the design that can lie outside what you are working in ([`outside_work`]).
 pub(crate) enum WorkItem<'a> {
     /// A component (0: the design itself) as a Browser row shows it.

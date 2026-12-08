@@ -1794,3 +1794,23 @@ fn a_thin_stroke_keeps_its_shaded_colour_at_board_scale() {
     assert!(super::thin_edges(&app, &renamed).1.contains("Lettering"));
     assert_eq!(super::base_scene_key_with_names(&app, &renamed, Some(&previous_names)), before_rename);
 }
+
+/// An outline the colour of the body under it disappears (#28149): it is redrawn in the theme's
+/// sketch colour that contrasts most with the body, in every theme; one that reads is left alone.
+#[test]
+fn a_sketch_outline_matching_its_body_colour_is_drawn_in_a_contrasting_theme_colour() {
+    for t in [solidcraft_theme::Tokens::light(), solidcraft_theme::Tokens::dark()] {
+        let ratio = |a: [u8; 4], b: egui::Color32| solidcraft_theme::contrast_ratio(egui::Color32::from_rgb(a[0], a[1], a[2]), b);
+        for ink in [t.sketch, t.sketch_fixed, t.sketch_locked, t.sketch_projected] {
+            let ink = super::c4(ink);
+            let body = egui::Color32::from_rgb(ink[0], ink[1], ink[2]);
+            let drawn = super::outline_over_body(ink, body, &t);
+            assert!(ratio(drawn, body) >= 3.0, "{ink:?} over its own colour is drawn as {drawn:?}");
+            let themed = [t.sketch, t.sketch_fixed, t.sketch_halo, t.sketch_locked].map(super::c4);
+            assert!(themed.contains(&drawn), "the replacement is a theme token, not a new colour");
+        }
+        let far = if t.sketch_fixed.r() > 128 { egui::Color32::BLACK } else { egui::Color32::WHITE };
+        let ink = super::c4(t.sketch_fixed);
+        assert_eq!(super::outline_over_body(ink, far, &t), ink, "an outline that reads keeps its colour");
+    }
+}
