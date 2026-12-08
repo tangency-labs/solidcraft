@@ -773,7 +773,8 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
     // On GitHub, each failure is an annotation too: it shows on the pull request's checks, by
     // name, without opening the log.
     if std::env::var_os("GITHUB_ACTIONS").is_some() {
-        for line in annotations_as(&findings, &accepted, mode.as_deref()) {
+        let nightly_base = std::env::var("KERNEL_PERF_BASE_SHA").ok().filter(|sha| !sha.trim().is_empty());
+        for line in annotations_against(&findings, &accepted, mode.as_deref(), nightly_base.as_deref().map(str::trim)) {
             println!("{line}");
         }
     }
@@ -1125,6 +1126,20 @@ pub(crate) fn annotations(findings: &[Finding], accepted: &BTreeMap<String, Stri
 /// finding the check passes as a failure of their change. Each ends with the command that checks
 /// the case on the developer's own machine before the next push.
 pub(crate) fn annotations_as(findings: &[Finding], accepted: &BTreeMap<String, String>, mode: Option<&str>) -> Vec<String> {
+    annotations_against(findings, accepted, mode, None)
+}
+
+/// [`annotations_as`] for a run against `nightly_base`, last night's main commit (the nightly sets
+/// `KERNEL_PERF_BASE_SHA`): its findings are main's own, so the command that checks one locally
+/// compares main with that commit (`cargo xtask perf --base <commit>`). Merging main into a branch,
+/// the advice for a pull request's finding, would compare with main as it is now and could not
+/// show a difference main brought since last night.
+pub(crate) fn annotations_against(
+    findings: &[Finding],
+    accepted: &BTreeMap<String, String>,
+    mode: Option<&str>,
+    nightly_base: Option<&str>,
+) -> Vec<String> {
     let blocking = blocks(mode);
     let level = if blocking { "error" } else { "warning" };
     let why = match mode {
@@ -1143,11 +1158,16 @@ pub(crate) fn annotations_as(findings: &[Finding], accepted: &BTreeMap<String, S
     };
     // A finding that does not block says why first, so nobody reads it as their failure.
     let message = |finding: String, help: &str, case: &str| {
-        let local = format!(
-            " Before you push again, check it on your machine: `cargo xtask perf {}` builds your branch and its merge-base \
-             with upstream/main, then compares them. Merge the current upstream/main into your branch first: CI compares              with main as it is now, and an older merge-base can hide a difference that main brought.",
-            perf_scope(case)
-        );
+        let local = match nightly_base {
+            Some(base) => format!(
+                " To check it on your machine, check out this run's main commit and run `cargo xtask perf --base {base} {}`: it builds that commit and last night's main ({base}) and compares them.",
+                perf_scope(case)
+            ),
+            None => format!(
+                " Before you push again, check it on your machine: `cargo xtask perf {}` builds your branch and its merge-base with upstream/main, then compares them. Merge the current upstream/main into your branch first: CI compares with main as it is now, and an older merge-base can hide a difference that main brought.",
+                perf_scope(case)
+            ),
+        };
         let text = match (blocking, help.is_empty()) {
             (true, true) => format!("{finding}.{local}"),
             (true, false) => format!("{finding}. {help}{local}"),
@@ -2177,6 +2197,24 @@ echo 'RESULT'
 
     /// The report a check does not fail opens with why, and says neither FAIL nor "Why this fails":
     /// the summary page is what an author reads first. A blocking report keeps both.
+    /// CodeRabbit on #28191: a nightly finding (main against last night's main) tells the developer
+    /// to compare with that commit, not to merge main, which would compare with main as it is now
+    /// and hide a difference main brought. A pull request's finding keeps the merge advice, and
+    /// neither message carries a run of spaces from a broken line continuation.
+    #[test]
+    fn a_nightly_finding_is_checked_against_last_nights_main() {
+        let f = Finding { case: "fillets/2852".into(), fails: vec!["2.4x slower".into()], ..Finding::default() };
+        let nightly = annotations_against(std::slice::from_ref(&f), &BTreeMap::new(), Some("warn"), Some("0123abcd"));
+        assert!(nightly[0].contains("cargo xtask perf --base 0123abcd --area fillets"), "{}", nightly[0]);
+        assert!(!nightly[0].contains("Merge the current upstream/main"), "{}", nightly[0]);
+        let pr = annotations_against(std::slice::from_ref(&f), &BTreeMap::new(), None, None);
+        assert!(pr[0].contains("cargo xtask perf --area fillets") && pr[0].contains("Merge the current upstream/main"), "{}", pr[0]);
+        assert_eq!(pr, annotations_as(std::slice::from_ref(&f), &BTreeMap::new(), None));
+        for line in nightly.iter().chain(&pr) {
+            assert!(!line.contains("  "), "{line}");
+        }
+    }
+
     #[test]
     fn a_report_the_check_passes_starts_with_why_and_never_says_fail() {
         let slow = Finding { case: "fillets/2852".into(), fails: vec!["slower: 0.38 s vs 0.05 s (7.6×)".into()], ..Finding::default() };
