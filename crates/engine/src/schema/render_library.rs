@@ -151,13 +151,12 @@ impl Default for LibraryTargetsParams {
     }
 }
 
-/// Read a library surface's original base-colour map, as PNG bytes checked against their
-/// recorded hash. This is the source picture, not a render of the material. It needs a build
-/// with the bundled render library.
+/// Preview a hash-checked bundled source. Surface previews are original base-colour PNGs;
+/// HDR previews are fixed-exposure equirectangular PNGs from the actual source, not CAD renders.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryPreviewParams {
-    /// The surface's id: `SURF-` and its number, as `render.library.list` gives it.
+    /// The exact surface or HDR id (`SURF-…` or `HDR-…`) from `render.library.list`.
     pub id: String,
 }
 
@@ -390,10 +389,10 @@ pub struct SceneBounds {
     pub max: [f64; 3],
 }
 
-/// What `render.library.preview` returns: a surface's original base-colour map.
+/// What `render.library.preview` returns: a surface map or a bounded HDR source panorama.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct LibraryPreview {
-    /// The surface's id.
+    /// The selected library resource's id.
     pub id: String,
     /// Always `image/png`.
     pub mime: String,
@@ -401,7 +400,7 @@ pub struct LibraryPreview {
     pub sha256: String,
     /// The PNG file's bytes, each 0 to 255.
     pub bytes: Vec<u8>,
-    /// Always `authored_base_color_source_map_not_a_render`: the source picture, not a render.
+    /// Identifies an authored base-colour source map or a fixed-exposure HDR source panorama.
     pub fidelity: String,
     /// Always false.
     pub document_changed: bool,
