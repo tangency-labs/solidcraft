@@ -293,6 +293,30 @@ fn child() {
         "abort" => {
             let _ = s.execute("diagnostics.crash_test", &json!({"mode": "abort"}));
         }
+        "scratch_abort" => {
+            let mut discarded = s.scratch();
+            discarded.execute("solid.box", &json!({"length": 40, "width": 50, "height": 60})).unwrap();
+            drop(discarded);
+            let live = read_live_journal(STATE.get().unwrap());
+            assert!(live.in_flight.is_none());
+            assert_eq!(live.replay, [json!({"command":"solid.box","params":{"length":10,"width":20,"height":30}})]);
+            let mut copy = s.scratch();
+            copy.execute("solid.box", &json!({"length": 70, "width": 80, "height": 90})).unwrap();
+            let feature = copy.doc.features.last().unwrap().id;
+            copy.execute("timeline.copy", &json!({"features": [feature]})).unwrap();
+            println!("COPY_FEATURE {feature}");
+            println!("SCRATCH_READY");
+            let _ = copy.execute("diagnostics.crash_test", &json!({"mode": "abort"}));
+        }
+        "copy_follow_up_abort" => {
+            let mut copy = s.scratch();
+            copy.run_copy_command("document.inspect", &json!({}), |session| -> crate::Result<()> {
+                session.execute("document.inspect", &json!({}))?;
+                println!("COPY_FOLLOW_UP_READY");
+                std::process::abort();
+            })
+            .unwrap();
+        }
         // Back to the root between two components: only the session's active component changes.
         "components" => {
             s.execute("component.create", &json!({"name": "Tray"})).unwrap();
@@ -704,6 +728,71 @@ fn an_abort_is_reported_at_the_next_start_with_a_replay() {
     let (out, _) = run_child(&d, "none");
     assert!(out.contains("FRESH []"), "{out}");
     let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_scratch_abort_names_the_command_and_replays_its_copy() {
+    let dir = fresh_dir("scratch-abort");
+    let (started, ok) = run_child(&dir, "scratch_abort");
+    assert!(!ok && started.contains("SCRATCH_READY"), "{started}");
+    let (out, ok) = run_child(&dir, "none");
+    assert!(ok, "{out}");
+    let (summary, report) = only_report(&dir);
+    assert_eq!(summary.kind, "unclean_exit");
+    assert_eq!(report["command"], json!({"command": "diagnostics.crash_test"}));
+    assert!(summary.message.contains("while computing `diagnostics.crash_test` beside the window"), "{}", summary.message);
+    let replay: Value = serde_json::from_slice(&fs::read(report["replay_path"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(
+        replay["commands"],
+        json!([
+            {"command":"solid.box","params":{"length":10,"width":20,"height":30}},
+            {"command":"solid.box","params":{"length":70,"width":80,"height":90}},
+            {"command":"timeline.copy","params":{"features":[printed_seed(&started, "COPY_FEATURE ")]}},
+            {"command":"diagnostics.crash_test","params":{"mode":"abort"}},
+        ])
+    );
+    assert_eq!(replay["ids"], json!(printed_seed(&started, "BASE_IDS ")));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_copy_keeps_its_command_if_the_live_journal_rebases() {
+    let dir = fresh_dir("copy-rebase");
+    fs::create_dir_all(dir.join("sessions")).unwrap();
+    let path = dir.join("sessions/copy-rebase.jsonl");
+    // Both base records would yield valid, replayable prefixes. Only the generation changed.
+    let prefix = format!("{}\n{}\n", json!({"version":"9.9.9"}), json!({"base":"new","generation":101}));
+    let base = ComputeBase::Journal { generation: 100, bytes: prefix.len() as u64 };
+    fs::write(&path, format!("{prefix}{}\n", json!({"phase":"opening file","ms":50}))).unwrap();
+
+    let record = |id, thread| json!({"base":base,"commands":[],"running":{"command":id,"params":{"path":"private.sc"}},"thread":thread}).to_string();
+    fs::write(path.with_extension("compute-1"), record("file.export", "export")).unwrap();
+    fs::write(path.with_extension("compute-2"), record("doc.open", "file-load")).unwrap();
+    fs::write(path.with_extension("compute-3"), "{\"running\":").unwrap();
+    let mut named = read_journal(&path);
+    named.use_compute(&path, Some("export"));
+    assert_eq!(named.in_flight.unwrap()["command"], "file.export");
+
+    unclean_exit(&dir, &build(), &path);
+    let (summary, report) = only_report(&dir);
+    assert!(summary.message.contains("while computing `doc.open` beside the window"), "{}", summary.message);
+    assert_eq!(sig_of(&summary.id), Some(signature("unclean exit", "copy doc.open")));
+    assert_eq!(report["command"], json!({"command":"doc.open"}));
+    assert!(!summary.replayable);
+    assert!(report.get("replay_path").is_none());
+    assert!(!report.to_string().contains("private.sc"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_copy_command_is_still_named_during_its_follow_up_work() {
+    let dir = fresh_dir("copy-follow-up");
+    let (output, ok) = run_child(&dir, "copy_follow_up_abort");
+    assert!(!ok && output.contains("COPY_FOLLOW_UP_READY"), "{output}");
+    assert!(run_child(&dir, "none").1);
+    let (_, report) = only_report(&dir);
+    assert_eq!(report["command"], json!({"command":"document.inspect"}));
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
