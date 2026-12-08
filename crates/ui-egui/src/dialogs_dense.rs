@@ -1428,6 +1428,10 @@ pub(super) fn names_when_new(d: &Dialog) -> bool {
     if d.editing.is_some() {
         return false;
     }
+    // Mirrored components are placements, with no feature to name.
+    if matches!(d.kind, Kind::Mirror) && d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
+        return false;
+    }
     matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. })
 }
 
@@ -1765,7 +1769,32 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         Kind::Mirror => {
             // Feature replay retains the source operation; Join is for body copies.
-            if !d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES) {
+            if d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
+                let current = usize::from(d.extra.get("as").and_then(Value::as_str) == Some("opposite_hand"));
+                let mut selected = current;
+                render(
+                    host,
+                    [Field::choice(
+                        "mirror_as",
+                        tr!("ui.mirror_copy_as"),
+                        &mut selected,
+                        &[tr!("ui.mirror_same_part"), tr!("ui.mirror_opposite_hand")],
+                    )],
+                );
+                if selected != current {
+                    if selected == 1 {
+                        d.extra.insert("as".into(), json!("opposite_hand"));
+                    } else {
+                        d.extra.remove("as");
+                    }
+                }
+                let mut follow = d.extra.get("follow").and_then(Value::as_bool).unwrap_or(true);
+                let before = follow;
+                render(host, [Field::toggle("mirror_follow", tr!("ui.mirror_keep_mirrored"), &mut follow)]);
+                if follow != before {
+                    d.extra.insert("follow".into(), json!(follow));
+                }
+            } else if !d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES) {
                 let mut selected = usize::from(d.extra.get("combine").and_then(Value::as_bool).unwrap_or(false));
                 let mut picked = false;
                 render(host, [Field::segments_picked("mirror_operation", "Operation", &mut selected, &["New Body", "Join"], &mut picked)]);
@@ -3660,6 +3689,25 @@ mod tests {
             crate::dialogs::fillet_plain_error(none, false),
             Some(crate::dialogs::FilletRefusal::Plain(solidcraft_ui_text::tr_by_id("ui.fillet_error_no_radius").to_string()))
         );
+        // #28674: a corner the kernel refuses at any size (a convex and a concave round meeting at a
+        // vertex, #10876) or a face that narrows to a point is not told to try another radius either.
+        for any_size in [
+            "invalid input: not supported yet: a convex and a concave round meeting at a vertex of four edges are not supported \
+             unless one continues the other across a tangent seam: they lie on opposite sides of their faces there and have no \
+             crossing to mitre on, at any size (#10876)",
+            "body `Body1`: the operation failed: SMLib fillet: a face beside its edge narrows to a point at (-33.000, -13.000, \
+             12.000), where the edge touches another edge of that face tangentially, so no blend of any size fits there",
+        ] {
+            assert_eq!(
+                crate::dialogs::fillet_plain_error(any_size, false),
+                Some(crate::dialogs::FilletRefusal::Plain(solidcraft_ui_text::tr_by_id("ui.fillet_error_no_radius").to_string())),
+                "{any_size}"
+            );
+        }
+        // The kernel's own words already name the point, so the dialog shows them as they are.
+        let narrows = "invalid input: the fillet cannot be built: a face beside its edge narrows to a point at (-33.000, -13.000, \
+                       12.000), where the edge touches another edge of that face tangentially, so no fillet of any size fits there";
+        assert_eq!(crate::dialogs::fillet_plain_error(narrows, false), None);
     }
 
     /// #10849: an oversized fillet refusal carrying SMLib's largest fitting size names that size

@@ -203,8 +203,9 @@ impl PairEvaluation {
 /// The key a [`bound_trim_pair`] call over `range` with net-to-surface residual `residual` is
 /// kept under in the kernel's certificates ([`crate::geom::certificates::Proof::TrimImageGap`]):
 /// the digest of every bit the bound reads (the pair's data, the bound's parameters, how the
-/// parameters correspond, and the evaluation's flags or digests). `None` for a net carrying a
-/// cone apex, a failed fallible reservation, or a kernel that keeps no memo.
+/// parameters correspond, and the evaluation's flags or digests; the net by its digest,
+/// [`TrimPair::net_digest`]). `None` for a net carrying a cone apex, a failed fallible
+/// reservation, or a kernel that keeps no memo.
 #[allow(clippy::too_many_arguments)]
 fn trim_bound_key(
     k: &Kernel,
@@ -224,22 +225,18 @@ fn trim_bound_key(
     }
     let cn = &pair.cn;
     let wn = &pair.wn;
-    let net = &pair.net.net;
     let floats =
         cn.u.len()
             .checked_add(cn.pw.len())?
             .checked_add(wn.u.len())?
-            .checked_add(wn.pw.len())?
-            .checked_add(net.u.len())?
-            .checked_add(net.v.len())?
-            .checked_add(net.pw.len())?;
+            .checked_add(wn.pw.len())?;
     // (the digests' words, and a flag bit above the NURBS flags' four that tells the two kinds
     // of key apart)
     let (eval_flags, digests) = match evaluation {
         PairEvaluation::Nurbs(flags) => (flags, None),
         PairEvaluation::Content(ids) => (1 << 4, Some(ids)),
     };
-    let mut header = if pair.net.offset.is_some() { 26 } else { 24 };
+    let mut header = if pair.net.offset.is_some() { 21 } else { 19 };
     if digests.is_some() {
         header += 6;
     }
@@ -287,18 +284,10 @@ fn trim_bound_key(
     };
     push_curve(&mut bits, cn)?;
     push_curve(&mut bits, wn)?;
-    bits.extend([
-        u64::try_from(net.p).ok()?,
-        u64::try_from(net.q).ok()?,
-        u64::try_from(net.nu).ok()?,
-        u64::try_from(net.nv).ok()?,
-        u64::try_from(net.u.len()).ok()?,
-        u64::try_from(net.v.len()).ok()?,
-        u64::try_from(net.pw.len()).ok()?,
-    ]);
-    bits.extend(net.u.iter().copied().map(f64::to_bits));
-    bits.extend(net.v.iter().copied().map(f64::to_bits));
-    bits.extend(net.pw.iter().copied().map(f64::to_bits));
+    // (the net by its digest, every word of it, made once per surface: a helix trim's flank
+    // net holds every turn, and each trim on it wrote all of them)
+    let net_id = pair.net_digest?;
+    bits.extend([net_id as u64, (net_id >> 64) as u64]);
     crate::geom::certificates::key(
         k,
         crate::geom::certificates::Proof::TrimImageGap,
@@ -310,6 +299,21 @@ fn trim_bound_key(
             Some(())
         },
     )
+}
+
+/// The digest of every word of `net` (its degrees, counts, knots and homogeneous control
+/// points, bit for bit) that [`trim_bound_key`] keys a bound by.
+fn net_digest(net: &Nurbs) -> crate::geom::content::ContentId {
+    let mut d = crate::geom::content::Digest::new();
+    d.tag(0x7E7D);
+    d.usize(net.p);
+    d.usize(net.q);
+    d.usize(net.nu);
+    d.usize(net.nv);
+    d.f64s(&net.u);
+    d.f64s(&net.v);
+    d.f64s(&net.pw);
+    d.finish()
 }
 
 /// The identity reparametrisation `ψ(s) = s` over `[r0, r1]` (degree 1, two control points,
@@ -6743,6 +6747,9 @@ struct TrimPair {
     c_slack: f64,
     wn: NurbsCurve,
     net: NetSurface,
+    /// The digest of `net`'s net ([`net_digest`]), kept on the surface the net is read from
+    /// ([`Surface::exact_net_digest`]); `None` for a kernel that keeps no memo.
+    net_digest: Option<crate::geom::content::ContentId>,
 }
 
 impl TrimPair {
@@ -6799,11 +6806,22 @@ impl TrimPair {
         let Some(net) = NetSurface::of_exact(k, surface, &probes)? else {
             return Ok(None);
         };
+        // (the net is the exact net of `surface`, or of an offset's base: the digest is kept
+        // on that surface, which reads the same net bits on every call, so the digest of the
+        // net read now is the one kept)
+        let net_digest = k.memoize_curve_caches.then(|| {
+            let owner = match surface.kind() {
+                crate::surface::surface::SurfaceKind::OffsetSurface(off) => off.base_surface(),
+                _ => surface,
+            };
+            owner.exact_net_digest(|| net_digest(&net.net))
+        });
         Ok(Some(Self {
             cn,
             c_slack,
             wn,
             net,
+            net_digest,
         }))
     }
 }
@@ -7644,6 +7662,56 @@ fn bound_trim_pair(
     };
     if !kinks(&psi, r0, r1).is_empty() {
         return finish(memo_key, TrimBoundOutcome::Unproved);
+    }
+    // (solidcore#3578: every bound below is the bisection's gap, at least 0, plus `c_slack`,
+    // rounded up, and the outcome is `ExceedsOver` for one past `over`. Where `c_slack` alone,
+    // the curve's slack and the net's own distance to its surface, is past `over`, no gap
+    // brings the bound within it, and what is left to tell is whether the gap is enclosed at
+    // all (`Unproved` where it is not). The bisection below tells it only after cutting
+    // pieces that cannot close at `enough` (its cutoff, `enough` less `c_slack`, is below
+    // zero), then again at the knot cuts and recentred: tens of thousands of pieces for each
+    // trim of a cylinder read from STEP whose net's seam tears past its edges' tolerance, on
+    // every rigid move of every copy. Here the pieces close as soon as they are enclosed,
+    // with no cutoff on their bounds, so a gap enclosed on every piece is `ExceedsOver` after
+    // the first pieces; one that is not is left to the bisection below, as before.)
+    if c_slack > over {
+        let sides = Sides {
+            curve: cn,
+            trim: wn,
+            psi: &psi,
+            curve_kinks: curve_kinks.clone(),
+            trim_kinks: trim_kinks.clone(),
+            curve_jumps: curve_jumps.clone(),
+            trim_jumps: trim_jumps.clone(),
+            range,
+        };
+        let cache = RefCell::new(BTreeMap::new());
+        let end = |t: f64| {
+            let mut cache = cache.borrow_mut();
+            cached_trim_endpoint(&mut cache, t, || reparametrised_endpoint(&sides, net, t))
+        };
+        let (enclosed, evaluated) = bisect_core(
+            range,
+            FIRST_PIECES,
+            &[],
+            CLOSE_RELATIVE,
+            floor,
+            [f64::INFINITY, f64::INFINITY],
+            None,
+            false,
+            |a, b| {
+                k.check_cancelled(OP)?;
+                piece_reparametrised(&sides, net, a, b, false, end)
+            },
+            None,
+        )?;
+        k.work_counters.add_trim_bisection_pieces(evaluated);
+        if count_move_pieces {
+            k.work_counters.add_move_trim_bisection_pieces(evaluated);
+        }
+        if matches!(enclosed, BisectOutcome::Proved(_)) {
+            return finish(memo_key, TrimBoundOutcome::ExceedsOver);
+        }
     }
     let budget_stopped = Cell::new(false);
     // (the bound of the curve data `cn` against the net `net` through the reparametrisation
@@ -8757,6 +8825,50 @@ mod tests {
                 .unwrap_or_else(|| panic!("eps {eps:e}: no bound"));
             assert!(g >= worst, "eps {eps:e}: {g:e} under the gap {worst:e}");
         }
+    }
+
+    /// tangency-labs/solidcore#3578: a trim's bound is the bisection's gap (at least zero) plus
+    /// the curve's slack and the net's own distance off its cone; where that distance is
+    /// already past `over`, the bound cannot come within `over`, and the answer is that it
+    /// exceeds `over` once the gap is enclosed on the first pieces, none of them cut. The row of a full-turn cylinder's net against the
+    /// UV line under it, over its last `2e-7` of `u` (the seam's tear, over `1e-8` there), asked
+    /// within `1e-9`: the bisection cut 4179 pieces to find the same answer.
+    #[test]
+    fn a_trim_whose_net_is_off_its_cone_past_over_is_not_bisected() {
+        let mut k = Kernel::default();
+        let at = Point3::new(1.0e4, 0.0, 0.0);
+        let (s, row, uv, [_, t1]) = lifted_row(&mut k, at, 0.0);
+        let range = [t1 - 2.0e-7, t1];
+        let worst = measured(&k, &row, &uv, &s, range);
+        assert!(worst > 1.0e-8, "the tear is {worst:e}");
+        let (curve, uv) = (
+            Curve::from(row.clone_exact()),
+            Curve::from(uv.clone_exact()),
+        );
+        k.work_counters.reset();
+        let g = trim_image_gap_bound_within(
+            &k,
+            &s,
+            &curve,
+            &uv,
+            range,
+            1.0e-14,
+            [1.0e-9, 1.0e-9],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            g,
+            Some(f64::INFINITY),
+            "a bound within 1e-9 of a gap of {worst:e}"
+        );
+        // (the first pieces, each enclosed once and not cut: enough to tell the gap is
+        // enclosed, not the thousands a bound that cannot be within `over` was cut into)
+        let pieces = k.work_counters.trim_bisection_pieces();
+        assert!(
+            (1..=FIRST_PIECES as u64).contains(&pieces),
+            "{pieces} pieces cut for a bound that cannot be within `over`"
+        );
     }
 
     /// [`curve_uv_gap_lower_bound`] takes a cone's own distance off its net off the bound
@@ -11764,6 +11876,52 @@ mod tests {
         off_weight.pw[7] *= 0.5;
         assert_eq!(
             structured_trim_gap_bound(&off_weight, &wn, &probed, [0.0, 1.0]),
+            None
+        );
+    }
+
+    /// The net digest a trim pair keys its bound by ([`TrimPair::net_digest`]) is made once
+    /// per surface and is the digest of the net read afresh: a second pair on the surface and
+    /// a copy of it give the same, and an edit that moves the net gives the new net's.
+    #[test]
+    fn a_trim_pairs_net_digest_is_its_nets_digest_made_once() {
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        let (k, mut s, net, row) = side_row();
+        assert!(k.memoize_curve_caches);
+        let (u0, u1) = (net.u[0], net.u[net.u.len() - 1]);
+        let v1 = net.v[net.v.len() - 1];
+        let curve = Curve::from(row);
+        let trim = iso_trim(u0, u1, v1);
+        let fresh = |s: &Surface| net_digest(&NetSurface::of(&k, s, &[]).unwrap().unwrap().net);
+        let digest = |s: &Surface| {
+            TrimPair::of(&k, s, &curve, &trim, [0.0, 1.0])
+                .unwrap()
+                .unwrap()
+                .net_digest
+        };
+        let want = fresh(&s);
+        assert_eq!(digest(&s), Some(want));
+        assert_eq!(digest(&s), Some(want));
+        assert_eq!(digest(&s.clone()), Some(want));
+        // (kept: a digest asked again is not made; a copy starts without it)
+        assert_eq!(s.exact_net_digest(|| 0), want);
+        assert_eq!(s.clone().exact_net_digest(|| 0), 0);
+        // (an edit drops it: the reversed net's is made)
+        s.reverse(&k, SurfParamType::V).unwrap();
+        let moved = fresh(&s);
+        assert_ne!(moved, want);
+        assert_eq!(s.exact_net_digest(|| moved), moved);
+        // (a kernel that keeps no memo keeps no digest)
+        let off = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let s = side_row().1;
+        assert_eq!(
+            TrimPair::of(&off, &s, &curve, &trim, [0.0, 1.0])
+                .unwrap()
+                .unwrap()
+                .net_digest,
             None
         );
     }
