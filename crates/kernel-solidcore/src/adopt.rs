@@ -1,0 +1,371 @@
+//! A body another kernel made, adopted as solidcore names its own: the router asks a registered
+//! kernel (`crates/kernel`'s `held_kernel`) for an operation and hands what it made here, so the
+//! body carries the history, construction sources and names solidcore gives the same operation.
+//! Nothing here chooses or names a kernel; each function takes the held body it is given.
+
+use std::sync::Arc;
+
+use solidcore_record::{Plane, Region2, Vec3};
+use solidcraft_kernel_api::{BoolOp, ExtrudeSides, HeldBody, HeldSplitTool, Primitive};
+
+use crate::SplitTool;
+
+use crate::Result;
+use crate::body::Body;
+
+/// A body the registered kernel made from no operands, held, with its history renumbered and
+/// checked over none.
+pub fn made_from_nothing(made: Arc<dyn HeldBody>) -> Result<Body> {
+    let result = Body::held(made);
+    match result.kernel_history(Some(&[])) {
+        Some(Ok(history)) => result.with_history(history, &[]),
+        Some(Err(e)) => Err(e),
+        None => Ok(result),
+    }
+}
+
+/// A body the registered kernel made from `body` (a fillet of it, say), held, with its history
+/// renumbered and checked over `[body]`.
+///
+/// # Errors
+/// The history the kernel gives does not check.
+pub fn made_from(made: Arc<dyn HeldBody>, body: &Body) -> Result<Body> {
+    let result = Body::held(made);
+    match result.kernel_history(Some(&[body])) {
+        Some(Ok(history)) => result.with_history(history, &[body]),
+        Some(Err(e)) => Err(e),
+        None => Ok(result),
+    }
+}
+
+/// A body the registered kernel made from all of `bodies` (a stitch of them, say), held, with its
+/// history renumbered and checked over `bodies`.
+///
+/// # Errors
+/// The history the kernel gives does not check.
+pub fn made_of(made: Arc<dyn HeldBody>, bodies: &[&Body]) -> Result<Body> {
+    let result = Body::held(made);
+    match result.kernel_history(Some(bodies)) {
+        Some(Ok(history)) => result.with_history(history, bodies),
+        Some(Err(e)) => Err(e),
+        None => Ok(result),
+    }
+}
+
+/// A morph's options as the kernel interface spells them, `faces` the kernel's ids of the target
+/// faces it moves (none: every face).
+pub fn held_morph(options: &solidcore_ops::morph::MorphOptions, faces: Option<Vec<u64>>) -> solidcraft_kernel_api::HeldMorph {
+    use solidcore_ops::morph::{MorphMapMode, MorphProjection};
+    solidcraft_kernel_api::HeldMorph {
+        along: match options.projection {
+            MorphProjection::Normal => None,
+            MorphProjection::Direction(d) => Some(d),
+        },
+        translate: matches!(options.map_mode, MorphMapMode::Translate),
+        scale: options.scale,
+        flip_u: options.flip_u,
+        flip_v: options.flip_v,
+        swap_uv: options.swap_uv,
+        tolerance: options.tolerance,
+        faces,
+    }
+}
+
+/// Another kernel's shell of `body` (`open` faces, `thickness`), adopted as [`made_from`], with
+/// what solidcore's shell keeps on its result beside the shape (`polyhedron::shell`), read from
+/// the body and the result's faces: the lines its faces were split along on purpose, and the outer
+/// and inner shell roles of its planar walls.
+///
+/// # Errors
+/// The history the kernel gives does not check, or the walls' roles do not read.
+pub fn shell(body: &Body, open: &[Vec3], thickness: f64, made: Arc<dyn HeldBody>) -> Result<Body> {
+    made_from(made, body)?.inherit_split_lines(&[body]).with_shell_planar_sources(body, thickness, open)
+}
+
+/// The pieces another kernel made of `body` (a split's parts), each adopted as [`made_from`].
+///
+/// # Errors
+/// A piece's history does not check.
+pub fn pieces(made: Vec<Arc<dyn HeldBody>>, body: &Body) -> Result<Vec<Body>> {
+    made.into_iter().map(|m| made_from(m, body)).collect()
+}
+
+/// The ids the kernel holding `body` gives its faces `faces` (in `body`'s face order): `None`
+/// when no kernel holds it or its topology does not give them (that kernel cannot take the
+/// operation then).
+pub fn face_ids(body: &Body, faces: &[usize]) -> Option<Vec<u64>> {
+    body.held_face_ids(faces)
+}
+
+/// `tool` as the kernel holding `held` names it ([`HeldSplitTool`]): `None` when it is a face of
+/// a body that kernel does not hold, or whose topology does not give the face's id (the kernel
+/// cannot take it then: solidcore splits, counted).
+pub fn split_tool<'a>(tool: &'a SplitTool, held: &dyn HeldBody) -> Option<HeldSplitTool<'a>> {
+    Some(match tool {
+        SplitTool::Plane(p) => HeldSplitTool::Plane(*p),
+        SplitTool::Face { body, face } => {
+            let sheet = held_sheet(body, held)?;
+            HeldSplitTool::Face { body: sheet, face: body.held_face_ids(&[*face])?.first().copied()? }
+        }
+        SplitTool::Curves { plane, curves, along } => HeldSplitTool::Curves { plane: *plane, curves, along: *along },
+        SplitTool::Curves3d { wires } => HeldSplitTool::Curves3d { wires },
+    })
+}
+
+/// `sheet` as the kernel holding `held` holds it; `None` when another kernel (or solidcore)
+/// holds it.
+pub fn held_sheet<'a>(sheet: &'a Body, held: &dyn HeldBody) -> Option<&'a dyn HeldBody> {
+    sheet.held_body().filter(|s| s.backend() == held.backend())
+}
+
+/// Another kernel's split of `body`'s faces, adopted as [`made_from`], with the face of `body`
+/// each face of it came from, read from the history the router renumbered.
+///
+/// # Errors
+/// The history does not check, or does not map each face to one face of the body.
+pub fn split_faces(made: Arc<dyn HeldBody>, body: &Body) -> Result<(Body, Vec<usize>)> {
+    let split = made_from(made, body)?;
+    let map = split_map(&split)?;
+    Ok((split, map))
+}
+
+/// [`split_faces`] of a split that left whole the faces the tool missed, which the kernel names
+/// by its ids (`missed`, each one of `ids`, the ids of `faces`), given back in `body`'s face
+/// order.
+///
+/// # Errors
+/// As [`split_faces`], or a face left whole that was not given.
+pub fn split_faces_where_crossed(
+    made: Arc<dyn HeldBody>,
+    missed: &[u64],
+    body: &Body,
+    faces: &[usize],
+    ids: &[u64],
+) -> Result<(Body, Vec<usize>, Vec<usize>)> {
+    let (split, map) = split_faces(made, body)?;
+    let missed = missed
+        .iter()
+        .map(|m| {
+            ids.iter()
+                .position(|id| id == m)
+                .and_then(|i| faces.get(i).copied())
+                .ok_or_else(|| crate::KernelError::Failed("a held split leaves whole a face it was not given".into()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((split, map, missed))
+}
+
+/// Which face of `body` each face of `split` (a split of its faces) came from, read from the
+/// history the router renumbered: a piece of a face is Split from it, any other face Kept.
+fn split_map(split: &Body) -> Result<Vec<usize>> {
+    use crate::history::FaceOrigin;
+    let history = split.history().ok_or_else(|| crate::KernelError::Failed("a held split gives no history to map its faces by".into()))?;
+    history
+        .faces
+        .iter()
+        .map(|f| match f.origins[..] {
+            [FaceOrigin::Face { operand: 0, face }] => Ok(face),
+            _ => Err(crate::KernelError::Failed("a held split gives a face that is not one face of the body".into())),
+        })
+        .collect()
+}
+
+/// Several bodies the registered kernel made from no operands (the bodies of a revolution, one
+/// per region), each adopted as [`made_from_nothing`].
+///
+/// # Errors
+/// A body's history does not check.
+pub fn made_each_from_nothing(made: Vec<Arc<dyn HeldBody>>) -> Result<Vec<Body>> {
+    made.into_iter().map(made_from_nothing).collect()
+}
+
+/// Another kernel's extrusion of `regions` on `plane` from `start` to `end` (one body per region,
+/// in their order), adopted: each body as [`made_from_nothing`], with the construction sources
+/// solidcore gives its own extrusion's faces, read from the history the kernel gave
+/// ([`crate::smlib_sweeps::extrusion_sources`]). A body with no history, or bodies that are not
+/// one per region, keep none (logged): sources are never guessed.
+///
+/// # Errors
+/// A body's history does not check.
+pub fn extrusion(
+    plane: &Plane,
+    regions: &[Region2],
+    start: f64,
+    end: f64,
+    sides: ExtrudeSides<'_>,
+    made: Vec<Arc<dyn HeldBody>>,
+) -> Result<Vec<Body>> {
+    let bodies = made_each_from_nothing(made)?;
+    let one_curve = match sides {
+        ExtrudeSides::AsDrawn => None,
+        ExtrudeSides::Whole(f) => Some(f),
+    };
+    let plans = match crate::build::extrusion_plans(plane, regions, start, end, one_curve, Ok) {
+        Ok(plans) if plans.len() == bodies.len() => plans,
+        Ok(plans) => {
+            log::warn!("extrude: {} bodies for {} regions from the registered kernel; they have no construction sources", bodies.len(), plans.len());
+            return Ok(bodies);
+        }
+        Err(e) => {
+            log::warn!("extrude: the registered kernel's profiles do not plan ({e}); its bodies have no construction sources");
+            return Ok(bodies);
+        }
+    };
+    Ok(bodies
+        .into_iter()
+        .zip(plans)
+        .map(|(body, x)| {
+            let Some(history) = body.history() else { return body };
+            match crate::smlib_sweeps::extrusion_sources(history, plane, &x.pieces, x.region, x.from, x.distance) {
+                Ok(sources) => body.with_face_sources(Some(Arc::new(sources))),
+                Err(e) => {
+                    log::warn!("extrude: the registered kernel's faces have no construction sources ({e})");
+                    body
+                }
+            }
+        })
+        .collect())
+}
+
+/// A cut or an intersection of `a` by a tool `b` apart from it (their boxes, grown by the
+/// tolerances, do not meet), as solidcore's boolean has it (`ops::boolean`): a cut leaves the body
+/// itself, with everything it carries, an intersection nothing. No kernel is asked to intersect
+/// what cannot meet. Only that test says so: a kernel's result whose history keeps every face of
+/// the body is still its own answer (a cut by a tool through material cut away already makes its
+/// edges again). `None` for a union, or bodies that may meet.
+pub fn boolean_apart(a: &Body, b: &Body, op: BoolOp) -> Option<Result<Option<Body>>> {
+    if !matches!(op, BoolOp::Cut | BoolOp::Intersect) {
+        return None;
+    }
+    match crate::ops::apart(a, b) {
+        Ok(true) => {
+            let left = match op {
+                BoolOp::Cut => Some(crate::boolean_record::operand(a, 0, &crate::record::counts(&[a, b]))),
+                _ => None,
+            };
+            Some(crate::ops::with_operand_roles(a, b, op, Ok(left)))
+        }
+        Ok(false) => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// Another kernel's boolean of `a` and `b` (`made`; `None`: nothing left), adopted: with its
+/// history renumbered and checked over `[a, b]`, and what solidcore's boolean keeps on its result
+/// beside the shape, read from the operands as the model holds them and the result's history:
+/// their regularization protection, the lines their faces were split along on purpose, imported
+/// faces' identities and the planar construction and shell roles on supports the result kept.
+/// The kernel made the shape from its own forms of the operands, which know none of what the
+/// model set on them after.
+///
+/// # Errors
+/// The history the kernel gives does not check.
+pub fn boolean(a: &Body, b: &Body, op: BoolOp, made: Option<Arc<dyn HeldBody>>) -> Result<Option<Body>> {
+    let Some(made) = made else { return Ok(None) };
+    let body = Body::held(made);
+    let body = match body.kernel_history(Some(&[a, b])) {
+        Some(Ok(history)) => body.with_history(history, &[a, b])?,
+        Some(Err(e)) => return Err(e),
+        None => body,
+    };
+    crate::ops::with_operand_roles(a, b, op, Ok(Some(body)))
+}
+
+/// Another kernel's primitive `p`, adopted: with the history the kernel gives, renumbered and
+/// checked over no operands as any body it makes from nothing, and named as solidcore names its
+/// own.
+///
+/// # Errors
+/// The history the kernel gives does not check, or the faces do not name as solidcore's do.
+pub fn primitive(p: &Primitive, made: Arc<dyn HeldBody>) -> Result<Body> {
+    let body = made_from_nothing(made)?;
+    match *p {
+        Primitive::Box { a, b } => Ok(with_box_sources(body, a, b)),
+        _ => named_primitive(p, body),
+    }
+}
+
+/// A registered kernel's box from `a` to `b` with the construction sources solidcore gives its
+/// own box's faces, each found by the plane the kernel gives it: square to an axis, at the box's
+/// low or high end of it within the body's tolerance (a kernel puts a face at the end it reaches:
+/// the top of a box from z 2.4 asked 4.0 tall is at 6.3999999999999995, where its corner says
+/// 6.4). A box whose faces are not six such planes, one at each end of each axis, keeps none.
+fn with_box_sources(body: Body, a: Vec3, b: Vec3) -> Body {
+    use solidcraft_geom::prelude::*;
+    let (lo, hi) = (a.min(b), a.max(b));
+    let tolerance = body.tolerance();
+    let along = |v: Vec3| [v.x, v.y, v.z];
+    // A box face lies square to the axis its plane does not run along, at the box's low or high
+    // end of it.
+    let role = |f: usize| {
+        let p = body.planar_face(f)?;
+        let (x, y, at) = (along(p.x), along(p.y), along(p.origin));
+        let axis = (0..3).find(|&k| x[k] == 0.0 && y[k] == 0.0)?;
+        let near = |end: Vec3| (at[axis] - along(end)[axis]).abs() <= tolerance;
+        let high = match (near(hi), near(lo)) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => return None,
+        };
+        Some((u8::try_from(axis).ok()?, high))
+    };
+    let roles: Option<Vec<(u8, bool)>> = (0..body.face_count()).map(role).collect();
+    match roles {
+        Some(roles) if roles.len() == 6 && roles.iter().collect::<std::collections::HashSet<_>>().len() == 6 => {
+            let sources = roles.into_iter().map(|(axis, high)| Some(crate::build::box_face_source(axis, high, lo, hi))).collect();
+            body.with_face_sources(Some(std::sync::Arc::new(sources)))
+        }
+        _ => {
+            log::warn!("box: the registered kernel's faces are not a box's six planes; they have no construction sources");
+            body
+        }
+    }
+}
+
+/// Another kernel's primitive with the history and construction sources solidcore gives its own:
+/// a cylinder's wall and caps, a sphere's or torus's faces swept from its one profile segment. A
+/// box or a wedge keeps what came back.
+pub fn named_primitive(p: &Primitive, body: Body) -> Result<Body> {
+    match *p {
+        Primitive::Cylinder { base, axis, radius, height } => {
+            let c = crate::build::cylinder_plan(base, axis, radius, height)?;
+            crate::smlib_sweeps::name_cylinder(body, &c.plane, c.lo, c.hi, &c.region)
+        }
+        Primitive::Sphere { .. } | Primitive::Torus { .. } => crate::smlib_sweeps::name_revolved_primitive(body),
+        Primitive::Box { .. } | Primitive::Wedge { .. } => Ok(body),
+    }
+}
+
+/// A sweep path as the kernel interface's plain data, span for span, to ask a kernel with.
+pub fn sweep_path(path: &[crate::PathSeg]) -> Vec<solidcraft_kernel_api::PathSpan> {
+    crate::sweep_api::spans(path)
+}
+
+/// Sweep options as the kernel interface's plain data, field for field, to ask a kernel with.
+pub fn sweep_options(ctl: &crate::SweepControl) -> solidcraft_kernel_api::SweepOptions {
+    crate::sweep_api::options(ctl)
+}
+
+/// A path through 3D sketch curves as the kernel interface's plain data, piece for piece, to ask
+/// a kernel with.
+pub fn point_path(path: &crate::PointPath) -> solidcraft_kernel_api::PointPath {
+    crate::sweep_api::point_path(path)
+}
+
+/// The segments a sweep follows along a path through 3D sketch curves: each spline as its
+/// spans, each polyline as the lines between its points.
+///
+/// # Errors
+/// A path with no segment, or one that is not finite.
+pub fn point_path_segs(path: &crate::PointPath) -> crate::Result<Vec<crate::PathSeg>> {
+    path.segs()
+}
+
+/// The lines a sweep follows along a 3D polyline through `points`, repeated points dropped.
+///
+/// # Errors
+/// A path of fewer than 2 or more than 100 000 points, or a point that is not finite.
+pub fn polyline_path(points: &[solidcore_record::Vec3]) -> crate::Result<Vec<crate::PathSeg>> {
+    let pts = crate::sweep_path::clean(points)?;
+    Ok(pts.windows(2).map(|w| crate::PathSeg::Line { a: w[0], b: w[1] }).collect())
+}
