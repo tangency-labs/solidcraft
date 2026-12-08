@@ -99,7 +99,7 @@ component.relink                  component links
 component.rename                  a component name
 component.replace_with_link       component links
 component.save_part               component links to a part file: save_part_writes_a_part_file_beside_the_design in crates/engine/src/cmd/component_extract.rs
-component.set_color               component colours: crates/engine/src/view_display_tests.rs and crates/engine/src/schema/component_tests.rs
+component.set_color               component colours: crates/engine/src/view_display_tests.rs and crates/engine/tests/unit/schema/component_tests.rs
 component.set_link_parameters     component links; tested in crates/engine/tests/unit/cmd/generator_tests.rs
 component.show_history            the History bar: which features it lists
 component.split_all               component links to part files: split_all_makes_a_linked_design_with_the_same_bodies_mass_and_joints in crates/engine/src/cmd/component_extract.rs
