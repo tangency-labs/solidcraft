@@ -2,8 +2,8 @@
 //! widget (a fixed size on screen), ray tests against planar quads, and window/crossing box
 //! selection. The pure parts are unit tested; the viewport uses them.
 
+use cad_values::Vec3;
 use egui::{Pos2, Rect};
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 
@@ -83,7 +83,7 @@ pub(crate) fn coincident_operands(selection: &[Sel]) -> Option<serde_json::Value
 }
 
 /// The current middle of a finite straight sketch edge.
-pub(crate) fn line_midpoint(sk: &solidcraft_engine::sketch::Sketch, line: usize) -> Option<solidcore_record::Vec2> {
+pub(crate) fn line_midpoint(sk: &solidcraft_engine::sketch::Sketch, line: usize) -> Option<cad_values::Vec2> {
     let curve = sk.curves.get(line)?;
     if curve.infinite {
         return None;
@@ -172,6 +172,10 @@ pub struct SelInput {
     /// project its own geometry"). A click on one falls through to what lies under it, such as
     /// the body edge a face sketch's projected line covers (#25300).
     pub other_sketches: bool,
+    /// The pick box shows because a control asked for it (Extrude's Extent Type for To Object):
+    /// that control draws it right under itself, not the pick list at the top of the dialog
+    /// ([`crate::dialogs::PickSlots`]).
+    pub follows_control: bool,
 }
 
 impl SelInput {
@@ -189,7 +193,14 @@ impl SelInput {
             chain_seeds: Vec::new(),
             chain_written: Vec::new(),
             other_sketches: false,
+            follows_control: false,
         }
+    }
+
+    /// This input drawn by the control that shows it (see [`SelInput::follows_control`]).
+    pub fn follows_control(mut self) -> SelInput {
+        self.follows_control = true;
+        self
     }
 
     /// This input with face picks as places (see [`SelInput::places`]).

@@ -204,6 +204,17 @@ pub trait TopologyObjects<O> {
         None
     }
 
+    /// (not upstream, #26689) Whether `error`, from the local solve of one object pair, is
+    /// a preparation this adapter has recorded and makes before it runs the whole solve
+    /// again: the traversal then goes on to the other pairs, so one attempt records every
+    /// preparation it reaches instead of only the first. The solve may then return `Ok`
+    /// without the answers of the pairs that asked, so an adapter that says `true` must
+    /// discard that result and run the solve again. `false` (the default) ends the solve
+    /// with the error, as upstream.
+    fn defers_preparation(&self, _error: &SolidError) -> bool {
+        false
+    }
+
     /// The cache associated with a B-rep handle. Adapters that expose B-reps
     /// provide this, or override `brep_trees` with their own tree storage.
     fn brep_cache(&self, _brep: O) -> Result<&crate::topology::brep_cache::BrepCache<O>> {
@@ -505,6 +516,9 @@ pub struct TopologySolver<'t, 'a, O> {
     pub objects: &'a dyn TopologyObjects<O>,
     /// `m_pLocalSolver`: the local solver of the running tree solve.
     pub local_solver: Option<LocalSolver<'a, O>>,
+    /// (not upstream, #26758) How many object pairs the local solvers solved: the
+    /// solve's exact work, the same on every machine, which tests count.
+    pub local_solves: u64,
 }
 
 impl<'t, 'a, O: SolutionObject + 't> TopologySolver<'t, 'a, O> {
@@ -564,6 +578,7 @@ impl<'t, 'a, O: SolutionObject + 't> TopologySolver<'t, 'a, O> {
             kernel,
             objects,
             local_solver: None,
+            local_solves: 0,
         }
     }
 
@@ -867,8 +882,10 @@ impl<'t, 'a, O: SolutionObject + 't> TopologySolver<'t, 'a, O> {
                 kernel: self.kernel,
                 objects: self.objects,
                 local_solver: None,
+                local_solves: 0,
             };
             let result = scoped.solve_trees(&object_tree, tree2, local);
+            self.local_solves = self.local_solves.saturating_add(scoped.local_solves);
             self.restore_base(scoped.base, tree2);
             result?;
         }

@@ -494,10 +494,11 @@ pub(crate) fn cancel_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool 
 
 /// Draw the dialog when it is open. Called once per frame.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
-    // Completions are offered only under a focused text box; gathering them evaluates every
-    // parameter, so a design changing command after command (an agent building over MCP)
-    // does not pay for it on every change while nobody is typing.
-    if app.params.is_some() || ctx.memory(|m| m.focused().is_some()) {
+    // Completions are offered only when the Parameters dialog is open or a focused expression
+    // box actually wants suggestions (not when a viewport pick focuses a numeric+unit box like
+    // `2 mm`, #24011), so picking or agent commands do not evaluate every parameter unnecessarily.
+    let requested = ctx.data(|d| d.get_temp::<u64>(needs_completions_id())).is_some_and(|frame| frame == ctx.cumulative_frame_nr());
+    if app.params.is_some() || requested {
         publish(app, ctx);
     }
     let Some(mut d) = app.params.take() else { return };
@@ -845,6 +846,9 @@ impl ui_kit::GridSource for ParamGrid<'_> {
             NAME if text.trim().is_empty() => Err(tr!("parameters.grid_name_required").to_owned()),
             UNIT => unit_from(text).map(|_| ()),
             EXPRESSION if r.read_only => Err(String::new()),
+            // An emptied non-text expression means "not typed": revert to the current expression
+            // instead of sending "" to the expression parser (#28157). Text parameters still accept "".
+            EXPRESSION if !is_text_param(r) && text.trim().is_empty() => Ok(()),
             // Applied as you go, an expression is checked before it is handed back, so a wrong one
             // keeps its box open; held for Apply, it is checked when it is held (#9279).
             EXPRESSION if self.app.preferences.parameters_apply_live => {
@@ -884,7 +888,12 @@ impl ui_kit::GridSource for ParamGrid<'_> {
             NAME => {
                 // Keep long identifiers readable (#8533) without stacking the cell's own tooltip.
                 let shown = if r.unnamed.is_some() { tr!("parameters.redesign.unnamed_driven") } else { r.name.as_str() };
-                let response = ui_kit::name_cell_with_hint(ui, shown, false, solidcraft_ui_text::tr_label("Double-click to rename"));
+                // The comment says what the parameter is for, so it comes before the rename hint (#26577).
+                let rename = solidcraft_ui_text::tr_label("Double-click to rename");
+                let comment = self.d.comments.get(&r.name).unwrap_or(&r.comment).trim();
+                let hint =
+                    if comment.is_empty() { std::borrow::Cow::Borrowed(rename) } else { std::borrow::Cow::Owned(format!("{comment}\n{rename}")) };
+                let response = ui_kit::name_cell_with_hint(ui, shown, false, &hint);
                 crate::scenario::publish_handle(&format!("param:name:{}", r.name), response.rect.center());
                 Some(response)
             }
@@ -923,7 +932,8 @@ impl ui_kit::GridSource for ParamGrid<'_> {
         };
         match col {
             EXPRESSION => {
-                let live = (*text != r.expression).then(|| check(self.app, text, &r.unit));
+                let blank_numeric = !is_text_param(&r) && text.trim().is_empty();
+                let live = if blank_numeric { Some(Ok(String::new())) } else { (*text != r.expression).then(|| check(self.app, text, &r.unit)) };
                 let (shown, error) = match (&live, &r.error) {
                     (Some(Err(message)), _) | (None, Some(message)) => (message.clone(), true),
                     (Some(Ok(value)), _) => (value.clone(), false),
@@ -932,8 +942,14 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 let response = ui_kit::wide_cell_editor(ui, id, text, "Expression", error, self.right, (&shown, error));
                 let taken = complete(ui, &response, text);
                 // Held edits (#9279) preview nothing: the preview is a rebuild too.
-                if self.app.preferences.parameters_apply_live && response.has_focus() && matches!(live, Some(Ok(_))) {
-                    self.d.preview = Some((r.name.clone(), text.clone()));
+                if self.app.preferences.parameters_apply_live && response.has_focus() {
+                    if blank_numeric {
+                        if self.d.preview.as_ref().is_some_and(|(name, _)| *name == r.name) {
+                            self.d.preview = None;
+                        }
+                    } else if matches!(live, Some(Ok(_))) {
+                        self.d.preview = Some((r.name.clone(), text.clone()));
+                    }
                 }
                 self.d.previewing |= self.d.preview.as_ref().is_some_and(|(name, _)| *name == r.name);
                 ui_kit::CellEditor { response, taken }
@@ -981,6 +997,11 @@ impl ui_kit::GridSource for ParamGrid<'_> {
 }
 
 const ACTIONS: usize = 6;
+
+/// Whether `r` is a text parameter, where empty text is a valid value rather than "not typed" (#28157).
+fn is_text_param(r: &Row) -> bool {
+    r.unit.eq_ignore_ascii_case("text") || r.text.is_some()
+}
 
 /// The unit a Unit cell's text names: its label ("none" for no unit) or the unit itself.
 fn unit_from(text: &str) -> Result<&'static str, String> {
@@ -1093,7 +1114,7 @@ fn band_at(
     let mut live = std::collections::HashMap::new();
     for r in rows {
         if !r.read_only
-            && let Some(edited) = d.editing.get(&r.name).filter(|e| **e != r.expression)
+            && let Some(edited) = d.editing.get(&r.name).filter(|e| **e != r.expression && (is_text_param(r) || !e.trim().is_empty()))
         {
             let edited = edited.clone();
             live.insert(r.name.clone(), check(app, &edited, &r.unit));
@@ -1205,6 +1226,12 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
                 let Some(r) = find(name) else { continue };
                 match edit.col() {
                     EXPRESSION if r.read_only => {}
+                    EXPRESSION if !is_text_param(r) && text.trim().is_empty() => {
+                        // An emptied non-text expression keeps the parameter's current value
+                        // instead of sending "" to the expression parser (#28157).
+                        d.editing.remove(&r.name);
+                        d.error = None;
+                    }
                     EXPRESSION if !live => {
                         // Kept in `editing` for Apply or OK, checked now (#9279).
                         held_error = held_error.or(check(app, text, &r.unit).err());
@@ -1390,11 +1417,14 @@ fn enter_for(ui: &mut egui::Ui, focused: bool) -> bool {
         })
 }
 
-/// The expression edits waiting for Apply (#9279): each draft that differs from the design.
+/// The expression edits waiting for Apply (#9279): each non-empty draft (or empty text draft)
+/// that differs from the design.
 fn held(d: &ParamsDialog, rows: &[Row]) -> serde_json::Map<String, Value> {
     rows.iter()
         .filter(|r| !r.read_only)
-        .filter_map(|r| d.editing.get(&r.name).filter(|e| **e != r.expression).map(|e| (r.name.clone(), json!(e))))
+        .filter_map(|r| {
+            d.editing.get(&r.name).filter(|e| (is_text_param(r) || !e.trim().is_empty()) && **e != r.expression).map(|e| (r.name.clone(), json!(e)))
+        })
         .collect()
 }
 
@@ -1422,6 +1452,8 @@ fn apply_held(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row]) -> bool {
 /// Apply pending expression edits from `d.editing`, optionally recording them in `d.applied` when
 /// committed in live mode so a subsequent Cancel still puts them back.
 fn apply_pending_expressions(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row], record_live: bool) -> bool {
+    let text_params: std::collections::HashSet<&str> = rows.iter().filter(|r| is_text_param(r)).map(|r| r.name.as_str()).collect();
+    d.editing.retain(|name, expr| text_params.contains(name.as_str()) || !expr.trim().is_empty());
     let changes = held(d, rows);
     let params = match changes.iter().next() {
         None => return true,
@@ -1687,7 +1719,17 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
     row_ids.push(unit_picker.id);
     left |= unit_picker.lost_focus();
     crate::scenario::publish_handle("param:new:unit", unit_picker.rect.center());
-    let draft_rect = response.rect.union(unit_picker.rect);
+    let mut draft_rect = response.rect.union(unit_picker.rect);
+    // Nor a Comment column: its box follows the unit picker (#26760).
+    if d.redesign.narrow && !order.contains(&COMMENT) && d.redesign.view == redesign::View::Named {
+        let comment =
+            ui_kit::row(ui, "Comment", |ui| ui_kit::expandable_cell_editor(ui, comment_id, &mut d.new_comment, "Comment", "param:new:comment"));
+        comment_rect = comment.rect;
+        crate::scenario::publish_handle("param:new:comment", comment.rect.center());
+        left |= comment.lost_focus();
+        submit |= enter_for(ui, focused_id.is_some());
+        draft_rect = draft_rect.union(comment.rect);
+    }
     crate::scenario::publish_rect("dialog:table:user:new", draft_rect);
     for label in ["", "Name", "Unit", "Expression", "Value", "Comment", "Actions"] {
         if let Some(rect) = crate::scenario::rect_of(&format!("dialog:table:parameters:new:cell:{label}")) {
@@ -1765,7 +1807,9 @@ pub struct Suggestion {
 
 #[derive(Clone, Default)]
 struct Cache {
-    revision: u64,
+    doc: std::sync::Weak<solidcraft_engine::doc::Document>,
+    doc_revision: u64,
+    state: std::sync::Weak<solidcraft_engine::doc::ModelState>,
     all: Arc<Vec<Suggestion>>,
     /// How many parameters Down arrow lists (`Prefs::parameter_list_rows`).
     every: usize,
@@ -1775,15 +1819,113 @@ fn cache_id() -> egui::Id {
     egui::Id::unique("sc_param_completions")
 }
 
+fn needs_completions_id() -> egui::Id {
+    egui::Id::unique("sc_param_completions_needed")
+}
+
+/// Ask [`show`] to publish completions at the end of this frame for a focused expression box
+/// that actually wants suggestions (#24011). Requests a repaint when the cache is not yet built.
+pub(crate) fn request_completions(ctx: &egui::Context) {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(needs_completions_id(), frame));
+    if ctx.data(|d| d.get_temp::<Cache>(cache_id())).is_none() {
+        ctx.request_repaint();
+    }
+}
+
+fn cache_current(app: &SolveApp, ctx: &egui::Context) -> bool {
+    let doc_revision = app.session.doc_revision();
+    let doc_weak = Arc::downgrade(&app.session.doc);
+    let state = app.session.model.state();
+    let state_weak = Arc::downgrade(&state);
+    let every =
+        usize::from(app.preferences.parameter_list_rows.clamp(*crate::prefs::PARAMETER_LIST_ROWS.start(), *crate::prefs::PARAMETER_LIST_ROWS.end()));
+    ctx.data(|d| d.get_temp::<Cache>(cache_id())).is_some_and(|c| {
+        c.doc_revision == doc_revision
+            && c.every == every
+            && std::sync::Weak::ptr_eq(&c.doc, &doc_weak)
+            && std::sync::Weak::ptr_eq(&c.state, &state_weak)
+    })
+}
+
+/// Evict any stale completion cache before dialogs run, and populate it early when a focused text
+/// box receives identifier-editing or caret-moving input (`Text`, `ImeEvent::Commit`, `Paste`,
+/// `Ctrl+Space`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Home`, `End`, `Backspace`, `Delete`),
+/// so a cold cache still opens its popup on that very frame and never misses a next-frame `Tab`
+/// or `Enter` completion (#24011).
+pub(crate) fn publish_if_typing(app: &mut SolveApp, ctx: &egui::Context) {
+    let (popup_open, popup_accepting) = crate::expression_complete::open_state(ctx);
+    if !cache_current(app, ctx) {
+        if popup_accepting {
+            // Keep the displayed list through this frame so an accepted Tab/Enter applies the
+            // exact row the user saw; `publish_if_requested` refreshes it after the editor runs.
+            return;
+        } else if popup_open {
+            publish(app, ctx);
+        } else {
+            ctx.data_mut(|d| d.remove_temp::<Cache>(cache_id()));
+        }
+    }
+    if ctx.memory(|m| m.focused().is_none()) {
+        return;
+    }
+    let typing = crate::expression_complete::explicit_open(ctx)
+        || ctx.input(|i| {
+            i.raw.events.iter().any(|e| match e {
+                egui::Event::Text(t) | egui::Event::Ime(egui::ImeEvent::Commit(t)) => t.chars().any(|c| c.is_alphabetic() || c == '_'),
+                egui::Event::Paste(_) => true,
+                egui::Event::Key { key: egui::Key::Space, pressed: true, modifiers, .. } if modifiers.ctrl => true,
+                egui::Event::Key {
+                    key:
+                        egui::Key::ArrowDown
+                        | egui::Key::ArrowLeft
+                        | egui::Key::ArrowRight
+                        | egui::Key::Home
+                        | egui::Key::End
+                        | egui::Key::Backspace
+                        | egui::Key::Delete,
+                    pressed: true,
+                    ..
+                } => true,
+                _ => false,
+            })
+        });
+    if typing {
+        publish(app, ctx);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod publish_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn record() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn take() -> usize {
+        COUNT.with(|c| c.replace(0))
+    }
+}
+
 /// Keep the completion list (parameters, functions, constants, units) for this revision of the
 /// design where expression boxes can reach it. Called once per frame.
 pub fn publish(app: &mut SolveApp, ctx: &egui::Context) {
-    let rev = app.session.revision;
-    let every =
-        usize::from(app.preferences.parameter_list_rows.clamp(*crate::prefs::PARAMETER_LIST_ROWS.start(), *crate::prefs::PARAMETER_LIST_ROWS.end()));
-    if ctx.data(|d| d.get_temp::<Cache>(cache_id())).is_some_and(|c| c.revision == rev && c.every == every) {
+    if cache_current(app, ctx) {
         return;
     }
+    let doc_revision = app.session.doc_revision();
+    let doc_weak = Arc::downgrade(&app.session.doc);
+    let state = app.session.model.state();
+    let state_weak = Arc::downgrade(&state);
+    let every =
+        usize::from(app.preferences.parameter_list_rows.clamp(*crate::prefs::PARAMETER_LIST_ROWS.start(), *crate::prefs::PARAMETER_LIST_ROWS.end()));
+    #[cfg(test)]
+    publish_count::record();
     let mut all: Vec<Suggestion> = Vec::new();
     // Every name (no prefix), then the units, which are offered only after a letter is typed:
     // once for each letter a unit starts with.
@@ -1808,7 +1950,9 @@ pub fn publish(app: &mut SolveApp, ctx: &egui::Context) {
             }
         }
     }
-    ctx.data_mut(|d| d.insert_temp(cache_id(), Cache { revision: rev, all: Arc::new(all), every }));
+    ctx.data_mut(|d| {
+        d.insert_temp(cache_id(), Cache { doc: doc_weak, doc_revision, state: state_weak, all: Arc::new(all), every });
+    });
 }
 
 /// The identifier being typed before `cursor` (chars) and where it starts.
@@ -1872,10 +2016,10 @@ pub(crate) fn exact_token(ctx: &egui::Context, word: &str) -> bool {
     all.iter().any(|s| s.text == word)
 }
 
-/// Is `word` a unit (`mm`, `in`, `deg`, ...)?
-pub(crate) fn unit_token(ctx: &egui::Context, word: &str) -> bool {
-    let all = ctx.data(|d| d.get_temp::<Cache>(cache_id())).map(|c| c.all).unwrap_or_default();
-    all.iter().any(|s| s.kind == "unit" && s.text == word)
+/// Is `word` a unit (`mm`, `in`, `deg`, ...)? Checked directly against the static unit table so
+/// numeric+unit boxes (`2 mm`) never need the parameter completion cache to recognise their unit.
+pub(crate) fn unit_token(_ctx: &egui::Context, word: &str) -> bool {
+    !word.is_empty() && expr::UNITS.iter().any(|(u, _, _)| *u == word)
 }
 
 /// Offer keyboard and pointer completions under a focused expression box, and step a plain
@@ -2038,6 +2182,51 @@ mod tests {
         h.frames(2);
         assert!(h.app.params.as_ref().unwrap().redesign.selected.is_empty());
         assert!(crate::scenario::rect_of("params:bulk").is_none());
+    }
+
+    #[test]
+    fn parameter_cell_text_clears_both_sides_of_the_focus_outline() {
+        let mut h = redesign_model();
+        h.app.run("parameters.add", json!({"name":"width","expression":"25 mm"})).unwrap();
+        h.frames(4);
+        let d = h.app.params.as_ref().unwrap();
+        let state = grid_state(d, "user");
+        let columns = redesign::column_order(d);
+        for (col, key) in [(NAME, "name"), (VALUE, "value"), (redesign::USED, "used_by")] {
+            let index = columns.iter().position(|id| *id == col).unwrap();
+            ui_kit::Grid::select(&h.ctx, state, "width", 0, index);
+            h.frames(3);
+            let cell = crate::scenario::rect_of(&format!("grid:user:width:{key}")).unwrap();
+            let ring = h
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if cell.contains(r.rect.center())
+                            && r.stroke.color == solidcraft_theme::Tokens::get().form_primary
+                            && r.stroke.width == 1.5 =>
+                    {
+                        Some(r)
+                    }
+                    _ => None,
+                })
+                .expect("selected cell has a focus outline");
+            let (clip, origin) = h
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if ring.rect.contains(t.pos) && !t.galley.job.text.is_empty() => Some((s.clip_rect, t.pos)),
+                    _ => None,
+                })
+                .expect("cell contains text");
+            assert!(
+                clip.left() > ring.rect.left() + ring.stroke.width && clip.right() < ring.rect.right() - ring.stroke.width,
+                "{key}: text clip {:?}, focus outline {:?}",
+                clip,
+                ring.rect
+            );
+            assert!((origin.x - clip.left()).abs() <= 0.5, "{key}: first glyph starts at {origin:?}, text clip {clip:?}");
+        }
     }
 
     #[test]
@@ -2277,7 +2466,7 @@ mod tests {
         use solidcraft_engine::sketch::{ConstraintKind, Sketch};
         crate::i18n::install();
         let mut sketch = Sketch::default();
-        sketch.add_circle(solidcore_record::Vec2::new(0.0, 0.0), 2.0, None, Some("Circle2")).unwrap();
+        sketch.add_circle(cad_values::Vec2::new(0.0, 0.0), 2.0, None, Some("Circle2")).unwrap();
         assert_eq!(redesign::measure(&sketch, &ConstraintKind::Radius { c: 0, value: 2.0 }), "Radius, Circle2");
         assert!(redesign::measure(&sketch, &ConstraintKind::Radius { c: usize::MAX, value: 2.0 }).starts_with("Radius"));
     }
@@ -2420,6 +2609,83 @@ mod tests {
                 assert!(h.app.params.as_ref().unwrap().renaming.is_some(), "the name still renames by double-click");
             }
         }
+    }
+
+    /// #26577: resting on a name shows the parameter's comment above the rename hint.
+    #[test]
+    fn a_parameter_name_tooltip_shows_the_comment() {
+        fn text_in(shape: &egui::Shape, within: egui::Rect, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) if within.contains(text.pos) => texts.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| text_in(shape, within, texts)),
+                _ => {}
+            }
+        }
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name":"rip","expression":"140 mm","comment":"Height of the rip"})).unwrap();
+        h.step(&json!({"start":"parameters.change"})).unwrap();
+        h.frames(6);
+        let at = crate::scenario::handle_at("param:name:rip").unwrap();
+        h.step(&json!({"move":[at.x,at.y]})).unwrap();
+        h.frames(90);
+        let tooltips: Vec<_> = h.ctx.memory(|m| {
+            m.areas()
+                .visible_layer_ids()
+                .into_iter()
+                .filter(|layer| layer.order == egui::Order::Tooltip)
+                .filter_map(|layer| m.area_rect(layer.id))
+                .collect()
+        });
+        assert_eq!(tooltips.len(), 1);
+        let mut texts = Vec::new();
+        for shape in &h.shapes {
+            text_in(&shape.shape, tooltips[0], &mut texts);
+        }
+        let hint = solidcraft_ui_text::tr_label("Double-click to rename");
+        assert_eq!(texts.last(), Some(&format!("Height of the rip\n{hint}")));
+    }
+
+    /// #26709: the narrow header's icon-only buttons stacked two tooltips with the same text.
+    #[test]
+    fn narrow_header_import_and_export_show_one_tooltip() {
+        for button in ["params:import", "params:export_csv", "params:export_json"] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.resize", json!({"width":700,"height":800}));
+            h.step(&json!({"start":"parameters.change"})).unwrap();
+            h.frames(6);
+            let rect = crate::scenario::rect_of(button).unwrap();
+            assert!(rect.width() < 40.0, "{button} is icon only: {rect:?}");
+            h.step(&json!({"move":[rect.center().x,rect.center().y]})).unwrap();
+            h.frames(90);
+            let tooltips = h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().filter(|l| l.order == egui::Order::Tooltip).count());
+            assert_eq!(tooltips, 1, "{button}");
+        }
+    }
+
+    /// #26760: the narrow table has no Comment column; the new parameter still takes one.
+    #[test]
+    fn the_narrow_add_row_takes_a_comment() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":520,"height":900}));
+        h.step(&json!({"start":"parameters.change"})).unwrap();
+        h.frames(6);
+        assert!(h.app.params.as_ref().unwrap().redesign.narrow);
+        let d = h.app.params.as_mut().unwrap();
+        d.adding = true;
+        d.focus_new = true;
+        d.new_name = "lip".into();
+        d.new_expr = "2 mm".into();
+        h.frames(6);
+        h.step(&json!({"click":{"handle":"param:new:comment"}})).unwrap();
+        h.step(&json!({"text":"Height of the lip"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(3);
+        let p = h.app.session.doc.param("lip").expect("added");
+        assert_eq!(p.comment, "Height of the lip");
     }
 
     /// #25751: hovering a parameter value cell (with or without a unit, and in the new-parameter
@@ -4544,5 +4810,172 @@ mod tests {
         let after_visible: Vec<&Row> = after.iter().collect();
         let after_sections = sections(&after_visible, ui_kit::Sort::Listed);
         assert!(after_sections.groups.iter().any(|(g, m)| *g == "Sketch1" && m.iter().any(|r| r.name == demoted.name)));
+    }
+
+    /// #24011: opening Fillet and focusing its default `2 mm` Radius box after a viewport click,
+    /// and changing selection/visibility/active component without changing the document, must not
+    /// rebuild the full parameter completion list.
+    #[test]
+    fn fillet_pick_and_view_changes_do_not_rebuild_parameter_completions() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name": "wall", "expression": "3 mm"})).unwrap();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"})).unwrap();
+        h.app.run("component.create", json!({"name": "Sub"})).unwrap();
+        h.settle();
+        let _ = publish_count::take();
+
+        // Open Fillet (whose Radius box holds `2 mm`) and pick an edge via a real viewport click.
+        h.step(&json!({"start": "solid.fillet"})).unwrap();
+        h.settle();
+        h.step(&json!({"click": {"world": [20.0, 0.0, 20.0]}})).unwrap();
+        h.frames(3);
+        let picked = h.app.dialog.as_ref().map_or(0, |d| d.inputs.first().map_or(0, |i| i.items.len()));
+        assert_eq!(picked, 1, "viewport click must pick the top-front edge for Fillet");
+        assert_eq!(
+            publish_count::take(),
+            0,
+            "picking an edge for Fillet and focusing its default `2 mm` Radius box must not rebuild parameter completions"
+        );
+
+        // Moving the caret inside an existing expression (`2 * i |` -> Left exposes `i`, which is
+        // not a registered unit) on a cold cache must populate completions before dialogs run so
+        // next-frame Tab accepts `inner` and produces the valid expression `2 * inner `.
+        h.app.run("parameters.add", json!({"name": "inner", "expression": "4 mm"})).unwrap();
+        if let Some(d) = h.app.dialog.as_mut() {
+            if let crate::dialogs::Kind::Fillet { radius, .. } = &mut d.kind {
+                *radius = "2 * i ".to_string();
+            }
+            d.restore_value_focus = true;
+        }
+        h.frames(2);
+        h.step(&json!({"key": "End"})).unwrap();
+        h.ctx.data_mut(|d| d.remove_temp::<Cache>(cache_id()));
+        let _ = publish_count::take();
+        h.step(&json!({"key": "ArrowLeft"})).unwrap();
+        assert_eq!(publish_count::take(), 1, "caret movement inside a focused expression builds completions on a cold cache");
+        h.step(&json!({"key": "Tab"})).unwrap();
+        h.frames(1);
+        let after_caret = h.app.dialog.as_ref().and_then(|d| match &d.kind {
+            crate::dialogs::Kind::Fillet { radius, .. } => Some(radius.clone()),
+            _ => None,
+        });
+        assert_eq!(after_caret.as_deref(), Some("2 * inner "), "next-frame Tab after ArrowLeft on a cold cache must accept `inner`");
+
+        // Reset the cache and verify typing a prefix into a cold-cache Radius box and pressing Tab
+        // on the very next frame completes `wall` (no dropped first completion on cold cache, #24011).
+        h.ctx.data_mut(|d| d.remove_temp::<Cache>(cache_id()));
+        if let Some(d) = h.app.dialog.as_mut() {
+            if let crate::dialogs::Kind::Fillet { radius, .. } = &mut d.kind {
+                radius.clear();
+            }
+            d.restore_value_focus = true;
+        }
+        h.frames(2);
+        let _ = publish_count::take();
+        h.step(&json!({"text": "wa"})).unwrap();
+        assert_eq!(publish_count::take(), 1, "typing an identifier builds completions once");
+        assert!(suggestions(&h.ctx, "wa").iter().any(|s| s.text == "wall"));
+        h.step(&json!({"key": "Tab"})).unwrap();
+        h.frames(1);
+        let radius = h.app.dialog.as_ref().and_then(|d| match &d.kind {
+            crate::dialogs::Kind::Fillet { radius, .. } => Some(radius.as_str()),
+            _ => None,
+        });
+        assert_eq!(radius, Some("wall"), "next-frame Tab must accept the first completion even from a cold cache");
+
+        // Bumping session.revision via active component / visibility changes must keep the cached list.
+        h.app.run("component.activate", json!({"component": "Sub"})).unwrap();
+        h.frames(3);
+        h.app.run("browser.visibility", json!({"items": ["Block"], "visible": false})).unwrap();
+        h.frames(3);
+        assert_eq!(publish_count::take(), 0, "activation and visibility changes must not invalidate the parameter completion cache");
+
+        // Changing the document's parameters must invalidate the cache on the next completion request.
+        h.app.run("parameters.add", json!({"name": "width_new", "expression": "5 mm"})).unwrap();
+        h.frames(3);
+        assert_eq!(publish_count::take(), 1, "document edit invalidates completion cache for an active query");
+        assert!(suggestions(&h.ctx, "width_n").iter().any(|s| s.text == "width_new"));
+    }
+
+    /// #28157: clearing an existing parameter's Expression cell while typing or committing must
+    /// not error with `expression: empty expression`; it keeps the parameter's current expression.
+    #[test]
+    fn clearing_parameter_expression_does_not_error_and_keeps_current_value() {
+        for live in [true, false] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.parameters_apply_live = live;
+            h.app.run("parameters.add", json!({"name": "width", "expression": "25 mm"})).unwrap();
+            h.step(&json!({"start": "parameters.change"})).unwrap();
+            h.frames(3);
+
+            // Start editing `width`'s Expression cell, type a previewed value, then clear it.
+            let cell = crate::scenario::rect_of("param:width").expect("param:width cell rect");
+            h.step(&json!({"click": [cell.center().x, cell.center().y]})).unwrap();
+            h.frames(2);
+            h.step(&json!({"key": "A", "cmd": true})).unwrap();
+            h.step(&json!({"text": "50 mm"})).unwrap();
+            h.frames(2);
+            if live {
+                assert_eq!(
+                    h.app.params.as_ref().unwrap().preview.as_ref().map(|(n, e)| (n.as_str(), e.as_str())),
+                    Some(("width", "50 mm")),
+                    "live mode previews typed valid value"
+                );
+            }
+            h.step(&json!({"key": "A", "cmd": true})).unwrap();
+            h.step(&json!({"key": "Backspace"})).unwrap();
+            h.frames(2);
+            assert!(
+                h.app.params.as_ref().unwrap().error.is_none(),
+                "live={live}: clearing expression while typing must not set dialog error: {:?}",
+                h.app.params.as_ref().unwrap().error
+            );
+            assert!(h.app.params.as_ref().unwrap().preview.is_none(), "live={live}: clearing expression must discard any stale live preview");
+
+            // Pressing Enter on the emptied cell keeps the current expression without error.
+            h.step(&json!({"key": "Enter"})).unwrap();
+            h.frames(2);
+            let d = h.app.params.as_ref().unwrap();
+            assert!(d.error.is_none(), "live={live}: committing cleared expression must not error: {:?}", d.error);
+            assert!(!d.editing.contains_key("width"), "live={live}: cleared expression must not remain as an empty draft");
+            let current = rows(&mut h.app).into_iter().find(|r| r.name == "width").expect("width row");
+            assert_eq!(current.expression, "25 mm", "live={live}: parameter keeps its prior expression");
+
+            // Text parameters still accept clearing to empty text in both live and held modes.
+            h.app.run("parameters.add", json!({"name": "label", "expression": "hello", "unit": "text"})).unwrap();
+            h.frames(3);
+            let label_cell = crate::scenario::rect_of("param:label").expect("param:label cell rect");
+            h.step(&json!({"click": [label_cell.center().x, label_cell.center().y]})).unwrap();
+            h.frames(2);
+            h.step(&json!({"key": "A", "cmd": true})).unwrap();
+            h.step(&json!({"key": "Backspace"})).unwrap();
+            h.step(&json!({"key": "Enter"})).unwrap();
+            h.frames(2);
+            if !live {
+                let all = rows(&mut h.app);
+                let mut d = h.app.params.take().unwrap();
+                assert!(apply_held(&mut h.app, &mut d, &all), "held mode applies cleared text parameter");
+                h.app.params = Some(d);
+            }
+            let label = rows(&mut h.app).into_iter().find(|r| r.name == "label").expect("label row");
+            assert_eq!(label.text.as_deref(), Some(""), "live={live}: text parameter can still be cleared to empty text");
+
+            // Also verify switching views while a cell is cleared does not error or block switching.
+            let cell = crate::scenario::rect_of("param:width").expect("param:width cell rect");
+            h.step(&json!({"click": [cell.center().x, cell.center().y]})).unwrap();
+            h.frames(2);
+            h.step(&json!({"key": "A", "cmd": true})).unwrap();
+            h.step(&json!({"key": "Backspace"})).unwrap();
+            h.frames(2);
+            let all = rows(&mut h.app);
+            let mut d = h.app.params.take().unwrap();
+            let switched = redesign::finish_view_edit(&mut h.app, &h.ctx, &mut d, &all);
+            assert!(switched, "live={live}: switching views with cleared expression must succeed");
+            assert!(d.error.is_none(), "live={live}: switching views with cleared expression must not error: {:?}", d.error);
+            assert!(!d.editing.contains_key("width"), "live={live}: switching views drops empty draft");
+            h.app.params = Some(d);
+        }
     }
 }

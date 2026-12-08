@@ -142,6 +142,23 @@ fn perp(a: Vec3) -> Vec3 {
 }
 
 impl S3 {
+    /// An estimate of the heap the surface owns: a revolution's profile and samples, a spline
+    /// patch's net, evaluator and sample grid.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        match self {
+            S3::Plane { .. } => 0,
+            S3::Rev(r) => {
+                size_of::<Rev>()
+                    + r.profile.heap_bytes()
+                    + r.samples.capacity() * size_of::<[f64; 3]>()
+            }
+            S3::Nurbs(n) => {
+                size_of::<Nurbs>() + n.s.heap_bytes() + n.grid.capacity() * size_of::<Vec3>()
+            }
+        }
+    }
+
     /// The chart of a face: its surface, in its own parameters where it is a plane or a spline
     /// and in angle and height (angle and angle) where it is a cylinder, cone, sphere or torus,
     /// over the part its NURBS form spans ([`Face::domain`]). A ball corner has no (u, v) of its

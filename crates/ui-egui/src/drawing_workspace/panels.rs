@@ -3,10 +3,11 @@ use solidcraft_engine::doc::drawing::view::SetBy;
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
     dimension::DimensionKind,
+    length_format::{DEFAULT_DENOMINATOR, DENOMINATORS, LengthFormat},
     measure::{LinearDirection, Reading},
     table::{Kind, MassFormat, PartsList},
 };
-use solidcraft_engine::doc::drawing_view::{Exploded, HiddenBodies, OccurrencePaths, Shows};
+use solidcraft_engine::doc::drawing_view::{Exploded, HiddenBodies, OccurrencePaths, Shows, TangentEdges};
 use solidcraft_engine::drawing_view::Filter;
 
 use super::view_bodies::{Bodies, Row};
@@ -202,25 +203,34 @@ fn scale(ui: &mut egui::Ui, scale: Option<String>) {
     }
 }
 
+fn visual_style_labels() -> [&'static str; VisualStyle::ALL.len()] {
+    VisualStyle::ALL.map(|style| match style {
+        VisualStyle::Visible => tr!("ui.drawing_panel.visible"),
+        VisualStyle::VisibleHidden => tr!("ui.drawing_panel.hidden"),
+        VisualStyle::Shaded => tr!("ui.drawing_panel.shaded"),
+        VisualStyle::ShadedVisible => tr!("ui.drawing_panel.shaded_visible"),
+        VisualStyle::ShadedVisibleHidden => tr!("ui.drawing_panel.shaded_hidden"),
+        VisualStyle::UnlitVisible => tr!("ui.drawing_panel.unlit_visible"),
+    })
+}
+
 fn visual_style(ui: &mut egui::Ui, label: &str, style: VisualStyle) {
-    let options = [
-        "ui.drawing_panel.visible",
-        "ui.drawing_panel.hidden",
-        "ui.drawing_panel.shaded",
-        "ui.drawing_panel.shaded_visible",
-        "ui.drawing_panel.shaded_hidden",
-    ]
-    .map(tr);
     let selected = VisualStyle::ALL.iter().position(|candidate| *candidate == style).unwrap_or_default();
-    choice(ui, label, selected, &options);
+    choice(ui, label, selected, &visual_style_labels());
 }
 
 pub(super) struct ViewEdit {
     view: u64,
     scale: String,
     style: VisualStyle,
+    /// Whether it draws tangent edges, as the Tangent edges tick shows it (#26524).
+    tangent: TangentEdges,
     /// The state of its assembly it sets itself; none: its parent's.
     exploded: Option<Exploded>,
+    /// The view's scale, visual style, tangent edges and assembly state the fields above were read
+    /// from. When an Apply, an undo or another command changes them, the fields are read again, so
+    /// OK never writes back a value the view no longer has.
+    read: (Scale, VisualStyle, TangentEdges, Option<Exploded>),
     /// The components and bodies the view's source places, each ticked when the view draws it
     /// (#22107). Read once as the panel opens, and again when what it was read from changes.
     bodies: Option<Bodies>,
@@ -380,11 +390,12 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
                 hide_bodies: settings.hide_bodies.value,
                 shows: settings.shows.value,
             };
-            (view.id, settings.scale.value, settings.visual_style.value, from, inherited, settings.flat.is_some(), has_parent, exploded)
+            let display = (settings.visual_style.value, settings.tangent_edges.value);
+            (view.id, settings.scale.value, display, from, inherited, settings.flat.is_some(), has_parent, exploded)
         })
     });
     // A flat pattern view draws one body's flat, not the model's bodies: it has no list to choose from.
-    let Some((view, scale, style, from, inherited, flat, has_parent, exploded)) = resolved else {
+    let Some((view, scale, (style, tangent), from, inherited, flat, has_parent, exploded)) = resolved else {
         return ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
     };
     // The press-in hardware holes a flat pattern view can have a callout of (#20112).
@@ -395,11 +406,14 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         .map(|drawing| solidcraft_engine::drawing_hardware_callout::holes(&app.session, drawing, view))
         .unwrap_or_default();
     let mut callout = None;
-    let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view).unwrap_or_else(|| ViewEdit {
+    let read = (scale, style, tangent, exploded);
+    let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view && edit.read == read).unwrap_or_else(|| ViewEdit {
         view,
         scale: scale.to_string(),
         style,
+        tangent,
         exploded,
+        read,
         bodies: None,
         inherited: false,
         shows: ShowsChoice::All,
@@ -415,13 +429,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     let app_has_exploded = !app.session.doc.assembly.exploded.is_empty();
     let mut exploded_index = exploded_choices.iter().position(|(choice, _)| *choice == edit.exploded).unwrap_or_default();
     let styles = VisualStyle::ALL;
-    let labels = [
-        tr!("ui.drawing_panel.visible"),
-        tr!("ui.drawing_panel.hidden"),
-        tr!("ui.drawing_panel.shaded"),
-        tr!("ui.drawing_panel.shaded_visible"),
-        tr!("ui.drawing_panel.shaded_hidden"),
-    ];
+    let labels = visual_style_labels();
     let mut index = styles.iter().position(|candidate| *candidate == edit.style).unwrap_or_default();
     let (cancel, apply, ok) = super::inset(ui, |ui| {
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.display"));
@@ -429,6 +437,12 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         crate::scenario::publish_handle("drawing:edit:style", row.rect.right_center() - egui::vec2(12.0, 0.0));
         if let Some(value) = styles.get(index) {
             edit.style = *value;
+        }
+        // A flat pattern view draws outlines and bend lines: it has no tangent edges to show.
+        if !flat {
+            let mut shown = edit.tangent == TangentEdges::Show;
+            ui_kit::checkbox(ui, tr!("ui.drawing_panel.tangent"), &mut shown);
+            edit.tangent = if shown { TangentEdges::Show } else { TangentEdges::Hide };
         }
         // Only a design with exploded views (or a view that saves one) has a choice to make. A flat
         // pattern view draws one body, not the assembly.
@@ -514,6 +528,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     }
     if edit.style != style {
         settings.insert("visual_style".into(), json!(edit.style));
+    }
+    if edit.tangent != tangent {
+        settings.insert("tangent_edges".into(), json!(edit.tangent));
     }
     if edit.exploded != exploded {
         let value = match edit.exploded {
@@ -906,6 +923,12 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
         if !form.name.is_empty() {
             params["name"] = json!(form.name);
         }
+        // The new sheet documents what the sheet it follows does, so its title block shows the same
+        // design (#19009). A linked design's file can't be read yet, so as on a new drawing of it the
+        // sheet documents nothing. The command itself leaves a new sheet's documents to the caller.
+        if let Some(documents) = after.documents.filter(|documents| drawing.own_source() == Some(documents.source)) {
+            params["documents"] = json!({"source": ids::encode(documents.source), "component": documents.component});
+        }
         match form.title_block {
             1 => params["title_block"] = json!("built-in"),
             2 => params["title_block"] = Value::Null,
@@ -1145,6 +1168,8 @@ pub(super) fn sheet_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui_kit::settings_form(ui, t.form_label_width + t.space_24, |ui| {
             sheet_notice(app, ui, &drawing, sheet);
             sheet_fields(app, ui, sheet);
+            length_format_fields(app, ui, &drawing);
+            tangent_edges_field(app, ui, &drawing);
 
             next_sheet_section(ui, "ui.drawing_panel.screen");
             ui_kit::row(ui, tr!("ui.sheet_page.colour"), |ui| crate::drawing_sheet_page::colour_choice(app, ui));
@@ -1163,6 +1188,74 @@ fn next_sheet_section(ui: &mut egui::Ui, key: &'static str) {
 fn settings_note(ui: &mut egui::Ui, key: &'static str) {
     let t = Tokens::get();
     ui.add(egui::Label::new(egui::RichText::new(tr(key)).size(t.font_small).color(t.form_dim)).wrap());
+}
+
+/// How the drawing's dimensions write a length: a decimal, or fractional inches rounded to a chosen
+/// fraction. The drawing's own setting, not the sheet's: `drawing.set`, one undo step.
+fn length_format_fields(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing) {
+    next_sheet_section(ui, "ui.drawing_panel.dimension_numbers");
+    let denominator = match drawing.length_format {
+        LengthFormat::FractionalInch { denominator } => Some(denominator),
+        LengthFormat::Decimal => None,
+    };
+    let mut fractional = usize::from(denominator.is_some());
+    let changed = ui_kit::row(ui, tr!("ui.drawing_panel.length_format"), |ui| {
+        ui_kit::segmented(
+            ui,
+            &mut fractional,
+            &[tr!("ui.drawing_panel.length_decimal"), tr!("ui.drawing_panel.length_fraction")],
+            ui_kit::Segments { workspace_accent: true, ..Default::default() },
+        )
+    });
+    if changed {
+        change_drawing(app, "length_format", json!(if fractional == 0 { "decimal" } else { "fractional_inch" }));
+    }
+    if let Some(denominator) = denominator {
+        let labels: Vec<String> = DENOMINATORS.iter().map(|d| format!("1/{d}")).collect();
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let current =
+            DENOMINATORS.iter().position(|d| *d == denominator).or_else(|| DENOMINATORS.iter().position(|d| *d == DEFAULT_DENOMINATOR)).unwrap_or(0);
+        let mut chosen = current;
+        ui_kit::choice_row(ui, tr!("ui.drawing_panel.fraction_round"), "drawing:settings:fraction", &mut chosen, &labels);
+        if chosen != current
+            && let Some(next) = DENOMINATORS.get(chosen)
+        {
+            change_drawing(app, "fraction_denominator", json!(next));
+        }
+    }
+    settings_note(ui, "ui.drawing_settings.length_format_help");
+}
+
+/// Whether the drawing's views draw tangent edges unless a view chooses: the drawing's own setting,
+/// which a template carries. `drawing.set`, one undo step.
+fn tangent_edges_field(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing) {
+    next_sheet_section(ui, "ui.drawing_panel.views_section");
+    let mut shown = usize::from(drawing.tangent_edges.unwrap_or_default() == TangentEdges::Show);
+    let changed = ui_kit::row(ui, tr!("ui.drawing_panel.tangent"), |ui| {
+        ui_kit::segmented(
+            ui,
+            &mut shown,
+            &[tr!("ui.drawing_panel.hide"), tr!("ui.drawing_panel.show")],
+            ui_kit::Segments {
+                workspace_accent: true,
+                targets: &["drawing:settings:tangent:hide", "drawing:settings:tangent:show"],
+                ..Default::default()
+            },
+        )
+    });
+    if changed {
+        change_drawing(app, "tangent_edges", json!(if shown == 1 { "show" } else { "hide" }));
+    }
+    settings_note(ui, "ui.drawing_settings.tangent_edges_help");
+}
+
+/// One setting of the open drawing, by `drawing.set`: an error is the status line's.
+fn change_drawing(app: &mut SolveApp, key: &str, value: Value) {
+    let mut params = json!({});
+    params[key] = value;
+    if let Err(error) = app.run("drawing.set", params) {
+        app.set_status(error, true);
+    }
 }
 
 fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {

@@ -3,6 +3,7 @@
 use crate::support;
 
 use serde_json::json;
+use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::ConstraintKind;
 use solidcraft_ui_egui::scenario::Harness;
 
@@ -16,7 +17,8 @@ fn clicked_lines_become_collinear_in_both_orders() {
         let mut h = setup();
         let before = serde_json::to_value(&h.app.session.doc).unwrap();
         let undo = h.app.session.undo.len();
-        let picks = if reverse { [[35.0, 27.5], [20.0, 10.0]] } else { [[20.0, 10.0], [35.0, 27.5]] };
+        // Away from each line's middle, which Coincident takes as a point (#26244).
+        let picks = if reverse { [[35.0, 20.0], [13.0, 10.0]] } else { [[13.0, 10.0], [35.0, 20.0]] };
         h.run(
             &json!([{"start":"sketch.constraint.coincident"}, {"click":{"sketch":picks[0]}}, {"click":{"sketch":picks[1]}}, {"expect":{"errors":0}}]),
         )
@@ -55,8 +57,36 @@ fn fixed_line_pair_rejects_without_changing_document_or_history() {
     .unwrap();
     let before = serde_json::to_value(&h.app.session.doc).unwrap();
     let undo = h.app.session.undo.len();
-    h.run(&json!([{"start":"sketch.constraint.coincident"},{"click":{"sketch":[20,10]}},{"click":{"sketch":[35,27.5]}}])).unwrap();
+    h.run(&json!([{"start":"sketch.constraint.coincident"},{"click":{"sketch":[13,10]}},{"click":{"sketch":[35,20]}}])).unwrap();
     assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
     assert_eq!(serde_json::to_value(&h.app.session.doc).unwrap(), before);
     assert_eq!(h.app.session.undo.len(), undo);
+}
+
+/// The middle of a line is a pick of its own in Coincident: it takes `{midpoint: line}`, so the
+/// line's middle lands on the other line instead of the two lines becoming collinear (#26244).
+#[test]
+fn clicking_a_lines_middle_puts_that_middle_on_the_other_line() {
+    for reverse in [false, true] {
+        let mut h = setup();
+        let undo = h.app.session.undo.len();
+        // l1's middle is (20, 10); l2's middle is (35, 27.5). The other pick is off the middle.
+        let picks = if reverse { [[35.0, 20.0], [20.0, 10.0]] } else { [[20.0, 10.0], [35.0, 20.0]] };
+        h.run(&json!([{"start":"sketch.constraint.coincident"}, {"click":{"sketch":picks[0]}}, {"click":{"sketch":picks[1]}}])).unwrap();
+        assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", h.app.status);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        let state = h.app.session.world_state().unwrap();
+        let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        assert!(!sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Collinear { .. })), "not made collinear");
+        let held = sk.constraints.iter().find_map(|c| match c.kind {
+            ConstraintKind::Midpoint { p, l: 0 } => Some(p),
+            _ => None,
+        });
+        let p = sk.point(held.expect("a point is held at l1's middle")).unwrap();
+        let (a, b) = (sk.point(sk.resolve_point("l1.start").unwrap()).unwrap(), sk.point(sk.resolve_point("l1.end").unwrap()).unwrap());
+        assert!(p.dist((a + b) * 0.5) < 1e-6);
+        let (c, d) = (sk.point(sk.resolve_point("l2.start").unwrap()).unwrap(), sk.point(sk.resolve_point("l2.end").unwrap()).unwrap());
+        let dir = (d - c).normalized().unwrap();
+        assert!((p - c).cross(dir).abs() < 1e-6, "l1's middle is on l2");
+    }
 }

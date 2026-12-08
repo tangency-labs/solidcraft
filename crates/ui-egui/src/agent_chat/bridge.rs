@@ -1399,8 +1399,8 @@ mod tests {
             input: Some(json!({"command": "solid.box", "params": {}})),
             output: Some("ok".into()),
         });
-        chat.push(Item::Notice { text: "The agent stopped answering".into(), error: true, auto_allowed: false });
-        chat.push(Item::Notice { text: "just so you know".into(), error: false, auto_allowed: false });
+        chat.push(Item::Notice { text: "The agent stopped answering".into(), error: true });
+        chat.push(Item::Notice { text: "just so you know".into(), error: false });
         chat.push(Item::Changes {
             steps: 2,
             summary: vec!["+ Box1".into(), "~ Fillet2".into()],
@@ -1692,7 +1692,7 @@ mod tests {
         let cap = super::super::MAX_ITEMS;
         let dropped = (cap / 10) as u64;
         for i in 0..=cap {
-            app.agent_chat.push(Item::Notice { text: format!("item-{i}"), error: false, auto_allowed: false });
+            app.agent_chat.push(Item::Notice { text: format!("item-{i}"), error: false });
         }
         assert_eq!(app.agent_chat.evicted_items, dropped);
         let expected_total = (cap + 1) as u64;
@@ -1786,7 +1786,7 @@ mod tests {
             input: Some(json!({"command": "solid.shell"})),
             output: Some("ok".into()),
         });
-        chat.push(Item::Notice { text: "Shell warning".into(), error: true, auto_allowed: false });
+        chat.push(Item::Notice { text: "Shell warning".into(), error: true });
         chat.push(Item::Agent { thought: false, text: "Final summary reply".into() });
         chat.push(Item::Permission { key: 9, title: "Export STL".into(), options: Vec::new(), answer: None, plan: None });
 
@@ -1877,7 +1877,7 @@ mod tests {
         // Background tab reset leaves active tab untouched.
         let hidden = tab_behind(&mut app, "Behind", None);
         send_to(&mut app, &ctx, doc("Behind"), "bg task").expect("bg started");
-        app.agent_chat.push(Item::Notice { text: "keep active".into(), error: false, auto_allowed: false });
+        app.agent_chat.push(Item::Notice { text: "keep active".into(), error: false });
         let bg = reset(&mut app, AssistantReset { document: doc("Behind"), agent: Some("agent-a".into()) }).expect("bg reset");
         assert_eq!((bg["reset"].as_bool(), bg["agent"].as_str()), (Some(true), Some("agent-a")), "{bg}");
         assert!(behind(&mut app).items.is_empty());

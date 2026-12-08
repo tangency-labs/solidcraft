@@ -80,6 +80,7 @@ pub(crate) fn add_number<'a>(
         });
     }
     let response = ui.add(drag);
+    note_value_focus(ui.ctx(), &response);
     let (pass, focus) = (ui.ctx().cumulative_pass_nr(), ui.memory(|memory| memory.has_focus(id)));
     ui.data_mut(|data| {
         let Some(shown) = data.get_temp::<Shown>(key) else { return };
@@ -217,4 +218,24 @@ pub fn canvas_value_fields(ctx: &egui::Context) -> Vec<(egui::Id, usize)> {
         .filter(|(pass, _)| *pass == ctx.cumulative_pass_nr())
         .map(|(_, fields)| fields)
         .unwrap_or_default()
+}
+
+fn value_focus_id() -> egui::Id {
+    egui::Id::unique("sc_value_focus")
+}
+
+/// Note a value field (an expression, a number, a value box on the canvas) that holds the
+/// keyboard, so the app knows a number pad can type into it (#24022).
+pub fn note_value_focus(ctx: &egui::Context, response: &egui::Response) {
+    // The widget's own focus, not `Response::has_focus`, which also asks that the window have it.
+    if ctx.memory(|memory| memory.has_focus(response.id)) {
+        ctx.data_mut(|data| data.insert_temp(value_focus_id(), response.id));
+    }
+}
+
+/// The field that holds the keyboard, if it is a value field.
+pub fn focused_value_field(ctx: &egui::Context) -> Option<egui::Id> {
+    // The last value field to hold the keyboard: ids are per field, so it still holding it means
+    // the one holding it now is that value field.
+    ctx.data(|data| data.get_temp::<egui::Id>(value_focus_id())).filter(|id| ctx.memory(|memory| memory.has_focus(*id)))
 }
