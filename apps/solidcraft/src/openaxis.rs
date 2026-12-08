@@ -335,7 +335,8 @@ fn hello() -> Vec<u8> {
         ("proto", Pack::str(PROTO)),
         ("client_name", Pack::str("SolidCraft")),
         ("client_version", Pack::str(env!("CARGO_PKG_VERSION"))),
-        ("target", Pack::Map(vec![(Pack::str("pid"), Pack::Uint(u64::from(std::process::id())))])),
+        // The pid goes as a decimal string ("4639"): Rotatrix refuses a hello whose pid is a number (#29004).
+        ("target", Pack::Map(vec![(Pack::str("pid"), Pack::Str(std::process::id().to_string()))])),
     ])
 }
 
@@ -992,7 +993,7 @@ mod tests {
         assert_eq!(get(&hello, "proto").as_str(), Some(PROTO));
         assert_eq!(get(&hello, "client_name").as_str(), Some("SolidCraft"));
         let Pack::Map(target) = get(&hello, "target") else { panic!("no target") };
-        assert_eq!(get(target, "pid").as_u64(), Some(u64::from(std::process::id())));
+        assert_eq!(get(target, "pid").as_str(), Some(std::process::id().to_string().as_str()), "the pid is a canonical decimal string");
         assert_eq!(get(&peer.expect("focus"), "focused"), &Pack::Bool(true));
         peer.send(&map(&[("type", Pack::str("hello_ack")), ("proto", Pack::str(PROTO)), ("server_name", Pack::str("Rotatrix\u{7}"))]), false);
         let subscribe = peer.expect("subscribe");
