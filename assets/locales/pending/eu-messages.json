@@ -253,6 +253,7 @@
     "report.image_note": "Gehitu zure irudiak, adibidez oharrekin egindako pantaila-argazki bat (PNG edo JPEG). Txostenarekin bidaltzen dira.",
     "report.attach_image": "Erantsi irudia…",
     "report.image_refused": "{name} ez da erantsi: gehienez {size} tamainako PNG edo JPEG irudiak soilik erants daitezke.",
-    "report.image_remove": "Kendu"
+    "report.image_remove": "Kendu",
+    "ui.preferences": "Hobespenak"
   }
 }
