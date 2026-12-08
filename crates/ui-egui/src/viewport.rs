@@ -1673,10 +1673,11 @@ fn outline_over_body(ink: [u8; 4], body: Color32, t: &Tokens) -> [u8; 4] {
     best.filter(|c| contrast(*c) > contrast(ink)).unwrap_or(ink)
 }
 
-/// The display colour and box of each body of `st`, to tell what lies under a sketch's outline.
-/// A body whose display box is not worked out yet is left out rather than meshed for this.
-fn body_grounds(app: &SolveApp, st: &solidcraft_engine::doc::ModelState, t: &Tokens) -> Vec<(solidcraft_engine::geom::Aabb3, Color32)> {
-    st.bodies.iter().filter(|b| b.mesh_bounds_made()).map(|b| (b.mesh_bounds(), body_color(&app.session.doc, b).unwrap_or(t.body))).collect()
+/// The appearance colour and box of each body of `st` that has a colour of its own, to tell what
+/// lies under a sketch's outline. A body in the theme's own colour is left out: the theme's sketch
+/// colours are made for it.
+fn body_grounds(app: &SolveApp, st: &solidcraft_engine::doc::ModelState) -> Vec<(solidcraft_engine::geom::Aabb3, Color32)> {
+    st.bodies.iter().filter_map(|b| Some((b.mesh_bounds(), body_color(&app.session.doc, b)?))).collect()
 }
 
 /// The colour of the body whose box holds `p` (a sketch outline's first point), if any.
@@ -4883,7 +4884,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // All the halos go first, so one curve's halo never cuts into another where they meet.
         let unit = grid_step(app.cam.half_height()).0;
         let mut strokes = Vec::new();
-        let grounds = body_grounds(app, &st, &tk);
+        let grounds = body_grounds(app, &st);
         // The open sketch's curves a failing constraint holds take the conflict colour (#7244).
         // The lines come curve by curve, each curve's parts in the order its sampler returned
         // them, before the virtual corners and 3D curves: `owners` names each part's curve.
