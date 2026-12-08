@@ -89,6 +89,10 @@ pub(crate) struct Finding {
     pub better: Vec<String>,
     /// How many times as long the case took as on the base (the fastest runs), when both timed it.
     pub ratio: Option<f64>,
+    /// A difference from main's older recorded run that main's build of the base could not check
+    /// (see `unchecked`): its comparison never finished, so an acceptance of it is neither needed
+    /// nor unneeded.
+    pub unchecked: bool,
 }
 
 fn f(v: &Value, key: &str) -> Option<f64> {
@@ -456,7 +460,10 @@ pub(crate) fn verdict_with(
         let _ = writeln!(table, "| {} | {result} | {} |", f.case, what.replace('|', "/"));
     }
     let unaccepted: Vec<&Finding> = findings.iter().filter(|f| !f.fails.is_empty() && !covered(f, accepted)).collect();
-    let stale: Vec<&String> = accepted.keys().filter(|c| !failing.contains(c.as_str())).collect();
+    // An acceptance is unneeded only for a case whose comparison finished without a failure: one
+    // main's build of the base could not check may still need it.
+    let unsettled: BTreeSet<&str> = findings.iter().filter(|f| f.unchecked).map(|f| f.case.as_str()).collect();
+    let stale: Vec<&String> = accepted.keys().filter(|c| !failing.contains(c.as_str()) && !unsettled.contains(c.as_str())).collect();
     for c in &stale {
         pass = false;
         let fix = if blocking { "remove its line" } else { "if your change added its line, remove it" };
@@ -721,9 +728,10 @@ const RECHECK_NOTE: &str = "_Main's last recorded run is of an older main commit
 
 /// A case that differs from main's recorded run of an older commit, run again on main's build of the
 /// base (`base_one`) and on this build (`pr_one`), alternating, and compared on those runs, so that
-/// what main changed since its recorded run is on both sides. This build's runs (`pr_runs`, the
-/// first and any confirming ones) are topped up to as many as the base's. `None` when the case did
-/// not run to its end on the base build: then there is nothing to grade it against.
+/// what main changed since its recorded run is on both sides. This build's earlier runs are left
+/// out and `pr_runs` becomes the new ones: they ran before the base build's, and a machine that
+/// was busy then and quiet after would make a difference of its own. `None` when the case did not
+/// run to its end on the base build: then there is nothing to grade it against.
 fn on_base_build(
     base_one: &Options,
     pr_one: &Options,
@@ -738,12 +746,12 @@ fn on_base_build(
         return None;
     }
     let mut base_runs: Vec<f64> = f(&first, "seconds").into_iter().collect();
+    let mut here: Vec<f64> = confirming_time(&crate::kernel_cases::run_case_once(pr_one, case), pr).into_iter().collect();
     for _ in 0..CONFIRM_RUNS {
         base_runs.extend(confirming_time(&crate::kernel_cases::run_case_once(base_one, case), &first));
-        if pr_runs.len() <= CONFIRM_RUNS {
-            pr_runs.extend(confirming_time(&crate::kernel_cases::run_case_once(pr_one, case), pr));
-        }
+        here.extend(confirming_time(&crate::kernel_cases::run_case_once(pr_one, case), pr));
     }
+    *pr_runs = here;
     let mut finding = compare(name, pr, &first, pr_runs, &base_runs);
     let note = |m: &mut String| m.push_str(", checked on main's build of the base");
     finding.fails.iter_mut().for_each(note);
@@ -754,6 +762,7 @@ fn on_base_build(
 /// A difference from main's older recorded run that main's build of the base could not check (the
 /// case did not run to its end there): it may be main's own, so it is shown and fails nothing.
 fn unchecked(finding: &mut Finding) {
+    finding.unchecked = true;
     let why = ", not checked: the case did not run to its end on main's build of the base, so this may be main's own";
     let moved: Vec<String> = finding.fails.drain(..).map(|m| format!("{m}{why}")).collect();
     finding.warns.extend(moved);
@@ -1250,11 +1259,17 @@ echo 'RESULT'
         let slow = slow.unwrap_err();
         assert!(slow.contains("slower: 3.00 s vs 1.00 s (3.0×), fastest of 4 runs each, checked on main's build of the base"), "{slow}");
         assert!(slow.starts_with(RECHECK_NOTE), "{slow}");
-        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("4", "4"));
+        // 4 runs against the recorded run, then 4 more alternating with the base build's 4.
+        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("8", "4"));
         // Main's own slowdown since its recorded run: as slow on the base build, so not this change's.
         let (mains, pr_runs, base_runs) = run(&[3.0], &[3.0], "mains");
         assert!(mains.is_ok(), "{mains:?}");
-        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("4", "4"));
+        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("8", "4"));
+        // Slow while the base build had not run yet, then as fast as it: the earlier runs are not
+        // paired with the base build's, so no difference is made of a machine that got quieter.
+        let (quieter, pr_runs, base_runs) = run(&[3.0, 3.0, 3.0, 3.0, 1.0], &[1.0], "quieter");
+        assert!(quieter.is_ok(), "{quieter:?}");
+        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("8", "4"));
         // As the recorded run: nothing to check, the base build never runs.
         let (same, pr_runs, base_runs) = run(&[1.0], &[1.0], "same");
         assert!(same.is_ok(), "{same:?}");
@@ -1263,14 +1278,18 @@ echo 'RESULT'
     }
 
     /// A difference the base build could not check (the case did not run to its end there) may be
-    /// main's own: it is shown as a warning, never failed.
+    /// main's own: it is shown as a warning, never failed, and a line the change added to accept
+    /// it is not called unneeded, as its comparison never finished.
     #[test]
     fn a_difference_the_base_build_could_not_check_fails_nothing() {
         let mut f = Finding { case: "a/b".into(), fails: vec!["slower: 3.00 s vs 1.00 s (3.0×)".into()], ..Finding::default() };
         unchecked(&mut f);
-        assert!(f.fails.is_empty(), "{f:?}");
+        assert!(f.fails.is_empty() && f.unchecked, "{f:?}");
         assert_eq!(f.warns.len(), 1);
         assert!(f.warns[0].starts_with("slower: 3.00 s vs 1.00 s (3.0×), not checked"), "{f:?}");
+        let accepted = BTreeMap::from([("a/b".to_string(), "4x the change needs it".to_string())]);
+        let (md, pass) = verdict_with("a", &[f], &accepted, 1, true, true);
+        assert!(pass && !md.contains("not slower or worse"), "{md}");
     }
 
     /// `older` shows what it finds only until each difference was checked on main's build of the

@@ -332,6 +332,9 @@ jobs:
           built=''
           if git checkout -q --detach "$BASE_SHA" && cargo build --profile profiling --locked -p solidcraft-cli; then
             mkdir -p "$RUNNER_TEMP/bin/base/cli" && cp target/profiling/solidcraft-cli "$RUNNER_TEMP/bin/base/cli/" && built=yes
+            # The base's own accepted slowdowns go with its build: main's lines up to the base are
+            # history then, as the comparison is with the base itself, not with the older run.
+            git show "$BASE_SHA:tests/kernel-cases/SLOWDOWNS_ACCEPTED" > "$RUNNER_TEMP/bin/base/cli/SLOWDOWNS_ACCEPTED" 2>/dev/null               || : > "$RUNNER_TEMP/bin/base/cli/SLOWDOWNS_ACCEPTED"
           fi
           git checkout -q --detach "$here"
           [ "$(git rev-parse HEAD)" = "$here" ] || { echo "::error::Could not return to the change's commit $here after building main's CLI."; exit 1; }
@@ -426,7 +429,11 @@ jobs:
               # An older main run (kernel code changed since): report only, unless already warn, or
               # unless main's CLI at the base was built, which checks each difference and blocks.
               if [ -f target/base/OLDER ] && [ "${KERNEL_PERF_GATE:-}" != warn ]; then export KERNEL_PERF_GATE=older; fi
-              if [ -f target/base/OLDER ] && [ -x target/base/cli/solidcraft-cli ]; then perf+=(--base-cli target/base/cli/solidcraft-cli); fi
+              # Checked on main's build of the base, the base's accepted list is the history.
+              if [ -f target/base/OLDER ] && [ -x target/base/cli/solidcraft-cli ]; then
+                perf=(--base-results "target/base/results/$area/results.json" --accepted-base target/base/cli/SLOWDOWNS_ACCEPTED
+                      --base-cli target/base/cli/solidcraft-cli)
+              fi
             fi
             if [ "$area" = ladder ]; then
               set -- --ladder --gate

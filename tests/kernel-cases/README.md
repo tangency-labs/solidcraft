@@ -236,8 +236,11 @@ job also builds main's CLI at the base commit, in the same checkout before the c
 (main's build directory makes that build nearly incremental), and each case that differs from the
 recorded run runs again on both builds, alternating, 4 times each, and is graded on those runs,
 blocking as usual: the report opens with a note saying so, and each such finding ends "checked on
-main's build of the base". A case main's build could not run to its end is shown as a warning, never
-failed. Before this, such a run only showed what it found: #27880 passed that way with three fillet
+main's build of the base". This change's earlier runs are not reused: its 4 runs are new ones,
+taken between the base build's, so a runner that got quieter between them makes no difference of
+its own. The accepted slowdowns are then the base commit's (`SLOWDOWNS_ACCEPTED` as it was there),
+as the comparison is with the base itself. A case main's build could not run to its end is shown as
+a warning, never failed, and a line accepting it is not called unneeded. Before this, such a run only showed what it found: #27880 passed that way with three fillet
 cases 7 to 18 times slower, and main got them (#28168). Only if main's CLI cannot be built does
 the run stay report-only (`KERNEL_PERF_GATE=older`), as a difference may then come from main.
 In both report-only modes, a report
