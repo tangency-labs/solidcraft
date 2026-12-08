@@ -64,6 +64,15 @@ fn button_appearance(ui: &Ui, response: Option<&Response>, tone: ButtonTone) -> 
         ButtonTone::Selected => selected_button_palette(&t),
         ButtonTone::Normal | ButtonTone::Ghost => (t.control_fill, t.form_ink),
     };
+    // A primary action keeps the theme's on-accent ink when a slightly deeper accent lets it read
+    // (white on Dark's blue rather than black on it); such a fill darkens on hover and press.
+    let deepened = match solidcraft_theme::deepened_for(ink, fill) {
+        Some(deeper) if accented && matches!(tone, ButtonTone::Primary) && deeper != fill => {
+            fill = deeper;
+            true
+        }
+        _ => false,
+    };
     if enabled {
         if accented {
             let amount = if pressed {
@@ -73,7 +82,7 @@ fn button_appearance(ui: &Ui, response: Option<&Response>, tone: ButtonTone) -> 
             } else {
                 0.0
             };
-            fill = fill.lerp_to_gamma(t.form_ink, amount);
+            fill = if deepened { solidcraft_theme::darkened(fill, amount) } else { fill.lerp_to_gamma(t.form_ink, amount) };
         } else if pressed {
             (fill, ink) = (t.selected_bg, t.selected_ink);
             // Some built-in themes share their hover and selection colours.

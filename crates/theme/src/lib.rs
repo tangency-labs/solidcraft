@@ -631,6 +631,18 @@ pub fn contrast_ratio(a: Color32, b: Color32) -> f64 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
+/// `fill` moved toward black by `amount` (0 to 1), as a deepened fill's hover and press shades.
+pub fn darkened(fill: Color32, amount: f32) -> Color32 {
+    fill.lerp_to_gamma(Color32::BLACK, amount.clamp(0.0, 1.0))
+}
+
+/// `fill` deepened in steps of 0.02 toward black, at most 0.3, until `ink` reads on it at 4.5:1;
+/// a pair that already reads keeps its fill. `None` when it would take more: the fill would no
+/// longer look like the theme's accent, so the caller chooses the ink again instead.
+pub fn deepened_for(ink: Color32, fill: Color32) -> Option<Color32> {
+    (0..=15_u8).map(|step| darkened(fill, f32::from(step) * 0.02)).find(|deeper| contrast_ratio(ink, *deeper) >= 4.5)
+}
+
 /// Composite a translucent foreground over an opaque background in sRGB for contrast checks.
 pub fn composite(fill: Color32, background: Color32) -> Color32 {
     let rgb = fill.to_srgba_unmultiplied();
@@ -2251,6 +2263,19 @@ mod tests {
             let [color, ink, soft] = values.map(rgb);
             assert_eq!(super::TabAccent::for_ramp(&t, super::AccentRamp::Main), super::TabAccent { color, ink, soft });
         }
+    }
+
+    #[test]
+    fn a_fill_deepens_only_as_far_as_its_ink_needs() {
+        let dark = super::Tokens::dark();
+        let deeper = super::deepened_for(dark.on_accent, dark.accent).expect("Dark's accent deepens for its white ink");
+        assert_ne!(deeper, dark.accent);
+        assert!(super::contrast_ratio(dark.on_accent, deeper) >= 4.5);
+        assert!(super::contrast_ratio(dark.on_accent, super::darkened(dark.accent, 0.3)) >= super::contrast_ratio(dark.on_accent, deeper));
+        let light = super::Tokens::light();
+        assert_eq!(super::deepened_for(light.on_accent, light.form_primary_fill), Some(light.form_primary_fill), "a readable pair keeps its fill");
+        let pale = egui::Color32::from_rgb(250, 250, 250);
+        assert_eq!(super::deepened_for(egui::Color32::WHITE, pale), None, "a pale fill is not darkened out of its look");
     }
 
     #[test]
