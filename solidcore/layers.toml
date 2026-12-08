@@ -20,6 +20,7 @@
 "solidcore-failure" = 0
 "solidcore-kernel" = 8
 "solidcore-sweep" = 9
+"solidcore-deform" = 9
 "solidcore-blend" = 11
 "solidcore-offset" = 12
 "solidcore" = 14
@@ -37,7 +38,7 @@
 
 [facade]
 crate = "solidcore"
-behind = ["solidcore-kernel", "solidcore-sweep", "solidcore-blend", "solidcore-offset"]
+behind = ["solidcore-kernel", "solidcore-sweep", "solidcore-blend", "solidcore-offset", "solidcore-deform"]
 
 # [planned]: the crates still to be cut out of the uncut crate, and their layers.
 [planned]
