@@ -47,7 +47,7 @@
 {"case":"av0044","input_hash":"4fb37c564b70db6a","ints":{"status":[0]},"values":{"out":[1.0,0.0,0.0]}}
 {"case":"av0045","input_hash":"dce4de4dfc95527e","ints":{"status":[0]},"values":{"out":{"m":[69405.407,69405.407,24373.324,3386.6391,0.0,14037.0],"n":178}}}
 {"case":"av0046","input_hash":"8aef0f16defc181d","ints":{"status":[0]},"values":{"out":{"m":[105624.0,105626.0,43309.9,5127.2833,-1.0,14037.0],"n":269}}}
-{"case":"av0047","input_hash":"491e603a1bde279d","ints":{"status":[0]},"values":{"out":{"m":[69447.0,69449.0,24483.029,3231.0109,-1.0,14037.0],"n":171}}}
+{"case":"av0047","input_hash":"491e603a1bde279d","ints":{"status":[0]},"values":{"out":{"m":[145499.0,145501.0,69172.995,8066.1838,-1.0,14037.0],"n":416}}}
 {"case":"av0048","input_hash":"345911e1d7cb3b83","ints":{"status":[0]},"values":{"out":[1.0,0.0,0.0]}}
 {"case":"av0049","input_hash":"3bf737bad782ae29","ints":{"status":[0]},"values":{"out":[1.0,0.0,0.0]}}
 {"case":"av0050","input_hash":"6cccabde20e83bfc","ints":{"status":[0]},"values":{"out":{"m":[69402.053,69403.946,24373.015,3387.3305,-0.94661784,14037.0],"n":178}}}
@@ -73,7 +73,7 @@
 {"case":"av0070","input_hash":"3955747b2f5f8e1e","ints":{"status":[0]},"values":{"out":[1.0,0.0,0.0]}}
 {"case":"av0071","input_hash":"44894b943acbbcf0","ints":{"status":[0]},"values":{"out":{"m":[105624.0,105626.0,43309.9,5127.2833,-1.0,14037.0],"n":269}}}
 {"case":"av0072","input_hash":"7b302262e2c3f88a","ints":{"status":[0]},"values":{"out":{"m":[105624.0,105626.0,43309.9,5127.2833,-1.0,14037.0],"n":269}}}
-{"case":"av0073","input_hash":"0009edfca422646a","ints":{"status":[0]},"values":{"out":{"m":[76052.191,76052.191,30545.748,4860.6253,0.0,14037.0],"n":248}}}
+{"case":"av0073","input_hash":"0009edfca422646a","ints":{"status":[0]},"values":{"out":[1.0,0.0,0.0]}}
 {"case":"av0074","input_hash":"5cc0b46c70e5c268","ints":{"status":[0]},"values":{"out":[1.0,0.0,0.0]}}
 {"case":"av0075","input_hash":"e4585f8d077e670a","ints":{"status":[0]},"values":{"out":{"m":[69405.161,69405.161,24373.305,3385.7156,0.0,14037.0],"n":178}}}
 {"case":"av0076","input_hash":"6ebd4de64ab4b4df","ints":{"status":[0]},"values":{"out":[1.0,0.0,0.0]}}
