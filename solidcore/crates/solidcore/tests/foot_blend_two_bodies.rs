@@ -438,7 +438,7 @@ fn the_hole_under_the_strip_is_found_on_its_side() {
 
 /// A round hole through the base on the joint (radius 5 about x = 45, y = 50) cuts it: the web's
 /// foot lies on the base from y = 0 to 45 and from 55 to 100, two stretches. A hole that cuts the
-/// joint is a gap, not a hole under the toe (one hole, one notice: AlexanderMech, #29090): each
+/// joint is a gap, not a hole under the toe (one hole, one notice: the ruling on #29090): each
 /// stretch's bead is built, and no toe is told to lie over a hole. (A hole cutting the joint line
 /// at a slant gives no stretch at all, as before: `of_faces` reads no step beside the root at the
 /// cut, so such a weld is refused before any toe is asked.)
