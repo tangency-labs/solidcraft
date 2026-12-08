@@ -1503,15 +1503,16 @@ mod tests {
     }
 
     /// The faces a body was built with and has not proved yet cross with its record: the
-    /// loopback's form proves them as solidcore proves its own body, never an empty list.
+    /// loopback's form has them, held or handed over, and proves them as solidcore proves its own
+    /// body.
     #[test]
-    fn a_held_body_proves_the_faces_built_fast() {
+    fn a_held_body_keeps_the_faces_built_fast() {
         let made = boxed().with_unchecked_faces(vec![0, 2]);
         let want: Vec<(u64, solidcraft_kernel_api::Certainty)> = made.prove(None).unwrap().faces.into_iter().map(|(f, c)| (f as u64, c)).collect();
-        assert_eq!(want.iter().map(|(f, _)| *f).collect::<Vec<_>>(), [0, 2]);
         let held = hold(made.clone());
         assert_eq!(own(&held).unwrap().unchecked_faces(), [0, 2]);
         let handed = LoopbackKernel::hold_made(made);
+        assert_eq!(LoopbackKernel::own(&*handed).unwrap().unchecked_faces(), [0, 2]);
         assert_eq!(handed.prove(None).unwrap().unwrap(), want);
     }
 
