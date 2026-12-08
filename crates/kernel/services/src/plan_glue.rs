@@ -111,10 +111,10 @@ impl EvaluateMesh for solidcore_tess::TessPlan {
     }
 }
 
-/// Plain data is evaluated as the plan it copies ([`solidcore_tess::TessPlan::from_data`]
-/// copies every value as it is), so the mesh is the same.
+/// Plain data is evaluated as the plan it was made from
+/// ([`solidcore_tess::TessPlan::evaluate_data`]), so the mesh is the same.
 impl EvaluateMesh for TessPlan {
     fn evaluate_mesh(&self) -> solidcore_tess::Mesh {
-        solidcore_tess::TessPlan::from_data(self).evaluate().0
+        solidcore_tess::TessPlan::evaluate_data(self).0
     }
 }

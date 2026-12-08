@@ -571,14 +571,23 @@ impl MadePlan {
     fn handed_out(&self, data: &solidcraft_kernel_api::TessPlan) -> bool {
         self.data.get().is_some_and(|d| std::ptr::eq(&**d, data))
     }
+
+    /// [`MadePlan::data`] of a plan nothing else holds (not kept): moved into plain data,
+    /// not copied.
+    fn into_data(made: std::sync::Arc<Self>) -> std::sync::Arc<solidcraft_kernel_api::TessPlan> {
+        match std::sync::Arc::try_unwrap(made) {
+            Ok(MadePlan { plan, data }) => data.into_inner().unwrap_or_else(|| std::sync::Arc::new(plan.into_data())),
+            Err(kept) => kept.data(),
+        }
+    }
 }
 
 /// `plan` moved by the rotation and translation `m` (by columns, the translation in `m[3]`):
-/// solidcore-tess's [`solidcore_tess::TessPlan::transformed`] on the plan the data copies, so a
-/// part placed many times is planned once. Only for proper rigid motions (a reflection would
-/// turn the triangles inside out; the caller checks).
+/// solidcore-tess's [`solidcore_tess::TessPlan::transformed_data`], so a part placed many times
+/// is planned once. Only for proper rigid motions (a reflection would turn the triangles inside
+/// out; the caller checks).
 pub fn transformed_plan(plan: &solidcraft_kernel_api::TessPlan, m: &[[f64; 4]; 4]) -> solidcraft_kernel_api::TessPlan {
-    solidcore_tess::TessPlan::from_data(plan).transformed(m).to_data()
+    solidcore_tess::TessPlan::transformed_data(plan, m)
 }
 
 /// Meshes a [`MeshMemo`] keeps at most (the oldest goes first).
@@ -3175,14 +3184,15 @@ impl Body {
     /// gives the plan it made at [`display_tolerance`] before, the same allocation, rather than
     /// planning again. A plan at any other tolerance is made each time, as before.
     pub fn mesh_plan_shared(&self, t: &MeshTolerance) -> Result<std::sync::Arc<solidcraft_kernel_api::TessPlan>> {
-        self.made_plan(t).map(|made| made.data())
+        self.made_plan(t).map(MadePlan::into_data)
     }
 
     /// [`Body::mesh_plan_shared`] and its mesh ([`Body::mesh_of`]), the plan copied into plain
     /// data once: for a plan made to be drawn at once (a finer refinement).
     pub fn mesh_plan_and_mesh(&self, t: &MeshTolerance) -> Result<(std::sync::Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
         let made = self.made_plan(t)?;
-        Ok((made.data(), self.mesh_of_made(&made)?))
+        let mesh = self.mesh_of_made(&made)?;
+        Ok((MadePlan::into_data(made), mesh))
     }
 
     /// The plan [`Body::mesh_plan_shared`] hands out, in solidcore-tess's form: the one kept
@@ -3273,7 +3283,7 @@ impl Body {
         });
         match kept {
             Some(made) => self.mesh_of_made(&made),
-            None => self.flagged(solidcore_tess::TessPlan::from_data(plan).evaluate().0),
+            None => self.flagged(solidcore_tess::TessPlan::evaluate_data(plan).0),
         }
     }
 
