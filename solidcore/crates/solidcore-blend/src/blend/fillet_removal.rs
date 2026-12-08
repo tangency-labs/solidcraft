@@ -358,6 +358,10 @@ pub struct FilletCornerInfo {
     /// `m_dNewSideEdgeParam`: the parameter of the srf/srf/srf intersection point on the
     /// side edge's curve.
     pub new_side_edge_param: f64,
+    /// Not upstream: the new corner is the side edge's far vertex (an end face whose edge
+    /// along the tangent face spans the fillet exactly, such as a flat cap across a round's
+    /// end), so no side edge is left: `DoRemoval` squeezes it into the corner's vertex.
+    pub side_edge_collapses: bool,
 }
 
 impl FilletCornerInfo {
@@ -1031,6 +1035,19 @@ impl FilletRemoval {
         let high_end = corner.high_end_of_side_edge;
 
         if let Some(side) = side_edge {
+            // Not upstream: the new corner at the side edge's other end leaves nothing of it
+            // (a drop onto the end of the curve's own range may not converge there).
+            let far = edge::other_vertex(b, side, corner.vertex)?;
+            let at_far = match far {
+                Some(far) => vertex::point(b, far)?.closer_than(tol, new_vtx_pt),
+                None => false,
+            };
+            if at_far {
+                let corner = self.corner_mut(which_end, which_side)?;
+                corner.side_edge_collapses = true;
+                corner.new_side_edge_extension_3d = None;
+                return Ok(());
+            }
             let ivl = edge::interval(b, side)?;
             let crv_guess_param = if high_end { ivl.max() } else { ivl.min() };
             let curve = edge_curve(b, side)?;
@@ -1544,6 +1561,16 @@ impl FilletRemoval {
             corner.side_edge,
             "the side edges are extended only at corners that have one",
         )?;
+        if corner.side_edge_collapses {
+            // The corner's vertex is at the new corner already, where the far one is.
+            let survivor = own(
+                corner.vertex,
+                "every corner's vertex is set when the edges are sorted",
+            )?;
+            return with_kernel_callbacks(k, b, |k, b, env| {
+                crate::topology::brep::p3::squeeze_edge(k, b, env, side_edge, survivor)
+            });
+        }
         let high_end = corner.high_end_of_side_edge;
         let mut new_side_edge_domain = edge::interval(b, side_edge)?;
 
@@ -1828,6 +1855,9 @@ impl FilletRemoval {
                 let Some(side) = corner.side_edge else {
                     continue;
                 };
+                if corner.side_edge_collapses {
+                    continue; // squeezed away
+                }
                 if !(corner.side_curve_replaced || corner.rebuild_side_uvs) {
                     continue;
                 }
@@ -1850,9 +1880,136 @@ impl FilletRemoval {
             }
         }
 
+        // Not upstream: an end whose one side edge was squeezed away and whose other corner
+        // kept the end edge (more than three edges there) can leave the end face between that
+        // end edge, now along the tangent face, and an edge of the end face it lies on (a cap
+        // across the round's end, as wide as the round): a face of no area, which goes, its
+        // two edges glued into one.
+        for which_end in 0..2 {
+            let c0 = self.corner(which_end, 0)?;
+            let c1 = self.corner(which_end, 1)?;
+            let one_squeezed = (c0.side_edge_collapses && c1.no_side_edge())
+                || (c1.side_edge_collapses && c0.no_side_edge());
+            if !one_squeezed {
+                continue;
+            }
+            let end_face = self.end_face(which_end)?;
+            let end_edge = self.end_edge(which_end)?;
+            if let Some(other) = coincident_partner(k, b, end_face, end_edge, self.tol_3d)? {
+                remove_sliver(k, b, end_face, other, end_edge)?;
+            }
+        }
+
         // And that should do it.
         Ok(())
     }
+}
+
+/// Not upstream: the other edge of face `f` when its one loop is edge `e` and that edge, the
+/// two between the same two vertices and `e`'s middle on the other within `tol`: a face of
+/// no area, two edges that lie on each other.
+fn coincident_partner(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    e: EdgeId,
+    tol: f64,
+) -> Result<Option<EdgeId>> {
+    let loops = crate::topology::face::p2::loops(b, f, false, None)?;
+    let [l] = loops[..] else {
+        return Ok(None);
+    };
+    let Some(lu) = b.loop_(l)?.loopuse else {
+        return Ok(None);
+    };
+    let uses = crate::topology::loopuse::edgeuses(b, lu, None, None)?;
+    let [u0, u1] = uses[..] else {
+        return Ok(None);
+    };
+    let (Some(e0), Some(e1)) = (eu1::edge(b, u0)?, eu1::edge(b, u1)?) else {
+        return Ok(None);
+    };
+    let other = if e0 == e {
+        e1
+    } else if e1 == e {
+        e0
+    } else {
+        return Ok(None);
+    };
+    let (s, t) = edge::start_end_vertices(b, e)?;
+    let ends = edge::start_end_vertices(b, other)?;
+    if other == e || s.is_none() || s == t || !(ends == (s, t) || ends == (t, s)) {
+        return Ok(None);
+    }
+    let ivl = edge::interval(b, e)?;
+    let pv = edge_curve(b, e)?.evaluate(k, ivl.evaluate(0.5), 0, true, false)?;
+    let Some(&mid) = pv.as_slice().first() else {
+        return Ok(None);
+    };
+    let along = edge::interval(b, other)?;
+    let dropped = edge_curve(b, other)?.drop_point(
+        k,
+        &along,
+        mid,
+        None,
+        tol * 10.0,
+        None,
+        SolverOperation::Minimize,
+    );
+    let d = match dropped {
+        Ok(d) => d,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    Ok((d.success && d.distance <= tol).then_some(other))
+}
+
+/// Not upstream: face `f`, of no area between edges `survivor` and `gone` (which
+/// [`coincident_partner`] found), goes, and `gone` is glued onto `survivor`, whose UV trims
+/// are made anew, so the two faces that met `f` meet at `survivor`.
+fn remove_sliver(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    survivor: EdgeId,
+    gone: EdgeId,
+) -> Result<()> {
+    let orient = if edge::start_end_vertices(b, survivor)?.0 == edge::start_end_vertices(b, gone)?.0
+    {
+        OrientType::Same
+    } else {
+        OrientType::Opposite
+    };
+    with_kernel_callbacks(k, b, |k, b, env| {
+        brep_p3::delete_face(
+            k,
+            b,
+            env,
+            &mut Marks::default(),
+            f,
+            DeleteFaceOptions {
+                delete_edges_vertices: false,
+                do_region_nesting: false,
+                region_to_keep: None,
+            },
+        )
+        .map(|_| ())
+    })?;
+    with_kernel_callbacks(k, b, |k, b, env| {
+        glue_edges(k, b, env, survivor, orient, 0.0, gone)
+    })?;
+    let uses = b.edge(survivor)?.edgeuses.clone();
+    for &eu in &uses {
+        // (status ignored)
+        ignore_status(eu1::delete_uv_trim_curve(b, eu))?;
+    }
+    for &eu in &uses {
+        get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
+        if eu1::uv_trim_curve(b, eu)?.0.is_none() {
+            return Err(stopped(RemovalStop::UvTrimNotMade));
+        }
+    }
+    Ok(())
 }
 
 /// `smos_3Max`.
