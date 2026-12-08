@@ -37,8 +37,16 @@ use crate::surface::surface::Surface;
 use exact_rat::ExactRat;
 use exact_verify::{
     exact_bezier_identical_exact, exact_certify_with_map, exact_structural_full_coincidence,
-    ExactAffineMap, ExactCertData, ExactNet, RawBSplineNet, RawPoles,
+    raw_map_has_point_mismatch, ExactAffineMap, ExactCertData, ExactNet, RawBSplineNet, RawPoles,
 };
+
+/// Fallible preallocation for exact and enclosure builders. An invalid or unallocatable
+/// capacity declines this proof instead of panicking; callers can use their normal fallback.
+fn try_vec<T>(capacity: usize) -> Option<Vec<T>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(capacity).ok()?;
+    Some(out)
+}
 
 /// Whether `surface` is an exact B-spline control-net definition (never a fitted or uncertified
 /// procedural approximation whose control net may deviate from its true surface definition).
@@ -512,7 +520,7 @@ impl SurfaceNet {
         }
         let rational = sur.is_rational();
         let mut rows_h: Vec<Vec<[f64; 4]>> = Vec::new();
-        let mut flat_poles: Vec<[f64; 4]> = Vec::with_capacity(u_count * v_count);
+        let mut flat_poles: Vec<[f64; 4]> = try_vec(u_count.checked_mul(v_count)?)?;
         for row in sur.rows() {
             if row.len() != v_count {
                 return None;
@@ -904,7 +912,7 @@ impl SurfaceNet {
 /// certify identity). Returns `None` if no exact coincidence is proved.
 #[must_use]
 pub fn certify_bspline_coincidence(a: &SurfaceNet, b: &SurfaceNet) -> Option<CertifiedCoincidence> {
-    certify_bspline_coincidence_inner(a, b, true)
+    certify_bspline_coincidence_inner(a, b, true, None)
 }
 
 /// Variant of [`certify_bspline_coincidence`] that always populates exact `ExactRat` boundary
@@ -915,13 +923,30 @@ pub fn certify_bspline_coincidence_exact(
     a: &SurfaceNet,
     b: &SurfaceNet,
 ) -> Option<CertifiedCoincidence> {
-    certify_bspline_coincidence_inner(a, b, false)
+    certify_bspline_coincidence_inner(a, b, false, None)
+}
+
+/// A deferred map cannot qualify as full, but it can be an earlier partial
+/// match. Preserve the original first-match result before releasing a later
+/// full positive. For a later negative the public P8 boolean is unchanged.
+fn p8_restore_prefix<M, T>(
+    candidate: T,
+    qualifies: bool,
+    deferred: &[M],
+    exact: impl FnMut(&M) -> Option<T>,
+) -> T {
+    if qualifies {
+        deferred.iter().find_map(exact).unwrap_or(candidate)
+    } else {
+        candidate
+    }
 }
 
 fn certify_bspline_coincidence_inner(
     a: &SurfaceNet,
     b: &SurfaceNet,
     allow_structural_shortcut: bool,
+    p8_whole_surface: Option<bool>,
 ) -> Option<CertifiedCoincidence> {
     // Stage 0: Instant exact structural match directly on raw B-spline control nets (zero Boehm
     // decomposition; handles clones, dihedral orientations, affine knot remaps, and arbitrary
@@ -964,6 +989,16 @@ fn certify_bspline_coincidence_inner(
     // Lazily constructed exact `ExactNet`s (only built if at least one candidate survives the fast
     // floating-point disprove filter).
     let mut exact_pair: Option<(ExactNet, ExactNet)> = None;
+    let mut exact = |cand: &ExactAffineMap| -> Option<CertifiedCoincidence> {
+        if exact_pair.is_none() {
+            let ex_a = ExactNet::from_surface_net(a)?;
+            let ex_b = ExactNet::from_surface_net(b)?;
+            exact_pair = Some((ex_a, ex_b));
+        }
+        let (ex_a, ex_b) = exact_pair.as_ref()?;
+        exact_certify_with_map(a, ex_a, ex_b, cand)
+    };
+    let mut deferred = Vec::new();
     let mut try_exact = |cand: &ExactAffineMap| -> Option<CertifiedCoincidence> {
         if fp_boxes.is_some() {
             if let Some(m_fp) = cand.to_f64_map() {
@@ -972,13 +1007,26 @@ fn certify_bspline_coincidence_inner(
                 }
             }
         }
-        if exact_pair.is_none() {
-            let ex_a = ExactNet::from_surface_net(a)?;
-            let ex_b = ExactNet::from_surface_net(b)?;
-            exact_pair = Some((ex_a, ex_b));
+        if p8_whole_surface.is_some() {
+            let mismatch = a
+                .raw_net
+                .as_ref()
+                .zip(b.raw_net.as_ref())
+                .is_some_and(|(ra, rb)| {
+                    raw_map_has_point_mismatch(ra, rb, cand, &dom_a_ex, &dom_b_ex) == Some(true)
+                });
+            if mismatch {
+                deferred.push(cand.clone());
+                return None;
+            }
         }
-        let (ex_a, ex_b) = exact_pair.as_ref()?;
-        exact_certify_with_map(a, ex_a, ex_b, cand)
+        let cert = exact(cand)?;
+        let full = p8_whole_surface.is_some_and(|whole| cert.qualifies_as_full_coincidence(whole));
+        Some(p8_restore_prefix(cert, full, &deferred, |previous| {
+            // Each deferred map already passed the original fp filter.
+            // Use exactly the original verifier and its existing limits.
+            exact(previous)
+        }))
     };
 
     // Stage 1: Direct exact affine candidates in `ExactRat` (zero numerical inversion).
@@ -1125,7 +1173,7 @@ pub fn certify_nurbs_full_coincidence(
 ) -> Option<bool> {
     let net_a = SurfaceNet::from_nurb(a)?;
     let net_b = SurfaceNet::from_nurb(b)?;
-    let cert = certify_bspline_coincidence(&net_a, &net_b)?;
+    let cert = certify_bspline_coincidence_inner(&net_a, &net_b, true, Some(whole_surface))?;
     cert.qualifies_as_full_coincidence(whole_surface)
         .then_some(true)
 }
@@ -2038,8 +2086,8 @@ fn bezier_distance_upper_bound(ra: &BezCell, rb: &BezCell) -> Option<f64> {
         return None;
     }
     let shift_net = |cell: &BezCell| -> Option<ShiftedNet> {
-        let mut pts = Vec::with_capacity(cell.c.len());
-        let mut errs = Vec::with_capacity(cell.c.len());
+        let mut pts = try_vec(cell.c.len())?;
+        let mut errs = try_vec(cell.c.len())?;
         for h in &cell.c {
             let w = h[3];
             let mut sh = [0.0_f64; 4];
@@ -3353,9 +3401,9 @@ fn insert_knot_h(
 ) -> Option<InsertedKnotRow> {
     let n = points.len().checked_sub(1)?;
     let k = span_of(knots, p, n, t)?;
-    let mut out = Vec::with_capacity(points.len() + 1);
-    let mut out_ex = Vec::with_capacity(points.len() + 1);
-    let mut out_ew = Vec::with_capacity(points.len() + 1);
+    let mut out = try_vec(points.len().checked_add(1)?)?;
+    let mut out_ex = try_vec(points.len().checked_add(1)?)?;
+    let mut out_ew = try_vec(points.len().checked_add(1)?)?;
     let head_end = k.checked_sub(p)?;
     for idx in 0..=head_end {
         out.push(*points.get(idx)?);
@@ -3410,7 +3458,7 @@ fn insert_knot_h(
         out_ex.push(*errs_xyz.get(idx)?);
         out_ew.push(*errs_w.get(idx)?);
     }
-    let mut grown = Vec::with_capacity(knots.len() + 1);
+    let mut grown = try_vec(knots.len().checked_add(1)?)?;
     for &kv in knots.get(..=k)? {
         grown.push(kv);
     }
@@ -3667,6 +3715,39 @@ mod tests {
     use super::*;
     use crate::math::det;
     use crate::nurbs::math::CPoint;
+
+    #[test]
+    fn p8_deferred_prefix_preserves_first_success_boolean() {
+        // Exhaust all 4-map sequences of None, Partial, Full and their legal
+        // defer masks. An ordinary partial must veto any later full; an
+        // earlier deferred partial must veto it upon the exact prefix replay.
+        for code in 0usize..81 {
+            let outcomes = [code % 3, code / 3 % 3, code / 9 % 3, code / 27 % 3];
+            let original = outcomes.into_iter().find(|&v| v != 0) == Some(2);
+            for mask in 0usize..16 {
+                if outcomes
+                    .iter()
+                    .enumerate()
+                    .any(|(i, &v)| v == 2 && (mask & (1 << i)) != 0)
+                {
+                    continue;
+                }
+                let mut deferred = Vec::new();
+                let mut result = None;
+                for (i, &v) in outcomes.iter().enumerate() {
+                    if (mask & (1 << i)) != 0 {
+                        deferred.push(v);
+                    } else if v != 0 {
+                        result = Some(p8_restore_prefix(v, v == 2, &deferred, |&v| {
+                            (v != 0).then_some(v)
+                        }));
+                        break;
+                    }
+                }
+                assert_eq!(result == Some(2), original, "code={code}, mask={mask}");
+            }
+        }
+    }
 
     /// Builds a non-rational clamped B-spline surface from grid `pts[i][j]` (`nu x nv`).
     fn make_nurb(
@@ -3975,6 +4056,36 @@ mod tests {
                 && (s.start.1 - 0.0).abs() < 1e-12
                 && (s.end.1 - 1.0).abs() < 1e-12
         }));
+    }
+
+    #[test]
+    fn interior_exact_overlap_survives_different_face_corners() {
+        // A and B disagree at all four face corners, but agree exactly on the
+        // middle span [1/4, 3/4]. Rejecting each nonmatching span must not
+        // reject the candidate map or omit either of the two peel proofs.
+        let u = [0.0, 0.25, 0.75, 1.0];
+        let uk = vec![0.0, 0.0, 0.25, 0.75, 1.0, 1.0];
+        let vk = vec![0.0, 0.0, 1.0, 1.0];
+        let make = |z: [f64; 4]| {
+            let rows = u
+                .into_iter()
+                .zip(z)
+                .map(|(x, h)| vec![[x, 0.0, h], [x, 1.0, h]])
+                .collect();
+            make_nurb(1, 1, uk.clone(), vk.clone(), rows)
+        };
+        let a = SurfaceNet::from_nurb(&make([0.0; 4])).unwrap();
+        let b = SurfaceNet::from_nurb(&make([1.0, 0.0, 0.0, 1.0])).unwrap();
+        let cert = certify_bspline_coincidence_exact(&a, &b).unwrap();
+        assert!(cert.fully_resolved());
+        assert_eq!(
+            cert.cells,
+            [
+                vec![CellVerdict::GraphPeelApart],
+                vec![CellVerdict::Identical],
+                vec![CellVerdict::GraphPeelApart],
+            ]
+        );
     }
 
     #[test]

@@ -195,7 +195,10 @@ impl Ctx {
         if self.visits > self.budget {
             return Err(Error::Tangent {
                 at: None,
-                detail: format!("the surfaces {EXHAUSTED} {} pairs of pieces; they touch or coincide over a region", self.budget),
+                detail: format!(
+                    "the surfaces {EXHAUSTED} {} pairs of pieces; they touch or coincide over a region",
+                    self.budget
+                ),
             });
         }
         Ok(())
@@ -507,6 +510,24 @@ fn intersect_with(
     let mut vertices: Vec<V3> = Vec::new();
     for (ia, ((pa, &field_a), set_a)) in body_a.iter().zip(&fields_a).zip(&sets_a).enumerate() {
         for (ib, ((pb, &field_b), set_b)) in body_b.iter().zip(&fields_b).zip(&sets_b).enumerate() {
+            let non_analytic_pair = pa.analytic.is_none() && pb.analytic.is_none();
+            let check_exact = || {
+                let require_exact = exact_a.is_some() || exact_b.is_some();
+                let ex_a = exact_a.and_then(|s| s.get(ia)).and_then(Option::as_ref);
+                let ex_b = exact_b.and_then(|s| s.get(ib)).and_then(Option::as_ref);
+                bspline_coincide::check(
+                    pa,
+                    ia,
+                    set_a,
+                    ex_a,
+                    require_exact,
+                    pb,
+                    ib,
+                    set_b,
+                    ex_b,
+                    &spacing,
+                )
+            };
             if let Some(found) =
                 quadric::pair(pa, ia, field_a, set_a, pb, ib, field_b, set_b, &closed)?
             {
@@ -521,26 +542,9 @@ fn intersect_with(
                         points.push(q);
                     }
                 }
-            } else if let Some(found) =
-                (options.exact_nets && pa.analytic.is_none() && pb.analytic.is_none())
-                    .then(|| {
-                        let require_exact = exact_a.is_some() || exact_b.is_some();
-                        let ex_a = exact_a.and_then(|s| s.get(ia)).and_then(Option::as_ref);
-                        let ex_b = exact_b.and_then(|s| s.get(ib)).and_then(Option::as_ref);
-                        bspline_coincide::check(
-                            pa,
-                            ia,
-                            set_a,
-                            ex_a,
-                            require_exact,
-                            pb,
-                            ib,
-                            set_b,
-                            ex_b,
-                            &spacing,
-                        )
-                    })
-                    .flatten()
+            } else if let Some(found) = (options.exact_nets && non_analytic_pair)
+                .then(check_exact)
+                .flatten()
             {
                 coincident.push((ia, ib));
                 loops.extend(found.curves);
@@ -550,25 +554,8 @@ fn intersect_with(
             {
                 coincident.push((ia, ib));
                 shared.extend(arcs);
-            } else if let Some(found) = options
-                .exact_nets
-                .then(|| {
-                    let require_exact = exact_a.is_some() || exact_b.is_some();
-                    let ex_a = exact_a.and_then(|s| s.get(ia)).and_then(Option::as_ref);
-                    let ex_b = exact_b.and_then(|s| s.get(ib)).and_then(Option::as_ref);
-                    bspline_coincide::check(
-                        pa,
-                        ia,
-                        set_a,
-                        ex_a,
-                        require_exact,
-                        pb,
-                        ib,
-                        set_b,
-                        ex_b,
-                        &spacing,
-                    )
-                })
+            } else if let Some(found) = (options.exact_nets && !non_analytic_pair)
+                .then(check_exact)
                 .flatten()
             {
                 coincident.push((ia, ib));
@@ -772,7 +759,15 @@ fn describe(piece: &Piece) -> String {
     let p = piece.evaluate(0.5, 0.5).point;
     format!(
         "patch {} [{:.6}, {:.6}] x [{:.6}, {:.6}] (size {:.3e}, {cone}, centre ({:.6}, {:.6}, {:.6}))",
-        piece.patch, piece.u0, piece.u1, piece.v0, piece.v1, piece.size(), p[0], p[1], p[2]
+        piece.patch,
+        piece.u0,
+        piece.u1,
+        piece.v0,
+        piece.v1,
+        piece.size(),
+        p[0],
+        p[1],
+        p[2]
     )
 }
 

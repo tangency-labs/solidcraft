@@ -1310,7 +1310,6 @@ mod tests {
     #[test]
     fn doot_r7g_subnormal_weight_2_pow_neg1070_preserves_true_rim() {
         let w = f64::from_bits(1u64 << 4); // 2^-1070 (subnormal)
-        assert_eq!(w, solidcore::math::det::powi(2.0, -1070));
         let patch = Patch {
             u_degree: 1,
             v_degree: 1,

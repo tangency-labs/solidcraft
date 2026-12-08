@@ -8,6 +8,8 @@
 
 use core::cmp::Ordering;
 
+use super::try_vec;
+
 /// Maximum `u32` limbs per `BigUint` (`512 * 32 = 16,384` bits).
 const MAX_LIMBS: usize = 512;
 
@@ -48,6 +50,19 @@ impl BigUint {
             v >>= 32;
         }
         Self { limbs }
+    }
+
+    /// Stack-width value, lossless when there are at most four 32-bit limbs.
+    fn as_u128(&self) -> Option<u128> {
+        if self.limbs.len() > 4 {
+            return None;
+        }
+        Some(
+            self.limbs
+                .iter()
+                .rev()
+                .fold(0, |v, &limb| (v << 32) | u128::from(limb)),
+        )
     }
 
     fn trim(&mut self) {
@@ -181,7 +196,7 @@ impl BigUint {
         if n > MAX_LIMBS {
             return None;
         }
-        let mut limbs = Vec::with_capacity(n + 1);
+        let mut limbs = try_vec(n.checked_add(1)?)?;
         let mut carry = 0u64;
         for i in 0..n {
             let a = u64::from(self.limbs.get(i).copied().unwrap_or(0));
@@ -206,7 +221,7 @@ impl BigUint {
         if self.cmp_val(other) == Ordering::Less {
             return None;
         }
-        let mut limbs = Vec::with_capacity(self.limbs.len());
+        let mut limbs = try_vec(self.limbs.len())?;
         let mut borrow = 0i64;
         for (i, &a) in self.limbs.iter().enumerate() {
             let b = i64::from(other.limbs.get(i).copied().unwrap_or(0));
@@ -230,6 +245,12 @@ impl BigUint {
     fn mul(&self, other: &Self) -> Option<Self> {
         if self.is_zero() || other.is_zero() {
             return Some(Self::zero());
+        }
+        if self.is_one() {
+            return Some(other.clone());
+        }
+        if other.is_one() {
+            return Some(self.clone());
         }
         let out_len = self.limbs.len().checked_add(other.limbs.len())?;
         if out_len > MAX_LIMBS + 1 {
@@ -273,6 +294,13 @@ impl BigUint {
         if divisor.is_one() {
             return Some(self.clone());
         }
+        if let (Some(a), Some(b)) = (self.as_u128(), divisor.as_u128()) {
+            return if a.checked_rem(b)? == 0 {
+                Some(Self::from_u128(a.checked_div(b)?))
+            } else {
+                None
+            };
+        }
         let max_steps = self.bit_len() + 2;
         let mut rem = self.clone();
         let mut q = Self::zero();
@@ -302,6 +330,16 @@ impl BigUint {
         }
         if a.is_one() || b.is_one() {
             return Some(Self::one());
+        }
+        // Euclid on values that fit a machine-wide integer uses exactly the same
+        // integer operations, without allocating limb vectors at each Euclidean step.
+        if let (Some(mut u), Some(mut v)) = (a.as_u128(), b.as_u128()) {
+            while v != 0 {
+                let rem = u.checked_rem(v)?;
+                u = v;
+                v = rem;
+            }
+            return Some(Self::from_u128(u));
         }
         let mut u = a.clone();
         let mut v = b.clone();
@@ -496,6 +534,22 @@ impl ExactRat {
         }
         let neg = self.neg ^ other.neg;
         let exp2 = self.exp2.checked_add(other.exp2)?;
+        if self.num.is_one() && self.den.is_one() {
+            return Some(Self {
+                neg,
+                num: other.num.clone(),
+                den: other.den.clone(),
+                exp2,
+            });
+        }
+        if other.num.is_one() && other.den.is_one() {
+            return Some(Self {
+                neg,
+                num: self.num.clone(),
+                den: self.den.clone(),
+                exp2,
+            });
+        }
         let g1 = BigUint::gcd_odd(&self.num, &other.den)?;
         let g2 = BigUint::gcd_odd(&other.num, &self.den)?;
         let n1 = if g1.is_one() {
