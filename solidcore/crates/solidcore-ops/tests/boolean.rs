@@ -12,7 +12,9 @@ use std::io::Read as _;
 
 use serde_json::Value;
 use solidcore::topology::vertex::corner;
-use solidcore_ops::boolean::{boolean, imprint, union_all, union_all_with, union_copies};
+use solidcore_ops::boolean::{
+    boolean, imprint, imprint_edges, union_all, union_all_with, union_copies,
+};
 use solidcore_ops::prism::extrude_planar_regions;
 use solidcore_ops::sweep::{extrude, join_arcs, revolve, zone_tolerance, Curve, DraftCorner, Join};
 use solidcore_ops::{
@@ -918,6 +920,52 @@ fn two_large_cylinders_touching_along_a_line_union() {
     }
 }
 
+/// tangency-labs/solidcraft#27195: two cylinders of radius 5 and length 20, 7 apart, the second
+/// turned by `t` about its base's y line, far from the origin and at it. At (1e5, 0, 0) with
+/// t = 1e-10 and at (3e4, 0, 3e4) with t = 1.5e-12 the walls' two crossing lines were dropped:
+/// the parallel-wall branch checked each line's point, turned onto the other cylinder's
+/// generator, against `EFF_ZERO * (1 + 10)`, and the coordinates' rounding out there put it
+/// 1.9e-11 and 1.5e-11 off. With no lines the bodies were never cut: the union and the
+/// intersection both came out as one cylinder (π·25·20) and the difference as nothing. The
+/// lines are on both cylinders by construction, so only their parameters are inverted now.
+/// Each answer is the lens's closed form (the tilt moves the volumes by under 1e-7 of them),
+/// and each body passes the check.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn two_far_nearly_parallel_cylinders_cut_each_other() {
+    all_fixes();
+    let (r, d, len) = (5.0, 7.0, 20.0);
+    let lens =
+        len * (2.0 * r * r * det::acos(d / (2.0 * r)) - 0.5 * d * det::sqrt(4.0 * r * r - d * d));
+    let one = PI * r * r * len;
+    for (base, t) in [
+        ([100_000.0, 0.0, 0.0], 1e-10),
+        ([30_000.0, 0.0, 30_000.0], 1.5e-12),
+        ([30_000.0, 0.0, 30_000.0], 1e-8),
+        ([0.0, 0.0, 0.0], 1e-10),
+    ] {
+        for (op, want) in [
+            (BooleanOp::Union, 2.0 * one - lens),
+            (BooleanOp::Intersect, lens),
+            (BooleanOp::Subtract, one - lens),
+        ] {
+            let a = solidcore_ops::make_cylinder(base, r, len).unwrap();
+            let at = [base[0] + d, base[1], base[2]];
+            let b = solidcore_ops::make_cylinder(at, r, len).unwrap();
+            b.transform(&solidcore_ops::affine::rotation(at, [0.0, 1.0, 0.0], t).unwrap())
+                .unwrap();
+            let out = boolean(a, b, op).unwrap().unwrap();
+            let report = out.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{base:?} {t:e} {op:?}: {}", report.text);
+            assert!(
+                near(volume(&out), want),
+                "{base:?} {t:e} {op:?}: {}, closed form {want}",
+                volume(&out)
+            );
+        }
+    }
+}
+
 /// tangency-labs/solidcraft#18235: two equal cylinders of radius 5 along z from −30 to 30, at
 /// x = 26 and x = 36 − ε, so that they overlap by ε, united, with the seam where solidcore puts
 /// a cylinder's (on the touching line) and where SolidCraft does (`rod`). Up to the contact
@@ -1488,6 +1536,103 @@ fn an_imprint_cuts_the_faces_the_tool_crosses() {
     assert!(!changed);
     assert_eq!(r.counts().unwrap(), [6, 12, 8]);
     assert!(near(volume(&r), 1.0), "{}", volume(&r));
+}
+
+/// The C1 cubic spline through `fit` (each point's tangent half the chord of its neighbours, as a
+/// sketch's fit spline has it) as one B-spline over its Bezier spans (each inner knot held three
+/// times), placed in space by `at`.
+fn c1_spline(fit: &[[f64; 2]], at: impl Fn([f64; 2]) -> [f64; 3]) -> Curve {
+    let n = fit.len();
+    let half_chord = |i: usize| {
+        let (a, b) = (fit[i.saturating_sub(1)], fit[(i + 1).min(n - 1)]);
+        [(b[0] - a[0]) * 0.5, (b[1] - a[1]) * 0.5]
+    };
+    let placed = |q: [f64; 2]| {
+        let p = at(q);
+        [p[0], p[1], p[2], 1.0]
+    };
+    let mut points = vec![placed(fit[0])];
+    let mut knots = vec![0.0; 4];
+    for i in 0..n - 1 {
+        let (p, q, tp, tq) = (fit[i], fit[i + 1], half_chord(i), half_chord(i + 1));
+        points.push(placed([p[0] + tp[0] / 3.0, p[1] + tp[1] / 3.0]));
+        points.push(placed([q[0] - tq[0] / 3.0, q[1] - tq[1] / 3.0]));
+        points.push(placed(q));
+        knots.extend([(i + 1) as f64; 3]);
+    }
+    knots.push((n - 1) as f64);
+    Curve::Nurbs {
+        degree: 3,
+        points,
+        knots,
+    }
+}
+
+/// One face over a whole spline of three spans (a roof: the spline on the XZ plane from x = -2
+/// to 55, swept 60 along y) imprinted by a wall swept up z over another spline, from (0, 0) to
+/// (52, 15) on XY (solidcore#3563). The wall stops inside the roof, so the imprint places one
+/// edge inside the face, from (0, 0) to (52, 15) seen from above, and cuts no face: [`imprint`]'s
+/// flag (a face cut) is false, [`imprint_edges`]'s (anything placed) true, and the body has one
+/// face, its four edges and the new one, its four corners and the new edge's two ends. The other
+/// way round the roof crosses the wall from end to end and cuts it in two.
+#[test]
+fn an_imprint_that_places_an_edge_inside_a_face_cuts_none_but_places_it() {
+    all_fixes();
+    let roof = || {
+        let side = c1_spline(
+            &[[-2.0, 15.0], [15.0, 3.0], [35.0, 17.0], [55.0, 5.0]],
+            |q| [q[0], -30.0, q[1]],
+        );
+        extrude(
+            &[side],
+            [0.0, 1.0, 0.0],
+            60.0,
+            0.0,
+            DraftCorner::default(),
+            false,
+        )
+        .unwrap()
+    };
+    let wall = || {
+        let top = c1_spline(&[[0.0, 0.0], [9.5, 12.0], [30.5, 7.0], [52.0, 15.0]], |q| {
+            [q[0], q[1], -1.0]
+        });
+        extrude(
+            &[top],
+            [0.0, 0.0, 1.0],
+            21.0,
+            0.0,
+            DraftCorner::default(),
+            false,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        roof().counts().unwrap(),
+        [1, 4, 4],
+        "one face over the three spans"
+    );
+    let (r, cut) = imprint(roof(), wall()).unwrap();
+    assert!(!cut, "no face is cut");
+    assert_eq!(r.counts().unwrap(), [1, 5, 6]);
+    let (r, placed) = imprint_edges(roof(), wall()).unwrap();
+    assert!(placed, "an edge is placed");
+    assert_eq!(r.counts().unwrap(), [1, 5, 6]);
+    let (record, _) = r.to_record().unwrap();
+    for end in [[0.0, 0.0], [52.0, 15.0]] {
+        assert!(
+            record
+                .vertices
+                .iter()
+                .any(|v| (v.point[0] - end[0]).abs() < 1e-6 && (v.point[1] - end[1]).abs() < 1e-6),
+            "a vertex above {end:?}: {:?}",
+            record.vertices.iter().map(|v| v.point).collect::<Vec<_>>()
+        );
+    }
+    let (w, cut) = imprint(wall(), roof()).unwrap();
+    assert!(cut, "the roof cuts the wall");
+    assert_eq!(w.counts().unwrap()[0], 2);
+    assert!(imprint_edges(wall(), roof()).unwrap().1);
 }
 
 /// The kernel rig's case `booleans/<case>`: its entry, and its operand bodies by name, read

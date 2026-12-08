@@ -254,7 +254,7 @@ fn invalid(what: impl Into<String>) -> KernelError {
 }
 
 fn failed(what: &str, e: impl crate::Cause) -> KernelError {
-    KernelError::smlib(format!("SMLib {what}"), e)
+    crate::smlib_error(format!("SMLib {what}"), e)
 }
 
 fn a3(v: Vec3) -> [f64; 3] {
@@ -684,7 +684,7 @@ pub fn split_piece_sides(split: &Body, faces: &[usize], tool: &SplitTool) -> Res
 pub(crate) fn inner_points(body: &Body) -> Result<Vec<Option<Vec3>>> {
     let (sm, order) = crate::native::smlib_body_ordered(body)?;
     let order = order.ok_or_else(|| KernelError::Failed("SMLib numbers the body's faces differently from its record".into()))?;
-    let points = sm.face_points().map_err(|e| KernelError::smlib("SMLib: a point inside each face", e))?;
+    let points = sm.face_points().map_err(|e| crate::smlib_error("SMLib: a point inside each face", e))?;
     let mut out = vec![None; body.face_count()];
     for (i, p) in points.iter().enumerate() {
         let face = if order.faces.is_empty() { i } else { order.faces.get(i).copied().unwrap_or(usize::MAX) };
@@ -782,6 +782,11 @@ pub(crate) fn tagged(name: &str, body: &Body) -> Result<(solidcraft_smlib::Brep,
     let (sb, ob) = crate::native::smlib_body_ordered(body)?;
     let ob = ob.ok_or_else(|| failed(name, "SMLib numbers the body's faces unlike its record"))?;
     Ok((sb.tagged(0).map_err(|e| failed(name, e))?, ob))
+}
+
+/// [`split_faces_with_map`] without the map.
+pub fn split_faces(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Body> {
+    split_faces_with_map(body, faces, tool).map(|(b, _)| b)
 }
 
 /// Split the given faces (indices in `body`'s face order) where the tool meets them, with the
@@ -1186,10 +1191,11 @@ fn sliced(
 }
 
 /// The faces of the surface body `sheet` joined to its face `face` tangentially, through edges
-/// along which the faces' normals agree all along ([`crate::tangent_edge`], within the one angle
-/// for smooth, [`crate::smooth_edges::ANGLE`]), and through those faces' tangent neighbours in
-/// turn: the smooth surface the face is part of, in face order. Only `face` for a closed body
-/// (a solid's face splits with its own surface extended).
+/// along which the faces' normals agree all along (within the one angle for smooth,
+/// [`crate::smooth_edges::ANGLE`]), and through those faces' tangent neighbours in turn: the
+/// smooth surface the face is part of, in face order (solidcore's walk,
+/// [`solidcore_ops::tangent::tangent_face_chain_ordered`]). Only `face` for a closed body (a
+/// solid's face splits with its own surface extended).
 fn smooth_sheet(sheet: &Body, face: usize) -> Result<Vec<usize>> {
     sheet.require_brep("a split tool")?;
     let r = sheet.record();
@@ -1199,29 +1205,14 @@ fn smooth_sheet(sheet: &Body, face: usize) -> Result<Vec<usize>> {
     if !r.edges.iter().any(|e| e.uses.len() == 1) {
         return Ok(vec![face]);
     }
-    let sides = crate::surfaces::face_sides(r);
-    let sign = |f: usize| sides.get(f).map(|forward| if *forward { 1.0 } else { -1.0 });
-    let mut joined = std::collections::BTreeSet::from([face]);
-    let mut todo = vec![face];
-    while let Some(f) = todo.pop() {
-        let Some(this) = r.faces.get(f) else { continue };
-        for l in &this.loops {
-            let brep::Loop::Edges { edges } = l else { continue };
-            for u in edges {
-                let e = u.edge as usize;
-                let Some([a, b]) = r.edges.get(e).map(|edge| edge.uses.as_slice()) else { continue };
-                let g = if a.face as usize == f { b.face } else { a.face } as usize;
-                if g == f || joined.contains(&g) {
-                    continue;
-                }
-                if crate::tangent_edge::tangent_all_along(r, sign, e, crate::smooth_edges::ANGLE)? {
-                    joined.insert(g);
-                    todo.push(g);
-                }
-            }
-        }
-    }
-    Ok(joined.into_iter().collect())
+    let form = sheet.ops_body_result("a split tool", || invalid("a mesh tool has no smooth faces"))?;
+    let (ops, order) = &*form;
+    let mut joined = solidcore_ops::tangent::tangent_face_chain_ordered(ops, order, &[face], crate::smooth_edges::ANGLE)
+        .map_err(|e| crate::body::ops_failure("the smooth faces of a split tool", e))?
+        .members;
+    joined.sort_unstable();
+    joined.dedup();
+    Ok(joined)
 }
 
 /// The faces of the surface body `sheet` joined to its face `face`, edge to edge, and through

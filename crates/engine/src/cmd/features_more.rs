@@ -18,7 +18,7 @@ use crate::schema::align::AlignParams;
 use crate::schema::features::FeatureResult;
 use crate::schema::features_more::{BoundaryFillParams, CoilParams, DomeParams, EmbossParams, RemoveParams, ReplaceFaceParams, RibParams};
 use crate::schema::{TypedContract, output_schema_for};
-use crate::{Result, Session};
+use crate::{EngineError, Result, Session};
 
 /// Rib and Web take the same keys.
 const RIB_CONTRACT: TypedContract<RibParams> = TypedContract::new();
@@ -51,13 +51,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("rib")
         .contract(&RIB_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("sketch, curves: [open curve ids, in order]; thickness (across the sketch plane, or across the curves when normal); depth? (default: to the next face); flip?: bool (fill to the other side); direction?: in_plane|normal (grow across the sketch plane, the default, or along its normal); extend?: bool (run the curves' open ends on to the body; default false)"),
+        .params("sketch, curves: [open curve ids, in order]; thickness (across the sketch plane, or across the curves when normal); depth? (default: to the next face); flip?: bool (fill to the other side); direction?: in_plane|normal (grow across the sketch plane, the default, or along its normal); extend?: bool (run the curves' open ends on to the body; default false); whole_curves?: bool (default true: in the plane, the wall's side along the curves follows them exactly, one face per spline or ellipse, and the far side too with a depth the body does not cut short; along the normal, both sides are the curves' exact offsets, one face per spline or ellipse on each side; false: they follow samples of the curves, as ribs saved before it keep)"),
     CommandSpec::new("solid.web", "Web", crate::checked!("solid.web", web)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("web")
         .contract(&RIB_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("sketch, curves: [open curve ids] (one wall each); thickness; depth? (default: to the next face); flip?: bool; direction?: in_plane|normal; extend?: bool (default false)"),
+        .params("sketch, curves: [open curve ids] (one wall each); thickness; depth? (default: to the next face); flip?: bool; direction?: in_plane|normal; extend?: bool (default false); whole_curves?: bool (default true, as solid.rib)"),
     CommandSpec::new("solid.emboss", "Emboss", crate::checked!("solid.emboss", emboss)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("emboss")
@@ -254,7 +254,11 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
     };
     // Opt-in (#13019): without `extend` a rib ends where its curves end, as before.
     let extend = bool_(p, "extend").unwrap_or(false);
-    add_feature(s, p, FeatureKind::Rib { sketch: SketchId(sketch), curves, thickness, depth, flip, web, normal, extend })
+    let whole_curves = match p.get("whole_curves").filter(|v| !v.is_null()) {
+        None => true,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`whole_curves` must be true or false"))?,
+    };
+    add_feature(s, p, FeatureKind::Rib { sketch: SketchId(sketch), curves, thickness, depth, flip, web, normal, extend, whole_curves })
 }
 
 fn rib(s: &mut Session, p: &Value) -> Result<Value> {
@@ -301,6 +305,8 @@ fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
         Some(m) => return Err(bad(cmd, format!("unknown mode `{m}` (emboss or deboss)"))),
     };
     let mut targets = string_list(cmd, p, "targets")?;
+    // Why the round the text lies on refused it, when the picked face is kept instead (#21423).
+    let mut round_refusal = None;
     let face = if let Some(value) = p.get("face") {
         let local = vec3(value).ok_or_else(|| bad(cmd, "`face` must be a finite point [x,y,z]"))?;
         let at = solidcraft_doc::apply_point(&s.active_component_frame(), local);
@@ -360,7 +366,14 @@ fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
         // Viewport picks lie on tessellated chords: certify their distance and store the point
         // on the exact surface for later replay.
         let at = solidcraft_feature_plastic::emboss::emboss_anchor(body, index, at).map_err(|e| bad(cmd, e.to_string()))?;
-        let at = ring_face_under_text(s, sketch, &profiles, &placement, &depth, deboss, selected, index)?.unwrap_or(at);
+        let at = match ring_face_under_text(s, sketch, &profiles, &placement, &depth, deboss, selected, index)? {
+            RingPick::Under(under) => under,
+            RingPick::Keep => at,
+            RingPick::Refused(why) => {
+                round_refusal = Some(why);
+                at
+            }
+        };
         let face = emboss_selection(s, selected, at)?;
         check_emboss_positions(s, sketch, selected, &face)?;
         targets = vec![name.to_owned()];
@@ -373,7 +386,7 @@ fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
         inferred
     };
     let EmbossPlacement { offset_x, offset_y, angle } = placement;
-    add_feature(
+    let built = add_feature(
         s,
         p,
         FeatureKind::Emboss {
@@ -387,7 +400,22 @@ fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
             offset_y,
             angle,
         },
-    )
+    );
+    built.map_err(|e| with_round_refusal(e, round_refusal))
+}
+
+/// An Emboss the picked face refused, said with the reason the round the text lies on gave
+/// instead (#21423): the picked face's own refusal ("not fitting") hides the change the text
+/// needs. Any other error, a parameter's or the kernel's, is kept as it is.
+fn with_round_refusal(e: EngineError, why: Option<String>) -> EngineError {
+    let by_face =
+        matches!(e, EngineError::Other(_) | EngineError::Feature(_)) && solidcraft_feature_plastic::emboss::refused_by_picked_face(&e.to_string());
+    match why {
+        Some(why) if by_face => {
+            bad("solid.emboss", format!("{why}: the text lies on the round wall its sketch is tangent to, not on the picked face"))
+        }
+        _ => e,
+    }
 }
 
 /// Where an Emboss puts its profiles, apart from where their sketch has them (#20386): a shift
@@ -474,10 +502,11 @@ fn check_emboss_positions(s: &Session, sketch: u64, body: &solidcraft_doc::Model
 /// ([`solidcraft_kernel::tangent_face_chain_of_faces`]), across edges smooth within
 /// [`solidcraft_geom::TANGENT_CHAIN`], as a tangent chain of faces is shown.
 ///
-/// `None` keeps the pick as it is: the text lies on the picked face, or on a face off its ring, or
-/// on none; the picked face is flat and square to the sketch's normal (the text is projected onto
-/// it, as before); the body is a mesh. A search the kernel refuses keeps the pick too, so the
-/// Emboss is built, or refused, as it was before.
+/// [`RingPick::Keep`] keeps the pick as it is: the text lies on the picked face, or on a face off
+/// its ring, or on none; the picked face is flat and square to the sketch's normal (the text is
+/// projected onto it, as before); the body is a mesh. A round the text lies on that refuses it
+/// keeps the pick too, so the Emboss is built, or refused, as it was before; only the reason the
+/// round gave comes back ([`RingPick::Refused`]), for a refusal on the picked face to say.
 #[allow(clippy::too_many_arguments)]
 fn ring_face_under_text(
     s: &Session,
@@ -488,16 +517,16 @@ fn ring_face_under_text(
     deboss: bool,
     selected: &solidcraft_doc::ModelBody,
     picked: usize,
-) -> Result<Option<Vec3>> {
+) -> Result<RingPick> {
     let cmd = "solid.emboss";
     let body = &selected.body;
     if body.is_mesh() {
-        return Ok(None);
+        return Ok(RingPick::Keep);
     }
     let world = s.world_state()?;
     let plane = world.sketch(sketch).ok_or_else(|| bad(cmd, "the profile sketch is not displayed"))?.plane;
     if matches!(body.face_square_level(picked, plane.normal(), plane.origin), Ok(Some(_))) {
-        return Ok(None);
+        return Ok(RingPick::Keep);
     }
     let original = s.model.state();
     let ss = original.sketch(sketch).ok_or_else(|| bad(cmd, "the sketch is not evaluated"))?;
@@ -505,11 +534,24 @@ fn ring_face_under_text(
     let d = s.doc.eval(&s.doc.with_design_unit(depth, Kind::Length), Kind::Length).map_err(|e| bad(cmd, e.to_string()))?;
     let under = match flat_face_holding_profiles(body, &plane, &regions) {
         Some(found) => Some(found),
-        None => solidcraft_feature_plastic::emboss::infer_cylinder_emboss(body, &plane, &regions, if deboss { -d } else { d }).ok().flatten(),
+        None => match solidcraft_feature_plastic::emboss::infer_cylinder_emboss(body, &plane, &regions, if deboss { -d } else { d }) {
+            Ok(found) => found,
+            Err(why) => return Ok(RingPick::Refused(why.to_string())),
+        },
     };
-    let Some((face, at)) = under.filter(|(face, _)| *face != picked) else { return Ok(None) };
+    let Some((face, at)) = under.filter(|(face, _)| *face != picked) else { return Ok(RingPick::Keep) };
     let ring = solidcraft_kernel::tangent_face_chain_of_faces(body, &[picked], solidcraft_geom::TANGENT_CHAIN).unwrap_or_default();
-    Ok(ring.contains(&face).then_some(at))
+    Ok(if ring.contains(&face) { RingPick::Under(at) } else { RingPick::Keep })
+}
+
+/// What [`ring_face_under_text`] makes of an Emboss's picked face.
+enum RingPick {
+    /// The pick stays as it is.
+    Keep,
+    /// A point on the ring's face under the text, taken as if it had been picked.
+    Under(Vec3),
+    /// The pick stays, and the round the text lies on refused the text for this reason.
+    Refused(String),
 }
 
 fn infer_emboss_selection(
