@@ -15,6 +15,8 @@
 mod dome;
 pub mod lip_refusal;
 pub use lip_refusal::LipRefusal;
+/// A body another kernel made, adopted as solidcore names its own (the router hands it here).
+pub mod adopt;
 pub mod assemble;
 pub mod backend;
 pub mod bead;
@@ -30,6 +32,43 @@ mod boundary;
 mod boundary_network;
 mod bridge;
 pub mod build;
+pub mod checks;
+/// solidcore's fillets and chamfers, made by solidcore: the router's (`crates/kernel`) ask a
+/// registered kernel first.
+pub use blend::{chamfer, chamfer_carrying_face, chamfer_sides, chamfer_sides_carrying_face, fillet, fillet_each, fillet_removing, fillet_setback};
+/// solidcore's primitives, made by solidcore: the router's (`crates/kernel`) ask a registered
+/// kernel first.
+pub use build::{box_solid, cylinder, sphere, torus, wedge};
+/// solidcore's extrusions and revolutions, made by solidcore: the router's (`crates/kernel`) ask
+/// a registered kernel first.
+pub use build::{
+    extrude, extrude_tapered, extrude_tapered_between, extrude_whole_sides, revolve, revolve_joining_arcs, revolve_whole, revolve_whole_sides,
+};
+/// solidcore's sweeps and lofts, made by solidcore: the router's (`crates/kernel`) ask a
+/// registered kernel first.
+pub use build::{
+    loft, loft_end_frames, loft_regions, loft_regions_joined, loft_regions_shaped, loft_with_rails, loft_with_rails_joined, loft_with_rails_shaped,
+    sweep, sweep_whole_sides, sweep_with,
+};
+pub use helix::{loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, sweep_helix, sweep_helix_radial};
+/// solidcore's shells, thickened sheets and face moves, made by solidcore: the router's
+/// (`crates/kernel`) ask a registered kernel first.
+pub use offset_backend::transform_face;
+/// solidcore's boolean, made by solidcore: the router's (`crates/kernel`) asks a registered kernel
+/// first.
+pub use ops::boolean;
+pub use point_path::sweep_point_path_with;
+pub use polyhedron::{draft, offset_faces, shell};
+pub use prism::extrude_planar_regions;
+/// solidcore's splits and trims, made by solidcore: the router's (`crates/kernel`) ask a
+/// registered kernel first.
+pub use splitface::{
+    split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map,
+};
+pub use surface_trim::trim_keep;
+pub use surfaces::thicken;
+pub use surfaces::{loft_sheet_end_frames, loft_shown};
+pub use swept_volume::swept_volume;
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 mod continuity;
@@ -199,7 +238,6 @@ mod sweep_path;
 mod sweep_rails_tests;
 mod swept_volume;
 pub use foot_blend::foot_blend_body;
-mod tangent_edge;
 mod text;
 #[cfg(test)]
 mod thin_face_tests;
@@ -226,6 +264,7 @@ pub use blend::FitSearch;
 pub use blend::SETBACK_AT_LEAST;
 pub use blend::blend_edge_middles;
 pub use blend::blend_edges;
+pub use blend::built_fit_note;
 pub use blend::chamfer_max;
 pub use blend::chamfer_max_why;
 pub use blend::chamfer_sides_max_why;
@@ -289,9 +328,11 @@ pub use body::SurfaceKind;
 pub use body::Unshaped;
 pub use body::colour_name;
 pub use body::display_tolerance;
+pub use body::open_stretches_among;
 pub use body::placed_mesh;
+pub use body::record_curve_heap_bytes;
 pub use body::straight_direction;
-pub use body::{KernelFormMask, KernelForms};
+pub use body::{KernelFormMask, KernelForms, WeakBodyIdentity};
 pub use boundary::Boundary;
 pub use boundary::boundary_patch;
 pub use boundary_network::BoundaryCurve;
@@ -340,12 +381,16 @@ pub use continuity::pick_edges;
 pub use continuity::seam_diagnostics;
 pub use continuity_order::Construction;
 pub use continuity_order::Continuity;
+pub use continuity_order::ContinuityLevels;
+pub use continuity_order::solidcore_levels;
+pub use continuity_order::solidcore_shipped;
 pub use corner_g2::CURVATURE_SHARE;
 pub use corner_g2::DEFAULT_SETBACK_FACTOR;
 pub use curvature_comb::CombTooth;
 pub use curvature_comb::MAX_COMB_TEETH;
 pub use curvature_comb::MIN_COMB_TEETH;
 pub use curvature_comb::comb_edge_near;
+pub use curvature_comb::edge_closest_point;
 pub use curvature_comb::edge_comb;
 pub use curvature_comb::edge_distance;
 pub use curvature_comb::edge_middle;
@@ -425,6 +470,7 @@ pub use iso::iso_curves;
 pub use iso::iso_grid;
 pub use loft_blend::loft_blend;
 pub use loft_centerline::loft_along_centerline;
+pub use loft_centerline::loft_rail_runs_through_middles;
 pub use loft_shape::{
     LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,
     loft_outline_place, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point,
@@ -438,6 +484,7 @@ pub use measure::levels_along;
 pub use measure::levels_along_direction;
 pub use measure::line_meets_box;
 pub use measure::measure;
+pub use measure::measure_inertia;
 pub use measure::measure_many;
 pub use measure::measure_mass;
 pub use measure::measure_mass_many;
@@ -517,74 +564,8 @@ pub use repair::RepairRefusal;
 pub use repair::RepairReport;
 pub use repair::SewnGap;
 pub use repair::repair;
-pub use route::Which;
-pub use route::affine;
-pub use route::boolean;
-pub use route::box_solid;
-pub use route::chamfer;
-pub use route::chamfer_carrying_face;
-pub use route::chamfer_sides;
-pub use route::chamfer_sides_carrying_face;
-pub use route::curves;
-pub use route::cylinder;
-pub use route::developables;
-pub use route::draft;
-pub use route::dxf;
-pub use route::extrude;
-pub use route::extrude_planar_regions;
-pub use route::extrude_tapered;
-pub use route::extrude_tapered_between;
-pub use route::extrude_whole_sides;
-pub use route::fillet;
-pub use route::fillet_each;
-pub use route::fillet_removing;
-pub use route::fillet_setback;
-pub use route::hatch;
-pub use route::held_kernel;
-pub use route::loft;
-pub use route::loft_end_frames;
-pub use route::loft_regions;
-pub use route::loft_regions_joined;
-pub use route::loft_regions_shaped;
-pub use route::loft_sheet_end_frames;
-pub use route::loft_shown;
-pub use route::loft_to_point;
-pub use route::loft_to_point_tangent;
-pub use route::loft_to_point_with_rails;
-pub use route::loft_with_rails;
-pub use route::loft_with_rails_joined;
-pub use route::loft_with_rails_shaped;
-pub use route::nets;
-pub use route::offset_faces;
-pub use route::planar;
-pub use route::points;
-pub use route::probe;
-pub use route::profiles;
-pub use route::projection;
-pub use route::query;
-pub use route::revolve;
-pub use route::revolve_joining_arcs;
-pub use route::revolve_whole;
-pub use route::revolve_whole_sides;
-pub use route::runtime;
-pub use route::sections;
-pub use route::shell;
-pub use route::sphere;
-pub use route::step_brep_with_forms;
-pub use route::step_string;
-pub use route::sweep;
-pub use route::sweep_helix;
-pub use route::sweep_helix_radial;
-pub use route::sweep_point_path_with;
-pub use route::sweep_with;
-pub use route::swept_volume;
-pub use route::tessellate;
-pub use route::thicken;
-pub use route::threads;
-pub use route::torus;
-pub use route::transform_face;
-pub use route::wedge;
-pub use route::which;
+#[cfg(any(test, feature = "backend-loopback"))]
+pub(crate) use route::held_kernel;
 pub use sew::EdgeSpec;
 pub use sew::FaceSpec;
 pub use sew::MAX_CHAIN_POINTS;
@@ -594,7 +575,7 @@ pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
 pub use solidcore_ops::MaterialSides;
 pub use solidcore_ops::affine::direction_cosine;
-pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, OpenStretch, SideEdges, flush_edges};
+pub use solidcore_ops::edge_contacts::{Contact, ContactKind, EdgeOnFace, FlushEdges, OpenStretch, RunArc, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
 pub use solidcore_ops::measure::ParallelTurnError;
 pub use solidcore_ops::measure::angle_between_deg;
@@ -622,7 +603,6 @@ pub use solidcraft_smlib::stop::Stop;
 /// same on every machine): for work that may go nowhere, stopped rather than left to run.
 pub use solidcraft_smlib::stop::within_polls;
 
-pub use route::runtime::stop_token;
 pub use solidcraft_smlib::trace as smlib_trace;
 /// Solidcore's own profiler, written as JSON Lines (feature `solidcore-profile`): the kernel's
 /// scopes and counted work of the calls this process made.
@@ -630,13 +610,6 @@ pub use solidcraft_smlib::trace as smlib_trace;
 pub use solidcraft_smlib::write_kernel_profiles;
 
 pub use rigor::with_rigor;
-pub use route::split_body;
-pub use route::split_body_by_faces;
-pub use route::split_body_by_sheet_where_it_cuts;
-pub use route::split_faces;
-pub use route::split_faces_where_crossed;
-pub use route::split_faces_with_map;
-pub use route::trim_keep;
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
 /// (feature `solidcore-profile`).
 #[cfg(feature = "solidcore-profile")]
@@ -741,6 +714,7 @@ pub use surface_kind::same_face_record_surface;
 pub use surface_kind::same_record_surface;
 pub use surface_kind::same_surface;
 pub use surface_kind::turns_about;
+pub use surface_kind::walls_draft_to;
 pub use surface_offset::offset_surface;
 pub use surface_replace::replace_matched_face;
 pub use surface_ruled::Ruled;
@@ -763,13 +737,16 @@ pub use surfaces::copy_faces;
 pub use surfaces::extend;
 pub use surfaces::extrude_sheet;
 pub use surfaces::extrude_sheet_tapered;
+pub use surfaces::extrude_sheet_whole_curves;
 pub use surfaces::loft_section_closed;
+pub use surfaces::loft_section_spans_plane;
 pub use surfaces::loft_sheet;
 pub use surfaces::loft_sheet_planar_g1;
 pub use surfaces::loft_sheet_shaped;
 pub use surfaces::loft_sheet_space_with_rails;
 pub use surfaces::loft_sheet_space_with_rails_joined;
 pub use surfaces::loft_sheet_space_with_rails_legacy_sides;
+pub use surfaces::loft_sheet_square_ends;
 pub use surfaces::loft_sheet_with_rails;
 pub use surfaces::loft_sheet_with_rails_joined;
 pub use surfaces::loft_sheet_with_rails_legacy_sides;
@@ -781,11 +758,14 @@ pub use surfaces::remove_faces;
 pub use surfaces::reverse_faces;
 pub use surfaces::revolve_sheet;
 pub use surfaces::revolve_sheet_legacy_sides;
+pub use surfaces::revolve_sheet_whole_curves;
 pub use surfaces::stitch;
 pub use surfaces::sweep_sheet;
+pub use surfaces::sweep_sheet_point_path_whole_curves;
 pub use surfaces::sweep_sheet_point_path_with;
 pub use surfaces::sweep_sheet_points;
 pub use surfaces::sweep_sheet_points_with;
+pub use surfaces::sweep_sheet_whole_curves;
 pub use surfaces::sweep_sheet_with;
 pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
@@ -795,10 +775,12 @@ pub use sweep_path::SweepControl;
 pub use sweep_path::SweepOrientation;
 pub use sweep_path::sweep_path;
 pub use sweep_path::sweep_path_with;
+pub use tolerance_heal::CurveCuspHeal;
 pub use tolerance_heal::GapRepair;
 pub use tolerance_heal::HealFailure;
 pub use tolerance_heal::HealPreferenceForTests;
 pub use tolerance_heal::ToleranceHeal;
+pub use tolerance_heal::heal_curve_cusps;
 pub use tolerance_heal::heal_preference_for_tests;
 pub use tolerance_heal::heal_tolerance_defects;
 pub use tolerance_heal::heals_tolerance_defects;
@@ -837,6 +819,7 @@ pub use validation::validating;
 pub use validation::validating_recorded;
 pub use validity::SmlibCheck;
 pub use validity::Validity;
+pub use validity::largest_gap;
 pub use validity::smlib_dump_dir;
 pub use validity::validity;
 pub use vertex_chamfer::chamfer_vertices;
@@ -850,13 +833,14 @@ pub enum KernelError {
     CoordinateCeiling,
     #[error("the operation failed: {0}")]
     Failed(String),
-    /// A call of the solidcore wrapper that failed, with the wrapper's error kept whole: `call`
-    /// names the step (`SMLib chamfer: operation`), `error` is what the wrapper gave, and `note`
-    /// is what a caller said after it (the tangent chain a blend cannot end at, a hint), empty
-    /// where none did. The same words as [`KernelError::Failed`] of `{call}: {error}{note}`, so
-    /// a caller reads the cause from `error` and never from the words.
+    /// A call of the solidcore wrapper that failed, with the wrapper's error kept as the
+    /// interface's data ([`call_error`]: its words and the status it stands for): `call` names
+    /// the step (`SMLib chamfer: operation`), `error` is what the wrapper gave, and `note` is what
+    /// a caller said after it (the tangent chain a blend cannot end at, a hint), empty where none
+    /// did. The same words as [`KernelError::Failed`] of `{call}: {error}{note}`, so a caller
+    /// reads the cause from `error`'s status and never from the words.
     #[error("the operation failed: {}", wrapper_words(.call, .error, .note))]
-    Wrapper { call: String, error: Box<solidcraft_smlib::Error>, note: String },
+    Wrapper { call: String, error: solidcraft_kernel_api::CallError, note: String },
     /// A blend or other size too large for the geometry around it (a smaller size may work);
     /// shown like any feature that isn't supported yet.
     #[error("the operation failed: not supported yet: {0}")]
@@ -880,14 +864,20 @@ pub enum KernelError {
     Dome(#[from] DomeRefusal),
     /// An offset (`op`: a thicken, a shell, an offset) whose wall is thicker than a face curves,
     /// so the face's offset would fold: SMLib's refusal from solidcore's one construction, with the
-    /// largest wall that works on that side and a point where the fold is proved, where the
-    /// kernel names them. The same words as an invalid input.
+    /// face's least radius of curvature on that side (the kernel's largest wall; the words name it
+    /// as a bound the wall must be under, not as a wall that builds) and a point where the fold
+    /// is proved, where the kernel names them. The same words as an invalid input.
     #[error("invalid input: {}", fold_words(.op, .largest, .at))]
     WallFolds { op: String, largest: Option<f64>, at: Option<[f64; 3]> },
     /// A datum construction the inputs do not allow (parallel planes, a curve that is not a
     /// circle, ...), as solidcore-ops states it: the caller words it for the construct asked.
     #[error("invalid input: {0}")]
     Datum(solidcore_ops::datum::DatumRefusal),
+    /// An operation the route sends to another kernel (`kernel`) that it did not make (`why`:
+    /// it does not take it, failed, or an operand is not its body), refused because the run
+    /// asks for no fallback to solidcore (`SOLIDCRAFT_KERNEL_FALLBACK=refuse`, a measurement).
+    #[error("the operation failed: {op}: the kernel {kernel} {why}, and this run takes no fallback to solidcore")]
+    Refused { op: String, kernel: String, why: String },
 }
 
 /// The words of [`KernelError::WallFolds`] after "invalid input: ". A largest wall that rounds
@@ -901,15 +891,49 @@ pub(crate) fn fold_words(op: &str, largest: &Option<f64>, at: &Option<[f64; 3]>)
             "{op}: the face comes to a sharp crease or point{place}, where it curves with a radius under 0.000001 mm on that side, so the face's offset would fold there at any wall on that side (control points that coincide make such a crease); make the face smooth there by moving those control points apart"
         ),
         Some(w) => format!(
-            "{op}: the wall is thicker than the face curves{place}, so the face's offset would fold there; the largest wall that works on that side is {} mm",
-            mm(*w)
+            "{op}: the wall is thicker than the face curves{place}, so the face's offset would fold there; on that side the wall must be thinner than {} mm",
+            mm(fold_wall_bound(*w))
         ),
         None => format!("{op}: the wall is thicker than a face curves{place}, so the face's offset would fold there"),
     }
 }
 
+/// The bound a fold refusal names for a face whose least radius of curvature on the wall's side
+/// is `radius` (the kernel's largest wall): a wall must be thinner than the radius, since a wall
+/// of the radius or more folds or collapses the face's offset there (#20781). It is a bound, not
+/// a wall that builds: under it the face's offset does not fold, and the rest of the offset is
+/// still to be built. Rounded UP to a hundredth of a millimetre (to two significant figures under
+/// 0.1 mm), so that "thinner than" stays true of the radius itself: the least multiple of that
+/// step at or above `radius`. 0.668634 names 0.67, 0.25 names 0.25.
+pub(crate) fn fold_wall_bound(radius: f64) -> f64 {
+    if !(radius.is_finite() && radius > 0.0) {
+        return radius;
+    }
+    // the step in micrometres: 10 from 0.1 mm up, else a tenth of the radius's leading digit
+    let um = radius * 1000.0;
+    let step = if radius >= 0.1 { 10.0 } else { 10f64.powf(um.log10().floor() - 1.0) };
+    (um / step).ceil() * step / 1000.0
+}
+
+/// A failed call of the solidcore wrapper as the interface keeps it ([`KernelError::Wrapper`]):
+/// its words, and the status it stands for: SMLib's own ([`solidcraft_smlib::Error::Status`]), or
+/// solidcore-ops' (its `Status`, and the status a `BlendFailed` stands for) that a refusal
+/// carries; `None` where it names none.
+#[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
+pub(crate) fn call_error(error: &solidcraft_smlib::Error) -> solidcraft_kernel_api::CallError {
+    use solidcore_ops::Error as Ops;
+    use solidcraft_smlib::Error as SmError;
+    let status = match error {
+        SmError::Status(s)
+        | SmError::Refused(Ops::Status(s) | Ops::BlendFailed { status: s, .. })
+        | SmError::RefusedWithDiagnostic { refusal: Ops::Status(s) | Ops::BlendFailed { status: s, .. }, .. } => Some(*s),
+        _ => None,
+    };
+    solidcraft_kernel_api::CallError { words: error.to_string(), status }
+}
+
 /// The words of [`KernelError::Wrapper`] after "the operation failed: ".
-pub(crate) fn wrapper_words(call: &str, error: &solidcraft_smlib::Error, note: &str) -> String {
+pub(crate) fn wrapper_words(call: &str, error: &solidcraft_kernel_api::CallError, note: &str) -> String {
     format!("{call}: {error}{note}")
 }
 
@@ -922,6 +946,13 @@ const BREP_COORDINATE_CEILING: &str = "non-finite or excessive coordinate";
 pub const MAX_LOFT_RAILS: usize = 16;
 
 /// The mesher's error as the kernel's: the same words.
+/// An order the kernels do not build (`Continuity::built_by`) is invalid input.
+impl From<solidcraft_kernel_api::NotBuilt> for KernelError {
+    fn from(e: solidcraft_kernel_api::NotBuilt) -> Self {
+        KernelError::Invalid(e.0)
+    }
+}
+
 impl From<solidcore_tess::TessError> for KernelError {
     fn from(e: solidcore_tess::TessError) -> KernelError {
         match e {
@@ -966,7 +997,7 @@ impl Cause for solidcraft_smlib::CheckReport {}
 impl Cause for solidcraft_smlib::export::ExportError {}
 impl Cause for solidcore_record::brep::history::Failed {}
 impl Cause for solidcore_ops::pcurve::Error {}
-impl Cause for solidcraft_geom::brep::eval::Error {}
+impl Cause for solidcraft_kernel_services::brep::eval::Error {}
 impl<T: Cause + ?Sized> Cause for &T {
     fn panic(&self) -> Option<&str> {
         (**self).panic()
@@ -986,7 +1017,7 @@ impl KernelError {
     pub(crate) fn smlib(context: impl std::fmt::Display, e: impl Cause) -> KernelError {
         match (e.panic(), e.wrapper()) {
             (Some(m), _) => KernelError::Internal(format!("{context}: {m}")),
-            (None, Some(error)) => KernelError::Wrapper { call: context.to_string(), error: Box::new(error.clone()), note: String::new() },
+            (None, Some(error)) => KernelError::Wrapper { call: context.to_string(), error: call_error(error), note: String::new() },
             (None, None) => KernelError::Failed(format!("{context}: {e}")),
         }
     }
@@ -1014,20 +1045,11 @@ impl KernelError {
     }
 
     /// The status a failed call of the solidcore wrapper ([`KernelError::Wrapper`]) stands for,
-    /// read from its error's fields: SMLib's own ([`solidcraft_smlib::Error::Status`]), or
-    /// solidcore-ops' (its `Status`, and the status a `BlendFailed` stands for) that a refusal
-    /// carries. `None` for a wrapper error that names none, and for every other error.
-    #[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
+    /// as [`call_error`] read it from the wrapper's error. `None` for a wrapper error that names
+    /// none, and for every other error.
     pub fn wrapper_status(&self) -> Option<i32> {
-        use solidcore_ops::Error as Ops;
-        use solidcraft_smlib::Error as SmError;
         let KernelError::Wrapper { error, .. } = self else { return None };
-        match &**error {
-            SmError::Status(s)
-            | SmError::Refused(Ops::Status(s) | Ops::BlendFailed { status: s, .. })
-            | SmError::RefusedWithDiagnostic { refusal: Ops::Status(s) | Ops::BlendFailed { status: s, .. }, .. } => Some(*s),
-            _ => None,
-        }
+        error.status
     }
 
     /// The largest fitting size in mm named by a [`KernelError::TooLarge`] refusal, if any.
@@ -1186,6 +1208,74 @@ pub fn active_backend() -> &'static str {
         }
         "solidcore"
     }
+}
+
+/// Which kernels make this process's bodies, as a bug report, a crash report and the
+/// diagnostics record it (`docs/design/kernel-layer.md` §5, "Bug and crash reports record the
+/// kernel too"), the default route included: so triage knows which kernel made a body.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct KernelRoute {
+    /// The route in words: "all solidcore" on the route every build we ship runs, else which
+    /// kernel makes the bodies ("loopback", or "probe first, solidcore the rest").
+    pub route: String,
+    /// Each kernel on the route by name, with its version (the app's, for solidcore and the
+    /// kernels the router builds in; the commit the report gives names their source).
+    pub versions: std::collections::BTreeMap<String, String>,
+}
+
+impl KernelRoute {
+    /// One line of a report's text: `Kernel: all solidcore (solidcore 0.57.0)`.
+    pub fn line(&self) -> String {
+        let versions: Vec<String> = self.versions.iter().map(|(name, version)| format!("{name} {version}")).collect();
+        format!("Kernel: {} ({})", self.route, versions.join(", "))
+    }
+}
+
+/// This process's [`KernelRoute`]: the backend it runs ([`active_backend`]) and the kernel the
+/// composition root registered, if any.
+pub fn kernel_route() -> KernelRoute {
+    let built_in = env!("CARGO_PKG_VERSION").to_owned();
+    let mut versions = std::collections::BTreeMap::from([("solidcore".to_owned(), built_in.clone())]);
+    let backend = active_backend();
+    if backend != "solidcore" {
+        versions.insert(backend.to_owned(), built_in);
+    }
+    let routed = solidcraft_kernel_api::asked::route();
+    let route = match route::held_kernel::registered() {
+        Some((name, version)) => {
+            versions.insert(name.0.to_owned(), version.unwrap_or_else(|| "unknown".to_owned()));
+            // The route in words (which operations go where), its rest on this backend.
+            let words = if routed.is_all_solidcore() { format!("{} first, solidcore the rest", name.0) } else { routed.words() };
+            match words.strip_suffix("solidcore the rest") {
+                Some(head) => format!("{head}{backend} the rest"),
+                None => words,
+            }
+        }
+        None if backend == "solidcore" => "all solidcore".to_owned(),
+        // The loopback holds every body; Open CASCADE takes only the operations it supports.
+        None if backend == "loopback" => backend.to_owned(),
+        None => format!("{backend} first, solidcore the rest"),
+    };
+    KernelRoute { route, versions }
+}
+
+/// The route this process runs, as a design records it (`docs/design/kernel-layer.md` §5): each
+/// operation not on solidcore by name, `*` for the kernel asked first for the rest
+/// ([`solidcraft_kernel_api::route::Route::spelling`]). Empty on the all-solidcore route, so a
+/// design built on it records nothing; a backend the router runs itself (the loopback, Open
+/// CASCADE) is `*` then.
+pub fn route_spelling() -> std::collections::BTreeMap<String, String> {
+    let spelling = solidcraft_kernel_api::asked::route().spelling();
+    match active_backend() {
+        backend if spelling.is_empty() && backend != "solidcore" => std::collections::BTreeMap::from([("*".to_owned(), backend.to_owned())]),
+        _ => spelling,
+    }
+}
+
+/// A route a design records ([`route_spelling`]) in words, for what a report says: `all
+/// solidcore` for an empty one.
+pub fn route_spelling_words(spelling: &std::collections::BTreeMap<String, String>) -> String {
+    solidcraft_kernel_api::route::Route::from_spelling(spelling).0.words()
 }
 
 /// The backend whose persistent geometry caches can be trusted. An experimental

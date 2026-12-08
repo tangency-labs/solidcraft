@@ -18,46 +18,14 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use serde::{Deserialize, Serialize};
 use solidcore_record::brep::Brep as Record;
 use solidcraft_smlib::CheckLevel;
 
 use crate::body::Body;
 use crate::{KernelError, Result};
 
-/// When SMLib's full check of a result runs during a model evaluation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Validation {
-    /// After every sweep, boolean and blend: a step whose result fails the check fails the
-    /// feature there (how every evaluation checked before the mode existed).
-    EachStep,
-    /// Once per feature: the steps inside a feature are not checked, and each body the feature
-    /// makes or changes is checked before it is kept, so a feature that makes a body the check
-    /// refuses still fails, with the check's reason.
-    #[default]
-    EachFeature,
-    /// Never (experimental): a body the check would refuse is kept.
-    Off,
-}
-
-impl Validation {
-    pub const ALL: [Validation; 3] = [Validation::EachStep, Validation::EachFeature, Validation::Off];
-
-    /// The mode's name: `each_step`, `each_feature` or `off` (as it is saved and sent).
-    pub fn id(self) -> &'static str {
-        match self {
-            Validation::EachStep => "each_step",
-            Validation::EachFeature => "each_feature",
-            Validation::Off => "off",
-        }
-    }
-
-    /// The mode named `id` ([`Validation::id`]), `None` for anything else.
-    pub fn parse(id: &str) -> Option<Validation> {
-        Validation::ALL.into_iter().find(|v| v.id() == id)
-    }
-}
+/// When a kernel's full check of a result runs during a model evaluation: kernel-api's value.
+pub use solidcraft_kernel_api::validation::Validation;
 
 /// One feature's work under a mode, shared with the worker threads it starts.
 #[derive(Debug)]
@@ -563,7 +531,7 @@ pub fn failing_check(body: &Body) -> Result<Option<CheckFailure>> {
     }
     let copy = body.smlib()?.try_clone().map_err(|e| KernelError::smlib("SMLib copy", e))?;
     let check = copy.check_owned(solidcraft_smlib::CheckLevel::All).map_err(|e| KernelError::smlib("SMLib's check", e))?;
-    Ok(CheckFailure::of(&check))
+    Ok(check_failure_of(&check))
 }
 
 /// [`failing_check`] of only some of the body's entities (indices in its record): the faces
@@ -592,81 +560,42 @@ pub(crate) fn failing_check_local(body: &Body, faces: &[usize], edges: &[usize])
     });
     let Some((faces, edges)) = numbered else { return failing_check(body) };
     let check = brep.check_local(&faces, &edges, CheckLevel::All).map_err(|e| KernelError::smlib("SMLib's check", e))?;
-    Ok(CheckFailure::of(&check))
+    Ok(check_failure_of(&check))
 }
 
-/// What SMLib's check failed in a body: how many tests failed, and each test that failed, where
-/// the check reports it (its site: the test's number and name, and the kind of entity it failed
-/// on), with how many times. Shown in a line ([`std::fmt::Display`]): `3 failed tests: SmEdge::Test
-/// #7 Bad Edge Length: less than edge tolerance (×2); SmLoop::Test #2 Bad Loop Orient`, in the
-/// order the check first reported them. Each failure's own values stay in the check's text.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckFailure {
-    /// Failed tests, as the check counts them.
-    pub failures: usize,
-    /// The tests that failed, each once, in the order the check first reported them.
-    pub tests: Vec<FailedTest>,
-}
+/// What SMLib's check failed in a body, shown in a line: the interface's.
+pub use solidcraft_kernel_api::{CheckFailure, FailedTest};
 
-/// One test SMLib's check failed: its site in the check.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FailedTest {
-    /// The test as the check names it (`SmEdge::Test #7 Bad Edge Length: less than edge
-    /// tolerance`), without the values of each failure.
-    pub name: String,
-    /// The test's number (`7`), when the check gives one.
-    pub number: Option<u32>,
-    /// The kinds of entity it failed on (`SmVertex`), each once, when the check names them.
-    pub owners: Vec<String>,
-    /// How many times it failed.
-    pub times: usize,
-}
-
-impl CheckFailure {
-    /// The failure `check` reports, `None` when it passes.
-    pub fn of(check: &solidcraft_smlib::CheckReport) -> Option<CheckFailure> {
-        if check.is_valid() {
-            return None;
-        }
-        let mut tests: Vec<FailedTest> = Vec::new();
-        // "AssertValid skipped" says why the second half of the check did not run: not a test failed.
-        for line in check.text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("AssertValid skipped")) {
-            // The test's name ends where its values or its owner start.
-            let name =
-                [line.find(" ("), line.find(" [owner")].into_iter().flatten().min().map_or(line, |end| line.get(..end).unwrap_or(line)).trim_end();
-            let owner = line.rsplit_once("[owner ").and_then(|(_, rest)| rest.strip_suffix(']')).map(str::trim).filter(|o| !o.is_empty());
-            let i = match tests.iter().position(|t| t.name == name) {
-                Some(i) => i,
-                None => {
-                    let number = name.split_once("Test #").and_then(|(_, rest)| {
-                        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-                        digits.parse().ok()
-                    });
-                    tests.push(FailedTest { name: name.to_string(), number, owners: Vec::new(), times: 0 });
-                    tests.len() - 1
-                }
-            };
-            if let Some(t) = tests.get_mut(i) {
-                t.times += 1;
-                if let Some(owner) = owner.filter(|o| !t.owners.iter().any(|known| known == o)) {
-                    t.owners.push(owner.to_string());
-                }
+/// The failure `check` reports, `None` when it passes.
+pub fn check_failure_of(check: &solidcraft_smlib::CheckReport) -> Option<CheckFailure> {
+    if check.is_valid() {
+        return None;
+    }
+    let mut tests: Vec<FailedTest> = Vec::new();
+    // "AssertValid skipped" says why the second half of the check did not run: not a test failed.
+    for line in check.text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("AssertValid skipped")) {
+        // The test's name ends where its values or its owner start.
+        let name = [line.find(" ("), line.find(" [owner")].into_iter().flatten().min().map_or(line, |end| line.get(..end).unwrap_or(line)).trim_end();
+        let owner = line.rsplit_once("[owner ").and_then(|(_, rest)| rest.strip_suffix(']')).map(str::trim).filter(|o| !o.is_empty());
+        let i = match tests.iter().position(|t| t.name == name) {
+            Some(i) => i,
+            None => {
+                let number = name.split_once("Test #").and_then(|(_, rest)| {
+                    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                    digits.parse().ok()
+                });
+                tests.push(FailedTest { name: name.to_string(), number, owners: Vec::new(), times: 0 });
+                tests.len() - 1
+            }
+        };
+        if let Some(t) = tests.get_mut(i) {
+            t.times += 1;
+            if let Some(owner) = owner.filter(|o| !t.owners.iter().any(|known| known == o)) {
+                t.owners.push(owner.to_string());
             }
         }
-        Some(CheckFailure { failures: check.failures, tests })
     }
-}
-
-impl std::fmt::Display for CheckFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = if self.failures == 1 { "" } else { "s" };
-        write!(f, "{} failed test{s}: ", self.failures)?;
-        for (i, t) in self.tests.iter().enumerate() {
-            let sep = if i == 0 { "" } else { "; " };
-            if t.times > 1 { write!(f, "{sep}{} (×{})", t.name, t.times)? } else { write!(f, "{sep}{}", t.name)? }
-        }
-        Ok(())
-    }
+    Some(CheckFailure { failures: check.failures, tests })
 }
 
 /// [`check_kept`] of a body, ready to run on another thread ([`detach_kept`]), under the token

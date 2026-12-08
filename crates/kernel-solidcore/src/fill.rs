@@ -16,13 +16,13 @@
 
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Curve2};
-use solidcraft_geom::brep::eval::CurveEval;
-use solidcraft_geom::brep::eval::SurfaceEval;
 use solidcraft_geom::bspline::{HPoint, SplineError};
 use solidcraft_geom::fill_general::{Across, MAX_FILL_POINTS, Station};
 use solidcraft_geom::fill_iso::{IsoEdge, IsoFill, IsoSpec};
 use solidcraft_geom::fill_matched::{MatchedFill, MatchedSpec};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_services::brep::eval::CurveEval;
+use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
 use crate::body::Body;
 use crate::bridge::Continuity;
@@ -74,7 +74,7 @@ fn rechart_tensor_at_depth(
         let edge = record.edges.get(piece.edge)?;
         let edge_use = rim.iter().find(|edge_use| edge_use.edge as usize == piece.edge)?;
         let t = on_record(edge.interval[0], edge.interval[1], piece.interval, piece.forward, t);
-        crate::curves::pcurve_eval(&edge_use.pcurve, t)
+        solidcore_ops::pcurve::eval(&edge_use.pcurve, t)
     };
     let attempted = rechart::fit(source, &edges, wire, &boundary_uv, tolerance).and_then(|(fill, deviation)| {
         let sheet = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
@@ -1181,8 +1181,8 @@ pub(crate) fn face_tolerance(body: &Body) -> f64 {
 mod tests {
     use solidcore_record::brep::{self as b};
     use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
-    use solidcraft_geom::brep::{eval::CurveEval, eval::SurfaceEval};
     use solidcraft_geom::prelude::*;
+    use solidcraft_kernel_services::brep::{eval::CurveEval, eval::SurfaceEval};
 
     use crate::body::Body;
     use crate::boolean_record::tests::{Reach, checked};

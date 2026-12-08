@@ -16,9 +16,9 @@ use std::sync::OnceLock;
 
 use solidcore_record::Vec3;
 use solidcore_record::brep::Curve;
-use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
 use solidcraft_geom::mesh_distance::{MeshClosest, TriangleSet};
 use solidcraft_geom::{Aabb3, Mesh};
+use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 
 use crate::body::{Body, PointClass};
 use crate::surface_kind::{FaceSurface, surface_of};

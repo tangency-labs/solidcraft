@@ -642,7 +642,7 @@ pub(super) fn edit_solved<T>(
     };
     // A curve that took an offset spline's generated node (drawn from its end) gets its own point there.
     sk.detach_offset_points()?;
-    let offsets = !sk.offsets.is_empty() || !sk.freeform_offsets.is_empty();
+    let offsets = !sk.offsets.is_empty() || sk.has_freeform_offsets();
     let rep = match left {
         // A drag step solved it (held, with the dimensions' values applied).
         Left::Solved if !offsets => None,
@@ -968,8 +968,13 @@ fn point_is_protected(sk: &Sketch, idx: usize) -> bool {
     {
         return true;
     }
-    let offset_curves: std::collections::HashSet<&str> =
-        sk.offsets.iter().flat_map(|o| o.outputs.iter().map(String::as_str)).chain(sk.freeform_offsets.iter().map(|o| o.output.as_str())).collect();
+    let offset_curves: std::collections::HashSet<&str> = sk
+        .offsets
+        .iter()
+        .flat_map(|o| o.outputs.iter().map(String::as_str))
+        .chain(sk.freeform_offsets.iter().map(|o| o.output.as_str()))
+        .chain(sk.freeform_chain_offsets.iter().flat_map(|o| o.outputs.iter().map(String::as_str)))
+        .collect();
     if sk.curves.iter().enumerate().any(|(ci, c)| c.kind.uses(idx) && (sk.is_linked_curve(ci) || offset_curves.contains(c.id.as_str()))) {
         return true;
     }
@@ -4895,7 +4900,23 @@ fn c_fix(s: &mut Session, p: &Value) -> Result<Value> {
                         ),
                     ));
                 }
-                if let Some(pt) = sk.points.get_mut(q) {
+                // An offset output's points are placed by its source curves at every solve (#28023).
+                let offset_curve = if pt.exprs.is_none() { sk.offset_pinned_point_curve(q).map(str::to_string) } else { None };
+                if own
+                    && !has
+                    && let Some(curve) = &offset_curve
+                {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "point `{}` is placed by the offset of curve `{curve}`, so it cannot be released; use Break Offset Association to free it",
+                            pt.id
+                        ),
+                    ));
+                }
+                if offset_curve.is_none()
+                    && let Some(pt) = sk.points.get_mut(q)
+                {
                     pt.fixed = false;
                     pt.exprs = None;
                 }
@@ -6215,8 +6236,13 @@ fn find_mirrored_curve(
                 .iter()
                 .any(|c| matches!(c.kind, ConstraintKind::Symmetric { p, q, l: axis } if axis == l && ((p == x && q == y) || (p == y && q == x))))
     };
-    let offset_curves: std::collections::HashSet<&str> =
-        sk.offsets.iter().flat_map(|o| o.outputs.iter().map(String::as_str)).chain(sk.freeform_offsets.iter().map(|o| o.output.as_str())).collect();
+    let offset_curves: std::collections::HashSet<&str> = sk
+        .offsets
+        .iter()
+        .flat_map(|o| o.outputs.iter().map(String::as_str))
+        .chain(sk.freeform_offsets.iter().map(|o| o.output.as_str()))
+        .chain(sk.freeform_chain_offsets.iter().flat_map(|o| o.outputs.iter().map(String::as_str)))
+        .collect();
 
     sk.curves.iter().enumerate().position(|(mc, cu)| {
         if mc == cur_ci
@@ -6359,8 +6385,7 @@ fn detach_point(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "cannot detach a projected or linked curve; break its link first"));
         }
         super::sketch_group::refuse_members(sk, std::slice::from_ref(&curve_id), cmd)?;
-        let in_offset =
-            sk.offsets.iter().any(|o| o.outputs.iter().any(|id| id == &curve_id)) || sk.freeform_offsets.iter().any(|o| o.output == curve_id);
+        let in_offset = sk.offsets.iter().any(|o| o.outputs.iter().any(|id| id == &curve_id)) || sk.is_freeform_offset_output(&curve_id);
         if in_offset {
             return Err(bad(cmd, "break the offset association before detaching its curve"));
         }

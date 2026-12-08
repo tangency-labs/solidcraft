@@ -3043,6 +3043,10 @@ fn a_tongue_that_does_not_lie_clear_in_its_hole_is_refused() {
     // As long as the hole: its tip on the far edge, where it would stay joined.
     let error = refused(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": 66.0 - PI, "angle": 90}));
     assert!(error.contains("a flange on a hole's edge ends on the hole's edge when laid flat"), "{error}");
+    // Far too long (#9961): 150 high, its tip at 24 + π + 150, past the plate's edge (y 100) too,
+    // and its middle past the hole's far edge: refused alike, 84 + π past.
+    let error = refused(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": 150, "angle": 90, "position": "inside"}));
+    assert!(error.contains(&format!("a flange on a hole's edge runs {:.3} mm past the hole's edge when laid flat", 84.0 + PI)), "{error}");
     // A hem, x 82 … 118: from the edge (y 30) π·1.5 of bend and length − 2.5 of leg, inside the
     // hole at 10 and 12.212 past its far edge at 70.
     for (length, fits) in [(10.0, true), (70.0, false)] {
@@ -3762,6 +3766,74 @@ fn bend_notes(s: &mut Session) -> Vec<String> {
         .filter(|entity| matches!(entity.geometry(), DxfShape::Text { .. }) && file.layer(entity.layer()).unwrap().name() == "BEND_NOTES")
         .map(|entity| entity.source_text().unwrap().raw_group1().unwrap().trim().to_string())
         .collect()
+}
+
+#[test]
+fn a_bend_folds_its_note_onto_the_middle_of_the_bend() {
+    // A 90° flange on the base's 100 mm edge along y = 0: its one bend runs from x = 0 to 100, so
+    // the middle of its line is at x = 50, and it lies on the sheet round the bend, the inside
+    // radius (1 mm) or the outside one (1 + 2 mm thick) from the bend's axis. Its note is the
+    // DXF's text.
+    let s = shop_bend(90.0, None);
+    let bends = s.model.state().surface_sheets[0].folded_bends().expect("the sheet folds");
+    assert_eq!(bends.len(), 1, "{bends:?}");
+    let b = &bends[0];
+    assert_eq!(b.info.note(solidcraft_doc::sheet::AngleDisplay::Bend, 1.0, 3), "B1 UP 90° R1");
+    let (on, way) = b.axis;
+    let from_axis = (b.at - on).cross(way).len();
+    assert!((from_axis - 1.0).abs() < 1e-6 || (from_axis - 3.0).abs() < 1e-6, "{from_axis} from the axis: {b:?}");
+    assert!((b.at.x - 50.0).abs() < 1e-6 && way.x.abs() > 1.0 - 1e-9, "{b:?}");
+}
+
+#[test]
+fn bend_notes_are_added_once_per_bend_and_read_their_text_from_the_bend() {
+    // The one bend of `shop_bend` gets one note in one undo step; asking again adds none. Its text
+    // is the bend's (the DXF's), its anchor the middle of the bend (x = 50) on the inner face,
+    // 1 mm (the bend radius) from the axis, which runs along x.
+    let mut s = shop_bend(90.0, None);
+    let added = run(&mut s, "sheet.bend_notes.add", json!({}));
+    let id = added["notes"][0].as_u64().expect("a note");
+    assert_eq!(added["notes"].as_array().map(Vec::len), Some(1), "{added}");
+    assert_eq!(run(&mut s, "sheet.bend_notes.add", json!({}))["notes"], json!([]));
+    let list = run(&mut s, "bend_note.list", json!({}));
+    let note = &list["notes"][0];
+    assert_eq!((note["status"].as_str(), note["text"].as_str()), (Some("ok"), Some("B1 UP 90° R1")), "{list}");
+    let a: Vec<f64> = note["anchor"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
+    let b = &s.model.state().surface_sheets[0].folded_bends().expect("the sheet folds")[0];
+    let (on, way) = b.axis;
+    let anchor = cad_values::Vec3::new(a[0], a[1], a[2]);
+    assert!(((anchor - on).cross(way).len() - 1.0).abs() < 1e-6 && (anchor.x - 50.0).abs() < 1e-6, "{note}");
+    // Undo takes the one step back.
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.bend_notes.is_empty());
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.bend_notes.iter().map(|n| n.id).collect::<Vec<_>>(), [id]);
+    // The rule reading included angles reads the note so: a 58° bend is 122°.
+    let mut included = shop_bend(58.0, Some("included"));
+    run(&mut included, "sheet.bend_notes.add", json!({}));
+    assert_eq!(run(&mut included, "bend_note.list", json!({}))["notes"][0]["text"], "B1 UP 122° R1");
+}
+
+#[test]
+fn a_bend_note_moves_and_is_deleted_alone_and_is_kept_lost_when_its_bend_goes() {
+    let mut s = shop_bend(90.0, None);
+    let id = run(&mut s, "sheet.bend_notes.add", json!({}))["notes"][0].as_u64().expect("a note");
+    assert_eq!(run(&mut s, "bend_note.place", json!({"id": id, "at": [0, 0, 12]}))["at"], json!([0.0, 0.0, 12.0]));
+    assert_eq!(s.doc.bend_notes[0].at, Some(cad_values::Vec3::new(0.0, 0.0, 12.0)));
+    assert!(s.execute("bend_note.place", &json!({"id": id, "at": [0, 1e300, 0]})).is_err(), "an offset out of range is refused");
+    assert!(run(&mut s, "bend_note.place", json!({"id": id, "reset": true})).get("at").is_none());
+    // With the flange gone the note stays, not shown, and says why.
+    run(&mut s, "timeline.suppress", json!({"feature": "EdgeFlange1", "suppressed": true}));
+    let list = run(&mut s, "bend_note.list", json!({}));
+    let note = &list["notes"][0];
+    assert!(note["status"] != "ok" && note.get("text").is_none() && note["id"] == id, "{list}");
+    run(&mut s, "timeline.suppress", json!({"feature": "EdgeFlange1", "suppressed": false}));
+    assert_eq!(run(&mut s, "bend_note.list", json!({}))["notes"][0]["status"], "ok");
+    // Deleting the note leaves the bend as it was.
+    let volume_before = volume(&mut s);
+    assert_eq!(run(&mut s, "bend_note.delete", json!({"id": id}))["deleted"], id);
+    assert!(s.doc.bend_notes.is_empty() && (volume(&mut s) - volume_before).abs() < 1e-9);
+    assert!(s.execute("bend_note.delete", &json!({"id": id})).is_err());
 }
 
 #[test]
