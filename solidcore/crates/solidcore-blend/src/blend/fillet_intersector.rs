@@ -4703,10 +4703,12 @@ mod tests {
     }
 
     /// A skin that stays off its balls whatever the stations (the mock builds the same flat
-    /// chord every round) is refused with the numbers once a round leaves its worst distance
-    /// where it was (#27335): after round 1, not after `SKIN_ROUNDS` rounds of stations.
+    /// chord every round) reaches the cap and is refused with the numbers. Its worst
+    /// distance is the same every round, but finite: the check goes on to the cap, as a
+    /// variable round whose worst distance stalls for a round and then drops is kept
+    /// (#27335).
     #[test]
-    fn a_skin_a_round_does_not_bring_closer_is_refused_with_its_numbers() {
+    fn a_skin_still_off_its_balls_at_the_cap_is_refused_with_its_numbers() {
         let e = flush_with(SkinMock::new(1.0, 0.0, Some(chord_skin(1.0, 0.0)))).unwrap_err();
         let tol = {
             let k = &Kernel::default();
@@ -4728,12 +4730,34 @@ mod tests {
                     (reached - (1.0 - core::f64::consts::FRAC_1_SQRT_2)).abs() < 1e-9,
                     "{reached}"
                 );
-                assert_eq!(rounds, 1, "{e}");
+                assert_eq!(rounds, SKIN_ROUNDS, "{e}");
                 assert!(stations > 3, "{e}");
             }
             other => panic!("{other:?}"),
         }
         assert_eq!(e.kind(), crate::error::ErrorKind::NotWithinTolerance);
+    }
+
+    /// A skin whose spans' sections stay off it (the mock's chord runs 5 past the balls, as
+    /// in `a_section_off_its_skin_splits_the_span_at_its_knot`) measures no span in round 0
+    /// nor in round 1: its worst distance is infinite twice, so it is refused after round 1
+    /// with the numbers, not after `SKIN_ROUNDS` rounds of stations (#27335).
+    #[test]
+    fn a_skin_whose_sections_stay_off_it_is_refused_after_round_1() {
+        let e = flush_with(SkinMock::new(1.0, 0.0, Some(chord_skin(1.0, 5.0)))).unwrap_err();
+        match e.blend_failure() {
+            Some(&BlendFailure::SkinPastStationCap {
+                asked,
+                reached,
+                rounds,
+                ..
+            }) => {
+                assert_eq!(asked, mock_tol());
+                assert!(reached.is_infinite(), "{reached}");
+                assert_eq!(rounds, 1, "{e}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     /// The tolerance of the mock's intersector.
@@ -4824,7 +4848,7 @@ mod tests {
     /// middle section depends only on its two stations, which stay, so it is kept with them.
     /// The mock's tube of radius 1 is off its balls (radius `1 + 2 tol t`) by `2 tol t`: the
     /// spans near `t = 0` are kept every round and those past the middle split every round,
-    /// until a round leaves the worst distance where it was (#27335). Each solve starts from its span's stations' middle (the mock records it):
+    /// to the cap. Each solve starts from its span's stations' middle (the mock records it):
     /// a span the check or the equaliser splits is gone, so a start seen twice is a kept
     /// span solved again.
     #[test]
@@ -4835,8 +4859,7 @@ mod tests {
         let e = flush_over_with(&mut mock, &[0.0, 0.25, 0.5, 0.75, 1.0]).unwrap_err();
         match e.blend_failure() {
             Some(&BlendFailure::SkinPastStationCap { rounds, .. }) => {
-                // (round 0's kept spans are measured again in round 1)
-                assert!(rounds >= 1, "{e}");
+                assert!(rounds >= 2, "{e}");
             }
             other => panic!("{other:?}"),
         }
