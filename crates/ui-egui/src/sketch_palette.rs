@@ -536,7 +536,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             done.clicked()
         });
         if done {
-            crate::tools::finish(app);
+            crate::brush_3d::done(app);
         }
         return;
     }
