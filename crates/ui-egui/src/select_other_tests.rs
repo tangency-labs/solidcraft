@@ -379,7 +379,7 @@ fn origin_planes_are_listed_by_the_names_the_preferences_give_them() {
     let row = rows.iter().position(|r| r == "Top Plane").unwrap_or_else(|| panic!("{rows:?}"));
     assert!(!rows.iter().any(|r| r == "XY Plane"), "{rows:?}");
     h.step(&json!({"click": {"handle": format!("select_other:{row}")}})).unwrap();
-    assert_eq!(h.app.session.selection, vec![Sel::Plane { name: "XY".into() }]);
+    assert_eq!(h.app.session.selection, vec![Sel::Plane { name: "XY".into(), feature: None }]);
 }
 
 #[test]

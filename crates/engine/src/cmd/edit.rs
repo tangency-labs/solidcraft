@@ -796,7 +796,7 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     doc.rename_feature_keys(&old, name);
     // The hidden list follows in `Session::refresh_from` (undo and redo too).
     for sel in &mut s.selection {
-        if let Sel::Plane { name: n } = sel
+        if let Sel::Plane { name: n, .. } = sel
             && *n == old
         {
             *n = name.to_string();

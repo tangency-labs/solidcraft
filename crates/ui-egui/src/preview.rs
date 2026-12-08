@@ -3446,7 +3446,7 @@ mod tests {
         let pick = |h: &mut Harness, plane: &str| {
             let d = h.app.dialog.as_mut().unwrap();
             d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
-            d.inputs[1].items = vec![Sel::Plane { name: plane.into() }];
+            d.inputs[1].items = vec![Sel::Plane { name: plane.into(), feature: None }];
         };
         // The operation once the preview of the current picks is in and has set it.
         let operation = |h: &mut Harness| {
@@ -3490,7 +3490,7 @@ mod tests {
         let ok_now = |h: &mut Harness, plane: &str| {
             let mut d = h.app.dialog.take().unwrap();
             d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
-            d.inputs[1].items = vec![Sel::Plane { name: plane.into() }];
+            d.inputs[1].items = vec![Sel::Plane { name: plane.into(), feature: None }];
             decide_mirror_operation(&mut h.app, &mut d);
             h.app.dialog = Some(d);
         };
@@ -3500,7 +3500,7 @@ mod tests {
         assert_eq!(combine(&h), Some(false), "apart: New Body");
         // About the face again, New Body picked by hand before any preview: OK keeps it.
         let mut d = h.app.dialog.take().unwrap();
-        d.inputs[1].items = vec![Sel::Plane { name: "Face".into() }];
+        d.inputs[1].items = vec![Sel::Plane { name: "Face".into(), feature: None }];
         d.extra.insert("combine".into(), json!(false));
         mirror_operation_picked(&mut h.app, &d);
         decide_mirror_operation(&mut h.app, &mut d);

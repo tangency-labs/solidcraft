@@ -659,7 +659,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             // next, so that id would name one of the active sketch's own curves.
             let entity = active_entity(app, &hits).map(|(id, _)| id).or_else(|| {
                 hits.iter().find_map(|h| match h {
-                    Hit::Axis { name } => axis_pick(app, &tool, name),
+                    Hit::Axis { name, .. } => axis_pick(app, &tool, name),
                     _ => None,
                 })
             });
@@ -764,7 +764,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                         Hit::SketchCurve { sketch, id, straight, .. } if Some(*sketch) == app.session.active_sketch => {
                             Some((id.clone(), true, *straight))
                         }
-                        Hit::Axis { name } => sketch_axis_of(app, name).map(|a| (a.to_string(), true, true)),
+                        Hit::Axis { name, .. } => sketch_axis_of(app, name).map(|a| (a.to_string(), true, true)),
                         _ => None,
                     })
                 })
@@ -779,7 +779,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                         // waits for the entity measured to it (a line's distance to the axis).
                         // Only while the dimension takes another pick: once it has two, a click
                         // on an axis places the dimension as a click on empty space does.
-                        Hit::Axis { name } if matches!(name.as_str(), "X" | "Y" | "Z") && tool.picks.len() < 2 => {
+                        Hit::Axis { name, .. } if matches!(name.as_str(), "X" | "Y" | "Z") && tool.picks.len() < 2 => {
                             Some((json!({"axis": name}).to_string(), false, false))
                         }
                         _ => None,
@@ -1236,8 +1236,8 @@ pub(crate) fn seed_constraint_preselection(app: &SolveApp, tool: &mut Tool) -> b
             }
             Vertex { body, point } if takes_external_points => Some(json!({"vertex": [point.x, point.y, point.z], "body": body}).to_string()),
             ExternalSketchPoint { sketch, id } if takes_external_points => Some(json!({"sketch": sketch, "point": id}).to_string()),
-            Axis { name } if tool.cmd == "sketch.constraint.symmetry" => own_axis(app, name).map(str::to_string),
-            Axis { name } => axis_pick(app, tool, name),
+            Axis { name, .. } if tool.cmd == "sketch.constraint.symmetry" => own_axis(app, name).map(str::to_string),
+            Axis { name, .. } => axis_pick(app, tool, name),
             _ => None,
         }) else {
             return false;
@@ -1264,7 +1264,7 @@ pub(crate) fn seed_dimension_preselection(app: &SolveApp, tool: &mut Tool) -> bo
         let Some(id) = (match sel {
             SketchCurve { id, sketch: s } if s.is_none_or(|sid| Some(sid) == active) => Some(id.clone()),
             SketchPoint { id } => Some(id.clone()),
-            Axis { name } => sketch_axis_of(app, name).map(str::to_string),
+            Axis { name, .. } => sketch_axis_of(app, name).map(str::to_string),
             _ => None,
         }) else {
             return false;
@@ -1297,9 +1297,9 @@ pub(crate) fn projection_preselection(selection: &[solidcraft_engine::Sel]) -> O
                 Sel::Vertex { body, point } => json!({"body":body,"vertex":[point.x,point.y,point.z]}),
                 Sel::Edge { body, point, .. } => json!({"body":body,"edge":[point.x,point.y,point.z]}),
                 Sel::Face { body, point, .. } => json!({"body":body,"face":[point.x,point.y,point.z]}),
-                Sel::Axis { name } => json!({"axis":name}),
-                Sel::Plane { name } => json!({"plane":name}),
-                Sel::ConstructionPoint { name } => json!({"point":name}),
+                Sel::Axis { name, feature } => json!({"axis":Sel::pick_key(name, *feature)}),
+                Sel::Plane { name, feature } => json!({"plane":Sel::pick_key(name, *feature)}),
+                Sel::ConstructionPoint { name, feature } => json!({"point":Sel::pick_key(name, *feature)}),
                 _ => return None,
             })
         })

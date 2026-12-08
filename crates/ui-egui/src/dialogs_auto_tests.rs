@@ -63,11 +63,11 @@ fn the_method_asked_for_holds_the_window_when_more_is_picked() {
     let mut d = h.app.dialog.take().unwrap();
     set_method(&h.app, &mut d, "construct.plane.at_angle");
     if let Some(a) = &mut d.auto {
-        a.toggle(Sel::Plane { name: "XY".into() });
+        a.toggle(Sel::Plane { name: "XY".into(), feature: None });
     }
     sync(&h.app, &mut d);
     assert_eq!(d.command(), Some("construct.plane.at_angle"));
-    assert_eq!(d.inputs[0].items, vec![Sel::Plane { name: "XY".into() }], "the plane is its base");
+    assert_eq!(d.inputs[0].items, vec![Sel::Plane { name: "XY".into(), feature: None }], "the plane is its base");
     assert_eq!(d.inputs[1].items, vec![hinge], "the line is still its axis");
 }
 
@@ -78,7 +78,7 @@ fn a_pick_the_asked_method_can_hold_fills_its_row_though_an_older_one_cannot() {
     let (mut h, _) = plane_window_on_one_line();
     let mut d = h.app.dialog.take().unwrap();
     set_method(&h.app, &mut d, "construct.plane.offset");
-    let xy = Sel::Plane { name: "XY".into() };
+    let xy = Sel::Plane { name: "XY".into(), feature: None };
     if let Some(a) = &mut d.auto {
         a.toggle(xy.clone());
     }
