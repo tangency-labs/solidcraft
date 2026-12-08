@@ -845,12 +845,27 @@ fn joined_ball_on_side_edge(
     let Some(curve) = edge::curve(target, side_edge)? else {
         return Ok(None);
     };
-    let ivl = edge::interval(target, side_edge)?;
+    foot_within(k, curve, &edge::interval(target, side_edge)?, contact, tol)
+}
+
+/// Not upstream: the parameter of `p`'s foot on `curve` over `ivl`, where the foot lies within
+/// `tol` of `p` ([`joined_ball_on_side_edge`]'s test that the shared ball touches the side
+/// edge). `None` where the foot is farther, or the solve finds no single foot.
+///
+/// # Errors
+/// Those of the point solve and the evaluation.
+fn foot_within(
+    k: &Kernel,
+    curve: &Curve,
+    ivl: &Extent1d,
+    p: Point3,
+    tol: f64,
+) -> Result<Option<f64>> {
     let sols = curve.global_point_solve(
         k,
-        &ivl,
+        ivl,
         SolverOperation::Minimize,
-        contact,
+        p,
         tol,
         SolutionRequested::Single,
         &GlobalPointSolveOptions::<ObjectHandle>::default(),
@@ -859,7 +874,14 @@ fn joined_ball_on_side_edge(
         return Ok(None);
     };
     let t = sol.start.param(0)?;
-    Ok((curve.evaluate_point(k, t)?.distance(contact) <= tol).then_some(t))
+    Ok((curve.evaluate_point(k, t)?.distance(p) <= tol).then_some(t))
+}
+
+/// Not upstream: the tolerance [`joined_rollover_end`] accepts a Join's shared ball at, the one
+/// the ordinary search accepts its rail end at (`FilletSolver::rail_edgeuse_intersect`): the
+/// solver's approximation tolerance and the side edge's.
+fn joined_end_tolerance(approx_tol_3d: f64, side_edge_tol: f64) -> f64 {
+    approx_tol_3d + side_edge_tol
 }
 
 /// Not upstream: the end at vertex `v` of rail `rail_index` of `g`, a piece of a rollover
@@ -902,7 +924,7 @@ fn joined_rollover_end(
     let Some(side_edge) = eu1::edge(target, side_eu)? else {
         return Ok(None);
     };
-    let tol = fs.approx_tol_3d + edge::tolerance(target, side_edge)?;
+    let tol = joined_end_tolerance(fs.approx_tol_3d, edge::tolerance(target, side_edge)?);
     let Some(seeded) = seed_from_joined_ball(fb, k, solvers, v, g, other, tsect, tol)? else {
         return Ok(None);
     };
@@ -6059,6 +6081,45 @@ mod tests {
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::nurbs::b_spline_curve::BSplineCurve;
     use crate::surface::cone::Cone;
+
+    /// A Join's shared ball is taken as a rollover piece's end only where its contact lies on
+    /// the side edge within the ordinary end search's tolerance (the solver's approximation
+    /// tolerance and the side edge's, 4e-5 + 1e-5 here): a contact half that far off is taken,
+    /// at the foot's parameter; one 1.5 times that far off is not, though the tolerance this
+    /// replaced (ten times the larger of the solver's and the body's, 4e-4) took it. The side
+    /// edge is the wall's upright seam of the rim tests, x = -18, y = 40, z in [0, 20].
+    #[test]
+    fn a_shared_ball_off_its_side_edge_past_the_ordinary_tolerance_is_not_an_end() {
+        let k = Kernel::default();
+        let seam = Curve::from(
+            BSplineCurve::create_line_segment(
+                3,
+                Point3::new(-18.0, 40.0, 0.0),
+                Point3::new(-18.0, 40.0, 20.0),
+            )
+            .unwrap(),
+        );
+        let ivl = seam.natural_interval();
+        let (approx, side, body) = (4e-5, 1e-5, 1e-5);
+        let tol = joined_end_tolerance(approx, side);
+        assert_eq!(tol, approx + side);
+        let z = 10.0 + 60.0_f64.sqrt(); // the rim's ball's contact on the wall
+        let foot = Point3::new(-18.0, 40.0, z);
+        let off = |d: f64| Point3::new(-18.0, 40.0 - d, z);
+        let near = foot_within(&k, &seam, &ivl, off(0.5 * tol), tol)
+            .unwrap()
+            .expect("a contact within the tolerance is the end");
+        assert!(seam.evaluate_point(&k, near).unwrap().distance(foot) < 1e-12);
+        assert_eq!(
+            foot_within(&k, &seam, &ivl, off(1.5 * tol), tol).unwrap(),
+            None
+        );
+        // the replaced tolerance took it
+        let widened = 10.0 * f64::max(approx, body);
+        assert!(foot_within(&k, &seam, &ivl, off(1.5 * tol), widened)
+            .unwrap()
+            .is_some());
+    }
 
     /// Two straight rails in the plane z = 0 beside a vertex at the origin. Rail 0's edge
     /// leaves along -x and its rail is the line y = d0. Rail 1's edge leaves along
