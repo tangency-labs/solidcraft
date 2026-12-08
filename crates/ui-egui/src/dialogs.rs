@@ -5344,7 +5344,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
             }
         };
         let count = gone + faces.map_or_else(|| listing.as_ref().map_or(0, |rows| rows.len()), <[Sel]>::len);
-        let turn_at = |index: usize| item_at(index).and_then(|item| crate::dialogs_frame::row_turn(&d.kind, i, item));
+        let turn_at = |index: usize| item_at(index).and_then(|item| crate::dialogs_frame::row_turn(s, &d.kind, i, item));
         let mut outcome = solidcraft_panel_layout::form::PickOutcome::default();
         let pick = solidcraft_panel_layout::form::GeometryPick {
             label: inp.label,
@@ -5479,7 +5479,7 @@ impl PickSlots {
             let labels: Vec<String> = listing.as_ref().map_or_else(Vec::new, |l| {
                 (0..rows).map(|row| l.label(row, &inp.items, |item: &Sel| selection_label(s, names, d, inp, item))).collect()
             });
-            let turns: Vec<Option<f64>> = listed.iter().map(|item| crate::dialogs_frame::row_turn(&d.kind, i, item)).collect();
+            let turns: Vec<Option<f64>> = listed.iter().map(|item| crate::dialogs_frame::row_turn(s, &d.kind, i, item)).collect();
             slots.push(PickSlot {
                 at: (i, inp.label),
                 id: format!("pick_{}", inp.label),
@@ -11061,7 +11061,7 @@ pub(crate) fn curves_sketch(app: &SolveApp, ids: &[String], not: Option<u64>) ->
     curves_sketch_in(&app.session, ids, not)
 }
 
-fn curves_sketch_in(s: &Session, ids: &[String], not: Option<u64>) -> Option<u64> {
+pub(crate) fn curves_sketch_in(s: &Session, ids: &[String], not: Option<u64>) -> Option<u64> {
     let st = crate::open_meshing::session_world(s);
     let has =
         |sid: u64| st.sketch(sid).is_some_and(|ss| ids.iter().all(|id| ss.sketch.curve_index(id).is_some() || ss.sketch.wire_index(id).is_some()));

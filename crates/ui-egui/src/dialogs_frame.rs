@@ -1067,15 +1067,22 @@ pub(crate) fn folds_own_rows(kind: &Kind, input: usize) -> Option<bool> {
     }
 }
 
-/// The own turn (degrees) the Path list's row for `item` shows: each line of a Frame Member that is not one
-/// continuous member has one (0 until turned). None for any other row.
-pub(crate) fn row_turn(kind: &Kind, input: usize, item: &Sel) -> Option<f64> {
-    match (kind, item) {
-        (Kind::Frame(m), Sel::SketchCurve { id, .. } | Sel::ExternalSketchCurve { id, .. }) if input == 0 && !m.continuous => {
-            Some(m.turns.get(id).copied().unwrap_or(0.0))
-        }
+/// The own turn (degrees) the Path list's row for `item` shows: each straight line of a Frame Member that is not one
+/// continuous member has one (0 until turned). None for any other row: an arc's, as `frame.member` turns only straight
+/// members.
+pub(crate) fn row_turn(s: &Session, kind: &Kind, input: usize, item: &Sel) -> Option<f64> {
+    let curve = match item {
+        Sel::SketchCurve { id, sketch } => Some((id, *sketch)),
+        Sel::ExternalSketchCurve { id, sketch } => Some((id, Some(*sketch))),
         _ => None,
+    };
+    let (Kind::Frame(m), Some((id, sketch))) = (kind, curve) else { return None };
+    if input != 0 || m.continuous {
+        return None;
     }
+    let sketch = sketch.or_else(|| crate::dialogs::curves_sketch_in(s, std::slice::from_ref(id), None));
+    let straight = sketch.and_then(|k| s.doc.sketch(k).ok()).is_some_and(|sk| frame::is_straight_curve(sk, id));
+    straight.then(|| m.turns.get(id).copied().unwrap_or(0.0))
 }
 
 /// Set the own turn of the line `item` of the Path list to `degrees` (0, or a whole turn: none).
@@ -1084,7 +1091,9 @@ pub(crate) fn set_row_turn(kind: &mut Kind, input: usize, item: &Sel, degrees: f
     if input != 0 || !degrees.is_finite() {
         return;
     }
-    if degrees.rem_euclid(360.0) == 0.0 {
+    // Within one turn, as the command takes it: 400 typed is 40.
+    let degrees = degrees.rem_euclid(360.0);
+    if degrees == 0.0 || degrees >= 360.0 {
         m.turns.remove(id);
     } else {
         m.turns.insert(id.clone(), degrees);
@@ -1809,9 +1818,11 @@ fn flat_commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<St
     {
         p["up"] = json!(up);
     }
-    // Each picked line's own turn; a line no longer in the path sends none.
+    // Each picked line's and kept pair's own turn (a pair's from the feature or a script: its row shows none); a member
+    // no longer in the path sends none.
+    let member = |k: &String| lines.contains(k) || pair_ends.iter().any(|(id, _)| id == k);
     let turns: Map<String, Value> =
-        lines.iter().filter_map(|l| m.turns.get(l).filter(|d| d.rem_euclid(360.0) != 0.0).map(|d| (l.clone(), json!(d)))).collect();
+        m.turns.iter().filter(|(k, d)| member(k) && d.rem_euclid(360.0) != 0.0).map(|(k, d)| (k.clone(), json!(d))).collect();
     if !turns.is_empty() {
         p["turns"] = Value::Object(turns);
     }

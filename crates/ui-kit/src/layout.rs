@@ -1011,7 +1011,8 @@ pub fn list_row_inked(ui: &mut Ui, key: &str, text: &str, ink: egui::Color32) ->
 
 /// [`list_row_inked`] for an item with its own turn about itself, `turn` degrees: before the remove action, an
 /// angle box (in `accent` when the turn is not 0) and a button that turns it another 90°. Returns the remove action's
-/// Response and the turn when the box or the button changed it.
+/// Response and the turn when the box or the button changed it. Every row's box is named Turn, so its angle target is
+/// shared; scripts reach a row's box by `dialog:list:{key}:turn_box` and its button by `dialog:list:{key}:turn`.
 /// Tokens: `control_height, space_4, space_8, font_label, accent; icon-button tokens`.
 pub fn list_row_turned(ui: &mut Ui, key: &str, text: &str, ink: egui::Color32, turn: f64) -> (Response, Option<f64>) {
     let t = Tokens::get();
@@ -1034,7 +1035,7 @@ pub fn list_row_turned(ui: &mut Ui, key: &str, text: &str, ink: egui::Color32, t
             named_control(&mut boxed, "Turn", |ui| super::angle_field(ui, &mut value)).changed()
         })
         .inner;
-    let more = ui.push_id((key, "turn_more"), |ui| super::icon_button_at(ui, spin, "spin", "Turn another 90°")).inner;
+    let more = ui.push_id((key, "turn_more"), |ui| quarter_turn_button_at(ui, spin, "Turn another 90°")).inner;
     let response = ui.push_id(key, |ui| super::icon_button_at(ui, remove, "close", "Remove")).inner;
     solidcraft_ui_registry::publish_rect(&format!("dialog:list:{key}"), rect);
     solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:remove"), remove.center());
@@ -1042,6 +1043,30 @@ pub fn list_row_turned(ui: &mut Ui, key: &str, text: &str, ink: egui::Color32, t
     solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:turn_box"), field.center());
     let turned = if more.clicked() { Some((value + 90.0).rem_euclid(360.0)) } else { (typed && value.is_finite()).then_some(value) };
     (response.union(row), turned)
+}
+
+/// A button showing a clockwise quarter-turn arrow (↻), painted: no icon master stands for turning an item a quarter
+/// turn (the `spin` master is View's Continuous Orbit). Tokens: `hover, control_radius, form_icon_inset, form_ink,
+/// form_dim`.
+fn quarter_turn_button_at(ui: &mut Ui, rect: egui::Rect, label: &str) -> Response {
+    let t = Tokens::get();
+    let response = ui.interact(rect, ui.scope_id().with("quarter_turn"), egui::Sense::click());
+    if response.hovered() {
+        ui.painter().rect_filled(rect, t.control_radius, t.hover);
+    }
+    let ink = if response.hovered() || response.has_focus() { t.form_ink } else { t.form_dim };
+    let glyph = rect.shrink(t.form_icon_inset);
+    let (c, r) = (glyph.center(), glyph.width().min(glyph.height()) * 0.36);
+    // Clockwise on screen (y down) from upper right round to upper left, the arrow's head at its end.
+    let (from, to) = (-50f32.to_radians(), 245f32.to_radians());
+    let at = |a: f32| c + egui::vec2(a.cos(), a.sin()) * r;
+    let points: Vec<egui::Pos2> = (0..=24).map(|k| at(from + (to - from) * k as f32 / 24.0)).collect();
+    ui.painter().add(egui::Shape::line(points, egui::Stroke::new((r * 0.2).max(1.2), ink)));
+    let (end, along, out) = (at(to), egui::vec2(-to.sin(), to.cos()), egui::vec2(to.cos(), to.sin()));
+    let head = r * 0.45;
+    ui.painter().add(egui::Shape::convex_polygon(vec![end + along * head, end + out * head * 0.6, end - out * head * 0.6], ink, egui::Stroke::NONE));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), solidcraft_ui_text::tr_label(label)));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(solidcraft_ui_text::tr_label(label))
 }
 
 /// Full-width rule; Tokens: dialog_rule. Use between groups without extra padding.
