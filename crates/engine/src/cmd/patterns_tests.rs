@@ -6343,6 +6343,17 @@ fn a_pattern_keeps_the_copies_a_later_feature_names() {
     run(&mut s, "body.rename", json!({"body": "A", "name": "X"}));
     run(&mut s, "timeline.rollback", json!({"position": "end"}));
     assert_eq!(body_names(&s), ["X", "A (2)", "A (3)"]);
+
+    // The same with a quote and a backslash in the source's name, which JSON writes escaped.
+    let (a, copy) = (r#"A"\B"#, |n: u32| format!(r#"A"\B ({n})"#));
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": a}));
+    run(&mut s, "solid.pattern.circular", json!({"bodies": [a], "axis": "Z", "count": 3}));
+    run(&mut s, "solid.move", json!({"bodies": [copy(2)], "translate": [0, 0, 5]}));
+    run(&mut s, "timeline.rollback", json!({"position": 1}));
+    run(&mut s, "body.rename", json!({"body": a, "name": "X"}));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    assert_eq!(body_names(&s), ["X".to_string(), copy(2), copy(3)]);
 }
 
 #[test]

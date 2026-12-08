@@ -2440,7 +2440,8 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str) ->
                 taken.extend(bodies.iter().map(|b| b.0.clone()));
             }
         }
-        let quoted = format!("\"{derived}");
+        // As the feature's JSON writes the name: a quote or a backslash in it is escaped there.
+        let quoted = serde_json::to_string(&derived).map(|json| json.trim_end_matches('"').to_string()).unwrap_or_else(|_| format!("\"{derived}"));
         copies_named_elsewhere = s.doc.features.iter().any(|f| {
             !matches!(&f.kind, FeatureKind::Pattern { bodies, .. } if !bodies.is_empty() && bodies.iter().all(|b| b.0 == old))
                 && (f.participants.iter().any(|b| b.starts_with(&derived)) || serde_json::to_string(&f.kind).is_ok_and(|json| json.contains(&quoted)))
