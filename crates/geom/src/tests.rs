@@ -1504,7 +1504,6 @@ mod close_pairs {
 }
 
 mod blend {
-    use solidcraft_math::det;
     use solidcraft_math::det::DetMath;
     use super::*;
 

@@ -4,6 +4,8 @@
 
 use solidcraft_math::det::DetMath;
 
+// solidcore's own test support, read as it is: its expected volumes, not a design's geometry.
+#[allow(clippy::disallowed_methods)]
 #[path = "../../../solidcore/crates/solidcore/tests/support/annular_samples.rs"]
 mod annular_samples;
 

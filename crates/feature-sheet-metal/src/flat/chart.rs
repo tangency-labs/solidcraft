@@ -15,7 +15,6 @@
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use solidcraft_math::det::DetMath;
-use solidcraft_math::det;
 use std::f64::consts::FRAC_PI_2;
 
 use cad_values::{Loop2, Region2, Seg2, Vec2};

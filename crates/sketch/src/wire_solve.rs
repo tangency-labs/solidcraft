@@ -553,7 +553,7 @@ impl WireConstraintKind {
                 } else {
                     // The angle itself: smooth everywhere but where the lines are parallel, which
                     // this value is not (a solve that starts there is nudged off it).
-                    out.push((u.cross(v).len().det_atan2(u.dot(v)) - T::num(*value)) * w);
+                    out.push((u.cross(v).len().atan2(u.dot(v)) - T::num(*value)) * w);
                 }
             }
             WireConstraintKind::Radius { value, .. } => {
