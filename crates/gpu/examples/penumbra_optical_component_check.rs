@@ -1,12 +1,14 @@
 //! Classifies every exact-vertex connected component after a separate surface-contact audit.
 #[path = "../src/wavefront/optical_components.rs"]
 mod optical_components;
-mod core { pub(super) type V3=[f32;3]; }
+mod core {
+    pub(super) type V3 = [f32; 3];
+}
 #[allow(dead_code)]
 #[path = "../src/wavefront/closed_mesh.rs"]
 mod closed_mesh;
-use solidcraft_kernel_api::Vec3;
 use optical_components::{MembershipBudget, Triangle, component_membership};
+use solidcraft_kernel_api::Vec3;
 use solidcraft_render::job::CancelToken;
 use std::{error::Error, fs, path::Path};
 
@@ -21,10 +23,7 @@ fn payload(path: &Path) -> Result<(bool, Vec<Triangle>), Box<dyn Error>> {
         _ => return Err("invalid diagnostic header".into()),
     };
     let stride = coefficient * 9;
-    if !(bytes.len() - 8).is_multiple_of(stride)
-        || bytes.len() == 8
-        || (bytes.len() - 8) / stride > 100_000
-    {
+    if !(bytes.len() - 8).is_multiple_of(stride) || bytes.len() == 8 || (bytes.len() - 8) / stride > 100_000 {
         return Err("invalid diagnostic payload".into());
     }
     let mesh = bytes[8..]
@@ -50,12 +49,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     if a.len() != 2 {
         return Err("usage: penumbra_optical_component_check GLASS SUBJECT".into());
     }
-    if a[0]=="--certify-shell" {
-        let (_,shell)=payload(Path::new(&a[1]))?;
-        let world:Vec<_>=shell.into_iter().map(|t|t.map(|p|Vec3::new(p[0],p[1],p[2]))).collect();
-        match closed_mesh::certify_placed_optical_shell(&world,&CancelToken::default()) {
-            Ok(())=>println!("certified"),
-            Err(e)=>println!("refused: {e}"),
+    if a[0] == "--certify-shell" {
+        let (_, shell) = payload(Path::new(&a[1]))?;
+        let world: Vec<_> = shell.into_iter().map(|t| t.map(|p| Vec3::new(p[0], p[1], p[2]))).collect();
+        match closed_mesh::certify_placed_optical_shell(&world, &CancelToken::default()) {
+            Ok(()) => println!("certified"),
+            Err(e) => println!("refused: {e}"),
         }
         return Ok(());
     }
@@ -65,13 +64,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("precision must match between meshes".into());
     }
     let result = component_membership(&shell, &subject, &mut MembershipBudget::default(), &CancelToken::default())?;
-    println!(
-        "{}\t{}\t{}\t{}\t{}",
-        if width { "f32" } else { "f64" },
-        result.outside,
-        result.inside,
-        result.unresolved,
-        result.visits
-    );
+    println!("{}\t{}\t{}\t{}\t{}", if width { "f32" } else { "f64" }, result.outside, result.inside, result.unresolved, result.visits);
     Ok(())
 }

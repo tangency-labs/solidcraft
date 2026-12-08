@@ -85,10 +85,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     // instead of attributing inherited coloured lights to dispersion.
     for j in 0..5 {
         let name = format!("Dispersion bar {j}");
-        scene.execute("solid.box", &json!({
-            "length":1.0,"width":0.8,"height":24.0,"corner":[7.0+7.0*f64::from(j),43.0,0.0],
-            "body_name":name,"operation":"new"
-        }))?;
+        scene.execute(
+            "solid.box",
+            &json!({
+                "length":1.0,"width":0.8,"height":24.0,"corner":[7.0+7.0*f64::from(j),43.0,0.0],
+                "body_name":name,"operation":"new"
+            }),
+        )?;
         scene.execute("appearance.assign", &json!({"bodies":[name],"color":"#f2f2f2","opacity":1.0}))?;
     }
     visual["settings"]["camera"] = json!({"target":[22.5,16.0,7.0],"yaw":-0.55,"pitch":0.12,"distance":103.0,"fov":0.42});

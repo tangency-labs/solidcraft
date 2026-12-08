@@ -46,8 +46,8 @@ fn pixels(
         let encoded = map.decode_encoded(cancel)?;
         let offset = bytes.len() / 4;
         bytes.resize(bytes.len() + 8 * 4, 0);
-        let pixel_offset = u32::try_from(bytes.len() / 4)
-            .map_err(|_| JobError::new(ErrorCode::LimitExceeded, "compact texture buffer offset overflow"))?;
+        let pixel_offset =
+            u32::try_from(bytes.len() / 4).map_err(|_| JobError::new(ErrorCode::LimitExceeded, "compact texture buffer offset overflow"))?;
         let [width, height] = map.dimensions();
         let kind = if map.role() == MapRole::BaseColor { 6 } else { 7 };
         for (index, word) in [1, 2, 0, 0, pixel_offset, width, height, kind].into_iter().enumerate() {
@@ -59,8 +59,8 @@ fn pixels(
             cancel.check()?;
             bytes.extend_from_slice(chunk);
         }
-        let record = (u32::try_from(offset)
-            .map_err(|_| JobError::new(ErrorCode::LimitExceeded, "compact texture descriptor overflow"))?, [width, height]);
+        let record =
+            (u32::try_from(offset).map_err(|_| JobError::new(ErrorCode::LimitExceeded, "compact texture descriptor overflow"))?, [width, height]);
         shared.insert(map.identity(), record);
         return Ok(record);
     }
@@ -149,7 +149,11 @@ pub(crate) fn flatten(resources: Option<&RuntimeTextures>, body_count: usize, or
 }
 
 pub(crate) fn flatten_with_legacy_layout(
-    resources: Option<&RuntimeTextures>, body_count: usize, origin: Vec3, cancel: &CancelToken, compact_legacy: bool,
+    resources: Option<&RuntimeTextures>,
+    body_count: usize,
+    origin: Vec3,
+    cancel: &CancelToken,
+    compact_legacy: bool,
 ) -> Result<Vec<u8>> {
     let Some(resources) = resources else {
         return Ok(vec![0; 16]);
@@ -163,8 +167,7 @@ pub(crate) fn flatten_with_legacy_layout(
     write_word(&mut bytes, 0, (body_count + 1) as u32)?;
     write_word(&mut bytes, 1, u32::from(resources.filtering()))?;
     if compact_legacy {
-        let table = u32::try_from(bytes.len() / 4)
-            .map_err(|_| JobError::new(ErrorCode::LimitExceeded, "compact decode table offset overflow"))?;
+        let table = u32::try_from(bytes.len() / 4).map_err(|_| JobError::new(ErrorCode::LimitExceeded, "compact decode table offset overflow"))?;
         write_word(&mut bytes, 2, table)?;
         // Use the exact same formula and f64-to-f32 boundary as
         // TextureMap::decode_with_source, for all 256 entries of each role.

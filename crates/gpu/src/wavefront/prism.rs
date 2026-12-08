@@ -13,11 +13,7 @@ fn dot(a: V3, b: V3) -> f64 {
     a.into_iter().zip(b).map(|(x, y)| x * y).sum()
 }
 fn cross(a: V3, b: V3) -> V3 {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 fn unit(v: V3) -> Option<V3> {
     let l = dot(v, v).sqrt();
@@ -38,46 +34,21 @@ pub struct Prism {
 /// planes to the real closed B-rep before admitting transport.
 impl Prism {
     pub fn from_extrusion(triangle: [V3; 3], sweep: V3) -> Option<Self> {
-        if triangle
-            .iter()
-            .flatten()
-            .chain(&sweep)
-            .any(|x| !x.is_finite() || x.abs() > 1e6)
-        {
+        if triangle.iter().flatten().chain(&sweep).any(|x| !x.is_finite() || x.abs() > 1e6) {
             return None;
         }
-        let n = unit(cross(
-            sub(triangle[1], triangle[0]),
-            sub(triangle[2], triangle[0]),
-        ))?;
+        let n = unit(cross(sub(triangle[1], triangle[0]), sub(triangle[2], triangle[0])))?;
         if dot(n, sweep).abs() < 0.25 {
             return None;
         }
         let centroid = scale(add(add(triangle[0], triangle[1]), triangle[2]), 1. / 3.);
         let middle = add(centroid, scale(sweep, 0.5));
         let plane = |p: V3, n: V3| {
-            let n = if dot(n, sub(middle, p)) > 0. {
-                scale(n, -1.)
-            } else {
-                n
-            };
-            Plane {
-                outward: n,
-                offset: dot(n, p),
-            }
+            let n = if dot(n, sub(middle, p)) > 0. { scale(n, -1.) } else { n };
+            Plane { outward: n, offset: dot(n, p) }
         };
-        let face = |i: usize, j: usize| {
-            unit(cross(sub(triangle[j], triangle[i]), sweep)).map(|n| plane(triangle[i], n))
-        };
-        Some(Self {
-            planes: [
-                plane(triangle[0], n),
-                plane(add(triangle[0], sweep), n),
-                face(0, 1)?,
-                face(1, 2)?,
-                face(2, 0)?,
-            ],
-        })
+        let face = |i: usize, j: usize| unit(cross(sub(triangle[j], triangle[i]), sweep)).map(|n| plane(triangle[i], n));
+        Some(Self { planes: [plane(triangle[0], n), plane(add(triangle[0], sweep), n), face(0, 1)?, face(1, 2)?, face(2, 0)?] })
     }
     pub(super) fn gpu_planes(&self, eye: [f32; 3]) -> Option<[[f32; 4]; 5]> {
         // Keep the eye away from the surface so the primary starts in vacuum.
@@ -85,8 +56,7 @@ impl Prism {
         if self.planes.iter().all(|p| dot(eye, p.outward) <= p.offset + 1e-4) {
             return None;
         }
-        Some(self.planes.map(|p| [p.outward[0] as f32, p.outward[1] as f32,
-            p.outward[2] as f32, p.offset as f32]))
+        Some(self.planes.map(|p| [p.outward[0] as f32, p.outward[1] as f32, p.outward[2] as f32, p.offset as f32]))
     }
 }
 
@@ -141,10 +111,7 @@ pub fn certify_prism_triangles(triangles: &[[V3; 3]]) -> Option<Prism> {
         if offset <= tol || local.iter().any(|p| dot(n, *p) > offset + tol) {
             return None;
         }
-        if let Some((_, _, count, _)) = planes
-            .iter_mut()
-            .find(|(axis, d, ..)| dot(*axis, n) > 1. - 1e-8 && (*d - offset).abs() < tol)
-        {
+        if let Some((_, _, count, _)) = planes.iter_mut().find(|(axis, d, ..)| dot(*axis, n) > 1. - 1e-8 && (*d - offset).abs() < tol) {
             *count += 1;
         } else {
             planes.push((n, offset, 1, f));

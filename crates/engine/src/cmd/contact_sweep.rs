@@ -1,15 +1,17 @@
 //! Bounded, chronological checks of a joint trajectory. The motion is sampled, so this is not
 //! continuous collision detection. A joint drive decides on the exact bodies whether they pass
 //! into each other at a sample ([`ContactGeometry::overlaps`]) and closes in on where they first
-//! touch through placements known to be clear ([`ContactGeometry::gap`]); gaps and interference
+//! touch through placements known to be clear ([`ContactGeometry::gap`]), flat parts such as plates
+//! and pins on their outlines ([`solidcraft_feature_contact`]); gaps and interference
 //! depths are measured on the bodies' contact meshes.
 use solidcraft_geom::prelude::*;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use solidcraft_doc::joints;
 use solidcraft_doc::{Document, IDENTITY, Mat, apply_point, mat_mul};
+use solidcraft_feature_contact::{FlatPair, MetLayers, Outline, outlines};
 use solidcraft_geom::{Aabb3, Bvh, Mesh};
 use solidcraft_kernel::api::record::Vec3;
 
@@ -24,6 +26,9 @@ const MAX_WORK: usize = 50_000_000;
 /// Most exact intersections one joint drive works out: one per pair of bodies whose exact boxes
 /// meet, at each sample and bisection step.
 const MAX_INTERSECTIONS: usize = 2048;
+/// Most pairs of outline segments one joint drive compares; flat parts past it are intersected as the
+/// others are.
+const MAX_COMPARED: usize = 500_000_000;
 
 fn limit(message: &str) -> crate::EngineError {
     bad("contact.sweep", message)
@@ -54,6 +59,7 @@ pub(super) fn ran_out(e: &crate::EngineError) -> Option<&'static str> {
 
 #[derive(Clone)]
 struct CachedBody {
+    name: String,
     path: Vec<u64>,
     offset: Mat,
     /// The body itself, for the exact checks, and its exact box in its own frame.
@@ -64,18 +70,29 @@ struct CachedBody {
     /// How far its mesh may stray from its faces: 0 when every face is flat (the mesh is the
     /// shape), else the chord tolerance it was tessellated to.
     chord: f64,
+    outlines: Outlines,
 }
+
+impl CachedBody {
+    fn outlines(&self) -> &[Outline] {
+        self.outlines.get_or_init(|| outlines(&self.body))
+    }
+}
+
+/// A body's outlines as a flat part (none when it is not flat), read when first asked for.
+type Outlines = Arc<OnceLock<Vec<Outline>>>;
 
 /// Bodies [`ContactMeshes`] keeps; it starts over when full.
 const MAX_CACHED_MESHES: usize = 4 * MAX_BODIES;
 
-/// A body's contact mesh and what is measured on it, made once per body content.
+/// A body's contact mesh, what is measured on it, and its outlines, made once per body content.
 #[derive(Clone)]
 pub(crate) struct ContactMesh {
     mesh: Arc<Mesh>,
     chord: f64,
     /// Its thinnest width across its facet directions (the sweep's step is a quarter of it).
     thickness: f64,
+    outlines: Outlines,
 }
 
 /// Contact meshes by the body's geometry ([`solidcraft_doc::ModelBody::geometry_key`]), shared
@@ -148,11 +165,42 @@ fn contact_mesh(body: &solidcraft_doc::ModelBody, setup: BodySetup) -> Result<Co
     let faces = body.body.face_count();
     let flat = faces <= 1024 && (0..faces).all(|i| body.body.face_plane(i).is_some());
     let chord = if flat { 0.0 } else { tolerance };
-    Ok(ContactMesh { mesh: Arc::new(mesh), chord, thickness })
+    Ok(ContactMesh { mesh: Arc::new(mesh), chord, thickness, outlines: Outlines::default() })
 }
 
-/// A member of a contact set: (occurrence id, name).
-pub(super) type Member = (u64, String);
+/// Most steps a joint drive takes closing in on a contact. Each moves the pair by up to half its
+/// gap; past the last, the drive stops at the last clear placement, short of the touch.
+const MAX_ADVANCES: usize = 200;
+
+/// Most placements a joint drive looks at between the last clear sample and the contact found, for
+/// another layer of the flat parts that met on the way there. They go where the gaps leave most room
+/// for one, so only what is passed within a hundredth of a sample's move, next to a gap narrower than
+/// that, can be missed.
+const MAX_LOOKS: usize = 128;
+
+/// Where a drive stands at a fraction of its way.
+struct Stand {
+    t: f64,
+    frames: Vec<Mat>,
+}
+
+/// A stretch of a drive's way, from one placement to a later one.
+type Stretch = (Arc<Stand>, Arc<Stand>);
+
+/// One member of a checked set: either an occurrence (all bodies placed through it) or a single
+/// body belonging directly to the root component.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum MemberKey {
+    Occurrence(u64),
+    RootBody(String),
+}
+
+/// A member of a checked set: (key, display name).
+pub(super) type Member = (MemberKey, String);
+
+pub(super) fn member_pair(a: &MemberKey, b: &MemberKey) -> (MemberKey, MemberKey) {
+    if a <= b { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) }
+}
 
 /// Two set members whose bodies pass into each other: their names, and the bodies (indices in
 /// [`ContactGeometry`]) that do.
@@ -160,6 +208,22 @@ pub(super) struct Overlap {
     pub(super) a: String,
     pub(super) b: String,
     bodies: (usize, usize),
+    /// Which layers do, for flat parts decided on their outlines.
+    met: Option<MetLayers>,
+}
+
+impl Overlap {
+    /// Whether it was decided on the outlines of flat parts.
+    pub(super) fn is_flat(&self) -> bool {
+        self.met.is_some()
+    }
+}
+
+/// What a joint drive has used of its budgets for exact checks.
+#[derive(Default)]
+pub(super) struct Spent {
+    intersections: usize,
+    compared: usize,
 }
 
 #[derive(Clone)]
@@ -170,15 +234,35 @@ pub(super) struct ContactGeometry {
     step: f64,
 }
 
-/// The bodies under the occurrences whose placement path `keep` accepts, each with its
+/// The components that place one of `members` (occurrence ids) somewhere inside them, the design
+/// (0) included when any is placed: the way down from the design to the parts a check is given.
+fn components_toward(doc: &Document, members: &BTreeSet<u64>) -> BTreeSet<u64> {
+    let mut placed_in: HashMap<u64, Vec<u64>> = HashMap::new();
+    for o in &doc.occurrences {
+        placed_in.entry(o.component).or_default().push(o.parent);
+    }
+    let mut toward = BTreeSet::new();
+    let mut todo: Vec<u64> = doc.occurrences.iter().filter(|o| members.contains(&o.id)).map(|o| o.parent).collect();
+    while let Some(c) = todo.pop() {
+        if toward.insert(c) {
+            todo.extend(placed_in.get(&c).into_iter().flatten().copied());
+        }
+    }
+    toward
+}
+
+/// The bodies under `members` (occurrence ids, each with everything below it), each with its
 /// tessellation (made once per body content through the session's mesh cache), its offset in
 /// its component and the path placing it. `step` shrinks to a quarter of the thinnest body
 /// found, as a sweep's step. Mesh bodies are refused, as a contact sweep refuses them.
-fn bodies_under(s: &Session, keep: impl Fn(&[u64]) -> bool, step: &mut f64, setup: BodySetup) -> Result<Vec<CachedBody>> {
+fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: BodySetup) -> Result<Vec<CachedBody>> {
     let state = s.model.state();
     let doc = s.doc.active_assembly();
+    // The budget counts only the placements walked: the members, everything under them and the
+    // way down to them. Parts the design places elsewhere do not use it up (#27045).
+    let toward = components_toward(&doc, members);
     let mut bodies = Vec::new();
-    let mut meshes: HashMap<String, (Arc<Mesh>, f64)> = HashMap::new();
+    let mut meshes: HashMap<String, (Arc<Mesh>, f64, Outlines)> = HashMap::new();
     let mut stack = vec![(0, Vec::<u64>::new())];
     let mut count = 0;
     while let Some((component, path)) = stack.pop() {
@@ -186,7 +270,11 @@ fn bodies_under(s: &Session, keep: impl Fn(&[u64]) -> bool, step: &mut f64, setu
         if count > MAX_PLACEMENTS || path.len() > 64 {
             return Err(setup.refused("assembly exceeds contact sweep placement budget", "assembly exceeds the route check placement budget"));
         }
+        let kept = path.iter().any(|id| *id != 0 && members.contains(id));
         for occurrence in doc.occurrences.iter().filter(|o| o.parent == component) {
+            if !kept && !members.contains(&occurrence.id) && !toward.contains(&occurrence.component) {
+                continue;
+            }
             let mut child = path.clone();
             child.push(occurrence.id);
             stack.push((occurrence.component, child));
@@ -194,7 +282,7 @@ fn bodies_under(s: &Session, keep: impl Fn(&[u64]) -> bool, step: &mut f64, setu
                 return Err(setup.refused("assembly exceeds contact sweep placement budget", "assembly exceeds the route check placement budget"));
             }
         }
-        if !keep(&path) {
+        if !kept && !(component == 0 && members.contains(&0)) {
             continue;
         }
         for body in state.bodies.iter().filter(|b| s.doc.model_body_component(b) == component) {
@@ -204,7 +292,7 @@ fn bodies_under(s: &Session, keep: impl Fn(&[u64]) -> bool, step: &mut f64, setu
             if bodies.len() >= MAX_BODIES {
                 return Err(setup.refused("too many bodies for a contact sweep", "too many bodies for a route check"));
             }
-            let (mesh, chord) = if let Some(cached) = meshes.get(&body.name) {
+            let (mesh, chord, outlines) = if let Some(cached) = meshes.get(&body.name) {
                 cached.clone()
             } else {
                 let key = body.geometry_key();
@@ -223,10 +311,12 @@ fn bodies_under(s: &Session, keep: impl Fn(&[u64]) -> bool, step: &mut f64, setu
                     }
                 };
                 *step = step.min(made.thickness * 0.25);
-                meshes.insert(body.name.clone(), (made.mesh.clone(), made.chord));
-                (made.mesh, made.chord)
+                let made = (made.mesh, made.chord, made.outlines);
+                meshes.insert(body.name.clone(), made.clone());
+                made
             };
             bodies.push(CachedBody {
+                name: body.name.clone(),
                 path: path.clone(),
                 offset: s.doc.model_body_offset(body).copied().unwrap_or(IDENTITY),
                 body: body.body.clone(),
@@ -234,6 +324,7 @@ fn bodies_under(s: &Session, keep: impl Fn(&[u64]) -> bool, step: &mut f64, setu
                 mesh,
                 size: body.body.size(),
                 chord,
+                outlines,
             });
         }
     }
@@ -255,7 +346,7 @@ pub(super) struct AgainstBody {
 /// against chosen parts without contact sets: `route.check` measures its tube against these.
 pub(super) fn against_bodies(s: &Session, occurrences: &[u64]) -> Result<Vec<AgainstBody>> {
     let mut step = f64::INFINITY;
-    let bodies = bodies_under(s, |path| path.iter().any(|id| occurrences.contains(id)), &mut step, BodySetup::Route)?;
+    let bodies = bodies_under(s, &occurrences.iter().copied().collect(), &mut step, BodySetup::Route)?;
     let name = |path: &[u64]| {
         path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id)).map_or_else(|| "root".to_string(), |o| o.name.clone())
     };
@@ -293,22 +384,33 @@ impl ContactGeometry {
             return Ok(Self { bodies: Vec::new(), pairs: Vec::new(), step: f64::INFINITY });
         }
         let mut step = f64::INFINITY;
-        let bodies = bodies_under(s, |path| sets.iter().any(|set| path.iter().any(|id| set.contains(id))), &mut step, BodySetup::Sweep)?;
+        let bodies = bodies_under(s, &sets.iter().flatten().copied().collect(), &mut step, BodySetup::Sweep)?;
         let mut out = Self { bodies, pairs: Vec::new(), step };
+        let name = |id| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
         let mut pairs = BTreeSet::new();
         for set in sets {
-            let tagged: Vec<(usize, u64)> =
-                out.bodies.iter().enumerate().filter_map(|(i, b)| b.path.iter().rev().find(|id| set.contains(id)).map(|id| (i, *id))).collect();
-            for (i, (a, oa)) in tagged.iter().enumerate() {
-                for (b, ob) in tagged.iter().skip(i + 1) {
-                    if oa != ob {
-                        pairs.insert((*a, *b, *oa, *ob));
+            let has_root = set.contains(&0);
+            let tagged: Vec<(usize, Member)> = out
+                .bodies
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    if b.path.is_empty() {
+                        has_root.then(|| (i, (MemberKey::RootBody(b.name.clone()), b.name.clone())))
+                    } else {
+                        b.path.iter().rev().find(|id| **id != 0 && set.contains(id)).map(|id| (i, (MemberKey::Occurrence(*id), name(*id))))
+                    }
+                })
+                .collect();
+            for (i, (a, ma)) in tagged.iter().enumerate() {
+                for (b, mb) in tagged.iter().skip(i + 1) {
+                    if ma.0 != mb.0 {
+                        pairs.insert((*a, *b, ma.clone(), mb.clone()));
                     }
                 }
             }
         }
-        let name = |id| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
-        out.pairs = pairs.into_iter().map(|(a, b, oa, ob)| (a, b, (oa, name(oa)), (ob, name(ob)))).collect();
+        out.pairs = pairs.into_iter().collect();
         Ok(out)
     }
 
@@ -316,19 +418,19 @@ impl ContactGeometry {
         !self.pairs.is_empty()
     }
 
-    /// Keeps only the pairs of set members (occurrence ids) `keep` takes.
-    pub(super) fn keep_pairs(&mut self, keep: impl Fn(u64, u64) -> bool) {
-        self.pairs.retain(|(_, _, a, b)| keep(a.0, b.0));
+    /// Keeps only the pairs of set members `keep` takes.
+    pub(super) fn keep_pairs(&mut self, keep: impl Fn(&MemberKey, &MemberKey) -> bool) {
+        self.pairs.retain(|(_, _, a, b)| keep(&a.0, &b.0));
     }
 
     /// Leaves out the pairs of bodies one of `excluded` names: (occurrence, occurrence), each
-    /// side matching a body under that occurrence, either way round.
+    /// side matching a body under that occurrence (0 for root bodies), either way round.
     pub(super) fn exclude(&mut self, excluded: &[(u64, u64)]) {
         if excluded.is_empty() {
             return;
         }
         let bodies = &self.bodies;
-        let under = |i: usize, o: u64| bodies.get(i).is_some_and(|b| b.path.contains(&o));
+        let under = |i: usize, o: u64| bodies.get(i).is_some_and(|b| if o == 0 { b.path.is_empty() } else { b.path.contains(&o) });
         self.pairs.retain(|(a, b, _, _)| !excluded.iter().any(|&(x, y)| (under(*a, x) && under(*b, y)) || (under(*a, y) && under(*b, x))));
     }
 
@@ -344,8 +446,8 @@ impl ContactGeometry {
 
     /// Move the pairs of set members `take` picks into a geometry of their own (with the same
     /// bodies), leaving the rest here.
-    pub(super) fn take_pairs(&mut self, take: impl Fn(u64, u64) -> bool) -> ContactGeometry {
-        let (taken, kept) = std::mem::take(&mut self.pairs).into_iter().partition(|(_, _, a, b)| take(a.0, b.0));
+    pub(super) fn take_pairs(&mut self, take: impl Fn(&MemberKey, &MemberKey) -> bool) -> ContactGeometry {
+        let (taken, kept) = std::mem::take(&mut self.pairs).into_iter().partition(|(_, _, a, b)| take(&a.0, &b.0));
         self.pairs = kept;
         ContactGeometry { bodies: self.bodies.clone(), pairs: taken, step: self.step }
     }
@@ -363,7 +465,7 @@ impl ContactGeometry {
 
     /// How many pairs of set members are checked against each other.
     pub(super) fn pair_count(&self) -> usize {
-        self.pairs.iter().map(|(_, _, a, b)| (a.0.min(b.0), a.0.max(b.0))).collect::<BTreeSet<_>>().len()
+        self.pairs.iter().map(|(_, _, a, b)| member_pair(&a.0, &b.0)).collect::<BTreeSet<_>>().len()
     }
 
     fn frame(body: &CachedBody, s: &Session) -> Result<Mat> {
@@ -462,28 +564,42 @@ impl ContactGeometry {
     /// The pairs of bodies of set members that pass into each other in `s` (every pair, or the
     /// first found when `all` is false), decided on the exact bodies: their intersection holds
     /// volume. Bodies that only touch, such as a cam and its follower, share none. Only bodies
-    /// whose exact boxes meet are intersected; `intersections` counts them, refused past the
-    /// drive's budget.
-    pub(super) fn overlaps(&self, s: &Session, intersections: &mut usize, all: bool) -> Result<Vec<Overlap>> {
-        let frames = self.frames(s)?;
-        let boxes: Vec<Aabb3> = self.bodies.iter().zip(&frames).map(|(b, f)| placed_box(&b.exact_box, f)).collect();
+    /// whose exact boxes meet are looked at: flat parts on their outlines, the others (and flat parts
+    /// the outlines leave undecided) intersected; `spent` counts both, and intersections are refused
+    /// past the drive's budget.
+    pub(super) fn overlaps(&self, s: &Session, spent: &mut Spent, all: bool) -> Result<Vec<Overlap>> {
+        self.overlaps_among(&self.frames(s)?, spent, all, |_| true)
+    }
+
+    /// [`ContactGeometry::overlaps`] of the pairs of bodies `among` takes, where `frames` has them.
+    fn overlaps_among(&self, frames: &[Mat], spent: &mut Spent, all: bool, among: impl Fn((usize, usize)) -> bool) -> Result<Vec<Overlap>> {
+        let boxes: Vec<Aabb3> = self.bodies.iter().zip(frames).map(|(b, f)| placed_box(&b.exact_box, f)).collect();
         let mut placed: Vec<Option<solidcraft_kernel::Body>> = vec![None; self.bodies.len()];
         let mut out = Vec::new();
-        for (a, b, oa, ob) in &self.pairs {
+        for (a, b, oa, ob) in self.pairs.iter().filter(|(a, b, ..)| among((*a, *b))) {
             let (Some(xa), Some(xb)) = (boxes.get(*a), boxes.get(*b)) else {
                 return Err(limit("invalid contact geometry pair"));
             };
             if !xa.meets(xb) {
                 continue;
             }
-            *intersections = intersections.saturating_add(1);
-            if *intersections > MAX_INTERSECTIONS {
+            if let Some(met) = self.flat_overlap((*a, *b), frames, spent) {
+                if !met.is_empty() {
+                    out.push(Overlap { a: oa.1.clone(), b: ob.1.clone(), bodies: (*a, *b), met: Some(met) });
+                    if !all {
+                        break;
+                    }
+                }
+                continue;
+            }
+            spent.intersections = spent.intersections.saturating_add(1);
+            if spent.intersections > MAX_INTERSECTIONS {
                 return Err(limit(OUT_OF_INTERSECTIONS));
             }
             let undecided = |e: &dyn std::fmt::Display| {
                 bad("contact.sweep", format!("whether {} and {} pass into each other could not be decided ({e})", oa.1, ob.1))
             };
-            let (pa, pb) = (self.placed_body(*a, &frames, &mut placed)?, self.placed_body(*b, &frames, &mut placed)?);
+            let (pa, pb) = (self.placed_body(*a, frames, &mut placed)?, self.placed_body(*b, frames, &mut placed)?);
             // SMLib's check of the shared part runs here: a part it refuses leaves the pair undecided.
             let Some(shared) = solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || {
                 solidcraft_kernel::boolean(&pa, &pb, solidcraft_kernel::BoolOp::Intersect)
@@ -494,7 +610,7 @@ impl ContactGeometry {
                 continue;
             };
             if solidcraft_kernel::measure_mass(&shared).map_err(|e| undecided(&e))?.volume > 0.0 {
-                out.push(Overlap { a: oa.1.clone(), b: ob.1.clone(), bodies: (*a, *b) });
+                out.push(Overlap { a: oa.1.clone(), b: ob.1.clone(), bodies: (*a, *b), met: None });
                 if !all {
                     break;
                 }
@@ -503,13 +619,47 @@ impl ContactGeometry {
         Ok(out)
     }
 
-    /// The least gap between the bodies of `pairs` in `s`, where they are clear of each other: their
+    /// How near outlines are taken as touching (mm): a millionth of the largest body, and no more than
+    /// a thousandth of a millimetre, so that one large body does not keep the others apart.
+    pub(super) fn touch_band(&self) -> f64 {
+        (1e-6 * self.scale()).min(1e-3)
+    }
+
+    /// Two bodies as flat parts where `frames` has them; `None` when they are not both flat along one
+    /// direction there.
+    fn flat_pair(&self, (a, b): (usize, usize), frames: &[Mat]) -> Option<FlatPair<'_>> {
+        FlatPair::new(self.bodies.get(a)?.outlines(), frames.get(a)?, self.bodies.get(b)?.outlines(), frames.get(b)?)
+    }
+
+    /// The layers in which two flat parts pass into each other; `None` leaves it to the solids.
+    fn flat_overlap(&self, bodies: (usize, usize), frames: &[Mat], spent: &mut Spent) -> Option<MetLayers> {
+        let pair = self.flat_pair(bodies, frames)?;
+        spent.compared = spent.compared.saturating_add(pair.compared());
+        if spent.compared > MAX_COMPARED { None } else { pair.overlap(self.touch_band()) }
+    }
+
+    /// Whether the bodies of `watched` stay clear of each other all the way from where `from` places
+    /// them to where `to` does, where they are clear too. Flat parts only: the layers `hits` names, and
+    /// bodies that are not flat at either end, are measured by [`ContactGeometry::gap`].
+    fn clear_until(&self, from: &[Mat], to: &[Mat], watched: &[(usize, usize)], hits: &[Overlap]) -> Result<bool> {
+        let none = MetLayers::default();
+        for pair in watched {
+            let (Some(a), Some(b)) = (self.flat_pair(*pair, from), self.flat_pair(*pair, to)) else { continue };
+            let met = hits.iter().filter(|h| h.bodies == *pair).find_map(|h| h.met.as_ref()).unwrap_or(&none);
+            if !a.apart_until(&b, met, self.travel_of(*pair, from, to)?) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The least gap between the bodies of `pairs` where `frames` has them clear of each other: of flat
+    /// parts between the layers that were found overlapping, else their
     /// exact distance ([`solidcraft_kernel::body_distance`]), less the meshes' chord tolerances
     /// where it could only be measured on the meshes, so the gap is never more than the bodies'.
     /// Between bodies that pass into each other it means nothing (a distance does not tell them
     /// from touching ones): it is asked only of placements known to be clear.
-    pub(super) fn gap(&self, s: &Session, pairs: &[Overlap]) -> Result<f64> {
-        let frames = self.frames(s)?;
+    pub(super) fn gap(&self, frames: &[Mat], pairs: &[Overlap]) -> Result<f64> {
         let mut placed: Vec<Option<solidcraft_kernel::Body>> = vec![None; self.bodies.len()];
         let mut least = f64::INFINITY;
         for pair in pairs {
@@ -517,7 +667,13 @@ impl ContactGeometry {
             let (Some(ca), Some(cb), Some(fa), Some(fb)) = (self.bodies.get(a), self.bodies.get(b), frames.get(a), frames.get(b)) else {
                 return Err(limit("invalid contact geometry pair"));
             };
-            let (pa, pb) = (self.placed_body(a, &frames, &mut placed)?, self.placed_body(b, &frames, &mut placed)?);
+            if let Some(met) = &pair.met
+                && let Some(flat) = self.flat_pair(pair.bodies, frames)
+            {
+                least = least.min(flat.gap(met));
+                continue;
+            }
+            let (pa, pb) = (self.placed_body(a, frames, &mut placed)?, self.placed_body(b, frames, &mut placed)?);
             let mesh = |c: &CachedBody, f: &Mat| Mesh {
                 positions: c.mesh.positions.iter().map(|p| apply_point(f, *p)).collect(),
                 triangles: c.mesh.triangles.clone(),
@@ -535,29 +691,29 @@ impl ContactGeometry {
     }
 
     /// The furthest a point of the bodies of `pairs` moves toward the other body of its pair
-    /// from where `from` ([`ContactGeometry::frames`]) placed them to where `to` has them
+    /// from where `from` ([`ContactGeometry::frames`]) placed them to where `to` does
     /// (bounded by the two bodies' own furthest moves, each by the corners of its exact box,
     /// which a rigid move takes furthest).
-    pub(super) fn pair_travel(&self, from: &[Mat], to: &Session, pairs: &[Overlap]) -> Result<f64> {
+    pub(super) fn pair_travel(&self, from: &[Mat], to: &[Mat], pairs: &[Overlap]) -> Result<f64> {
+        pairs.iter().try_fold(0.0_f64, |most, pair| Ok(most.max(self.travel_of(pair.bodies, from, to)?)))
+    }
+
+    /// [`ContactGeometry::pair_travel`] of two bodies.
+    fn travel_of(&self, (a, b): (usize, usize), from: &[Mat], to: &[Mat]) -> Result<f64> {
         let moved = |i: usize| -> Result<f64> {
-            let (Some(body), Some(fa)) = (self.bodies.get(i), from.get(i)) else {
+            let (Some(body), Some(fa), Some(fb)) = (self.bodies.get(i), from.get(i), to.get(i)) else {
                 return Err(limit("invalid contact geometry pair"));
             };
-            let fb = Self::frame(body, to)?;
             let local = &body.exact_box;
             let mut most = 0.0_f64;
             for c in 0..8 {
                 let pick = |bit: usize, lo: f64, hi: f64| if c & bit == 0 { lo } else { hi };
                 let corner = Vec3::new(pick(1, local.min.x, local.max.x), pick(2, local.min.y, local.max.y), pick(4, local.min.z, local.max.z));
-                most = most.max(apply_point(fa, corner).dist(apply_point(&fb, corner)));
+                most = most.max(apply_point(fa, corner).dist(apply_point(fb, corner)));
             }
             Ok(most)
         };
-        let mut most = 0.0_f64;
-        for pair in pairs {
-            most = most.max(moved(pair.bodies.0)? + moved(pair.bodies.1)?);
-        }
-        Ok(most)
+        Ok(moved(a)? + moved(b)?)
     }
 
     /// Where `s` places each body.
@@ -585,18 +741,19 @@ impl ContactGeometry {
     /// adds up the cost, refused past `budget`.
     pub(super) fn hits(&self, s: &Session, work: &mut usize, budget: usize, all: bool) -> Result<Vec<(Member, Member, f64)>> {
         let mut out: Vec<(Member, Member, f64)> = Vec::new();
-        // The member pairs found so far (lower id first).
-        let mut found: BTreeSet<(u64, u64)> = BTreeSet::new();
+        // The member pairs found so far (ordered key first).
+        let mut found: BTreeSet<(MemberKey, MemberKey)> = BTreeSet::new();
         let meshes = self.placed(s)?;
         // Each mesh's box once, not once per pair it is in.
         let boxes: Vec<Aabb3> = meshes.iter().map(Mesh::bounds).collect();
         for (i, (_, _, oa, ob)) in self.pairs.iter().enumerate() {
             // Members already found colliding need no more of their bodies tested.
-            if found.contains(&(oa.0.min(ob.0), oa.0.max(ob.0))) {
+            let key = member_pair(&oa.0, &ob.0);
+            if found.contains(&key) {
                 continue;
             }
             if let Some(depth) = self.depth(i, &meshes, &boxes, work, budget)? {
-                found.insert((oa.0.min(ob.0), oa.0.max(ob.0)));
+                found.insert(key);
                 out.push((oa.clone(), ob.clone(), depth));
                 if !all {
                     break;
@@ -628,6 +785,61 @@ impl ContactGeometry {
     /// Pair `i` alone (with the same bodies).
     pub(super) fn only(&self, i: usize) -> ContactGeometry {
         ContactGeometry { bodies: self.bodies.clone(), pairs: self.pairs.get(i).cloned().into_iter().collect(), step: self.step }
+    }
+
+    /// Exact shared volume between the checked body pairs belonging to members `a` and `b`,
+    /// placed as in `doc`, or why it was not worked out. Only bodies whose boxes overlap are
+    /// intersected, at most `booleans` of them.
+    pub(super) fn shared_volume(
+        &self,
+        doc: &Document,
+        a: &MemberKey,
+        b: &MemberKey,
+        booleans: &mut usize,
+        max_booleans: usize,
+    ) -> std::result::Result<f64, String> {
+        let target = member_pair(a, b);
+        let world_box = |local: Aabb3, frame: &Mat| {
+            let mut world = Aabb3::EMPTY;
+            for c in 0..8 {
+                let pick = |bit: usize, lo: f64, hi: f64| if c & bit == 0 { lo } else { hi };
+                let corner = Vec3::new(pick(1, local.min.x, local.max.x), pick(2, local.min.y, local.max.y), pick(4, local.min.z, local.max.z));
+                world.add(apply_point(frame, corner));
+            }
+            world
+        };
+        let mut total = 0.0;
+        for (ia, ib, ma, mb) in &self.pairs {
+            if member_pair(&ma.0, &mb.0) != target {
+                continue;
+            }
+            let (Some(ba), Some(bb)) = (self.bodies.get(*ia), self.bodies.get(*ib)) else {
+                continue;
+            };
+            let (Ok(fa), Ok(fb)) = (Self::frame_in(ba, doc), Self::frame_in(bb, doc)) else {
+                continue;
+            };
+            let (xa, xb) = (world_box(ba.exact_box, &fa), world_box(bb.exact_box, &fb));
+            if xa.max.x < xb.min.x || xb.max.x < xa.min.x || xa.max.y < xb.min.y || xb.max.y < xa.min.y || xa.max.z < xb.min.z || xb.max.z < xa.min.z
+            {
+                continue;
+            }
+            *booleans = booleans.checked_sub(1).ok_or_else(|| format!("the check's {max_booleans} body intersections ran out"))?;
+            let failed = |e: &dyn std::fmt::Display| format!("the intersection of {} and {} could not be made ({e})", ba.name, bb.name);
+            let (pa, pb) = (
+                solidcraft_kernel::transform_matrix(&ba.body, fa).map_err(|e| failed(&e))?,
+                solidcraft_kernel::transform_matrix(&bb.body, fb).map_err(|e| failed(&e))?,
+            );
+            // SMLib's check of the shared part runs here: a part it refuses is not measured.
+            let shared = solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || {
+                solidcraft_kernel::boolean(&pa, &pb, solidcraft_kernel::BoolOp::Intersect)
+            })
+            .0;
+            if let Some(shared) = shared.map_err(|e| failed(&e))? {
+                total += solidcraft_kernel::measure(&shared).map_err(|e| failed(&e))?.volume;
+            }
+        }
+        Ok(total)
     }
 
     /// How deep the bodies of pair `i` (placed as `meshes`, in `boxes`) pass into each other,
@@ -689,9 +901,9 @@ impl ContactGeometry {
         let tris: Vec<Vec<[Vec3; 3]>> = meshes.iter().map(|m| m.triangles.iter().filter_map(|t| m.tri(t)).collect()).collect();
         let boxes: Vec<Aabb3> = meshes.iter().map(Mesh::bounds).collect();
         let mut trees: Vec<Option<Bvh>> = vec![None; meshes.len()];
-        let mut nearest: BTreeMap<(u64, u64), Gap> = BTreeMap::new();
+        let mut nearest: BTreeMap<(MemberKey, MemberKey), Gap> = BTreeMap::new();
         for (a, b, oa, ob) in &self.pairs {
-            let key = (oa.0.min(ob.0), oa.0.max(ob.0));
+            let key = member_pair(&oa.0, &ob.0);
             let limit = nearest.get(&key).map_or(cutoff, |g| g.mm.min(cutoff));
             let (Some(ta), Some(tb), Some(ba), Some(bb)) = (tris.get(*a), tris.get(*b), boxes.get(*a), boxes.get(*b)) else {
                 return Err(limit_error("invalid contact geometry pair"));
@@ -739,6 +951,137 @@ impl ContactGeometry {
             }
         }
         Ok(most)
+    }
+}
+
+/// A drive known clear at `lo`, whose bodies `hits` pass into each other at `hi`.
+pub(super) struct Bracket {
+    pub(super) lo: f64,
+    pub(super) hi: f64,
+    pub(super) hits: Vec<Overlap>,
+}
+
+impl ContactGeometry {
+    /// Where the bodies a drive found passing into each other first touch, as a fraction of its way,
+    /// and the pairs that do, closed in on from the clear side (conservative advancement): from a clear
+    /// placement, a move in which no point of a pair goes further than the pair's gap keeps it clear.
+    /// Only clear placements are measured, so no intersection is asked to tell touching bodies from
+    /// overlapping ones within its tolerance. `place` puts `s` at a fraction; `s` stands at `bracket.hi`.
+    /// A budget that runs out is an error ([`ran_out`]): of the way, only `bracket.lo` is known clear.
+    ///
+    /// Of flat parts only the layers that met are measured (a part lying on another has no gap to it,
+    /// and still a way to go), so the way there is searched for others that met before.
+    pub(super) fn first_contact(
+        &self,
+        s: &mut Session,
+        place: &mut impl FnMut(&mut Session, f64),
+        bracket: Bracket,
+        spent: &mut Spent,
+    ) -> Result<(f64, Vec<Overlap>)> {
+        let Bracket { lo, hi, mut hits } = bracket;
+        let mut hi = Arc::new(Stand { t: hi, frames: self.frames(s)? });
+        let mut stand = |t: f64| -> Result<Arc<Stand>> {
+            place(s, t);
+            Ok(Arc::new(Stand { t, frames: self.frames(s)? }))
+        };
+        let mut lo = stand(lo)?;
+        let watched: Vec<(usize, usize)> = hits.iter().filter(|h| h.is_flat()).map(|h| h.bodies).collect();
+        let (mut advances, mut looks) = (MAX_ADVANCES, MAX_LOOKS);
+        loop {
+            let rest = self.close_in(&mut stand, lo.clone(), &hi, &hits, &mut advances)?;
+            if rest.t <= lo.t || watched.is_empty() {
+                return Ok((rest.t, hits));
+            }
+            match self.met_before(&mut stand, (lo.clone(), rest.clone()), &watched, &hits, &mut looks, spent) {
+                Ok(None) => return Ok((rest.t, hits)),
+                Ok(Some((way, met))) => ((lo, hi), hits) = (way, met),
+                // Out of a budget: the drive's to report, as at a sample.
+                Err(e) if ran_out(&e).is_some() => return Err(e),
+                // A pair could not be decided: nothing past `lo` is known clear.
+                Err(_) => return Ok((lo.t, hits)),
+            }
+        }
+    }
+
+    /// The last placement from `at` toward `hi` at which `hits` are known clear, next to their contact.
+    fn close_in(
+        &self,
+        stand: &mut impl FnMut(f64) -> Result<Arc<Stand>>,
+        mut at: Arc<Stand>,
+        hi: &Stand,
+        hits: &[Overlap],
+        advances: &mut usize,
+    ) -> Result<Arc<Stand>> {
+        // Flat parts are measured exactly, so they come to rest just out of the touch band, where the
+        // next drive finds them clear by their distance alone.
+        let touch = self.touch_band();
+        let (stand_off, near) = if hits.iter().all(Overlap::is_flat) { (1.5 * touch, 0.5 * touch) } else { (0.0, 1e-9 * self.scale()) };
+        while *advances > 0 {
+            *advances -= 1;
+            let gap = self.gap(&at.frames, hits)? - stand_off;
+            if gap <= near {
+                break;
+            }
+            // The furthest step whose move stays within the gap: guessed from the move to `hi` (nearly
+            // proportional over a sample), then halved until it does.
+            let whole = self.pair_travel(&at.frames, &hi.frames, hits)?;
+            let mut step = if whole > 0.0 { (hi.t - at.t) * (0.5 * gap / whole).min(1.0) } else { hi.t - at.t };
+            let mut next = None;
+            for _ in 0..64 {
+                let there = stand(at.t + step)?;
+                if self.pair_travel(&at.frames, &there.frames, hits)? < gap {
+                    next = Some(there);
+                    break;
+                }
+                step *= 0.5;
+            }
+            match next {
+                Some(there) if there.t > at.t => at = there,
+                _ => break,
+            }
+        }
+        Ok(at)
+    }
+
+    /// Where bodies of `watched` pass into each other on `way`, clear at its start: the stretch from a
+    /// clear placement before that to one where they do, and the pairs. Looks at the middle of the widest
+    /// stretch in which the gaps at its ends leave room for it, until there is none or `looks` run out.
+    fn met_before(
+        &self,
+        stand: &mut impl FnMut(f64) -> Result<Arc<Stand>>,
+        way: Stretch,
+        watched: &[(usize, usize)],
+        hits: &[Overlap],
+        looks: &mut usize,
+        spent: &mut Spent,
+    ) -> Result<Option<(Stretch, Vec<Overlap>)>> {
+        let mut found = |at: &Stand| self.overlaps_among(&at.frames, spent, true, |pair| watched.contains(&pair));
+        let met = found(&way.1)?;
+        if !met.is_empty() {
+            return Ok(Some((way, met)));
+        }
+        // The stretches not known clear, in order along the way.
+        let mut open: Vec<Stretch> = Vec::new();
+        let (mut at, mut halves) = (0, vec![way]);
+        loop {
+            for (a, b) in halves {
+                if !self.clear_until(&a.frames, &b.frames, watched, hits)? {
+                    open.insert(at, (a, b));
+                    at += 1;
+                }
+            }
+            let wider = |i: usize, j: usize| if open.get(j).map(|(a, b)| b.t - a.t) > open.get(i).map(|(a, b)| b.t - a.t) { j } else { i };
+            let Some(widest) = (0..open.len()).reduce(wider).filter(|_| *looks > 0) else { return Ok(None) };
+            *looks -= 1;
+            let first = open.first().map(|(a, _)| a.clone());
+            let (a, b) = open.remove(widest);
+            let middle = stand(0.5 * (a.t + b.t))?;
+            let met = found(&middle)?;
+            if !met.is_empty() {
+                return Ok(Some(((first.unwrap_or(a), middle), met)));
+            }
+            (at, halves) = (widest, vec![(a, middle.clone()), (middle, b)]);
+        }
     }
 }
 

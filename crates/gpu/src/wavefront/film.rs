@@ -19,25 +19,14 @@ impl FilmPlan {
     pub fn with_tile(width: u32, height: u32, scale: u32, tile: [u32; 2]) -> Result<Self> {
         solidcraft_render::job::linear_exr::encoded_limit(width, height)?;
         if !matches!(scale, 1 | 2) || tile.contains(&0) {
-            return Err(invalid(
-                "Penumbra film needs supersampling 1 or 2 and a nonempty tile",
-            ));
+            return Err(invalid("Penumbra film needs supersampling 1 or 2 and a nonempty tile"));
         }
         let tile = [tile[0].min(width), tile[1].min(height)];
         let sampled = tile.map(|side| u64::from(side) * u64::from(scale));
-        if sampled.iter().any(|side| *side > LIMITS.max_dimension)
-            || sampled[0] * sampled[1] > BENCHMARK_MAX_PIXELS
-        {
-            return Err(JobError::new(
-                ErrorCode::LimitExceeded,
-                "Penumbra film tile exceeds its native scratch envelope",
-            ));
+        if sampled.iter().any(|side| *side > LIMITS.max_dimension) || sampled[0] * sampled[1] > BENCHMARK_MAX_PIXELS {
+            return Err(JobError::new(ErrorCode::LimitExceeded, "Penumbra film tile exceeds its native scratch envelope"));
         }
-        Ok(Self {
-            output: [width, height],
-            scale,
-            tile,
-        })
+        Ok(Self { output: [width, height], scale, tile })
     }
 
     pub fn output_size(self) -> [u32; 2] {
@@ -71,9 +60,7 @@ pub fn render_linear_scanlines(
 ) -> Result<()> {
     cancel.check()?;
     if [request.width, request.height] != plan.output || options.supersampling != plan.scale {
-        return Err(invalid(
-            "Penumbra film plan differs from output or supersampling request",
-        ));
+        return Err(invalid("Penumbra film plan differs from output or supersampling request"));
     }
     // Supersampling is addressed by the global sampled raster, not applied again to individual tiles.
     options.supersampling = 1;
@@ -83,30 +70,15 @@ pub fn render_linear_scanlines(
     tile_request.height = th;
     check_request(&tile_request, options)?;
     let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
-    let executor = Executor {
-        gpu: gpu.clone(),
-        caustic: None,
-        workload: Workload::Standard,
-        brush: Vec::new(),
-        layout: None,
-    };
-    let (mut run, studio, sun, rgb, glass) = prepare_run(
-        &executor,
-        scene,
-        request,
-        &tile_request,
-        options,
-        plan,
-        cancel,
-    )?;
+    let executor = Executor { gpu: gpu.clone(), caustic: None, workload: Workload::Standard, brush: Vec::new(), layout: None };
+    let (mut run, studio, sun, rgb, glass) = prepare_run(&executor, scene, request, &tile_request, options, plan, cancel)?;
     let [fw, fh] = plan.sampled_size();
     let [width, height] = plan.output;
     let [tile_w, tile_h] = plan.tile;
     let scale = plan.scale;
     let mut band = Vec::new();
     let capacity = (width * tile_h) as usize;
-    band.try_reserve_exact(capacity)
-        .map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))?;
+    band.try_reserve_exact(capacity).map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))?;
     band.resize(capacity, [0.0; 4]);
 
     for y in (0..height).step_by(tile_h as usize) {
@@ -119,15 +91,7 @@ pub fn render_linear_scanlines(
             if x != 0 || y != 0 {
                 tile_request.width = sw;
                 tile_request.height = sh;
-                let camera = camera_window(
-                    &tile_request,
-                    options,
-                    &studio,
-                    sun,
-                    rgb,
-                    &glass,
-                    [fw, fh, x * scale, y * scale],
-                )?;
+                let camera = camera_window(&tile_request, options, &studio, sun, rgb, &glass, [fw, fh, x * scale, y * scale])?;
                 run.reset_tile(&camera, sw * sh).map_err(device_error)?;
             }
             for _ in 0..options.samples {
@@ -161,16 +125,12 @@ fn prepare_run(
     if let Some(maps) = request.textures.as_deref() {
         textured::certify_dielectric_metallic(maps, scene, cancel)?;
     }
-    let (studio, sun, rgb) = benchmark_lighting(
-        image_lighting_options(options, request),
-        request.camera.target,
-        &executor.gpu,
-    )?;
+    let (studio, sun, rgb) = benchmark_lighting(image_lighting_options(options, request), request.camera.target, &executor.gpu)?;
     let mut glass = optical_volumes(scene, tile_request, options, executor.workload)?;
     let geometry = lower_scene_profile(
         scene,
         request.camera.target,
-        limits.triangles as usize,
+        limits.triangle_count() as usize,
         options.metal_energy_compensation,
         &mut glass,
         cancel,
@@ -183,27 +143,10 @@ fn prepare_run(
     let textures = request
         .textures
         .as_deref()
-        .map(|maps| {
-            textured::pack(
-                &executor.gpu,
-                maps,
-                scene.meshes.len(),
-                request.camera.target,
-                cancel,
-                executor.workload.atlas_for(maps),
-            )
-        })
+        .map(|maps| textured::pack(&executor.gpu, maps, scene.meshes.len(), request.camera.target, cancel, executor.workload.atlas_for(maps)))
         .transpose()?;
     let [fw, fh] = plan.sampled_size();
-    let camera = camera_window(
-        tile_request,
-        options,
-        &studio,
-        sun,
-        rgb,
-        &glass,
-        [fw, fh, 0, 0],
-    )?;
+    let camera = camera_window(tile_request, options, &studio, sun, rgb, &glass, [fw, fh, 0, 0])?;
     cancel.check()?;
     let run = Run::new(
         executor.gpu.clone(),
@@ -217,11 +160,7 @@ fn prepare_run(
         textures,
         None,
         options.aging.active(),
-        request
-            .environment
-            .as_deref()
-            .map(|source| hdr_environment::pack(source, cancel))
-            .transpose()?,
+        request.environment.as_deref().map(|source| hdr_environment::pack(source, cancel)).transpose()?,
     )
     .map_err(device_error)?;
     Ok((run, studio, sun, rgb, glass))
@@ -238,23 +177,14 @@ const _: () = assert!(super::LIMITS.max_dimension <= 8192);
 #[doc(hidden)]
 pub fn tiled_final_host() -> Result<ImageHost> {
     let gpu = Arc::new(Device::open_tiled_final().map_err(device_error)?);
-    let base = Executor {
-        gpu,
-        caustic: None,
-        workload: Workload::TiledFinal,
-        brush: Vec::new(),
-        layout: None,
-    };
+    let base = Executor { gpu, caustic: None, workload: Workload::TiledFinal, brush: Vec::new(), layout: None };
     ImageHost::with_executor(Arc::new(TiledExecutor { base }))
 }
 struct TiledExecutor {
     base: Executor,
 }
 impl TiledExecutor {
-    fn layout(
-        request: &ImageRequest,
-        mut options: JobOptions,
-    ) -> Result<(FilmPlan, ImageRequest, JobOptions)> {
+    fn layout(request: &ImageRequest, mut options: JobOptions) -> Result<(FilmPlan, ImageRequest, JobOptions)> {
         options.validate()?;
         let plan = FilmPlan::new(request.width, request.height, options.supersampling)?;
         options.supersampling = 1;
@@ -281,60 +211,29 @@ impl ImageExecutor for TiledExecutor {
     }
     fn descriptor(&self) -> Result<ExecutorDescriptor> {
         let mut d = self.base.descriptor()?;
-        d.limits = RenderLimits {
-            max_dimension: 8192,
-            max_pixels: solidcraft_render::job::MAX_OUTPUT_PIXELS,
-            max_scratch_bytes: TILED_WORK_LIMIT,
-        };
+        d.limits = RenderLimits { max_dimension: 8192, max_pixels: solidcraft_render::job::MAX_OUTPUT_PIXELS, max_scratch_bytes: TILED_WORK_LIMIT };
         d.profiles.retain(|p| p.mode == RenderMode::Final);
         for p in &mut d.profiles {
             p.features.retain(|f| *f != RenderFeature::Progressive);
         }
-        d.scratch = ScratchLayout {
-            sample_scale: 1,
-            sample_bytes_per_pixel: 0,
-            output_bytes_per_pixel: 4,
-            encoding_bytes_per_pixel: 8,
-        };
+        d.scratch = ScratchLayout { sample_scale: 1, sample_bytes_per_pixel: 0, output_bytes_per_pixel: 4, encoding_bytes_per_pixel: 8 };
         Ok(d)
     }
-    fn admit(
-        &self,
-        scene: &ProductScene,
-        request: &ImageRequest,
-        options: JobOptions,
-    ) -> Result<Admission> {
+    fn admit(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions) -> Result<Admission> {
         let (plan, tile, options) = Self::layout(request, options)?;
         let mut a = self.base.admit(scene, &tile, options)?;
         let pixels = u64::from(request.width) * u64::from(request.height);
-        let full_exr = if options.linear_exr {
-            solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)?
-        } else {
-            0
-        };
+        let full_exr = if options.linear_exr { solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)? } else { 0 };
         a.encoded_limit = pixels * 8 + 65536;
         a.pixel_scratch_bytes += pixels * 4 + plan.scanline_band_bytes();
         a.preparation_bytes += u64::from(request.width) * 16 + 4096;
-        a.estimated_total_bytes = a.geometry_bytes
-            + a.pixel_scratch_bytes
-            + a.preparation_bytes
-            + a.encoded_limit
-            + full_exr;
+        a.estimated_total_bytes = a.geometry_bytes + a.pixel_scratch_bytes + a.preparation_bytes + a.encoded_limit + full_exr;
         if a.estimated_total_bytes > TILED_WORK_LIMIT {
-            return Err(JobError::new(
-                ErrorCode::LimitExceeded,
-                "Penumbra tiled film exceeds its bounded encode and working memory",
-            ));
+            return Err(JobError::new(ErrorCode::LimitExceeded, "Penumbra tiled film exceeds its bounded encode and working memory"));
         }
         Ok(a)
     }
-    fn validate_prepared(
-        &self,
-        scene: &ProductScene,
-        request: &ImageRequest,
-        options: JobOptions,
-        cancel: &CancelToken,
-    ) -> Result<()> {
+    fn validate_prepared(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions, cancel: &CancelToken) -> Result<()> {
         let (plan, tile, options) = Self::layout(request, options)?;
         self.admit(scene, request, options)?;
         // Validate geometry under the already reserved work lease. Use full
@@ -343,16 +242,12 @@ impl ImageExecutor for TiledExecutor {
         if let Some(maps) = request.textures.as_deref() {
             textured::certify_dielectric_metallic(maps, scene, cancel)?;
         }
-        let (studio, sun, rgb) = benchmark_lighting(
-            image_lighting_options(options, request),
-            request.camera.target,
-            &self.base.gpu,
-        )?;
+        let (studio, sun, rgb) = benchmark_lighting(image_lighting_options(options, request), request.camera.target, &self.base.gpu)?;
         let mut glass = optical_volumes(scene, &tile, options, self.base.workload)?;
         let geometry = lower_scene_profile(
             scene,
             request.camera.target,
-            limits.triangles as usize,
+            limits.triangle_count() as usize,
             options.metal_energy_compensation,
             &mut glass,
             cancel,
@@ -369,24 +264,10 @@ impl ImageExecutor for TiledExecutor {
         }
         cancel.check()
     }
-    fn begin(
-        &self,
-        scene: ProductScene,
-        request: ImageRequest,
-        options: JobOptions,
-        cancel: CancelToken,
-    ) -> Result<Box<dyn ImageWork>> {
+    fn begin(&self, scene: ProductScene, request: ImageRequest, options: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
         let (plan, tile, local_options) = Self::layout(&request, options)?;
         self.admit(&scene, &request, options)?;
-        let (run, studio, sun, rgb, glass) = prepare_run(
-            &self.base,
-            &scene,
-            &request,
-            &tile,
-            local_options,
-            plan,
-            &cancel,
-        )?;
+        let (run, studio, sun, rgb, glass) = prepare_run(&self.base, &scene, &request, &tile, local_options, plan, &cancel)?;
         drop(scene);
         let display = Presentation {
             exposure_ev: options.exposure_ev,
@@ -404,17 +285,8 @@ impl ImageExecutor for TiledExecutor {
         band.resize((plan.output[0] * plan.tile[1]) as usize, [0.; 4]);
         let exr = if options.linear_exr {
             let mut out = Vec::new();
-            reserve(
-                &mut out,
-                solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)?
-                    as usize,
-            )?;
-            Some(solidcraft_render::job::linear_exr::ExrScanlineWriter::new(
-                out,
-                request.width,
-                request.height,
-                cancel.clone(),
-            )?)
+            reserve(&mut out, solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)? as usize)?;
+            Some(solidcraft_render::job::linear_exr::ExrScanlineWriter::new(out, request.width, request.height, cancel.clone())?)
         } else {
             None
         };
@@ -444,8 +316,7 @@ impl ImageExecutor for TiledExecutor {
 }
 
 fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<()> {
-    v.try_reserve_exact(n)
-        .map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))
+    v.try_reserve_exact(n).map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))
 }
 fn merge_tile(plan: FilmPlan, x: u32, w: u32, h: u32, raw: &[[f32; 4]], band: &mut [[f32; 4]]) {
     let scale = plan.scale;
@@ -460,11 +331,7 @@ fn merge_tile(plan: FilmPlan, x: u32, w: u32, h: u32, raw: &[[f32; 4]], band: &m
                 let top = j * 2 * sw + i * 2;
                 let bottom = top + sw;
                 *p = std::array::from_fn(|c| {
-                    ((f64::from(raw[top][c])
-                        + f64::from(raw[top + 1][c])
-                        + f64::from(raw[bottom][c])
-                        + f64::from(raw[bottom + 1][c]))
-                        * 0.25) as f32
+                    ((f64::from(raw[top][c]) + f64::from(raw[top + 1][c]) + f64::from(raw[bottom][c]) + f64::from(raw[bottom + 1][c])) * 0.25) as f32
                 });
             }
         }
@@ -497,8 +364,7 @@ impl TiledWork {
     fn trace_progress(&self, sample: u32) -> TaskPoll {
         TaskPoll::Pending(Progress {
             phase: Phase::Running,
-            done: u64::from(self.finished_tiles) * u64::from(self.options.samples)
-                + u64::from(sample),
+            done: u64::from(self.finished_tiles) * u64::from(self.options.samples) + u64::from(sample),
             total: u64::from(self.plan.tile_count()) * u64::from(self.options.samples),
         })
     }
@@ -538,28 +404,15 @@ impl ImageWork for TiledWork {
             if let Some(exr) = self.exr.take() {
                 self.exr_bytes = Some(exr.finish()?);
             }
-            self.png = Some(PngTask::new(
-                &self.request,
-                std::mem::take(&mut self.rgba),
-                self.cancel.clone(),
-            )?);
-            return Ok(TaskPoll::Pending(Progress {
-                phase: Phase::Encoding,
-                done: 0,
-                total: u64::from(height),
-            }));
+            self.png = Some(PngTask::new(&self.request, std::mem::take(&mut self.rgba), self.cancel.clone())?);
+            return Ok(TaskPoll::Pending(Progress { phase: Phase::Encoding, done: 0, total: u64::from(height) }));
         }
         let h = th.min(height - self.y);
         if let Some(i) = self.band_row {
             let row = (self.y + i) as usize;
             let w = width as usize;
             let source = &self.band[i as usize * w..(i as usize + 1) * w];
-            self.display.encode_at(
-                source,
-                &mut self.rgba[row * w * 4..(row + 1) * w * 4],
-                &self.cancel,
-                row * w,
-            )?;
+            self.display.encode_at(source, &mut self.rgba[row * w * 4..(row + 1) * w * 4], &self.cancel, row * w)?;
             if let Some(exr) = &mut self.exr {
                 exr.write_row(self.y + i, source)?;
             }
@@ -575,10 +428,7 @@ impl ImageWork for TiledWork {
             }
             return Ok(self.trace_progress(0));
         }
-        let run = self
-            .run
-            .as_mut()
-            .ok_or_else(|| JobError::new(ErrorCode::Internal, "missing Penumbra tile run during tracing"))?;
+        let run = self.run.as_mut().ok_or_else(|| JobError::new(ErrorCode::Internal, "missing Penumbra tile run during tracing"))?;
         if run.sample < self.options.samples {
             run.pass().map_err(device_error)?;
             let s = run.sample;
@@ -623,11 +473,6 @@ mod tests {
         ] {
             assert!(FilmPlan::with_tile(w, h, s, t).is_err());
         }
-        assert_eq!(
-            FilmPlan::with_tile(1, 1, 2, [256, 128])
-                .unwrap()
-                .sampled_tile_size(),
-            [2, 2]
-        );
+        assert_eq!(FilmPlan::with_tile(1, 1, 2, [256, 128]).unwrap().sampled_tile_size(), [2, 2]);
     }
 }

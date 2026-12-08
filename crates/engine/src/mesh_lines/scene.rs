@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use web_time::Instant;
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_doc::{apply_point, apply_vector};
 use solidcraft_geom::{Aabb3, Mesh};
 
@@ -845,7 +845,7 @@ mod tests {
             Vec3::new(-1., 8., 0.),
             Vec3::new(-1., 3., 0.),
         ];
-        let view = View::orthographic(&solidcore_record::Plane::XY);
+        let view = View::orthographic(&cad_values::Plane::XY);
         for closed in [false, true] {
             let parts = [Part { points: points.clone(), closed, on_top: false }];
             let paths = drawing(&scene, &parts, &view).unwrap().sketch;
@@ -892,7 +892,7 @@ mod tests {
     }
 
     fn canonical(lines: Vec<Line>) -> Vec<([i64; 2], [i64; 2], bool)> {
-        let k = |p: solidcore_record::Vec2| [(p.x * 1e6).round() as i64, (p.y * 1e6).round() as i64];
+        let k = |p: cad_values::Vec2| [(p.x * 1e6).round() as i64, (p.y * 1e6).round() as i64];
         let mut result = lines
             .into_iter()
             .map(|l| {
