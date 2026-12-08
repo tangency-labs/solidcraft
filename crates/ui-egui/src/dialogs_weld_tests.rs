@@ -329,6 +329,41 @@ fn weld_params_save_type_sizes_names_optional_values_and_symbols() {
     assert!(params(&dialog).is_err());
 }
 
+/// 6a: From/To is sent as [start, length] on the types that build it (an empty start is 0), and
+/// not on the others; Edit Weld opens with it, keeps the saved start apart from the picks shown,
+/// and sends it back with them.
+#[test]
+fn weld_from_to_is_saved_on_the_types_that_build_it_and_edit_keeps_its_start() {
+    use crate::weld_panel::WeldType;
+    let mut dialog = WeldDialog::default();
+    (dialog.panel.extent, dialog.panel.extent_start, dialog.panel.extent_length) = (true, String::new(), "25".into());
+    for (kind, sent) in [(WeldType::Fillet, true), (WeldType::Butt, true), (WeldType::Edge, true), (WeldType::Seam, true), (WeldType::Spot, false), (WeldType::Tack, false)] {
+        dialog.panel.pick_type(kind);
+        let p = params(&dialog).unwrap();
+        assert_eq!(p.get("extent").cloned(), sent.then(|| json!(["0", "25"])), "{kind:?}");
+    }
+    dialog.panel.pick_type(WeldType::Fillet);
+    dialog.panel.closed_run = true;
+    assert!(params(&dialog).unwrap().get("extent").is_none(), "a fillet round its joint has no ends");
+
+    let mut app = app();
+    let start = json!([{"face":[0.0,-20.0,8.0],"body":"Body 1","index":4}]);
+    app.run("weld.create", json!({"weld_type":"fillet","extent":["5 mm","20 mm"]})).unwrap();
+    // (a start saved as a placed weld saves it; no part here to place one on)
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc);
+    doc.welds[0].settings.picks.insert("start".into(), serde_json::from_value(start.clone()).unwrap());
+    let id = app.session.doc.welds[0].id;
+    edit(&mut app, id);
+    let d = app.dialog.as_mut().expect("Edit Weld opens the Weld panel");
+    assert!(d.inputs[0].items.is_empty(), "the saved start is no pick of the user's: {:?}", d.inputs[0].items);
+    d.inputs[0].items = vec![Sel::Face { body: "Body 1".into(), index: 2, point: solidcore_record::Vec3::new(1.0, 2.0, 3.0) }];
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert!(state.panel.extent && state.panel.extent_start == "5" && state.panel.extent_length == "20", "{:?}", (&state.panel.extent_start, &state.panel.extent_length));
+    let p = request(d).unwrap();
+    assert_eq!(p["picks"]["start"], start);
+    assert_eq!(p["extent"], json!(["5", "20"]));
+}
+
 #[test]
 fn weld_tack_modes_and_butt_choices_save_only_applicable_dimensions() {
     use crate::weld_panel::WeldType;

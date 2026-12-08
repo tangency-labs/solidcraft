@@ -218,6 +218,11 @@ pub struct WeldPanelState {
     pub span_pitch: String,
     pub span_length: String,
     pub spans: bool,
+    /// From/To (6a): the weld covers part of its path, `extent_length` long from `extent_start`
+    /// (mm, expressions) after the path's start.
+    pub extent: bool,
+    pub extent_start: String,
+    pub extent_length: String,
     pub both_sides: bool,
     pub staggered: bool,
     pub ends: usize,
@@ -296,6 +301,9 @@ impl Default for WeldPanelState {
             span_pitch: "40".into(),
             span_length: "10".into(),
             spans: false,
+            extent: false,
+            extent_start: "0".into(),
+            extent_length: "100".into(),
             both_sides: false,
             staggered: false,
             ends: 0,
@@ -341,6 +349,16 @@ impl WeldPanelState {
 
     pub fn where_kind(&self) -> WhereKind {
         if self.weld_type == WeldType::Tack && self.tack_mode == 2 { WhereKind::Point } else { self.weld_type.info().kind }
+    }
+
+    /// The weld types whose bead From/To cuts (6a); a fillet closed round its joint has no ends to
+    /// measure from.
+    pub fn extent_built(&self) -> bool {
+        match self.weld_type {
+            WeldType::Fillet => !self.closed_run,
+            WeldType::Butt | WeldType::Edge | WeldType::Seam => true,
+            _ => false,
+        }
     }
 
     /// A fillet sized by two legs: chosen in the panel, or a leg has a value (a saved weld's).

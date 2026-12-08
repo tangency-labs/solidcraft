@@ -457,6 +457,27 @@ fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     });
 }
 
+/// From/To (6a): the part of its path the weld covers, a start after the path's start and a
+/// length. Only the types whose bead it cuts have it (English for now, as the rest of the panel).
+fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+    if !state.extent_built() {
+        return;
+    }
+    group_titled(host, "length", "Length", |sink| {
+        render(sink, [Field::toggle("extent", "Part of the path (From/To)", &mut state.extent)]);
+        if state.extent {
+            render(
+                sink,
+                [
+                    Field::text("extent_start", "Start, mm after the path's start", &mut state.extent_start, "0"),
+                    Field::text("extent_length", "Length, mm", &mut state.extent_length, "100"),
+                    Field::hint("extent_hint", "The path starts at the joint's end the weld keeps as its start. A length past the path's end stops there."),
+                ],
+            );
+        }
+    });
+}
+
 /// What a weld problem says is listed only when there is one.
 fn notices(host: &mut impl ToolBody, state: &WeldPanelState, event: &mut WeldPanelEvent) {
     if state.notices.is_empty() {
@@ -689,6 +710,7 @@ pub(super) fn fields(host: &mut impl ToolBody, state: &mut WeldPanelState, can_p
     types(host, state, &mut event);
     where_section(host, state, can_pick, &mut event);
     size::show(host, state, &mut event);
+    length(host, state);
     finish(host, state);
     advanced(host, state);
     notices(host, state, &mut event);

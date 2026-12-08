@@ -109,6 +109,15 @@ fn parse(s: &Session, p: &Value) -> Result<(WeldSettings, Option<Symbol>, Option
             spans[key] = serde_json::json!(value);
         }
     }
+    if let Some(extent) = raw.get_mut("extent") {
+        let pair = extent.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(CMD, "extent must be [start, length]"))?;
+        let mut mm = Vec::new();
+        for (key, value) in ["extent start", "extent length"].into_iter().zip(pair) {
+            let expr = req_expr(CMD, &serde_json::json!({ key: value }), key)?;
+            mm.push(s.doc.eval(&expr, Kind::Length).map_err(|e| bad(CMD, e.to_string()))?);
+        }
+        *extent = serde_json::json!(mm);
+    }
     if raw.contains_key("density") {
         let expr = req_expr(CMD, p, "density")?;
         let value = s.doc.eval(&expr, Kind::Unitless).map_err(|e| bad(CMD, e.to_string()))?;
@@ -132,7 +141,7 @@ fn parse(s: &Session, p: &Value) -> Result<(WeldSettings, Option<Symbol>, Option
     Ok((settings, symbol, replace))
 }
 
-fn create_parsed(s: &mut Session, settings: WeldSettings, symbol: Option<Symbol>, replace: Option<u64>) -> Result<Value> {
+fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Symbol>, replace: Option<u64>) -> Result<Value> {
     const CMD: &str = "weld.create";
     // Validate saved references against exact topology, never the display mesh.
     if settings.picks.values().flatten().any(|pick| pick.body.is_some()) {
@@ -161,11 +170,17 @@ fn create_parsed(s: &mut Session, settings: WeldSettings, symbol: Option<Symbol>
         let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
         // the bead the weld tool previewed for exactly this weld on this model is placed as it
         // is: building it again here would hold the window for as long as the preview took
+        // (either way the weld keeps the start its From/To or intermittent lengths chose, T345)
         let beads = match s.previewed_weld_beads(&settings, &state) {
-            Some(beads) => beads,
+            Some((beads, start)) => {
+                if let Some(start) = start {
+                    settings.picks.entry("start".into()).or_insert(start);
+                }
+                beads
+            }
             None => {
                 let parts: Vec<(&str, &solidcraft_doc::kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-                crate::weld_beads::build(&settings, &parts).map_err(|why| bad(CMD, why))?
+                crate::weld_beads::build_saving_start(&mut settings, &parts).map_err(|why| bad(CMD, why))?
             }
         };
         placed = Some((state.clone(), beads));

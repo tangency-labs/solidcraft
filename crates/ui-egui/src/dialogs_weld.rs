@@ -37,6 +37,9 @@ pub struct WeldDialog {
     /// The groove the plates of the last preview were read as (a butt weld), to see them read
     /// as another.
     read_groove: Option<&'static str>,
+    /// The edited weld's saved `start` picks (where its From/To and intermittent lengths start,
+    /// T345): sent back with the picks, never shown as one.
+    start: Option<Value>,
 }
 
 /// A result coming from another thread: empty until it is done.
@@ -318,13 +321,15 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
         state.previewed = key.clone();
         let plan = if shown.is_empty() { Ok(None) } else { app.session.weld_preview_plan(&p) };
         match plan {
-            Ok(Some((settings, world))) => {
+            Ok(Some((mut settings, world))) => {
                 state.jobs.build = Some((
                     key,
                     off_thread(move || Built {
                         groove: solidcraft_engine::weld_beads::weld_groove_shape(&settings, &world),
                         closed: solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world),
-                        beads: solidcraft_engine::weld_beads::build_weld_preview_noted(&settings, &world),
+                        // (the start its From/To or intermittent lengths chose afresh is saved in
+                        // the settings kept with the preview, for OK to place)
+                        beads: solidcraft_engine::weld_beads::build_weld_preview_saving(&mut settings, &world),
                         from: (settings, world),
                     }),
                 ));
@@ -501,6 +506,11 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
             let count = p.span_count.trim().parse::<u32>().map_err(|_| tr!("ui.weld.create.invalid_spans").to_string())?;
             Some(json!({"count":count,"length_mm":p.span_length,"pitch_mm":p.span_pitch}))
         } else {None},
+        // From/To: on the types that build it, with a length typed (an empty start is 0)
+        "extent":(p.extent && p.extent_built() &&!p.extent_length.trim().is_empty()).then(|| {
+            let start = if p.extent_start.trim().is_empty() { "0" } else { p.extent_start.as_str() };
+            json!([start, p.extent_length])
+        }),
         "both_sides":both_sides,
         "staggered":p.staggered,
         "sharp_mitre":p.sharp_mitre,
@@ -669,7 +679,13 @@ pub(crate) fn request(d: &Dialog) -> Result<Value, String> {
             size.insert("a".into(), json!(3.0));
         }
     }
-    let picks = d.inputs.first().map(|i| grouped(state, &i.items)).unwrap_or_default();
+    let mut picks = d.inputs.first().map(|i| grouped(state, &i.items)).unwrap_or_default();
+    // an edited weld keeps its saved start; one no longer at the joint's end is chosen afresh
+    if let Some(start) = &state.start
+        && !picks.is_empty()
+    {
+        picks.insert("start".into(), start.clone());
+    }
     if !picks.is_empty() {
         p["picks"] = Value::Object(picks);
     }
@@ -774,10 +790,16 @@ pub(crate) fn edit(app: &mut SolveApp, id: u64) {
         p.ndt_note = ndt.note.clone().unwrap_or_default();
         p.ndt_methods = ndt.methods.clone();
     }
+    p.extent = s.extent.is_some();
+    if let Some([from, length]) = s.extent {
+        (p.extent_start, p.extent_length) = (from.to_string(), length.to_string());
+    }
     state.editing = Some(id);
+    // the saved start is kept apart: it is no pick of the user's
+    state.start = s.picks.get("start").and_then(|start| serde_json::to_value(start).ok());
     // the groups in the order the builder reads them, so a stud's stud and a butt's plates come first
     let order = ["ring", "groove", "line", "hole", "point", "area", "backing"];
-    let mut groups: Vec<_> = s.picks.iter().collect();
+    let mut groups: Vec<_> = s.picks.iter().filter(|(g, _)| g.as_str() != "start").collect();
     groups.sort_by_key(|(g, _)| order.iter().position(|o| *o == g.as_str()).unwrap_or(order.len()));
     let items: Vec<Sel> = groups
         .into_iter()

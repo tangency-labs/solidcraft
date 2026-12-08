@@ -3,7 +3,7 @@
 //! of the design, never saved. Hiding a weld (its eye in the Welds folder) is not saved either.
 use crate::Session;
 use solidcraft_doc::kernel::Body;
-use solidcraft_doc::weld::WeldSettings;
+use solidcraft_doc::weld::{WeldPick, WeldSettings};
 use solidcraft_doc::{ModelBody, ModelState};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -61,6 +61,23 @@ pub fn build_weld_preview_noted(settings: &WeldSettings, world: &ModelState) -> 
             (built.bodies, notes)
         })
         .map_err(|e| e.to_string())
+}
+
+/// [`build_weld_preview_noted`], saving in `settings` the start its From/To or intermittent
+/// lengths chose afresh (a `start` pick, T345), for OK to place with the weld.
+pub fn build_weld_preview_saving(settings: &mut WeldSettings, world: &ModelState) -> Result<(Vec<Body>, Vec<String>), String> {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::build_saving_start(settings, &parts)
+        .map(|built| {
+            let notes = built.notices.iter().filter_map(solidcraft_doc::weld_build::WeldNotice::text).collect();
+            (built.bodies, notes)
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// [`build`], saving in `settings` the start it chose afresh ([`build_weld_preview_saving`]).
+pub(crate) fn build_saving_start(settings: &mut WeldSettings, parts: &[(&str, &Body)]) -> Result<Vec<Body>, String> {
+    solidcraft_doc::weld_build::build_saving_start(settings, parts).map(|built| built.bodies).map_err(|e| e.to_string())
 }
 
 /// The shape of the groove a butt weld of `settings` lies in, as the two plates are cut on the
@@ -164,17 +181,22 @@ impl Session {
     }
 
     /// The beads kept by [`Session::keep_weld_preview`], when they are the beads of `settings`
-    /// on `world`.
-    pub(crate) fn previewed_weld_beads(&self, settings: &WeldSettings, world: &Arc<ModelState>) -> Option<Vec<Body>> {
+    /// on `world`, and the `start` picks the preview saved (T345), for the weld to keep.
+    pub(crate) fn previewed_weld_beads(&self, settings: &WeldSettings, world: &Arc<ModelState>) -> Option<(Vec<Body>, Option<Vec<WeldPick>>)> {
         let held = self.weld_beads.lock().ok()?;
         let (built_on, built_from, beads) = held.previewed.as_ref()?;
-        // the groove's name builds nothing: the bead follows the plates as they are cut
+        let start = built_from.picks.get("start").cloned();
+        // the groove's name builds nothing: the bead follows the plates as they are cut; nor does
+        // a start the preview chose afresh, which the weld asked for has not got yet
         let same = {
             let mut built_from = built_from.clone();
             built_from.groove.clone_from(&settings.groove);
+            if !settings.picks.contains_key("start") {
+                built_from.picks.remove("start");
+            }
             built_from == *settings
         };
-        (same && built_on.upgrade().is_some_and(|w| Arc::ptr_eq(&w, world))).then(|| beads.clone())
+        (same && built_on.upgrade().is_some_and(|w| Arc::ptr_eq(&w, world))).then(|| (beads.clone(), start))
     }
 
     /// The beads `weld.create` with `params` would place on the model as it is now (the Weld

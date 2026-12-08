@@ -63,6 +63,9 @@ mod tests {
         s.execute("weld.create", &json!({"weld_type":"fillet","spans":{"count":2,"length_mm":"1 cm","pitch_mm":"40 mm"}})).unwrap();
         let spans = s.doc.welds.last().unwrap().settings.spans.as_ref().unwrap();
         assert_eq!((spans.count, spans.length_mm, spans.pitch_mm), (2, 10., 40.));
+        s.execute("weld.create", &json!({"weld_type":"fillet","extent":["5 mm","2 cm"]})).unwrap();
+        assert_eq!(s.doc.welds.last().unwrap().settings.extent, Some([5., 20.]));
+        assert!(s.execute("weld.create", &json!({"weld_type":"fillet","extent":["0 mm","0 mm"]})).is_err());
     }
     #[test]
     fn weld_schemas_match_keys_and_replies() {
@@ -81,6 +84,7 @@ mod tests {
                 "density",
                 "different_halves",
                 "ends",
+                "extent",
                 "face",
                 "field_weld",
                 "filler",
@@ -97,6 +101,7 @@ mod tests {
                 "process",
                 "quality",
                 "reference_plane",
+                "replace",
                 "root",
                 "root_gap",
                 "sharp_mitre",
@@ -188,6 +193,10 @@ pub struct WeldCreateParams {
     /// Optional intermittent elements: count, length_mm and pitch_mm.
     #[serde(default)]
     pub spans: Option<WeldSpansParams>,
+    /// From/To: [start, length] (mm), the start from the path's start. Fillet, butt, edge and seam
+    /// welds along one run. Omitted: the whole path.
+    #[serde(default)]
+    pub extent: Option<[LengthExpr; 2]>,
     /// both sides. Default: false.
     #[serde(default)]
     pub both_sides: Option<bool>,
