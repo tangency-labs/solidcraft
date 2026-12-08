@@ -586,3 +586,36 @@ fn different_piece_counts_and_arc_weights_with_three_rails() {
     assert!(m.volume > 4000.0);
     assert!((m.bbox.min.z).abs() < 1e-6 && (m.bbox.max.z - 20.0).abs() < 1e-6);
 }
+
+/// Two regions share a divider which disappears from each merged outline. The third
+/// guide ends on that divider, 4/sqrt(2) mm from the outer straight sides.
+/// Different arc weights require the exact common-denominator covering path.
+#[test]
+fn an_internal_divider_rail_is_refused_before_covering_within_budget() {
+    let mut s = Session::default();
+    for (name, z, bulge) in [("Foot", 0, 12), ("Head", 24, 9)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [12, 0], "end": [0, 12], "through": [bulge, bulge], "id": "round"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 12], [-12, 0], [0, -12], [12, 0]], "infer": false}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 12], [0, -12]], "infer": false, "ids": ["divider"]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "sketch.create", json!({"name": "Paths", "plane": "XZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[12, 0], [12, -24]], "ids": ["right"]}));
+    let left =
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[-12, 0], [-14, -12], [-12, -24]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"name": "InnerPath", "plane": {"origin": [0, 8, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 24]], "ids": ["inside"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // A deterministic poll budget, independent of machine load and build profile.
+    let (answer, spent) = solidcraft_kernel::within_polls(1_000, || {
+        s.execute("solid.loft", &json!({
+        "sections": [{"sketch": "Foot"}, {"sketch": "Head"}], "operation": "new",
+        "rails": [{"sketch": "Paths", "curves": ["right"]}, {"sketch": "Paths", "curves": [left]}, {"sketch": "InnerPath", "curves": ["inside"]}]
+    }))
+    });
+    assert!(!spent, "rail admission exhausted the operation budget");
+    let error = answer.unwrap_err().to_string();
+    assert!(error.contains("a guide rail crosses a section's plane away from its curves: a rail has to pass through every section"), "{error}");
+}

@@ -506,15 +506,79 @@ fn common_denominators(curves: &mut [NurbCurve]) -> Result<()> {
 /// The sections' curves (`given`: each section's, in order) as plain curves, a straight curve
 /// given its partner's weights ([`take_partner_weights`]). Refused as `unpaired` unless every
 /// section's k-th curve pairs with the others' ([`Plain::pairs`]).
+fn pair_section_column(sections: &mut [Vec<(Plain, NurbCurve)>], column: usize) -> Result<()> {
+    let plains: Vec<_> = sections.iter().filter_map(|s| s.get(column)).collect();
+    if plains
+        .first()
+        .is_some_and(|first| plains.iter().all(|p| first.0.pairs(&p.0)))
+    {
+        return Ok(());
+    }
+    let mut curves: Vec<_> = plains.iter().map(|(_, n)| n.clone()).collect();
+    crate::nurbs::crv_tool::p2::make_compatible_exact(&mut curves)?;
+    // Preserve the existing refusal for a bent polynomial partner. This
+    // conversion unifies rational denominators, rather than assigning an
+    // arc's weights to a polynomial curve.
+    if can_cover_column(sections, column)
+        && curves.windows(2).any(|pair| match pair {
+            [a, b] => a.cpts().iter().zip(b.cpts()).any(|(x, y)| {
+                let x = if a.is_rational() { x.w } else { 1.0 };
+                let y = if b.is_rational() { y.w } else { 1.0 };
+                (x - y).abs() > 1e-9 * (1.0 + x.abs())
+            }),
+            _ => false,
+        })
+    {
+        common_denominators(&mut curves)?;
+    }
+    for (section, curve) in sections.iter_mut().zip(curves) {
+        let rational = curve.is_rational();
+        let mut points = Vec::new();
+        let mut weights = Vec::new();
+        for cp in curve.cpts() {
+            let w = if rational { cp.w } else { 1.0 };
+            if !w.is_finite() || w <= 0.0 {
+                return Err(invalid("a section's rational weight must be positive"));
+            }
+            points.push(Point3::new(cp.x / w, cp.y / w, cp.z / w));
+            weights.push(w);
+        }
+        let plain = Plain {
+            degree: curve.degree(),
+            knots: curve.knots().to_vec(),
+            points,
+            weights: rational.then_some(weights),
+        };
+        let entry = section
+            .get_mut(column)
+            .ok_or_else(|| invalid("a section's curves"))?;
+        *entry = (plain, curve);
+    }
+    Ok(())
+}
+
+fn can_cover_column(sections: &[Vec<(Plain, NurbCurve)>], column: usize) -> bool {
+    sections
+        .iter()
+        .filter_map(|s| s.get(column))
+        .all(|(p, _)| p.is_rational() || collinear(&p.points))
+}
+
+fn check_section_curves(curves: &[&Curve]) -> Result<()> {
+    if curves.is_empty() || curves.len() > MAX_CURVES {
+        return Err(invalid("a section has 1 to 1000 curves"));
+    }
+    Ok(())
+}
+
 fn paired_sections(
     given: &[&[&Curve]],
     unpaired: &'static str,
+    admission: Result<()>,
 ) -> Result<Vec<Vec<(Plain, NurbCurve)>>> {
     let mut sections = Vec::new();
     for s in given {
-        if s.is_empty() || s.len() > MAX_CURVES {
-            return Err(invalid("a section has 1 to 1000 curves"));
-        }
+        check_section_curves(s)?;
         let mut curves = Vec::new();
         for c in *s {
             let plain = Plain::of(c)?;
@@ -527,56 +591,35 @@ fn paired_sections(
     // Convert each corresponding piece to a common exact spline basis before pairing.
     // Keep already paired columns unchanged, including their parameter domains.
     let columns = sections.first().map_or(0, Vec::len);
+    // Preserve the established unsupported polynomial/rational pairing refusal.
+    // These columns cannot use denominator covering. Resolve them with the same
+    // compatibility implementation before admitting rails; all coverable columns
+    // and all warp refinement wait until admission succeeds.
+    let mut preflight = Vec::new();
     if sections.iter().all(|s| s.len() == columns) {
         for column in 0..columns {
-            let plains: Vec<_> = sections.iter().filter_map(|s| s.get(column)).collect();
-            if plains
-                .first()
-                .is_some_and(|first| plains.iter().all(|p| first.0.pairs(&p.0)))
-            {
-                continue;
-            }
-            let mut curves: Vec<_> = plains.iter().map(|(_, n)| n.clone()).collect();
-            crate::nurbs::crv_tool::p2::make_compatible_exact(&mut curves)?;
-            // Preserve the existing refusal for a bent polynomial partner. This
-            // conversion unifies rational denominators, rather than assigning an
-            // arc's weights to a polynomial curve.
-            if plains
-                .iter()
-                .all(|(p, _)| p.is_rational() || collinear(&p.points))
-                && curves.windows(2).any(|pair| match pair {
-                    [a, b] => a.cpts().iter().zip(b.cpts()).any(|(x, y)| {
-                        let x = if a.is_rational() { x.w } else { 1.0 };
-                        let y = if b.is_rational() { y.w } else { 1.0 };
-                        (x - y).abs() > 1e-9 * (1.0 + x.abs())
-                    }),
-                    _ => false,
-                })
-            {
-                common_denominators(&mut curves)?;
-            }
-            for (section, curve) in sections.iter_mut().zip(curves) {
-                let rational = curve.is_rational();
-                let mut points = Vec::new();
-                let mut weights = Vec::new();
-                for cp in curve.cpts() {
-                    let w = if rational { cp.w } else { 1.0 };
-                    if !w.is_finite() || w <= 0.0 {
-                        return Err(invalid("a section's rational weight must be positive"));
-                    }
-                    points.push(Point3::new(cp.x / w, cp.y / w, cp.z / w));
-                    weights.push(w);
+            if !can_cover_column(&sections, column) {
+                pair_section_column(&mut sections, column)?;
+                let lead = sections
+                    .first()
+                    .and_then(|s| s.get(column))
+                    .ok_or_else(|| invalid("sections"))?;
+                if sections
+                    .iter()
+                    .filter_map(|s| s.get(column))
+                    .any(|p| !lead.0.pairs(&p.0))
+                {
+                    return Err(unsupported(unpaired));
                 }
-                let plain = Plain {
-                    degree: curve.degree(),
-                    knots: curve.knots().to_vec(),
-                    points,
-                    weights: rational.then_some(weights),
-                };
-                let entry = section
-                    .get_mut(column)
-                    .ok_or_else(|| invalid("a section's curves"))?;
-                *entry = (plain, curve);
+                preflight.push(column);
+            }
+        }
+    }
+    admission?;
+    if sections.iter().all(|s| s.len() == columns) {
+        for column in 0..columns {
+            if !preflight.contains(&column) {
+                pair_section_column(&mut sections, column)?;
             }
         }
     }
@@ -981,10 +1024,40 @@ impl<'a> Loft<'a> {
         if !(1..=3).contains(&opts.degree) {
             return Err(invalid("a loft's skin degree is 1 to 3"));
         }
+        for source in sources {
+            check_section_curves(&source.curves)?;
+        }
+        // Admit planar crossings on the original curves before exact covering or warp
+        // refinement. Keep the crossings; wire parameters are resolved below on the
+        // compatible representation, whose parametrisation can differ.
+        let mut planar_hits = Vec::with_capacity(rails.len());
+        let admission = (|| {
+            for rail in rails {
+                let mut hits = Vec::with_capacity(sources.len());
+                for source in sources {
+                    let hit = if let Some((origin, normal)) = source.plane {
+                        let (t, hit) = rail_crossing(k, rail, origin, normal)?;
+                        let (_, _, distance) = closest_on_section(k, &source.curves, None, hit)?;
+                        if distance > k.tolerances.zone_tol_3d {
+                            return Err(invalid(
+                            "a guide rail crosses a section's plane away from its curves: a rail has to pass through every section",
+                        ));
+                        }
+                        Some((t, hit))
+                    } else {
+                        None
+                    };
+                    hits.push(hit);
+                }
+                planar_hits.push(hits);
+            }
+            Ok(())
+        })();
         let given: Vec<&[&Curve]> = sources.iter().map(|s| s.curves.as_slice()).collect();
         let mut sections = paired_sections(
             &given,
             "a loft along guide rails between sections whose curves do not pair (their kinds, degrees or knots differ)",
+            admission,
         )?;
         let n = sections.first().map_or(0, Vec::len);
         let size = size_of(&sections)?;
@@ -1071,17 +1144,21 @@ impl<'a> Loft<'a> {
             normals.push(if nn.dot(prev) < 0.0 { nn * -1.0 } else { nn });
         }
         loft.normals = normals;
-        loft.anchors = loft.anchor_rails(k)?;
+        loft.anchors = loft.anchor_rails(k, &planar_hits)?;
         Ok(loft)
     }
 
     /// Where each rail meets each section (module docs).
-    fn anchor_rails(&self, k: &Kernel) -> Result<Vec<Vec<Anchor>>> {
+    fn anchor_rails(
+        &self,
+        k: &Kernel,
+        planar_hits: &[Vec<Option<(f64, Point3)>>],
+    ) -> Result<Vec<Vec<Anchor>>> {
         let tol = k.tolerances.zone_tol_3d;
         let space_tol = tol.max(self.tolerance);
         let any_space = self.sources.iter().any(|s| s.plane.is_none());
         let mut out = Vec::new();
-        for rail in self.rails {
+        for (rail, hits) in self.rails.iter().zip(planar_hits) {
             let rail_plain_nurb = if any_space {
                 let p = Plain::of(rail)?;
                 let n = p.nurb()?;
@@ -1090,15 +1167,9 @@ impl<'a> Loft<'a> {
                 None
             };
             let mut anchors = Vec::new();
-            for (s, curves) in self.sources.iter().zip(&self.sections) {
-                if let Some((origin, normal)) = s.plane {
-                    let (t, hit) = rail_crossing(k, rail, origin, normal)?;
-                    let (g, on, d) = closest_on_section(k, &s.curves, curves, hit)?;
-                    if d > tol {
-                        return Err(invalid(
-                            "a guide rail crosses a section's plane away from its curves: a rail has to pass through every section",
-                        ));
-                    }
+            for ((s, curves), hit) in self.sources.iter().zip(&self.sections).zip(hits) {
+                if let Some((t, hit)) = *hit {
+                    let (g, on, _) = closest_on_section(k, &s.curves, Some(curves), hit)?;
                     anchors.push(Anchor {
                         g,
                         nudge: on - hit,
@@ -1234,17 +1305,25 @@ pub(crate) struct Wire {
 fn closest_on_section(
     k: &Kernel,
     s_curves: &[&Curve],
-    curves: &[(Plain, NurbCurve)],
+    curves: Option<&[(Plain, NurbCurve)]>,
     pt: Point3,
 ) -> Result<(f64, Point3, f64)> {
     let mut best: Option<(f64, Point3, f64)> = None;
     for (i, c) in s_curves.iter().enumerate() {
         let near = crate::query::api_queries::curve_closest_point(k, c, pt)?;
-        let (plain, _) = curves.get(i).ok_or_else(|| invalid("a section's curves"))?;
+        let original = Plain::of(c)?;
+        let plain = match curves {
+            Some(curves) => {
+                &curves
+                    .get(i)
+                    .ok_or_else(|| invalid("a section's curves"))?
+                    .0
+            }
+            None => &original,
+        };
         // Degree/knot compatibility can normalize the domain, and a straight piece
         // taking its partner's weights changes its parametrization. Project onto that
         // exact representation for the wire parameter; retain source distance below.
-        let original = Plain::of(c)?;
         let parameter = if original.pairs(plain) {
             near.parameter
         } else {
@@ -1421,7 +1500,7 @@ fn anchor_rail_to_curves(
         let mut hi = b;
         let eval_dist = |t: f64| -> Result<(f64, Point3, f64)> {
             let pt = rail_nurb.eval(t, Side::Left)?;
-            closest_on_section(k, s_curves, curves, pt)
+            closest_on_section(k, s_curves, Some(curves), pt)
         };
         for _ in 0..48 {
             let x = hi - GOLDEN * (hi - lo);
@@ -1444,7 +1523,7 @@ fn anchor_rail_to_curves(
             }
         }
         let hit = rail.evaluate_point(k, t_best)?;
-        let (g, on, distance) = closest_on_section(k, s_curves, curves, hit)?;
+        let (g, on, distance) = closest_on_section(k, s_curves, Some(curves), hit)?;
         if best.as_ref().is_none_or(|b| distance < b.distance) {
             best = Some(RailHit {
                 t: t_best,
