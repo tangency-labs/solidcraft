@@ -3100,17 +3100,21 @@ fn setback_growth<'a>(
     }
     let base = sb.setbacks.clone();
     let ease = asked.map_or(corner.ease_dist, |a| a.ease);
-    let mut most = Vec::with_capacity(n);
-    for ((&b, &r), e) in base.iter().zip(&sb.room).zip(&planes.edges) {
-        // the G2 fill's least certifying setback can be far past the G1's twice
-        // convention (the box corner's is about five radii, #13775): its growth
-        // is bounded by each edge's room, asked for or not
-        most.push(if asked.is_some() {
-            BIG_DOUBLE
-        } else {
-            smax(b, r - 0.25 * e.radius)
-        });
-    }
+    // the G2 fill's least certifying setback can be far past the G1's twice
+    // convention (the box corner's is about five radii, #13775): its growth
+    // is bounded by each edge's room, asked for or not
+    let most: Vec<f64> = base
+        .iter()
+        .zip(&sb.room)
+        .zip(&planes.edges)
+        .map(|((&b, &r), e)| {
+            if asked.is_some() {
+                BIG_DOUBLE
+            } else {
+                smax(b, r - 0.25 * e.radius)
+            }
+        })
+        .collect();
     // the largest scale the rooms allow (the growth's search bound)
     let mut room_scale = f64::INFINITY;
     for (&b, &m) in base.iter().zip(&most) {
