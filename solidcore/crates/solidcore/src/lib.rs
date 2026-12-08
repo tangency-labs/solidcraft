@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub use solidcore_blend::blend;
+pub use solidcore_hlr::hlr;
 pub use solidcore_kernel::*;
 pub use solidcore_numerics as numerics;
 pub use solidcore_offset::{offset, topology};

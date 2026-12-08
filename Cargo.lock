@@ -6139,6 +6139,7 @@ name = "solidcore"
 version = "1.0.1"
 dependencies = [
  "solidcore-blend",
+ "solidcore-hlr",
  "solidcore-kernel",
  "solidcore-numerics",
  "solidcore-offset",
@@ -6175,6 +6176,15 @@ dependencies = [
 [[package]]
 name = "solidcore-failure"
 version = "0.1.0"
+
+[[package]]
+name = "solidcore-hlr"
+version = "1.0.1"
+dependencies = [
+ "serde",
+ "solidcore-kernel",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "solidcore-kernel"

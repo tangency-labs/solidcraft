@@ -55,7 +55,6 @@ pub mod faceted_exchange;
 pub mod gap_wedge;
 pub mod geom;
 pub mod heal;
-pub mod hlr;
 pub mod intersect;
 pub mod line_split;
 pub mod mass;
