@@ -95,8 +95,12 @@ use crate::session::{answer, measure_body, read_body, with_body};
 use crate::tangent::Chain;
 use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 
+mod carry_on;
 mod exact_round;
 mod room;
+pub use carry_on::{
+    carry_on, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause, StepFailure,
+};
 pub use room::{band_room, BandRoom, EndRoom, Room};
 
 /// A fillet chain removed from a copy, with the input record entities that survive the edit.
