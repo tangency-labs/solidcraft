@@ -4553,7 +4553,16 @@ impl Session {
                 }
             }
             let (Some(before), Some(k)) = (solved_before.get(&r.id), r.state.sketch(r.id)) else { continue };
-            if own_values(&k.sketch) == *before {
+            // A sketch that failed keeps its last solved geometry, so its own values read as
+            // before: what the edit asked of it is the design's sketch with the new values
+            // (#23248, a fillet's corner that would flip left the parameter changed and the
+            // old solid standing).
+            let asked = || {
+                let mut trial = self.doc.sketch(r.id).ok()?.clone();
+                self.doc.apply_dimension_values(&self.doc.evaluation_values(), &mut trial).ok()?;
+                Some(own_values(&trial))
+            };
+            if own_values(&k.sketch) == *before && (k.report.keeps_orientation() || asked().is_none_or(|v| v == *before)) {
                 continue;
             }
             if !k.report.keeps_orientation() {
