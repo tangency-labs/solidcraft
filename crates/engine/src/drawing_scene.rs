@@ -819,7 +819,9 @@ struct BuiltSheet {
 /// as it is, is taken as it was last drawn instead of being drawn again: a command that reads a
 /// sheet the window has drawn projects nothing (#25781). The lines are the ones drawing it again
 /// would give, as a view's job draws as [`build`] does. A view whose reason was replaced since it
-/// was drawn is drawn again, so the read says all that drawing it says.
+/// was drawn is drawn again, so the read says all that drawing it says; so is one whose lines came
+/// from the design's file, which name no body ([`kept::from_file`]), so the read says what each
+/// view draws (`drawing.check`'s coverage).
 fn built_sheet(
     s: &Session,
     drawing: &Drawing,
@@ -835,7 +837,7 @@ fn built_sheet(
     let standing = cache.and_then(|_| s.world_state().ok());
     let last_drawn = |id: u64, view: &DrawnView, choice: &Choice| {
         let (cache, state) = (cache?, standing.as_ref()?);
-        let entry = cache.views.get(&id).filter(|entry| !entry.retold)?;
+        let entry = cache.views.get(&id).filter(|entry| !entry.retold && entry.drawn.owners.is_some())?;
         (choice.is_placed() && cache.fresh(id, state, view)).then(|| (entry.drawn.clone(), entry.shows.clone()))
     };
     // Where the design places its parts, as the provider draws them.
@@ -1049,6 +1051,10 @@ fn record_built(s: &mut Session, d: &Drawing, recorded: Vec<RecordedView>) {
             let serial = cache.serial;
             let pixels = cache.views.remove(&id).map(|e| e.pixels).unwrap_or_default();
             cache.views.insert(id, Entry { state: state.clone(), shows, view, drawn, marks, serial, pixels, retold: false });
+        } else if let Some(entry) = cache.views.get_mut(&id).filter(|entry| entry.drawn.owners.is_none()) {
+            // Lines from the design's file, current but naming no body: the same lines drawn again
+            // name theirs. The view's serial stays, so its pictures stay current with it.
+            (entry.drawn, entry.marks) = (drawn, marks);
         }
         let Some(view_serial) = cache.views.get(&id).map(|e| e.serial) else { continue };
         cache.serial = cache.serial.wrapping_add(1);
