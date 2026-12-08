@@ -1,7 +1,7 @@
 //! A bounded polygon of a positive-weight spline. Each subcurve lies in
 //! its Euclidean Bézier control hull, and distance to a chord is convex.
-use crate::eval::ray_tensor::{halve_curve, Control, Interval};
-use crate::Vec3;
+use solidcore_kernel::eval::ray_tensor::{halve_curve, Control, Interval};
+use solidcore_kernel::Vec3;
 
 const MAX_DEGREE: usize = 16;
 const MAX_POINTS: usize = 32_768;
