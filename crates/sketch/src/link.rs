@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
 
-use crate::model::{Curve, CurveKind, Result, Sketch, SketchError, in_range, radius_in_range};
+use crate::model::{Curve, CurveKind, Result, Sketch, SketchBatch, SketchError, in_range, radius_in_range};
 
 /// Points of one link closer than this are merged into one point.
 const MERGE_TOL: f64 = 1e-7;
@@ -1340,44 +1340,45 @@ impl Sketch {
     }
 
     /// Make the entities of link `id` for `lay`. Returns the point each layout point became.
+    /// The ids come from a [`SketchBatch`]: the same ids, without a search of the whole sketch
+    /// for each entity.
     fn build_link(&mut self, id: &str, lay: &Layout) -> Result<Vec<Option<usize>>> {
         if self.curves.len().saturating_add(lay.curves.len()) > crate::limits::max_curves() {
             return Err(SketchError::TooLarge);
         }
         let mut idx: Vec<Option<usize>> = vec![None; lay.pts.len()];
-        let mut point = |sk: &mut Sketch, li: usize| -> Result<usize> {
+        let mut point = |sk: &mut SketchBatch<'_>, li: usize| -> Result<usize> {
             if let Some(Some(i)) = idx.get(li) {
                 return Ok(*i);
             }
             let p = lay.pts.get(li).copied().ok_or_else(|| SketchError::Invalid("link point".into()))?;
-            let i = sk.add_point(p, None)?;
-            if let Some(sp) = sk.points.get_mut(i) {
-                sp.fixed = true;
-                sp.link = Some(id.to_string());
-            }
+            let i = sk.add_link_point(p, id)?;
             if let Some(slot) = idx.get_mut(li) {
                 *slot = Some(i);
             }
             Ok(i)
         };
+        let mut sk = self.batch();
         for c in &lay.curves {
             let (kind, prefix) = match *c {
-                LCurve::Line(a, b) => (CurveKind::Line { a: point(self, a)?, b: point(self, b)? }, "l"),
-                LCurve::Circle(c, r) => (CurveKind::Circle { c: point(self, c)?, r }, "c"),
-                LCurve::Arc(c, a, b) => (CurveKind::Arc { c: point(self, c)?, a: point(self, a)?, b: point(self, b)? }, "a"),
-                LCurve::Conic(a, b, x, rho) => (CurveKind::Conic { a: point(self, a)?, b: point(self, b)?, apex: point(self, x)?, rho }, "n"),
-                LCurve::Ellipse(c, m, r) => (CurveKind::Ellipse { c: point(self, c)?, m: point(self, m)?, r }, "e"),
+                LCurve::Line(a, b) => (CurveKind::Line { a: point(&mut sk, a)?, b: point(&mut sk, b)? }, "l"),
+                LCurve::Circle(c, r) => (CurveKind::Circle { c: point(&mut sk, c)?, r }, "c"),
+                LCurve::Arc(c, a, b) => (CurveKind::Arc { c: point(&mut sk, c)?, a: point(&mut sk, a)?, b: point(&mut sk, b)? }, "a"),
+                LCurve::Conic(a, b, x, rho) => {
+                    (CurveKind::Conic { a: point(&mut sk, a)?, b: point(&mut sk, b)?, apex: point(&mut sk, x)?, rho }, "n")
+                }
+                LCurve::Ellipse(c, m, r) => (CurveKind::Ellipse { c: point(&mut sk, c)?, m: point(&mut sk, m)?, r }, "e"),
                 LCurve::Spline(a, b, f, n, control, degree, periodic, ref nurbs) => {
-                    let mut pts = vec![point(self, a)?];
+                    let mut pts = vec![point(&mut sk, a)?];
                     for i in f..f + n {
-                        pts.push(point(self, i)?);
+                        pts.push(point(&mut sk, i)?);
                     }
-                    pts.push(point(self, b)?);
+                    pts.push(point(&mut sk, b)?);
                     (CurveKind::Spline { pts, control, degree, periodic, nurbs: nurbs.clone(), handles: Vec::new() }, "s")
                 }
             };
-            let cid = self.fresh(prefix)?;
-            self.curves.push(Curve {
+            let cid = sk.fresh(prefix)?;
+            sk.push_curve(Curve {
                 id: cid,
                 kind,
                 construction: false,
@@ -1391,7 +1392,7 @@ impl Sketch {
             });
         }
         for li in &lay.lone {
-            point(self, *li)?;
+            point(&mut sk, *li)?;
         }
         Ok(idx)
     }

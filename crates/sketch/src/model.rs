@@ -96,6 +96,22 @@ impl SketchBatch<'_> {
         self.sketch.next_id(prefix, Some(&self.taken))
     }
 
+    /// [`SketchBatch::add_point`] for a point of link `link`: fixed, and held by the link.
+    pub(crate) fn add_link_point(&mut self, p: Vec2, link: &str) -> Result<usize> {
+        let i = self.add_point(p, None)?;
+        if let Some(sp) = self.sketch.points.get_mut(i) {
+            sp.fixed = true;
+            sp.link = Some(link.to_string());
+        }
+        Ok(i)
+    }
+
+    /// Adds `curve` as it is, with no check: its id is one [`SketchBatch::fresh`] just gave.
+    pub(crate) fn push_curve(&mut self, curve: Curve) {
+        self.taken.insert(curve.id.clone());
+        self.sketch.curves.push(curve);
+    }
+
     /// The sketch as the batch has left it so far.
     pub fn sketch(&self) -> &Sketch {
         self.sketch

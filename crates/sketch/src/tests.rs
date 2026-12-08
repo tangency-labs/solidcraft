@@ -45,6 +45,11 @@ pub(crate) fn count_id_scan() {
     ID_SCANS.with(|c| c.set(c.get() + 1));
 }
 
+/// The searches of every id counted on this thread since the last call.
+pub(crate) fn take_id_scans() -> usize {
+    ID_SCANS.with(|c| c.replace(0))
+}
+
 /// Run `f` with the constructive seed on or off, without the seed-on/seed-off comparison (for
 /// tests that measure the difference).
 pub(crate) fn seeded<T>(on: bool, f: impl FnOnce() -> T) -> T {
