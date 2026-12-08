@@ -191,6 +191,35 @@ mod weld_tests {
         assert!(s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":[{"edge":[0,0,0],"body":body,"index":999999}]}})).is_err());
         assert_eq!(s.doc, before);
     }
+    #[test]
+    fn a_built_weld_s_bead_is_shown_measured_and_exported() {
+        // #15131: a fillet weld in a tee's corner is a body of the design: in the volume and the
+        // STEP file, gone with an undo or a delete
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":100,"width":100,"height":10,"corner":[0,0,0],"body_name":"Base"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":10,"height":60,"corner":[0,45,10],"operation":"new","body_name":"Stem"})).unwrap();
+        let volume = |s: &mut Session| s.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+        let parts = volume(&mut s);
+        let picks = json!({"line":[{"face":[50,30,10],"body":"Base","index":0},{"face":[50,45,40],"body":"Stem","index":3}]});
+        let id =
+            s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":"4 mm"},"face":"flat","picks":picks})).unwrap()["id"].as_u64().unwrap();
+        let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(names, ["Base", "Stem", "W1 bead"]);
+        // a flat 4 mm throat: legs of 4√2, a triangle of 16 mm² along the 100 mm joint
+        let bead = volume(&mut s) - parts;
+        assert!((bead - 1600.0).abs() < 1.0, "{bead}");
+        let dir = super::Folder::new("weld-bead-step");
+        let path = dir.0.join("tee.step");
+        s.execute("file.export_step", &json!({"path": path.to_string_lossy()})).unwrap();
+        let step = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(step.matches("MANIFOLD_SOLID_BREP(").count(), 3);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.world_state().unwrap().bodies.len(), 2);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.world_state().unwrap().bodies.len(), 3);
+        s.execute("weld.delete", &json!({"id":id})).unwrap();
+        assert!((volume(&mut s) - parts).abs() < 1e-6);
+    }
 }
 
 /// A folder of the test's own, removed when dropped.
@@ -4329,6 +4358,44 @@ fn checkpoint_restores_with_a_full_undo_history() {
     run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
     assert!(s.doc.find_feature("Kept").is_some());
     assert!(s.execute("edit.restore_checkpoint", &json!({"checkpoint": id})).is_err());
+}
+
+/// #27921: with `keep`, a restore leaves its checkpoint and the later ones in place, so a caller
+/// can build two alternatives and go back to either.
+#[test]
+fn a_kept_checkpoint_can_be_restored_again_and_so_can_the_later_ones() {
+    let mut s = Session::default();
+    let take = |s: &mut Session| run(s, "edit.checkpoint", json!({}))["checkpoint"].as_u64().unwrap();
+    let has = |s: &Session, name: &str| s.doc.find_feature(name).is_some();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let base = take(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "One"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let one = take(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Two"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let two = take(&mut s);
+    let undo_at_one = s.checkpoints.iter().find(|c| c.id == one).map(|c| c.undo.len());
+    // Back to the base, then on to each alternative, in any order and more than once.
+    for (id, there) in [(base, [false, false]), (two, [true, true]), (one, [true, false]), (two, [true, true]), (base, [false, false])] {
+        let back = run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": id, "keep": true}));
+        assert_eq!(back["restored"], true, "{back}");
+        assert_eq!([has(&s, "One"), has(&s, "Two")], there, "after checkpoint {id}");
+        assert!(has(&s, "Base"));
+        assert_eq!(s.checkpoints.iter().map(|c| c.id).collect::<Vec<_>>(), [base, one, two]);
+    }
+    // The undo history goes back with it, as without `keep`.
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": one, "keep": true}));
+    assert_eq!(Some(s.undo.len()), undo_at_one);
+    // Without `keep` the restore still uses up its checkpoint and the later one.
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": one}));
+    assert_eq!(s.checkpoints.iter().map(|c| c.id).collect::<Vec<_>>(), [base]);
+    assert!(s.execute("edit.restore_checkpoint", &json!({"checkpoint": two, "keep": true})).is_err());
+    // `keep` and `forget` contradict each other: refused, and nothing is dropped.
+    let both = s.execute("edit.restore_checkpoint", &json!({"checkpoint": base, "keep": true, "forget": true})).unwrap_err().to_string();
+    assert!(both.contains("`forget`") && both.contains("`keep`"), "{both}");
+    assert_eq!(s.checkpoints.len(), 1);
 }
 
 /// Regression (#9746): a checkpoint restored already, or one of more than the 16 kept, was
