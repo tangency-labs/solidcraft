@@ -713,7 +713,7 @@ pub(crate) fn round_edge_tolerance_at(size: f64) -> f64 {
 fn span_of(record: &Brep) -> f64 {
     let mut bounds: Aabb3 = record.vertices.iter().map(|v| v3(v.point)).collect();
     for e in &record.edges {
-        if let Ok(c) = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()) {
+        if let Ok(c) = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()) {
             let [t0, t1] = e.interval;
             for i in 1..4 {
                 if let Some(p) = c.point(t0 + (t1 - t0) * f64::from(i) / 4.0)
@@ -1324,7 +1324,7 @@ impl Body {
         }
         let record = self.record.arc();
         let e = record.edges.get(edge)?;
-        let curve = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).ok()?;
+        let curve = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).ok()?;
         Some(EdgeCurve(EdgeCurveForm::Record { curve, interval: e.interval, record: record.clone(), edge }))
     }
 
@@ -3717,10 +3717,10 @@ impl Body {
         faces: &[usize],
         tol: f64,
     ) -> Option<Vec<solidcore_record::Seg2>> {
-        use solidcraft_kernel_services::brep::eval::CurveEval;
+        use solidcore_ops::eval_curve::ExactCurve;
         const SAMPLES: u16 = 32;
         let e = record.edges.get(edge)?;
-        let curve = CurveEval::new(e.parameters()).ok()?;
+        let curve = ExactCurve::read(e.parameters()).ok()?;
         let [t0, t1] = e.interval;
         let pts: Vec<Vec3> = (0..=SAMPLES).map(|k| curve.point(t0 + (t1 - t0) * f64::from(k) / f64::from(SAMPLES))).collect::<Option<_>>()?;
         let n = plane.normal();
@@ -4874,7 +4874,7 @@ pub struct EdgeCurve(EdgeCurveForm);
 #[derive(Debug)]
 enum EdgeCurveForm {
     /// The record's curve, evaluated here: edge `edge` of `record`.
-    Record { curve: solidcraft_kernel_services::brep::eval::CurveEval, interval: [f64; 2], record: std::sync::Arc<Brep>, edge: usize },
+    Record { curve: solidcore_ops::eval_curve::ExactCurve, interval: [f64; 2], record: std::sync::Arc<Brep>, edge: usize },
     /// The curve the holding kernel gives.
     Held(Box<dyn solidcraft_kernel_api::HeldCurve>),
 }
@@ -5100,7 +5100,7 @@ fn crossed_segment_budget(edges: usize) -> usize {
 
 /// The first and last points [`edge_points`] gives `e`: its curve at the ends of its interval.
 fn edge_end_points(e: &brep::Edge) -> Result<[Vec3; 2]> {
-    let curve = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
+    let curve = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
     let at = |t: f64| curve.point(t).ok_or_else(|| KernelError::Invalid(format!("edge curve has no point at {t}")));
     let [t0, t1] = e.interval;
     Ok([at(t0)?, at(t1)?])
@@ -5110,7 +5110,7 @@ fn edge_end_points(e: &brep::Edge) -> Result<[Vec3; 2]> {
 /// rest at the evaluator's points (capped).
 fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     const MAX_POINTS: usize = 4096;
-    let curve = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
+    let curve = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
     let [t0, t1] = e.interval;
     let at = |t: f64| curve.point(t).ok_or_else(|| KernelError::Invalid(format!("edge curve has no point at {t}")));
     if let Curve::Line { .. } = e.curve {
@@ -5146,7 +5146,7 @@ fn curve_hull(c: &Curve, interval: [f64; 2], b: &mut Aabb3) {
     use solidcraft_geom::bspline::HPoint;
     match c {
         Curve::Line { .. } | Curve::Circle { .. } | Curve::Ellipse { .. } => {
-            if let Ok(e) = solidcraft_kernel_services::brep::eval::CurveEval::new(c) {
+            if let Ok(e) = solidcore_ops::eval_curve::ExactCurve::read(c) {
                 let [t0, t1] = interval;
                 for i in 0..=16 {
                     if let Some(p) = e.point(t0 + (t1 - t0) * f64::from(i) / 16.0) {
