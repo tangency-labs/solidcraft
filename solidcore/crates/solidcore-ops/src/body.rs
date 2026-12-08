@@ -4,7 +4,7 @@
 //! Operations take a body and change it, as the kernel does; an application that keeps its
 //! input calls [`Body::copy`] first.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 use solidcore::kernel::Kernel;
@@ -26,7 +26,10 @@ use solidcore::topology::brep::sheet::turn_over_sheet;
 use solidcore::topology::brep::validation::{check_brep, BrepCheck, CheckLevel};
 use solidcore::topology::brep::{is_outward_solid, valid_and_outward_failure, SolidTest};
 use solidcore::topology::brep_cache::{make_brep_cache, BrepCache, CacheObject, CacheSource};
+use solidcore::topology::edgeuse::p1 as edgeuse_p1;
 use solidcore::topology::face::p2 as face_p2;
+use solidcore::topology::face::p4::upward_loopuses;
+use solidcore::topology::{loopuse, vertexuse};
 use solidcore::topology::{FaceId, NamingScheme};
 use solidcore::{Brep, EntityRef, SolidError, Vec3};
 
@@ -88,9 +91,72 @@ pub(crate) struct RayCache {
     state: RayState,
     cache: BrepCache,
     /// The face surface caches (each face's trimmed cache and its tree) the solves of the
-    /// B-rep in that state made, for the next ray's solves: made and dropped with `cache`.
+    /// B-rep made, for the next ray's solves. When a solve changes the B-rep's state, the
+    /// caches of the faces whose [`FaceInputs`] it left as they were stay, and the others go.
     /// Boxed: its key holds the kernel's settings, and a body is moved by value.
     faces: Box<KeptFaceCaches>,
+    /// Each face's [`FaceInputs`] in that state, to tell which face caches a change leaves.
+    inputs: BTreeMap<FaceId, FaceInputs>,
+}
+
+/// What of a B-rep a face's surface cache build reads that a ray's solve may change: the body's
+/// and the face's tolerances and the face's UV domain; for each edge use of its loops, whether
+/// it and its mate hold a UV trim and its edge's tolerance; and the tolerance of each vertex of
+/// its loops. The build reads the face's surface, its loops' trims, vertex uses, edge and vertex
+/// tolerances (`CreateUVTrimCurves`, the implants, the tree's point classifications), and none
+/// of another face's; a solve changes only trims and tolerances (the topology, the surfaces and
+/// the domains stay). Equal inputs give the same cache, so a face cache kept across a change
+/// that leaves them equal answers as a cache built now (#24499's follow-up).
+#[derive(Debug, PartialEq)]
+struct FaceInputs {
+    bits: Vec<u64>,
+    domain: Extent2d,
+}
+
+impl FaceInputs {
+    /// The inputs of face `f` of `b` now.
+    fn of(b: &Brep, f: FaceId) -> solidcore::Result<FaceInputs> {
+        let face = b.face(f)?;
+        let mut bits = vec![b.tolerance().to_bits(), face.tolerance.to_bits()];
+        for lu in upward_loopuses(b, f, false, None)? {
+            for eu in loopuse::edgeuses(b, lu, None, None)? {
+                let record = b.edgeuse(eu)?;
+                bits.push(u64::from(record.uv_trim_curve.is_some()));
+                let mate_trim = match edgeuse_p1::mate(b, eu)? {
+                    Some(mate) => u64::from(b.edgeuse(mate)?.uv_trim_curve.is_some()),
+                    None => 2,
+                };
+                bits.push(mate_trim);
+                bits.push(match record.edge {
+                    Some(e) => b.edge(e)?.tolerance.to_bits(),
+                    None => u64::MAX,
+                });
+            }
+            for vu in loopuse::vertexuses(b, lu, None)? {
+                let v = match vu {
+                    Some(vu) => vertexuse::vertex(b, vu)?,
+                    None => None,
+                };
+                bits.push(match v {
+                    Some(v) => b.vertex(v)?.tolerance.to_bits(),
+                    None => u64::MAX,
+                });
+            }
+        }
+        Ok(FaceInputs {
+            bits,
+            domain: face.uv_domain,
+        })
+    }
+
+    /// The inputs of every face of `b` now (a face whose inputs cannot be read has none, and
+    /// keeps no cache across a change).
+    fn of_faces(b: &Brep) -> BTreeMap<FaceId, FaceInputs> {
+        b.faces()
+            .ids()
+            .filter_map(|f| FaceInputs::of(b, f).ok().map(|inputs| (f, inputs)))
+            .collect()
+    }
 }
 
 /// What of a B-rep a ray fire's solve may change and its B-rep cache reads: how many edge uses
@@ -131,8 +197,8 @@ impl RayCache {
     /// The cache `slot` keeps when it was made under `k`'s settings from `b` in the state it
     /// is in now, else the one made for `b` keyed by `keys` (as a ray fire without a kept
     /// cache makes it, `BrepQuery::cache`), kept in `slot` from now on; with the face surface
-    /// caches kept beside it: those the earlier rays' solves made while the B-rep was in the
-    /// state it is in now, else none.
+    /// caches kept beside it: those the earlier rays' solves made, less those of the faces
+    /// whose [`FaceInputs`] changed since (all of them under other settings).
     ///
     /// # Errors
     /// Those of the cache's build ([`make_brep_cache`]); the slot is then left empty.
@@ -146,11 +212,29 @@ impl RayCache {
         let state = RayState::of(b);
         let kept = match slot.take() {
             Some(kept) if kept.settings == settings && kept.state == state => kept,
+            Some(old) if old.settings == settings => {
+                // a solve made trims or raised tolerances: keep the caches of the faces
+                // whose inputs it left as they were
+                let inputs = FaceInputs::of_faces(b);
+                old.faces.retain_faces(|f| {
+                    old.inputs
+                        .get(&f)
+                        .is_some_and(|i| inputs.get(&f) == Some(i))
+                });
+                RayCache {
+                    settings,
+                    state,
+                    cache: make_brep_cache(k, CacheSource::Brep(b), keys)?,
+                    faces: old.faces,
+                    inputs,
+                }
+            }
             _ => RayCache {
                 settings,
                 state,
                 cache: make_brep_cache(k, CacheSource::Brep(b), keys)?,
                 faces: Box::new(KeptFaceCaches::new()),
+                inputs: FaceInputs::of_faces(b),
             },
         };
         let kept = slot.insert(kept);
@@ -2037,6 +2121,141 @@ mod tests {
         assert!(
             wrote_some,
             "no ray made a lazy edit: the write path is untested"
+        );
+    }
+
+    /// A ray whose solve makes trims or raises tolerances keeps the face caches of the faces
+    /// whose [`FaceInputs`] it left as they were, and each later ray fire (`fire_ray`'s whole
+    /// fire, `ray_fire_kept`) over them answers, and leaves the B-rep, as the same fire over a
+    /// copy of the B-rep as it stands just before it with no cache kept (every face cache
+    /// built now): on the union and a plate with seven blind holes, with and without their
+    /// UV trims. On the stripped bodies faces keep their caches across a change, and the
+    /// second pass builds no face cache again, so a ray that meets a face away from its
+    /// edges writes nothing then.
+    #[test]
+    fn face_caches_kept_across_a_trim_on_other_faces_answer_as_caches_built_now() {
+        use solidcore::geom::tol::{brep_zone_tol_3d, SmallTopoType};
+        use solidcore::intersect::point_class::PointClassType;
+        use solidcore::query::brep::BrepQuery;
+        use solidcore::topology::BrepEdit;
+        fn stripped(mut b: Brep) -> Brep {
+            let uses: Vec<_> = b.edgeuses().ids().collect();
+            for eu in uses {
+                b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+            }
+            b
+        }
+        // the B-rep's value: of a copy, as the fresh side is one (a copy leaves out the
+        // notification identities and progress tag the B-rep has issued)
+        fn value(b: &Brep) -> String {
+            format!(
+                "{:?}",
+                b.clone_standing_for_self().unwrap().snapshot().unwrap()
+            )
+        }
+        // the whole ray fire, its answer, whether it met a face, whether it wrote, and how
+        // many face caches it found kept across a change of the B-rep's state
+        fn fire_all(
+            k: &Kernel,
+            b: &mut Brep,
+            slot: &mut Option<RayCache>,
+            o: [f64; 3],
+            d: [f64; 3],
+        ) -> (String, bool, bool, usize) {
+            let changed = slot.as_ref().is_some_and(|c| c.state != RayState::of(b));
+            let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+            let query = BrepQuery::of_brep(b);
+            let identity = query.effective_identity();
+            let (cache, faces) = RayCache::kept_with_faces(slot, k, b, identity.keys).unwrap();
+            let retained = if changed { faces.kept_faces().len() } else { 0 };
+            let mut edit = BrepEdit::new(b);
+            let fired = solidcore::topology::brep::p2::ray_fire_kept(
+                k,
+                edit.reborrow(),
+                identity.brep_id,
+                cache,
+                faces,
+                identity.keys,
+                identity.owner_of,
+                Vec3::new(o[0], o[1], o[2]),
+                Vec3::new(d[0], d[1], d[2]),
+                tol,
+                None,
+            );
+            let wrote = edit.wrote();
+            let on_face = fired
+                .as_ref()
+                .is_ok_and(|f| f.intersection.point_class() == PointClassType::Face);
+            (
+                format!("{:?}", fired.map_err(|e| e.to_string())),
+                on_face,
+                wrote,
+                retained,
+            )
+        }
+        let mut k = Kernel::default();
+        let down = [0.0, 0.0, -1.0];
+        let plate_rays: Vec<([f64; 3], [f64; 3])> = (0..7)
+            .flat_map(|i| {
+                let x = 6.0 + 8.0 * f64::from(i);
+                [
+                    ([x, 10.0, 20.0], down),
+                    ([x + 2.0, 10.0, 20.0], down),
+                    ([x, 10.0, 6.0], [1.0, 0.0, 0.0]),
+                ]
+            })
+            .chain([([-5.0, 10.0, 4.0], [1.0, 0.0, 0.0])])
+            .collect();
+        let union_rays = vec![
+            ([3.0, 4.0, 20.0], down),
+            ([12.0, 5.0, 20.0], down),
+            ([10.0, 9.0, 20.0], down),
+            ([30.0, 5.0, 5.0], [-1.0, 0.0, 0.0]),
+            ([14.0, -20.0, 10.0], [0.0, 1.0, 0.0]),
+            ([-20.0, 5.0, 5.0], [1.0, 0.0, 0.0]),
+        ];
+        let plate = holed_plate(&mut k, 7);
+        let union = united(&mut k);
+        let bodies = vec![
+            (
+                "union",
+                union.clone_standing_for_self().unwrap(),
+                &union_rays,
+            ),
+            (
+                "plate",
+                plate.clone_standing_for_self().unwrap(),
+                &plate_rays,
+            ),
+            ("stripped union", stripped(union), &union_rays),
+            ("stripped plate", stripped(plate), &plate_rays),
+        ];
+        let mut wrote_again = Vec::new();
+        for (name, mut kept, rays) in bodies {
+            let mut slot = None;
+            let mut retained = 0;
+            for pass in 0..2 {
+                for &(o, d) in rays {
+                    let mut fresh = kept.clone_standing_for_self().unwrap();
+                    let (answer, on_face, wrote, kept_faces) =
+                        fire_all(&k, &mut kept, &mut slot, o, d);
+                    let (fresh_answer, ..) = fire_all(&k, &mut fresh, &mut None, o, d);
+                    let at = format!("{name}, pass {pass}, ray {o:?} {d:?}");
+                    assert_eq!(answer, fresh_answer, "{at}");
+                    assert_eq!(value(&kept), value(&fresh), "{at}: the B-reps differ");
+                    retained += kept_faces;
+                    if pass == 1 && on_face && wrote {
+                        wrote_again.push(at);
+                    }
+                }
+            }
+            if name.starts_with("stripped") {
+                assert!(retained > 0, "{name}: no face cache kept across a change");
+            }
+        }
+        assert!(
+            wrote_again.is_empty(),
+            "rays meeting a face wrote again: {wrote_again:#?}"
         );
     }
 
