@@ -303,10 +303,8 @@ fn app_bar_shared_control_shapes_have_square_or_pill_height_and_a_common_centre(
         Control::Report { label: "Report a bug", labelled: true },
         Control::Report { label: "Report a bug", labelled: false },
         Control::Pill { data: pill, lift: 0.0, veil: 0.0, focused: false },
-        Control::Switch { icon: "style", label: "Creative", labelled: true, on: true },
-        Control::Switch { icon: "style", label: "Creative", labelled: false, on: false },
     ] {
-        let pill = matches!(control, Control::Report { .. } | Control::Pill { .. } | Control::Switch { .. });
+        let pill = matches!(control, Control::Report { .. } | Control::Pill { .. });
         let expected = if pill { 20.0 } else { 26.0 };
         assert_eq!(control_size(&ctx, control).y, expected);
         if icon_control(control) {
@@ -319,6 +317,25 @@ fn app_bar_shared_control_shapes_have_square_or_pill_height_and_a_common_centre(
         }
         assert_eq!(painted.center(), pos2(100.0, 17.0));
         assert_eq!(control_radius(control), if pill { 10 } else { 5 });
+    }
+}
+
+#[test]
+fn app_bar_switch_is_a_pill_like_report_a_bug_or_a_round_button() {
+    let ctx = crate::test_support::context();
+    let _ = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |_| {});
+    for (labelled, on) in [(true, true), (true, false), (false, true), (false, false)] {
+        let control = Control::Switch { icon: "style", label: "Creative", labelled, on };
+        if labelled {
+            let report = Control::Report { label: "Creative", labelled };
+            assert_eq!(control_size(&ctx, control), control_size(&ctx, report));
+        } else {
+            assert_eq!(control_size(&ctx, control), vec2(20.0, 20.0));
+        }
+        let painted = item_rect(Rect::from_center_size(pos2(100.0, 17.0), vec2(80.0, 12.0)), control);
+        assert_eq!(painted.height(), 20.0);
+        assert_eq!(painted.center(), pos2(100.0, 17.0));
+        assert_eq!(control_radius(control), 10);
     }
 }
 
