@@ -6636,7 +6636,6 @@ dependencies = [
  "cad-values",
  "serde",
  "serde_json",
- "solidcore-record",
  "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-math",
