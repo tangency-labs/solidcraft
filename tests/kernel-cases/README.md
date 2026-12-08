@@ -240,9 +240,28 @@ main's build of the base". This change's earlier runs are not reused: its 4 runs
 taken between the base build's, so a runner that got quieter between them makes no difference of
 its own. The accepted slowdowns are then the base commit's (`SLOWDOWNS_ACCEPTED` as it was there),
 as the comparison is with the base itself. A case main's build could not run to its end is shown as
-a warning, never failed, and a line accepting it is not called unneeded. Before this, such a run only showed what it found: #27880 passed that way with three fillet
-cases 7 to 18 times slower, and main got them (#28168). Only if main's CLI cannot be built does
-the run stay report-only (`KERNEL_PERF_GATE=older`), as a difference may then come from main.
+a warning, never failed, and a line accepting it is not called unneeded.
+
+Main may also have got faster, or fixed a case's output, after its recorded run, and a change that
+takes that back matches the recorded run. So every case that ran to its end also runs once on
+main's build, the cases in parallel as the area's own run does. One that looks slower there (1.3
+times, a margin for one run on a shared machine) or has another output is graded on the alternating
+runs as a difference is; the one run never fails a case by itself. These extra runs end by a
+deadline CI sets (`KERNEL_PERF_DEADLINE`), so they never outlast the job: a case they could not
+finish is shown as "not checked". Main's CLI itself is built within 20 minutes.
+
+Before this, such a run only showed what it found: #27880 passed that way with three fillet cases 7
+to 18 times slower, and main got them (#28168). Outside the warning-only rollout
+(`KERNEL_PERF_GATE=warn`, which never blocks), only a main CLI that cannot be built leaves the run
+report-only (`KERNEL_PERF_GATE=older`), as a difference may then come from main; in the rollout,
+an older comparison that was not checked on main's CLI is worded as one too.
+
+A case result with a status the gate has no rule for (any but `pass`, `fail`, `crash`, `hang`,
+`unsupported` and `fallback`), on either side, is not compared on speed or output. It goes to the
+maintainers: a yellow annotation "Speed and quality gate: unknown result (for maintainers)" and a
+section of the job summary with both raw results, the command that runs the case, and what to do
+(`KNOWN_STATUSES` in `xtask/src/kernel_perf.rs`). Whether the case passed is still graded by its
+area's `KNOWN_FAILING`, as for any case.
 In both report-only modes, a report
 whose verdict would fail a blocking check opens with why it does not block, each such case is
 marked "shown (not blocking)" instead of FAIL, and its annotation is a yellow warning titled "(not

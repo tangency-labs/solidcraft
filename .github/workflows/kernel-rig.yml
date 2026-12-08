@@ -252,7 +252,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event_name == 'pull_request' && steps.merged.outputs.main_sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || inputs.batch_base }}
         run: |
-          warn() { echo "::warning::The speed and quality gate is left out of this run: $1 The cases still run and are graded as usual."; exit 0; }
+          # Left out, nothing of main's side stays for the steps after it: no OLDER marker (it is
+          # written before the download), so main's CLI is not built for results that are not there.
+          warn() { rm -rf "$RUNNER_TEMP/bin/base"; echo "::warning::The speed and quality gate is left out of this run: $1 The cases still run and are graded as usual."; exit 0; }
           [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || warn "no main commit to compare with ('$BASE_SHA')."
           out="$RUNNER_TEMP/bin/base"
           git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || git fetch -q --no-tags --depth=1 origin "$BASE_SHA" || warn "main's commit $BASE_SHA could not be fetched."
@@ -306,7 +308,7 @@ jobs:
           # pull request for it). With main's run of the base itself, both lists are the same.
           git show "$sha:tests/kernel-cases/SLOWDOWNS_ACCEPTED" > "$out/SLOWDOWNS_ACCEPTED" 2>/dev/null || : > "$out/SLOWDOWNS_ACCEPTED"
           if [ -f "$out/OLDER" ]; then
-            echo "::notice::Speed and quality gate, report only: main's last finished rig run before $BASE_SHA is run $id (commit $sha), and kernel code changed on main since, so what it finds is shown and does not fail this change."
+            echo "::notice::Speed and quality gate: main's last finished rig run before $BASE_SHA is run $id (commit $sha), and kernel code changed on main since. Main's CLI at $BASE_SHA is built next: if it builds, each case is checked on it (see the next notice); if not, what this comparison finds is shown and does not fail this change."
           else
             echo "::notice::Speed and quality gate: comparing with main's recorded run $id (commit $sha) for main at $BASE_SHA."
           fi
@@ -325,12 +327,16 @@ jobs:
       - name: Build main's CLI at the base, when only an older main run was recorded
         if: steps.base_results.outcome == 'success'
         env:
+          # For the notice only: whether what the check on main's CLI finds blocks.
+          KERNEL_PERF_GATE: ${{ vars.KERNEL_PERF_GATE }}
           BASE_SHA: ${{ github.event_name == 'pull_request' && steps.merged.outputs.main_sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || inputs.batch_base }}
         run: |
           [ -f "$RUNNER_TEMP/bin/base/OLDER" ] || exit 0
           here=$(git rev-parse HEAD)
           built=''
-          if git checkout -q --detach "$BASE_SHA" && cargo build --profile profiling --locked -p solidcraft-cli; then
+          # At most 20 minutes, so the job's 60 leave room for the change's own build after it: a
+          # build stopped there is a build that failed (report-only), and the checkout is restored.
+          if git checkout -q --detach "$BASE_SHA" && timeout 20m cargo build --profile profiling --locked -p solidcraft-cli; then
             mkdir -p "$RUNNER_TEMP/bin/base/cli" && cp target/profiling/solidcraft-cli "$RUNNER_TEMP/bin/base/cli/" && built=yes
             # The base's own accepted slowdowns go with its build: main's lines up to the base are
             # history then, as the comparison is with the base itself, not with the older run.
@@ -339,7 +345,11 @@ jobs:
           git checkout -q --detach "$here"
           [ "$(git rev-parse HEAD)" = "$here" ] || { echo "::error::Could not return to the change's commit $here after building main's CLI."; exit 1; }
           if [ -n "$built" ]; then
-            echo "::notice::Speed and quality gate: main's CLI at $BASE_SHA was built, so each case that differs from main's older recorded run is checked on it, and fails as usual."
+            if [ "${KERNEL_PERF_GATE:-}" = warn ]; then
+              echo "::notice::Speed and quality gate: main's CLI at $BASE_SHA was built, so each case is checked on it; in the gate's warning-only rollout (KERNEL_PERF_GATE=warn) what it finds is shown and does not fail this change."
+            else
+              echo "::notice::Speed and quality gate: main's CLI at $BASE_SHA was built, so each case is checked on it, and fails as usual."
+            fi
           else
             echo "::warning::Main's CLI at $BASE_SHA could not be built, so the comparison with main's older recorded run stays report-only."
           fi
@@ -419,6 +429,10 @@ jobs:
           # a rollout that watches before it blocks; unset, the gate fails what it finds.
           KERNEL_PERF_GATE: ${{ vars.KERNEL_PERF_GATE }}
         run: |
+          # The gate's extra runs (on main's CLI, and the confirming runs with them) end by this time,
+          # so the job's 30 minutes leave room for the setup before this step and the uploads after
+          # it; a case they could not finish in is shown as not checked.
+          export KERNEL_PERF_DEADLINE=$(( $(date +%s) + 24 * 60 ))
           failed=
           for area in $AREAS; do
             echo "::group::$area"
@@ -429,6 +443,9 @@ jobs:
               # An older main run (kernel code changed since): report only, unless already warn, or
               # unless main's CLI at the base was built, which checks each difference and blocks.
               if [ -f target/base/OLDER ] && [ "${KERNEL_PERF_GATE:-}" != warn ]; then export KERNEL_PERF_GATE=older; fi
+              # Whatever the mode: the comparison is with an older main run, which the report says
+              # (in `warn` too, a difference not checked on main's CLI may be main's own).
+              if [ -f target/base/OLDER ]; then export KERNEL_PERF_BASE=older; fi
               # Checked on main's build of the base, the base's accepted list is the history.
               if [ -f target/base/OLDER ] && [ -x target/base/cli/solidcraft-cli ]; then
                 perf=(--base-results "target/base/results/$area/results.json" --accepted-base target/base/cli/SLOWDOWNS_ACCEPTED

@@ -41,6 +41,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -241,14 +242,72 @@ fn differs(finding: &Finding) -> bool {
     !(finding.fails.is_empty() && finding.warns.is_empty() && finding.better.is_empty() && finding.unversioned.is_none())
 }
 
-/// Whether a case's run here could fail the gate against some base at all: it ran to its end, and
-/// took at least [`SLOWDOWN_MIN_S`], since a slowdown fails only when it is [`SLOWDOWN_FACTOR`]
-/// times **and** [`SLOWDOWN_MIN_S`] slower, so a run under that fails against no base, not even an
-/// instant one. Only such a case is run on main's build to find a slowdown an older recorded run
-/// hides; a shorter one could not fail there either.
-fn could_fail(pr: &Value) -> bool {
-    ran(pr) && f(pr, "seconds").is_some_and(|s| s >= SLOWDOWN_MIN_S)
+/// How much slower than main's build on its one picking run a case must be to be graded there with
+/// the alternating runs. A slowdown fails at [`SLOWDOWN_FACTOR`] times on quiet runs; one run on a
+/// shared CI machine can be slower than a quiet one (this build against main's recorded runs: 1.16
+/// times at the 90th percentile and 1.49 at the 99th, over 8,074 timed cases in 20 runs on
+/// 2026-12-08). Picking at this factor still reaches a case that fails when its picking run was up
+/// to 2.0 / 1.3 = 1.54 times slower than a quiet run, and picks few others for the extra runs.
+const PICK_FACTOR: f64 = 1.3;
+
+/// Whether one run of a case on main's build (`there`) picks it for the alternating runs: it took
+/// [`PICK_FACTOR`] times as long here (`seconds`, this build's fastest) with at least
+/// [`SLOWDOWN_MIN_S`] here, or its output differs there as the gate fails it (the mesh, the result
+/// number). Times alone are never a verdict: only the alternating runs grade the case.
+fn picked(name: &str, pr: &Value, there: &Value, seconds: Option<f64>) -> bool {
+    let slower = match (seconds, f(there, "seconds")) {
+        (Some(here), Some(then)) => comparable(pr, there) && here >= SLOWDOWN_MIN_S && here >= then * PICK_FACTOR,
+        _ => false,
+    };
+    // The output on one run: compared with equal times, so only what does not depend on time.
+    let once = compare(name, pr, there, &[1.0], &[1.0]);
+    slower || !once.fails.is_empty() || once.unversioned.is_some()
 }
+
+/// The time left for the gate's extra runs on main's build and the confirming runs that go with
+/// them: up to `KERNEL_PERF_DEADLINE` (seconds since the Unix epoch), which CI sets so that they end
+/// within the job's time limit. `None`: no deadline (a local run).
+fn time_left() -> Option<Duration> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    left_until(std::env::var("KERNEL_PERF_DEADLINE").ok().as_deref(), now)
+}
+
+/// The time from `now` to `deadline` (both seconds since the Unix epoch, the deadline as CI's
+/// variable gives it): zero once past, `None` without a readable deadline.
+fn left_until(deadline: Option<&str>, now: u64) -> Option<Duration> {
+    let deadline: u64 = deadline?.trim().parse().ok()?;
+    Some(Duration::from_secs(deadline.saturating_sub(now)))
+}
+
+/// A run with at most `want` (or less, as the deadline leaves: [`time_left`]); `None` when less than
+/// [`MIN_RUN`] is left, so the run is not started.
+fn bounded(o: &Options, want: Duration) -> Option<Options> {
+    within(o, want, time_left())
+}
+
+/// [`bounded`] with the time `left` given.
+fn within(o: &Options, want: Duration, left: Option<Duration>) -> Option<Options> {
+    let limit = left.map_or(want, |left| want.min(left));
+    (limit >= MIN_RUN).then(|| o.with_limit(limit))
+}
+
+/// The shortest time an extra run is started with: one that cannot finish in it is left out (and its
+/// case is "not checked") rather than started and stopped.
+const MIN_RUN: Duration = Duration::from_secs(5);
+
+/// How long an extra run of a case may take: [`RUN_ALLOWANCE`] times its run here, and at least
+/// [`MIN_ALLOWANCE`]. A run on main's build that takes longer shows main's build slower, not this
+/// change, so stopping it hides no slowdown of this change; one here that takes longer is noise or a
+/// hang, and is not graded.
+fn allowance(pr: &Value) -> Duration {
+    let here = f(pr, "seconds").unwrap_or(0.0).max(0.0);
+    Duration::from_secs_f64((here * RUN_ALLOWANCE).max(MIN_ALLOWANCE.as_secs_f64()))
+}
+
+/// See [`allowance`].
+const RUN_ALLOWANCE: f64 = 4.0;
+/// See [`allowance`].
+const MIN_ALLOWANCE: Duration = Duration::from_secs(30);
 
 /// Compare one case's result with its base's. `pr_runs` and `base_runs` are its times, the first
 /// run's and the confirming runs' (only the first when it needed no confirming).
@@ -590,7 +649,8 @@ pub(crate) fn verdict_with(
     let unaccepted: Vec<&Finding> = findings.iter().filter(|f| !f.fails.is_empty() && !covered(f, accepted)).collect();
     // An acceptance is unneeded only for a case whose comparison finished without a failure: one
     // main's build of the base could not check may still need it.
-    let unsettled: BTreeSet<&str> = findings.iter().filter(|f| f.unchecked).map(|f| f.case.as_str()).collect();
+    // Nor one with a result the gate has no rule for: it was not compared at all.
+    let unsettled: BTreeSet<&str> = findings.iter().filter(|f| f.unchecked || f.unrecognised.is_some()).map(|f| f.case.as_str()).collect();
     let stale: Vec<&String> = accepted.keys().filter(|c| !failing.contains(c.as_str()) && !unsettled.contains(c.as_str())).collect();
     for c in &stale {
         pass = false;
@@ -818,36 +878,41 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
     // Whether any differing case could not be graded there (main's build did not run it to its end).
     let mut unchecked_any = false;
     let mut runs = Vec::new();
+    // Main's side each case was graded against in the end (the base build's row when it was
+    // checked there): what the maintainers' section shows.
+    let mut bases = Vec::new();
     // This change's acceptances, read before the cases: a case one names is checked on main's build
     // of the base even where it matches the recorded run, as main may have got faster since, and
     // only a completed run there can show the line is not needed.
     let accepted = new_acceptances(&read_accepted(&o.accepted)?, o.accepted_base.as_deref().unwrap_or_default())?;
-    // A slowdown the older recorded run hides: main got faster on a case after that run, and this
-    // change takes it back, so the case matches the recorded run and is not rechecked. Each case
-    // that could fail at all ([`could_fail`]) and matches the recorded run runs once on main's
-    // build, the cases in parallel as the area's own run; one that looks slower or worse there is
-    // checked on main's build as a difference is. One run only picks the case: the alternating runs
-    // of [`on_base_build`] grade it.
+    // A slowdown or a worse output the older recorded run hides: main got faster on a case, or
+    // fixed its output, after that run, and this change takes it back, so the case matches the
+    // recorded run and would not be rechecked. Each case that ran to its end here runs once on
+    // main's build, the cases in parallel as the area's own run, within the job's time; one that
+    // looks slower or worse there ([`picked`]) is checked on main's build as a difference is. One
+    // run only picks the case: the alternating runs of [`on_base_build`] grade it. A case a new
+    // acceptance names is checked there anyway.
     let mut screened: BTreeMap<&PathBuf, Value> = BTreeMap::new();
     if let (true, Some(base_cli)) = (recheck, o.base_cli.as_deref()) {
-        let pick: Vec<PathBuf> = list
+        let pick: Vec<(PathBuf, Duration)> = list
             .iter()
             .zip(results)
-            .zip(&base_owned)
-            .filter(|((case, pr), b)| {
-                could_fail(pr)
-                    && !accepted.contains_key(&rel(case))
-                    && !differs(&compare_recorded(&rel(case), pr, b, &f(pr, "seconds").into_iter().collect::<Vec<_>>()))
-            })
-            .map(|((case, _), _)| case.clone())
+            .filter(|(case, pr)| ran(pr) && !accepted.contains_key(&rel(case)))
+            .map(|(case, pr)| (case.clone(), allowance(pr)))
             .collect();
-        println!(
-            "speed and quality: running {} case(s) that match main's older recorded run once on main's build of the base, for a slowdown that run would hide",
-            pick.len()
-        );
-        let screen = o.with_cli(base_cli, o.out.join("base-screen"));
-        let ran_there = crate::kernel_cases::run_all(&screen, &pick);
-        screened = list.iter().filter(|c| pick.contains(c)).zip(ran_there).collect();
+        let longest = pick.iter().map(|(_, d)| *d).max().unwrap_or(MIN_ALLOWANCE);
+        match bounded(&o.with_cli(base_cli, o.out.join("base-screen")), longest) {
+            Some(screen) => {
+                println!(
+                    "speed and quality: running {} case(s) once on main's build of the base, for a slowdown or a change main's older recorded run would hide",
+                    pick.len()
+                );
+                let cases: Vec<PathBuf> = pick.iter().map(|(c, _)| c.clone()).collect();
+                let ran_there = crate::kernel_cases::run_all(&screen, &cases);
+                screened = list.iter().filter(|c| cases.contains(c)).zip(ran_there).collect();
+            }
+            None => println!("speed and quality: no time left in the job to run the cases on main's build of the base"),
+        }
     }
     for ((case, pr), b) in list.iter().zip(results).zip(&base_owned) {
         let (mut pr_runs, mut base_runs): (Vec<f64>, Vec<f64>) = (f(pr, "seconds").into_iter().collect(), f(b, "seconds").into_iter().collect());
@@ -864,13 +929,12 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
         let mut b = b.clone();
         // Every difference from the recorded run, better ones too: faster than an older main run
         // can still be slower than the base, where main got faster since.
-        // Picked as the gate picks a slowdown to confirm, or by another output there.
-        let hidden = screened.get(case).is_some_and(|there| {
-            let once = compare(&rel(case), pr, there, &pr_runs, &f(there, "seconds").into_iter().collect::<Vec<_>>());
-            needs_confirming(pr, there) || !once.fails.is_empty() || once.unversioned.is_some()
-        });
-        if hidden {
-            println!("speed and quality: {} matches main's older recorded run but looks slower or worse than main's build of the base", rel(case));
+        // Picked on its one run on main's build, with this build's fastest time after any
+        // confirming runs here.
+        let fastest = pr_runs.iter().copied().reduce(f64::min);
+        let hidden = screened.get(case).is_some_and(|there| picked(&rel(case), pr, there, fastest));
+        if hidden && !differs(&finding) {
+            println!("speed and quality: {} matches main's older recorded run but looks slower or worse on main's build of the base", rel(case));
         }
         if let Some(base_one) = base_one.as_ref().filter(|_| recheck && (differs(&finding) || hidden || accepted.contains_key(&rel(case)))) {
             match on_base_build(base_one, &pr_one, case, &rel(case), pr, &mut pr_runs) {
@@ -887,6 +951,7 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
         finding.case = rel(case);
         runs.push(json!({"case": rel(case), "pr_seconds": pr_runs, "base_seconds": base_runs, "pr_work": pr["work"]["calls"], "base_work": b["work"]["calls"],
             "pr_mesh": pr["mesh"], "base_mesh": b["mesh"], "fails": finding.fails, "warns": finding.warns, "better": finding.better, "unversioned": finding.unversioned}));
+        bases.push(b);
         findings.push(finding);
     }
     let ran: BTreeSet<String> = list.iter().map(|c| rel(c)).collect();
@@ -898,6 +963,11 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
     // fillet cases 7 to 18 times slower, and main got them).
     let mode = gate_mode(std::env::var("KERNEL_PERF_GATE").ok(), recheck);
     let blocking = blocks(mode.as_deref());
+    // Compared with an older main run and not checked on main's build, in the warning-only rollout:
+    // the rollout keeps it from blocking, and the older run is why a difference may be main's own.
+    // CI says the comparison is with an older run (`KERNEL_PERF_BASE=older`) whatever the mode.
+    let older_unchecked = recorded && !recheck && std::env::var("KERNEL_PERF_BASE").is_ok_and(|b| b == "older");
+    let worded = worded_mode(mode.as_deref(), older_unchecked);
     // Rechecked, every failure was measured on main's build of the base, alternating, not against
     // the recorded results; the explanation says so.
     let (mut md, mut pass) = verdict_with(&what, &findings, &accepted, list.len(), recorded && !recheck, blocking);
@@ -905,7 +975,7 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
         let note = if unchecked_any { format!("{RECHECK_NOTE} {RECHECK_PARTIAL}") } else { RECHECK_NOTE.to_string() };
         md = format!("{note}\n\n{md}");
     }
-    md += &for_maintainers(&findings, list, results, &base_owned, &rel);
+    md += &for_maintainers(&findings, list, results, &bases, &rel);
     for c in unknown {
         pass = false;
         let fail = if blocking { "**FAIL**" } else { "Shown, not failed" };
@@ -915,12 +985,22 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
     // On GitHub, each failure is an annotation too: it shows on the pull request's checks, by
     // name, without opening the log.
     if std::env::var_os("GITHUB_ACTIONS").is_some() {
-        for line in annotations_as(&findings, &accepted, mode.as_deref()) {
+        for line in annotations_as(&findings, &accepted, worded) {
             println!("{line}");
         }
     }
     // The summary gets the report as the mode leaves it, with its note on whether it blocks.
-    let verdict = enforce(md, pass, mode.as_deref());
+    let verdict = enforce(md, pass, mode.as_deref()).map(|md| {
+        if worded != mode.as_deref() && !pass {
+            format!(
+                "{OLDER_NOTE}
+
+{md}"
+            )
+        } else {
+            md
+        }
+    });
     if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
         use std::io::Write as _;
         if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(summary) {
@@ -968,9 +1048,9 @@ fn for_maintainers(findings: &[Finding], list: &[PathBuf], results: &[Value], ba
 /// on main's build of the base.
 const RECHECK_NOTE: &str = "_Main's last recorded run is of an older main commit, and main has changed kernel code since, so CI also \
      built main at the commit this change is merged onto. Every case that differs from the recorded run was run again on that \
-     build and on this change's, alternating, and is graded on those runs: what it shows is this change's own. Each case that \
-     matches the recorded run and took long enough to fail at all ran once on main's build too, since main may have got \
-     faster since its recorded run; one that looked slower or worse there was checked the same way._";
+     build and on this change's, alternating, and is graded on those runs: what it shows is this change's own. Every other \
+     case that ran to its end ran once on main's build too, since main may have got faster or changed its output since its \
+     recorded run; one that looked slower or worse there was checked the same way._";
 
 /// Added to [`RECHECK_NOTE`] when main's build could not run some differing case to its end.
 const RECHECK_PARTIAL: &str = "_Main's build did not run every such case to its end: those are marked \"not checked\", shown and not graded, as a difference there may be main's own._";
@@ -979,8 +1059,13 @@ const RECHECK_PARTIAL: &str = "_Main's build did not run every such case to its 
 /// base (`base_one`) and on this build (`pr_one`), alternating, and compared on those runs, so that
 /// what main changed since its recorded run is on both sides. This build's earlier runs are left
 /// out and `pr_runs` becomes the new ones: they ran before the base build's, and a machine that
-/// was busy then and quiet after would make a difference of its own. `None` when the case did not
-/// run to its end on the base build: then there is nothing to grade it against.
+/// was busy then and quiet after would make a difference of its own. Both sides are graded on these
+/// runs alone: the result compared is this build's first fresh one, not its earlier run.
+///
+/// `None` (the case is "not checked") when a side did not reach grading: main's build or this
+/// build did not run the case to its end ([`graded`]: a command that stopped it, a crash, a hang),
+/// or the job's time ([`time_left`]) did not leave room for a run. A status the gate has no rule
+/// for on main's build comes back as such ([`unrecognised`]), for the maintainers' report.
 fn on_base_build(
     base_one: &Options,
     pr_one: &Options,
@@ -989,19 +1074,40 @@ fn on_base_build(
     pr: &Value,
     pr_runs: &mut Vec<f64>,
 ) -> Option<(Finding, Value, Vec<f64>)> {
-    println!("speed and quality: {name} differs from main's older recorded run, checking it on main's build of the base");
-    let first = crate::kernel_cases::run_case_once(base_one, case);
+    println!("speed and quality: checking {name} on main's build of the base");
+    let room = allowance(pr);
+    let once = |o: &Options| bounded(o, room).map(|o| crate::kernel_cases::run_case_once(&o, case));
+    let first = once(base_one)?;
+    if let Some(m) = unrecognised(pr, &first) {
+        return Some((Finding { case: name.to_string(), unrecognised: Some(m), ..Finding::default() }, first, Vec::new()));
+    }
     if !graded(&first) {
         return None;
     }
+    let fresh = once(pr_one)?;
+    if !graded(&fresh) {
+        return None;
+    }
     let mut base_runs: Vec<f64> = f(&first, "seconds").into_iter().collect();
-    let mut here: Vec<f64> = confirming_time(&crate::kernel_cases::run_case_once(pr_one, case), pr).into_iter().collect();
+    let mut here: Vec<f64> = f(&fresh, "seconds").into_iter().collect();
     for _ in 0..CONFIRM_RUNS {
-        base_runs.extend(confirming_time(&crate::kernel_cases::run_case_once(base_one, case), &first));
-        here.extend(confirming_time(&crate::kernel_cases::run_case_once(pr_one, case), pr));
+        base_runs.extend(once(base_one).and_then(|r| confirming_time(&r, &first)));
+        here.extend(once(pr_one).and_then(|r| confirming_time(&r, &fresh)));
     }
     *pr_runs = here;
-    let mut finding = compare(name, pr, &first, pr_runs, &base_runs);
+    let mut finding = compare(name, &fresh, &first, pr_runs, &base_runs);
+    // Without every run on both sides, a slowdown it shows still counts, but its absence is no
+    // proof: an acceptance of the case is then neither needed nor unneeded.
+    let complete = base_runs.len() == CONFIRM_RUNS + 1 && pr_runs.len() == CONFIRM_RUNS + 1;
+    if !complete && finding.fails.is_empty() {
+        finding.unchecked = true;
+        finding.warns.push(format!(
+            "not every run on main's build of the base or on this build finished ({} and {} of {}), so this case is not fully checked",
+            base_runs.len(),
+            pr_runs.len(),
+            CONFIRM_RUNS + 1
+        ));
+    }
     let note = |m: &mut String| m.push_str(", checked on main's build of the base");
     finding.fails.iter_mut().for_each(note);
     finding.warns.iter_mut().for_each(note);
@@ -1014,8 +1120,14 @@ fn unchecked(finding: &mut Finding, case: &str) {
     finding.unchecked = true;
     let area = case.split('/').next().unwrap_or(case);
     let why = format!(
-        ", not checked: the case did not run to its end on main's build of the base, so this may be main's own; nothing is required, and `cargo xtask perf --area {area}` compares it with main on your machine"
+        ", not checked: the case did not run to its end on main's build of the base and on this build within the job's time, so this may be main's own; nothing is required, and `cargo xtask perf --area {area}` compares it with main on your machine"
     );
+    // Picked with nothing to show (a new acceptance names it, or its one run on main's build
+    // looked slower): the row still says it was not checked.
+    if finding.warns.is_empty() && finding.fails.is_empty() && finding.better.is_empty() && finding.unversioned.is_none() {
+        finding.warns.push(format!("picked for a check on main's build of the base{why}"));
+        return;
+    }
     // A warning (slower but under the limit, more kernel calls) was not checked either: say so.
     for w in finding.warns.iter_mut() {
         w.push_str(&why);
@@ -1024,6 +1136,14 @@ fn unchecked(finding: &mut Finding, case: &str) {
     let moved: Vec<String> =
         finding.unversioned.take().into_iter().chain(finding.fails.drain(..)).chain(finding.better.drain(..)).map(|m| format!("{m}{why}")).collect();
     finding.warns.extend(moved);
+}
+
+/// The mode whose words a report and its annotations take: `mode`, except that in the warning-only
+/// rollout (`warn`) a comparison with an older main run that main's build did not check
+/// (`older_unchecked`) is worded as `older`, since that is why a difference may be main's own. Both
+/// are non-blocking, so the verdict is the same.
+pub(crate) fn worded_mode(mode: Option<&str>, older_unchecked: bool) -> Option<&str> {
+    if older_unchecked && mode == Some("warn") { Some("older") } else { mode }
 }
 
 /// The gate's mode for a run: `KERNEL_PERF_GATE` as CI sets it, except that `older` (compared with an
@@ -1421,6 +1541,24 @@ echo 'RESULT'
         path.to_string_lossy().to_string()
     }
 
+    /// A fake CLI whose n-th run prints `rows[n]` (the last one from then on), each a case's whole
+    /// result, for a case whose status or output changes between runs. Its runs are counted in
+    /// `<path>.runs`, as [`fake_cli`]'s.
+    #[cfg(unix)]
+    fn fake_cli_seq(dir: &Path, name: &str, rows: &[Value]) -> String {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join(name);
+        let mut script = String::from("#!/bin/sh\nn=$(cat \"$0.runs\" 2>/dev/null || echo 0); echo $((n + 1)) > \"$0.runs\"\ncase $n in\n");
+        for (i, row) in rows.iter().enumerate() {
+            let pattern = if i + 1 == rows.len() { "*".to_string() } else { i.to_string() };
+            let _ = writeln!(script, "{pattern}) echo '{}';;", json!([row]).to_string().replace('\'', r"'\''"));
+        }
+        script.push_str("esac\n");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
     /// The whole gate on two builds: a case three times slower on every run fails after its
     /// confirming runs; one whose first run only was slow passes. Each build ran the case once,
     /// then CONFIRM_RUNS more times.
@@ -1499,8 +1637,8 @@ echo 'RESULT'
     /// and main got them). A case that differs from the recorded run is run again on both builds,
     /// alternating, and graded on those runs: slower than the base too, it fails, and says it was
     /// checked there; as slow on the base (main's own slowdown since its recorded run), it passes. A
-    /// case that matches the recorded run runs once on the base build, if it took long enough to
-    /// fail at all, and nothing more when it is no slower there.
+    /// case that matches the recorded run runs once on the base build, as every case that ran to its
+    /// end does, and nothing more when it is no slower or worse there.
     #[cfg(unix)]
     #[test]
     fn an_older_recorded_run_has_each_difference_checked_on_the_base_build() {
@@ -1550,17 +1688,18 @@ echo 'RESULT'
         assert!(slow.starts_with(RECHECK_NOTE) && !slow.contains(RECHECK_PARTIAL), "{slow}");
         // Its explanation is of the comparison made: with main's build, not main's recorded results.
         assert!(slow.contains("builds with your branch and with main, on the same machine") && !slow.contains("what main recorded"), "{slow}");
-        // 4 runs against the recorded run, then 4 more alternating with the base build's 4.
-        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("8", "4"));
+        // 4 runs against the recorded run, then 4 more alternating with the base build's 4, after
+        // its one picking run there (every case that ran to its end has one).
+        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("8", "5"));
         // Main's own slowdown since its recorded run: as slow on the base build, so not this change's.
         let (mains, pr_runs, base_runs) = run(&[3.0], &[3.0], "mains");
         assert!(mains.is_ok(), "{mains:?}");
-        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("8", "4"));
+        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("8", "5"));
         // Slow while the base build had not run yet, then as fast as it: the earlier runs are not
         // paired with the base build's, so no difference is made of a machine that got quieter.
         let (quieter, pr_runs, base_runs) = run(&[3.0, 3.0, 3.0, 3.0, 1.0], &[1.0], "quieter");
         assert!(quieter.is_ok(), "{quieter:?}");
-        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("8", "4"));
+        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("8", "5"));
         // Faster than main's older recorded run (9 s), but slower than the base, where main got
         // faster since (1 s): checked there, it fails.
         let (faster_than_old, pr_runs, base_runs) = run_against(9.0, &[3.0], &[1.0], "better");
@@ -1569,26 +1708,27 @@ echo 'RESULT'
             faster_than_old.contains("slower: 3.00 s vs 1.00 s (3.0×), fastest of 4 runs each, checked on main's build of the base"),
             "{faster_than_old}"
         );
-        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("5", "4"));
+        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("5", "5"));
         // Faster than the recorded run, where the base build does not run the case to its end: the
         // improvement is shown as not checked, not counted as better, and with no case checked
         // the report does not say that differences were graded on the base build.
-        let (unchecked_better, _, _) = run_on(9.0, &[3.0], &[1.0], &json!({"status": "error"}), "unchecked-better");
+        let (unchecked_better, _, _) = run_on(9.0, &[3.0], &[1.0], &json!({"status": "crash", "error": "exit code 101"}), "unchecked-better");
         let unchecked_better = unchecked_better.unwrap();
         assert!(!unchecked_better.contains(RECHECK_NOTE), "{unchecked_better}");
         assert!(
             unchecked_better.contains("0 better") && unchecked_better.contains(", not checked: the case did not run to its end"),
             "{unchecked_better}"
         );
-        // As the recorded run, and as fast on the base build: it runs there once (it could fail, at
-        // 1 s), looks no slower, and is not checked further.
+        // As the recorded run, and as fast on the base build: it runs there once, looks no slower
+        // or worse, and is not checked further.
         let (same, pr_runs, base_runs) = run(&[1.0], &[1.0], "same");
         assert!(same.is_ok(), "{same:?}");
         assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("1", "1"));
-        // Under SLOWDOWN_MIN_S here it could fail against no base, so the base build never runs it.
+        // Under SLOWDOWN_MIN_S here, so no slowdown can fail it, even against an instant base: its one
+        // run there checks only its output, which is the same, so nothing more runs.
         let (short, pr_runs, base_runs) = run_against(0.2, &[0.2], &[0.01], "short");
         assert!(short.is_ok(), "{short:?}");
-        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("1", ""));
+        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("1", "1"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1596,8 +1736,7 @@ echo 'RESULT'
     /// recorded, 1 s on main's build of the base), and this change takes it back to 3 s. The case
     /// matches the recorded run, so only its one run on main's build finds it; the alternating runs
     /// there then grade it, and it fails. Without that run it passed in report-only mode as "no
-    /// difference", as the 0.25 s cut-off is the gate's own: a run here under it fails against no
-    /// base. A case that looks slower on that one run only (the machine) passes after its
+    /// difference". A case that looks slower on that one run only (the machine) passes after its
     /// alternating runs.
     #[cfg(unix)]
     #[test]
@@ -1635,6 +1774,199 @@ echo 'RESULT'
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// One area case under `dir`, compared with main's recorded `row` (of an older main commit)
+    /// and checked on main's build `base`, as a CI shard runs the gate then; `accepted`: the lines of
+    /// this change's SLOWDOWNS_ACCEPTED. The verdict, and how many times each build ran the case.
+    #[cfg(unix)]
+    fn older_run(dir: &Path, row: &Value, pr: &str, base: &str, accepted: &str) -> (Result<String, String>, String, String) {
+        let list = vec![dir.join("area/case")];
+        std::fs::create_dir_all(&list[0]).unwrap();
+        let mut row = row.clone();
+        row["area"] = json!("area");
+        row["case"] = json!("case");
+        let recorded = dir.join("main-results.json");
+        std::fs::write(&recorded, json!([row]).to_string()).unwrap();
+        let list_file = dir.join("accepted");
+        std::fs::write(&list_file, accepted).unwrap();
+        let args = ["--cli", pr, "--base-cli", base, "--base-results", recorded.to_str().unwrap(), "--accepted-base", "/nonexistent", "--jobs", "1"];
+        let mut o = crate::kernel_cases::options(&args, "x").unwrap().with_cli(pr, dir.join("out"));
+        o.accepted = list_file;
+        let results = crate::kernel_cases::run_all(&o, &list);
+        let runs = |cli: &str| std::fs::read_to_string(format!("{cli}.runs")).unwrap_or_default().trim().to_string();
+        (gate(&o, &list, &results), runs(pr), runs(base))
+    }
+
+    /// A fresh temporary folder for one test.
+    #[cfg(unix)]
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kernel-perf-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// CodeRabbit's case: this build and main's recorded run take 0.875 s, and main's build of the
+    /// base now takes 0.375 s, a real slowdown (2.33 times, 0.5 s more). The one picking run there
+    /// was slow (0.5 s: 1.75 times, under the 2 times a slowdown fails at), so a pick at the
+    /// failing threshold missed it. Picked at PICK_FACTOR, the alternating runs grade it, and it
+    /// fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_slowdown_whose_picking_run_was_slow_is_still_graded() {
+        let dir = scratch("noisy-pick");
+        let mesh = json!({"triangles": 12, "open_edges": 0, "over_shared_edges": 0, "unmeshed": 0});
+        let pr = fake_cli(&dir, "pr", &[0.875], &json!({}));
+        let base = fake_cli(&dir, "base", &[0.5, 0.375], &json!({}));
+        let (v, _, _) = older_run(&dir, &json!({"status": "pass", "seconds": 0.875, "mesh": mesh}), &pr, &base, "");
+        let v = v.unwrap_err();
+        assert!(v.contains("slower: 0.88 s vs 0.38 s (2.3×), fastest of 4 runs each, checked on main's build of the base"), "{v}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A case too short for any slowdown to fail it still fails on its output: main's recorded run
+    /// and this build leave 4 open edges, and main has since closed the mesh. Its one run on main's
+    /// build shows it, and the alternating runs fail it as a mesh no longer closed.
+    #[cfg(unix)]
+    #[test]
+    fn a_short_case_whose_output_main_fixed_since_is_checked() {
+        let dir = scratch("short-output");
+        let open = json!({"triangles": 12, "open_edges": 4, "over_shared_edges": 0, "unmeshed": 0});
+        let pr = fake_cli(&dir, "pr", &[0.1], &json!({"mesh": open}));
+        let base = fake_cli(&dir, "base", &[0.1], &json!({}));
+        let (v, pr_runs, base_runs) = older_run(&dir, &json!({"status": "pass", "seconds": 0.1, "mesh": open}), &pr, &base, "");
+        let v = v.unwrap_err();
+        assert!(v.contains("mesh no longer closed: 4 open") && v.contains("checked on main's build of the base"), "{v}");
+        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("5", "5"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A first run here that looked slower than main's recorded run (3 s against 1 s), then
+    /// confirmed at the recorded time: it no longer differs, and main's build of the base, now at
+    /// 0.25 s, still shows a slowdown (4 times). The case is picked after the confirming runs, not
+    /// before, so it is graded and fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_case_that_confirms_back_to_the_recorded_run_is_still_picked() {
+        let dir = scratch("confirmed-back");
+        let mesh = json!({"triangles": 12, "open_edges": 0, "over_shared_edges": 0, "unmeshed": 0});
+        let pr = fake_cli(&dir, "pr", &[3.0, 1.0], &json!({}));
+        let base = fake_cli(&dir, "base", &[0.25], &json!({}));
+        let (v, _, _) = older_run(&dir, &json!({"status": "pass", "seconds": 1.0, "mesh": mesh}), &pr, &base, "");
+        let v = v.unwrap_err();
+        assert!(v.contains("slower: 1.00 s vs 0.25 s (4.0×), fastest of 4 runs each, checked on main's build of the base"), "{v}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On main's build of the base, this build's side is graded on its fresh runs too: its first
+    /// run made another result than main's recorded run (a changed feature digest), and every fresh
+    /// run stopped (a crash). Nothing fresh reached grading, so the case is not checked, rather than
+    /// failed on the earlier run's result.
+    #[cfg(unix)]
+    #[test]
+    fn the_check_on_the_base_build_needs_a_fresh_graded_run_here() {
+        let dir = scratch("fresh-here");
+        let numbers = json!({"make": 1});
+        let with = |digest: &str| json!([{"name": "F1", "fingerprint": "a", "results": {"make": 1}, "digest": digest}]);
+        let mesh = json!({"triangles": 12, "open_edges": 0, "over_shared_edges": 0, "unmeshed": 0});
+        let changed = json!({"status": "pass", "seconds": 1.0, "mesh": mesh, "features": with("new"), "result_versions": numbers});
+        let pr = fake_cli_seq(&dir, "pr", &[changed, json!({"status": "crash", "error": "exit code 101"})]);
+        let base = fake_cli(&dir, "base", &[1.0], &json!({"features": with("old"), "result_versions": numbers}));
+        let row = json!({"status": "pass", "seconds": 1.0, "mesh": mesh, "features": with("old"), "result_versions": numbers});
+        let (v, _, _) = older_run(&dir, &row, &pr, &base, "");
+        let v = v.expect("nothing fresh here to grade, so nothing fails");
+        assert!(v.contains("result changed without a new result number") && v.contains(", not checked: the case did not run to its end"), "{v}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A status the gate has no rule for, met on main's build during the check there, goes to the
+    /// maintainers' section with that build's raw row, not only to a "not checked" warning.
+    #[cfg(unix)]
+    #[test]
+    fn an_unknown_result_on_the_base_build_goes_to_the_maintainers() {
+        let dir = scratch("unknown-there");
+        let mesh = json!({"triangles": 12, "open_edges": 0, "over_shared_edges": 0, "unmeshed": 0});
+        let pr = fake_cli(&dir, "pr", &[3.0], &json!({}));
+        let base = fake_cli_seq(&dir, "base", &[json!({"result": "half-done", "seconds": 1.0})]);
+        let (v, _, _) = older_run(&dir, &json!({"status": "pass", "seconds": 1.0, "mesh": mesh}), &pr, &base, "");
+        let v = v.expect("an unknown result fails nothing");
+        assert!(v.contains("**For maintainers: a result the gate does not know.**") && v.contains(r#""result":"half-done""#), "{v}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A new acceptance of a case whose check on main's build of the base did not finish every run
+    /// (the first run there took 1 s, the others crashed): the slowdown is not proven, and the line
+    /// is not proven unneeded either, so it stays, and the row says the case was not fully checked.
+    #[cfg(unix)]
+    #[test]
+    fn an_acceptance_is_not_called_unneeded_on_incomplete_runs() {
+        let dir = scratch("incomplete");
+        let case = root().join("tests/kernel-cases/ladder/01-primitives/001-box");
+        let list = vec![case.clone()];
+        let mesh = json!({"triangles": 12, "open_edges": 0, "over_shared_edges": 0, "unmeshed": 0});
+        let recorded = dir.join("main-results.json");
+        let row = json!([{"area": "ladder", "case": "01-primitives/001-box", "status": "pass", "seconds": 3.0, "mesh": mesh, "checks": []}]);
+        std::fs::write(&recorded, row.to_string()).unwrap();
+        let accepted = dir.join("accepted");
+        std::fs::write(
+            &accepted,
+            "ladder/01-primitives/001-box 4x an exact result where an approximate one was
+",
+        )
+        .unwrap();
+        let pr = fake_cli(&dir, "pr", &[3.0], &json!({"checks": []}));
+        let ok = json!({"status": "pass", "seconds": 1.0, "mesh": mesh, "checks": []});
+        let base = fake_cli_seq(&dir, "base", &[ok, json!({"status": "crash", "error": "exit code 101"})]);
+        let args =
+            ["--cli", &pr, "--base-cli", &base, "--base-results", recorded.to_str().unwrap(), "--accepted-base", "/nonexistent", "--jobs", "1"];
+        let mut o = crate::kernel_cases::options(&args, "x").unwrap().with_cli(&pr, dir.join("out"));
+        o.accepted = accepted;
+        let results = crate::kernel_cases::run_all(&o, &list);
+        let v = gate(&o, &list, &results).expect("an acceptance is not unneeded on incomplete runs");
+        assert!(!v.contains("not slower or worse") && v.contains("not every run on main's build of the base or on this build finished"), "{v}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An acceptance of a case whose result the gate has no rule for is not called unneeded: the
+    /// case was not compared at all.
+    #[test]
+    fn an_acceptance_of_an_unknown_result_is_not_called_unneeded() {
+        let f = Finding { case: "a/x".into(), unrecognised: Some("a result the gate does not know".into()), ..Finding::default() };
+        let accepted: BTreeMap<String, String> = [("a/x".to_string(), "4x why".to_string())].into();
+        let (md, pass) = verdict_with("a", std::slice::from_ref(&f), &accepted, 1, true, true);
+        assert!(pass && !md.contains("not slower or worse"), "{md}");
+    }
+
+    /// The deadline CI gives the extra runs: past it, none starts; before it, a run gets what is
+    /// left when that is less than it wants; without one, what it wants. A run with less than
+    /// MIN_RUN is not started.
+    #[test]
+    fn extra_runs_end_within_the_jobs_time() {
+        assert_eq!(left_until(Some("1000"), 1200), Some(Duration::ZERO));
+        assert_eq!(left_until(Some(" 1300\n"), 1200), Some(Duration::from_secs(100)));
+        assert_eq!((left_until(None, 1200), left_until(Some("soon"), 1200)), (None, None));
+        let o = crate::kernel_cases::options(&["--jobs", "1"], "x").unwrap();
+        let want = Duration::from_secs(60);
+        assert!(within(&o, want, Some(Duration::from_secs(4))).is_none());
+        assert!(within(&o, want, Some(Duration::ZERO)).is_none());
+        assert!(within(&o, want, Some(Duration::from_secs(20))).is_some() && within(&o, want, None).is_some());
+        assert_eq!(allowance(&json!({"seconds": 20.0})), Duration::from_secs(80));
+        assert_eq!(allowance(&json!({"seconds": 1.0})), MIN_ALLOWANCE);
+    }
+
+    /// In the warning-only rollout, a comparison with an older main run that main's build did not
+    /// check is worded as one (a difference may be main's own); one that was checked, or another
+    /// mode, keeps its own words.
+    #[test]
+    fn the_rollout_still_says_when_the_comparison_is_with_an_older_run() {
+        assert_eq!(worded_mode(Some("warn"), true), Some("older"));
+        assert_eq!(worded_mode(Some("warn"), false), Some("warn"));
+        assert_eq!(worded_mode(None, true), None);
+        assert_eq!(worded_mode(Some("older"), true), Some("older"));
+        let f = Finding { case: "sweeps/x".into(), fails: vec!["slower: 4.03 s vs 0.55 s (7.4×)".into()], ..Finding::default() };
+        let a = annotations_as(std::slice::from_ref(&f), &BTreeMap::new(), worded_mode(Some("warn"), true));
+        assert!(a[0].starts_with("::warning") && a[0].contains("older main run"), "{}", a[0]);
+    }
+
     /// One run where main's build of the base checks one differing case and cannot run another to
     /// its end: the checked one is graded (and fails), the other is shown as not checked, and the
     /// report's note says that not every differing case was graded there.
@@ -1662,7 +1994,7 @@ echo 'RESULT'
             &pr,
             format!(
                 "#!/bin/sh
-case \"$*\" in *warned*) exec {pr_warn} \"$@\";; *) exec {pr_slow} \"$@\";; esac
+case \"$*\" in *warned*) exec '{pr_warn}' \"$@\";; *) exec '{pr_slow}' \"$@\";; esac
 "
             ),
         )
@@ -1670,14 +2002,14 @@ case \"$*\" in *warned*) exec {pr_warn} \"$@\";; *) exec {pr_slow} \"$@\";; esac
         std::fs::set_permissions(&pr, std::fs::Permissions::from_mode(0o755)).unwrap();
         let pr = pr.to_string_lossy().to_string();
         let base_runs = fake_cli(&dir, "base-runs", &[1.0], &json!({}));
-        let base_stops = fake_cli(&dir, "base-stops", &[1.0], &json!({"status": "error"}));
+        let base_stops = fake_cli(&dir, "base-stops", &[1.0], &json!({"status": "crash", "error": "exit code 101"}));
         // main's build: runs the graded case, does not run the other to its end
         let base = dir.join("base");
         std::fs::write(
             &base,
             format!(
                 "#!/bin/sh
-case \"$*\" in *ungraded*|*warned*) exec {base_stops} \"$@\";; *) exec {base_runs} \"$@\";; esac
+case \"$*\" in *ungraded*|*warned*) exec '{base_stops}' \"$@\";; *) exec '{base_runs}' \"$@\";; esac
 "
             ),
         )
@@ -1814,6 +2146,8 @@ case \"$*\" in *ungraded*|*warned*) exec {base_stops} \"$@\";; *) exec {base_run
         assert!(needed.as_ref().is_ok_and(|md| md.contains("1 accepted") && md.contains("checked on main's build of the base")), "{needed:?}");
         let stopped = run(json!({"status": "fail", "error": "box: invalid size"}), "stopped");
         assert!(stopped.as_ref().is_ok_and(|md| !md.contains("does not make slower or worse")), "{stopped:?}");
+        // Its row says it was picked and not checked, though the recorded run showed nothing.
+        assert!(stopped.as_ref().is_ok_and(|md| md.contains("picked for a check on main's build of the base, not checked")), "{stopped:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1898,7 +2232,7 @@ case \"$*\" in *ungraded*|*warned*) exec {base_stops} \"$@\";; *) exec {base_run
         let ours = run(json!({"features": with("old"), "result_versions": numbers}), "ours").unwrap_err();
         assert!(ours.starts_with(RECHECK_NOTE) && ours.contains("result changed without a new result number: feature 2"), "{ours}");
         // Main's build does not run the case to its end: shown as not checked, not failed.
-        let stops = run(json!({"status": "error"}), "stops").unwrap();
+        let stops = run(json!({"status": "crash", "error": "exit code 101"}), "stops").unwrap();
         // A command that stops the case on main's build (status `fail`, no `checks`) is not a graded
         // run: the difference stays not checked instead of being compared with that stop.
         let aborted = run(json!({"status": "fail", "error": "box: invalid size"}), "aborted").unwrap();
