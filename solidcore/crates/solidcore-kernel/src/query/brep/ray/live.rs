@@ -200,9 +200,11 @@ impl KeptFaceCaches {
     /// not, so each answers as the cache a build now would make.
     pub fn retain_faces(&self, mut keep: impl FnMut(FaceId) -> bool) {
         if let Some((key, mut caches)) = self.kept.take() {
-            let FaceCaches { kept, lent } = &mut caches;
+            let FaceCaches { kept, lent, marks } = &mut caches;
             kept.retain(|&face, _| keep(face));
             lent.retain(|face, _| kept.contains_key(face));
+            // (a dropped face's marks go with its cache: the next build marks it afresh)
+            marks.retain(|face, _| kept.contains_key(face));
             self.kept.set(Some((key, caches)));
         }
     }
