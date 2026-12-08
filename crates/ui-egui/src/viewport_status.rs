@@ -294,6 +294,11 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
     }
     if let Some(layout) = &app.viewport.layout {
         free.max.x = free.right().min(layout.axis_view.left()).max(free.left());
+        // A navigation bar on the top edge keeps its place and the statuses go under it (#28996).
+        let bar = layout.navigation;
+        if bar.is_positive() && bar.center().y < free.center().y && bar.x_range().intersects(free.x_range()) {
+            free.min.y = free.top().max(bar.bottom()).min(free.bottom());
+        }
     }
     if !free.is_finite() || !free.is_positive() {
         return;
