@@ -4961,7 +4961,8 @@ pub(crate) mod tests {
     }
 
     /// #19886: a drawing created or opened over the control channel (MCP) is shown in Drawing,
-    /// as File › New Drawing shows it; during a sketch the window stays and the command still runs.
+    /// as File › New Drawing shows it. The sheet view opens it (#20937), also while a sketch is
+    /// being edited: the sketch stays open in its own view.
     #[test]
     fn a_drawing_opened_over_control_is_shown_in_drawing() {
         let mut h = crate::scenario::Harness::new();
@@ -4979,7 +4980,8 @@ pub(crate) mod tests {
         h.call("engine.execute", json!({"command": "sketch.create", "params": {"plane": "XY"}}));
         let opened = h.call("engine.execute", json!({"command": "drawing.open", "params": {"drawing": id}}));
         assert_eq!(opened["ok"], true, "{opened}");
-        assert_eq!(workspace(&mut h), "design", "a sketch being edited keeps the window in Design");
+        assert_eq!(workspace(&mut h), "drawing", "drawing.open shows the drawing during a sketch too");
+        assert!(h.app.session.active_sketch.is_some(), "the sketch is still being edited");
     }
 
     /// #3750: the "Recover unsaved design?" prompt is `ui.inspect`'s `dialog`, and `ui.recover`
