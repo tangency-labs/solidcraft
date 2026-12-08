@@ -32,8 +32,11 @@ pub struct Canvas {
     pub plane: PlaneRef,
     /// Centre of the image on the plane (plane coordinates, mm).
     pub center: Vec2,
-    /// Width on the plane (mm); the height follows the image's aspect.
+    /// Width on the plane (mm); the height follows the image's aspect unless `height` is set.
     pub width: f64,
+    /// Optional explicit height on the plane (mm) for non-uniform stretching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f64>,
     /// Rotation on the plane (radians).
     #[serde(default)]
     pub angle: f64,
@@ -95,6 +98,9 @@ impl Canvas {
         matches!(plane, PlaneRef::Face { .. })
     }
     pub fn height(&self) -> f64 {
+        if let Some(h) = self.height {
+            return h;
+        }
         let [w, h] = self.pixels;
         if w == 0 { self.width } else { self.width * f64::from(h) / f64::from(w) }
     }
@@ -469,6 +475,7 @@ mod tests {
             plane: PlaneRef::Origin { name: "XY".into() },
             center: Vec2::new(0.0, 0.0),
             width: 10.0,
+            height: None,
             angle: 0.0,
             opacity: 1.0,
             flip,

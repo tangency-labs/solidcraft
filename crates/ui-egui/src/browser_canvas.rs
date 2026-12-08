@@ -784,6 +784,10 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         ("", tr!("ui.close"))
     };
     let trace_height = crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())).height();
+    if app.esc_handled {
+        // This frame's Esc already cancelled a drag of the image (`cancel_drag`): the card stays.
+        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    }
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_canvas_panel"), "canvas", &title)
         .placed(pivot, at)
         .fields()
@@ -860,13 +864,19 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                 if ui_kit::checkbox_row(ui, "canvas_follow_frame", tr!("browser.canvas_follow_frame"), false) {
                     follow = Some(true);
                 }
-                let (mut x, mut y, mut w, mut ang, mut op, mut flip) = (c.center.x, c.center.y, c.width, c.angle.to_degrees(), c.opacity, c.flip);
+                let (mut x, mut y, mut w, mut h, mut ang, mut op, mut flip) =
+                    (c.center.x, c.center.y, c.width, c.height(), c.angle.to_degrees(), c.opacity, c.flip);
                 let mut changed = false;
+                let mut height_changed = false;
                 changed |=
                     ui_kit::row(ui, solidcraft_ui_text::tr_label("Center X"), |ui| ui_kit::length_field(ui, &mut x, &units, decimals)).changed();
                 changed |=
                     ui_kit::row(ui, solidcraft_ui_text::tr_label("Center Y"), |ui| ui_kit::length_field(ui, &mut y, &units, decimals)).changed();
                 changed |= ui_kit::row(ui, solidcraft_ui_text::tr_label("Width"), |ui| ui_kit::length_field(ui, &mut w, &units, decimals)).changed();
+                if ui_kit::row(ui, solidcraft_ui_text::tr_label("Height"), |ui| ui_kit::length_field(ui, &mut h, &units, decimals)).changed() {
+                    changed = true;
+                    height_changed = true;
+                }
                 changed |= ui_kit::row(ui, solidcraft_ui_text::tr_label("Angle"), |ui| ui_kit::angle_field(ui, &mut ang)).changed();
                 changed |= ui_kit::row(ui, solidcraft_ui_text::tr_label("Opacity"), |ui| ui_kit::slider(ui, &mut op, 0.0..=1.0, Default::default()))
                     .changed();
@@ -875,7 +885,11 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                     changed = true;
                 }
                 if changed {
-                    edit = Some(json!({ "canvas": name, "center": [x, y], "width": w.clamp(0.01, 1e6), "angle": ang, "opacity": op, "flip": flip }));
+                    let mut p = json!({ "canvas": name, "center": [x, y], "width": w.clamp(0.01, 1e6), "angle": ang, "opacity": op, "flip": flip });
+                    if height_changed || c.height.is_some() {
+                        p["height"] = json!(h.clamp(0.01, 1e6));
+                    }
+                    edit = Some(p);
                 }
             }
         });
@@ -954,6 +968,289 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     app.tree.canvas_panel = if closed || action == ui_kit::Action::Cancel { None } else { Some(m) };
+}
+
+/// Screen positions of the direct Edit Canvas grips: centre/move, four corner/scale grips,
+/// rotation above the top edge, opacity along the bottom edge, and both flip buttons.
+fn edit_handles(c: &solidcraft_engine::doc::canvas::Canvas, plane: &Plane, proj: &Proj) -> Vec<(u8, Pos2)> {
+    let [bl, br, tr, tl] = c.corners();
+    let top = (tl + tr) * 0.5;
+    let outward = top - c.center;
+    let rotation = top + outward * 0.25;
+    let along = (tr - tl) * 0.12;
+    let flip_h = rotation - along;
+    let flip_v = rotation + along;
+    let opacity = bl + (br - bl) * c.opacity.clamp(0.0, 1.0);
+    [
+        (0, c.center),
+        (1, bl),
+        (1, br),
+        (1, tr),
+        (1, tl),
+        (2, rotation),
+        (3, opacity),
+        (4, flip_h),
+        (5, flip_v),
+        (6, (br + tr) * 0.5),
+        (6, (bl + tl) * 0.5),
+        (7, top),
+    ]
+    .into_iter()
+    .filter_map(|(kind, point)| proj.to_screen(plane.to_world(point)).map(|screen| (kind, screen)))
+    .collect()
+}
+
+/// Whether a calibration marker or Edit Canvas grip owns the pointer.
+pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, screen: Pos2) -> bool {
+    if app.tool.is_some() {
+        return false;
+    }
+    let Some(panel) = app.tree.canvas_panel.as_ref() else { return false };
+    if panel.dragging.is_some() || panel.edit_drag.is_some() {
+        return true;
+    }
+    let doc = &app.session.doc;
+    let Some(c) = doc.canvases.iter().find(|c| c.id == panel.canvas) else { return false };
+    let (vals, _) = doc.param_values();
+    let Ok(plane) = doc.canvas_plane(&vals, c, &app.session.model.state()) else { return false };
+    if panel.picks_points() {
+        [panel.a, panel.b]
+            .into_iter()
+            .any(|point| proj.to_screen(plane.to_world(Vec2::new(point[0], point[1]))).is_some_and(|p| (p - screen).length_sq() <= 144.0))
+    } else if !panel.trace {
+        grip_at(c, &plane, proj, screen).is_some()
+    } else {
+        false
+    }
+}
+
+/// A ray this close to the canvas plane (|cos| of its angle to the normal, about 3°) meets it
+/// far from where the pointer seems to be, so a drag ignores that move rather than jump.
+const GRAZING: f64 = 0.05;
+
+/// Where the pointer's ray meets the canvas plane, in the plane's coordinates; none when the
+/// plane is seen (nearly) edge-on.
+fn plane_point(plane: &Plane, proj: &Proj, screen: Pos2) -> Option<Vec2> {
+    let (origin, direction) = proj.ray(screen);
+    let arr = |v: solidcraft_kernel::api::Vec3| [v.x, v.y, v.z];
+    let cosine = solidcraft_kernel::direction_cosine(arr(direction), arr(plane.normal()))?;
+    if cosine.abs() < GRAZING {
+        return None;
+    }
+    plane.intersect_ray(origin, direction).map(|world| plane.to_local(world))
+}
+
+/// The Edit Canvas grip under the pointer: the nearest grip within 12 px, else the move grip
+/// (0) anywhere on the image itself, so the image is grabbed where it is pressed.
+fn grip_at(c: &Canvas, plane: &Plane, proj: &Proj, screen: Pos2) -> Option<u8> {
+    edit_handles(c, plane, proj)
+        .into_iter()
+        .filter_map(|(kind, marker)| {
+            let d2 = (marker - screen).length_sq();
+            (d2 <= 144.0).then_some((d2, kind))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, kind)| kind)
+        .or_else(|| plane_point(plane, proj, screen).filter(|p| on_image(c.corners(), *p)).map(|_| 0))
+}
+
+/// A locked canvas, or one whose corners follow a sketch, refuses a new `center`.
+fn refuses_move(c: &Canvas) -> bool {
+    c.locked || c.anchor.is_some()
+}
+
+/// The cursor over the canvas while Edit Canvas is open: a move cursor over the image and its
+/// move grip, and not-allowed there when the canvas refuses to move.
+pub(crate) fn cursor(app: &SolveApp, proj: &Proj, screen: Pos2) -> Option<egui::CursorIcon> {
+    let panel = app.tree.canvas_panel.as_ref().filter(|p| app.tool.is_none() && !p.picks_points() && !p.trace)?;
+    if let Some(drag) = &panel.edit_drag {
+        return (drag.kind == 0).then_some(egui::CursorIcon::Move);
+    }
+    let doc = &app.session.doc;
+    let c = doc.canvases.iter().find(|c| c.id == panel.canvas)?;
+    let (vals, _) = doc.param_values();
+    let plane = doc.canvas_plane(&vals, c, &app.session.model.state()).ok()?;
+    match grip_at(c, &plane, proj, screen)? {
+        0 if refuses_move(c) => Some(egui::CursorIcon::NotAllowed),
+        0 => Some(egui::CursorIcon::Move),
+        _ => None,
+    }
+}
+
+/// Esc while an Edit Canvas grip is held puts the canvas back as it was before the press and
+/// leaves no undo or redo step behind. Returns whether a drag was cancelled.
+pub(crate) fn cancel_drag(app: &mut SolveApp) -> bool {
+    let Some(mut panel) = app.tree.canvas_panel.clone() else { return false };
+    let Some(drag) = panel.edit_drag.take() else { return false };
+    // The drag folds its edits into one step on top of `depth`: undoing it restores the
+    // design from before the press.
+    if app.session.undo.len() > drag.depth {
+        let redo = app.session.redo.len();
+        if app.run("edit.undo", json!({})).is_ok() && app.session.redo.len() > redo {
+            app.session.redo.pop();
+        }
+    }
+    panel.depth = app.session.undo.len();
+    app.tree.canvas_panel = Some(panel);
+    // This Esc has cancelled something: the Edit Canvas card stays open (`panel`).
+    app.esc_handled = true;
+    true
+}
+
+/// Start or continue dragging a calibration marker or direct-edit grip.
+pub(crate) fn drag(app: &mut SolveApp, proj: &Proj, screen: Option<Pos2>, pressed: bool, down: bool) -> bool {
+    if app.tool.is_some() {
+        return false;
+    }
+    let Some(mut panel) = app.tree.canvas_panel.clone() else { return false };
+    if panel.trace {
+        return false;
+    }
+    if !down {
+        let owned = panel.dragging.take().is_some() || panel.edit_drag.take().is_some();
+        if owned {
+            panel.depth = app.session.undo.len();
+        }
+        app.tree.canvas_panel = Some(panel);
+        return owned;
+    }
+    let doc = &app.session.doc;
+    let Some(c) = doc.canvases.iter().find(|c| c.id == panel.canvas).cloned() else { return false };
+    let (vals, _) = doc.param_values();
+    let Ok(plane) = doc.canvas_plane(&vals, &c, &app.session.model.state()) else { return false };
+    let Some(screen) = screen else { return panel.dragging.is_some() || panel.edit_drag.is_some() };
+
+    if panel.picks_points() {
+        if pressed && panel.dragging.is_none() {
+            panel.dragging = [panel.a, panel.b]
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, point)| {
+                    let marker = proj.to_screen(plane.to_world(Vec2::new(point[0], point[1])))?;
+                    Some(((marker - screen).length_sq(), i as u8))
+                })
+                .filter(|(d2, _)| *d2 <= 144.0)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, i)| i);
+        }
+        let Some(index) = panel.dragging else { return false };
+        let (origin, direction) = proj.ray(screen);
+        if let Some(world) = plane.intersect_ray(origin, direction) {
+            let local = plane.to_local(world);
+            if on_image(c.corners(), local) {
+                let point = [local.x, local.y];
+                if index == 0 {
+                    panel.a = point;
+                } else {
+                    panel.b = point;
+                }
+                panel.next = 1 - index;
+            }
+        }
+        app.tree.canvas_panel = Some(panel);
+        return true;
+    }
+
+    // A plane seen (nearly) edge-on ignores this move instead of jumping far away.
+    let Some(local) = plane_point(&plane, proj, screen) else { return panel.edit_drag.is_some() };
+    if pressed && panel.edit_drag.is_none() {
+        let kind = grip_at(&c, &plane, proj, screen);
+        if kind == Some(0) && refuses_move(&c) {
+            // Say why, in the words a typed Center gets from `canvas.edit`.
+            if let Err(e) = app.run("canvas.edit", json!({"canvas": c.id, "center": [c.center.x, c.center.y]})) {
+                app.set_status(e, true);
+            }
+            return true;
+        }
+        if let Some(kind) = kind {
+            if kind == 4 || kind == 5 {
+                let mut params = json!({"canvas": c.id, "flip": !c.flip});
+                if kind == 5 {
+                    params["angle"] = json!(c.angle.to_degrees() + 180.0);
+                }
+                panel.edit_drag = Some(crate::browser::CanvasEditDrag {
+                    kind,
+                    depth: app.session.undo.len(),
+                    pointer: [local.x, local.y],
+                    center: [c.center.x, c.center.y],
+                    width: c.width,
+                    height: c.height(),
+                    angle: c.angle,
+                });
+                app.tree.canvas_panel = Some(panel);
+                let _ = app.run("canvas.edit", params);
+                return true;
+            }
+            panel.edit_drag = Some(crate::browser::CanvasEditDrag {
+                kind,
+                depth: app.session.undo.len(),
+                pointer: [local.x, local.y],
+                center: [c.center.x, c.center.y],
+                width: c.width,
+                height: c.height(),
+                angle: c.angle,
+            });
+        }
+    }
+    let Some(drag) = panel.edit_drag.as_ref() else { return false };
+    let start = Vec2::new(drag.pointer[0], drag.pointer[1]);
+    let centre = Vec2::new(drag.center[0], drag.center[1]);
+    let mut params = json!({"canvas": c.id});
+    match drag.kind {
+        0 => {
+            let next = centre + (local - start);
+            params["center"] = json!([next.x, next.y]);
+        }
+        1 => {
+            let before = start.dist(centre);
+            let after = local.dist(centre);
+            if before > 1e-9 && after.is_finite() {
+                params["width"] = json!((drag.width * after / before).clamp(1e-6, 1e7));
+                if c.height.is_some() {
+                    params["height"] = json!((drag.height * after / before).clamp(1e-6, 1e7));
+                }
+            }
+        }
+        2 => {
+            let (u, v) = (start - centre, local - centre);
+            if let Ok(turn) = solidcraft_kernel::planar::joint_turn([u.x, u.y], [v.x, v.y]) {
+                let signed = if u.x * v.y < u.y * v.x { -turn } else { turn };
+                params["angle"] = json!((drag.angle + signed).to_degrees());
+            }
+        }
+        3 => {
+            let (sin, cos) = drag.angle.sin_cos();
+            let sign = if c.flip { -1.0 } else { 1.0 };
+            let along = ((local.x - centre.x) * cos + (local.y - centre.y) * sin) * sign;
+            params["opacity"] = json!((along / drag.width + 0.5).clamp(0.0, 1.0));
+        }
+        4 | 5 => return true,
+        6 => {
+            let (sin, cos) = drag.angle.sin_cos();
+            let before = ((start.x - centre.x) * cos + (start.y - centre.y) * sin).abs();
+            let after = ((local.x - centre.x) * cos + (local.y - centre.y) * sin).abs();
+            if before > 1e-9 && after.is_finite() {
+                params["width"] = json!((drag.width * after / before).clamp(1e-6, 1e7));
+            }
+        }
+        7 => {
+            let (sin, cos) = drag.angle.sin_cos();
+            let before = (-(start.x - centre.x) * sin + (start.y - centre.y) * cos).abs();
+            let after = (-(local.x - centre.x) * sin + (local.y - centre.y) * cos).abs();
+            if before > 1e-9 && after.is_finite() {
+                params["height"] = json!((drag.height * after / before).clamp(1e-6, 1e7));
+            }
+        }
+        _ => return false,
+    }
+    let depth = drag.depth;
+    app.tree.canvas_panel = Some(panel);
+    if app.run("canvas.edit", params).is_ok() && app.session.undo.len() > depth + 1 {
+        let keep = app.session.undo.get(depth).cloned();
+        app.session.undo.truncate(depth);
+        app.session.undo.extend(keep);
+    }
+    true
 }
 
 /// The most regions one trace takes: the most points `canvas.to_sketch` accepts in `at`.
@@ -1363,6 +1660,9 @@ fn step_tolerance(panel: &mut crate::browser::CanvasPanel, notches: f64) {
 
 /// A viewport click while Calibrate is open: set Point A or B on the image (#9108).
 pub(crate) fn click(app: &mut SolveApp, proj: &Proj, screen: Pos2, add: bool, allow_toggle: bool) -> bool {
+    if app.tool.is_some() {
+        return false;
+    }
     let Some(mut panel) = app.tree.canvas_panel.clone() else {
         return false;
     };
@@ -1425,13 +1725,9 @@ pub(crate) fn click(app: &mut SolveApp, proj: &Proj, screen: Pos2, add: bool, al
 /// Markers for the two calibration or straightening points on the image. Straighten also draws
 /// the line A–B; while it waits for Point B, the line follows the pointer from Point A (#11989).
 pub(crate) fn paint_marks(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
-    let Some(panel) = app.tree.canvas_panel.as_ref().filter(|p| p.picks_points() || p.trace) else {
-        return;
-    };
+    let Some(panel) = app.tree.canvas_panel.as_ref() else { return };
     let doc = &app.session.doc;
-    let Some(c) = doc.canvases.iter().find(|c| c.id == panel.canvas) else {
-        return;
-    };
+    let Some(c) = doc.canvases.iter().find(|c| c.id == panel.canvas) else { return };
     let (vals, _) = doc.param_values();
     let state = app.session.model.state();
     let anchored_plane = c.anchor.as_ref().filter(|_| panel.trace).and_then(|a| state.sketch(a.sketch).map(|sk| sk.plane));
@@ -1439,6 +1735,55 @@ pub(crate) fn paint_marks(app: &SolveApp, painter: &egui::Painter, proj: &Proj) 
         return;
     };
     let t = Tokens::get();
+    if !panel.picks_points() && !panel.trace {
+        let screens = c.corners().map(|point| proj.to_screen(plane.to_world(point)));
+        if let [Some(bl), Some(br), Some(tr), Some(tl)] = screens {
+            let outline = Stroke::new(1.5, t.sel_edge);
+            painter.line_segment([bl, br], outline);
+            painter.line_segment([br, tr], outline);
+            painter.line_segment([tr, tl], outline);
+            painter.line_segment([tl, bl], outline);
+            for point in [bl, br, tr, tl] {
+                painter.rect_filled(egui::Rect::from_center_size(point, vec2(9.0, 9.0)), 1.0, t.manipulator);
+            }
+        }
+        for (kind, point) in edit_handles(c, &plane, proj) {
+            match kind {
+                0 => {
+                    painter.circle_stroke(point, 8.0, Stroke::new(2.0, t.manipulator));
+                    painter.line_segment([point - vec2(6.0, 0.0), point + vec2(6.0, 0.0)], Stroke::new(1.5, t.manipulator));
+                    painter.line_segment([point - vec2(0.0, 6.0), point + vec2(0.0, 6.0)], Stroke::new(1.5, t.manipulator));
+                }
+                2 => {
+                    painter.circle_stroke(point, 7.0, Stroke::new(2.0, t.accent));
+                    painter.text(point + vec2(10.0, -8.0), egui::Align2::LEFT_BOTTOM, "↻", egui::FontId::proportional(t.font_body), t.accent);
+                }
+                3 => {
+                    painter.circle_filled(point, 6.0, t.accent);
+                    painter.text(
+                        point + vec2(9.0, 10.0),
+                        egui::Align2::LEFT_TOP,
+                        format!("{:.0}%", c.opacity * 100.0),
+                        egui::FontId::proportional(t.font_body),
+                        t.text,
+                    );
+                }
+                4 | 5 => {
+                    painter.circle_filled(point, 9.0, t.manipulator);
+                    painter.circle_stroke(point, 9.0, Stroke::new(1.5, t.text));
+                    painter.text(
+                        point,
+                        egui::Align2::CENTER_CENTER,
+                        if kind == 4 { "↔" } else { "↕" },
+                        egui::FontId::proportional(t.font_body),
+                        t.text,
+                    );
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
     if panel.straighten {
         let a = proj.to_screen(plane.to_world(Vec2::new(panel.a[0], panel.a[1])));
         let b = if panel.next == 1 {
@@ -1449,6 +1794,21 @@ pub(crate) fn paint_marks(app: &SolveApp, painter: &egui::Painter, proj: &Proj) 
         };
         if let (Some(a), Some(b)) = (a, b) {
             painter.line_segment([a, b], Stroke::new(1.5, t.accent));
+        }
+    } else if !panel.trace {
+        let screens = [panel.a, panel.b].map(|point| proj.to_screen(plane.to_world(Vec2::new(point[0], point[1]))));
+        if let [Some(a), Some(b)] = screens {
+            painter.line_segment([a, b], Stroke::new(1.5, t.sel_edge));
+            let measured = Vec2::new(panel.a[0], panel.a[1]).dist(Vec2::new(panel.b[0], panel.b[1]));
+            if measured.is_finite() && measured > 1e-9 {
+                painter.text(
+                    a + (b - a) * 0.5 + vec2(0.0, -10.0),
+                    egui::Align2::CENTER_BOTTOM,
+                    crate::canvas::format_len(doc, measured),
+                    egui::FontId::proportional(t.font_body),
+                    t.text,
+                );
+            }
         }
     }
     if panel.trace {
@@ -1476,8 +1836,7 @@ pub(crate) fn paint_marks(app: &SolveApp, painter: &egui::Painter, proj: &Proj) 
             continue;
         };
         let active = panel.next as usize == i;
-        let stroke = Stroke::new(if active { 2.0 } else { 1.5 }, if active { t.accent } else { t.sel_edge });
-        painter.circle_stroke(screen, 7.0, stroke);
+        painter.circle_stroke(screen, 7.0, Stroke::new(if active { 2.0 } else { 1.5 }, if active { t.accent } else { t.sel_edge }));
         painter.circle_filled(screen, 2.5, if active { t.accent } else { t.sel_vertex });
         let label = if i == 0 { "A" } else { "B" };
         painter.text(
@@ -2211,6 +2570,219 @@ mod tests {
             assert!(!super::click(&mut h.app, &proj, sm, false, false));
             assert_eq!(h.app.tree.canvas_panel.as_ref().unwrap().a, before);
         }
+    }
+
+    /// Direct viewport manipulation: gizmo handles, corner-scaling, drag, and flip buttons.
+    #[test]
+    fn edit_canvas_viewport_gizmo_scale_and_flip_handles() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let id = canvas(&mut h);
+
+        // Open Edit Canvas
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, id, false));
+        h.frames(6);
+
+        let rect = h.app.viewport.rect.expect("viewport");
+        let proj = crate::viewport::projection(&h.app, rect);
+        let c = h.app.session.doc.canvases[0].clone();
+        let (vals, _) = h.app.session.doc.param_values();
+        let plane = h.app.session.doc.canvas_plane(&vals, &c, &h.app.session.model.state()).unwrap();
+
+        // 1. Verify all edit handles exist (center cross, 4 corners, rotation, opacity, 2 flip buttons, 2 horizontal stretch, 1 vertical stretch)
+        let handles = super::edit_handles(&c, &plane, &proj);
+        assert_eq!(handles.len(), 12, "expected 12 edit handles: center, 4 corners, rotate, opacity, flip_h, flip_v, stretch_x x2, stretch_y");
+
+        // Verify kinds: 0 (center), 1 (corners x 4), 2 (rotate), 3 (opacity), 4 (flip_h), 5 (flip_v), 6 (stretch_x x 2), 7 (stretch_y)
+        let kinds: Vec<u8> = handles.iter().map(|(k, _)| *k).collect();
+        assert_eq!(kinds, vec![0, 1, 1, 1, 1, 2, 3, 4, 5, 6, 6, 7]);
+
+        // Pointer ownership over handles
+        let center_screen = handles[0].1;
+        assert!(super::owns_pointer(&h.app, &proj, center_screen), "pointer over center handle must own pointer");
+
+        // 2. Click Flip Horizontal button (kind 4)
+        let flip_h_screen = handles.iter().find(|(k, _)| *k == 4).unwrap().1;
+        assert!(!h.app.session.doc.canvases[0].flip);
+        assert!(super::drag(&mut h.app, &proj, Some(flip_h_screen), true, true));
+        assert!(super::drag(&mut h.app, &proj, Some(flip_h_screen), false, false));
+        assert!(h.app.session.doc.canvases[0].flip, "horizontal flip handle must toggle flip to true");
+
+        // Recompute handles after flip and click again to flip back
+        let c = h.app.session.doc.canvases[0].clone();
+        let handles = super::edit_handles(&c, &plane, &proj);
+        let flip_h_screen = handles.iter().find(|(k, _)| *k == 4).unwrap().1;
+        assert!(super::drag(&mut h.app, &proj, Some(flip_h_screen), true, true));
+        assert!(super::drag(&mut h.app, &proj, Some(flip_h_screen), false, false));
+        assert!(!h.app.session.doc.canvases[0].flip, "second horizontal flip click must toggle flip back to false");
+
+        // 3. Click Flip Vertical button (kind 5): toggles flip and adds 180 degrees
+        let c = h.app.session.doc.canvases[0].clone();
+        let handles = super::edit_handles(&c, &plane, &proj);
+        let flip_v_screen = handles.iter().find(|(k, _)| *k == 5).unwrap().1;
+        let orig_angle = h.app.session.doc.canvases[0].angle;
+        assert!(super::drag(&mut h.app, &proj, Some(flip_v_screen), true, true));
+        let flipped_c = &h.app.session.doc.canvases[0];
+        assert!(flipped_c.flip, "vertical flip must toggle flip");
+        let angle_diff = (flipped_c.angle - (orig_angle + std::f64::consts::PI)).abs();
+        assert!(angle_diff < 1e-6 || (angle_diff - 2.0 * std::f64::consts::PI).abs() < 1e-6, "vertical flip must add 180 degrees");
+
+        // Verify flip ownership is retained through pointer release
+        assert!(super::owns_pointer(&h.app, &proj, flip_v_screen), "pointer owned while flip drag active");
+        assert!(super::drag(&mut h.app, &proj, Some(flip_v_screen), false, false), "release must be owned");
+        assert!(h.app.tree.canvas_panel.as_ref().unwrap().edit_drag.is_none(), "drag cleared on release");
+    }
+
+    fn button(at: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+    }
+
+    fn escape() -> Vec<egui::Event> {
+        [true, false]
+            .map(|pressed| egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE })
+            .to_vec()
+    }
+
+    /// A canvas on an angled face: a 45° chamfer across the top front edge of a block.
+    fn angled_canvas(h: &mut crate::scenario::Harness) -> u64 {
+        h.app.run("solid.box", json!({"length": 100, "width": 100, "height": 40, "corner": [0, 0, 0]})).unwrap();
+        h.app.run("solid.chamfer", json!({"edges": [[50, 0, 40]], "distance": 30})).unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(400u32.to_be_bytes());
+        png.extend(200u32.to_be_bytes());
+        png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let data = crate::scenario::image_file(&png);
+        h.app.run("canvas.insert", json!({"path": data, "plane": {"face": [50, 15, 25]}, "width": 30})).unwrap()["canvas"].as_u64().unwrap()
+    }
+
+    /// Opens Edit Canvas on `id` and returns the view, the canvas plane and a press point on the
+    /// image away from every grip, with the point a drag from it ends at.
+    fn open_edit(h: &mut crate::scenario::Harness, id: u64) -> (crate::viewport::Proj, solidcraft_kernel::api::Plane, egui::Pos2, egui::Pos2) {
+        h.app.home.open = false;
+        // Look at the canvas from close by, so its image is large on screen.
+        let c = h.app.session.doc.canvases.iter().find(|c| c.id == id).unwrap().clone();
+        let (vals, _) = h.app.session.doc.param_values();
+        let plane = h.app.session.doc.canvas_plane(&vals, &c, &h.app.session.model.state()).unwrap();
+        h.app.cam.target = plane.to_world(c.center);
+        h.app.cam.distance = c.width * 1.5;
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, id, false));
+        h.frames(6);
+        let rect = h.app.viewport.rect.expect("viewport");
+        let proj = crate::viewport::projection(&h.app, rect);
+        let c = h.app.session.doc.canvases.iter().find(|c| c.id == id).unwrap().clone();
+        let (vals, _) = h.app.session.doc.param_values();
+        let plane = h.app.session.doc.canvas_plane(&vals, &c, &h.app.session.model.state()).unwrap();
+        // The point of the image farthest from every grip.
+        let grips = super::edit_handles(&c, &plane, &proj);
+        let clear = |p: egui::Pos2| grips.iter().map(|(_, g)| (*g - p).length()).fold(f32::INFINITY, f32::min);
+        let a = (1..10)
+            .flat_map(|i| (1..10).map(move |j| (f64::from(i) / 10.0 - 0.5, f64::from(j) / 10.0 - 0.5)))
+            .filter_map(|(u, v)| proj.to_screen(plane.to_world(c.center + super::Vec2::new(c.width * u, c.height() * v))))
+            .max_by(|p, q| clear(*p).total_cmp(&clear(*q)))
+            .unwrap();
+        assert!(clear(a) > 20.0, "the image is big enough on screen to press away from its grips: {} px", clear(a));
+        assert_eq!(super::grip_at(&c, &plane, &proj, a), Some(0), "the press point is on the image, not on another grip");
+        (proj, plane, a, a + egui::vec2(40.0, -25.0))
+    }
+
+    fn center(h: &crate::scenario::Harness, id: u64) -> super::Vec2 {
+        h.app.session.doc.canvases.iter().find(|c| c.id == id).unwrap().center
+    }
+
+    /// Press on the image (not the centre grip), move, release: the canvas moves by the
+    /// pointer's travel on its own plane, so the grabbed point stays under the pointer, and the
+    /// whole drag is one undo step. On the XY plane and on an angled face.
+    #[test]
+    fn dragging_the_image_moves_the_canvas_along_its_plane_in_one_undo_step() {
+        for angled in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            let id = if angled { angled_canvas(&mut h) } else { canvas(&mut h) };
+            let (proj, plane, a, b) = open_edit(&mut h, id);
+            let before = center(&h, id);
+            let depth = h.app.session.undo.len();
+            assert!(super::owns_pointer(&h.app, &proj, a), "the image owns the press, not orbit or selection");
+            assert_eq!(super::cursor(&h.app, &proj, a), Some(egui::CursorIcon::Move));
+
+            h.frame_with(vec![egui::Event::PointerMoved(a)]);
+            h.frame_with(vec![button(a, true)]);
+            h.frame_with(vec![egui::Event::PointerMoved(a.lerp(b, 0.5))]);
+            h.frame_with(vec![egui::Event::PointerMoved(b)]);
+            h.frame_with(vec![button(b, false)]);
+            h.frames(2);
+
+            let travel = super::plane_point(&plane, &proj, b).unwrap() - super::plane_point(&plane, &proj, a).unwrap();
+            let after = center(&h, id);
+            assert!((after - (before + travel)).length() < 1e-6, "angled {angled}: {after:?} != {before:?} + {travel:?}");
+            assert!(travel.length() > 1.0, "the drag went somewhere");
+            assert_eq!(h.app.session.undo.len(), depth + 1, "angled {angled}: one undo step for the whole drag");
+            assert!(h.app.tree.canvas_panel.as_ref().is_some_and(|p| p.edit_drag.is_none()), "released, card still open");
+
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert!((center(&h, id) - before).length() < 1e-9, "angled {angled}: one undo restores the centre");
+        }
+    }
+
+    /// Esc while the image is held puts it back, leaves no undo or redo step, keeps the card open.
+    #[test]
+    fn escape_during_a_canvas_drag_puts_it_back() {
+        let mut h = crate::scenario::Harness::new();
+        let id = canvas(&mut h);
+        let (_, _, a, b) = open_edit(&mut h, id);
+        let before = center(&h, id);
+        let (undo, redo) = (h.app.session.undo.len(), h.app.session.redo.len());
+
+        h.frame_with(vec![egui::Event::PointerMoved(a)]);
+        h.frame_with(vec![button(a, true)]);
+        h.frame_with(vec![egui::Event::PointerMoved(b)]);
+        assert!((center(&h, id) - before).length() > 1.0, "the canvas follows the pointer while held");
+        h.frame_with(escape());
+        assert!((center(&h, id) - before).length() < 1e-9, "Esc restores the centre");
+        h.frame_with(vec![egui::Event::PointerMoved(a)]);
+        h.frame_with(vec![button(a, false)]);
+        h.frames(2);
+
+        assert!((center(&h, id) - before).length() < 1e-9, "moving and releasing after Esc changes nothing");
+        assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), (undo, redo), "no undo or redo step left behind");
+        assert!(h.app.tree.canvas_panel.is_some(), "Esc cancels the drag, not the Edit Canvas card");
+    }
+
+    /// A locked canvas does not move: a not-allowed cursor, and a press says why.
+    #[test]
+    fn a_locked_canvas_refuses_the_drag() {
+        let mut h = crate::scenario::Harness::new();
+        let id = canvas(&mut h);
+        h.app.run("canvas.edit", json!({"canvas": id, "locked": true})).unwrap();
+        let (proj, _, a, b) = open_edit(&mut h, id);
+        let before = center(&h, id);
+        let depth = h.app.session.undo.len();
+        assert_eq!(super::cursor(&h.app, &proj, a), Some(egui::CursorIcon::NotAllowed));
+
+        h.frame_with(vec![egui::Event::PointerMoved(a)]);
+        h.frame_with(vec![button(a, true)]);
+        h.frame_with(vec![egui::Event::PointerMoved(b)]);
+        h.frame_with(vec![button(b, false)]);
+        h.frames(2);
+
+        assert!((center(&h, id) - before).length() < 1e-9, "a locked canvas stays put");
+        assert_eq!(h.app.session.undo.len(), depth);
+        assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "the press reports the refusal");
+    }
+
+    /// A plane seen edge-on gives no point under the pointer, so a drag ignores that move
+    /// instead of jumping; a plane a little off edge-on still does.
+    #[test]
+    fn an_edge_on_canvas_plane_ignores_the_pointer() {
+        use solidcraft_kernel::api::Plane;
+        let mut h = crate::scenario::Harness::new();
+        let id = canvas(&mut h);
+        let (proj, _, a, _) = open_edit(&mut h, id);
+        let (origin, direction) = proj.ray(a);
+        let side = direction.cross(solidcraft_kernel::api::Vec3::Z);
+        let side = if side.length() > 1e-6 { side } else { direction.cross(solidcraft_kernel::api::Vec3::X) };
+        let edge_on = Plane::from_normal(origin + direction * 100.0, side).unwrap();
+        assert!(super::plane_point(&edge_on, &proj, a).is_none());
+        let tilted = Plane::from_normal(origin + direction * 100.0, side.normalized().unwrap() + direction.normalized().unwrap() * 0.2).unwrap();
+        assert!(super::plane_point(&tilted, &proj, a).is_some());
     }
 
     /// Complete a captured selection job deterministically, without waiting for worker timing.
