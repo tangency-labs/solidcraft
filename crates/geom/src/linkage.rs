@@ -32,8 +32,8 @@
 //!
 //! Input is hostile: orders are capped at [`MAX_CONTINUITY`], and every evaluation is checked.
 
-pub use solidcore_nurbs::form_fill::linkage::{Jet, MAX_CONTINUITY, Target};
 use cad_values::Vec3;
+pub use solidcore_nurbs::form_fill::linkage::{Jet, MAX_CONTINUITY, Target};
 use solidcraft_kernel_api::eval::SurfaceEval;
 
 /// Read the exact source partials; solidcore-nurbs constructs the directed height jet.

@@ -41,7 +41,7 @@ version = "0.1.0"
 dependencies = [
  "cad-values",
  "serde",
- "solidcore-nurbs",
+ "solidcore-numerics",
 ]
 
 [[package]]

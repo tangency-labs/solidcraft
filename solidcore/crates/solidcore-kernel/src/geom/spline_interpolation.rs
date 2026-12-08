@@ -36,7 +36,8 @@ pub fn closed_curve<const N: usize>(
 /// Cubic interpolation of a complete square grid with the same knots on both
 /// axes. Samples are V-fast; the returned controls are U-fast.
 pub fn cubic_tensor(samples: &[Vec3], parameters: &[f64]) -> Result<Interpolated<3>> {
-    solidcore_nurbs::interpolation::cubic_tensor(samples, parameters, |s| s.to_array()).map_err(invalid)
+    solidcore_nurbs::interpolation::cubic_tensor(samples, parameters, |s| s.to_array())
+        .map_err(invalid)
 }
 
 #[cfg(test)]

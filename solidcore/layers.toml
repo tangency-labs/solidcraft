@@ -16,7 +16,7 @@
 "solidcore-numerics" = 0
 "cad-mesh" = 1
 "cad-geom" = 2
-"solidcore-nurbs" = 1
+"solidcore-nurbs" = 4
 "cad-refusals" = 0
 "solidcore-failure" = 0
 "solidcore-kernel" = 8
