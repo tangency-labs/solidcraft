@@ -2711,9 +2711,17 @@ mod tests {
             solve(&mut k, &mut brep),
             Err(SolidError::Cancelled { .. })
         ));
-        assert!(!has_cache(&brep));
         k.clear_cancel_token();
+        // The interrupted build published nothing: the kept cache is still without tree.
+        assert!(has_cache(&brep));
+        let unbuilt = face_surface_cache(&k, &mut brep, face).unwrap();
+        assert!(unbuilt.cache.base().tree().is_none());
+        unbuilt.release();
         assert!(solve(&mut k, &mut brep).unwrap().have_t_surface_cache);
+        // The next solve's build became the kept tree.
+        let kept = face_surface_cache(&k, &mut brep, face).unwrap();
+        assert!(kept.cache.base().have_t_surface_cache);
+        kept.release();
     }
 
     #[test]
