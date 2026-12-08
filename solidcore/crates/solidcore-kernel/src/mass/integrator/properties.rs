@@ -3719,6 +3719,56 @@ mod tests {
             assert_eq!(y[0], (b - a) * c, "{c}");
         }
     }
+    /// The closure polygons' volume group against closed forms. A planar polygon at height
+    /// `h` (normal +z) has `∫ z n_z dA = h A`, `∫ x z n_z dA = h A x̄` and `∫ x² z n_z dA =
+    /// h ∫ x² dA`; the fan of ruled triangles integrates these degree-2 integrands exactly
+    /// (3-point Gauss rules, exact to degree 5), so each agrees to rounding: a few dozen
+    /// operations of relative error `EPSILON` each. A changed rule weight or node moves them
+    /// by its own size.
+    #[test]
+    fn polygon_closure_meets_the_closed_forms() {
+        let tol = 64.0 * f64::EPSILON;
+        // (points, area, x̄, ȳ, ∫x² dA, ∫xy dA)
+        let square = [
+            Vec3::new(0.0, 0.0, 2.0),
+            Vec3::new(1.0, 0.0, 2.0),
+            Vec3::new(1.0, 1.0, 2.0),
+            Vec3::new(0.0, 1.0, 2.0),
+        ];
+        let triangle = [
+            Vec3::new(0.0, 0.0, 2.0),
+            Vec3::new(2.0, 0.0, 2.0),
+            Vec3::new(0.0, 3.0, 2.0),
+        ];
+        // the triangle x/2 + y/3 <= 1: ∫x² dA = ∫0..2 3 x² (1 - x/2) dx = 2 and
+        // ∫xy dA = ∫0..2 x (9/2) (1 - x/2)² dx = 2² 3² / 24 = 1.5
+        for (points, area, cx, cy, xx, xy) in [
+            (&square[..], 1.0, 0.5, 0.5, 1.0 / 3.0, 0.25),
+            (&triangle[..], 3.0, 2.0 / 3.0, 1.0, 2.0, 1.5),
+        ] {
+            let mut out = [0.0; 13];
+            polygon_closure(points, &mut out);
+            let h = 2.0;
+            // the closure's orientation is the caller's; read it from the volume term
+            let sign = out[0].signum();
+            let want = [
+                (0, h * area),
+                (1, h * area * cx),
+                (2, h * area * cy),
+                (3, h * h * area / 2.0),
+                (4, h * xx),
+                (9, h * xy),
+            ];
+            for (i, w) in want {
+                let got = sign * out[i];
+                assert!(
+                    (got - w).abs() <= tol * w.abs(),
+                    "term {i}: {got} against the closed form {w} ({points:?})"
+                );
+            }
+        }
+    }
+
     /// The fixed rule takes only what its degree argument covers
     /// (tangency-labs/solidcore#3325): a plane's trims proved inside its analytic domain
     /// over a base inside it, or any trims with its out-of-bounds evaluation on; not trims
