@@ -275,15 +275,17 @@ pub(super) fn classify_crv_loc_by_index<O: ClassObject>(
 }
 
 /// `SmCurveClassification::AreCoincidentMaybe(other, index, endOfCoincidentMaybe)`
-/// (`bReportProb` at its default `TRUE`).
+/// (`bReportProb` at its default `TRUE`), with the seam runs already proved over the same
+/// geometry (`proofs`, not upstream, #27212: [`super::p7::SeamProofs`]).
 pub(super) fn are_coincident_maybe<O: ClassObject>(
     k: &Kernel,
     geometry: &impl ClassGeometry<O>,
     cc: &CurveClassification<O>,
     other: &CurveClassification<O>,
     index: usize,
+    proofs: Option<&mut super::p7::SeamProofs<O>>,
 ) -> Result<(Coincident, IntervalPosition)> {
-    let (coin, position) = cc.are_coincident_maybe(k, geometry, other, index, true)?;
+    let (coin, position) = cc.are_coincident_maybe_with(k, geometry, other, index, true, proofs)?;
     let coin = match coin {
         CoincidentMaybe::No => Coincident::No,
         CoincidentMaybe::Fixable => Coincident::Yes,
@@ -1839,6 +1841,10 @@ impl<O: ClassObject> CurveClassification<O> {
         let src_zone_tol_3d = self.src_zone_tol_3d();
         let xsect_tol_3d = xsect_tol_3d_from_zones(k, src_zone_tol_3d, src_zone_tol_3d);
 
+        // Not upstream (#27212): the seam runs proved so far, in this pass and the earlier
+        // ones (`geometry` is read only, so each handle names one curve throughout)
+        let mut proofs = super::p7::SeamProofs::default();
+
         // iterate until all intervals fail the AreCoincidentMaybe() test
         let mut done = false;
         while !done {
@@ -1846,7 +1852,8 @@ impl<O: ClassObject> CurveClassification<O> {
             // for every interval
             for ii in 0..self.size() {
                 // if interval passes AreCoincidentMaybe() test
-                let (mut coin, mut end_of_cm) = are_coincident_maybe(k, geometry, self, other, ii)?;
+                let (mut coin, mut end_of_cm) =
+                    are_coincident_maybe(k, geometry, self, other, ii, Some(&mut proofs))?;
                 if coin == Coincident::Unsure {
                     // This signals an unrecoverable error: unsure only for an end classified
                     // to an edge whose object is not an edge, the classification's object
@@ -3993,6 +4000,196 @@ fn drop_onto_edge<O: ClassObject>(
         .then_some((dropped.distance, dropped.parameter)))
 }
 
+/// The part of the classified interval within which a curve must leave the band of an edge
+/// for its contact with the edge to be a tangent touch ([`snap_tangent_touch_to_end`]):
+/// upstream's `size_ratio` bound for a run it takes for a tangent touch (`sm_InsertSolutions`).
+const TOUCH_SIZE_RATIO: f64 = 0.05;
+
+/// The least distance from the edge, as a part of its angle to the edge times its way to the
+/// curve's end, of a point solution [`snap_tangent_touch_to_end`] takes for a point of a
+/// tangent touch: a quarter of a parabola's (one half), where a crossing's is zero.
+const TOUCH_GAP_RATIO: f64 = 0.125;
+
+/// Not upstream (#26813): moves the point solution `sol`, where the classification's curve
+/// touches `edge` tangentially, to an end of the classified interval, when the touch
+/// reaches that end.
+///
+/// Where two curves cross, the distance between them grows in proportion to the distance
+/// from the crossing, so a root of it is the crossing to rounding. Where they are tangent
+/// it grows with the square: over a stretch of `sqrt(8 tol / k)` (`k` the difference of
+/// their curvatures) the curve lies within `tol` of the edge, and within the accuracy of
+/// the two curves themselves over a good part of it, so the intersector's point is some
+/// point of that stretch and no more (the cut in #26813: 2.4e-9 from the edge and 2.6e-4
+/// from the curve's end, where an intersection curve arrives at a face's outline tangent
+/// to it). When the curve also ends in that stretch, on the edge, the classification gets
+/// two points on the edge for one touch, the intersector's and the curve's end, and the
+/// piece between them, which lies within the band whatever it is, is taken for a run along
+/// the edge ([`CurveClassification::classify_edge_interval`]): the edge is then split at
+/// two points of one touch, and the pieces of faces between them have no area.
+///
+/// The touch reaches an end of the interval when the piece of the curve from the solution
+/// to that end is proved within `tol` of the edge as a whole
+/// ([`piece_within_band`]: on enclosures, never on samples).
+/// It is a touch, and not the start of a run along the edge that happens to stop there,
+/// when the curve is as close to the edge before the solution as after it: the piece of the
+/// same parameter length on the other side of the solution is proved within `tol` of the
+/// edge too. A run starts where the curve comes into the band, so the piece before a point
+/// of it is outside the band once it is as long as the run; a touch has the band on both
+/// sides of the solution. Two curves of nearly one curvature (two arcs whose axes lie
+/// 8.4e-5 apart) stay within the band of each other over a long stretch, any piece of
+/// which is a run between two points on it: the stretch is a touch only when the curve
+/// is out of the band a twentieth of the classified interval before the solution
+/// ([`TOUCH_SIZE_RATIO`], the size below which upstream takes a run for a tangent touch),
+/// by its distance from the edge there. Two curves that cross at a small angle (two such
+/// arcs, at 1e-6 rad) meet at the solution itself: it is on the edge, where a point of a
+/// touch is off it by half its angle to the edge times its way to the touch (a
+/// parabola's), so a solution nearer the edge than [`TOUCH_GAP_RATIO`] of that product
+/// stays (the crossing: 5e-4 of it; the touches of #26813: 0.26 and 0.30). And an end at
+/// a vertex of the edge is that vertex's, by the vertex's own classification: only an end
+/// inside the edge, farther than `tol` and the vertex's own tolerance together from each
+/// of its vertices, takes the solution. The
+/// solution moves
+/// only when all of this holds: the tangents at it are within upstream's tangency angle
+/// (five times the angle tolerance, as its `ignore_tangency` test below), it is farther
+/// than `tol` along the curve from that end (within it, it is that end already) and at
+/// least as far from the interval's other end, and both pieces are proved. The solution
+/// then takes the end's parameter, the edge's parameter of the end's drop onto it, and
+/// that drop's distance. A failed drop or evaluation, or a piece with no enclosure, leaves
+/// it as it is.
+///
+/// # Errors
+///
+/// Those of the edge's lookup; [`SolidError::Unported`] and a cancellation from the
+/// evaluations.
+pub(super) fn snap_tangent_touch_to_end<O: ClassObject>(
+    k: &Kernel,
+    geometry: &impl ClassGeometry<O>,
+    classification: &CurveClassification<O>,
+    sol: &mut crate::geom::solution_array::Solution<O>,
+    edge: O,
+    tol: f64,
+) -> Result<()> {
+    let Some(edge_curve) = edge_curve(geometry, edge)? else {
+        return Ok(());
+    };
+    let source = classification.curve_geometry(geometry)?;
+    if source.dim() != 3 {
+        return Ok(());
+    }
+    let ivl = classification.interval();
+    let (eb, e) = edge_of(geometry, edge, "SmEdge::GetStartVertex")?;
+    let (t0, s0) = (sol.start.param(0)?, sol.start.param(1)?);
+    // tangent there, by upstream's measure of a tangency
+    let (Some(a), Some(b)) = (
+        crate::error::ignored(source.evaluate(k, t0, 1, true, true))?,
+        crate::error::ignored(edge_curve.evaluate(k, s0, 1, true, true))?,
+    ) else {
+        return Ok(());
+    };
+    let (Some(&ta), Some(&tb)) = (a.get(1), b.get(1)) else {
+        return Ok(());
+    };
+    let Ok(mut angle) = tb.angle_between(ta) else {
+        return Ok(());
+    };
+    if angle > core::f64::consts::FRAC_PI_2 {
+        angle = core::f64::consts::PI - angle;
+    }
+    // written so that a NaN angle refuses
+    let tangent = angle < 5.0 * crate::geom::tol::ANG_TOL_RAD;
+    if !tangent {
+        return Ok(());
+    }
+    let step = crate::geom::tol::map_to_1d_on_curve(k, tol, t0, source)?;
+    // the drop of the curve's point at `t` onto the edge: its distance and edge parameter
+    let drop = |t: f64| -> Result<Option<(f64, f64)>> {
+        let Some(p) = crate::error::ignored(source.evaluate_point(k, t))? else {
+            return Ok(None);
+        };
+        Ok(
+            crate::error::ignored(drop_onto_edge(k, geometry, (edge, edge_curve), p, tol))?
+                .flatten(),
+        )
+    };
+    // the piece between `from` and `to` (either order) proved within the band of the edge
+    let within = |from: f64, to: f64| -> Result<Option<(f64, f64)>> {
+        let (Some((_, s_from)), Some((d_to, s_to))) = (drop(from)?, drop(to)?) else {
+            return Ok(None);
+        };
+        let (lo, hi, params) = if from < to {
+            (from, to, [s_from, s_to])
+        } else {
+            (to, from, [s_to, s_from])
+        };
+        let piece = Extent1d::from_min_max(lo, hi);
+        let proved = crate::error::ignored(piece_within_band(
+            k, source, &piece, edge_curve, params, tol,
+        ))?
+        .unwrap_or(false);
+        Ok(proved.then_some((d_to, s_to)))
+    };
+    for end in [ivl.max(), ivl.min()] {
+        let reach = end - t0;
+        let other = t0 - reach;
+        // written so that a NaN refuses
+        if !(reach.abs() > step && ivl.min() <= other && other <= ivl.max()) {
+            continue;
+        }
+        let Some((d, s)) = within(t0, end)? else {
+            continue;
+        };
+        // that end is inside the edge, clear of its vertices: at a vertex the curve's end
+        // is the vertex's, by the vertex's own classification (written so that a NaN refuses)
+        let Some(p_end) = crate::error::ignored(source.evaluate_point(k, end))? else {
+            continue;
+        };
+        let mut clear = true;
+        for v in [
+            topo_edge::start_vertex(eb, e)?,
+            topo_edge::end_vertex(eb, e)?,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            // (a tolerant vertex reaches as far as its own tolerance beyond `tol`)
+            let reach = tol + topo_vertex::tolerance(eb, v)?;
+            clear = clear && topo_vertex::point(eb, v)?.distance(p_end) > reach;
+        }
+        let on_edge = d < tol;
+        if !(clear && on_edge) || within(t0, other)?.is_none() {
+            continue;
+        }
+        // a touch, not a crossing at a small angle: a parabola's point `way` from its
+        // touch is `angle * way / 2` off the tangent there, a crossing is on the edge
+        let Some((d0, _)) = drop(t0)? else {
+            continue;
+        };
+        let way = reach.abs() / step * tol;
+        let off_edge = d0 > TOUCH_GAP_RATIO * angle * way;
+        if !off_edge {
+            continue;
+        }
+        // a touch, by upstream's measure of one: out of the band within a twentieth of
+        // the classified interval (written so that a NaN refuses)
+        let far = t0 - TOUCH_SIZE_RATIO * ivl.length() * reach.signum();
+        if !(ivl.min() <= far && far <= ivl.max()) {
+            continue;
+        }
+        let Some((d_far, _)) = drop(far)? else {
+            continue;
+        };
+        let leaves = d_far > tol;
+        if !leaves {
+            continue;
+        }
+        *sol.start.param_mut(0)? = end;
+        *sol.start.param_mut(1)? = s;
+        sol.start.solution_value = d;
+        break;
+    }
+    Ok(())
+}
+
 /// Not upstream (WR-305): whether `curve` over `interval` runs along edge handle `edge`, whose
 /// curve is `edge_crv`, within `tol`: the piece's two ends are farther than `tol` apart (or the
 /// edge is closed and the piece goes all the way round it), and the piece of the edge's curve
@@ -4727,6 +4924,218 @@ mod tests {
         );
         let edge = geo.handle(EntityRef::Edge(edge));
         (k, geo, cc, edge)
+    }
+
+    /// The curve `(x1 - len (1 - t), curv (len (1 - t))^2 / 2, 1)` over `[0, 1]`: a parabola
+    /// tangent to the box's top edge along x at its end `(x1, 0, 1)`.
+    fn parabola_onto_top_edge(x1: f64, len: f64, curv: f64) -> Curve {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        let pw = vec![
+            CPoint::new(x1 - len, 0.5 * curv * len * len, 1.0, NOW),
+            CPoint::new(x1 - 0.5 * len, 0.0, 1.0, NOW),
+            CPoint::new(x1, 0.0, 1.0, NOW),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(pw, 2, knots).expect("curve"),
+            3,
+            false,
+        ))
+    }
+
+    /// A point solution of the classification's curve at `t` against `edge`, as the
+    /// intersector gives it: the curve's parameter, the edge's parameter of its drop, and
+    /// the distance between the two.
+    fn touch_at(
+        k: &Kernel,
+        geo: &BoxGeo,
+        edge: H,
+        t: f64,
+    ) -> crate::geom::solution_array::Solution<H> {
+        let curve = geo
+            .curve(H(geo.entities.len(), ClassObjectKind::Curve))
+            .expect("curve");
+        let crv = edge_curve(geo, edge).expect("edge").expect("curve");
+        let p = curve.evaluate_point(k, t).expect("point");
+        let (d, s) = drop_onto_edge(k, geo, (edge, crv), p, 1e-5)
+            .expect("drop")
+            .expect("dropped");
+        let mut sol = crate::geom::solution_array::Solution::new();
+        sol.solution_type = crate::geom::solution_array::SolutionType::SingleValue;
+        *sol.start.param_mut(0).expect("param") = t;
+        *sol.start.param_mut(1).expect("param") = s;
+        sol.start.solution_value = d;
+        sol
+    }
+
+    /// #26813: a curve arrives at an edge tangent to it and ends on it; the intersector's
+    /// point is 2.6e-4 before the end, 8.5e-9 off the edge. The touch reaches the curve's
+    /// end (the curve is within the band, 1e-5, for 8.9e-3 either side of it), so the
+    /// solution is the end's: one point on the edge, not two with a piece between them.
+    #[test]
+    fn a_tangent_touch_that_reaches_the_curve_s_end_is_placed_at_that_end() {
+        let (len, curv) = (0.2, 0.25);
+        let (k, geo, mut cc, edge) = along_top_edge_by(parabola_onto_top_edge(0.5, len, curv));
+        cc.set_interval(&Extent1d::from_min_max(0.0, 1.0))
+            .expect("interval");
+        let t = 1.0 - 2.6e-4 / len;
+        let mut sol = touch_at(&k, &geo, edge, t);
+        assert!((sol.start.solution_value - 8.45e-9).abs() < 1e-12);
+        snap_tangent_touch_to_end(&k, &geo, &cc, &mut sol, edge, 1e-5).expect("snap");
+        assert_eq!(sol.start.param(0).expect("param"), 1.0);
+        let on_edge = edge_curve(&geo, edge)
+            .expect("edge")
+            .expect("curve")
+            .evaluate_point(&k, sol.start.param(1).expect("param"))
+            .expect("point");
+        assert!(
+            on_edge.distance(Point3::new(0.5, 0.0, 1.0)) < 1e-12,
+            "{on_edge:?}"
+        );
+        assert!(sol.start.solution_value < 1e-12);
+    }
+
+    /// The same curve touched within the tolerance of its end is that end already, and one
+    /// touched 0.05 before it (3.1e-4 off the edge there, outside the band) does not reach
+    /// it: neither moves.
+    #[test]
+    fn a_tangent_touch_at_the_end_or_out_of_its_reach_stays_where_it_is() {
+        let (len, curv) = (0.2, 0.25);
+        let (k, geo, mut cc, edge) = along_top_edge_by(parabola_onto_top_edge(0.5, len, curv));
+        cc.set_interval(&Extent1d::from_min_max(0.0, 1.0))
+            .expect("interval");
+        for before_end in [5e-6, 0.05] {
+            let t = 1.0 - before_end / len;
+            let mut sol = touch_at(&k, &geo, edge, t);
+            let was = sol;
+            snap_tangent_touch_to_end(&k, &geo, &cc, &mut sol, edge, 1e-5).expect("snap");
+            assert_eq!(sol.start.param(0).expect("param"), t, "{before_end}");
+            assert_eq!(
+                sol.start.param(1).expect("param"),
+                was.start.param(1).expect("param")
+            );
+            assert_eq!(sol.start.solution_value, was.start.solution_value);
+        }
+    }
+
+    /// A line that crosses the edge at 1e-6 rad, 2.6e-4 before its end (2.6e-10 past the
+    /// edge there): the piece to the end and the one before the crossing are within the
+    /// band, and the line is out of it a twentieth of its length away, but the crossing is
+    /// on the edge and the end is not. It stays.
+    #[test]
+    fn a_crossing_at_a_small_angle_near_the_curve_s_end_stays_where_it_is() {
+        let (cross, slope) = (0.5, 1e-6);
+        let at = |x: f64| Point3::new(x, slope * (cross - x), 1.0);
+        let curve = Curve::from(Line::from_points(
+            at(cross - 199.99974),
+            at(cross + 2.6e-4),
+            3,
+        ));
+        let (k, geo, mut cc, edge) = along_top_edge_by(curve);
+        cc.set_interval(&Extent1d::from_min_max(0.0, 1.0))
+            .expect("interval");
+        let t = 199.99974 / 200.0;
+        let mut sol = touch_at(&k, &geo, edge, t);
+        assert!(sol.start.solution_value < 1e-12);
+        snap_tangent_touch_to_end(&k, &geo, &cc, &mut sol, edge, 1e-5).expect("snap");
+        assert_eq!(sol.start.param(0).expect("param"), t);
+    }
+
+    /// The same touch on a curve that ends at the edge's vertex (1, 0, 1): that end is the
+    /// vertex's, and the solution stays.
+    #[test]
+    fn a_tangent_touch_before_an_end_at_the_edge_s_vertex_stays_where_it_is() {
+        let len = 0.2;
+        let (k, geo, mut cc, edge) = along_top_edge_by(parabola_onto_top_edge(1.0, len, 0.25));
+        cc.set_interval(&Extent1d::from_min_max(0.0, 1.0))
+            .expect("interval");
+        let t = 1.0 - 2.6e-4 / len;
+        let mut sol = touch_at(&k, &geo, edge, t);
+        snap_tangent_touch_to_end(&k, &geo, &cc, &mut sol, edge, 1e-5).expect("snap");
+        assert_eq!(sol.start.param(0).expect("param"), t);
+    }
+
+    /// The same touch on a curve that ends 5e-4 before the edge's vertex (1, 0, 1): the end
+    /// takes the solution while the vertex is exact, and not once the vertex's tolerance
+    /// (1e-3) reaches the end, which is then the vertex's.
+    #[test]
+    fn a_tangent_touch_before_an_end_inside_a_tolerant_vertex_stays_where_it_is() {
+        let len = 0.2;
+        for (vertex_tol, moved) in [(0.0, true), (1e-3, false)] {
+            let (k, mut geo, mut cc, edge) =
+                along_top_edge_by(parabola_onto_top_edge(1.0 - 5e-4, len, 0.25));
+            let corner = geo.vertex_at(Point3::new(1.0, 0.0, 1.0));
+            topo_vertex::set_tolerance(&mut geo.brep, corner, vertex_tol, true, true)
+                .expect("tolerance");
+            cc.set_interval(&Extent1d::from_min_max(0.0, 1.0))
+                .expect("interval");
+            let t = 1.0 - 2.6e-4 / len;
+            let mut sol = touch_at(&k, &geo, edge, t);
+            snap_tangent_touch_to_end(&k, &geo, &cc, &mut sol, edge, 1e-5).expect("snap");
+            let at = sol.start.param(0).expect("param");
+            assert_eq!(
+                at,
+                if moved { 1.0 } else { t },
+                "vertex tolerance {vertex_tol}"
+            );
+        }
+    }
+
+    /// The same touch on a curve of nearly the edge's curvature (0.01: still 5e-10 off the
+    /// edge a twentieth of the curve before the touch) is a stretch of near coincidence, not
+    /// a touch: it stays.
+    #[test]
+    fn a_touch_in_a_long_stretch_of_near_coincidence_stays_where_it_is() {
+        let len = 0.2;
+        let (k, geo, mut cc, edge) = along_top_edge_by(parabola_onto_top_edge(0.5, len, 0.01));
+        cc.set_interval(&Extent1d::from_min_max(0.0, 1.0))
+            .expect("interval");
+        let t = 1.0 - 2.6e-4 / len;
+        let mut sol = touch_at(&k, &geo, edge, t);
+        snap_tangent_touch_to_end(&k, &geo, &cc, &mut sol, edge, 1e-5).expect("snap");
+        assert_eq!(sol.start.param(0).expect("param"), t);
+    }
+
+    /// A curve that comes onto the edge tangentially at x = 0.4 and then runs along it to
+    /// its end at x = 0.5: a point of the run 0.09 before the end has the curve within the
+    /// band all the way to the end, but 0.09 before that point the curve is 8e-4 off the
+    /// edge. That is a run along the edge, which starts where the curve comes into the
+    /// band, not a touch: the point stays.
+    #[test]
+    fn a_point_of_a_run_along_an_edge_is_not_a_touch_that_reaches_its_end() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        // two quadratic spans, x linear in t: y = 0.125 (0.4 - x)^2 up to x = 0.4, then 0
+        let pw = vec![
+            CPoint::new(0.3, 1.25e-3, 1.0, NOW),
+            CPoint::new(0.35, 0.0, 1.0, NOW),
+            CPoint::new(0.45, 0.0, 1.0, NOW),
+            CPoint::new(0.5, 0.0, 1.0, NOW),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0];
+        let curve = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(pw, 2, knots).expect("curve"),
+            3,
+            false,
+        ));
+        let (k, geo, mut cc, edge) = along_top_edge_by(curve);
+        cc.set_interval(&Extent1d::from_min_max(0.0, 1.0))
+            .expect("interval");
+        let off_edge = |t: f64| {
+            geo.curve(H(geo.entities.len(), ClassObjectKind::Curve))
+                .expect("curve")
+                .evaluate_point(&k, t)
+                .expect("point")
+                .y
+        };
+        assert!((off_edge(0.1) - 8e-4).abs() < 1e-12);
+        assert!(off_edge(0.55).abs() < 1e-15);
+        let mut sol = touch_at(&k, &geo, edge, 0.55);
+        snap_tangent_touch_to_end(&k, &geo, &cc, &mut sol, edge, 1e-5).expect("snap");
+        assert_eq!(sol.start.param(0).expect("param"), 0.55);
     }
 
     #[test]
