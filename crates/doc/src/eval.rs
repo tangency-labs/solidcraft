@@ -9903,6 +9903,11 @@ impl Model {
                 // What it used, as the evaluation that made it did when it was taken from one.
                 let results = match &cached {
                     Some(c) => c.results,
+                    // An import is a file read, whether or not this evaluation read it again
+                    // (an import kept from an earlier read calls no exchange operation).
+                    None if matches!(f.kind, FeatureKind::Import { .. }) => {
+                        Some(kernel::result_versions::take_used().with(kernel::result_versions::Family::Exchange))
+                    }
                     None => Some(kernel::result_versions::take_used()),
                 };
                 let internal = matches!(r, Err(kernel::KernelError::Internal(_)));
