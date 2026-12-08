@@ -6862,9 +6862,7 @@ fn reads_none_of(f: &Feature, st: &ModelState, moved: &[(u64, Vec<ModelBody>)], 
         FeatureKind::Mirror { features, bodies, plane, .. } if features.is_empty() && placement_reuse::local_plane(plane, 0) => {
             bodies.iter().map(|b| b.0.clone()).collect()
         }
-        FeatureKind::Extrude { extent, .. }
-            if extent.to.is_some() || extent.from.is_some() || extent.to2.is_some() || extent.to_next =>
-        {
+        FeatureKind::Extrude { extent, .. } if extent.to.is_some() || extent.from.is_some() || extent.to2.is_some() || extent.to_next => {
             return false;
         }
         FeatureKind::Revolve { to: Some(_), .. } | FeatureKind::Revolve { axis: AxisRef::Model { .. }, .. } => return false,
@@ -7541,7 +7539,8 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         }
         // A surface extrude To Next runs into whichever body is in its way, respecting any pinned
         // placements captured when it was created.
-        FeatureKind::SurfaceExtrude { to_next: true, extent, .. } | FeatureKind::Extrude { extent: extent @ crate::Extent { to_next: true, .. }, .. } => {
+        FeatureKind::SurfaceExtrude { to_next: true, extent, .. }
+        | FeatureKind::Extrude { extent: extent @ crate::Extent { to_next: true, .. }, .. } => {
             if hash_pinned_components(doc, f.component, st, &extent.picked_placements, &mut reads, &mut h) {
                 has_captured_anchor = true;
             } else {
@@ -26066,7 +26065,7 @@ fn extrude_to_next(
                         ));
                     }
                     let inputs: Vec<&Traced> = std::iter::once(&tool).chain(operands.iter()).collect();
-                    out.push(Traced::step(body, &inputs));
+                    out.push(Traced::step(*body, &inputs));
                     if !extent.to_body_apart {
                         for b in hit.iter().filter_map(|&k| bodies.get(k)) {
                             if !to_body.contains(&b.name) {

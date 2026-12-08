@@ -216,7 +216,7 @@ pub enum ToNextEnd {
     /// ends lie on, and whether it started inside their material (and ends where it leaves it).
     Stopped {
         /// The kept solid; its history is over `[prism, bodies…]`.
-        body: Body,
+        body: Box<Body>,
         /// The bodies the ends lie on, least first.
         hit: Vec<usize>,
         /// The profile started inside the bodies' material.
@@ -290,7 +290,7 @@ pub fn extrude_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<To
             let operands: Vec<&Body> = std::iter::once(prism).chain(bodies.iter().copied()).collect();
             let body = crate::record::attach(kept, &crate::record::counts(&operands), Some(faces), &[]);
             let hit = next.hit.iter().map(|&k| body_of(k)).collect::<Result<Vec<_>>>()?;
-            ToNextEnd::Stopped { body, hit, inside: next.inside }
+            ToNextEnd::Stopped { body: Box::new(body), hit, inside: next.inside }
         }
         ToNext::Missed { near } => ToNextEnd::Missed { near: Vec3::new(near[0], near[1], near[2]) },
         ToNext::RunsOnPast { body, face } => ToNextEnd::RunsOnPast { body: body_of(body)?, face },
@@ -935,9 +935,7 @@ mod tests {
         let aside = crate::box_solid(Vec3::new(40.0, 40.0, 0.0), Vec3::new(50.0, 50.0, 10.0)).unwrap();
         let slab = crate::box_solid(Vec3::new(-1.0, -1.0, 20.0), Vec3::new(11.0, 11.0, 22.0)).unwrap();
         let up = Vec3::new(0.0, 0.0, 1.0);
-        let ToNextEnd::Stopped { body, hit, inside } = extrude_to_next(&column, &[&aside, &slab], up).unwrap() else {
-            panic!("not stopped")
-        };
+        let ToNextEnd::Stopped { body, hit, inside } = extrude_to_next(&column, &[&aside, &slab], up).unwrap() else { panic!("not stopped") };
         assert!(hit == [1] && !inside, "{hit:?}");
         let v = measure(&body).unwrap().volume;
         assert!(rel(v, 2000.0) < 1e-9, "{v}");
