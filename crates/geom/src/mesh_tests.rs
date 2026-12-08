@@ -1,9 +1,10 @@
 //! Tests of `mesh.rs`.
 //!
-//! [`InsideTree`] against the plain scan it stands for (#28136): the same count of crossings on
-//! every ray and the same inside answer for every point, on random meshes and on the edge cases
-//! (corners, edges and faces hit exactly, degenerate and non-finite triangles, points that are not
-//! finite, huge and tiny coordinates), while testing far fewer triangles.
+//! [`InsideIndex`], the index behind [`MeshGeom::inside_index`] that the rib and `compare.rs`
+//! ask, against the plain scan it stands for (#28136): the same count of crossings on every ray
+//! and the same inside answer for every point, on random meshes and on the edge cases (corners,
+//! edges and faces hit exactly, degenerate and non-finite triangles, points that are not finite,
+//! huge and tiny coordinates), while testing far fewer triangles.
 
 use super::*;
 
@@ -107,7 +108,7 @@ fn direction(k: usize, rng: &mut Lcg) -> Vec3 {
 }
 
 /// Asserts the tree's crossings and inside answer are the scan's for `p`, along `dir` too.
-fn assert_same(mesh: &Mesh, tree: &InsideTree<'_>, p: Vec3, dir: Vec3, what: &str) {
+fn assert_same(mesh: &Mesh, tree: &InsideIndex<'_>, p: Vec3, dir: Vec3, what: &str) {
     let mut tested = 0;
     let want = scan_contains(mesh, p, &mut tested);
     assert_eq!(mesh.contains(p), want, "{what}: the scan copy is `Mesh::contains`, at {p:?}");
@@ -129,7 +130,7 @@ fn the_tree_counts_the_crossings_and_answers_inside_as_the_scan_on_random_meshes
     let hi = Vec3::new(4.0, 2.5, 1.5);
     let meshes = [grid_box(lo, hi, 6), soup(300, 5.0, &mut rng), soup(40, 1e-3, &mut rng)];
     for (n, m) in meshes.iter().enumerate() {
-        let tree = InsideTree::new(m);
+        let tree = m.inside_index();
         assert!(tree.tree.is_some() && tree.loose.is_empty(), "mesh {n}: every triangle is in the hierarchy");
         let mut inside = 0;
         for k in 0..3000 {
@@ -151,7 +152,7 @@ fn the_tree_counts_the_crossings_and_answers_inside_as_the_scan_on_random_meshes
 #[test]
 fn points_on_the_corners_edges_and_faces_of_a_box_answer_as_the_scan() {
     let m = grid_box(Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 4.0, 4.0), 4);
-    let tree = InsideTree::new(&m);
+    let tree = m.inside_index();
     let mut rng = Lcg(7);
     let mut points: Vec<Vec3> = m.positions.clone();
     for t in &m.triangles {
@@ -199,7 +200,7 @@ fn degenerate_and_non_finite_triangles_and_points_answer_as_the_scan() {
     }
     // A corner that is not in the mesh: the scan skips the triangle, and so does the tree.
     m.triangles.push([0, 1, u32::MAX]);
-    let tree = InsideTree::new(&m);
+    let tree = m.inside_index();
     assert_eq!(tree.loose.len(), 3, "the triangles with a corner that is not finite are tested on every ray");
     let mut rng = Lcg(11);
     let mut points = vec![
@@ -225,7 +226,7 @@ fn degenerate_and_non_finite_triangles_and_points_answer_as_the_scan() {
     let tiny = (Vec3::new(1e-300, 0.0, 2e-300), Vec3::new(3e-300, 1e-300, 4e-300));
     for (lo, hi) in [huge, tiny] {
         let m = grid_box(lo, hi, 3);
-        let tree = InsideTree::new(&m);
+        let tree = m.inside_index();
         for k in 0..1000usize {
             let p = if k.is_multiple_of(2) { rng.within(lo, hi) } else { rng.within(lo * 0.5, hi * 2.0) };
             let d = direction(k, &mut rng);
@@ -234,14 +235,14 @@ fn degenerate_and_non_finite_triangles_and_points_answer_as_the_scan() {
     }
     // No triangles at all.
     let empty = Mesh::default();
-    let tree = InsideTree::new(&empty);
+    let tree = empty.inside_index();
     assert_same(&empty, &tree, Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), "an empty mesh");
 }
 
 #[test]
 fn a_tree_that_could_not_be_built_answers_by_the_scan() {
     let m = grid_box(Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 3.0, 1.0), 5);
-    let fallback = InsideTree { mesh: &m, tree: None, loose: Vec::new() };
+    let fallback = InsideIndex { mesh: &m, tree: None, loose: Vec::new() };
     let mut rng = Lcg(3);
     for k in 0..500 {
         let p = rng.within(Vec3::new(-1.0, -1.0, -1.0), Vec3::new(3.0, 4.0, 2.0));
@@ -260,7 +261,7 @@ fn rib_points(lo: Vec3, hi: Vec3, n: usize, rng: &mut Lcg) -> Vec<Vec3> {
 /// For `points` against `mesh`: the triangles the scan tests, and the triangles and boxes the tree
 /// tests, after checking they answer alike.
 fn work(mesh: &Mesh, points: &[Vec3]) -> (usize, usize, usize) {
-    let tree = InsideTree::new(mesh);
+    let tree = mesh.inside_index();
     let mut scanned = 0;
     let mut want = Vec::new();
     for p in points {

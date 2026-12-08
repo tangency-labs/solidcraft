@@ -7,7 +7,7 @@ use crate::apply_point;
 use crate::sheet;
 use cad_values::{Loop2, Seg2};
 use solidcraft_feature_sheet_metal::Rigid3;
-use solidcraft_geom::{Aabb3, ArcMap, InsideTree, Ring};
+use solidcraft_geom::{Aabb3, ArcMap, Ring};
 
 pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     match &f.kind {
@@ -444,7 +444,7 @@ fn rib_tool(
     // Whether `q`, moved `off` along the sketch normal (across the wall's thickness), is in a body:
     // the bodies' meshes' own answer, each ray testing only the triangles whose boxes it may meet,
     // not every triangle of every body for every point (#28136).
-    let insides: Vec<InsideTree<'_>> = meshes.iter().map(|m| InsideTree::new(m)).collect();
+    let insides: Vec<_> = meshes.iter().map(|m| m.inside_index()).collect();
     let inside = |q: Vec2, off: f64| {
         let w = ss.plane.to_world(q) + normal * off;
         insides.iter().any(|m| m.contains(w))
