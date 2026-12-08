@@ -471,3 +471,28 @@ fn no_token_is_only_for_this_computer() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("only for --listen on 127.0.0.1"), "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+/// Behind a TLS reverse proxy that serves the app under two names: a proxy that passes `Host` on
+/// needs nothing more, and one that rewrites it to the upstream needs each name as `--allow-origin`.
+#[test]
+fn a_reverse_proxy_may_serve_it_under_several_names() {
+    let get = |addr: &str, host: &str, origin: &str| {
+        let req = format!(
+            "GET /api/v1/folder HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nAuthorization: {}\r\nContent-Length: 0\r\n\r\n",
+            bearer()
+        );
+        raw(addr, req.as_bytes()).status
+    };
+    let names = ["https://solidcraft.prusausa", "https://cad.prusausa"];
+    let plain = start("proxy-host", &[]);
+    for origin in names {
+        let host = origin.trim_start_matches("https://");
+        assert_eq!(get(&plain.addr, host, origin), 200, "Host passed on: {origin} is the server's own origin");
+        assert_eq!(get(&plain.addr, &plain.addr, origin), 403, "Host rewritten: {origin} is another site without --allow-origin");
+    }
+    let allowed = start("proxy-origin", &["--allow-origin", names[0], "--allow-origin", "https://cad.prusausa/"]);
+    for origin in names {
+        assert_eq!(get(&allowed.addr, &allowed.addr, origin), 200, "{origin} allowed by --allow-origin");
+    }
+    assert_eq!(get(&allowed.addr, &allowed.addr, "https://evil.example"), 403, "an origin not named is still refused");
+}
