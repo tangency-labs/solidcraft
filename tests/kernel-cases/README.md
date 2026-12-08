@@ -246,7 +246,9 @@ reports (`warn`, as the nightly does), the report opens with why, a case is mark
 blocking)" instead of FAIL, and its annotation is a yellow warning titled "(not blocking)" that says
 why first. A red error annotation always means the check failed. Every finding ends with the
 command that checks its case on your machine before you push again (`cargo xtask perf --area
-<area>`, or `--ladder`).
+<area>`, or `--ladder`). That command compares your branch with its merge-base, while CI compares
+with main as it is now: merge the current upstream/main into your branch first, so both use the
+same main.
 
 The thresholds are far outside the noise. The gate on one build against itself, on a quiet
 machine, saw the ladder's cases of 0.25 s or more differ by at most 1.07× (median 1.006×), and

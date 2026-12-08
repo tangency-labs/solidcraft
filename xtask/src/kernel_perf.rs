@@ -762,9 +762,8 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
     let what = if o.ladder { "the ladder".to_string() } else { o.area.clone().unwrap_or_else(|| "every area".into()) };
     let mode = std::env::var("KERNEL_PERF_GATE").ok();
     let (mut md, mut pass) = verdict_with(&what, &findings, &accepted, list.len(), recorded, blocks(mode.as_deref()));
-    for c in unknown {
+    if !unknown_acceptances(&mut md, &unknown, blocks(mode.as_deref())) {
         pass = false;
-        let _ = writeln!(md, "\n**FAIL**: {ACCEPTED} accepts `{c}`, which is not a case under tests/kernel-cases/.");
     }
     // Whether an acceptance covers each case's failures: the nightly report leaves those out.
     for (run, finding) in runs.iter_mut().zip(&findings) {
@@ -841,6 +840,17 @@ pub(crate) fn versions_verdict(what: &str, findings: &[Finding], blocking: bool)
 /// as [`enforce`] decides.
 pub(crate) fn blocks(mode: Option<&str>) -> bool {
     !matches!(mode, Some("warn" | "older"))
+}
+
+/// Adds a line for each acceptance that names no case, labelled as the mode says (FAIL only when
+/// the check blocks), and returns whether there were none: on a run that does not fail, a typo in
+/// the list is shown, not reported as a failure.
+fn unknown_acceptances(md: &mut String, unknown: &[String], blocking: bool) -> bool {
+    let label = fail_label(blocking);
+    for c in unknown {
+        let _ = writeln!(md, "\n{label}: {ACCEPTED} accepts `{c}`, which is not a case under tests/kernel-cases/.");
+    }
+    unknown.is_empty()
 }
 
 /// A failing row's label: FAIL when the check blocks, else "shown (not blocking)", so a finding
@@ -1135,7 +1145,7 @@ pub(crate) fn annotations_as(findings: &[Finding], accepted: &BTreeMap<String, S
     let message = |finding: String, help: &str, case: &str| {
         let local = format!(
             " Before you push again, check it on your machine: `cargo xtask perf {}` builds your branch and its merge-base \
-             with upstream/main, then compares them.",
+             with upstream/main, then compares them. Merge the current upstream/main into your branch first: CI compares              with main as it is now, and an older merge-base can hide a difference that main brought.",
             perf_scope(case)
         );
         let text = match (blocking, help.is_empty()) {
@@ -2232,5 +2242,34 @@ echo 'RESULT'
             let (md, _) = versions_verdict("ladder", &both[1..], blocking);
             assert!(md.contains("Before you push, see it on your machine: `cargo xtask perf --ladder`."), "{md}");
         }
+        // The local base is the merge-base: the annotation says to merge main first, so it is CI's.
+        let lines = annotations_as(&both[..1], &BTreeMap::new(), None);
+        assert!(lines[0].contains("Merge the current upstream/main into your branch first"), "{}", lines[0]);
+    }
+
+    /// An acceptance that names no case is FAIL and fails the check only when the check blocks;
+    /// on a run that only shows (the nightly's `warn`, or `older`) it is labelled "shown (not
+    /// blocking)", as every other finding there, and the run still passes. A list naming only
+    /// real cases adds nothing.
+    #[test]
+    fn an_acceptance_of_no_case_is_labelled_as_the_mode_says() {
+        let unknown = vec!["ladder/01-primitives/999-none".to_string()];
+        let mut blocking = String::new();
+        assert!(!unknown_acceptances(&mut blocking, &unknown, true));
+        assert!(
+            blocking.contains("**FAIL**: tests/kernel-cases/SLOWDOWNS_ACCEPTED accepts `ladder/01-primitives/999-none`, which is not a case"),
+            "{blocking}"
+        );
+        for mode in [Some("warn"), Some("older")] {
+            let mut shown = String::new();
+            assert!(!unknown_acceptances(&mut shown, &unknown, blocks(mode)));
+            assert!(shown.contains("shown (not blocking): tests/kernel-cases/SLOWDOWNS_ACCEPTED accepts"), "{mode:?}: {shown}");
+            assert!(!shown.contains("FAIL"), "{mode:?}: {shown}");
+            // The check's verdict is the mode's: a run that does not block passes with the line.
+            assert!(enforce(shown.clone(), false, mode).is_ok(), "{mode:?}");
+        }
+        let mut none = String::new();
+        assert!(unknown_acceptances(&mut none, &[], true));
+        assert!(none.is_empty());
     }
 }
