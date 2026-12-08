@@ -27750,7 +27750,7 @@ fn eval_feature_kind(
             // (#18373: a 0.06 mm hollow of a tiny lens left a face whose NURBS form isn't its
             // surface). Refused here, the body stays as it was. The reading is kept on the body.
             if !nb.body.is_mesh()
-                && let Err(e) = nb.body.smlib()
+                && let Err(e) = nb.body.native_form_check()
             {
                 return Err(DocError::Invalid(format!("the shell made walls that can't be used afterwards ({e})")));
             }
@@ -29452,7 +29452,7 @@ fn repair_outcome_notes(name: &str, repaired: &Body, report: &kernel::RepairRepo
         report.refused.iter().map(|r| format!("SMLib still refuses face {} ({:?}): {}", r.face + 1, r.surface, r.why)).collect();
     if !report.modelling && refusal_notes.is_empty() {
         refusal_notes
-            .push(repaired.smlib_refused().map_or_else(|| "SMLib still refuses it".to_string(), |r| format!("SMLib still refuses it: {}", r.why)));
+            .push(repaired.native_refusal_why().map_or_else(|| "SMLib still refuses it".to_string(), |why| format!("SMLib still refuses it: {why}")));
     }
     let kind_word = if repaired.is_surface() { "surface" } else { "solid" };
     let issue = if let Some(check) = &report.check {
@@ -32592,7 +32592,7 @@ mod cache_retention_tests {
         model.evaluate(&doc);
         for r in &model.results {
             for b in &r.state.bodies {
-                b.body.smlib().unwrap();
+                b.body.native_form_check().unwrap();
             }
         }
         model.release_left();
