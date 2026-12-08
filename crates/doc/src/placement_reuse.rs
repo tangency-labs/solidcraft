@@ -475,6 +475,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             symmetric: _,
             convention: _,
             join_profile_arcs: _,
+            join_profile_curves: _,
             to,
         } => {
             no_attachments(f)
@@ -744,8 +745,17 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             end_setback: _,
             start_extension: _,
             end_extension: _,
+            profile,
+        } => {
+            // A flange from a profile sketch (#3516) is reused only with its own sketch.
+            no_face_attachments(f)
+                && profile.is_none_or(|sk| own_sketch(doc, components, sk.0, f.component))
+                && match body {
+                    Some(name) => body_owned_by(doc, before, &name.0, f.component),
+                    None => modified_or_created_bodies_owned_by(doc, before, after, f.component, true),
+                }
         }
-        | FeatureKind::SheetHem { edges: _, length: _, gap: _, flip: _, body } => {
+        FeatureKind::SheetHem { edges: _, length: _, gap: _, flip: _, body } => {
             no_face_attachments(f)
                 && match body {
                     Some(name) => body_owned_by(doc, before, &name.0, f.component),
@@ -1072,6 +1082,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         kernel: _,
         // Weld graphics do not feed feature evaluation.
         welds: _,
+        bend_notes: _,
     } = a;
     (Arc::ptr_eq(render, &b.render) || *render == b.render)
         && *format == b.format

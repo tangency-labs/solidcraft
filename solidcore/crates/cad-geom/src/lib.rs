@@ -11,10 +11,17 @@
 pub mod affine;
 pub mod constraint;
 pub mod det;
+pub mod eigen;
 pub mod exact;
+pub mod frame;
 pub mod interval;
+pub mod mass;
 pub mod planar;
+pub mod ray_frame;
+pub mod values;
 pub mod vector;
+
+pub use values::{Aabb3, UnitVec3};
 
 /// A computation refused for its input (numbers that are not finite, a map that cannot be
 /// formed). Its words are the kernel's for the same refusal.

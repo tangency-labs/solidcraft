@@ -704,8 +704,8 @@ pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
             let mut best: Option<(f64, Vec3)> = None;
             for b in bodies(ctx.st) {
                 let tol = (b.body.size() * 1e-3).max(1e-3);
-                let Ok(edges) = b.body.edge_polylines(tol) else { continue };
-                for v in edges.iter().flat_map(|e| [e.first().copied(), e.last().copied()]).flatten() {
+                let Ok(ends) = b.body.edge_ends(tol) else { continue };
+                for v in ends.into_iter().flatten() {
                     let d = v.dist(*at);
                     if best.is_none_or(|(bd, _)| d < bd) {
                         best = Some((d, v));
@@ -1120,7 +1120,7 @@ pub fn sketch_line_plane(st: &ModelState, line: &GeoRef) -> Result<GeoRef> {
     let GeoRef::SketchCurve { sketch, curve } = line else { return Err(bad("pick a sketch line")) };
     let ss = st.sketch(*sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
     if ss.sketch.wires.iter().any(|w| w.id == *curve) {
-        return Err(bad("a 3D sketch line has no sketch plane: pick a plane as well"));
+        return Err(bad("a 3D sketch line has no sketch plane: pick a line of a 2D sketch"));
     }
     Ok(GeoRef::SketchPlane { sketch: *sketch })
 }

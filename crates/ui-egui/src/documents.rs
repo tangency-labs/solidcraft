@@ -1109,6 +1109,7 @@ struct ViewMotion {
     trackpad_gesture_bracketed: bool,
     trackpad_coast: crate::navigation::TrackpadCoast,
     device_pivot: Option<cad_values::Vec3>,
+    kept_selection_pivot: Option<(Vec<solidcraft_engine::Sel>, cad_values::Vec3)>,
     key_hold: Option<crate::navigation::KeyHold>,
     mouse: Option<egui::Pos2>,
     hover: Option<crate::viewport::Hit>,
@@ -1150,6 +1151,7 @@ impl ViewMotion {
         std::mem::swap(&mut self.trackpad_gesture_bracketed, &mut app.viewport.trackpad_gesture_bracketed);
         std::mem::swap(&mut self.trackpad_coast, &mut app.viewport.trackpad_coast);
         std::mem::swap(&mut self.device_pivot, &mut app.viewport.device_pivot);
+        std::mem::swap(&mut self.kept_selection_pivot, &mut app.viewport.kept_selection_pivot);
         std::mem::swap(&mut self.key_hold, &mut app.viewport.key_hold);
         std::mem::swap(&mut self.mouse, &mut app.viewport.mouse);
         std::mem::swap(&mut self.hover, &mut app.viewport.hover);
@@ -4567,9 +4569,14 @@ fn revert_now(app: &mut SolveApp) {
         app.set_localized_status(format!("{path}: the file is not there to revert to"), true);
         return;
     }
+    let read_only = app.session.read_only;
     let active = app.docs.active;
     close(app, active, true);
-    app.open_path_async(&path);
+    if read_only {
+        app.open_path_async_with_options(&path, serde_json::json!({"read_only": true}));
+    } else {
+        app.open_path_async(&path);
+    }
 }
 
 /// The question File > Revert to Saved asks when the design has unsaved changes.
@@ -6225,6 +6232,20 @@ mod tests {
         h.settle();
         assert_eq!(h.app.session.doc.features.len(), 2);
         assert_eq!(h.app.docs.count(), 1);
+    }
+
+    #[test]
+    fn revert_to_saved_preserves_read_only() {
+        let mut h = crate::scenario::Harness::new();
+        let file = h.dir.join("readonly.solidcraft");
+        h.app.run("solid.sphere", json!({"diameter":4})).unwrap();
+        h.app.run("file.save_as", json!({"path":file.to_string_lossy()})).unwrap();
+        h.app.open_path_async_with_options(&file.to_string_lossy(), json!({"read_only": true}));
+        h.settle();
+        assert!(h.app.session.read_only, "opened read-only");
+        crate::toolbar::FileAction::Revert.run(&mut h.app);
+        h.settle();
+        assert!(h.app.session.read_only, "Revert to Saved keeps the design read-only");
     }
 
     #[test]

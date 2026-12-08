@@ -356,6 +356,106 @@ fn a_model_frame_whose_face_is_lost_is_kept_and_marked_lost_and_a_deleted_datum_
     assert_eq!(s.doc.annotations.planes.len(), 1);
 }
 
+/// `annotation.check` (RFC 0025, S5): every finding with its fix, and nothing refused or changed.
+#[test]
+fn annotation_check_lists_what_breaks_each_rule_with_its_fix_and_changes_nothing() {
+    let mut s = model_fixture();
+    let plate = run(&mut s, "component.create", json!({"name": "Plate"}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let a = run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]}))["id"].as_u64().unwrap();
+    let frame = run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane": plane, "controls": {"face": [46, 20, 15]}, "at": [50, 20], "characteristic": "surface_profile", "tolerance_mm": 0.1, "datums": [{"letters": "A"}]}),
+    )["id"]
+        .as_u64()
+        .unwrap();
+    let clean = run(&mut s, "annotation.check", json!({}));
+    assert_eq!((clean["findings"].clone(), clean["counts"].clone()), (json!([]), json!([])), "{clean}");
+
+    // A datum of the root on the plate's face; the hole gone; datum A deleted.
+    let b = run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [120, 0, 5]}, "at": [20, -10]}))["id"].as_u64().unwrap();
+    run(&mut s, "timeline.delete", json!({"feature": "Hole"}));
+    run(&mut s, "annotation.datum.delete", json!({"datum": a}));
+    let before = s.doc.annotations.clone();
+    let steps = s.undo.len();
+    let checked = run(&mut s, "annotation.check", json!({}));
+    let found: Vec<(&str, &str, u64)> = checked["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (f["kind"].as_str().unwrap(), f["object"]["kind"].as_str().unwrap(), f["object"]["id"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(found, vec![("other_component", "datum", b), ("lost", "frame", frame), ("missing_datum", "frame", frame)], "{checked}");
+    let findings = checked["findings"].as_array().unwrap();
+    assert!(findings.iter().all(|f| f["plane"] == plane && f["component"] == 0 && !f["why"].as_str().unwrap().is_empty()), "{checked}");
+    assert!(findings[0]["why"].as_str().unwrap().contains(&format!("component {plate}")), "{checked}");
+    assert!(findings[1]["fix"].as_str().unwrap().contains("annotation.frame.edit"), "{checked}");
+    assert!(findings[2]["fix"].as_str().unwrap().contains("annotation.datum.add"), "{checked}");
+    assert_eq!(
+        checked["counts"],
+        json!([{"kind": "lost", "count": 1}, {"kind": "missing_datum", "count": 1}, {"kind": "other_component", "count": 1}])
+    );
+    // Read-only: nothing changed, no undo step; one component's check lists only its own.
+    assert_eq!((s.doc.annotations.clone(), s.undo.len()), (before, steps));
+    assert_eq!(run(&mut s, "annotation.check", json!({"component": plate}))["findings"], json!([]));
+    assert!(refused(&mut s, "annotation.check", json!({"sheet": 1})).contains("sheet"));
+}
+
+#[test]
+fn annotation_check_lists_a_frame_on_a_dimension_that_measures_no_feature_of_size() {
+    // The plate with a notch cut from its top right: its top (z 30) and the notch's floor (z 20)
+    // face the same way; its bottom and top face each other.
+    let mut s = model_fixture();
+    run(&mut s, "solid.box", json!({"corner": [60, -1, 20], "length": 21, "width": 42, "height": 11, "operation": "cut"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let dimension = |s: &mut Session, entities: Value| {
+        let made = run(s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "type": "vertical", "text_at": [-20, 15]}));
+        let id = s.doc.annotations.planes[0].sketch.constraints.iter().rev().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+        (made, id)
+    };
+    let (height, size) = dimension(&mut s, json!([{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [0, 0, 30], "body": "Box"}]));
+    assert!((height["measured"].as_f64().unwrap() - 30.0).abs() < 1e-6, "{height}");
+    let (step, location) = dimension(&mut s, json!([{"vertex": [0, 0, 30], "body": "Box"}, {"vertex": [80, 0, 20], "body": "Box"}]));
+    assert!((step["measured"].as_f64().unwrap() - 10.0).abs() < 1e-6, "{step}");
+    // The hole's rim, then from its centre down to the bottom corner: a location.
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [46, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [60, 30]}),
+    );
+    let sketch = &s.doc.annotations.planes[0].sketch;
+    let centre = sketch
+        .curves
+        .iter()
+        .find_map(|c| match c.kind {
+            solidcraft_sketch::CurveKind::Circle { c, .. } => sketch.points.get(c).map(|p| p.id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let (_, centred) = dimension(&mut s, json!([centre, {"vertex": [0, 0, 0], "body": "Box"}]));
+    let frame_on = |s: &mut Session, constraint: &str| {
+        run(
+            s,
+            "annotation.frame.add",
+            json!({"plane": plane, "controls": {"dimension": constraint}, "at": [90, 10], "characteristic": "straightness", "tolerance_mm": 0.05}),
+        )["id"]
+            .as_u64()
+            .unwrap()
+    };
+    let frames = [frame_on(&mut s, &size), frame_on(&mut s, &location), frame_on(&mut s, &centred)];
+    let checked = run(&mut s, "annotation.check", json!({}));
+    let found: Vec<(&str, u64)> =
+        checked["findings"].as_array().unwrap().iter().map(|f| (f["kind"].as_str().unwrap(), f["object"]["id"].as_u64().unwrap())).collect();
+    assert_eq!(found, vec![("not_a_size", frames[1]), ("not_a_size", frames[2])], "{checked}");
+    let findings = checked["findings"].as_array().unwrap();
+    assert!(findings[0]["why"].as_str().unwrap().contains("face the same way"), "{checked}");
+    assert!(findings[1]["why"].as_str().unwrap().contains("centre"), "{checked}");
+    assert!(findings.iter().all(|f| f["fix"].as_str().unwrap().contains("annotation.frame.edit")), "{checked}");
+}
+
 #[test]
 fn a_components_standard_decides_what_a_frame_may_be() {
     let mut s = model_fixture();
@@ -495,7 +595,10 @@ fn the_annotations_type_filter_hides_one_kind_by_its_key() {
     assert!(!s.folder_hidden("c0/annotations"), "the folder keeps its own state");
     run(&mut s, "edit.undo", json!({}));
     assert!(!s.folder_hidden("c0/annotations/frames"));
-    for key in ["c0/annotations/welds", "c0/annotations/frames/x", "o:4/annotations/frames"] {
+    // Weld symbols are a kind of the folder too (RFC 0025 §4.6), so their key is taken.
+    run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/welds"], "visible": false}));
+    assert!(s.folder_hidden("c0/annotations/welds"));
+    for key in ["c0/annotations/widgets", "c0/annotations/frames/x", "o:4/annotations/frames"] {
         refused(&mut s, "browser.visibility", json!({"tree_folders": [key], "visible": false}));
     }
 }
