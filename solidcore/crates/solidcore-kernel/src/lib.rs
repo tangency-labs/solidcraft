@@ -68,7 +68,6 @@ pub mod profile;
 pub mod query;
 pub mod surface;
 pub mod sweep;
-pub mod threads;
 pub mod vertex_chamfer;
 
 pub use error::EntityRef;

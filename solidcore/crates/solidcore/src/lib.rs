@@ -9,3 +9,4 @@ pub use solidcore_blend::blend;
 pub use solidcore_kernel::*;
 pub use solidcore_offset::{offset, topology};
 pub use solidcore_sweep::{prism, sweep};
+pub use solidcore_threads::threads;
