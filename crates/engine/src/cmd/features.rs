@@ -2921,7 +2921,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
                     std::collections::btree_map::Entry::Vacant(v) => {
                         let tol = (b.body.size() * 2e-3).max(1e-3);
                         #[cfg(test)]
-                        fillet_edge_index_tests::EDGE_LISTS.with(|n| n.set(n.get() + 1));
+                        fillet_connected_rounds_tests::EDGE_LISTS.with(|n| n.set(n.get() + 1));
                         v.insert(b.body.edges(tol)?.into_iter().map(|edge| edge.mid).collect())
                     }
                 };
@@ -3167,10 +3167,6 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
     };
     Ok(EdgePicks { points: out, body })
 }
-
-#[cfg(test)]
-#[path = "fillet_edge_index_tests.rs"]
-mod fillet_edge_index_tests;
 
 /// Whether edges `meeting` of `b`, which meet at `at`, all lie on one tangent chain, the one a
 /// fillet or chamfer with tangent propagation blends whole

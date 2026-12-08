@@ -5106,15 +5106,21 @@ fn edge_end_points(e: &brep::Edge) -> Result<[Vec3; 2]> {
     Ok([at(t0)?, at(t1)?])
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only: curve points [`edge_points`] evaluated on this thread.
+    pub(crate) static EDGE_POINTS_EVALUATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Points of an edge's curve over its interval, within `chord` of it: lines by their ends, the
 /// rest at the evaluator's points (capped).
-fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
+pub(crate) fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     const MAX_POINTS: usize = 4096;
     let curve = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
     let [t0, t1] = e.interval;
     let at = |t: f64| {
         #[cfg(test)]
-        edge_points_tests::POINTS.with(|n| n.set(n.get() + 1));
+        EDGE_POINTS_EVALUATED.with(|n| n.set(n.get() + 1));
         curve.point(t).ok_or_else(|| KernelError::Invalid(format!("edge curve has no point at {t}")))
     };
     if let Curve::Line { .. } = e.curve {
@@ -5147,10 +5153,6 @@ fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     }
     Ok(done.into_iter().chain(ahead.into_iter().rev()).map(|(_, p)| p).collect())
 }
-
-#[cfg(test)]
-#[path = "edge_points_tests.rs"]
-mod edge_points_tests;
 
 /// Grow `b` by a curve's hull over `interval`: the control points of its piece there for splines
 /// and polylines (an edge is often a short piece of a far larger curve), its points for lines,
