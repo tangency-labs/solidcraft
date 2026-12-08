@@ -176,3 +176,32 @@ app gave for its device in `hello` (else its own name), and its calibration and 
 under that name. A 3D mouse read through HID, spacenavd or smed waits until the device app
 disconnects or the bridge is switched off. No calibration is offered for the device app's device,
 since the app sends calibrated motion; **Calibrate** still works on it.
+
+## Rotatrix
+
+SolidCraft supports OpenAxis input from Rotatrix. Rotatrix's desktop app reads the ball and serves
+its axes to programs on the same computer over OpenAxis at `ws://localhost:6607`. Nothing else needs
+to be installed.
+
+1. Start Rotatrix's app.
+2. In Preferences › Input › 3D mouse, turn on **Navigate with a device app on this computer**. The
+   Port field is for the navigation bridge above; OpenAxis always uses 6607.
+
+The desktop app then connects to `localhost:6607` (and tries again every second while nothing
+answers), and Preferences shows **Connected** with the name Rotatrix's app gives. If a navigation
+bridge app is connected too, Preferences names that one.
+
+SolidCraft asks only for the six axis rates (`tx`, `ty`, `tz`, `rx`, `ry`, `rz`, in radians per
+second) and the ball's buttons, and moves the view with its own 3D mouse navigation. Each rate times
+the time since the last frame is the ball's turn, and the view turns as far as the ball: 1 radian
+per second is half of a 3D mouse's full deflection (see the share rule above). Every 3D mouse
+preference applies, as for a device app's `motion`: Motion model, Orbit (Classic or Traced), each
+axis's assignment, Invert and speed, the overall speed, Keep the horizon level, Turn sketches with
+the 3D mouse and the Buttons section. Preferences lists the ball as `openaxis <name>`, and its key
+jobs are saved under that name. Button 1 is the lowest bit of Rotatrix's button mask.
+
+The window with focus tells Rotatrix's app so, and only that window moves. While the ball turns or a
+button changes, and for a second after, the ball is the 3D mouse that SolidCraft reads; a 3D mouse
+on USB works again once the ball rests. Turning the setting off closes the connection.
+
+SolidCraft's OpenAxis client is its own code, written from the list of OpenAxis messages.
