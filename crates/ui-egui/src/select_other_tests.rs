@@ -167,6 +167,29 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
     v
 }
 
+/// #28159: a held press in the Dimension tool lists the stacked entities, and the chosen one is
+/// the tool's pick, not a selection.
+#[test]
+fn holding_still_in_the_dimension_tool_picks_the_line_underneath() {
+    let (mut h, at) = two_lines();
+    h.app.start("sketch.dimension");
+    h.settle();
+    h.step(&json!({"hold": at})).unwrap();
+    assert!(crate::select_other::is_open(&h.app), "a held press opens Select Other in the tool");
+    assert!(h.app.tool.as_ref().is_some_and(|t| t.picks.is_empty()), "the hold itself picks nothing");
+    let row = row_of(&h, "l2");
+    h.step(&json!({"click": {"handle": format!("select_other:{row}")}})).unwrap();
+    assert!(!crate::select_other::is_open(&h.app));
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.clone()), Some(vec!["l2".to_string()]));
+    // Parallel takes curves only: at the lines' shared end, no point is listed.
+    crate::tools::finish(&mut h.app);
+    h.app.start("sketch.constraint.parallel");
+    h.settle();
+    let end = h.call("ui.at", json!({"sketch":[0,10]}))["result"].clone();
+    h.step(&json!({"hold": end})).unwrap();
+    assert_eq!(labels(&h), ["Line 1", "Line 2"]);
+}
+
 #[test]
 fn holding_still_lists_both_coincident_lines_and_picks_the_one_underneath() {
     let (mut h, at) = two_lines();
@@ -1878,4 +1901,32 @@ fn cancelled_chip_contacts_and_contacts_outside_chips_leave_the_filter_alone() {
     let mut raw = egui::RawInput { events: vec![outside.clone()], ..Default::default() };
     super::area_chip_input(&mut h.app, &mut raw);
     assert_eq!(raw.events, vec![outside]);
+}
+
+#[test]
+fn a_synthetic_pen_right_click_does_not_take_an_owned_hold() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    let (mut h, at) = two_lines();
+    let p = pos(&at);
+    let mut down = PointerEvent::new(Source::Pen, 1, Phase::Down, p, 0.0);
+    down.buttons = 1;
+    down.button = Some(0);
+    h.frame_with_input(
+        vec![
+            egui::Event::PointerMoved(p),
+            egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        ],
+        PointerFrame { events: vec![down], ..Default::default() },
+    );
+    h.frames(45);
+    assert!(super::holding(&h.app));
+    let mut moved = PointerEvent::new(Source::Pen, 1, Phase::Move, p, 1.0);
+    moved.buttons = 1;
+    h.frame_with_input(
+        vec![egui::Event::PointerButton { pos: p, button: egui::PointerButton::Secondary, pressed: true, modifiers: Default::default() }],
+        PointerFrame { events: vec![moved], ..Default::default() },
+    );
+    assert!(super::holding(&h.app));
+    assert!(!crate::pen_wheel::is_open(&h.app), "a synthetic right-click cannot open a second owner");
+    assert!(h.app.viewport.context_menu.is_none());
 }

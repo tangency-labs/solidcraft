@@ -90,7 +90,10 @@ pub enum Error {
     /// it. `builds`: solidcore's fill is the corner, so a setback of `least` builds it; where
     /// another patch replaces it (a G2 corner), `least` is only what solidcore's corner needs,
     /// not a setback shown to build.
-    SetbackTooShort { least: f64, at: Option<[f64; 3]>, builds: bool },
+    /// `rails_cross`: where the rounds' contact lines (rails) cross the corner's edges, the
+    /// farthest from it, when solidcore refused the setback as short of that (`RailsCross`); a
+    /// setback must reach past it.
+    SetbackTooShort { least: f64, at: Option<[f64; 3]>, builds: bool, rails_cross: Option<f64> },
     /// A shell, offset or thicken whose wall is thicker than a face curves: the face's offset
     /// folds (solidcore's `OffsetFailure::Folds`). The largest wall that works,
     /// when solidcore names one, and a point of the face where the fold is proved, when it
@@ -223,13 +226,18 @@ impl std::fmt::Display for Error {
                     Ok(())
                 }
             }
-            Error::SetbackTooShort { least, at, builds } => {
-                write!(f, "the setback is too short for the corner's fill")?;
+            Error::SetbackTooShort { least, at, builds, rails_cross } => {
+                match rails_cross {
+                    Some(cross) => write!(f, "the setback stops short of where the rounds' contact lines meet, {cross} from the corner")?,
+                    None => write!(f, "the setback is too short for the corner's fill")?,
+                }
                 if let Some([x, y, z]) = at {
                     write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
                 }
                 if *builds {
                     write!(f, "; the smallest setback that builds is {least}")
+                } else if rails_cross.is_some() {
+                    write!(f, "; a setback must be more than that")
                 } else {
                     write!(f, ": solidcore's corner needs a setback of at least {least}")
                 }

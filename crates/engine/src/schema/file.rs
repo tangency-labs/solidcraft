@@ -111,6 +111,23 @@ pub struct ExportStepParams {
     /// `file.verify_export`. Default: false, the header as before.
     #[serde(default)]
     pub stamp: Option<bool>,
+    /// Write the model annotations' datums and geometric tolerances as AP242 semantic PMI on the
+    /// faces they control (a flat export: an assembly needs `bodies`). What can't be written yet is
+    /// listed in the reply's `pmi.not_written`. Default: false, no PMI.
+    #[serde(default)]
+    pub pmi: Option<bool>,
+}
+
+/// What `file.export_step` with `pmi: true` wrote as semantic PMI.
+#[derive(Debug, Default, Serialize, JsonSchema)]
+pub struct PmiWritten {
+    /// Datums written, each with its datum feature.
+    pub datums: usize,
+    /// Geometric tolerances written.
+    pub tolerances: usize,
+    /// Each datum or frame not written, with why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_written: Vec<String>,
 }
 
 /// Export bodies as an OBJ mesh file (`file.export_obj`), the colours of the bodies in a material
@@ -873,6 +890,9 @@ pub struct ExportResult {
     /// STEP with `stamp: true`: the provenance stamp its header carries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<super::export_stamp::StampReport>,
+    /// STEP with `pmi: true`: the semantic PMI written and what was not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmi: Option<PmiWritten>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1256,7 +1276,8 @@ pub struct OpenParams {
     #[serde(default)]
     pub origin: Option<bool>,
     /// For a design: saving to its own file is refused (`file.save_as` keeps the changes
-    /// elsewhere). Default: false.
+    /// elsewhere); `read_only: true` sets a clean already-open tab read-only when reused, or opens
+    /// a separate tab if it has unsaved edits. Default: false.
     #[serde(default)]
     pub read_only: Option<bool>,
     /// For a design saved without the bodies of its linked designs (`file.save`'s
@@ -1283,7 +1304,8 @@ pub struct OpenParams {
     #[serde(default)]
     pub structure: Option<bool>,
     /// For a STEP or IGES file: false recomputes the import without reading or writing the local
-    /// saved-model cache. Default: true.
+    /// saved-model cache. For a design whose file keeps no model this build takes: false rebuilds
+    /// it without reading or writing the model this build kept for it. Default: true.
     #[serde(default)]
     pub reuse_import: Option<bool>,
     /// For a design: verify its signature (if it has one) and report it. Default: false: the

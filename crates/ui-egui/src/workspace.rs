@@ -5,6 +5,10 @@ use solidcraft_engine::CommandSpec;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_theme::{AccentRamp, TabAccent, TabStyle, TabTable, Tokens};
 
+#[cfg(test)]
+#[path = "workspace_active_body_tests.rs"]
+mod active_body_tests;
+
 pub const RENDER_TABS: &[&str] = &["RENDER"];
 
 pub fn render_tab(tab: &str) -> bool {
@@ -1408,10 +1412,23 @@ fn active_body<'a>(app: &'a crate::SolveApp, state: &'a solidcraft_engine::doc::
         Sel::Face { body, .. } | Sel::Edge { body, .. } => Some(body.as_str()),
         _ => None,
     });
-    // The owners in one pass: asked body by body, each one searched the timeline, and the
-    // ribbon asks this several times a frame.
     selected.or_else(|| {
-        let owners = app.session.doc.model_body_components(state);
+        let doc = &app.session.doc;
+        // The search below goes from the last body back, so when the last body is the active
+        // component's, as it is after modelling there, it is the answer: its own owner settles
+        // it, without indexing the whole timeline for every body. The ribbon asks this several
+        // times a frame. `model_body_components` gives each body its `model_body_component`
+        // (a feature id the timeline repeats: its first feature, in both).
+        let last = state.bodies.last()?;
+        #[cfg(test)]
+        active_body_tests::count_owners(1, 0);
+        if doc.model_body_component(last) == app.session.active_component {
+            return Some(last.name.as_str());
+        }
+        // The owners in one pass: asked body by body, each one searched the timeline.
+        #[cfg(test)]
+        active_body_tests::count_owners(state.bodies.len(), doc.features.len());
+        let owners = doc.model_body_components(state);
         state.bodies.iter().zip(owners).rev().find(|(_, c)| *c == app.session.active_component).map(|(b, _)| b.name.as_str())
     })
 }

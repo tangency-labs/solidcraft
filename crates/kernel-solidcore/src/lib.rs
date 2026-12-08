@@ -15,6 +15,8 @@
 mod dome;
 pub mod lip_refusal;
 pub use lip_refusal::LipRefusal;
+/// A body another kernel made, adopted as solidcore names its own (the router hands it here).
+pub mod adopt;
 pub mod assemble;
 pub mod backend;
 pub mod bead;
@@ -30,6 +32,43 @@ mod boundary;
 mod boundary_network;
 mod bridge;
 pub mod build;
+pub mod checks;
+/// solidcore's fillets and chamfers, made by solidcore: the router's (`crates/kernel`) ask a
+/// registered kernel first.
+pub use blend::{chamfer, chamfer_carrying_face, chamfer_sides, chamfer_sides_carrying_face, fillet, fillet_each, fillet_removing, fillet_setback};
+/// solidcore's primitives, made by solidcore: the router's (`crates/kernel`) ask a registered
+/// kernel first.
+pub use build::{box_solid, cylinder, sphere, torus, wedge};
+/// solidcore's extrusions and revolutions, made by solidcore: the router's (`crates/kernel`) ask
+/// a registered kernel first.
+pub use build::{
+    extrude, extrude_tapered, extrude_tapered_between, extrude_whole_sides, revolve, revolve_joining_arcs, revolve_whole, revolve_whole_sides,
+};
+/// solidcore's sweeps and lofts, made by solidcore: the router's (`crates/kernel`) ask a
+/// registered kernel first.
+pub use build::{
+    loft, loft_end_frames, loft_regions, loft_regions_joined, loft_regions_shaped, loft_with_rails, loft_with_rails_joined, loft_with_rails_shaped,
+    sweep, sweep_whole_sides, sweep_with,
+};
+pub use helix::{loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, sweep_helix, sweep_helix_radial};
+/// solidcore's shells, thickened sheets and face moves, made by solidcore: the router's
+/// (`crates/kernel`) ask a registered kernel first.
+pub use offset_backend::transform_face;
+/// solidcore's boolean, made by solidcore: the router's (`crates/kernel`) asks a registered kernel
+/// first.
+pub use ops::boolean;
+pub use point_path::sweep_point_path_with;
+pub use polyhedron::{draft, offset_faces, shell};
+pub use prism::extrude_planar_regions;
+/// solidcore's splits and trims, made by solidcore: the router's (`crates/kernel`) ask a
+/// registered kernel first.
+pub use splitface::{
+    split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map,
+};
+pub use surface_trim::trim_keep;
+pub use surfaces::thicken;
+pub use surfaces::{loft_sheet_end_frames, loft_shown};
+pub use swept_volume::swept_volume;
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 mod continuity;
@@ -199,7 +238,6 @@ mod sweep_path;
 mod sweep_rails_tests;
 mod swept_volume;
 pub use foot_blend::foot_blend_body;
-mod tangent_edge;
 mod text;
 #[cfg(test)]
 mod thin_face_tests;
@@ -342,12 +380,11 @@ pub use continuity::SeamVerdict;
 pub use continuity::SeamWorst;
 pub use continuity::pick_edges;
 pub use continuity::seam_diagnostics;
-pub use continuity_order::Builds;
 pub use continuity_order::Construction;
 pub use continuity_order::Continuity;
 pub use continuity_order::ContinuityLevels;
-pub use continuity_order::continuity_levels;
 pub use continuity_order::solidcore_levels;
+pub use continuity_order::solidcore_shipped;
 pub use corner_g2::CURVATURE_SHARE;
 pub use corner_g2::DEFAULT_SETBACK_FACTOR;
 pub use curvature_comb::CombTooth;
@@ -434,6 +471,7 @@ pub use iso::iso_curves;
 pub use iso::iso_grid;
 pub use loft_blend::loft_blend;
 pub use loft_centerline::loft_along_centerline;
+pub use loft_centerline::loft_rail_runs_through_middles;
 pub use loft_shape::{
     LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,
     loft_outline_place, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point,
@@ -461,11 +499,11 @@ pub use meshbody::mesh_body_with_normals;
 pub use meshbody::reduce_mesh;
 pub use native::body_from_smlib;
 pub use native::brep_record;
-pub use native::decode_native_body;
 pub use native::encode_native_body;
 pub use native::native_preview_mesh;
 pub use native::shared_brep_record;
 pub use native::smlib_body;
+pub use native::{RestoreHeld, decode_native_body, decode_native_body_with};
 pub use offset::with_same_surface;
 pub use offset_curve::FaceOffset;
 pub use offset_curve::OffsetFrom;
@@ -527,61 +565,8 @@ pub use repair::RepairRefusal;
 pub use repair::RepairReport;
 pub use repair::SewnGap;
 pub use repair::repair;
-pub use route::Which;
-pub use route::boolean;
-pub use route::box_solid;
-pub use route::chamfer;
-pub use route::chamfer_carrying_face;
-pub use route::chamfer_sides;
-pub use route::chamfer_sides_carrying_face;
-pub use route::cylinder;
-pub use route::draft;
-pub use route::extrude;
-pub use route::extrude_planar_regions;
-pub use route::extrude_tapered;
-pub use route::extrude_tapered_between;
-pub use route::extrude_whole_sides;
-pub use route::fillet;
-pub use route::fillet_each;
-pub use route::fillet_removing;
-pub use route::fillet_setback;
-#[cfg(any(test, feature = "backend-loopback"))]
+#[cfg(feature = "backend-loopback")]
 pub(crate) use route::held_kernel;
-pub use route::loft;
-pub use route::loft_end_frames;
-pub use route::loft_regions;
-pub use route::loft_regions_joined;
-pub use route::loft_regions_shaped;
-pub use route::loft_sheet_end_frames;
-pub use route::loft_shown;
-pub use route::loft_to_point;
-pub use route::loft_to_point_tangent;
-pub use route::loft_to_point_with_rails;
-pub use route::loft_with_rails;
-pub use route::loft_with_rails_joined;
-pub use route::loft_with_rails_shaped;
-pub use route::offset_faces;
-pub use route::query;
-pub use route::revolve;
-pub use route::revolve_joining_arcs;
-pub use route::revolve_whole;
-pub use route::revolve_whole_sides;
-pub use route::shell;
-pub use route::sphere;
-pub use route::step_brep_with_forms;
-pub use route::step_string;
-pub use route::sweep;
-pub use route::sweep_helix;
-pub use route::sweep_helix_radial;
-pub use route::sweep_point_path_with;
-pub use route::sweep_whole_sides;
-pub use route::sweep_with;
-pub use route::swept_volume;
-pub use route::thicken;
-pub use route::torus;
-pub use route::transform_face;
-pub use route::wedge;
-pub use route::which;
 pub use sew::EdgeSpec;
 pub use sew::FaceSpec;
 pub use sew::MAX_CHAIN_POINTS;
@@ -590,7 +575,7 @@ pub use sew::sew;
 pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
 pub use solidcore_ops::affine::direction_cosine;
-pub use solidcore_ops::edge_contacts::{Contact, ContactKind, EdgeOnFace, FlushEdges, OpenStretch, SideEdges, flush_edges};
+pub use solidcore_ops::edge_contacts::{Contact, ContactKind, EdgeOnFace, FlushEdges, OpenStretch, RunArc, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
 pub use solidcore_ops::measure::ParallelTurnError;
 pub use solidcore_ops::measure::angle_between_deg;
@@ -627,13 +612,6 @@ pub use solidcraft_smlib::trace as smlib_trace;
 pub use solidcraft_smlib::write_kernel_profiles;
 
 pub use rigor::with_rigor;
-pub use route::split_body;
-pub use route::split_body_by_faces;
-pub use route::split_body_by_sheet_where_it_cuts;
-pub use route::split_faces;
-pub use route::split_faces_where_crossed;
-pub use route::split_faces_with_map;
-pub use route::trim_keep;
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
 /// (feature `solidcore-profile`).
 #[cfg(feature = "solidcore-profile")]
@@ -700,11 +678,20 @@ pub use step_in::wait_for_kept_imports;
 pub use step_in::with_import_store;
 pub use step_out::ExportBody;
 pub use step_out::ExportProduct;
+pub use step_out::PmiDatum;
+pub use step_out::PmiDatumRef;
+pub use step_out::PmiFace;
+pub use step_out::PmiMaterial;
+pub use step_out::PmiTolerance;
+pub use step_out::PmiToleranceKind;
+pub use step_out::PmiZone;
 pub use step_out::StepExport;
 pub use step_out::StepHeader;
+pub use step_out::StepPmi;
 pub use step_out::step_export_bodies;
 pub use step_out::step_export_bodies_with_face_ids;
 pub use step_out::step_export_bodies_with_face_names;
+pub use step_out::step_export_bodies_with_pmi;
 pub use step_out::step_export_products;
 pub use stitch_split::stitch_split;
 pub use surface_extend::ExtendLimit;
@@ -852,10 +839,6 @@ pub(crate) use solidcraft_kernel_api::error::{BREP_COORDINATE_CEILING, wrapper_w
 /// The application's error, kernel-api's ([`solidcraft_kernel_api::error`]): solidcore's causes
 /// turn into it here (`smlib_error`, `call_error`, `tess_error`).
 pub use solidcraft_kernel_api::error::{KernelError, Result};
-
-/// The wall bound an offset's fold names: kernel-api's, where the fold's words are made.
-#[cfg(test)]
-pub(crate) use solidcraft_kernel_api::error::fold_wall_bound;
 
 /// A failed call of the solidcore wrapper as the interface keeps it ([`KernelError::Wrapper`]):
 /// its words, and the status it stands for: SMLib's own ([`solidcraft_smlib::Error::Status`]), or

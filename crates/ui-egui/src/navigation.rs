@@ -22,6 +22,10 @@ use crate::prefs::{OrbitAround, pivot_under};
 use crate::space_mouse::{BridgeMotion, Motion};
 use crate::viewport::{Hit, NavMode, axis_rect, nearest_quarter_turn, pick, pick_cached, projection};
 
+#[cfg(test)]
+#[path = "navigation_motion_tests.rs"]
+mod motion_tests;
+
 /// What a page's camera may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NavCaps {
@@ -356,7 +360,9 @@ fn twist_turn_styled(app: &mut SolveApp, rect: Rect, radians: f64, hover: Option
     if !radians.is_finite() {
         return;
     }
+    let selected = selection_pivot(app);
     let pivot = match app.preferences.orbit_around {
+        _ if selected.is_some() => selected,
         OrbitAround::ViewCentre => None,
         OrbitAround::Origin => Some(Vec3::ZERO),
         OrbitAround::Cursor => Some(match app.viewport.twist_pivot {
@@ -784,7 +790,10 @@ pub(crate) fn step_key_hold(app: &mut SolveApp, ctx: &egui::Context) {
 pub(crate) fn camera_motion(app: &mut SolveApp, rect: Rect, mut params: serde_json::Value) {
     let rect = crate::render_workspace::camera_rect(app, rect);
     let stored_fov = app.cam.fov;
-    params["camera"] = json!(projection(app, rect).cam);
+    // The camera the view is drawn with. `projection(app, rect).cam` is this same camera, built
+    // by the same call; the rest of the projection (the scene's box over bodies, sketches and
+    // routes, and the matrices from it) was thrown away, at every frame of a drag.
+    params["camera"] = json!(crate::viewport::drawn_camera(app));
     params["viewport"] = json!([rect.width().max(1.0), rect.height().max(1.0)]);
     params["free_orbit"] = json!(app.preferences.free_orbit);
     let _ = app.run("view.navigate", params);
@@ -819,6 +828,7 @@ pub(crate) struct CameraInput {
 /// selectable, so a press that would start a selection navigates as on empty space; with
 /// `caps.orbit` off, bindings that orbit do nothing and pan and zoom work as usual.
 pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, caps: NavCaps) -> CameraInput {
+    remember_selection_pivot(app);
     consume_middle_paste(app, ui, rect, resp);
     let input = handle_input(app, ui, rect, resp, caps);
     hold_perspective_distance(app);
@@ -1747,19 +1757,25 @@ pub(crate) fn device(app: &mut SolveApp, rect: Rect, caps: NavCaps) {
     // view, so what the user is looking at stays put. Off: around the view's centre, as before.
     // The cap keeps the point it started turning around until it is back at rest (and the view
     // shows it there); a device app sends no rest, so its turns pick it each frame.
-    let pivot = (turn && app.preferences.space_mouse_model_pivot).then(|| {
+    // With Orbit around the selection on and something selected, it turns about the middle of
+    // the selection instead, whichever of the two is chosen.
+    let pivot = if turn && (app.preferences.space_mouse_model_pivot || selection_orbits(app)) {
         let cap = app.viewport.device_motion.is_some_and(|m| m.motion.rotation != [0.0; 3]);
         match app.viewport.device_pivot.filter(|_| cap) {
-            Some(p) => p,
+            Some(p) => Some(p),
             None => {
-                let p = crate::prefs::pivot_under(app, &projection(app, rect), rect.center());
+                let p = selection_pivot(app).or_else(|| {
+                    app.preferences.space_mouse_model_pivot.then(|| crate::prefs::pivot_under(app, &projection(app, rect), rect.center()))
+                });
                 if cap {
-                    app.viewport.device_pivot = Some(p);
+                    app.viewport.device_pivot = p;
                 }
                 p
             }
         }
-    });
+    } else {
+        None
+    };
     if let Some(queued) = app.viewport.device_motion.take() {
         let before = app.cam;
         let lock = app.preferences.space_mouse_horizon_lock;
@@ -1993,7 +2009,7 @@ fn orbit_drag_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press: Op
     let pivot = if around_cursor {
         match app.preferences.orbit_around {
             // A CATIA middle click's point overrides the origin, for the snap as for the turn.
-            crate::prefs::OrbitAround::Origin if centred_pivot(app).is_none() => Some(Vec3::ZERO),
+            crate::prefs::OrbitAround::Origin if centred_pivot(app).is_none() && selection_pivot(app).is_none() => Some(Vec3::ZERO),
             _ => app.viewport.orbit_pivot,
         }
     } else {
@@ -2242,10 +2258,60 @@ fn apply_orbit_with_pivot(app: &mut SolveApp, rect: egui::Rect, dx: f64, dy: f64
 const UNROLL_TRAVEL: f64 = 240.0;
 
 /// The point to mark while an orbit turns about `pivot`: only when Orbit around names one the user
-/// cannot see (the origin, the model point under the cursor; the view's centre is what the eye
-/// already holds still) and Mark the orbit point is on (#17474).
+/// cannot see (the origin, the model point under the cursor, the middle of the selection; the
+/// view's centre is what the eye already holds still) and Mark the orbit point is on (#17474).
 fn orbit_mark(app: &SolveApp, pivot: Option<Vec3>) -> Option<Vec3> {
-    pivot.filter(|_| app.preferences.mark_orbit_point && (app.preferences.arcball_orbit || app.preferences.orbit_around != OrbitAround::ViewCentre))
+    pivot.filter(|_| {
+        app.preferences.mark_orbit_point
+            && (app.preferences.arcball_orbit || app.preferences.orbit_around != OrbitAround::ViewCentre || selection_orbits(app))
+    })
+}
+
+/// Whether Orbit around the selection is on and something is selected, or, with Keep the orbit
+/// center on, the middle of an earlier selection is kept.
+fn selection_orbits(app: &SolveApp) -> bool {
+    app.preferences.orbit_around_selection && (!app.session.selection.is_empty() || kept_selection_pivot(app).is_some())
+}
+
+/// The middle of the box around what is selected now, where the view shows it. None when nothing
+/// is selected or the selection has no place in the view (a parameter, a hidden body).
+fn live_selection_pivot(app: &SolveApp) -> Option<Vec3> {
+    if app.session.selection.is_empty() {
+        return None;
+    }
+    let c = crate::viewport::selection_bounds(app)?.center();
+    (c.x.is_finite() && c.y.is_finite() && c.z.is_finite()).then_some(c)
+}
+
+/// The middle of the last selection, while Keep the orbit center is on.
+fn kept_selection_pivot(app: &SolveApp) -> Option<Vec3> {
+    app.preferences.orbit_keep_selection_centre.then(|| app.viewport.kept_selection_pivot.as_ref().map(|(_, p)| *p)).flatten()
+}
+
+/// Keep the middle of the selection for Keep the orbit center: worked out once each time the
+/// selection changes, so clearing the selection leaves the last one's middle in place. A
+/// selection with no place in the view (a parameter) leaves the point it had.
+fn remember_selection_pivot(app: &mut SolveApp) {
+    if !(app.preferences.orbit_around_selection && app.preferences.orbit_keep_selection_centre) {
+        app.viewport.kept_selection_pivot = None;
+        return;
+    }
+    if app.session.selection.is_empty() || app.viewport.kept_selection_pivot.as_ref().is_some_and(|(s, _)| *s == app.session.selection) {
+        return;
+    }
+    let point = live_selection_pivot(app).or_else(|| app.viewport.kept_selection_pivot.as_ref().map(|(_, p)| *p));
+    app.viewport.kept_selection_pivot = point.map(|p| (app.session.selection.clone(), p));
+}
+
+/// The point an orbit turns about while Orbit around the selection is on: the middle of the box
+/// around what is selected, where the view shows it. With nothing selected, the middle of the last
+/// selection while Keep the orbit center is on. None when the option is off, nothing is selected
+/// (and nothing is kept), or the selection has no place in the view (a parameter, a hidden body).
+pub(crate) fn selection_pivot(app: &SolveApp) -> Option<Vec3> {
+    if !app.preferences.orbit_around_selection {
+        return None;
+    }
+    if app.session.selection.is_empty() { kept_selection_pivot(app) } else { live_selection_pivot(app) }
 }
 
 /// The point an orbit turns about, by Orbit around: the view's centre ([`view_middle`]), the world origin, or the
@@ -2256,6 +2322,11 @@ fn orbit_mark(app: &SolveApp, pivot: Option<Vec3>) -> Option<Vec3> {
 fn orbit_pivot(app: &SolveApp, rect: Rect, kept: KeptPivot, at: Pos2) -> (Option<Vec3>, KeptPivot) {
     // A CATIA middle click chose the point to turn about (#14589).
     if let Some(p) = centred_pivot(app) {
+        return (Some(p), (Some(p), None));
+    }
+    // Orbit around the selection: its middle. The selection does not change while the view
+    // turns, so every step finds the same point.
+    if let Some(p) = selection_pivot(app) {
         return (Some(p), (Some(p), None));
     }
     match app.preferences.orbit_around {
@@ -5993,6 +6064,102 @@ mod tests {
                     device(&mut h.app, rect, NavCaps::MODEL);
                 }
                 assert_eq!(h.app.viewport.device_pivot, model_pivot.then_some(held), "free={free}: the turn kept its point");
+            }
+        }
+    }
+
+    /// Orbit around the selection: with a body selected, a mouse orbit drag, a trackpad twist and
+    /// the 3D mouse keep the middle of that body still on screen. Off, or with nothing selected,
+    /// the view turns about the Orbit around point (here the view's centre) and the body swings.
+    #[test]
+    fn orbit_around_the_selection_holds_the_selected_body_still() {
+        use super::*;
+        use crate::space_mouse::{DeviceMotion, Motion};
+        use solidcraft_engine::Sel;
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+        for (on, select) in [(false, true), (true, false), (true, true)] {
+            let held = |h: &crate::scenario::Harness| {
+                let rect = h.app.viewport.rect.expect("the viewport");
+                projection(&h.app, rect).to_screen(Vec3::new(70.0, 10.0, 10.0)).expect("the selected box on screen")
+            };
+            let setup = || {
+                let mut h = crate::scenario::Harness::new();
+                h.app.preferences.orbit_around = crate::prefs::OrbitAround::ViewCentre;
+                h.app.preferences.orbit_around_selection = on;
+                h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+                h.app.run("solid.box", json!({"corner": [60, 0, 0], "length": 20, "width": 20, "height": 20, "operation": "new"})).unwrap();
+                h.app.fit_view();
+                h.frames(2);
+                let name = h.app.session.model.state().bodies.last().map(|b| b.name.clone()).expect("the second box");
+                if select {
+                    h.app.session.selection = vec![Sel::Body { name }];
+                }
+                h
+            };
+            let holds = on && select;
+            // A Shift+middle drag that starts over empty space, away from the selected box.
+            let mut h = setup();
+            let before = held(&h);
+            let at = h.app.viewport.rect.expect("the viewport").center() + vec2(0.0, -150.0);
+            let start = h.app.cam;
+            let send = |h: &mut crate::scenario::Harness, e: egui::Event| {
+                h.app.synthetic.push(e);
+                h.frame();
+            };
+            send(&mut h, egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+            send(&mut h, egui::Event::PointerMoved(at));
+            send(&mut h, egui::Event::PointerButton { pos: at, button: egui::PointerButton::Middle, pressed: true, modifiers: shift });
+            for i in 1..=20 {
+                send(&mut h, egui::Event::PointerMoved(at + vec2(i as f32 * 6.0, i as f32 * 3.0)));
+            }
+            assert!((h.app.cam.yaw - start.yaw).abs() > 0.05, "on={on} select={select}: the drag turned the view");
+            assert_eq!(held(&h).distance(before) < 1.0, holds, "on={on} select={select}: mouse orbit moved the box {before:?} -> {:?}", held(&h));
+            send(&mut h, egui::Event::PointerButton { pos: at, button: egui::PointerButton::Middle, pressed: false, modifiers: shift });
+            // A trackpad twist.
+            let mut h = setup();
+            let rect = h.app.viewport.rect.expect("the viewport");
+            let before = held(&h);
+            twist_turn(&mut h.app, rect, 0.4, Some(rect.center()));
+            assert_eq!(held(&h).distance(before) < 1.0, holds, "on={on} select={select}: the twist moved the box");
+            // The 3D mouse cap, with the classic (view centre) turn.
+            let mut h = setup();
+            let before = held(&h);
+            for _ in 0..10 {
+                h.app.viewport.device_motion =
+                    Some(DeviceMotion { motion: Motion { translation: [0.0; 3], rotation: [0.5, 0.5, 0.0] }, seconds: 0.05 });
+                device(&mut h.app, rect, NavCaps::MODEL);
+            }
+            assert_eq!(held(&h).distance(before) < 1.0, holds, "on={on} select={select}: the 3D mouse moved the box");
+        }
+    }
+
+    /// Keep the orbit center: after the selection is cleared, a twist still turns about the middle
+    /// of the last selection, and selecting another body moves the point there. Off, clearing the
+    /// selection gives the Orbit around point back (here the view's centre) and the body swings.
+    #[test]
+    fn keep_the_orbit_center_turns_about_the_last_selection_until_another_is_selected() {
+        use super::*;
+        use solidcraft_engine::Sel;
+        for keep in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.preferences.orbit_around = crate::prefs::OrbitAround::ViewCentre;
+            h.app.preferences.orbit_around_selection = true;
+            h.app.preferences.orbit_keep_selection_centre = keep;
+            h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+            h.app.run("solid.box", json!({"corner": [60, 0, 0], "length": 20, "width": 20, "height": 20, "operation": "new"})).unwrap();
+            h.app.fit_view();
+            h.frames(2);
+            let names: Vec<String> = h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+            let rect = h.app.viewport.rect.expect("the viewport");
+            for (name, middle) in [(names[1].clone(), Vec3::new(70.0, 10.0, 10.0)), (names[0].clone(), Vec3::new(10.0, 10.0, 10.0))] {
+                h.app.session.selection = vec![Sel::Body { name }];
+                h.frames(2);
+                h.app.session.selection.clear();
+                h.frames(2);
+                let at = |h: &crate::scenario::Harness| projection(&h.app, rect).to_screen(middle).expect("the box on screen");
+                let before = at(&h);
+                twist_turn(&mut h.app, rect, 0.4, Some(rect.center()));
+                assert_eq!(at(&h).distance(before) < 1.0, keep, "keep={keep}: the twist after clearing the selection moved {middle:?}");
             }
         }
     }
