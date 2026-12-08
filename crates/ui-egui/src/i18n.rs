@@ -943,15 +943,15 @@ mod tests {
     }
 
     /// No message is mojibake: UTF-8 read as Windows-1252 and saved again, which showed the
-    /// Finger Joint dialog as `Ø§Ù„ØµÙØ§Ø¦Ø­` in Arabic (#28925). Checks the catalog files and
+    /// Finger Joint dialog as Latin symbols in Arabic (#28925). Checks the catalog files and
     /// pending files as written, so a bad batch fails here before it ships.
     #[test]
     fn no_message_is_utf8_misread_as_windows_1252() {
         // Real text whose characters also happen to spell valid UTF-8 bytes.
         const GENUINE: &[(&str, &str)] = &[("fi", "Sort Z to A")];
         assert_eq!(undo_cp1252_misread("gewÃ¼nschten Reihenfolge wÃ¤hlen"), Some("gewünschten Reihenfolge wählen".into()));
-        assert_eq!(undo_cp1252_misread("Ø§Ù„ØµÙØ§Ø¦Ø­"), Some("الصفائح".into()));
-        assert_eq!(undo_cp1252_misread("æ¿"), Some("板".into()), "undefined 1252 bytes pass through");
+        assert_eq!(undo_cp1252_misread("Ø§Ù„ØµÙ\u{81}Ø§Ø¦Ø\u{ad}"), Some("الصفائح".into()));
+        assert_eq!(undo_cp1252_misread("æ\u{9d}¿"), Some("板".into()), "undefined 1252 bytes pass through");
         assert_eq!(undo_cp1252_misread("Gebürstet, längs"), None);
         assert_eq!(undo_cp1252_misread("Rør Ølæg"), None);
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/locales");
