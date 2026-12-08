@@ -1083,8 +1083,11 @@ mod tests {
     }
 
     /// The evaluation cache weighs a held body by the topology its kernel gives and the bytes its
-    /// kernel keeps for its geometry, with no record made. The loopback keeps solidcore's body,
-    /// so the held body costs what solidcore's own body costs (#19629), splines included.
+    /// kernel keeps for its geometry, with no record made. The loopback keeps solidcore's body of
+    /// the record it was handed, so the held body costs what solidcore's own body of that record
+    /// costs (#19629), splines included. Its record is a copy, which holds no spare room in its
+    /// lists ([`solidcore_record::brep::Brep::heap_bytes`] counts a list by its capacity), so it
+    /// is weighed against solidcore's body of a copy too.
     #[test]
     fn a_held_body_is_weighed_by_its_topology_and_geometry_with_no_record() {
         let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
@@ -1097,7 +1100,9 @@ mod tests {
         )));
         for (what, solid) in [("drilled box", drilled), ("variable round", round)] {
             let held = hold(solid.clone());
-            assert_eq!(held.retained_bytes(), solid.retained_bytes(), "{what}");
+            let copy = Body::from_record_unheld(solid.record().clone()).unwrap();
+            assert_eq!(held.retained_bytes(), copy.retained_bytes(), "{what}");
+            assert!(held.retained_bytes() <= solid.retained_bytes(), "{what}");
             assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
         }
     }
