@@ -5438,8 +5438,19 @@ fn a_notch_passing_within_a_tolerance_outside_a_balls_seam_corner_cuts_it() {
         let report = res.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "d {d}: {}", report.text);
         assert_eq!(res.solid_count().unwrap(), 1, "d {d}");
-        // the ball, the cap, the notch's side and bottom
-        assert_eq!(res.counts().unwrap(), [4, 8, 6], "d {d}");
+        // the ball, the cap, the notch's side and bottom. At d = 2e-5 the notch's top circle
+        // crosses the cap's edge d / cos 3.40 deg = 2.0035e-5 from the seam's corner C (the
+        // chord from C to the notch's centre, of length r + d on the cap's circle of radius
+        // R = 1.6, meets the circle's tangent at C at an angle of cosine
+        // sqrt(1 - ((r + d) / 2R)^2) = 0.99824; MEASURED 2.0035e-5 between the two
+        // vertices), past the body's 2e-5 tolerance: the crossing and the corner are two
+        // vertices, with the cap edge's 2.0035e-5 piece between them, an edge and a vertex
+        // more. (The kernel merged them before, raising the corner's tolerance to 8e-5 and
+        // moving it 1.8e-7 off the corner. A crossing 1.0018 tolerances away is on the
+        // tolerance's edge, where rounding decides; det's maths now keeps both points where
+        // they are.)
+        let want: [usize; 3] = if d < 2e-5 { [4, 8, 6] } else { [4, 9, 7] };
+        assert_eq!(res.counts().unwrap(), want, "d {d}");
         // the seam meridian: radius 2 about the origin in the xz plane, on +x
         let (gap, tol) = seam_vertex_gap(&res, [edge, 0.0, cap], |[x, y, z]| {
             det::hypot(y, det::hypot(x, z) - big)
