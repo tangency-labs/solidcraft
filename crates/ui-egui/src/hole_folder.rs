@@ -137,6 +137,18 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
                 }
             }
         }
+        // A clearance hole's screw head sits only in its own recess (#17948). A folder opened
+        // from numbers (a mixed one) that changes the Hole Type takes the head off: the folder's
+        // own numbers size the new recess, and the hole keeps its bolt size and fit.
+        let fits = |head: &str| match params.get("type").and_then(Value::as_str) {
+            None => true,
+            Some("counterbore") => crate::dialogs_hole::head_hole_kind(head) == 1,
+            Some("countersink") => crate::dialogs_hole::head_hole_kind(head) == 2,
+            Some(_) => false,
+        };
+        if params.get("head").and_then(Value::as_str).is_some_and(|head| !fits(head)) {
+            params.remove("head");
+        }
         out.push((cmd, redefine));
     }
     Ok(out)

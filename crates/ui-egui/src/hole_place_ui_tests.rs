@@ -751,6 +751,68 @@ fn edit_holes_on_a_folder_of_clearance_holes_sizes_each_for_a_new_bolt() {
     assert_eq!(sizes("C3"), (Some("M3".to_string()), [3.4, 6.5, 3.5]), "not in the folder");
 }
 
+/// Edit Holes on a folder that mixes a clearance hole sized for a screw head with a hole made
+/// from its numbers opens on the numbers. A Hole Type changed there takes the head off the
+/// clearance hole, whose recess the folder's numbers now size, so neither hole is refused: a
+/// socket head's counterbore becomes a countersink, and a countersunk head's countersink becomes
+/// a counterbore. Each keeps its bolt size and its own clearance diameter.
+#[test]
+fn a_mixed_folder_changes_the_hole_type_of_a_clearance_hole_sized_for_a_head() {
+    use solidcraft_engine::doc::HoleKind;
+    let mut h = block_as_installed();
+    h.app.run("solid.hole", json!({"position": [25, 8, 20], "clearance": "M3", "head": "ISO 4762", "name": "Cap"})).unwrap();
+    h.app
+        .run("solid.hole", json!({"position": [10, 24, 20], "diameter": 4, "type": "counterbore", "cb_diameter": 8, "cb_depth": 3, "name": "Bored"}))
+        .unwrap();
+    h.app.run("solid.hole", json!({"position": [35, 8, 20], "clearance": "M5", "head": "ISO 10642", "name": "Flat"})).unwrap();
+    h.app.run("solid.hole", json!({"position": [10, 8, 20], "diameter": 4, "type": "countersink", "cs_diameter": 9, "name": "Sunk"})).unwrap();
+    h.app.run("timeline.group", json!({"name": "To countersink", "features": ["Cap", "Bored"]})).unwrap();
+    h.app.run("timeline.group", json!({"name": "To counterbore", "features": ["Flat", "Sunk"]})).unwrap();
+    let edit = |h: &mut Harness, folder: &str, to: usize, recess: [&str; 2]| {
+        h.step(&json!({"call": "ui.editFolder", "params": {"folder": folder}})).unwrap();
+        h.frames(3);
+        match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            Some(Kind::Hole { kind, opts, cb_diameter, cb_depth, cs_diameter, cs_angle, .. }) => {
+                assert!(!opts.clearance, "{folder}: a hole in it is made from its numbers");
+                *kind = to;
+                let [d, second] = recess.map(String::from);
+                if to == 1 {
+                    (*cb_diameter, *cb_depth) = (d, second);
+                } else {
+                    (*cs_diameter, *cs_angle) = (d, second);
+                }
+            }
+            _ => panic!("the Hole dialog is open"),
+        }
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{folder}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    };
+    edit(&mut h, "To countersink", 2, ["10", "90"]);
+    edit(&mut h, "To counterbore", 1, ["11", "4"]);
+    let doc = &h.app.session.doc;
+    let mm = |e: &solidcraft_engine::doc::Expr| doc.eval(e, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+    let hole = |name: &str| {
+        let f = doc.features.iter().find(|f| f.name == name).unwrap();
+        match &f.kind {
+            FeatureKind::Hole { diameter, hole, clearance, .. } => {
+                let recess = match hole {
+                    HoleKind::Countersink { cs_diameter, .. } => ("countersink", mm(cs_diameter), 0.0),
+                    HoleKind::Counterbore { cb_diameter, cb_depth, .. } => ("counterbore", mm(cb_diameter), mm(cb_depth)),
+                    other => panic!("{name}: {other:?}"),
+                };
+                (clearance.as_ref().map(|c| (c.size.clone(), c.head.clone())), mm(diameter), recess)
+            }
+            other => panic!("{name}: not a hole: {other:?}"),
+        }
+    };
+    assert_eq!(hole("Cap"), (Some(("M3".into(), None)), 3.4, ("countersink", 10.0, 0.0)));
+    assert_eq!(hole("Bored"), (None, 4.0, ("countersink", 10.0, 0.0)));
+    assert_eq!(hole("Flat"), (Some(("M5".into(), None)), 5.5, ("counterbore", 11.0, 4.0)));
+    assert_eq!(hole("Sunk"), (None, 4.0, ("counterbore", 11.0, 4.0)));
+}
+
 /// Single holes on the block's top and front faces, made with OK; the new Hole features' ids.
 fn holes_on_two_faces(h: &mut Harness) -> Vec<u64> {
     let before = h.app.session.doc.features.len();
