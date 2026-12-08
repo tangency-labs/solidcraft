@@ -212,13 +212,16 @@ commands:
                   that uses a mesh and xtask/mesh-decisions/ does not list, and on a listed one
                   that no longer does (the list only shrinks)
   app-geometry [--print] [--base REF]
-                  check that apps compute no geometry: fails on a function in crates/doc, engine,
-                  ui-egui, io, kernel or geom that does vector maths, solves or mesh queries, is
-                  new since the base (git merge-base HEAD REF with --base, which ci --base passes
-                  on, else git merge-base HEAD origin/main, else HEAD~1) and
-                  xtask/app-geometry.txt does not list; reports unlisted sites from main and warns
-                  on stale lines; prints the listed count per crate. --print writes the sites
-                  found, in the list's format
+                  check that apps compute no geometry: in every workspace crate outside solidcore/
+                  and xtask (from cargo metadata), fails on a function that does vector maths,
+                  component arithmetic on x/y/z, transcendentals or roots on coordinates, solves or
+                  mesh queries, is new since the base (git merge-base HEAD REF with --base, which ci
+                  --base passes on, else git merge-base HEAD origin/main, else HEAD~1) and
+                  xtask/app-geometry.txt does not list; on a listed one that uses an operation more
+                  often than its line says; and on a crate whose lines grew against the base's list
+                  (a line moved to another crate). Reports unlisted sites from main, warns on stale or
+                  too-high lines, prints the listed count per crate. --print writes the sites found,
+                  in the list's format
   ui-text-ids [--add-imports] [--base REF]
                   check that new code reads interface text with tr!(id), not a string key
                   (tr(id), app.tr(id) with a literal): fails on a file with more string-key calls than at
