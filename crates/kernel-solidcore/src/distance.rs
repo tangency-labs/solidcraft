@@ -24,18 +24,7 @@ use crate::body::{Body, PointClass};
 use crate::surface_kind::{FaceSurface, surface_of};
 use crate::{KernelError, Result, guard};
 
-/// The minimum distance between two bodies and the points where it is reached.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BodyDistance {
-    pub distance: f64,
-    /// On the first body.
-    pub from: Vec3,
-    /// On the second body.
-    pub to: Vec3,
-    /// Measured on the exact faces and edges (false: on the meshes, for a mesh body or where the
-    /// exact geometry gave no answer).
-    pub exact: bool,
-}
+pub use solidcraft_kernel_api::body_values::BodyDistance;
 
 /// A body made ready for distance queries: its mesh's triangles under a hierarchy, and its faces
 /// and edges initialized lazily as individual exact queries need them. Share one between the
@@ -505,13 +494,7 @@ fn interior_candidates(a: &DistanceShape, b: &DistanceShape, region: &Aabb3, cap
     out
 }
 
-/// Faces or edges of a body, by their index in the body's face or edge order: what one item of a
-/// measurement is on the body's exact B-rep ([`edges_closest`], [`point_closest`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Members<'a> {
-    Faces(&'a [usize]),
-    Edges(&'a [usize]),
-}
+pub use solidcraft_kernel_api::body_values::Members;
 
 /// The closest points of edges `edges` of `a` (over each edge's own interval) and the faces (as
 /// they are trimmed) or edges `to` of `b`, on the exact curves and surfaces: the kernel's
