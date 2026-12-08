@@ -2714,17 +2714,17 @@ mod remedy_tests {
     use solidcore::error::ErrorKind;
 
     /// A resize to `size`, which meets the refusing check itself.
-    fn closed(size: f64, measure: FitMeasure, bound: Bound, edge: Option<usize>) -> Option<Remedy> {
-        Some(Remedy::Resize {
+    fn closed(size: f64, measure: FitMeasure, bound: Bound, edge: Option<usize>) -> Remedy {
+        Remedy::Resize {
             fit: Some(Fit::closed(size, measure, bound, edge)),
-        })
+        }
     }
 
     /// A resize to short of `size`: the refusing check passes only short of it.
-    fn open(size: f64, measure: FitMeasure, bound: Bound) -> Option<Remedy> {
-        Some(Remedy::Resize {
+    fn open(size: f64, measure: FitMeasure, bound: Bound) -> Remedy {
+        Remedy::Resize {
             fit: Some(Fit::open(size, measure, bound, None)),
-        })
+        }
     }
 
     const UNSUPPORTED: Option<Remedy> = Some(Remedy::Unsupported);
@@ -2778,7 +2778,7 @@ mod remedy_tests {
                     why: None,
                     builds: true,
                 },
-                closed(1.5, Distance, Bound::AtMost, None),
+                Some(closed(1.5, Distance, Bound::AtMost, None)),
             ),
             (
                 Error::TooLarge {
@@ -2789,7 +2789,7 @@ mod remedy_tests {
                     why: Some(RoomReason::BallDoesNotFit),
                     builds: false,
                 },
-                closed(1.5, FitMeasure::Chord, Bound::AtMost, None),
+                Some(closed(1.5, FitMeasure::Chord, Bound::AtMost, None)),
             ),
             // 0: the estimate was built and refused, so no size is named
             (
@@ -2861,7 +2861,7 @@ mod remedy_tests {
                     at: vec![p],
                     fit: Some(0.75),
                 },
-                closed(0.75, Radius, Bound::AtMost, None),
+                Some(closed(0.75, Radius, Bound::AtMost, None)),
             ),
             (
                 Error::RoundsCross {
@@ -2883,7 +2883,7 @@ mod remedy_tests {
                     at: 0.5,
                     largest: 1.25,
                 },
-                closed(1.25, Radius, Bound::AtMost, None),
+                Some(closed(1.25, Radius, Bound::AtMost, None)),
             ),
             // a size that is not finite and positive: no size builds
             (
@@ -2997,7 +2997,7 @@ mod remedy_tests {
             (Error::PastTolerance { bound: 0.1 }, None),
             (
                 Error::TooFar { largest: Some(4.0) },
-                closed(4.0, Distance, Bound::AtMost, None),
+                Some(closed(4.0, Distance, Bound::AtMost, None)),
             ),
             (Error::TooFar { largest: None }, SOME_SIZE),
             (Error::TooFar { largest: Some(0.0) }, None),
@@ -3099,7 +3099,7 @@ mod remedy_tests {
                     tolerance: 1e-6,
                     smallest: 0.2,
                 },
-                closed(0.2, Radius, Bound::AtLeast, Some(3)),
+                Some(closed(0.2, Radius, Bound::AtLeast, Some(3))),
             ),
             (
                 Error::SeamMismatch {
@@ -3117,7 +3117,7 @@ mod remedy_tests {
                     builds: true,
                     rails_cross: None,
                 },
-                closed(2.5, Setback, Bound::AtLeast, None),
+                Some(closed(2.5, Setback, Bound::AtLeast, None)),
             ),
             // the fill's test refused it, under open corners where no patch is the corner
             (
@@ -3128,7 +3128,7 @@ mod remedy_tests {
                     builds: false,
                     rails_cross: None,
                 },
-                closed(2.5, Setback, Bound::AtLeast, None),
+                Some(closed(2.5, Setback, Bound::AtLeast, None)),
             ),
             // past the rails' crossing: a setback must reach past `least`
             (
@@ -3139,14 +3139,14 @@ mod remedy_tests {
                     builds: false,
                     rails_cross: Some(2.5),
                 },
-                open(2.5, Setback, Bound::AtLeast),
+                Some(open(2.5, Setback, Bound::AtLeast)),
             ),
             (
                 Error::SetbackTooLong {
                     vertex: 1,
                     largest: 3.0,
                 },
-                open(3.0, Setback, Bound::AtMost),
+                Some(open(3.0, Setback, Bound::AtMost)),
             ),
             // an angle: no measure names it yet
             (
@@ -3183,7 +3183,7 @@ mod remedy_tests {
                     distance: 1e-9,
                     resolution: 1e-6,
                 }),
-                closed(1e-6, Wall, Bound::AtLeast, None),
+                Some(closed(1e-6, Wall, Bound::AtLeast, None)),
             ),
             (
                 offset(OffsetRefusal::ToleranceUnresolved { tolerance: 1e-14 }),
@@ -3194,7 +3194,7 @@ mod remedy_tests {
             (offset(OffsetRefusal::FacesApart), UNSUPPORTED),
             (
                 offset(OffsetRefusal::PastSide { largest: 0.8 }),
-                closed(0.8, Distance, Bound::AtMost, None),
+                Some(closed(0.8, Distance, Bound::AtMost, None)),
             ),
             (
                 offset(OffsetRefusal::FaceCloses { largest: 0.4 }),
