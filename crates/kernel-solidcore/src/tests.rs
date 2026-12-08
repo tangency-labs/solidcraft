@@ -4685,7 +4685,7 @@ fn a_free_form_span_that_bows_out_of_plane_between_samples_has_no_plane() {
         SpaceBezier::new(&ctrl).unwrap()
     };
     let flat = span(0.0);
-    let n = PathSeg::plane_normal(&[PathSeg::Bezier(flat)], 1e-6).unwrap();
+    let n = crate::build::path_plane_normal(&[PathSeg::Bezier(flat)], 1e-6).unwrap();
     assert!(n.cross(Vec3::Z).len() < 1e-9, "{n:?}");
     let peak = (0..=4000).map(|i| flat.point(i as f64 / 4000.0).unwrap().z.abs()).fold(0.0, f64::max);
     assert!(peak == 0.0);
@@ -4698,7 +4698,7 @@ fn a_free_form_span_that_bows_out_of_plane_between_samples_has_no_plane() {
         let d = bowed.derivative(k as f64 / 8.0).unwrap();
         assert!(d.z.abs() <= 1e-9 * d.len(), "level at {k}/8: {d:?}");
     }
-    assert_eq!(PathSeg::plane_normal(&[PathSeg::Bezier(bowed)], 1e-6), None);
+    assert_eq!(crate::build::path_plane_normal(&[PathSeg::Bezier(bowed)], 1e-6), None);
 
     // A rational span in the plane through the origin tilted 30° about x, then a line in it.
     let (s, c) = (30f64.to_radians().sin(), 30f64.to_radians().cos());
@@ -4713,9 +4713,9 @@ fn a_free_form_span_that_bows_out_of_plane_between_samples_has_no_plane() {
         let b = tilted(lift);
         vec![PathSeg::Bezier(b), PathSeg::Line { a: b.end(), b: at(30.0, 10.0, 0.0) }]
     };
-    let n = PathSeg::plane_normal(&path(0.0), 1e-6).unwrap();
+    let n = crate::build::path_plane_normal(&path(0.0), 1e-6).unwrap();
     assert!(n.cross(normal).len() < 1e-9, "{n:?}");
-    assert_eq!(PathSeg::plane_normal(&path(1e-3), 1e-6), None);
+    assert_eq!(crate::build::path_plane_normal(&path(1e-3), 1e-6), None);
 }
 
 /// A drawing leader on an edge's polyline (#22195): the fraction of its length nearest a picked
@@ -4775,4 +4775,37 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
     assert!(draft.to_string().contains("a drafted cone would close within the face"), "{draft}");
     let no_room = crate::offset_backend::refused("offset faces", None, SmError::NoRoom);
     assert!(no_room.to_string().contains("the face may move in too far"), "{no_room}");
+}
+
+/// #27978: cutting a blind cylinder through an extruded wall tilted ~2.7e-7 rad from the
+/// cylinder axis produces a very eccentric plane-cylinder intersection ellipse (`rx ≈ 1.67e7`).
+/// Re-importing the boolean result through `check_decoded` must pass `SmEllipse::Test #1`
+/// rather than keeping stale affine-angle endpoints from the record.
+#[test]
+fn cylinder_cut_into_nearly_axial_extruded_wall_passes_decoded_check() {
+    let p0 = Vec2::new(4.000_000_344_917_806, -15.0);
+    let p1 = Vec2::new(4.0, -16.282_48);
+    let p2 = Vec2::new(10.0, -16.282_48);
+    let p3 = Vec2::new(10.0, -15.0);
+    let region = Region2 {
+        outer: Loop2 {
+            segs: vec![Seg2::Line { a: p0, b: p1 }, Seg2::Line { a: p1, b: p2 }, Seg2::Line { a: p2, b: p3 }, Seg2::Line { a: p3, b: p0 }],
+        },
+        holes: vec![],
+    };
+    let slab = crate::build::extrude(&Plane::XY, &[region], -200.0, 200.0).unwrap().remove(0);
+    let cyl = crate::build::cylinder(Vec3::new(0.01, -26.0, 174.99), Vec3::Y, 4.5, 15.0).unwrap();
+    let body = crate::ops::boolean(&slab, &cyl, crate::BoolOp::Cut).unwrap().expect("non-empty cut");
+    match crate::validation::check_decoded("SMLib boolean", body.record()).unwrap() {
+        crate::validation::DecodedCheck::Valid => {}
+        crate::validation::DecodedCheck::Refused(detail) => panic!("decoded check refused: {detail}"),
+    }
+    let dy = 16.282_48 - 15.0;
+    let slab_vol = 400.0 * dy * (6.0 - 0.5 * (p0.x - p1.x));
+    let r = 4.5_f64;
+    let d = 3.99_f64;
+    let seg_area = r * r * (d / r).acos() - d * (r * r - d * d).sqrt();
+    let expected_vol = slab_vol - seg_area * dy;
+    let vol = body.volume_at(1e-6).unwrap();
+    assert!((vol - expected_vol).abs() < 1e-3, "volume {vol} vs expected {expected_vol}");
 }
