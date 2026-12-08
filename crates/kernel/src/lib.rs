@@ -13,7 +13,8 @@
 //! primitives, [`box_solid`] and its kind; the extrusions and revolutions, [`extrude`], [`revolve`]
 //! and their kinds; the [`boolean`]; the fillets and chamfers, [`fillet`], [`chamfer`] and their
 //! kinds; [`shell`], [`thicken`], [`offset_faces`], [`transform_face`], [`draft`]; the splits and
-//! [`trim_keep`]; the sweeps, [`sweep`] and its kinds, and the lofts, [`loft`] and its kinds),
+//! [`trim_keep`]; the sweeps, [`sweep`] and its kinds, and the lofts, [`loft`] and its kinds; the
+//! blends solidcore's adapter used to route part-way through, [`fillet_g2`] and its kin),
 //! each calling a kernel's adapter through the kernel interface. Every other item is still the
 //! adapter's, re-exported under the path it always had (§12, step 10: the split moved the code and
 //! changed no caller); an item defined here shadows the adapter's of the same name. The rest of
@@ -29,8 +30,14 @@
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::*;
 
-#[cfg(feature = "solidcore")]
 pub mod affine;
+#[cfg(feature = "solidcore")]
+mod blends;
+#[cfg(feature = "solidcore")]
+pub use blends::{
+    chamfer_vertices, fillet_chord, fillet_g2, fillet_g2_corners, fillet_g2_with_g2_corners, fillet_radii, fillet_tapered, fillet_two_distances,
+    fillet_variable, fillet_variable_points, fillet_variable_spline, fillet_variable_spline_chain,
+};
 pub mod continuity;
 pub mod curves;
 pub mod developables;

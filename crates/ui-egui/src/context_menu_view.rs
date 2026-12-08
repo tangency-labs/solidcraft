@@ -215,7 +215,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         }
         "ui.restoreView" => {
             if let Some(v) = p.get("view").and_then(Value::as_str) {
-                crate::browser::restore_view(app, v);
+                if p.get("saved").and_then(Value::as_bool) == Some(true) {
+                    crate::browser::restore_saved_view(app, v);
+                } else {
+                    crate::browser::restore_view(app, v);
+                }
             }
         }
         "ui.updateView" => {

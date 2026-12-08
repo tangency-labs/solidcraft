@@ -624,6 +624,35 @@ pub struct UiState {
     pub recent_colors: Vec<[u8; 3]>,
 }
 
+impl UiState {
+    /// Keeps the session-only fields (`#[serde(skip)]`) of `now`: `ui.set` reads the rest from
+    /// JSON, which never carries them, so without this a `ui.set {perspective}` turned the Sketch
+    /// Palette's display choices and the open ribbon state back to their defaults.
+    pub(crate) fn keep_session_only(&mut self, now: &UiState) {
+        let UiState {
+            sketch_return_tab,
+            ribbon_open,
+            spline_degree,
+            spline_degree_last,
+            blend_curve_continuity,
+            ribbon_context,
+            dimension_hide_design_unit,
+            constraint_glyphs_selected_only,
+            sketch_open_view,
+            ..
+        } = now;
+        self.sketch_return_tab.clone_from(sketch_return_tab);
+        self.ribbon_open = *ribbon_open;
+        self.spline_degree.clone_from(spline_degree);
+        self.spline_degree_last = *spline_degree_last;
+        self.blend_curve_continuity = *blend_curve_continuity;
+        self.ribbon_context.clone_from(ribbon_context);
+        self.dimension_hide_design_unit = *dimension_hide_design_unit;
+        self.constraint_glyphs_selected_only = *constraint_glyphs_selected_only;
+        self.sketch_open_view = *sketch_open_view;
+    }
+}
+
 impl Default for UiState {
     fn default() -> Self {
         UiState {
@@ -2967,8 +2996,30 @@ impl SolveApp {
             self.set_status(tr!(self, "ui.repeat_nothing").to_string(), false);
             return false;
         };
+        // A sketch tool once the sketch is gone (Undo took it back) has nothing to draw in: say
+        // so as guidance, not as a failure of the tool (#28162).
+        if let Some(why) = self.repeat_refusal() {
+            self.set_status(why, false);
+            return false;
+        }
         self.start(&id);
         true
+    }
+
+    /// Why Repeat can't start the last command here: it is refused because no sketch is being
+    /// edited, and starting it would not open one first.
+    pub(crate) fn repeat_refusal(&self) -> Option<String> {
+        let (id, label) = self.last_command.as_ref()?;
+        let spec = solidcraft_engine::find_command(id)?;
+        if workspace::starts_a_sketch(self, id) {
+            return None;
+        }
+        // The refusal is compared, not the predicate: the 3D sketch tools give the same one.
+        let why = (spec.enabled)(&self.session).err()?;
+        if solidcraft_engine::cmd::in_sketch(&self.session).err().as_ref() != Some(&why) {
+            return None;
+        }
+        Some(format!("{}: {}", self.tr_command(id, label), self.tr_label(&why)))
     }
 
     /// Start a command the way a toolbar click does: interactive tools, menus and dialogs for commands
@@ -3496,6 +3547,7 @@ impl SolveApp {
         // place, so the ribbon keeps its tab however the menu was opened (#10540).
         let choice = match id {
             "view.visual_style" => Some(context_menu::Target::VisualStyle),
+            "view.apply" => Some(context_menu::Target::RestoreView),
             "view.tool" => Some(context_menu::Target::ViewTool),
             "select.filter" => Some(context_menu::Target::SelectionFilter),
             "select.mode" => Some(context_menu::Target::SelectionMode),
@@ -3620,7 +3672,11 @@ impl SolveApp {
             self.file_load.home_at_start = self.home.open;
         }
         dim_view::cancel();
-        self.tool = None;
+        // Finish Sketch adds the spline still being placed, so it has to reach `finish_sketch`
+        // with its drawing tool (#7958). Every other command ends the tool it replaces.
+        if id != "sketch.finish" {
+            self.tool = None;
+        }
         self.home.open = false;
         if dialogs_sheet::start_export(self, id) || toolbar::start_export(self, id) {
             return;
@@ -4493,6 +4549,12 @@ impl SolveApp {
     }
 
     fn leave_sketch(&mut self, command: &str) {
+        // Finish Sketch adds a spline that is still being placed, as a right-click does (#7958);
+        // a spline the command refuses keeps the sketch open with its points. Cancel Sketch
+        // leaves without what was not finished.
+        if command == "sketch.finish" && !sketch_tools::commit_pending_spline(self) {
+            return;
+        }
         self.prepare_sketch_exit();
         if self.session.sketch_restore_marker().is_some() {
             // Finishing now restores the marker in the engine: evaluate the complete
@@ -5535,6 +5597,7 @@ impl SolveApp {
         verify_job::tick(self);
         thickness_job::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
+        timeline::tick_open_rebuild(self, ctx);
         timeline::tick_feature_checks(self, ctx);
         edit_in_place::tick(self);
         browser_links::refresh(self, ctx, fresh_input);

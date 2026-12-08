@@ -1,25 +1,9 @@
 //! The router's body-making operations ([`solidcraft_kernel_api::Modelling`]).
 
-use solidcraft_kernel_api::OpKind;
-
 use crate::Result;
 use crate::body::Body;
 
-/// `op` on a body the registered kernel holds ([`super::held_kernel`]), made by that kernel and
-/// held by it, with its history renumbered and checked over `[body]`. `None` when no kernel is
-/// registered, it does not hold the body, or it does not take the operation: solidcore runs it.
-pub(crate) fn held_one(
-    body: &Body,
-    op: OpKind,
-    ask: impl FnOnce(
-        &dyn solidcraft_kernel_api::HeldKernel,
-        &dyn solidcraft_kernel_api::HeldBody,
-    ) -> Option<std::result::Result<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, solidcraft_kernel_api::BackendError>>,
-) -> Option<Result<Body>> {
-    held_one_with(body, op, |k, h| ask(k, h).map(|r| r.map(|made| (made, ())))).map(|r| r.map(|(b, ())| b))
-}
-
-/// Whether the kernel the route asks for `op` holds every body of `bodies`, so [`held_one`] may
+/// Whether the kernel the route asks for `op` holds every body of `bodies`, so [`held_one_named`] may
 /// ask it for the operation on them (a caller checks its inputs first then, as solidcore's
 /// would): `None` when no kernel is asked for `op`, or one is and an operand is not its body
 /// (solidcore runs it then, counted as a fallback); `Some(Err(..))` in that case when the run
@@ -40,8 +24,9 @@ pub(crate) fn held_make_named(
     super::held_kernel::ask(what, ask).map(|made| made.and_then(crate::adopt::made_from_nothing))
 }
 
-/// [`held_one`] for an operation `what` names that has no [`OpKind`] of its own (a surface
-/// operation).
+/// `what` (a surface operation) on a body the registered kernel holds, made by that kernel and
+/// held by it, with its history renumbered and checked over `[body]`. `None` when no kernel is
+/// registered, it does not hold the body, or it does not take the operation: solidcore runs it.
 pub(crate) fn held_one_named(
     body: &Body,
     what: &str,
@@ -127,22 +112,4 @@ pub(crate) fn held_of_many_with<T>(
         None => Ok(result),
     };
     Some(result.map(|b| (b, extra)))
-}
-
-/// [`held_one`] for an operation that also gives back what it says of its inputs (`T`: the
-/// picks a fillet left out, say).
-pub(crate) fn held_one_with<T>(
-    body: &Body,
-    op: OpKind,
-    ask: impl FnOnce(
-        &dyn solidcraft_kernel_api::HeldKernel,
-        &dyn solidcraft_kernel_api::HeldBody,
-    ) -> Option<std::result::Result<(std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, T), solidcraft_kernel_api::BackendError>>,
-) -> Option<Result<(Body, T)>> {
-    // Only the asked kernel's own bodies are its to operate on.
-    let held = match super::held_kernel::holds(body, op.name())? {
-        Ok(held) => held,
-        Err(e) => return Some(Err(e)),
-    };
-    Some(super::held_kernel::ask(op.name(), |k| ask(k, held))?.and_then(|(made, extra)| crate::adopt::made_from(made, body).map(|b| (b, extra))))
 }
