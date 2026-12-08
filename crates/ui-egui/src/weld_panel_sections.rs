@@ -341,7 +341,7 @@ fn notices(host: &mut impl ToolBody, state: &WeldPanelState, event: &mut WeldPan
                 [Field::accessory(
                     &key,
                     crate::tool_form::Accessory::Notice {
-                        message: tr(notice.message),
+                        message: notice.text.as_deref().unwrap_or_else(|| tr(notice.message)),
                         icon: icon_name(notice.kind),
                         severity,
                         inspected: &mut inspected,

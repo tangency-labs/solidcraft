@@ -1,0 +1,5 @@
+{
+  "en": {
+    "ui.weld.notice.stops_at_gap": "The bead stops at a gap in the joint (a hole, cope or notch): built in {stretches} stretches, {length} mm in all."
+  }
+}
