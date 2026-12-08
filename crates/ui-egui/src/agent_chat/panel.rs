@@ -2027,8 +2027,8 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
                 .inner;
             picker.response.backing_on_hover_text(tr!("ui.agent_chat_model_tip"));
             match picker.inner {
-                Some(ui_kit::Picked::Listed(m)) => chat.actions.push(PanelAction::SetModel(m)),
-                Some(ui_kit::Picked::Custom(m)) => chat.actions.push(PanelAction::SetCustomModel(m)),
+                Some(ui_kit::Picked::Listed(m)) if chat.models.iter().any(|known| known.id == m) => chat.actions.push(PanelAction::SetModel(m)),
+                Some(ui_kit::Picked::Listed(m) | ui_kit::Picked::Custom(m)) => chat.actions.push(PanelAction::SetCustomModel(m)),
                 None => {}
             }
         }
@@ -2342,6 +2342,9 @@ fn config_select(chat: &mut AgentChat, ui: &mut egui::Ui, option: &acp::ConfigOp
     });
     response.backing_on_hover_text(tip);
     match picked {
+        Some(ui_kit::Picked::Listed(value)) if is_model && !option.options.iter().any(|choice| choice.value == value) => {
+            chat.actions.push(PanelAction::SetCustomModel(value));
+        }
         Some(ui_kit::Picked::Listed(value)) => chat.actions.push(PanelAction::SetConfigOption { id: option.id.clone(), value }),
         Some(ui_kit::Picked::Custom(value)) => chat.actions.push(PanelAction::SetCustomModel(value)),
         None => {}
@@ -2606,10 +2609,12 @@ mod config_ui_tests {
         assert!(solidcraft_ui_registry::handle_at("agent_chat:model:alpha").is_none());
         assert!(solidcraft_ui_registry::handle_at("agent_chat:model:gamma").is_none());
 
-        // Custom model IDs added in Preferences also appear in the filtered list.
+        // Custom model IDs added in Preferences also appear in the filtered list and route through `SetCustomModel`.
         app.preferences.agent_visible_models.insert("api".into(), vec!["beta".into(), "custom/delta".into()]);
         assert_eq!(grouped_models(&app).iter().map(|(m, ..)| m.id.as_str()).collect::<Vec<_>>(), vec!["beta", "custom/delta"]);
         assert_eq!(listed_models(&app).iter().map(|(m, _)| m.id.as_str()).collect::<Vec<_>>(), vec!["beta"]);
+        click_switcher_control(&mut app, &ctx, 420.0, "agent_chat:model:custom/delta");
+        assert!(matches!(app.agent_chat.actions.pop(), Some(PanelAction::SetCustomModel(id)) if id == "custom/delta"));
     }
 }
 

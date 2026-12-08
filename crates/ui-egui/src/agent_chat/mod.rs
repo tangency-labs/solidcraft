@@ -4386,6 +4386,13 @@ fn poll_background_events(
         }
         if ready || (config_arrived && chat.state() == State::Ready) {
             apply_saved_model_on(chat, preferences);
+        } else if models_arrived && chat.config_options.is_none() && chat.state() == State::Ready {
+            let agent_id = chat.running_id.clone();
+            sync_visible_model_selection_on(chat, preferences, &agent_id);
+        }
+        if configured && !chat.config_pending && chat.state() == State::Ready {
+            let agent_id = chat.running_id.clone();
+            sync_visible_model_selection_on(chat, preferences, &agent_id);
         }
         if (ready || configured)
             && !chat.config_pending
@@ -4667,6 +4674,13 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         }
         if ready || (config_arrived && app.agent_chat.state() == State::Ready) {
             apply_saved_model(app);
+        } else if models_arrived && app.agent_chat.config_options.is_none() && app.agent_chat.state() == State::Ready {
+            let agent_id = app.agent_chat.running_id.clone();
+            sync_visible_model_selection_on(&mut app.agent_chat, &mut app.preferences, &agent_id);
+        }
+        if configured && !app.agent_chat.config_pending && app.agent_chat.state() == State::Ready {
+            let agent_id = app.agent_chat.running_id.clone();
+            sync_visible_model_selection_on(&mut app.agent_chat, &mut app.preferences, &agent_id);
         }
         if (ready || configured)
             && !app.agent_chat.config_pending
@@ -4801,15 +4815,19 @@ fn select_model_or_custom_on(chat: &mut AgentChat, preferences: &mut crate::pref
 /// allowed model so changing Preferences takes effect immediately in the Assistant header.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn sync_visible_model_selection(app: &mut SolveApp, agent_id: &str) {
-    if !app.agent_chat.state().running() || app.agent_chat.running_id != agent_id || app.agent_chat.state() == State::Busy {
+    sync_visible_model_selection_on(&mut app.agent_chat, &mut app.preferences, agent_id);
+}
+
+fn sync_visible_model_selection_on(chat: &mut AgentChat, preferences: &mut crate::prefs::Prefs, agent_id: &str) {
+    if !chat.state().running() || chat.running_id != agent_id || chat.state() == State::Busy || chat.config_pending {
         return;
     }
-    let allowed = visible_models_for(&app.preferences, agent_id).to_vec();
-    if allowed.is_empty() || allowed.iter().any(|id| id.trim() == app.agent_chat.model) {
+    let allowed = visible_models_for(preferences, agent_id).to_vec();
+    if allowed.is_empty() || allowed.iter().any(|id| id.trim() == chat.model) {
         return;
     }
-    if let Some(next) = first_allowed_model(&app.agent_chat, &allowed) {
-        select_model_or_custom_on(&mut app.agent_chat, &mut app.preferences, &next);
+    if let Some(next) = first_allowed_model(chat, &allowed) {
+        select_model_or_custom_on(chat, preferences, &next);
     }
 }
 

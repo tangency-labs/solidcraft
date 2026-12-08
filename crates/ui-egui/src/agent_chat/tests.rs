@@ -11314,4 +11314,39 @@ fn visible_models_switches_active_session_on_restore_and_settings_sync() {
         "expected immediate switch to first allowed model when Ready: {:?}",
         script.calls()
     );
+
+    // Confirm hydrogen, then narrow visibility while a config request is pending (`config_pending`);
+    // reconciliation runs as soon as `ConfigOptionFinished` clears `config_pending`.
+    script.report(Event::ConfigOptionFinished { id: "model".into(), result: Ok(vec![model_option("hydrogen")]) });
+    poll(&mut app, &ctx);
+    let calls_pending = script.calls().len();
+    app.agent_chat.config_pending = true;
+    app.preferences.agent_visible_models.insert("antigravity".into(), vec!["neon".into()]);
+    sync_visible_model_selection(&mut app, "antigravity");
+    assert_eq!(script.calls().len(), calls_pending, "must wait while config_pending is true");
+    script.report(Event::ConfigOptionFinished { id: "other".into(), result: Ok(vec![model_option("hydrogen")]) });
+    poll(&mut app, &ctx);
+    assert!(
+        script.calls().iter().skip(calls_pending).any(|c| c == "set_config_option: model=neon"),
+        "expected reconciliation after ConfigOptionFinished clears config_pending: {:?}",
+        script.calls()
+    );
+
+    // In legacy mode, late `Event::Models` listing must also reconcile a hidden active model.
+    app.agent_chat.config_options = None;
+    app.agent_chat.model = "carbon".into();
+    let calls_legacy = script.calls().len();
+    script.report(Event::Models {
+        models: vec![
+            acp::ModelInfo { id: "carbon".into(), name: "Carbon".into(), description: String::new() },
+            acp::ModelInfo { id: "neon".into(), name: "Neon".into(), description: String::new() },
+        ],
+        current: "carbon".into(),
+    });
+    poll(&mut app, &ctx);
+    assert!(
+        script.calls().iter().skip(calls_legacy).any(|c| c == "set_model: neon"),
+        "expected legacy Models arrival to switch off hidden active model: {:?}",
+        script.calls()
+    );
 }
