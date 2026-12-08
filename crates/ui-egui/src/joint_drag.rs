@@ -167,15 +167,13 @@ fn on_the_design(app: &SolveApp) -> bool {
 pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let Some((body, at)) = crate::occurrence_drag::grabbed_face(app, proj, p) else { return false };
     let s = &app.session;
-    let Some(occurrence) = crate::dialogs_assembly::occurrence_of_body(s, &body).filter(|o| *o != 0) else { return false };
+    let Some(path) = crate::dialogs_assembly::placement_of_body(s, &body) else { return false };
+    let Some(&occurrence) = path.last().filter(|o| **o != 0) else { return false };
     // A part inside a linked subassembly has no joint of its own: the joints its subassembly's
     // occurrence has move it, the copy grabbed and no other. It is asked for by its placement.
     if s.doc.link_keeping_occurrence(occurrence).is_some() {
         let st = s.model.state();
-        let Some(path) = s.doc.body_frames_with_source(&st).into_iter().find(|(world, ..)| *world == body).map(|(_, _, _, path, _)| path) else {
-            return false;
-        };
-        if path.last() != Some(&occurrence) || joints::motion_axes(&s.doc, &st, occurrence, &path).is_empty() {
+        if joints::motion_axes(&s.doc, &st, occurrence, &path).is_empty() {
             return false;
         }
         // The point grabbed with the placement shown, moves not captured included, so a part an
@@ -192,13 +190,19 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
             Some(Drag { occurrence, path, local, origin: at, normal, pivot: None, pointer: at, frames: Frames::Applied { pushed: false } });
         return true;
     }
-    if !s.doc.assembly.joints.iter().any(|j| !j.suppressed && (j.a.occurrence == occurrence || j.b.occurrence == occurrence)) {
+    // The part clicked, or else the nearest sub-assembly it sits in that joints leave free to move
+    // (#28787): a sub-assembly on a slider joint whose parts are held by a rigid group has no part
+    // with a joint of its own, so dragging any of its parts drags the sub-assembly.
+    let jointed = |o: u64| s.doc.assembly.joints.iter().any(|j| !j.suppressed && (j.a.occurrence == o || j.b.occurrence == o));
+    if !path.iter().any(|o| *o != 0 && jointed(*o)) {
         return false;
     }
     let sol = joints::solve(&s.doc, &s.model.state());
-    if !sol.world.contains_key(&occurrence) || sol.dof.get(&occurrence).is_none_or(|d| *d == 0) {
+    let Some(occurrence) =
+        path.iter().rev().copied().find(|o| *o != 0 && jointed(*o) && sol.world.contains_key(o) && sol.dof.get(o).is_some_and(|d| *d > 0))
+    else {
         return false;
-    }
+    };
     // The point grabbed with the placement shown, moves not captured included, so a part an
     // exploded view shows apart is taken where it is drawn (#25873).
     let placed = app.session.placed_document();
@@ -1498,5 +1502,108 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), 200);
         assert_eq!(h.app.session.undo.first().map(|s| s.label.clone()), second, "only the oldest step went");
         assert_eq!(h.app.session.undo.last().map(|s| s.label.as_str()), Some("Reach Point"), "the drag's step is on top");
+    }
+
+    /// A grounded `Rail` and a `Carriage` sub-assembly holding `Block` and `Cap` in a rigid group,
+    /// placed on `Rail` by a slider joint along +X (#28787).
+    fn slider_carriage() -> (Harness, u64, egui::Pos2, egui::Pos2) {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        run(&mut h, "component.create", json!({"name": "Rail"}));
+        run(&mut h, "solid.box", json!({"length": 300, "width": 30, "height": 10, "corner": [0, 0, -10], "body_name": "Rail"}));
+        run(&mut h, "component.activate", json!({"component": "root"}));
+        run(&mut h, "component.create", json!({"name": "Carriage"}));
+        run(&mut h, "component.create", json!({"name": "Block"}));
+        run(&mut h, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"}));
+        run(&mut h, "component.activate", json!({"component": "Carriage"}));
+        run(&mut h, "component.create", json!({"name": "Cap"}));
+        run(&mut h, "solid.box", json!({"length": 40, "width": 30, "height": 5, "corner": [0, 0, 20], "body_name": "Cap"}));
+        run(&mut h, "component.activate", json!({"component": "root"}));
+        let (rail, carriage, block, cap) = (occurrence(&h, "Rail"), occurrence(&h, "Carriage"), occurrence(&h, "Block"), occurrence(&h, "Cap"));
+        let carriage_comp = h.app.session.doc.find_component("Carriage").expect("Carriage component");
+        h.app.session.doc_mut().assembly.rigid_groups.push(solidcraft_engine::doc::joints::RigidGroup {
+            id: 1,
+            name: "Carriage".into(),
+            component: carriage_comp,
+            members: vec![block, cap],
+        });
+        run(&mut h, "occurrence.ground", json!({"occurrence": rail, "grounded": true}));
+        let at = |o: u64| json!({"occurrence": o, "point": [0, 15, 0], "z": [1, 0, 0]});
+        run(&mut h, "joint.create", json!({"type": "slider", "a": at(rail), "b": at(carriage), "flip": true, "name": "Carriage slide"}));
+        let top = Vec3::new(20.0, 15.0, 25.0);
+        assert!(apply_point(&joints::occurrence_world(&h.app.session.doc, carriage), top).dist(top) < 1e-6, "Carriage stays in place");
+        h.call("ui.view", json!({"view": "top"}));
+        h.app.cam.target = Vec3::new(60.0, 15.0, 10.0);
+        h.app.cam.distance = 250.0;
+        h.frames(3);
+        let (a, b) = (screen(&mut h, top), screen(&mut h, Vec3::new(80.0, 15.0, 25.0)));
+        (h, carriage, a, b)
+    }
+
+    /// #28787: dragging a part inside a rigid-grouped sub-assembly on a slider joint moves the
+    /// sub-assembly along its slider in one undo step, and undo puts it back.
+    #[test]
+    fn dragging_a_part_in_a_jointed_subassembly_moves_the_subassembly_along_its_slider() {
+        let (mut h, carriage, a, b) = slider_carriage();
+        let block = occurrence(&h, "Block");
+        let block_path = h.app.session.doc.occurrence_path(block).expect("Block path");
+        assert!(h.app.session.drag_group(&block_path).is_err(), "plain part drag refuses a rigid-group member");
+        let origin = Vec3::new(20.0, 15.0, 25.0);
+        let undo = h.app.session.undo.len();
+        press_and_move(&mut h, a, b);
+        assert_eq!(h.app.viewport.joint_drag.as_ref().map(|d| d.occurrence), Some(carriage), "the drag targets Carriage");
+        assert!(h.app.viewport.boxsel.is_none(), "not a selection box");
+        release(&mut h, b);
+        assert!(h.app.viewport.joint_drag.is_none());
+        let moved = apply_point(&joints::occurrence_world(&h.app.session.doc, carriage), origin);
+        assert!(moved.dist(Vec3::new(80.0, 15.0, 25.0)) < 0.5, "Carriage slid along +X: {moved:?}");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the drag");
+        run(&mut h, "edit.undo", json!({}));
+        let back = apply_point(&joints::occurrence_world(&h.app.session.doc, carriage), origin);
+        assert!(back.dist(origin) < 1e-9, "undo restored Carriage: {back:?}");
+    }
+
+    /// #28787: when the jointed sub-assembly itself is grounded (zero DOF), dragging one of its
+    /// parts does not begin a joint drag or move the sub-assembly.
+    #[test]
+    fn dragging_a_part_in_a_grounded_jointed_subassembly_does_not_move_it() {
+        let (mut h, carriage, a, b) = slider_carriage();
+        run(&mut h, "occurrence.ground", json!({"occurrence": carriage, "grounded": true}));
+        h.frames(2);
+        let before = joints::occurrence_world(&h.app.session.doc, carriage);
+        press_and_move(&mut h, a, b);
+        assert!(h.app.viewport.joint_drag.is_none(), "a grounded sub-assembly has no free DOF to drag");
+        release(&mut h, b);
+        assert_eq!(joints::occurrence_world(&h.app.session.doc, carriage), before);
+    }
+
+    /// #28787: when a part inside a jointed sub-assembly has its own free joint, dragging that
+    /// part still drags the part's own occurrence (nearest free jointed ancestor wins).
+    #[test]
+    fn dragging_a_part_with_its_own_free_joint_inside_a_jointed_subassembly_drags_the_part_first() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        run(&mut h, "component.create", json!({"name": "Rail"}));
+        run(&mut h, "solid.box", json!({"length": 300, "width": 30, "height": 10, "corner": [0, 0, -10], "body_name": "Rail"}));
+        run(&mut h, "component.activate", json!({"component": "root"}));
+        run(&mut h, "component.create", json!({"name": "Carriage"}));
+        run(&mut h, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Base"}));
+        run(&mut h, "component.create", json!({"name": "Arm"}));
+        run(&mut h, "solid.box", json!({"length": 60, "width": 6, "height": 5, "corner": [17, 12, 10], "body_name": "Arm"}));
+        run(&mut h, "component.activate", json!({"component": "root"}));
+        let (rail, carriage, arm) = (occurrence(&h, "Rail"), occurrence(&h, "Carriage"), occurrence(&h, "Arm"));
+        run(&mut h, "occurrence.ground", json!({"occurrence": rail, "grounded": true}));
+        let slide_at = |o: u64| json!({"occurrence": o, "point": [0, 15, 0], "z": [1, 0, 0]});
+        run(&mut h, "joint.create", json!({"type": "slider", "a": slide_at(rail), "b": slide_at(carriage), "flip": true, "name": "Slide"}));
+        let hinge_at = |o: u64| json!({"occurrence": o, "point": [20, 15, 10], "z": [0, 0, 1]});
+        run(&mut h, "joint.create", json!({"type": "revolute", "a": hinge_at(carriage), "b": hinge_at(arm), "flip": true, "name": "Hinge"}));
+        h.call("ui.view", json!({"view": "top"}));
+        h.app.cam.target = Vec3::new(40.0, 20.0, 15.0);
+        h.app.cam.distance = 220.0;
+        h.frames(3);
+        let (a, b) = (screen(&mut h, Vec3::new(70.0, 15.0, 15.0)), screen(&mut h, Vec3::new(20.0, 65.0, 15.0)));
+        press_and_move(&mut h, a, b);
+        assert_eq!(h.app.viewport.joint_drag.as_ref().map(|d| d.occurrence), Some(arm), "Arm's own free joint wins over Carriage's");
+        release(&mut h, b);
     }
 }
