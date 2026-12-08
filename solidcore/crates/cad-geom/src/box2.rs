@@ -2,7 +2,7 @@
 
 use cad_values::Vec2;
 
-use crate::Vec2Geom;
+use crate::vec_geom::Vec2Geom;
 
 /// A box in the plane, grown round finite points; empty (its least corner above its greatest)
 /// until it holds one.
@@ -16,7 +16,10 @@ pub struct Box2 {
 
 impl Box2 {
     /// The box that holds nothing.
-    pub const EMPTY: Box2 = Box2 { min: Vec2::new(f64::INFINITY, f64::INFINITY), max: Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY) };
+    pub const EMPTY: Box2 = Box2 {
+        min: Vec2::new(f64::INFINITY, f64::INFINITY),
+        max: Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+    };
 
     /// Whether it holds nothing.
     #[must_use]
@@ -41,13 +44,20 @@ impl Box2 {
         if o.is_empty() {
             return *self;
         }
-        Box2 { min: Vec2::new(self.min.x.min(o.min.x), self.min.y.min(o.min.y)), max: Vec2::new(self.max.x.max(o.max.x), self.max.y.max(o.max.y)) }
+        Box2 {
+            min: Vec2::new(self.min.x.min(o.min.x), self.min.y.min(o.min.y)),
+            max: Vec2::new(self.max.x.max(o.max.x), self.max.y.max(o.max.y)),
+        }
     }
 
     /// Its sides, nothing for an empty box.
     #[must_use]
     pub fn size(&self) -> Vec2 {
-        if self.is_empty() { Vec2::ZERO } else { self.max - self.min }
+        if self.is_empty() {
+            Vec2::ZERO
+        } else {
+            self.max - self.min
+        }
     }
 
     /// The length of its diagonal.
@@ -63,13 +73,19 @@ impl Box2 {
             return *self;
         }
         let d = Vec2::new(by, by);
-        Box2 { min: self.min - d, max: self.max + d }
+        Box2 {
+            min: self.min - d,
+            max: self.max + d,
+        }
     }
 
     /// Whether the two boxes share a point.
     #[must_use]
     pub fn meets(&self, o: &Box2) -> bool {
-        self.min.x <= o.max.x && o.min.x <= self.max.x && self.min.y <= o.max.y && o.min.y <= self.max.y
+        self.min.x <= o.max.x
+            && o.min.x <= self.max.x
+            && self.min.y <= o.max.y
+            && o.min.y <= self.max.y
     }
 }
 
