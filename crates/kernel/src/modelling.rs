@@ -916,8 +916,9 @@ pub fn loft_to_point_tangent(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Bo
     }
 }
 
-/// [`loft_to_point`] following one or two guide `rails` (polylines from the loop to the apex),
-/// `fit` saying how they reshape the section on the way. Without rails, the plain loft to a point.
+/// [`loft_to_point`] following 1…`MAX_LOFT_RAILS` guide `rails` (polylines from the loop
+/// to the apex), `fit` saying how one or two reshape the section on the way. Without rails, the
+/// plain loft to a point.
 ///
 /// # Errors
 /// As [`loft_to_point`], and rails that miss the loop or the apex.
