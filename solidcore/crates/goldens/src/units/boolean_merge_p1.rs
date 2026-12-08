@@ -598,6 +598,7 @@ pub(crate) fn graph_reachable(b: &Brep, record: Vec<f64>) -> Output {
 
 #[allow(clippy::too_many_lines)]
 fn graph_counted(b: &Brep, record: Vec<f64>, reachable: bool) -> Output {
+    crate::soundness::measure_copy(b);
     let c = if reachable {
         Canon::reachable(b)
     } else {

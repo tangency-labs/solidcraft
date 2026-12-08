@@ -387,11 +387,15 @@ SOLIDCRAFT_MCP_COMPACT=1 solidcraft-cli mcp --connect 127.0.0.1:7878
 
 ### Core tools
 
-`solidcraft-cli mcp` lists eight tools: `find_commands` and `call_command`, which reach every
-command, and `batch`, `measure`, `inspect_design`, `body_topology`, `skill_reference` and
-`pending` (when connected to the running desktop app for an external client, the six `assistant_*`
+`solidcraft-cli mcp` lists nine tools: `find_commands` and `call_command`, which reach every
+command, and `batch`, `measure`, `inspect_design`, `body_topology`, `screenshot`, `skill_reference`
+and `pending` (when connected to the running desktop app for an external client, the six `assistant_*`
 tools are listed alongside them as well; headless sessions and the in-app Assistant omit them).
-Every other tool (`execute`, `list_commands`, `save`, `screenshot`, ...) still answers
+`screenshot` is listed so that an agent asked for a picture of the design calls this server's
+tool: with it left out, agents that also had another server listing a `screenshot` (FieldCraft's)
+called that one instead. A `find_commands` search for a picture (`screenshot`, `image`, `render`,
+`picture`...) also names it in its reply's `screenshot`.
+Every other tool (`execute`, `list_commands`, `save`, `export`, ...) still answers
 when a client calls it by name, and `--all-tools` (or `SOLIDCRAFT_MCP_ALL_TOOLS=1`) lists them all,
 with the instructions that speak of them. An agent pays for the tool list and the instructions on
 every request, and most of the tools it never calls. Measured with Claude Sonnet 5.5 in Claude Code,
@@ -538,6 +542,42 @@ not read-only, `destructiveHint` and `openWorldHint` are true.
 ### Client configuration
 
 `solidcraft-cli` is on `PATH` after every package install: the Windows installer adds its folder, the deb, rpm and FreeBSD packages install it in `/usr/bin`, the Homebrew cask links it, the AppImage writes a small `solidcraft-cli` launcher into `~/.local/bin` on its first run (also the command SolidCraft and `mcp setup` put into your AI apps when they run from the AppImage; without that launcher they change nothing there), and the macOS app links it into `/opt/homebrew/bin` or `/usr/local/bin` when it starts (Help > Install solidcraft-cli command does it with an administrator prompt when those are not writable). Two packages keep it out of `PATH` by design: Snap exposes it as `solidcraft.cli`, and Flatpak runs it as `flatpak run --command=solidcraft-cli io.tangencylabs.solidcraft`; use those as the client's `command` (with `mcp` as the arguments).
+
+#### The CLI in each package
+
+There is one program. The SolidCraft app is also the command-line tool: started with `--cli`
+first (`solidcraft --cli mcp`, `SolidCraft --cli run …` on macOS) it runs the CLI with no window and no
+graphics. Each package ships `solidcraft-cli` beside the app as a small launcher that starts the app
+that way, with the same arguments, input, output and exit code, so `solidcraft-cli mcp` and every
+existing setup keep working:
+
+| Package | `solidcraft-cli` |
+| --- | --- |
+| macOS dmg | `SolidCraft.app/Contents/MacOS/solidcraft-cli` |
+| Windows MSI and portable zip | `solidcraft-cli.exe` beside `solidcraft.exe` (the MSI also puts the folder on `PATH`) |
+| deb, rpm, Arch | `/usr/bin/solidcraft-cli` |
+| AppImage | `usr/bin/solidcraft-cli` inside it, and the `~/.local/bin/solidcraft-cli` wrapper it writes |
+| Linux and FreeBSD tar.gz | `bin/solidcraft-cli` |
+| Flatpak | `/app/bin/solidcraft-cli` (`flatpak run --command=solidcraft-cli io.tangencylabs.solidcraft`) |
+| Snap | `$SNAP/usr/bin/solidcraft-cli` (`solidcraft.cli`) |
+| Nix | `$out/bin/solidcraft-cli` (the standalone CLI, built beside the app) |
+
+On Windows `solidcraft.exe` is a window program; started with `--cli` from `solidcraft-cli.exe`
+it attaches to that console, Ctrl+C ends it, and it loads none of the window's graphics libraries,
+so it also runs on Windows Server Core. The CLI-only downloads (`solidcraft-cli-<version>-<platform>`)
+hold the standalone CLI with no app, for servers and CI.
+
+Who starts what:
+
+- **The in-app agent chat** starts the app's own program with `--cli` as its agent's MCP server, so
+  it never looks for a `solidcraft-cli` file. `SOLIDCRAFT_CLI` overrides it.
+- **Help > Connect AI assistants…** and `solidcraft-cli mcp setup` write the `solidcraft-cli`
+  launcher's full path into each assistant's settings, since an assistant starts it later, without
+  the window (from the AppImage, the `~/.local/bin` wrapper, as the AppImage's own folder goes away
+  when it closes).
+- **The Python client** (`uvx solidcraft`) takes `SOLIDCRAFT_CLI`, then its own download, then a
+  `solidcraft-cli` on `PATH` or the installed app's launcher of the same minor version or newer,
+  and downloads the CLI only without one (see [Python API](python-api.md)).
 
 The quickest way: **Help > Connect AI assistants…** in the app. It looks for the assistants
 below each time it opens, shows whether each one has the `solidcraft` server, and has a Connect
