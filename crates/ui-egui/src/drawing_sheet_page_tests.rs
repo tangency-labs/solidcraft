@@ -1957,10 +1957,11 @@ fn a_balloons_parts_list_choice_survives_a_list_deleted_before_it() {
     assert_eq!(h.app.session.undo.len(), undo, "OK had nothing to change");
 }
 
-/// After Apply and an undo, a balloon's panel reads the list the balloon names again, with its
-/// number, so an untouched OK doesn't redo what the undo took back (CodeRabbit on #19943).
+/// A balloon's panel reads the list the balloon names again when the design changes under it, so
+/// an untouched OK doesn't put back a list changed elsewhere (CodeRabbit on #19943). An undo
+/// changes the selection, which the panel follows, so it closes the panel instead.
 #[test]
-fn a_balloons_panel_rereads_its_list_after_an_undo() {
+fn a_balloons_panel_rereads_its_list_when_the_balloon_changes() {
     let (mut h, part) = ballooned_plate();
     let encode = solidcraft_engine::doc::ids::encode;
     h.app.run("drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list"})).unwrap();
@@ -1987,13 +1988,14 @@ fn a_balloons_panel_rereads_its_list_after_an_undo() {
     h.step(&json!({"widget": "Apply"})).unwrap();
     h.frames(4);
     assert_eq!(named(&h), Some(Some(lists[1])), "Apply names list 2");
-    h.app.run("edit.undo", json!({})).unwrap();
+    // The list changes outside the panel, which stays open on the balloon.
+    h.app.run("drawing.balloon.edit", json!({"balloon": encode(balloon), "set": {"parts_list": encode(lists[0])}})).unwrap();
     h.frames(4);
-    assert_eq!(named(&h), Some(Some(lists[0])), "the undo names list 1 again");
+    assert!(crate::drawing_workspace::inspector_visible(&h.app), "the panel stays open");
     let undo = h.app.session.undo.len();
     h.step(&json!({"widget": "OK"})).unwrap();
     h.frames(4);
-    assert_eq!(named(&h), Some(Some(lists[0])), "an untouched OK leaves the undo standing");
+    assert_eq!(named(&h), Some(Some(lists[0])), "an untouched OK keeps the list the balloon names now");
     assert_eq!(h.app.session.undo.len(), undo, "and adds no step");
 }
 
