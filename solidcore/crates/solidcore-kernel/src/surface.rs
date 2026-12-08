@@ -16,6 +16,7 @@ pub mod continued;
 pub mod curve_bounded_surface;
 pub mod cylinder_circle;
 pub mod cylinder_wall;
+pub(crate) mod distance_bound;
 pub mod extend;
 pub mod face_evaluation;
 pub mod face_pair;

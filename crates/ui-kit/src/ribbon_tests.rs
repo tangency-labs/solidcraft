@@ -556,6 +556,32 @@ fn buttons_are_dropped_before_a_button_at_a_groups_end_or_removed_off_the_row() 
     assert_eq!(*rig.removed.borrow(), ["b.on"]);
 }
 
+#[test]
+fn button_icons_fill_the_room_around_them_without_reaching_the_label() {
+    // The icons are drawn in the room around them (#22061), larger than the 26 and 30 points they
+    // were, and the exit button takes the same room as the rest.
+    assert!(button_icon_side(true) > 26.0, "a labelled button's icon is larger than it was");
+    assert!(button_icon_side(false) > 30.0, "an icon-only button's icon is larger than it was");
+    // Above a label the icon, centred 16 points down, ends before the label starts where it is
+    // painted, a two-line label too (raised to fit the button); in an icon-only button it fits
+    // the button's height.
+    let ctx = crate::test_support::context();
+    let mut heights = Vec::new();
+    crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
+        for label in ["Hole", "Extrude Cut"] {
+            let galley = button_galley(ui.painter(), label, 30.0, Color32::WHITE);
+            heights.push((galley.rows.len(), galley.size().y));
+        }
+    });
+    assert_eq!(heights.iter().map(|(rows, _)| *rows).collect::<Vec<_>>(), [1, 2], "one label of each: {heights:?}");
+    let whole = Rect::from_min_size(Pos2::ZERO, vec2(BUTTON_MIN_WIDTH, BUTTON_HEIGHT));
+    for (rows, height) in heights {
+        let top = label_top(whole, height);
+        assert!(16.0 + button_icon_side(true) / 2.0 <= top, "{rows} line(s): the label starts at {top}");
+    }
+    assert!(button_icon_side(false) <= ICON_BUTTON_HEIGHT);
+}
+
 /// A button the app paints itself is drawn as the app resolves it after the pass: pressed, it
 /// is published and counted.
 #[test]

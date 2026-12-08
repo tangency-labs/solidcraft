@@ -1,0 +1,22 @@
+{
+  "evidence": "baked FDM normal maps and CPU analytic controls, not native renders",
+  "rejection_count": 5,
+  "directional_energy_and_pitch_mm": {
+    "pla_x": [
+      0.9991739141679998,
+      0.2
+    ],
+    "pla_y": [
+      0.0008260858320001344,
+      0.2
+    ],
+    "pla_double": [
+      0.996710763899222,
+      0.4
+    ]
+  },
+  "derivative_error": 5.503480449142728e-10,
+  "periodic_seam_error": 6.6682770416548465e-15,
+  "average_full_period_slope": 1.9082014997826544e-17,
+  "rms_at_75pct_footprint_relative": 0.28475546567370164
+}

@@ -46,6 +46,13 @@ pub struct ExportParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ExportText")]
     pub text: Option<ExportText>,
+    /// PDF, SVG and PNG: draw a small provenance line in the sheet's bottom left corner (the
+    /// design's name, the drawing revision, a short design ID and provenance hash, and the signer
+    /// when the saved design is signed) and, in a PDF or SVG, carry the full values as metadata,
+    /// for `file.verify_export`. Default: true for a PDF, false for an SVG or PNG; refused for DXF.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub stamp: Option<bool>,
 }
 
 /// Print the whole open drawing: its PDF, written to a file or returned.
@@ -238,6 +245,12 @@ pub struct ExportResult {
     pub sketches: Vec<SheetSceneSketch>,
     /// Each fill and its boundary/expansion status, as drawing.scene reports it.
     pub fills: Vec<SheetSceneFill>,
+    /// The provenance stamp the file carries, when it is stamped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<super::export_stamp::StampReport>,
+    /// Why a stamp that was asked for is not in the file: the file is written all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp_note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
