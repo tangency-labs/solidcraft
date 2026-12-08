@@ -853,6 +853,10 @@ impl HeldBody for Loopback {
         Some(t.ok_or_else(|| BackendError::Invalid(format!("no vertex {vertex}"))))
     }
 
+    fn planar_edges_tolerance(&self) -> Option<Result<f64, BackendError>> {
+        Some(Ok(self.body.planar_edges_tolerance()))
+    }
+
     fn moved(&self, matrix: [[f64; 4]; 4]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         // solidcore's own placed copy: its record moved when first read, and only when solidcore
         // moves it exactly ([`Body::moved_lazily`]); else the router moves the record.
@@ -953,6 +957,8 @@ mod tests {
         );
         assert_eq!((held.face_count(), held.edge_count()), (6, 12));
         assert_eq!(held.size().to_bits(), solid.size().to_bits(), "the same size, so the same tolerances");
+        let planar = held.held_body().and_then(|h| h.planar_edges_tolerance()).unwrap().unwrap();
+        assert_eq!(planar.to_bits(), solid.planar_edges_tolerance().to_bits(), "the adapter answers its own tolerance");
         assert_eq!(
             held.raycast_face(Vec3::new(5.0, 5.0, 100.0), Vec3::new(0.0, 0.0, -1.0)),
             solid.raycast_face(Vec3::new(5.0, 5.0, 100.0), Vec3::new(0.0, 0.0, -1.0))
