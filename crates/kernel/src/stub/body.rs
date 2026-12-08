@@ -571,49 +571,11 @@ impl Body {
         None
     }
 
-    /// Its faces with their areas, centroids and planes' normals.
-    ///
-    /// # Errors
-    /// Always, in the stub build: it measures no face.
-    pub fn faces(&self, _tol: f64) -> Result<Vec<FaceInfo>> {
-        refused("the faces of the body")
-    }
-
-    /// Its edges as polylines, with their midpoints and lengths.
-    ///
-    /// # Errors
-    /// Always, in the stub build: it flattens no edge.
-    pub fn edges(&self, _tol: f64) -> Result<Vec<EdgeInfo>> {
-        refused("the edges of the body")
-    }
-
-    /// Its vertices, from the topology its kernel gives (none, counted, where it gives none).
-    #[must_use]
-    pub fn vertex_count(&self) -> usize {
-        self.topology().vertex_count()
-    }
-
-    /// How many bounded material regions (lumps) it has, from the topology its kernel gives.
-    #[must_use]
-    pub fn material_region_count(&self) -> usize {
-        self.topology().material_region_count()
-    }
-
     /// Whether it is a closed mesh body: a body another kernel holds is never a mesh.
     #[must_use]
     pub fn is_closed_mesh(&self) -> bool {
         false
     }
-
-    /// Rough heap footprint for the evaluation cache: the stub keeps no record or kernel form of
-    /// its own, so none.
-    #[must_use]
-    pub fn retained_bytes(&self) -> usize {
-        0
-    }
-
-    /// Drop the kernel forms kept for it: the stub keeps none, so there is nothing to drop.
-    pub fn release_kernel_form(&self) {}
 
     /// The faces the kernel built fast and has not proved: the stub built none.
     #[must_use]
@@ -717,12 +679,6 @@ impl Body {
         }
     }
 
-    /// The face nearest `p` and how far: none in the stub build.
-    #[must_use]
-    pub fn nearest_face(&self, _p: Vec3) -> Option<(f64, usize)> {
-        unanswered("Body::nearest_face", None)
-    }
-
     /// The face within `tol` of `p`, with its distance: none in the stub build.
     #[must_use]
     pub fn face_and_dist_at(&self, _p: Vec3, _tol: f64) -> Option<(f64, usize)> {
@@ -741,38 +697,10 @@ impl Body {
         unanswered("Body::raycast_face", None)
     }
 
-    /// The volume within `tol`: none in the stub build.
-    #[must_use]
-    pub fn volume_at(&self, _tol: f64) -> Option<f64> {
-        unanswered("Body::volume_at", None)
-    }
-
     /// The polylines of face `face`'s edges: none in the stub build.
     #[must_use]
     pub fn face_edge_polylines(&self, _face: usize) -> Vec<Vec<Vec3>> {
         unanswered("Body::face_edge_polylines", Vec::new())
-    }
-
-    /// Each edge's faces and points: none in the stub build.
-    #[must_use]
-    pub fn edge_faces_and_points(&self) -> Vec<(Vec<u32>, Vec<Vec3>)> {
-        unanswered("Body::edge_faces_and_points", Vec::new())
-    }
-
-    /// The edge nearest `p` within `tol`, and how far along it.
-    ///
-    /// # Errors
-    /// Always, in the stub build: it measures no edge.
-    pub fn nearest_edge(&self, _p: Vec3, _tol: f64) -> Result<Option<(usize, f64)>> {
-        refused("the edge nearest a point")
-    }
-
-    /// The face at point `p`.
-    ///
-    /// # Errors
-    /// Always, in the stub build: it measures no face.
-    pub fn face_at_point(&self, _p: Vec3) -> Result<Option<usize>> {
-        refused("the face at a point")
     }
 
     /// The face within `reach` of `p`.
@@ -781,22 +709,6 @@ impl Body {
     /// Always, in the stub build: it measures no face.
     pub fn face_within(&self, _p: Vec3, _reach: f64) -> Result<Option<usize>> {
         refused("the face within reach of a point")
-    }
-
-    /// Its edges as polylines within `tol`.
-    ///
-    /// # Errors
-    /// Always, in the stub build: it reads no edge.
-    pub fn edge_polylines(&self, _tol: f64) -> Result<Vec<Vec<Vec3>>> {
-        refused("the body's edge polylines")
-    }
-
-    /// Where the line through `through` along `direction` hits face `face_index`.
-    ///
-    /// # Errors
-    /// Always, in the stub build: it reads no face.
-    pub fn face_line_hit(&self, _face_index: usize, _through: Vec3, _direction: Vec3) -> Result<Option<Vec3>> {
-        refused("where a line hits a face")
     }
 
     /// The direction from edge `edge` into face `face`.

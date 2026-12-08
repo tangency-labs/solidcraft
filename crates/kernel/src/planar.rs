@@ -188,7 +188,10 @@ pub fn left_side_inside_circle(centre: [f64; 2], radius: f64, sweep: f64, c: [f6
 #[must_use]
 pub fn shorter_piece_middle(c: [f64; 2], r: f64, toward: [f64; 2], x: [f64; 2]) -> Option<[f64; 2]> {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.shorter_piece_middle(c, r, toward, x),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 

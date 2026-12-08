@@ -32,10 +32,6 @@
 /// panics are it too (solidcore's adapter, re-exported below, names the same type).
 #[cfg(not(feature = "solidcore"))]
 pub use solidcraft_kernel_api::error::{KernelError, Result};
-/// The record's history types and their builders, kernel-api's, as `solidcraft_kernel::history`
-/// as in the solidcore build.
-#[cfg(not(feature = "solidcore"))]
-pub use solidcraft_kernel_api::history;
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::*;
 /// The stub build's bodies built face by face, as `solidcraft_kernel::assemble`.
