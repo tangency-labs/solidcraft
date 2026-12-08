@@ -10,7 +10,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    let keys = ["cache", "compression", "format", "linked_bodies", "overwrite", "path", "preview", "sign", "signing_key"];
+    let keys = ["cache", "cache_level", "compression", "format", "linked_bodies", "overwrite", "path", "preview", "sign", "signing_key"];
     assert_keys(input_schema_for::<SaveParams>(), &keys);
     assert_keys(input_schema_for::<SaveAsParams>(), &keys);
 }
@@ -34,6 +34,10 @@ fn strict_keeps_todays_errors() {
         ("file.save_as", json!({"path": "/tmp/solidcraft-save-schema-never.sc", "compression": "max"})),
         ("file.save", json!({"path": "/tmp/solidcraft-save-schema-never.sc", "format": "xml"})),
         ("file.save", json!({"path": "/tmp/solidcraft-save-schema-never.sc", "compression": "max"})),
+        ("file.save", json!({"path": "/tmp/solidcraft-save-schema-never.sc", "cache_level": 0})),
+        ("file.save", json!({"path": "/tmp/solidcraft-save-schema-never.sc", "cache_level": 10})),
+        ("file.save", json!({"path": "/tmp/solidcraft-save-schema-never.sc", "cache_level": 6.5})),
+        ("file.save_as", json!({"path": "/tmp/solidcraft-save-schema-never.sc", "cache_level": "smallest"})),
         // A name that opens as another kind of file.
         ("file.save_as", json!({"path": "/tmp/solidcraft-save-schema-never.step"})),
         ("file.save", json!({"path": "/tmp/solidcraft-save-schema-never.stl"})),
@@ -50,7 +54,7 @@ fn parse<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, String> {
 #[test]
 fn the_types_read_each_key_as_the_handlers_do() {
     let all = json!({"format": "json", "compression": "compact", "cache": false, "preview": true, "overwrite": true});
-    for key in ["path", "format", "compression", "cache", "preview", "overwrite"] {
+    for key in ["path", "format", "compression", "cache_level", "cache", "preview", "overwrite"] {
         assert!(parse::<SaveParams>(json!({ key: null })).is_ok(), "{key}: null reads as left out");
     }
     assert!(parse::<SaveParams>(json!({})).is_ok());
@@ -88,6 +92,11 @@ fn the_schemas_take_what_the_handlers_read() {
             (json!({"format": "json", "compression": "compact"}), true),
             (json!({"format": "xml"}), false),
             (json!({"compression": "max"}), false),
+            (json!({"cache_level": 1}), true),
+            (json!({"cache_level": 9}), true),
+            (json!({"cache_level": 0}), false),
+            (json!({"cache_level": 10}), false),
+            (json!({"cache_level": "6"}), false),
             (json!({"cache": 1}), false),
             (json!({"path": 1}), false),
         ],
@@ -159,6 +168,8 @@ fn save_replies_match_the_output_schema() {
     matches("file.save", &run("file.save", json!({"path": ""})));
     matches("file.save", &run("file.save", json!({"path": design, "compression": "compact", "cache": false, "preview": true, "overwrite": true})));
     matches("file.save", &run("file.save", json!({"path": design, "format": "container", "compression": "fast"})));
+    matches("file.save", &run("file.save", json!({"path": design, "cache_level": 9})));
+    matches("file.save_as", &run("file.save_as", json!({"path": dir.join("fastest.sc"), "cache_level": 1})));
     let json_file = dir.join("part.json");
     matches("file.save_as", &run("file.save_as", json!({"path": json_file})));
     matches("file.save_as", &run("file.save_as", json!({"path": dir.join("other.sc"), "format": "json", "overwrite": false})));
@@ -236,4 +247,48 @@ fn a_script_or_agent_cannot_sign_a_save() {
     assert!(warning.contains("only available from the app's Save"), "{saved}");
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("sc.bak"));
+}
+
+/// `cache_level` sets how hard that save compresses the saved model, and nothing else: the
+/// design and its saved model read back the same at every level, a higher level is no larger,
+/// the reply has the keys of a plain save (nothing said about compression), and the next save
+/// without it is at the default again. A number outside 1 to 9 is refused before anything is
+/// written (#19988).
+#[test]
+fn cache_level_sets_how_hard_one_save_compresses_the_saved_model() {
+    let dir = folder("cache-level");
+    let mut s = Session::default();
+    for i in 0..12 {
+        s.execute("solid.box", &json!({"length": 10 + i, "width": 20, "height": 5, "corner": [40 * i, 0, 0], "operation": "new"}))
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+    let saved_model = |s: &Session, path: &PathBuf| {
+        let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{e}"));
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice())).unwrap_or_else(|e| panic!("{e}"));
+        let size = zip.by_name("cache/bodies.bin").unwrap_or_else(|e| panic!("{e}")).compressed_size();
+        assert_eq!(solidcraft_io::read_design(&bytes).unwrap_or_else(|e| panic!("{e}")), *s.doc);
+        assert!(solidcraft_io::read_design_geometry(&bytes).is_some(), "{}", path.display());
+        size
+    };
+    let mut sizes = Vec::new();
+    for level in [1, 6, 9] {
+        let path = dir.join(format!("level-{level}.sc"));
+        let reply = s.execute("file.save_as", &json!({"path": path, "cache_level": level})).unwrap_or_else(|e| panic!("{e}"));
+        let mut keys: Vec<_> = reply.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+        keys.sort();
+        assert_eq!(keys, ["bytes", "name", "path"], "{reply}");
+        sizes.push(saved_model(&s, &path));
+    }
+    assert!(sizes[0] > sizes[1] && sizes[1] >= sizes[2], "{sizes:?}");
+    let plain = dir.join("plain.sc");
+    s.execute("file.save_as", &json!({"path": plain})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(saved_model(&s, &plain), sizes[1], "a save without a level is at the default, 6");
+    let refused = dir.join("refused.sc");
+    for level in [json!(0), json!(10), json!(-1), json!(6.5), json!("9"), json!(true)] {
+        for command in ["file.save", "file.save_as"] {
+            let error = s.execute(command, &json!({"path": refused, "cache_level": level})).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(error.contains("`cache_level` must be a whole number from 1 to 9"), "{command} {level}: {error}");
+        }
+    }
+    assert!(!refused.exists());
 }

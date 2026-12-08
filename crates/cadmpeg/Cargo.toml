@@ -11,17 +11,26 @@ workspace = true
 [dependencies]
 solidcraft-color = { workspace = true }
 solidcraft-doc = { workspace = true }
+solidcraft-geom = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-profile = { workspace = true }
+# CADIR read into B-rep records and records written into CADIR: this crate is solidcore-cadir's one
+# caller (RFC 0021 §3.2), and `cargo xtask layers` lets that use through.
+solidcore-cadir = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-# cadmpeg (Apache-2.0), pinned in the workspace: the registry decodes the files, the model is
-# read into records through solidcore-cadir.
-cadmpeg-core = { workspace = true }
-cadmpeg-ir = { workspace = true }
-cadmpeg-registry = { workspace = true }
+# cadmpeg (Apache-2.0, pure Rust; native and browser builds): the registry decodes and encodes the
+# files, the model is read into records through solidcore-cadir.
+# Pinned: its IR and codec APIs change between minor versions. Open formats only: no default
+# features, so cadmpeg's codecs for commercial formats (f3d, sldprt, inventor, catia, creo, nx)
+# and its ShapeManager/ACIS `sat` codec are not compiled in. `step` is the writer we restate through;
+# `iges` writes IGES when "Export STEP and IGES with cadmpeg" is on (no IGES import route).
+cadmpeg-core = "=0.6.12"
+cadmpeg-ir = "=0.6.12"
+cadmpeg-registry = { version = "=0.6.12", default-features = false, features = ["fcstd", "iges", "rhino", "step", "usd"] }
 
 # cadmpeg's own example model (a 10 mm cube) as the input its OpenUSD writer writes, for the
 # test that reads that format.
 [dev-dependencies]
-cadmpeg-ir = { workspace = true, features = ["examples"] }
+png = { workspace = true }
+cadmpeg-ir = { version = "=0.6.12", features = ["examples"] }

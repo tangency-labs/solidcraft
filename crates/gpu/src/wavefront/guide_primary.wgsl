@@ -24,7 +24,7 @@ fn guide_primary(@builtin(global_invocation_id) id: vec3<u32>) {
         o=camera.eye.xyz;
         d=normalize(offset-camera.back.xyz);
     }
-    let h=trace(o,d,FAR,false,0.0,MISS);
+    let h=trace(o,d,FAR,false,0.0,MISS,vec3(0.0));
     if h.error!=0u { guide_pixels[i]=GuidePixel(vec4(-1.0),vec4(0u)); return; }
     // This bounded guide does not represent refracted surface endpoints.
     if h.index==MISS || h.index>=GLASS_SIDE_BASE {return;}

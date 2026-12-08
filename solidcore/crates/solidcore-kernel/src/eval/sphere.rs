@@ -409,6 +409,38 @@ pub fn curve_on_sphere(
             ))
         }
     };
+    let (mx, mw) = magnitudes(pts.iter());
+    curve_coefficients(
+        knots,
+        &mut pts,
+        centre,
+        radius,
+        (mx, mw),
+        0,
+        |piece, i, f, e, w_max| {
+            let geometric = rel_tol * (radius * w_max) * (radius * w_max);
+            if within(f, geometric + e) {
+                Ok(())
+            } else {
+                Err(off(
+                    &format!("the curve's coefficient {i} of piece {piece}"),
+                    f,
+                    geometric + e,
+                ))
+            }
+        },
+    )
+}
+
+fn curve_coefficients(
+    knots: &[f64],
+    pts: &mut Vec<[f64; 4]>,
+    centre: [f64; 3],
+    radius: f64,
+    (mx, mw): (f64, f64),
+    trim_insertions: usize,
+    mut check: impl FnMut(usize, usize, f64, f64, f64) -> Result<(), EvalError>,
+) -> Result<(), EvalError> {
     if pts.len() > MAX_EVAL_POINTS {
         return Err(EvalError::TooLarge(
             "on-sphere certificate: control points".into(),
@@ -422,10 +454,9 @@ pub fn curve_on_sphere(
             "on-sphere certificate: Bezier pieces".into(),
         ));
     }
-    let (mx, mw) = magnitudes(pts.iter());
     let mut k = knots.to_vec();
     for &t in &add {
-        insert(&mut k, &mut pts, p, t)?;
+        insert(&mut k, pts, p, t)?;
     }
     let n = pts.len();
     if (n - 1) % p != 0 {
@@ -434,11 +465,10 @@ pub fn curve_on_sphere(
     let s = Sphere {
         c: centre,
         r2: radius * radius,
-        ex: gamma(6 * add.len()) * mx,
-        ew: gamma(6 * add.len()) * mw,
+        ex: gamma(6 * (trim_insertions + add.len())) * mx,
+        ew: gamma(6 * (trim_insertions + add.len())) * mw,
     };
     let w_max = magnitudes(pts.iter()).1;
-    let geometric = rel_tol * (radius * w_max) * (radius * w_max);
     let at = |i: usize| {
         pts.get(i)
             .ok_or_else(|| invalid("the cut is not whole Bezier pieces"))
@@ -456,17 +486,149 @@ pub fn curve_on_sphere(
                 );
             }
             let (f, e) = f.finish(binomial(2 * p, i), 2 * p);
-            if !within(f, geometric + e) {
-                return Err(off(
-                    &format!("the curve's coefficient {i} of piece {}", b / p),
-                    f,
-                    geometric + e,
-                ));
-            }
+            check(b / p, i, f, e, w_max)?;
         }
         b += p;
     }
     Ok(())
+}
+
+/// A circle's centre, radius and unit plane normal.
+type Circle = ([f64; 3], f64, [f64; 3]);
+
+/// Refine the widest single-span fit of a rational quadratic arc using a longer run of simple
+/// knots wholly within the face's trim. A double knot may start another circle. A replacement
+/// must improve on the old fit's certified bound and meet the arc tolerance over the full trim.
+/// Returns only a replacement, so a caller may keep its existing single-span fallback.
+#[must_use]
+pub fn refine_circle(
+    knots: &[f64],
+    homogeneous: &[[f64; 4]],
+    single: [f64; 2],
+    trim: [f64; 2],
+    fit: Option<Circle>,
+) -> Option<Circle> {
+    use super::constraint::{circumcenter, V};
+    use super::vec::VecExt;
+    use crate::math::Vec3;
+
+    if !basis_check(2, homogeneous.len(), knots) {
+        return None;
+    }
+    let [lo, hi] = [trim[0].min(trim[1]), trim[0].max(trim[1])];
+    let domain = knots.get(2..=homogeneous.len())?;
+    let last = *domain.last()?;
+    // Full-multiplicity knots can jump. The Bezier chain assumes a shared control point,
+    // and a cut at an interior upper endpoint omits the original curve's right-hand value.
+    if domain
+        .windows(3)
+        .any(|run| matches!(run, [a, b, c] if a == b && b == c && lo < *b && *b <= hi && *b < last))
+    {
+        return None;
+    }
+    let mut start = *domain.first()?;
+    let mut wide = single;
+    for (i, &end) in domain.iter().enumerate().skip(1) {
+        if domain.get(i + 1).is_some_and(|&next| next != end) {
+            continue;
+        }
+        if start >= lo && end <= hi && end - start > wide[1] - wide[0] {
+            wide = [start, end];
+        }
+        start = end;
+    }
+    if wide == single {
+        return None;
+    }
+
+    check_points(homogeneous.iter()).ok()?;
+    let magnitudes = magnitudes(homogeneous.iter());
+    let (knots, trim_points) = super::pcurve::segment(2, knots, homogeneous, lo, hi).ok()?;
+    let bound = |circle| circle_gap_bound(&knots, &trim_points, magnitudes, circle);
+    let old = fit.and_then(bound).unwrap_or(f64::INFINITY);
+    if fit.is_some_and(|(_, radius, _)| old <= 1e-12 * radius.max(1.0)) {
+        return None;
+    }
+    let arc = super::spline::EvalCurve::new(2, knots.clone(), trim_points.clone());
+    let at = |s: f64| {
+        arc.eval(wide[0] + (wide[1] - wide[0]) * s)
+            .map(|(point, _)| point)
+    };
+    let (a, b, c) = (at(0.0)?, at(1.0 / 3.0)?, at(2.0 / 3.0)?);
+    let normal = (b - a).cross(c - a).normalized()?;
+    let centre = Vec3::from(
+        circumcenter(
+            V::of(a.to_array()),
+            V::of(b.to_array()),
+            V::of(c.to_array()),
+        )
+        .xyz(),
+    );
+    let radius = (a - centre).length();
+    let candidate = (centre.to_array(), radius, normal.to_array());
+    let gap = bound(candidate)?;
+    (gap < old && gap <= 1e-9 * radius.max(1.0)).then_some(candidate)
+}
+
+/// Bound the trimmed curve's distance to a circle by its sphere and plane errors. The
+/// numerator of the sphere residual is the Bernstein polynomial used by `curve_on_sphere`.
+/// Positive weights bound its denominator below, and bound the plane error by the control
+/// points' furthest plane distance.
+fn circle_gap_bound(
+    knots: &[f64],
+    points: &[[f64; 4]],
+    (mx, mw): (f64, f64),
+    (centre, radius, normal): Circle,
+) -> Option<f64> {
+    sphere(centre, radius).ok()?;
+    // Segment inserts each endpoint up to degree two. Allow for all four insertions.
+    let trim_insertions = 4;
+    let rounding = gamma(6 * trim_insertions);
+    let w_error = rounding * mw;
+    let mut w_min = f64::INFINITY;
+    let mut plane: f64 = 0.0;
+    for &[x, y, z, w] in points {
+        let h = [x, y, z];
+        w_min = w_min.min(w - w_error);
+        let mut offset = 0.0;
+        let mut magnitude = 0.0;
+        for ((h, c), n) in h.into_iter().zip(centre).zip(normal) {
+            offset += (h - c * w) * n;
+            magnitude += (h.abs() + c.abs() * w) * n.abs();
+        }
+        let trim_error = rounding * mx + w_error * centre.into_iter().map(f64::abs).sum::<f64>();
+        plane = plane.max(offset.abs() + gamma(12) * magnitude + trim_error * (1.0 + gamma(12)));
+    }
+    if !(w_min > 0.0 && w_min.is_finite()) {
+        return None;
+    }
+    let mut residual: f64 = 0.0;
+    curve_coefficients(
+        knots,
+        &mut points.to_vec(),
+        centre,
+        radius,
+        (mx, mw),
+        trim_insertions,
+        |_, _, f, e, _| {
+            let bound = f.abs() + e;
+            if !bound.is_finite() {
+                return Err(invalid("circle gap is not finite"));
+            }
+            residual = residual.max(bound);
+            Ok(())
+        },
+    )
+    .ok()?;
+    // For off-plane points, the difference between the sphere radius and the projected
+    // radius is bounded by the plane distance. The second plane term bounds lifting back
+    // from that projection to the curve.
+    let denominator = radius * w_min * w_min;
+    if !denominator.is_normal() {
+        return None;
+    }
+    let bound = (residual / denominator + 2.0 * plane / w_min) * (1.0 + gamma(8));
+    bound.is_finite().then_some(bound)
 }
 
 #[cfg(test)]
@@ -492,6 +654,44 @@ mod tests {
             curve_on_sphere(&quarter(o), o, 1.0, ON_SPHERE_REL_TOL).unwrap();
             assert!(curve_on_sphere(&quarter(o), o, 1.0 + 1e-9, ON_SPHERE_REL_TOL).is_err());
         }
+    }
+
+    #[test]
+    fn a_wider_fit_must_hold_on_the_whole_trim() {
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let mid = 0.5 * (1.0 + h);
+        // Insert a simple knot halfway along a unit quarter circle. At the double knot,
+        // continue with a different arc that leaves the circle's plane.
+        let knots = [0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.25, 1.25, 1.25];
+        let points = [
+            [1.0, 0.0, 0.0, 1.0],
+            [mid, 0.5 * h, 0.0, mid],
+            [0.5 * h, mid, 0.0, mid],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0, 1.0],
+            [0.0, 2.0, 1.0, 1.0],
+        ];
+        let (_, radius, _) = refine_circle(&knots, &points, [0.5, 1.0], [0.0, 1.0], None).unwrap();
+        assert!((radius - 1.0).abs() < 1e-14, "{radius}");
+        assert!(refine_circle(&knots, &points, [0.5, 1.0], [0.0, 1.25], None).is_none());
+    }
+
+    #[test]
+    fn a_wider_fit_cannot_skip_a_jump_at_the_trim_end() {
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let mid = 0.5 * (1.0 + h);
+        // At the triple knot, the curve jumps from the end of the unit arc to radius two.
+        let knots = [0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.25, 1.25, 1.25];
+        let points = [
+            [1.0, 0.0, 0.0, 1.0],
+            [mid, 0.5 * h, 0.0, mid],
+            [0.5 * h, mid, 0.0, mid],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 2.0, 0.0, 1.0],
+            [2.0 * h, 2.0 * h, 0.0, h],
+            [2.0, 0.0, 0.0, 1.0],
+        ];
+        assert!(refine_circle(&knots, &points, [0.5, 1.0], [0.0, 1.0], None).is_none());
     }
 
     #[test]

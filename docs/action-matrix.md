@@ -10,7 +10,13 @@ The test is [`apps/solidcraft-cli/tests/action_matrix.rs`](../apps/solidcraft-cl
 
 - **Every CI run** (pull requests too) checks a fixed sample, one action in 40 by a stable hash of
   its name, on every design except the slowest to build (the `SLOW` list, and any design that
-  takes more than 8 s to load in costs.json; `action_matrix_sample`, a few minutes).
+  takes more than 8 s to load in costs.json; `action_matrix_sample`, a few minutes). A design not
+  in costs.json yet counts by its bodies (two minutes and a 5 s load for each eight), so one of
+  nine bodies or more is loaded but none of its actions run in the sample until costs.json has it.
+  The copies of a component (bodies named for their placement, `Plate (Plate:12)`) sample as one
+  family, as pieces that share a name do, and a sampled family runs on at most eight of its members
+  (the first in the design's order), so a patterned assembly can't take the sample past its few
+  minutes.
 - **Nightly** (and by hand, Run workflow), the "Action matrix" jobs run the whole matrix in 16
   shards (`action_matrix_shard` with `ACTION_MATRIX_SHARD=k/16`) of about equal cost, cut by
   [`tests/action_matrix/costs.json`](../tests/action_matrix/costs.json): what each design took on a

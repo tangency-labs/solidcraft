@@ -225,20 +225,9 @@ pub fn scale(e: &[f64], b: f64) -> Option<Vec<f64>> {
 /// their integer product fits in 106 bits. For nonzero products, the leading-bit
 /// exponent followed by the left-aligned significand orders magnitudes exactly.
 pub(crate) fn diff_products_sign(a1: f64, b1: f64, a2: f64, b2: f64) -> Option<i32> {
-    fn parts(value: f64) -> (u64, i32) {
-        let bits = value.to_bits();
-        let fraction = bits & ((1_u64 << 52) - 1);
-        let exponent = ((bits >> 52) & 0x7ff) as i32;
-        if exponent == 0 {
-            (fraction, -1074)
-        } else {
-            (fraction | (1_u64 << 52), exponent - 1075)
-        }
-    }
-
     fn product_key(a: f64, b: f64) -> (i32, (i32, u128)) {
-        let (sa, ea) = parts(a);
-        let (sb, eb) = parts(b);
+        let (sa, ea) = significand_exponent(a);
+        let (sb, eb) = significand_exponent(b);
         let product = u128::from(sa) * u128::from(sb);
         if product == 0 {
             return (0, (0, 0));
@@ -268,6 +257,67 @@ pub(crate) fn diff_products_sign(a1: f64, b1: f64, a2: f64, b2: f64) -> Option<i
             std::cmp::Ordering::Greater => s1,
         },
     })
+}
+
+fn significand_exponent(value: f64) -> (u64, i32) {
+    let bits = value.to_bits();
+    let fraction = bits & ((1_u64 << 52) - 1);
+    let exponent = ((bits >> 52) & 0x7ff) as i32;
+    if exponent == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | (1_u64 << 52), exponent - 1075)
+    }
+}
+
+/// Exact orientation of three finite binary64 points, including a zero area.
+/// Products of exact coordinate differences reuse the two-product comparison.
+pub(crate) fn orient2d_sign(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<std::cmp::Ordering> {
+    if a.into_iter().chain(b).chain(c).any(|x| !x.is_finite()) {
+        return None;
+    }
+    let [(bx, e0), (by, e1), (cx, e2), (cy, e3)] = [
+        two_sum(b[0], -a[0]),
+        two_sum(b[1], -a[1]),
+        two_sum(c[0], -a[0]),
+        two_sum(c[1], -a[1]),
+    ];
+    if [e0, e1, e2, e3] == [0.0; 4] {
+        return diff_products_sign(bx, cy, by, cx).map(|sign| sign.cmp(&0));
+    }
+    // A finite f64 is an integer times 2^-1074. In units of 2^-2148 a
+    // product fits 4196 bits; adding six magnitudes needs at most 4199.
+    // 66 little-endian u64 words cover both sums with no dynamic allocation.
+    let mut positive = [0u64; 66];
+    let mut negative = [0u64; 66];
+    for (p, q) in [(a, b), (b, c), (c, a)] {
+        for (x, y, subtract) in [(p[0], q[1], false), (p[1], q[0], true)] {
+            let (mx, ex) = significand_exponent(x);
+            let (my, ey) = significand_exponent(y);
+            let product = u128::from(mx) * u128::from(my);
+            let words = if x.is_sign_negative() ^ y.is_sign_negative() ^ subtract {
+                &mut negative
+            } else {
+                &mut positive
+            };
+            let offset = (ex + ey + 2148) as usize;
+            for (i, part) in [product as u64, (product >> 64) as u64]
+                .into_iter()
+                .enumerate()
+            {
+                let mut carry = u128::from(part) << (offset % 64);
+                for word in words.iter_mut().skip(offset / 64 + i) {
+                    if carry == 0 {
+                        break;
+                    }
+                    carry += u128::from(*word);
+                    *word = carry as u64;
+                    carry >>= 64;
+                }
+            }
+        }
+    }
+    Some(positive.iter().rev().cmp(negative.iter().rev()))
 }
 
 /// `a1 * b1 - a2 * b2` as an expansion without intermediate allocations.
