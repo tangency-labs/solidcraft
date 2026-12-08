@@ -85,7 +85,7 @@ impl<'a> Trace<'a> {
                             t.producer.insert(*id, t.calls.len());
                         }
                     }
-                    t.calls.push((*op, inputs, params, outputs, code.map(solidcraft_engine::kernel::ErrorCode::from)));
+                    t.calls.push((*op, inputs, params, outputs, code.map(solidcraft_engine::kernel::failure::error_code)));
                 }
             }
         }

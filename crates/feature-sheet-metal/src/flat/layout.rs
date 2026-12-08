@@ -8,8 +8,9 @@
 use std::collections::VecDeque;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-use super::chart::{Flatten, arc_as_conics};
+use super::chart::Flatten;
 use super::fold::Wrap;
+use super::prune;
 use super::{
     Anchor, Bend, Corner, CornerRelief, Datum, Development, EdgeFrom, FlatPanel, Joint, JointKind, JointRefusal, Lap, Mismatch, Panel, PanelRefusal,
     Refusal, Relief, Rigid2, Rip, RuleRefusal, Sheet, Surface, Tail, Trim, Zone,
@@ -18,6 +19,7 @@ use cad_values::{Loop2, Region2, Seg2};
 use cad_values::{Vec2, Vec3};
 use solidcore_record::brep::{Curve, Frame};
 use solidcraft_kernel::developables as hermite;
+use solidcraft_kernel::profiles::seg_spans;
 use solidcraft_math::Box2;
 use solidcraft_math::prelude::*;
 
@@ -143,8 +145,9 @@ pub fn develop(sheet: &Sheet, anchors: &[(usize, Rigid2)]) -> Result<Development
     for (j, joint) in sheet.joints.iter().enumerate() {
         let moved = |a: &Anchor| -> Result<Anchor, Refusal> {
             let map = maps.get(a.panel).ok_or(Refusal::NoPanel(a.panel))?;
-            let dir = map.dir(a.origin, a.dir).ok_or(Refusal::Joint { joint: j, why: JointRefusal::NoDirection })?;
-            Ok(Anchor { panel: a.panel, origin: map.point(a.origin), dir })
+            let unlaid = |why| Refusal::Panel { panel: a.panel, why };
+            let dir = map.dir(a.origin, a.dir).map_err(unlaid)?.ok_or(Refusal::Joint { joint: j, why: JointRefusal::NoDirection })?;
+            Ok(Anchor { panel: a.panel, origin: map.point(a.origin).map_err(unlaid)?, dir })
         };
         neutral.joints.push(Joint { a: moved(&joint.a)?, b: moved(&joint.b)?, kind: joint.kind.clone() });
     }
@@ -189,7 +192,7 @@ pub fn develop(sheet: &Sheet, anchors: &[(usize, Rigid2)]) -> Result<Development
             let shift = Vec2::new(x - b.min.x, first.min.y - b.min.y);
             for &p in piece {
                 if let Some(Some(place)) = placements.get_mut(p) {
-                    place.shift += shift;
+                    *place = place.then_shift(shift);
                 }
             }
             x += b.max.x - b.min.x + gap;
@@ -537,7 +540,8 @@ fn rip_bands(sheet: &Sheet, maps: &[Flatten], j: usize, joint: &Joint, rip: &Rip
             return Err(off());
         };
         let middle = if edge.len() == 2 { first.lerp(*last, 0.5) } else { edge.get(edge.len() / 2).copied().unwrap_or(*first) };
-        let (ends, middle) = ([map.point(*first), map.point(*last)], map.point(middle));
+        let unlaid = |why| Refusal::Panel { panel, why };
+        let (ends, middle) = ([map.point(*first).map_err(unlaid)?, map.point(*last).map_err(unlaid)?], map.point(middle).map_err(unlaid)?);
         // A plane's chart is its neutral chart.
         let curve = if side > 0.0 { &rip.curves.0 } else { &rip.curves.1 };
         let even = depth.first().filter(|d0| depth.iter().all(|d| (*d - **d0).abs() <= RIP_TOL));
@@ -574,7 +578,7 @@ fn rip_bands(sheet: &Sheet, maps: &[Flatten], j: usize, joint: &Joint, rip: &Rip
             if !(length > 0.0) {
                 return Err(off());
             }
-            inner.push(map.point(*q + square * (*d / length)));
+            inner.push(map.point(*q + square * (*d / length)).map_err(unlaid)?);
         }
         *slot = Some(RipBand { inner: curve_through(&inner), ends, middle });
     }
@@ -992,26 +996,44 @@ fn push_front(b: &mut Stretch, edge: (Seg2, EdgeFrom)) {
 /// two curves by halving them until their hulls part), followed onto the edges by Newton's
 /// method, and kept once where the edges meet there within [`ON_OUTLINE`].
 pub fn crossings(a: &[Seg2], b: &[Seg2]) -> Vec<(usize, f64, usize, f64, Vec2)> {
+    // Two edges are kept only where they meet within `ON_OUTLINE`, so a pair whose boxes lie
+    // further apart than that (the sweep grows them by more) cannot be: `prune` only pre-filters,
+    // and keeps the full loop's order. Past a few pairs, or with a segment it cannot bound, the
+    // full loop runs.
+    let pairs = if a.len().saturating_mul(b.len()) <= 4 {
+        None
+    } else {
+        let (ba, bb): (Vec<_>, Vec<_>) = (a.iter().map(prune::seg_box).collect(), b.iter().map(prune::seg_box).collect());
+        prune::candidates(&ba, &bb, 2.0 * ON_OUTLINE)
+    };
+    crossings_of(a, b, &pairs.unwrap_or_else(|| prune::all_pairs(a.len(), b.len())))
+}
+
+/// [`crossings`] over the pairs `(ia, ib)` of edges given, in the order they are read.
+fn crossings_of(a: &[Seg2], b: &[Seg2], pairs: &[(usize, usize)]) -> Vec<(usize, f64, usize, f64, Vec2)> {
     let mut out: Vec<(usize, f64, usize, f64, Vec2)> = Vec::new();
-    for (ia, sa) in a.iter().enumerate() {
-        for (ib, sb) in b.iter().enumerate() {
-            for (mut u, mut v) in meetings(sa, sb) {
-                // Onto the edges themselves: Newton on a(u) = b(v).
-                for _ in 0..20 {
-                    let f = sa.point_at(u) - sb.point_at(v);
-                    let (du, dv) = (sa.derivative(u), sb.derivative(v));
-                    let det = du.cross(-dv);
-                    if f.len() <= 1e-13 || det.abs() <= 1e-300 {
-                        break;
-                    }
-                    let (step_u, step_v) = ((-f).cross(-dv) / det, du.cross(-f) / det);
-                    (u, v) = ((u + step_u).clamp(0.0, 1.0), (v + step_v).clamp(0.0, 1.0));
+    for &(ia, ib) in pairs {
+        let (Some(sa), Some(sb)) = (a.get(ia), b.get(ib)) else {
+            continue;
+        };
+        #[cfg(test)]
+        prune::count::pair();
+        for (mut u, mut v) in meetings(sa, sb) {
+            // Onto the edges themselves: Newton on a(u) = b(v).
+            for _ in 0..20 {
+                let f = sa.point_at(u) - sb.point_at(v);
+                let (du, dv) = (sa.derivative(u), sb.derivative(v));
+                let det = du.cross(-dv);
+                if f.len() <= 1e-13 || det.abs() <= 1e-300 {
+                    break;
                 }
-                let x = sa.point_at(u);
-                let fresh = out.iter().all(|c| c.4.dist(x) > ON_OUTLINE);
-                if x.dist(sb.point_at(v)) <= ON_OUTLINE && fresh {
-                    out.push((ia, u, ib, v, x));
-                }
+                let (step_u, step_v) = ((-f).cross(-dv) / det, du.cross(-f) / det);
+                (u, v) = ((u + step_u).clamp(0.0, 1.0), (v + step_v).clamp(0.0, 1.0));
+            }
+            let x = sa.point_at(u);
+            let fresh = out.iter().all(|c| c.4.dist(x) > ON_OUTLINE);
+            if x.dist(sb.point_at(v)) <= ON_OUTLINE && fresh {
+                out.push((ia, u, ib, v, x));
             }
         }
     }
@@ -1027,6 +1049,8 @@ pub fn crossings(a: &[Seg2], b: &[Seg2]) -> Vec<(usize, f64, usize, f64, Vec2)> 
 /// their spans that their hulls cannot keep apart grow too small to tell apart
 /// ([`span_crossings`]).
 fn meetings(sa: &Seg2, sb: &Seg2) -> Vec<(f64, f64)> {
+    #[cfg(test)]
+    prune::count::meeting();
     let on = |r: f64| (-1e-9..=1.0 + 1e-9).contains(&r).then(|| r.clamp(0.0, 1.0));
     match (*sa, *sb) {
         (Seg2::Line { a: p0, b: p1 }, Seg2::Line { a: q0, b: q1 }) => {
@@ -1081,20 +1105,12 @@ fn line_meetings(a: Vec2, b: Vec2, s: &Seg2) -> Vec<(f64, f64)> {
     out
 }
 
-/// A segment's Bézier spans as homogeneous points `(x·w, y·w, w)`, in the order it runs: a
-/// line one span of degree 1, an arc its rational quadratic pieces of at most a quarter turn each
-/// ([`arc_as_conics`]), any other curve its own control points.
+/// A segment's Bézier spans as homogeneous points `(x·w, y·w, w)`, in the order it runs
+/// (the kernel's: an arc's are rational quadratics of at most a quarter turn each). A segment
+/// the kernel's profile cannot read (an arc past two turns, a Bézier of no degree) has none, and
+/// meets nothing.
 fn spans(s: &Seg2) -> Vec<Vec<[f64; 3]>> {
-    let h = |p: Vec2, w: f64| [p.x * w, p.y * w, w];
-    match *s {
-        Seg2::Line { a, b } => vec![vec![h(a, 1.0), h(b, 1.0)]],
-        Seg2::Arc { center, radius, start, sweep } => arc_as_conics(center, radius, start, sweep).iter().flat_map(spans).collect(),
-        Seg2::Cubic { p0, p1, p2, p3 } => {
-            vec![vec![h(p0, 1.0), h(p1, 1.0), h(p2, 1.0), h(p3, 1.0)]]
-        }
-        Seg2::Conic { a, apex, b, w } => vec![vec![h(a, 1.0), h(apex, w), h(b, 1.0)]],
-        Seg2::Bezier { n, p } => vec![p.iter().take(usize::from(n) + 1).map(|q| h(*q, 1.0)).collect()],
-    }
+    seg_spans(s).unwrap_or_default()
 }
 
 /// The parameter on `s` of its point `at`, `x` along its span `k` (see [`spans`]): the span's own
@@ -2273,7 +2289,7 @@ fn panel_reach(sheet: &Sheet, panel: usize) -> Result<f64, Refusal> {
 mod tests {
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-    use super::{JointFrame, band_extent, crossings};
+    use super::{JointFrame, band_extent, crossings, crossings_of, meetings, prune};
     use crate::flat::{Panel, Rigid2, Sheet};
     use cad_values::Vec2;
     use cad_values::{Loop2, Region2, Seg2};
@@ -2372,6 +2388,180 @@ mod tests {
         assert_eq!(found.len(), 2, "{found:?}");
         for (c, (u, v, x)) in found.iter().zip([(1.0 / 6.0, 1.0 / 3.0, Vec2::new(0.5, h)), (5.0 / 6.0, 2.0 / 3.0, Vec2::new(0.5, -h))]) {
             assert!((c.1 - u).abs() < 1e-12 && (c.3 - v).abs() < 1e-12 && c.4.dist(x) < 1e-12, "{found:?}");
+        }
+    }
+
+    /// [`crossings`] as it was before the sweep: every pair of the full double loop.
+    fn crossings_full(a: &[Seg2], b: &[Seg2]) -> Vec<(usize, f64, usize, f64, Vec2)> {
+        let pairs = prune::all_pairs(a.len(), b.len());
+        crossings_of(a, b, &pairs)
+    }
+
+    /// [`crossings`] as it was written before the sweep, kept as it stood: the reference the
+    /// sweep is held to.
+    fn crossings_old(a: &[Seg2], b: &[Seg2]) -> Vec<(usize, f64, usize, f64, Vec2)> {
+        let mut out: Vec<(usize, f64, usize, f64, Vec2)> = Vec::new();
+        for (ia, sa) in a.iter().enumerate() {
+            for (ib, sb) in b.iter().enumerate() {
+                prune::count::pair();
+                for (mut u, mut v) in meetings(sa, sb) {
+                    for _ in 0..20 {
+                        let f = sa.point_at(u) - sb.point_at(v);
+                        let (du, dv) = (sa.derivative(u), sb.derivative(v));
+                        let det = du.cross(-dv);
+                        if f.len() <= 1e-13 || det.abs() <= 1e-300 {
+                            break;
+                        }
+                        let (step_u, step_v) = ((-f).cross(-dv) / det, du.cross(-f) / det);
+                        (u, v) = ((u + step_u).clamp(0.0, 1.0), (v + step_v).clamp(0.0, 1.0));
+                    }
+                    let x = sa.point_at(u);
+                    let fresh = out.iter().all(|c| c.4.dist(x) > super::ON_OUTLINE);
+                    if x.dist(sb.point_at(v)) <= super::ON_OUTLINE && fresh {
+                        out.push((ia, u, ib, v, x));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    type Bits = Vec<(usize, u64, usize, u64, u64, u64)>;
+
+    fn bits(c: &[(usize, f64, usize, f64, Vec2)]) -> Bits {
+        c.iter().map(|c| (c.0, c.1.to_bits(), c.2, c.3.to_bits(), c.4.x.to_bits(), c.4.y.to_bits())).collect()
+    }
+
+    /// Runs the sweep and the old loops on `a` and `b` and asks for the same, to the bit, in the
+    /// same order; returns the counts `(old pairs, new pairs, old meetings, new meetings)`.
+    fn same(a: &[Seg2], b: &[Seg2]) -> (u64, u64, u64, u64) {
+        prune::count::reset();
+        let old = crossings_old(a, b);
+        let (old_pairs, old_meetings) = prune::count::get();
+        prune::count::reset();
+        let new = crossings(a, b);
+        let (new_pairs, new_meetings) = prune::count::get();
+        prune::count::reset();
+        let full = crossings_full(a, b);
+        assert_eq!(bits(&old), bits(&new), "a: {a:?}\nb: {b:?}");
+        assert_eq!(bits(&old), bits(&full), "the full loop through the pair list differs");
+        assert!(new_pairs <= old_pairs && new_meetings <= old_meetings);
+        (old_pairs, new_pairs, old_meetings, new_meetings)
+    }
+
+    fn line(a: (f64, f64), b: (f64, f64)) -> Seg2 {
+        Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) }
+    }
+
+    /// Far-off segments that bring a call past the few pairs the sweep is not asked for.
+    fn filler(n: usize, at: f64) -> Vec<Seg2> {
+        (0..n).map(|i| line((at + i as f64, at), (at + i as f64 + 0.5, at + 0.25))).collect()
+    }
+
+    #[test]
+    fn crossings_of_random_edges_are_those_of_the_full_loop_to_the_bit() {
+        let mut r = prune::sample::Rng(0x2545_F491_4F6C_DD1D);
+        let mut found = 0;
+        for round in 0..300 {
+            let (na, nb) = (r.below(30), r.below(30));
+            let (a, b) = (prune::sample::segs(&mut r, na, round % 4 == 0), prune::sample::segs(&mut r, nb, round % 5 == 0));
+            same(&a, &b);
+            found += crossings(&a, &b).len();
+        }
+        assert!(found > 500, "the random edges meet too seldom to say anything: {found}");
+    }
+
+    #[test]
+    fn crossings_of_edges_that_touch_at_the_tolerance_are_those_of_the_full_loop() {
+        let t = super::ON_OUTLINE;
+        for gap in [0.0, t * 0.5, t * 0.999, t, t * 1.001, t * 2.0, t * 3.0, 1e-3] {
+            // A line standing on another's end or middle, `gap` short of it or past it.
+            for (a, b) in [
+                (line((0.0, 0.0), (1.0, 0.0)), line((0.5, gap), (0.5, 1.0))),
+                (line((0.0, 0.0), (1.0, 0.0)), line((0.5, -gap), (0.5, -1.0))),
+                (line((0.0, 0.0), (1.0, 0.0)), line((1.0 + gap, 0.0), (2.0, 1.0))),
+                (line((0.0, 0.0), (1.0, 0.0)), line((1.0 + gap, 0.0), (2.0, 0.0))),
+                (line((0.0, 0.0), (1.0, 0.0)), line((0.2, gap), (0.9, gap))),
+            ] {
+                let (mut aa, mut bb) = (vec![a], vec![b]);
+                aa.extend(filler(5, 100.0));
+                bb.extend(filler(5, 200.0));
+                same(&aa, &bb);
+                same(&[a], &[b]);
+            }
+        }
+        // A pair `ON_OUTLINE` or less apart is one the sweep hands to the predicate.
+        let a = [line((0.0, 0.0), (1.0, 0.0))];
+        let b = [line((0.5, super::ON_OUTLINE), (0.5, 1.0))];
+        let boxes = |s: &[Seg2]| s.iter().map(prune::seg_box).collect::<Vec<_>>();
+        assert_eq!(prune::candidates(&boxes(&a), &boxes(&b), 2.0 * super::ON_OUTLINE), Some(vec![(0, 0)]));
+    }
+
+    #[test]
+    fn crossings_of_overlapping_collinear_zero_length_and_duplicate_edges_are_the_full_loops() {
+        let long = line((0.0, 0.0), (4.0, 0.0));
+        let mut aa = vec![long, line((1.0, 0.0), (3.0, 0.0)), line((2.0, 0.0), (2.0, 0.0)), long, line((4.0, 0.0), (0.0, 0.0))];
+        let mut bb =
+            vec![line((1.0, 0.0), (5.0, 0.0)), line((2.0, 0.0), (2.0, 0.0)), line((2.0, -1.0), (2.0, 1.0)), long, line((2.0, 1e-7), (2.0, 1.0))];
+        aa.extend(filler(3, 50.0));
+        bb.extend(filler(3, 60.0));
+        same(&aa, &bb);
+        same(&bb, &aa);
+        same(&aa, &aa);
+        same(&[line((1.0, 1.0), (1.0, 1.0))], &[line((1.0, 1.0), (1.0, 1.0))]);
+    }
+
+    #[test]
+    fn crossings_with_edges_that_are_not_numbers_or_huge_run_the_full_loop() {
+        let bad = [
+            line((f64::NAN, 0.0), (1.0, 1.0)),
+            line((0.0, 0.0), (f64::INFINITY, 1.0)),
+            line((0.0, 0.0), (1e12, 1e12)),
+            line((-1e300, 0.0), (1e300, 0.0)),
+            Seg2::Arc { center: Vec2::ZERO, radius: f64::NAN, start: 0.0, sweep: 1.0 },
+            Seg2::Conic { a: Vec2::ZERO, apex: Vec2::new(1.0, 1.0), b: Vec2::new(2.0, 0.0), w: -1.0 },
+        ];
+        for s in bad {
+            let mut aa = vec![s];
+            aa.extend(filler(5, 0.0));
+            let mut bb = vec![line((0.0, 1.0), (3.0, 0.0))];
+            bb.extend(filler(5, 0.0));
+            same(&aa, &bb);
+            same(&bb, &aa);
+        }
+    }
+
+    #[test]
+    fn crossings_of_curves_are_those_of_the_full_loop() {
+        let arc = Seg2::Arc { center: Vec2::new(1.0, 0.0), radius: 1.0, start: 0.0, sweep: PI };
+        let conic = Seg2::Conic { a: Vec2::new(0.0, 0.0), apex: Vec2::new(1.0, 2.0), b: Vec2::new(2.0, 0.0), w: 0.7 };
+        let cubic = Seg2::Cubic { p0: Vec2::new(0.0, 0.5), p1: Vec2::new(0.5, 3.0), p2: Vec2::new(1.5, -2.0), p3: Vec2::new(2.0, 0.5) };
+        let (mut aa, mut bb) = (vec![arc, conic, cubic], vec![line((0.0, 0.5), (2.0, 0.5)), conic, arc, cubic]);
+        aa.extend(filler(4, 30.0));
+        bb.extend(filler(4, 40.0));
+        let (.., new_meetings) = same(&aa, &bb);
+        assert!(new_meetings < 7 * 8);
+        assert!(!crossings(&aa, &bb).is_empty());
+    }
+
+    /// Counts the work on an unfolding of many pieces: the two long edge chains of a run of
+    /// pieces laid side by side, whose edges cross only where neighbours do. Prints the pairs the
+    /// predicate was asked about and the calls of `meetings`, before the sweep and after.
+    /// `cargo test --profile profiling -p solidcraft-feature-sheet-metal --lib -- --ignored --nocapture crossings_count`
+    #[test]
+    #[ignore = "prints counts; run by hand"]
+    fn crossings_count_before_and_after_on_a_long_unfolding() {
+        for n in [100_usize, 400, 1600] {
+            // A zigzag of n teeth along x, and the chain of the next piece, a tooth out of step,
+            // so that every tooth of the one crosses two of the other.
+            let tooth = |i: usize, shift: f64, up: f64| {
+                let x = i as f64 * 2.0 + shift;
+                [line((x, 0.0), (x + 1.0, up)), line((x + 1.0, up), (x + 2.0, 0.0))]
+            };
+            let a: Vec<Seg2> = (0..n).flat_map(|i| tooth(i, 0.0, 3.0)).collect();
+            let b: Vec<Seg2> = (0..n).flat_map(|i| tooth(i, 1.0, 2.0)).collect();
+            let (op, np, om, nm) = same(&a, &b);
+            println!("{} x {} edges: pairs tested {op} -> {np}, meetings {om} -> {nm}, crossings {}", a.len(), b.len(), crossings(&a, &b).len());
         }
     }
 }

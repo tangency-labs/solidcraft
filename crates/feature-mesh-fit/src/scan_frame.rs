@@ -280,7 +280,7 @@ impl Frame3D {
         self.x_axis.cross(self.y_axis).dot(self.z_axis)
     }
 
-    /// Transforms a world point by the frame's columns (`R_frame * local + origin`).
+    /// Transforms a point from frame to world coordinates (`R_frame * local + origin`).
     #[must_use]
     pub fn to_world(&self, local: Point3) -> Point3 {
         self.origin + self.x_axis * local.x + self.y_axis * local.y + self.z_axis * local.z

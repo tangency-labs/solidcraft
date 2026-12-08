@@ -37,10 +37,10 @@
 //! **The coefficients' error** (Higham, *Accuracy and Stability of Numerical Algorithms*,
 //! 2nd ed., section 3.1, `gamma_n = n u / (1 - n u)`), carried as one absolute bound per
 //! homogeneous coefficient, as [`crate::query::distance_bound`] carries it:
-//! - the surface's patches: their own error from [`pieces_about`] (the form's, the
+//! - the surface's patches: their own error from [`BezierPatches::pieces_about`] (the form's, the
 //!   extraction's and the translation's);
 //! - the rail's spans: the extraction's where it inserts knots (`gamma_(16 r)` of the net's
-//!   largest coefficient, the bound [`pieces_about`] takes for a surface's), and the
+//!   largest coefficient, the bound [`BezierPatches::of`] takes for a surface's), and the
 //!   translation's, `gamma_2 (|x| + |p| w)` per coordinate;
 //! - each restriction: at most two de Casteljau splits each way, each adding
 //!   `gamma_(2 (du + dv) + 4)` of the largest coefficient and its error (the bound
@@ -69,8 +69,26 @@
 //! most [`MAX_SEGMENTS`] pieces in all (past them the span is not proved: an infinite bound).
 //! A piece whose rail middle is itself farther than the tolerance from the surface (by its
 //! projection, which only steers here) is not halved: no correspondence brings it within the
-//! tolerance, and its bound stands. The largest bound over the pieces is returned: the
-//! caller decides (a station there, or a refusal).
+//! tolerance, and its bound stands. Nor is a piece with an end farther than the tolerance from
+//! its rail point (by a point evaluation of each, which also only steers): that end (mostly a
+//! cut's node, placed on the line, so off the rail by the slide) stays an end of one half, and
+//! `D` there is the first or last control point of that half's bound (#25084: on a loft whose surface has knot lines close together along the rail, each
+//! halving crossed them again, and the cuts' new nodes were halved until the pieces ran out).
+//! The largest bound over the pieces is returned: the caller decides (a station there, or a
+//! refusal).
+//!
+//! **Across a closed surface's seam.** Where the surface closes on itself in a direction (its
+//! two boundary curves there within the kernel's zone tolerance, by
+//! [`Surface::is_closed`]),
+//! a rail along or across the seam has its nodes found on either side of it: one near the low
+//! end of the parameter, the next near the high end. The line between them runs the long way,
+//! across the whole surface, and no halving brings it back (#25084: a closed section given as
+//! one curve, a rail through its start). A piece whose nodes lie more than half the domain
+//! apart in that direction is taken the short way instead: from its first node to the seam at
+//! one end of the domain, and from the other end on to its second node, the seam reached at the
+//! rail parameter and other surface parameter that fraction of the way along. Each of the two
+//! is a correspondence like any other, so its bound holds for it whatever the seam's gap; the
+//! closure test only steers.
 //!
 //! Deviations: not upstream. No recursion: the intervals wait on a work list ([`on_circle`]'s
 //! pieces too, at most [`MAX_CIRCLE_HALVINGS`] deep and [`MAX_CIRCLE_PIECES`] in all, and
@@ -78,13 +96,15 @@
 //! [`MAX_COLLAPSE_PIECES`] in all).
 
 use crate::error::{Result, SolidError};
+use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
+use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::math::{gamma, CPoint, NOW};
 use crate::offset::construction::bernstein::{Bernstein2, Binomials, MAX_DEGREE};
-use crate::query::distance_bound::{pieces_about, Piece};
+use crate::query::distance_bound::{BezierPatches, Piece};
 use crate::surface::surface::Surface;
 
 const OP: &str = "nurbs::certificate";
@@ -384,6 +404,94 @@ struct Segment {
     depth: usize,
 }
 
+/// Per direction (u, then v) the ends of the patches' domain where the surface closes on
+/// itself across them: its two boundary curves in that direction within `zone` by
+/// [`Surface::is_closed`] over that domain (module docs, "Across a closed surface's seam").
+/// `None` for a direction that does not close.
+fn seams(k: &Kernel, surf: &Surface, pieces: &[Piece], zone: f64) -> Result<[Option<[f64; 2]>; 2]> {
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for piece in pieces {
+        let [u0, u1, v0, v1] = piece.uv;
+        lo = [lo[0].min(u0), lo[1].min(v0)];
+        hi = [hi[0].max(u1), hi[1].max(v1)];
+    }
+    let mut out = [None, None];
+    for (i, (slot, param)) in out
+        .iter_mut()
+        .zip([SurfParamType::U, SurfParamType::V])
+        .enumerate()
+    {
+        let (Some(&l), Some(&h)) = (lo.get(i), hi.get(i)) else {
+            continue;
+        };
+        if l < h {
+            let domain =
+                Extent2d::from_points(Point2::new(lo[0], lo[1]), Point2::new(hi[0], hi[1]));
+            if surf.is_closed(k, &domain, param, Some(zone), false)?.0 {
+                *slot = Some([l, h]);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `seg` taken the short way across a seam of `seams` (module docs, "Across a closed surface's
+/// seam") where its nodes lie more than half the domain apart in that direction: from its
+/// first node to the seam at one end of the domain, and from the other end on to its second
+/// node, a part of no length left out. `None` where it crosses no seam that way.
+fn across_seam(seg: Segment, seams: &[Option<[f64; 2]>; 2]) -> Option<Vec<Segment>> {
+    for (axis, ends) in seams.iter().enumerate() {
+        let Some([lo, hi]) = *ends else {
+            continue;
+        };
+        let pick = |p: Point2| if axis == 0 { (p.x, p.y) } else { (p.y, p.x) };
+        let put = |along: f64, other: f64| {
+            if axis == 0 {
+                Point2::new(along, other)
+            } else {
+                Point2::new(other, along)
+            }
+        };
+        let ((a, oa), (b, ob)) = (pick(seg.uv0), pick(seg.uv1));
+        // a node off the domain or not finite crosses nothing: it is refused further on
+        let inside = |x: f64| (lo..=hi).contains(&x);
+        if !(inside(a) && inside(b) && 2.0 * (b - a).abs() > hi - lo) {
+            continue;
+        }
+        // the first node's way to its end of the domain, and the second node's from the other
+        let (end_a, end_b, to_seam, from_seam) = if a > b {
+            (hi, lo, (hi - a).max(0.0), (b - lo).max(0.0))
+        } else {
+            (lo, hi, (a - lo).max(0.0), (hi - b).max(0.0))
+        };
+        let sum = to_seam + from_seam;
+        let f = if sum > 0.0 { to_seam / sum } else { 0.0 };
+        let t = seg.t0 + (seg.t1 - seg.t0) * f;
+        let other = oa + (ob - oa) * f;
+        let mut out = Vec::with_capacity(2);
+        if f > 0.0 {
+            out.push(Segment {
+                uv0: seg.uv0,
+                t0: seg.t0,
+                uv1: put(end_a, other),
+                t1: t,
+                depth: seg.depth,
+            });
+        }
+        if f < 1.0 {
+            out.push(Segment {
+                uv0: put(end_b, other),
+                t0: t,
+                uv1: seg.uv1,
+                t1: seg.t1,
+                depth: seg.depth,
+            });
+        }
+        return Some(out);
+    }
+    None
+}
+
 /// `seg` cut where it crosses a knot line of `pieces` or a knot of `rail_knots`, the cut's
 /// crossing coordinate set to the knot itself (so a cut is not cut again); `None` where it
 /// crosses none.
@@ -443,12 +551,16 @@ fn cut(seg: Segment, pieces: &[Piece], rail_knots: &[f64]) -> Option<Vec<Segment
     Some(out)
 }
 
-/// The proved bound of the distance between the surface `surf` and the rail `rail_curve`
-/// (its spans about `p`, [`RailSpans::about`]) between the nodes `a` and `b` (module docs).
-/// The correspondence starts as the line between them; a piece whose bound is above `tol` is
+/// The proved bound of the distance between the surface `surf` (its Bézier patches `patches`,
+/// [`BezierPatches::of`], decomposed once by a caller that bounds many spans on it) and the rail
+/// `rail_curve` (its spans about `p`, [`RailSpans::about`]) between the nodes `a` and `b`
+/// (module docs).
+/// The correspondence starts as the line between them (the short way across a closed
+/// surface's seam where they lie on either side of it); a piece whose bound is above `tol` is
 /// halved at the rail's middle parameter, its new node the rail's point there found on the
 /// surface (by projection, not trusted: the bound holds for any correspondence), at most
-/// [`MAX_HALVINGS`] times. Returns the largest bound over the pieces.
+/// [`MAX_HALVINGS`] times, unless an end of it or the rail's middle is farther than `tol` from
+/// the other (module docs). Returns the largest bound over the pieces.
 ///
 /// # Errors
 ///
@@ -458,6 +570,7 @@ fn cut(seg: Segment, pieces: &[Piece], rail_knots: &[f64]) -> Option<Vec<Segment
 pub fn span_bound(
     k: &Kernel,
     surf: &Surface,
+    patches: &BezierPatches,
     rail_curve: &crate::curve::curve::Curve,
     rail: &RailSpans,
     p: Point3,
@@ -465,7 +578,8 @@ pub fn span_bound(
     b: Node,
     tol: f64,
 ) -> Result<f64> {
-    let (pieces, slack) = pieces_about(k, surf, None, p)?;
+    let (pieces, slack) = patches.pieces_about(None, p)?;
+    let seams = seams(k, surf, &pieces, k.tolerances.zone_tol_3d)?;
     let bi = Binomials::new();
     let rail_knots = rail.knots();
     let mut worst = 0.0_f64;
@@ -484,6 +598,10 @@ pub fn span_bound(
             return Ok(f64::INFINITY);
         };
         budget = left;
+        if let Some(parts) = across_seam(seg, &seams) {
+            work.extend(parts);
+            continue;
+        }
         if let Some(parts) = cut(seg, &pieces, &rail_knots) {
             work.extend(parts);
             continue;
@@ -506,6 +624,23 @@ pub fn span_bound(
             piece, span, *range, rail.err, seg.uv0, seg.uv1, seg.t0, seg.t1, &bi,
         )? + slack;
         if bound > tol && seg.depth < MAX_HALVINGS {
+            // An end farther than the tolerance from its rail point (a cut's node on the line
+            // where the correspondence slides, or any other) stays an end of one half, and `D`
+            // there is the first or last control point of that half's bound: no halving brings
+            // it within the tolerance, so the piece's bound stands (the caller adds a station
+            // there). The distance only steers, as the rail middle's below: an end that does not
+            // evaluate is taken as on the rail, and the piece is halved as before.
+            let off = |uv: Point2, t: f64| match (
+                surf.evaluate_point(k, uv),
+                rail_curve.evaluate_point(k, t),
+            ) {
+                (Ok(on_surface), Ok(on_rail)) => on_surface.distance(on_rail) > tol,
+                _ => false,
+            };
+            if off(seg.uv0, seg.t0) || off(seg.uv1, seg.t1) {
+                worst = worst.max(bound);
+                continue;
+            }
             // the rail's middle found on the surface: the new node (its line midpoint where the
             // projection fails). Where the rail's middle is itself farther than the tolerance
             // from the surface, no correspondence can bring the piece within it: halving would
@@ -537,6 +672,16 @@ pub fn span_bound(
         worst = worst.max(bound);
     }
     Ok(worst)
+}
+
+/// The Bézier patches of `surf` that [`span_bound`] takes, decomposed once for every span a
+/// caller bounds on it ([`BezierPatches::of`]).
+///
+/// # Errors
+///
+/// Those of [`BezierPatches::of`].
+pub fn patches_of(k: &Kernel, surf: &Surface) -> Result<BezierPatches> {
+    BezierPatches::of(k, surf)
 }
 
 /// The surface's point nearest `q` that the certificate starts from, and its parameters: a
@@ -2018,5 +2163,160 @@ mod circle_tests {
         assert_eq!(at(2.0), Collapse::Unproved);
         assert_eq!(at(4.0), Collapse::Everywhere);
         assert_eq!(at(1.0), Collapse::Nowhere);
+    }
+}
+
+#[cfg(test)]
+mod seam_tests {
+    use super::*;
+
+    fn seg(uv0: (f64, f64), uv1: (f64, f64)) -> Segment {
+        Segment {
+            uv0: Point2::new(uv0.0, uv0.1),
+            t0: 0.0,
+            uv1: Point2::new(uv1.0, uv1.1),
+            t1: 1.0,
+            depth: 0,
+        }
+    }
+
+    /// Each part as `((u0, v0), t0, (u1, v1), t1)`.
+    fn parts(s: Segment, seams: &[Option<[f64; 2]>; 2]) -> Option<Vec<[f64; 6]>> {
+        across_seam(s, seams).map(|ps| {
+            ps.iter()
+                .map(|p| [p.uv0.x, p.uv0.y, p.t0, p.uv1.x, p.uv1.y, p.t1])
+                .collect()
+        })
+    }
+
+    const V_CLOSED: [Option<[f64; 2]>; 2] = [None, Some([0.0, 1.0])];
+
+    #[test]
+    fn nodes_on_either_side_of_the_seam_go_the_short_way_across_it() {
+        // v 0.125 to 0.875: an eighth to the seam at v = 0, an eighth on from v = 1, so the
+        // seam is reached halfway, at u and t halfway too
+        assert_eq!(
+            parts(seg((0.25, 0.125), (0.75, 0.875)), &V_CLOSED),
+            Some(vec![
+                [0.25, 0.125, 0.0, 0.5, 0.0, 0.5],
+                [0.5, 1.0, 0.5, 0.75, 0.875, 1.0]
+            ])
+        );
+        // the other way round crosses from v = 1 to v = 0
+        assert_eq!(
+            parts(seg((0.25, 0.875), (0.75, 0.125)), &V_CLOSED),
+            Some(vec![
+                [0.25, 0.875, 0.0, 0.5, 1.0, 0.5],
+                [0.5, 0.0, 0.5, 0.75, 0.125, 1.0]
+            ])
+        );
+    }
+
+    #[test]
+    fn a_node_on_the_seam_starts_from_its_other_side() {
+        // v = 0 is v = 1 across the seam: the whole piece runs from v = 1 to 0.875
+        assert_eq!(
+            parts(seg((0.25, 0.0), (0.75, 0.875)), &V_CLOSED),
+            Some(vec![[0.25, 1.0, 0.0, 0.75, 0.875, 1.0]])
+        );
+    }
+
+    #[test]
+    fn nodes_within_half_the_domain_or_off_it_cross_nothing() {
+        assert!(parts(seg((0.25, 0.125), (0.75, 0.625)), &V_CLOSED).is_none());
+        // the same nodes on a surface that does not close in v, or closes in u only
+        assert!(parts(seg((0.25, 0.125), (0.75, 0.875)), &[None, None]).is_none());
+        assert!(parts(seg((0.25, 0.125), (0.75, 0.875)), &[Some([0.0, 1.0]), None]).is_none());
+        // a node off the domain or not finite is left to the checks after
+        for bad in [1.5, -0.5, f64::NAN, f64::INFINITY] {
+            assert!(parts(seg((0.25, 0.125), (0.75, bad)), &V_CLOSED).is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+mod halving_tests {
+    #![allow(clippy::unwrap_used)] // test helpers
+    use super::*;
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::nurbs::b_spline_surface::BSplineSurface;
+
+    /// The plane z = 0 as `(100 u, 10 v, 0)`, bilinear, in `spans` even spans along u.
+    fn plane(spans: u32) -> Surface {
+        let n = f64::from(spans);
+        let mut u = vec![0.0];
+        u.extend((0..=spans).map(|i| f64::from(i) / n));
+        u.push(1.0);
+        let net = (0..=spans)
+            .map(|i| {
+                let x = 100.0 * f64::from(i) / n;
+                vec![
+                    CPoint::new(x, 0.0, 0.0, NOW),
+                    CPoint::new(x, 10.0, 0.0, NOW),
+                ]
+            })
+            .collect();
+        let nurb =
+            crate::nurbs::srf_basic::Surface::new(net, 1, 1, u, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        Surface::from(BSplineSurface::from_nurb(nurb, false))
+    }
+
+    /// The line y = 5 on the plane, from x = 0 to 100, with x = 50 t + 50 t^2: a rail whose
+    /// parameter runs at a speed of its own, 50 at its start and 150 at its end.
+    fn rail() -> NurbCurve {
+        let pw = [[0.0, 5.0], [25.0, 5.0], [100.0, 5.0]]
+            .iter()
+            .map(|&[x, y]| CPoint::new(x, y, 0.0, NOW))
+            .collect();
+        NurbCurve::new(pw, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap()
+    }
+
+    /// The bound of the span between the rail's ends on the plane in `spans` spans.
+    fn bound_on(spans: u32) -> f64 {
+        let k = Kernel::default();
+        let surf = plane(spans);
+        let nurb = rail();
+        let rail_curve = crate::curve::curve::Curve::from(BSplineCurve::from_gw_nurb(3, &nurb));
+        let start = Point3::new(0.0, 5.0, 0.0);
+        let spans = RailSpans::about(&nurb, start).unwrap();
+        let a = Node {
+            t: 0.0,
+            uv: Point2::new(0.0, 0.5),
+        };
+        let b = Node {
+            t: 1.0,
+            uv: Point2::new(1.0, 0.5),
+        };
+        let patches = BezierPatches::of(&k, &surf).unwrap();
+        span_bound(&k, &surf, &patches, &rail_curve, &spans, start, a, b, 0.01).unwrap()
+    }
+
+    /// Between two nodes on the rail, its ends, the line in (u, v) runs at an even speed and
+    /// the rail's parameter at its own, so the correspondence slides along the rail by
+    /// `100 tau - (50 tau + 50 tau^2) = 50 tau (1 - tau)`, 12.5 at its middle. The piece is cut
+    /// at each of the plane's 63 knot lines, and each cut's node, on the line and at the rail's
+    /// parameter there, is off the rail by that slide: every piece has an end farther than the
+    /// tolerance from the rail. A piece's bound holds the distance at its ends, so no
+    /// halving brings such a piece within the tolerance: the bound is of the pieces as cut, at
+    /// least the 12.5 of the middle node and finite, not the budget of pieces spent on
+    /// halvings that cannot lower it (#25084: a four-rail loft's skin, its knot lines close
+    /// together along its rails, spent the budget on such spans round after round).
+    #[test]
+    fn a_piece_with_an_end_off_the_rail_is_not_halved() {
+        let bound = bound_on(64);
+        assert!(bound.is_finite(), "the halvings spent the budget");
+        assert!(bound >= 12.5, "below the middle node's distance: {bound}");
+    }
+
+    /// The same span on the plane in one span: no knot line, so every piece's ends are the
+    /// rail's own points (its ends, then each halving's node, the rail's middle projected onto
+    /// the plane, exact here). Each halving quarters the slide, a quadratic in `tau`, so after
+    /// `d` halvings a piece's slide is at most `12.5 / 4^d` and its Bernstein coefficients at
+    /// most twice that: within the tolerance 0.01 from `d = 6`, well inside [`MAX_HALVINGS`].
+    /// The pieces are still halved to the tolerance where their ends lie on the rail.
+    #[test]
+    fn a_piece_with_its_ends_on_the_rail_is_halved_within_the_tolerance() {
+        let bound = bound_on(1);
+        assert!(bound <= 0.01, "not halved within the tolerance: {bound}");
     }
 }

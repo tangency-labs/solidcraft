@@ -25,16 +25,19 @@
 //! at any depth through the sheet, has its place on the folded sheet.
 //!
 //! What is exact and what is not:
-//! - A plane's flat is its own chart, a cylinder's an affine map of its chart (a line stays a
-//!   line, an arc becomes exact elliptical conics, every Bézier and conic keeps its kind), a cone's
-//!   polar: a ruling stays a line and a circle round the axis becomes an arc about the apex. A
-//!   bend's zone is its neutral arc's length wide, and its fold and unfold are inverses
-//!   ([`Bent::point`], [`Bent::unwrapped`]). A surface's first fundamental form is its closed form.
-//! - Followed within a stated distance, not exactly: a line across both of a cone's parameters (a
-//!   spiral in the flat) by cubic pieces sized from the Hermite remainder's bound, within 1e-4 mm;
-//!   any other curve on a cone by chords; a rip's edge given only as points by a cubic spline
-//!   through them; a torn end of a zone by a cubic spline checked against its curve at samples.
-//!   None of these is a certificate.
+//! - A panel's flat is the kernel's chart of its surface at the neutral depth
+//!   (`solidcraft_kernel::developables`). A plane's flat is its own chart, a cylinder's a linear
+//!   map of its chart (a line stays a line, an arc becomes exact elliptical conics, every Bézier
+//!   and conic keeps its kind), a cone's polar: a ruling stays a line and a circle round the axis
+//!   becomes an arc about the apex. A bend's zone is its neutral arc's length wide, and its fold
+//!   and unfold are inverses ([`Bent::point`], [`Bent::unwrapped`]). A surface's first fundamental
+//!   form is its closed form.
+//! - Proved within the chart's follow tolerance (`FOLLOW_TOL`, 1e-4 mm), not exactly: any other
+//!   curve on a cone (a line across both its parameters is a spiral in the flat), by the kernel's
+//!   cubic Hermite spans, each with a bound proved by interval enclosures of its derivatives.
+//! - Followed within a stated distance, not exactly: a rip's edge given only as points by a cubic
+//!   spline through them; a torn end of a zone by a cubic spline checked against its curve at
+//!   samples. Neither is a certificate.
 //! - Proved within a tolerance, not exactly: a curve carried into the flat by a map of closed
 //!   form (a cut's outline read off its walls, in the application), by cubic pieces each proved
 //!   within the tolerance of it from bounds on the curve's derivatives and the map's, every bound
@@ -55,13 +58,23 @@
 //! | [`Refusal`]                  | `DevelopError` (typed: no strings)   |
 //! | [`tear_slit`]                | `crates/doc`'s `tear_slits`          |
 //! | [`inside_corner_slit`]       | `crates/doc`'s `slit_inside_corners` |
+//! | [`inside_corner_depth`]      | `crates/doc`'s `sheet_eval`          |
 //! | [`stretch_through`]          | `crates/doc`'s `slit_edge`           |
+//! | [`opening_corner_slit`]      | `crates/doc`'s `cut_opening_corners` |
+//! | [`opening_corner_apart`]     | `crates/doc`'s `cut_opening_corners` |
+//! | [`wall_to_corner`]           | `crates/doc`'s `cut_opening_corners` |
+//! | [`slit_side_across`]         | `crates/doc`'s `cut_opening_corners` |
+//! | [`wall_beyond_slit`]         | `crates/doc`'s `cut_opening_corners` |
 //! | [`hole_masses`]              | `crates/doc`'s `hole_masses`         |
 //! | [`cut_holes`]                | none (`cut: model`, #732)            |
 //! | [`overlap_across`]           | `crates/doc`'s `meeting`             |
 //! | [`shared_edge_ways`]         | `crates/doc`'s `meeting`             |
 //! | [`zone_middle`]              | `crates/doc`'s `refuse_overlaps`     |
 //! | [`zones_cross`]              | `crates/doc`'s `refuse_overlaps`     |
+//!
+//! A profile flange's frame and where its profile lands on its edge ([`profile_frame`],
+//! [`edge_fractions`] and the rest of `flange_profile`) are `crates/doc`'s
+//! `sheet_surface_profile`, moved here too.
 //!
 //! Deviations: none (no upstream counterpart). No recursion: layouts and folds walk the joints
 //! breadth first, each joint once; root isolation, span crossings and refinements run on explicit
@@ -74,6 +87,7 @@ mod bead;
 mod chart;
 mod contour;
 mod corner_tail;
+mod flange_profile;
 #[allow(clippy::module_inception, reason = "the kernel's `develop::flat`, moved with its parent, which is `flat` here")]
 mod flat;
 mod fold;
@@ -81,6 +95,7 @@ mod holes;
 mod layout;
 mod meet;
 mod perforation;
+mod prune;
 pub(crate) mod refusal;
 mod sheet;
 mod slit;
@@ -94,15 +109,19 @@ pub use corner_tail::{
     CornerTailParent, CornerTailWithHistory, retarget_corner_tail, retarget_corner_tail_with_history, set_back_past, set_back_past_with_history,
 };
 
-pub use fold::{Bent, Fold, fold};
+pub use flange_profile::{ProfileFrame, anchor_past_outer_sharp, edge_fractions, profile_frame, profile_tilt, shift_along};
+pub use fold::{Bent, Fold, fold, round_axis, same_axis};
 pub use holes::{Circle, note_beside, same_circle};
 pub use layout::{crossings, curve_through, develop};
-pub use meet::{overlap_across, shared_edge_ways, zone_middle, zones_cross};
+pub use meet::{overlap_across, rip_gap_limit, shared_edge_ways, zone_middle, zones_cross};
 pub use perforation::{HoleBend, HoleRefusal, cut_holes, flat_hole_masses, hole_masses};
 pub use refusal::{CornerTailRefusal, JointRefusal, PanelRefusal, Refusal, RuleRefusal};
 pub use solidcraft_math::{Rigid2, Rigid3};
 
-pub use slit::{inside_corner_slit, stretch_through, tear_slit};
+pub use slit::{
+    ApartCorner, inside_corner_depth, inside_corner_slit, opening_corner_apart, opening_corner_slit, slit_side_across, stretch_through, tear_slit,
+    wall_beyond_slit, wall_to_corner,
+};
 
 /// The most panels one development takes: a work limit, never a truncation.
 pub const MAX_PANELS: usize = 10_000;

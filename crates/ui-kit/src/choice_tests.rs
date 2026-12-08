@@ -5,6 +5,19 @@ use egui::Ui;
 use solidcraft_ui_registry as registry;
 
 #[test]
+fn form_checkbox_hit_target_fits_an_overwide_scroll_body() {
+    frame(&context(), vec![], |ui| {
+        ui.set_width(502.0);
+        let mut visible = ui.available_rect_before_wrap();
+        visible.set_width(305.0);
+        ui.set_clip_rect(visible);
+        let response = form_checkbox_with_help(ui, "Flip vertical", false, None);
+        assert!(visible.contains_rect(response.rect), "{visible:?} excludes {:?}", response.rect);
+        assert!((response.rect.width() - 305.0).abs() < 0.1);
+    });
+}
+
+#[test]
 fn suggestion_popup_uses_the_screen_width_for_long_names() {
     use crate::choice::suggestion_width;
 

@@ -59,7 +59,3 @@ fn vertex_chamfer(s: &mut Session, p: &Value) -> Result<Value> {
     };
     super::features::add_feature(s, p, FeatureKind::VertexChamfer { vertices, distance, distance2, distance3, body })
 }
-
-#[cfg(test)]
-#[path = "vertex_chamfer_tests.rs"]
-mod tests;

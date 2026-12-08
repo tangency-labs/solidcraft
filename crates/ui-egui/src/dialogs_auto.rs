@@ -4,12 +4,21 @@
 //! inputs and builds from them, with that method's rows, preview and canvas handles. A pick goes
 //! to the tool, which chooses the method again. A method added to a family is chosen as well,
 //! with its own dialog, and nothing here changes.
+//!
+//! The window's Type row names that method and changes it there, rather than cancelling the
+//! window and running another command (#17274). A method asked for that way holds the window:
+//! later picks fill its rows instead of choosing again, until Type asks for another method, or
+//! for Automatic, which hands the choice back to the picks.
 
 use super::{
-    AXES, AXIS_PICKS, Accept, CURVES, Dialog, EDGES, FACES, Kind, PLANES, SelInput, apply_commands, fits, planar_face, selection, takes_as_axis,
+    AXES, AXIS_PICKS, Accept, CURVES, Dialog, EDGES, FACES, Kind, PLANES, SelInput, apply_commands, fits, one_line_angle_plane, planar_face,
+    selection, takes_as_axis,
 };
 use crate::SolveApp;
+use crate::dialogs::tool_body::{ToolBody, render};
+use crate::tool_form::Field;
 use crate::viewport::Hit;
+use solidcraft_engine::cmd::CommandSpec;
 use solidcraft_engine::{Sel, Session};
 
 /// Whatever a method builds from.
@@ -29,6 +38,9 @@ pub(crate) struct Auto {
     placed: Vec<Sel>,
     /// Picked since the method was chosen.
     dirty: bool,
+    /// The method asked for in the window's Type row (#17274), which stands until another is
+    /// asked for: more picks choose again within that method, never away from it.
+    asked: Option<&'static str>,
 }
 
 impl Auto {
@@ -49,6 +61,11 @@ impl Auto {
 
 /// The line over the form: that the method was chosen from the picks, or what to pick.
 pub(super) fn hint(a: &Auto) -> String {
+    // Asked for in the Type row: the picks no longer choose the method, so neither half of
+    // `chosen` holds any more.
+    if a.asked.is_some() {
+        return tr!("ui.construct_auto.asked").to_owned();
+    }
     (if a.picks.is_empty() { tr!("ui.construct_auto.pick") } else { tr!("ui.construct_auto.chosen") }).to_owned()
 }
 
@@ -56,6 +73,54 @@ pub(super) fn hint(a: &Auto) -> String {
 pub(super) fn refusal(d: &Dialog) -> String {
     let none = d.auto.as_ref().is_none_or(|a| a.picks.is_empty());
     (if none { tr!("ui.construct_auto.select") } else { tr!("ui.construct_auto.no_fit") }).to_owned()
+}
+
+/// Every method of the tool's family, in the engine's order, and which of them the window is
+/// now. `None` where the window is not one of these tools'.
+pub(super) fn methods(d: &Dialog) -> Option<(Vec<&'static CommandSpec>, Option<usize>)> {
+    let a = d.auto.as_ref()?;
+    let family = solidcraft_engine::cmd::construct_methods(a.tool);
+    let now = d.command().and_then(|id| family.iter().position(|m| m.id == id));
+    Some((family, now))
+}
+
+/// Make the window the method `id`'s own, keeping the picks its inputs take. Picks it cannot
+/// take stay with the tool, so a method that takes them has them again.
+pub(super) fn set_method(app: &SolveApp, d: &mut Dialog, id: &'static str) {
+    ask(app, d, Some(id));
+}
+
+/// Let the picks choose the method again, as they did before any was asked for.
+pub(super) fn set_automatic(app: &SolveApp, d: &mut Dialog) {
+    ask(app, d, None);
+}
+
+/// Choose again for `asked`: `dirty` carries the picks over whole, as a click does.
+fn ask(app: &SolveApp, d: &mut Dialog, asked: Option<&'static str>) {
+    let Some(a) = &mut d.auto else { return };
+    a.asked = asked;
+    a.dirty = true;
+    sync(app, d);
+}
+
+/// The Type row: the method the window stands in for, and the rest of its family to change to
+/// without cancelling it (#17274). Automatic, the first, hands the choice back to the picks.
+pub(super) fn type_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    let Some((family, now)) = methods(d) else { return };
+    let automatic = tr!("ui.construct_auto.automatic").to_owned();
+    let mut labels: Vec<&str> = Vec::with_capacity(family.len() + 1);
+    labels.push(&automatic);
+    labels.extend(family.iter().map(|m| solidcraft_ui_text::tr_command(m.id, m.label)));
+    // Automatic stands where the picks chose the method themselves.
+    let shown = now.map_or(0, |i| i + 1);
+    let mut chosen = shown;
+    render(host, [Field::choice("construct_method", "Type", &mut chosen, &labels)]);
+    if chosen != shown {
+        match chosen.checked_sub(1).and_then(|i| family.get(i)) {
+            Some(spec) => set_method(app, d, spec.id),
+            None => set_automatic(app, d),
+        }
+    }
 }
 
 /// What a hit picks for the tool.
@@ -123,30 +188,58 @@ fn place(s: &Session, d: &mut Dialog, picks: &[Sel], good: &dyn Fn(&Dialog) -> b
     false
 }
 
-/// The first method's dialog, in the family's order, whose inputs take `picks` and that builds
-/// from them; else the first whose inputs take them (its error says why it doesn't build); else
-/// the tool's own window, waiting for picks. A method chosen again keeps its values.
+/// One method's own window, carrying what it kept when the window was already its, with the
+/// picks its inputs take; `None` where they cannot take them the way `good` accepts.
+fn for_method(app: &SolveApp, spec: &CommandSpec, picks: &[Sel], was: Option<&Dialog>, good: &dyn Fn(&Dialog) -> bool) -> Option<Dialog> {
+    let mut d = Dialog::for_command(app, spec.id)?;
+    if let Some(w) = was
+        && w.auto.is_some()
+        && w.command() == Some(spec.id)
+    {
+        d.kind = w.kind.clone();
+        d.extra = w.extra.clone();
+    }
+    for inp in &mut d.inputs {
+        inp.items.clear();
+    }
+    place(&app.session, &mut d, picks, good).then_some(d)
+}
+
+/// The window of the method asked for in the Type row, where one was; else the first method's
+/// dialog, in the family's order, whose inputs take `picks` and that builds from them; else the
+/// first whose inputs take them (its error says why it doesn't build); else the tool's own
+/// window, waiting for picks. A method chosen again by the picks keeps its values.
 fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dialog>) -> Dialog {
     let s = &app.session;
+    let asked = was.and_then(|w| w.auto.as_ref()).and_then(|a| a.asked);
+    let methods = solidcraft_engine::cmd::construct_methods(tool);
     let mut chosen = None;
-    if !picks.is_empty() {
-        let complete = |d: &Dialog| apply_commands(app, d).is_ok();
+    // A method asked for in the Type row comes before the one the picks would choose, and keeps
+    // the window whatever they are. Its rows take the newest picks they can hold, since those are
+    // the ones picked for it; a pick it cannot hold stays with the tool, so a method that takes
+    // it has it again.
+    if let Some(&spec) = methods.iter().find(|m| Some(m.id) == asked) {
         let builds = |d: &Dialog| apply_commands(app, d).is_ok_and(|cmds| s.preview(&cmds).is_ok());
-        let methods = solidcraft_engine::cmd::construct_methods(tool);
+        let complete = |d: &Dialog| apply_commands(app, d).is_ok();
+        let any = |_: &Dialog| true;
+        'asked: for good in [&builds as &dyn Fn(&Dialog) -> bool, &complete, &any] {
+            for n in (0..=picks.len()).rev() {
+                if let Some(d) = for_method(app, spec, &picks[picks.len() - n..], was, good) {
+                    chosen = Some(d);
+                    break 'asked;
+                }
+            }
+        }
+    }
+    if chosen.is_none() && !picks.is_empty() {
+        // Plane at Angle builds from a sketch line alone at its default angle (#17274), but one sketch
+        // line keeps choosing Plane Along Path, as it did: the engine's `construct.plane` takes Plane
+        // at Angle only when an angle is given. A body edge alone is chosen as #20233 left it.
+        let complete = |d: &Dialog| !one_line_angle_plane(s, d) && apply_commands(app, d).is_ok();
+        let builds = |d: &Dialog| !one_line_angle_plane(s, d) && apply_commands(app, d).is_ok_and(|cmds| s.preview(&cmds).is_ok());
         'tries: for good in [&builds as &dyn Fn(&Dialog) -> bool, &complete] {
-            for spec in &methods {
-                let Some(mut d) = Dialog::for_command(app, spec.id) else { continue };
-                if let Some(w) = was
-                    && w.auto.is_some()
-                    && w.command() == Some(spec.id)
-                {
-                    d.kind = w.kind.clone();
-                    d.extra = w.extra.clone();
-                }
-                for inp in &mut d.inputs {
-                    inp.items.clear();
-                }
-                if place(s, &mut d, &picks, good) {
+            for &spec in &methods {
+                if let Some(d) = for_method(app, spec, &picks, was, good) {
                     chosen = Some(d);
                     break 'tries;
                 }
@@ -166,6 +259,10 @@ fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dial
     }
     d.advance();
     d.focus = true;
-    d.auto = Some(Auto { tool, placed: d.items(), picks, dirty: false });
+    d.auto = Some(Auto { tool, placed: d.items(), picks, dirty: false, asked });
     d
 }
+
+#[cfg(test)]
+#[path = "dialogs_auto_tests.rs"]
+mod tests;
