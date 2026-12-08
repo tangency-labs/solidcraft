@@ -17,8 +17,8 @@ use std::sync::{Arc, OnceLock};
 
 use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::tess::TessPlan;
 use solidcraft_geom::{Mesh, UnitVec3, regions_apart};
+use solidcraft_kernel::api::TessPlan;
 use solidcraft_kernel::api::record::brep::part::Contact;
 use solidcraft_kernel::{self as kernel, Body, BoolOp};
 use solidcraft_sketch::{CurveKind, Profile, SolveReport, find_profiles};
@@ -911,11 +911,7 @@ impl ModelBody {
     /// see [`crate::display_quality::refinement_for`]). Step 0 is the cached plan at `q`; finer
     /// steps are made on each call and kept by the viewport, which evicts them when it runs over
     /// its budget. `None` when the body has no plan at that step.
-    pub fn refined_display(
-        &self,
-        q: crate::display_quality::DisplayQuality,
-        k: u8,
-    ) -> Option<(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>)> {
+    pub fn refined_display(&self, q: crate::display_quality::DisplayQuality, k: u8) -> Option<(Arc<TessPlan>, Arc<Mesh>)> {
         if k == 0 {
             return Some((self.display_plan_at(q)?, self.plan_mesh_at(q)?));
         }
@@ -926,32 +922,22 @@ impl ModelBody {
     /// what [`ModelBody::refinement_identity`] names: a rigidly placed copy's definition, or the
     /// body itself. Every placement of a part, and every pose a motion study moves it to, is
     /// drawn from the one refinement ([`ModelBody::refined_in_place`]).
-    pub fn refined_source(
-        &self,
-        q: crate::display_quality::DisplayQuality,
-        k: u8,
-    ) -> Option<(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>)> {
+    pub fn refined_source(&self, q: crate::display_quality::DisplayQuality, k: u8) -> Option<(Arc<TessPlan>, Arc<Mesh>)> {
         let body = self.mesh_placement.as_deref().map_or(&self.body, placed_mesh::PlacedMesh::body);
-        let plan = match body.mesh_plan(&solidcraft_kernel::MeshTolerance { chord: q.refined_chord(body.size(), k), angle: Some(q.refined_angle(k)) })
-        {
-            Ok(plan) => plan,
+        match body.mesh_plan_and_mesh(&solidcraft_kernel::MeshTolerance { chord: q.refined_chord(body.size(), k), angle: Some(q.refined_angle(k)) }) {
+            Ok((plan, mesh)) => Some((plan, Arc::new(mesh))),
             Err(e) => {
                 log::debug!("{}: no display plan refined {k} steps ({e})", self.name);
-                return None;
+                None
             }
-        };
-        let mesh = body.mesh_of(&plan).ok()?;
-        Some((Arc::new(plan), Arc::new(mesh)))
+        }
     }
 
     /// A refinement [`ModelBody::refined_source`] made, in this body's place: moved by its
     /// placement, or the very same plan and mesh for a body that is its own definition.
-    pub fn refined_in_place(
-        &self,
-        (plan, mesh): &(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>),
-    ) -> (Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>) {
+    pub fn refined_in_place(&self, (plan, mesh): &(Arc<TessPlan>, Arc<Mesh>)) -> (Arc<TessPlan>, Arc<Mesh>) {
         match self.mesh_placement.as_deref() {
-            Some(placed) => (Arc::new(plan.transformed(placed.transform())), Arc::new(placed.moved(mesh))),
+            Some(placed) => (Arc::new(solidcraft_kernel::transformed_plan(plan, placed.transform())), Arc::new(placed.moved(mesh))),
             None => (plan.clone(), mesh.clone()),
         }
     }
@@ -3115,6 +3101,18 @@ pub struct FeatureResult {
 }
 
 impl FeatureResult {
+    /// The digest of the feature's inputs: its definition, the values it reads and every feature
+    /// before it. A saved result is taken only by a feature with the same fingerprint.
+    pub fn fingerprint(&self) -> u64 {
+        self.fingerprint
+    }
+
+    /// The kernel families evaluating the feature used, with this build's number for each: the tag
+    /// its saved result keeps ([`kernel::result_versions::tag`]). `None` when that is not known.
+    pub fn result_tag(&self) -> Option<Vec<(&'static str, u32)>> {
+        self.results.map(kernel::result_versions::tag)
+    }
+
     /// Whether this result's state was omitted from a thinned model cache and has not been
     /// reconstructed by [`Model::evaluate`] yet.
     pub fn is_unkept(&self) -> bool {
@@ -9903,6 +9901,11 @@ impl Model {
                 // What it used, as the evaluation that made it did when it was taken from one.
                 let results = match &cached {
                     Some(c) => c.results,
+                    // An import is a file read, whether or not this evaluation read it again
+                    // (an import kept from an earlier read calls no exchange operation).
+                    None if matches!(f.kind, FeatureKind::Import { .. }) => {
+                        Some(kernel::result_versions::take_used().with(kernel::result_versions::Family::Exchange))
+                    }
                     None => Some(kernel::result_versions::take_used()),
                 };
                 let internal = matches!(r, Err(kernel::KernelError::Internal(_)));
@@ -20456,7 +20459,7 @@ fn drop_scaled_threads(st: &mut ModelState, bodies: &[crate::BodyName], origin: 
 }
 
 /// Reflection in a plane (column-major).
-fn mirror_matrix(pl: &Plane) -> Mat {
+pub(crate) fn mirror_matrix(pl: &Plane) -> Mat {
     let n = pl.normal();
     let d = pl.origin.dot(n);
     let m = |i: usize, j: usize| {
@@ -27621,10 +27624,13 @@ fn eval_feature_kind(
             // as the copies of a tapped hole do.
             let unthreaded = hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, removed_nothing, None)?;
             if unthreaded > 0 {
-                let note = if unthreaded == 1 {
+                // The wording follows the spot count: one unthreaded spot of several is not the
+                // whole feature unthreaded.
+                let total = spots.len();
+                let note = if total <= 1 {
                     "the hole is not threaded: its wall cannot take the thread".to_string()
                 } else {
-                    format!("{unthreaded} holes are not threaded: their walls cannot take the thread")
+                    format!("{unthreaded} of {total} holes are not threaded: their walls cannot take the thread")
                 };
                 append_warning(warning, note);
             }

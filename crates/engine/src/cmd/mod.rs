@@ -41,6 +41,7 @@ mod compare_picture;
 #[cfg(test)]
 mod compare_picture_tests;
 mod component;
+pub(crate) use component::mirror::{MirrorAs, follow as follow_mirrors, mirror_as_form, mirror_symmetry_form};
 pub(crate) mod component_clone;
 mod component_clone_assembly;
 mod construct;
@@ -110,6 +111,8 @@ pub(crate) use construct::SketchPart;
 pub(crate) use construct::geo_form;
 pub(crate) use construct::is_model_axis;
 pub(crate) use construct::is_sketch_curve_ref;
+pub(crate) use construct::picked_axis;
+pub use construct::picked_axis_refs;
 pub(crate) use construct::picked_plane;
 pub use construct::picked_plane_refs;
 pub use construct_auto::construct_method;

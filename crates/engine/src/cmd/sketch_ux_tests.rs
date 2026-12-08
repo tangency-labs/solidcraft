@@ -3265,3 +3265,18 @@ fn failed_save_keeps_temporary_sketch_cancel_and_undo_redo() {
 fn failed_save_keeps_temporary_sketch_finish_as_one_undo() {
     failed_save_keeps_temporary_sketch_history(true);
 }
+
+/// The constraints a snap made to hold its own point do not include a suppressed one (#26053):
+/// a suppressed hold is as if deleted.
+#[test]
+fn a_suppressed_hold_is_not_listed_among_a_snap_s_holds() {
+    use solidcraft_sketch::{ConstraintKind, Sketch};
+    let mut sk = Sketch::new();
+    let line = sk.add_line(super::Vec2::new(0.0, 0.0), super::Vec2::new(10.0, 0.0), None, None, None).unwrap();
+    let p = sk.add_point(super::Vec2::new(5.0, 0.0), None).unwrap();
+    let hold = sk.add_constraint(ConstraintKind::PointOnCurve { p, c: line }, None).unwrap();
+    let corner = super::Corner { at: super::Vec2::new(5.0, 0.0), exprs: Default::default(), snap: Some(p) };
+    assert_eq!(super::snap_holds(&sk, &corner), vec![hold.clone()]);
+    sk.constraints.iter_mut().find(|c| c.id == hold).unwrap().suppressed = true;
+    assert!(super::snap_holds(&sk, &corner).is_empty());
+}
