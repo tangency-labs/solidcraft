@@ -704,8 +704,8 @@ pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
             let mut best: Option<(f64, Vec3)> = None;
             for b in bodies(ctx.st) {
                 let tol = (b.body.size() * 1e-3).max(1e-3);
-                let Ok(edges) = b.body.edge_polylines(tol) else { continue };
-                for v in edges.iter().flat_map(|e| [e.first().copied(), e.last().copied()]).flatten() {
+                let Ok(ends) = b.body.edge_ends(tol) else { continue };
+                for v in ends.into_iter().flatten() {
                     let d = v.dist(*at);
                     if best.is_none_or(|(bd, _)| d < bd) {
                         best = Some((d, v));
@@ -794,7 +794,7 @@ fn face_edge_middles(st: &ModelState, of: &GeoRef) -> Option<Vec<Vec3>> {
         }
         let mid = kernel::edge_path(&b.body, e).ok().and_then(|segs| kernel::along_path(&segs, 0.5).ok().map(|(p, _)| p)).or_else(|| {
             let ed = edge?;
-            let c = solidcraft_geom::brep::eval::CurveEval::new(ed.parameters()).ok()?;
+            let c = solidcraft_kernel::services::brep::eval::CurveEval::new(ed.parameters()).ok()?;
             let [t0, t1] = ed.interval;
             c.point((t0 + t1) * 0.5)
         });
@@ -1120,7 +1120,7 @@ pub fn sketch_line_plane(st: &ModelState, line: &GeoRef) -> Result<GeoRef> {
     let GeoRef::SketchCurve { sketch, curve } = line else { return Err(bad("pick a sketch line")) };
     let ss = st.sketch(*sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
     if ss.sketch.wires.iter().any(|w| w.id == *curve) {
-        return Err(bad("a 3D sketch line has no sketch plane: pick a plane as well"));
+        return Err(bad("a 3D sketch line has no sketch plane: pick a line of a 2D sketch"));
     }
     Ok(GeoRef::SketchPlane { sketch: *sketch })
 }
@@ -1348,7 +1348,7 @@ fn resolve_path<'a>(ctx: &Ctx<'a>, g: &GeoRef, chain: bool) -> Result<PathRun<'a
                 let mut pieces = Vec::with_capacity(order.len());
                 for (edge, reversed) in order {
                     let e = record.edges.get(edge).ok_or_else(|| bad("an edge of the chain is gone"))?;
-                    let length = kernel::route::curves::arc_length(e.parameters(), Some(e.interval))
+                    let length = kernel::curves::arc_length(e.parameters(), Some(e.interval))
                         .ok()
                         .filter(|l| l.is_finite() && *l >= 0.0)
                         .ok_or_else(|| bad("an edge of the chain has no length"))?;

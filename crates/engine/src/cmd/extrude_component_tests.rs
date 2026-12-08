@@ -543,7 +543,7 @@ fn new_component_round_trip(mut s: Session, command: &str, params: &dyn Fn(Value
 
     run(&mut s, "timeline.suppress", json!({"feature": feature}));
     assert_eq!(errors(&s), Vec::<String>::new());
-    assert!(s.model.state().bodies.is_empty());
+    assert!(s.model.state().body(body).is_none(), "suppressed, the feature makes no body");
     run(&mut s, "edit.undo", json!({}));
 
     redefine_with(&mut s, command, feature, params(json!({"operation": "new_component", "component_name": "Renamed"}))).unwrap();
@@ -611,7 +611,8 @@ fn each_primitive_in_a_new_component_follows_the_component_and_goes_between_the_
         ("solid.sphere", json!({"radius": 5}), 4.0 / 3.0 * PI * 125.0),
         ("solid.torus", json!({"major": 10, "minor": 2}), 2.0 * PI * PI * 10.0 * 4.0),
         ("solid.cone", json!({"radius": 5, "height": 10}), PI * 25.0 * 10.0 / 3.0),
-        // The wedge's volume is read from a plain one made the same way.
+        ("solid.coil", json!({"diameter": 40, "revolutions": 2, "pitch": 8, "section_size": 4}), f64::NAN),
+        // The coil's and the wedge's volumes are read from a plain one made the same way.
         ("solid.wedge", json!({"length": 10, "width": 10, "height": 10, "top_x_min": 0, "top_x_max": 10, "top_z_min": 0, "top_z_max": 5}), f64::NAN),
     ];
     for (command, shape, volume) in cases {
@@ -632,4 +633,136 @@ fn a_primitive_that_joins_refuses_new_component_true() {
     let err = s.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1, "operation": "join", "new_component": true})).unwrap_err();
     assert!(err.to_string().contains("new_component"), "{err}");
     assert!(s.doc.features.is_empty());
+}
+
+#[test]
+fn a_pipe_in_a_new_component_follows_the_component_and_goes_between_the_operations() {
+    let pipe = |extra: Value| {
+        let mut p = json!({"path_sketch": "Path", "path": [PATH_CURVE], "diameter": 4, "name": "P"});
+        if let (Some(base), Some(more)) = (p.as_object_mut(), extra.as_object()) {
+            base.extend(more.clone());
+        }
+        p
+    };
+    new_component_round_trip(sweep_setup(), "solid.pipe", &pipe, "P", "Body1", std::f64::consts::PI * 4.0 * 20.0);
+}
+
+/// A surface 20 by 10 that Thicken makes 2 thick.
+fn sheet_setup() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "Sheet"}));
+    s
+}
+
+fn thicken_params(extra: Value) -> Value {
+    let mut p = json!({"bodies": ["Sheet"], "thickness": 2, "name": "T", "body_name": "Slab"});
+    if let (Some(base), Some(more)) = (p.as_object_mut(), extra.as_object()) {
+        base.extend(more.clone());
+    }
+    p
+}
+
+#[test]
+fn a_thicken_in_a_new_component_follows_the_component_and_goes_between_the_operations() {
+    new_component_round_trip(sheet_setup(), "surface.thicken", &thicken_params, "T", "Slab", 20.0 * 10.0 * 2.0);
+}
+
+/// Two boxes 20 mm across that overlap by 10 mm: their lens is 10 by 20 by 20.
+fn lens_setup() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"corner": [10, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "B"}));
+    s
+}
+
+fn fill_params(extra: Value) -> Value {
+    let mut p = json!({"tools": ["A", "B"], "cells": [[15, 10, 10]], "name": "F", "body_name": "Lens"});
+    if let (Some(base), Some(more)) = (p.as_object_mut(), extra.as_object()) {
+        base.extend(more.clone());
+    }
+    p
+}
+
+#[test]
+fn a_boundary_fill_in_a_new_component_follows_the_component_and_goes_between_the_operations() {
+    new_component_round_trip(lens_setup(), "solid.boundary_fill", &fill_params, "F", "Lens", 10.0 * 20.0 * 20.0);
+}
+
+#[test]
+fn a_pipe_thicken_or_fill_that_joins_refuses_new_component_true() {
+    let mut s = lens_setup();
+    let err = s.execute("solid.boundary_fill", &fill_params(json!({"operation": "join", "new_component": true}))).unwrap_err();
+    assert!(err.to_string().contains("new_component"), "{err}");
+    assert!(s.doc.features.iter().all(|f| !matches!(f.kind, solidcraft_doc::FeatureKind::BoundaryFill { .. })));
+    let mut s = sheet_setup();
+    let err = s.execute("surface.thicken", &thicken_params(json!({"operation": "cut", "new_component": true}))).unwrap_err();
+    assert!(err.to_string().contains("new_component"), "{err}");
+}
+
+fn finish_form(s: &mut Session, params: Value) -> Value {
+    run(s, "form.prototype.create", json!({"size": 10, "segments": [1, 1, 1]}));
+    run(s, "form.prototype.commit", params)
+}
+
+#[test]
+fn finish_form_can_start_a_new_component_and_an_edit_can_leave_and_return() {
+    let mut s = Session::default();
+    let made = finish_form(&mut s, json!({"tolerance": 0.05, "operation": "new_component", "component_name": "Grip", "name": "F"}));
+    let component = made["component"].as_u64().unwrap();
+    assert_eq!(component_name(&s, component), "Grip");
+    assert_eq!(s.active_component, 0, "the active component stays");
+    assert_eq!(s.doc.find_feature("F").unwrap().component, component);
+    let feature = s.doc.find_feature("F").unwrap().id;
+    assert_eq!(s.doc.component_started_by(feature), Some(component));
+    let body = s.model.state().bodies[0].name.clone();
+    assert_eq!(component_of(&s, &body), component);
+
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(reopened.doc.component_started_by(feature), Some(component));
+
+    // Saying nothing about the component keeps it.
+    run(&mut s, "form.edit", json!({"feature": feature}));
+    run(&mut s, "form.prototype.commit", json!({}));
+    assert_eq!(s.doc.component_started_by(feature), Some(component));
+
+    run(&mut s, "form.edit", json!({"feature": feature}));
+    run(&mut s, "form.prototype.commit", json!({"new_component": false}));
+    assert_eq!(s.doc.feature(feature).unwrap().component, 0);
+    assert!(s.doc.components.iter().all(|c| c.id != component));
+
+    run(&mut s, "form.edit", json!({"feature": feature}));
+    run(&mut s, "form.prototype.finish_options", json!({"operation": "new_component"}));
+    run(&mut s, "form.prototype.commit", json!({}));
+    assert!(s.doc.component_started_by(feature).is_some(), "the staged choice applies");
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+#[test]
+fn a_refused_new_component_finish_keeps_the_form_open_and_the_design_unchanged() {
+    let mut s = Session::default();
+    run(&mut s, "form.prototype.create", json!({"size": 10, "segments": [1, 1, 1]}));
+    let before = s.doc.clone();
+    for params in [json!({"operation": "join", "new_component": true}), json!({"component_name": "X"})] {
+        assert!(s.execute("form.prototype.commit", &params).is_err(), "{params}");
+        assert_eq!(s.doc.components.len(), before.components.len());
+        assert_eq!(s.doc.features.len(), before.features.len());
+        assert!(s.forms_prototype.is_some());
+    }
+}
+
+#[test]
+fn editing_a_new_component_form_to_join_joins_in_the_parent() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "body_name": "Base"}));
+    let made = finish_form(&mut s, json!({"tolerance": 0.05, "new_component": true, "name": "F"}));
+    let component = made["component"].as_u64().unwrap();
+    let feature = s.doc.find_feature("F").unwrap().id;
+    run(&mut s, "form.edit", json!({"feature": feature}));
+    run(&mut s, "form.prototype.commit", json!({"operation": "join", "new_component": false, "targets": ["Base"]}));
+    assert_eq!(s.doc.feature(feature).unwrap().component, 0);
+    assert!(s.doc.components.iter().all(|c| c.id != component));
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
 }

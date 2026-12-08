@@ -928,7 +928,7 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
     if changed.is_empty() {
         return Ok((body.clone(), report));
     }
-    let smlib = solidcraft_smlib::Brep::from_record(&record, true).map_err(|e| KernelError::smlib("fair: SMLib", e))?;
+    let smlib = solidcraft_smlib::Brep::from_record(&record, true).map_err(|e| crate::smlib_error("fair: SMLib", e))?;
     let (result, order) = crate::native::body_from_smlib_ordered(&smlib)?;
     // The topology is the body's own, so SMLib's order is the body's: each face kept or
     // modified, each edge kept. Where SMLib's order is not the record's the history is not known.
@@ -970,8 +970,8 @@ fn held_face(surface: &b::Surface, opts: &FairOptions) -> Result<Option<FairRepo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_geom::brep::eval::CurveEval;
     use solidcraft_geom::prelude::*;
+    use solidcraft_kernel_services::brep::eval::CurveEval;
 
     /// A clamped uniform knot vector over `[0, spans]` of degree `degree`: `spans + degree`
     /// control points.

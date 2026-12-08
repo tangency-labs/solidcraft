@@ -99,6 +99,7 @@ pub(crate) fn evaluate(doc: &Document, st: &mut ModelState, bodies: &[String], f
         body.source_transform = crate::mat_mul(&transform, &old.source_transform).into();
         body.support_frame = old.support_frame.as_ref().map(|s| std::sync::Arc::new(crate::mat_mul(&transform, s)));
         body.imported = old.imported.clone();
+        body.repair_issue = old.repair_issue.clone();
         body.names = crate::naming::NameCell::same(old);
         body.drawn_as_moved(old, &transform);
         moved.push((slot, body));

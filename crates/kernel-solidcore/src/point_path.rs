@@ -52,7 +52,7 @@ pub fn polyline_fraction_at(line: &[Vec3], at: Vec3) -> Option<f64> {
         let l = a.dist(w[1]);
         if l > 0.0 {
             // How far along the segment the pick's foot is, by solidcore's projection.
-            let s = (crate::affine::distance_along(a.into(), d.into(), at.into()) / (l * l)).clamp(0.0, 1.0);
+            let s = (solidcore_ops::affine::distance_along(a.into(), d.into(), at.into()) / (l * l)).clamp(0.0, 1.0);
             let gap = (a + d * s).dist(at);
             if best.is_none_or(|(g, _)| gap < g) {
                 best = Some((gap, (acc + s * l) / total));
@@ -261,7 +261,7 @@ pub fn project_onto_face(
 /// the face's normal there (its exact normal from the record) and `along`: SMLib's section curves
 /// on that face, as record curves on their intervals.
 pub fn face_section_along(body: &Body, face: usize, at: Vec3, along: Vec3) -> Result<Vec<(brep::Curve, [f64; 2])>> {
-    use solidcraft_geom::brep::eval::SurfaceEval;
+    use solidcraft_kernel_services::brep::eval::SurfaceEval;
     let f = body.record().faces.get(face).ok_or_else(|| KernelError::Invalid(format!("the body has no face {face}")))?;
     let eval = SurfaceEval::new(f.parameters()).map_err(|e| KernelError::Failed(format!("face section: {e}")))?;
     let [[u0, u1], [v0, v1]] = f.domain;

@@ -44,6 +44,7 @@ impl Modelling for Solidcore {
             RevolveSides::AsDrawn => crate::build::revolve(plane, regions, o, d, angle),
             RevolveSides::JoinArcs => crate::build::revolve_joining_arcs(plane, regions, o, d, angle),
             RevolveSides::JoinFreeForm(one_curve) => crate::build::revolve_whole_sides(plane, regions, o, d, angle, one_curve),
+            RevolveSides::JoinArcsAndFreeForm(one_curve) => crate::build::revolve_joining_arcs_and_curves(plane, regions, o, d, angle, one_curve),
         }
     }
 
@@ -123,8 +124,12 @@ impl Modelling for Solidcore {
         crate::surface_trim::trim_keep(body, tool, keep)
     }
 
-    fn sweep(&self, plane: &Plane, region: &Region2, path: &[PathSpan], options: &SweepOptions) -> Result<Body> {
-        crate::build::sweep_with(plane, region, &crate::sweep_api::segs(path)?, &crate::sweep_api::control(options))
+    fn sweep(&self, plane: &Plane, region: &Region2, path: &[PathSpan], options: &SweepOptions, sides: ExtrudeSides<'_>) -> Result<Body> {
+        let (path, ctl) = (crate::sweep_api::segs(path)?, crate::sweep_api::control(options));
+        match sides {
+            ExtrudeSides::AsDrawn => crate::build::sweep_with(plane, region, &path, &ctl),
+            ExtrudeSides::Whole(one_curve) => crate::build::sweep_whole_sides(plane, region, &path, &ctl, one_curve),
+        }
     }
 
     fn sweep_points(&self, plane: &Plane, region: &Region2, path: &PointPath, options: &SweepOptions) -> Result<Body> {

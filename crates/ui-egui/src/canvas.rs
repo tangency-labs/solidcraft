@@ -78,7 +78,7 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
             (plane.to_world(centre), Some(plane.normal()))
         }
         Sel::Face { body, index, point } => (*point, crate::dialogs::planar_face(&app.session, body, *index).map(|(_, n)| n)),
-        Sel::Edge { body, index, point } => (*point, st.body(body).and_then(|b| edge_bisector(&b.mesh(), *index, *point))),
+        Sel::Edge { body, index, point } => (*point, st.body(body).and_then(|b| edge_bisector(&edge_sides(&b.mesh(), *index, *point)?))),
         Sel::Vertex { point, .. } => (*point, None),
         Sel::SketchCurve { id, sketch } => {
             let ss = match sketch {
@@ -315,26 +315,57 @@ fn reference_height(app: &SolveApp, d: &Dialog, end: ObjectEnd, plane: &cad_valu
 }
 
 /// The two faces at an edge, near `p`: for each, the normal and centroid of its triangle nearest
-/// `p`.
+/// `p`, the first of equally near ones.
+///
+/// One pass over the triangles serves every face of the edge, and each triangle's distance is
+/// worked out once (#28115). Each face sees the same triangles in the same order as a scan of
+/// its own would, and keeps the one it has unless a later one is strictly nearer under
+/// `total_cmp`: that is `Iterator::min_by`'s rule, so ties, NaN and infinite distances pick
+/// the same triangle, and its distance is the same expression, so the same bits.
 fn edge_sides(m: &Mesh, index: usize, p: Vec3) -> Option<Vec<(Vec3, Vec3)>> {
     let faces = m.edge_faces.get(index)?;
-    faces
-        .iter()
-        .map(|f| {
-            m.triangles
-                .iter()
-                .zip(&m.tri_face)
-                .filter(|(_, tf)| *tf == f)
-                .filter_map(|(t, _)| m.tri(t))
-                .min_by(|a, b| ((a[0] + a[1] + a[2]) / 3.0).dist(p).total_cmp(&((b[0] + b[1] + b[2]) / 3.0).dist(p)))
-                .and_then(|[a, b, c]| Some(((b - a).cross(c - a).normalized()?, (a + b + c) / 3.0)))
+    if faces.is_empty() {
+        return Some(Vec::new());
+    }
+    // Per face of the edge, in its order: the nearest triangle so far and its distance.
+    let mut nearest: Vec<Option<(f64, [Vec3; 3])>> = vec![None; faces.len()];
+    for (t, tf) in m.triangles.iter().zip(&m.tri_face) {
+        #[cfg(test)]
+        EDGE_SIDE_TRIANGLES.with(|n| n.set(n.get() + 1));
+        // Only a skip: each face below still checks that the triangle is its own.
+        if !faces.contains(tf) {
+            continue;
+        }
+        let Some(corners) = m.tri(t) else { continue };
+        #[cfg(test)]
+        EDGE_SIDE_DISTANCES.with(|n| n.set(n.get() + 1));
+        let d = ((corners[0] + corners[1] + corners[2]) / 3.0).dist(p);
+        for (best, f) in nearest.iter_mut().zip(faces) {
+            if f == tf && best.is_none_or(|(near, _)| near.total_cmp(&d).is_gt()) {
+                *best = Some((d, corners));
+            }
+        }
+    }
+    nearest
+        .into_iter()
+        .map(|best| {
+            let (_, [a, b, c]) = best?;
+            Some(((b - a).cross(c - a).normalized()?, (a + b + c) / 3.0))
         })
         .collect()
 }
 
-/// The outward direction between the two faces at an edge: the mean of their normals.
-fn edge_bisector(m: &Mesh, index: usize, p: Vec3) -> Option<Vec3> {
-    edge_sides(m, index, p)?.iter().fold(Vec3::ZERO, |sum, (n, _)| sum + *n).normalized()
+#[cfg(test)]
+thread_local! {
+    // Triangles `edge_sides` looked at, and centroid distances it worked out, on this thread.
+    static EDGE_SIDE_TRIANGLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EDGE_SIDE_DISTANCES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The outward direction between the two faces at an edge ([`edge_sides`]): the mean of their
+/// normals.
+fn edge_bisector(sides: &[(Vec3, Vec3)]) -> Option<Vec3> {
+    sides.iter().fold(Vec3::ZERO, |sum, (n, _)| sum + *n).normalized()
 }
 
 /// The directions into the two faces at an edge, at `p`: square to the edge, one along each
@@ -356,9 +387,8 @@ fn edge_face_dirs(sides: &[(Vec3, Vec3)], at: Vec3) -> Option<(Vec3, Vec3)> {
 /// Whether the edge is an inside (concave) one: each face near it lies in front of the other's
 /// plane, where on an outside edge it lies behind. Only the offset across the edge counts, since
 /// each normal is square to the edge.
-fn edge_concave(m: &Mesh, index: usize, p: Vec3) -> Option<bool> {
-    let sides = edge_sides(m, index, p)?;
-    let [(n1, c1), (n2, c2)] = sides.as_slice() else { return None };
+fn edge_concave(sides: &[(Vec3, Vec3)], p: Vec3) -> Option<bool> {
+    let [(n1, c1), (n2, c2)] = sides else { return None };
     let s = (*c1 - p).dot(*n2) + (*c2 - p).dot(*n1);
     Some(s > 0.0)
 }
@@ -366,10 +396,11 @@ fn edge_concave(m: &Mesh, index: usize, p: Vec3) -> Option<bool> {
 /// The direction a fillet's radius or a chamfer's distance grows from an edge, along the bisector
 /// of its faces: into the body on an outside edge, where the blend takes material away, and out
 /// into the open corner on an inside edge, where it adds material (#1384). Dragging along it
-/// increases the value either way.
+/// increases the value either way. One look at the faces serves the bisector and its side.
 pub(crate) fn blend_grow_dir(m: &Mesh, index: usize, p: Vec3) -> Option<Vec3> {
-    let n = edge_bisector(m, index, p)?;
-    Some(if edge_concave(m, index, p).unwrap_or(false) { n } else { -n })
+    let sides = edge_sides(m, index, p)?;
+    let n = edge_bisector(&sides)?;
+    Some(if edge_concave(&sides, p).unwrap_or(false) { n } else { -n })
 }
 
 /// A reopened section or Offset Plane can keep a fixed plane without a selection item. Its
@@ -603,6 +634,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         let triad = crate::dialogs_move::triad(app, &d);
         let rotation = draw_move_rotation(app, ui, painter, proj, &mut d);
         dragging |= rotation.is_some_and(|(_, changed)| changed);
+        // The press on a handle queued giving the keyboard back to the field that had it before
+        // (X Distance after a pick) once the pointer is idle. The box takes it for the dragged
+        // value instead, so a number typed straight after the drag edits that axis.
+        if dragging && boxes_shown(ui.ctx()) && TOOL_WINDOW.get() {
+            d.restore_value_focus = false;
+        }
         // The box stays clear of the triad's handles: it is a foreground area, so a box over a
         // handle takes the press and the drag never reaches the model (#6608).
         let mut place = box_place(app, proj);
@@ -4842,3 +4879,7 @@ mod pattern_arrow_tests {
         assert!(behind_ink(blue).a() < blue.a());
     }
 }
+
+#[cfg(test)]
+#[path = "canvas_edge_sides_tests.rs"]
+mod edge_sides_tests;

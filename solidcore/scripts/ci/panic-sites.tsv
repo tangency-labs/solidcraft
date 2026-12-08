@@ -879,7 +879,9 @@ crates/solidcore-kernel/src/nurbs/srf_tool/p3.rs	RemoveAll::step	int-div	3	prove
 crates/solidcore-kernel/src/nurbs/srf_tool/p3.rs	RemoveAll::step	int-rem	1	proven	(deg + sd) % 2	constant non-zero divisor
 crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::deriv_u	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::deriv_v	windows	1	proven	windows(2)	constant non-zero size
-crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::mul	chunks	1	proven	chunks_mut(dv + 1)	dv <= MAX_DEGREE (96), checked in new() and kept by every constructor, so dv + 1 is 1..=97
+crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::mul	chunks	1	proven	chunks(width)	width = other.dv + 1 and other.dv <= MAX_DEGREE (96), checked in new() and kept by every constructor, so width is 1..=97
+crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::mul	chunks	2	proven	chunks_mut(dv + 1)	dv <= MAX_DEGREE (96), checked in new() and kept by every constructor, so dv + 1 is 1..=97
+crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::mul	with_capacity	1	proven	Vec::with_capacity(other.c.len())	the length of a Vec already in memory
 crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::rows	chunks	1	proven	chunks(self.dv + 1)	dv <= MAX_DEGREE (96), checked in new() and kept by every constructor, so dv + 1 is 1..=97
 crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::split_v	with_capacity	1	proven	Vec::with_capacity(self.c.len())	the length of a Vec already in memory
 crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::split_v	with_capacity	2	proven	Vec::with_capacity(self.c.len())	the length of a Vec already in memory

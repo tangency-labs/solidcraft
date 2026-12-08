@@ -89,6 +89,23 @@ fn the_distance_follows_its_parameter_and_an_edit() {
     assert!(rel(volume(&mut s), BLOCK - 216.0 / 6.0) < 1e-9, "{}", volume(&mut s));
 }
 
+/// #28148: the feature's own command redefines it, as the Vertex Chamfer window does on OK when
+/// it was opened on an existing one. It was refused as a command that makes no feature.
+#[test]
+fn an_existing_vertex_chamfer_is_redefined_by_its_command() {
+    let mut s = block();
+    let made = run(&mut s, "solid.vertex_chamfer", json!({"vertices": [[0, 0, 0]], "distance": 3, "name": "Corner"}));
+    let features = s.doc.features.len();
+    // Another corner, 1 x 2 x 3: 1 away, and the first corner is whole again.
+    let params = json!({"vertices": [[40, 30, 10]], "distance": 1, "distance2": 2, "distance3": 3, "body": "Block"});
+    run(&mut s, "timeline.redefine", json!({"feature": made["feature"], "command": "solid.vertex_chamfer", "params": params}));
+    assert_eq!(s.doc.features.len(), features, "the feature is changed, not added again");
+    assert!(rel(volume(&mut s), BLOCK - 1.0) < 1e-9, "{}", volume(&mut s));
+    assert_eq!(s.doc.features.last().map(|f| f.name.as_str()), Some("Corner"));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), BLOCK - 4.5) < 1e-9, "{}", volume(&mut s));
+}
+
 #[test]
 fn undo_takes_the_cut_away_and_a_saved_design_keeps_it() {
     let mut s = block();
