@@ -22,14 +22,30 @@ fn point_on(c: &BCurve, t: f64) -> Option<[f64; 3]> {
 fn document(record: &Brep) -> (CadIr, Written) {
     let mut ir = CadIr::empty();
     ir.tolerances.linear = cadmpeg_ir::scalar::PositiveLength::new(record.tolerance).unwrap();
-    let w = write_body(&mut ir.model, record, "test:written", Some("part")).unwrap();
+    let w = write_body(&mut ir.geometry, record, "test:written", Some("part")).unwrap();
+    add_root(&mut ir);
     ir.finalize();
     (ir, w)
 }
 
+/// The root definition a CADIR 11 document holding a model record states (§8.1), listing every
+/// body: what a document of the written bodies holds besides them, which `write_body` (topology
+/// alone) leaves to its caller.
+fn add_root(ir: &mut CadIr) {
+    let mut root = cadmpeg_ir::products::ProductDefinition::root(
+        cadmpeg_ir::ids::ProductDefinitionId::try_from(
+            "test:written:product-definition#root".to_string(),
+        )
+        .unwrap(),
+        cadmpeg_ir::products::ExternalDocument::default(),
+    );
+    root.bodies = ir.geometry.bodies.iter().map(|b| b.id.clone()).collect();
+    ir.model.product_definitions.push(root);
+}
+
 /// cadmpeg's validation findings of `ir` at error severity.
 fn errors(ir: &CadIr) -> Vec<String> {
-    let report = cadmpeg_ir::validate::validate_neutral(ir, Vec::new()).unwrap();
+    let report = cadmpeg_ir::validate::validate_neutral(ir).unwrap();
     report
         .findings
         .iter()
@@ -687,10 +703,9 @@ fn corpus(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 /// ends in its record index).
 fn region_shells(ir: &CadIr, w: &Written, k: usize) -> Vec<u32> {
     let id = &w.regions[k];
-    let region = ir.model.regions.iter().find(|r| r.id == *id).unwrap();
+    let region = ir.geometry.regions.iter().find(|r| r.id == *id).unwrap();
     region
-        .shells
-        .iter()
+        .stated_shells()
         .map(|s| s.as_str().rsplit('#').next().unwrap().parse().unwrap())
         .collect()
 }
@@ -970,7 +985,7 @@ fn close(a: P, b: P, tol: f64) -> bool {
 
 /// The solved surfaces of `ir`.
 fn surfaces(ir: &CadIr) -> Vec<&cadmpeg_ir::geometry::SolvedSurfaceGeometry> {
-    ir.model
+    ir.geometry
         .surfaces
         .iter()
         .filter_map(|s| match &s.geometry {
@@ -989,13 +1004,13 @@ fn the_kernels_primitives_are_written_on_their_exact_surfaces() {
     use solidcore_ops::body::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
     let written = |r: &Brep| {
         let (ir, w) = document(r);
-        assert_eq!(ir.model.bodies.len(), 1);
-        assert_eq!(ir.model.bodies[0].kind, BodyKind::Solid);
+        assert_eq!(ir.geometry.bodies.len(), 1);
+        assert_eq!(ir.geometry.bodies[0].kind, BodyKind::Solid);
         assert_eq!(w.faces.iter().flatten().count(), r.faces.len());
         assert_eq!(w.edges.iter().flatten().count(), r.edges.len());
-        assert_eq!(ir.model.faces.len(), r.faces.len());
-        assert_eq!(ir.model.edges.len(), r.edges.len());
-        assert_eq!(ir.model.vertices.len(), r.vertices.len());
+        assert_eq!(ir.geometry.faces.len(), r.faces.len());
+        assert_eq!(ir.geometry.edges.len(), r.edges.len());
+        assert_eq!(ir.geometry.vertices.len(), r.vertices.len());
         ir
     };
 
@@ -1218,10 +1233,10 @@ fn a_surface_is_written_with_an_image_of_its_parameters() {
 fn a_broken_record_is_refused_with_its_reason_and_writes_nothing() {
     let good = record(solidcore_ops::body::make_box([0.0; 3], [1.0, 2.0, 3.0]));
     let mut ir = CadIr::empty();
-    write_body(&mut ir.model, &good, "test:first", None).unwrap();
-    let before = serde_json::to_value(&ir.model).unwrap();
+    write_body(&mut ir.geometry, &good, "test:first", None).unwrap();
+    let before = serde_json::to_value(&ir.geometry).unwrap();
     let refused = |r: &Brep, prefix: &str| {
-        let mut model = ir.model.clone();
+        let mut model = ir.geometry.clone();
         let e = write_body(&mut model, r, prefix, None).unwrap_err();
         assert_eq!(serde_json::to_value(&model).unwrap(), before, "{e}");
         e
@@ -1453,7 +1468,7 @@ fn written_edge(
         wires.push(u32::try_from(e).unwrap());
     }
     r.validate_built().unwrap();
-    let mut model = Model::default();
+    let mut model = cadmpeg_ir::document::Topology::default();
     let w = write_body(&mut model, &r, "test:arc", None)?;
     assert!(w.edges[e].is_some());
     let curve = format!("test:arc:curve#{e}");
@@ -1749,7 +1764,12 @@ fn a_pcurve_is_bound_to_a_range_inside_its_own_knots() {
     let (ir, _) = document(&r);
     // Each use's range is written, so cadmpeg checks it against its pcurve's knots (it skips a
     // use with none).
-    let uses: Vec<_> = ir.model.coedges.iter().flat_map(|c| &c.pcurves).collect();
+    let uses: Vec<_> = ir
+        .geometry
+        .coedges
+        .iter()
+        .flat_map(|c| &c.pcurves)
+        .collect();
     assert!(!uses.is_empty());
     assert!(uses.iter().all(|u| u.parameter_range.is_some()), "{uses:?}");
     assert_eq!(errors(&ir), Vec::<String>::new());
@@ -1869,7 +1889,7 @@ fn plane_moved_off(ir: &mut CadIr, face: &cadmpeg_ir::ids::FaceId) {
     use cadmpeg_ir::geometry::analytic::PlaneSurface;
     use cadmpeg_ir::math::{Point3, Vector3};
     let surface = ir
-        .model
+        .geometry
         .faces
         .iter()
         .find(|f| f.id == *face)
@@ -1877,7 +1897,7 @@ fn plane_moved_off(ir: &mut CadIr, face: &cadmpeg_ir::ids::FaceId) {
         .surface
         .clone();
     let surface = ir
-        .model
+        .geometry
         .surfaces
         .iter_mut()
         .find(|s| s.id == surface)
@@ -1987,7 +2007,12 @@ fn a_general_bodys_whole_sphere_cavity_stays_a_void_when_a_face_is_left_out() {
     let (mut ir, w) = document(&both);
     // Shell 2 is the cavity: its one face, on the sphere, written with no loops.
     let sphere = first_face_of(&both, &w, 2);
-    let face = ir.model.faces.iter_mut().find(|f| f.id == sphere).unwrap();
+    let face = ir
+        .geometry
+        .faces
+        .iter_mut()
+        .find(|f| f.id == sphere)
+        .unwrap();
     face.loops = FaceLoops::unspecified(Vec::new());
     let whole = read_bodies(&ir, None);
     assert!(whole.failures.is_empty(), "{:?}", whole.failures);
@@ -2049,11 +2074,11 @@ fn a_general_bodys_cavity_stays_a_void_when_its_outer_shell_writes_an_edge_twice
         ],
     );
     let coedges_of = |ir: &CadIr, face: &FaceId| -> Vec<CoedgeId> {
-        let face = ir.model.faces.iter().find(|f| f.id == *face).unwrap();
+        let face = ir.geometry.faces.iter().find(|f| f.id == *face).unwrap();
         face.loops
-            .iter()
+            .stated()
             .flat_map(|l| {
-                ir.model
+                ir.geometry
                     .loops
                     .iter()
                     .find(|x| x.id == *l)
@@ -2064,7 +2089,7 @@ fn a_general_bodys_cavity_stays_a_void_when_its_outer_shell_writes_an_edge_twice
             .collect()
     };
     let edge_of = |ir: &CadIr, c: &CoedgeId| -> EdgeId {
-        ir.model
+        ir.geometry
             .coedges
             .iter()
             .find(|x| x.id == *c)
@@ -2091,7 +2116,7 @@ fn a_general_bodys_cavity_stays_a_void_when_its_outer_shell_writes_an_edge_twice
                 .unwrap();
             let edge = edge_of(&ir, &coedge);
             let mut second = ir
-                .model
+                .geometry
                 .edges
                 .iter()
                 .find(|e| e.id == edge)
@@ -2099,13 +2124,13 @@ fn a_general_bodys_cavity_stays_a_void_when_its_outer_shell_writes_an_edge_twice
                 .clone();
             second.id = EdgeId::try_from("test:twin:edge#0".to_string()).unwrap();
             // Each use of the edge is now the only use of an edge of its own.
-            for c in ir.model.coedges.iter_mut().filter(|c| c.edge == edge) {
+            for c in ir.geometry.coedges.iter_mut().filter(|c| c.edge == edge) {
                 c.radial_next = c.id.clone();
                 if c.id == coedge {
                     c.edge = second.id.clone();
                 }
             }
-            ir.model.edges.push(second);
+            ir.geometry.edges.push(second);
         }
         plane_moved_off(&mut ir, &refused);
         let bodies = read_bodies(&ir, None);
@@ -2149,26 +2174,26 @@ fn a_general_region_of_a_box_and_a_sheet_missing_a_face_keeps_the_box_material()
     // one, as another writer may write a general body.
     let (boxed, sheets) = (w.regions[0].clone(), w.regions[1].clone());
     let moved = ir
-        .model
+        .geometry
         .regions
         .iter()
         .find(|r| r.id == sheets)
         .unwrap()
-        .shells
-        .clone();
-    ir.model.regions.retain(|r| r.id != sheets);
-    for r in &mut ir.model.regions {
+        .stated_shells()
+        .cloned()
+        .collect::<Vec<_>>();
+    ir.geometry.regions.retain(|r| r.id != sheets);
+    for r in &mut ir.geometry.regions {
         if r.id == boxed {
-            r.shells.extend(moved.iter().cloned());
+            for s in &moved {
+                r.push_shell(s.clone());
+            }
         }
     }
-    for s in &mut ir.model.shells {
+    for s in &mut ir.geometry.shells {
         if moved.contains(&s.id) {
             s.region = boxed.clone();
         }
-    }
-    for b in &mut ir.model.bodies {
-        b.regions.retain(|r| *r != sheets);
     }
     let whole = read_bodies(&ir, None);
     assert!(whole.failures.is_empty(), "{:?}", whole.failures);
@@ -2245,7 +2270,7 @@ fn a_procedural_blends_net_is_written_with_its_bound_as_its_tolerance() {
     assert_eq!(errors(&ir), Vec::<String>::new());
     for (k, face) in r.faces.iter().enumerate() {
         let id = w.faces[k].as_ref().unwrap();
-        let written = ir.model.faces.iter().find(|f| f.id == *id).unwrap();
+        let written = ir.geometry.faces.iter().find(|f| f.id == *id).unwrap();
         assert_eq!(
             written.tolerance.map(|t| t.get()),
             Some(r.tolerance.max(bound(face).unwrap_or(0.0))),
@@ -2259,7 +2284,11 @@ fn face_tolerance_keeps_body_floor_and_larger_bound() {
     let body = 4.327768888028687e-5;
     for (bound, expected) in [(None, body), (Some(2e-5), body), (Some(8e-5), 8e-5)] {
         assert_eq!(
-            face_tolerance(body, bound.and_then(PositiveReal::new)).map(|t| t.get()),
+            face_tolerance(
+                body,
+                bound.and_then(cadmpeg_ir::scalar::PositiveLength::new)
+            )
+            .map(|t| t.get()),
             Some(expected)
         );
     }
@@ -2282,8 +2311,9 @@ fn bodies_keep_their_own_tolerances_in_one_cadir_document() {
         for v in &mut r.vertices {
             v.tolerance = v.tolerance.max(tolerance);
         }
-        write_body(&mut ir.model, &r, &format!("test:body-{i}"), None).unwrap();
+        write_body(&mut ir.geometry, &r, &format!("test:body-{i}"), None).unwrap();
     }
+    add_root(&mut ir);
     ir.finalize();
     assert_eq!(errors(&ir), Vec::<String>::new());
     let bodies = read_bodies(&ir, None);
@@ -2364,13 +2394,13 @@ fn a_wire_edge_two_shells_list_is_refused() {
         wires.push(e);
     }
     two.validate_built().unwrap();
-    let mut model = Model::default();
+    let mut model = cadmpeg_ir::document::Topology::default();
     assert!(write_body(&mut model, &two, "test:wire", None).is_ok());
     if let BShell::Faces { wires, .. } = &mut two.shells[1] {
         wires.push(e);
     }
     two.validate_built().unwrap();
-    let mut model = Model::default();
+    let mut model = cadmpeg_ir::document::Topology::default();
     let refused = write_body(&mut model, &two, "test:wire", None).unwrap_err();
     assert!(
         matches!(&refused, WriteError::Invalid(m) if m.contains("one shell's")),

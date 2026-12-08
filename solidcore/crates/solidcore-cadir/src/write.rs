@@ -65,20 +65,20 @@ mod geometry;
 
 use std::collections::{HashMap, HashSet};
 
-use cadmpeg_ir::document::Model;
+use cadmpeg_ir::document::Topology;
 use cadmpeg_ir::geometry::pcurve::{Pcurve, PcurveMetadata};
+use cadmpeg_ir::geometry::procedural_curves::DirectedParameterRange;
 use cadmpeg_ir::geometry::{
-    Curve, CurveGeometry, DirectedParameterRange, SolvedCurveGeometry, SolvedSurfaceGeometry,
-    Surface, SurfaceGeometry,
+    Curve, CurveGeometry, SolvedCurveGeometry, SolvedSurfaceGeometry, Surface, SurfaceGeometry,
 };
 use cadmpeg_ir::ids::{
     BodyId, CoedgeId, CurveId, EdgeId, FaceId, LoopId, PcurveId, PointId, RegionId, ShellId,
     SurfaceId, VertexId,
 };
-use cadmpeg_ir::scalar::PositiveReal;
+use cadmpeg_ir::scalar::PositiveLength;
 use cadmpeg_ir::topology::{
-    Body, BodyKind, Coedge, Edge, EdgeCarrier, Face, FaceLoops, Loop, LoopBoundary, LoopRing,
-    PcurveUse, Point, Region, Sense, Shell, Vertex,
+    Body, BodyKind, Coedge, Edge, EdgeCarrier, EdgeEnds, Face, FaceLoops, Loop, LoopBoundary,
+    LoopRing, PcurveUse, Point, Region, Sense, Shell, Vertex,
 };
 use solidcore_record::brep::{Brep, Curve as BCurve, Loop as BLoop, Shell as BShell};
 use solidcore_step::write::topology::{Map, as_form, form_map, layout, outer_loop};
@@ -156,7 +156,7 @@ pub struct Written {
 /// prefix writes into an empty model and merges it itself). Returns what each record face and edge became, or why nothing was
 /// written.
 pub fn write_body(
-    model: &mut Model,
+    model: &mut Topology,
     record: &Brep,
     id_prefix: &str,
     name: Option<&str>,
@@ -168,7 +168,7 @@ pub fn write_body(
     let mut w = Writer {
         b: record,
         prefix: id_prefix,
-        out: Model::default(),
+        out: Topology::default(),
         vertices: vec![None; record.vertices.len()],
         edges: vec![None; record.edges.len()],
         faces: vec![None; record.faces.len()],
@@ -186,11 +186,9 @@ pub fn write_body(
         for &s in shells {
             ids.push(w.shell(s, &id)?);
         }
-        w.out.regions.push(Region {
-            id: id.clone(),
-            body: body.clone(),
-            shells: ids,
-        });
+        w.out
+            .regions
+            .push(Region::new(id.clone(), body.clone(), ids));
         regions.push(id);
         Ok(())
     };
@@ -212,11 +210,11 @@ pub fn write_body(
     w.out.bodies.push(Body {
         id: body.clone(),
         kind,
-        regions: regions.clone(),
         transform: None,
         name: name.map(str::to_string),
         color: None,
         visible: None,
+        unstated: None,
     });
     let written = Written {
         body,
@@ -340,7 +338,7 @@ struct Writer<'b> {
     b: &'b Brep,
     prefix: &'b str,
     /// What is written, moved into the caller's model once all of it is.
-    out: Model,
+    out: Topology,
     vertices: Vec<Option<VertexId>>,
     edges: Vec<Option<WrittenEdge>>,
     faces: Vec<Option<FaceId>>,
@@ -371,7 +369,7 @@ impl Writer<'_> {
         self.out.vertices.push(Vertex {
             id: id.clone(),
             point,
-            tolerance: PositiveReal::new(vertex.tolerance),
+            tolerance: PositiveLength::new(vertex.tolerance),
         });
         if let Some(slot) = self.vertices.get_mut(v as usize) {
             *slot = Some(id.clone());
@@ -470,9 +468,8 @@ impl Writer<'_> {
         self.out.edges.push(Edge {
             id: id.clone(),
             carrier,
-            start,
-            end,
-            tolerance: PositiveReal::new(edge.tolerance),
+            ends: Some(EdgeEnds::new(start, end)),
+            tolerance: PositiveLength::new(edge.tolerance),
         });
         let written = WrittenEdge {
             id,
@@ -775,9 +772,19 @@ impl Writer<'_> {
             self.wire_shells.insert(e, s);
             wire_ids.push(self.edge(e)?.id);
         }
-        let shell = Shell::new(id.clone(), region.clone(), face_ids, wire_ids, Vec::new())
-            .map_err(|m| WriteError::Invalid(format!("shell {s}: {m}")))?;
-        self.out.shells.push(shell);
+        // A shell's faces name it (`Face::shell`); it lists its wire edges. One with neither is
+        // no shell.
+        if face_ids.is_empty() && wire_ids.is_empty() {
+            return Err(WriteError::Invalid(format!(
+                "shell {s}: body selection set must not be empty"
+            )));
+        }
+        self.out.shells.push(Shell::with_members(
+            id.clone(),
+            region.clone(),
+            wire_ids,
+            Vec::new(),
+        ));
         Ok(id)
     }
 
@@ -824,8 +831,8 @@ impl Writer<'_> {
 
 /// Keep the body's zone tolerance in CADIR face metadata without losing a larger
 /// certified deviation bound. The reader uses the largest face tolerance in each region.
-fn face_tolerance(body_tolerance: f64, bound: Option<PositiveReal>) -> Option<PositiveReal> {
-    PositiveReal::new(body_tolerance.max(bound.map_or(0.0, |t| t.get())))
+fn face_tolerance(body_tolerance: f64, bound: Option<PositiveLength>) -> Option<PositiveLength> {
+    PositiveLength::new(body_tolerance.max(bound.map_or(0.0, |t| t.get())))
 }
 
 /// The deviation a face written as its NURBS form carries: a procedural blend's net is within
@@ -836,13 +843,15 @@ fn face_tolerance(body_tolerance: f64, bound: Option<PositiveReal>) -> Option<Po
 /// stores only the bound of its net against its own offset of the blend's net, not the bound from
 /// the offset surface the kernel derives on read, so CADIR cannot state its deviation and the
 /// write is refused.
-fn certified(face: &solidcore_record::brep::Face) -> Result<Option<PositiveReal>, WriteError> {
+fn certified(face: &solidcore_record::brep::Face) -> Result<Option<PositiveLength>, WriteError> {
     Ok(match &face.surface {
         solidcore_record::brep::Surface::Blend { definition } => match definition.as_ref() {
             solidcore_record::brep::blend::BlendDefinition::Procedural(d) => {
-                PositiveReal::new(d.bound)
+                PositiveLength::new(d.bound)
             }
-            solidcore_record::brep::blend::BlendDefinition::Offset(o) => PositiveReal::new(o.bound),
+            solidcore_record::brep::blend::BlendDefinition::Offset(o) => {
+                PositiveLength::new(o.bound)
+            }
             solidcore_record::brep::blend::BlendDefinition::BlendOffset(_) => {
                 return Err(WriteError::Unsupported(
                     "an offset of a blend by its definition has no deviation CADIR can state"
@@ -853,7 +862,7 @@ fn certified(face: &solidcore_record::brep::Face) -> Result<Option<PositiveReal>
         },
         // A screw sweep's net is within its bound of the wall.
         solidcore_record::brep::Surface::Sweep { definition } => {
-            PositiveReal::new(definition.bound)
+            PositiveLength::new(definition.bound)
         }
         _ => None,
     })

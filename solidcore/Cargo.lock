@@ -36,18 +36,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "cad-mesh"
+name = "cad-geom"
 version = "0.1.0"
 dependencies = [
+ "cad-nurbs",
  "cad-values",
  "serde",
 ]
 
 [[package]]
-name = "cad-geom"
+name = "cad-mesh"
 version = "0.1.0"
 dependencies = [
- "cad-nurbs",
  "cad-values",
  "serde",
 ]
@@ -73,30 +73,41 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-core"
-version = "0.6.12"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f5b7d2834b48bd9929f8428bd511ca5e03d331d36e5f4fbcf20e93fde8e3498"
+checksum = "463f345420924ca0124eeae6a350ba4a313ff75b08a1a5afda5c2b7e05a0a1df"
 dependencies = [
+ "cadmpeg-derive",
  "flate2",
  "memchr",
  "roxmltree",
  "ruzstd",
+ "self_cell",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
+ "xmlparser",
 ]
 
 [[package]]
-name = "cadmpeg-ir"
-version = "0.6.12"
+name = "cadmpeg-derive"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f7ea9d8e4e61ef5a2d607d76eafd58f51813170090f89049d9ce0eedb733691"
+checksum = "9b5f60819adb11787036a9922337b1f5a38f0656eab03f94fa945deda872f55b"
+
+[[package]]
+name = "cadmpeg-ir"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "087714af774a464028ce527222fba08c1c683537badd0bcfe83ec5722e8d2012"
 dependencies = [
  "base64",
  "cadmpeg-core",
+ "cadmpeg-derive",
  "libm",
+ "memchr",
  "serde",
- "serde-value",
  "serde_json",
  "sha2",
  "thiserror",
@@ -293,15 +304,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ordered-float"
-version = "2.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68f19d67e5a2795c94e73e0bb1cc1a7edeb2e28efd39e2e1c9b7a40c1108b11c"
-dependencies = [
- "num-traits",
-]
-
-[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -364,6 +366,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "self_cell"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ab42ca02749e120097e328d91d415325bdf43b1c72c4c8badf37375fe40a813"
+
+[[package]]
 name = "serde"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -371,16 +379,6 @@ checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
  "serde_derive",
-]
-
-[[package]]
-name = "serde-value"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3a1a3341211875ef120e117ea7fd5228530ae7e7036a779fdc9117be6b3282c"
-dependencies = [
- "ordered-float",
- "serde",
 ]
 
 [[package]]
@@ -646,6 +644,12 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "xmlparser"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
 
 [[package]]
 name = "xtask"

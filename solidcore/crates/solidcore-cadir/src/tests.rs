@@ -85,8 +85,9 @@ fn the_example_cube_is_a_closed_solid_record_of_its_volume() {
 #[test]
 fn an_edge_whose_vertices_are_written_the_other_way_round_is_turned_and_noted() {
     let mut ir = cube();
-    let edge = ir.model.edges.first_mut().unwrap();
-    std::mem::swap(&mut edge.start, &mut edge.end);
+    let edge = ir.geometry.edges.first_mut().unwrap();
+    let ends = edge.ends.as_mut().unwrap();
+    std::mem::swap(&mut ends.start, &mut ends.end);
     let s = one(&ir);
     assert!(
         s.notes
@@ -101,9 +102,9 @@ fn an_edge_whose_vertices_are_written_the_other_way_round_is_turned_and_noted() 
 #[test]
 fn a_face_on_a_plane_facing_the_other_way_keeps_its_side() {
     let mut ir = cube();
-    let face = ir.model.faces.first().unwrap().clone();
+    let face = ir.geometry.faces.first().unwrap().clone();
     let surface = ir
-        .model
+        .geometry
         .surfaces
         .iter_mut()
         .find(|s| s.id == face.surface)
@@ -123,7 +124,7 @@ fn a_face_on_a_plane_facing_the_other_way_keeps_its_side() {
     )
     .unwrap();
     surface.geometry = SurfaceGeometry::Solved(SolvedSurfaceGeometry::Plane(flipped));
-    let f = ir.model.faces.first_mut().unwrap();
+    let f = ir.geometry.faces.first_mut().unwrap();
     f.sense = if f.sense == Sense::Forward {
         Sense::Reversed
     } else {
@@ -139,7 +140,7 @@ fn a_face_on_a_plane_facing_the_other_way_keeps_its_side() {
 #[test]
 fn a_missing_coedge_leaves_its_face_out_without_a_panic() {
     let mut ir = cube();
-    ir.model.coedges.remove(0);
+    ir.geometry.coedges.remove(0);
     let bodies = read_bodies(&ir, None);
     assert!(bodies.failures.is_empty(), "{:?}", bodies.failures);
     let s = &bodies.read[0].solid;
@@ -164,19 +165,20 @@ fn refused(ir: &CadIr) -> String {
 }
 
 /// A region's shells, a shell's faces and a face's loops are counted against their caps before
-/// the region is read. At each cap, the extra ids (none of them in the model) are looked up and
-/// the first is missing (a missing loop leaves its face out of an open surface); one past it, the
-/// region is refused for the count, before any is looked up. Without the counts, the reader walked them all to join collapsed edges first.
+/// the region is read. At each cap, the extra shells and loops (ids none of them in the model) are
+/// looked up and the first is missing (a missing loop leaves its face out of an open surface), and
+/// the extra faces (copies of the first, which name the shell) are walked to the first loop used
+/// twice; one past it, the region is refused for the count, before any is looked up. Without the counts, the reader walked them all to join collapsed edges first.
 #[test]
 fn a_regions_shells_faces_and_loops_are_refused_past_their_caps() {
     use cadmpeg_ir::ids::{FaceId, LoopId, ShellId};
     use solidcore_record::brep::MAX_SHELLS;
     let shells = |n: usize| {
         let mut ir = cube();
-        let region = ir.model.regions.first_mut().unwrap();
-        region
-            .shells
-            .extend((1..n).map(|k| tid::<ShellId>("shell", k)));
+        let region = ir.geometry.regions.first_mut().unwrap();
+        for k in 1..n {
+            region.push_shell(tid::<ShellId>("shell", k));
+        }
         ir
     };
     assert!(refused(&shells(MAX_SHELLS)).contains("missing shell"));
@@ -184,30 +186,27 @@ fn a_regions_shells_faces_and_loops_are_refused_past_their_caps() {
         refused(&shells(MAX_SHELLS + 1)),
         format!("more than {MAX_SHELLS} shells")
     );
+    // A shell's faces are the faces naming it: the extra ones are copies of its first face, so
+    // at the cap the count passes and the first copy's loop, its original's too, is refused.
     let faces = |n: usize| {
         let mut ir = cube();
-        let shell = ir.model.shells.first().unwrap().clone();
-        let mut ids = shell.faces().to_vec();
-        ids.extend((ids.len()..n).map(|k| tid::<FaceId>("face", k)));
-        *ir.model.shells.first_mut().unwrap() = cadmpeg_ir::topology::Shell::new(
-            shell.id.clone(),
-            shell.region.clone(),
-            ids,
-            Vec::new(),
-            Vec::new(),
-        )
-        .unwrap();
+        let first = ir.geometry.faces.first().unwrap().clone();
+        let have = ir.geometry.faces.len();
+        ir.geometry.faces.extend((have..n).map(|k| Face {
+            id: tid::<FaceId>("face", k),
+            ..first.clone()
+        }));
         ir
     };
-    assert!(refused(&faces(MAX_FACES)).contains("missing face"));
+    assert!(refused(&faces(MAX_FACES)).ends_with("used more than once"));
     assert_eq!(
         refused(&faces(MAX_FACES + 1)),
         format!("more than {MAX_FACES} faces")
     );
     let loops = |n: usize| {
         let mut ir = cube();
-        let face = ir.model.faces.first_mut().unwrap();
-        let mut ids = face.loops.to_vec();
+        let face = ir.geometry.faces.first_mut().unwrap();
+        let mut ids: Vec<LoopId> = face.loops.stated().cloned().collect();
         ids.extend((ids.len()..n).map(|k| tid::<LoopId>("loop", k)));
         face.loops = FaceLoops::unspecified(ids);
         ir
@@ -240,17 +239,8 @@ fn a_regions_shells_faces_and_loops_are_refused_past_their_caps() {
 #[test]
 fn a_face_or_loop_used_twice_in_a_region_refuses_it() {
     let mut ir = cube();
-    let shell = ir.model.shells.first().unwrap().clone();
-    let mut ids = shell.faces().to_vec();
-    ids.push(ids[0].clone());
-    *ir.model.shells.first_mut().unwrap() = cadmpeg_ir::topology::Shell::new(
-        shell.id.clone(),
-        shell.region.clone(),
-        ids,
-        Vec::new(),
-        Vec::new(),
-    )
-    .unwrap();
+    let twice = ir.geometry.faces[0].clone();
+    ir.geometry.faces.push(twice);
     let m = refused(&ir);
     assert!(
         m.ends_with("used more than once") && m.starts_with("face "),
@@ -258,8 +248,8 @@ fn a_face_or_loop_used_twice_in_a_region_refuses_it() {
     );
 
     let mut ir = cube();
-    let face = ir.model.faces.first_mut().unwrap();
-    let mut ids = face.loops.to_vec();
+    let face = ir.geometry.faces.first_mut().unwrap();
+    let mut ids: Vec<cadmpeg_ir::ids::LoopId> = face.loops.stated().cloned().collect();
     ids.push(ids[0].clone());
     face.loops = FaceLoops::unspecified(ids);
     let m = refused(&ir);
@@ -274,8 +264,8 @@ fn a_face_or_loop_used_twice_in_a_region_refuses_it() {
 #[test]
 fn a_vertex_far_from_its_edges_leaves_the_faces_at_it_out() {
     let mut ir = cube();
-    let v = ir.model.vertices.first().unwrap().point.clone();
-    let p = ir.model.points.iter_mut().find(|p| p.id == v).unwrap();
+    let v = ir.geometry.vertices.first().unwrap().point.clone();
+    let p = ir.geometry.points.iter_mut().find(|p| p.id == v).unwrap();
     // The point moved 5 mm along x, through its wire form.
     let mut wire = serde_json::to_value(&*p).unwrap();
     let x = wire["position"]["x"].as_f64().unwrap();
@@ -459,11 +449,11 @@ fn a_polylines_chordal_deflection_is_its_edges_tolerance() {
     use cadmpeg_ir::geometry::{CurveGeometry, SolvedCurveGeometry};
     let with = |deflection: f64| {
         let mut ir = cube();
-        let edge = ir.model.edges[0].clone();
+        let edge = ir.geometry.edges[0].clone();
         let at = |v: &cadmpeg_ir::ids::VertexId| {
-            let vertex = ir.model.vertices.iter().find(|x| x.id == *v).unwrap();
+            let vertex = ir.geometry.vertices.iter().find(|x| x.id == *v).unwrap();
             let point = ir
-                .model
+                .geometry
                 .points
                 .iter()
                 .find(|p| p.id == vertex.point)
@@ -475,18 +465,23 @@ fn a_polylines_chordal_deflection_is_its_edges_tolerance() {
             vertices: vec![
                 PolylineVertex {
                     parameter: t0,
-                    point: at(&edge.start),
+                    point: at(edge.start().unwrap()),
                 },
                 PolylineVertex {
                     parameter: t1,
-                    point: at(&edge.end),
+                    point: at(edge.end().unwrap()),
                 },
             ]
             .try_into()
             .unwrap(),
         };
         let curve = edge.carrier.curve().unwrap().clone();
-        let c = ir.model.curves.iter_mut().find(|c| c.id == curve).unwrap();
+        let c = ir
+            .geometry
+            .curves
+            .iter_mut()
+            .find(|c| c.id == curve)
+            .unwrap();
         c.geometry = CurveGeometry::Solved(SolvedCurveGeometry::Polyline(
             PolylineCurve::new(samples, deflection).unwrap(),
         ));
@@ -532,19 +527,19 @@ fn a_polylines_chordal_deflection_is_its_edges_tolerance() {
 /// left out of an open surface; a cache stated with no fit is read as before.
 #[test]
 fn a_fitted_procedural_cache_is_held_to_its_fit_not_taken_as_exact() {
-    use cadmpeg_ir::geometry::ProceduralSurfaceDefinition as D;
+    use cadmpeg_ir::geometry::ProceduralSurface;
+    use cadmpeg_ir::geometry::legacy_cache::{CacheContract, LegacyCache};
+    use cadmpeg_ir::geometry::procedural_surfaces::ProceduralSurfaceDefinition as D;
     use cadmpeg_ir::geometry::surface_payloads::ExtrusionSurfaceConstruction;
-    use cadmpeg_ir::geometry::{CacheContract, LegacyCache, ProceduralSurface};
     let with = |fit: Option<f64>| {
         let mut ir = cube();
         let construction: cadmpeg_ir::ids::ProceduralSurfaceId = tid("procedural", 0);
-        let cache = match fit {
-            Some(t) => CacheContract::Legacy {
-                cache: Some(LegacyCache::try_new(t).unwrap()),
-            },
-            None => CacheContract::legacy(),
-        };
-        let directrix = ir.model.curves[0].id.clone();
+        // No fit: the construction states no cache contract (CADIR 11 has no legacy contract
+        // without its tolerance).
+        let cache = fit.map(|t| CacheContract::Legacy {
+            cache: LegacyCache::try_new(t).unwrap(),
+        });
+        let directrix = ir.geometry.curves[0].id.clone();
         let definition = D::Extrusion(
             ExtrusionSurfaceConstruction::try_new(
                 directrix,
@@ -560,12 +555,12 @@ fn a_fitted_procedural_cache_is_held_to_its_fit_not_taken_as_exact() {
             fit,
             "the construction states the fit"
         );
-        ir.model.procedural_surfaces.push(ProceduralSurface::new(
+        ir.geometry.procedural_surfaces.push(ProceduralSurface::new(
             construction.clone(),
             definition,
             None,
         ));
-        let surface = &mut ir.model.surfaces[0];
+        let surface = &mut ir.geometry.surfaces[0];
         let SurfaceGeometry::Solved(plane) = surface.geometry.clone() else {
             panic!("the cube's faces are on planes")
         };
@@ -622,20 +617,13 @@ fn a_placement_scaling_unevenly_is_refused() {
 #[test]
 fn a_shells_wire_edge_and_free_vertex_are_noted_and_its_faces_kept() {
     let mut ir = cube();
-    let shell = ir.model.shells.first().unwrap().clone();
-    let vertex = ir.model.vertices.first().unwrap().id.clone();
-    let mut wire = ir.model.edges.first().unwrap().clone();
+    let vertex = ir.geometry.vertices.first().unwrap().id.clone();
+    let mut wire = ir.geometry.edges.first().unwrap().clone();
     wire.id = tid("edge", 0);
-    ir.model.edges.push(wire.clone());
-    let with_members = cadmpeg_ir::topology::Shell::new(
-        shell.id.clone(),
-        shell.region.clone(),
-        shell.faces().to_vec(),
-        vec![wire.id],
-        vec![vertex],
-    )
-    .unwrap();
-    *ir.model.shells.first_mut().unwrap() = with_members;
+    ir.geometry.edges.push(wire.clone());
+    let with_members = ir.geometry.shells.first_mut().unwrap();
+    with_members.add_wire_edge(wire.id);
+    with_members.add_free_vertex(vertex);
     let s = one(&ir);
     assert_eq!(s.brep.faces.len(), 6);
     assert_eq!(s.brep.edges.len(), 12);
@@ -659,12 +647,12 @@ fn a_cone_of_nearly_a_right_angle_is_read_as_its_plane() {
     use solidcore_record::brep::Surface as BSurface;
     let mut ir = cube();
     let top = ir
-        .model
+        .geometry
         .faces
         .iter()
         .position(|f| {
             let s = ir
-                .model
+                .geometry
                 .surfaces
                 .iter()
                 .find(|s| s.id == f.surface)
@@ -673,7 +661,7 @@ fn a_cone_of_nearly_a_right_angle_is_read_as_its_plane() {
                 if p.origin().get().z == 10.0 && p.frame().axis().as_raw().z == 1.0)
         })
         .unwrap();
-    let id = ir.model.faces[top].surface.clone();
+    let id = ir.geometry.faces[top].surface.clone();
     let cone = ConeSurface::try_new(
         Point3::new(5.0, 5.0, 10.0),
         Vector3::new(0.0, 0.0, 1.0),
@@ -683,9 +671,14 @@ fn a_cone_of_nearly_a_right_angle_is_read_as_its_plane() {
         std::f64::consts::FRAC_PI_2 - 7e-12,
     )
     .unwrap();
-    let surface = ir.model.surfaces.iter_mut().find(|s| s.id == id).unwrap();
+    let surface = ir
+        .geometry
+        .surfaces
+        .iter_mut()
+        .find(|s| s.id == id)
+        .unwrap();
     surface.geometry = SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cone(cone));
-    ir.model.faces[top].sense = Sense::Reversed;
+    ir.geometry.faces[top].sense = Sense::Reversed;
     let s = one(&ir);
     let face = s.face_origin.iter().position(|o| *o == top as u64).unwrap();
     assert!(
@@ -704,16 +697,9 @@ fn a_cone_of_nearly_a_right_angle_is_read_as_its_plane() {
 fn a_sphere_face_with_no_boundary_is_the_whole_ball() {
     use cadmpeg_ir::geometry::analytic::SphereSurface;
     let mut ir = cube();
-    let shell = ir.model.shells.first().unwrap().clone();
-    let face = ir.model.faces.first().unwrap().clone();
-    *ir.model.shells.first_mut().unwrap() = cadmpeg_ir::topology::Shell::new(
-        shell.id.clone(),
-        shell.region.clone(),
-        vec![face.id.clone()],
-        Vec::new(),
-        Vec::new(),
-    )
-    .unwrap();
+    // The shell's one face: its first, the others gone.
+    ir.geometry.faces.truncate(1);
+    let face = ir.geometry.faces.first().unwrap().clone();
     let ball = SphereSurface::try_new(
         Point3::new(5.0, 5.0, 5.0),
         Vector3::new(0.0, 0.0, 1.0),
@@ -722,13 +708,13 @@ fn a_sphere_face_with_no_boundary_is_the_whole_ball() {
     )
     .unwrap();
     let surface = ir
-        .model
+        .geometry
         .surfaces
         .iter_mut()
         .find(|s| s.id == face.surface)
         .unwrap();
     surface.geometry = SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(ball));
-    let f = ir.model.faces.first_mut().unwrap();
+    let f = ir.geometry.faces.first_mut().unwrap();
     f.loops = FaceLoops::unspecified(Vec::new());
     f.sense = Sense::Forward;
     let s = one(&ir);
@@ -740,24 +726,17 @@ fn a_sphere_face_with_no_boundary_is_the_whole_ball() {
 /// The cube's shell as one face with no loops on `sphere`: the whole of it.
 fn whole_ball(sphere: SolvedSurfaceGeometry) -> CadIr {
     let mut ir = cube();
-    let shell = ir.model.shells.first().unwrap().clone();
-    let face = ir.model.faces.first().unwrap().clone();
-    *ir.model.shells.first_mut().unwrap() = cadmpeg_ir::topology::Shell::new(
-        shell.id.clone(),
-        shell.region.clone(),
-        vec![face.id.clone()],
-        Vec::new(),
-        Vec::new(),
-    )
-    .unwrap();
+    // The shell's one face: its first, the others gone.
+    ir.geometry.faces.truncate(1);
+    let face = ir.geometry.faces.first().unwrap().clone();
     let surface = ir
-        .model
+        .geometry
         .surfaces
         .iter_mut()
         .find(|s| s.id == face.surface)
         .unwrap();
     surface.geometry = SurfaceGeometry::Solved(sphere);
-    let f = ir.model.faces.first_mut().unwrap();
+    let f = ir.geometry.faces.first_mut().unwrap();
     f.loops = FaceLoops::unspecified(Vec::new());
     f.sense = Sense::Forward;
     ir
@@ -1045,9 +1024,11 @@ fn an_edge_across_a_periodic_splines_seam_is_read_with_its_points() {
     use cadmpeg_ir::topology::{Body, EdgeCarrier, LoopRing, Point, Region, Vertex};
     let mut ir = CadIr::empty();
     for (i, c) in [[0.0, 5.0, 0.0], [5.0, 0.0, 0.0]].iter().enumerate() {
-        let at = cadmpeg_ir::features::FinitePoint3::new(Point3::new(c[0], c[1], c[2])).unwrap();
-        ir.model.points.push(Point::new(tid("point", i), at, None));
-        ir.model.vertices.push(Vertex {
+        let at = cadmpeg_ir::units::FinitePoint3::new(Point3::new(c[0], c[1], c[2])).unwrap();
+        ir.geometry
+            .points
+            .push(Point::new(tid("point", i), at, None));
+        ir.geometry.vertices.push(Vertex {
             id: tid("vertex", i),
             point: tid("point", i),
             tolerance: None,
@@ -1069,7 +1050,7 @@ fn an_edge_across_a_periodic_splines_seam_is_read_with_its_points() {
         true,
     )
     .unwrap();
-    ir.model.curves.push(Curve {
+    ir.geometry.curves.push(Curve {
         id: tid("curve", 0),
         geometry: CurveGeometry::Solved(SolvedCurveGeometry::Nurbs(square)),
         parameter_range: None,
@@ -1081,14 +1062,16 @@ fn an_edge_across_a_periodic_splines_seam_is_read_with_its_points() {
         .into_iter()
         .enumerate()
     {
-        ir.model.edges.push(cadmpeg_ir::topology::Edge {
+        ir.geometry.edges.push(cadmpeg_ir::topology::Edge {
             id: tid("edge", i),
             carrier: EdgeCarrier::new(Some(tid("curve", 0)), Some(interval)).unwrap(),
-            start: tid("vertex", a),
-            end: tid("vertex", z),
+            ends: Some(cadmpeg_ir::topology::EdgeEnds::new(
+                tid("vertex", a),
+                tid("vertex", z),
+            )),
             tolerance: None,
         });
-        ir.model.coedges.push(Coedge {
+        ir.geometry.coedges.push(Coedge {
             id: tid("coedge", i),
             owner_loop: tid("loop", 0),
             edge: tid("edge", i),
@@ -1098,7 +1081,7 @@ fn an_edge_across_a_periodic_splines_seam_is_read_with_its_points() {
             use_curve: None,
         });
     }
-    ir.model.surfaces.push(Surface {
+    ir.geometry.surfaces.push(Surface {
         id: tid("surface", 0),
         geometry: SurfaceGeometry::Solved(SolvedSurfaceGeometry::Plane(
             PlaneSurface::try_new(
@@ -1110,14 +1093,14 @@ fn an_edge_across_a_periodic_splines_seam_is_read_with_its_points() {
         )),
         source_object: None,
     });
-    ir.model.loops.push(cadmpeg_ir::topology::Loop {
+    ir.geometry.loops.push(cadmpeg_ir::topology::Loop {
         id: tid("loop", 0),
         face: tid("face", 0),
         boundary: LoopBoundary::Ring(
             LoopRing::new(vec![tid("coedge", 0), tid("coedge", 1)], Vec::new()).unwrap(),
         ),
     });
-    ir.model.faces.push(Face {
+    ir.geometry.faces.push(Face {
         id: tid("face", 0),
         shell: tid("shell", 0),
         surface: tid("surface", 0),
@@ -1127,29 +1110,22 @@ fn an_edge_across_a_periodic_splines_seam_is_read_with_its_points() {
         color: None,
         tolerance: None,
     });
-    ir.model.shells.push(
-        Shell::new(
-            tid("shell", 0),
-            tid("region", 0),
-            vec![tid("face", 0)],
-            Vec::new(),
-            Vec::new(),
-        )
-        .unwrap(),
-    );
-    ir.model.regions.push(Region {
-        id: tid("region", 0),
-        body: tid("body", 0),
-        shells: vec![tid("shell", 0)],
-    });
-    ir.model.bodies.push(Body {
+    ir.geometry
+        .shells
+        .push(Shell::new(tid("shell", 0), tid("region", 0)));
+    ir.geometry.regions.push(Region::new(
+        tid("region", 0),
+        tid("body", 0),
+        vec![tid("shell", 0)],
+    ));
+    ir.geometry.bodies.push(Body {
         id: tid("body", 0),
         kind: BodyKind::Sheet,
-        regions: vec![tid("region", 0)],
         transform: None,
         name: Some("square".into()),
         color: None,
         visible: None,
+        unstated: None,
     });
     ir.finalize();
     let s = one(&ir);
@@ -1166,6 +1142,118 @@ fn an_edge_across_a_periodic_splines_seam_is_read_with_its_points() {
     assert!((area - 100.0).abs() < 1e-6, "{area}");
 }
 
+/// A disc of radius 5 on the xy plane bounded by one edge on a circle, stated with no vertices
+/// (CADIR 11's closed edge, `ends: None`), over `range` (`None`: no range stated).
+fn disc_bounded_by_a_vertexless_edge(range: Option<[f64; 2]>) -> CadIr {
+    use cadmpeg_ir::geometry::analytic::{CircleCurve, PlaneSurface};
+    use cadmpeg_ir::geometry::{Curve, CurveGeometry, SolvedCurveGeometry, Surface};
+    use cadmpeg_ir::topology::{Body, EdgeCarrier, LoopRing, Region};
+    let mut ir = CadIr::empty();
+    let circle = CircleCurve::try_new(
+        Point3::new(0.0, 0.0, 0.0),
+        Vector3::new(0.0, 0.0, 1.0),
+        Vector3::new(1.0, 0.0, 0.0),
+        5.0,
+    )
+    .unwrap();
+    ir.geometry.curves.push(Curve {
+        id: tid("curve", 0),
+        geometry: CurveGeometry::Solved(SolvedCurveGeometry::Circle(circle)),
+        parameter_range: None,
+        source_object: None,
+    });
+    ir.geometry.edges.push(cadmpeg_ir::topology::Edge {
+        id: tid("edge", 0),
+        carrier: EdgeCarrier::new(Some(tid("curve", 0)), range).unwrap(),
+        ends: None,
+        tolerance: None,
+    });
+    ir.geometry.coedges.push(Coedge {
+        id: tid("coedge", 0),
+        owner_loop: tid("loop", 0),
+        edge: tid("edge", 0),
+        radial_next: tid("coedge", 0),
+        sense: Sense::Forward,
+        pcurves: Vec::new(),
+        use_curve: None,
+    });
+    ir.geometry.surfaces.push(Surface {
+        id: tid("surface", 0),
+        geometry: SurfaceGeometry::Solved(SolvedSurfaceGeometry::Plane(
+            PlaneSurface::try_new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vector3::new(0.0, 0.0, 1.0),
+                Vector3::new(1.0, 0.0, 0.0),
+            )
+            .unwrap(),
+        )),
+        source_object: None,
+    });
+    ir.geometry.loops.push(cadmpeg_ir::topology::Loop {
+        id: tid("loop", 0),
+        face: tid("face", 0),
+        boundary: LoopBoundary::Ring(LoopRing::new(vec![tid("coedge", 0)], Vec::new()).unwrap()),
+    });
+    ir.geometry.faces.push(Face {
+        id: tid("face", 0),
+        shell: tid("shell", 0),
+        surface: tid("surface", 0),
+        sense: Sense::Forward,
+        loops: FaceLoops::unspecified(vec![tid("loop", 0)]),
+        name: None,
+        color: None,
+        tolerance: None,
+    });
+    ir.geometry
+        .shells
+        .push(Shell::new(tid("shell", 0), tid("region", 0)));
+    ir.geometry.regions.push(Region::new(
+        tid("region", 0),
+        tid("body", 0),
+        vec![tid("shell", 0)],
+    ));
+    ir.geometry.bodies.push(Body {
+        id: tid("body", 0),
+        kind: BodyKind::Sheet,
+        transform: None,
+        name: Some("disc".into()),
+        color: None,
+        visible: None,
+        unstated: None,
+    });
+    ir.finalize();
+    ir
+}
+
+/// An edge stated without vertices on a closed curve is built, with one vertex at its start, as
+/// our writer states a closed edge: the whole circle (no range, or [0, 2π]) bounds a disc of
+/// area 25π mm² with one edge and one vertex. Half the circle ([0, π]) is open, its ends 10 mm
+/// apart, and an open edge needs its vertices: refused.
+#[test]
+fn a_closed_edge_without_vertices_gets_one_at_its_start() {
+    use std::f64::consts::{PI, TAU};
+    for range in [None, Some([0.0, TAU])] {
+        let s = one(&disc_bounded_by_a_vertexless_edge(range));
+        assert_eq!(
+            (
+                s.brep.faces.len(),
+                s.brep.edges.len(),
+                s.brep.vertices.len()
+            ),
+            (1, 1, 1),
+            "{range:?}"
+        );
+        let (body, _) = solidcore_ops::Body::from_record(&s.brep, false).unwrap();
+        let area = body.area(1e-9).unwrap();
+        assert!((area - 25.0 * PI).abs() < 1e-6, "{range:?}: {area}");
+    }
+    let message = refused(&disc_bounded_by_a_vertexless_edge(Some([0.0, PI])));
+    assert!(
+        message.contains("an open curve without its vertices"),
+        "{message}"
+    );
+}
+
 /// The cube with one corner split into two vertices at its point, joined by an edge on `curve`
 /// (none, or one the model holds) in both loops that pass there.
 fn cube_with_a_corner_split(curve: Option<cadmpeg_ir::geometry::SolvedCurveGeometry>) -> CadIr {
@@ -1175,7 +1263,7 @@ fn cube_with_a_corner_split(curve: Option<cadmpeg_ir::geometry::SolvedCurveGeome
     let mut ir = cube();
     let curve = curve.map(|g| {
         let id: cadmpeg_ir::ids::CurveId = tid("curve", 0);
-        ir.model.curves.push(Curve {
+        ir.geometry.curves.push(Curve {
             id: id.clone(),
             geometry: CurveGeometry::Solved(g),
             parameter_range: None,
@@ -1183,10 +1271,10 @@ fn cube_with_a_corner_split(curve: Option<cadmpeg_ir::geometry::SolvedCurveGeome
         });
         id
     });
-    let first = ir.model.edges.first().unwrap().clone();
-    let a = first.start.clone();
+    let first = ir.geometry.edges.first().unwrap().clone();
+    let a = first.start().unwrap().clone();
     let point = ir
-        .model
+        .geometry
         .vertices
         .iter()
         .find(|v| v.id == a)
@@ -1194,24 +1282,30 @@ fn cube_with_a_corner_split(curve: Option<cadmpeg_ir::geometry::SolvedCurveGeome
         .point
         .clone();
     let split: VertexId = tid("vertex", 0);
-    ir.model.vertices.push(Vertex {
+    ir.geometry.vertices.push(Vertex {
         id: split.clone(),
         point,
         tolerance: None,
     });
-    ir.model.edges.first_mut().unwrap().start = split.clone();
+    ir.geometry
+        .edges
+        .first_mut()
+        .unwrap()
+        .ends
+        .as_mut()
+        .unwrap()
+        .start = split.clone();
     let collapsed: EdgeId = tid("edge", 0);
-    ir.model.edges.push(cadmpeg_ir::topology::Edge {
+    ir.geometry.edges.push(cadmpeg_ir::topology::Edge {
         id: collapsed.clone(),
         carrier: EdgeCarrier::new(curve, None).unwrap(),
-        start: a,
-        end: split,
+        ends: Some(cadmpeg_ir::topology::EdgeEnds::new(a, split)),
         tolerance: None,
     });
     // In each loop through the first edge, a use of the collapsed edge where the loop passes
     // the corner: before the edge's use when that runs from the corner, else after it.
     let uses: Vec<Coedge> = ir
-        .model
+        .geometry
         .coedges
         .iter()
         .filter(|c| c.edge == first.id)
@@ -1220,7 +1314,7 @@ fn cube_with_a_corner_split(curve: Option<cadmpeg_ir::geometry::SolvedCurveGeome
     assert_eq!(uses.len(), 2);
     let ids: [CoedgeId; 2] = [tid("coedge", 0), tid("coedge", 1)];
     for (k, c) in uses.iter().enumerate() {
-        ir.model.coedges.push(Coedge {
+        ir.geometry.coedges.push(Coedge {
             id: ids[k].clone(),
             owner_loop: c.owner_loop.clone(),
             edge: collapsed.clone(),
@@ -1230,7 +1324,7 @@ fn cube_with_a_corner_split(curve: Option<cadmpeg_ir::geometry::SolvedCurveGeome
             use_curve: None,
         });
         let lp = ir
-            .model
+            .geometry
             .loops
             .iter_mut()
             .find(|l| l.id == c.owner_loop)
@@ -1321,8 +1415,8 @@ fn a_chain_of_joined_vertices_is_walked_once() {
 #[test]
 fn a_coedge_on_a_curve_of_its_own_leaves_its_face_out() {
     let mut ir = cube();
-    let curve = ir.model.curves.first().unwrap().id.clone();
-    let c = ir.model.coedges.first_mut().unwrap();
+    let curve = ir.geometry.curves.first().unwrap().id.clone();
+    let c = ir.geometry.coedges.first_mut().unwrap();
     c.use_curve = Some(cadmpeg_ir::topology::CoedgeUseCurve {
         curve,
         parameter_range: cadmpeg_ir::topology::ParameterInterval::new([0.0, 1.0]).unwrap(),
@@ -1356,7 +1450,9 @@ where
 /// (the ellipse from −60° round its parameter's origin to +60°), 5 mm tall: its curved side on
 /// `side`, a procedural surface with no solved form, its face's sense `sense`.
 fn segment_prism(
-    side: impl FnOnce(cadmpeg_ir::ids::CurveId) -> cadmpeg_ir::geometry::ProceduralSurfaceDefinition,
+    side: impl FnOnce(
+        cadmpeg_ir::ids::CurveId,
+    ) -> cadmpeg_ir::geometry::procedural_surfaces::ProceduralSurfaceDefinition,
     sense: Sense,
 ) -> CadIr {
     use cadmpeg_ir::geometry::analytic::{EllipseCurve, LineCurve, PlaneSurface};
@@ -1376,9 +1472,11 @@ fn segment_prism(
     ];
     let mut ir = CadIr::empty();
     for (i, c) in corners.iter().enumerate() {
-        let at = cadmpeg_ir::features::FinitePoint3::new(Point3::new(c[0], c[1], c[2])).unwrap();
-        ir.model.points.push(Point::new(tid("point", i), at, None));
-        ir.model.vertices.push(Vertex {
+        let at = cadmpeg_ir::units::FinitePoint3::new(Point3::new(c[0], c[1], c[2])).unwrap();
+        ir.geometry
+            .points
+            .push(Point::new(tid("point", i), at, None));
+        ir.geometry.vertices.push(Vertex {
             id: tid("vertex", i),
             point: tid("point", i),
             tolerance: None,
@@ -1411,7 +1509,7 @@ fn segment_prism(
         edges.push((curves.len() - 1, [0.0, len], a, z));
     }
     for (i, g) in curves.into_iter().enumerate() {
-        ir.model.curves.push(Curve {
+        ir.geometry.curves.push(Curve {
             id: tid("curve", i),
             geometry: CurveGeometry::Solved(g),
             parameter_range: None,
@@ -1419,11 +1517,13 @@ fn segment_prism(
         });
     }
     for (i, (c, interval, a, z)) in edges.into_iter().enumerate() {
-        ir.model.edges.push(cadmpeg_ir::topology::Edge {
+        ir.geometry.edges.push(cadmpeg_ir::topology::Edge {
             id: tid("edge", i),
             carrier: EdgeCarrier::new(Some(tid("curve", c)), Some(interval)).unwrap(),
-            start: tid("vertex", a),
-            end: tid("vertex", z),
+            ends: Some(cadmpeg_ir::topology::EdgeEnds::new(
+                tid("vertex", a),
+                tid("vertex", z),
+            )),
             tolerance: None,
         });
     }
@@ -1440,7 +1540,7 @@ fn segment_prism(
         ))
     };
     let procedural: cadmpeg_ir::ids::ProceduralSurfaceId = tid("procedural", 0);
-    ir.model.procedural_surfaces.push(ProceduralSurface::new(
+    ir.geometry.procedural_surfaces.push(ProceduralSurface::new(
         procedural.clone(),
         side(tid("curve", 0)),
         None,
@@ -1472,7 +1572,7 @@ fn segment_prism(
     ];
     let mut uses: HashMap<String, Vec<String>> = HashMap::new();
     for (f, (geometry, sense, ring)) in faces.into_iter().enumerate() {
-        ir.model.surfaces.push(Surface {
+        ir.geometry.surfaces.push(Surface {
             id: tid("surface", f),
             geometry,
             source_object: None,
@@ -1483,7 +1583,7 @@ fn segment_prism(
             uses.entry(tid::<cadmpeg_ir::ids::EdgeId>("edge", e).to_string())
                 .or_default()
                 .push(coedges[k].to_string());
-            ir.model.coedges.push(Coedge {
+            ir.geometry.coedges.push(Coedge {
                 id: coedges[k].clone(),
                 owner_loop: tid("loop", f),
                 edge: tid("edge", e),
@@ -1497,14 +1597,14 @@ fn segment_prism(
                 use_curve: None,
             });
         }
-        ir.model.loops.push(cadmpeg_ir::topology::Loop {
+        ir.geometry.loops.push(cadmpeg_ir::topology::Loop {
             id: tid("loop", f),
             face: tid("face", f),
             boundary: cadmpeg_ir::topology::LoopBoundary::Ring(
                 LoopRing::new(coedges, Vec::new()).unwrap(),
             ),
         });
-        ir.model.faces.push(Face {
+        ir.geometry.faces.push(Face {
             id: tid("face", f),
             shell: tid("shell", 0),
             surface: tid("surface", f),
@@ -1516,35 +1616,28 @@ fn segment_prism(
         });
     }
     // Each edge's two coedges partner each other.
-    for c in &mut ir.model.coedges {
+    for c in &mut ir.geometry.coedges {
         let pair = &uses[c.edge.as_str()];
         if let Some(other) = pair.iter().find(|o| **o != c.id.to_string()) {
             c.radial_next = cadmpeg_ir::ids::CoedgeId::try_from(other.clone()).unwrap();
         }
     }
-    ir.model.shells.push(
-        Shell::new(
-            tid("shell", 0),
-            tid("region", 0),
-            (0..4).map(|f| tid("face", f)).collect(),
-            Vec::new(),
-            Vec::new(),
-        )
-        .unwrap(),
-    );
-    ir.model.regions.push(Region {
-        id: tid("region", 0),
-        body: tid("body", 0),
-        shells: vec![tid("shell", 0)],
-    });
-    ir.model.bodies.push(Body {
+    ir.geometry
+        .shells
+        .push(Shell::new(tid("shell", 0), tid("region", 0)));
+    ir.geometry.regions.push(Region::new(
+        tid("region", 0),
+        tid("body", 0),
+        vec![tid("shell", 0)],
+    ));
+    ir.geometry.bodies.push(Body {
         id: tid("body", 0),
         kind: BodyKind::Solid,
-        regions: vec![tid("region", 0)],
         transform: None,
         name: Some("segment".into()),
         color: None,
         visible: None,
+        unstated: None,
     });
     ir.finalize();
     ir
@@ -1558,8 +1651,8 @@ fn segment_prism(
 /// 120°) scaled by 6/10 across the chord.
 #[test]
 fn an_extruded_ellipse_without_a_solved_form_is_read_by_its_definition() {
-    use cadmpeg_ir::geometry::CacheContract;
-    use cadmpeg_ir::geometry::ProceduralSurfaceDefinition as D;
+    use cadmpeg_ir::geometry::legacy_cache::CacheContract;
+    use cadmpeg_ir::geometry::procedural_surfaces::ProceduralSurfaceDefinition as D;
     use cadmpeg_ir::geometry::surface_payloads::{
         ExtrusionSurfaceConstruction, LinearSweepSurfaceConstruction,
     };
@@ -1610,8 +1703,8 @@ fn an_extruded_ellipse_without_a_solved_form_is_read_by_its_definition() {
 /// definition does; a native one not transposed runs u along the directrix, the other way.
 #[test]
 fn a_procedural_revolution_states_its_normal_against_the_definitions() {
-    use cadmpeg_ir::geometry::CacheContract;
-    use cadmpeg_ir::geometry::ProceduralSurfaceDefinition as D;
+    use cadmpeg_ir::geometry::legacy_cache::CacheContract;
+    use cadmpeg_ir::geometry::procedural_surfaces::ProceduralSurfaceDefinition as D;
     use cadmpeg_ir::geometry::surface_payloads::{
         AxisRevolutionSurfaceConstruction, RevolutionSurfaceConstruction,
     };
@@ -1623,7 +1716,7 @@ fn a_procedural_revolution_states_its_normal_against_the_definitions() {
         },
         periodic: false,
     };
-    let origin = cadmpeg_ir::features::FinitePoint3::new(Point3::new(0.0, 0.0, 0.0)).unwrap();
+    let origin = cadmpeg_ir::units::FinitePoint3::new(Point3::new(0.0, 0.0, 0.0)).unwrap();
     let axis = cadmpeg_ir::units::UnitVector3::new(Vector3::new(0.0, 0.0, 1.0)).unwrap();
     let about = D::AxisRevolution(AxisRevolutionSurfaceConstruction::from_parts(
         tid("curve", 0),
@@ -1666,7 +1759,7 @@ fn a_procedural_revolution_states_its_normal_against_the_definitions() {
 fn a_body_placed_by_a_scale_or_mirror_is_refused_and_a_rigid_one_moves_it() {
     let placed = |rows: [[f64; 4]; 3]| {
         let mut ir = cube();
-        ir.model.bodies.first_mut().unwrap().transform =
+        ir.geometry.bodies.first_mut().unwrap().transform =
             Some(cadmpeg_ir::transform::Transform::affine(rows).unwrap());
         read_bodies(&ir, None)
     };
@@ -1709,9 +1802,9 @@ fn a_body_placed_by_a_scale_or_mirror_is_refused_and_a_rigid_one_moves_it() {
 #[test]
 fn a_solid_refused_for_one_face_comes_in_as_an_open_surface_of_the_others() {
     let mut ir = cube();
-    let face = ir.model.faces.first().unwrap().clone();
+    let face = ir.geometry.faces.first().unwrap().clone();
     let surface = ir
-        .model
+        .geometry
         .surfaces
         .iter_mut()
         .find(|s| s.id == face.surface)
@@ -1762,9 +1855,9 @@ fn a_solid_refused_for_one_face_comes_in_as_an_open_surface_of_the_others() {
 fn a_solid_refused_for_several_faces_leaves_them_all_out_in_one_read() {
     let mut ir = cube();
     for k in 0..2 {
-        let face = ir.model.faces[k].clone();
+        let face = ir.geometry.faces[k].clone();
         let surface = ir
-            .model
+            .geometry
             .surfaces
             .iter_mut()
             .find(|s| s.id == face.surface)
@@ -1812,8 +1905,8 @@ fn a_solid_refused_for_several_faces_leaves_them_all_out_in_one_read() {
 #[test]
 fn a_face_named_by_its_model_id_is_left_out_of_an_open_surface() {
     let mut ir = cube();
-    let surface = ir.model.faces.first().unwrap().surface.clone();
-    ir.model.surfaces.retain(|s| s.id != surface);
+    let surface = ir.geometry.faces.first().unwrap().surface.clone();
+    ir.geometry.surfaces.retain(|s| s.id != surface);
     let bodies = read_bodies(&ir, None);
     assert!(bodies.failures.is_empty(), "{:?}", bodies.failures);
     let s = &bodies.read[0].solid;
@@ -1843,9 +1936,9 @@ fn a_region_is_built_at_the_largest_tolerance_its_faces_carry() {
         "the document's"
     );
     let mut ir = cube();
-    let mut wire = serde_json::to_value(&ir.model.faces[0]).unwrap();
+    let mut wire = serde_json::to_value(&ir.geometry.faces[0]).unwrap();
     wire["tolerance"] = serde_json::json!(0.05);
-    ir.model.faces[0] = serde_json::from_value(wire).unwrap();
+    ir.geometry.faces[0] = serde_json::from_value(wire).unwrap();
     let s = one(&ir);
     assert!(
         (s.brep.tolerance - 0.05).abs() < 1e-12,
@@ -1854,9 +1947,9 @@ fn a_region_is_built_at_the_largest_tolerance_its_faces_carry() {
     );
     assert!((volume(&s) - 1000.0).abs() < 1e-6, "{}", volume(&s));
     let mut ir = cube();
-    let mut wire = serde_json::to_value(&ir.model.edges[0]).unwrap();
+    let mut wire = serde_json::to_value(&ir.geometry.edges[0]).unwrap();
     wire["tolerance"] = serde_json::json!(0.05);
-    ir.model.edges[0] = serde_json::from_value(wire).unwrap();
+    ir.geometry.edges[0] = serde_json::from_value(wire).unwrap();
     assert!(
         (one(&ir).brep.tolerance - tolerance(&ir)).abs() < 1e-15,
         "an edge's own tolerance is not the region's"
@@ -2040,4 +2133,17 @@ fn a_placed_spindle_torus_is_its_meridian_circle_revolved_and_placed() {
             assert!(!reversed, "tube radius {r}");
         }
     }
+}
+
+/// A shell's faces and a body's regions are read in the order of their ids' numbers, which CADIR
+/// 11's arenas (in the order of their ids as text) do not keep: "face#2" before "face#10".
+#[test]
+fn ids_are_ordered_by_their_numbers() {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    assert_eq!(id_order("x:face#2", "x:face#10"), Less);
+    assert_eq!(id_order("x:face#10", "x:face#9"), Greater);
+    assert_eq!(id_order("x:face#3", "x:face#3"), Equal);
+    assert_eq!(id_order("x:loop#1.10", "x:loop#1.9"), Greater);
+    assert_eq!(id_order("x:face#02", "x:face#2"), Less);
+    assert_eq!(id_order("a#1", "b#0"), Less);
 }
