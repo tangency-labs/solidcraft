@@ -19,15 +19,15 @@ pub fn area_and_signed_volume6([a, b, c]: [Vec3; 3], origin: Vec3) -> (f64, f64)
 type Packed = [f32; 3];
 
 fn sub(a: Packed, b: Packed) -> Packed {
-    std::array::from_fn(|i| a[i] - b[i])
+    let [ax, ay, az] = a;
+    let [bx, by, bz] = b;
+    [ax - bx, ay - by, az - bz]
 }
 
 fn cross(a: Packed, b: Packed) -> Packed {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    let [ax, ay, az] = a;
+    let [bx, by, bz] = b;
+    [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx]
 }
 
 fn dot(a: Packed, b: Packed) -> f32 {
@@ -42,18 +42,18 @@ fn dot(a: Packed, b: Packed) -> f32 {
 #[must_use]
 pub fn stable_packed_winding(
     packed: [Packed; 3],
-    capture: [Vec3; 3],
+    [a64, b64, c64]: [Vec3; 3],
 ) -> Option<([usize; 3], Packed)> {
-    let cross64 = (capture[1] - capture[0]).cross(capture[2] - capture[0]);
+    let cross64 = (b64 - a64).cross(c64 - a64);
     let area_sq = cross64.dot(cross64);
     if !area_sq.is_finite() || area_sq <= 1e-20 {
         return None;
     }
     let mut best = None;
     let mut max_error_sq = area_sq / 64.0; // 12.5% relative vector error, not a feature-size claim.
-    for order @ [a, b, c] in [[1, 2, 0], [2, 0, 1]] {
-        let q = [packed[a], packed[b], packed[c]];
-        let normal = cross(sub(q[1], q[0]), sub(q[2], q[0]));
+    let [a, b, c] = packed;
+    for (order, [p0, p1, p2]) in [([1, 2, 0], [b, c, a]), ([2, 0, 1], [c, a, b])] {
+        let normal = cross(sub(p1, p0), sub(p2, p0));
         if dot(normal, normal) <= 1e-20 {
             continue;
         }
