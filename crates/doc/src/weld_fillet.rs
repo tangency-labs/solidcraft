@@ -180,6 +180,10 @@ pub enum FilletNotice {
     /// the joint's path, #24180 W19): the bead stops at each gap and restarts past it, `length` in
     /// all. Told for a whole weld, not one of spans or intermittent lengths, which say where it runs.
     StopsAtGap { joint: usize, stretches: usize, length: f64 },
+    /// A hole lies under a toe of joint `joint`'s bead, in part `part` (0 the weld's part, then its
+    /// others in order), without crossing the joint: the root and the throat are whole, so the bead
+    /// is built over it (#24180 W19 item 2).
+    HoleUnderToe { joint: usize, part: usize },
     /// The intermittent lengths ([`Row`]) reach past the end of joint `joint`, `length` long
     /// (T345): `built` of the `saved` lengths are built, the last one cut at the joint's end where
     /// it runs past.
@@ -346,6 +350,8 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
             from_start(weld, &[weld.part], spans, ends)?
         }
     };
+    let placed: Vec<Placed> = runs.iter().map(|&run| Placed::Run { part: 0, run }).collect();
+    hole_notices(&[weld.part], &placed, &joints, sagitta, &spans, &mut notices)?;
     let body = bead::weld(weld.part, &runs, sagitta, &spans, weld.ends)?;
     Ok(Fillet { body, notices, start })
 }
@@ -447,6 +453,29 @@ fn edge_pieces(part: &Body, edges: &[usize]) -> Result<Vec<JointRead>> {
             Ok(JointRead { ends: ends.map(<[f64; 3]>::from), length: edge_length(part, edge)? })
         })
         .collect()
+}
+
+/// [`FilletNotice::HoleUnderToe`] for each toe of the beads `placed` among `parts` (the joint each
+/// is of in `joints`) that lies over a hole of its face, over `spans` (#24180 W19 item 2), once
+/// per joint and part.
+fn hole_notices(
+    parts: &[&Body],
+    placed: &[Placed],
+    joints: &[usize],
+    sagitta: f64,
+    spans: &[[f64; 2]],
+    notices: &mut Vec<FilletNotice>,
+) -> Result<()> {
+    for hole in bead::holes_under(parts, placed, sagitta, spans)? {
+        let Some(&joint) = joints.get(hole.joint) else {
+            continue;
+        };
+        let notice = FilletNotice::HoleUnderToe { joint, part: hole.part };
+        if !notices.contains(&notice) {
+            notices.push(notice);
+        }
+    }
+    Ok(())
 }
 
 /// [`FilletNotice::StopsAtGap`] for each joint of `pieces` (a face pick's joint and its pieces) in
@@ -849,7 +878,9 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
     let told: Vec<FilletNotice> = cut_ends.into_iter().filter(|(ends, _)| reaches(*ends)).map(|(_, n)| n).collect();
     notices.splice(0..0, told);
     gap_notices(weld, &pieces, &mut notices)?;
+    let numbers: Vec<usize> = placed.iter().map(|&(_, joint, _)| joint).collect();
     let joints: Vec<Placed> = placed.into_iter().map(|(j, _, _)| j).collect();
+    hole_notices(&parts, &joints, &numbers, sagitta, &spans, &mut notices)?;
     let body = bead::weld_among(&parts, &joints, sagitta, &spans, weld.ends)?;
     Ok(Fillet { body, notices, start })
 }
@@ -1184,6 +1215,30 @@ mod tests {
             let got = fillet_weld(&two).unwrap();
             assert!(!got.notices.iter().any(|n| matches!(n, FilletNotice::StopsAtGap { .. })), "{name}: {:?}", got.notices);
         }
+    }
+
+    /// A hole under the bead's toe (#24180 W19 item 2): a web on a base with a hole through the base
+    /// under its leg (x from 40 to 44, y from 41 to 49), the web's side and the base's top picked,
+    /// legs 6. The hole doesn't cross the joint: the bead is built over it (the triangle along 100)
+    /// and says so, naming the part the hole is in: the base (part 1) on two parts, the one body
+    /// (part 0) when they are welded into one.
+    #[test]
+    fn a_fillet_weld_over_a_hole_under_its_toe_says_so() {
+        let web = box_solid(Vec3::new(45.0, 0.0, 10.0), Vec3::new(55.0, 100.0, 60.0)).unwrap();
+        let base = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 100.0, 10.0)).unwrap();
+        let hole = box_solid(Vec3::new(40.0, 41.0, -1.0), Vec3::new(44.0, 49.0, 11.0)).unwrap();
+        let base = solidcraft_kernel::boolean(&base, &hole, BoolOp::Cut).unwrap().unwrap();
+        let picks = vec![FilletPick::Faces([[45.0, 10.0, 30.0], [30.0, 10.0, 10.0]])];
+        let legs = FilletSize::Legs([6.0, 6.0]);
+        let mut two = weld(&web, picks.clone(), legs, FilletFace::Flat);
+        two.others = vec![&base];
+        let got = fillet_weld(&two).unwrap();
+        let v = got.body.volume_at(1e-9).unwrap();
+        assert!((v - 1800.0).abs() <= 1e-2, "{v}");
+        assert_eq!(got.notices, [FilletNotice::HoleUnderToe { joint: 1, part: 1 }]);
+        let one = solidcraft_kernel::boolean(&web, &base, BoolOp::Union).unwrap().unwrap();
+        let got = fillet_weld(&weld(&one, picks, legs, FilletFace::Flat)).unwrap();
+        assert_eq!(got.notices, [FilletNotice::HoleUnderToe { joint: 1, part: 0 }]);
     }
 
     /// A notch on one welded body (#24180 W19): a web on a base, welded into one body, with a notch
