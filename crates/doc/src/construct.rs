@@ -1447,7 +1447,12 @@ fn sketch_chain(st: &ModelState, sketch: u64, curve: &str) -> Result<Option<Vec<
 /// with drawn ones its 3D curves; `curve` itself always. Refused when there is no such sketch.
 fn sketch_chain_ids(st: &ModelState, sketch: u64, curve: &str) -> Result<Vec<String>> {
     let ss = st.sketch(sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
-    let construction = ss.sketch.curves.iter().any(|c| c.id == curve && c.construction);
+    let picked = ss.sketch.curves.iter().find(|c| c.id == curve);
+    // An infinite line or a centerline is no part of a chain, so a picked one is its own path.
+    if picked.is_some_and(|c| c.infinite || c.centerline) {
+        return Ok(vec![curve.to_string()]);
+    }
+    let construction = picked.is_some_and(|c| c.construction);
     let mut ids: Vec<String> =
         ss.sketch.curves.iter().filter(|c| !c.infinite && !c.centerline && c.construction == construction).map(|c| c.id.clone()).collect();
     if !construction {
@@ -1460,67 +1465,25 @@ fn sketch_chain_ids(st: &ModelState, sketch: u64, curve: &str) -> Result<Vec<Str
 }
 
 /// The order a chain of sketch curves is walked from curve `i` ([`chain_order`] for sketch
-/// curves): from the far end of the chain behind `i`, through `i` the way it runs, to the far
-/// end ahead, each curve with whether it runs against its own direction. Two curves continue each
-/// other where an end of one is an end of the other ([`point_tolerance`]) and they run on there
-/// within [`solidcraft_geom::TANGENT_CHAIN`], the angle Fillet's Tangent chain allows. A closed
-/// chain starts where `i` starts. `None` when no curve continues `i`; a chain that branches has no
-/// one way round and is refused.
+/// curves), as [`cad_geom::chain::tangent_chain_order`] walks it, within
+/// [`solidcraft_geom::TANGENT_CHAIN`] — the angle Fillet's Tangent chain allows — and
+/// [`point_tolerance`]. Two things differ from the kernel: an `i` the slice has not got is an
+/// error here, where the kernel answers `None`; and a chain that branches, meaning two curves
+/// continue the walk at one point, is refused with a message.
 fn sketch_chain_order(curves: &[CurveEnds], i: usize) -> Result<Option<Vec<(usize, bool)>>> {
-    let picked = curves.get(i).ok_or_else(|| bad("pick an edge or sketch curve as the path"))?;
-    let cos = solidcraft_geom::TANGENT_CHAIN.cos();
-    let branches = || {
+    // The kernel answers `Ok(None)` for an index it has not got; a bad pick is still an error here.
+    if curves.get(i).is_none() {
+        return Err(bad("pick an edge or sketch curve as the path"));
+    }
+    let ends: Vec<cad_geom::chain::CurveEnds> = curves
+        .iter()
+        .map(|c| cad_geom::chain::CurveEnds { start: (c.start.0.into(), c.start.1.into()), end: (c.end.0.into(), c.end.1.into()) })
+        .collect();
+    cad_geom::chain::tangent_chain_order(&ends, i, solidcraft_geom::TANGENT_CHAIN.cos(), |p| point_tolerance(p.into())).map_err(|_| {
         bad(
             "the tangent chain branches at a point, so it has no one way round: turn Tangent chain off or pick a curve of a chain that doesn't branch",
         )
-    };
-    let mut taken = vec![false; curves.len()];
-    let mut take = |k: usize| taken.get_mut(k).is_some_and(|t| !std::mem::replace(t, true));
-    take(i);
-    // Walk on from a point, travelling in a direction, through the curves not yet taken: each
-    // entered at the end that meets the point, running on the way the walk goes. Each step takes
-    // a curve, so a walk ends within the sketch.
-    let mut walk = |mut at: Vec3, mut dir: Vec3| -> Result<Vec<(usize, bool)>> {
-        let mut out = Vec::new();
-        loop {
-            let near = |p: Vec3| p.dist(at) <= point_tolerance(at);
-            let next: Vec<(usize, bool, (Vec3, Vec3))> = curves
-                .iter()
-                .enumerate()
-                .filter_map(|(k, c)| {
-                    if near(c.start.0) && c.start.1.dot(dir) >= cos {
-                        Some((k, false, c.end))
-                    } else if near(c.end.0) && (c.end.1 * -1.0).dot(dir) >= cos {
-                        Some((k, true, (c.start.0, c.start.1 * -1.0)))
-                    } else {
-                        None
-                    }
-                })
-                .filter(|&(k, ..)| k != i && !out.iter().any(|&(o, _)| o == k))
-                .collect();
-            match next.as_slice() {
-                [] => return Ok(out),
-                [(k, reversed, on)] if take(*k) => {
-                    out.push((*k, *reversed));
-                    (at, dir) = *on;
-                }
-                // Back to a curve the other walk took (a closed chain's end) or two ways on.
-                [_] => return Ok(out),
-                _ => return Err(branches()),
-            }
-        }
-    };
-    // A closed chain's walk ahead takes it all and comes back to where `i` starts, so the walk
-    // behind meets only taken curves there; a tail leaving there too is a second way on.
-    let ahead = walk(picked.end.0, picked.end.1)?;
-    let behind = walk(picked.start.0, picked.start.1 * -1.0)?;
-    if ahead.is_empty() && behind.is_empty() {
-        return Ok(None);
-    }
-    let mut order: Vec<(usize, bool)> = behind.into_iter().rev().map(|(k, r)| (k, !r)).collect();
-    order.push((i, false));
-    order.extend(ahead);
-    Ok(Some(order))
+    })
 }
 
 /// The ids of the curves of sketch `sketch` that a Plane or Point Along Path with Tangent chain

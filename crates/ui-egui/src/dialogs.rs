@@ -2596,7 +2596,7 @@ impl Dialog {
                 solidcraft_engine::doc::construct::along_path_sketch_chain(&state, source, id)
                     .into_iter()
                     .filter(|other| other != id)
-                    .map(|other| Sel::SketchCurve { id: other, sketch: *sketch })
+                    .map(|other| Sel::SketchCurve { id: other, sketch: Some(source) })
                     .collect()
             }
             _ => return None,
