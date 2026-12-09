@@ -4751,6 +4751,129 @@ fn solved_interference_certifies_a_part_apart_where_their_boxes_still_overlap() 
     );
 }
 
+/// A spare cable's fold has two mirror shapes at a symmetric pose. The check follows the
+/// branch the motion arrived on — the side its own earlier poses already lay on — while a Cable
+/// body solved afresh at that pose picks its own, and here stands where neither block is: the
+/// overlap the followed cable runs through is one the fresh solve never sees. That is the
+/// check's reason to take its shape from the seeded chain: its verdicts read the same cable
+/// `shape` reports, not a new guess at each pose.
+#[test]
+fn solved_interference_follows_the_branch_the_motion_arrived_on() {
+    let mut s = arm();
+    run(
+        &mut s,
+        "route.create",
+        json!({
+            "name": "Hairpin",
+            "anchors": [
+                {"occurrence": "A:1", "point": [0, 10, 12], "direction": [0, 1, 0]},
+                {"occurrence": "B:1", "point": [0, 30, 12], "direction": [0, -1, 0]}
+            ],
+            "lengths": [60],
+            "od": 4
+        }),
+    );
+    // Blocks either side of the fold. At 0° both anchors sit on the y axis with directions +Y
+    // and −Y, so the fold's two mirror branches bulge one side of it or the other, past a block
+    // each; at −15° the arm has swung the second anchor round and the fold lies plain across
+    // both blocks' side of the axis.
+    for (name, x) in [("Side block", 10.0), ("Mirror block", -10.0)] {
+        run(&mut s, "component.create", json!({"name": name, "activate": true, "grounded": true}));
+        run(&mut s, "solid.box", json!({"center": [x, 40, 12], "length": 6, "width": 6, "height": 6, "body_name": name}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+    }
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hairpin", "od": 4, "solved_against": ["Side block:1", "Mirror block:1"], "joint": "Turn", "from": -15, "to": 0, "samples": 6}),
+    );
+    let samples = checked["solved_interference"]["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 6, "{checked}");
+    let verdict = |sample: &Value, part: &str| sample["parts"].as_array().unwrap().iter().find(|p| p["part"] == part).unwrap().clone();
+    // From −9° to 0° the followed fold lies on the mirror side only. That is its own history:
+    // the poses between never cross back, and a fold on the side block's side at 0° would have
+    // to pass through them.
+    for sample in &samples[2..] {
+        assert_eq!(verdict(sample, "Mirror block:1")["result"], "overlap", "{checked}");
+        assert_eq!(verdict(sample, "Side block:1")["result"], "no_overlap", "{checked}");
+    }
+    // The same design, the same motion, through the Cable body's own path: every pose is solved
+    // afresh, without the pose before. At the symmetric pose its fold stands where neither
+    // block is — the overlap above is one it does not see, though it saw the same fold as the
+    // check while the arm held the pose asymmetric.
+    run(&mut s, "route.body", json!({"route": "Hairpin", "body_name": "Cable"}));
+    run(&mut s, "motion.study", json!({"name": "Swing", "steps": 5, "keys": [{"joint": "Turn", "points": [[0, -15], [5, 0]]}]}));
+    let found = run(&mut s, "motion.interference", json!({"study": "Swing", "occurrences": ["root"], "against": ["Side block:1", "Mirror block:1"]}));
+    let collisions = found["collisions"].as_array().unwrap();
+    assert!(collisions.iter().any(|c| c["a"] == "Mirror block:1" && c["first_step"] == 0.0), "{found}");
+    for c in collisions {
+        assert!(c["last_step"].as_f64().unwrap() < 5.0, "the fresh solve misses both blocks at the symmetric pose: {found}");
+    }
+}
+
+/// A part that moves with the motion is placed where each pose leaves it. The rider block on
+/// the arm sits on the cable's arc at rest and is swung out of it as the arm turns: the
+/// verdicts follow it pose by pose, where a placement read once at the first pose would keep
+/// reporting the block the cable ran through at rest.
+#[test]
+fn solved_interference_places_a_moving_part_where_each_pose_leaves_it() {
+    let mut s = r20_hinge(0.0);
+    // The rider at the arc's midpoint, on the arm: at rest it is the reserved block of the
+    // headline test, and the cable's axis runs through its centre.
+    run(&mut s, "component.activate", json!({"component": "B"}));
+    let mid = 200.0f64.sqrt();
+    run(&mut s, "solid.box", json!({"center": [mid - 10.0, 30.0 - mid, 12.0], "length": 1, "width": 1, "height": 1, "body_name": "Rider block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hinge cable", "od": 2, "solved_against": ["B:1"], "joint": "Turn", "from": 0, "to": -10, "samples": 11}),
+    );
+    let samples = checked["solved_interference"]["samples"].as_array().unwrap();
+    let verdict = |sample: &Value, body: &str| sample["parts"].as_array().unwrap().iter().find(|p| p["body"] == body).unwrap().clone();
+    // At rest the rider shares its whole volume with the cable, as the grounded block does.
+    assert_eq!(verdict(&samples[0], "Rider block")["result"], "overlap", "{checked}");
+    assert!(verdict(&samples[0], "Rider block")["volume_mm3"].as_f64().is_some_and(|v| v > 0.99), "{checked}");
+    // The arm's own parts stand apart from the cable at every pose.
+    for sample in samples {
+        assert_eq!(verdict(sample, "Arm")["result"], "no_overlap", "{checked}");
+        assert_eq!(verdict(sample, "Bearing")["result"], "no_overlap", "{checked}");
+    }
+    // At −10° the arm has carried the rider out of the cable's arc: clear, where the rider's
+    // placement read once at rest would still sit on the arc and report the rest pose's
+    // overlap.
+    assert_eq!(verdict(&samples[10], "Rider block")["result"], "no_overlap", "{checked}");
+}
+
+/// The check runs on anchors given in the call, with their `lengths`, as it does on a saved
+/// route: the same R20 cable, ad hoc, runs through the same block.
+#[test]
+fn solved_interference_runs_on_anchors_given_in_the_call() {
+    let mut s = r20_hinge(0.0);
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [
+                {"occurrence": "A:1", "point": [-10, 10, 12], "direction": [1, 0, 0]},
+                {"occurrence": "B:1", "point": [10, 30, 12], "direction": [0, 1, 0]}
+            ],
+            "lengths": [31.41592653589793],
+            "od": 2,
+            "solved_against": ["Reserved block:1"],
+            "joint": "Turn",
+            "from": 0,
+            "to": -10,
+            "samples": 11
+        }),
+    );
+    let si = &checked["solved_interference"];
+    assert_eq!(si["decided"].as_u64(), Some(11), "{checked}");
+    let samples = si["samples"].as_array().unwrap();
+    assert!(samples.iter().all(|s| s["parts"][0]["result"] == "overlap" && s["unbuilt"].is_null()), "{checked}");
+    assert!(samples[0]["parts"][0]["volume_mm3"].as_f64().is_some_and(|v| v > 0.99), "{checked}");
+}
+
 /// A motion the mechanism stops short of is checked where it actually stopped: the stopped
 /// pose reports the joint's held value, not the one it asked for, and the poses past the stop
 /// are absent, never guessed.
