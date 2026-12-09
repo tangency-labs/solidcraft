@@ -53,6 +53,8 @@ pub(crate) fn panel_shown(app: &SolveApp, tab: &str, panel: &str) -> bool {
     match (tab, panel) {
         ("MODEL", "ACTIVE COMPONENT") => app.session.active_component != 0,
         ("MODEL", "FINISH EDITING") => app.edit_in_place.active.is_some(),
+        // Finish and Cancel only while Annotate mode is open: with no tool run there is nothing to end (#28812).
+        ("ANNOTATE", "FINISH ANNOTATE") => app.session.annotating(),
         _ => true,
     }
 }
