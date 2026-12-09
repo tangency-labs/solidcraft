@@ -176,7 +176,7 @@ pub(crate) fn label_of(id: &str) -> Option<String> {
 pub(crate) fn item(app: &SolveApp, id: &str) -> Option<Item> {
     match id {
         "repeat" => Some(match &app.last_command {
-            Some((_, label)) => act("ui.repeat", &format!("Repeat {label}"), "redo"),
+            Some((_, label)) => act("ui.repeat", &format!("Repeat {label}"), "redo").on(app.repeat_refusal().is_none()),
             None => act("ui.repeat", "Repeat", "redo").on(false),
         }),
         "delete" => Some(act("ui.delete", "Delete", "delete").key("Del").on(app.session.has_selection())),
@@ -486,6 +486,10 @@ fn track(app: &mut SolveApp, ctx: &egui::Context) {
     if pressed {
         app.gesture.used = false;
         app.gesture.press = (app.gesture.wheel.is_none() && app.viewport.mouse.is_some()).then_some(pos);
+    }
+    // A press on a free part turns the part (`occurrence_rotate`): no ring for it.
+    if crate::occurrence_rotate::holds(app) {
+        app.gesture.press = None;
     }
     // Held and moved far enough: the ring opens where the button went down, whatever the pointer
     // carries (a tool or a dialog in progress included).
@@ -965,6 +969,7 @@ mod tests {
 
     #[test]
     fn a_studio_uses_its_defaults_until_the_person_changes_them() {
+        solidcraft_engine_app::install();
         let mut config = Config::default();
         assert!(!config.enabled, "gestures start off");
         assert_eq!(config.tools(Studio::Part), PART.iter().map(|s| s.to_string()).collect::<Vec<_>>());
@@ -980,6 +985,7 @@ mod tests {
 
     #[test]
     fn a_hand_edited_list_is_cleaned_before_it_is_used() {
+        solidcraft_engine_app::install();
         let mut config = Config::default();
         let many: Vec<String> = (0..40).map(|_| "undo".to_string()).chain(catalog().into_iter().map(|(id, _)| id)).collect();
         config.set_tools(Studio::Mesh, many);
@@ -1104,6 +1110,7 @@ mod tests {
 
     #[test]
     fn the_editor_changes_how_many_tools_and_where_they_sit() {
+        solidcraft_engine_app::install();
         let mut list: Vec<String> = ["solid.extrude", "undo", "solid.hole"].iter().map(|s| s.to_string()).collect();
         assert!(apply(&mut list, Op::Down(0)));
         assert_eq!(list, ["undo", "solid.extrude", "solid.hole"]);
@@ -1130,6 +1137,7 @@ mod tests {
 
     #[test]
     fn the_catalog_offers_real_tools_once_each() {
+        solidcraft_engine_app::install();
         let catalog = catalog();
         assert!(catalog.len() > 50);
         let mut ids: Vec<&str> = catalog.iter().map(|(i, _)| i.as_str()).collect();
@@ -1141,7 +1149,7 @@ mod tests {
         for studio in Studio::ALL {
             for id in studio.defaults() {
                 // Shipped rings also contain planned actions and Render editors without toolbar destinations.
-                let offered = solidcraft_engine::find_command(id).is_none_or(|spec| spec.planned.is_none() && !spec.tab.is_empty());
+                let offered = solidcraft_engine_app::find_command(id).is_none_or(|spec| spec.planned.is_none() && !spec.tab.is_empty());
                 assert_eq!(catalog.iter().any(|(i, _)| i == id), offered, "{studio:?}: `{id}` must follow the catalog's toolbar-tool policy");
             }
         }
@@ -1306,6 +1314,7 @@ mod tests {
 
     #[test]
     fn the_standard_views_and_look_at_can_go_on_a_ring() {
+        solidcraft_engine_app::install();
         use solidcraft_engine::geom::Vec3Geom as _;
         let offered = catalog();
         for id in ["view.front", "view.back", "view.left", "view.right", "view.top", "view.bottom", "view.isometric", "ui.lookAt"] {

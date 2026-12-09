@@ -20,6 +20,7 @@ use solidcraft_engine::cmd::DrawingOutline;
 use solidcraft_engine::sketch::{LinearAxis, in_sector, linear_axis};
 use solidcraft_engine::{
     doc::{drawing::dimension::EdgePick, ids},
+    drawing_dimension_paper::Turn,
     drawing_scene,
     geom::{Seg2Geom, Vec2Geom},
 };
@@ -80,10 +81,10 @@ impl Clicks {
 }
 
 impl Draft {
-    /// Whether the picks are one straight edge that runs across or up the sheet, the only thing an
+    /// Whether the picks are one straight edge along the view's width or height, the only thing an
     /// overall size is asked of: a slanted edge is not offered it, since it would measure the edge.
     fn offers_overall(&self) -> bool {
-        matches!(self.picks.as_slice(), [one] if matches!(one.shape, Shape::Straight([a, b]) if overall_direction(a, b).is_some()))
+        matches!(self.picks.as_slice(), [one] if matches!(one.on_view(), Shape::Straight([a, b]) if overall_direction(a, b).is_some()))
     }
 
     /// Whether the picks are one outline of part of a cylinder (a fillet's quarter round), which
@@ -132,6 +133,8 @@ pub(crate) struct Picked {
     /// Its stroke on paper, as the view drew it when it was picked: the draft ends with the
     /// revision, so it never outlives a moved view.
     stroke: Vec<Seg2>,
+    /// How far its view is turned on the sheet, which `shape` and `stroke` are drawn with.
+    turn: Turn,
     /// For an outline, the cylinder its face lies on as the view shows it and which of its
     /// silhouettes the stroke is, read once at the click ([`with_outline`]); none for an edge, a
     /// hover, or a face on no cylinder.
@@ -294,6 +297,17 @@ impl Picked {
         app.session.doc.edge_is_round(&app.session.model, &pick, &self.path)
     }
 
+    /// Its shape on the view's own axes, before the view's turn on the sheet: what
+    /// `drawing.dimension.add` reads a dimension's direction on (#27445). [`Picked::shape`] is for
+    /// painting on the sheet.
+    fn on_view(&self) -> Shape {
+        match self.shape {
+            Shape::Straight(ends) => Shape::Straight(ends.map(|p| self.turn.back(p))),
+            Shape::Round(centre) => Shape::Round(self.turn.back(centre)),
+            Shape::Other => Shape::Other,
+        }
+    }
+
     fn is_outline(&self) -> bool {
         matches!(self.of, Of::Outline(_))
     }
@@ -332,17 +346,22 @@ impl Picked {
 /// the angle between them or, parallel, the distance across them, a line and a circle from the line
 /// to the centre, two circles between their centres. A curve round only on paper has no centre
 /// ([`Picked::has_centre`]), so it measures only alone. Outlines are measured by [`outline_kind`].
+///
+/// `at` is on the sheet, as the picks are drawn. Which way it measures is worked out on the view's own
+/// axes ([`Picked::on_view`]), as the command reads it, so horizontal and vertical turn with the view.
 pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Value> {
     if picks.iter().any(Picked::is_outline) {
         return outline_kind(picks);
     }
+    // The picks are all of one view, so of one turn.
+    let at = picks.first()?.turn.back(at);
     Some(match picks {
-        [one] => match one.shape {
+        [one] => match one.on_view() {
             Shape::Straight([a, b]) => json!({"length": {"edge": one.edge(), "direction": axis_name(linear_axis(a, b, at))}}),
             Shape::Round(_) => json!({"radial": {"edge": one.edge()}}),
             Shape::Other => return None,
         },
-        [first, second] => match (first.shape, second.shape) {
+        [first, second] => match (first.on_view(), second.on_view()) {
             (Shape::Straight(a), Shape::Straight(b)) => match smaller_angle(a, b) {
                 Some((vertex, d0, sweep)) => {
                     let t = at - vertex;
@@ -458,7 +477,10 @@ fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool) -> R
         Source::Edge { edge, .. } => Of::Edge(edge),
         Source::Silhouette { face } => Of::Outline(face),
     };
-    Ok(Some((hit.view, Picked { body: hit.body.body, of, path: hit.body.path, shape: shape_of(&hit.path), stroke: hit.path, outline: None })))
+    Ok(Some((
+        hit.view,
+        Picked { body: hit.body.body, of, path: hit.body.path, shape: shape_of(&hit.path), stroke: hit.path, turn: hit.turn, outline: None },
+    )))
 }
 
 /// `picked` with its outline read ([`Picked::outline`]): for an outline, the cylinder its face
@@ -473,10 +495,10 @@ fn with_outline(app: &SolveApp, view: u64, picked: Picked) -> Picked {
 
 /// The overall size of the body of a lone straight edge, when the draft asks for it: along the edge,
 /// as the view shows it, so the end edge of a plate with rounded corners gives the plate's width. An
-/// edge that is neither across nor up the sheet (slanted) has none.
+/// edge along neither the view's width nor its height (slanted) has none.
 fn overall_kind(draft: &Draft) -> Option<Value> {
     let [one] = draft.picks.as_slice() else { return None };
-    let Shape::Straight([a, b]) = one.shape else { return None };
+    let Shape::Straight([a, b]) = one.on_view() else { return None };
     if !draft.overall {
         return None;
     }
@@ -484,8 +506,8 @@ fn overall_kind(draft: &Draft) -> Option<Value> {
     Some(json!({"overall": {"body": one.body, "path": one.path, "direction": direction}}))
 }
 
-/// Which way an overall size along the straight edge from `a` to `b` on paper reads: `horizontal` for an
-/// edge across the sheet, `vertical` for one up it, none for a slanted one. The same tolerance as a
+/// Which way an overall size along the straight edge from `a` to `b`, on the view's own axes, reads:
+/// `horizontal` along its width, `vertical` along its height, none for a slanted one. The same tolerance as a
 /// picked edge's straightness ([`PARALLEL`]).
 pub(crate) fn overall_direction(a: Vec2, b: Vec2) -> Option<&'static str> {
     let run = b - a;
@@ -703,7 +725,7 @@ mod tests {
 
     /// A box with a 6 mm hole through it inside component Block, and a front view of it.
     fn block_in_a_component() -> (SolveApp, Value, u64) {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         let block = s.execute("component.create", &json!({"name": "Block"})).unwrap()["occurrence"].as_u64().unwrap();
         s.execute("solid.box", &json!({"length": 20, "width": 30, "height": 10, "body_name": "Block", "operation": "new"})).unwrap();
         s.execute("solid.hole", &json!({"position": [10, 15, 10], "direction": [0, 0, -1], "diameter": 6})).unwrap();
@@ -729,7 +751,15 @@ mod tests {
     fn an_edge_of_a_part_in_a_component_can_be_dimensioned() {
         let (mut app, view, block) = block_in_a_component();
         let index = edge_of(&app, |p| p.y.abs() < 1e-9 && p.z.abs() < 1e-9);
-        let picked = Picked { body: "Block".into(), of: Of::Edge(index), path: vec![block], shape: Shape::Other, stroke: Vec::new(), outline: None };
+        let picked = Picked {
+            body: "Block".into(),
+            of: Of::Edge(index),
+            path: vec![block],
+            shape: Shape::Other,
+            stroke: Vec::new(),
+            turn: Turn::default(),
+            outline: None,
+        };
         add(&mut app, &view, json!({"length": {"edge": picked.edge()}})).unwrap();
     }
 
@@ -741,7 +771,15 @@ mod tests {
         let bottom = edge_of(&app, |p| p.y.abs() < 1e-9 && p.z.abs() < 1e-9);
         let top = edge_of(&app, |p| p.y.abs() < 1e-9 && (p.z - 10.0).abs() < 1e-9);
         let rim = edge_of(&app, |p| (p.z - 10.0).abs() < 1e-9 && ((p.x - 10.0).hypot(p.y - 15.0) - 3.0).abs() < 1e-6);
-        let pick = |index, shape| Picked { body: "Block".into(), of: Of::Edge(index), path: vec![block], shape, stroke: Vec::new(), outline: None };
+        let pick = |index, shape| Picked {
+            body: "Block".into(),
+            of: Of::Edge(index),
+            path: vec![block],
+            shape,
+            stroke: Vec::new(),
+            turn: Turn::default(),
+            outline: None,
+        };
         let line = |z: f64| Shape::Straight([Vec2::new(0.0, z), Vec2::new(20.0, z)]);
         for picks in [[pick(bottom, line(0.0)), pick(top, line(10.0))], [pick(rim, Shape::Round(Vec2::new(10.0, 10.0))), pick(bottom, line(0.0))]] {
             let kind = kind_for(&app, &picks, Vec2::new(30.0, 5.0)).unwrap();
@@ -753,7 +791,7 @@ mod tests {
     /// edges instead of a bare point, avoiding "is a corner of more than one body" (#25108).
     #[test]
     fn touching_bodies_at_a_shared_corner_can_be_dimensioned() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 20, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Lower", "operation": "new"}))
             .unwrap();
         s.execute("solid.hole", &json!({"position": [10, 0, 5], "direction": [0, 1, 0], "diameter": 4, "targets": ["Lower"]})).unwrap();
@@ -780,6 +818,7 @@ mod tests {
             path: Vec::new(),
             shape,
             stroke: Vec::new(),
+            turn: Turn::default(),
             outline: None,
         };
         let line = |z: f64| Shape::Straight([Vec2::new(0.0, z), Vec2::new(20.0, z)]);
@@ -805,7 +844,7 @@ mod tests {
     /// Touching component occurrences sharing a world corner can also be dimensioned across (#25108).
     #[test]
     fn touching_component_occurrences_at_a_shared_corner_can_be_dimensioned() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         let occ1 = s.execute("component.create", &json!({"name": "Board"})).unwrap()["occurrence"].as_u64().unwrap();
         s.execute("solid.box", &json!({"length": 20, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Board", "operation": "new"}))
             .unwrap();
@@ -823,8 +862,24 @@ mod tests {
         let top = mesh.edges.iter().position(|l| l.iter().all(|p| p.y.abs() < 1e-9 && (p.z - 10.0).abs() < 1e-9)).unwrap();
         let line = |z: f64| Shape::Straight([Vec2::new(0.0, z), Vec2::new(20.0, z)]);
         let picks = [
-            Picked { body: "Board".into(), of: Of::Edge(seam), path: vec![occ2], shape: line(10.0), stroke: Vec::new(), outline: None },
-            Picked { body: "Board".into(), of: Of::Edge(top), path: vec![occ2], shape: line(20.0), stroke: Vec::new(), outline: None },
+            Picked {
+                body: "Board".into(),
+                of: Of::Edge(seam),
+                path: vec![occ2],
+                shape: line(10.0),
+                stroke: Vec::new(),
+                turn: Turn::default(),
+                outline: None,
+            },
+            Picked {
+                body: "Board".into(),
+                of: Of::Edge(top),
+                path: vec![occ2],
+                shape: line(20.0),
+                stroke: Vec::new(),
+                turn: Turn::default(),
+                outline: None,
+            },
         ];
         let _ = occ1;
         let kind = kind_for(&app, &picks, Vec2::new(30.0, 15.0)).unwrap();
@@ -838,7 +893,7 @@ mod tests {
     /// perpendicular edge (90° angle), and a face-on hole's centre (15 mm) (#25581).
     #[test]
     fn round_edge_seen_edge_on_can_be_dimensioned_against_another_edge() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 80, "width": 50, "height": 6, "body_name": "Plate"})).unwrap();
         s.execute("solid.cylinder", &json!({"radius": 12, "height": 12, "base": [40, 25, 6], "operation": "join", "targets": ["Plate"]})).unwrap();
         s.execute(
@@ -857,8 +912,15 @@ mod tests {
             let mesh = state.body("Plate").unwrap().mesh();
             mesh.edges.iter().position(|line| !line.is_empty() && line.iter().all(|p| on(*p))).unwrap()
         };
-        let picked =
-            |index: usize, shape| Picked { body: "Plate".into(), of: Of::Edge(index), path: Vec::new(), shape, stroke: Vec::new(), outline: None };
+        let picked = |index: usize, shape| Picked {
+            body: "Plate".into(),
+            of: Of::Edge(index),
+            path: Vec::new(),
+            shape,
+            stroke: Vec::new(),
+            turn: Turn::default(),
+            outline: None,
+        };
 
         let plate_bottom = edge_on(&app, &|p| p.y.abs() < 1e-6 && p.z.abs() < 1e-6);
         let plate_left = edge_on(&app, &|p| p.x.abs() < 1e-6 && p.y.abs() < 1e-6);
@@ -895,13 +957,83 @@ mod tests {
         assert!((value - 18.0).abs() < 1e-6, "got {value}, expected 18.0: {added}");
     }
 
+    /// On a view turned on its sheet, the same picks with the pointer at the same place over the part
+    /// make the dimension they make on the unturned view (#27445): horizontal and vertical are the
+    /// view's, and turn with it. An 80 × 40 plate seen face on, its top right corner cut off by 15,
+    /// with two holes, at (20, 10) and (50, 30).
+    #[test]
+    fn a_turned_views_picks_make_the_dimension_they_make_unturned() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 80, "width": 10, "height": 40, "body_name": "Plate"})).unwrap();
+        for (x, z) in [(20, 10), (50, 30)] {
+            let hole = json!({"radius": 3, "height": 12, "base": [x, -1, z], "axis": "Y", "operation": "cut", "targets": ["Plate"]});
+            s.execute("solid.cylinder", &hole).unwrap();
+        }
+        s.execute("solid.chamfer", &json!({"body": "Plate", "edges": [[80, 5, 40]], "distance": 15})).unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        let at = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]});
+        let view = s.execute("drawing.view.base", &at).unwrap()["view"].clone();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        let sheet = app.session.doc.drawings[0].sheets[0].id;
+
+        let (bottom, top, left, slant) = ((35.0, 0.0), (35.0, 40.0), (0.0, 20.0), (72.0, 33.0));
+        let (low_hole, high_hole) = ((17.0, 10.0), (47.0, 30.0));
+        let across_holes = f64::hypot(30.0, 20.0);
+        let across_corner = f64::hypot(15.0, 15.0);
+        // The picks, whether the overall size is asked for, the pointer, the direction sent and the value.
+        type Case<'a> = (&'a [(f64, f64)], bool, (f64, f64), Option<&'a str>, f64);
+        let cases: [Case; 14] = [
+            (&[bottom, top], false, (-20.0, 20.0), Some("vertical"), 40.0),
+            (&[bottom, high_hole], false, (-20.0, 15.0), Some("vertical"), 30.0),
+            (&[left, high_hole], false, (25.0, -20.0), Some("horizontal"), 50.0),
+            (&[slant, low_hole], false, (60.0, 10.0), None, 75.0 / f64::sqrt(2.0)),
+            (&[low_hole, high_hole], false, (30.0, 28.0), Some("aligned"), across_holes),
+            (&[low_hole, high_hole], false, (52.0, 60.0), Some("horizontal"), 30.0),
+            (&[low_hole, high_hole], false, (100.0, 32.0), Some("vertical"), 20.0),
+            (&[slant], false, (85.0, 45.0), Some("aligned"), across_corner),
+            (&[slant], false, (64.0, 70.0), Some("horizontal"), 15.0),
+            (&[slant], false, (110.0, 24.0), Some("vertical"), 15.0),
+            (&[bottom, left], false, (20.0, 25.0), None, 90.0),
+            (&[low_hole], false, (10.0, 25.0), None, 6.0),
+            (&[bottom], true, (40.0, -20.0), Some("horizontal"), 80.0),
+            (&[left], true, (-20.0, 20.0), Some("vertical"), 40.0),
+        ];
+        for turn in [0.0, 30.0, 90.0, 180.0, 270.0] {
+            app.session.execute("drawing.view.edit", &json!({"view": view, "set": {"rotation": turn}})).unwrap();
+            for (over, overall, pointer, direction, want) in cases {
+                // Where the view draws the part's point (x, z) of its front face on the sheet.
+                let d = &app.session.doc.drawings[0];
+                let (id, centre) = (d.views[0].id, d.view_centre(d.views[0].id).unwrap());
+                let on = solidcraft_engine::drawing_view::on_sheet(&app.session, d, id, "test").unwrap();
+                let frame = solidcraft_engine::drawing_view::view_frame(&d.resolve_view(id).unwrap(), &on.extents.model, centre, "test").unwrap();
+                let paper = |(x, z): (f64, f64)| frame.to_paper(Vec3::new(x, 0.0, z));
+                let what = format!("turned {turn}: {over:?}, the pointer at {pointer:?}");
+                let picks: Vec<Picked> = over
+                    .iter()
+                    .map(|p| pick(&mut app, sheet, paper(*p), 1.0, true).unwrap().unwrap_or_else(|| panic!("{what}: nothing at {p:?}")).1)
+                    .collect();
+                let mut draft = Draft { sheet, revision: app.session.revision, view: id, picks, overall: false, preview: None };
+                draft.set_overall(overall);
+                assert_eq!(draft.overall, overall, "{what}: the overall size is offered");
+                let params = params_for(&app, &draft, paper(pointer)).unwrap_or_else(|| panic!("{what}: no dimension"));
+                if let Some(direction) = direction {
+                    let kind = params["kind"].as_object().and_then(|kind| kind.values().next()).unwrap();
+                    assert_eq!(kind["direction"], direction, "{what}: {params}");
+                }
+                let added = app.session.execute(COMMAND, &params).unwrap_or_else(|e| panic!("{what}: {params}: {e}"));
+                let value = added["value"].as_f64().unwrap_or_else(|| panic!("{what}: no value in {added}"));
+                assert!((value - want).abs() < 1e-6, "{what}: got {value}, expected {want}: {params}");
+            }
+        }
+    }
+
     /// The Sample Plate's front view draws its two end lines as the outlines of its rounded corners
     /// (fillets, each a quarter of a cylinder). One alone has no Ø and waits for a second line; the
     /// two give the plate's 80 mm width between them (#27328). A corner's outline with the boss's,
     /// a whole cylinder, gives the distance to the boss's near side; the boss's outline alone, its Ø.
     #[test]
     fn outlines_of_rounded_corners_are_dimensioned_between() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.run_script(&solidcraft_engine::sample::script()).unwrap();
         s.execute("drawing.create", &json!({})).unwrap();
         let view = s.execute("drawing.view.base", &json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]})).unwrap()
@@ -940,7 +1072,7 @@ mod tests {
     /// shows the lines turned, while the engine measures on the view as it is before its turn.
     #[test]
     fn outlines_in_a_turned_view_read_the_same_distance() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.run_script(&solidcraft_engine::sample::script()).unwrap();
         s.execute("drawing.create", &json!({})).unwrap();
         let view = s.execute("drawing.view.base", &json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]})).unwrap()

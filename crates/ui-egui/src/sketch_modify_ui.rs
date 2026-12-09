@@ -1032,11 +1032,20 @@ pub fn rows(host: &mut impl ToolBody, k: &mut Mod, doc: &Document, two_parallel_
         Mod::PatternCirc { count, angle, alignment: a, reversed } => {
             let mut centered = *a == PatternAlignment::Center;
             let previous_center = centered;
+            // The command takes more than 0 and at most 360 degrees either way: no arrow leaves that
+            // range, and a typed value outside it can still be stepped back.
+            let accepted = |text: &str| {
+                doc.eval(text.trim(), ValueKind::Angle).is_ok_and(|v| {
+                    let degrees = v.to_degrees().abs();
+                    degrees > 1e-9 && degrees <= 360.0 + 1e-9
+                })
+            };
+            let step = |text: &str, delta| crate::dialogs::angle_step(text, delta, 10.0, None).filter(|next| accepted(next) || !accepted(text));
             let entered = render(
                 host,
                 [
                     quantity("quantity", "Quantity", count, 2, MAX_COPIES as i64, &evaluate),
-                    Field::expr("total_angle", "Total angle", angle, ""),
+                    Field::step("total_angle", "Total angle", angle, "", "10 deg", &step),
                     alignment("Alignment", &mut centered, reversed),
                     pattern_hint(),
                 ],
@@ -1414,6 +1423,61 @@ fn corner_ref(app: &SolveApp, point: &str, flip: bool) -> Result<Value, String> 
     Ok(json!({"a": id(b)?, "b": id(a)?}))
 }
 
+/// A corner that picked curves make, as the corner commands take it.
+#[derive(Debug, PartialEq)]
+enum PickedCorner {
+    /// The corner's point, when it names this corner alone: the same as picking the point.
+    Point(String),
+    /// The two curves in curve order, where other curves of the sketch end at the point too
+    /// and the point names no single corner (#1824).
+    Lines(String, String),
+}
+
+/// The corners three or more picked curves make (#27497): one at each point where two of them
+/// end, as if that point had been picked. A picked curve that ends at no other picked curve's
+/// end makes no corner and is left as it is; a pick that makes no corner at all is refused.
+/// Where more than two picked curves end at one point, construction curves (a centre
+/// rectangle's diagonals) are set aside, as `corner_curves` does for a picked point; if more
+/// than two are still left the point names no single corner and the pick is refused rather
+/// than guessed. Corners come in point order.
+fn picked_corners(app: &SolveApp, lines: &[String], curves_ok: bool) -> Result<Vec<PickedCorner>, String> {
+    let gone = || "the picked lines are no longer in the sketch".to_string();
+    let sketch = app.session.active_sketch.ok_or("open a sketch first")?;
+    let state = crate::open_meshing::session_world(&app.session);
+    let sk = &state.sketch(sketch).ok_or_else(gone)?.sketch;
+    let mut ending: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    for id in lines {
+        let Some(ci) = sk.curve_index(id) else { continue };
+        let Some((a, b)) = sk.curves.get(ci).and_then(|c| c.kind.ends()) else { continue };
+        ending.entry(a).or_default().push(ci);
+        if b != a {
+            ending.entry(b).or_default().push(ci);
+        }
+    }
+    let mut corners = Vec::new();
+    for (point, mut curves) in ending {
+        curves.sort_unstable();
+        curves.dedup();
+        if curves.len() > 2 {
+            curves.retain(|c| sk.curves.get(*c).is_some_and(|c| !c.construction));
+        }
+        let (a, b) = match curves[..] {
+            [a, b] => (a, b),
+            [] | [_] => continue,
+            _ => return Err(format!("select only the two lines of each corner: {} picked lines end at one point", curves.len())),
+        };
+        let id = |c: usize| sk.curves.get(c).map(|x| x.id.clone()).ok_or_else(gone);
+        corners.push(match crate::sketch_tools::corner_curves(sk, point, curves_ok) {
+            Some(pair) if pair == (a, b) => PickedCorner::Point(sk.points.get(point).map(|p| p.id.clone()).ok_or_else(gone)?),
+            _ => PickedCorner::Lines(id(a)?, id(b)?),
+        });
+    }
+    if corners.is_empty() {
+        return Err("select lines that meet at their ends: the picked lines make no corner".into());
+    }
+    Ok(corners)
+}
+
 /// A typed total angle as the command wants it, in degrees. A bare number means degrees, as a
 /// typed angle does everywhere else. `sketch.pattern.circular` takes the full turn as 360 and
 /// refuses anything outside that range.
@@ -1757,7 +1821,18 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                 // `end` only matters for two parallel lines, which a half circle joins at the
                 // start of the first line, or at its end with "Other end" (#16238).
                 (true, [a, b]) => ("sketch.fillet", json!({"a": a, "b": b, "radius": radius, "end": if *flip { "end" } else { "start" }})),
-                _ => return Err("select corner points, or the two lines of one corner".into()),
+                // More lines round every corner where two of them end (#27497).
+                (true, [_, _, _, ..]) => {
+                    let points: Vec<Value> = picked_corners(app, &lines, true)?
+                        .into_iter()
+                        .map(|corner| match corner {
+                            PickedCorner::Point(point) => json!(point),
+                            PickedCorner::Lines(a, b) => json!({"a": a, "b": b}),
+                        })
+                        .collect();
+                    ("sketch.fillet", json!({"points": points, "radius": radius}))
+                }
+                _ => return Err("select corner points, or the lines that meet at the corners".into()),
             }
         }
         Mod::Corner { ctype, size, distance2, angle, flip, .. } => {
@@ -1772,7 +1847,17 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                 ([], [a, b]) if flipped => json!({"a": b, "b": a}),
                 ([], [a, b]) => json!({"a": a, "b": b}),
                 ([], []) => return Err("select the corner to cut first".into()),
-                _ => return Err("select corner points, or the two lines of one corner".into()),
+                // More lines cut every corner where two of them end (#27497), each flipped as
+                // its point would be.
+                ([], lines @ [_, _, _, ..]) => json!({"points": picked_corners(app, lines, false)?
+                    .into_iter()
+                    .map(|corner| match corner {
+                        PickedCorner::Point(point) => corner_ref(app, &point, flipped),
+                        PickedCorner::Lines(a, b) if flipped => Ok(json!({"a": b, "b": a})),
+                        PickedCorner::Lines(a, b) => Ok(json!({"a": a, "b": b})),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?}),
+                _ => return Err("select corner points, or the lines that meet at the corners".into()),
             };
             p["distance"] = json!(corner_size(app, size_label(true, *ctype), size, ValueKind::Length)?);
             match ctype {

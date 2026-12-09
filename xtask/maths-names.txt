@@ -1,0 +1,40 @@
+# Names of solidcore's maths that app crates must not define again, one a line: `<name> <file under
+# solidcore/crates>:<item>`, the item the name copies. `cargo xtask maths-copies`
+# (xtask/src/maths_copies.rs) fails when a non-test function or type in an app crate has one of these
+# names and xtask/maths-copies.txt does not list it, and when a home here defines no such item. Add a
+# line when you find another copy of solidcore maths, under the name the copy uses.
+Aabb3 cad-geom/src/values.rs:Aabb3
+Ivl cad-geom/src/interval/rounded.rs:Ivl
+Rigid2 solidcore-kernel/src/develop/rigid.rs:Rigid2
+Rigid3 solidcore-kernel/src/develop/rigid.rs:Rigid2
+angle_between cad-geom/src/vector.rs:angle_between
+axis_angle cad-geom/src/affine.rs:rotation
+basis_funs cad-nurbs/src/span.rs:basis_funs
+best_fit_plane solidcore-ops/src/measure.rs:best_fit_plane
+best_fit_plane_to_points solidcore-kernel/src/geom/geom_utility/p2.rs:best_fit_plane_to_points
+circumcenter cad-geom/src/constraint.rs:circumcenter
+circumcircle cad-geom/src/constraint.rs:circumcenter
+circumradius cad-geom/src/constraint.rs:circumradius
+clamped_acos cad-geom/src/vector.rs:clamped_acos
+closed_mesh_mass_properties cad-geom/src/mass.rs:closed_mesh_mass_properties
+closest_on_triangle cad-geom/src/simplify/nearest.rs:closest_on_triangle
+det3 cad-geom/src/vector.rs:triple_product
+distance_along cad-geom/src/affine.rs:distance_along
+find_span cad-nurbs/src/knot_span.rs:find_span
+fit_plane solidcore-ops/src/measure.rs:best_fit_plane
+insert_knot cad-nurbs/src/knot_cut.rs:insert_knot
+line_line_closest_point solidcore-kernel/src/geom/geom_utility/p1.rs:line_line_closest_point
+line_plane_intersect solidcore-ops/src/measure.rs:line_plane_point
+line_plane_point solidcore-ops/src/measure.rs:line_plane_point
+linear_determinant cad-geom/src/affine.rs:linear_determinant
+orthonormal cad-geom/src/vector.rs:unit_ortho_vectors
+perpendicular_basis cad-geom/src/vector.rs:unit_ortho_vectors
+plane_distance cad-geom/src/constraint.rs:plane_distance
+point_on_circle cad-geom/src/constraint.rs:point_on_circle
+point_on_line cad-geom/src/constraint.rs:point_on_line
+polygon_area solidcore-ops/src/mid_sheet.rs:polygon_area
+sin_cos_certified cad-geom/src/interval/rounded.rs:sin_cos_certified
+symmetric3 cad-geom/src/eigen.rs:symmetric3
+three_point_circle solidcore-ops/src/sketch_arc.rs:three_point_circle
+triple_product cad-geom/src/vector.rs:triple_product
+unit_ortho_vectors cad-geom/src/vector.rs:unit_ortho_vectors

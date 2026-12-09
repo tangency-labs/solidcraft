@@ -84,9 +84,16 @@ pub fn boxes_for(cmd: &str, n: usize) -> Vec<DimBox> {
 }
 
 /// A locked box's value (mm or radians).
+/// Whether a value box holds a typed expression rather than a cursor preview or an emptied field (#28157).
+pub(crate) fn is_typed(b: &DimBox) -> bool {
+    b.locked && !b.value.trim().is_empty()
+}
+
 fn locked(app: &SolveApp, t: &Tool, label: &str) -> Option<f64> {
-    let b = t.dims.iter().chain(&t.dim_history).find(|b| b.label == label && b.locked)?;
-    eval(&app.session.doc, &b.value, b.kind).ok().filter(|v| v.is_finite())
+    let b = t.dims.iter().chain(&t.dim_history).find(|b| b.label == label && is_typed(b))?;
+    crate::length_input::eval_optional(&app.session.doc, definition(&b.value).map_or(b.value.as_str(), |(_, rhs)| rhs), b.kind)?
+        .ok()
+        .filter(|v| v.is_finite())
 }
 
 /// A box value's size. `name = expression` is the right-hand side's: the size the parameter
@@ -252,7 +259,7 @@ pub fn placed(app: &SolveApp, t: &Tool, p: &(Vec2, Option<String>)) -> (Vec2, Op
     let line = t.cmd == "sketch.line";
     // A typed length or angle wins over every snap. A construction line's length leaves its
     // start where it snapped: the length runs from there.
-    if t.dims.iter().any(|b| b.locked && !construction_length(t, b)) {
+    if t.dims.iter().any(|b| is_typed(b) && !construction_length(t, b)) {
         return (effective(app, t, p.0), None);
     }
     if square_rectangle(t) {
@@ -266,6 +273,11 @@ pub fn placed(app: &SolveApp, t: &Tool, p: &(Vec2, Option<String>)) -> (Vec2, Op
         && i.kind == crate::inference::Kind::Center
         && i.at.dist(p.0) < 1e-9
     {
+        return p.clone();
+    }
+    // A line end on a point-cloud sample's projection goes there: the axis snap would move it
+    // off the sample the view marks (#14352).
+    if line && p.1.is_none() && crate::sketch_tools::is_cloud_snap_point(p.0) {
         return p.clone();
     }
     if line && p.1.is_none() {
@@ -662,7 +674,7 @@ pub fn sync(t: &mut Tool) {
                     | "sketch.slot.arc_center"
             )
         {
-            t.dim_history.extend(t.dims.iter().filter(|dimension| dimension.locked).cloned());
+            t.dim_history.extend(t.dims.iter().filter(|dimension| is_typed(dimension)).cloned());
         } else if t.pts.len() <= t.dims_stage || t.cmd == "sketch.line" {
             t.dim_history.clear();
         }
@@ -714,7 +726,7 @@ pub fn keep_stage_one(t: &mut Tool) {
 }
 
 pub fn has_locked(t: &Tool, label: &str) -> bool {
-    t.dims.iter().chain(&t.dim_history).any(|dimension| dimension.locked && dimension.label == label)
+    t.dims.iter().chain(&t.dim_history).any(|dimension| is_typed(dimension) && dimension.label == label)
 }
 
 /// Original expressions, rather than sampled numbers, become the shape's permanent dimensions.
@@ -723,9 +735,8 @@ pub fn dimensions(t: &Tool) -> Value {
         .dim_history
         .iter()
         .chain(&t.dims)
-        .filter(|dimension| dimension.locked && is_dimension(t, dimension.label))
-        // A cleared construction Length is the infinite line again: it is no dimension (#17052).
-        .filter(|dimension| !(construction_length(t, dimension) && dimension.value.trim().is_empty()))
+        // An empty box means "not typed": draw freely with no permanent dimension (#28157, #17052).
+        .filter(|dimension| is_typed(dimension) && is_dimension(t, dimension.label))
         .map(|dimension| (dimension.label.to_ascii_lowercase().replace(' ', "_"), json!(dimension.value)))
         .collect::<serde_json::Map<_, _>>();
     Value::Object(values)
@@ -733,12 +744,7 @@ pub fn dimensions(t: &Tool) -> Value {
 
 /// Invalid values stay in the current field, so users can correct them before another stage.
 pub fn validate(app: &SolveApp, t: &Tool) -> Result<(), String> {
-    for dimension in t.dim_history.iter().chain(&t.dims).filter(|dimension| dimension.locked) {
-        // An empty Length keeps the infinite line (#10258). An empty Offset means through the
-        // point, the same as no offset, rather than a parameter error.
-        if (construction_length(t, dimension) || dimension.label == "Offset") && dimension.value.trim().is_empty() {
-            continue;
-        }
+    for dimension in t.dim_history.iter().chain(&t.dims).filter(|dimension| is_typed(dimension)) {
         if dimension.value.len() > 4096 {
             return Err(format!("{} expression is too long", dimension.label));
         }
@@ -807,7 +813,7 @@ pub fn rounded_radius(app: &SolveApp, t: &Tool, a: Vec2, b: Vec2) -> f64 {
 /// The radius to send with the rounded rectangle: the typed expression (it becomes the radius
 /// parameter as written, "d1 / 2" included), or the default as a number.
 pub fn rounded_radius_value(app: &SolveApp, t: &Tool, a: Vec2, b: Vec2) -> Value {
-    match t.dims.iter().chain(&t.dim_history).find(|d| d.label == "Radius" && d.locked) {
+    match t.dims.iter().chain(&t.dim_history).find(|d| d.label == "Radius" && is_typed(d)) {
         Some(d) => json!(d.value),
         None => json!(rounded_radius(app, t, a, b)),
     }
@@ -820,7 +826,7 @@ pub fn locked_value(app: &SolveApp, t: &Tool, label: &str) -> Option<f64> {
 
 /// The expression typed into a locked value box, kept verbatim for a command parameter.
 pub(crate) fn locked_expression<'a>(t: &'a Tool, label: &str) -> Option<&'a str> {
-    t.dims.iter().chain(&t.dim_history).find(|dimension| dimension.label == label && dimension.locked).map(|dimension| dimension.value.as_str())
+    t.dims.iter().chain(&t.dim_history).find(|dimension| dimension.label == label && is_typed(dimension)).map(|dimension| dimension.value.as_str())
 }
 
 /// Give the keyboard back to the box it was in, after a click in another panel took it (#2927).
@@ -1171,7 +1177,7 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
         Container::new(ui.ctx(), Surface::Canvas).area(egui::Id::unique(("sc_dim_area", i))).fixed_pos(pos).order(egui::Order::Background).show(
             ui.ctx(),
             |ui| {
-                let fill = if b.locked { tk.accent_soft } else { tk.panel };
+                let fill = if is_typed(b) { tk.accent_soft } else { tk.panel };
                 Container::show_backing(ui, field_frame.fill(fill), |ui| {
                     let r = crate::ui_kit::placement_field(ui, id, &mut text, b.label);
                     // A completion gets first use of forward Tab. Shift+Tab always moves back;
@@ -1183,9 +1189,14 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
                         // cleared box is the infinite length again (#17052).
                         b.value = text.replace(INFINITE, "");
                         b.locked = true;
-                        if matches!(b.label, "Width" | "Height") && crate::tool_modifiers::square_rectangle() {
+                        if !b.value.trim().is_empty() && matches!(b.label, "Width" | "Height") && crate::tool_modifiers::square_rectangle() {
                             t.square = true;
                         }
+                    }
+                    // Leaving a cleared box returns it to following the cursor, except for a
+                    // construction Length where empty means infinite (#17052, #28157).
+                    if r.lost_focus() && b.locked && b.value.trim().is_empty() && !(construction && b.label == "Length") {
+                        b.locked = false;
                     }
                     if focus && i == 0 {
                         r.request_focus();

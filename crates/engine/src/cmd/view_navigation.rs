@@ -133,6 +133,10 @@ CommandSpec::new("view.navigation_bar", "Navigation Bar", crate::checked!("view.
     .icon("pan").noundo().doc_only()
     .contract(&NAVIGATION_BAR_CONTRACT).output(output_schema_for::<NavigationBarResult>)
     .params("visible?: bool (omitted: toggle) → visible?; show the navigation bar (window setting)"),
+CommandSpec::new("view.review", "Review", crate::checked!("view.review", review))
+    .at("SOLID", "INSPECT").icon("review_mark").noundo().doc_only()
+    .contract(&NAVIGATION_BAR_CONTRACT).output(output_schema_for::<NavigationBarResult>)
+    .params("visible?: bool (omitted: toggle) → visible?; show the Review list and the review pins on the model, and let M mark (window setting; the markups themselves are markup.*)"),
 CommandSpec::new("view.navigator", "Custom View Navigator", crate::checked!("view.navigator", navigator))
     .icon("nav_settings").noundo().doc_only()
     .contract(&NAVIGATOR_CONTRACT).output(output_schema_for::<NavigatorParams>)
@@ -268,7 +272,8 @@ fn isometric(s: &mut Session, p: &Value) -> Result<Value> {
 /// A view command's `camera` as its handler reads it: a [`Camera`] with finite fields, a positive
 /// distance and a field of view in [0, π). None for anything else, which the handlers refuse as
 /// "invalid camera" (and `CameraParam`, its contract type, too).
-pub(crate) fn camera_form(v: &Value) -> Option<Camera> {
+#[doc(hidden)]
+pub fn camera_form(v: &Value) -> Option<Camera> {
     serde_json::from_value::<Camera>(v.clone()).ok().filter(usable_camera)
 }
 
@@ -445,6 +450,9 @@ fn ground_shadow(_s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn navigation_bar(_s: &mut Session, p: &Value) -> Result<Value> {
     view_toggle(p, "view.navigation_bar", "visible")
+}
+fn review(_s: &mut Session, p: &Value) -> Result<Value> {
+    view_toggle(p, "view.review", "visible")
 }
 fn parts_library(_s: &mut Session, p: &Value) -> Result<Value> {
     view_toggle(p, "view.parts_library", "visible")
@@ -844,6 +852,7 @@ mod tests {
             ("view.ground_shadow", "on"),
             ("view.navigation_bar", "visible"),
             ("view.parts_library", "visible"),
+            ("view.review", "visible"),
         ] {
             assert_eq!(s.execute(id, &json!({})).unwrap(), json!({}));
             assert_eq!(s.execute(id, &Value::Null).unwrap(), json!({}));
@@ -868,6 +877,7 @@ mod tests {
             "view.ground_shadow",
             "view.navigation_bar",
             "view.parts_library",
+            "view.review",
         ] {
             for params in [json!(true), json!(1), json!("orbit"), json!([]), json!({"unexpected":true})] {
                 assert!(s.execute(id, &params).is_err(), "{id}: {params}");

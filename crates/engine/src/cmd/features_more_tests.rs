@@ -1,8 +1,14 @@
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::tess::EvaluateMesh as _;
+use solidcraft_kernel::services::tess::EvaluateMesh as _;
 
+use cad_values::Vec3;
+use solidcraft_doc::kernel::{Body, EdgeInfo};
+use solidcraft_doc::{ModelBody, ModelState};
+use std::cell::Cell;
+
+use super::{edge_floor, snap_point};
 use crate::Session;
 
 #[test]
@@ -635,6 +641,126 @@ fn rib_with_a_depth_and_web() {
     assert!(e.is_err_and(|e| e.to_string().contains("do not face a body")));
 }
 
+/// A rib along a fit spline through five points, drawn 5-9 above a 40 x 20 x 10 box on the
+/// vertical plane through its middle: its side along the spline is one face, named after it,
+/// where the sampled outline made one per sample; with a depth the box does not cut short the
+/// far side is the spline moved down, one face too (two spline faces, two ends, two sides).
+/// `whole_curves: false` keeps the sampled outline, as ribs saved before do, and a design saved
+/// before the field keeps it through a reopening and an Edit Feature.
+#[test]
+fn a_rib_along_a_spline_follows_it_exactly() {
+    let setup = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0]}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 10, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Mid"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[5, 16], [12, 19], [20, 15], [28, 18], [35, 16]], "ids": ["s1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    let faces = |s: &Session| -> Vec<usize> { s.world_state().unwrap().bodies.iter().map(|b| b.body.face_count()).collect() };
+    let spline_faces = |s: &mut Session| -> usize {
+        let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        names
+            .iter()
+            .map(|body| {
+                let f = run(s, "model.faces", json!({ "body": body }));
+                f["faces"].as_array().into_iter().flatten().filter(|x| x["name"].as_str().is_some_and(|n| n.contains("side:s1"))).count()
+            })
+            .sum()
+    };
+    // To the box: one body, its top one face along the spline.
+    let mut exact = setup();
+    run(&mut exact, "solid.rib", json!({"sketch": "Mid", "curves": ["s1"], "thickness": 2, "name": "Rib"}));
+    assert_eq!(measure(&mut exact)["body_count"], 1);
+    assert_eq!(spline_faces(&mut exact), 1, "{:?}", faces(&exact));
+    let mut sampled = setup();
+    run(&mut sampled, "solid.rib", json!({"sketch": "Mid", "curves": ["s1"], "thickness": 2, "whole_curves": false}));
+    assert!(faces(&sampled)[0] > faces(&exact)[0] + 20, "{:?} vs {:?}", faces(&sampled), faces(&exact));
+    // The sampled top cuts the spline's chords: a little less wall, the same within 0.1 %.
+    let (v_exact, v_sampled) = (volume(&mut exact), volume(&mut sampled));
+    assert!(v_exact > v_sampled && rel(v_exact, v_sampled) < 1e-3, "{v_exact} vs {v_sampled}");
+    // A depth of 2 stays clear of the box (the spline is 5 or more above it): the wall's both
+    // long sides are the spline, each one face.
+    let mut floating = setup();
+    run(&mut floating, "solid.rib", json!({"sketch": "Mid", "curves": ["s1"], "thickness": 2, "depth": 2}));
+    // The box's 6 faces and the wall's: two spline faces, two ends, two sides (the wall is
+    // kept with the box as a separate piece of the same body).
+    let counts = faces(&floating);
+    assert_eq!(counts.iter().sum::<usize>(), 6 + 6, "{counts:?}");
+    // The wall's outline is the spline and the spline moved 2 down, closed by two vertical
+    // ends 30 apart (the spline runs from x = 5 to 35): its area is 2 x 30 whatever the curve
+    // between (the strip between a curve and its copy moved straight across the chord), times
+    // the thickness 2.
+    let v = volume(&mut floating) - 40.0 * 20.0 * 10.0;
+    assert!(rel(v, 2.0 * 30.0 * 2.0) < 1e-9, "{v}");
+    // A design saved before the field: its rib has none, and keeps the sampled outline.
+    let mut old: Value = serde_json::from_str(&exact.doc.to_json()).unwrap();
+    for feature in old["features"].as_array_mut().unwrap() {
+        if feature["type"] == "rib" {
+            feature.as_object_mut().unwrap().remove("whole_curves");
+        }
+    }
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    assert_eq!(faces(&reopened), faces(&sampled), "a rib saved before keeps its outline");
+    run(
+        &mut reopened,
+        "timeline.redefine",
+        json!({"feature": "Rib", "command": "solid.rib", "params": {"sketch": "Mid", "curves": ["s1"], "thickness": 2}}),
+    );
+    assert_eq!(faces(&reopened), faces(&sampled), "Edit Feature keeps the outline the rib has");
+    let cold = Session::new(solidcraft_doc::Document::from_json(&exact.doc.to_json()).unwrap());
+    assert_eq!(faces(&cold), faces(&exact));
+}
+
+#[test]
+fn a_rib_along_the_sketch_normal_follows_its_spline_exactly() {
+    // A spline on a sketch 5 above a 40 x 20 x 10 box, over its top; the rib runs down to it.
+    let setup = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0]}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Over"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[5, 8], [12, 12], [20, 7], [28, 11], [35, 9]], "ids": ["s1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    let faces = |s: &Session| -> Vec<usize> { s.world_state().unwrap().bodies.iter().map(|b| b.body.face_count()).collect() };
+    let spline_faces = |s: &mut Session| -> usize {
+        let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        names
+            .iter()
+            .map(|body| {
+                let f = run(s, "model.faces", json!({ "body": body }));
+                f["faces"].as_array().into_iter().flatten().filter(|x| x["name"].as_str().is_some_and(|n| n.contains("s1"))).count()
+            })
+            .sum()
+    };
+    let mut exact = setup();
+    run(&mut exact, "solid.rib", json!({"sketch": "Over", "curves": ["s1"], "thickness": 2, "direction": "normal", "name": "Rib"}));
+    assert_eq!(measure(&mut exact)["body_count"], 1);
+    // The box's 6 faces and the wall's 5: its two sides along the spline, one face each, its
+    // two ends and its top.
+    assert_eq!(faces(&exact), vec![6 + 5]);
+    assert_eq!(spline_faces(&mut exact), 2, "{:?}", faces(&exact));
+    let mut sampled = setup();
+    run(&mut sampled, "solid.rib", json!({"sketch": "Over", "curves": ["s1"], "thickness": 2, "direction": "normal", "whole_curves": false}));
+    assert!(faces(&sampled)[0] > faces(&exact)[0] + 20, "{:?} vs {:?}", faces(&sampled), faces(&exact));
+    // Both bands are 2 wide about the spline (the exact one's area is 2 x its length): the same
+    // wall within 0.1 %.
+    let (v_exact, v_sampled) = (volume(&mut exact), volume(&mut sampled));
+    assert!(rel(v_exact, v_sampled) < 1e-3, "{v_exact} vs {v_sampled}");
+    // A design saved before the field keeps the sampled band.
+    let mut old: Value = serde_json::from_str(&exact.doc.to_json()).unwrap();
+    for feature in old["features"].as_array_mut().unwrap() {
+        if feature["type"] == "rib" {
+            feature.as_object_mut().unwrap().remove("whole_curves");
+        }
+    }
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    assert_eq!(faces(&reopened), faces(&sampled), "a rib saved before keeps its band");
+    let cold = Session::new(solidcraft_doc::Document::from_json(&exact.doc.to_json()).unwrap());
+    assert_eq!(faces(&cold), faces(&exact));
+}
+
 #[test]
 fn rib_along_the_sketch_normal_reaches_the_body() {
     // A 20 x 20 x 10 box; a line along X on a sketch 10 in front of it (y = -10), whose plane
@@ -938,6 +1064,39 @@ fn saved_emboss_face(s: &Session, name: &str) -> cad_values::Vec3 {
     match s.doc.find_feature(name).map(|f| &f.kind) {
         Some(solidcraft_doc::FeatureKind::Emboss { face: Some(face), .. }) => *face.at,
         other => panic!("{name} saved no face: {other:?}"),
+    }
+}
+
+#[test]
+fn emboss_on_a_tangent_ring_refused_by_the_round_under_the_text_says_why() {
+    // #21423: text that runs past the top of the back half cylinder of a slot-shaped side. With a
+    // flat side picked, the round under the text is the face it would go on, and it refuses the
+    // text; the refusal gives the round's reason, not only that the text is not fitting the flat
+    // side. With the round picked the round's own refusal is kept as it was.
+    for (face, picked_elsewhere) in [([10.0, 0.0, 6.0], true), ([0.0, 25.0, 6.0], false)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 12, "center": [0, 0, 6], "body_name": "b"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 12, "base": [0, -15, 0], "operation": "join", "targets": ["b"]}));
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 12, "base": [0, 15, 0], "operation": "join", "targets": ["b"]}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 25, 0], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Back"}));
+        run(&mut s, "sketch.text", json!({"text": "D", "at": [-4, 9], "height": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+        let saved = s.doc.to_json();
+        let before = volume(&mut s);
+        let e = s
+            .execute("solid.emboss", &json!({"sketch": "Back", "depth": "0.2 mm", "targets": ["b"], "face": face, "name": "E"}))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("crosses a cylinder seam or endcap boundary"), "{face:?}: {e}");
+        assert_eq!(e.contains("not on the picked face"), picked_elsewhere, "{face:?}: {e}");
+        // An error of another kind, here a parameter's, is kept as it is.
+        let e = s
+            .execute("solid.emboss", &json!({"sketch": "Back", "depth": "0.2 mm", "targets": ["b"], "face": face, "touching": "invalid"}))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("`touching` must be") && !e.contains("not on the picked face"), "{face:?}: {e}");
+        assert_eq!(s.doc.to_json(), saved, "{face:?}");
+        assert_eq!(volume(&mut s), before, "{face:?}");
     }
 }
 
@@ -1530,6 +1689,33 @@ fn emboss_text_wraps_onto_a_half_tube() {
         let want = area * (rr * rr - 400.) / 40.;
         assert!((change - want).abs() < 1e-4 * want.abs(), "{mode}: {change} vs {want}");
     }
+}
+
+/// #15517: text sketched on the YZ plane moved out to touch a solid cylinder's side, embossed
+/// 1 mm onto that side, was refused as "only orthogonal line profiles are supported on
+/// cylinders". It wraps round the cylinder now and adds the flat text's area times
+/// `(21² - 20²) / (2 x 20)`, the wrap keeping arc length.
+#[test]
+fn emboss_text_sketched_on_a_plane_touching_a_solid_cylinder_wraps_round_it() {
+    let mut flat = Session::default();
+    run(&mut flat, "solid.box", json!({"length": 80, "width": 60, "height": 20, "body_name": "Flat"}));
+    let flat_before = volume(&mut flat);
+    run(&mut flat, "sketch.create", json!({"plane": {"origin": [20, 20, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Text"}));
+    run(&mut flat, "sketch.text", json!({"text": "SolidCraft", "at": [-15, 17], "height": 6}));
+    run(&mut flat, "sketch.finish", json!({}));
+    run(&mut flat, "solid.emboss", json!({"sketch": "Text", "depth": 1}));
+    let area = volume(&mut flat) - flat_before;
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 40, "body_name": "Cylinder"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": 20, "name": "Text"}));
+    run(&mut s, "sketch.text", json!({"text": "SolidCraft", "at": [-15, 17], "height": 6}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = volume(&mut s);
+    run(&mut s, "solid.emboss", json!({"sketch": "Text", "face": [20, 0, 20], "depth": "1 mm", "mode": "emboss"}));
+    assert_eq!(s.model.state().body("Cylinder").unwrap().body.shell_count(), 1);
+    let added = volume(&mut s) - before;
+    let want = area * (21.0 * 21.0 - 400.0) / 40.0;
+    assert!((added - want).abs() < 1e-4 * want, "{added} vs {want}");
 }
 
 #[test]
@@ -2441,6 +2627,31 @@ fn a_flat_body_face_is_a_loft_section_and_the_loft_follows_it() {
         let e = s.execute("solid.loft", &json!({"sections": sections})).unwrap_err().to_string();
         assert!(e.contains(why), "{sections}: {e}");
         assert_eq!(s.doc.to_json(), before, "{sections}");
+    }
+}
+
+/// #17066: a loft between two bodies, from the top of a Ø50 x 10 cylinder (z = 10) to the bottom
+/// of a Ø20 one standing 10 above it (z = 20), took sketches only and spanned the whole lower
+/// body. With the two round faces as its sections it is the frustum between them,
+/// π · 10 / 3 · (25² + 25 · 10 + 10²), as a new body or joined to the lower cylinder (π · 25² · 10
+/// more), the upper body left as it was.
+#[test]
+fn a_loft_between_round_faces_of_two_bodies_is_the_frustum_between_them() {
+    use std::f64::consts::PI;
+    let frustum = PI * 10.0 / 3.0 * (625.0 + 250.0 + 100.0);
+    for (operation, body, want) in [("new", "Neck", frustum), ("join", "Low", PI * 625.0 * 10.0 + frustum)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 25, "height": 10, "body_name": "Low"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 10, "base": [0, 0, 20], "body_name": "High"}));
+        let mut loft = json!({"sections": [{"face": [0, 0, 10], "body": "Low"}, {"face": [0, 0, 20], "body": "High"}], "operation": operation});
+        if operation == "new" {
+            loft["body_name"] = json!("Neck");
+        } else {
+            loft["targets"] = json!(["Low"]);
+        }
+        run(&mut s, "solid.loft", loft);
+        assert!(rel(body_volume(&s, body), want) < 1e-9, "{operation}: {}", body_volume(&s, body));
+        assert!(rel(body_volume(&s, "High"), PI * 100.0 * 10.0) < 1e-9, "{operation}: {}", body_volume(&s, "High"));
     }
 }
 
@@ -5640,8 +5851,9 @@ fn slotted_ball() -> Session {
 
 /// The record edge passing nearest `p`, sampled along its exact curve.
 fn record_edge_near(body: &solidcraft_kernel::Body, p: cad_values::Vec3) -> usize {
+    use solidcraft_kernel::api::eval::CurveEval as _;
     let off = |e: &solidcraft_kernel::api::record::brep::Edge| {
-        let c = solidcraft_kernel::services::brep::eval::CurveEval::new(e.parameters()).unwrap();
+        let c = solidcraft_kernel::record_curve(e.parameters()).unwrap();
         let [t0, t1] = e.interval;
         (0..=256).filter_map(|k| c.point(t0 + (t1 - t0) * k as f64 / 256.0)).map(|q| q.dist(p)).fold(f64::INFINITY, f64::min)
     };
@@ -7077,4 +7289,403 @@ fn a_loft_given_last_section_first_builds_the_same_shaped_body() {
     assert!(a.2.is_empty() && body.validity().is_empty(), "{:?} {:?}", a.2, body.validity());
     assert!((volume - a.0).abs() <= 1e-9 * a.0, "{volume} vs {}", a.0);
     assert_eq!(body.face_count(), a.1);
+}
+
+// #28212: `snap_point`'s `edge_mid` samples a body's edges only while the box that holds them is
+// no farther from the point than the nearest edge found so far. The midpoint it snaps to is the
+// one the full scan found, bit for bit, at every point.
+
+thread_local! {
+    /// The bodies `edge_mid` sampled the edges of on this thread, and those edges.
+    static SAMPLED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
+/// Counts one body whose `edges` edges `edge_mid` sampled.
+pub(super) fn count_sampled(edges: usize) {
+    SAMPLED.with(|c| {
+        let (bodies, total) = c.get();
+        c.set((bodies + 1, total + edges));
+    });
+}
+
+/// `f`'s result, and the bodies and edges `edge_mid` sampled while it ran.
+fn sampled<T>(f: impl FnOnce() -> T) -> (T, (usize, usize)) {
+    SAMPLED.with(|c| c.set((0, 0)));
+    let out = f();
+    (out, SAMPLED.with(Cell::get))
+}
+
+/// `snap_point`'s `edge_mid` before #28212, word for word: every body's edges, sampled.
+fn edge_mid_before(st: &ModelState, at: Vec3) -> Option<Vec3> {
+    let d = |e: &EdgeInfo| e.points.windows(2).map(|w| at.dist_to_segment(w[0], w[1])).fold(f64::MAX, f64::min);
+    st.bodies.iter().filter_map(|b| b.body.edges((b.body.size() * 2e-3).max(1e-3)).ok()).flatten().min_by(|a, b| d(a).total_cmp(&d(b))).map(|e| e.mid)
+}
+
+/// A body's edges as `edge_mid` samples them.
+fn edges_of(b: &Body) -> Option<Vec<EdgeInfo>> {
+    b.edges((b.size() * 2e-3).max(1e-3)).ok()
+}
+
+/// The distance `edge_mid` measures from `at` to an edge.
+fn distance(e: &EdgeInfo, at: Vec3) -> f64 {
+    e.points.windows(2).map(|w| at.dist_to_segment(w[0], w[1])).fold(f64::MAX, f64::min)
+}
+
+/// The bodies and edges the scan before #28212 sampled: every body's.
+fn every_edge(st: &ModelState) -> (usize, usize) {
+    st.bodies.iter().filter_map(|b| edges_of(&b.body)).fold((0, 0), |(bodies, edges), e| (bodies + 1, edges + e.len()))
+}
+
+fn bits(p: Option<Vec3>) -> Option<[u64; 3]> {
+    p.map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()])
+}
+
+/// `edge_mid` at `at`, checked bit for bit against the full scan, and the bodies and edges it
+/// sampled. The scan runs after it, so a placed copy `edge_mid` leaves unmoved is read unmoved.
+fn same_as_before(st: &ModelState, at: Vec3) -> (Option<Vec3>, (usize, usize)) {
+    let (after, counts) = sampled(|| snap_point(st, "edge_mid", at));
+    let before = edge_mid_before(st, at);
+    assert_eq!(bits(after), bits(before), "edge_mid at {at:?}: {after:?}, the full scan {before:?}");
+    (after, counts)
+}
+
+/// A fixed-seed xorshift: the same points on every run.
+struct Rng(u64);
+
+impl Rng {
+    fn unit(&mut self) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn within(&mut self, lo: f64, hi: f64) -> f64 {
+        lo + (hi - lo) * self.unit()
+    }
+
+    fn point(&mut self, lo: f64, hi: f64) -> Vec3 {
+        Vec3::new(self.within(lo, hi), self.within(lo, hi), self.within(lo, hi))
+    }
+
+    fn index(&mut self, len: usize) -> usize {
+        ((self.unit() * len as f64) as usize).min(len.saturating_sub(1))
+    }
+}
+
+/// The placement turning by `ax` about x, then by `az` about z, then moving by `t`, as a
+/// column-major matrix.
+fn placement(ax: f64, az: f64, t: [f64; 3]) -> [[f64; 4]; 4] {
+    let (sa, ca) = ax.sin_cos();
+    let (sz, cz) = az.sin_cos();
+    let rz = |v: [f64; 3]| [cz * v[0] - sz * v[1], sz * v[0] + cz * v[1], v[2]];
+    let [x, y, z] = [rz([1.0, 0.0, 0.0]), rz([0.0, ca, sa]), rz([0.0, -sa, ca])];
+    [[x[0], x[1], x[2], 0.0], [y[0], y[1], y[2], 0.0], [z[0], z[1], z[2], 0.0], [t[0], t[1], t[2], 1.0]]
+}
+
+/// `body` placed by `m`: lazily, not moved yet, where the kernel can move its record.
+fn placed(body: &Body, m: [[f64; 4]; 4]) -> Body {
+    solidcraft_kernel::transform_matrix(body, m).unwrap()
+}
+
+fn state(bodies: Vec<Body>) -> ModelState {
+    let mut st = ModelState::default();
+    st.bodies.extend(bodies.into_iter().enumerate().map(|(i, b)| ModelBody::new(format!("Body{i}"), b, 0)));
+    st
+}
+
+fn block(lo: [f64; 3], hi: [f64; 3]) -> Body {
+    solidcraft_kernel::box_solid(Vec3::new(lo[0], lo[1], lo[2]), Vec3::new(hi[0], hi[1], hi[2])).unwrap()
+}
+
+/// A box, a tilted cylinder, a sphere and a torus apart from each other, then each of them placed
+/// again lazily by a turn and a move.
+fn parts() -> Vec<Body> {
+    let own = [
+        block([0.0, 0.0, 0.0], [10.0, 6.0, 4.0]),
+        solidcraft_kernel::cylinder(Vec3::new(25.0, 3.0, 0.0), Vec3::new(0.3, -0.4, 1.0), 3.0, 8.0).unwrap(),
+        solidcraft_kernel::sphere(Vec3::new(-12.0, 4.0, 2.0), 3.5).unwrap(),
+        solidcraft_kernel::torus(Vec3::new(5.0, -15.0, 1.0), 4.0, 1.0).unwrap(),
+    ];
+    let copies: Vec<Body> = own
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let i = i as f64;
+            placed(b, placement(0.4 + 0.3 * i, 1.1 - 0.2 * i, [40.0 * i - 30.0, 35.0, -20.0]))
+        })
+        .collect();
+    own.into_iter().chain(copies).collect()
+}
+
+/// `count` copies of a 10 x 6 x 4 box, each placed lazily by its own turn, 30 apart on a grid
+/// of ten columns; the corner at the origin of copy `i` goes to [`grid_corner`]`(i)`.
+fn grid(count: usize) -> Vec<Body> {
+    let part = block([0.0, 0.0, 0.0], [10.0, 6.0, 4.0]);
+    let copies: Vec<Body> = (0..count).map(|i| placed(&part, placement(0.1 * i as f64, 0.05 * i as f64, grid_corner(i)))).collect();
+    assert!(copies.iter().all(Body::has_pending_lazy_record), "a box placed rigidly is placed lazily");
+    copies
+}
+
+fn grid_corner(i: usize) -> [f64; 3] {
+    [30.0 * (i % 10) as f64, 30.0 * (i / 10) as f64, 0.0]
+}
+
+/// An assembly: a part of a plate and a pin, and `copies` more of it 40 apart.
+fn assembly(copies: usize) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 12, "height": 6, "corner": [0, 0, 0], "body_name": "Plate", "name": "Shape A"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 10, "base": [10, 6, 6], "axis": "Z", "body_name": "Pin", "name": "Shape B"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    for i in 1..=copies {
+        run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [40 * (i % 6), 40 * (i / 6), 0]}));
+    }
+    s
+}
+
+/// Every point the edges of `st` are sampled at.
+fn sampled_points(st: &ModelState) -> Vec<Vec3> {
+    st.bodies.iter().filter_map(|b| edges_of(&b.body)).flatten().flat_map(|e| e.points).collect()
+}
+
+/// A point within `reach` of a random one of `points`.
+fn near_one_of(points: &[Vec3], rng: &mut Rng, reach: f64) -> Vec3 {
+    let p = points.get(rng.index(points.len())).copied().unwrap();
+    p + rng.point(-reach, reach)
+}
+
+#[test]
+fn every_sampled_point_lies_in_its_edge_box_and_beyond_its_floor() {
+    let mut rng = Rng(0x2821_2001);
+    let bodies = parts();
+    // A box's edges are lines, so it has a box; so has its placed copy, read without moving it.
+    assert!(bodies[0].edge_point_bounds().is_some());
+    assert!(bodies[4].has_pending_lazy_record(), "a box placed rigidly is placed lazily");
+    assert!(bodies[4].edge_point_bounds().is_some());
+    assert!(bodies[4].has_pending_lazy_record(), "the edge boxes of a placed copy move no record");
+    let mut boxed = 0;
+    for b in &bodies {
+        let pending = b.has_pending_lazy_record();
+        let Some([moved, own]) = b.edge_point_bounds() else { continue };
+        if own.is_empty() {
+            assert!(edges_of(b).unwrap_or_default().is_empty(), "an empty box for a body with edges");
+            continue;
+        }
+        if !pending {
+            assert_eq!(moved, own, "one box but for a copy not moved yet");
+        }
+        let ats: Vec<Vec3> = (0..48).map(|_| rng.point(-70.0, 70.0)).collect();
+        let floors: Vec<f64> = ats.iter().map(|at| edge_floor(b, *at).unwrap()).collect();
+        assert_eq!(b.has_pending_lazy_record(), pending, "a floor moves no record");
+        let Some(edges) = edges_of(b) else { continue };
+        boxed += 1;
+        let scale = [moved.min, moved.max, own.min, own.max].iter().fold(1.0_f64, |m, v| m.max(v.x.abs()).max(v.y.abs()).max(v.z.abs()));
+        let held = |bounds: solidcraft_geom::Aabb3, p: Vec3| bounds.inflated(1e-9 * scale).contains(p);
+        // The move succeeds here: every point lies in the moved box.
+        for p in edges.iter().flat_map(|e| &e.points) {
+            assert!(held(moved, *p), "{p:?} outside {moved:?} (placed and not moved: {pending})");
+        }
+        for (at, floor) in ats.iter().zip(&floors) {
+            for e in &edges {
+                assert!(*floor <= distance(e, *at), "an edge nearer {at:?} than its floor {floor}");
+            }
+        }
+        // Moved now: the moved record's own box, given twice, holds them too.
+        let [again, same] = b.edge_point_bounds().unwrap();
+        assert_eq!(again, same);
+        assert!(edges.iter().flat_map(|e| &e.points).all(|p| held(again, *p)));
+    }
+    assert!(boxed >= 2, "{boxed} bodies with edge boxes");
+}
+
+#[test]
+fn edge_mid_snaps_where_the_full_scan_did() {
+    let mut rng = Rng(0x2821_2002);
+    let probe = state(parts());
+    let points = sampled_points(&probe);
+    for round in 0..8 {
+        // Built again each round, so the placed copies start unmoved.
+        let st = state(parts());
+        for k in 0..40 {
+            let at = match k % 4 {
+                0 => rng.point(-80.0, 80.0),
+                1 => near_one_of(&points, &mut rng, 1e-6),
+                2 => near_one_of(&points, &mut rng, 0.5),
+                _ => near_one_of(&points, &mut rng, 6.0),
+            };
+            let (snapped, _) = same_as_before(&st, at);
+            assert!(snapped.is_some(), "round {round}: no edge near {at:?}");
+        }
+    }
+    // Edge points themselves, every one of a few edges, and the bodies' own midpoints.
+    let st = state(parts());
+    for b in &probe.bodies {
+        let edges = edges_of(&b.body).unwrap_or_default();
+        for e in edges.iter().take(3) {
+            for p in e.points.iter().chain([&e.mid]) {
+                same_as_before(&st, *p);
+            }
+        }
+    }
+}
+
+#[test]
+fn edge_mid_ties_go_to_the_first_body_read_or_not() {
+    // The second box reaches far down, so its floor is below the first's (the margin grows with
+    // the coordinates) and it is read first; both have an edge exactly 1 from the point, and the
+    // first box's, listed first, is the one kept.
+    let first = block([0.0, 0.0, 0.0], [2.0, 1.0, 1.0]);
+    let second = block([0.0, 0.0, -100.0], [1.0, 1.0, 0.0]);
+    let at = Vec3::new(0.5, -1.0, 0.0);
+    let nearest = |b: &Body| edges_of(b).unwrap().iter().map(|e| distance(e, at)).fold(f64::MAX, f64::min);
+    assert_eq!(nearest(&first).to_bits(), 1.0_f64.to_bits());
+    assert_eq!(nearest(&second).to_bits(), 1.0_f64.to_bits());
+    assert!(edge_floor(&second, at).unwrap() < edge_floor(&first, at).unwrap());
+    let st = state(vec![first, second]);
+    let (snapped, counts) = same_as_before(&st, at);
+    let mid = snapped.unwrap();
+    assert!(mid.dist(Vec3::new(1.0, 0.0, 0.0)) < 1e-9, "{mid:?}: the first box's edge");
+    assert_eq!(counts.0, 2);
+    // The same body twice: the first copy's edge.
+    let twice = state(vec![block([0.0, 0.0, 0.0], [2.0, 1.0, 1.0]), block([0.0, 0.0, 0.0], [2.0, 1.0, 1.0])]);
+    same_as_before(&twice, at);
+}
+
+#[test]
+fn edge_mid_at_a_floor_just_past_or_short_of_the_nearest_edge() {
+    // The first box's nearest edge is 1 from the point; the second's top edge is `1 + g` from it,
+    // and so is its box, less the margin. Around the margin (`1e-6` of the coordinates, about 3
+    // here) and at a tie it is read or left out; the snap is the full scan's either way.
+    let at = Vec3::new(0.5, -1.0, 0.0);
+    let mut gaps = vec![0.0, 1e-15, -1e-15, 1e-12, -1e-12, f64::EPSILON, -f64::EPSILON];
+    gaps.extend((-40..=40).map(|k| f64::from(k) * 2.5e-7));
+    let mut left_out = 0;
+    for g in gaps {
+        let below = block([0.0, -3.0 - g, 0.0], [1.0, -2.0 - g, 1.0]);
+        let st = state(vec![block([0.0, 0.0, 0.0], [2.0, 1.0, 1.0]), below]);
+        let (_, counts) = same_as_before(&st, at);
+        left_out += usize::from(counts.0 == 1);
+        let swapped = state(vec![block([0.0, -3.0 - g, 0.0], [1.0, -2.0 - g, 1.0]), block([0.0, 0.0, 0.0], [2.0, 1.0, 1.0])]);
+        same_as_before(&swapped, at);
+    }
+    assert!(left_out > 0, "a box past the margin is left out");
+}
+
+#[test]
+fn points_not_finite_or_huge_read_every_body() {
+    let st = state(parts());
+    let all = every_edge(&state(parts()));
+    let n = f64::NAN;
+    let i = f64::INFINITY;
+    for at in [
+        Vec3::new(n, n, n),
+        Vec3::new(n, 0.0, 0.0),
+        Vec3::new(0.0, i, 0.0),
+        Vec3::new(0.0, 0.0, -i),
+        Vec3::new(i, -i, n),
+        Vec3::new(1e300, 0.0, 0.0),
+        Vec3::new(0.0, -1e300, 2.0),
+        Vec3::new(2e100, 1.0, 1.0),
+        Vec3::new(f64::MAX, f64::MIN, 0.0),
+    ] {
+        let (_, counts) = same_as_before(&st, at);
+        assert_eq!(counts, all, "every body read at {at:?}");
+    }
+    // Large but finite, and signed zeros: floors still apply.
+    for at in [Vec3::new(1e100, 0.0, 0.0), Vec3::new(-1e50, 3.0, 2.0), Vec3::new(-0.0, -0.0, -0.0), Vec3::new(1e-300, -1e-300, 5e-324)] {
+        same_as_before(&st, at);
+    }
+}
+
+#[test]
+fn edge_mid_with_no_body_or_one() {
+    let at = Vec3::new(1.0, 2.0, 3.0);
+    let (snapped, counts) = same_as_before(&ModelState::default(), at);
+    assert_eq!((snapped, counts), (None, (0, 0)));
+    let (snapped, counts) = same_as_before(&state(vec![block([0.0, 0.0, 0.0], [10.0, 6.0, 4.0])]), at);
+    assert!(snapped.is_some());
+    assert_eq!(counts, (1, 12));
+}
+
+#[test]
+fn far_placed_copies_are_neither_sampled_nor_moved() {
+    let st = state(grid(60));
+    // Beside the corner of copy 23, inside no other copy's reach (30 apart, each within 12 of its
+    // corner).
+    let [x, y, z] = grid_corner(23);
+    let at = Vec3::new(x + 0.3, y + 0.2, z + 0.1);
+    let (snapped, counts) = sampled(|| snap_point(&st, "edge_mid", at));
+    assert!(counts.0 <= 3, "{counts:?}: only the copies within reach are sampled");
+    let pending = st.bodies.iter().filter(|b| b.body.has_pending_lazy_record()).count();
+    assert!(pending >= 57, "{pending} copies left unmoved");
+    assert!(!st.bodies[23].body.has_pending_lazy_record(), "the copy by the point is sampled");
+    // The full scan moves every copy; the snap is the same before and after.
+    assert_eq!(bits(snapped), bits(edge_mid_before(&st, at)));
+    assert!(st.bodies.iter().all(|b| !b.body.has_pending_lazy_record()));
+    same_as_before(&st, at);
+}
+
+#[test]
+fn edge_mid_samples_a_tenth_of_the_bodies_or_fewer() {
+    let st = state(grid(200));
+    let mut rng = Rng(0x2821_2003);
+    let (mut after, mut before) = (0, 0);
+    for k in 0..20_usize {
+        // Not copy 0: every copy not moved yet may stay where the part is, by copy 0.
+        let [x, y, z] = grid_corner(1 + rng.index(199));
+        let at = Vec3::new(x + rng.within(-1.0, 1.0), y + rng.within(-1.0, 1.0), z + rng.within(-1.0, 1.0));
+        let (_, counts) = sampled(|| snap_point(&st, "edge_mid", at));
+        after += counts.0;
+        before += 200;
+        if k.is_multiple_of(5) {
+            same_as_before(&st, at);
+        }
+    }
+    assert!(after * 10 <= before, "{after} bodies sampled against {before}");
+}
+
+#[test]
+fn edge_mid_in_an_assembly_snaps_where_the_full_scan_did() {
+    let s = assembly(11);
+    let mut rng = Rng(0x2821_2004);
+    let world = s.world_state().unwrap();
+    assert!(world.bodies.len() >= 12, "{} bodies", world.bodies.len());
+    let points = sampled_points(&s.world_state().unwrap());
+    for k in 0..60_usize {
+        let at = if k.is_multiple_of(2) { rng.point(-20.0, 260.0) } else { near_one_of(&points, &mut rng, 2.0) };
+        let (snapped, counts) = same_as_before(&world, at);
+        assert!(snapped.is_some());
+        assert!(counts.0 <= world.bodies.len());
+    }
+}
+
+#[test]
+#[ignore = "bench: prints the bodies and edges edge_mid samples, before and after #28212"]
+fn bench_edge_mid_sampled_bodies() {
+    let mut rows = Vec::new();
+    let mut row = |name: &str, st: &ModelState, at: Vec3| {
+        let (_, after) = sampled(|| snap_point(st, "edge_mid", at));
+        let before = every_edge(st);
+        same_as_before(st, at);
+        rows.push(format!(
+            "| {name} | {} bodies, {} edges | {} bodies, {} edges | {:.1}x |",
+            before.0,
+            before.1,
+            after.0,
+            after.1,
+            before.1 as f64 / after.1.max(1) as f64
+        ));
+    };
+    let [x, y, z] = grid_corner(57);
+    row("200 placed boxes, a point by one", &state(grid(200)), Vec3::new(x + 0.3, y + 0.2, z + 0.1));
+    row("200 placed boxes, a point amid four", &state(grid(200)), Vec3::new(x + 15.0, y + 15.0, z + 2.0));
+    let s = assembly(23);
+    let world = s.world_state().unwrap();
+    row("Assembly, 24 plates with a pin, a point by one plate", &world, Vec3::new(80.5, 40.5, 6.5));
+    println!("| Scenario | Before | After | Speedup |");
+    println!("|---|---|---|---|");
+    for r in &rows {
+        println!("{r}");
+    }
 }

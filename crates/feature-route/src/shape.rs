@@ -10,6 +10,9 @@
 //! What the shape is then checked for: its tightest bends against the cable's minimum radius,
 //! and parts of it that come nearer each other than the cable's diameter (self-contact).
 
+use cad_geom::arc_fit::biarc;
+pub use cad_geom::path::PathSpan;
+use cad_geom::vector::{EFF_ZERO_SQ, angle_between};
 use cad_values::Vec3;
 use solidcraft_math::Vec3Geom;
 
@@ -122,6 +125,21 @@ pub enum ShapeError {
     Straightened { span: usize, anchor: usize },
 }
 
+/// Circular arcs (and lines where straight) through `points`, leaving each along its
+/// `directions` entry (unit): a biarc between each pair ([`cad_geom::arc_fit::biarc`]). Points
+/// that coincide are skipped. `None` where a pair's directions are alike and lead away from the
+/// next point (no biarc joins them).
+pub fn biarcs(points: &[Vec3], directions: &[Vec3]) -> Option<Vec<PathSpan>> {
+    let mut out = Vec::new();
+    for (p, t) in points.windows(2).zip(directions.windows(2)) {
+        if !((p[1] - p[0]).len() > 0.0) {
+            continue;
+        }
+        out.extend(biarc(p[0], t[0], p[1], t[1])?);
+    }
+    Some(out)
+}
+
 /// A direction given at an anchor (a clip's axis) as a unit vector; `None` for one of no
 /// length or not finite.
 pub fn unit_direction(d: Vec3) -> Option<Vec3> {
@@ -137,6 +155,84 @@ impl Shape {
             out.extend(span.points.iter().skip(skip).copied());
         }
         out
+    }
+
+    /// The centreline as circular arcs and lines, tangent to one another, for a sweep. Points
+    /// are kept where the cable has turned `turn` radians since the last (and at each anchor); a
+    /// stretch between two that turns less than a fifth of that is a line, and the others are
+    /// biarcs ([`biarcs`]), leaving each point along the cable (along the line, beside one). A
+    /// sweep along exact arcs holds for any bend wider than the cable's radius, where a spline's
+    /// control net folds back sooner; and no arc is so nearly straight that its torus is beyond
+    /// the kernel's precision. Lines of no length (a span of none) are left out. `None` when
+    /// the turn between two points is too great for a biarc ([`biarcs`]).
+    pub fn arcs(&self, turn: f64) -> Option<Vec<PathSpan>> {
+        let turn = if turn > 0.0 { turn } else { 0.05 };
+        let points = self.points();
+        let segments: Vec<Vec3> = self.spans.iter().flat_map(|span| span.tangents.iter().copied()).collect();
+        let turn_at = |k: usize| match (k.checked_sub(1).and_then(|b| segments.get(b)), segments.get(k)) {
+            (Some(b), Some(a)) => angle_between((*b).into(), (*a).into(), EFF_ZERO_SQ).unwrap_or(0.0),
+            _ => 0.0,
+        };
+        // The kept nodes, and the turn from each to the next.
+        let mut kept: Vec<usize> = vec![0];
+        let mut turned: Vec<f64> = Vec::new();
+        let mut offset = 0;
+        let mut since = 0.0;
+        for span in &self.spans {
+            let n = span.tangents.len();
+            for j in 1..=n {
+                let k = offset + j;
+                // The turn at k is between the segments either side of it: up to k, the turn at
+                // the nodes before.
+                since += turn_at(k - 1).min(std::f64::consts::PI) * f64::from(u8::from(k > 1));
+                if j == n || since >= turn {
+                    kept.push(k);
+                    turned.push(since);
+                    since = 0.0;
+                }
+            }
+            offset += n;
+        }
+        let straight: Vec<bool> = turned.iter().map(|t| *t < 0.2 * turn).collect();
+        let mut at = Vec::with_capacity(kept.len());
+        let mut directions = Vec::with_capacity(kept.len());
+        for (i, &k) in kept.iter().enumerate() {
+            let Some(&p) = points.get(k) else { continue };
+            let chord = |a: usize, b: usize| match (kept.get(a).and_then(|&x| points.get(x)), kept.get(b).and_then(|&x| points.get(x))) {
+                (Some(&pa), Some(&pb)) => unit_direction(pb - pa),
+                _ => None,
+            };
+            // Beside a line: the line's direction, so the arcs either side meet it tangent.
+            let along_line = if i > 0 && straight.get(i - 1).copied().unwrap_or(false) {
+                chord(i - 1, i)
+            } else if straight.get(i).copied().unwrap_or(false) {
+                chord(i, i + 1)
+            } else {
+                None
+            };
+            let before = k.checked_sub(1).and_then(|b| segments.get(b)).copied();
+            let after = segments.get(k).copied();
+            let along_cable = match (before, after) {
+                (Some(b), Some(a)) => unit_direction(b + a).or(Some(a)),
+                (Some(d), None) | (None, Some(d)) => Some(d),
+                (None, None) => None,
+            };
+            if let Some(d) = along_line.or(along_cable) {
+                at.push(p);
+                directions.push(d);
+            }
+        }
+        let mut out = Vec::new();
+        for (i, (p, d)) in at.windows(2).zip(directions.windows(2)).enumerate() {
+            if straight.get(i).copied().unwrap_or(false) {
+                if (p[1] - p[0]).len() > 0.0 {
+                    out.push(PathSpan::Line { a: p[0], b: p[1] });
+                }
+            } else {
+                out.extend(biarcs(p, d)?);
+            }
+        }
+        Some(out)
     }
 
     /// The cable's length, mm.
@@ -200,19 +296,55 @@ impl Shape {
             }
         }
         let mut best: Option<Contact> = None;
-        for (k, &(first, a0, a1, sa)) in segments.iter().enumerate() {
-            for &(second, b0, b1, sb) in segments.iter().skip(k + 1) {
-                if sb - sa <= 2.0 * diameter {
-                    continue;
-                }
-                let (distance, at) = segment_distance(a0, a1, b0, b1);
-                if distance < diameter && best.as_ref().is_none_or(|c| distance < c.distance_mm) {
-                    best = Some(Contact { first, second, distance_mm: distance, at });
-                }
+        for (k, m) in near_pairs(&segments, diameter) {
+            let (first, a0, a1, sa) = segments[k];
+            let (second, b0, b1, sb) = segments[m];
+            if sb - sa <= 2.0 * diameter {
+                continue;
+            }
+            #[cfg(test)]
+            PREDICATE_CALLS.with(|c| c.set(c.get() + 1));
+            let (distance, at) = segment_distance(a0, a1, b0, b1);
+            if distance < diameter && best.as_ref().is_none_or(|c| distance < c.distance_mm) {
+                best = Some(Contact { first, second, distance_mm: distance, at });
             }
         }
         best
     }
+}
+
+#[cfg(test)]
+thread_local!(static PREDICATE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+/// The pairs `(k, m)`, `k < m`, in that order, whose segments' boxes lie within `reach` of each
+/// other on all three axes (a pair of segments nearer than `reach` always does): the only pairs
+/// [`Shape::closest_contact`] need test. Every pair when a coordinate is not finite or huge.
+fn near_pairs(segments: &[((usize, usize), Vec3, Vec3, f64)], reach: f64) -> Vec<(usize, usize)> {
+    let n = segments.len();
+    let boxes: Vec<([f64; 3], [f64; 3])> =
+        segments.iter().map(|&(_, a, b, _)| ([a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)], [a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)])).collect();
+    let size = boxes.iter().flat_map(|(lo, hi)| lo.iter().chain(hi)).fold(reach, |m, v| m.max(v.abs()));
+    if !(size < 1e150) || segments.iter().any(|s| !s.1.is_finite() || !s.2.is_finite()) {
+        return (0..n).flat_map(|k| (k + 1..n).map(move |m| (k, m))).collect();
+    }
+    let pad = reach + 1e-9 * (1.0 + size);
+    let extent = |a: usize| boxes.iter().fold((f64::MAX, f64::MIN), |(l, h), (lo, hi)| (l.min(lo[a]), h.max(hi[a])));
+    let axis = (0..3).max_by(|&a, &b| (extent(a).1 - extent(a).0).total_cmp(&(extent(b).1 - extent(b).0))).unwrap_or(0);
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&i, &j| boxes[i].0[axis].total_cmp(&boxes[j].0[axis]));
+    let mut pairs = Vec::new();
+    for (p, &i) in order.iter().enumerate() {
+        for &j in &order[p + 1..] {
+            if boxes[j].0[axis] > boxes[i].1[axis] + pad {
+                break;
+            }
+            if (0..3).all(|a| boxes[j].0[a] <= boxes[i].1[a] + pad && boxes[i].0[a] <= boxes[j].1[a] + pad) {
+                pairs.push((i.min(j), i.max(j)));
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs
 }
 
 /// Lengths for each span of a cable cut to `cut`, laid through `points` at the pose it was
@@ -1396,10 +1528,78 @@ mod tests {
         assert!((slack.length_mm() - 100.0).abs() < 1e-6 && slack.tightest().is_some(), "{slack:?}");
     }
 
+    /// Where arc piece `piece` ends, and its direction there.
+    /// Where a piece ends, and its direction there.
+    fn end_of(piece: &PathSpan) -> (Vec3, Vec3) {
+        (piece.end(), piece.tangents().unwrap().1)
+    }
+
+    #[test]
+    fn biarcs_join_tangent_and_end_where_and_as_asked() {
+        let points = [v(0.0, 0.0, 0.0), v(10.0, 4.0, 1.0), v(12.0, 15.0, -3.0), v(0.0, 20.0, 0.0)];
+        let directions = [v(1.0, 0.0, 0.0), unit_direction(v(1.0, 1.0, 0.0)).unwrap(), v(0.0, 1.0, 0.0), v(-1.0, 0.0, 0.0)];
+        let arcs = biarcs(&points, &directions).unwrap();
+        assert_eq!(arcs.len(), 6);
+        for pair in arcs.windows(2) {
+            let (end, along) = end_of(&pair[0]);
+            let (start, leaving) = (pair[1].start(), pair[1].tangents().unwrap().0);
+            assert!((end - start).len() < 1e-9 && (along - leaving).len() < 1e-9, "{pair:?}");
+        }
+        for (k, piece) in arcs.iter().enumerate().skip(1).step_by(2) {
+            let (end, along) = end_of(piece);
+            assert!((end - points[k / 2 + 1]).len() < 1e-9 && (along - directions[k / 2 + 1]).len() < 1e-9, "{k}: {end:?} {along:?}");
+        }
+        // Points on a circle, along it: arcs of its radius.
+        let r = 7.0;
+        let on = |angle: f64| PathSpan::Arc { a: v(r, 0.0, 0.0), center: Vec3::ZERO, axis: v(0.0, 0.0, 1.0), angle }.along(1.0).unwrap();
+        let angles = [0.0, 0.7, 1.5, 2.6];
+        let arcs = biarcs(&angles.map(|a| on(a).0), &angles.map(|a| on(a).1)).unwrap();
+        for piece in &arcs {
+            let PathSpan::Arc { a, center, .. } = piece else { panic!("{piece:?}") };
+            assert!(((*a - *center).len() - r).abs() < 1e-9 && center.len() < 1e-9, "{piece:?}");
+        }
+        // Alike directions: along the chord a line; across it an S; back from it none.
+        let ends = [v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)];
+        let x = v(1.0, 0.0, 0.0);
+        assert_eq!(
+            biarcs(&ends, &[x, x]).unwrap(),
+            vec![PathSpan::Line { a: ends[0], b: v(5.0, 0.0, 0.0) }, PathSpan::Line { a: v(5.0, 0.0, 0.0), b: ends[1] }]
+        );
+        let across = biarcs(&ends, &[v(0.0, 1.0, 0.0), v(0.0, 1.0, 0.0)]).unwrap();
+        let (end, along) = end_of(across.last().unwrap());
+        assert!((end - ends[1]).len() < 1e-9 && (along - v(0.0, 1.0, 0.0)).len() < 1e-9, "{across:?}");
+        assert_eq!(biarcs(&ends, &[x * -1.0, x * -1.0]), None);
+    }
+
+    #[test]
+    fn a_solved_cable_as_arcs_keeps_its_length_and_bends() {
+        let a = [ShapeAnchor { point: v(0.0, 0.0, 0.0), hold: Hold::Tied, direction: Some(v(0.0, 1.0, 0.0)) }, tied(v(30.0, 0.0, 0.0))];
+        let solved = shape(&a, &[50.0], None, ShapeOptions::default()).unwrap();
+        let arcs = solved.arcs(0.2).unwrap();
+        let length: f64 = arcs.iter().map(|p| p.length().unwrap()).sum();
+        assert!((length - 50.0).abs() < 0.05, "{length}");
+        let tightest = arcs
+            .iter()
+            .filter_map(|p| if let PathSpan::Arc { a, center, .. } = p { Some((*a - *center).len()) } else { None })
+            .fold(f64::INFINITY, f64::min);
+        let solved_tightest = solved.tightest().unwrap().radius_mm;
+        assert!((tightest - solved_tightest).abs() < 0.1 * solved_tightest, "{tightest} against {solved_tightest}");
+        let (end, _) = end_of(arcs.last().unwrap());
+        assert!((end - v(30.0, 0.0, 0.0)).len() < 1e-9);
+    }
+
     #[test]
     fn a_span_of_no_length_makes_no_bend() {
         let a = [tied(v(0.0, 0.0, 0.0)), tied(v(0.0, 0.0, 0.0)), tied(v(0.0, 10.0, 0.0))];
         let solved = shape(&a, &[0.0, 10.0], None, ShapeOptions::default()).unwrap();
         assert!(solved.tightest().is_none(), "{:?}", solved.bends());
+        // Its arcs start where the cable has length, with no line of none.
+        let arcs = solved.arcs(0.2).unwrap();
+        assert!(!arcs.is_empty() && arcs.iter().all(|p| !matches!(p, PathSpan::Line { a, b } if a == b)), "{arcs:?}");
+        assert_eq!(arcs.first().map(|p| end_of(p).0.y > 0.0), Some(true), "{arcs:?}");
     }
 }
+
+#[cfg(test)]
+#[path = "shape_contact_tests.rs"]
+mod contact_tests;

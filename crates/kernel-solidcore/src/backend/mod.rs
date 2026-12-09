@@ -1,14 +1,14 @@
 //! solidcore's adapter to SolidCraft's kernel interface ([`solidcraft_kernel_api::Backend`]).
 //!
 //! The one adapter SolidCraft maintains, and the default. Each operation is the call this crate
-//! made before the interface existed, unchanged: the router ([`crate::route`]) sends every
+//! made before the interface existed, unchanged: the router (`crates/kernel`) sends every
 //! operation here, so results are the same bytes as calling those functions directly.
 //!
 //! solidcore's error is [`KernelError`] itself, so the words a user reads can't change; it sorts
-//! into [`BackendError`] for anything that compares kernels.
+//! into [`solidcraft_kernel_api::BackendError`] for anything that compares kernels.
 
 use solidcore_record::brep::Brep;
-use solidcraft_kernel_api::{Backend, BackendError, BackendId, ExactBody, ExactExported, Exported, OpKind, Support};
+use solidcraft_kernel_api::{Backend, BackendId, ExactBody, ExactExported, Exported, OpKind, Support};
 
 mod affine;
 mod curves;
@@ -18,6 +18,7 @@ pub(crate) mod exchange;
 mod foot_blend;
 mod hatch;
 mod lines;
+mod mesh_fit;
 mod modelling;
 mod nets;
 #[cfg(feature = "backend-occt")]
@@ -34,6 +35,8 @@ mod sections;
 mod tessellate;
 mod threads;
 mod topology;
+
+pub use query::QueryForm;
 
 use crate::body::Body;
 use crate::{KernelError, Result};
@@ -82,64 +85,11 @@ impl Backend for Solidcore {
     }
 }
 
-/// The application's error, sorted into the interface's kinds. A message keeps its words.
-impl From<KernelError> for BackendError {
-    fn from(e: KernelError) -> BackendError {
-        match e {
-            KernelError::Invalid(m) => BackendError::Invalid(m),
-            // The same words the record check gave before this had its own variant.
-            KernelError::CoordinateCeiling => BackendError::Invalid(solidcore_record::brep::Invalid(crate::BREP_COORDINATE_CEILING).to_string()),
-            KernelError::TooLarge(why) => {
-                let largest = crate::blend::named_fit(&why);
-                BackendError::TooLarge { why, largest }
-            }
-            KernelError::Internal(m) => BackendError::Internal(m),
-            KernelError::Failed(m) => BackendError::Failed(m),
-            KernelError::Wrapper { call, error, note } => BackendError::Failed(crate::wrapper_words(&call, &error, &note)),
-            // The words after "the operation failed: ", so the way back reads the same.
-            KernelError::Lip(r) => BackendError::Failed(format!("raising a band: {r}")),
-            KernelError::Repair(r) => BackendError::Failed(r.to_string()),
-            KernelError::Heal(h) => BackendError::Failed(h.to_string()),
-            KernelError::Dome(r) => BackendError::Failed(r.to_string()),
-            KernelError::WallFolds { op, largest, at } => BackendError::Invalid(crate::fold_words(&op, &largest, &at)),
-            KernelError::Datum(r) => BackendError::Invalid(r.to_string()),
-            KernelError::Refused { op, kernel, why } => {
-                BackendError::Failed(format!("{op}: the kernel {kernel} {why}, and this run takes no fallback to solidcore"))
-            }
-        }
-    }
-}
-
-/// Another kernel's failure as the application's error: what the user reads.
-impl From<BackendError> for KernelError {
-    fn from(e: BackendError) -> KernelError {
-        match e {
-            BackendError::Invalid(m) => KernelError::Invalid(m),
-            BackendError::TooLarge { why, largest } => {
-                let why = match largest {
-                    Some(size) if size.is_finite() && size > 0.0 && !crate::blend::names_largest_fit(&why) => {
-                        format!("{why}; {}", crate::blend::largest_fit_note("radius", size))
-                    }
-                    _ => why,
-                };
-                KernelError::TooLarge(why)
-            }
-            BackendError::Internal(m) => KernelError::Internal(m),
-            e @ BackendError::Cancelled(_) => KernelError::Failed(e.to_string()),
-            e @ BackendError::Unsupported(_) => KernelError::Failed(e.to_string()),
-            BackendError::NoRoom { why: m, .. }
-            | BackendError::Numerical(m)
-            | BackendError::InvalidResult(m)
-            | BackendError::Failed(m)
-            | BackendError::Exchange(m) => KernelError::Failed(m),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use solidcore_record::Vec3;
+    use solidcraft_kernel_api::BackendError;
 
     #[test]
     fn errors_keep_their_words_both_ways() {

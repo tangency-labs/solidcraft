@@ -1,0 +1,721 @@
+//! Profiles picked by the curves around them stay the same region when a parameter moves the
+//! sketch, where a pick by point can land in another region.
+
+use serde_json::Value;
+use solidcraft_derive::json;
+use solidcraft_geom::MeshGeom;
+
+use crate::Session;
+use solidcraft_doc::{FeatureKind, ProfileSel};
+
+fn run(s: &mut Session, id: &str, p: Value) -> Value {
+    match s.execute(id, &p) {
+        Ok(v) => v,
+        Err(e) => panic!("{id} {p}: {e}"),
+    }
+}
+
+fn volumes(s: &Session) -> Vec<f64> {
+    s.model.state().bodies.iter().map(|b| b.body.mesh(&solidcraft_kernel::MeshTolerance::chord(1e-2)).unwrap().measure().volume).collect()
+}
+
+fn last_error(s: &Session) -> Option<String> {
+    let id = s.doc.features.last().unwrap().id;
+    s.model.result(id).and_then(|r| r.error.clone())
+}
+
+/// A 60 × 20 tray split in two by a divider `split` mm from its left side: the left bay is
+/// bounded by the left side, the divider and the pieces of the bottom and top the divider cuts.
+fn tray() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.change", json!({"name": "split", "expression": "30 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Tray"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 20], [0, 20]], "closed": true, "ids": ["bottom", "right", "top", "left"]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["bottom", "right", "top", "left"]}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [30, 20]], "ids": ["div"]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "div.start", "b": "bottom"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "div.end", "b": "top"}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "div"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["left", "div"], "value": "split"}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+fn extrude_kind(s: &Session) -> ProfileSel {
+    match &s.doc.features.last().unwrap().kind {
+        FeatureKind::Extrude { profiles, .. } => profiles.clone(),
+        k => panic!("{k:?}"),
+    }
+}
+
+/// The user's case: the left bay picked by its curves keeps extruding the left bay when
+/// `split` moves the divider past the old pick point; a pick by that point (as a design saved
+/// before picks were stored by curves holds it) silently extrudes the right bay instead.
+#[test]
+fn a_profile_picked_by_curves_follows_a_parameter_change() {
+    let mut s = tray();
+    run(&mut s, "solid.extrude", json!({"sketch": "Tray", "profiles": [{"curves": ["left", "bottom", "div", "top"]}], "distance": 10}));
+    let v = volumes(&s);
+    assert_eq!(v.len(), 1);
+    assert!((v[0] - 30.0 * 20.0 * 10.0).abs() < 1.0, "{v:?}");
+    run(&mut s, "parameters.change", json!({"name": "split", "expression": "20 mm"}));
+    assert_eq!(last_error(&s), None);
+    let v = volumes(&s);
+    assert!((v[0] - 20.0 * 20.0 * 10.0).abs() < 1.0, "still the left bay, now 20 wide: {v:?}");
+
+    // The same bay picked by a point (25, 10), stored as a point.
+    let mut s = tray();
+    run(&mut s, "solid.extrude", json!({"sketch": "Tray", "profiles": [{"point": [25, 10]}], "distance": 10}));
+    let id = s.doc.features.last().unwrap().id;
+    if let Some(f) = s.doc_mut().feature_mut(id)
+        && let FeatureKind::Extrude { profiles, .. } = &mut f.kind
+    {
+        *profiles = ProfileSel::Points { points: vec![solidcraft_kernel::api::record::Vec2::new(25.0, 10.0)] };
+    }
+    s.refresh();
+    assert!((volumes(&s)[0] - 6000.0).abs() < 1.0);
+    run(&mut s, "parameters.change", json!({"name": "split", "expression": "20 mm"}));
+    let v = volumes(&s);
+    assert!((v[0] - 40.0 * 20.0 * 10.0).abs() < 1.0, "the point now sits in the right bay: {v:?}");
+}
+
+/// A pick by point is stored by the curves around the picked profile, so it follows too.
+#[test]
+fn a_point_pick_is_stored_by_curves() {
+    let mut s = tray();
+    run(&mut s, "solid.extrude", json!({"sketch": "Tray", "profiles": [{"point": [25, 10]}], "distance": 10}));
+    let ProfileSel::Curves { loops, .. } = extrude_kind(&s) else { panic!("{:?}", extrude_kind(&s)) };
+    let mut ids = loops[0].clone();
+    ids.sort();
+    assert_eq!(ids, ["bottom", "div", "left", "top"]);
+    run(&mut s, "parameters.change", json!({"name": "split", "expression": "20 mm"}));
+    assert_eq!(last_error(&s), None);
+    assert!((volumes(&s)[0] - 4000.0).abs() < 1.0, "{:?}", volumes(&s));
+}
+
+/// The parabola y = x² as a conic (rho 0.5 between (-6, 36) and (6, 36) with its tangents
+/// meeting at (0, -36)), fixed, and a chord across it `h` above its vertex: the region between
+/// them has the area 4/3 h^(3/2), and the chord uses a part of the conic only.
+fn parabola_and_chord() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "4 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bowl"}));
+    run(&mut s, "sketch.conic", json!({"start": [-6, 36], "end": [6, 36], "apex": [0, -36], "rho": 0.5, "connect": false}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["n1.start", "n1.end", "n1.apex"]}));
+    run(&mut s, "sketch.line", json!({"points": [[-2, 4], [2, 4]], "ids": ["chord"]}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "chord", "mode": "horizontal"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "chord.start", "b": "n1"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "chord.end", "b": "n1"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "chord.start"], "type": "vertical", "value": "h"}));
+    s
+}
+
+/// The loop the last feature saved.
+fn saved_loop(s: &Session) -> Vec<String> {
+    let ProfileSel::Curves { loops, .. } = extrude_kind(s) else { panic!("{:?}", extrude_kind(s)) };
+    loops[0].clone()
+}
+
+/// How many spans of curve `id` lie on the outer loop of each profile of the first sketch.
+fn spans(s: &Session, id: &str) -> Vec<usize> {
+    s.model.state().sketches[0].profiles.iter().map(|p| p.outer_curves.iter().filter(|c| *c == id).count()).collect()
+}
+
+/// The bodies' exact volumes: a region bounded by a conic or a spline is off by the chord error
+/// in [`volumes`].
+fn exact_volumes(s: &Session) -> Vec<f64> {
+    s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect()
+}
+
+/// A vertical line `id` at x = 1 from the parabola up to the chord, in the sketch being edited.
+fn line_at_x1(s: &mut Session, id: &str) {
+    run(s, "sketch.line", json!({"points": [[1, 1], [1, 4]], "ids": [id]}));
+    run(s, "sketch.constraint.horizontal_vertical", json!({"line": id, "mode": "vertical"}));
+    run(s, "sketch.constraint.coincident", json!({"a": format!("{id}.start"), "b": "n1"}));
+    run(s, "sketch.constraint.coincident", json!({"a": format!("{id}.end"), "b": "chord"}));
+    run(s, "sketch.dimension", json!({"entities": ["origin", format!("{id}.start")], "type": "horizontal", "value": "1 mm"}));
+}
+
+/// The parabola and chord, with a wall from the parabola at x = 1 up to the chord: both sides
+/// of it are bounded by the conic, the chord and the wall, the left side by more of the conic.
+fn parabola_chord_and_wall() -> Session {
+    let mut s = parabola_and_chord();
+    line_at_x1(&mut s, "wall");
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// A point pick of the region a part of a conic and a chord bound is saved as those two curves,
+/// once each, although the loop has the conic once per span it is flattened into. A parameter
+/// that moves the chord changes how many spans lie on the loop, and the feature still extrudes
+/// that region (saved span by span, it failed with "no profile of Bowl is bounded by exactly").
+#[test]
+fn a_point_pick_bounded_by_part_of_a_conic_follows_a_parameter_change() {
+    let mut s = parabola_and_chord();
+    run(&mut s, "sketch.finish", json!({}));
+    let before = spans(&s, "n1");
+    assert!(before.iter().all(|n| *n > 1), "the conic must be in several spans to show the case: {before:?}");
+    run(&mut s, "solid.extrude", json!({"sketch": "Bowl", "profiles": [{"point": [0, 3]}], "distance": 3}));
+    let mut saved = saved_loop(&s);
+    saved.sort();
+    assert_eq!(saved, ["chord", "n1"]);
+    let v = exact_volumes(&s);
+    assert!((v[0] - 4.0 / 3.0 * 8.0 * 3.0).abs() < 1e-3, "4/3 x 4^1.5 x 3 = 32: {v:?}");
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "25 mm"}));
+    assert_ne!(spans(&s, "n1"), before, "the change must move the number of spans on the loop");
+    assert_eq!(last_error(&s), None);
+    let v = exact_volumes(&s);
+    assert!((v[0] - 4.0 / 3.0 * 125.0 * 3.0).abs() < 1e-3, "4/3 x 25^1.5 x 3 = 500: {v:?}");
+}
+
+/// A pick of the conic and chord region saved by those curves once each falls back as a loop of
+/// lines, arcs and circles does: a line drawn across the region from the conic to the chord cuts
+/// it in two, and the feature extrudes both halves, the region that was picked.
+#[test]
+fn a_point_pick_bounded_by_part_of_a_conic_falls_back_when_a_line_cuts_it() {
+    let mut s = parabola_and_chord();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Bowl", "profiles": [{"point": [0, 3]}], "distance": 3}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Bowl"}));
+    line_at_x1(&mut s, "split");
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(s.model.state().sketches[0].profiles.len(), 2, "the line cuts the region in two");
+    assert_eq!(last_error(&s), None);
+    let v: f64 = exact_volumes(&s).iter().sum();
+    assert!((v - 32.0).abs() < 1e-3, "both halves, 4/3 x 4^1.5 x 3 = 32: {v}");
+}
+
+/// The same for a part of a spline: a fixed spline through five points of y = x² and a chord
+/// with its ends on it, `h` above its vertex. After the chord moves, the feature extrudes the
+/// region a fresh pick by point finds.
+#[test]
+fn a_point_pick_bounded_by_part_of_a_spline_follows_a_parameter_change() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "4 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bowl"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[-6, 36], [-3, 9], [0, 0], [3, 9], [6, 36]]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["s1"]}));
+    run(&mut s, "sketch.line", json!({"points": [[-2, 4], [2, 4]], "ids": ["chord"]}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "chord", "mode": "horizontal"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "chord.start", "b": "s1"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "chord.end", "b": "s1"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "chord.start"], "type": "vertical", "value": "h"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let at = |s: &Session| spans(s, "s1").into_iter().max().unwrap_or(0);
+    let before = at(&s);
+    assert!(before > 1, "the spline must be in several spans to show the case: {before}");
+    run(&mut s, "solid.extrude", json!({"sketch": "Bowl", "profiles": [{"point": [0, 3]}], "distance": 3}));
+    let mut saved = saved_loop(&s);
+    saved.sort();
+    assert_eq!(saved, ["chord", "s1"]);
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "25 mm"}));
+    assert_ne!(at(&s), before, "the change must move the number of spans on the loop");
+    assert_eq!(last_error(&s), None);
+    run(&mut s, "solid.extrude", json!({"sketch": "Bowl", "profiles": [{"point": [0, 3]}], "distance": 3, "operation": "new"}));
+    let v = exact_volumes(&s);
+    assert_eq!(v.len(), 2, "{v:?}");
+    assert!(v[0] > 100.0 && (v[0] - v[1]).abs() < 1e-9 * v[1], "the region below the moved chord: {v:?}");
+}
+
+/// A design saved with the conic span by span, as picks were saved before: after the same change
+/// no region has those spans, and the pick is the error it was, not a guess.
+#[test]
+fn a_pick_saved_span_by_span_keeps_its_exact_meaning() {
+    let mut s = parabola_and_chord();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Bowl", "profiles": [{"point": [0, 3]}], "distance": 3}));
+    let spans_saved = s.model.state().sketches[0].profiles[0].outer_curves.clone();
+    assert!(spans_saved.iter().filter(|id| *id == "n1").count() > 1, "{spans_saved:?}");
+    let id = s.doc.features.last().unwrap().id;
+    if let Some(f) = s.doc_mut().feature_mut(id)
+        && let FeatureKind::Extrude { profiles, .. } = &mut f.kind
+    {
+        *profiles = ProfileSel::Curves { loops: vec![spans_saved], sides: Vec::new() };
+    }
+    s.refresh();
+    assert_eq!(last_error(&s), None, "as saved, the spans still name the region");
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "25 mm"}));
+    let error = last_error(&s).expect("no region has the saved spans");
+    assert!(error.contains("no profile of Bowl is bounded by exactly"), "{error}");
+}
+
+/// A quarter disc closed by a spline `s1`, and a spline `s2` that ends at the arc's corner,
+/// tangent to it from outside. Before #20246 the loop ran through a hairline span of `s2` there,
+/// and a pick saved span by span named it once (#25597). The profile search no longer takes that
+/// detour, so the saved spans less `s2` are the region: the pick falls back to it, with a note.
+/// A curve the sketch does not have is no such span, and stays an error.
+#[test]
+fn a_span_pick_saved_with_a_hairline_spline_span_falls_back_without_it() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Quarter"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 10], [-1, 6], [-1, 4], [0, 0]], "connect": false}));
+    let tangent = [[7.075556, 8.034845], [8.964569, 5.783607], [10.0, 2.938783], [10.0, 0.0]];
+    run(&mut s, "sketch.spline.control_point", json!({"points": tangent, "connect": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Quarter", "profiles": [{"point": [3, 3]}], "distance": 2}));
+    let built = exact_volumes(&s);
+    let profiles = &s.model.state().sketches[0].profiles;
+    assert_eq!(profiles.len(), 1, "no hairline region beside the corner");
+    let now = profiles[0].outer_curves.clone();
+    assert!(!now.contains(&"s2".to_string()) && now.iter().filter(|id| *id == "s1").count() > 1, "{now:?}");
+    let id = s.doc.features.last().unwrap().id;
+    let pick = |s: &mut Session, extra: &str| {
+        let mut saved = now.clone();
+        saved.push(extra.into());
+        if let Some(f) = s.doc_mut().feature_mut(id)
+            && let FeatureKind::Extrude { profiles, .. } = &mut f.kind
+        {
+            *profiles = ProfileSel::Curves { loops: vec![saved], sides: Vec::new() };
+        }
+        s.refresh();
+    };
+    pick(&mut s, "s2");
+    assert_eq!(last_error(&s), None);
+    let warning = s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(warning.contains("`s2`"), "{warning}");
+    let v = exact_volumes(&s);
+    assert!(v.len() == 1 && (v[0] - built[0]).abs() < 1e-9 * built[0], "{v:?} vs {built:?}");
+    pick(&mut s, "s3");
+    let error = last_error(&s).expect("a curve the sketch lacks is no dropped span");
+    assert!(error.contains("no profile of Quarter is bounded by exactly"), "{error}");
+}
+
+/// A loop of lines and arcs that lists a curve twice (a circle's two arcs on a band across it)
+/// keeps its saved form: an analytic loop is read as its curves whatever the pieces already.
+#[test]
+fn an_analytic_pick_is_saved_piece_by_piece_as_before() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Band"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, -3], [20, -3]], "ids": ["low"]}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, 3], [20, 3]], "ids": ["high"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Band", "profiles": [{"point": [0, 0]}], "distance": 10}));
+    let saved = saved_loop(&s);
+    let circle: Vec<&String> = saved.iter().filter(|id| !["low", "high"].contains(&id.as_str())).collect();
+    assert!(circle.len() == 2 && circle[0] == circle[1], "the circle once for each of its arcs: {saved:?}");
+    assert_eq!(last_error(&s), None);
+}
+
+/// A loop with the output of a free-form offset keeps its spans as saved: a spline arch, its
+/// offset 1 mm inside, and two lines across both bound a strip, picked by a point in it.
+#[test]
+fn a_pick_with_an_offset_output_is_saved_span_by_span_as_before() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arch"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[-10, 0], [-5, 8], [0, 10], [5, 8], [10, 0]]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["s1"]}));
+    run(&mut s, "sketch.offset", json!({"curves": ["s1"], "distance": 1, "side": [0, 0], "chain": false}));
+    run(&mut s, "sketch.line", json!({"points": [[-3, 0], [-3, 15]], "ids": ["west"]}));
+    run(&mut s, "sketch.line", json!({"points": [[3, 0], [3, 15]], "ids": ["east"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Arch", "profiles": [{"point": [0, 9.5]}], "distance": 2}));
+    let saved = saved_loop(&s);
+    let repeated = saved.iter().any(|id| saved.iter().filter(|other| *other == id).count() > 1);
+    assert!(repeated, "saved span by span: {saved:?}");
+    assert!(saved.iter().any(|id| !["s1", "west", "east"].contains(&id.as_str())), "with the offset output: {saved:?}");
+}
+
+/// The same with the output of an analytic offset: a spline arch, a line across it and the line's
+/// offset 1 mm above bound a strip, picked by a point in it; the arch stays span by span.
+#[test]
+fn a_pick_with_an_analytic_offset_output_is_saved_span_by_span_as_before() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arch"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[-10, 0], [-5, 8], [0, 10], [5, 8], [10, 0]]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["s1"]}));
+    run(&mut s, "sketch.line", json!({"points": [[-12, 5], [12, 5]], "ids": ["base"]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["base"]}));
+    run(&mut s, "sketch.offset", json!({"curves": ["base"], "distance": 1, "side": [0, 7], "chain": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Arch", "profiles": [{"point": [0, 5.5]}], "distance": 2}));
+    let saved = saved_loop(&s);
+    assert!(saved.iter().filter(|id| *id == "s1").count() > 1, "the arch saved span by span: {saved:?}");
+    assert!(saved.iter().any(|id| !["s1", "base"].contains(&id.as_str())), "with the offset output: {saved:?}");
+}
+
+/// Two regions bounded by the same curves are told apart by their span counts only, so the pick
+/// keeps them. When the counts move, neither region is the saved one for sure, and the pick is an
+/// error, not a guess (as it was before picks were saved by their curves alone).
+#[test]
+fn a_span_pick_between_two_regions_of_the_same_curves_is_not_guessed() {
+    let mut s = parabola_chord_and_wall();
+    run(&mut s, "solid.extrude", json!({"sketch": "Bowl", "profiles": [{"point": [-1, 3]}], "distance": 3}));
+    let saved = saved_loop(&s);
+    assert!(saved.iter().filter(|id| *id == "n1").count() > 1, "saved span by span: {saved:?}");
+    // Left of the wall: the integral of 4 - x² from -2 to 1 is 9.
+    let v = exact_volumes(&s);
+    assert!((v[0] - 27.0).abs() < 1e-3, "{v:?}");
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "25 mm"}));
+    let now = spans(&s, "n1");
+    assert!(!now.contains(&saved.iter().filter(|id| *id == "n1").count()), "no region has the saved spans: {now:?}");
+    let error = last_error(&s).expect("two regions share the curves, and neither has the saved spans");
+    assert!(error.contains("no profile of Bowl is bounded by exactly"), "{error}");
+}
+
+/// Of two regions bounded by the same curves, the one picked is cut by a new line: the other is
+/// now the one region those curves bound, and it is not taken for the one picked. The pick was
+/// saved span by span, and no region has those spans now: an error, not the other region.
+#[test]
+fn a_span_pick_is_not_taken_for_its_twin_when_a_line_cuts_it() {
+    let mut s = parabola_chord_and_wall();
+    // Right of the wall: the integral of 4 - x² from 1 to 2 is 5/3.
+    run(&mut s, "solid.extrude", json!({"sketch": "Bowl", "profiles": [{"point": [1.5, 3]}], "distance": 3}));
+    let v = exact_volumes(&s);
+    assert!((v[0] - 5.0).abs() < 1e-3, "{v:?}");
+    let saved = saved_loop(&s);
+    assert!(saved.iter().filter(|id| *id == "n1").count() > 1, "saved span by span: {saved:?}");
+    run(&mut s, "sketch.edit", json!({"sketch": "Bowl"}));
+    run(&mut s, "sketch.line", json!({"points": [[1.6, 2], [1.6, 4]], "ids": ["cut"]}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "cut", "mode": "vertical"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "cut.start", "b": "n1"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "cut.end", "b": "chord"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let error = last_error(&s).unwrap_or_else(|| panic!("the left region was taken: {:?}", exact_volumes(&s)));
+    assert!(error.contains("no profile of Bowl is bounded by exactly"), "{error}");
+}
+
+/// New explicit API lists are sets even when reordered or repeated. Their saved
+/// form must not accidentally become a legacy graph-span multiset.
+#[test]
+fn explicit_curve_pick_normalizes_repeats_before_save_and_parameter_edit() {
+    let mut s = tray();
+    run(&mut s, "solid.extrude", json!({"sketch":"Tray","profiles":[{"curves":["top","bottom","div","left","bottom","top"]}],"distance":10}));
+    let ProfileSel::Curves { loops, .. } = extrude_kind(&s) else { panic!("{:?}", extrude_kind(&s)) };
+    assert_eq!(loops, vec![vec!["top", "bottom", "div", "left"]]);
+    let mut reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    run(&mut reopened, "parameters.change", json!({"name":"split","expression":"20 mm"}));
+    assert_eq!(last_error(&reopened), None);
+    assert!((volumes(&reopened)[0] - 4000.0).abs() < 1.0);
+}
+
+#[test]
+fn repeated_explicit_curve_ids_do_not_count_split_graph_spans() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"S"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0],[10,10],[0,10]],"closed":true,"ids":["a","b","c","d"]}));
+    run(&mut s, "sketch.line", json!({"points":[[5,-5],[5,0]],"ids":["stub"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(s.model.state().sketches[0].profiles[0].outer_curves.iter().filter(|id| *id == "a").count(), 2);
+    run(&mut s, "solid.extrude", json!({"sketch":"S","profiles":[{"curves":["d","a","a","a","c","b"]}],"distance":2}));
+    let ProfileSel::Curves { loops, .. } = extrude_kind(&s) else { panic!("{:?}", extrude_kind(&s)) };
+    assert_eq!(loops, vec![vec!["d", "a", "c", "b"]]);
+    let reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    assert_eq!(last_error(&reopened), None);
+    assert!((volumes(&reopened)[0] - 200.0).abs() < 1e-3);
+}
+
+/// Curves cut into several pieces of one loop still name it: a line ending on the square's
+/// bottom from outside cuts the bottom in two, both pieces on the square's loop.
+#[test]
+fn a_curve_cut_into_pieces_still_names_its_profile() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 10], [0, 10]], "closed": true, "ids": ["a", "b", "c", "d"]}));
+    run(&mut s, "sketch.line", json!({"points": [[5, -5], [5, 0]], "ids": ["stub"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let ps = &s.model.state().sketches[0].profiles;
+    assert_eq!(ps.len(), 1);
+    assert_eq!(ps[0].outer_curves.iter().filter(|c| *c == "a").count(), 2, "the bottom is in two pieces: {:?}", ps[0].outer_curves);
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": [{"curves": ["a", "b", "c", "d"]}], "distance": 2}));
+    assert_eq!(last_error(&s), None);
+    assert!((volumes(&s)[0] - 200.0).abs() < 1e-3, "{:?}", volumes(&s));
+}
+
+/// Both halves of a circle cut by a line are bounded by the same two curves: an error, not one
+/// of them. A list no profile matches is an error too.
+#[test]
+fn ambiguous_and_missing_curve_picks_are_errors() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "ring"}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, 0], [20, 0]], "ids": ["cut"]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 3, "id": "dot"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let e = s.execute("solid.extrude", &json!({"sketch": "S", "profiles": [{"curves": ["ring", "cut"]}], "distance": 2})).unwrap_err().to_string();
+    assert!(e.contains("2 profiles"), "{e}");
+    assert!(s.model.state().bodies.is_empty());
+    let e = s.execute("solid.extrude", &json!({"sketch": "S", "profiles": [{"curves": ["ring"]}], "distance": 2})).unwrap_err().to_string();
+    assert!(e.contains("no profile"), "{e}");
+    let e = s.execute("solid.extrude", &json!({"sketch": "S", "profiles": [{"curves": ["dot", "cut"]}], "distance": 2})).unwrap_err().to_string();
+    assert!(e.contains("no profile"), "{e}");
+    // A closed curve alone.
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": [{"curves": ["dot"]}], "distance": 2}));
+    assert!((volumes(&s)[0] - std::f64::consts::PI * 9.0 * 2.0).abs() < 0.5, "{:?}", volumes(&s));
+}
+
+/// An island inside the picked outline is its hole, as with a pick by point; the island is a
+/// profile of its own, picked by its curve.
+#[test]
+fn a_curve_pick_keeps_islands_as_holes() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20], [0, 20]], "closed": true, "ids": ["a", "b", "c", "d"]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 10], "radius": 5, "id": "hole"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": [{"curves": ["a", "b", "c", "d"]}], "distance": 1}));
+    let disc = std::f64::consts::PI * 25.0;
+    assert!((volumes(&s)[0] - (400.0 - disc)).abs() < 0.5, "{:?}", volumes(&s));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": [{"curves": ["hole"]}], "distance": 1, "operation": "new"}));
+    assert!((volumes(&s)[1] - disc).abs() < 0.5, "{:?}", volumes(&s));
+}
+
+/// Curve picks are saved in the design file and read back; timeline.edit takes the command's
+/// `profiles` form.
+#[test]
+fn curve_picks_save_load_and_edit() {
+    let mut s = tray();
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Tray", "profiles": [{"curves": ["left", "bottom", "div", "top"]}], "distance": 10, "name": "Bay"}),
+    );
+    let text = serde_json::to_string(&*s.doc).unwrap();
+    let doc = solidcraft_doc::format::read(&text).unwrap();
+    let mut t = crate::session_new(doc);
+    assert_eq!(extrude_kind(&t), extrude_kind(&s));
+    run(&mut t, "parameters.change", json!({"name": "split", "expression": "20 mm"}));
+    assert!((volumes(&t)[0] - 4000.0).abs() < 1.0, "{:?}", volumes(&t));
+    // Switch to the right bay through timeline.edit.
+    run(&mut t, "timeline.edit", json!({"feature": "Bay", "set": {"profiles": [{"curves": ["div", "bottom", "right", "top"]}]}}));
+    assert!((volumes(&t)[0] - 8000.0).abs() < 1.0, "{:?}", volumes(&t));
+    run(&mut t, "timeline.edit", json!({"feature": "Bay", "set": {"profiles": [{"point": [5, 5]}]}}));
+    assert!(matches!(extrude_kind(&t), ProfileSel::Curves { .. }), "{:?}", extrude_kind(&t));
+    assert!((volumes(&t)[0] - 4000.0).abs() < 1.0, "{:?}", volumes(&t));
+    // An old design's point pick still loads and evaluates.
+    let saved = serde_json::to_string(&extrude_kind(&s)).unwrap();
+    let old = text.replace(&saved, r#"{"type":"points","points":[[25.0,10.0]]}"#);
+    assert_ne!(old, text);
+    let t = crate::session_new(solidcraft_doc::format::read(&old).unwrap());
+    assert!((volumes(&t)[0] - 6000.0).abs() < 1.0, "{:?}", volumes(&t));
+}
+
+/// Two separate 10 x 10 squares, the first at x 0..10 and the second at x 20..30, each named by
+/// its four lines.
+fn two_squares() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pair"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 10], [0, 10]], "closed": true, "ids": ["a1", "a2", "a3", "a4"]}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [30, 0], [30, 10], [20, 10]], "closed": true, "ids": ["b1", "b2", "b3", "b4"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// A `profiles` list that mixes `{curves}` and `{point}` picks is one extrude of every region
+/// picked, the same as the all-curves list.
+#[test]
+fn a_profiles_list_can_mix_curve_and_point_picks() {
+    let mut s = two_squares();
+    run(&mut s, "solid.extrude", json!({"sketch": "Pair", "profiles": [{"curves": ["a1", "a2", "a3", "a4"]}, {"point": [25, 5]}], "distance": 5}));
+    assert_eq!(last_error(&s), None);
+    let mixed = volumes(&s);
+    // The squares do not touch, so each is a body of its own: 2 x 10 x 10 x 5 mm^3 in all.
+    assert_eq!(mixed.len(), 2, "{mixed:?}");
+    assert!((mixed.iter().sum::<f64>() - 1000.0).abs() < 1e-3, "{mixed:?}");
+    // Each entry is saved as that entry is saved alone in a list.
+    let ProfileSel::Mixed { picks } = extrude_kind(&s) else { panic!("{:?}", extrude_kind(&s)) };
+    assert!(matches!(picks.as_slice(), [ProfileSel::Curves { loops: a, .. }, ProfileSel::Curves { loops: b, .. }] if a.len() == 1 && b.len() == 1));
+
+    let mut t = two_squares();
+    run(
+        &mut t,
+        "solid.extrude",
+        json!({"sketch": "Pair", "profiles": [{"curves": ["a1", "a2", "a3", "a4"]}, {"curves": ["b1", "b2", "b3", "b4"]}], "distance": 5}),
+    );
+    assert_eq!(volumes(&t).len(), mixed.len());
+    assert!((volumes(&t).iter().sum::<f64>() - 1000.0).abs() < 1e-3, "{:?}", volumes(&t));
+}
+
+/// An index may sit beside a point pick too; the points of the list can come first.
+#[test]
+fn a_profiles_list_can_mix_an_index_with_curves_and_points() {
+    let mut s = two_squares();
+    run(&mut s, "solid.extrude", json!({"sketch": "Pair", "profiles": [{"point": [5, 5]}, ["b1", "b2", "b3", "b4"]], "distance": 5}));
+    assert!((volumes(&s).iter().sum::<f64>() - 1000.0).abs() < 1e-3, "{:?}", volumes(&s));
+    let mut s = two_squares();
+    let first = solidcraft_doc::profile_selection_indices(
+        s.model.state().sketch(s.doc.features.last().map(|f| f.id).unwrap_or(0)).unwrap(),
+        &ProfileSel::Curves { loops: vec![vec!["a1".into(), "a2".into(), "a3".into(), "a4".into()]], sides: Vec::new() },
+    )
+    .unwrap()[0];
+    run(&mut s, "solid.extrude", json!({"sketch": "Pair", "profiles": [first, {"point": [25, 5]}], "distance": 5}));
+    assert!((volumes(&s).iter().sum::<f64>() - 1000.0).abs() < 1e-3, "{:?}", volumes(&s));
+}
+
+/// A point in no region is refused with an error, also beside curve picks.
+#[test]
+fn a_mixed_profiles_list_with_a_point_outside_every_region_is_refused() {
+    let mut s = two_squares();
+    let err = s
+        .execute("solid.extrude", &json!({"sketch": "Pair", "profiles": [{"curves": ["a1", "a2", "a3", "a4"]}, {"point": [15, 5]}], "distance": 5}))
+        .unwrap_err();
+    assert!(err.to_string().contains("contains the point"), "{err}");
+    assert!(volumes(&s).is_empty());
+}
+
+/// A mixed list builds what the list of the same regions in one form builds, and each of its
+/// entries is saved as that entry is saved alone in a list of its form.
+#[test]
+fn a_mixed_profiles_list_is_saved_as_the_list_of_one_form() {
+    let alone = |profiles: Value| {
+        let mut s = two_squares();
+        run(&mut s, "solid.extrude", json!({"sketch": "Pair", "profiles": profiles, "distance": 5}));
+        extrude_kind(&s)
+    };
+    let mut t = two_squares();
+    run(&mut t, "solid.extrude", json!({"sketch": "Pair", "profiles": [["b4", "b1", "b2", "b3"], {"point": [5, 5]}], "distance": 5}));
+    let expected = ProfileSel::Mixed { picks: vec![alone(json!([["b4", "b1", "b2", "b3"]])), alone(json!([{"point": [5, 5]}]))] };
+    assert_eq!(extrude_kind(&t), expected);
+    let mut s = two_squares();
+    run(&mut s, "solid.extrude", json!({"sketch": "Pair", "profiles": [{"point": [25, 5]}, {"point": [5, 5]}], "distance": 5}));
+    assert!((volumes(&s).iter().sum::<f64>() - volumes(&t).iter().sum::<f64>()).abs() < 1e-3);
+}
+
+/// One region picked twice, once by its curves and once by a point, is refused, as a list of
+/// indices or of points refuses a repeat; so is a curve pick that bounds no profile.
+#[test]
+fn a_mixed_profiles_list_that_names_a_region_twice_is_refused() {
+    let mut s = two_squares();
+    let err = s
+        .execute("solid.extrude", &json!({"sketch": "Pair", "profiles": [{"curves": ["a1", "a2", "a3", "a4"]}, {"point": [5, 5]}], "distance": 5}))
+        .unwrap_err();
+    assert!(err.to_string().contains("same profile"), "{err}");
+    let err =
+        s.execute("solid.extrude", &json!({"sketch": "Pair", "profiles": [{"curves": ["a1", "b2"]}, {"point": [5, 5]}], "distance": 5})).unwrap_err();
+    assert!(err.to_string().contains("no profile of Pair is bounded by exactly the curves"), "{err}");
+    let err =
+        s.execute("solid.extrude", &json!({"sketch": "Pair", "profiles": [{"curves": ["a1", "a2", "a3", "a4"]}, 99], "distance": 5})).unwrap_err();
+    assert!(err.to_string().contains("no profile 99"), "{err}");
+    assert!(volumes(&s).is_empty());
+}
+
+/// The other commands that take `profiles` with a sketch read a mixed list too (a surface
+/// extrude here), and so does a redefine of the feature.
+#[test]
+fn a_mixed_profiles_list_works_for_surfaces_and_in_a_redefine() {
+    let mut s = two_squares();
+    run(&mut s, "surface.extrude", json!({"sketch": "Pair", "profiles": [{"curves": ["a1", "a2", "a3", "a4"]}, {"point": [25, 5]}], "distance": 5}));
+    assert!(s.doc.features.last().is_some_and(|f| s.model.result(f.id).is_some_and(|r| r.error.is_none())));
+
+    let mut t = two_squares();
+    run(&mut t, "solid.extrude", json!({"sketch": "Pair", "profiles": [{"point": [5, 5]}], "distance": 5, "name": "Bay"}));
+    assert!((volumes(&t).iter().sum::<f64>() - 500.0).abs() < 1e-3, "{:?}", volumes(&t));
+    run(&mut t, "timeline.edit", json!({"feature": "Bay", "set": {"profiles": [{"curves": ["a1", "a2", "a3", "a4"]}, {"point": [25, 5]}]}}));
+    assert_eq!(last_error(&t), None);
+    assert!((volumes(&t).iter().sum::<f64>() - 1000.0).abs() < 1e-3, "{:?}", volumes(&t));
+}
+
+/// A malformed point inside a mixed list gets the error a list of points gives.
+#[test]
+fn a_mixed_profiles_list_with_a_malformed_point_says_so() {
+    let mut s = two_squares();
+    for profiles in [json!([0, {"point": "x"}]), json!([0, {"point": [1]}]), json!([{"curves": ["a1", "a2", "a3", "a4"]}, {"point": [1, "y"]}])] {
+        let err = s.execute("solid.extrude", &json!({"sketch": "Pair", "profiles": profiles, "distance": 5})).unwrap_err();
+        assert!(err.to_string().contains("profile point must be [x, y]"), "{profiles}: {err}");
+    }
+    let err = s.execute("solid.extrude", &json!({"sketch": "Pair", "profiles": [{"point": "x"}, {"point": [1, 2]}], "distance": 5})).unwrap_err();
+    assert!(err.to_string().contains("profile point must be [x, y]"), "{err}");
+    assert!(volumes(&s).is_empty());
+}
+
+/// Two circles of radius `r` 0.6 mm apart and a fixed line through both centres, drawn on from
+/// below and ending just above the lower circle: on r = 3.04 mm the line cuts the lens and the
+/// lower crescent into mirror twins, which the curves around them can't tell apart.
+fn twin_sketch(r: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": r}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "s"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 19.4], "radius": 3.04}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "diameter", "value": "2*r"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 20], "radius": 3.04}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c2"], "type": "diameter", "value": "2*r"}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "c1.center", "fixed": true}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "c2.center", "fixed": true}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 1.75], [0, 22.5]]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1", "fixed": true}));
+    // A region bounded by an ellipse, which no side of a curve can name: a pick list with it is
+    // not saved by sides.
+    run(&mut s, "sketch.ellipse", json!({"center": [30, 10], "major": [34, 10], "minor_radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The region inside the ellipse of [`twin_sketch`].
+const ELLIPSE_PICK: [f64; 2] = [30.0, 10.0];
+
+/// Halves of the lens (the first two) and of the lower crescent (the last two) of [`twin_sketch`].
+const TWIN_PICKS: [[f64; 2]; 4] = [[-1.26, 19.7], [1.26, 19.7], [-0.5, 16.5], [0.5, 16.5]];
+
+/// Mirror twins picked by a mixed list (an index beside points) are still the regions under
+/// those picks after a parameter change renumbers the regions: the points are kept as a list of
+/// points keeps them (#22390), not turned into region numbers that name other regions.
+#[test]
+fn twin_regions_picked_by_a_mixed_list_follow_a_change_of_the_regions() {
+    let mixed = |r: &str| {
+        let mut s = twin_sketch(r);
+        let id = s.doc.find_feature("s").unwrap().id;
+        let first = {
+            let st = s.model.state();
+            let profiles = &st.sketch(id).unwrap().profiles;
+            solidcraft_sketch::profile_at_point(profiles, solidcraft_kernel::api::record::Vec2::new(TWIN_PICKS[0][0], TWIN_PICKS[0][1])).unwrap()
+        };
+        let profiles = json!([first, {"point": TWIN_PICKS[1]}, {"point": TWIN_PICKS[2]}, {"point": TWIN_PICKS[3]}, {"point": ELLIPSE_PICK}]);
+        run(&mut s, "solid.extrude", json!({"sketch": "s", "profiles": profiles, "distance": 2, "name": "E"}));
+        s
+    };
+    let by_points = |r: &str, picks: &[[f64; 2]]| {
+        let mut s = twin_sketch(r);
+        let mut profiles: Vec<Value> = picks.iter().map(|p| json!({"point": p})).collect();
+        profiles.push(json!({"point": ELLIPSE_PICK}));
+        run(&mut s, "solid.extrude", json!({"sketch": "s", "profiles": profiles, "distance": 2, "name": "E"}));
+        s
+    };
+    let total = |s: &Session| volumes(s).iter().sum::<f64>();
+    let mut s = mixed("3.04 mm");
+    assert_eq!(last_error(&s), None);
+    let ProfileSel::Mixed { picks } = extrude_kind(&s) else { panic!("{:?}", extrude_kind(&s)) };
+    assert_eq!(picks.len(), 5);
+    // Each point is kept as it is alone in a list; the ellipse's region is saved by its boundary.
+    assert!(matches!(&picks[1..4], [ProfileSel::Points { .. }, ProfileSel::Points { .. }, ProfileSel::Points { .. }]), "{picks:?}");
+    assert!(matches!(&picks[4], ProfileSel::WholeBoundaries { .. }), "{picks:?}");
+    assert_eq!(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap(), *s.doc, "the saved picks reopen");
+    assert!((total(&s) - total(&by_points("3.04 mm", &TWIN_PICKS))).abs() < 1e-3);
+    // The radius grows until the line no longer cuts the lens: the regions are renumbered.
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "3.45 mm"}));
+    assert_eq!(last_error(&s), None);
+    let built = total(&by_points("3.45 mm", &TWIN_PICKS[1..]));
+    assert!((total(&s) - built).abs() < 1e-3, "{} after the change, {built} built so", total(&s));
+}
+
+/// A drawn rectangle `r1`..`r4` that crosses the outline of the box it is drawn on is cut in two
+/// by that outline (projected reference geometry), and a square `q1`..`q4` stands apart.
+fn cut_outline() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "10 mm", "name": "E1"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [10, 10, 10]}, "name": "S2"}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 5], [50, 5], [50, 15], [30, 15]], "closed": true, "ids": ["r1", "r2", "r3", "r4"]}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 0], [70, 0], [70, 10], [60, 10]], "closed": true, "ids": ["q1", "q2", "q3", "q4"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// A curve entry of a mixed list names the one region its curves bound, as a curve-only list does:
+/// it is not grown to the whole drawn rectangle that the outline of the box cuts in two.
+#[test]
+fn a_curve_pick_in_a_mixed_list_is_not_grown_to_the_drawn_profile() {
+    let piece = ["l4", "r3", "r4", "r1"];
+    let volume_of = |profiles: Value| {
+        let mut s = cut_outline();
+        run(&mut s, "solid.extrude", json!({"sketch": "S2", "profiles": profiles, "distance": 5, "operation": "new"}));
+        volumes(&s).iter().sum::<f64>() - 40.0 * 20.0 * 10.0
+    };
+    // The piece inside the box is 10 x 10 mm; the other piece (outside the box) is another 100 mm².
+    assert!((volume_of(json!([{"curves": piece}])) - 100.0 * 5.0).abs() < 1e-3);
+    let mixed = volume_of(json!([{"curves": piece}, {"point": [65, 5]}]));
+    assert!((mixed - 200.0 * 5.0).abs() < 1e-3, "{mixed}");
+}

@@ -33,6 +33,7 @@ use solidcraft_theme::Tokens;
 
 mod gap;
 mod name_prompt;
+pub(crate) mod tap_size;
 pub(crate) mod window;
 
 /// Orientation mode chosen for the Sketch Dimension tool before placing (#26398).
@@ -151,6 +152,8 @@ pub(super) struct Edit {
     /// An unnamed driven dimension was clicked: the prompt that names it is open, and the value
     /// waits under it for the name ([`name_prompt`]).
     naming: Option<name_prompt::Naming>,
+    /// A selection value was explicitly requested, even with persistent dimensions hidden.
+    show_when_hidden: bool,
 }
 
 /// A new [`Edit::opened`].
@@ -221,6 +224,8 @@ struct DimensionDraft {
     path: Option<Vec<u64>>,
     pending: std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat>,
     entities: Vec<String>,
+    /// A quick-size label measures the whole item, independent of text placement.
+    dimension_type: Option<&'static str>,
     /// Where the text goes (None: the dimension's default place).
     at: Option<Vec2>,
     checked_expr: String,
@@ -264,6 +269,9 @@ impl DimensionDraft {
             "scale_sketch": self.scale_sketch,
             "scale_about_origin": self.scale_about_origin,
         });
+        if let Some(kind) = self.dimension_type {
+            params["type"] = json!(kind);
+        }
         if let Some(at) = self.at {
             params["text_at"] = json!([at.x, at.y]);
         }
@@ -317,6 +325,7 @@ fn shown_error(id: &str, e: &str) -> String {
 
 pub fn cancel() {
     EDIT.with(|edit| *edit.borrow_mut() = None);
+    name_prompt::close_alone();
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
     RADIAL_MODE.with(|mode| mode.set(None));
     CONSUMED_OUTSIDE_PRESS.set(false);
@@ -435,6 +444,11 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
         }
         return Ok(());
     }
+    open_draft(param, expr, draft);
+    Ok(())
+}
+
+fn open_draft(param: String, expr: String, draft: DimensionDraft) {
     EDIT.with(|edit| {
         *edit.borrow_mut() = Some(Edit {
             param,
@@ -457,10 +471,10 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
             create_variable: None,
             opened: next_opened(),
             naming: None,
+            show_when_hidden: false,
         })
     });
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
-    Ok(())
 }
 
 /// Type-first creation: the picks determine a dimension, so its value takes the keyboard at
@@ -504,6 +518,7 @@ pub fn begin_live(app: &mut SolveApp, entities: Vec<String>, pointer: Option<Pos
             create_variable: None,
             opened: next_opened(),
             naming: None,
+            show_when_hidden: false,
         })
     });
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
@@ -751,8 +766,25 @@ fn draft_of(
     driven: bool,
     radial_diameter: Option<bool>,
 ) -> Result<(String, String, DimensionDraft), String> {
+    draft_of_kind(app, sketch, entities, at, orientation, driven, radial_diameter, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draft_of_kind(
+    app: &SolveApp,
+    sketch: u64,
+    entities: &[String],
+    at: Option<Vec2>,
+    orientation: DimensionOrientation,
+    driven: bool,
+    radial_diameter: Option<bool>,
+    dimension_type: Option<&'static str>,
+) -> Result<(String, String, DimensionDraft), String> {
     let mut scratch = app.session.scratch();
     let mut params = json!({"entities": entities_value(entities), "driven": driven});
+    if let Some(kind) = dimension_type {
+        params["type"] = json!(kind);
+    }
     if let Some(at) = at {
         params["text_at"] = json!([at.x, at.y]);
     }
@@ -784,6 +816,7 @@ fn draft_of(
         path: app.session.active_occurrence_path.clone(),
         pending: app.session.pending_moves.clone(),
         entities: entities.to_vec(),
+        dimension_type,
         at,
         checked_expr: expr.clone(),
         preview: crate::open_meshing::session_world(&scratch),
@@ -1022,6 +1055,11 @@ fn model_hit(pos: Pos2) -> Option<ModelDim> {
     MODEL.with(|m| m.borrow().iter().rev().find(|x| x.text.expand(2.0).contains(pos)).cloned())
 }
 
+/// The annotation plane's dimension whose value text is under a screen position: (plane, id).
+pub(crate) fn plane_dimension_at(pos: Pos2) -> Option<(u64, String)> {
+    model_hit(pos).filter(|d| d.on_plane.is_some()).map(|d| (d.sketch, d.id))
+}
+
 /// Is a finished sketch's shown dimension value under a screen position?
 pub(crate) fn model_text_at(pos: Pos2) -> bool {
     model_hit(pos).is_some()
@@ -1073,6 +1111,7 @@ fn open_model(app: &mut SolveApp, d: ModelDim) -> bool {
             create_variable: None,
             opened: next_opened(),
             naming: None,
+            show_when_hidden: false,
         })
     });
     true
@@ -1146,6 +1185,10 @@ fn open_editor(app: &mut SolveApp, id: Option<String>) -> bool {
     let Some(d) = id.and_then(|id| DRAWN.with(|d| d.borrow().iter().find(|x| x.id == id).cloned())) else {
         return false;
     };
+    open_drawn_editor(app, d, false)
+}
+
+fn open_drawn_editor(app: &mut SolveApp, d: Drawn, show_when_hidden: bool) -> bool {
     // A dimension a closed group holds changes only with Edit Group Contents.
     let holder = app
         .session
@@ -1191,6 +1234,7 @@ fn open_editor(app: &mut SolveApp, id: Option<String>) -> bool {
             create_variable: None,
             opened: next_opened(),
             naming: None,
+            show_when_hidden,
         })
     });
     true
@@ -1222,6 +1266,7 @@ pub(crate) fn edit_sheet_text(target: SheetText, title: &str, text: String, at: 
             create_variable: None,
             opened: next_opened(),
             naming: None,
+            show_when_hidden: false,
         })
     });
 }
@@ -1612,6 +1657,12 @@ fn label_marked(k: &ConstraintKind, radius_mark: bool, expr: Option<&str>, drive
 /// Remove only the current design unit from a displayed length dimension. The editor
 /// retains its units; angle labels keep their degree symbol. Driven labels end in a
 /// closing parenthesis, so the unit is removed from just before that mark (#16315).
+/// How many like features a dimension measures, before its text: `4X ` under ASME Y14.5, `4× `
+/// under ISO, nothing for one.
+pub(crate) fn count_prefix(count: Option<u32>, asme: bool) -> String {
+    count.filter(|n| *n > 1).map(|n| format!("{n}{} ", if asme { 'X' } else { '×' })).unwrap_or_default()
+}
+
 pub(crate) fn canvas_label(label: String, design_unit: &str, hide_design_unit: bool) -> String {
     if !hide_design_unit {
         return label;
@@ -1710,7 +1761,14 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     let sk = &ss.sketch;
     if sk.view.hide_dimensions {
         DRAWN.with(|d| d.borrow_mut().clear());
+        // The dimension a name was being asked for is no longer shown: its prompt goes with it,
+        // or it would wait unseen and keep clicks from the view.
+        name_prompt::close_alone();
         if draft.is_none() {
+            if EDIT.with(|edit| edit.borrow().as_ref().is_some_and(|edit| edit.show_when_hidden)) {
+                window::paint(app, painter, proj);
+                edit_box(app, ui.ctx());
+            }
             return;
         }
     }
@@ -1957,6 +2015,7 @@ pub fn edit_param(app: &SolveApp, param: &str) {
             create_variable: None,
             opened: next_opened(),
             naming: None,
+            show_when_hidden: false,
         })
     });
 }
@@ -2096,11 +2155,20 @@ pub fn pick_reference(app: &mut SolveApp, ctx: &egui::Context, pos: Pos2, double
 
 /// The prompt naming a clicked driven dimension is open.
 fn naming() -> bool {
-    EDIT.with(|e| e.try_borrow().ok().is_some_and(|e| e.as_ref().is_some_and(|e| e.naming.is_some())))
+    name_prompt::alone() || EDIT.with(|e| e.try_borrow().ok().is_some_and(|e| e.as_ref().is_some_and(|e| e.naming.is_some())))
+}
+
+/// Ask for a name for the driven dimension `constraint` of the sketch being edited, from its
+/// right-click menu (#28554): the prompt a click shows while a value is typed, with the same
+/// suggested name. The dimension gets the name and nothing else changes.
+pub fn name_driven(app: &SolveApp, constraint: &str) {
+    if unnamed_driven(app, constraint) {
+        name_prompt::open_alone(app, constraint);
+    }
 }
 
 /// `id` is a driven dimension of the sketch being edited that has no read-only name.
-fn unnamed_driven(app: &SolveApp, id: &str) -> bool {
+pub(crate) fn unnamed_driven(app: &SolveApp, id: &str) -> bool {
     let Some(sketch) = app.session.active_sketch else { return false };
     app.session.doc.sketch(sketch).ok().is_some_and(|sk| sk.constraints.iter().any(|c| c.id == id && c.driven && c.driven_param.is_none()))
 }
@@ -2281,6 +2349,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
         CONSUMED_OUTSIDE_PRESS.set(false);
     }
     let menu_was_over = MENU_OVER_PLACEMENT.replace(crate::context_menu::open_while_placing_radial(app));
+    name_prompt::show_alone(app, ctx);
     let Some(mut e) = EDIT.with(|x| x.borrow_mut().take()) else { return };
     if menu_was_over && !MENU_OVER_PLACEMENT.get() {
         // The menu closed (Esc, a click outside it, or a row that leaves the placement on): the
@@ -3507,6 +3576,14 @@ mod tests {
 
     /// Display labels can omit just the design's length unit. Inputs and the existing
     /// unmodified label helper still retain their unit; angular dimensions keep degrees.
+    #[test]
+    fn a_count_reads_4x_under_asme_and_4_times_under_iso_and_nothing_for_one() {
+        assert_eq!(count_prefix(Some(4), true), "4X ");
+        assert_eq!(count_prefix(Some(4), false), "4× ");
+        assert_eq!(count_prefix(Some(1), true), "");
+        assert_eq!(count_prefix(None, false), "");
+    }
+
     #[test]
     fn canvas_labels_hide_only_the_design_length_unit_when_requested() {
         let length = ConstraintKind::Length { l: 0, value: 25.4 };

@@ -57,9 +57,15 @@ mod tests {
             json!({"weld_type":"fillet","ndt":{"methods":{"XR":10}}}),
             json!({"weld_type":"fillet","ndt":{"methods":{"UT":0}}}),
             json!({"weld_type":"fillet","wps":"two\nlines"}),
+            json!({"weld_type":"fillet","nugget_depth":0.3}),
+            json!({"weld_type":"seam","nugget_depth":1}),
+            json!({"weld_type":"seam","nugget_depth":0}),
         ] {
             assert!(s.execute("weld.create", &invalid).is_err(), "{invalid}");
         }
+        s.execute("weld.create", &json!({"weld_type":"seam","spot_look":"marks_ball","nugget_depth":0.3})).unwrap();
+        let seam = &s.doc.welds.last().unwrap().settings;
+        assert_eq!((seam.spot_look.as_str(), seam.nugget_depth), ("marks_ball", Some(0.3)));
         s.execute("weld.create", &json!({"weld_type":"fillet","spans":{"count":2,"length_mm":"1 cm","pitch_mm":"40 mm"}})).unwrap();
         let spans = s.doc.welds.last().unwrap().settings.spans.as_ref().unwrap();
         assert_eq!((spans.count, spans.length_mm, spans.pitch_mm), (2, 10., 40.));
@@ -87,6 +93,7 @@ mod tests {
                 "groove",
                 "merge_crossing",
                 "ndt",
+                "nugget_depth",
                 "overlap",
                 "passes_shown",
                 "penetration",
@@ -113,6 +120,7 @@ mod tests {
                 "tangent_chain",
                 "weld_type",
                 "wps",
+                "wrap_corners",
             ],
         );
         let mut s = Session { param_check: ParamCheck::Warn, ..Default::default() };
@@ -177,6 +185,51 @@ mod tests {
         assert!(conforms(&schema, &schema, &params), "{schema}");
         let typo = json!({"weld":{"weld_type":"fillet","typo":true},"size":"z","target":{"point":[0,0,0]}});
         assert!(!conforms(&schema, &schema, &typo));
+    }
+    /// T80: weld.status follows each weld onto its parts as they are now and says where it stands,
+    /// saving nothing: built on the parts, suppressed with the web's feature, built again when it
+    /// comes back; one weld by its identity; an unknown weld and an unknown key are refused.
+    #[test]
+    fn weld_status_says_where_each_weld_stands_and_saves_nothing() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        s.execute("solid.box", &json!({"length":42,"width":40,"height":8,"corner":[-30,-20,0],"operation":"new","body_name":"Base"})).unwrap();
+        s.execute("solid.box", &json!({"length":8,"width":40,"height":32,"corner":[-4,-20,8],"operation":"new","body_name":"Web"})).unwrap();
+        let state = s.model.state();
+        let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+        let side = web.face_hits_by_ray([20.0, 0.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
+        let top = base.face_hits_by_ray([8.0, 0.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
+        let weld = json!({"weld_type":"fillet","size":{"z":4},"picks":{"line":[
+            {"face":side.point,"body":"Web","index":side.face},
+            {"face":top.point,"body":"Base","index":top.face}
+        ]}});
+        let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+        let schema = serde_json::to_value(output_schema_for::<WeldStatuses>()).unwrap();
+        let status = |s: &mut Session| {
+            let before = s.doc.clone();
+            let reply = s.execute("weld.status", &json!({})).unwrap();
+            assert_eq!(s.doc, before, "nothing saved");
+            assert!(conforms(&schema, &schema, &reply), "{reply}");
+            reply
+        };
+        let reply = status(&mut s);
+        assert_eq!(reply["welds"], json!([{"id":id,"number":"W1","status":"built"}]), "{reply}");
+        let web_feature = s.doc.features[1].id;
+        s.execute("timeline.suppress", &json!({"feature":web_feature,"suppressed":true})).unwrap();
+        let reply = status(&mut s);
+        let entry = &reply["welds"][0];
+        assert_eq!(entry["status"], "suppressed", "{reply}");
+        assert!(entry["why"].as_str().is_some_and(|why| why.contains("Web") && why.contains("suppressed")), "{reply}");
+        s.execute("timeline.suppress", &json!({"feature":web_feature,"suppressed":false})).unwrap();
+        assert_eq!(status(&mut s)["welds"][0]["status"], "built");
+        let one = s.execute("weld.status", &json!({"id":id})).unwrap();
+        assert_eq!(one["welds"].as_array().map(Vec::len), Some(1), "{one}");
+        for bad in [json!({"id":id + 1000}), json!({"id":id,"typo":1})] {
+            assert!(matches!(s.execute("weld.status", &bad), Err(crate::EngineError::BadParams { .. })), "{bad}");
+        }
+        // with the schema check off, a misspelt key is still refused, not read as every weld
+        s.param_check = ParamCheck::Off;
+        assert!(matches!(s.execute("weld.status", &json!({"idd":id})), Err(crate::EngineError::BadParams { .. })));
+        assert_eq!(s.execute("weld.status", &json!({})).unwrap()["welds"].as_array().map(Vec::len), Some(1));
     }
     /// T309: a weld's 3D symbol place is set, partly changed and put back by command, as one undo
     /// step each; hostile places and unknown welds are refused.
@@ -264,6 +317,10 @@ pub struct WeldCreateParams {
     /// sharp mitre. Default: false.
     #[serde(default)]
     pub sharp_mitre: Option<bool>,
+    /// wrap corners (an edge weld's cap round its path's corners, not following the material).
+    /// Default: false.
+    #[serde(default)]
+    pub wrap_corners: Option<bool>,
     /// merge crossing. Default: true.
     #[serde(default)]
     pub merge_crossing: Option<bool>,
@@ -312,6 +369,10 @@ pub struct WeldCreateParams {
     /// Spot appearance: marks, ball, marks_ball, marks_pin, pin or dent.
     #[serde(default)]
     pub spot_look: Option<String>,
+    /// A seam weld's nugget depth: the fraction, over 0 and under 1, of each sheet it reaches
+    /// into. Omitted: half. Drawn when spot_look is ball (the nugget alone) or marks_ball.
+    #[serde(default)]
+    pub nugget_depth: Option<f64>,
     /// Reference plane: sketch.
     #[serde(default)]
     pub reference_plane: Option<String>,
@@ -367,6 +428,21 @@ pub struct WeldPickParams {
     /// Zero-based exact edge/face index.
     #[serde(default)]
     pub index: Option<usize>,
+    /// On a spot weld's fixed point: the id it has in the system it came from, kept with the point.
+    #[serde(default)]
+    pub source: Option<WeldPickSource>,
+}
+
+/// Where a spot weld's point came from. The id is used once in its system, and once among the
+/// points with no system; a weld that repeats one is refused.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldPickSource {
+    /// The point's id there: 1 to 256 bytes of text.
+    pub id: String,
+    /// The originating program or data set, as the user names it; never a file's path.
+    #[serde(default)]
+    pub system: Option<String>,
 }
 
 /// Optional manufacturing symbol, independent of bead geometry.
@@ -515,4 +591,59 @@ pub struct WeldSymbolPlaced {
     pub along: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+/// Where the design's welds stand with their parts as they are now: each found again by its picks'
+/// names and built there. Read only: nothing is saved.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldStatusParams {
+    /// One weld, by the identity weld.create returned; left out: every weld.
+    pub id: Option<u64>,
+}
+/// Each weld's status, in the design's order.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldStatuses {
+    pub welds: Vec<WeldStatusEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+/// One weld's status.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldStatusEntry {
+    /// Weld identity.
+    pub id: u64,
+    /// Visible weld number, W1, W2, etc.
+    pub number: String,
+    pub status: WeldStatusKind,
+    /// Why, in the builder's words: for every status but built.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// no_longer_fits: the size that fits, its name among the weld's sizes (d, w, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    /// no_longer_fits: that size's value, mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fits_mm: Option<f64>,
+    /// ambiguous: the part whose face was split.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
+    /// ambiguous: the pieces it was split into (that part's face indices), offered to pick from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub faces: Vec<usize>,
+}
+/// Built: where its picks' names are now. no_longer_fits: its picks are found but a size no longer
+/// fits. lost: a part, face or edge it was picked on is gone. ambiguous: a face it was picked on is
+/// split into pieces. failed: its picks are found but it does not build there. suppressed: a part,
+/// face or edge it was picked on is made by a suppressed or rolled back feature. weld.status only
+/// reports this: it builds each weld on a copy of the design and keeps no shape.
+#[derive(Debug, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WeldStatusKind {
+    Built,
+    NoLongerFits,
+    Lost,
+    Ambiguous,
+    Failed,
+    Suppressed,
 }

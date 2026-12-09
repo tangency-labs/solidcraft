@@ -16,11 +16,12 @@
 //! curvature. Open spline spans supply these derivatives directly, including at corners.
 //! Other supports and interior knots use the five-point stencils on the support.
 
+use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::Brep;
 use solidcraft_geom::bspline::{CurveN, HPoint, NurbsSurface};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 
 use crate::body::Body;
 use crate::continuity_order::Construction;
@@ -156,7 +157,7 @@ struct Station {
 /// on the edge's own curve, not on a chord. A chain that closes ends back on its first point. Each
 /// edge's curve is walked the way the chain runs along it.
 struct ChainLine {
-    curves: Vec<(CurveEval, [f64; 2])>,
+    curves: Vec<(ExactCurve, [f64; 2])>,
     samples: Vec<Sample>,
     closed: bool,
 }
@@ -175,7 +176,7 @@ impl ChainLine {
         let fail = || KernelError::Failed("bridge: an edge has no point".into());
         for (i, &(e, forward)) in chain.iter().enumerate() {
             let edge = r.edges.get(e).ok_or_else(|| KernelError::Invalid("an edge reference".into()))?;
-            let c = CurveEval::new(edge.parameters()).map_err(|err| KernelError::Failed(format!("bridge: {err}")))?;
+            let c = ExactCurve::read(edge.parameters()).map_err(|err| KernelError::Failed(format!("bridge: {err}")))?;
             let [t0, t1] = edge.interval;
             let (a, z) = if forward { (t0, t1) } else { (t1, t0) };
             for k in 0..=PER_EDGE {
@@ -451,7 +452,7 @@ pub fn frames_across(body: &Body, face: usize, stations: &[(Vec3, Vec3)], length
 /// direction without bound), whether its face is used along its natural normal, and how close a
 /// station must lie to it.
 struct Support {
-    surf: SurfaceEval,
+    surf: ExactSurface,
     range: [(f64, f64); 2],
     forward: bool,
     tol: f64,
@@ -476,7 +477,7 @@ impl Walk {
 impl Support {
     fn of(r: &Brep, face: usize, length: f64) -> Result<Support> {
         let f = r.faces.get(face).ok_or_else(|| KernelError::Invalid("no such face".into()))?;
-        let surf = SurfaceEval::new(f.parameters()).map_err(|e| KernelError::Failed(format!("bridge: {e}")))?;
+        let surf = ExactSurface::new(f.parameters()).map_err(|e| KernelError::Failed(format!("bridge: {e}")))?;
         let dom = surf.domain();
         let range = [0, 1].map(|d| match (dom.period[d], dom.range[d]) {
             (None, Some(r)) => r,
@@ -524,10 +525,7 @@ impl Support {
         let dv = (a * w.dot(sv) - b * w.dot(su)) / det;
         // At a spline corner the parameter line can run outside the box in both directions.
         // Derivatives of the boundary span still give the shape at exactly the projected UV.
-        if let SurfaceEval::Eval(spline, _) = surf
-            && let Some(jet) = spline.spline_line_derivatives([u, v], [du, dv])
-        {
-            let [d1, d2, d3] = jet.map(solidcraft_geom::tess::from_kernel);
+        if let Some([d1, d2, d3]) = surf.spline_line_derivatives([u, v], [du, dv]) {
             let (_, bend, bend_change) = shape(d1, d2, d3)?;
             return Ok((Frame { p, leave: w, bend, bend_change }, n));
         }
@@ -723,6 +721,12 @@ fn section(a: &Frame, b: &Frame, orders: [Continuity; 2], n: usize, speed: [f64;
 /// cross-sections leave each boundary (0: the plain bridge, up to 3: fuller, down to -0.9:
 /// flatter), which shapes the middle without touching the conditions at either end.
 pub fn bridge(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 2]) -> Result<Body> {
+    bridge_round(a, b, orders, crown, false)
+}
+
+/// [`bridge`], `closed` between two closed chains: each side's last station is its first
+/// again, and the face runs on across that seam without a crease.
+fn bridge_round(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 2], closed: bool) -> Result<Body> {
     let (Some(&crown_a), Some(&crown_b)) = (crown.first(), crown.get(1)) else { return Err(KernelError::Failed("bridge: crown".into())) };
     if a.len() != b.len() || a.len() < 2 || a.len() > 4097 {
         return Err(KernelError::Invalid("a bridge needs 2 to 4097 stations, the same on both sides".into()));
@@ -733,7 +737,7 @@ pub fn bridge(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 2]
         }
     }
     for g in orders {
-        g.built_by(Construction::Bridge)?;
+        crate::continuity_order::built_by(g, Construction::Bridge)?;
     }
     let stations = a.len();
     let n = orders[0].conditions() + orders[1].conditions() - 1;
@@ -756,19 +760,30 @@ pub fn bridge(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 2]
         }
     }
     // Along the bridge: a cubic through the stations' cross-sections, so the face passes through
-    // each of them exactly.
+    // each of them exactly. Round two closed chains it is the closed cubic, back on the first
+    // station at the last: an open one leaves and returns at different slopes, a crease along
+    // the seam (1.2e-3 rad between rims of radius 15 and 25, which a 3 mm shell's offset opens
+    // into a gap of 3.7e-3 mm, tangency-labs/solidcore#3458).
     let params: Vec<f64> = (0..stations).map(|i| i as f64 / (stations - 1) as f64).collect();
-    let degree = 3.min(stations - 1);
+    let degree = if closed { 3 } else { 3.min(stations - 1) };
     let mut knots_u: Option<Vec<f64>> = None;
-    let mut ctrl = vec![Vec3::ZERO; (n + 1) * stations];
+    // control points along: one per station on an open fit, the closed one's `degree` more
+    // than its distinct stations
+    let along = if closed { stations - 1 + degree } else { stations };
+    let mut ctrl = vec![Vec3::ZERO; (n + 1) * along];
     for (j, layer) in layers.iter().enumerate() {
         let points: Vec<[f64; 3]> = layer.iter().map(|p| [p.x, p.y, p.z]).collect();
-        let curve = CurveN::<3>::interpolate(&params, &points, degree).map_err(|e| KernelError::Failed(format!("bridge: {e}")))?;
+        let curve = if closed {
+            CurveN::<3>::interpolate_closed(&params, points.get(..stations - 1).unwrap_or_default(), degree)
+        } else {
+            CurveN::<3>::interpolate(&params, &points, degree)
+        };
+        let curve = curve.map_err(|e| KernelError::Failed(format!("bridge: {e}")))?;
         if knots_u.is_none() {
             knots_u = Some(curve.knots.clone());
         }
         for (i, c) in curve.ctrl.iter().enumerate() {
-            if let Some(slot) = ctrl.get_mut(j * stations + i) {
+            if let Some(slot) = ctrl.get_mut(j * along + i) {
                 *slot = Vec3::new(c[0], c[1], c[2]);
             }
         }
@@ -782,10 +797,10 @@ pub fn bridge(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 2]
 }
 
 /// The one face of a bridge body: its surface and its parameter box.
-pub(crate) fn the_face(body: &Body) -> Result<(SurfaceEval, [[f64; 2]; 2])> {
+pub(crate) fn the_face(body: &Body) -> Result<(ExactSurface, [[f64; 2]; 2])> {
     let r = body.record();
     let face = r.faces.first().ok_or_else(|| KernelError::Failed("bridge: no face".into()))?;
-    let surf = SurfaceEval::new(face.parameters()).map_err(|e| KernelError::Failed(format!("bridge: {e}")))?;
+    let surf = ExactSurface::new(face.parameters()).map_err(|e| KernelError::Failed(format!("bridge: {e}")))?;
     Ok((surf, face.domain))
 }
 
@@ -829,14 +844,14 @@ fn support_faces(r: &Brep, chain: &Chain, leave: Vec3, size: f64) -> Result<Vec<
     let mut out = Vec::with_capacity(chain.len());
     for &(e, _) in chain {
         let edge = r.edges.get(e).ok_or_else(|| KernelError::Invalid("an edge reference".into()))?;
-        let mid = CurveEval::new(edge.parameters())
+        let mid = ExactCurve::read(edge.parameters())
             .ok()
             .and_then(|c| c.point(0.5 * (edge.interval[0] + edge.interval[1])))
             .ok_or_else(|| KernelError::Failed("bridge: an edge has no point".into()))?;
         let mut best: Option<(f64, usize)> = None;
         for u in &edge.uses {
             let face = u.face as usize;
-            let Some(surf) = r.faces.get(face).and_then(|f| SurfaceEval::new(f.parameters()).ok()) else { continue };
+            let Some(surf) = r.faces.get(face).and_then(|f| ExactSurface::new(f.parameters()).ok()) else { continue };
             let Some(uv) = surf.project(mid, None, size * 1e-6 + 1e-9) else { continue };
             let Some(n) = surf.derivs(uv[0], uv[1]).and_then(|(_, su, sv)| su.cross(sv).normalized()) else { continue };
             let score = (leave - n * leave.dot(n)).len();
@@ -902,19 +917,27 @@ fn pair_with(a: &[Station], line: &ChainLine, seam: Option<Vec3>) -> Result<Vec<
     if let Some(p) = seam {
         return line.stations(count, line.start_at_seam(p).0, backwards);
     }
-    // The best of starts four to a station spacing, narrowed down to a thousandth of a spacing
-    // (the cost is smooth near its least).
+    // The best of starts four to a station spacing, narrowed down to the square root of the
+    // rounding unit of a spacing, where a cost smooth near its least stops telling nearby starts
+    // apart (a tie keeps the middle third). A thousandth of a spacing (4e-3 mm round a radius-25
+    // rim at 41 stations) left the start beside a rim's own vertex where the two rims' seams
+    // line up, and the stitch kept a second vertex there once the blend's boundary lay nearer
+    // the rim than that (tangency-labs/solidcore#3458).
     let mut start = match nearest_start {
         Some(start) => start,
         None => best_of(&coarse, &[backwards])?.0,
     };
     let (mut lo, mut hi) = (start - spacing / 4.0, start + spacing / 4.0);
-    while hi - lo > spacing * 1e-3 {
+    while hi - lo > spacing * f64::EPSILON.sqrt() {
         let (m1, m2) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
-        if cost(m1, backwards)? <= cost(m2, backwards)? {
+        // (a tie keeps the middle third: the least lies between the two)
+        let (c1, c2) = (cost(m1, backwards)?, cost(m2, backwards)?);
+        if c1 < c2 {
             hi = m2;
-        } else {
+        } else if c1 > c2 {
             lo = m1;
+        } else {
+            (lo, hi) = (m1, m2);
         }
         start = 0.5 * (lo + hi);
     }
@@ -945,35 +968,9 @@ pub fn blend_between(
     samples: usize,
     stitch: bool,
 ) -> Result<(Body, f64)> {
-    let checked = || {
-        if !(5..=401).contains(&samples) {
-            return Err(KernelError::Invalid("a blend needs 5 to 401 stations".into()));
-        }
-        if align.iter().chain(&seam).flatten().any(|p| !p.is_finite()) {
-            return Err(KernelError::Invalid("`align` and `seam` points must be finite".into()));
-        }
-        Ok(())
-    };
-    if let Some(asked) = crate::route::asked_holds(&[a, b], "blend") {
-        asked?;
-        checked()?;
-        let orders_held = orders.map(|o| u8::try_from(o.order()).unwrap_or(u8::MAX));
-        let made = crate::route::held_of_many_with(&[a, b], "blend", |k, held| match held {
-            [ha, hb] => k.blend_between(*ha, picks_a, *hb, picks_b, orders_held, crown, align, seam, samples),
-            _ => None,
-        });
-        if let Some(made) = made {
-            let (blend, gap) = made?;
-            if !stitch {
-                return Ok((blend, gap));
-            }
-            // Sewn as solidcore's blend is (below): the stitch asks the same kernel.
-            return Ok((crate::surfaces::stitch(&[a, b, &blend], gap * 1.05 + 1e-9)?, gap));
-        }
-    }
     a.require_brep("blend")?;
     b.require_brep("blend")?;
-    checked()?;
+    crate::checks::blend_between(samples, align, seam)?;
     let chain_a = chain(a, picks_a)?;
     let chain_b = chain(b, picks_b)?;
     let (line_a, line_b) = (ChainLine::of(a, &chain_a)?, ChainLine::of(b, &chain_b)?);
@@ -1000,7 +997,7 @@ pub fn blend_between(
     let leave = |direction: Vec3| if align.is_some() { Leave::Along(direction) } else { Leave::Across(direction) };
     let frames_a = frames_on(record_a, &faces_a, &stations_a, &line_a, leave(leave_a))?;
     let frames_b = frames_on(record_b, &faces_b, &stations_b, &line_b, leave(leave_b))?;
-    let made = bridge(&frames_a, &frames_b, orders, crown)?;
+    let made = bridge_round(&frames_a, &frames_b, orders, crown, line_a.closed)?;
     let gap = boundary_gap(&made, &line_a, false)?.max(boundary_gap(&made, &line_b, true)?);
     // The blend's face is new to the operation over `[a, b]`.
     let blend = crate::surfaces::all_new(made, &[a, b])?;

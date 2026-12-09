@@ -769,6 +769,55 @@ fn motion_study_plays_and_exports() {
     assert_eq!(run(&mut s, "motion.list", json!({}))["studies"].as_array().map(Vec::len), Some(0));
 }
 
+/// `motion.play` with `preview` only shows a step, as a joint drag shows its frames: the design and
+/// its history stay as they are, the step's moves are the drag preview over the world the first
+/// previewed step began on, and they are the moves a play without `preview` applies, which ends
+/// the preview.
+#[test]
+fn motion_play_preview_shows_a_step_without_changing_the_design() {
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 100, "keys": [{"joint": "Rail", "points": [[0, 10], [100, -5]]}]}));
+    let design = s.doc.clone();
+    let undo = s.undo.len();
+    let b = occ(&s, "B");
+    let r = run(&mut s, "motion.play", json!({"study": "Push", "step": 50, "preview": true}));
+    assert!(r["moved"] == true && r["positions"].as_array().is_some_and(Vec::is_empty), "{r}");
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &design) && s.undo.len() == undo, "a preview changes neither the design nor its history");
+    assert!(s.play_preview.as_ref().is_some_and(|p| std::sync::Arc::ptr_eq(&p.design, &design)));
+    let shown = s.drag_moves().get(&b).copied().expect("B is shown moved");
+    // A later step is shown over the same world, with the same design.
+    let world = s.play_preview.as_ref().map(|p| p.world.clone()).unwrap();
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 20, "preview": true}));
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &design) && s.undo.len() == undo);
+    assert!(s.play_preview.as_ref().is_some_and(|p| std::sync::Arc::ptr_eq(&p.world, &world)), "the steps share the world they began on");
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 50, "preview": true}));
+    // The step shown is the step a play applies; applying it ends the preview.
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 50}));
+    let applied = s.doc.occurrences.iter().find(|o| o.id == b).map(|o| o.transform).unwrap();
+    assert!(shown.iter().flatten().zip(applied.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-9), "{shown:?} vs {applied:?}");
+    assert!((b_x(&s) - 12.5).abs() < 1e-6, "{}", b_x(&s));
+    assert!(s.play_preview.is_none() && s.drag_moves().is_empty() && s.undo.len() == undo + 1, "applying a step ends the preview");
+}
+
+/// A part an exploded view shows apart keeps the view's shift in a previewed step, as it does in
+/// an applied one (#25873): B shown 50 mm up is previewed 50 mm up where the step puts it, not
+/// back on the rail, so applying the step moves nothing that was shown.
+#[test]
+fn motion_play_preview_keeps_an_exploded_views_shift() {
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 100, "keys": [{"joint": "Rail", "points": [[0, 10], [100, -5]]}]}));
+    run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": "B", "translate": [0, 0, 50]}]}));
+    run(&mut s, "explode.show", json!({"view": "Apart"}));
+    let b = occ(&s, "B");
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 50, "preview": true}));
+    let shown = s.drag_moves().get(&b).copied().expect("B is shown moved");
+    let design = s.doc.occurrences.iter().find(|o| o.id == b).map(|o| o.transform).unwrap();
+    assert!((shown[3][2] - design[3][2] - 50.0).abs() < 1e-9, "shown 50 mm over the design: {shown:?} vs {design:?}");
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 50}));
+    let applied = s.pending_moves.get(&b).copied().expect("the applied step keeps B shown apart");
+    assert!(shown.iter().flatten().zip(applied.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-9), "{shown:?} vs {applied:?}");
+}
+
 /// A placement's name in a motion CSV is one field, whatever it holds (#12728). A comma is kept in
 /// quotes, where it used to become a space; a quote or a line break no longer splits the row; and a
 /// name that a spreadsheet would run as a formula opens as text.
@@ -4566,4 +4615,225 @@ fn route_check_reports_where_a_cable_of_set_length_is_too_short() {
     // A saved route reads its own lengths: the call cannot give others.
     let e = s.execute("route.check", &json!({"route": made["route"], "lengths": [50.0], "joint": "Hinge", "from": 0, "to": 90})).unwrap_err();
     assert!(e.to_string().contains("its own lengths"), "{e}");
+}
+
+fn placed_part(id: u64, component: u64, parent: u64, x: f64) -> solidcraft_doc::Occurrence {
+    let mut transform = solidcraft_doc::IDENTITY;
+    transform[0][0] = 1.0 + x / 7.0;
+    transform[0][3] = x;
+    transform[1][2] = x * 0.1;
+    solidcraft_doc::Occurrence {
+        id,
+        component,
+        parent,
+        name: format!("part{id}"),
+        transform,
+        base_transform: None,
+        grounded: false,
+        bom_type: None,
+        expressed_moves: Vec::new(),
+    }
+}
+
+/// Three levels, the second component placed twice, one id used twice and one parent that does
+/// not exist.
+fn placed_parts() -> solidcraft_doc::Document {
+    solidcraft_doc::Document {
+        occurrences: vec![
+            placed_part(1, 1, 0, 10.0),
+            placed_part(2, 2, 1, 3.3),
+            placed_part(3, 2, 1, 5.1),
+            placed_part(4, 4, 2, 0.7),
+            placed_part(4, 5, 2, 9.9),
+            placed_part(6, 6, 77, 2.2),
+        ],
+        ..solidcraft_doc::Document::default()
+    }
+}
+
+/// `positions` against the search for each occurrence's world that it used to make, on `doc`.
+fn positions_same_as_old(doc: solidcraft_doc::Document) {
+    let bits = |m: &solidcraft_doc::Mat| m.iter().flatten().map(|x| x.to_bits()).collect::<Vec<u64>>();
+    let s = Session::new(doc);
+    let got = super::positions(&s);
+    let old_world = |id| solidcraft_doc::joints::occurrence_world(&s.doc, id);
+    let old: Vec<(String, solidcraft_doc::Mat)> = s.doc.occurrences.iter().map(|o| (o.name.clone(), old_world(o.id))).collect();
+    assert!(got.len() >= old.len());
+    for ((name, world), (was_name, was)) in got.iter().zip(&old) {
+        assert_eq!((name, bits(world)), (was_name, bits(was)));
+    }
+}
+
+/// #27896: each occurrence's world is looked up once for the design, and `positions` puts it
+/// where the search for each one did, to the bit.
+#[test]
+fn positions_are_where_each_occurrence_is_as_before() {
+    positions_same_as_old(placed_parts());
+    // With a flexible occurrence's copy posed, which `positions` lists after the occurrences.
+    let mut doc = placed_parts();
+    let transform = placed_part(0, 0, 0, 4.4).transform;
+    doc.assembly.poses = vec![solidcraft_doc::joints::PlacedPose { occurrence: 2, through: Vec::new(), inner: 4, transform }];
+    doc.assembly.order_poses();
+    positions_same_as_old(doc);
+}
+
+/// The cable's body: its volume and centroid in the world, where the parts are now.
+fn cable_measure(s: &Session) -> (f64, Vec3) {
+    let m = crate::kernel::measure(&s.model.state().body("Cable").unwrap().body).unwrap();
+    (m.volume, m.centroid)
+}
+
+#[test]
+fn a_cable_body_follows_its_route_as_the_hinge_turns_and_keeps_its_length() {
+    let mut s = lid();
+    // The ties are 57.2 mm apart with the lid shut, the furthest they get: 5 mm spare there.
+    let made = run(&mut s, "route.create", json!({"name": "Lid cable", "anchors": lid_cable(false), "cut_length": 62.2, "od": 4}));
+    let id = made["route"].as_u64().unwrap();
+    run(&mut s, "route.body", json!({"route": id, "name": "Lid cable body", "body_name": "Cable"}));
+    // A 4 mm cable 62.2 mm long: π · 2² · 62.2 = 781.6 mm³, whatever shape it bends to.
+    let tube = std::f64::consts::PI * 4.0 * 62.2;
+    let (shut, at_shut) = cable_measure(&s);
+    assert!((shut - tube).abs() < 0.01 * tube, "volume {shut} against {tube}");
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    let (open, at_open) = cable_measure(&s);
+    assert!((open - tube).abs() < 0.01 * tube, "volume {open} against {tube} at 90°");
+    // The lid's tie turned with the lid: so did the cable.
+    assert!((at_open - at_shut).len() > 5.0, "{at_shut:?} → {at_open:?}");
+    // Back where it was, the cable is where it was.
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 0}));
+    let (_, again) = cable_measure(&s);
+    assert!((again - at_shut).len() < 1e-6, "{at_shut:?} → {again:?}");
+    // An edit of the route rebuilds the body: a longer cable has more volume.
+    run(&mut s, "route.edit", json!({"route": id, "cut_length": 72.2}));
+    let (longer, _) = cable_measure(&s);
+    assert!((longer - std::f64::consts::PI * 4.0 * 72.2).abs() < 0.01 * tube, "volume {longer} after the edit");
+    // Saved and opened again, the body is rebuilt the same.
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert!(reopened.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CableBody { route } if route == id)));
+}
+
+#[test]
+fn a_cable_body_needs_a_diameter_and_reports_a_cable_too_short_to_reach() {
+    let mut s = lid();
+    let made = run(&mut s, "route.create", json!({"name": "Bare", "anchors": lid_cable(false)}));
+    let id = made["route"].as_u64().unwrap();
+    let e = s.execute("route.body", &json!({"route": id})).unwrap_err().to_string();
+    assert!(e.contains("outside diameter"), "{e}");
+    // Long enough at 120°, where the ties are closest, and too short with the lid shut.
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 120}));
+    run(&mut s, "route.edit", json!({"route": id, "od": 3, "lengths": [45]}));
+    let body = run(&mut s, "route.body", json!({"route": id, "body_name": "Cable"}));
+    let feature = s.doc.features.last().map(|f| f.id).unwrap();
+    assert!(s.model.state().body("Cable").is_some(), "{body}");
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 0}));
+    let error = s.model.result(feature).and_then(|r| r.error.as_ref().map(ToString::to_string)).unwrap_or_default();
+    assert!(error.contains("too short") && error.contains("anchor 1 to anchor 2"), "{error}");
+    // Motion Interference does not call the samples where the cable fails to build clear.
+    run(&mut s, "motion.study", json!({"name": "Close", "steps": 4, "keys": [{"joint": "Hinge", "points": [[0, 120], [4, 0]]}]}));
+    let checked = run(&mut s, "motion.interference", json!({"study": "Close"}));
+    assert_eq!(checked["clear"], json!(false), "{checked}");
+    let unbuilt = &checked["unbuilt"][0];
+    assert!(unbuilt["first_step"].as_f64().is_some_and(|k| k > 0.0), "{checked}");
+    assert!(unbuilt["reason"].as_str().is_some_and(|r| r.contains("too short")), "{checked}");
+    // Of the study's 5 samples, those where the cable was not built are not counted as checked.
+    let failed: f64 = unbuilt["steps"].as_array().unwrap().iter().map(|r| r[1].as_f64().unwrap() - r[0].as_f64().unwrap() + 1.0).sum();
+    assert!(failed >= 1.0, "{checked}");
+    assert_eq!(checked["samples"].as_f64(), Some(5.0 - failed), "{checked}");
+    // A check its work budget stops at the last sample, where the cable fails, counts the
+    // samples it reached with the cable built, not the one it stopped at: the same as in full.
+    assert_eq!(unbuilt["steps"].as_array().and_then(|r| r.last()).map(|r| r[1].clone()), Some(json!(4.0)), "{checked}");
+    let p = json!({"study": "Close"});
+    let mut cut = |budget| super::analysis::interference_within(&mut s, &p, budget, None);
+    let (mut short, mut whole) = (1usize, 1usize << 40);
+    assert!(cut(whole).is_ok_and(|r| r["truncated"] == false));
+    while whole - short > 1 {
+        let mid = short + (whole - short) / 2;
+        if cut(mid).is_ok_and(|r| r["truncated"] == false) { whole = mid } else { short = mid }
+    }
+    let stopped = cut(short).unwrap();
+    assert_eq!(stopped["truncated"], json!(true), "{stopped}");
+    assert_eq!(stopped["checked_to"], json!(3.0), "{stopped}");
+    assert_eq!(stopped["samples"], checked["samples"], "{stopped}");
+}
+
+#[test]
+fn a_cable_body_without_lengths_rounds_its_corners_and_refuses_a_sharp_one() {
+    let mut s = lid();
+    // Along the base plate's top: 30 mm in X, then 30 mm in Y, round or sharp at the turn.
+    let anchors = |round: bool| {
+        json!([
+            {"occurrence": "Base", "point": [-20, -50, -6]},
+            {"occurrence": "Base", "point": [10, -50, -6], "round": round, "radius": 8},
+            {"occurrence": "Base", "point": [10, -20, -6]}
+        ])
+    };
+    let made = run(&mut s, "route.create", json!({"name": "Sharp", "anchors": anchors(false), "od": 3}));
+    let refused = s.execute("route.body", &json!({"route": made["route"], "body_name": "Sharp"}));
+    let error = match refused {
+        Err(e) => e.to_string(),
+        Ok(_) => s.doc.features.last().and_then(|f| s.model.result(f.id)).and_then(|r| r.error.as_ref().map(ToString::to_string)).unwrap_or_default(),
+    };
+    assert!(error.contains("anchor 2") && error.contains("without rounding"), "{error}");
+    let made = run(&mut s, "route.create", json!({"name": "Round", "anchors": anchors(true), "od": 3}));
+    run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Cable"}));
+    // Two 22 mm straights and an R8 quarter circle: 44 + 4π mm of a 3 mm tube.
+    let length = 44.0 + 4.0 * std::f64::consts::PI;
+    let tube = std::f64::consts::PI * 1.5 * 1.5 * length;
+    let (volume, _) = cable_measure(&s);
+    assert!((volume - tube).abs() < 1e-3 * tube, "volume {volume} against {tube}");
+}
+
+#[test]
+fn motion_interference_checks_a_cable_where_each_pose_lays_it() {
+    let mut s = lid();
+    // A root box inside the lid plate at every step: found by default and when the root is named.
+    run(&mut s, "solid.box", json!({"corner": [-2, 20, 11], "length": 4, "width": 4, "height": 2, "body_name": "Root box"}));
+    run(&mut s, "motion.study", json!({"name": "Open", "steps": 6, "keys": [{"joint": "Hinge", "points": [[0, 0], [6, 90]]}]}));
+    let found = run(&mut s, "motion.interference", json!({"study": "Open"}));
+    let pairs: Vec<(String, String)> = found["collisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["a"].as_str().unwrap().to_string(), c["b"].as_str().unwrap().to_string()))
+        .collect();
+    assert!(pairs.iter().any(|(a, b)| a == "Root box" || b == "Root box"), "{found}");
+    let named = run(&mut s, "motion.interference", json!({"study": "Open", "occurrences": ["root"], "against": ["Lid"]}));
+    assert_eq!(named["collisions"].as_array().map(Vec::len), Some(1), "{named}");
+    let root_box = s.doc.features.last().map(|f| f.id.to_string()).unwrap();
+    run(&mut s, "timeline.delete", json!({"feature": root_box}));
+    // The cable, against a block on the base that it reaches only as the lid opens.
+    let made = run(&mut s, "route.create", json!({"name": "Lid cable", "anchors": lid_cable(false), "cut_length": 62.2, "od": 4}));
+    run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Cable"}));
+    run(&mut s, "component.activate", json!({"component": "Base"}));
+    // At 90° the lid's tie is at (0, -6, 30), the cable leaving it downwards: the block is just below.
+    run(&mut s, "solid.box", json!({"corner": [-3, -8, 22], "length": 6, "width": 4, "height": 6, "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    // Held open where the cable meets the block: the study's first sample shuts the lid, and
+    // the cable is read where that lays it, not where the design has it.
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    let checked = run(&mut s, "motion.interference", json!({"study": "Open", "occurrences": ["root"], "against": ["Base"]}));
+    let steps = &checked["collisions"][0]["steps"];
+    assert!(!checked["clear"].as_bool().unwrap_or(true), "{checked}");
+    // Where the lid is shut the cable lies low, clear of the block.
+    assert_ne!(checked["collisions"][0]["first_step"], json!(0), "{steps}");
+}
+
+#[test]
+fn a_cable_body_builds_through_bends_twice_its_radius_at_every_pose() {
+    // The lid's tie turned back, 15 mm spare and a 4.3 mm cable: bends from 4.2 mm (shut) to
+    // 11 mm, at most 2 radii. A spline's swept control net folded back on these, and a path of
+    // short lines or nearly straight arcs was beyond the kernel; tangent arcs sweep at every pose.
+    let mut s = lid();
+    let made = run(&mut s, "route.create", json!({"name": "Lid cable", "anchors": lid_cable(true), "cut_length": 72.2, "od": 4.3}));
+    run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Cable"}));
+    let feature = s.doc.features.last().map(|f| f.id).unwrap();
+    // The tube's wall and ends: π · 4.3 · 72.2 + 2 · π · 2.15² = 1004.4 mm².
+    let area = std::f64::consts::PI * 4.3 * 72.2 + 2.0 * std::f64::consts::PI * 2.15 * 2.15;
+    for angle in (0..=120).step_by(10) {
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": angle}));
+        let error = s.model.result(feature).and_then(|r| r.error.as_ref().map(ToString::to_string));
+        assert!(error.is_none(), "{angle}°: {error:?}");
+        let made = crate::kernel::measure(&s.model.state().body("Cable").unwrap().body).unwrap().area;
+        assert!((made - area).abs() < 0.002 * area, "{angle}°: area {made} against {area}");
+    }
 }

@@ -329,7 +329,41 @@ fn make_shell_edges_exact(
 /// works. Both rest on one search for the face's least radius on the displaced side
 /// ([`crate::offset::construction::sheets::least_wall`]), made once. A base that is no NURB
 /// has nothing to prove.
+///
+/// A pass is proved once per face content, base, distance and resolution (check-once): it is
+/// kept in the kernel's certificates ([`crate::geom::certificates::Proof::OffsetFold`]), so the
+/// certified build of a shell the body check refused reads it instead of searching the face
+/// again. A refusal is not kept: it is proved again, with its report.
 fn refuse_singular_or_folding_offset(
+    kernel: &Kernel,
+    original: &Brep,
+    face: FaceId,
+    offset: &crate::surface::offset_surface::OffsetSurface,
+    operation: &'static str,
+) -> Result<()> {
+    use crate::geom::certificates::{proved_once, Proof, Rigor};
+    use crate::query::face::key_of_face;
+    let distance = offset.offset_distance();
+    let resolution = original.tolerance();
+    let key = key_of_face(
+        kernel,
+        Proof::OffsetFold,
+        original,
+        face,
+        offset.base_surface(),
+        &[distance, resolution],
+    );
+    // the test reads the face, its base and the two numbers, and no setting of the kernel's but
+    // its tolerances and fixes (in the key), so a pass is proved whatever "Certify geometry" says
+    proved_once(kernel, key, Rigor::Proved, || {
+        prove_offset_neither_collapses_nor_folds(kernel, original, face, offset, operation)
+            .map(|()| 1.0)
+    })
+    .map(|_| ())
+}
+
+/// [`refuse_singular_or_folding_offset`]'s proof, run where no pass is kept.
+fn prove_offset_neither_collapses_nor_folds(
     kernel: &Kernel,
     original: &Brep,
     face: FaceId,
@@ -400,35 +434,6 @@ fn face_regularity(
         Some(region) => certify_regular_on(kernel, base, distance, Some(uv_box), &region, None)?,
         None => certify_regular_knowing(kernel, base, distance, Some(uv_box), least)?,
     })
-}
-
-/// Not upstream (T-5017): the fold of the offset surface `offset` of `face`, if it folds:
-/// the largest wall that works on it and the point where it folds; `None` where it does
-/// not fold, is not certified either way, or has no NURB base. The test is
-/// [`refuse_singular_or_folding_offset`]'s.
-fn face_fold(
-    kernel: &Kernel,
-    original: &Brep,
-    face: FaceId,
-    offset: &crate::surface::offset_surface::OffsetSurface,
-) -> Result<Option<(f64, Option<[f64; 3]>)>> {
-    use crate::offset::construction::sheets::{least_wall, Regularity};
-    let Some(nurb) = crate::topology::brep::p3::with_nurb(kernel, offset.base_surface())? else {
-        return Ok(None);
-    };
-    let Some(base) = nurb.gw_nurb() else {
-        return Ok(None);
-    };
-    let domain = crate::topology::face::p2::uv_domain(original, face)?;
-    let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
-    let distance = offset.offset_distance();
-    let least = least_wall(base, distance, Some(uv_box))?;
-    Ok(
-        match face_regularity(kernel, original, face, base, distance, uv_box, least)? {
-            Regularity::Folds { largest, at } => Some((largest, at)),
-            Regularity::Regular | Regularity::NotCertified => None,
-        },
-    )
 }
 
 /// Not upstream (#18239): refuses an inset of `wall` of the closed solid `original` (its
@@ -2963,83 +2968,6 @@ impl OffsetExecutive {
         Ok(loop_points)
     }
 
-    /// Not upstream (T-5017): `refused`, the fold refusal of face `id`'s offset, naming the
-    /// least largest wall over every face this offset offsets, not only over `id`'s: the
-    /// wall it names must work on every face, and the first face found folding is not the
-    /// one that curves tightest (T-5017's vase: 64 flutes near its rim, the first found at a
-    /// radius of 0.6747 mm, another at 0.6686 mm). The faces before `id` in the B-rep's face
-    /// order passed the same test at this distance (each is offset in that order, and one
-    /// that folds refuses), so none of them folds below it: only the faces after `id` are
-    /// tested, with the test [`refuse_singular_or_folding_offset`] makes (it runs on every
-    /// face of an offset that builds, so this costs no more than the rest of the faces' own
-    /// tests would). Any other refusal is returned as it is; a face whose offset cannot be
-    /// built or tested here is passed over (it would be refused for its own reason).
-    fn least_fold_of_faces(
-        &self,
-        kernel: &Kernel,
-        original: &Brep,
-        id: FaceId,
-        extended: bool,
-        refused: SolidError,
-    ) -> Result<SolidError> {
-        let Some(crate::error::Reason::Offset(OffsetFailure::Folds {
-            distance, largest, ..
-        })) = refused.failure().map(|f| &f.reason)
-        else {
-            return Ok(refused);
-        };
-        let (distance, mut least) = (*distance, *largest);
-        let operation = if extended { OP_EXTENDED } else { OP_SOLID };
-        let creator = crate::offset::offset_geometry_creation::OffsetGeometryCreation::new(
-            self.offset_distance(),
-            self.approximation_tol_3d(),
-        );
-        let mut tightest = None;
-        let faces = bp1::faces(original, None)?;
-        let after = faces.iter().position(|&f| f == id).map_or(0, |i| i + 1);
-        for &f in faces.get(after..).unwrap_or_default() {
-            kernel.check_cancelled(operation)?;
-            if self.shell_faces().contains(&f) {
-                continue;
-            }
-            let Ok(faceuse) = select_offset_faceuse(original, f, extended, self.inset(), operation)
-            else {
-                continue;
-            };
-            let surface = match super::face::build(kernel, &creator, original, faceuse, true) {
-                Ok((surface, _)) => surface,
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => continue,
-            };
-            let Some(crate::surface::surface::SurfaceKind::OffsetSurface(offset)) =
-                surface.as_ref().map(crate::surface::surface::Surface::kind)
-            else {
-                continue;
-            };
-            match face_fold(kernel, original, f, offset) {
-                Ok(Some((largest, at))) if largest < least => {
-                    least = largest;
-                    tightest = Some((f, at));
-                }
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Ok(_) | Err(_) => {}
-            }
-        }
-        let Some((face, at)) = tightest else {
-            return Ok(refused);
-        };
-        Ok(Failure::new(
-            operation,
-            OffsetFailure::Folds {
-                face,
-                distance,
-                largest: least,
-                at,
-            },
-        )
-        .into_error())
-    }
-
     fn offset_face_prefix(
         &mut self,
         kernel: &mut Kernel,
@@ -3099,11 +3027,17 @@ impl OffsetExecutive {
             if let Some(crate::surface::surface::SurfaceKind::OffsetSurface(offset)) =
                 surface.as_ref().map(crate::surface::surface::Surface::kind)
             {
-                if let Err(e) =
-                    refuse_singular_or_folding_offset(kernel, original, id, offset, operation)
-                {
-                    return Err(self.least_fold_of_faces(kernel, original, id, extended, e)?);
-                }
+                // Not upstream (T-5017): the first face whose offset folds refuses, naming its own
+                // least radius as the bound the wall must be under (sampled at points of the face
+                // where its trims can be bounded, [`face_regularity`]; over its parameter box, as
+                // its fold test, where they cannot). That is a true necessary condition however
+                // loose: a sample on the face is the radius at a point of it, so it is at or over
+                // the least radius over every face, and every wall at or past that folds. The other
+                // faces are not
+                // searched for a smaller one (a pass over every face's fold test cost T-5017's
+                // vase 2.0 s for the same rounded bound): the refusal states a bound, not a wall
+                // that builds, and a looser bound is still true.
+                refuse_singular_or_folding_offset(kernel, original, id, offset, operation)?;
             }
         }
         // Not upstream (WR-346, tangency-labs/solidcore#397): an inset face whose offset
@@ -5171,6 +5105,65 @@ mod tests {
     use crate::surface::surface::Surface;
     use crate::topology::brep::validation::{check_brep, CheckLevel};
     use crate::topology::{Faceuse, FaceuseId, Region, Shell};
+
+    /// check-once: the fold test of a face's offset is proved once. A cylinder's side offset by
+    /// 0.5 passes; asked again for the same face, base and distance it reads the kept pass
+    /// (one more hit, no new proof); another distance is proved anew. A kernel that keeps no
+    /// memo proves every time and gives the same answer.
+    #[test]
+    fn a_faces_fold_test_is_proved_once_for_its_content() {
+        use crate::surface::offset_surface::OffsetSurface;
+        use crate::surface::surface::p2::SurfaceKind;
+        let mut k = Kernel::default();
+        let brep = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            crate::math::Point3::new(0.0, 0.0, 0.0),
+            2.0,
+            3.0,
+        )
+        .unwrap();
+        let side = bp1::faces(&brep, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                !matches!(
+                    face::surface(&brep, f).unwrap().unwrap().kind(),
+                    SurfaceKind::Plane(_)
+                )
+            })
+            .expect("a cylinder has a curved side");
+        let base = face::surface(&brep, side).unwrap().unwrap().clone();
+        let offset = |d: f64| OffsetSurface::new(&k, d, base.clone(), true, 0).unwrap();
+        let counts = |k: &Kernel| {
+            k.certificates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .counts()
+        };
+        let (hits, proofs) = counts(&k);
+        refuse_singular_or_folding_offset(&k, &brep, side, &offset(0.5), "test").unwrap();
+        assert_eq!(counts(&k), (hits, proofs + 1), "the first ask proves");
+        refuse_singular_or_folding_offset(&k, &brep, side, &offset(0.5), "test").unwrap();
+        assert_eq!(
+            counts(&k),
+            (hits + 1, proofs + 1),
+            "the same ask reads the pass"
+        );
+        refuse_singular_or_folding_offset(&k, &brep, side, &offset(0.75), "test").unwrap();
+        assert_eq!(
+            counts(&k),
+            (hits + 1, proofs + 2),
+            "another distance proves anew"
+        );
+        let off = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        for _ in 0..2 {
+            refuse_singular_or_folding_offset(&off, &brep, side, &offset(0.5), "test").unwrap();
+        }
+        assert_eq!(counts(&off), (0, 0), "no memo: nothing kept or read");
+    }
 
     /// `faceuse_offset` offsets a box face's plane: a plane parallel to it, `distance` away.
     #[test]

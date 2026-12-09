@@ -150,7 +150,7 @@ fn win32_name(name: &str) -> bool {
 }
 
 /// The file a stored link path names, for a design saved at `design`.
-pub(super) fn resolve(design: Option<&str>, link: &str) -> PathBuf {
+pub fn resolve(design: Option<&str>, link: &str) -> PathBuf {
     let p = Path::new(link);
     match p.is_relative().then(|| base_dir(design)).flatten() {
         // Browser storage keys do not let the OS resolve `..` for us.
@@ -731,6 +731,17 @@ fn refusal(shown: &str, design: Option<&str>) -> Option<LinkProblem> {
 pub(super) fn link_presence(file: &Path, design: Option<&str>) -> Option<LinkProblem> {
     let shown = file.display().to_string();
     refusal(&shown, design).or_else(|| solidcraft_io::vfs::len(&shown).err().map(|e| io_problem(&shown, &e)))
+}
+
+/// Coalesced presence, regular-file, and stamp probe for `component.links`: performs at most one
+/// VFS/filesystem metadata call, and zero calls when [`design_path_refusal`] refuses the path.
+pub(super) fn link_stat(file: &Path, design: Option<&str>) -> (Option<bool>, Option<LinkProblem>, Option<(std::time::SystemTime, u64)>) {
+    let shown = file.display().to_string();
+    match solidcraft_io::vfs::design_path_stat(&shown, design) {
+        None => (None, refusal(&shown, design), None),
+        Some(Ok(stat)) => (Some(stat.is_file), None, stat.stamp),
+        Some(Err(e)) => (Some(false), Some(io_problem(&shown, &e)), None),
+    }
 }
 
 /// The bytes of the linked design at `file`, linked from the design saved at `design`, read

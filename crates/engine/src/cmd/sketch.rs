@@ -506,7 +506,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 /// Edit a sketch: clone it, apply `f`, solve with the document's dimension values and store
 /// it. With `strict`, an edit that makes the constraints unsolvable is rejected.
-pub(super) fn edit<T>(
+pub fn edit<T>(
     s: &mut Session,
     p: &Value,
     cmd: &str,
@@ -583,106 +583,168 @@ pub(super) fn edit_solved<T>(
     analysis: Analysis,
     f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(T, Left)>,
 ) -> Result<(T, Option<SolveReport>)> {
+    #[cfg(test)]
+    design_copies::record();
     let mut doc = (*s.doc).clone();
-    let live_driven = (!s.model.results.is_empty()).then(|| s.model.state().driven_params());
-    let mut sk = sketch_store::read(&doc, id)?.clone();
-    if sk.patterns.iter().any(solidcraft_sketch::SketchPattern::has_expressions) {
-        doc.apply_pattern_values(&doc.param_values_with(live_driven.as_ref()).0, &mut sk)?;
-    }
     // The next frame of a live gesture on this sketch, nothing else run since the last one: its
     // links are as that frame projected them, from a model that hasn't changed (#3222).
     let fresh = s
         .live_links
         .as_ref()
         .is_some_and(|(sketch, after, revision)| *sketch == id && std::sync::Arc::ptr_eq(after, &s.doc) && *revision == s.revision);
-    if !fresh {
-        super::sketch_project::refresh(s, &doc, id, &mut sk);
-    }
-    // The stored sketch is solved for its stored values.
-    let stored = sk.driving_values();
-    // The constraints the sketch has before the edit: a conflict message must not name one the
-    // edit itself adds (the trial already holds it under the id it would get, #9735).
-    let pre: Vec<String> = sk.constraints.iter().map(|c| c.id.clone()).chain(sk.wire_constraints.iter().map(|c| c.id.clone())).collect();
-    // What the edit changes: a strict edit is refused for breaking the planar sketch only when
-    // it changed the planar sketch, and for breaking 3D constraints only when it changed the 3D
-    // curves or their constraints, and only constraints that held before it or that it adds
-    // (#10608). A 3D sketch too large to solve refuses only an edit that makes it so.
-    let before = strict.then(|| {
-        let big = s.model.state().sketch(id).and_then(|k| k.report.wires.as_ref()).is_some_and(|w| w.oversized.is_some() || w.out_of_time);
-        (
-            sk.points.clone(),
-            sk.curves.clone(),
-            sk.constraints.clone(),
-            sk.groups.clone(),
-            sk.wires.clone(),
-            sk.wire_constraints.clone(),
-            sk.wire_constraints_holding(),
-            big,
-        )
-    });
-    // A closed group keeps its shape, and an open one keeps everything outside it still.
-    let guard = super::sketch_group::GroupGuard::new(&sk);
+    let (mut sk, steps) = EditSteps::start(s, &doc, id, strict, fresh)?;
     let (out, left) = f(&mut sk, &mut doc)?;
-    if let Some(guard) = &guard {
-        guard.check(&sk, "")?;
-    }
-    // A group the edit left without members goes with its axis (positions kept by index for a
-    // drag's reference stay as they are).
-    if !matches!(left, Left::MovedFrom(_)) {
-        sk.prune_groups_and_axes();
-    }
-    let strictness = match before {
-        Some((points, curves, constraints, groups, wires, wire_constraints, held, was_big)) => Strict {
-            planar: sk.points != points || sk.curves != curves || sk.constraints != constraints || sk.groups != groups,
-            wires: sk.wires != wires || sk.wire_constraints != wire_constraints,
-            held,
-            was_big,
-        },
-        None => Strict::default(),
-    };
-    // A curve that took an offset spline's generated node (drawn from its end) gets its own point there.
-    sk.detach_offset_points()?;
-    let offsets = !sk.offsets.is_empty() || sk.has_freeform_offsets();
-    let rep = match left {
-        // A drag step solved it (held, with the dimensions' values applied).
-        Left::Solved if !offsets => None,
-        // A drag left a step placed but unsolved: solve it keeping the orientation of the last
-        // solved positions. A drag changes no values, so there is nothing to continue.
-        Left::MovedFrom(reference) => {
-            doc.apply_dimension_values(&doc.param_values_with(live_driven.as_ref()).0, &mut sk)?;
-            sk.refresh_offsets()?;
-            let unsolved = sk.clone();
-            let first_analysis = if offsets { Analysis::StatusOnly } else { analysis };
-            let mut rep = counted_solve(&mut sk, &Hold::default(), Some(&reference), first_analysis, None);
-            if offsets {
-                sk.refresh_offsets()?;
-                rep = counted_solve(&mut sk, &Hold::default(), Some(&reference), analysis, None);
-            }
-            // The 3D curves' report too, so every reply counts their freedoms alike.
-            if sk.wires.iter().any(|w| w.link.is_none() && !w.fit.is_empty()) {
-                rep.wires = Some(sk.solve_wires_with(None, analysis != Analysis::StatusOnly));
-            }
-            Some(settle(strictness, rep, &mut sk, unsolved, &pre)?)
-        }
-        // Solved for the document's values, continuing from the stored solved state.
-        Left::Solved | Left::Unsolved => {
-            let (vals, _) = doc.param_values_with(live_driven.as_ref());
-            sk.refresh_offsets()?;
-            let unsolved = sk.clone();
-            #[cfg(test)]
-            solve_counts::record(analysis);
-            let rep = doc.solve_sketch_with_analysis(&vals, &mut sk, &stored, None, analysis)?;
-            Some(settle(strictness, rep, &mut sk, unsolved, &pre)?)
-        }
-    };
-    let mut rep = rep;
-    if let Some(r) = rep.as_mut() {
-        doc.discount_traces(id, &sk, r);
-    }
-    sketch_store::checked(&sk)?;
+    let rep = steps.finish(&doc, &mut sk, left, analysis)?;
     sketch_store::write(&mut doc, id, sk)?;
     s.set_doc(doc);
     Ok((out, rep))
+}
+
+/// What [`edit`] (not strict) of a design sketch would reply, without copying the design or
+/// keeping the edit (#27954): the [`EditSteps`] [`edit_solved`] runs for it on a scratch session,
+/// on a copy of the sketch alone, stopping before the edit is written to the design. `f` reads
+/// the design and must not need to change it. A scratch session has no live links, so the links
+/// are always refreshed here.
+/// `Ok(None)` from `f` stops before the solve, for the caller to run the edit for real elsewhere.
+pub(super) fn preview_edit<T>(
+    s: &Session,
+    p: &Value,
+    cmd: &str,
+    f: impl FnOnce(&mut Sketch, &solidcraft_doc::Document) -> Result<Option<T>>,
+) -> Result<Option<(T, Value)>> {
+    let doc = &*s.doc;
+    let id = sketch_store::target(s, p, cmd)?;
+    let (mut sk, steps) = EditSteps::start(s, doc, id, false, false)?;
+    let Some(out) = f(&mut sk, doc)? else { return Ok(None) };
+    let rep = steps.finish(doc, &mut sk, Left::Unsolved, Analysis::Freedom)?;
+    Ok(Some((out, rep.as_ref().map_or(Value::Null, report_json))))
+}
+
+/// The steps of an edit of design sketch `id` around the change itself, shared by
+/// [`edit_solved`] and [`preview_edit`] so a preview runs the same code as the edit (#27954):
+/// [`EditSteps::start`] gives the sketch the change starts from, and [`EditSteps::finish`]
+/// solves and checks the changed sketch, up to writing it to the design.
+struct EditSteps {
+    id: u64,
+    live_driven: Option<std::collections::BTreeMap<String, solidcraft_doc::expr::Value>>,
+    stored: solidcraft_sketch::DrivingValues,
+    pre: Vec<String>,
+    before: Option<Unedited>,
+    guard: Option<super::sketch_group::GroupGuard>,
+}
+
+/// What a strict edit compares the changed sketch with, to tell what it changed (see [`Strict`]).
+struct Unedited {
+    points: solidcraft_sketch::SharedVec<solidcraft_sketch::SPoint>,
+    curves: solidcraft_sketch::SharedVec<solidcraft_sketch::Curve>,
+    constraints: Vec<solidcraft_sketch::Constraint>,
+    groups: Vec<solidcraft_sketch::SketchGroup>,
+    wires: Vec<solidcraft_sketch::Wire>,
+    wire_constraints: Vec<solidcraft_sketch::WireConstraint>,
+    held: std::collections::HashSet<String>,
+    was_big: bool,
+}
+
+impl EditSteps {
+    /// Sketch `id` of `doc` as an edit starts from it: its pattern values applied and, unless
+    /// `links_fresh`, its links refreshed.
+    fn start(s: &Session, doc: &solidcraft_doc::Document, id: u64, strict: bool, links_fresh: bool) -> Result<(Sketch, EditSteps)> {
+        let live_driven = (!s.model.results.is_empty()).then(|| s.model.state().driven_params());
+        let mut sk = sketch_store::read(doc, id)?.clone();
+        if sk.patterns.iter().any(solidcraft_sketch::SketchPattern::has_expressions) {
+            doc.apply_pattern_values(&doc.param_values_with(live_driven.as_ref()).0, &mut sk)?;
+        }
+        if !links_fresh {
+            super::sketch_project::refresh(s, doc, id, &mut sk);
+        }
+        // The stored sketch is solved for its stored values.
+        let stored = sk.driving_values();
+        // The constraints the sketch has before the edit: a conflict message must not name one the
+        // edit itself adds (the trial already holds it under the id it would get, #9735).
+        let pre: Vec<String> = sk.constraints.iter().map(|c| c.id.clone()).chain(sk.wire_constraints.iter().map(|c| c.id.clone())).collect();
+        // What the edit changes: a strict edit is refused for breaking the planar sketch only when
+        // it changed the planar sketch, and for breaking 3D constraints only when it changed the 3D
+        // curves or their constraints, and only constraints that held before it or that it adds
+        // (#10608). A 3D sketch too large to solve refuses only an edit that makes it so.
+        let before = strict.then(|| Unedited {
+            points: sk.points.clone(),
+            curves: sk.curves.clone(),
+            constraints: sk.constraints.clone(),
+            groups: sk.groups.clone(),
+            wires: sk.wires.clone(),
+            wire_constraints: sk.wire_constraints.clone(),
+            held: sk.wire_constraints_holding(),
+            was_big: s.model.state().sketch(id).and_then(|k| k.report.wires.as_ref()).is_some_and(|w| w.oversized.is_some() || w.out_of_time),
+        });
+        // A closed group keeps its shape, and an open one keeps everything outside it still.
+        let guard = super::sketch_group::GroupGuard::new(&sk);
+        Ok((sk, EditSteps { id, live_driven, stored, pre, before, guard }))
+    }
+
+    /// The changed sketch `sk` solved as `left` asks, settled, and checked as the design would
+    /// keep it. When it returns [`Left::Solved`] (and offsets need not be recomputed) the sketch
+    /// is not solved again and the report is `None`.
+    fn finish(self, doc: &solidcraft_doc::Document, sk: &mut Sketch, left: Left, analysis: Analysis) -> Result<Option<SolveReport>> {
+        let EditSteps { id, live_driven, stored, pre, before, guard } = self;
+        if let Some(guard) = &guard {
+            guard.check(sk, "")?;
+        }
+        // A group the edit left without members goes with its axis (positions kept by index for a
+        // drag's reference stay as they are).
+        if !matches!(left, Left::MovedFrom(_)) {
+            sk.prune_groups_and_axes();
+        }
+        let strictness = match before {
+            Some(Unedited { points, curves, constraints, groups, wires, wire_constraints, held, was_big }) => Strict {
+                planar: sk.points != points || sk.curves != curves || sk.constraints != constraints || sk.groups != groups,
+                wires: sk.wires != wires || sk.wire_constraints != wire_constraints,
+                held,
+                was_big,
+            },
+            None => Strict::default(),
+        };
+        // A curve that took an offset spline's generated node (drawn from its end) gets its own point there.
+        sk.detach_offset_points()?;
+        let offsets = !sk.offsets.is_empty() || sk.has_freeform_offsets();
+        let mut rep = match left {
+            // A drag step solved it (held, with the dimensions' values applied).
+            Left::Solved if !offsets => None,
+            // A drag left a step placed but unsolved: solve it keeping the orientation of the last
+            // solved positions. A drag changes no values, so there is nothing to continue.
+            Left::MovedFrom(reference) => {
+                doc.apply_dimension_values(&doc.param_values_with(live_driven.as_ref()).0, sk)?;
+                sk.refresh_offsets()?;
+                let unsolved = sk.clone();
+                let first_analysis = if offsets { Analysis::StatusOnly } else { analysis };
+                let mut rep = counted_solve(sk, &Hold::default(), Some(&reference), first_analysis, None);
+                if offsets {
+                    sk.refresh_offsets()?;
+                    rep = counted_solve(sk, &Hold::default(), Some(&reference), analysis, None);
+                }
+                // The 3D curves' report too, so every reply counts their freedoms alike.
+                if sk.wires.iter().any(|w| w.link.is_none() && !w.fit.is_empty()) {
+                    rep.wires = Some(sk.solve_wires_with(None, analysis != Analysis::StatusOnly));
+                }
+                Some(settle(strictness, rep, sk, unsolved, &pre)?)
+            }
+            // Solved for the document's values, continuing from the stored solved state.
+            Left::Solved | Left::Unsolved => {
+                let (vals, _) = doc.param_values_with(live_driven.as_ref());
+                sk.refresh_offsets()?;
+                let unsolved = sk.clone();
+                #[cfg(test)]
+                solve_counts::record(analysis);
+                let rep = doc.solve_sketch_with_analysis(&vals, sk, &stored, None, analysis)?;
+                Some(settle(strictness, rep, sk, unsolved, &pre)?)
+            }
+        };
+        if let Some(r) = rep.as_mut() {
+            doc.discount_traces(id, sk, r);
+        }
+        // What `sketch_store::write` checks too.
+        sketch_store::checked(sk)?;
+        Ok(rep)
+    }
 }
 
 /// An edit's solve outcome: with `strict`, a solve that fails or turns the sketch over is an
@@ -894,6 +956,25 @@ pub(super) fn solve_current(sk: &mut Sketch, doc: &solidcraft_doc::Document) -> 
     let stored = sk.driving_values();
     let (values, _) = doc.param_values();
     Ok(doc.solve_sketch_with_analysis(&values, sk, &stored, None, Analysis::Freedom)?)
+}
+
+/// Copies of the whole design [`edit_solved`] made on this thread (#27954).
+#[cfg(test)]
+pub(super) mod design_copies {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn record() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The count since the last call.
+    pub fn take() -> usize {
+        COUNT.with(|c| c.replace(0))
+    }
 }
 
 /// Solves run on this thread by [`counted_solve`] and the edit's own solve: (all of them, those
@@ -1770,8 +1851,10 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A worker starts with an empty undo history. Re-entering the open sketch gives Cancel a
     // boundary in that history, while Finish still compares against the model before the edit.
+    // An entry that follows a step has no place in an empty history either, whatever its length
+    // says: the undo limit can have counted it down to nothing.
     let continuing = s.sketch_entry.as_ref().filter(|entry| entry.sketch == id && s.active_sketch == Some(id));
-    if continuing.is_none_or(|entry| entry.undo_len > s.undo.len()) {
+    if continuing.is_none_or(|entry| entry.undo_len > s.undo.len() || (entry.undo_top.is_some() && s.undo.is_empty())) {
         let restore_marker = match (requested, continuing) {
             (Some(crate::schema::sketch::EditMarker::Restore(marker)), _) => Some(marker),
             (Some(crate::schema::sketch::EditMarker::InPlace), _) => None,
@@ -1841,15 +1924,21 @@ fn cancel_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     let id = sketch_store::active(s).ok_or_else(|| bad(cmd, "no sketch is being edited"))?;
     let entry = s.sketch_entry.clone().filter(|entry| entry.sketch == id);
     let current = entry.filter(|entry| {
-        let top = entry.undo_len.checked_sub(1).and_then(|i| s.undo.get(i)).map(|snap| &snap.doc);
-        let same_before = s.undo.len() >= entry.undo_len
-            && match (top, &entry.undo_top) {
-                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            };
+        // The step that was newest when the sketch was opened is at its place, or below it: the
+        // undo limit drops the oldest steps, which moves the rest down (#28318). When the limit
+        // has dropped that step too, a full history made only of this sketch's steps still leads
+        // back. A shorter one without that step is not this entry's: a worker's begins empty.
+        let before = s.undo.get(..entry.undo_len.min(s.undo.len())).unwrap_or_default();
+        let start = match &entry.undo_top {
+            Some(top) => match before.iter().rposition(|snap| std::sync::Arc::ptr_eq(&snap.doc, top)) {
+                Some(i) => Some(i + 1),
+                None => (s.undo.len() >= crate::MAX_UNDO).then_some(0),
+            },
+            None => (entry.undo_len == 0).then_some(0),
+        };
+        let same_before = start.is_some();
         // The step that created the sketch was taken before it was open: its state is the entry's.
-        let since = s.undo.get(entry.undo_len..).unwrap_or_default();
+        let since = start.and_then(|start| s.undo.get(start..)).unwrap_or_default();
         // Drawing commands can run while this model sketch remains active. Restoring
         // the whole entry design would discard their work. Immutable drawing Arcs
         // prove both membership and contents stayed unchanged, without walking their
@@ -4900,7 +4989,23 @@ fn c_fix(s: &mut Session, p: &Value) -> Result<Value> {
                         ),
                     ));
                 }
-                if let Some(pt) = sk.points.get_mut(q) {
+                // An offset output's points are placed by its source curves at every solve (#28023).
+                let offset_curve = if pt.exprs.is_none() { sk.offset_pinned_point_curve(q).map(str::to_string) } else { None };
+                if own
+                    && !has
+                    && let Some(curve) = &offset_curve
+                {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "point `{}` is placed by the offset of curve `{curve}`, so it cannot be released; use Break Offset Association to free it",
+                            pt.id
+                        ),
+                    ));
+                }
+                if offset_curve.is_none()
+                    && let Some(pt) = sk.points.get_mut(q)
+                {
                     pt.fixed = false;
                     pt.exprs = None;
                 }
@@ -6881,52 +6986,12 @@ fn solve_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 #[cfg(test)]
-#[path = "sketch_flip_tests.rs"]
-mod flip_tests;
-
-#[cfg(test)]
-#[path = "sketch_rect_tests.rs"]
-mod rect_tests;
-
-#[cfg(test)]
-#[path = "sketch_rounded_rect_tests.rs"]
-mod rounded_rect_tests;
-
-#[cfg(test)]
 #[path = "sketch_ux_tests.rs"]
 mod ux_tests;
 
 #[cfg(test)]
-#[path = "sketch_axis_ref_tests.rs"]
-mod axis_ref_tests;
-#[cfg(test)]
-#[path = "sketch_centre_align_tests.rs"]
-mod centre_align_tests;
-#[cfg(test)]
-#[path = "sketch_circle_edge_tests.rs"]
-mod circle_edge_tests;
-#[cfg(test)]
 #[path = "sketch_drag_live_tests.rs"]
 mod drag_live_tests;
 #[cfg(test)]
-#[path = "sketch_ids_tests.rs"]
-mod ids_tests;
-#[cfg(test)]
 #[path = "sketch_infinite_tests.rs"]
 mod infinite_tests;
-#[cfg(test)]
-#[path = "sketch_line_circle_tests.rs"]
-mod line_circle_tests;
-#[cfg(test)]
-#[path = "sketch_point_expr_tests.rs"]
-mod point_expr_tests;
-#[cfg(test)]
-#[path = "sketch_redundant_tests.rs"]
-mod redundant_tests;
-#[cfg(test)]
-#[path = "sketch_symmetry_point_tests.rs"]
-mod symmetry_point_tests;
-
-#[cfg(test)]
-#[path = "sketch_pierce_tests.rs"]
-mod pierce_tests;

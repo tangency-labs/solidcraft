@@ -12,7 +12,9 @@ use std::io::Read as _;
 
 use serde_json::Value;
 use solidcore::topology::vertex::corner;
-use solidcore_ops::boolean::{boolean, imprint, union_all, union_all_with, union_copies};
+use solidcore_ops::boolean::{
+    boolean, imprint, imprint_edges, union_all, union_all_with, union_copies,
+};
 use solidcore_ops::prism::extrude_planar_regions;
 use solidcore_ops::sweep::{extrude, join_arcs, revolve, zone_tolerance, Curve, DraftCorner, Join};
 use solidcore_ops::{
@@ -32,6 +34,15 @@ fn volume(b: &Body) -> f64 {
 
 fn near(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-7 * b.abs().max(1.0)
+}
+
+/// The body in a gzipped `.smb` file.
+fn smb_gz(gz: &[u8]) -> Body {
+    let mut smb = Vec::new();
+    flate2::read::GzDecoder::new(gz)
+        .read_to_end(&mut smb)
+        .unwrap();
+    Body::from_smb(smb, false).unwrap()
 }
 
 #[test]
@@ -91,6 +102,61 @@ fn a_list_unions_level_by_level() {
     let u = union_all(boxes).unwrap();
     assert!(near(volume(&u), 5.5), "{}", volume(&u));
     assert_eq!(union_all(Vec::new()).unwrap_err(), Error::Argument);
+}
+
+/// #26689: the join of 40 patterned thread coils. Its first 12 bodies meet at the last level
+/// of `union_all` as these two bodies (96 and 36 faces), whose coils cross. `boolean` unites
+/// them; `union_all` refused them with "the end vertex given has no shell in the region given".
+/// Both must build the same body. The list in the other order copies faces the other way and
+/// builds other faces, so it must enclose the same volume; that volume lies between the larger
+/// body's and the sum of both, as the coils overlap.
+#[test]
+fn union_all_unites_two_crossing_coil_stacks_as_boolean_does() {
+    all_fixes();
+    let pair = || {
+        [
+            smb_gz(include_bytes!("data/issue_26689_coils_a.smb.gz")),
+            smb_gz(include_bytes!("data/issue_26689_coils_b.smb.gz")),
+        ]
+    };
+    let [a, b] = pair();
+    let (va, vb) = (volume(&a), volume(&b));
+    let by_boolean = boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    let by_list = union_all(pair().into()).unwrap_or_else(|e| panic!("union_all: {e:?}"));
+    assert_eq!(by_list.solid_count().unwrap(), 1);
+    let report = by_list.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(by_list.counts().unwrap(), by_boolean.counts().unwrap());
+    assert!(near(volume(&by_list), volume(&by_boolean)));
+    let v = volume(&by_list);
+    assert!(va.max(vb) < v && v < va + vb, "{v} against {va} and {vb}");
+    let [a, b] = pair();
+    let reversed = union_all(vec![b, a]).unwrap_or_else(|e| panic!("union_all b, a: {e:?}"));
+    assert_eq!(reversed.solid_count().unwrap(), 1);
+    assert!(near(volume(&reversed), v));
+}
+
+/// #26689: the join of the first 14 of those coils meets at the last level of `union_all` as
+/// these two bodies (93 and 53 faces), each of which passes the validity check. Their union
+/// builds a 2D curve that fails `SmBSplineCurve` Test #13 (`Bad CurveCusp`), a failure despite
+/// the word "Warning" in its text (`labels.rs`, `WARNINGS`). `union_all` must give a valid
+/// body or refuse with the test the result fails, never return a body the check refuses.
+#[test]
+fn union_all_never_returns_a_union_the_check_refuses() {
+    all_fixes();
+    let a = smb_gz(include_bytes!("data/issue_26689_coils14_a.smb.gz"));
+    let b = smb_gz(include_bytes!("data/issue_26689_coils14_b.smb.gz"));
+    for operand in [&a, &b] {
+        let report = operand.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{}", report.text);
+    }
+    match union_all(vec![a, b]) {
+        Ok(united) => {
+            let report = united.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{}", report.text);
+        }
+        Err(e) => assert!(e.not_solid_test().is_some(), "{e:?}"),
+    }
 }
 
 /// #27212: a torus of radii 300 and 80 about z cut by a box over y > -1e-5, whose face passes
@@ -918,6 +984,116 @@ fn two_large_cylinders_touching_along_a_line_union() {
     }
 }
 
+/// tangency-labs/solidcraft#27195: two cylinders of radius 5 and length 20, 7 apart, the second
+/// turned by `t` about its base's y line, far from the origin and at it. At (1e5, 0, 0) with
+/// t = 1e-10 and at (3e4, 0, 3e4) with t = 1.5e-12 the walls' two crossing lines were dropped:
+/// the parallel-wall branch checked each line's point, turned onto the other cylinder's
+/// generator, against `EFF_ZERO * (1 + 10)`, and the coordinates' rounding out there put it
+/// 1.9e-11 and 1.5e-11 off. With no lines the bodies were never cut: the union and the
+/// intersection both came out as one cylinder (π·25·20) and the difference as nothing. The
+/// lines are on both cylinders by construction, so only their parameters are inverted now.
+/// Each answer is the lens's closed form (the tilt moves the volumes by under 1e-7 of them),
+/// and each body passes the check.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn two_far_nearly_parallel_cylinders_cut_each_other() {
+    all_fixes();
+    let (r, d, len) = (5.0, 7.0, 20.0);
+    let lens =
+        len * (2.0 * r * r * det::acos(d / (2.0 * r)) - 0.5 * d * det::sqrt(4.0 * r * r - d * d));
+    let one = PI * r * r * len;
+    for (base, t) in [
+        ([100_000.0, 0.0, 0.0], 1e-10),
+        ([30_000.0, 0.0, 30_000.0], 1.5e-12),
+        ([30_000.0, 0.0, 30_000.0], 1e-8),
+        ([0.0, 0.0, 0.0], 1e-10),
+    ] {
+        for (op, want) in [
+            (BooleanOp::Union, 2.0 * one - lens),
+            (BooleanOp::Intersect, lens),
+            (BooleanOp::Subtract, one - lens),
+        ] {
+            let a = solidcore_ops::make_cylinder(base, r, len).unwrap();
+            let at = [base[0] + d, base[1], base[2]];
+            let b = solidcore_ops::make_cylinder(at, r, len).unwrap();
+            b.transform(&solidcore_ops::affine::rotation(at, [0.0, 1.0, 0.0], t).unwrap())
+                .unwrap();
+            let out = boolean(a, b, op).unwrap().unwrap();
+            let report = out.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{base:?} {t:e} {op:?}: {}", report.text);
+            assert!(
+                near(volume(&out), want),
+                "{base:?} {t:e} {op:?}: {}, closed form {want}",
+                volume(&out)
+            );
+        }
+    }
+}
+
+/// tangency-labs/solidcraft#27201: two cylinders of radius 0.05 and about 0.05, 0.3 long,
+/// crossing at right angles through the origin, built as SolidCraft builds a cylinder (an
+/// extruded circle with its seam at 0.6131 rad, `rod`). With radii that close, the curve where
+/// the walls meet crosses the first cylinder's seam and the second's 8.1e-6 apart. A part this
+/// small is read at the zone tolerance 1e-6 (`sized_tolerances`), so the two crossings are two
+/// vertices, and the surface intersection never traced the curve between them: a trace started
+/// on one cylinder's seam tested its direction with a step of 1e-5 that also crossed the other
+/// seam, took that for leaving the domain, and turned back. The loop was left open and the
+/// boolean refused. The volumes: the intersection lies between the two equal-radius solids,
+/// 16 r³ / 3 for each radius, and the intersection and the difference make up the first
+/// cylinder, π r² · 0.3.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands (the app's seam angle) and checks, not ops computing geometry
+fn two_small_crossing_cylinders_with_close_seams_close_their_loop() {
+    all_fixes();
+    let (s, c) = det::sin_cos(0.6131_f64);
+    // a cylinder along `axis` from `base`, its seam at `seam` (a unit vector normal to the axis)
+    let cylinder = |base: [f64; 3], axis: [f64; 3], seam: [f64; 3], radius: f64| {
+        let circle = [Curve::Arc {
+            center: base,
+            axis,
+            reference: seam,
+            radius,
+            start: 0.0,
+            end: TAU,
+        }];
+        let body = extrude(&circle, axis, 0.3, 0.0, DraftCorner::Curvature, true).unwrap();
+        round_tripped(&body)
+    };
+    let r1 = 0.05;
+    for r2 in [0.05001, 0.050003, 0.04999] {
+        let a = || cylinder([-0.15, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, c, s], r1);
+        let b = || cylinder([0.0, -0.15, 0.0], [0.0, 1.0, 0.0], [-c, 0.0, s], r2);
+        let mut got = [0.0; 2];
+        for (slot, op) in [BooleanOp::Intersect, BooleanOp::Subtract]
+            .into_iter()
+            .enumerate()
+        {
+            let out = boolean(a(), b(), op)
+                .unwrap_or_else(|e| panic!("{r2} {op:?}: {e}"))
+                .unwrap();
+            let report = out.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{r2} {op:?}: {}", report.text);
+            got[slot] = out.volume(1e-12).unwrap();
+        }
+        let (lo, hi) = if r2 > r1 { (r1, r2) } else { (r2, r1) };
+        let steinmetz = |r: f64| 16.0 * r * r * r / 3.0;
+        assert!(
+            steinmetz(lo) <= got[0] && got[0] <= steinmetz(hi),
+            "{r2}: intersection {} outside [{}, {}]",
+            got[0],
+            steinmetz(lo),
+            steinmetz(hi)
+        );
+        let first = PI * r1 * r1 * 0.3;
+        assert!(
+            (got[0] + got[1] - first).abs() <= 1e-9 * first,
+            "{r2}: intersection {} + difference {} against {first}",
+            got[0],
+            got[1]
+        );
+    }
+}
+
 /// tangency-labs/solidcraft#18235: two equal cylinders of radius 5 along z from −30 to 30, at
 /// x = 26 and x = 36 − ε, so that they overlap by ε, united, with the seam where solidcore puts
 /// a cylinder's (on the touching line) and where SolidCraft does (`rod`). Up to the contact
@@ -1488,6 +1664,103 @@ fn an_imprint_cuts_the_faces_the_tool_crosses() {
     assert!(!changed);
     assert_eq!(r.counts().unwrap(), [6, 12, 8]);
     assert!(near(volume(&r), 1.0), "{}", volume(&r));
+}
+
+/// The C1 cubic spline through `fit` (each point's tangent half the chord of its neighbours, as a
+/// sketch's fit spline has it) as one B-spline over its Bezier spans (each inner knot held three
+/// times), placed in space by `at`.
+fn c1_spline(fit: &[[f64; 2]], at: impl Fn([f64; 2]) -> [f64; 3]) -> Curve {
+    let n = fit.len();
+    let half_chord = |i: usize| {
+        let (a, b) = (fit[i.saturating_sub(1)], fit[(i + 1).min(n - 1)]);
+        [(b[0] - a[0]) * 0.5, (b[1] - a[1]) * 0.5]
+    };
+    let placed = |q: [f64; 2]| {
+        let p = at(q);
+        [p[0], p[1], p[2], 1.0]
+    };
+    let mut points = vec![placed(fit[0])];
+    let mut knots = vec![0.0; 4];
+    for i in 0..n - 1 {
+        let (p, q, tp, tq) = (fit[i], fit[i + 1], half_chord(i), half_chord(i + 1));
+        points.push(placed([p[0] + tp[0] / 3.0, p[1] + tp[1] / 3.0]));
+        points.push(placed([q[0] - tq[0] / 3.0, q[1] - tq[1] / 3.0]));
+        points.push(placed(q));
+        knots.extend([(i + 1) as f64; 3]);
+    }
+    knots.push((n - 1) as f64);
+    Curve::Nurbs {
+        degree: 3,
+        points,
+        knots,
+    }
+}
+
+/// One face over a whole spline of three spans (a roof: the spline on the XZ plane from x = -2
+/// to 55, swept 60 along y) imprinted by a wall swept up z over another spline, from (0, 0) to
+/// (52, 15) on XY (solidcore#3563). The wall stops inside the roof, so the imprint places one
+/// edge inside the face, from (0, 0) to (52, 15) seen from above, and cuts no face: [`imprint`]'s
+/// flag (a face cut) is false, [`imprint_edges`]'s (anything placed) true, and the body has one
+/// face, its four edges and the new one, its four corners and the new edge's two ends. The other
+/// way round the roof crosses the wall from end to end and cuts it in two.
+#[test]
+fn an_imprint_that_places_an_edge_inside_a_face_cuts_none_but_places_it() {
+    all_fixes();
+    let roof = || {
+        let side = c1_spline(
+            &[[-2.0, 15.0], [15.0, 3.0], [35.0, 17.0], [55.0, 5.0]],
+            |q| [q[0], -30.0, q[1]],
+        );
+        extrude(
+            &[side],
+            [0.0, 1.0, 0.0],
+            60.0,
+            0.0,
+            DraftCorner::default(),
+            false,
+        )
+        .unwrap()
+    };
+    let wall = || {
+        let top = c1_spline(&[[0.0, 0.0], [9.5, 12.0], [30.5, 7.0], [52.0, 15.0]], |q| {
+            [q[0], q[1], -1.0]
+        });
+        extrude(
+            &[top],
+            [0.0, 0.0, 1.0],
+            21.0,
+            0.0,
+            DraftCorner::default(),
+            false,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        roof().counts().unwrap(),
+        [1, 4, 4],
+        "one face over the three spans"
+    );
+    let (r, cut) = imprint(roof(), wall()).unwrap();
+    assert!(!cut, "no face is cut");
+    assert_eq!(r.counts().unwrap(), [1, 5, 6]);
+    let (r, placed) = imprint_edges(roof(), wall()).unwrap();
+    assert!(placed, "an edge is placed");
+    assert_eq!(r.counts().unwrap(), [1, 5, 6]);
+    let (record, _) = r.to_record().unwrap();
+    for end in [[0.0, 0.0], [52.0, 15.0]] {
+        assert!(
+            record
+                .vertices
+                .iter()
+                .any(|v| (v.point[0] - end[0]).abs() < 1e-6 && (v.point[1] - end[1]).abs() < 1e-6),
+            "a vertex above {end:?}: {:?}",
+            record.vertices.iter().map(|v| v.point).collect::<Vec<_>>()
+        );
+    }
+    let (w, cut) = imprint(wall(), roof()).unwrap();
+    assert!(cut, "the roof cuts the wall");
+    assert_eq!(w.counts().unwrap()[0], 2);
+    assert!(imprint_edges(wall(), roof()).unwrap().1);
 }
 
 /// The kernel rig's case `booleans/<case>`: its entry, and its operand bodies by name, read
@@ -6767,64 +7040,66 @@ fn fitted_loft_insert(ym: f64) -> Body {
     boolean(prism, cut, BooleanOp::Subtract).unwrap().unwrap()
 }
 
-/// #21801: with `simple_coincidence_crossing_is_point` off, the union of #18064's bin with
-/// the fitted-loft insert failed with `NotSolid`: imprinting the vertex where the loft's
-/// section curve leaves the bin's floor arc at (4, 248) split the arc, and the vertex
-/// definition that split added to the same proto vertex was never imprinted, so the insert's
-/// bottom face was not split along the arc. With that imprinted, it failed with
-/// `RelateConflict`: the insert's bottom-face arc edge and its top-face section edge along the
-/// same arc had no certified coincidence bound (an ellipse against a B-spline).
+/// #21801: the union of #18064's bin with the fitted-loft insert failed with `NotSolid`:
+/// imprinting the vertex where the loft's section curve leaves the bin's floor arc at
+/// (4, 248) split the arc, and the vertex definition that split added to the same proto vertex
+/// was never imprinted, so the insert's bottom face was not split along the arc. With that
+/// imprinted, it failed with `RelateConflict`: the insert's bottom-face arc edge and its
+/// top-face section edge along the same arc had no certified coincidence bound (an ellipse
+/// against a B-spline).
 ///
-/// The union now gets through the imprint and the relations. It still refuses in
-/// `manifold_boolean`'s leak check (#21822: the bin's wall is classified against only one of
-/// the insert's two coincident edges); once #21822 is fixed this test requires the joined
-/// solid. The volume of that solid lies in a certified enclosure: the bin and the insert
+/// #21822: classifying the bin's wall against only the insert's bottom edge marks the wall
+/// as inside the insert. The union must keep the wall and produce one closed solid, with
+/// either body first. Its volume lies in a geometric enclosure: the bin and the insert
 /// share no volume except in the two pocket corners the insert covers, outside the rounds
 /// about (4, 4) and (4, 248), each of area 1.15^2 (1 - pi / 4), between z = 7 and the
 /// insert's top, at most z = 28; their sum is at most `share`.
 #[test]
-fn a_fitted_loft_insert_with_a_knife_on_the_floor_gets_through_imprint_and_relate() {
-    let no_crossing = solidcore::kernel::UpstreamFixes::NAMES
-        .iter()
-        .copied()
-        .filter(|n| *n != "simple_coincidence_crossing_is_point");
-    session::set_thread_fixes(no_crossing).unwrap();
-    let bin = pocketed_bin();
-    let insert = fitted_loft_insert(200.0);
-    let (vb, vi) = (volume(&bin), volume(&insert));
+fn a_fitted_loft_insert_with_a_knife_on_the_floor_joins_the_bin() {
+    all_fixes();
+    let (vb, vi) = (volume(&pocketed_bin()), volume(&fitted_loft_insert(200.0)));
     let share = 2.0 * 1.15 * 1.15 * (1.0 - PI / 4.0) * 21.0;
-    let _ = (session::take_failure_code(), session::take_failure_detail());
-    let joined = boolean(bin, insert, BooleanOp::Union);
-    let (code, detail) = (session::take_failure_code(), session::take_failure_detail());
-    match joined {
-        Ok(Some(r)) => {
-            let report = r.check(CheckLevel::All).unwrap();
-            assert!(report.is_valid(), "{}", report.text);
-            assert!(r.is_manifold_solid().unwrap());
-            let got = volume(&r);
-            // each of the three volumes is computed to `1e-8` relative accuracy (`volume`)
-            let slack = 1e-8 * (vb + vi + got);
-            assert!(
-                got >= vb + vi - share - slack && got <= vb + vi + slack,
-                "volume {got} outside [{}, {}]",
-                vb + vi - share,
-                vb + vi
-            );
-        }
-        Ok(None) => panic!("the union of two solids is empty"),
-        Err(e) => {
-            let code = code.unwrap_or_else(|| panic!("{e:?} without a failure code"));
-            assert_eq!(
-                code.operation, "boolean::merge::p4::manifold_boolean",
-                "{e:?} ({code}): refused before the leak check (#21822)"
-            );
-            // the leak check's own cause (`BooleanFailure::SolidLeaks`), not another refusal there
-            let detail = detail.unwrap_or_default();
-            assert!(
-                detail.contains("the solid it bounded merged into the outside"),
-                "{e:?}: {detail}"
-            );
-        }
+    for bin_first in [true, false] {
+        let (bin, insert) = (pocketed_bin(), fitted_loft_insert(200.0));
+        let (a, b) = if bin_first {
+            (bin, insert)
+        } else {
+            (insert, bin)
+        };
+        let joined = boolean(a, b, BooleanOp::Union)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "bin first {bin_first}: {error:?}: {:?}",
+                    session::take_failure_detail()
+                )
+            })
+            .expect("the bin and insert meet along the pocket floor");
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "bin first {bin_first}: {}", report.text);
+        assert!(joined.is_manifold_solid().unwrap(), "bin first {bin_first}");
+        assert_eq!(joined.solid_count().unwrap(), 1, "bin first {bin_first}");
+
+        // Both points are above the loft and within the unrounded pocket rectangle.
+        // Their squared distances from (4, 248) are 2 and 1.2325, on opposite sides of 1.15².
+        assert_eq!(
+            joined.classify_point([3.0, 249.0, 8.0]).unwrap(),
+            PointClass::Inside,
+            "bin first {bin_first}"
+        );
+        assert_eq!(
+            joined.classify_point([3.85, 249.1, 8.0]).unwrap(),
+            PointClass::Outside,
+            "bin first {bin_first}"
+        );
+        let got = volume(&joined);
+        // `volume` requests 1e-8 relative accuracy on each operand and the result.
+        let slack = 1e-8 * (vb + vi + got);
+        assert!(
+            got >= vb + vi - share - slack && got <= vb + vi + slack,
+            "bin first {bin_first}: volume {got} outside [{}, {}]",
+            vb + vi - share,
+            vb + vi
+        );
     }
 }
 
@@ -9277,4 +9552,227 @@ fn a_cut_tangent_to_a_flat_at_a_point_of_its_spline_outline_makes_one_vertex_the
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// solidcraft#28439: two large crossing cylinders whose radii differ by 4 parts in 10^9
+/// (5000 mm along X and 4999.99998 mm along Y, both 30000 mm long) intersect and cut cleanly
+/// without failing SMLib's `Test #36` ("Face Surface Seam has suspicious Edge near seam").
+#[test]
+fn large_near_equal_crossing_cylinders_intersect_and_cut() {
+    all_fixes();
+    let cyl = |base: [f64; 3], axis: [f64; 3], reference: [f64; 3], radius: f64| {
+        let seam = 0.6131;
+        let circle = Curve::Arc {
+            center: base,
+            axis,
+            reference,
+            radius,
+            start: seam,
+            end: seam + TAU,
+        };
+        extrude(&[circle], axis, 30_000.0, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let a = || {
+        cyl(
+            [-15_000.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            5_000.0,
+        )
+    };
+    let b = || {
+        cyl(
+            [0.0, -15_000.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            4_999.999_98,
+        )
+    };
+
+    let r_big = 5_000.0_f64;
+    let r_small = 4_999.999_98_f64;
+    let lo = 16.0 * (r_small * r_small * r_small) / 3.0;
+    let hi = 16.0 * (r_big * r_big * r_big) / 3.0;
+
+    let inter = boolean(a(), b(), BooleanOp::Intersect)
+        .unwrap_or_else(|e| {
+            panic!(
+                "intersect failed: {e} ({:?})",
+                session::take_failure_detail()
+            )
+        })
+        .expect("non-empty intersection");
+    let check_i = inter.check(CheckLevel::All).unwrap();
+    assert!(check_i.is_valid(), "intersect invalid: {check_i:?}");
+    let vol_i = volume(&inter);
+    assert!(
+        vol_i >= lo - 1.0 && vol_i <= hi + 1.0,
+        "intersect vol {vol_i} outside [{lo}, {hi}]"
+    );
+
+    let cut = boolean(a(), b(), BooleanOp::Subtract)
+        .unwrap_or_else(|e| panic!("cut failed: {e} ({:?})", session::take_failure_detail()))
+        .expect("non-empty cut");
+    let check_c = cut.check(CheckLevel::All).unwrap();
+    assert!(check_c.is_valid(), "cut invalid: {check_c:?}");
+    let vol_a = PI * r_big * r_big * 30_000.0;
+    let vol_c = volume(&cut);
+    let vol_tol = 1e-6 * vol_a;
+    assert!(
+        vol_c >= (vol_a - hi) - vol_tol && vol_c <= (vol_a - lo) + vol_tol,
+        "cut vol {vol_c} outside [{}, {}]",
+        vol_a - hi,
+        vol_a - lo
+    );
+
+    // Also verify the same pair shifted far from the origin and turned about Z at the origin.
+    let shift = [25_000.0, -30_000.0, 15_000.0];
+    let a_shifted = cyl(
+        [shift[0] - 15_000.0, shift[1], shift[2]],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        r_big,
+    );
+    let b_shifted = cyl(
+        [shift[0], shift[1] - 15_000.0, shift[2]],
+        [0.0, 1.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        r_small,
+    );
+    let inter_shifted = boolean(a_shifted, b_shifted, BooleanOp::Intersect)
+        .unwrap_or_else(|e| {
+            panic!(
+                "shifted intersect failed: {e} ({:?})",
+                session::take_failure_detail()
+            )
+        })
+        .expect("non-empty shifted intersection");
+    let check_s = inter_shifted.check(CheckLevel::All).unwrap();
+    assert!(check_s.is_valid(), "shifted intersect invalid: {check_s:?}");
+    let vol_s = volume(&inter_shifted);
+    assert!(
+        vol_s >= lo - 1.0 && vol_s <= hi + 1.0,
+        "shifted intersect vol {vol_s} outside [{lo}, {hi}]"
+    );
+
+    let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
+    let ax_z = [inv_s2, inv_s2, 0.0];
+    let ay_z = [-inv_s2, inv_s2, 0.0];
+    let a_rot = cyl(
+        [-15_000.0 * inv_s2, -15_000.0 * inv_s2, 0.0],
+        ax_z,
+        ay_z,
+        r_big,
+    );
+    let b_rot = cyl(
+        [15_000.0 * inv_s2, -15_000.0 * inv_s2, 0.0],
+        ay_z,
+        [-ax_z[0], -ax_z[1], 0.0],
+        r_small,
+    );
+    let inter_rot = boolean(a_rot, b_rot, BooleanOp::Intersect)
+        .unwrap_or_else(|e| {
+            panic!(
+                "rotated intersect failed: {e} ({:?})",
+                session::take_failure_detail()
+            )
+        })
+        .expect("non-empty rotated intersection");
+    let check_r = inter_rot.check(CheckLevel::All).unwrap();
+    assert!(check_r.is_valid(), "rotated intersect invalid: {check_r:?}");
+    let vol_r = volume(&inter_rot);
+    assert!(
+        vol_r >= lo - 1.0 && vol_r <= hi + 1.0,
+        "rotated intersect vol {vol_r} outside [{lo}, {hi}]"
+    );
+}
+
+/// solidcraft#28340: intersecting a plate whose cylindrical hole carries a coarse vertex
+/// sitting 0.001 mm inside the hole wall (within its own 0.002 mm vertex tolerance, as on an
+/// imported STEP thread crest) with a coaxial fine plug cylinder of the exact hole radius is
+/// empty (`Ok(None)`), not refused with `EmptyRefuted`.
+#[test]
+fn empty_boolean_respects_coarse_vertex_tolerance() {
+    all_fixes();
+    let make_plate_with_coarse_hole = || {
+        let block = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 4.0]).unwrap();
+        let bore = solidcore_ops::make_cylinder([5.0, 5.0, -1.0], 2.0, 6.0).unwrap();
+        let plate = boolean(block, bore, BooleanOp::Subtract).unwrap().unwrap();
+        {
+            let mut g = plate.lock();
+            let mut shifted = 0usize;
+            let ids: Vec<_> = g.vertex_list().to_vec();
+            for vid in ids {
+                let v = g.vertex_mut(vid).unwrap();
+                let dx = v.point.x - 5.0;
+                let dy = v.point.y - 5.0;
+                if (dx * dx + dy * dy - 4.0).abs() < 1e-3 {
+                    let scale = 1.999 / 2.0;
+                    v.point.x = 5.0 + dx * scale;
+                    v.point.y = 5.0 + dy * scale;
+                    shifted += 1;
+                }
+                if v.tolerance < 0.002 {
+                    v.tolerance = 0.002;
+                }
+            }
+            assert!(shifted >= 2, "expected hole-wall vertices, got {shifted}");
+            let eids: Vec<_> = g.edge_list().to_vec();
+            for eid in eids {
+                let e = g.edge_mut(eid).unwrap();
+                if e.tolerance < 0.002 {
+                    e.tolerance = 0.002;
+                }
+            }
+            let fids: Vec<_> = g.face_list().to_vec();
+            for fid in fids {
+                let f = g.face_mut(fid).unwrap();
+                if f.tolerance < 0.002 {
+                    f.tolerance = 0.002;
+                }
+            }
+            g.set_tolerance(0.002);
+        }
+        let check = plate.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "coarse plate must be valid: {check:?}");
+        plate
+    };
+    let make_plug = || solidcore_ops::make_cylinder([5.0, 5.0, -0.1], 2.0, 4.2).unwrap();
+
+    // Confirm the perturbed hole vertex lies strictly inside the fine plug at the plug's own
+    // tolerance (which is what made the old witness check refute the empty result).
+    {
+        let plate = make_plate_with_coarse_hole();
+        let plug = make_plug();
+        let g = plate.lock();
+        let inside_plug = g.vertex_list().iter().any(|&vid| {
+            let p = g.vertex(vid).unwrap().point;
+            plug.classify_point([p.x, p.y, p.z]).unwrap() == PointClass::Inside
+        });
+        assert!(
+            inside_plug,
+            "perturbed hole vertex should sit inside the fine plug at the plug's own tolerance"
+        );
+    }
+
+    // Both operand orders and intersect_copies must return Ok(None) (not EmptyRefuted).
+    assert!(boolean(
+        make_plate_with_coarse_hole(),
+        make_plug(),
+        BooleanOp::Intersect
+    )
+    .unwrap()
+    .is_none());
+    assert!(boolean(
+        make_plug(),
+        make_plate_with_coarse_hole(),
+        BooleanOp::Intersect
+    )
+    .unwrap()
+    .is_none());
+    assert!(
+        solidcore_ops::boolean::intersect_copies(&make_plate_with_coarse_hole(), &make_plug())
+            .unwrap()
+            .is_none()
+    );
 }

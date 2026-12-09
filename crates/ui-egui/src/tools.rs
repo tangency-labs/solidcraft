@@ -547,7 +547,11 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                 let p = crate::sketch_dims::placed(app, &tool, &squared(&tool, p));
                 // A repeated initial point supplies no extent. Keep waiting rather than
                 // attempting a degenerate shape; explicit typed values still validate.
-                if n != 1 && tool.pts.len() == 1 && tool.pts.first().is_some_and(|first| first.0 == p.0) && !tool.dims.iter().any(|b| b.locked) {
+                if n != 1
+                    && tool.pts.len() == 1
+                    && tool.pts.first().is_some_and(|first| first.0 == p.0)
+                    && !tool.dims.iter().any(crate::sketch_dims::is_typed)
+                {
                     app.tool = Some(tool);
                     return;
                 }
@@ -649,21 +653,16 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                 // An origin axis under it gives way too, as an axis does to a point.
                 hits.retain(|h| !matches!(h, Hit::Axis { .. }) && !matches!(h, Hit::SketchCurve { sketch, .. } if Some(*sketch) != active));
             }
-            let entity = if app.ui.project_link_tools {
-                active_entity(app, &hits).map(|(id, _)| id).or_else(|| {
-                    hits.iter().find_map(|h| match h {
-                        Hit::Axis { name } => axis_pick(app, &tool, name),
-                        _ => None,
-                    })
-                })
-            } else {
-                // Keep main's hit order unless the enhanced projection workflow is enabled.
+            // The active sketch's own entity first, then an origin axis; anything else of
+            // the model is projected before the command uses it. A foreign sketch's curve
+            // never reaches the command as a bare id: ids repeat from one sketch to the
+            // next, so that id would name one of the active sketch's own curves.
+            let entity = active_entity(app, &hits).map(|(id, _)| id).or_else(|| {
                 hits.iter().find_map(|h| match h {
-                    Hit::SketchPoint { id, .. } | Hit::SketchCurve { id, .. } => Some(id.clone()),
                     Hit::Axis { name } => axis_pick(app, &tool, name),
                     _ => None,
                 })
-            };
+            });
             // Coincident at a sketch line's middle takes that middle, as the model edge's below
             // (#26244): the line's middle goes onto the other pick instead of the two lines
             // becoming collinear. A point there keeps the pick.
@@ -675,7 +674,8 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             let projects = tool.cmd != "sketch.constraint.fix";
             // With nothing of the sketch there, a body's edge or vertex is picked (kept as its
             // reference): the command projects it, so any body can be constrained to, a mirrored
-            // copy too (#6348). Another sketch's curve is projected here first ([`project_pick`]).
+            // copy too (#6348). Another sketch's curve or point is kept as its reference as well
+            // ([`foreign_pick`]), so the click is one undo step (#28355).
             // Coincident at an edge's middle takes that middle (#17920), as at a sketch line's.
             let model = || {
                 hits.iter()
@@ -690,8 +690,8 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             };
             if let Some(id) = entity
                 .or_else(model)
-                .or_else(|| foreign_point.filter(|_| projects).and_then(|h| project_pick(app, &[h])).map(|(id, _)| id))
-                .or_else(|| if projects && app.ui.project_link_tools { project_pick(app, &hits).map(|(id, _)| id) } else { None })
+                .or_else(|| foreign_point.filter(|_| projects).and_then(|h| foreign_pick(app, &[h])))
+                .or_else(|| if projects { foreign_pick(app, &hits) } else { None })
                 && !tool.picks.contains(&id)
             {
                 tool.picks.push(id);
@@ -725,7 +725,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             let hits = crate::viewport::pick_with_tool(app, Some(&tool), proj, pos);
             // The snap identifies the intended line even when another (projected) edge
             // overlaps it and wins the ordinary curve hit. Both picks can be midpoints.
-            let snapped = sketch_point_at(app, proj, pos);
+            let snapped = sketch_point_at(app, proj, pos).filter(|_| app.viewport.select_other.forced.is_none());
             crate::sketch_tools::clear_snap();
             let midpoint = snapped.and_then(|(_, snap)| snap).and_then(|id| {
                 if id.starts_with("mid:") { return Some(id); }
@@ -799,7 +799,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             let typed = crate::dim_view::live();
             // A model edge or vertex (or another sketch's curve) joins as its projection, but a
             // click that only places the text of a dimension being typed projects nothing.
-            let joins = app.ui.project_link_tools && typed.is_none_or(|typed| !typed) && tool.picks.len() < 2;
+            let joins = typed.is_none_or(|typed| !typed) && tool.picks.len() < 2;
             let hit = hit.or_else(|| {
                 let (id, curve) = if joins { project_pick(app, &hits)? } else { return None };
                 let sketch = app.session.active_sketch.and_then(|sid| app.session.doc.sketch(sid).ok());
@@ -829,7 +829,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     }
                     // Otherwise the click places the text; the value keeps the keyboard.
                     _ => {
-                        if let Some((at, _)) = sketch_point_at(app, proj, pos) {
+                        if let Some((at, _)) = crate::sketch_tools::without_cloud_snap(|| sketch_point_at(app, proj, pos)) {
                             crate::sketch_tools::clear_snap();
                             crate::dim_view::pin(app, at);
                         } else {
@@ -851,7 +851,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     }
                 }
             } else if !tool.picks.is_empty()
-                && let Some((at, _)) = sketch_point_at(app, proj, pos)
+                && let Some((at, _)) = crate::sketch_tools::without_cloud_snap(|| sketch_point_at(app, proj, pos))
             {
                 crate::sketch_tools::clear_snap();
                 match crate::dim_view::begin_dimension(app, tool.picks.clone(), at, tool.dimension_orientation) {
@@ -919,7 +919,7 @@ pub fn place(app: &mut SolveApp, p: (Vec2, Option<String>)) {
         if tool.pts.len() >= 2 {
             let (a, b) = (tool.pts[tool.pts.len() - 2].clone(), tool.pts[tool.pts.len() - 1].clone());
             let angled = crate::sketch_dims::has_locked(&tool, "Angle");
-            let dimensioned = tool.dims.iter().any(|dimension| dimension.locked);
+            let dimensioned = tool.dims.iter().any(crate::sketch_dims::is_typed);
             if let Ok(v) = draw(app, &tool, json!({"points": [arg(&a), arg(&b)], "infer": !angled})) {
                 let curves: Vec<String> = v["curves"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect();
                 // Chain: the next segment starts at this one's end point.
@@ -1313,10 +1313,6 @@ pub(crate) fn sketch_axis_of(app: &SolveApp, name: &str) -> Option<&'static str>
     solidcraft_engine::sketch_selection::sketch_axis(st.sketch(app.session.active_sketch?)?, name)
 }
 
-fn symmetry_args(picks: &[Value], sketch: Option<&solidcraft_engine::sketch::Sketch>) -> Option<Value> {
-    solidcraft_engine::sketch_selection::symmetry_args(picks, sketch)
-}
-
 /// An origin axis as a pick of `tool`, or None when the tool does not take it. Any pick of
 /// Symmetry may be an axis along the sketch's own x or y (#1075), which the command names `x` /
 /// `y`: an axis can only be the line the other two mirror about, whenever it is picked (#24226).
@@ -1416,6 +1412,28 @@ fn active_entity(app: &SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
     })
 }
 
+/// A constraint tool's pick on another sketch's curve or point (#28355). A projection the active
+/// sketch already holds of it is the pick. One not projected yet is kept as its reference
+/// (`{sketch, curve}` or `{sketch, point}`, as text): the constraint command projects it, as it
+/// does a body's edge, so the projection and the constraint are one undo step. Only a source
+/// with a frozen projection is projected here first ([`project_pick`]): that copy may lie
+/// elsewhere by now, and whether it still stands for the source shows when it is projected.
+fn foreign_pick(app: &mut SolveApp, hits: &[Hit]) -> Option<String> {
+    let active = app.session.active_sketch?;
+    let r = hits.iter().find_map(|h| match h {
+        Hit::SketchCurve { sketch, id, .. } if *sketch != active => Some(json!({"sketch": sketch, "curve": id})),
+        Hit::SketchPoint { sketch, id, .. } if *sketch != active => Some(json!({"sketch": sketch, "point": id})),
+        _ => None,
+    })?;
+    if let Some((held, _)) = held_projection(app, active, &r, false) {
+        return Some(held);
+    }
+    if held_projection(app, active, &r, true).is_some() {
+        return project_pick(app, hits).map(|(id, _)| id);
+    }
+    Some(r.to_string())
+}
+
 /// A model vertex or edge, or another sketch's curve, under the cursor, projected into the
 /// active sketch so a constraint or dimension can use it: the projected point (`false`) or
 /// curve (`true`). The status line tells what was projected (or why it could not be).
@@ -1428,7 +1446,28 @@ fn project_pick(app: &mut SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
         Hit::SketchPoint { sketch, id, .. } if *sketch != active => Some((json!({"sketch": sketch, "point": id}), "vertex")),
         _ => None,
     })?;
-    let v = app.run("sketch.project", json!({"refs": [r]})).ok()?;
+    // A curve or point of another sketch that this sketch already holds a projection of is
+    // picked as that projection (#28355): its copy may be hidden, so the click reaches the
+    // source, and projecting it again is refused.
+    if let Some(held) = held_projection(app, active, &r, false) {
+        return Some(held);
+    }
+    let v = match app.run("sketch.project", json!({"refs": [r]})) {
+        Ok(v) => v,
+        Err(error) => {
+            // A frozen projection does not follow its source, so the source is projected as it
+            // is now; refused as already there, the frozen copy still lies on it and is the pick.
+            if error.contains("already projected into this sketch")
+                && let Some(held) = held_projection(app, active, &r, true)
+            {
+                return Some(held);
+            }
+            // A pick may refuse, but it must not silently do nothing: its source cannot be
+            // projected. The dialog paths say why too (`already_linked`).
+            app.set_status(error, true);
+            return None;
+        }
+    };
     let link = v["links"].get(0)?;
     let first = |k: &str| link[k].get(0).and_then(Value::as_str).map(str::to_string);
     // A vertex projects to a point, and so does an edge seen end-on.
@@ -1438,6 +1477,31 @@ fn project_pick(app: &mut SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
         app.set_status(solidcraft_ui_text::tr_by_id(&format!("sketch.projected_{what}")), false);
     }
     picked
+}
+
+/// The projection sketch `active` holds of another sketch's curve or point, named by `r` as
+/// `sketch.project` takes it (`{sketch, curve}` or `{sketch, point}`): the projected curve
+/// (`true`), or the projected point (`false`) where there is no curve (a point, or a curve
+/// seen end-on). `None` for a model reference and for one not projected yet. `frozen` chooses
+/// between the projections that follow their source and the frozen ones, which may lie
+/// elsewhere by now.
+fn held_projection(app: &SolveApp, active: u64, r: &Value, frozen: bool) -> Option<(String, bool)> {
+    use solidcraft_engine::sketch::{LinkKind, LinkSource};
+    let source = r.get("sketch")?.as_u64()?;
+    let (curve, point) = (r.get("curve").and_then(Value::as_str), r.get("point").and_then(Value::as_str));
+    let sk = app.session.doc.sketch(active).ok()?;
+    let link = sk.links.iter().find(|l| {
+        l.kind == LinkKind::Project
+            && l.frozen == frozen
+            && match &l.source {
+                LinkSource::SketchCurve { sketch, curve: id } => *sketch == source && curve == Some(id.as_str()),
+                LinkSource::SketchPoint { sketch, point: id } => *sketch == source && point == Some(id.as_str()),
+                _ => false,
+            }
+    })?;
+    let projected_curve = sk.link_curves(&link.id).first().and_then(|i| sk.curves.get(*i)).map(|c| (c.id.clone(), true));
+    let projected_point = || sk.link_points(&link.id).first().and_then(|i| sk.points.get(*i)).map(|p| (p.id.clone(), false));
+    projected_curve.filter(|_| curve.is_some()).or_else(projected_point)
 }
 
 fn run_pick(app: &mut SolveApp, t: &Tool) -> bool {
@@ -1451,7 +1515,17 @@ fn run_pick(app: &mut SolveApp, t: &Tool) -> bool {
         "sketch.constraint.symmetry" => {
             let params = {
                 let state = crate::open_meshing::session_world(&app.session);
-                symmetry_args(&k, app.session.active_sketch.and_then(|id| state.sketch(id)).map(|ss| &ss.sketch))
+                let active = app.session.active_sketch;
+                let normal = |id: u64| state.sketch(id).map(|ss| ss.plane.normal());
+                // Another sketch's curve went in as its reference: its kind chooses the roles too,
+                // when the sketch lies parallel to this one. Seen at an angle its projection may be
+                // of another kind (a line square to this sketch projects to a point), so the pick
+                // then fits any role, as before.
+                solidcraft_engine::sketch_selection::symmetry_args_with(&k, active.and_then(|id| state.sketch(id)).map(|ss| &ss.sketch), &|id| {
+                    let (n, m) = (normal(active?)?, normal(id)?);
+                    let parallel = solidcraft_kernel::directions_aligned(n.into(), m.into(), 1.0 - 1e-12, true);
+                    state.sketch(id).filter(|_| parallel).map(|ss| &ss.sketch)
+                })
             };
             let Some(params) = params else {
                 app.set_status("Symmetry: pick two points or two curves and the line between them", true);
@@ -1463,10 +1537,15 @@ fn run_pick(app: &mut SolveApp, t: &Tool) -> bool {
     };
     // A command that changed nothing says why (Fix on projected geometry).
     let ran = app.run(t.cmd, params);
-    if let Ok(v) = &ran
-        && let Some(note) = v["result"]["note"].as_str()
-    {
-        app.set_status(note, false);
+    if let Ok(v) = &ran {
+        // Another sketch's curve or point went in as its reference ([`foreign_pick`]): the
+        // status tells what the command projected, as a pick projected by itself does.
+        let projected = k.iter().find(|pick| pick.get("sketch").is_some()).map(|pick| if pick.get("curve").is_some() { "curve" } else { "vertex" });
+        if let Some(note) = v["result"]["note"].as_str() {
+            app.set_status(note, false);
+        } else if let Some(what) = projected {
+            app.set_status(solidcraft_ui_text::tr_by_id(&format!("sketch.projected_{what}")), false);
+        }
     }
     ran.is_ok()
 }
@@ -1476,7 +1555,7 @@ fn run_pick(app: &mut SolveApp, t: &Tool) -> bool {
 /// edge is taken rather than its vertex (#12092). Tangent also takes a curve's end point: that
 /// end then lies on the other curve. A body's vertex ends no sketch curve, so Tangent takes the
 /// edge there too.
-fn curve_operands(cmd: &str, hits: Vec<Hit>) -> Vec<Hit> {
+pub(crate) fn curve_operands(cmd: &str, hits: Vec<Hit>) -> Vec<Hit> {
     let points = match cmd {
         "sketch.constraint.collinear" | "sketch.constraint.equal" | "sketch.constraint.parallel" | "sketch.constraint.perpendicular" => false,
         "sketch.constraint.tangent" => true,

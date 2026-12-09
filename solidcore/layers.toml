@@ -2,21 +2,32 @@
 #
 # [layers]: every workspace crate and its layer. A crate's normal and build dependencies on
 # workspace crates go to a strictly lower layer; its dev-dependencies to a lower layer or its own.
-# 1-14 are the kernel; `solidcore-kernel` holds what is not cut out of it yet.
+# 0-14 are the kernel; `solidcore-kernel` holds what is not cut out of it yet.
 #
 # [facade]: `crate` is the kernel's one public crate. The crates in `behind` are the kernel's
-# own: only the facade and other crates in `behind` may depend on them.
+# own: only the facade and other crates in `behind` may depend on them. The open maths crates stay
+# out of `behind`: solidcore-numerics, solidcore-geom and solidcore-nurbs when they are cut, and
+# cad-geom and cad-nurbs until they fold into them. Any crate may name those, SolidCraft's app crates
+# included (docs/layers.md). SolidCraft's kernel adapter (crates/kernel-solidcore, crates/smlib) may
+# also name the crates in `behind`; SolidCraft's `cargo xtask layers` checks that side.
 
 [layers]
 "cad-values" = 0
+"solidcore-numerics" = 0
 "cad-mesh" = 1
-"cad-geom" = 1
-"cad-nurbs" = 0
+"cad-geom" = 2
+"cad-nurbs" = 1
+"cad-refusals" = 0
 "solidcore-failure" = 0
 "solidcore-kernel" = 8
 "solidcore-sweep" = 9
+"solidcore-deform" = 9
+"solidcore-threads" = 9
+"solidcore-local" = 9
+"solidcore-meshfit" = 9
 "solidcore-blend" = 11
 "solidcore-offset" = 12
+"solidcore-forms" = 13
 "solidcore" = 14
 "solidcore-record" = 15
 "solidcore-convert" = 16
@@ -32,11 +43,10 @@
 
 [facade]
 crate = "solidcore"
-behind = ["solidcore-kernel", "solidcore-sweep", "solidcore-blend", "solidcore-offset"]
+behind = ["solidcore-kernel", "solidcore-sweep", "solidcore-blend", "solidcore-offset", "solidcore-deform", "solidcore-forms", "solidcore-threads", "solidcore-local", "solidcore-meshfit"]
 
 # [planned]: the crates still to be cut out of the uncut crate, and their layers.
 [planned]
-"solidcore-numerics" = 1
 "solidcore-base" = 2
 "solidcore-geom" = 3
 "solidcore-nurbs" = 4

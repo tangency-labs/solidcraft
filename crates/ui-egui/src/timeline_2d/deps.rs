@@ -448,6 +448,28 @@ impl DependencyGraph {
         false
     }
 
+    /// The ids whose first feature in the document is suppressed: `contains` equals
+    /// `doc.feature(id).is_some_and(|f| f.suppressed)` for any id, duplicates included.
+    pub fn suppressed_ids(doc: &Document) -> HashSet<u64> {
+        #[cfg(test)]
+        SUPPRESSED_VISITS.with(|c| c.set(c.get() + doc.features.len()));
+        let mut set = HashSet::new();
+        // Walking backwards lets the first feature of a duplicated id decide last.
+        for f in doc.features.iter().rev() {
+            if f.suppressed {
+                set.insert(f.id);
+            } else {
+                set.remove(&f.id);
+            }
+        }
+        set
+    }
+
+    /// Same answer as [`Self::is_suppressed`] from a set built once by [`Self::suppressed_ids`].
+    pub fn is_suppressed_in(&self, suppressed: &HashSet<u64>, id: u64) -> bool {
+        suppressed.contains(&id) || self.all_prereqs.get(&id).is_some_and(|prereqs| prereqs.iter().any(|p| suppressed.contains(p)))
+    }
+
     /// Collects `id` and all of its downstream dependent features that must be suppressed along with it.
     pub fn collect_suppression_cascade(&self, id: u64) -> Vec<u64> {
         self.collect_suppression_cascade_for_set(&[id])
@@ -602,6 +624,7 @@ fn creates_body(f: &Feature) -> bool {
             | FeatureKind::Cone { .. }
             | FeatureKind::Wedge { .. }
             | FeatureKind::Pipe { .. }
+            | FeatureKind::CableBody { .. }
             | FeatureKind::Coil { .. }
             | FeatureKind::Import { .. }
     )
@@ -638,6 +661,9 @@ fn collect_plane_prereqs(plane: &PlaneRef, prereqs: &mut BTreeSet<u64>, name_to_
         PlaneRef::Tangent { face, .. } | PlaneRef::AlongPath { path: face, .. } => {
             collect_geo_prereqs(face, prereqs, name_to_id, body_producers);
         }
+        PlaneRef::Sketch { sketch } => {
+            prereqs.insert(sketch.0);
+        }
         _ => {}
     }
 }
@@ -645,7 +671,7 @@ fn collect_plane_prereqs(plane: &PlaneRef, prereqs: &mut BTreeSet<u64>, name_to_
 /// Collects prerequisites from a `GeoRef`.
 fn collect_geo_prereqs(geo: &GeoRef, prereqs: &mut BTreeSet<u64>, name_to_id: &HashMap<&str, u64>, body_producers: &HashMap<String, u64>) {
     match geo {
-        GeoRef::SketchPoint { sketch, .. } | GeoRef::SketchCurve { sketch, .. } => {
+        GeoRef::SketchPoint { sketch, .. } | GeoRef::SketchCurve { sketch, .. } | GeoRef::SketchPlane { sketch } => {
             prereqs.insert(*sketch);
         }
         GeoRef::Axis { name } | GeoRef::ConstructPoint { name } => {
@@ -754,6 +780,16 @@ fn collect_link_source_prereqs(
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Document features visited while building suppressed-id sets (test counter).
+    pub(super) static SUPPRESSED_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "deps_suppressed_tests.rs"]
+mod suppressed_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -761,7 +797,7 @@ mod tests {
     /// the feature keeps a corridor wider than its own step and is nobody's dependent.
     #[test]
     fn a_feature_is_never_its_own_prerequisite() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         for (cmd, p) in [
             ("solid.box", serde_json::json!({"length": 10, "width": 10, "height": 10})),
             ("construct.plane.offset", serde_json::json!({"base": "XY", "offset": 5})),
@@ -786,7 +822,7 @@ mod tests {
     /// join with no participants comes after the body it may join: no corridor lets either swap.
     #[test]
     fn an_edge_between_two_features_and_a_join_keep_their_order() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         for corner in [[0, 0, 0], [0, 0, 10], [40, 0, 0]] {
             s.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10, "corner": corner})).unwrap();
         }
