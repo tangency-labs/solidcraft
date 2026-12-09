@@ -6085,3 +6085,37 @@ fn intersect_curves_follow_a_face_that_holds_two_pieces() {
     assert_eq!(by_x(&s, 51.4, 58.6), first, "the first hole's lines keep their ids, left to right");
     assert_eq!(by_x(&s, 37.6, 42.4), second, "the second hole's lines keep their ids");
 }
+
+#[test]
+fn intersect_curves_follow_their_faces_when_two_holes_swap_by_a_small_move() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"hx","expression":"10"}));
+    run(&mut s, "parameters.add", json!({"name":"hy","expression":"50-hx"}));
+    run(&mut s, "solid.box", json!({"length":60,"width":40,"height":10,"operation":"new","body_name":"Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius":4,"height":10,"base":["hx",20,0],"operation":"cut","targets":["Plate"]}));
+    run(&mut s, "solid.cylinder", json!({"radius":3,"height":10,"base":["hy",20,0],"operation":"cut","targets":["Plate"]}));
+    let id = run(&mut s, "sketch.create", json!({"plane":"XZ","offset":"18"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.intersect", json!({"refs":[{"body":"Plate"}]}));
+    let by_x = |s: &Session, lo: f64, hi: f64| -> Vec<String> {
+        let mut v: Vec<(f64, String)> =
+            intersect_line_spans(s, id).into_iter().filter(|(_, a, b)| *a >= lo && *b <= hi).map(|(i, a, _)| (a, i)).collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        v.into_iter().map(|(_, i)| i).collect()
+    };
+    // The r4 hole's walls at 6.54 and 13.46, the r3 hole's at 37.76 and 42.24.
+    let (big, small) = (by_x(&s, 6.4, 13.6), by_x(&s, 37.6, 42.4));
+    assert_eq!((big.len(), small.len()), (2, 2));
+    // A point of the sketch's own held at the middle of the r4 hole's left wall.
+    run(&mut s, "sketch.point", json!({"point":[5,-3],"id":"m","connect":false}));
+    run(&mut s, "sketch.constraint.midpoint", json!({"point":"m","line":big[0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // The holes trade places: each wall ends up about 1.2 from where the other hole's was, well
+    // within a tenth of the section, so the nearest place would hand each id to the other hole.
+    run(&mut s, "parameters.change", json!({"name":"hx","expression":"40"}));
+    assert_eq!(by_x(&s, 36.4, 43.6), big, "the r4 hole's lines keep their ids, left to right");
+    assert_eq!(by_x(&s, 7.6, 12.4), small, "the r3 hole's lines keep their ids, left to right");
+    let state = s.model.state();
+    let sk = &state.sketch(id).unwrap().sketch;
+    let m = sk.points.iter().find(|p| p.id == "m").unwrap().pos;
+    assert!((m.x - 36.536).abs() < 0.01, "the point stays on the r4 hole's left wall, now at 36.54: {m:?}");
+}

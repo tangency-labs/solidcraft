@@ -438,6 +438,48 @@ fn face_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(u
         .collect()
 }
 
+/// Old layout point -> new layout point in `map`, for the ends and centres of the curves exact face
+/// names pair (`identities`, from [`face_curve_identities`]): a point is where its paired curves
+/// put it when all of them that run through it agree, and no other point goes there. Where the
+/// curves through a point disagree (a corner between a face that moved and one that did not), the
+/// match by place stands, unless the point it found is another's by its faces.
+fn face_points(map: &mut [Option<usize>], cur: &[LCurve], lay: &Layout, identities: &BTreeMap<usize, (usize, bool)>) {
+    let mut seen: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for (k, (j, reverse)) in identities {
+        let pairs: Vec<(usize, usize)> = match (cur.get(*k), lay.curves.get(*j)) {
+            (Some(LCurve::Line(a0, a1)), Some(LCurve::Line(b0, b1))) if *reverse => vec![(*a0, *b1), (*a1, *b0)],
+            (Some(LCurve::Line(a0, a1)), Some(LCurve::Line(b0, b1))) => vec![(*a0, *b0), (*a1, *b1)],
+            (Some(LCurve::Circle(a, _)), Some(LCurve::Circle(b, _))) => vec![(*a, *b)],
+            (Some(LCurve::Arc(a0, a1, a2)), Some(LCurve::Arc(b0, b1, b2))) => vec![(*a0, *b0), (*a1, *b1), (*a2, *b2)],
+            _ => Vec::new(),
+        };
+        for (old, new) in pairs {
+            seen.entry(old).or_default().insert(new);
+        }
+    }
+    let mut claims: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (old, news) in &seen {
+        if let (1, Some(new)) = (news.len(), news.first()) {
+            claims.entry(*new).or_default().push(*old);
+        }
+    }
+    let by_face: BTreeMap<usize, usize> = claims
+        .into_iter()
+        .filter_map(|(new, olds)| match olds.as_slice() {
+            [old] => Some((*old, new)),
+            _ => None,
+        })
+        .collect();
+    let taken: BTreeSet<usize> = by_face.values().copied().collect();
+    for (old, slot) in map.iter_mut().enumerate() {
+        if let Some(new) = by_face.get(&old) {
+            *slot = Some(*new);
+        } else if slot.is_some_and(|new| taken.contains(&new)) {
+            *slot = None;
+        }
+    }
+}
+
 impl Sketch {
     /// Rebuild link `id`, whose entities are `points` and `curves` (laid out as `cur`, when they
     /// still are a layout), for its new shape `lay`. A curve of the sketch's own on an old point
@@ -511,7 +553,10 @@ impl Sketch {
                 let kinds = |roles: Vec<[usize; 10]>| roles.iter().map(kind_of).collect::<Vec<_>>();
                 let (old_kind, mut new_kind) = (kinds(point_roles(cur, points.len())), kinds(point_roles(&lay.curves, lay.pts.len())));
                 let held: Vec<usize> = needed.iter().copied().collect();
-                let map = match_points(&old_pos, &old_kind, &lay.pts, &new_kind, &held);
+                let mut map = match_points(&old_pos, &old_kind, &lay.pts, &new_kind, &held);
+                if by_face {
+                    face_points(&mut map, cur, lay, &identities);
+                }
                 // The circles about the centres of those the sketch holds, a held one before a free one.
                 let none = BTreeSet::new();
                 // Past the work bound no point was matched, and no circle is either.
@@ -603,7 +648,9 @@ impl Sketch {
         let to_point = |p: usize| if old_point.contains_key(&p) { new_point(p).or_else(|| free.get(&p).copied()) } else { Some(p) };
         // A curve whose kind changed (a spline that is an arc again) has no geometric match in
         // `curve_map`, but a named identity says which new curve it is: constraints on it follow.
+        // A curve its face pairs is the curve of that face, wherever the nearest place is.
         let to_curve = |c: usize| match old_curve.get(&c) {
+            Some(k) if by_face => identities.get(k).or_else(|| curve_map.get(k)).map(|(j, _)| first_curve + j),
             Some(k) => curve_map.get(k).or_else(|| identities.get(k)).map(|(j, _)| first_curve + j),
             None => Some(c),
         };

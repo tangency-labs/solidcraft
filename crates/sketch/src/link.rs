@@ -2128,6 +2128,9 @@ impl Sketch {
                 if curve_map.len() == cur.len()
                     && mapping.len() == points.len()
                     && (!(in_name_order && one_for_one) || curve_map.iter().enumerate().all(|(i, &j)| i == j))
+                    // Pieces paired by their faces keep their faces: a nearest place that puts a curve on
+                    // another face's piece (two faces that swapped by a small move) does not stand.
+                    && (!(by_face && one_for_one) || identities.iter().all(|&(i, j)| curve_map.get(i) == Some(&j)))
                 {
                     for (pi, li) in points.iter().zip(mapping) {
                         if let (Some(p), Some(q)) = (self.points.get_mut(*pi), lay.pts.get(li)) {
