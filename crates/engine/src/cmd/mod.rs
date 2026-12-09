@@ -787,9 +787,9 @@ static FAMILIES: std::sync::OnceLock<Vec<(&'static str, &'static [CommandSpec])>
 const FAMILY_KEYS: &[&str] = &["cam"];
 
 /// Hands the engine the commands of the families that live in crates of their own. Call it
-/// through `solidcraft_engine_app::install()`, first thing in every program and test binary:
-/// the engine can't name those crates, and safe Rust runs nothing before `main`. A second call
-/// with the same families does nothing.
+/// through `solidcraft_engine_app::install()`, first thing in every program: the engine can't
+/// name those crates. Test binaries get the call when they load, from engine-app's `test-support`
+/// feature (dev-dependencies only). A second call with the same families does nothing.
 ///
 /// # Panics
 ///
@@ -819,7 +819,10 @@ fn family(key: &str) -> &'static [CommandSpec] {
     match FAMILIES.get() {
         Some(families) => families.iter().find(|(k, _)| *k == key).map(|(_, c)| *c).unwrap_or(&[]),
         None if cfg!(test) => &[],
-        None => panic!("solidcraft_engine_app::install() was not called before the first command lookup"),
+        None => panic!(
+            "solidcraft_engine_app::install() was not called before the first command lookup \
+             (a test binary gets it by listing solidcraft-engine-app under [dev-dependencies] with the `test-support` feature)"
+        ),
     }
 }
 

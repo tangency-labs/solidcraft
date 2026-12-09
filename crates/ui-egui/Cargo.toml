@@ -105,6 +105,9 @@ nix = { workspace = true }
 winreg = "0.56"
 
 [dev-dependencies]
+# Every command family installed when a test binary loads (engine-app's `test-support`), so no
+# test has to call solidcraft_engine_app::install() itself.
+solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 craft-plugin-wasm = { workspace = true }
 dhat = "0.3.3"
 solidcraft-io = { workspace = true }

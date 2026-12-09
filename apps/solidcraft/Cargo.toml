@@ -193,6 +193,9 @@ smed-client = "0.2.1"
 embed-resource = "3.0.11"
 
 [dev-dependencies]
+# Every command family installed when a test binary loads (engine-app's `test-support`), so no
+# test has to call solidcraft_engine_app::install() itself.
+solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 # Protocol-to-UI regression coverage belongs in the app, above both layer-five crates.
 solidcraft-mcp = { workspace = true }
 solidcraft-ui-kit = { workspace = true, features = ["test-support"] }
