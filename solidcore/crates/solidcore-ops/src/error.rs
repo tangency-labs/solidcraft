@@ -904,6 +904,11 @@ impl Error {
                 OffsetRefusal::PastSide { largest } => {
                     resize(*largest, Distance, Bound::AtMost, true, None)
                 }
+                // a thread land first closes inside `limit`: a magnitude below its lower end keeps
+                // every land open (the refusal's own advice)
+                OffsetRefusal::SectionOrderLost { limit: [lo, _], .. } => {
+                    resize(*lo, Distance, Bound::AtMost, false, None)
+                }
                 // the kernel's `OffsetCollapses`, whose wall it bounds only within the
                 // resolution (a collapse) or only near one width (walls meeting across, which
                 // build again past it); a smaller draft angle
@@ -1070,6 +1075,13 @@ pub enum OffsetRefusal {
         /// How far the faces could move before the face closes.
         largest: f64,
     },
+    /// The offset would close a thread land and change its topology.
+    SectionOrderLost {
+        /// The requested offset magnitude.
+        distance: f64,
+        /// The enclosing bounds for the offset magnitude at first land closure.
+        limit: [f64; 2],
+    },
     /// A draft that would carry the drafted face (a cone or cylinder about the pull) into
     /// another shell of the body, a cavity's wall or another lump, closing the wall between
     /// them. `largest` is the largest draft angle that keeps a wall, radians.
@@ -1226,6 +1238,15 @@ impl std::fmt::Display for OffsetRefusal {
                 f,
                 "it closes to nothing between the faces beside it as they move; it stays open \
                  only while they move less than {largest}"
+            ),
+            OffsetRefusal::SectionOrderLost {
+                distance,
+                limit: [lo, hi],
+            } => write!(
+                f,
+                "the requested offset magnitude of {distance} mm would close a thread land. The land \
+                 first closes between {lo} mm and {hi} mm. Use a magnitude below {lo} mm \
+                 in the requested direction"
             ),
             OffsetRefusal::DraftClosesWall { largest } => write!(
                 f,
@@ -2013,6 +2034,7 @@ fn typed(e: SolidError) -> Error {
                     face,
                     edge,
                     in_other,
+                    ..
                 }) => Error::LoopLeftOpen(OpenLoop::SectorsDisagree {
                     face: face.index(),
                     edge: edge.index(),
@@ -3199,6 +3221,13 @@ mod remedy_tests {
             (
                 offset(OffsetRefusal::FaceCloses { largest: 0.4 }),
                 UNSUPPORTED,
+            ),
+            (
+                offset(OffsetRefusal::SectionOrderLost {
+                    distance: 0.5,
+                    limit: [0.3, 0.31],
+                }),
+                Some(open(0.3, Distance, Bound::AtMost)),
             ),
             // the kernel's kind `Unsupported`
             (

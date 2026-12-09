@@ -4020,6 +4020,19 @@ impl Body {
         Ok(best)
     }
 
+    /// Whether an edge of a body whose [`Body::outline_bounds`] is `outline` (a caller may keep
+    /// it) can lie within `reach` of `p`, as [`Body::nearest_edge`] measures: false only when `p`
+    /// is outside that box grown by `reach` and a twentieth of its diagonal. Every edge's points
+    /// lie in the box, but it takes 17 points of a circle's or an ellipse's arc, so it can miss up
+    /// to about 1 % of its extent there; the twentieth covers that. Anything not finite: true.
+    #[must_use]
+    pub fn outline_may_reach(outline: Aabb3, p: Vec3, reach: f64) -> bool {
+        if !p.is_finite() || outline.is_empty() || !outline.min.is_finite() || !outline.max.is_finite() {
+            return true;
+        }
+        outline.inflated(reach + outline.diagonal() * 0.05).contains(p)
+    }
+
     /// Where `p` lies against the body, decided exactly on its faces' surfaces and edges' curves
     /// (SMLib's point classification at the body's own tolerance, no mesh): on the boundary when
     /// within that tolerance of a face, an edge or a vertex, else inside its material or outside

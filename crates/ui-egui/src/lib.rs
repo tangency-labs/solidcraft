@@ -297,8 +297,10 @@ mod blend_dialog_tests;
 #[cfg(test)]
 mod boundary_dialog_tests;
 pub(crate) mod display_lod;
+mod drawing_detail_tool_panel;
 pub mod drawing_jobs;
 pub mod drawing_sheet_page;
+mod drawing_tool_panel;
 pub mod drawing_workspace;
 pub(crate) mod edge_detail;
 #[cfg(test)]
@@ -2242,6 +2244,7 @@ impl SolveApp {
             crate::sketch_view::prepare_sheet_start(self, id, &mut params)?;
         }
         crate::sketch_tools::projection_policy(self, id, &mut params);
+        crate::sketch_palette::construction_policy(self, id, &mut params);
         crate::plugins::sync_policy(self);
         if plugins::busy(self) && matches!(id.to_ascii_lowercase().as_str(), "plugin.install" | "plugin.remove") {
             return Err(plugins::busy_message(self));

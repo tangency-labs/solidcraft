@@ -1252,10 +1252,12 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
             if owner == ctx.component || ctx.doc.occurrences.is_empty() {
                 return Ok(ObjectAt::Point(p));
             }
+            use solidcraft_kernel::affine;
             let inverse =
-                crate::mat_inverse(&ctx.doc.component_transform(ctx.component)).ok_or_else(|| bad("the feature's component frame is invalid"))?;
-            let relative = crate::mat_mul(&inverse, &ctx.doc.component_transform(owner));
-            Ok(ObjectAt::Point(crate::apply_point(&relative, p)))
+                affine::inverse(&ctx.doc.component_transform(ctx.component)).map_err(|_| bad("the feature's component frame is invalid"))?;
+            let relative =
+                affine::then(&ctx.doc.component_transform(owner), &inverse).map_err(|_| bad("the feature's component frame is invalid"))?;
+            Ok(ObjectAt::Point(affine::apply_point(&relative, p.into()).into()))
         }
         GeoRef::Origin => Ok(ObjectAt::Point(point(ctx, &GeoRef::Origin)?)),
         _ => Err(bad("not supported yet: To / From Object on this reference; give a plane or a construction point")),
