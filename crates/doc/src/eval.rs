@@ -26352,6 +26352,8 @@ pub use model_cache::{PendingChecks, SavedModel};
 mod ancestry;
 #[path = "eval_cell_grid.rs"]
 pub mod cell_grid;
+#[path = "eval_form_offset.rs"]
+mod form_offset;
 #[path = "eval_frame.rs"]
 pub(crate) mod frame_member;
 #[path = "eval_loft_shape.rs"]
@@ -28883,7 +28885,10 @@ fn eval_feature_kind(
             let input = mb.traced();
             // The shell, and the operands of the operation that made it.
             let (nb, operands) = match direction.as_str() {
-                "" | "inside" => (kernel::shell(&mb.body, &open, t)?, vec![input]),
+                "" | "inside" => {
+                    let (mb, open, note) = form_offset::for_offset(doc, vals, mb.clone(), open)?;
+                    (kernel::shell(&mb.body, &open, t).map_err(|e| kernel::failure::and_said(e, &note))?, vec![mb.traced()])
+                }
                 "outside" | "both" => {
                     // Walls grown out of the faces (or half out, half in): an offset body less a
                     // cavity, the open faces pushed out of the way.
