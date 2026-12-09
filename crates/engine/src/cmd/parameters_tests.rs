@@ -496,6 +496,52 @@ fn csv_and_json_round_trip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A design whose only parameters are its dimensions (a sketch's dimensions, an extrude's
+/// distance) exports an empty table, since export writes user parameters only. The reply says
+/// so: how many dimension parameters were left out, and a note on what to do (#28815). With a
+/// user parameter in the design the export has rows and no note, and the count is the same.
+#[test]
+fn an_export_with_only_dimension_parameters_says_why_it_is_empty() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 40}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 30}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Block"}));
+    let count = |s: &mut Session, filter: &str| run(s, "parameters.list", json!({"filter": filter}))["count"].as_u64().unwrap_or(0);
+    assert_eq!(count(&mut s, "user"), 0);
+    // The extrude's distance at least.
+    let dimensions = count(&mut s, "feature") + count(&mut s, "sketch");
+    assert!(dimensions >= 1, "{dimensions}");
+    let note = format!(
+        "No user parameters to export. This design has {dimensions} dimension parameters (feature or sketch), which export \
+         does not write; add user parameters in the Parameters window to export them."
+    );
+    let csv = run(&mut s, "parameters.export", json!({"format": "csv"}));
+    assert_eq!(csv["text"], "name,unit,expression,value,comment,favorite\n", "{csv}");
+    assert_eq!(csv["not_exported"], dimensions, "{csv}");
+    assert_eq!(csv["note"], note.as_str(), "{csv}");
+    let json_text = run(&mut s, "parameters.export", json!({"format": "json"}));
+    assert_eq!(json_text["text"], "[]", "{json_text}");
+    assert_eq!(json_text["note"], note.as_str(), "{json_text}");
+
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "2 mm"}));
+    for format in ["csv", "json"] {
+        let r = run(&mut s, "parameters.export", json!({"format": format}));
+        assert!(r["text"].as_str().is_some_and(|t| t.contains("gap")), "{r}");
+        assert!(r.get("note").is_none(), "{r}");
+        assert_eq!(r["not_exported"], dimensions, "{r}");
+    }
+}
+
+/// One dimension parameter is named in the singular.
+#[test]
+fn the_export_note_counts_one_dimension_parameter_in_the_singular() {
+    assert!(super::export_note(1).contains("This design has 1 dimension parameter (feature or sketch)"));
+    assert!(super::export_note(2).contains("This design has 2 dimension parameters (feature or sketch)"));
+}
+
 #[test]
 fn json_import_resolves_forward_references() {
     let mut session = Session::default();

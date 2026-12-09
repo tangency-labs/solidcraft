@@ -147,6 +147,10 @@ an unchanged field cannot reinterpret it. Computed sizes and tolerances keep the
 precision when written back into editable fields, independently of display precision.
 
 Parameters export to and import from CSV or JSON (`parameters.export`, `parameters.import`).
+Export writes user parameters only, the ones added in the Parameters window or with
+`parameters.add`, not a feature's inputs or a sketch's dimensions. Its reply counts those it left
+out (`not_exported`), and when it wrote no parameter at all it says why (`note`), which the
+Parameters window shows.
 In a CSV, a value that a spreadsheet would run as a formula is written with a `'` before it, so the
 spreadsheet shows it as text. That is a value that starts with `=`, `+`, `-` or `@`, their full-width
 forms, a tab or a line break, after any spaces and `'`; a plain number such as `-5` is left as it is.

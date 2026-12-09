@@ -907,6 +907,13 @@ pub struct ParamExportResult {
     pub path: Option<String>,
     /// The exported text.
     pub text: String,
+    /// How many dimension parameters (a feature's inputs, a sketch's dimensions) the design has.
+    /// Export writes user parameters only, so none of these is in `text` (#28815).
+    pub not_exported: usize,
+    /// Set when no parameter was written although the design has dimension parameters: why the
+    /// export is empty and what to do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
