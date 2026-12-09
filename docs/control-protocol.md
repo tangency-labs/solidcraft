@@ -541,7 +541,8 @@ sock.sendall((json.dumps({"id": 1, "method": "ui.inspect", "params": {}, "token"
 
 The channel is untrusted input. A request line may be at most 16 MiB; a longer one is answered
 with `{"ok": false, "error": "request too large"}` and the connection is closed, as are
-connections that send eight lines that are not JSON. At most 16 connections are served at once
+connections that send eight lines that are not JSON. A line that is not UTF-8 is one of those: it
+is answered with `{"ok": false, "error": "bad JSON: the request is not UTF-8"}` and not run. At most 16 connections are served at once
 (further ones get `{"ok": false, "error": "too many connections"}` and are closed, their request
 unrun; the app reads what they sent first, so the refusal is not lost to a reset), at most 64
 queued requests run per frame so a flood cannot starve drawing, and a request that the UI thread has not

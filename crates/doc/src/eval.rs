@@ -3760,6 +3760,16 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // before #26197, rebuild once.
         "loft-section-frame-26197".hash(&mut h);
     }
+    // A sketch on a face reads its projection again from a piece of its face, or makes it again
+    // from an outline it cannot be matched to, only while nothing outside it names its curves,
+    // which features after it decide
+    // ([`crate::project::sketch_curves_unnamed`]): a sketch that may do so is another result.
+    if let FeatureKind::Sketch { sketch, .. } = &f.kind
+        && sketch.links.iter().any(|l| l.auto_face)
+        && crate::project::sketch_curves_unnamed(doc, f.id)
+    {
+        "sketch-curves-unnamed".hash(&mut h);
+    }
     let owned;
     let names: &[String] = match &cached {
         Some(entry) => &entry.2,
@@ -30689,7 +30699,18 @@ fn eval_sketch(
     let placed = crate::project::Placed { raw: st, component: f.component };
     let mut warns = {
         let _sp = solidcraft_profile::span("sketch", "links");
-        crate::project::refresh_sketch_links_with(doc, vals, placed, &fst, &plane, &mut sk, anchor, lost_names, Some(&(f.component, link_frame)))?
+        crate::project::refresh_sketch_links_with(
+            doc,
+            vals,
+            placed,
+            &fst,
+            &plane,
+            &mut sk,
+            anchor,
+            lost_names,
+            Some(&(f.component, link_frame)),
+            Some(f.id),
+        )?
     };
     drop(fst);
     {
