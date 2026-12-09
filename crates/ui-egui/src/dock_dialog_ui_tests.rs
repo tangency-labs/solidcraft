@@ -352,6 +352,20 @@ fn a_docked_dialog_stays_level_with_the_bar_as_it_grows_and_shrinks() {
         heights.push(now.height());
     }
     assert!(heights[0] > docked.height() + 20.0 && heights[1] < heights[0] - 20.0, "the form grew, then shrank: {docked:?}, {heights:?}");
+    // A form too tall for the room scrolls; folded, it stays level with the bar, and so does it
+    // unfolded again.
+    if let Some(crate::dialogs::Dialog { kind: crate::dialogs::Kind::Hole { kind, opts, .. }, .. }) = h.app.dialog.as_mut() {
+        *kind = 1;
+        opts.tapped = true;
+    }
+    h.frames(2);
+    assert!(crate::ui_kit::Panel::wanted_height(&h.ctx, egui::Id::unique(("sc_dialog", "HOLE"))) > 0.0, "the tapped form scrolls here");
+    for fold in [true, false] {
+        h.app.dialog.as_mut().unwrap().collapsed = fold;
+        h.frames(2);
+        let now = h.app.viewport.dialog_rect.unwrap();
+        assert!(level(now), "folded={fold}: level with the bar {bar:?}: {now:?}");
+    }
 }
 
 /// Redefine Sketch's dialog docks beside the navigation bar like a tool's, and opens there again.
