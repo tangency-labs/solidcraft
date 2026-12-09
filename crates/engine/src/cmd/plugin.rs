@@ -104,9 +104,9 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     .map_err(|e| bad("plugin.inspect", e.to_string()))
 }
 fn install(s: &mut Session, p: &Value) -> Result<Value> {
-    plugin::require_available()?;
     use plugin::install::{InstallError, MAX_ZIP_BYTES, unpack};
     // Serde also accepts sequences for structs; approvals must use the declared object shape.
+    plugin::require_available()?;
     if !p.is_object() {
         return Err(bad("plugin.install", "parameters must be an object"));
     }
