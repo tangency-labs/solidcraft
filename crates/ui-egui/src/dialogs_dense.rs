@@ -1705,7 +1705,7 @@ fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> b
     if let Kind::Align { flip, angle, .. } = &mut d.kind {
         (*flip, *angle) = (on, turn);
     }
-    if host.expanded("align_options", "Options", true) {
+    if host.expanded("align_options", "Options", false) {
         if !components {
             let [x, y, z] = &mut xyz;
             render(host, [Field::toggle("x", "X", x), Field::toggle("y", "Y", y), Field::toggle("z", "Z", z)]);

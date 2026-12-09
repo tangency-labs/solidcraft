@@ -685,3 +685,32 @@ fn round_to_round_meets_at_the_ends_only_when_both_picks_are_ends() {
         }
     }
 }
+
+/// Whether a control with this label is drawn in the open dialog.
+fn labelled(h: &Harness, label: &str) -> bool {
+    h.output.accesskit_update.as_ref().expect("an accessibility tree").nodes.iter().any(|(_, n)| n.label() == Some(label))
+}
+
+/// Options and Advanced start folded, and a section the user opened is open the next time Align
+/// is: its state is kept by the section, not by the dialog that showed it.
+#[test]
+fn the_options_and_advanced_sections_start_folded_and_stay_as_left() {
+    let mut h = plate_and_peg();
+    assert!(!labelled(&h, "X") && !labelled(&h, "From Snap"), "fresh: Options and Advanced are folded");
+    h.step(&json!({"click": {"handle": "dialog:section:Options"}})).unwrap();
+    h.frames(2);
+    assert!(labelled(&h, "X") && !labelled(&h, "From Snap"), "Options opened, Advanced still folded");
+    crate::dialogs::cancel(&mut h.app);
+    h.frames(2);
+    h.app.start("solid.align");
+    h.frames(2);
+    assert!(labelled(&h, "X") && !labelled(&h, "From Snap"), "reopened: Options still open");
+    h.step(&json!({"click": {"handle": "dialog:section:Advanced"}})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:section:Options"}})).unwrap();
+    h.frames(2);
+    crate::dialogs::cancel(&mut h.app);
+    h.app.start("solid.align");
+    h.frames(2);
+    assert!(!labelled(&h, "X") && labelled(&h, "From Snap"), "reopened: Advanced open, Options folded again");
+    assert!(!labelled(&plate_and_peg(), "X"), "fresh preferences: both folded");
+}
