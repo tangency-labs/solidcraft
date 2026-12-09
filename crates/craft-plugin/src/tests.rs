@@ -2656,3 +2656,21 @@ fn option_pictures_can_exceed_256_distinct_files() {
     assert_eq!(report.pictures.len(), 300);
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
 }
+
+/// Past the swatch limit the omitted swatches share one warning, and pictures after them still load.
+#[test]
+fn swatches_past_the_limit_warn_once_and_pictures_still_load() {
+    let mut value = manifest();
+    let options: Vec<_> = (0..1000)
+        .map(|i| json!({"const":i.to_string(),"x-solidcraft-swatch":format!("s/{i}.png"),"x-solidcraft-image":format!("p/{i}.png")}))
+        .collect();
+    value["runtime"]["entries"] = json!([{"name":"make","input_schema":{"type":"object","properties":{"part":{"type":"string","oneOf":options}}}}]);
+    let parsed = parse(&value).unwrap();
+    let pixels = image::RgbImage::from_pixel(1, 1, image::Rgb([20, 90, 160]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    pixels.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    let report = swatches::check(&parsed.runtime.unwrap().entries, |_| Ok(out.get_ref().clone()));
+    assert_eq!(report.images.len(), 256);
+    assert_eq!(report.pictures.len(), 1000);
+    assert_eq!(report.warnings, vec!["x-solidcraft-swatch: at most 256 distinct swatches; remaining swatches omitted".to_owned()]);
+}
