@@ -228,6 +228,43 @@ mod tests {
         }
     }
 
+    /// The normal given to [`create_taper_extrude_along`] is refused when it is not finite,
+    /// never snapped to ±Z: (0, 0, ∞) is no normal.
+    #[test]
+    fn a_taper_along_a_normal_that_is_not_finite_is_refused() {
+        let mut k = Kernel::default();
+        let p = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(2.0, 0.0, 0.0),
+            Point3::new(2.0, 2.0, 0.0),
+            Point3::new(0.0, 2.0, 0.0),
+        ];
+        let curves: Vec<Curve> = (0..4)
+            .map(|i| Curve::from(Line::create_line_segment(3, p[i], p[(i + 1) % 4], None).unwrap()))
+            .collect();
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        for normal in [
+            Vec3::new(0.0, 0.0, f64::INFINITY),
+            Vec3::new(0.0, 0.0, f64::NEG_INFINITY),
+            Vec3::new(f64::NAN, 0.0, 1.0),
+        ] {
+            let got = create_taper_extrude_along(
+                &mut k,
+                &refs,
+                normal,
+                10.0,
+                1.0,
+                3,
+                OffsetCornerType::LinearExtension,
+            );
+            assert!(
+                matches!(got, Err(SolidError::InvalidInput { .. })),
+                "{normal:?}: {:?}",
+                got.map(|_| ())
+            );
+        }
+    }
+
     #[test]
     fn a_draft_goes_the_way_the_direction_points() {
         let mut k = Kernel::default();

@@ -816,7 +816,8 @@ pub fn create_taper_extrude_with_corner(
 ///
 /// # Errors
 ///
-/// As [`create_taper_extrude_with_corner`].
+/// `InvalidInput` for a normal with a component that is not finite; else as
+/// [`create_taper_extrude_with_corner`].
 pub fn create_taper_extrude_along(
     k: &mut Kernel,
     curves: &[Option<&Curve>],
@@ -828,6 +829,12 @@ pub fn create_taper_extrude_along(
 ) -> Result<TaperExtrude> {
     if curves.is_empty() {
         return Err(SolidError::invalid_input(OP_TAPER, "no curves"));
+    }
+    if ![normal.x, normal.y, normal.z].iter().all(|x| x.is_finite()) {
+        return Err(SolidError::invalid_input(
+            OP_TAPER,
+            "a normal that is not finite",
+        ));
     }
 
     // Sweep copies of the inputs: CreateTaperExtrude consumes the curves.
