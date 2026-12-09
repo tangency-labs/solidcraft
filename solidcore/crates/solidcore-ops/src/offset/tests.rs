@@ -10796,6 +10796,61 @@ fn a_slab_with_a_turned_pad_overhanging_its_edge_shells_split_or_not() {
     }
 }
 
+/// The round under the cylinder ends at y = -4.5 on the flat underside. Insetting the
+/// cylinder by 2 moves its near side to y = -3.3, so that two-edged face disappears.
+/// The grown R6.5 round still meets the inset cylinder. The joining arc keeps the two
+/// old junctions, while the two edges of the lost face are replaced by one. The two
+/// boundaries together have 24 + 23 edges and 16 + 16 vertices. The inner boundary adds
+/// eight faces because the underside disappears and the top is the shared opening rim.
+#[test]
+fn a_shell_crosses_the_flat_underside_that_disappears_beneath_a_round() {
+    use crate::{boolean, BooleanOp, PointClass};
+
+    all_fixes();
+    let base = make_box([0.0; 3], [50.0, 30.0, 10.0]).unwrap();
+    let overhang = make_cylinder([25.0, 10.0, 10.0], 15.3, 24.0).unwrap();
+    let part = boolean::boolean(base, overhang, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let corner = edge_at(&part, [25.0, 0.0, 10.0]);
+    blend(&part, Blend::Round, &[corner], &[4.5], &[], Corners::Filled).unwrap();
+    let o = order(&part);
+    let opening = face(&part, &o, |bounds| {
+        (bounds.min().z - 34.0).abs() < 1e-9 && (bounds.max().z - 34.0).abs() < 1e-9
+    });
+
+    shell(&part, &o, &[opening], -2.0).unwrap();
+
+    assert_eq!(part.counts().unwrap(), [18, 47, 32]);
+    assert_eq!(part.to_record().unwrap().0.shells.len(), 1);
+    assert_eq!(part.check(crate::CheckLevel::All).unwrap().failures, 0);
+    assert_eq!(
+        part.classify_point([25.0, -3.0, 13.0]).unwrap(),
+        PointClass::Outside
+    );
+    // At y = -3, the inner round reaches z = 5.5 + sqrt(6.5² - 1.5²), above 11.5.
+    // The second point is inside the outer cylinder and outside the inner cylinder.
+    for point in [[25.0, -3.0, 11.5], [25.0, -4.0, 13.0]] {
+        assert_eq!(part.classify_point(point).unwrap(), PointClass::Inside);
+    }
+    let result = part.lock();
+    let rounds = result
+        .face_list()
+        .iter()
+        .filter(|&&id| {
+            solidcore::topology::face::p2::surface(&result, id)
+                .unwrap()
+                .unwrap()
+                .procedural_blend()
+                .is_some()
+        })
+        .count();
+    assert_eq!(
+        rounds, 2,
+        "the outer and inner rounds keep their definitions"
+    );
+}
+
 /// A pipe r 20 along x from -120 to 120 with a branch r 8 up the z axis to z = 75, united,
 /// the junction chord-rounded 3, shelled 2 in open at both pipe ends and the branch's top
 /// (#20446). The round's skin was interpolated as an open strip, so its ring kinked across its
