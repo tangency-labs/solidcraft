@@ -1,9 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <title>Post process</title>
-  <path d="M14 4L50 4L50 60L14 60Z" fill="#e2e8ef"/>
-  <path d="M14 4L50 4L50 60L14 60Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M21 15L43 15" fill="none" stroke="#328bd3" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M21 25L39 25" fill="none" stroke="#328bd3" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M21 35L43 35" fill="none" stroke="#328bd3" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M21 45L35 45" fill="none" stroke="#328bd3" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <title>Post Process</title>
+  <path d="M18.5 8L45.5 8A4.5 4.5 0 0 1 50 12.5L50 51.5A4.5 4.5 0 0 1 45.5 56L18.5 56A4.5 4.5 0 0 1 14 51.5L14 12.5A4.5 4.5 0 0 1 18.5 8Z" fill="#e2e8ef"/>
+  <path d="M18.5 8L45.5 8A4.5 4.5 0 0 1 50 12.5L50 51.5A4.5 4.5 0 0 1 45.5 56L18.5 56A4.5 4.5 0 0 1 14 51.5L14 12.5A4.5 4.5 0 0 1 18.5 8Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M22 21L42 21M22 29L42 29M22 37L34 37" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M22 46.5L35.5 46.5" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M43 46.5L34.5 50.75L34.5 42.25Z" fill="#236ead"/>
 </svg>

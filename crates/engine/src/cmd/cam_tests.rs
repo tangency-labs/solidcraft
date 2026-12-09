@@ -964,6 +964,9 @@ fn vcarve_from_a_sketch_posts_varying_z_and_warnings() {
     assert_eq!(op["kind"], "v-carve");
     assert_eq!(op["inputs"]["depth_limit"], "3");
     assert!(op["warnings"][0].as_str().unwrap().contains("wider than the bit reaches"));
+    // cam.toolpath reports the same warnings, as lines, for a v-carve too.
+    let shown = run(&mut s, "cam.toolpath", json!({"points": false}));
+    assert_eq!(shown["operations"][0]["warnings"], op["warnings"]);
 
     // The G-code follows the rings with a varying Z, and the warning is surfaced too.
     let posted = run(&mut s, "cam.post", json!({}));
@@ -983,4 +986,554 @@ fn vcarve_from_a_sketch_posts_varying_z_and_warnings() {
         s.execute("cam.op.vcarve", &json!({"sketch": "Plate", "tool": 1, "spindle_rpm": 12000, "feed": 600, "depth_limit": 2, "bottom": -1}))
             .is_err()
     );
+}
+
+#[test]
+fn engagement_measures_a_pocket_path_and_says_what_it_cannot_measure() {
+    let mut s = pocket_job(0.0, json!({}));
+    run(&mut s, "cam.op.pocket", pocket_op());
+    let r = run(&mut s, "cam.engagement", json!({}));
+    assert_eq!(r["checked"], "engagement-checked");
+    assert_eq!(r["limit_deg"], 90.0);
+    let op = &r["operations"][0];
+    assert_eq!(op["name"], "Pocket1");
+    assert_eq!(op["kind"], "pocket");
+    assert_eq!(op["tool"], 1);
+    // The 6 mm tool runs rings inside the walls: a pass through the middle ploughs a full slot.
+    let moves = op["moves"].as_array().unwrap();
+    let cut = moves.iter().filter(|m| m["kind"] == "cut").filter_map(|m| m["max_arc_deg"].as_f64()).fold(0.0, f64::max);
+    close(cut, 180.0, 1.0);
+    // Going straight down in virgin material is the worst of all: the whole rim cuts, so it is
+    // the operation's own maximum and the depth a full diameter.
+    let plunge = moves.iter().find(|m| m["kind"] == "plunge").unwrap_or_else(|| panic!("no plunge in {op}"));
+    close(plunge["max_arc_deg"].as_f64().unwrap(), 360.0, 1.0);
+    close(op["max_arc_deg"].as_f64().unwrap(), 360.0, 1.0);
+    close(op["max_depth"].as_f64().unwrap(), 6.0, 0.2);
+    assert!(op["over_limit"].as_u64().unwrap() > 0, "{op}");
+    // Every move has a sample and a place in the world.
+    for m in moves {
+        assert!(m["samples"].as_u64().unwrap() >= 1, "{m}");
+        assert_eq!(m["at"].as_array().map(Vec::len), Some(3), "{m}");
+    }
+    // Nothing is over a limit of a full turn, and one operation can be asked for alone.
+    let loose = run(&mut s, "cam.engagement", json!({"limit": "360 deg", "op": "Pocket1"}));
+    assert_eq!(loose["operations"].as_array().map(Vec::len), Some(1));
+    assert_eq!(loose["operations"][0]["over_limit"], 0);
+    assert_eq!(loose["limit_deg"], 360.0);
+    // A contour outside its profiles cuts the material around them, which this does not model.
+    run(
+        &mut s,
+        "cam.op.contour",
+        json!({"sketch": "Pocket", "tool": 1, "spindle_rpm": 12000, "feed": 600, "bottom": -5, "stepdown": 5, "side": "outside"}),
+    );
+    let refused = s.execute("cam.engagement", &json!({"op": "Contour1"})).unwrap_err().to_string();
+    assert!(refused.contains("outside"), "{refused}");
+    // And an operation that is not there is named.
+    let missing = s.execute("cam.engagement", &json!({"op": "Nope"})).unwrap_err().to_string();
+    assert!(missing.contains("no operation `Nope`"), "{missing}");
+}
+
+/// A 40 × 30 rectangle with a 5 mm circle at its centre: the circle is a profile of its own
+/// and one of the rectangle's holes. A 6 mm end mill and a setup.
+fn island_job() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Island"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 15], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "cam.tool.define", json!({"number": 1, "kind": "flat", "diameter": 6}));
+    run(&mut s, "cam.setup.create", json!({}));
+    s
+}
+
+/// The closest cutting move comes to `centre` in the plane.
+fn closest_cut(pts: &[cad_values::Vec3], centre: [f64; 2]) -> f64 {
+    pts.iter().map(|p| ((p.x - centre[0]).powi(2) + (p.y - centre[1]).powi(2)).sqrt()).fold(f64::INFINITY, f64::min)
+}
+
+/// The cuts of the only operation of a one-setup design.
+fn only_cuts(s: &mut Session) -> Vec<cad_values::Vec3> {
+    let gcode = run(s, "cam.post", json!({}))["gcode"].as_str().unwrap().to_string();
+    cuts(&gcode)
+}
+
+#[test]
+fn a_profile_inside_another_selected_profile_is_an_island() {
+    const CENTRE: [f64; 2] = [20.0, 15.0];
+    let mut s = island_job();
+    let all = run(
+        &mut s,
+        "cam.op.pocket",
+        json!({"sketch": "Island", "tool": 1, "spindle_rpm": 12000, "feed": 600, "bottom": -5, "stepdown": 2.5, "stepover": 2.5}),
+    );
+    // The 6 mm tool keeps its radius clear of the 5 mm island: at least 8 mm from its centre.
+    // Filling the circle in (the rectangle's hole) puts a pass 2 mm from the centre.
+    let near = closest_cut(&only_cuts(&mut s), CENTRE);
+    assert!(near >= 8.0 - 1e-6, "a cutting move {near} mm from the island's centre cuts through it");
+    // The rectangle alone already carries the circle as a hole: the same area, the same path.
+    run(&mut s, "cam.op.remove", json!({"op": "Pocket1"}));
+    let one = run(
+        &mut s,
+        "cam.op.pocket",
+        json!({"sketch": "Island", "profiles": [0], "tool": 1, "spindle_rpm": 12000, "feed": 600, "bottom": -5, "stepdown": 2.5, "stepover": 2.5}),
+    );
+    close(one["cut_length"].as_f64().unwrap(), all["cut_length"].as_f64().unwrap(), 1e-6);
+    // Selecting the rectangle alone leaves the island where it was: 8 mm from the centre.
+    close(closest_cut(&only_cuts(&mut s), CENTRE), 8.0, 1e-4);
+}
+
+#[test]
+fn disjoint_selected_profiles_are_both_cut() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Two"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [30, 0], "p1": [50, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "cam.tool.define", json!({"number": 1, "kind": "flat", "diameter": 6}));
+    run(&mut s, "cam.setup.create", json!({}));
+    run(
+        &mut s,
+        "cam.op.pocket",
+        json!({"sketch": "Two", "tool": 1, "spindle_rpm": 12000, "feed": 600, "bottom": -5, "stepdown": 2.5, "stepover": 2.5}),
+    );
+    let pts = only_cuts(&mut s);
+    // 3 mm inside both 20 × 10 rectangles: one pass each at x 3…17 and x 33…47, y 3…7.
+    let inside = |p: &cad_values::Vec3, x0: f64, x1: f64| p.x >= x0 - 1e-4 && p.x <= x1 + 1e-4 && p.y >= 3.0 - 1e-4 && p.y <= 7.0 + 1e-4;
+    assert!(pts.iter().any(|p| inside(p, 3.0, 17.0)), "the left profile is not cut: {pts:?}");
+    assert!(pts.iter().any(|p| inside(p, 33.0, 47.0)), "the right profile is not cut: {pts:?}");
+}
+
+#[test]
+fn a_profile_a_kept_region_carries_as_a_hole_is_not_a_second_area() {
+    use cad_values::{Loop2, Region2, Vec2};
+    use solidcraft_geom::prelude::*;
+    let rect = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(40.0, 0.0), Vec2::new(40.0, 30.0), Vec2::new(0.0, 30.0)]);
+    let circle = Loop2::circle(Vec2::new(20.0, 15.0), 5.0);
+    // The rectangle carries the circle as its hole: that hole is where the operation leaves the
+    // island uncut, so the circle is not a second area.
+    let out = super::cut_regions(vec![
+        Region2 { outer: rect.clone(), holes: vec![circle.reversed()] },
+        Region2 { outer: circle.clone(), holes: Vec::new() },
+    ]);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].holes.len(), 1);
+    // A profile the other one does not carry as a hole is an area of its own: nothing is added
+    // (the doc crate cannot make such a sketch, so the pair is handed in directly).
+    let both = super::cut_regions(vec![Region2 { outer: rect, holes: Vec::new() }, Region2 { outer: circle.clone(), holes: Vec::new() }]);
+    assert_eq!(both.len(), 2);
+    assert!(both.iter().all(|r| r.holes.is_empty()), "no hole is added");
+    // A washer in a plate's hole: the plate carries the r = 10 as its hole, the r = 10 region
+    // carries the r = 5, and the r = 5 disc is still material — it is the hole of a region that
+    // is itself dropped, not a hole of the plate.
+    let plate = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(60.0, 0.0), Vec2::new(60.0, 40.0), Vec2::new(0.0, 40.0)]);
+    let hole = Loop2::circle(Vec2::new(20.0, 15.0), 10.0);
+    let washer = Loop2::circle(Vec2::new(20.0, 15.0), 5.0);
+    let kept = super::cut_regions(vec![
+        Region2 { outer: plate, holes: vec![hole.reversed()] },
+        Region2 { outer: hole, holes: vec![washer.reversed()] },
+        Region2 { outer: washer, holes: Vec::new() },
+    ]);
+    assert_eq!(kept.len(), 2, "the plate and the washer");
+    let areas: Vec<f64> = kept.iter().map(|r| r.area()).collect();
+    // The plate is its hole taken out (60 × 40 − π · 10²) and the washer is whole (π · 5²):
+    // no hole inside a hole.
+    assert!((areas[0] - 2085.8407).abs() < 1e-3, "plate area {areas:?}");
+    assert!((areas[1] - 78.5398).abs() < 1e-3, "washer area {areas:?}");
+    assert_eq!(kept[0].holes.len(), 1);
+}
+
+/// A 60 × 40 plate with an r = 10 hole and an r = 5 washer in it, both at (20, 15).
+fn washer_job() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Washer"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 40]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 15], "radius": 10}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 15], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "cam.tool.define", json!({"number": 1, "kind": "flat", "diameter": 6}));
+    run(&mut s, "cam.setup.create", json!({}));
+    s
+}
+
+/// A 80 × 60 plate with an r = 15 hole and an r = 7 island in the hole, both at (40, 30).
+fn three_level_job() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Three"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [80, 60]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 30], "radius": 15}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 30], "radius": 7}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "cam.tool.define", json!({"number": 1, "kind": "flat", "diameter": 6}));
+    run(&mut s, "cam.setup.create", json!({}));
+    s
+}
+
+/// A 40 × 30 rectangle with two r = 3 holes at (34, 15) and (27, 15): 14 and 7 mm from the
+/// rectangle's centre (20, 15). A 5 mm drill (the holes are 6 mm).
+fn two_holes_job() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Holes"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [34, 15], "radius": 3}));
+    run(&mut s, "sketch.circle.center", json!({"center": [27, 15], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "cam.tool.define", json!({"number": 1, "kind": "flat", "diameter": 6}));
+    run(&mut s, "cam.tool.define", json!({"number": 2, "kind": "drill", "diameter": 5}));
+    run(&mut s, "cam.setup.create", json!({}));
+    s
+}
+
+/// A pocket of `sketch` (all profiles unless `profiles` is null) on the 6 mm tool 1.
+fn sketch_pocket(s: &mut Session, sketch: &str, profiles: Value) -> Value {
+    let mut p = json!({"sketch": sketch, "tool": 1, "spindle_rpm": 12000, "feed": 600, "bottom": -5, "stepdown": 2.5, "stepover": 2.5});
+    if !profiles.is_null() {
+        p["profiles"] = profiles;
+    }
+    run(s, "cam.op.pocket", p)
+}
+
+#[test]
+fn a_washer_inside_a_plate_hole_is_still_cut() {
+    let from = |q: &cad_values::Vec3| ((q.x - 20.0).powi(2) + (q.y - 15.0).powi(2)).sqrt();
+    let mut s = washer_job();
+    let all = sketch_pocket(&mut s, "Washer", Value::Null);
+    let pts = only_cuts(&mut s);
+    // The washer is material inside the plate's hole: it is cut, with its own rings a tool
+    // radius inside its edge (nearest 2.0 mm from its centre). It was dropped before, leaving
+    // the plate's path alone.
+    let inside = pts.iter().filter(|q| from(q) < 5.0 - 1e-9).count();
+    assert!(inside > 300, "the washer is not cut: {inside} cutting points inside it");
+    // Nothing outside it comes closer than a tool radius to its edge: the plate's hole wall
+    // keeps the plate's rings at 13 mm from the centre (R + the hole's radius).
+    assert!(pts.iter().all(|q| from(q) < 5.0 - 1e-9 || from(q) >= 13.0 - 1e-6), "a cut between the washer and the hole wall");
+    close(all["cut_length"].as_f64().unwrap(), 1791.3444, 1e-3);
+    // The washer alone and the plate alone add up to the whole selection, and selecting both
+    // profiles gives exactly the default selection's path.
+    run(&mut s, "cam.op.remove", json!({"op": "Pocket1"}));
+    let plate = sketch_pocket(&mut s, "Washer", json!([0]));
+    close(plate["cut_length"].as_f64().unwrap(), 1659.0565, 1e-3);
+    assert!(only_cuts(&mut s).iter().all(|q| from(q) >= 13.0 - 1e-6), "the plate alone cuts the washer");
+    run(&mut s, "cam.op.remove", json!({"op": "Pocket1"}));
+    let disc = sketch_pocket(&mut s, "Washer", json!([2]));
+    close(disc["cut_length"].as_f64().unwrap(), 132.2880, 1e-3);
+    close(plate["cut_length"].as_f64().unwrap() + disc["cut_length"].as_f64().unwrap(), all["cut_length"].as_f64().unwrap(), 1e-3);
+    run(&mut s, "cam.op.remove", json!({"op": "Pocket1"}));
+    let pair = sketch_pocket(&mut s, "Washer", json!([0, 2]));
+    close(pair["cut_length"].as_f64().unwrap(), all["cut_length"].as_f64().unwrap(), 1e-9);
+}
+
+#[test]
+fn an_island_inside_a_hole_is_still_cut() {
+    let from = |q: &cad_values::Vec3| ((q.x - 40.0).powi(2) + (q.y - 30.0).powi(2)).sqrt();
+    let mut s = three_level_job();
+    let all = sketch_pocket(&mut s, "Three", Value::Null);
+    let pts = only_cuts(&mut s);
+    // A (80 × 60) minus its r = 15 hole B, plus the r = 7 island C inside B, which is material
+    // of its own. The annulus between B and C is not selected as material and is not cut.
+    assert!(pts.iter().filter(|q| from(q) < 7.0 - 1e-9).count() > 300, "C is not cut");
+    assert_eq!(pts.iter().filter(|q| (7.0..15.0).contains(&from(q))).count(), 0, "the annulus is cut");
+    assert!(pts.iter().any(|q| from(q) >= 15.0), "A is not cut");
+    close(all["cut_length"].as_f64().unwrap(), 4234.9909, 1e-3);
+    run(&mut s, "cam.op.remove", json!({"op": "Pocket1"}));
+    let pair = sketch_pocket(&mut s, "Three", json!([0, 2]));
+    close(pair["cut_length"].as_f64().unwrap(), all["cut_length"].as_f64().unwrap(), 1e-9);
+}
+
+#[test]
+fn a_drill_takes_every_selected_profile() {
+    let mut s = two_holes_job();
+    run(&mut s, "cam.op.drill", json!({"sketch": "Holes", "tool": 2, "spindle_rpm": 3000, "feed": 150, "plunge_feed": 150, "bottom": -10}));
+    let gcode = run(&mut s, "cam.post", json!({}))["gcode"].as_str().unwrap().to_string();
+    let mut at: Vec<(f64, f64)> = Vec::new();
+    for m in solidcraft_cam::parse(&gcode).unwrap() {
+        let Some(to) = m.target() else { continue };
+        if matches!(m, Move::Feed { .. }) && to.z < -5.0 && !at.iter().any(|(x, y)| (*x - to.x).abs() < 1e-6 && (*y - to.y).abs() < 1e-6) {
+            at.push((to.x, to.y));
+        }
+    }
+    let mut from: Vec<f64> = at.iter().map(|(x, y)| ((x - 20.0).powi(2) + (y - 15.0).powi(2)).sqrt()).collect();
+    from.sort_by(f64::total_cmp);
+    // The rectangle's own centre, then the two holes 7 and 14 mm from it: a drill still takes
+    // every selected profile, including the ones the pocket now leaves as islands.
+    assert_eq!(from.len(), 3, "drilled at {at:?}");
+    for (got, want) in from.iter().zip([0.0, 7.0, 14.0]) {
+        close(*got, want, 1e-6);
+    }
+}
+
+#[test]
+fn a_contour_outside_the_plate_never_enters_its_hole() {
+    let mut s = washer_job();
+    run(
+        &mut s,
+        "cam.op.contour",
+        json!({"sketch": "Washer", "tool": 1, "spindle_rpm": 12000, "feed": 600, "bottom": -5, "stepdown": 5, "side": "outside", "ramp_angle": 0}),
+    );
+    let pts = only_cuts(&mut s);
+    let from = |q: &cad_values::Vec3| ((q.x - 20.0).powi(2) + (q.y - 15.0).powi(2)).sqrt();
+    // Round the plate only. The plate's r = 10 hole leaves a 5 mm gap to the washer's edge and
+    // the tool is 6 mm, so the pass that would run round the hole from inside (at 7 mm, two tool
+    // radii short of 13) is not kept: it would gouge the washer. An island that is the plate's
+    // hole is not a separate part for the plate's outside contour; the washer is a part, but the
+    // plate's hole leaves no room for a pass round it either. Nothing is cut inside the hole.
+    assert!(pts.iter().all(|q| from(q) > 10.0), "a cut inside the plate's hole");
+    close(run(&mut s, "cam.list", json!({}))["setups"][0]["operations"][0]["toolpath"]["cut_length"].as_f64().unwrap(), 225.8496, 1e-3);
+}
+/// A 24 × 18 rectangle sketched on XY, a 6 mm end mill and a setup: small enough that an
+/// engagement-driven plan stays quick in the test profile.
+fn engagement_job() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pocket"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [24, 18]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "cam.tool.define", json!({"number": 1, "kind": "flat", "diameter": 6}));
+    run(&mut s, "cam.setup.create", json!({}));
+    s
+}
+
+/// One 2 mm deep level, with the defaults for every engagement parameter.
+fn engagement_op() -> Value {
+    json!({"sketch": "Pocket", "tool": 1, "spindle_rpm": 12000, "feed": 600, "bottom": -2, "stepdown": 2})
+}
+
+#[test]
+fn an_engagement_driven_operation_is_created_posted_and_verified() {
+    let mut s = engagement_job();
+    let made = run(&mut s, "cam.op.engagement_driven", engagement_op());
+    assert_eq!(made["name"], "Engagement1");
+    assert!(made["operation"].as_u64().is_some());
+    // Creating checks and stores; it does not work out the path, so there are no path stats.
+    assert!(made.get("cut_length").is_none() && made.get("moves").is_none() && made.get("rest_area").is_none(), "{made}");
+    assert!(made.get("warnings").is_none(), "{made}");
+    // The parameters are saved; the path is not.
+    let op = &s.doc.manufacture.setups[0].operations[0];
+    let solidcraft_doc::manufacture::CamOperationKind::EngagementDriven { max_arc, climb, max_steps, .. } = &op.kind else {
+        panic!("not an engagement-driven operation");
+    };
+    assert_eq!((max_arc.as_str(), *climb, max_steps.as_str()), ("90 deg", true, "5000"));
+    let saved = s.doc.to_json();
+    assert!(saved.contains("\"engagement_driven\""), "{saved}");
+    // The reads work out the path: listed with its kind, its toolpath's lengths and the rest.
+    let listed = run(&mut s, "cam.list", json!({}));
+    let first = &listed["setups"][0]["operations"][0];
+    assert_eq!(first["kind"], "engagement-driven");
+    assert!(first["toolpath"]["cut_length"].as_f64().is_some_and(|v| v > 0.0), "{listed}");
+    assert!(first["rest_area"].as_f64().is_some_and(|v| v > 0.0), "{listed}");
+    // Every kind reports its warnings the same way: a list of lines, beside the rest.
+    let warnings = first["warnings"].as_array().unwrap_or_else(|| panic!("no warnings in {listed}"));
+    assert!(!warnings.is_empty() && warnings.iter().all(|w| w.as_str().is_some_and(|w| w.contains("cannot reach"))), "{listed}");
+    // cam.toolpath reports the same path, the same rest and the same warnings.
+    let shown = run(&mut s, "cam.toolpath", json!({"points": false}));
+    assert_eq!(shown["operations"][0]["cut_length"], first["toolpath"]["cut_length"]);
+    assert_eq!(shown["operations"][0]["rest_area"], first["rest_area"]);
+    assert_eq!(shown["operations"][0]["warnings"], first["warnings"]);
+    // Posting writes the program, it reads back, and the path is safe by the reader's rules.
+    let gcode = run(&mut s, "cam.post", json!({}))["gcode"].as_str().unwrap().to_string();
+    assert!(gcode.contains("Engagement1: T1 D6 flat end mill"), "{gcode}");
+    let moves = solidcraft_cam::parse(&gcode).unwrap();
+    let heights = solidcraft_cam::Heights { clearance: 10.0, retract: 2.0, top: 0.0, bottom: -2.0 };
+    solidcraft_cam::verify(&Toolpath { moves }, &heights).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn engagement_driven_rest_is_reported_where_the_tool_cannot_reach() {
+    // A round pocket is reached everywhere: nothing is left.
+    let mut round = Session::default();
+    run(&mut round, "sketch.create", json!({"plane": "XY", "name": "Pocket"}));
+    run(&mut round, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    run(&mut round, "sketch.finish", json!({}));
+    run(&mut round, "cam.tool.define", json!({"number": 1, "kind": "flat", "diameter": 6}));
+    run(&mut round, "cam.setup.create", json!({}));
+    run(&mut round, "cam.op.engagement_driven", engagement_op());
+    // What an exactly reached pocket still reports is the exact offset's own hairline rim, a
+    // fraction of a square millimetre — not material the cutter could have taken.
+    let listed = run(&mut round, "cam.list", json!({}));
+    let rim = listed["setups"][0]["operations"][0]["rest_area"].as_f64().unwrap_or_else(|| panic!("no rest_area in {listed}"));
+    assert!(rim < 0.5, "{listed}");
+    // A rectangle's four sharp corners are outside the cutter's reach: the rest is exactly those
+    // corners, (4 − π)·R² for the 3 mm radius, with the warning that names them.
+    let mut s = engagement_job();
+    run(&mut s, "cam.op.engagement_driven", engagement_op());
+    let listed = run(&mut s, "cam.list", json!({}));
+    let op = &listed["setups"][0]["operations"][0];
+    let rest = op["rest_area"].as_f64().unwrap_or_else(|| panic!("no rest_area in {listed}"));
+    close(rest, (4.0 - std::f64::consts::PI) * 9.0, 0.05);
+    assert!(rest > rim * 20.0, "the round pocket leaves {rim} and the rectangle {rest}");
+    assert!(op["warnings"].as_array().is_some_and(|w| !w.is_empty()), "{listed}");
+    assert!(op["warnings"][0].as_str().is_some_and(|w| w.contains("cannot reach")), "{listed}");
+}
+
+#[test]
+fn an_engagement_driven_clearing_passes_a_selected_island_through() {
+    // A 40 x 30 pocket with a 5 mm radius round island in it. With the default `profiles: all` a
+    // profile inside another selected profile is an island (#15): the rectangle carries the circle
+    // as its hole, no cutting move enters it, and the path is exactly the one selecting the
+    // rectangle alone gives.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pocket"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 15], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "cam.tool.define", json!({"number": 1, "kind": "flat", "diameter": 6}));
+    run(&mut s, "cam.setup.create", json!({}));
+    run(&mut s, "cam.op.engagement_driven", engagement_op());
+    let listed = run(&mut s, "cam.list", json!({}));
+    let op = &listed["setups"][0]["operations"][0];
+    // The corner rest remains; the island is not cut into.
+    close(op["rest_area"].as_f64().unwrap_or_else(|| panic!("no rest_area in {listed}")), (4.0 - std::f64::consts::PI) * 9.0, 0.05);
+    let all = run(&mut s, "cam.toolpath", json!({}));
+    let all_points = all["operations"][0]["points"].as_array().unwrap_or_else(|| panic!("no points in {all}")).clone();
+    let nearest = all_points
+        .iter()
+        .filter(|q| q[3] == true)
+        .map(|q| {
+            let (x, y) = (q[0].as_f64().unwrap() - 20.0, q[1].as_f64().unwrap() - 15.0);
+            (x * x + y * y).sqrt()
+        })
+        .fold(f64::INFINITY, f64::min);
+    // The cutter centre stays a tool radius (3 mm) outside the island's 5 mm radius.
+    assert!(nearest >= 8.0 - 0.01, "the path comes {nearest:.3} mm from the island centre");
+    // The same path as selecting the rectangle alone.
+    let mut one = engagement_op();
+    one["profiles"] = json!([0]);
+    run(&mut s, "cam.op.engagement_driven", one);
+    let both = run(&mut s, "cam.toolpath", json!({}));
+    assert_eq!(both["operations"][0]["points"], both["operations"][1]["points"], "the default selection and profiles: [0] give different paths");
+}
+
+#[test]
+fn engagement_driven_rest_adds_up_over_depth_levels() {
+    let mut s = engagement_job();
+    let mut p = engagement_op();
+    p["bottom"] = json!(-4);
+    run(&mut s, "cam.op.engagement_driven", p);
+    let listed = run(&mut s, "cam.list", json!({}));
+    let op = &listed["setups"][0]["operations"][0];
+    // Two 2 mm levels, each leaving the four sharp corners: 2 x (4 - pi) x 3^2.
+    close(op["rest_area"].as_f64().unwrap_or_else(|| panic!("no rest_area in {listed}")), 2.0 * (4.0 - std::f64::consts::PI) * 9.0, 0.1);
+    let warnings = op["warnings"].as_array().unwrap_or_else(|| panic!("no warnings in {listed}"));
+    assert_eq!(warnings.len(), 2, "{listed}");
+    assert!(warnings[0].as_str().is_some_and(|w| w.contains("at Z -2.00 mm")), "{listed}");
+    assert!(warnings[1].as_str().is_some_and(|w| w.contains("at Z -4.00 mm")), "{listed}");
+    assert_eq!(op["toolpath"]["lowest_z"].as_f64(), Some(-4.0), "{listed}");
+}
+
+#[test]
+fn an_engagement_driven_operation_refuses_bad_parameters_and_a_tool_that_does_not_fit() {
+    let mut s = engagement_job();
+    let refused = |s: &mut Session, p: Value| {
+        s.execute("cam.op.engagement_driven", &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("{p} was accepted"))
+    };
+    let with = |k: &str, v: Value| {
+        let mut p = engagement_op();
+        p[k] = v;
+        p
+    };
+    assert!(refused(&mut s, with("max_arc", json!("0 deg"))).contains("max_arc"));
+    assert!(refused(&mut s, with("max_arc", json!("400 deg"))).contains("max_arc"));
+    assert!(refused(&mut s, with("max_steps", json!(0))).contains("max_steps"));
+    assert!(refused(&mut s, with("max_steps", json!(2.5))).contains("max_steps"));
+    assert!(refused(&mut s, with("max_steps", json!(20001))).contains("max_steps"));
+    assert!(refused(&mut s, with("min_cut", json!(0))).contains("min_cut"));
+    assert!(refused(&mut s, with("max_feed", json!(0))).contains("max_feed"));
+    // A 50 mm tool fits nowhere in a 24 × 18 pocket: the refusal blames the tool.
+    run(&mut s, "cam.tool.define", json!({"number": 2, "kind": "flat", "diameter": 50}));
+    let too_big = refused(&mut s, with("tool", json!(2)));
+    assert!(too_big.contains("the tool does not fit the profile"), "{too_big}");
+    assert!(!too_big.contains("wall allowance"), "{too_big}");
+    assert!(s.doc.manufacture.setups[0].operations.is_empty());
+}
+
+#[test]
+fn a_wall_allowance_that_leaves_no_room_is_named_as_such() {
+    // The 6 mm tool fits, but a 10 mm wall allowance would leave nothing of a 24 × 18 pocket.
+    // The refusal names the allowance, not the tool.
+    let mut s = engagement_job();
+    let mut p = engagement_op();
+    p["wall_allowance"] = json!(10);
+    let refused = s.execute("cam.op.engagement_driven", &p).unwrap_err().to_string();
+    assert!(refused.contains("the wall allowance leaves no room to cut"), "{refused}");
+    assert!(!refused.contains("the tool does not fit"), "{refused}");
+    assert!(s.doc.manufacture.setups[0].operations.is_empty());
+}
+
+#[test]
+fn an_engagement_driven_operation_is_an_undoable_design_change() {
+    let mut s = engagement_job();
+    let made = run(&mut s, "cam.op.engagement_driven", engagement_op());
+    assert_eq!(s.doc.manufacture.setups[0].operations.len(), 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.manufacture.setups[0].operations.is_empty());
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.manufacture.setups[0].operations[0].id, made["operation"].as_u64().unwrap());
+}
+
+#[test]
+fn an_engagement_driven_operation_takes_parameter_changes() {
+    let mut s = engagement_job();
+    run(&mut s, "cam.op.engagement_driven", engagement_op());
+    let edited = run(&mut s, "cam.op.edit", json!({"op": "Engagement1", "max_arc": "120 deg", "climb": false, "min_cut": 0.4}));
+    assert!(edited["operation"].as_u64().is_some(), "{edited}");
+    let solidcraft_doc::manufacture::CamOperationKind::EngagementDriven { max_arc, climb, min_cut, .. } =
+        &s.doc.manufacture.setups[0].operations[0].kind
+    else {
+        panic!("not an engagement-driven operation");
+    };
+    assert_eq!((max_arc.as_str(), *climb, min_cut.as_str()), ("120 deg", false, "0.4"));
+    // A value the plan cannot accept is refused and nothing changes, and the message names the
+    // input rather than the generator's internal wording.
+    let refused = s.execute("cam.op.edit", &json!({"op": "Engagement1", "max_steps": 1.5})).unwrap_err().to_string();
+    assert!(refused.contains("max_steps"), "{refused}");
+    let refused = s.execute("cam.op.edit", &json!({"op": "Engagement1", "max_arc": "0 deg"})).unwrap_err().to_string();
+    assert!(refused.contains("max_arc"), "{refused}");
+    assert_eq!(s.doc.manufacture.setups[0].operations[0].kind.label(), "engagement-driven");
+}
+
+/// A part-sized L sketched on XY: the shape whose engagement-driven plan takes the generator
+/// tens of seconds, so creating it must not plan.
+fn engagement_l_job() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pocket"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 20], [20, 20], [20, 50], [0, 50]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "cam.tool.define", json!({"number": 1, "kind": "flat", "diameter": 6}));
+    run(&mut s, "cam.setup.create", json!({}));
+    s
+}
+
+#[test]
+fn creating_an_engagement_driven_operation_does_not_plan_it() {
+    let mut s = engagement_l_job();
+    let started = std::time::Instant::now();
+    let made = run(&mut s, "cam.op.engagement_driven", engagement_op());
+    let elapsed = started.elapsed();
+    // No path stats — and none of the plan's cost, which is 60-80 s for this L.
+    assert!(made.get("cut_length").is_none() && made.get("moves").is_none() && made.get("rest_area").is_none(), "{made}");
+    assert_eq!(made["name"], "Engagement1");
+    assert!(elapsed < std::time::Duration::from_secs(20), "creating took {elapsed:?}");
+}
+
+#[test]
+fn a_plan_that_cannot_finish_is_refused_by_the_read() {
+    // One pass is not enough for the pocket. Creating checks the parameters, the tool and the
+    // tool fit and stores the operation, so it succeeds; the read runs the plan and reports the
+    // refusal it measures.
+    let mut s = engagement_job();
+    let mut p = engagement_op();
+    p["max_steps"] = json!(1);
+    let made = run(&mut s, "cam.op.engagement_driven", p);
+    assert!(made.get("error").is_none() && made.get("cut_length").is_none(), "{made}");
+    let listed = run(&mut s, "cam.list", json!({}));
+    let refusal = listed["setups"][0]["operations"][0]["error"].as_str().unwrap_or_else(|| panic!("no refusal in {listed}"));
+    assert!(refusal.contains("more than 1 steps"), "{refusal}");
+
+    // A 50 mm tool cannot enter a 24 x 18 pocket at all: that is refused while creating,
+    // without a plan.
+    let mut s = engagement_job();
+    run(&mut s, "cam.tool.define", json!({"number": 2, "kind": "flat", "diameter": 50}));
+    let mut p = engagement_op();
+    p["tool"] = json!(2);
+    let refused = s.execute("cam.op.engagement_driven", &p).unwrap_err().to_string();
+    assert!(refused.contains("does not fit"), "{refused}");
+    assert!(s.doc.manufacture.setups[0].operations.is_empty());
 }
