@@ -1192,11 +1192,13 @@ fn fillet_fitted(
         Err(kernel::KernelError::TooLarge(why)) if fit == crate::FilletFit::Exact => {
             Err(kernel::KernelError::TooLarge(without_unusable_fit(&why, r)))
         }
-        Err(kernel::KernelError::TooLarge(why)) if fit == crate::FilletFit::Reduce => match kernel::fillet_max_each(body, edges, r, turn)? {
-            // Built at the radius asked for after all (the groups apart): nothing reduced.
-            Some((used, b)) => Ok((b, used.iter().any(|u| *u < r).then_some(used), Vec::new())),
-            None => Err(kernel::KernelError::TooLarge(why)),
-        },
+        Err(kernel::KernelError::TooLarge(why)) if fit == crate::FilletFit::Reduce => {
+            match kernel::fillet_max_each(body, edges, r, turn, kernel::named_fit(&why))? {
+                // Built at the radius asked for after all (the groups apart): nothing reduced.
+                Some((used, b)) => Ok((b, used.iter().any(|u| *u < r).then_some(used), Vec::new())),
+                None => Err(kernel::KernelError::TooLarge(why)),
+            }
+        }
         Err(kernel::KernelError::TooLarge(_)) if fit == crate::FilletFit::Taper => {
             kernel::fillet_tapered(body, edges, r).map(|(b, _)| (b, None, Vec::new()))
         }
