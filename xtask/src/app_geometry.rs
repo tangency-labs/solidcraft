@@ -558,25 +558,40 @@ fn site_name(site: &str) -> &str {
 }
 
 /// Per crate: the lines of `listed` that moved in with their file from another crate. Each is a
-/// line `before` lacks whose site name ([`site_name`]) a line of `before` in another crate has; it
-/// brings that line's operations at most, and each line of `before` moves once.
-fn moved_in(listed: &[Line<'_>], before: &[Line<'_>], dirs: &[&str]) -> BTreeMap<String, (usize, usize)> {
+/// line `before` lacks whose site name ([`site_name`]) a line of `before` in another crate has, that
+/// line gone from `listed`; each line of `before` moves once. Also a failure for each moved line
+/// that counts an operation more often than its line at the base.
+fn moved_in(listed: &[Line<'_>], before: &[Line<'_>], dirs: &[&str]) -> (BTreeMap<String, (usize, usize)>, Vec<String>) {
     let mut taken = BTreeSet::new();
     let mut n: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut raised = Vec::new();
     for (site, ops) in listed {
         if before.iter().any(|(b, _)| b == site) {
             continue;
         }
         let krate = crate_of(site, dirs);
-        let from = before.iter().find(|(b, _)| site_name(b) == site_name(site) && crate_of(b, dirs) != krate && !taken.contains(b));
+        // A line still listed where it was has not moved: its copy is a new line.
+        let from = before.iter().find(|(b, _)| {
+            site_name(b) == site_name(site) && crate_of(b, dirs) != krate && !taken.contains(b) && !listed.iter().any(|(l, _)| l == b)
+        });
         if let Some((b, was)) = from {
             taken.insert(*b);
             let e = n.entry(krate.to_owned()).or_default();
             e.0 += 1;
-            e.1 += ops.values().sum::<usize>().min(was.values().sum());
+            e.1 += ops.values().sum::<usize>();
+            let gained: Vec<String> = ops
+                .iter()
+                .filter_map(|(op, k)| {
+                    let had = was.get(op).copied().unwrap_or(0);
+                    (*k > had).then(|| format!("{op} {k} (was {had})"))
+                })
+                .collect();
+            if !gained.is_empty() {
+                raised.push(format!("GREW: {site} moved in from {b} with more operations: {}", gained.join(", ")));
+            }
         }
     }
-    n
+    (n, raised)
 }
 
 /// The gate. A site in `found` that the base lacks and `list` does not name fails: this change
@@ -629,7 +644,8 @@ fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str
     let now = per_crate(&listed, dirs);
     // A base ledger in the format before counts (`dot,cross`) gives no crate totals to hold to.
     if let Some(before) = base.list.and_then(|b| parse_list(b).ok()) {
-        let moved = moved_in(&listed, &before, dirs);
+        let (moved, raised) = moved_in(&listed, &before, dirs);
+        failures.extend(raised);
         let before = per_crate(&before, dirs);
         for (krate, (lines, ops)) in &now {
             let (was_lines, was_ops) = before.get(krate).copied().unwrap_or_default();
@@ -789,34 +805,29 @@ mod tests {
     #[test]
     fn a_line_that_moves_with_its_file_keeps_it() {
         // a.rs moved from doc to ui-egui, its function's name and line unchanged
-        let moved = "crates/ui-egui/src/a.rs:tilt dot=1
-crates/ui-egui/src/b.rs:near dot=1
-";
+        let moved = "crates/ui-egui/src/a.rs:tilt dot=1\ncrates/ui-egui/src/b.rs:near dot=1\n";
         let now = found(&["crates/ui-egui/src/a.rs:tilt", "crates/ui-egui/src/b.rs:near"]);
         let ok = grade(moved, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap();
         assert!(ok.contains("ui-egui 2"), "{ok}");
         // a new site in the crate it moved to still fails
-        let added = "crates/ui-egui/src/a.rs:tilt dot=1
-crates/ui-egui/src/b.rs:near dot=1
-crates/ui-egui/src/c.rs:pick dot=1
-";
+        let added = "crates/ui-egui/src/a.rs:tilt dot=1\ncrates/ui-egui/src/b.rs:near dot=1\ncrates/ui-egui/src/c.rs:pick dot=1\n";
         let now = found(&["crates/ui-egui/src/a.rs:tilt", "crates/ui-egui/src/b.rs:near", "crates/ui-egui/src/c.rs:pick"]);
         let e = grade(added, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap_err();
         assert!(e.contains("GREW: crates/ui-egui's lines") && e.contains("GREW: all crates'"), "{e}");
-        // so does a moved line that also stays behind, or that moves with more operations
-        let kept = "crates/doc/src/a.rs:tilt dot=1
-crates/ui-egui/src/a.rs:tilt dot=1
-crates/ui-egui/src/b.rs:near dot=1
-";
+        // so does a copy whose line also stays where it was, even when another line goes to pay for it
+        let kept = "crates/doc/src/a.rs:tilt dot=1\ncrates/ui-egui/src/a.rs:tilt dot=1\ncrates/ui-egui/src/b.rs:near dot=1\n";
         let now = found(&["crates/doc/src/a.rs:tilt", "crates/ui-egui/src/a.rs:tilt", "crates/ui-egui/src/b.rs:near"]);
         let e = grade(kept, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap_err();
         assert!(e.contains("GREW: all crates'"), "{e}");
-        let raised = "crates/ui-egui/src/a.rs:tilt dot=2
-crates/ui-egui/src/b.rs:near dot=1
-";
-        let now = found(&["crates/ui-egui/src/a.rs:tilt", "crates/ui-egui/src/b.rs:near"]);
-        let e = grade(raised, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap_err();
+        let three = "crates/doc/src/a.rs:tilt dot=1\ncrates/doc/src/c.rs:pick dot=1\ncrates/ui-egui/src/b.rs:near dot=1\n";
+        let at_base = base(&["crates/doc/src/a.rs:tilt", "crates/doc/src/c.rs:pick", "crates/ui-egui/src/b.rs:near"]);
+        let e = grade(kept, &now, at(&at_base, Some(three)), &DIRS).unwrap_err();
         assert!(e.contains("GREW: crates/ui-egui's lines"), "{e}");
+        // and a moved line with more operations, even when another line in its new crate goes
+        let raised = "crates/ui-egui/src/a.rs:tilt dot=2\n";
+        let now: BTreeMap<String, Ops> = [("crates/ui-egui/src/a.rs:tilt".to_string(), ops(&[("dot", 2)]))].into();
+        let e = grade(raised, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap_err();
+        assert!(e.contains("GREW: crates/ui-egui/src/a.rs:tilt moved in from crates/doc/src/a.rs:tilt") && e.contains("dot 2 (was 1)"), "{e}");
     }
 
     #[test]
