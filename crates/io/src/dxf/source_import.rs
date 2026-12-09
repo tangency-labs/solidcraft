@@ -155,14 +155,18 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                 "INSERT" => {
                     let name = entity.text(2).unwrap_or("");
                     budget.charge(name.len(), 1)?;
+                    // The insertion point, the turn and the columns are in the entity's OCS. With
+                    // its X axis reversed, the block placed there is mirrored in X: its X scale and
+                    // its columns run the other way, and it turns the other way.
+                    let side = if reversed_x(&entity) { -1.0 } else { 1.0 };
                     DxfShape::Insert {
                         block: owned_source(name)?,
-                        at: pt(entity.get(10).unwrap_or(0.0), entity.get(20).unwrap_or(0.0)),
-                        scale: Vec2::new(entity.get(41).unwrap_or(1.0), entity.get(42).unwrap_or(1.0)),
-                        angle_deg: entity.get(50).unwrap_or(0.0),
+                        at: pt(side * entity.get(10).unwrap_or(0.0), entity.get(20).unwrap_or(0.0)),
+                        scale: Vec2::new(side * entity.get(41).unwrap_or(1.0), entity.get(42).unwrap_or(1.0)),
+                        angle_deg: side * entity.get(50).unwrap_or(0.0),
                         columns: entity.get(70).unwrap_or(1.0).clamp(1.0, 10_000.0) as usize,
                         rows: entity.get(71).unwrap_or(1.0).clamp(1.0, 10_000.0) as usize,
-                        column_spacing: entity.get(44).unwrap_or(0.0) * k,
+                        column_spacing: side * entity.get(44).unwrap_or(0.0) * k,
                         row_spacing: entity.get(45).unwrap_or(0.0) * k,
                     }
                 }
@@ -222,6 +226,9 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                     // control points of its frame (VERTEX flag 16) beside the points of its curve.
                     let flag = |record: &Ent, bits: i64| record.get(70).is_some_and(|v| (v as i64) & bits != 0);
                     let mesh = flag(&entity, 16 | 64);
+                    // A 2D polyline's vertices are in its OCS, mirrored in X (and its bulges
+                    // turned the other way) when the Z axis is reversed; a 3D polyline's (8) are not.
+                    let side = if reversed_x(&entity) && !flag(&entity, 8) { -1.0 } else { 1.0 };
                     let mut vertices = Vec::new();
                     while iter.peek().is_some_and(|v| v.kind == "VERTEX") {
                         let Some(vertex) = iter.next() else { break };
@@ -232,7 +239,7 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                             budget.charge(1, std::mem::size_of::<DxfVertex>())?;
                             budget.copied(1)?;
                             vertices.try_reserve(1).map_err(|_| IoError::Invalid("DXF source vertex allocation failed".into()))?;
-                            vertices.push(DxfVertex { at: pt(x, y), bulge: vertex.get(42).unwrap_or(0.0) });
+                            vertices.push(DxfVertex { at: pt(side * x, y), bulge: side * vertex.get(42).unwrap_or(0.0) });
                         }
                     }
                     if iter.peek().is_some_and(|v| v.kind == "SEQEND") {
@@ -241,14 +248,21 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                     if mesh { omitted("POLYLINE")? } else { DxfShape::SourcePolyline { vertices, closed: flag(&entity, 1) } }
                 }
                 "ELLIPSE" => match (entity.get(10), entity.get(20), entity.get(11), entity.get(21), entity.get(40)) {
-                    (Some(x), Some(y), Some(mx), Some(my), Some(ratio)) => DxfShape::SourceEllipse {
-                        c: pt(x, y),
-                        major: Vec2::new(mx, my) * k,
-                        major_radius: Vec2::new(mx, my).len() * k,
-                        ratio,
-                        t0: entity.get(41).unwrap_or(0.0),
-                        t1: entity.get(42).unwrap_or(std::f64::consts::TAU),
-                    },
+                    (Some(x), Some(y), Some(mx), Some(my), Some(ratio)) => {
+                        // Centre and major axis are in world coordinates, but the parameters run
+                        // counter-clockwise about the Z axis: with it reversed, the arc from t0 to t1
+                        // is the one from -t1 to -t0, mirrored about the major axis.
+                        let (t0, t1) = (entity.get(41).unwrap_or(0.0), entity.get(42).unwrap_or(std::f64::consts::TAU));
+                        let (t0, t1) = if reversed_x(&entity) { (-t1, -t0) } else { (t0, t1) };
+                        DxfShape::SourceEllipse {
+                            c: pt(x, y),
+                            major: Vec2::new(mx, my) * k,
+                            major_radius: Vec2::new(mx, my).len() * k,
+                            ratio,
+                            t0,
+                            t1,
+                        }
+                    }
                     _ => omitted("ELLIPSE")?,
                 },
                 "SPLINE" => DxfShape::SourceSpline {
