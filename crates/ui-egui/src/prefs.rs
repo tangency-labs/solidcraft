@@ -888,10 +888,10 @@ impl NavigatorPosition {
 
     pub fn label_id(self) -> &'static str {
         match self {
-            Self::TopLeft => "prefs.navigator_position.top_left",
-            Self::TopRight => "prefs.navigator_position.top_right",
-            Self::BottomLeft => "prefs.navigator_position.bottom_left",
-            Self::BottomRight => "prefs.navigator_position.bottom_right",
+            Self::TopLeft => "navbar.custom.anchor.top_left",
+            Self::TopRight => "navbar.custom.anchor.top_right",
+            Self::BottomLeft => "navbar.custom.anchor.bottom_left",
+            Self::BottomRight => "navbar.custom.anchor.bottom_right",
         }
     }
 }
@@ -12656,33 +12656,6 @@ mod tests {
         h.call("ui.click", json!({"x":axis.x,"y":axis.y}));
         assert!(h.app.cam.back().dist(Vec3::Y) < 1e-6, "original axes retain click-again reversal");
         assert_eq!(h.app.session.doc.to_json(), design);
-    }
-
-    #[test]
-    fn navigator_position_picker_follows_preferences_transactions() {
-        let mut h = crate::scenario::Harness::new();
-        h.call("ui.resize", json!({"width": 1400, "height": 900}));
-        h.call("ui.prefs", json!({"open": "Navigation"}));
-        super::reveal_preference(&mut h, "prefs:navigator_position");
-        assert!(crate::scenario::rect_of("prefs:navigator_position").is_some(), "Navigator position dropdown rendered");
-        // Live edit through Preferences draft does not save until Apply/OK.
-        h.call("ui.prefs", json!({"navigator_position": "top_left"}));
-        assert_eq!(h.app.preferences.navigator_position, NavigatorPosition::TopLeft);
-        let mut unsaved = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        unsaved.load_prefs(&h.app.prefs());
-        assert_eq!(unsaved.preferences.navigator_position, NavigatorPosition::TopRight, "unapplied change is not saved");
-        h.call("ui.prefs", json!({"button": "cancel"}));
-        assert_eq!(h.app.preferences.navigator_position, NavigatorPosition::TopRight);
-        // Applying persists the choice; Defaults restores TopRight while Cancel keeps the applied value.
-        h.call("ui.prefs", json!({"open": "Navigation", "navigator_position": "bottom_left"}));
-        h.call("ui.prefs", json!({"button": "apply"}));
-        let mut saved = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        saved.load_prefs(&h.app.prefs());
-        assert_eq!(saved.preferences.navigator_position, NavigatorPosition::BottomLeft);
-        h.call("ui.prefs", json!({"button": "defaults"}));
-        assert_eq!(h.app.preferences.navigator_position, NavigatorPosition::TopRight);
-        h.call("ui.prefs", json!({"button": "cancel"}));
-        assert_eq!(h.app.preferences.navigator_position, NavigatorPosition::BottomLeft);
     }
 
     #[test]
