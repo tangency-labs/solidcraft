@@ -415,6 +415,10 @@ crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::check_stations	window
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::feet_series	f64::clamp	1	proven	clamp(1.0, MAX_PIECES)	constant bounds 1.0 <= MAX_PIECES (1024.0)
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::of_edge	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::of_edge	with_capacity	2	proven	Vec::with_capacity(2)	constant capacity
+crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::prove_chain	Vec::insert	1	proven	insert(0, (half, [p.x, p.y], held))	index 0 is never past the end
+crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::prove_chain	Vec::insert	2	proven	insert(q + 1, (rm, [p.x, p.y], held))	nodes.get(q + 1) matched just above, so q + 1 < nodes.len()
+crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::prove_chain	Vec::insert	3	proven	insert(q + 1, halved + 1)	depth.get(q) matched just above, so q + 1 <= depth.len()
+crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::prove_chain	with_capacity	1	proven	Vec::with_capacity(steps.len())	steps is an allocated Vec of the same length; the capacity is a few times its size
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::segment	int-div	1	proven	div_ceil(spans)	spans = breaks.len().saturating_sub(1).max(1) >= 1 just above
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::segment	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::segment	windows	2	proven	windows(2)	constant non-zero size
