@@ -99,6 +99,82 @@ fn weld_picks_go_to_the_group_the_builder_reads_them_from() {
 }
 
 #[test]
+fn weld_picks_are_listed_in_a_box_per_part_and_the_second_part_drawn_in_its_colour() {
+    use crate::weld_panel::{WeldType, pick_colour};
+    let mut app = app();
+    let at = |x: f64| solidcore_record::Vec3::new(x, 0.0, 0.0);
+    let face = |body: &str, x: f64| Sel::Face { body: body.into(), index: 1, point: at(x) };
+    let edge = |body: &str, x: f64| Sel::Edge { body: body.into(), index: 3, point: at(x) };
+    let mut boxed = |kind: WeldType, root: usize, items: Vec<Sel>| {
+        let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        state.panel.pick_type(kind);
+        state.panel.root = root;
+        d.inputs[0].items = items;
+        chips(&mut d, false);
+        app.dialog = Some(d);
+        let Some(Dialog { kind: Kind::Weld(state), .. }) = &app.dialog else { panic!() };
+        (state.panel.pick_roles.clone(), crate::dialogs_weld::coloured_picks(&app))
+    };
+    // a stud: the stud in the first box, the plate it stands on in the second, in its colour
+    let (roles, coloured) = boxed(WeldType::Stud, 0, vec![edge("Stud", 1.0), face("Plate", 2.0)]);
+    assert_eq!(roles, [0, 1]);
+    assert_eq!(coloured, [(face("Plate", 2.0), pick_colour(1))]);
+    // a butt weld on a backing strip: the plates, then the strip
+    let (roles, coloured) = boxed(WeldType::Butt, 3, vec![face("A", 1.0), face("B", 2.0), face("Strip", 3.0)]);
+    assert_eq!(roles, [0, 0, 1]);
+    assert_eq!(coloured.len(), 1);
+    // a surfacing weld's faces (read as `area` too) and a fillet's picks are all the joint's
+    let (roles, coloured) = boxed(WeldType::Surfacing, 0, vec![face("A", 1.0), face("A", 2.0)]);
+    assert_eq!((roles, coloured.len()), (vec![0, 0], 0));
+    let (roles, coloured) = boxed(WeldType::Fillet, 0, vec![face("A", 1.0), edge("B", 2.0)]);
+    assert_eq!((roles, coloured.len()), (vec![0, 0], 0));
+    assert_ne!(pick_colour(0), pick_colour(1), "the boxes are told apart by colour");
+    assert_ne!(pick_colour(1), pick_colour(2));
+}
+
+#[test]
+fn weld_size_up_to_box_takes_the_next_pick_once_and_lets_go() {
+    let mut app = app();
+    let at = |x: f64| solidcore_record::Vec3::new(x, 0.0, 0.0);
+    let joint = Sel::Face { body: "A".into(), index: 1, point: at(1.0) };
+    let reach = Sel::Vertex { body: String::new(), point: at(9.0) };
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    // nothing picked yet: the box is refused, not armed
+    assert!(event(&mut app, &mut d, WeldPanelEvent::SizeUpTo));
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert!(!state.panel.size_target_active && state.size_from.is_none());
+    assert!(d.error.is_some(), "the joint comes first");
+    // the joint picked, the box clicked: armed; clicked again: let go
+    d.error = None;
+    d.inputs[0].items = vec![joint.clone()];
+    assert!(event(&mut app, &mut d, WeldPanelEvent::SizeUpTo));
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert!(state.panel.size_target_active);
+    assert!(event(&mut app, &mut d, WeldPanelEvent::SizeUpTo));
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert!(!state.panel.size_target_active && state.size_from.is_none());
+    // armed, a corner picked: it is measured to (or refused) and taken out of the weld's picks
+    assert!(event(&mut app, &mut d, WeldPanelEvent::SizeUpTo));
+    collect_for_type(&mut d);
+    d.inputs[0].items.push(reach);
+    collect_for_type(&mut d);
+    assert_eq!(d.inputs[0].items.len(), 2, "an armed box takes a corner");
+    size_up_to(&mut app, &mut d);
+    assert_eq!(d.inputs[0].items, vec![joint.clone()], "the reached pick is no joint pick");
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert!(!state.panel.size_target_active && state.size_from.is_none(), "measured once: the box lets go");
+    // armed, then a pick taken out instead: nothing measured, the box lets go
+    assert!(event(&mut app, &mut d, WeldPanelEvent::SizeUpTo));
+    d.error = None;
+    d.inputs[0].items.clear();
+    size_up_to(&mut app, &mut d);
+    assert!(d.error.is_none());
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert!(!state.panel.size_target_active);
+}
+
+#[test]
 fn weld_clicks_choose_the_type_and_the_panel_previews_its_bead() {
     use crate::weld_panel::WeldType;
     let mut app = app();

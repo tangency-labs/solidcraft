@@ -40,6 +40,9 @@ pub struct WeldDialog {
     /// The welds placed with this panel while it is open (New weld bead), in order: listed in it,
     /// each one opened again by a click.
     made: Vec<u64>,
+    /// Size up to's box is armed: how many picks there were when it was clicked. The pick after
+    /// them is what the weld reaches.
+    size_from: Option<usize>,
 }
 
 /// A result coming from another thread: empty until it is done.
@@ -404,14 +407,16 @@ fn collect_for_type(d: &mut Dialog) {
     // the hole's rim too
     let accept = {
         use crate::selection::{EDGES, FACES, POINTS, VERTICES};
-        match state.panel.weld_type {
+        let accept = match state.panel.weld_type {
             WeldType::Surfacing => FACES,
             WeldType::Plug => FACES | EDGES,
             WeldType::Spot => FACES | VERTICES | POINTS,
             WeldType::Stud => FACES | EDGES | VERTICES | POINTS,
             WeldType::Tack if state.panel.tack_mode == 2 => FACES | EDGES | VERTICES | POINTS,
             WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Seam | WeldType::Tack => FACES | EDGES,
-        }
+        };
+        // Size up to armed: the weld may reach an edge, a face or a corner
+        if state.size_from.is_some() { accept | EDGES | FACES | VERTICES | POINTS } else { accept }
     };
     let Some(input) = d.inputs.first_mut() else { return };
     input.places = places;
@@ -595,40 +600,73 @@ fn pick_of(sel: &Sel) -> Option<Value> {
 /// point; a stud's first pick is its stud (`ring`), later picks the face it stands on (`area`);
 /// a butt weld on a backing strip takes a third part's pick as the strip (`backing`).
 fn grouped(state: &WeldDialog, items: &[Sel]) -> serde_json::Map<String, Value> {
-    use crate::weld_panel::WeldType;
-    let backing = solidcraft_engine::doc::weld::ROOTS
-        .get(state.panel.root)
-        .is_some_and(|root| solidcraft_engine::doc::weld::BACKING_ROOTS.contains(root));
-    let mut plates: Vec<&str> = Vec::new();
     let mut out = serde_json::Map::new();
-    let mut ring_taken = false;
-    for sel in items {
-        let Some(pick) = pick_of(sel) else { continue };
-        let body = match sel {
-            Sel::Face { body, .. } | Sel::Edge { body, .. } => Some(body.as_str()),
-            _ => None,
-        };
-        let group = match (state.panel.weld_type, body) {
-            (_, None) => "point",
-            (WeldType::Stud, Some(_)) if ring_taken => "area",
-            (WeldType::Stud, Some(_)) => {
-                ring_taken = true;
-                "ring"
-            }
-            (WeldType::Butt, Some(b)) if backing && !plates.contains(&b) && plates.len() == 2 => "backing",
-            (WeldType::Butt, Some(b)) => {
-                if !plates.contains(&b) {
-                    plates.push(b);
-                }
-                "groove"
-            }
-            _ => group_of(state),
-        };
+    for (sel, group) in items.iter().zip(groups(state, items)) {
+        let (Some(pick), Some(group)) = (pick_of(sel), group) else { continue };
         if let Some(list) = out.entry(group).or_insert_with(|| json!([])).as_array_mut() {
             list.push(pick);
         }
     }
     out
+}
+
+/// The group of each pick, as [`grouped`] puts it (none for what weld.create does not take).
+fn groups(state: &WeldDialog, items: &[Sel]) -> Vec<Option<&'static str>> {
+    use crate::weld_panel::WeldType;
+    let backing = solidcraft_engine::doc::weld::ROOTS
+        .get(state.panel.root)
+        .is_some_and(|root| solidcraft_engine::doc::weld::BACKING_ROOTS.contains(root));
+    let mut plates: Vec<&str> = Vec::new();
+    let mut ring_taken = false;
+    items
+        .iter()
+        .map(|sel| {
+            pick_of(sel)?;
+            let body = match sel {
+                Sel::Face { body, .. } | Sel::Edge { body, .. } => Some(body.as_str()),
+                _ => None,
+            };
+            Some(match (state.panel.weld_type, body) {
+                (_, None) => "point",
+                (WeldType::Stud, Some(_)) if ring_taken => "area",
+                (WeldType::Stud, Some(_)) => {
+                    ring_taken = true;
+                    "ring"
+                }
+                (WeldType::Butt, Some(b)) if backing && !plates.contains(&b) && plates.len() == 2 => "backing",
+                (WeldType::Butt, Some(b)) => {
+                    if !plates.contains(&b) {
+                        plates.push(b);
+                    }
+                    "groove"
+                }
+                _ => group_of(state),
+            })
+        })
+        .collect()
+}
+
+/// The panel's box a pick of `group` is listed in: a butt weld's backing strip and the plate a
+/// stud stands on have their own (1); everything else is the joint's (0), a surfacing weld's
+/// faces (also `area`) included.
+fn role_of(state: &WeldDialog, group: Option<&str>) -> usize {
+    usize::from(group == Some("backing") || (state.panel.weld_type == WeldType::Stud && group == Some("area")))
+}
+
+/// The picks of the open Weld panel drawn in a colour of their own in the view, with that
+/// colour: those of a box other than the joint's (whose picks keep the selection colours).
+pub(crate) fn coloured_picks(app: &SolveApp) -> Vec<(Sel, egui::Color32)> {
+    let Some(d) = app.dialog.as_ref() else { return Vec::new() };
+    let (Kind::Weld(state), Some(input)) = (&d.kind, d.inputs.first()) else { return Vec::new() };
+    input
+        .items
+        .iter()
+        .zip(groups(state, &input.items))
+        .filter_map(|(sel, group)| {
+            let role = role_of(state, group);
+            (role > 0).then(|| (sel.clone(), crate::weld_panel::pick_colour(role)))
+        })
+        .collect()
 }
 
 /// The weld.create request the panel stands for: its settings, the picks in the view in the
@@ -701,9 +739,12 @@ fn chips(d: &mut Dialog, removed: bool) {
         let kept = state.panel.pick_list().clone();
         input.items.retain(|sel| chip(sel).is_some_and(|c| kept.contains(&c)));
     }
-    let shown: Vec<String> = input.items.iter().filter_map(chip).collect();
+    let groups = groups(state, &input.items);
+    let (shown, roles): (Vec<String>, Vec<usize>) =
+        input.items.iter().zip(groups).filter_map(|(sel, group)| Some((chip(sel)?, role_of(state, group)))).unzip();
     state.panel.picks = Picks::default();
     *state.panel.pick_list() = shown;
+    state.panel.pick_roles = roles;
 }
 
 /// Edit Weld: the Weld panel opened on weld `id` with its type, sizes, face, groove, side and
@@ -839,16 +880,35 @@ fn list_made(app: &SolveApp, state: &mut WeldDialog) {
         .collect();
 }
 
-/// The fillet's size measured once up to the last pick (an edge or a face the weld should
-/// reach): the picks before it name the joint, the number goes into the size box and the last
-/// pick is taken out of the weld's picks again. A refusal is shown in the builder's words and
-/// the pick stays.
-fn size_up_to(app: &mut SolveApp, d: &mut Dialog) {
-    let target = d.inputs.first_mut().and_then(|input| if input.items.len() >= 2 { input.items.pop() } else { None });
-    let Some(target) = target else {
-        d.refuse(app, "Size up to: click the joint first, then the edge or face the weld should reach.".into());
+/// Size up to's box clicked: the next pick in the view is what the weld reaches (a click on the
+/// box again lets go). The joint must be picked first.
+fn arm_size_up_to(app: &mut SolveApp, d: &mut Dialog) {
+    let count = d.inputs.first().map_or(0, |input| input.items.len());
+    let Kind::Weld(state) = &mut d.kind else { return };
+    if state.size_from.take().is_some() {
+        state.panel.size_target_active = false;
         return;
-    };
+    }
+    if count == 0 {
+        d.refuse(app, "Size up to: pick the joint first, then click this box and pick the edge, face or corner the weld should reach.".into());
+        return;
+    }
+    state.size_from = Some(count);
+    state.panel.size_target_active = true;
+    app.set_status(tr!(app, "ui.weld.pick_in_view").to_string(), false);
+}
+
+/// The fillet's size measured once (T355) up to the pick made since Size up to's box was
+/// clicked (an edge, a face or a corner the weld should reach): the picks before it name the
+/// joint, the number goes into the size box and that pick is taken out of the weld's picks
+/// again, measured or not. A refusal is shown in the builder's words. Nothing is measured when
+/// the box was not armed or a pick was taken out instead: the box just lets go.
+fn size_up_to(app: &mut SolveApp, d: &mut Dialog) {
+    let Kind::Weld(state) = &mut d.kind else { return };
+    state.panel.size_target_active = false;
+    let armed = state.size_from.take();
+    let target = d.inputs.first_mut().and_then(|input| if armed.is_some_and(|n| input.items.len() > n.max(1)) { input.items.pop() } else { None });
+    let Some(target) = target else { return };
     let key = match &d.kind {
         Kind::Weld(state) if state.panel.legs_unequal() || state.panel.unequal_legs => "z1",
         Kind::Weld(state) if state.panel.size_by_leg => "z",
@@ -860,7 +920,7 @@ fn size_up_to(app: &mut SolveApp, d: &mut Dialog) {
                 raw.remove(key);
             }
         }
-        let pick = pick_of(&target).ok_or_else(|| "Size up to: the last pick is no edge or face.".to_owned())?;
+        let pick = pick_of(&target).ok_or_else(|| "Size up to: pick an edge, a face or a corner.".to_owned())?;
         app.run("weld.size_up_to", json!({"weld": weld, "size": key, "target": pick}))
     });
     let value = measured.as_ref().ok().and_then(|v| v.get("value_mm")).and_then(Value::as_f64);
@@ -877,12 +937,7 @@ fn size_up_to(app: &mut SolveApp, d: &mut Dialog) {
             }
             d.error = None;
         }
-        None => {
-            if let Some(input) = d.inputs.first_mut() {
-                input.items.push(target);
-            }
-            d.refuse(app, measured.err().unwrap_or_else(|| "Size up to: no size was measured.".to_owned()));
-        }
+        None => d.refuse(app, measured.err().unwrap_or_else(|| "Size up to: no size was measured.".to_owned())),
     }
     chips(d, false);
 }
@@ -916,7 +971,7 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
         WeldPanelEvent::DefineSymbol => d.refuse(app, tr!(app, "ui.weld.create.symbol_unavailable").into()),
         WeldPanelEvent::Pick(_) | WeldPanelEvent::PickAgain(_) => app.set_status(tr!(app, "ui.weld.pick_in_view").to_string(), false),
         WeldPanelEvent::PicksChanged => chips(d, true),
-        WeldPanelEvent::SizeUpTo => size_up_to(app, d),
+        WeldPanelEvent::SizeUpTo => arm_size_up_to(app, d),
         WeldPanelEvent::EditMade(id) => edit_made(app, d, id),
         _ => {}
     }
@@ -945,6 +1000,20 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
                 *sel = Sel::Vertex { body: String::new(), point };
             }
         }
+    }
+    // Size up to's box armed: only a fillet has it; a pick made since is what the weld reaches
+    if let Kind::Weld(state) = &mut d.kind
+        && state.panel.weld_type != WeldType::Fillet
+    {
+        state.size_from = None;
+        state.panel.size_target_active = false;
+    }
+    let reached = match (&d.kind, d.inputs.first()) {
+        (Kind::Weld(state), Some(input)) => state.size_from.is_some_and(|n| n != input.items.len()),
+        _ => false,
+    };
+    if reached {
+        size_up_to(app, d);
     }
     chips(d, false);
     // a stud picked by its own part (its foot edge or its side) takes its size from that part
@@ -979,6 +1048,16 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
         }
         let requested = crate::weld_panel::show_body(host, &mut state.panel);
         event(app, d, requested);
+    }
+    // the pick whose row is under the pointer is lit in the view, as other tools' lists light theirs
+    let hovered = match (&d.kind, d.inputs.first()) {
+        (Kind::Weld(state), Some(input)) => state.panel.pick_hovered.and_then(|i| input.items.iter().filter(|sel| chip(sel).is_some()).nth(i)).cloned(),
+        _ => None,
+    };
+    let hovered = hovered.map(|sel| (0, sel));
+    if d.list_hover != hovered {
+        d.list_hover = hovered;
+        host.request_frame_after(std::time::Duration::ZERO);
     }
     // the type the clicks or the panel chose in this frame takes the next click its own way
     collect_for_type(d);

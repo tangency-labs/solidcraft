@@ -227,41 +227,64 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
                 WhereKind::Area => "ui.weld.where.area",
             }
         };
-        let expanded = state.picks_expanded;
-        let selected = picks(state);
-        let count = selected.len();
-        let summary = if count == 0 { tr(pick_label).to_owned() } else { tr!("dialog.selected_count", count = &count.to_string()).to_string() };
-        let help = tr(if can_pick { hint } else { "ui.weld.create.local_picks" });
-        let item_label = |index| selected.get(index).cloned().unwrap_or_default();
-        let pick = solidcraft_panel_layout::form::GeometryPick {
-            label: solidcraft_ui_text::tr_label("Geometry"),
-            prompt: &summary,
-            help,
-            active: false,
-            filled: count > 0,
-            available: can_pick,
-            clearable: count > 0,
-            expanded: Some(expanded),
-            chain: None,
-            listed: (count > 0 && expanded).then_some(solidcraft_panel_layout::form::PickList { count, label: &item_label, missing: 0 }),
+        // a box per part the picks are read as, each listing its picks in its own colour (the
+        // colour they are drawn with in the view); the boxes do not route the clicks: the picks
+        // go to their part in pick order, as weld.create reads them
+        let backing = solidcraft_engine::doc::weld::ROOTS
+            .get(state.root)
+            .is_some_and(|root| solidcraft_engine::doc::weld::BACKING_ROOTS.contains(root));
+        let roles: &[&str] = match state.weld_type {
+            WeldType::Butt if backing => &["Plates", "Backing strip"],
+            WeldType::Stud => &["Stud", "Plate"],
+            _ => &["Geometry"],
         };
-        let mut outcome = solidcraft_panel_layout::form::PickOutcome::default();
-        render(
-            sink,
-            [Field::accessory("pick_geometry", crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome)).target("dialog:action:pick_geometry")],
-        );
-        if outcome.clear {
-            selected.clear();
-            *event = WeldPanelEvent::PicksChanged;
-        } else if let Some(index) = outcome.removed.filter(|&index| index < selected.len()) {
-            selected.remove(index);
-            *event = WeldPanelEvent::PicksChanged;
-        } else if outcome.activate {
-            *event = WeldPanelEvent::Pick(kind);
+        let help = tr(if can_pick { hint } else { "ui.weld.create.local_picks" });
+        let prompt = tr(pick_label).to_owned();
+        let in_role: Vec<usize> = state.pick_roles.clone();
+        let selected = picks(state);
+        let mut hovered = None;
+        for (role, name) in roles.iter().enumerate() {
+            // the picks of this box, as their places in the whole list
+            let mine: Vec<usize> = (0..selected.len()).filter(|&i| in_role.get(i).copied().unwrap_or(0).min(roles.len() - 1) == role).collect();
+            let item_label = |index: usize| mine.get(index).and_then(|&i| selected.get(i)).cloned().unwrap_or_default();
+            let count = mine.len();
+            let pick = solidcraft_panel_layout::form::GeometryPick {
+                label: solidcraft_ui_text::tr_label(name),
+                prompt: &prompt,
+                help,
+                active: false,
+                filled: count > 0,
+                available: can_pick,
+                clearable: count > 0,
+                expanded: None,
+                chain: None,
+                listed: (count > 0).then_some(solidcraft_panel_layout::form::PickList { count, label: &item_label, missing: 0 }),
+                colour: Some(crate::weld_panel::pick_colour(role).to_array()),
+            };
+            let mut outcome = solidcraft_panel_layout::form::PickOutcome::default();
+            let (id, target) = if role == 0 {
+                ("pick_geometry".to_owned(), "dialog:action:pick_geometry".to_owned())
+            } else {
+                (format!("pick_geometry_{role}"), format!("dialog:action:pick_geometry_{role}"))
+            };
+            render(sink, [Field::accessory(&id, crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome)).target(&target)]);
+            hovered = hovered.or(outcome.hovered.and_then(|index| mine.get(index).copied()));
+            if outcome.clear {
+                for &i in mine.iter().rev() {
+                    selected.remove(i);
+                }
+                *event = WeldPanelEvent::PicksChanged;
+            } else if let Some(&i) = outcome.removed.and_then(|index| mine.get(index)) {
+                selected.remove(i);
+                *event = WeldPanelEvent::PicksChanged;
+            } else if outcome.activate {
+                *event = WeldPanelEvent::Pick(kind);
+            }
+            if matches!(event, WeldPanelEvent::PicksChanged) {
+                break;
+            }
         }
-        if outcome.toggle {
-            state.picks_expanded = !expanded;
-        }
+        state.pick_hovered = hovered;
         // the side is a choice only where the bead can be built on either: a fillet's corner on
         // the other side of the standing part, a groove weld from the plates' other face
         if sided(state) {

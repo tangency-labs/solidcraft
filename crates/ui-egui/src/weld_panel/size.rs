@@ -241,17 +241,29 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
                 if state.legs_unequal() {
                     render(sink, [Field::hint("legs_hint", "A leg left empty takes the equal size shown in its box.")]);
                 }
-                // the size measured once up to an edge or a face: the last thing clicked
-                let mut up_to = false;
-                render(sink, [Field::labeled_action("size_up_to", "Size up to", "The last pick", true, &mut up_to)]);
+                // the size measured once (T355) up to an edge, a face or a corner: a pick box in
+                // its own colour; the pick made while it is active is measured and taken out again
+                let active = state.size_target_active;
+                let help = "Pick the joint, click this box, then pick the edge, face or corner the weld should reach. The size is measured once and does not follow that pick.";
+                let pick = solidcraft_panel_layout::form::GeometryPick {
+                    label: solidcraft_ui_text::tr_label("Size up to"),
+                    prompt: if active { "Pick an edge, face or corner" } else { "Click, then pick what the weld reaches" },
+                    help,
+                    active,
+                    filled: false,
+                    available: true,
+                    clearable: false,
+                    expanded: None,
+                    chain: None,
+                    listed: None,
+                    colour: Some(crate::weld_panel::pick_colour(2).to_array()),
+                };
+                let mut outcome = solidcraft_panel_layout::form::PickOutcome::default();
                 render(
                     sink,
-                    [Field::hint(
-                        "size_up_to_hint",
-                        "Click the joint, then the edge or face the weld should reach, then press this. The size is measured once; that last pick is taken out again.",
-                    )],
+                    [Field::accessory("size_up_to", crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome)).target("dialog:action:size_up_to")],
                 );
-                if up_to {
+                if outcome.activate {
                     *event = crate::weld_panel::WeldPanelEvent::SizeUpTo;
                 }
             }

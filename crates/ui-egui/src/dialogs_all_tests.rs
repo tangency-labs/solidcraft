@@ -2862,6 +2862,7 @@ fn picked_geometry_list_resolves_only_visible_labels() {
                 expanded: Some(expanded),
                 chain: None,
                 listed: expanded.then_some(PickList { count, label: &label, missing: 0 }),
+                colour: None,
             };
             crate::tool_form::render(ui, [Field::accessory("test_pick", Accessory::GeometryPick(&pick, &mut outcome))]);
         });
