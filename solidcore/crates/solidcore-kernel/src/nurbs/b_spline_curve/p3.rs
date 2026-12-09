@@ -319,16 +319,25 @@ enum CurveProperty {
     MinimizeRadiusOfCurvature,
 }
 
-/// The tolerance and the solution spacing of `AssertValid`'s derivative and radius tests
-/// (11-14) for a bounded curve whose bounding box has diagonal `size_xyz` over a
-/// parameter interval `size_t` long: a ten-thousandth of its average speed, and its size
-/// over at least 20.
+const BOUNDED_CURVE_TOL_DIVISOR: f64 = 10_000.0;
+
+/// The speed tolerance and solution spacing for a bounded curve with bounding-box
+/// diagonal `size_xyz` and parameter span `size_t`. The speed tolerance is a
+/// ten-thousandth of its average speed. The spacing is its size over at least 20.
 pub(crate) fn bounded_scale(size_xyz: f64, size_t: f64) -> (f64, f64) {
-    ((size_xyz / size_t) / 10000.0, size_xyz / max2(20., size_t))
+    (
+        (size_xyz / size_t) / BOUNDED_CURVE_TOL_DIVISOR,
+        size_xyz / max2(20., size_t),
+    )
 }
 
-/// Where test 14 of `AssertValid` finds a curve's radius of curvature too small, as
-/// [`BSplineCurve::split_sharp_ends`] reads it.
+/// Size a curvature radius by the box diagonal over at most one parameter unit.
+/// The entire box gives the length scale when the curve's span is shorter.
+fn bounded_radius_tol(size_xyz: f64, size_t: f64) -> f64 {
+    (size_xyz / size_t.max(1.0)) / BOUNDED_CURVE_TOL_DIVISOR
+}
+
+/// Where [`BSplineCurve::split_sharp_ends`] finds a radius below its splitting threshold.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum SmallRadius {
     /// Nowhere: the test passes.
@@ -1925,17 +1934,17 @@ impl BSplineCurve {
         Ok(resulting_curves)
     }
 
-    /// Not upstream (#22184): this 3D curve cut exactly where test 14 of `AssertValid`
-    /// finds its radius of curvature too small at an end, so that every piece passes that
-    /// test with the curve's own geometry; `None` (the curve is used as given) when the
-    /// test passes, when it fails inside the curve, or when no cuts make every piece pass.
+    /// Not upstream (#22184): this 3D curve cut where its radius of curvature falls below
+    /// the splitter's threshold at an end, so that every piece clears its own threshold.
+    /// Returns `None` when the curve clears the threshold, when the smallest radius is
+    /// inside the curve, or when no cuts make every piece pass.
     /// The pieces are copies trimmed to consecutive intervals of the natural one
     /// ([`BSplineCurve::trim`]: knot insertion, the parameters kept), in order.
     ///
-    /// The test reads the radius against a ten-thousandth of the curve's average speed
+    /// The splitter reads the radius against a ten-thousandth of the curve's average speed
     /// ([`bounded_scale`]). A piece cut off at an end keeps the radius there, while its
-    /// tolerance tends to a ten-thousandth of the speed at that end as the piece shrinks;
-    /// so a turn sharp only against the whole curve's speed passes once cut off. The
+    /// tolerance tends to a ten-thousandth of the speed at that end as the piece shrinks.
+    /// A turn sharp only against the whole curve's speed passes once cut off. The
     /// longest such piece is cut off ([`BSplineCurve::cut_sharp_end`]), and the rest read
     /// again: cut again where it still fails at an end, at most [`SHARP_END_CUTS`] times.
     ///
@@ -1974,11 +1983,10 @@ impl BSplineCurve {
         Ok(None)
     }
 
-    /// How test 14 of `AssertValid` reads this curve's radius of curvature, as for a
-    /// bounded 3D curve on no face's trim and with no zero-speed tangent end (WR-668): the
-    /// first solution of the same search, over the natural interval with the same spacing,
-    /// against the same tolerance ([`bounded_scale`]); on an end where the derivative test
-    /// takes a solution to be on one (within `EFF_ZERO` scaled by the interval).
+    /// Search for the minimum radius over the natural interval with the splitter's
+    /// threshold and spacing ([`bounded_scale`]). The derivative check's end criterion
+    /// also identifies whether the minimum is at an end (within `EFF_ZERO` scaled
+    /// by the interval).
     fn small_radius(&self, k: &Kernel) -> Result<SmallRadius> {
         let domain = self.natural_interval();
         let request = BoundingBoxRequest {
@@ -2708,7 +2716,7 @@ impl BSplineCurve {
             // that cannot be sized fails test 13 (reported there) and is not analysed.
             let mut has_metric = false;
             let mut mapped: Option<BSplineCurve> = None;
-            let mut mapped_scale: Option<(f64, f64)> = None;
+            let mut mapped_size: Option<f64> = None;
             if sized {
                 if let Some(l) = trim_metric(k, self, bounded, ovr.trim_surface, &domain)? {
                     has_metric = true;
@@ -2725,7 +2733,7 @@ impl BSplineCurve {
                         .and_then(|b| b.normal),
                         None => None,
                     };
-                    mapped_scale = mapped_box.map(|b| bounded_scale(b.size().length(), size_t));
+                    mapped_size = mapped_box.map(|b| b.size().length());
                 }
             }
             // the search reports its own status (as the fork, tangency-labs/smlib
@@ -2777,8 +2785,10 @@ impl BSplineCurve {
             // ([`speed_clears_on_surface`]). The mapping only sizes that tolerance: whether
             // the trim is slow is decided on its image, never by the constant metric (exact
             // on a plane only). Anything the bound does not prove is reported as before.
-            let surface_speed_tol = match (ovr.trim_surface, mapped_scale) {
-                (Some(surface), Some((surface_tol, _))) if dim == 2 => Some((surface, surface_tol)),
+            let surface_speed_tol = match (ovr.trim_surface, mapped_size) {
+                (Some(surface), Some(size)) if dim == 2 => {
+                    Some((surface, bounded_scale(size, size_t).0))
+                }
                 _ => None,
             };
             // the whole trim, certified once
@@ -2851,14 +2861,21 @@ impl BSplineCurve {
                 }
             }
 
-            // (WR-560, above) a radius of curvature is a length: test 13 of a UV trim runs
-            // on the mapped trim; a mapped trim that cannot be sized fails it
-            let (mut radius_sized, mut radius_tol, mut radius_sep) = (sized, tol, min_sep);
+            // A radius is a length, so a short parameter span cannot raise its
+            // threshold as it raises the speed threshold. For a UV trim, the
+            // mapped box gives that length in model units (WR-560).
+            let mut radius_tol = if bounded {
+                bounded_radius_tol(size_xyz, size_t)
+            } else {
+                tol
+            };
+            let (mut radius_sized, mut radius_sep) = (sized, min_sep);
             if has_metric {
-                radius_sized = mapped_scale.is_some();
+                radius_sized = mapped_size.is_some();
                 rtn &= bool_report(&mut list, key, 13, radius_sized)?;
-                if let Some(scale) = mapped_scale {
-                    (radius_tol, radius_sep) = scale;
+                if let Some(size) = mapped_size {
+                    radius_tol = bounded_radius_tol(size, size_t);
+                    radius_sep = bounded_scale(size, size_t).1;
                 }
             }
             let copy_curve = mapped.as_ref().unwrap_or(self);
