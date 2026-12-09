@@ -5053,7 +5053,12 @@ const COMPOSED_MAX_DEGREE: usize = 32;
 /// `u~` lies between `u` and `m`, so the move runs through the spans from the trim's hull to
 /// the patch's; the net is continuous across its knots, and `L_u`, `L_v` bound its speed over
 /// those patches ([`patch_speeds`]). Only a hull within the patch's neighbours is moved, so
-/// that the speeds are taken over a few patches; a trim past the net's ends is not bounded.
+/// that the speeds are taken over a few patches. A trim may pass the net's first or last knot
+/// by a rounding only ([`COMPOSED_CUT_PAST`] of the end span; a boolean's trim on a bore's
+/// cylinder passes it by an ulp): there the surface is taken at the clamped point `W^`, as the
+/// bisection takes it ([`NetSurface::partials`]), and `W~` lies between `W^` and `m` in the end
+/// span, so `|S(W^) - S(W~)| <= L_u |u - u~|` with the end patch's speed. Further past, a trim
+/// is not bounded.
 ///
 /// `Ok(None)` (the caller bisects) for any other structure, a degree past
 /// [`COMPOSED_MAX_DEGREE`], or a bound not enclosed.
@@ -5421,21 +5426,28 @@ const FIT_MARGIN: f64 = 1.0e-12;
 /// are scaled into it about its middle `m`, `x~ = m + λ (x - m)` in each homogeneous point
 /// (`λ` rounded down, the result checked in the span), which moves each point of the segment
 /// by `(1 - λ) |x - m|`, at most `(1 - λ) max_i |x_i - m|`, through the spans between the
-/// points and the span. `None` past the net's ends, where the points reach past the span's
-/// neighbours (the move would run through spans whose speed is not taken), or where the
-/// scaled points are not shown in the span.
+/// points and the span. A point past the net's end by at most [`COMPOSED_CUT_PAST`] of the end
+/// span is taken at the end (the clamped point, as the bisection takes it), which is no
+/// further from its scaled point than itself, within the end span. `None` further past the
+/// net's ends, where the points reach past the span's neighbours (the move would run through
+/// spans whose speed is not taken), or where the scaled points are not shown in the span.
 fn fit_in_span(tw: &mut [[Ivl; 3]], c: usize, k: &[f64]) -> Option<(usize, [usize; 2], f64)> {
     let (&first, &last) = (k.first()?, k.last()?);
+    let spans = k.len().checked_sub(1)?;
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for t in tw.iter() {
         let x = coordinate(*t.get(c)?, *t.get(2)?);
         lo = lo.min(x.lo);
         hi = hi.max(x.hi);
     }
-    if !(first <= lo && hi <= last) {
+    // (#24801: past the net's ends only by a rounding, [`COMPOSED_CUT_PAST`] of the end span)
+    let first_span = Ivl::from(*k.get(1)?) - Ivl::from(first);
+    let last_span = Ivl::from(last) - Ivl::from(*k.get(spans.checked_sub(1)?)?);
+    let floor = (Ivl::from(first) - Ivl::from(COMPOSED_CUT_PAST) * first_span).hi;
+    let ceiling = (Ivl::from(last) + Ivl::from(COMPOSED_CUT_PAST) * last_span).lo;
+    if !(floor <= lo && hi <= ceiling) {
         return None;
     }
-    let spans = k.len().checked_sub(1)?;
     let middle = 0.5 * (lo + hi);
     // (the last span that starts at or below the middle: the knots are distinct and ascending)
     let a = k
@@ -5443,13 +5455,14 @@ fn fit_in_span(tw: &mut [[Ivl; 3]], c: usize, k: &[f64]) -> Option<(usize, [usiz
         .partition_point(|&x| x <= middle)
         .checked_sub(1)?;
     let (ka, kb) = (*k.get(a)?, *k.get(a + 1)?);
+    // (a point past the net's end moves within the end span, from the net's end inwards)
     let reach = [
-        if lo < ka { a.checked_sub(1)? } else { a },
-        if hi > kb { a + 1 } else { a },
+        if lo < ka && a > 0 { a - 1 } else { a },
+        if hi > kb && a + 1 < spans { a + 1 } else { a },
     ];
     // (every point moves between where it is and the span, so the hull must lie in the spans
-    // `reach` names, whose speeds bound the move)
-    if reach[1] >= spans || lo < *k.get(reach[0])? || hi > *k.get(reach[1] + 1)? {
+    // `reach` names, whose speeds bound the move, or past the net's end next to them)
+    if lo.max(first) < *k.get(reach[0])? || hi.min(last) > *k.get(reach[1] + 1)? {
         return None;
     }
     if ka <= lo && hi <= kb {
