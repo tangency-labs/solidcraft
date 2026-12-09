@@ -1257,42 +1257,24 @@ fn resolve_uncached(
             include_point(plane, kind, world, in_space, &mut wires, &mut exact)
         }
         LinkSource::Origin => include_point(plane, kind, Vec3::ZERO, in_space, &mut wires, &mut exact),
-        // A construction point, by name (#12075), where the timeline so far puts it, in the
-        // sketch's frame.
-        LinkSource::ConstructionPoint { name } => {
+        // A construction point, by id (#12075, #28953), where the timeline so far puts it, in
+        // the sketch's frame.
+        LinkSource::ConstructionPoint { feature } => {
             let (author, frame) = frame.copied().unwrap_or((0, crate::IDENTITY));
-            let p = crate::eval::construction_point_in(doc, st, name, author, &frame).map_err(|_| lost(&format!("point {name}")))?;
+            let p = crate::eval::construction_point_in(doc, st, crate::FeatureId(*feature), author, &frame)
+                .map_err(|_| lost(&format!("point {}", doc.feature_label(*feature))))?;
             include_point(plane, kind, p, in_space, &mut wires, &mut exact)
         }
-        LinkSource::Axis { name } => {
-            let (o, d) = match name.to_ascii_uppercase().as_str() {
-                "X" => (Vec3::ZERO, Vec3::X),
-                "Y" => (Vec3::ZERO, Vec3::Y),
-                "Z" => (Vec3::ZERO, Vec3::Z),
-                _ => {
+        LinkSource::Axis { .. } | LinkSource::ConstructionAxis { .. } => {
+            let (o, d) = match src {
+                // A construction axis, by id (#9324, #28953), where the timeline so far puts it, in
+                // the sketch's frame.
+                LinkSource::ConstructionAxis { feature } => {
                     let (author, frame_mat) = frame.copied().unwrap_or((0, crate::IDENTITY));
-                    match crate::construct::DatumRef::parse_key(name) {
-                        // The origin axis of a component (#15086), where that component now stands,
-                        // in the sketch's frame.
-                        Some(datum) => {
-                            let resolved = crate::construct::resolve_datum(doc, &datum)?;
-                            let geom = if frame.is_some() {
-                                let inverse = crate::mat_inverse(&frame_mat)
-                                    .ok_or_else(|| DocError::Invalid("the sketch's frame cannot be inverted".into()))?;
-                                resolved.placed(&inverse)
-                            } else {
-                                resolved
-                            };
-                            match geom {
-                                crate::construct::ConstructGeom::Axis { origin, dir } => (origin, dir),
-                                _ => return Err(lost(&format!("axis {name}"))),
-                            }
-                        }
-                        // A construction axis, by name (#9324), where the timeline so far puts it,
-                        // in the sketch's frame.
-                        None => crate::eval::construction_axis_in_frame(doc, st, name, author, &frame_mat)?,
-                    }
+                    crate::eval::construction_axis_in_frame(doc, st, crate::FeatureId(*feature), author, &frame_mat)?
                 }
+                LinkSource::Axis { name } => origin_axis_line(doc, name, frame).map_err(|_| lost(&format!("axis {name}")))?,
+                _ => return Err(lost("the axis")),
             };
             let o = plane.to_local(o);
             let d2 = Vec2::new(d.dot(plane.x), d.dot(plane.y));
@@ -1309,16 +1291,9 @@ fn resolve_uncached(
         }
         // Its path is a curve of its own sketch: set with the sketch (`Sketch::text_source_geometry`).
         LinkSource::Text { .. } => return Err(DocError::Invalid("a text on a path is set with its sketch".into())),
-        LinkSource::Plane { name } => {
-            let pr = if Plane::named(name).is_some() {
-                PlaneRef::Origin { name: name.clone() }
-            } else {
-                // Resolved to the feature's id here, once (#1134); a name that finds no feature
-                // dangles below, as it did when the reference carried the name.
-                let feature = doc.find_feature(name).map(|f| crate::FeatureId(f.id)).unwrap_or(crate::FeatureId::DANGLING);
-                PlaneRef::Construction { feature, placement: None }
-            };
-            let other = doc.resolve_plane_in(vals, &pr, 0, 0, Some(st)).map_err(|_| lost(&format!("plane {name}")))?;
+        LinkSource::Plane { .. } | LinkSource::ConstructionPlane { .. } => {
+            let (pr, label) = link_plane(doc, src).ok_or_else(|| lost("the plane"))?;
+            let other = doc.resolve_plane_in(vals, &pr, 0, 0, Some(st)).map_err(|_| lost(&format!("plane {label}")))?;
             // A plane of another component is in that component's frame: brought into the
             // sketch's, the trace of the two planes is where they meet (#17534).
             let other = plane_in_sketch_frame(doc, &pr, other, st, frame)?;
@@ -1326,10 +1301,46 @@ fn resolve_uncached(
         }
     };
     if geom.is_empty() && wires.is_empty() {
-        return Err(DocError::Invalid(format!("the {} projects to nothing on this sketch plane", src.describe())));
+        return Err(DocError::Invalid(format!("the {} projects to nothing on this sketch plane", src.describe_with(&|id| doc.feature_label(id)))));
     }
     let edge_names = names_kept(edge_names, geom.len(), &geom);
     Ok(Resolved { geom: merge_split_circles(geom), wires, exact, source, moved, face_index, edge_index, vertex_index, edge_names })
+}
+
+/// An origin axis (`X`, `Y`, `Z`) or a component origin's axis by its datum key (#15086), where
+/// that component now stands, in the sketch's frame: a point on it and its direction.
+fn origin_axis_line(doc: &Document, name: &str, frame: Option<&(u64, crate::Mat)>) -> Result<(Vec3, Vec3)> {
+    match name.to_ascii_uppercase().as_str() {
+        "X" => return Ok((Vec3::ZERO, Vec3::X)),
+        "Y" => return Ok((Vec3::ZERO, Vec3::Y)),
+        "Z" => return Ok((Vec3::ZERO, Vec3::Z)),
+        _ => {}
+    }
+    let datum = crate::construct::DatumRef::parse_key(name).ok_or_else(|| DocError::Unknown(format!("axis `{name}`")))?;
+    let resolved = crate::construct::resolve_datum(doc, &datum)?;
+    let geom = match frame {
+        Some((_, frame_mat)) => {
+            let inverse = crate::mat_inverse(frame_mat).ok_or_else(|| DocError::Invalid("the sketch's frame cannot be inverted".into()))?;
+            resolved.placed(&inverse)
+        }
+        None => resolved,
+    };
+    match geom {
+        crate::construct::ConstructGeom::Axis { origin, dir } => Ok((origin, dir)),
+        _ => Err(DocError::Invalid(format!("`{name}` is not an axis"))),
+    }
+}
+
+/// The plane a plane link names, with how a message names it: an origin plane by its name, a
+/// construction plane by its id (#28953). Another name finds no plane.
+fn link_plane(doc: &Document, src: &LinkSource) -> Option<(PlaneRef, String)> {
+    match src {
+        LinkSource::Plane { name } if Plane::named(name).is_some() => Some((PlaneRef::Origin { name: name.clone() }, name.clone())),
+        LinkSource::ConstructionPlane { feature } => {
+            Some((PlaneRef::Construction { feature: crate::FeatureId(*feature), placement: None }, doc.feature_label(*feature)))
+        }
+        _ => None,
+    }
 }
 
 /// Whether a curve (world points) leaves the sketch plane: included, it then stays 3D.
@@ -3314,14 +3325,14 @@ pub(crate) fn refresh_sketch_links_with(
                 && !l.lost
                 && !sk.link_curves(&l.id).is_empty()
             {
-                warn.push(format!("{}: kept saved outlines: {}", source.describe(), note.reason()));
+                warn.push(format!("{}: kept saved outlines: {}", source.describe_with(&|id| doc.feature_label(id)), note.reason()));
                 continue;
             }
             outlines.map_err(DocError::from).and_then(|(geom, note)| {
                 if geom.is_empty() {
-                    return Err(DocError::Invalid(format!("the {} makes no outline", source.describe())));
+                    return Err(DocError::Invalid(format!("the {} makes no outline", source.describe_with(&|id| doc.feature_label(id)))));
                 }
-                warn.extend(note.map(|note| format!("{}: {note}", source.describe())));
+                warn.extend(note.map(|note| format!("{}: {note}", source.describe_with(&|id| doc.feature_label(id)))));
                 Ok(Resolved {
                     geom,
                     wires: Vec::new(),
@@ -3390,7 +3401,7 @@ pub(crate) fn refresh_sketch_links_with(
                     sk.set_link_source(&l.id, r.source);
                 }
                 if let Err(e) = sk.set_link_wires(&l.id, &r.wires).and_then(|()| sk.set_link_wire_curves(&l.id, &r.exact)) {
-                    warn.push(format!("projected {}: {e}", l.source.describe()));
+                    warn.push(format!("projected {}: {e}", l.source.describe_with(&|id| doc.feature_label(id))));
                 }
                 let mut geom = saved_arc.map_or_else(|| r.geom.clone(), |arc| vec![arc]);
                 // A source that turned or moved within the sketch plane since the link was read
@@ -3436,17 +3447,20 @@ pub(crate) fn refresh_sketch_links_with(
                         if update.rebuilt && !update.dropped.is_empty() {
                             warn.push(format!(
                                 "projected {} changed shape; removed {} on geometry that is gone ({})",
-                                l.source.describe(),
+                                l.source.describe_with(&|id| doc.feature_label(id)),
                                 if update.dropped.len() == 1 { "1 constraint".to_string() } else { format!("{} constraints", update.dropped.len()) },
                                 update.dropped.join(", ")
                             ));
                         } else if r.moved {
-                            warn.push(format!("projected {} was re-found on the nearest geometry", l.source.describe()));
+                            warn.push(format!(
+                                "projected {} was re-found on the nearest geometry",
+                                l.source.describe_with(&|id| doc.feature_label(id))
+                            ));
                         }
                     }
                     Err(e) => {
                         sk.set_link_lost(&l.id, true);
-                        warn.push(format!("projected {}: {e}", l.source.describe()));
+                        warn.push(format!("projected {}: {e}", l.source.describe_with(&|id| doc.feature_label(id))));
                     }
                 }
             }
@@ -3515,9 +3529,9 @@ fn unchanged_face_at_saved_point(st: &ModelState, plane: &Plane, l: &Link, sk: &
 /// every such link; or, built to be shown, the link is marked lost and gets a warning.
 fn lose_named(doc: &Document, sk: &mut Sketch, l: &Link, name: &str, lost_names: LostNames, warn: &mut Vec<String>) -> crate::LostProjection {
     let what = match l.kind {
-        LinkKind::Intersect => format!("intersected {}", l.source.describe()),
-        LinkKind::Include => format!("included {}", l.source.describe()),
-        _ => format!("projected {}", l.source.describe()),
+        LinkKind::Intersect => format!("intersected {}", l.source.describe_with(&|id| doc.feature_label(id))),
+        LinkKind::Include => format!("included {}", l.source.describe_with(&|id| doc.feature_label(id))),
+        _ => format!("projected {}", l.source.describe_with(&|id| doc.feature_label(id))),
     };
     let lost = crate::LostProjection {
         link: l.id.clone(),
@@ -3582,21 +3596,18 @@ pub fn resolve_model_plane(
         let (source, face_name) = (m.source.clone(), m.face_name.clone());
         let mut resolved_face = None;
         let resolved = match &source {
-            LinkSource::Plane { name } => {
-                let pr = if Plane::named(name.as_str()).is_some() {
-                    PlaneRef::Origin { name: name.clone() }
-                } else {
-                    let feature = doc.find_feature(name.as_str()).map(|f| crate::FeatureId(f.id)).unwrap_or(crate::FeatureId::DANGLING);
-                    PlaneRef::Construction { feature, placement: None }
-                };
-                let owner = match &pr {
-                    PlaneRef::Construction { feature, .. } => doc.feature(feature.0).map(|f| f.component).unwrap_or(0),
-                    _ => 0,
-                };
-                doc.resolve_plane_in(vals, &pr, 0, owner, Some(st))
-                    .and_then(|plane| plane_in_sketch_frame(doc, &pr, plane, st, frame))
-                    .map_err(|e| format!("the plane {name} cannot be resolved: {e}"))
-            }
+            LinkSource::Plane { .. } | LinkSource::ConstructionPlane { .. } => match link_plane(doc, &source) {
+                Some((pr, label)) => {
+                    let owner = match &pr {
+                        PlaneRef::Construction { feature, .. } => doc.feature(feature.0).map(|f| f.component).unwrap_or(0),
+                        _ => 0,
+                    };
+                    doc.resolve_plane_in(vals, &pr, 0, owner, Some(st))
+                        .and_then(|plane| plane_in_sketch_frame(doc, &pr, plane, st, frame))
+                        .map_err(|e| format!("the plane {label} cannot be resolved: {e}"))
+                }
+                None => Err("the plane cannot be resolved: it is not an origin or construction plane".to_string()),
+            },
             LinkSource::Face { body, at } => match &face_name {
                 Some(name) => st
                     .body(body.as_str())

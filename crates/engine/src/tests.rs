@@ -1689,6 +1689,7 @@ fn a_copy_with_history_undoes_like_the_session_it_copies() {
 /// others' keys on it (about 170, nearly all unknown to it) checked the same thing 170 times.
 #[test]
 fn hostile_params_never_panic() {
+    let started = std::time::SystemTime::now();
     // `file.slicers` gets every hostile value like every command, but lists made-up slicers (none)
     // instead of searching this machine's programs on each of its ~5,600 calls: a third of a second
     // a call on Windows, half an hour in all. The tests that make slicers up take turns, and
@@ -1965,6 +1966,17 @@ fn hostile_params_never_panic() {
         workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
     });
     assert!(internal.is_empty(), "commands panicked:\n{}", internal.join("\n"));
+    // No hostile value became a file in the folder the test runs in: a command that writes where
+    // it's told is skipped above and writes into a temporary folder in its own test. The margin
+    // allows for file times rounded down; files left by older runs are older still.
+    let since = started.checked_sub(std::time::Duration::from_secs(2)).unwrap_or(started);
+    let values = hostile_values();
+    let stray: Vec<&str> =
+        values.iter().filter_map(Value::as_str).filter(|name| std::fs::metadata(name).and_then(|m| m.modified()).is_ok_and(|t| t >= since)).collect();
+    for name in &stray {
+        let _ = std::fs::remove_file(name);
+    }
+    assert!(stray.is_empty(), "a command wrote hostile values as files in {:?}: {stray:?}", std::env::current_dir());
 }
 
 /// #6651: a list parameter of the wrong type is refused, not read as an empty list. An empty
@@ -5392,6 +5404,41 @@ fn split_body_of_a_body_of_two_pieces_splits_both() {
         assert!(rel(solidcraft_kernel::measure(&b.body).unwrap().volume, 4000.0) < 1e-6, "{}", b.name);
         assert_eq!(b.body.lumps().unwrap().len(), 2, "{}", b.name);
     }
+}
+
+/// #11226, #7514: a plane that lies on a face of the body, or misses the body, has the whole body
+/// on one side, so nothing is split off. The refusal said only "the tool does not split the
+/// body"; it says where the plane came from, names the body, and says that all of the body is on
+/// one side of the plane.
+#[test]
+fn split_body_by_a_plane_that_does_not_cut_the_body_says_the_body_is_on_one_side() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "Block"}));
+    let why = "does not cut `Block`: the whole body is on one side of it";
+    // The box stands on z = 0 and ends at z = 30: on its top, above it, on its bottom, below it.
+    for z in [30.0, 45.0, 0.0, -5.0] {
+        let plane = json!({"origin": [0, 0, z], "normal": [0, 0, 1]});
+        let e = s.execute("solid.split_body", &json!({"body": "Block", "plane": plane})).unwrap_err().to_string();
+        assert!(e.contains(&format!("the splitting plane {why}")), "z = {z}: {e}");
+    }
+    // The bottom face of a lid standing on the box, used as a plane: it lies on the box's top.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 5, "corner": [0, 0, 30], "body_name": "Lid"}));
+    let by_face = json!({"body": "Block", "tool": {"body": "Lid", "point": [5, 10, 30]}, "tool_plane": true});
+    let e = s.execute("solid.split_body", &by_face).unwrap_err().to_string();
+    assert!(e.contains(&format!("the plane of the tool face {why}")), "{e}");
+    // A sketch line along the box's side at x = 10, and one beside the box at x = 14.
+    let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 25]], "ids": ["side"]}));
+    run(&mut s, "sketch.line", json!({"points": [[14, -5], [14, 25]], "ids": ["beside"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    for line in ["side", "beside"] {
+        let e = s.execute("solid.split_body", &json!({"body": "Block", "sketch": sk, "line": line})).unwrap_err().to_string();
+        assert!(e.contains(&format!("the plane through the sketch line {why}")), "{line}: {e}");
+    }
+    // The box and the lid are as they were, and a plane through the box still splits it.
+    assert_eq!(s.world_state().unwrap().bodies.len(), 2);
+    run(&mut s, "solid.split_body", json!({"body": "Block", "plane": {"origin": [0, 0, 10], "normal": [0, 0, 1]}}));
+    assert_eq!(s.world_state().unwrap().bodies.len(), 3);
 }
 
 /// A cap: a plate, a skirt round its edge and a tube through a hole in the plate.
