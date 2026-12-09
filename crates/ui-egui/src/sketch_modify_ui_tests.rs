@@ -1530,6 +1530,32 @@ fn the_typed_count_and_total_angle_reach_the_command() {
 }
 
 #[test]
+fn the_total_angle_has_step_arrows() {
+    let (mut h, _) = open_circ();
+    circ(&mut h, "4", "90 deg");
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:Total angle up"}})).unwrap();
+    let d = h.app.dialog.clone().unwrap();
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["angle"], json!("100 deg"));
+    // No arrow writes an angle the sketch command refuses.
+    for (angle, arrow) in [("10 deg", "down"), ("-360 deg", "down"), ("360 deg", "up")] {
+        circ(&mut h, "4", angle);
+        h.frames(3);
+        h.step(&json!({"click":{"handle":format!("dialog:Total angle {arrow}")}})).ok();
+        let d = h.app.dialog.clone().unwrap();
+        assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["angle"], json!(angle));
+    }
+    // The solid pattern's field steps the same way.
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.dialog = None;
+    h.step(&json!({"start": "solid.pattern.circular"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:Total angle down"}})).unwrap();
+    let d = format!("{:?}", h.app.dialog.as_ref().unwrap().kind);
+    assert!(d.contains("350 deg"), "{d}");
+}
+
+#[test]
 fn circular_flip_and_center_buttons_apply_and_reopen_the_saved_placement() {
     use solidcraft_engine::sketch::{PatternAlignment, SketchPatternKind};
     let (mut h, _) = open_circ();
