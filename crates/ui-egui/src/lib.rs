@@ -6236,6 +6236,8 @@ impl SolveApp {
             if matches!(self.dialog.as_ref().map(|dialog| &dialog.kind), Some(dialogs::Kind::InsertDesign(_))) {
                 dialogs::show(self, ui.ctx());
             }
+            // Its OK reads the design's parameters and may ask for them before inserting.
+            link_parameters_dialog::show(self, ui.ctx());
             insert_design_options::show(self, ui.ctx());
             return;
         }

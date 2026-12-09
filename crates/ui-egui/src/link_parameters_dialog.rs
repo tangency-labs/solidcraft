@@ -7,7 +7,8 @@
 //! of this design's. Insert Design asks only when the picked design comes in as one component
 //! (its options panel, `dialogs_insert_design`; a link that keeps the design's components passes
 //! no values) and has user parameters a link can set, and its OK inserts with them (`parameters`, `by_name` and `keep` of
-//! `component.insert_design`); Cancel inserts nothing. The Link Parameters… dialog's OK runs
+//! `component.insert_design`); Cancel inserts nothing. A design with saved configurations is
+//! asked which one instead (`insert_design_options`). The Link Parameters… dialog's OK runs
 //! `component.link_parameters`; a refusal keeps the dialog open with the reason.
 //!
 //! Only the interactive entry points ask ([`ask_insert`] from the OK of Insert Design's options
@@ -309,10 +310,24 @@ fn start_reading(app: &mut SolveApp, target: Target, params: Value, hosts: Vec<S
 fn read_beside(app: &mut SolveApp, target: Target, params: Value, hosts: Vec<String>, refresh: bool) {
     let mut copy = app.session.scratch();
     copy.path.clone_from(&app.session.path);
+    let inserting = match &target {
+        Target::Insert { path, .. } => Some(path.clone()),
+        Target::Link { .. } => None,
+    };
     let (tx, done) = std::sync::mpsc::channel();
     let read = move || {
-        let r = solidcraft_engine::io::vfs::allowing_hosts(&hosts, || copy.execute("component.design_parameters", &params));
-        let _ = tx.send(r.map_err(|e| e.to_string()));
+        let r = solidcraft_engine::io::vfs::allowing_hosts(&hosts, || {
+            // A design with saved configurations is asked which one to insert
+            // (`insert_design_options`), not its parameters: one question per insert, and Link
+            // Parameters… sets them once it is in. With no rows to ask, the insert goes on.
+            if let Some(path) = &inserting
+                && crate::insert_design_options::read(path, copy.path.as_deref()).is_ok_and(|table| !table.rows.is_empty())
+            {
+                return Ok(json!({"parameters": []}));
+            }
+            copy.execute("component.design_parameters", &params).map_err(|e| e.to_string())
+        });
+        let _ = tx.send(r);
     };
     // A thread that can't start leaves the read with no sender: `poll` takes that as a read that
     // failed. The browser build has no threads and reads here, as it reads every file.
@@ -329,8 +344,9 @@ fn read_beside(app: &mut SolveApp, target: Target, params: Value, hosts: Vec<Str
 }
 
 /// Insert Design picked the design at `path`: its parameters are read beside the window. When
-/// it has user parameters a link can set, this dialog opens and its OK inserts it; otherwise,
-/// or when it can't be read here, the insert goes on as before (it says what is wrong itself).
+/// it has user parameters a link can set and no saved configurations, this dialog opens and its
+/// OK inserts it; otherwise, or when it can't be read here, the insert goes on as before (it
+/// asks for a configuration, or says what is wrong, itself).
 /// `note`: what the status line adds once it is in (a design open in another tab with unsaved
 /// changes, whose saved file is the one linked).
 pub fn ask_insert(app: &mut SolveApp, path: &str, note: Option<String>) {

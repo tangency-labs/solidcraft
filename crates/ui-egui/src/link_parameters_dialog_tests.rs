@@ -129,6 +129,32 @@ fn cancel_inserts_nothing_and_a_design_without_user_parameters_is_not_asked_abou
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A design with saved configurations is asked which one to insert, not its parameters: one
+/// question per insert (Link Parameters… sets them once it is in).
+#[test]
+fn a_design_with_saved_configurations_is_asked_which_one_not_its_parameters() {
+    let dir = folder("configurations");
+    let part = dir.join("block.sc");
+    let mut source = Session::default();
+    for (command, params) in [
+        ("parameters.add", json!({"name": "h", "expression": "5 mm"})),
+        ("solid.box", json!({"length": 10, "width": 20, "height": "h"})),
+        ("config.configure", json!({"params": ["h"]})),
+        ("config.row", json!({"name": "Tall", "values": {"h": "9 mm"}})),
+        ("file.save", json!({"path": part})),
+    ] {
+        source.execute(command, &params).unwrap();
+    }
+    let mut app = SolveApp::new(Session::default(), Default::default());
+    ask_insert(&mut app, part.to_str().unwrap(), None);
+    read(&mut app);
+    assert!(app.link_parameters.is_none(), "its parameters are not asked for");
+    settle(&mut app);
+    assert!(app.insert_design_options.is_some(), "its configuration is");
+    assert!(app.session.doc.links.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Link Parameters… on a linked component shows what its link passes now, and OK sets the new
 /// values; a refused setting keeps the dialog open with the reason.
 #[test]
