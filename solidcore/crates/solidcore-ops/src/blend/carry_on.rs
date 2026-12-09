@@ -203,8 +203,9 @@ fn blended_within<O: CarryOnOps>(
 /// box on the other face's side of it), joined to `body`. The prism and the box reach as far from
 /// the plane, and the box from the edge's line, as the added material's exact box is across, and
 /// a margin more (`size`, the body's size, sets it): that material touches the edge, so none of
-/// it stands further off. Where cutting the added material at the outline fails (the contact line
-/// runs only just past it, thinner than the boolean's tolerance), the blended body less what lies
+/// it stands further off. Where cutting the added material at the outline or joining it back to
+/// `body` fails (the contact line runs only just past it, thinner than the boolean's tolerance,
+/// or the clipped wedge meets `body` along a grazing seam), the blended body less what lies
 /// outside the body, the slab and the kept region, with no composed history; where that fails
 /// too, the first route's failure.
 ///
@@ -295,21 +296,24 @@ pub fn carry_on<O: CarryOnOps>(
             .boolean(&prism, &beyond, CarryOnBool::Union)
             .map_err(failed(what))?
             .ok_or_else(nothing(what))?;
-        let what = "keeping the added material within the face's outline";
-        let kept = ops
+        let joined_direct = ops
             .boolean(&fill, &keep, CarryOnBool::Intersect)
-            .map_err(failed(what))
-            .and_then(|k| k.ok_or_else(nothing(what)));
-        let (joined, history) = match kept {
-            Ok(kept) => {
+            .map_err(failed(
+                "keeping the added material within the face's outline",
+            ))
+            .and_then(|k| {
+                k.ok_or_else(nothing(
+                    "keeping the added material within the face's outline",
+                ))
+            })
+            .and_then(|kept| {
                 let what = "joining the added material to the body";
-                (
-                    ops.boolean(body, &kept, CarryOnBool::Union)
-                        .map_err(failed(what))?
-                        .ok_or_else(nothing(what))?,
-                    true,
-                )
-            }
+                ops.boolean(body, &kept, CarryOnBool::Union)
+                    .map_err(failed(what))?
+                    .ok_or_else(nothing(what))
+            });
+        let (joined, history) = match joined_direct {
+            Ok(joined) => (joined, true),
             Err(first) => (
                 blended_within(ops, body, &slab, &rounded, &keep, room.block).ok_or(first)?,
                 false,

@@ -117,7 +117,7 @@ pub struct FingerJointParams {
 pub struct ExtrudeParams {
     /// How far: the length one way; with `direction: symmetric`, the total thickness (per side
     /// with `convention: legacy_per_side`); with `distance2`, the first side's length. Required
-    /// unless `through_all` or `to` is given.
+    /// unless `through_all`, `to` or `to_next` is given.
     #[serde(default)]
     pub distance: Option<LengthExpr>,
     /// The sketch to extrude, by id or name. Default: the active sketch, else the last one.
@@ -126,7 +126,8 @@ pub struct ExtrudeParams {
     #[schemars(with = "IdOrName")]
     pub sketch: Option<IdOrName>,
     /// Which of the sketch's profiles to extrude. Default: all of them.
-    /// Must be omitted when `face` is given. Not allowed with `thin`.
+    /// Must be omitted when `face` is given. With `thin`, the wall follows their outline (not
+    /// with `curves`).
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "ProfilesParam")]
     pub profiles: Option<ProfilesParam>,
@@ -161,9 +162,13 @@ pub struct ExtrudeParams {
     /// Extrude through everything in the way.
     #[serde(default)]
     pub through_all: Option<bool>,
-    /// `"through_all"`, the same as `through_all: true`.
+    /// `"through_all"`, the same as `through_all: true`, or `"to_next"`, as `to_next: true`.
     #[serde(default)]
     pub extent: Option<ExtentKeyword>,
+    /// To Next: each part of the profile runs on, one way as `direction` says, until it first
+    /// meets a solid body's material, or, where it starts inside it, until it leaves it.
+    #[serde(default)]
+    pub to_next: Option<bool>,
     /// Draft angle of the side walls (positive: outward, so the far end is larger along the
     /// extrusion direction; negative: inward, so the far end is smaller). With `direction:
     /// symmetric` it drafts both halves from the start plane; with `distance2`, the first side.
@@ -266,12 +271,14 @@ pub struct ExtrudeParams {
     /// Names for the new bodies, in order.
     #[serde(default)]
     pub body_names: Option<StringList>,
-    /// A thin wall along sketch curves instead of solid profiles.
+    /// A thin wall along sketch curves, or along the outline of `profiles`, instead of solid
+    /// profiles.
     // `skip_serializing_if` keeps schemars from writing `default: null`, which `bool` refuses.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub thin: Option<bool>,
-    /// With `thin`: the curves the wall follows. Default: every drawn curve of the sketch.
+    /// With `thin`: the curves the wall follows. Default: every drawn curve of the sketch. Not
+    /// with `profiles`.
     #[serde(default)]
     pub curves: Option<StringList>,
     /// With `thin`: the wall's thickness.
@@ -2305,7 +2312,7 @@ fn thread_tip<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Erro
 
 fn thread_tip_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Chamfered ends, on any thread, cosmetic or modelled: on a shaft a chamfered end as in ISO 4753, the last teeth tapering into the cone; in a hole a countersunk entry. none; start (the end the thread starts from, which must be free: not with an `offset`, which starts the thread inside the face); or both (each free end the thread reaches). Default: none.",
+        "description": "Chamfered ends, on any thread, cosmetic or modelled: on a shaft a chamfered end as in ISO 4753, the last teeth tapering into the cone; in a hole a countersunk entry. none; start (the end the thread starts from, which must be free: not with an `offset`, which starts the thread inside the face); or both (each free end the thread reaches). A modelled thread's chamfered end is the same cut as a Chamfer of that rim after the Thread: the cone trims the thread's first teeth. Default: none.",
         "type": ["string", "null"],
         "enum": ["none", "start", "both", null]
     })
@@ -2359,6 +2366,10 @@ fn single_face_selection<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>
 
 fn continuous_flanks<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     thread_bool(d, "continuous_flanks")
+}
+
+fn cone_tip<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    thread_bool(d, "cone_tip")
 }
 
 /// Thread's `starts`, a whole number from 1 to 8, with the handler's message. `null` is left out.
@@ -2552,6 +2563,11 @@ pub struct ThreadParams {
     #[serde(default, deserialize_with = "continuous_flanks", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub continuous_flanks: Option<bool>,
+    /// False keeps the ring older designs cut their chamfered ends with, and so their faces; true
+    /// cuts them as a Chamfer of the threaded rim does. Default: true.
+    #[serde(default, deserialize_with = "cone_tip", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub cone_tip: Option<bool>,
     /// True: an automatic size keeps the rule of designs saved before a hole was sized by its
     /// nominal diameter (a 12 mm hole is M14). Set on those threads, so they stay as they were when
     /// edited. Ignored with a `designation`. Default: false.
@@ -2628,7 +2644,8 @@ pub struct FeatureResult {
     /// nothing in one body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<FeatureNotice>,
-    /// An informational message when a hole's start moved to the first face.
+    /// An informational message: a hole's start moved to the first face, or a cut or intersect
+    /// split a body into pieces (each with its volume; the first keeps the body's name, #29302).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// How long the feature took to evaluate, in milliseconds.

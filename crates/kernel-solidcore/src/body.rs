@@ -1918,6 +1918,15 @@ impl Body {
             }
     }
 
+    /// Whether this body is `source` where the rigid motion `m` puts it, read from the two records
+    /// alone: so it holds for a body moved in several steps or read from a file, and for none whose
+    /// shape was changed. `false` for a mesh body, and a matrix that is not a rigid motion.
+    pub fn is_moved_from(&self, source: &Body, m: &[[f64; 4]; 4]) -> bool {
+        !self.is_mesh()
+            && !source.is_mesh()
+            && crate::placement::Rigid::of_matrix(m).is_some_and(|motion| crate::placement::is_moved(&self.record, &source.record, &motion))
+    }
+
     /// Whether face `index`'s normal in its body is its surface's natural normal (its first
     /// oriented face's `forward`, the side the record walks it by).
     pub(crate) fn face_forward(&self, index: usize) -> bool {
@@ -2318,6 +2327,16 @@ impl Body {
                 (d <= tol).then_some((d, f))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
+    /// Each face's box, in face order ([`solidcore_ops::Body::face_boxes`]): a point further
+    /// than `r` from a face's box is further than `r` from the face by [`crate::point_closest`].
+    /// `None` for a mesh body, or one the kernel can't take or box.
+    pub fn face_boxes(&self) -> Option<Vec<Aabb3>> {
+        let form = self.ops_body()?;
+        let (ops, order) = &*form;
+        let boxes = ops.face_boxes(order).ok()?;
+        Some(boxes.into_iter().map(|[lo, hi]| Aabb3 { min: v3(lo), max: v3(hi) }).collect())
     }
 
     /// The face holding `p` within the body's modelling tolerance. Distances are to the exact
@@ -4025,6 +4044,22 @@ impl Body {
             }
         }
         Ok(best)
+    }
+
+    /// Whether an edge of the body may lie within `reach` of `p`, as [`Body::nearest_edge`]
+    /// measures it: `false` only when `p` is out of `reach` of both of its
+    /// [`Body::edge_point_bounds`] (one of which holds every point its edges are sampled at, so
+    /// every segment between two of them), past the rounding margin of
+    /// [`solidcore_ops::affine::point_may_reach_box`]. `true` where no box is proved (a body
+    /// another kernel holds, an intersection curve solved off its leader, a spline weight that is
+    /// not above zero), and for anything not finite.
+    #[must_use]
+    pub fn edges_may_reach(&self, p: Vec3, reach: f64) -> bool {
+        let Some(boxes) = self.edge_point_bounds() else {
+            return true;
+        };
+        let corner = |v: Vec3| [v.x, v.y, v.z];
+        boxes.iter().any(|b| solidcore_ops::affine::point_may_reach_box(corner(b.min), corner(b.max), corner(p), reach))
     }
 
     /// Where `p` lies against the body, decided exactly on its faces' surfaces and edges' curves

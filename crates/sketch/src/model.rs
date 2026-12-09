@@ -360,6 +360,10 @@ pub struct Curve {
     /// The control spline owning this polygon side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spline_control_polygon_of: Option<String>,
+    /// The linked curve this sketch-owned piece was cut from (#8979). The piece is tied to it
+    /// by constraints and follows it when the link rebuilds; the source is hidden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_from: Option<String>,
 }
 
 impl Curve {
@@ -1174,6 +1178,16 @@ fn is_default_view(v: &SketchView) -> bool {
     *v == SketchView::default()
 }
 
+/// Where a sketch's points, curves and links end, with its id counters ([`Sketch::added_mark`]):
+/// what [`Sketch::drop_added`] takes the sketch back to.
+#[derive(Clone, Debug)]
+pub struct AddedMark {
+    points: usize,
+    curves: usize,
+    links: usize,
+    counters: std::collections::BTreeMap<String, u64>,
+}
+
 impl Default for Sketch {
     fn default() -> Self {
         Sketch::new()
@@ -1217,6 +1231,26 @@ impl Sketch {
     /// what the evaluated sketch does.
     pub fn clear_id_counters(&mut self) {
         self.counters.clear();
+    }
+
+    /// Where the points, curves and links end now, and the id counters: see
+    /// [`Sketch::drop_added`].
+    pub fn added_mark(&self) -> AddedMark {
+        AddedMark { points: self.points.len(), curves: self.curves.len(), links: self.links.len(), counters: self.counters.clone() }
+    }
+
+    /// Drop the points, curves and links added after `mark` and put the id counters back, so a
+    /// link that failed partway ([`Sketch::add_link`] only appends) leaves nothing behind. A
+    /// list no longer than at `mark` is not touched, so a sketch still sharing it isn't copied.
+    pub fn drop_added(&mut self, mark: AddedMark) {
+        if self.points.len() > mark.points {
+            self.points.truncate(mark.points);
+        }
+        if self.curves.len() > mark.curves {
+            self.curves.truncate(mark.curves);
+        }
+        self.links.truncate(mark.links);
+        self.counters = mark.counters;
     }
 
     /// A new unused id with the given prefix (`l` → `l3`).
@@ -1415,6 +1449,7 @@ impl Sketch {
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            cut_from: None,
         });
         Ok(self.curves.len() - 1)
     }
@@ -1455,6 +1490,7 @@ impl Sketch {
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            cut_from: None,
         });
         Ok(self.curves.len() - 1)
     }
@@ -1492,6 +1528,7 @@ impl Sketch {
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            cut_from: None,
         });
         Ok(self.curves.len() - 1)
     }
@@ -1660,6 +1697,8 @@ impl Sketch {
                     return Err(SketchError::Invalid("curvature continuity needs two curves sharing an end point".into()));
                 }
             }
+            // A line perpendicular to a circle or arc is normal to it: through its centre (#29416).
+            Perpendicular { a, b } if is_line(a) && is_round(b) || is_round(a) && is_line(b) => {}
             Parallel { a, b } | Perpendicular { a, b } | Collinear { a, b } | Angle { a, b, .. } => {
                 need_line(a)?;
                 need_line(b)?;
@@ -2688,6 +2727,7 @@ impl Sketch {
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            cut_from: None,
         });
         Ok(self.curves.len() - 1)
     }
@@ -3053,6 +3093,8 @@ impl Sketch {
         self.keep_ties_through(&orphans);
         self.remove_points(&orphans);
         self.prune_links();
+        // A source deleted by id leaves its pieces plain curves of the sketch (#8979).
+        self.release_cut_pieces();
         self.prune_patterns();
         let axes = self.prune_groups();
         self.remove_group_axes(axes);

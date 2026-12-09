@@ -8508,3 +8508,173 @@ fn rectangular_pattern_zero_direction_gives_clear_error() {
         .to_string();
     assert!(err2.contains("second pattern direction must be non-zero and finite"), "{err2}");
 }
+
+/// #28849: `separate_placements` reads the design's frames and placements once, and again after
+/// each separation, instead of for every body; the answers stay the previous code's.
+mod combine_placement_reads {
+    use serde_json::json;
+
+    use super::super::{COMBINE_DESIGN_READS, Result, Vec3, bad, combine_frames, combine_placements, separate_placements};
+    use super::*;
+
+    /// The previous `separate_placements`, reading the design for every body (reference).
+    fn reference(
+        s: &mut Session,
+        cmd: &str,
+        target: &str,
+        tools: Vec<String>,
+        keep_tools: bool,
+        join: bool,
+    ) -> Result<(String, Vec<String>, Vec<(String, String, Vec3)>)> {
+        let wanted: Vec<(String, bool)> = std::iter::once((target.to_string(), true)).chain(tools.iter().map(|t| (t.clone(), false))).collect();
+        let frames = combine_frames(s);
+        let keys: Vec<_> =
+            wanted.iter().map(|(n, t)| (n.clone(), *t, frames.iter().find(|f| f.0 == *n).map(|f| (f.2, f.3.clone(), f.1.clone())))).collect();
+        let (mut done, mut names, mut target_component) = (Vec::new(), Vec::new(), None);
+        for (name, is_target, key) in keys {
+            let Some((comp, path, source)) = key else {
+                names.push(name);
+                continue;
+            };
+            let shared = combine_placements(s).iter().filter(|(c, ..)| *c == comp).count() > 1;
+            let own = if is_target { s.active_component == comp } else { keep_tools || Some(comp) == target_component };
+            let kept_tool = !is_target && !join && combine_frames(s).iter().any(|f| f.0 == name && f.0 != f.1);
+            if !shared || own || kept_tool {
+                if is_target {
+                    target_component = Some(comp);
+                }
+                let current = combine_frames(s).into_iter().find(|f| f.2 == comp && f.3 == path && f.1 == source);
+                names.push(current.map(|f| if is_target { f.1 } else { f.0 }).unwrap_or(name));
+                continue;
+            }
+            let Some(world) = combine_frames(s).iter().find(|f| f.2 == comp && f.3 == path && f.1 == source).map(|f| f.4) else {
+                names.push(name);
+                continue;
+            };
+            let [occurrence] = path.as_slice() else {
+                return Err(bad(
+                    cmd,
+                    format!("`{name}` is placed inside an assembly that is placed more than once: make that placement independent first"),
+                ));
+            };
+            let occurrence = *occurrence;
+            if s.doc.assembly.joints.iter().any(|j| j.a.occurrences().chain(j.b.occurrences()).any(|o| o == occurrence)) {
+                return Err(bad(
+                    cmd,
+                    format!("`{name}` is a placement with a joint: remove its joints first, as making it independent would delete them"),
+                ));
+            }
+            let index = combine_frames(s).iter().filter(|f| f.2 == comp && f.3 == path).position(|f| f.1 == source);
+            let made = s.execute("component.paste_new", &json!({"component": comp, "occurrence": occurrence}))?;
+            let copy_comp = made["component"].as_u64().ok_or_else(|| bad(cmd, format!("`{name}` could not be copied")))?;
+            let first = made["occurrence"].as_u64().map(|o| vec![o]);
+            s.doc_mut().remove_occurrences(&std::collections::BTreeSet::from([occurrence]));
+            s.refresh();
+            let frames = combine_frames(s);
+            let found = frames.iter().filter(|f| f.2 == copy_comp && first.as_ref().is_none_or(|p| f.3.last() == p.last())).nth(index.unwrap_or(0));
+            let copy = found.map(|f| f.0.clone()).ok_or_else(|| bad(cmd, format!("`{name}` could not be found in its copy")))?;
+            if is_target {
+                target_component = Some(copy_comp);
+            }
+            done.push((name.clone(), copy.clone(), Vec3::new(world[3][0], world[3][1], world[3][2])));
+            names.push(copy);
+        }
+        let mut it = names.into_iter();
+        let target = it.next().unwrap_or_else(|| target.to_string());
+        let tools: Vec<String> = it.collect();
+        for (from, to, anchor) in &done {
+            let text = format!(
+                "`{from}` was one of several placements of a part. Combining it made it independent: a copy at its placement, `{to}`, unlinked from the part. The other placements keep their link and places."
+            );
+            let id = s.doc_mut().allocate_id()?;
+            s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false, component: 0, plane: None });
+        }
+        Ok((target, tools, done))
+    }
+
+    /// A part of two bodies placed three times (the third held by a joint), a part inside an
+    /// assembly placed twice, and `roots` root bodies.
+    fn design(roots: usize) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Cube"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [3, 3, 10], "body_name": "Cap"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"component": "Cube", "translate": [30, 0, 0]}));
+        let third = run(&mut s, "occurrence.copy", json!({"component": "Cube", "translate": [60, 0, 0]}))["occurrence"].as_u64().unwrap();
+        let asm = run(&mut s, "component.create", json!({"name": "Asm"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "component.create", json!({"name": "Leaf"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 40, 0], "body_name": "Leaf"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"component": "Asm", "translate": [20, 0, 0]}));
+        let at = |o: u64| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, 1]});
+        run(&mut s, "joint.create", json!({"type": "rigid", "a": at(third), "b": at(asm), "flip": true}));
+        for k in 0..roots {
+            run(&mut s, "solid.box", json!({"length": 8, "width": 8, "height": 8, "corner": [10 * k, -5, 5], "body_name": format!("R{k}")}));
+        }
+        s
+    }
+
+    type Outcome = (std::result::Result<(String, Vec<String>, Vec<(String, String, Vec3)>), String>, Vec<String>, Vec<u64>, usize);
+
+    /// One call by `separate_placements` or the reference, its answer, the notes, the
+    /// placements left and the design reads it made.
+    fn call(roots: usize, old: bool, target: &str, tools: &[String], keep_tools: bool, join: bool) -> Outcome {
+        let mut s = design(roots);
+        let before = COMBINE_DESIGN_READS.with(std::cell::Cell::get);
+        let f = if old { reference } else { separate_placements };
+        let r = f(&mut s, "solid.combine", target, tools.to_vec(), keep_tools, join).map_err(|e| e.to_string());
+        let reads = COMBINE_DESIGN_READS.with(std::cell::Cell::get) - before;
+        (r, s.doc.notes.iter().map(|n| n.text.clone()).collect(), s.doc.occurrences.iter().map(|o| o.id).collect(), reads)
+    }
+
+    #[test]
+    fn separations_refusals_and_unknown_names_answer_as_before() {
+        let names: Vec<String> = combine_frames(&design(3)).into_iter().map(|f| f.0).collect();
+        let placed =
+            |stem: &str, k: usize| names.iter().filter(|n| n.starts_with(stem)).nth(k).cloned().unwrap_or_else(|| panic!("{stem} {k}: {names:?}"));
+        let (cube2, cube3, leaf2) = (placed("Cube (", 0), placed("Cube (", 1), placed("Leaf", 1));
+        let s = |n: &str| n.to_string();
+        // Two separations, the joint's and the assembly's refusals, a separated target with an
+        // unknown tool, a cut's kept tool, and tools kept by `keep_tools`.
+        let mut cases = vec![
+            (s("R0"), vec![cube2.clone(), s("Cube")], false, true),
+            (s("R0"), vec![s("R1"), cube3], false, true),
+            (s("R0"), vec![leaf2], false, true),
+            (cube2.clone(), vec![s("R1"), s("Nope")], false, false),
+            (s("R0"), vec![cube2.clone(), s("R2")], false, false),
+            (s("R0"), vec![cube2, s("Cap")], true, true),
+        ];
+        let mut seed = 28_849u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % n
+        };
+        let pool: Vec<String> = names.iter().cloned().chain([s("Nope")]).collect();
+        for _ in 0..30 {
+            let target = pool[next(pool.len())].clone();
+            let tools: Vec<String> = (0..1 + next(4)).map(|_| pool[next(pool.len())].clone()).collect();
+            cases.push((target, tools, next(3) == 0, next(2) == 0));
+        }
+        let (mut separated, mut refused) = (0, 0);
+        for (case, (target, tools, keep_tools, join)) in cases.iter().enumerate() {
+            let (old, new) = (call(3, true, target, tools, *keep_tools, *join), call(3, false, target, tools, *keep_tools, *join));
+            assert_eq!((&old.0, &old.1, &old.2), (&new.0, &new.1, &new.2), "case {case}: {target} {tools:?} keep {keep_tools} join {join}");
+            separated += usize::from(old.0.as_ref().is_ok_and(|r| !r.2.is_empty()));
+            refused += usize::from(old.0.is_err());
+        }
+        assert!(separated >= 2 && refused >= 2, "{separated} {refused}");
+    }
+
+    #[test]
+    fn many_root_tools_read_the_design_once() {
+        let tools: Vec<String> = (1..40).map(|k| format!("R{k}")).collect();
+        for join in [true, false] {
+            let (old, new) = (call(40, true, "R0", &tools, false, join), call(40, false, "R0", &tools, false, join));
+            assert_eq!((&old.0, &old.1, &old.2), (&new.0, &new.1, &new.2));
+            assert_eq!(new.0.as_ref().unwrap().1, tools);
+            eprintln!("join {join}: design reads {} before, {} now", old.3, new.3);
+            assert!(new.3 == 2 && old.3 >= 80, "{} {}", old.3, new.3);
+        }
+    }
+}

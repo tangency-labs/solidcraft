@@ -26,8 +26,8 @@ crates/feature-mesh-fit/src/scan_frame.rs:best_fit_plane named like solidcore-op
 crates/feature-mesh-fit/src/scan_frame.rs:fit_plane named like solidcore-ops/src/measure.rs:best_fit_plane
 crates/feature-mesh-fit/src/untessellator/fit.rs:fit_plane named like solidcore-ops/src/measure.rs:best_fit_plane
 crates/feature-mesh-fit/src/untessellator/paint.rs:perpendicular_basis named like cad-geom/src/vector.rs:unit_ortho_vectors
-crates/geom/src/bspline.rs:find_span named like cad-nurbs/src/knot_span.rs:find_span
-crates/geom/src/bspline.rs:insert_knot named like cad-nurbs/src/knot_cut.rs:insert_knot
+crates/geom/src/bspline.rs:find_span named like solidcore-nurbs/src/knot_span.rs:find_span
+crates/geom/src/bspline.rs:insert_knot named like solidcore-nurbs/src/knot_cut.rs:insert_knot
 crates/geom/src/compare.rs:closest_on_triangle named like cad-geom/src/simplify/nearest.rs:closest_on_triangle
 crates/io/src/blend/mesh.rs:axis_angle named like cad-geom/src/affine.rs:rotation
 crates/io/src/gltf_in.rs:det3 named like cad-geom/src/vector.rs:triple_product

@@ -3101,7 +3101,7 @@ fn rename_design(s: &mut Session, from: &str, to: &str) {
         }
     }
     // Annotate mode's entry finds its place the same way.
-    if let Some(entry) = s.annotating.as_mut() {
+    if let Some(entry) = s.mode.as_mut() {
         follow(&mut entry.doc);
         if let Some(top) = entry.undo_top.as_mut() {
             follow(top);
@@ -3391,6 +3391,13 @@ fn write_bytes(
     // A design still rebuilt beside the window (it opened as another build's saved model) is
     // saved as this build computes it: its rebuild ends first.
     let mut notes: Vec<String> = s.settle_recheck(true);
+    // Finalize pending document normalizations (body-name pinning and dropped sketch link names)
+    // before serializing bytes and calling `mark_saved`, so the written file matches the final
+    // document and post-command execution cannot dirty the session after a successful save.
+    if !s.model.is_stale() {
+        s.pin_body_names();
+        s.pin_dropped_link_names();
+    }
     // A rebuild still pending (a live link edit holds it): the model shown is another build's,
     // which a save never keeps as this build's. The design is saved without it, and opening it
     // evaluates the design.
@@ -4008,15 +4015,26 @@ impl Session {
     }
 
     fn adopt_save_state(&mut self, done: &Session, adopt_name: bool) {
+        let base_unmodified = done.scratch_doc.as_ref().is_some_and(|base| std::sync::Arc::ptr_eq(base, &self.doc));
         if adopt_name && done.doc.name != self.doc.name {
             let (from, to) = (self.doc.name.clone(), done.doc.name.clone());
             rename_design(self, &from, &to);
+        }
+        // The save's copy may differ only by what the save normalized (pinned body and link
+        // names): take that up so the design is not left unsaved (#29330). A rebuild still pending
+        // here (another build's saved model) is settled by this session itself (`settle_recheck`),
+        // which realigns imports in the undo history and commits the design token; the copy
+        // settled its own, so its document is not taken up then.
+        if adopt_name && base_unmodified && self.recheck.is_none() && *self.doc != *done.doc {
+            self.doc = done.doc.clone();
+            self.refresh();
         }
         self.path.clone_from(&done.path);
         self.disk = done.disk;
         self.read_only = done.read_only;
         self.provenance_chain.clone_from(&done.provenance_chain);
         self.provenance.clone_from(&done.provenance);
+        self.forget_dirty_answer();
         self.saved = done.saved.clone();
         self.saved_visibility = done.saved_visibility.clone();
         self.linked_bodies = done.linked_bodies;
@@ -6680,6 +6698,58 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!((objects[1].1[1] - objects[1].1[0] - 16.).abs() < 1e-6, "{objects:?}");
     }
 
+    /// #28199: the component's bodies sent to a slicer are one object with ONE mesh that holds
+    /// both bodies as shells of their own, not an object with components: SuperSlicer 2.7.62
+    /// splits an object with components into its parts and drops each onto the bed, so Bar came
+    /// down into Base. The mesh has as many vertices as the two bodies sent alone (none merged),
+    /// and Bar still floats 4 mm above Base. `file.export` with `objects: "component"` still
+    /// writes components.
+    #[test]
+    fn a_component_sent_to_a_slicer_is_one_mesh_with_a_shell_per_body() {
+        let model = |bytes: &[u8]| {
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+            let mut x = String::new();
+            std::io::Read::read_to_string(&mut zip.by_name("3D/3dmodel.model").unwrap(), &mut x).unwrap();
+            x
+        };
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name": "Bracket"})).unwrap();
+        s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 10, "body_name": "Base"})).unwrap();
+        // Bar floats 4 mm above Base and touches nothing.
+        s.execute("solid.box", &json!({"length": 20, "width": 4, "height": 2, "corner": [0, 0, 14], "operation": "new", "body_name": "Bar"}))
+            .unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        let [(_, members)] = component_parts(&s).try_into().expect("one component with parts");
+        let sent = easyprint::export_bodies(&s, "file.send_to_slicer", &members, Format::ThreeMf).unwrap();
+        let x = model(&sent.bytes);
+        assert!(!x.contains("<components>"), "{x}");
+        assert_eq!(x.matches("<object ").count(), 1, "{x}");
+        // each body's own vertices, as when it is sent alone: none merged with the other body's
+        let alone: usize = members
+            .iter()
+            .map(|b| {
+                model(&easyprint::export_bodies(&s, "file.send_to_slicer", std::slice::from_ref(b), Format::ThreeMf).unwrap().bytes)
+                    .matches("<vertex ")
+                    .count()
+            })
+            .sum();
+        assert_eq!(x.matches("<vertex ").count(), alone, "{x}");
+        let mut levels: Vec<f64> = x.split("z=\"").skip(1).filter_map(|r| r.split('"').next().and_then(|z| z.parse().ok())).collect();
+        levels.sort_by(f64::total_cmp);
+        levels.dedup();
+        // Base spans 0 to 10 and Bar 14 to 16, with nothing between: Bar still floats above Base
+        assert_eq!((levels.first(), levels.last()), (Some(&0.0), Some(&16.0)), "{levels:?}");
+        assert!(levels.contains(&10.0) && levels.contains(&14.0), "{levels:?}");
+        assert!(!levels.iter().any(|z| *z > 10.0 && *z < 14.0), "{levels:?}");
+
+        // The export's object with parts is unchanged.
+        let path = std::env::temp_dir().join(format!("sc-28199-{}.3mf", std::process::id()));
+        s.execute("file.export", &json!({"path": path.to_string_lossy(), "objects": "component"})).unwrap();
+        let exported = model(&std::fs::read(&path).unwrap());
+        let _ = std::fs::remove_file(&path);
+        assert!(exported.contains("<components>"), "{exported}");
+    }
+
     /// The JSON chunk of a GLB file, after checking its header and chunk lengths.
     fn glb_json(bytes: &[u8]) -> Value {
         let u32_at = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
@@ -7946,6 +8016,17 @@ Shape { geometry Box { size 2 2 2 } }",
         let reread = solidcraft_io::read_design_file_once(&again.to_string_lossy(), None::<fn(solidcraft_io::DesignPreview)>, false).unwrap();
         assert!(reread.model.is_some(), "this build's model, saved as this build's");
 
+        // The window takes the save up without the copy's document: it settles its own rebuild,
+        // which realigns its history and commits the design token (#29330 review).
+        saving.adopt_save(&copy);
+        assert!(saving.rechecking(), "the window's own rebuild is still pending");
+        assert!(!std::sync::Arc::ptr_eq(&saving.doc, &copy.doc), "the copy's document is not taken up");
+        assert_eq!(saving.doc.features.len(), 2, "only the save's name is taken up before the window settles");
+        assert_eq!(saving.doc.name, copy.doc.name);
+        let _ = saving.settle_recheck(true);
+        assert!(!saving.rechecking());
+        assert_eq!(saving.doc.features.len(), 4, "the window settles the rebuild itself");
+
         // A feature that failed in that build: taken as it is, and tried again by the rebuild.
         let mut failed = s.model.saved(&s.doc).unwrap();
         // As a failing feature is saved: its error, and the state it left (the one before it).
@@ -9089,6 +9170,32 @@ Shape { geometry Box { size 2 2 2 } }",
         std::fs::remove_file(path).unwrap();
     }
 
+    /// A sheet with a perforation field keeps its saved model. The field's `from_right` is left
+    /// out of the file while the grid runs from the left, as it does in every field a mirror did
+    /// not make, and the reader then took the field for an incomplete one: the whole saved model
+    /// was refused, and the design was evaluated again every time it opened.
+    #[test]
+    fn a_perforated_sheet_keeps_its_saved_model() {
+        let mut s = Session::new(Document::new("Perforated"));
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap();
+        run(&mut s, "sheet.manage_rules", json!({"name":"AL2","thickness":"2 mm","k_factor":0.5,"bend_radius":"1 mm","gap":"0.5 mm","active":true}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[100,60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch":"Base"}));
+        run(&mut s, "sheet.perforate", json!({"diameter":"1","pitch":"1.5","margin":"1"}));
+        let sheets = s.model.state().surface_sheets.clone();
+        assert_eq!(sheets.iter().map(|sheet| sheet.perforations.len()).sum::<usize>(), 1, "one perforation field");
+        let path = std::env::temp_dir().join(format!("solidcraft-perforated-cache-{}.solidcraft", std::process::id()));
+        std::fs::write(&path, s.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap()).unwrap();
+        let mut reopened = Session::default();
+        reopened.execute("doc.open", &json!({"path":path})).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(reopened.model.results.len(), s.model.results.len());
+        assert!(reopened.model.results.iter().zip(&s.model.results).all(|(a, b)| a.ms == b.ms), "taken from the file, not evaluated");
+        assert_eq!(serde_json::to_value(&reopened.model.state().surface_sheets).unwrap(), serde_json::to_value(&sheets).unwrap());
+    }
+
     /// A design's saved model keeps each set of sketch keys once, not again with every state:
     /// every state wrote the key of each sketch before it, so a design of many sketches and many
     /// features after them (5,484 features) passed the cache's size limit and kept only some of
@@ -10093,6 +10200,71 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(warm_data, cold_data, "warm bounds and mass properties must be bit-identical to cold");
         let speedup = cold_ms / warm_ms.max(0.001);
         println!("STEP cache bench (plate_100_holes, {faces} faces): cold_ms={cold_ms:.2}, warm_ms={warm_ms:.2}, speedup={speedup:.2}x");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Saving after a state with unpinned body names finalizes pinning before serializing bytes
+    /// and calling `mark_saved`, leaving the session clean and `document.close` unblocked (#29330).
+    #[test]
+    fn file_save_pins_before_writing_and_leaves_document_clean() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-file-save-pins-clean-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("saved.sc").to_string_lossy().to_string();
+
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        {
+            let doc = s.doc_mut();
+            doc.features[0].body_names.clear();
+            doc.reserved_body_names.clear();
+        }
+        assert!(s.doc.features[0].body_names.is_empty());
+
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+        assert!(!s.is_dirty(), "session must be clean right after file.save_as");
+        assert!(!s.doc.features[0].body_names.is_empty(), "body_names must be pinned during save");
+
+        let first_disk = solidcraft_io::read_design(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(first_disk.features[0].body_names, s.doc.features[0].body_names);
+
+        s.execute("file.save", &json!({})).unwrap();
+        assert!(!s.is_dirty(), "session must stay clean after second save");
+        let second_disk = solidcraft_io::read_design(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(second_disk, first_disk, "second save must write the same document");
+
+        s.execute("document.close", &json!({})).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Adopting a background save keeps the live session clean when no concurrent edit occurred
+    /// (adopting save-time normalizations), while still keeping concurrent edits dirty (#29330).
+    #[test]
+    fn adopt_save_keeps_session_clean_after_save_time_pinning_and_preserves_concurrent_edits() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-adopt-save-pins-clean-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("adopted.sc").to_string_lossy().to_string();
+
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        {
+            let doc = s.doc_mut();
+            doc.features[0].body_names.clear();
+            doc.reserved_body_names.clear();
+        }
+
+        let mut copy = s.scratch();
+        copy.execute("file.save_as", &json!({"path": path})).unwrap();
+        s.adopt_save(&copy);
+        assert!(!s.is_dirty(), "adopt_save must leave session clean after save-time normalization");
+        assert_eq!(s.doc.features[0].body_names, copy.doc.features[0].body_names);
+
+        let mut copy2 = s.scratch();
+        copy2.path.clone_from(&s.path);
+        copy2.execute("file.save", &json!({})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0]})).unwrap();
+        s.adopt_save(&copy2);
+        assert!(s.is_dirty(), "concurrent edit made while saving must stay dirty (#6003)");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
