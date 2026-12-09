@@ -247,9 +247,7 @@ fn a_line_click_near_a_tangent_point_takes_the_tangent_point() {
 /// Circle r 10 at (20, 10) and a small circle r 2 at (-40, 25), copied with Cmd+C. Returns the
 /// harness, the tangent point on the big circle seen from (-20, -10), and a point on its rim 0.53
 /// mm along from it (#29526).
-fn copied_circle_near_a_tangent_point(
-    align_points: bool,
-) -> (Harness, solidcraft_kernel::api::record::Vec2, solidcraft_kernel::api::record::Vec2) {
+fn copied_circle_near_a_tangent_point(align_points: bool) -> (Harness, solidcraft_kernel::api::record::Vec2, solidcraft_kernel::api::record::Vec2) {
     use solidcraft_kernel::api::record::Vec2;
     let (o, r, end) = (Vec2::new(20.0, 10.0), 10.0, Vec2::new(-20.0, -10.0));
     let to_end = end - o;
@@ -284,8 +282,11 @@ fn line_chain_waiting_at_minus_20_minus_10(h: &mut Harness) {
     }
 }
 
-/// End the running tool with the pointer off the view (on the ribbon), so no hover reaches the snap.
+/// End the running tool with the pointer off the view (on the ribbon), so no hover reaches the snap
+/// after the one on its way there, which the chain's last point still took.
 fn end_the_tool_off_the_view(h: &mut Harness) {
+    h.step(&json!({"move": {"sketch": [0, 20]}})).unwrap();
+    h.frames(2);
     let rect = h.app.viewport.rect.unwrap();
     h.call("ui.move", json!({"x": rect.center().x, "y": rect.top() - 30.0}));
     h.frames(2);
