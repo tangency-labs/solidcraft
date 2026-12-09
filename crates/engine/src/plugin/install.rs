@@ -15,6 +15,31 @@ pub const MAX_ZIP_BYTES: usize = 80 << 20;
 pub const LIMITS: safe_zip::Limits =
     safe_zip::Limits { max_entries: 256, max_entry_bytes: craft_plugin::MAX_IMPORTER_COMPONENT_BYTES as u64, max_total_bytes: MAX_ZIP_BYTES as u64 };
 
+/// The `.zip` at `path`, at most [`MAX_ZIP_BYTES`]. The error is the sentence to show: for a
+/// larger file it first says whether the file is a plugin package at all, from the `.zip`'s list
+/// of entries alone, since a large app or data `.zip` picked by mistake is the likelier case
+/// (#29468); only a package with a `plugin.json` is told it is too large.
+pub fn read_zip(path: &str) -> Result<Vec<u8>, String> {
+    match solidcraft_io::vfs::len(path) {
+        Ok(len) if len > MAX_ZIP_BYTES as u64 => Err(oversized(path, len)),
+        _ => solidcraft_io::vfs::read(path, MAX_ZIP_BYTES).map_err(|e| format!("could not read {path}: {e}")),
+    }
+}
+
+/// Why the `len`-byte file at `path`, over [`MAX_ZIP_BYTES`], is not read: see [`read_zip`].
+pub fn oversized(path: &str, len: u64) -> String {
+    let manifest = |name: &String| name == "plugin.json" || name.ends_with("/plugin.json");
+    match solidcraft_io::vfs::with_reader(path, safe_zip::entry_names) {
+        Ok(Err(safe_zip::Error::NotAZip(_))) => format!("{path} is not a SolidCraft plugin package: it is not a .zip file"),
+        Ok(Ok(names)) if !names.iter().any(manifest) => format!("{path} is not a SolidCraft plugin package: the .zip has no plugin.json"),
+        _ => format!(
+            "{path} is too large for a plugin package: {} MiB, where a package may be at most {} MiB",
+            len.div_ceil(1 << 20),
+            MAX_ZIP_BYTES >> 20
+        ),
+    }
+}
+
 /// Whether this build installs plugins from an address (`plugin.install` with `url`): false in the
 /// Mac App Store build (the `mas` feature, issue #26091), where App Review guideline 2.5.2 bars
 /// downloading code that adds features. A `.zip` the user picks installs in every build.
