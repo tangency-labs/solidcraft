@@ -736,6 +736,32 @@ fn a_fillet_all_around_a_web_takes_its_other_side_once() {
 }
 
 #[test]
+fn a_fillet_from_one_face_of_a_web_under_a_plate_is_on_the_side_asked() {
+    // a plate lying on a web: the joint is at the plate's underside
+    let (web, plate) = (block([-4.0, -20.0, 0.0], [4.0, 20.0, 32.0]), block([-30.0, -20.0, 32.0], [30.0, 20.0, 40.0]));
+    let parts = [("web", &web), ("plate", &plate)];
+    let one = |name: &str, body: &Body, normal: [f64; 3], p: [f64; 3], other: bool| {
+        let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![face(name, face_at(body, normal, p), p)])], |s| {
+            if other {
+                s.side = "other".into();
+            }
+        });
+        build_weld(&s, &parts)
+    };
+    // the web's +x face: the arrow side is the corner on that face's side, the other side the far one
+    let near = one("web", &web, [1.0, 0.0, 0.0], [4.0, 0.0, 20.0], false).unwrap();
+    assert_eq!(near.bodies.len(), 1);
+    let b = near.bodies[0].exact_bounds().unwrap();
+    assert!(b.min.x > 4.0 - 1e-6 && b.max.z < 32.0 + 1e-6, "{b:?}");
+    let far = one("web", &web, [1.0, 0.0, 0.0], [4.0, 0.0, 20.0], true).unwrap();
+    assert_eq!(far.bodies.len(), 1);
+    let b = far.bodies[0].exact_bounds().unwrap();
+    assert!(b.max.x < -4.0 + 1e-6 && b.max.z < 32.0 + 1e-6, "{b:?}");
+    // the plate's top face is not at the joint: no corner is guessed from where it was clicked
+    assert!(one("plate", &plate, UP, [15.0, 0.0, 40.0], false).is_err());
+}
+
+#[test]
 fn a_fillet_at_a_sheet_s_end_on_a_curved_sheet_is_made_with_the_sheet_s_thickness() {
     // two sheets of 2 bent round the x axis, the upper on the lower; the upper stops at the
     // plane y = 10, where its end face stands on the lower sheet along a straight line
@@ -884,6 +910,20 @@ fn surfacing_builds_from_its_record_beside_another_part() {
     };
     // the layer's rounded edges are fitted: the same surface turned to 1e-5 mm, not to the last digits
     same_moved_within(&build(false), &build(true), "surfacing", 1e-6, 1e-4);
+}
+
+#[test]
+fn surfacing_lays_on_the_face_picked_near_its_end() {
+    // a click far from the middle of a big flat face: the layer is on that face, not on the end
+    let plate = block([-100.0, -60.0, -20.0], [100.0, 60.0, 0.0]);
+    let p = [-80.0, 0.0, 0.0];
+    let s = saved("surfacing", &[("t", 2.0)], vec![("area", vec![face("plate", face_at(&plate, UP, p), p)])], |_| ());
+    let layers = built(&s, &[("plate", &plate)]);
+    assert!(!layers.is_empty());
+    for layer in &layers {
+        let b = layer.exact_bounds().unwrap();
+        assert!(b.min.z > -1e-6 && b.max.z > 1.9 && b.min.x > -100.0 - 1e-6, "{b:?}");
+    }
 }
 
 #[test]
@@ -1174,6 +1214,29 @@ fn plate_as_read(name: &str, body: &Body, other: &Body) -> String {
         }
     }
     out
+}
+
+/// A web bevelled at its foot, standing on a plate, the bevel and the plate's top picked: the bead
+/// fills the bevel only, never a wedge over the plate's top out to its far edge.
+#[test]
+fn a_bevelled_web_on_a_plate_takes_a_groove_bead_in_its_bevel_only() {
+    let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], a[1], 0.0], end: [b[0], b[1], 0.0] };
+    let corners = [[-5.0, 8.0], [3.0, 0.0], [5.0, 0.0], [5.0, 40.0], [-5.0, 40.0]];
+    let outline: Vec<Curve> = (0..corners.len()).map(|i| l(corners[i], corners[(i + 1) % corners.len()])).collect();
+    let web = profiles::extrude_curves(&outline, [0.0, 0.0, 1.0], 60.0, true).unwrap();
+    let plate = block([-40.0, -10.0, 0.0], [40.0, 0.0, 60.0]);
+    let parts = [("web", &web), ("plate", &plate)];
+    let (b, t) = ([-1.0, 4.0, 30.0], [-20.0, 0.0, 30.0]);
+    let slope = [-std::f64::consts::FRAC_1_SQRT_2, -std::f64::consts::FRAC_1_SQRT_2, 0.0];
+    let groove = vec![face("web", face_at(&web, slope, b), b), face("plate", face_at(&plate, [0.0, 1.0, 0.0], t), t)];
+    let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| s.face = "flat".into());
+    let weld = build_weld(&s, &parts).unwrap();
+    assert_eq!(weld.bodies.len(), 1);
+    let bead = weld.bodies[0].exact_bounds().unwrap();
+    // the bevel's section is 8 by 8 over 60 (1920); the wedge to the plate's edge was ~10,000
+    let volume = weld.bodies[0].volume_at(1e-9).unwrap_or(0.0);
+    assert!(volume > 1500.0 && volume < 3000.0, "volume {volume}, {bead:?}");
+    assert!(bead.min.x > -8.0 && bead.max.x < 3.0 + 1e-6 && bead.min.y > -1e-6, "{bead:?}");
 }
 
 /// Every groove shape the panel offers ([`crate::weld::GROOVES`]), each between two 10 mm plates

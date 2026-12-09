@@ -316,6 +316,22 @@ fn a_stack_that_widens_along_the_path_takes_each_width_with_a_notice() {
     close(volume(&e.body), segment(6.0, 1.5) * 15.0 + segment(6.5, 1.5) * 15.0, 1e-9, "each piece its own width");
 }
 
+#[test]
+fn a_width_asked_for_holds_where_the_stack_is_narrow_at_the_start() {
+    // a mitre's walls: the stack 2 wide at the path's start and 7 from y 10, one piece; w 6 is
+    // the cap's width, not the narrow start's 2
+    let a = box_solid(Vec3::new(0.0, 0.0, -15.0), Vec3::new(1.0, 30.0, 0.0)).unwrap();
+    let near = box_solid(Vec3::new(1.0, 0.0, -15.0), Vec3::new(2.0, 10.0, 0.0)).unwrap();
+    let wide = box_solid(Vec3::new(1.0, 10.0, -15.0), Vec3::new(7.0, 30.0, 0.0)).unwrap();
+    let b = solidcraft_kernel::union_all(&[&near, &wide]).unwrap();
+    let plates = [EdgePlate { body: &a, end: end(&a, 0.5, 15.0) }, EdgePlate { body: &b, end: end(&b, 1.5, 5.0) }];
+    let mut s = WeldSettings::default();
+    s.size.insert("w".into(), 6.0);
+    let e = edge_weld_on(&plates, [1.0, 0.0, 0.0], &[SeamPiece::Line { to: [1.0, 30.0, 0.0] }], Some(EdgeFace::Flush), &s, Level::C).unwrap();
+    let bb = e.body.exact_bounds().unwrap();
+    close(bb.max.x - bb.min.x, 6.0, 1e-6, "the cap's width");
+}
+
 /// Plate 2 as `near` for y below 10 and `beyond` above, on a path that turns into its second piece at 15.
 fn on_two_changing(near: Body, beyond: Body) -> Result<Edge> {
     let a = plate(0.0, 3.0, 0.0);

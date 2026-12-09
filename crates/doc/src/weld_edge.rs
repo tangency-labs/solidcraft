@@ -805,6 +805,8 @@ pub fn edge_weld_on_as(
     level: Level,
 ) -> Result<Edge> {
     let EdgeAsked { face, ends, width, .. } = *asked;
+    // the width typed in the weld's sizes (w) when none is asked here
+    let width = width.or_else(|| settings.size.get("w").copied().filter(|w| *w > 0.0));
     if width.is_some_and(|w| !(w.is_finite() && w > 0.0)) {
         return bad("an edge weld width that is not a size");
     }
@@ -931,7 +933,21 @@ pub fn edge_weld_on_as(
         }
     }
     // the cap's toes at each station: the whole stack, or the width asked
-    let caps: Vec<[f64; 2]> = if width.is_some() { narrowed.iter().map(|&(c, _)| c).collect() } else { reads_across.clone() };
+    let mut caps: Vec<[f64; 2]> = if width.is_some() { narrowed.iter().map(|&(c, _)| c).collect() } else { reads_across.clone() };
+    // the stack can taper to nothing at one end of a piece (a mitre's corner): the width asked is
+    // held where the stack is wider than it, at both ends of that piece
+    if let Some(w) = width {
+        let wide = |k: usize| reads_across.get(k).is_some_and(|r| r[1] - r[0] > w + tol);
+        for (piece, ends) in caps.chunks_mut(2).enumerate() {
+            if let [a, b] = ends {
+                match (wide(2 * piece), wide(2 * piece + 1)) {
+                    (true, false) => *b = *a,
+                    (false, true) => *a = *b,
+                    _ => {}
+                }
+            }
+        }
+    }
     let first = caps[0];
     let face = face.unwrap_or(EdgeFace::Convex { height: proposed_height(first[1] - first[0]) });
     let fills = match face {
