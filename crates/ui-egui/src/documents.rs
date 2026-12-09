@@ -2574,28 +2574,9 @@ pub(crate) fn tab_for_path(app: &SolveApp, path: &str) -> Option<u64> {
     app.docs.slots.iter().flatten().find(|s| s.session.path.as_deref().is_some_and(|p| same_path(p, path))).map(|s| s.tab)
 }
 
-pub(crate) fn same_path(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        // canonicalize resolves symlinks and Windows long names/case using the filesystem.
-        // Never lowercase: Windows can also host case-sensitive directories. A path on a network
-        // location not allowed (other than the host the other path is on) or a device is never
-        // resolved: on Windows that connects to the host before any "network location" question.
-        use solidcraft_engine::io::vfs;
-        let reachable = |p: &str, other: &str| vfs::design_path_refusal(p, Some(other)).is_none();
-        if reachable(a, b)
-            && reachable(b, a)
-            && let (Ok(a), Ok(b)) = (vfs::canonicalize(a), vfs::canonicalize(b))
-        {
-            return a == b;
-        }
-    }
-    // A deleted file can still select its live editing session.
-    solidcraft_engine::io::vfs::same_path_text(a, b)
-}
+/// Whether two saved paths name one design file: [`vfs::same_file`](solidcraft_engine::io::vfs::same_file),
+/// shared with the engine's file commands (#27594).
+pub(crate) use solidcraft_engine::io::vfs::same_file as same_path;
 
 /// Open `session` in a new tab after the active one, leaving the shown design as it is (a file
 /// opened while the person is busy in another design). Its view is framed when it is shown.
@@ -5702,50 +5683,6 @@ mod tests {
         assert!(reuse_path(&mut a, "picker.solidcraft").is_err());
         assert_eq!(a.docs.active, 1);
         assert_eq!(a.docs.count(), 2);
-    }
-
-    /// A design's link to a network location not allowed is never resolved to see whether it is
-    /// an open design (Edit in Place asks that before the "network location" question).
-    #[test]
-    fn saved_path_identity_never_resolves_a_refused_network_path() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-tab-paths-net-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let open = dir.join("assembly.solidcraft").to_string_lossy().into_owned();
-        let calls = solidcraft_engine::io::vfs::file_calls();
-        for link in [r"\\server\share\part.solidcraft", "//server/share/part.solidcraft", r"\\.\pipe\part.solidcraft"] {
-            assert!(!same_path(&open, link), "{link}");
-            assert!(!same_path(link, &open), "{link}");
-        }
-        assert_eq!(solidcraft_engine::io::vfs::file_calls(), calls, "a refused path was resolved");
-        // Two paths on the same server (a design opened from it) are still compared.
-        assert!(same_path(r"\\files\share\a.solidcraft", r"\\files\share\a.solidcraft"));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn saved_path_identity_uses_the_filesystem_without_folding_case() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-tab-paths-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("other")).unwrap();
-        let path = dir.join("design.solidcraft");
-        std::fs::write(&path, b"identity test").unwrap();
-        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
-        assert!(same_path(&text(&path), &text(&dir.join("other/../design.solidcraft"))));
-        assert!(!same_path(&text(&path), &text(&dir.join("other/design.solidcraft"))));
-        #[cfg(windows)]
-        assert!(same_path(&text(&path), &text(&dir.join("DESIGN.solidcraft"))));
-        #[cfg(unix)]
-        {
-            let link = dir.join("alias.solidcraft");
-            std::os::unix::fs::symlink(&path, &link).unwrap();
-            assert!(same_path(&text(&path), &text(&link)));
-            std::fs::write(dir.join("DESIGN.solidcraft"), b"distinct").unwrap();
-            if std::fs::read(&path).unwrap() != b"distinct" {
-                assert!(!same_path(&text(&path), &text(&dir.join("DESIGN.solidcraft"))));
-            }
-        }
-        std::fs::remove_file(&path).unwrap();
-        assert!(same_path(&text(&path), &text(&dir.join("./design.solidcraft"))));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     use super::*;

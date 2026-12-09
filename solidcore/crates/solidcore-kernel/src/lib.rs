@@ -66,7 +66,6 @@ pub mod profile;
 pub mod query;
 pub mod surface;
 pub mod sweep;
-pub mod threads;
 
 pub use error::EntityRef;
 pub use error::Result;
