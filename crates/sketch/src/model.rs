@@ -1613,6 +1613,8 @@ impl Sketch {
     /// twin is preferred to a suppressed one (#26053); a suppressed one is found only when there
     /// is no driving one.
     pub fn same_constraint(&self, kind: &ConstraintKind) -> Option<&str> {
+        #[cfg(test)]
+        crate::tests::count_constraint_scan();
         let mut found = None;
         for c in self.constraints.iter().filter(|c| Self::says_same(c, kind)) {
             if c.drives() {
@@ -1631,8 +1633,6 @@ impl Sketch {
 
     fn says_same(c: &Constraint, kind: &ConstraintKind) -> bool {
         use ConstraintKind::*;
-        #[cfg(test)]
-        crate::tests::count_constraint_scan();
         // A pierce names a curve of another sketch by id, so its identity is not a pair of
         // indices: the same point pierced by the same curve of the same sketch.
         if let Pierce { p, sketch, curve, .. } = kind {
