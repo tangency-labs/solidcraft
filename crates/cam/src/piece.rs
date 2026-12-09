@@ -169,7 +169,7 @@ fn on_piece(t: f64) -> bool {
 }
 
 /// The parameter at which an arc from `a0` sweeping `sweep` passes angle `theta`.
-fn arc_param(a0: f64, sweep: f64, theta: f64) -> Option<f64> {
+pub(crate) fn arc_param(a0: f64, sweep: f64, theta: f64) -> Option<f64> {
     let span = sweep.abs();
     if !(span > 0.0) {
         return None;
