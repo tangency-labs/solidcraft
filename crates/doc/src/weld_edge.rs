@@ -1411,7 +1411,7 @@ fn end_face(cap: &Body, out: [f64; 3], at: [f64; 3]) -> Result<Option<usize>> {
 fn outline(body: &Body, face: usize) -> Result<Option<Vec<Curve>>> {
     let record = body.record();
     let Some(f) = record.faces.get(face) else { return Ok(None) };
-    let [solidcore_record::brep::Loop::Edges { edges }] = &f.loops[..] else { return Ok(None) };
+    let [solidcraft_kernel::api::record::brep::Loop::Edges { edges }] = &f.loops[..] else { return Ok(None) };
     let mut out = Vec::new();
     for used in edges {
         let Some(edge) = record.edges.get(used.edge as usize) else { return Ok(None) };

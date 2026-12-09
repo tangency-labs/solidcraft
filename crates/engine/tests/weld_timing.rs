@@ -22,6 +22,11 @@ fn weld(weld_type: &str, size: &[(&str, f64)], picks: Vec<(&str, Vec<WeldPick>)>
     settings
 }
 
+/// A pick with nothing set, for the fields each pick fills in.
+fn pick() -> WeldPick {
+    WeldPick { point: None, edge: None, face: None, body: None, index: None, name: None, from_edges: None, source: None }
+}
+
 type Box3 = ([f64; 3], [f64; 3]);
 
 /// How many faces of `beads` lie on each kind of surface (bherbruck: welds as analytic surfaces),
@@ -72,7 +77,7 @@ fn weld_timing_on_the_playground_models() {
     // the face of `b` a ray from `from` along `dir` meets first, as a click on it
     let hit = |name: &str, b: &Body, from: [f64; 3], dir: [f64; 3]| -> Option<WeldPick> {
         let h = b.face_hits_by_ray(from, dir).ok()?.into_iter().min_by(|x, y| x.distance.total_cmp(&y.distance))?;
-        Some(WeldPick { point: None, edge: None, face: Some(h.point), body: Some(name.to_owned()), index: Some(h.face) })
+        Some(WeldPick { face: Some(h.point), body: Some(name.to_owned()), index: Some(h.face), ..pick() })
     };
     let home = r"F:\Solidcraft Fork\claude-code-kit\weld-playground-models\sc\all-weld-types-with-pipes.sc";
     let frame = r"C:\Users\Alexander\Downloads\Test_Frame.sc";
@@ -210,7 +215,7 @@ fn weld_timing_on_the_playground_models() {
             let (wn, wb, (wmin, wmax)) = part("Fillet T", "web")?;
             let p = [mid(wmin[0], wmax[0]), wmin[1], wmin[2]];
             let (index, _) = wb.nearest_edge(p.into(), 0.05).ok()??;
-            let pick = WeldPick { point: None, edge: Some(p), face: None, body: Some(wn.to_owned()), index: Some(index) };
+            let pick = WeldPick { edge: Some(p), body: Some(wn.to_owned()), index: Some(index), ..pick() };
             Some(weld("fillet", &[("a", 3.0)], vec![("line", vec![pick])], |_| ()))
         })();
         cases.push(("Fillet T: fillet a3 from one click on the web's foot edge".into(), edge));
@@ -254,7 +259,7 @@ fn weld_timing_on_the_playground_models() {
                 continue;
             };
             // as saved and read back
-            let record = WeldRecord { id: 1, number: 1, label: None, settings: picked, symbol: None };
+            let record = WeldRecord { id: 1, number: 1, label: None, settings: picked, symbol: None, symbol_place: None };
             let w = serde_json::from_value::<WeldRecord>(serde_json::to_value(&record).unwrap()).unwrap().settings;
             solidcraft_profile::reset();
             solidcraft_profile::set_enabled(true);
@@ -291,7 +296,7 @@ fn weld_timing_on_the_playground_models() {
         };
         for (k, w) in placed.iter().enumerate() {
             let n = u32::try_from(k + 1).unwrap();
-            s.doc_mut().welds.push(WeldRecord { id: 1_000_000 + u64::from(n), number: n, label: None, settings: w.clone(), symbol: None });
+            s.doc_mut().welds.push(WeldRecord { id: 1_000_000 + u64::from(n), number: n, label: None, settings: w.clone(), symbol: None, symbol_place: None });
         }
         let start = Instant::now();
         let shown = s.with_weld_beads(world.clone());

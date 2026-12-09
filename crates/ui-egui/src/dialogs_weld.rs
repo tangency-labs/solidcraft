@@ -804,7 +804,6 @@ pub(crate) fn edit(app: &mut SolveApp, id: u64) {
 
 /// A Weld panel opened on weld `id`, as Edit Weld opens it.
 fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
-    use crate::weld_panel::TYPES;
     let w = app.session.doc.welds.iter().find(|w| w.id == id).cloned()?;
     let mut d = Dialog::for_command(app, "weld.create")?;
     let Kind::Weld(state) = &mut d.kind else { return None };

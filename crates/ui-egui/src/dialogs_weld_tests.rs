@@ -30,8 +30,8 @@ fn weld_dialog_done_creates_one_graphic_and_undo_removes_it() {
 fn weld_picks_in_the_view_are_saved_as_references_and_edit_brings_them_back() {
     let mut app = app();
     let mut d = Dialog::for_command(&app, "weld.create").unwrap();
-    let face = Sel::Face { body: "Body 1".into(), index: 2, point: solidcore_record::Vec3::new(1.0, 2.0, 3.0) };
-    let edge = Sel::Edge { body: "Body 2".into(), index: 5, point: solidcore_record::Vec3::new(4.0, 5.0, 6.0) };
+    let face = Sel::Face { body: "Body 1".into(), index: 2, point: cad_values::Vec3::new(1.0, 2.0, 3.0) };
+    let edge = Sel::Edge { body: "Body 2".into(), index: 5, point: cad_values::Vec3::new(4.0, 5.0, 6.0) };
     d.inputs[0].items = vec![face.clone(), edge];
     chips(&mut d, false);
     let Kind::Weld(state) = &d.kind else { panic!() };
@@ -96,7 +96,7 @@ fn weld_start_and_last_end_are_saved_apart_and_edit_brings_them_back() {
 fn weld_picks_go_to_the_group_the_builder_reads_them_from() {
     use crate::weld_panel::WeldType;
     let app = app();
-    let at = |x: f64| solidcore_record::Vec3::new(x, 0.0, 0.0);
+    let at = |x: f64| cad_values::Vec3::new(x, 0.0, 0.0);
     let face = |body: &str, x: f64| Sel::Face { body: body.into(), index: 1, point: at(x) };
     let edge = |body: &str, x: f64| Sel::Edge { body: body.into(), index: 3, point: at(x) };
     let picks = |kind: WeldType, root: usize, items: Vec<Sel>| {
@@ -131,7 +131,7 @@ fn weld_picks_go_to_the_group_the_builder_reads_them_from() {
 fn weld_picks_are_listed_in_a_box_per_part_and_the_second_part_drawn_in_its_colour() {
     use crate::weld_panel::{WeldType, pick_colour};
     let mut app = app();
-    let at = |x: f64| solidcore_record::Vec3::new(x, 0.0, 0.0);
+    let at = |x: f64| cad_values::Vec3::new(x, 0.0, 0.0);
     let face = |body: &str, x: f64| Sel::Face { body: body.into(), index: 1, point: at(x) };
     let edge = |body: &str, x: f64| Sel::Edge { body: body.into(), index: 3, point: at(x) };
     let mut boxed = |kind: WeldType, root: usize, items: Vec<Sel>| {
@@ -164,7 +164,7 @@ fn weld_picks_are_listed_in_a_box_per_part_and_the_second_part_drawn_in_its_colo
 #[test]
 fn weld_size_up_to_box_takes_the_next_pick_once_and_lets_go() {
     let mut app = app();
-    let at = |x: f64| solidcore_record::Vec3::new(x, 0.0, 0.0);
+    let at = |x: f64| cad_values::Vec3::new(x, 0.0, 0.0);
     let joint = Sel::Face { body: "A".into(), index: 1, point: at(1.0) };
     let reach = Sel::Vertex { body: String::new(), point: at(9.0) };
     let mut d = Dialog::for_command(&app, "weld.create").unwrap();
@@ -215,7 +215,7 @@ fn weld_clicks_choose_the_type_and_the_panel_previews_its_bead() {
         let body = &state.body(name).unwrap().body;
         let index =
             (0..body.face_count()).find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9)).unwrap();
-        Sel::Face { body: name.into(), index, point: solidcore_record::Vec3::new(p[0], p[1], p[2]) }
+        Sel::Face { body: name.into(), index, point: cad_values::Vec3::new(p[0], p[1], p[2]) }
     };
     let t = vec![face("Base", [0.0, 0.0, 1.0], [15.0, 0.0, 0.0]), face("Web", [1.0, 0.0, 0.0], [4.0, 0.0, 15.0])];
     let plates = vec![face("Left", [0.0, 0.0, 1.0], [80.0, 0.0, 0.0]), face("Right", [0.0, 0.0, 1.0], [120.0, 0.0, 0.0])];
@@ -519,7 +519,7 @@ fn weld_from_to_is_saved_on_the_types_that_build_it_and_edit_keeps_its_start() {
     edit(&mut app, id);
     let d = app.dialog.as_mut().expect("Edit Weld opens the Weld panel");
     assert!(d.inputs[0].items.is_empty(), "the saved start is no pick of the user's: {:?}", d.inputs[0].items);
-    d.inputs[0].items = vec![Sel::Face { body: "Body 1".into(), index: 2, point: solidcore_record::Vec3::new(1.0, 2.0, 3.0) }];
+    d.inputs[0].items = vec![Sel::Face { body: "Body 1".into(), index: 2, point: cad_values::Vec3::new(1.0, 2.0, 3.0) }];
     let Kind::Weld(state) = &d.kind else { panic!() };
     assert!(
         state.panel.extent && state.panel.extent_start == "5" && state.panel.extent_length == "20",

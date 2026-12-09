@@ -1047,7 +1047,7 @@ mod tests {
 
     /// A T joint's stem welded to its plate with a fillet, its bead built.
     fn welded_tee() -> SolveApp {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine::Session::default();
         s.execute("solid.box", &json!({"length":200,"width":60,"height":8,"corner":[-100,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
         s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem"})).unwrap();
         let state = s.world_state().unwrap();

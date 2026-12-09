@@ -359,7 +359,8 @@ fn build(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld,
         let mut built = build_weld(&arrow, parts)?;
         let far = build_weld(&other, parts);
         other_side_added(&mut built, far, true);
-        return Ok(built);
+        // shortcut: no start saved for a weld on both sides apart, until its sides save their own
+        return Ok((built, None));
     }
     let level = level(s);
     let mut start = None;
@@ -1711,7 +1712,16 @@ fn fillet_apart(
 /// part a place in `order`), as a face pick on its part for the weld to save.
 fn start_pick(parts: &[(&str, &Body)], order: &[usize], st: crate::weld_fillet::RowStart) -> Option<WeldPick> {
     let (name, _) = parts[*order.get(st.part)?];
-    Some(WeldPick { point: None, edge: None, face: Some(st.at), body: Some(name.to_owned()), index: Some(st.face) })
+    Some(WeldPick {
+        point: None,
+        edge: None,
+        face: Some(st.at),
+        body: Some(name.to_owned()),
+        index: Some(st.face),
+        name: None,
+        from_edges: None,
+        source: None,
+    })
 }
 
 /// What a weld's From/To and intermittent lengths keep of a straight run ([`extent_on`]).
@@ -3766,7 +3776,7 @@ fn joints_between<'a>(
     // found joints): that stretch, not the whole run through the other part
     if s.stretch.is_some() {
         let joint = crate::weld_joints::joint_of(s, pair, DEFAULT_REACH_MM)?.ok_or(STRETCH_GONE)?;
-        return Ok((pair, vec![joint]));
+        return Ok((pair, vec![joint], [a, b]));
     }
     let all: Vec<Picked> = line.into_iter().chain(area).collect();
     let joints = find_joints(pair, DEFAULT_REACH_MM)?;
