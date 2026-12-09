@@ -571,9 +571,6 @@ pub struct ViewportState {
     /// The 3D mouse's motion this frame, for the page showing the camera to apply with what its
     /// camera may do (`navigation::device`).
     pub device_motion: Option<crate::space_mouse::DeviceMotion>,
-    /// A device app's motion since the page last took it (`space_mouse::bridge_frame`), applied
-    /// the same way.
-    pub bridge_motion: Option<crate::space_mouse::BridgeMotion>,
     /// The model point the 3D mouse turns the view around: chosen when the cap leaves rest and
     /// kept until it comes back (`navigation::device`, `space_mouse::navigate_frame`).
     pub device_pivot: Option<Vec3>,
@@ -637,6 +634,8 @@ pub struct ViewportState {
     pub(crate) assemble_snap: crate::assemble_snap::Kinds,
     /// Extrude by pulling a face or profile.
     pub(crate) drag_extrude: crate::drag_extrude::State,
+    /// Fillet by pulling an edge (Creative Mode).
+    pub(crate) drag_fillet: crate::drag_fillet::State,
     /// The plane the grid was last drawn on while Preferences ▸ Grid follows the view is on
     /// (#1470), kept so the choice is hysteretic near the thresholds (#1993).
     pub(crate) grid_plane: std::sync::Mutex<GridPlane>,
@@ -8983,6 +8982,8 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     crate::select_other::hovered_profile(app).hash(&mut h);
     app.viewport.hover_plane.hash(&mut h);
     app.viewport.hover_origin.hash(&mut h);
+    // The hovered joint lights the geometry it uses (#27919).
+    crate::joint_references::hovered_joint(app).hash(&mut h);
     app.preferences.browser_hover_shows_origin.hash(&mut h);
     if let Some((_, item)) = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()) {
         true.hash(&mut h);
@@ -9669,6 +9670,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // Render's appearance drop target; a whole-object selection mode lights its pick below.
     let component_hover = crate::render_workspace::assign::hover(app).map(|sel| displayed_selection(app, sel));
     let hover = app.viewport.hover.as_ref().filter(|_| component_hover.is_none());
+    // The faces, edges and planes of the joint whose row or symbol is under the pointer (#27919).
+    let joint_refs = crate::joint_references::hovered_joint(app).map(|id| crate::joint_references::references(app, id)).unwrap_or_default();
     // What the model scene sizes its reference geometry by (construction axes and points), at the target.
     let view_size = origin_size(app.cam.half_height());
     // The feature names the origin loops below ask for, cached per document Arc (#7313 review).
@@ -9681,7 +9684,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         // Origin planes and construction planes.
         let plane_state = |name: &str| {
             let selected = sel.iter().any(|x| matches!(x, Sel::Plane { name: n } if n == name));
-            let hovered = matches!(hover, Some(Hit::Plane { name: n, .. }) if n == name) || app.viewport.hover_plane.as_deref() == Some(name);
+            let hovered = matches!(hover, Some(Hit::Plane { name: n, .. }) if n == name)
+                || app.viewport.hover_plane.as_deref() == Some(name)
+                || joint_refs.iter().any(|x| matches!(x, Sel::Plane { name: n } if n == name));
             (selected, hovered)
         };
         let mut planes: Vec<(String, [Vec3; 4], Color32)> =
@@ -10319,6 +10324,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // Timeline modifiers light only their resulting faces; browser rows light whole bodies; in a
     // whole-object selection mode the face under the pointer lights what a click would pick.
     let mut hovered = app.viewport.hover_feature.map(|id| feature_geometry(app, id)).unwrap_or_default();
+    hovered.extend(joint_refs.iter().filter(|x| matches!(x, Sel::Face { .. } | Sel::Edge { .. })).cloned());
     hovered.extend(app.viewport.hover_bodies.iter().map(|name| Sel::Body { name: name.clone() }));
     hovered.extend(crate::select_other::hovered_body(app).map(|name| Sel::Body { name: name.to_owned() }));
     if let Some(path) = crate::select_other::hovered_occurrence(app) {
@@ -10435,6 +10441,24 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 whole_body_edge_lines(&mut feedback, e, hover_edge, 1.5);
             } else if m.edge_faces.get(ei).is_some_and(|fs| fs.iter().any(|f| faces.contains(&(*f as usize)))) {
                 edge_lines(&mut feedback, e, hover_edge, 1.5, &[]);
+            }
+        }
+    }
+    // An edge a hovered joint uses lights as if the pointer were on it; a picked one keeps its
+    // selection colour.
+    let edge_width = crate::prefs::hover_edge_width(&app.preferences);
+    for x in &hovered {
+        if let Sel::Edge { body, index, .. } = x
+            && crate::viewport::body_shown(app, body)
+            && !moving(body)
+            && let Some(b) = st.body(body)
+        {
+            let m = drawn(b);
+            for i in edge_pieces(b, &m, *index) {
+                let picked = sel.iter().any(|s| matches!(s, Sel::Edge { body: sb, index: si, .. } if sb == body && *si == i));
+                if !picked && let Some(e) = m.edges.get(i) {
+                    edge_lines(&mut feedback, e, hover_edge, edge_width, &edge_normals(&m, e));
+                }
             }
         }
     }
@@ -11993,8 +12017,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 .collect();
             let _ = app.run("select.set", json!({ "items": items, "add": add }));
         }
-        // Double-click a face: edit a linked component in place, activate another component, or
-        // else open the editor of the feature that made the face (as the Browser's row does).
+        // Double-click a face: edit a linked component in place, activate another component, in
+        // Creative Mode move the body, or else open the editor of the feature that made the face
+        // (as the Browser's row does).
         if resp.double_clicked()
             && !pen_select
             && !held
@@ -12006,7 +12031,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && let Some(Hit::Face { body, index, point }) = app.viewport.hover.clone()
             && !crate::edit_in_place::double_click_face(app, &body)
         {
-            app.edit_feature_of_face(&body, index, point);
+            // In Creative Mode a double-click picks the body up to move it instead.
+            if !crate::creative_mode::move_body(app, &body) {
+                app.edit_feature_of_face(&body, index, point);
+            }
         }
         // Double-click empty space with a component active: go back to its parent, as the
         // ribbon's Activate Parent does. The same preference as a double-click on a face.
@@ -12392,6 +12420,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !app.session.assembling()
         {
             crate::drag_extrude::press(app, &proj, a);
+            crate::drag_fillet::press(app, &proj, a);
         }
         if crate::plane_resize::dragging()
             && resp.dragged_by(egui::PointerButton::Primary)
@@ -12444,9 +12473,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         resp.dragged_by(egui::PointerButton::Primary) || (resp.drag_stopped_by(egui::PointerButton::Primary) && crate::drag_extrude::started(app));
     if pulling && let Some(p) = drag_at {
         crate::drag_extrude::to(app, &proj, p);
+        crate::drag_fillet::to(app, &proj, p);
     }
     if resp.drag_stopped() || !primary_down {
-        crate::drag_extrude::end(app);
+        // Where it was let go: the release frame's movement counts before the gesture ends.
+        let release = hover.filter(|_| resp.drag_stopped()).map(|p| (&proj, p));
+        crate::drag_extrude::end(app, release);
+        crate::drag_fillet::end(app, release);
     }
     if crate::plane_resize::dragging() && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         // A move and the release in one frame (#8265): the plane goes where the button went up,
@@ -12486,6 +12519,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !joint_handle_pointer
         && !crate::occurrence_drag::active(app)
         && !crate::drag_extrude::started(app)
+        && !crate::drag_fillet::started(app)
         && !crate::dim_view::dragging()
         && !crate::sketch3d::dragging()
         && !crate::sketch_text_handles::dragging(app)
@@ -27007,6 +27041,40 @@ mod grid_plane_tests {
             assert!(grid(&app) && crate::control::window_guides(&app).grid, "switch {switch}: on again");
             app.run("sketch.options", json!({"grid": false})).unwrap();
             app.run("sketch.finish", json!({})).unwrap();
+            assert_eq!(grid(&app), switch, "outside the sketch the switch decides");
+        }
+    }
+
+    /// Running `view.grid` while editing a sketch toggles only that sketch's Sketch Grid option,
+    /// leaving the viewport's global Grid switch unchanged for outside the sketch (#28838).
+    #[test]
+    fn the_view_grid_command_toggles_only_the_open_sketchs_grid() {
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let grid = |app: &SolveApp| !build_sketch_scene(app, &projection(app, rect)).under.is_empty();
+        for switch in [false, true] {
+            let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+            app.ui.show_grid = switch;
+            app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            assert!(grid(&app) && app.grid_shown() && crate::control::window_guides(&app).grid, "switch {switch}: the sketch's grid shows");
+
+            app.run("view.grid", json!({})).unwrap();
+            assert!(!grid(&app) && !app.grid_shown() && !crate::control::window_guides(&app).grid, "switch {switch}: view.grid turned the grid off");
+            assert!(active_view(&app).hide_grid, "switch {switch}");
+            assert_eq!(app.ui.show_grid, switch, "switch {switch}: global switch unchanged");
+
+            let undo_len = app.session.undo.len();
+            app.run("view.grid", json!({"on": false})).unwrap();
+            assert_eq!(app.session.undo.len(), undo_len, "switch {switch}: explicit off is idempotent");
+            assert!(!grid(&app) && !app.grid_shown(), "switch {switch}");
+
+            app.run("view.grid", json!({})).unwrap();
+            assert!(grid(&app) && app.grid_shown() && crate::control::window_guides(&app).grid, "switch {switch}: on again");
+            assert_eq!(app.ui.show_grid, switch, "switch {switch}: global switch still unchanged");
+
+            app.run("view.grid", json!({"on": false})).unwrap();
+            app.run("sketch.finish", json!({})).unwrap();
+            assert_eq!(app.ui.show_grid, switch, "outside the sketch the global switch is preserved");
+            assert_eq!(app.grid_shown(), switch, "outside the sketch grid_shown follows the switch");
             assert_eq!(grid(&app), switch, "outside the sketch the switch decides");
         }
     }

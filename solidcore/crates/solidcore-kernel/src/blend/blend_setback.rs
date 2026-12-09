@@ -2422,6 +2422,11 @@ pub struct Probe {
     /// empty fill: the scale search's attempts read nothing else, and the fill at the
     /// least degree is built once, where the setbacks are taken.
     pub certify_only: bool,
+    /// With `fill`, between planes: the degrees below 9 are tried on a second thread while
+    /// 9 is (never on wasm), and taken in the same order as one at a time; dropped where 9
+    /// ends the search. The fill, its refusal and its work are the same; for a caller that
+    /// runs one fill at a time (not the scale search's workers).
+    pub lower_beside: bool,
 }
 
 /// The fork's `Fill::m_lSolves` and `m_bUncertified` (f1d81f4), kept on refusal too, and the

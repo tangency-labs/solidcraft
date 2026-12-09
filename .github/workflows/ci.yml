@@ -693,6 +693,8 @@ jobs:
           cargo test -p xtask skills --locked
       - name: Design format pending changes
         run: bash scripts/test-format-pending.sh
+      - name: Kernel result pending changes
+        run: bash scripts/test-result-versions-pending.sh
       - name: Web app offline use and updates (headless Chrome)
         # Not blocking while #14591 is open: the check "the open v3 page was given another build's
         # file after the update" fails in about one queue batch in a few, with no PR to blame. A
@@ -915,7 +917,7 @@ jobs:
           # Pull requests archive only the affected packages (scripts/ci/affected.py).
           scope=(--workspace)
           if [ "$FULL" != true ]; then scope=(); for p in $PACKAGES; do scope+=(-p "$p"); done; fi
-          cargo nextest archive "${scope[@]}" --cargo-profile ci --locked --archive-file tests.tar.zst
+          cargo nextest archive "${scope[@]}" --lib --bins --tests --cargo-profile ci --locked --archive-file tests.tar.zst
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextest-archive
@@ -1027,7 +1029,7 @@ jobs:
           tool: cargo-nextest
       - name: Build the tests for the target/ disk (a push to main the queue already tested)
         if: needs.changes.outputs.warm == 'true'
-        run: cargo nextest run --workspace --cargo-profile ci --locked --no-run
+        run: cargo nextest run --workspace --lib --bins --tests --cargo-profile ci --locked --no-run
       - name: Run tests
         if: needs.changes.outputs.warm != 'true'
         env:
@@ -1080,7 +1082,10 @@ jobs:
           # that passes. nextest's exit code 100 is "tests failed"; any other is its own error
           # (a build error, a bad filter) and fails the step at once.
           status=0
-          cargo nextest run "${scope[@]}" --cargo-profile ci --locked --profile ci --no-tests=pass \
+          # Test targets only (--lib --bins --tests): no example has tests, and building the
+          # workspace's ~100 examples (85 in solidcraft-gpu) only linked binaries nothing runs.
+          # Clippy (--all-targets) still checks that every example compiles.
+          cargo nextest run "${scope[@]}" --lib --bins --tests --cargo-profile ci --locked --profile ci --no-tests=pass \
             --ignore-default-filter -E "($base) & not ($excluded)" || status=$?
           if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
           cargo xtask known-failing --junit "$junit" --nextest-exit "$status"
@@ -1539,7 +1544,8 @@ jobs:
       # d3d10warp.dll's JIT optimizer, about 1 run in 60) when several devices compile compute
       # pipelines at once, which the parallel tests do. Minidumps showed it in WARP itself, not
       # in SolidCraft or FXC; serial runs never hit it.
-      - run: cargo test -p solidcraft-gpu --profile ci --locked -- --test-threads=1
+      # Test targets only: the crate's 85 examples have no tests (clippy checks they compile).
+      - run: cargo test -p solidcraft-gpu --lib --bins --tests --profile ci --locked -- --test-threads=1
 
   # The Windows app starts D3D12 first and only the backend it uses (a Vulkan driver crashed the
   # app at startup on Intel). Start the real app on the runner (its D3D12 adapter is WARP) with
@@ -1567,8 +1573,12 @@ jobs:
       # On Windows a reset loses the reply sent before it, so only here does this test see one (#10967).
       - name: Control channel refusals on Windows
         run: cargo test -p solidcraft-control --profile ci --locked -- server::tests::a_connection_past_the_limit_reads_why
+      # With the feature its tests turn on (the app's dev-dependency on solidcraft-ui-kit enables
+      # `test-support`, which only adds test helpers), so this reuses the test step's build instead
+      # of compiling solidcraft-ui-kit, solidcraft-look, solidcraft-ui-egui and the app again
+      # (4m19s on this runner).
       - name: Build the app
-        run: cargo build -p solidcraft --profile ci --locked
+        run: cargo build -p solidcraft --profile ci --locked --features solidcraft-ui-kit/test-support
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-app
@@ -1620,7 +1630,7 @@ jobs:
       batch_base: ${{ needs.changes.outputs.batch_base }}
     permissions:
       contents: read
-      # The rig's speed and quality gate downloads main's recorded results (another run's artifacts).
+      # The rig's result-number check downloads main's recorded results (another run's artifacts).
       actions: read
 
   # A build without the `usage-stats` feature (distribution packagers, universities; see
