@@ -482,7 +482,11 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
         part: snap.part,
         steps: snap.steps,
         section: snap.section.as_ref().map(|_| s.section_state()),
-        evaluated: if snap.part.is_none() { s.model.kept_evaluation() } else { None },
+        evaluated: if snap.part.is_none() && s.keep_step_evaluations() && solidcraft_doc::step_evaluation_bytes() > 0 {
+            s.model.kept_evaluation()
+        } else {
+            None
+        },
         ..Snapshot::of(s, &snap.label)
     };
     // And the step's own, offered to the evaluation that takes the session there (`execute`
