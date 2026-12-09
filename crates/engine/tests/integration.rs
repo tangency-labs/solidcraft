@@ -48,9 +48,9 @@ mod tests {
 #[allow(unused_imports)]
 use unit::{
     boolean_regression_tests, cmd, construct_tests, delete_face_tests, derived_units_tests, display_mesh_tests, drawing_dimension_tests,
-    exact_tool_tests, face_name_tests, generator, hole_face_tests, hole_matrix_tests, large_assembly_tests, loft_sheet_tests, measure_surface_tests,
-    midsurface_samples_tests, naming_history_tests, pattern_suppress_tests, profile_curves_tests, profile_fallback_tests, profile_refs_tests, schema,
-    sketch_edit_removed_tests, split_face_tests, view_bounds_tests,
+    exact_tool_tests, face_name_tests, generator, hole_face_tests, hole_matrix_tests, hole_reference_tests, large_assembly_tests, loft_sheet_tests,
+    measure_surface_tests, midsurface_samples_tests, naming_history_tests, panels, pattern_suppress_tests, profile_curves_tests,
+    profile_fallback_tests, profile_refs_tests, schema, sketch_edit_removed_tests, split_face_tests, view_bounds_tests,
 };
 
 /// Cargo builds only the test targets Cargo.toml lists (`autotests = false`), so a file in tests/

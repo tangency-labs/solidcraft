@@ -1234,6 +1234,61 @@ fn notes_sit_in_the_annotations_folder_and_a_hidden_note_comes_back_from_its_row
     assert!(!h.app.session.doc.notes[0].hidden, "each note keeps its own");
 }
 
+/// #29110: an annotation is deleted from its own menu. A right-click on a datum's or note's row in
+/// the Annotations folder, on a plane dimension's text in the view, or on a plane's row opens that
+/// one's menu, and its Delete removes it, one undo step each.
+#[test]
+fn a_right_click_on_an_annotation_opens_its_menu_and_delete_removes_it() {
+    fn right_click(h: &mut Harness, at: egui::Pos2) {
+        h.step(&json!({"click": [at.x, at.y], "button": "right"})).unwrap();
+        h.frames(2);
+    }
+    fn delete(h: &mut Harness, id: &str) {
+        let steps = h.app.session.undo.len();
+        let r = crate::scenario::rect_of(&format!("menu:{id}")).unwrap_or_else(|| panic!("no {id} in {:?}", h.app.menu.target));
+        h.step(&json!({"click": [r.center().x, r.center().y]})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.undo.len(), steps + 1, "{id}: one undo step");
+    }
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let datum = h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let entities = json!([{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [0, 0, 30], "body": "Box"}]);
+    h.app.run("sketch.dimension", json!({"sketch": plane, "entities": entities, "type": "vertical", "text_at": [-20, 15]})).unwrap();
+    let note = h.app.run("note.add", json!({"anchor": [40, 20, 30], "text": "Deburr"})).unwrap()["note"].as_u64().unwrap();
+    h.frames(3);
+
+    let row = |name: &str| crate::scenario::handle_at(&format!("row:{name}")).unwrap_or_else(|| panic!("no row {name}"));
+    right_click(&mut h, row("[A]"));
+    assert_eq!(h.app.menu.target, Target::Annotation { id: datum });
+    delete(&mut h, "ui.deleteAnnotation");
+    assert!(h.app.session.doc.annotations.planes[0].datums.is_empty(), "the datum is gone");
+
+    right_click(&mut h, row("Deburr"));
+    assert_eq!(h.app.menu.target, Target::Note { id: note });
+    delete(&mut h, "ui.deleteNote");
+    assert!(h.app.session.doc.notes.is_empty(), "the note is gone");
+
+    let (dim_plane, id, text) = crate::dim_view::model_drawn().into_iter().next().expect("the plane dimension is drawn");
+    assert_eq!(dim_plane, plane);
+    right_click(&mut h, text);
+    assert_eq!(h.app.menu.target, Target::PlaneDimension { plane, id });
+    delete(&mut h, "ui.deletePlaneDimension");
+    assert!(h.app.session.doc.annotations.planes[0].sketch.constraints.iter().all(|c| !c.kind.is_dimension()), "the dimension is gone");
+
+    right_click(&mut h, row("Front"));
+    assert_eq!(h.app.menu.target, Target::AnnotationPlane { id: plane });
+    delete(&mut h, "ui.deleteAnnotationPlane");
+    assert!(h.app.session.doc.annotations.planes.is_empty(), "the plane is gone");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.annotations.planes.len(), 1, "undo brings the plane back");
+}
+
 /// RFC 0025 §4.1: a note written in Annotate mode lies on the mode's plane: it is listed under the
 /// plane, not in Notes; hiding the plane hides it; deleting the plane deletes it, one undo step.
 #[test]
