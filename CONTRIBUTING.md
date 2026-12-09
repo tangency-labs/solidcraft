@@ -337,8 +337,7 @@ Check that validation after merging. They are listed in
     `cmd::shaft_spline::tests::hostile_parameters_never_panic_and_absurd_values_are_refused`,
     `cmd::sketch_modify::tests::pattern_tests::a_pattern_too_large_to_solve_says_why`,
     `cmd::sheet::convert_tests::recognize::a_perforated_channel_read_back_from_step_finds_its_bends_and_holes`
-  - `solidcraft-ui-egui`: `icon_audit::requested_menu_icons_have_artwork_and_match_manifest`,
-    `file_load_ui_tests::insert_design_reads_the_saved_design_while_the_window_draws`,
+  - `solidcraft-ui-egui`: `file_load_ui_tests::insert_design_reads_the_saved_design_while_the_window_draws`,
     `prefs::tests::smed_is_a_driver_choice_where_it_runs`
   - `solidcraft-doc`: `eval::cost_tests::a_modelled_thread_on_holes_apart_matches_one_thread_per_hole`
   - `solidcraft-kernel`: `sweep_rails_tests::a_rail_along_a_dense_polyline_joins_its_runs_in_a_balanced_union`,
