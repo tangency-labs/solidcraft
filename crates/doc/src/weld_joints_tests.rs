@@ -253,6 +253,15 @@ fn weld_all_found_joints_makes_one_weld_per_joint_its_type_goes_in() {
         close(picks[0].face.unwrap()[2], 0.0);
         let again = joint_of(w, [&base, &plate], DEFAULT_REACH_MM).unwrap().unwrap();
         assert_eq!(again, joints[*i].joint);
+        // each pick a little into its own face, off the other part: the builder finds a pick's
+        // part from its point, and two picks on the corner's line both named one part's own
+        // outside edge (Test_Frame's tube ends sitting flat on a tube)
+        for (p, (own, other)) in picks.iter().zip([(&base, &plate), (&plate, &base)]) {
+            let at = p.face.unwrap();
+            assert!(own.point_lies_on_face(p.index.unwrap(), at.into(), 1e-9).unwrap().is_some(), "{at:?} off its face");
+            assert!(other.face_within(at.into(), 0.05).unwrap().is_none(), "{at:?} on the other part");
+        }
+        crate::weld_build::build_weld(w, &[("Base", &base), ("Plate", &plate)]).unwrap_or_else(|e| panic!("joint {i}: {e}"));
     }
     // A butt or an edge weld goes in no inside corner; a spot is not made along a joint; a part
     // without a name gives none.

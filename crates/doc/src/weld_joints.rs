@@ -160,7 +160,7 @@ pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &
             picks.push(WeldPick {
                 point: None,
                 edge: None,
-                face: Some(on_face(part, face.face, middle)),
+                face: Some(into_face(part, face.face, on_face(part, face.face, middle), &picked.joint)),
                 body: Some((*name).to_owned()),
                 index: Some(face.face),
             });
@@ -225,6 +225,38 @@ fn on_face(part: &Body, face: usize, p: [f64; 3]) -> [f64; 3] {
     }
     let off = dot([0, 1, 2].map(|k| p[k] - o[k]), n) / nn;
     [0, 1, 2].map(|k| p[k] - off * n[k])
+}
+
+/// How far into its own face an inside corner's pick is set off the corner's line (mm): clear of
+/// the other part's faces at the weld builder's reach (0.05 mm), within the narrowest face a leg
+/// lands on.
+const PICK_INSET: f64 = 0.5;
+
+/// `p`, a point on the line of inside corner `joint` lying on planar face `face` of `part`, moved
+/// [`PICK_INSET`] into that face, across the line toward the corner's air. On the line a point lies
+/// on both parts, and the weld builder finds each pick's part from its point alone: both picks on
+/// one part named that part's own outside edge (Test_Frame's tube ends sitting flat on a tube).
+/// `p` itself for a flush joint or a face that is not planar.
+fn into_face(part: &Body, face: usize, p: [f64; 3], joint: &FoundJoint) -> [f64; 3] {
+    let Some(plane) = part.planar_face(face).filter(|_| joint.kind == JointKind::InsideCorner) else {
+        return p;
+    };
+    let unit = |v: [f64; 3]| {
+        let l = dot(v, v).sqrt();
+        (l.is_finite() && l > 1e-9).then(|| v.map(|c| c / l))
+    };
+    let (x, y): ([f64; 3], [f64; 3]) = (plane.x.into(), plane.y.into());
+    let [a, b] = joint.path;
+    let (Some(n), Some(e)) = (unit([x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]]), unit([0, 1, 2].map(|k| b[k] - a[k])))
+    else {
+        return p;
+    };
+    // the air in the face's plane, square to the line: from the line into the face
+    let (along_n, along_e) = (dot(joint.air, n), dot(joint.air, e));
+    let Some(d) = unit([0, 1, 2].map(|k| joint.air[k] - along_n * n[k] - along_e * e[k])) else {
+        return p;
+    };
+    [0, 1, 2].map(|k| p[k] + PICK_INSET * d[k])
 }
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
