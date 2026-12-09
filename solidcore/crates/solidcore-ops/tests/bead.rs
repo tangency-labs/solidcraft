@@ -1792,26 +1792,23 @@ fn a_two_half_bead_past_its_bound_names_the_half() {
     // chord times tan(22.5), a convex one below the half circle, a quarter of the chord
     let quarter = LEG * std::f64::consts::SQRT_2 / 4.0;
     let concave = quarter * (std::f64::consts::PI / 8.0).tan();
-    for (face, kind, bound, retried) in [
+    for (face, kind, bound) in [
         (
             BeadFace::Halves([0.3, -5.0]),
             FitKind::SagittaSecondHalf,
             concave,
-            true,
         ),
         (
             BeadFace::Halves([-5.0, 0.3]),
             FitKind::SagittaFirstHalf,
             concave,
-            true,
         ),
-        // the half circle is one piece's limit, at which its net does not build yet: refused
-        // naming the half, its retry left out
+        // a little under the half circle is one piece's limit (its weight's floor): refused
+        // naming the half, and its retry at the fit builds
         (
             BeadFace::Halves([0.3, 20.0]),
             FitKind::SagittaSecondHalf,
             quarter,
-            false,
         ),
     ] {
         let got = weld_body(&t, &order, &runs, face, &[], square);
@@ -1829,9 +1826,6 @@ fn a_two_half_bead_past_its_bound_names_the_half() {
             e.to_string().contains(&format!("{kind:?}")),
             "{face:?}: {e}"
         );
-        if !retried {
-            continue;
-        }
         let BeadFace::Halves([a, b]) = face else {
             panic!("{face:?}")
         };

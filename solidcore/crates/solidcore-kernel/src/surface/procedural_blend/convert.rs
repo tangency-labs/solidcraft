@@ -2080,6 +2080,13 @@ pub fn foot_blend_to_record(k: &Kernel, surface: &Surface) -> Result<FootBlendRe
     };
     let [e0, e1] = parts.ends;
     let xyz = |p: Point3| [p.x, p.y, p.z];
+    let half =
+        match parts.half {
+            None => None,
+            Some(h) => Some(u8::try_from(h).map_err(|_| {
+                SolidError::invalid_input(OP_FOOT_TO, "a foot blend's half is 0 or 1")
+            })?),
+        };
     let (sagitta, second_half) = match parts.face {
         BeadFace::Arc(sagitta) => (sagitta, None),
         BeadFace::Halves([first, second]) => (first, Some(second)),
@@ -2092,7 +2099,7 @@ pub fn foot_blend_to_record(k: &Kernel, surface: &Surface) -> Result<FootBlendRe
         legs: parts.legs,
         sagitta,
         second_half,
-        half: parts.half.and_then(|h| u8::try_from(h).ok()),
+        half,
         spans: parts.spans,
         ends: [end(e0), end(e1)],
         ramp: parts.ramp.map(|r| FootRampRecord {

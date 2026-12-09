@@ -77,7 +77,8 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::surface::procedural_blend::bead::{
-    half_bound, half_sagitta_bound, overhang_bound, sagitta_bound, BeadFace,
+    half_bound, half_sagitta_bound, overhang_bound, sagitta_bound, BeadFace, HALF_WEIGHT_ROUNDING,
+    MIN_HALF_WEIGHT,
 };
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
@@ -4030,6 +4031,10 @@ impl FootBlend {
     /// still sampled); elsewhere it is exact at its stations and between them **sampled** at
     /// one point per interval, not bounded.
     ///
+    /// For two halves this is the whole net, kinked along its middle column (v = 1/2): not a
+    /// valid single face of a body, whose faces are G1 inside. A body takes a face per half,
+    /// split on that column (`split_halves`, as [`FootBlend::add_span`] builds them).
+    ///
     /// # Errors
     ///
     /// Native invalid input for a leg that is not positive; those of the feet's proof, which
@@ -4166,6 +4171,7 @@ impl FootBlend {
         ramp: Option<FootRamp>,
     ) -> Result<Segment> {
         check_legs(legs)?;
+        face.check()?;
         if let Some(r) = ramp {
             let [lo, hi] = r.piece();
             let gap = 1e-12 * (1.0 + a.abs().max(b.abs()));
@@ -4299,7 +4305,15 @@ impl FootBlend {
                 };
                 let middle = section_middle(&row.0, h);
                 if bound.is_none() {
-                    for (v, want) in [(0.0, first), (0.5, middle), (1.0, last)] {
+                    let mut wants = vec![(0.0, first), (0.5, middle), (1.0, last)];
+                    // and each half's apex, where its bulge stands
+                    if let BeadFace::Halves(_) = h {
+                        let section = section_curve(&row.0, &row.1, h)?;
+                        for v in [0.25, 0.75] {
+                            wants.push((v, section.evaluate_point(v)?));
+                        }
+                    }
+                    for (v, want) in wants {
                         let got = net.evaluate_point(Point2::new(u, v))?;
                         worst = worst.max(got.distance(want));
                     }
@@ -4975,6 +4989,7 @@ impl FootBlend {
         use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
         use crate::surface::plane::Plane;
         let bead = face.into();
+        bead.check()?;
         let [lo, hi] = span;
         let (a, b) = (self.interval.min(), self.interval.max());
         let gap = 1e-12 * (1.0 + a.abs().max(b.abs()));
@@ -5064,40 +5079,38 @@ impl FootBlend {
                 ));
             };
             let [f1, f2] = &seg.feet;
-            if let BeadFace::Halves(_) = bead {
-                // a face per half, split on the middle column (the ridge, their shared edge):
-                // from its first side along, its far section's half, its other side back, its
-                // near section's half (a tip's section is its point: left out)
-                let ([n1, n2], middle) = split_halves(&seg.face)?;
-                for (i, (net, (from, to))) in [(n1, (f1, &middle)), (n2, (&middle, f2))]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let mut lp = vec![same(from)];
-                    lp.extend(sb.as_ref().and_then(|s| s.get(i)).map(same));
-                    lp.push(opposite(to));
-                    lp.extend(sa.as_ref().and_then(|s| s.get(i)).map(opposite));
-                    let face = face_of_loop(k, body, Surface::from(net), lp)?;
-                    made.push(SectionFace {
-                        face,
-                        interval: [a, b],
-                        ramp,
-                        half: Some(i),
-                    });
-                }
+            // the section's faces: the whole net from foot 1 to foot 2, or a face per half,
+            // split on the middle column (the ridge, their shared edge), each with its own
+            // (net, first side, other side, half)
+            let middle;
+            let pieces = if let BeadFace::Halves(_) = bead {
+                let ([n1, n2], ridge) = split_halves(&seg.face)?;
+                middle = ridge;
+                vec![(n1, f1, &middle, Some(0)), (n2, &middle, f2, Some(1))]
             } else {
-                // the section face: foot 1 along, the far section, foot 2 back, the near
-                // section (a tip's section is its point: left out)
-                let mut lp = vec![same(f1)];
-                lp.extend(sb.iter().flatten().map(same));
-                lp.push(opposite(f2));
-                lp.extend(sa.iter().flatten().map(opposite));
-                let face = face_of_loop(k, body, Surface::from(seg.face.clone()), lp)?;
+                vec![(seg.face.clone(), f1, f2, None)]
+            };
+            for (net, from, to, half) in pieces {
+                // a section's curves on this face: all of them, or the half's own
+                let on = |s: &Option<Vec<BSplineCurve>>| -> Vec<BSplineCurve> {
+                    let curves = s.iter().flatten();
+                    match half {
+                        Some(i) => curves.skip(i).take(1).cloned().collect(),
+                        None => curves.cloned().collect(),
+                    }
+                };
+                // its first side along, the far section, its other side back, the near section
+                // (a tip's section is its point: left out)
+                let mut lp = vec![same(from)];
+                lp.extend(on(sb).iter().map(same));
+                lp.push(opposite(to));
+                lp.extend(on(sa).iter().rev().map(opposite));
+                let face = face_of_loop(k, body, Surface::from(net), lp)?;
                 made.push(SectionFace {
                     face,
                     interval: [a, b],
                     ramp,
-                    half: None,
+                    half,
                 });
             }
             // the strips: the root along, the far rung out, the foot back, the near rung in
@@ -5330,7 +5343,8 @@ impl FootBlend {
     /// its feet a search's there, not a proof's pieces': the end section an outside corner's
     /// wrap-around turns (`weld_bead`'s corners), beside a bead whose own end is cut from
     /// its proved feet ([`FootBlend::cut_curves`]). Two halves give one curve with a kink at
-    /// its middle knot (the bead's faces split there, [`FootBlend::add_span_capped`]). A caller
+    /// its middle knot (the bead's faces split there, [`FootBlend::add_span_capped`]): not a
+    /// valid single edge of a body; [`Self::end_section_curves`] gives a curve per half. A caller
     /// that reverses the section (runs it from foot 2 to foot 1, a joint whose supports come the
     /// other way round) must also swap the halves it builds against it, [`BeadFace::swapped`],
     /// so each half stays at its own foot.
@@ -5536,8 +5550,8 @@ fn is_chord(face: BeadFace) -> bool {
 ///
 /// # Errors
 ///
-/// A defect for a net that is not five columns of degree 2 on the knots `0, 0.5, 1`; those of
-/// the nets and the curve.
+/// A defect for a net that is not five columns of degree 2 on the knots `0, 0.5, 1` of
+/// multiplicities 3, 2, 3; those of the nets and the curve.
 fn split_halves(net: &BSplineSurface) -> Result<([BSplineSurface; 2], BSplineCurve)> {
     use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
     use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceData};
@@ -5547,6 +5561,7 @@ fn split_halves(net: &BSplineSurface) -> Result<([BSplineSurface; 2], BSplineCur
     let rational = c.weights.len() == count;
     if c.v_degree != 2
         || c.v_knots != [0.0, 0.5, 1.0]
+        || c.v_multiplicities != [3, 2, 3]
         || count == 0
         || count % ACROSS != 0
         || !(rational || c.weights.is_empty())
@@ -7908,8 +7923,10 @@ impl From<ArcBound> for BoundLaw {
 /// ([`crate::surface::procedural_blend::bead::other_face_bound`], `(1 + sqrt 2)^2 (c / 4)
 /// tan(gamma / 2)` for a concave half, at `pi - gamma` for a convex one, `gamma` the angle at
 /// the other foot `other` between the chord and the line to the root `root`, `cos(gamma)`
-/// enclosed as the chord's cosine to that line) and the half circle `c / 4` (`foot` the half's
-/// own foot; models over the part as in [`toe_bound_over`]). `None` where it is not enclosed.
+/// enclosed as the chord's cosine to that line) and its one piece's,
+/// [`crate::surface::procedural_blend::bead::half_circle_bound`] (`c / 4` times
+/// `sqrt((1 - w) / (1 + w))`, `w` the floor [`MIN_HALF_WEIGHT`]; `foot` the half's own foot;
+/// models over the part as in [`toe_bound_over`]). `None` where either is not enclosed.
 fn other_face_over(foot: &Ft3, other: &Ft3, root: &Ft3, arc: ArcBound) -> Option<(f64, f64)> {
     let chord = ft_sub(foot, other);
     let to_root = ft_sub(root, other);
@@ -7926,9 +7943,14 @@ fn other_face_over(foot: &Ft3, other: &Ft3, root: &Ft3, arc: ArcBound) -> Option
     // (1 + sqrt 2)^2 = 3 + 2 sqrt 2, enclosed
     let factor = Ivl::from(3.0) + Ivl::from(2.0) * Ivl::from(2.0).sqrt();
     let line = quarter.scale(factor) * tan_half;
-    let lower = line.range().lo.min(quarter.range().lo);
-    let upper = line.at(0.0).hi.min(quarter.at(0.0).hi);
-    (lower.is_finite() && upper.is_finite()).then_some((lower, upper))
+    let (one, floor) = (Ivl::from(1.0), Ivl::from(MIN_HALF_WEIGHT));
+    let piece = quarter.scale(((one - floor) / (one + floor)).sqrt());
+    let (line_lower, line_upper) = (line.range().lo, line.at(0.0).hi);
+    let (piece_lower, piece_upper) = (piece.range().lo, piece.at(0.0).hi);
+    let enclosed = [line_lower, line_upper, piece_lower, piece_upper]
+        .iter()
+        .all(|x| x.is_finite());
+    enclosed.then_some((line_lower.min(piece_lower), line_upper.min(piece_upper)))
 }
 
 /// A lower end, over a part, of the bound `arc` on `|sagitta|` at the foot `foot`
@@ -10048,11 +10070,13 @@ fn arc_rows_at(
             let piece = |p: Point3, q: Point3, h: f64| -> Option<(Point3, f64)> {
                 let r = 16.0 * h * h / l2;
                 let (under, over) = (1.0 - r, 1.0 + r);
-                if under.is_nan() || under <= 0.0 {
+                // the half's weight at the floor `half_rows` holds it to
+                let w = under / over;
+                if w.is_nan() || w < MIN_HALF_WEIGHT - HALF_WEIGHT_ROUNDING {
                     return None;
                 }
                 let corner = p + (q - p) * 0.5 + toward * (side * 2.0 * h / under);
-                Some((corner, under / over))
+                Some((corner, w))
             };
             let (c1, w1) = piece(fa, m, first)?;
             let (c2, w2) = piece(m, fb, second)?;

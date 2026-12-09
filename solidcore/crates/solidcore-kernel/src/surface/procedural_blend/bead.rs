@@ -290,6 +290,27 @@ impl From<f64> for BeadFace {
     }
 }
 
+/// The least weight a half's rational quadratic piece takes ([`half_rows`]): its weight is
+/// `cos(turn / 2)`, which falls to 0 as the half nears a half circle, where its corner runs off
+/// to infinity and its net no longer builds (a retry at a sagitta a millionth below the half
+/// circle was refused, one a thousandth below built). A numeric robustness limit, not an
+/// engineering value: it keeps a half's turn at most `2 acos(0.05)`, about 174 degrees, so its
+/// sagitta at most `sqrt(0.95 / 1.05)`, about 0.951, of the half circle's
+/// ([`half_circle_bound`]), and every fit a refusal names builds.
+pub const MIN_HALF_WEIGHT: f64 = 0.05;
+
+/// The rounding [`half_rows`] allows below [`MIN_HALF_WEIGHT`]: a sagitta just under
+/// [`half_circle_bound`] (a named fit) has its weight at the floor to within rounding.
+pub(crate) const HALF_WEIGHT_ROUNDING: f64 = 1e-9;
+
+/// The open bound on one half's sagitta over `half_chord` from its one piece
+/// ([`MIN_HALF_WEIGHT`]): the weight `(1 - x^2) / (1 + x^2)`, `x = 2 |h| / l`, is the floor `w`
+/// at `|h| = (l / 2) sqrt((1 - w) / (1 + w))`, a little under the half circle `l / 2`.
+#[must_use]
+pub fn half_circle_bound(half_chord: f64) -> f64 {
+    half_chord / 2.0 * ((1.0 - MIN_HALF_WEIGHT) / (1.0 + MIN_HALF_WEIGHT)).sqrt()
+}
+
 /// `(1 + sqrt 2)^2 = 3 + 2 sqrt 2`, the factor in [`other_face_bound`].
 const OTHER_FACE: f64 = 5.828_427_124_746_19;
 
@@ -318,14 +339,14 @@ pub fn other_face_bound(half_chord: f64, other_toe: f64, sagitta: f64) -> f64 {
 /// The open bound on one half's sagitta: the least of `own` (the bound at its own toe, as the
 /// caller's law reads it: [`half_sagitta_bound`] between two planes), the other face's
 /// ([`other_face_bound`], `other_toe` the angle at the other foot between the chord and the
-/// line to the root) and the half circle, half the half-chord (one rational quadratic piece
-/// turns under a half circle, [`half_rows`]). NaN where any of them is.
+/// line to the root) and its one piece's ([`half_circle_bound`], a little under the half
+/// circle, [`MIN_HALF_WEIGHT`]). NaN where any of them is.
 #[must_use]
 pub fn half_bound(own: f64, half_chord: f64, other_toe: f64, sagitta: f64) -> f64 {
     let bounds = [
         own,
         other_face_bound(half_chord, other_toe, sagitta),
-        half_chord / 2.0,
+        half_circle_bound(half_chord),
     ];
     bounds.into_iter().fold(f64::INFINITY, |least, b| {
         if least.is_nan() || b.is_nan() {
@@ -347,8 +368,9 @@ pub fn half_bound(own: f64, half_chord: f64, other_toe: f64, sagitta: f64) -> f6
 /// # Errors
 ///
 /// `InvalidInput` for a sagitta that is not finite, feet that coincide, a `convex` along the
-/// chord or the edge, or a half that turns through a half circle or more (its sagitta half its
-/// half-chord or more), which one piece cannot be.
+/// chord or the edge (flat halves too), or a half whose weight is below [`MIN_HALF_WEIGHT`]
+/// (less rounding): one that turns near a half circle (its sagitta past [`half_circle_bound`]),
+/// whose one piece's corner runs off to infinity.
 pub fn half_rows(
     f1: Point3,
     f2: Point3,
@@ -361,6 +383,10 @@ pub fn half_rows(
     if !(chord.is_finite() && chord > 0.0) {
         return Err(SolidError::invalid_input(OP, "a bead's feet are apart"));
     }
+    // the section's plane and its convex side, whether or not a half bends
+    let c = (f2 - f1).unitize()?;
+    let n = along.unitize()?;
+    (convex - c * convex.dot(c) - n * convex.dot(n)).unitize()?;
     let m = f1 + (f2 - f1) * 0.5;
     let piece = |a: Point3, b: Point3, sagitta: f64| -> Result<(Point3, f64)> {
         if sagitta == 0.0 {
@@ -368,10 +394,10 @@ pub fn half_rows(
         }
         let arc = BeadArc::new(a, b, along, convex, sagitta)?;
         let (s, c) = det::sin_cos(arc.turn / 2.0);
-        if !(c.is_finite() && c > 0.0) {
+        if !(c.is_finite() && c >= MIN_HALF_WEIGHT - HALF_WEIGHT_ROUNDING) {
             return Err(SolidError::invalid_input(
                 OP,
-                "a bead's half turns under a half circle (its sagitta under half its half-chord)",
+                "a bead's half stops short of a half circle (its piece's weight at least 0.05)",
             ));
         }
         Ok((arc.centre + (arc.x * c + arc.y * s) * (arc.radius / c), c))
@@ -393,7 +419,8 @@ pub fn half_sagitta_bound(half_chord: f64, toe: f64, sagitta: f64) -> f64 {
 /// root to the face, convexity excluded): an arc's is [`BeadDefinition::throat`]; two halves'
 /// is the triangle's height over the chord, less how far a concave half comes nearer the root
 /// than the chord does (the root's distance to that half-arc, its nearest point clamped to the
-/// half's ends).
+/// half's ends). A convex half counts as its chord (convexity excluded, as an arc's). The face
+/// is not checked here: a caller validates it first ([`BeadFace::check`]).
 #[must_use]
 pub fn throat_of(chamfer: &ChamferDefinition, face: BeadFace) -> f64 {
     let sagittas = match face {
@@ -430,7 +457,8 @@ pub fn throat_of(chamfer: &ChamferDefinition, face: BeadFace) -> f64 {
 
 /// The section area of the bead of `chamfer`'s setbacks with the face `face`: an arc's is
 /// [`BeadDefinition::section_area`]; two halves' the triangle plus each half's circular segment
-/// over its half-chord (convex) or less it (concave).
+/// over its half-chord (convex) or less it (concave). The face is not checked here: a caller
+/// validates it first ([`BeadFace::check`]).
 #[must_use]
 pub fn section_area_of(chamfer: &ChamferDefinition, face: BeadFace) -> f64 {
     let sagittas = match face {
@@ -461,14 +489,20 @@ pub fn section_area_of(chamfer: &ChamferDefinition, face: BeadFace) -> f64 {
 ///
 /// # Errors
 ///
-/// For two halves: `InvalidInput` for a sagitta, throat or wedge that is not finite, a throat
-/// that is not positive, a wedge outside `(0, pi)`, or legs that do not bracket the throat.
+/// `InvalidInput` for a sagitta, throat or wedge that is not finite, a throat that is not
+/// positive or a wedge outside `(0, pi)`; for two halves, legs that do not bracket the throat.
 pub fn legs_for_throat(throat: f64, wedge: f64, face: BeadFace) -> Result<f64> {
+    face.check()?;
+    if !(throat.is_finite() && throat > 0.0 && wedge.is_finite() && wedge > 0.0 && wedge < PI) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a bead's throat is finite and positive, its wedge between 0 and pi",
+        ));
+    }
     let sagittas = match face {
         BeadFace::Arc(sagitta) => return Ok(equal_legs_for_throat(throat, wedge, sagitta)),
         BeadFace::Halves(s) => s,
     };
-    face.check()?;
     let at = |z: f64| -> Result<f64> {
         let chamfer = ChamferDefinition::new(ChamferSize::Distances([z; 2]), wedge)?;
         Ok(throat_of(&chamfer, face))
