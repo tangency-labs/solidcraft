@@ -1,32 +1,20 @@
 {
   "en": {
-    "Relief": "Relief",
-    "Straight": "Straight",
-    "Obround": "Obround"
+    "Relief": "Relief"
   },
   "ar": {
-    "Relief": "التخفيف",
-    "Straight": "مستقيم",
-    "Obround": "مستدير الأطراف"
+    "Relief": "التخفيف"
   },
   "he": {
-    "Relief": "הקלה",
-    "Straight": "ישר",
-    "Obround": "סגלגל"
+    "Relief": "הקלה"
   },
   "ja": {
-    "Relief": "逃げ",
-    "Straight": "直線",
-    "Obround": "長円"
+    "Relief": "逃げ"
   },
   "vi": {
-    "Relief": "Rãnh giảm ứng suất",
-    "Straight": "Thẳng",
-    "Obround": "Bầu dục"
+    "Relief": "Rãnh giảm ứng suất"
   },
   "zh": {
-    "Relief": "让位",
-    "Straight": "直线",
-    "Obround": "长圆"
+    "Relief": "让位"
   }
 }

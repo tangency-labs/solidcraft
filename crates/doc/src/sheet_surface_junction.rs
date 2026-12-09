@@ -17,9 +17,8 @@
 //!
 //! A relief that cannot be cut refuses, naming the segment the caller wrote; nothing is clamped.
 
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
-use solidcraft_develop::prelude::*;
-use solidcraft_develop::{Anchor, Cut, Development, Joint, JointKind, Sheet};
+use cad_values::{Loop2, Region2, Seg2, Vec2};
+use solidcraft_feature_sheet_metal::{Anchor, Cut, Development, Joint, JointKind, Sheet};
 use solidcraft_geom::prelude::*;
 
 use crate::sheet::{FlatWork, JunctionRelief, JunctionShape};
@@ -134,7 +133,7 @@ impl SurfaceSheet {
         // edge the notch would run into a bend zone, which is no panel, so it refuses instead of
         // cutting short.
         let mut work = FlatWork::new();
-        let pieces = crate::sheet_surface::pieces(&dev, &mut work).map_err(|e| refuse(e.to_string()))?;
+        let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut work).map_err(|e| refuse(e.to_string()))?.geometry;
         let inboard = |q: Vec2| (q - at.origin).dot(at.n);
         let holds_line = |r: &Region2| crate::sheet_surface_cuts::holds(&r.outer, at.origin - at.n * 1e-4);
         let of_parent = |(piece, _): &&(Piece, Region2)| *piece == Piece::Panel(at.parent);
@@ -181,7 +180,7 @@ impl SurfaceSheet {
         probe.settle(&dev)?;
         let dev = probe.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
         let mut work = FlatWork::new();
-        let pieces = crate::sheet_surface::pieces(&dev, &mut work)?;
+        let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut work)?.geometry;
         let regions = crate::sheet_surface::join_pieces(&pieces, &mut work)?;
         probe.laid_out(&dev, &pieces, regions)?;
         let strips: Vec<Region2> = probe
@@ -197,7 +196,7 @@ impl SurfaceSheet {
         if strips.is_empty() {
             return Ok(probe.regions.len());
         }
-        Ok(crate::sheet_surface::boolean_past_holes(&probe.regions, &strips, solidcraft_kernel::BoolOp::Cut, &mut work)?.len())
+        Ok(crate::sheet_surface::boolean_past_holes(&probe.regions, &strips, solidcraft_kernel::BoolOp::Cut, &[], &[], &mut work)?.geometry.len())
     }
 }
 

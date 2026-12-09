@@ -1165,7 +1165,7 @@ pub struct FlangeSegment {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
 pub struct FlangeRelief {
-    /// `straight`, `rectangular`, `obround`, `tear` or `notch` (`sheet::ReliefShape`); a `round` is
+    /// `straight`, `rectangular`, `obround`, `tear` or `notch` (`sheet::JunctionShape`); a `round` is
     /// refused at a junction.
     pub shape: String,
     /// How far across the junction the notch is (mm); the rule's `relief_width` where left out.

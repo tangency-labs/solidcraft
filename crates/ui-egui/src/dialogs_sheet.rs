@@ -1340,8 +1340,7 @@ impl BendRow {
     fn fields<'a>(&'a mut self, angle: &'a mut String, height: &'a mut String) -> [Field<'a>; 4] {
         let [heading, a, h, way] = &self.ids;
         let [at, ht] = &self.targets;
-        let has_relief = self.relief.0 != 0;
-        let mut fields = vec![
+        [
             Field::accessory(
                 heading,
                 Accessory::RemovableHeading {
@@ -1354,19 +1353,7 @@ impl BendRow {
             Field::expr(a, "Angle", angle, "").with_quantity(Quantity::Angle).target(at),
             Field::expr(h, "Height", height, "").with_quantity(Quantity::Length).target(ht),
             Field::choice(way, "sheet.flange.turn_direction", &mut self.way, &BEND_WAY_LABELS),
-            Field::choice(relief, "Relief", &mut self.relief.0, &SEGMENT_RELIEF_LABELS),
-        ];
-        if has_relief {
-            fields.push(
-                Field::expr(relief_width, "Relief Width", &mut self.relief.1, solidcraft_ui_text::tr_label("from the rule"))
-                    .with_quantity(Quantity::Length),
-            );
-            fields.push(
-                Field::expr(relief_depth, "Relief Depth", &mut self.relief.2, solidcraft_ui_text::tr_label("from the rule"))
-                    .with_quantity(Quantity::Length),
-            );
-        }
-        fields
+        ]
     }
 }
 
