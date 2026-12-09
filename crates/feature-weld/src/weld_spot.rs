@@ -1076,6 +1076,20 @@ pub fn reach(b: &Body, d: f64) -> Result<f64> {
     Ok((bb.max.x - bb.min.x) + (bb.max.y - bb.min.y) + (bb.max.z - bb.min.z) + d)
 }
 
+/// A length past which the line from any point among `bodies`, both ways, leaves every one of
+/// them, however far apart they lie: the three sides of their joint box, and `d` more.
+pub fn stack_reach(bodies: &[&Body], d: f64) -> Result<f64> {
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for b in bodies {
+        let bb = b.exact_bounds()?;
+        for (k, (min, max)) in [(bb.min.x, bb.max.x), (bb.min.y, bb.max.y), (bb.min.z, bb.max.z)].into_iter().enumerate() {
+            lo[k] = lo[k].min(min);
+            hi[k] = hi[k].max(max);
+        }
+    }
+    Ok((0..3).map(|k| (hi[k] - lo[k]).max(0.0)).sum::<f64>() + d)
+}
+
 /// The point `s` along `u` from `p` (a frame point, as the spot's placement's).
 pub fn along(p: [f64; 3], u: [f64; 3], s: f64) -> [f64; 3] {
     [p[0] + s * u[0], p[1] + s * u[1], p[2] + s * u[2]]

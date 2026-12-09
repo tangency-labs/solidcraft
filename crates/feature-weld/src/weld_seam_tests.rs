@@ -3,17 +3,18 @@
 //! closed-form volumes; the kernel's check on every body, on a tilted seam too; the refusals, an
 //! arc bulging past the size limit among them; and the site of a seam drawn on stacks of boxes,
 //! with a notch the path passes, an arc tighter than the seam and a joint off the face. The nugget
-//! (T353) along a line, an arc, a corner and as spots, against its closed form. On curved sheets
-//! (T343): a seam along a tube's axis against its closed form, near the tube's end, and round
-//! most of it.
+//! (T353) along a line, an arc, a corner and as spots, against its closed form. On sheets as found
+//! (W24): apart, pressed in and tilted across or along the path, with their notices and the marks
+//! on the real faces. On curved sheets (T343): a seam along a tube's axis against its closed form,
+//! near the tube's end, and round most of it.
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use solidcraft_kernel::api::record::Vec3;
-use solidcraft_kernel::{BoolOp, SmlibCheck, box_solid, validity};
+use solidcraft_kernel::{BoolOp, SmlibCheck, affine, box_solid, validity};
 
 use super::*;
-use crate::weld_spot::SpotRefusal;
+use crate::weld_spot::{SpotNotice, SpotRefusal};
 
 const T_U: f64 = 1.0;
 const T_L: f64 = 1.5;
@@ -394,6 +395,141 @@ fn a_joint_off_the_face_is_refused_at_that_joint() {
     let upper = sheet(1.5, 1.0);
     let got = site(&[&lower, &upper], 0, [0.0; 3], &[SeamPiece::Line { to: [30.0, 0.0, 0.0] }]);
     assert_eq!(got, Err(SeamRefusal::AtJoint { joint: 1, why: SpotRefusal::PointOffFace }));
+}
+
+// ---- on sheets as found (W24, #23629 for seams) ----
+
+/// The sheet from `z = 1.5` up 1, tilted `deg` about `axis` through `(0, 0, 1.5)`.
+fn tilted(axis: [f64; 3], deg: f64) -> Body {
+    let b = block([-20.0, -20.0, 1.5], [40.0, 40.0, 1.0]);
+    solidcraft_kernel::transform_matrix(&b, affine::rotation([0.0, 0.0, 1.5], axis, deg.to_radians()).unwrap()).unwrap()
+}
+
+/// Whether `mark` lies on the outside of `sheet` against its face with unit outward normal `n`:
+/// clear of the sheet, and into it once moved 0.01 against `n` (a mark on another face of the
+/// sheet moves away from it, or was in it already).
+fn on_face_outside(mark: &Body, sheet: &Body, n: [f64; 3]) -> bool {
+    let into = |b: &Body| solidcraft_kernel::boolean(b, sheet, solidcraft_kernel::BoolOp::Intersect).unwrap().is_some();
+    let moved = solidcraft_kernel::transform_matrix(mark, solidcraft_kernel::affine::translation(n.map(|v| -0.01 * v)).unwrap()).unwrap();
+    !into(mark) && into(&moved)
+}
+
+/// The seam from x = -10 to 10 drawn on the lower sheet's bottom, as found.
+fn as_found(lower: &Body, upper: &Body) -> Result<SeamFound> {
+    let path = [SeamPiece::Line { to: [10.0, 0.0, 0.0] }];
+    seam_site_as_found(&[lower, upper], 0, face_at(lower, [0.0; 3]), [-10.0, 0.0, 0.0], &path, W)
+}
+
+/// As found, a seam under a sheet 0.5 above the picked one builds with a notice naming the gap:
+/// the far marks lie on the far sheet's real face (z = 3), the picked ones under the picked face
+/// (z = 0); its nugget is not built there yet. Under a sheet pressed 0.5 into it, the overlap is
+/// named and the far marks lie on that sheet's real face (z = 2); under one 100 above it, the far
+/// marks reach it (z = 101.5). On flush sheets nothing is told and the site and the bodies are the
+/// strict site's, along a face's edge too (the edge zone held to the room measured there).
+#[test]
+fn a_seam_on_sheets_apart_or_pressed_in_builds_as_found_with_the_marks_on_the_real_faces() {
+    let lower = sheet(0.0, 1.5);
+    let sides = |seam: &Seam, top: f64| {
+        assert_eq!(seam.pieces.len(), 6);
+        for piece in &seam.pieces {
+            check(&piece.body, "marks as found");
+            let bb = piece.body.exact_bounds().unwrap();
+            match piece.side {
+                SpotSide::Lower => assert!(bb.max.z <= 1e-9, "{bb:?}"),
+                SpotSide::Upper => assert!((top - 1e-9..=top + 1e-6).contains(&bb.min.z), "{bb:?}"),
+                SpotSide::Through => panic!("no nugget"),
+            }
+        }
+    };
+    let apart = sheet(2.0, 1.0);
+    let found = as_found(&lower, &apart).unwrap();
+    let [SpotNotice::Gap { sheet: 1, gap }] = found.notices[..] else {
+        panic!("{:?}", found.notices);
+    };
+    assert!((gap - 0.5).abs() < 1e-9, "gap {gap}");
+    sides(&seam_weld_fitted(&[&lower, &apart], &found, W, SeamShows::Marks).unwrap(), 3.0);
+    let nugget = SeamShows::MarksAndNugget { depth: 0.5 };
+    assert!(matches!(seam_weld_fitted(&[&lower, &apart], &found, W, nugget), Err(SeamRefusal::NotBuiltAsFound(_))));
+
+    let sunk = sheet(1.0, 1.0);
+    let found = as_found(&lower, &sunk).unwrap();
+    let [SpotNotice::Overlap { sheet: 1, overlap }] = found.notices[..] else {
+        panic!("{:?}", found.notices);
+    };
+    assert!((overlap - 0.5).abs() < 1e-9, "overlap {overlap}");
+    sides(&seam_weld_fitted(&[&lower, &sunk], &found, W, SeamShows::Marks).unwrap(), 2.0);
+
+    let far = sheet(101.5, 1.0);
+    let found = as_found(&lower, &far).unwrap();
+    assert!(matches!(found.notices[..], [SpotNotice::Gap { sheet: 1, .. }]), "{:?}", found.notices);
+    sides(&seam_weld_fitted(&[&lower, &far], &found, W, SeamShows::Marks).unwrap(), 102.5);
+
+    // flush, along the faces' edge at y = 20, 2.55 from it: past the band, inside the edge zone
+    let upper = sheet(1.5, 1.0);
+    let y = 20.0 - 2.55;
+    let path = [SeamPiece::Line { to: [10.0, y, 0.0] }];
+    let face = face_at(&lower, [0.0; 3]);
+    let flush = seam_site_as_found(&[&lower, &upper], 0, face, [-10.0, y, 0.0], &path, W).unwrap();
+    assert!(flush.notices.is_empty(), "{:?}", flush.notices);
+    let strict = seam_site(&[&lower, &upper], 0, face, [-10.0, y, 0.0], &path, W).unwrap();
+    assert!((strict.room - 2.55).abs() < 1e-6, "room {}", strict.room);
+    assert_eq!(flush.site, strict);
+    let got = seam_weld_fitted(&[&lower, &upper], &flush, W, SeamShows::Marks).unwrap();
+    let want = seam_weld_on(&[&lower, &upper], &strict, W, SeamShows::Marks).unwrap();
+    assert_eq!((got.pieces.len(), want.pieces.len()), (6, 6));
+    for (a, b) in got.pieces.iter().zip(&want.pieces) {
+        assert_eq!((a.zone, a.side), (b.zone, b.side));
+        close(volume(&a.body), volume(&b.body), "flush as found against the strict site");
+    }
+}
+
+/// As found, a sheet tilted 5° about y, across the path, touching the lower sheet at x = 0: apart
+/// by 10 tan 5° at the start and pressed in by as much at the end, both named, and each of its two
+/// faces named tilted by 5°. Its marks lie on its tilted top face, outside the sheet: each zone
+/// the picked face's zone over cos 5° (the same footprint seen along the line, on a face tilted
+/// 5°). Tilted along
+/// the path instead (about x), it touches all along and only the tilts are named.
+#[test]
+fn a_seam_on_a_tilted_sheet_names_the_gap_the_overlap_and_the_tilt() {
+    let lower = sheet(0.0, 1.5);
+    let across = tilted([0.0, 1.0, 0.0], 5.0);
+    let found = as_found(&lower, &across).unwrap();
+    let off = 10.0 * 5f64.to_radians().tan();
+    let (mut gaps, mut overlaps, mut tilts) = (0, 0, 0);
+    for notice in &found.notices {
+        match *notice {
+            SpotNotice::Gap { sheet: 1, gap } => {
+                assert!((gap - off).abs() < 1e-9, "gap {gap}");
+                gaps += 1;
+            }
+            SpotNotice::Overlap { sheet: 1, overlap } => {
+                assert!((overlap - off).abs() < 1e-9, "overlap {overlap}");
+                overlaps += 1;
+            }
+            SpotNotice::Tilted { sheet: 1, angle, .. } => {
+                assert!((angle - 5f64.to_radians()).abs() < 1e-9, "{angle}");
+                tilts += 1;
+            }
+            n => panic!("{n:?}"),
+        }
+    }
+    assert_eq!((gaps, overlaps, tilts), (1, 1, 2), "{:?}", found.notices);
+    let seam = seam_weld_fitted(&[&lower, &across], &found, W, SeamShows::Marks).unwrap();
+    assert_eq!(seam.pieces.len(), 6);
+    for zone in [SpotZone::Core, SpotZone::Band, SpotZone::Edge] {
+        let of = |side| seam.pieces.iter().find(|p| p.zone == zone && p.side == side).expect("a zone on each side");
+        let (up, down) = (of(SpotSide::Upper), of(SpotSide::Lower));
+        check(&up.body, "a zone on the tilted face");
+        close(volume(&up.body), volume(&down.body) / 5f64.to_radians().cos(), "a zone on the tilted face");
+        assert!(on_face_outside(&up.body, &across, [5f64.to_radians().sin(), 0.0, 5f64.to_radians().cos()]), "{zone:?} not on the top face");
+        assert!(on_face_outside(&down.body, &lower, [0.0, 0.0, -1.0]), "{zone:?} not on the picked face");
+    }
+
+    let along = tilted([1.0, 0.0, 0.0], 5.0);
+    let found = as_found(&lower, &along).unwrap();
+    assert_eq!(found.notices.len(), 2, "{:?}", found.notices);
+    assert!(found.notices.iter().all(|n| matches!(n, SpotNotice::Tilted { sheet: 1, .. })), "{:?}", found.notices);
+    assert_eq!(seam_weld_fitted(&[&lower, &along], &found, W, SeamShows::Marks).unwrap().pieces.len(), 6);
 }
 
 // ---- on curved sheets (T343) ----
