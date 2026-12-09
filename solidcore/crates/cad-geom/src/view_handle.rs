@@ -44,20 +44,20 @@ pub fn ray_turn(
     }
     let s = dot(sub(base, o), n) / across;
     let p = sub([o[0] + d[0] * s, o[1] + d[1] * s, o[2] + d[2] * s], base);
-    let a = dot(p, w).atan2(dot(p, u));
+    let a = crate::det::atan2(dot(p, w), dot(p, u));
     a.is_finite().then_some(a)
 }
 
 /// The distance between two screen points.
 #[must_use]
 pub fn screen_distance(a: [f32; 2], b: [f32; 2]) -> f32 {
-    (a[0] - b[0]).hypot(a[1] - b[1])
+    crate::det::hypot(f64::from(a[0] - b[0]), f64::from(a[1] - b[1])) as f32
 }
 
 /// `v` scaled to length 1; `v` as it is when it has no length.
 #[must_use]
 pub fn screen_unit(v: [f32; 2]) -> [f32; 2] {
-    let len = v[0].hypot(v[1]);
+    let len = crate::det::hypot(f64::from(v[0]), f64::from(v[1])) as f32;
     if len > 0.0 {
         [v[0] / len, v[1] / len]
     } else {
@@ -70,7 +70,7 @@ pub fn screen_unit(v: [f32; 2]) -> [f32; 2] {
 #[must_use]
 pub fn arrowhead(tip: [f32; 2], dir: [f32; 2], len: f32, half_width: f32) -> Option<[[f32; 2]; 3]> {
     let d = screen_unit(dir);
-    let l = d[0].hypot(d[1]);
+    let l = crate::det::hypot(f64::from(d[0]), f64::from(d[1])) as f32;
     if !l.is_finite() || l < 0.5 {
         return None;
     }
