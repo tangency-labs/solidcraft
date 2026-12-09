@@ -73,7 +73,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .from_selection(super::model_selection::profiles)
         .params(concat!(
-            "distance: expr (or through_all: true); ",
+            "distance: expr (or through_all: true, or to_next: true); ",
+            "to_next?: bool (To Next, or extent: to_next: each part of the profile runs on, one way as `direction` says, until it first meets a solid body's material, or, where it starts inside it, until it leaves it; a part that meets no body, or runs on past the side of a body covering only part of it, or a profile partly inside a body and partly outside, is refused, as is a Cut that starts outside every body; not with to, through_all, a second side, symmetric, a taper or a thin wall); ",
             "taper?: angle expr (positive: outward, so the far end is larger along the extrusion direction; negative: inward, so the far end is smaller; with direction: symmetric it drafts both halves from the start plane, with distance2 the first side); ",
             "taper2?: angle expr (with distance2: the second side's taper, drafted from the start plane the same way; default: taper; a second side through_all2 or to2 takes no taper yet, refused); ",
             "corner?: preserve_curvature|tangent|round (how a taper closes a sharp corner its offset opens: each wall continues as itself, a line's plane or an arc's cone, until it meets its neighbour; each continues straight along its end tangent; or an arc about the corner. Without it, each profile preserves curvature where every curve is a line or an arc and takes tangent where another curve has a corner, and the feature's warning says so; a corner rule given is kept, and refused where the kernel cannot build it); ",
@@ -749,6 +750,11 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
         }
         return Some(if into(d.abs()) || into(-d.abs()) { "cut" } else { "join" });
     }
+    // To Next ends at the first face in its way: only what lies right in front of the profile
+    // tells a cut from an addition.
+    if to_next_given(p) {
+        return Some(if inside(base + n * near(d)) { "cut" } else { "join" });
+    }
     if into(d) {
         Some("cut")
     } else {
@@ -789,7 +795,7 @@ pub(crate) fn auto_operation_point_tests() -> usize {
 /// a part from an addition and made a separate body.
 fn through_all_reach(st: &solidcraft_doc::ModelState, p: &Value, base: Vec3) -> Option<f64> {
     let through_all = bool_(p, "through_all").unwrap_or(false) || str_(p, "extent").is_some_and(|e| e.eq_ignore_ascii_case("through_all"));
-    if !through_all {
+    if !through_all && !to_next_given(p) {
         return None;
     }
     let reach = st
@@ -802,6 +808,36 @@ fn through_all_reach(st: &solidcraft_doc::ModelState, p: &Value, base: Vec3) -> 
         .fold(1.0, f64::max);
     let dir = str_(p, "direction").map(str::to_ascii_lowercase);
     Some(if matches!(dir.as_deref(), Some("negative" | "reverse" | "flip")) { -reach } else { reach })
+}
+
+/// Whether a solid extrude's parameters ask for To Next: `to_next: true` or `extent: to_next`.
+fn to_next_given(p: &Value) -> bool {
+    bool_(p, "to_next").unwrap_or(false) || str_(p, "extent").is_some_and(|e| e.eq_ignore_ascii_case("to_next"))
+}
+
+/// A solid extrude's To Next ([`solidcraft_doc::Extent::to_next`]), refused with an extent
+/// choice it does not go with.
+fn to_next_param(p: &Value, cmd: &str) -> Result<bool> {
+    if p.get("to_next").is_some_and(|v| !v.is_boolean()) {
+        return Err(bad(cmd, "`to_next` must be true or false"));
+    }
+    if !to_next_given(p) {
+        return Ok(false);
+    }
+    let symmetric = str_(p, "direction").is_some_and(|d| d.eq_ignore_ascii_case("symmetric"));
+    let thin = bool_(p, "thin").unwrap_or(false);
+    let through_all = bool_(p, "through_all").unwrap_or(false) || str_(p, "extent").is_some_and(|e| e.eq_ignore_ascii_case("through_all"));
+    let conflict = ["to", "to_offset", "distance2", "through_all2", "to2", "taper", "taper2", "extend_to_face", "symmetric_offset"]
+        .into_iter()
+        .find(|key| p.get(*key).is_some_and(|v| !v.is_null() && v != &Value::Bool(false)))
+        .map(|key| format!("`{key}`"))
+        .or_else(|| through_all.then(|| "`through_all`".to_string()))
+        .or_else(|| symmetric.then(|| "`direction: symmetric`".to_string()))
+        .or_else(|| thin.then(|| "`thin`".to_string()));
+    match conflict {
+        Some(key) => Err(bad(cmd, format!("{key} does not go with `to_next`: each part of the profile runs on until it meets a body"))),
+        None => Ok(true),
+    }
 }
 
 pub(super) fn operation(p: &Value, cmd: &str) -> Result<Operation> {
@@ -1677,6 +1713,7 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
         }
     };
     let mut extent = extent_param(s, p, cmd)?;
+    extent.to_next = to_next_param(p, cmd)?;
     let thin = match bool_(p, "thin") {
         Some(true) => {
             if face_profile.is_some() || p.get("profiles").is_some() {
@@ -2323,7 +2360,8 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
     let to_object = p.get("to").is_some();
     let (to, to_ref) = object_param(s, p.get("to"), cmd, "to", "on the face, vertex or point to extrude to")?;
     let (from, from_ref) = object_param(s, p.get("from"), cmd, "from", "on the face or point to start from")?;
-    let distance = if through_all || to_object { expr(p, "distance").unwrap_or_else(|| "0".into()) } else { req_expr(cmd, p, "distance")? };
+    let distance =
+        if through_all || to_object || to_next_given(p) { expr(p, "distance").unwrap_or_else(|| "0".into()) } else { req_expr(cmd, p, "distance")? };
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
     let taper = expr(p, "taper");
     if let Some(t) = &taper {
@@ -2423,6 +2461,7 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         from_ref,
         extend_to_face: extend,
         to_snapped_face: false,
+        to_next: false,
     })
 }
 

@@ -12451,6 +12451,9 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             if extent.extend_to_face {
                 d.extra.insert("extend_to_face".into(), json!(true));
             }
+            if extent.to_next {
+                d.extra.insert("to_next".into(), json!(true));
+            }
             // Extent references belong to the extrude's authoring frame, including free
             // points. They are not body-local picks (a reference may be on another body).
             let frame = feature_frame(s, f.component);

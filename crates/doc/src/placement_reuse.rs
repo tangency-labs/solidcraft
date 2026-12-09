@@ -170,8 +170,15 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
                 from_ref: _,
                 extend_to_face: _,
                 to_snapped_face: _,
+                to_next,
             } = extent;
-            to.is_none() && from.is_none() && !through_all && !through_all2 && to2.is_none() && components.get(&sketch.0) == Some(&f.component)
+            to.is_none()
+                && from.is_none()
+                && !through_all
+                && !through_all2
+                && !to_next
+                && to2.is_none()
+                && components.get(&sketch.0) == Some(&f.component)
         }
         _ => false,
     }
@@ -501,6 +508,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 from_ref,
                 extend_to_face: _,
                 to_snapped_face: _,
+                to_next,
                 through_all_to_corner: _,
                 through_all_by_direction: _,
             } = extent;
@@ -508,6 +516,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && to.is_none()
                 && from.is_none()
                 && to2.is_none()
+                && !to_next
                 && to_ref.is_none()
                 && from_ref.is_none()
                 && picked_placements.is_empty()
