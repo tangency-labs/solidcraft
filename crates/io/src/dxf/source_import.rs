@@ -166,7 +166,10 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                     // Mirrored in X, the arc runs clockwise from 180 - a0 to 180 - a1 degrees:
                     // counter-clockwise, as an arc is stored, from 180 - a1 to 180 - a0.
                     (Some(x), Some(y), Some(r), Some(a0), Some(a1)) if reversed_x(&entity) => {
-                        DxfShape::Arc { c: pt(-x, y), r: r * k, a0: (180.0 - a1).rem_euclid(360.0), a1: (180.0 - a0).rem_euclid(360.0) }
+                        let start = (180.0 - a1).rem_euclid(360.0);
+                        // A whole turn stays one: brought into one turn, its two angles would be equal.
+                        let end = if whole_turns(a0, a1) { start + 360.0 } else { (180.0 - a0).rem_euclid(360.0) };
+                        DxfShape::Arc { c: pt(-x, y), r: r * k, a0: start, a1: end }
                     }
                     (Some(x), Some(y), Some(r), Some(a0), Some(a1)) => DxfShape::Arc { c: pt(x, y), r: r * k, a0, a1 },
                     _ => omitted("ARC")?,
@@ -284,6 +287,13 @@ pub(super) fn push(out: &mut Vec<Geom2>, geometry: Geom2) -> Result<()> {
     Ok(())
 }
 
+/// Whether an ARC from `a0` to `a1` degrees sweeps a whole number of turns, as one from 0 to 360
+/// does: some writers store a circle that way. Equal angles are not a turn.
+fn whole_turns(a0: f64, a1: f64) -> bool {
+    let sweep = (a1 - a0).abs();
+    sweep >= 180.0 && (sweep - 360.0 * (sweep / 360.0).round()).abs() <= 1e-9
+}
+
 impl DxfFile<DxfShape> {
     /// Project the actual imported source records for the sketch consumer.
     /// Block expansion and metadata interpretation happen here, once per call.
@@ -358,6 +368,8 @@ fn project_records(
             DxfShape::Line(a, b) => push(out, Geom2::Line(*a, *b))?,
             DxfShape::Point(p) => push(out, Geom2::Point(*p))?,
             DxfShape::Circle { c, r } => push(out, Geom2::Circle(*c, *r))?,
+            // Its ends meet, so as an arc it would have none of its length: it is the circle.
+            DxfShape::Arc { c, r, a0, a1 } if whole_turns(*a0, *a1) => push(out, Geom2::Circle(*c, *r))?,
             DxfShape::Arc { c, r, a0, a1 } => {
                 push(out, Geom2::Arc { c: *c, a: *c + Vec2::from_angle(a0.to_radians()) * (*r), b: *c + Vec2::from_angle(a1.to_radians()) * (*r) })?
             }
