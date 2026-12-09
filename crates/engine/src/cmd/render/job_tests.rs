@@ -3073,13 +3073,11 @@ mod bounded_render_preparation {
     use crate::render_preparation::{Kind, finish, prepare};
     use solidcraft_render::job::{CancelToken, CpuHost, JobId};
 
-    fn camera_bits(camera: Option<solidcraft_viewport::Camera>) -> Option<(solidcraft_viewport::UpAxis, [u64; 8])> {
-        camera.map(|camera| {
-            (
-                camera.up,
-                [camera.target.x, camera.target.y, camera.target.z, camera.yaw, camera.pitch, camera.roll, camera.distance, camera.fov]
-                    .map(f64::to_bits),
-            )
+    fn camera_bits(
+        camera: Option<solidcraft_viewport::Camera>,
+    ) -> Option<(solidcraft_viewport::UpAxis, Option<solidcraft_viewport::ViewFrame>, [u64; 8])> {
+        camera.map(|solidcraft_viewport::Camera { target, yaw, pitch, roll, distance, fov, up, frame }| {
+            (up, frame, [target.x, target.y, target.z, yaw, pitch, roll, distance, fov].map(f64::to_bits))
         })
     }
     fn fixture() -> (Session, CpuHost) {
@@ -3137,8 +3135,11 @@ mod bounded_render_preparation {
 
     #[test]
     fn cancelled_or_unverified_source_host_and_owner_changes_never_publish_a_prepared_job() {
-        for change in 0..5 {
+        for change in 0..6 {
             let (mut session, host) = fixture();
+            if change == 5 {
+                session.render_camera = Some(solidcraft_viewport::Camera::default());
+            }
             let cancel = CancelToken::default();
             let prepared = prepare(session.scratch(), Kind::Start, params(), cancel.clone()).unwrap();
             match change {
@@ -3151,6 +3152,11 @@ mod bounded_render_preparation {
                     assert!(finish(&mut unrelated, prepared).is_err());
                     assert_eq!(host.admitted_bytes(), 0);
                     continue;
+                }
+                5 => {
+                    let frame = solidcraft_viewport::ViewFrame::new(cad_values::Vec3::X, cad_values::Vec3::Z);
+                    assert!(frame.is_some());
+                    session.render_camera = Some(solidcraft_viewport::Camera { frame, ..Default::default() });
                 }
                 _ => panic!("unexpected prepared-source rejection fixture"),
             }
