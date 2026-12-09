@@ -21,9 +21,10 @@ solidcraft-geom = { workspace = true }
 cad-geom = { workspace = true }
 # weld_stake: a stake path's crossings, as sheet metal routes them
 solidcraft-feature-sheet-metal = { workspace = true }
+# weld: the execution class reads a saved string or number
+serde_json = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
 
 [features]
 default = ["solidcore"]

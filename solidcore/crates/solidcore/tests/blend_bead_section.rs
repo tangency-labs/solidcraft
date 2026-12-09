@@ -1338,6 +1338,63 @@ fn beads_round_a_stud_and_a_pipe_on_a_plate_are_sound() {
     }
 }
 
+/// T348: the stud (radius 5, throat 3) and the pipe (60 x 4, throat 4) of
+/// [`beads_round_a_stud_and_a_pipe_on_a_plate_are_sound`], two parts apart, standing at
+/// (650, -550) as in a design laid out away from the origin: each bead is the same sound body of
+/// 12 faces, its volume the triangle swept round the axis (Pappus, to the fit). The feet's proof
+/// enclosed the joint and the supports about the origin, so its boxes widened with the distance
+/// and past about 100 mm it ran out of halvings: "the blend could not be certified within its
+/// tolerance in the work allowed".
+#[test]
+fn beads_round_a_stud_and_a_pipe_away_from_the_origin_are_sound() {
+    use solidcore::blend::weld_bead::{beads_among, BeadJoint};
+    use solidcore::boolean::api_brep::boolean_difference;
+    let [cx, cy] = [650.0, -550.0];
+    let face = |k: &Kernel, b: &Brep, p: [f64; 3], q: [f64; 3]| -> FaceId {
+        let a = edge::faces(b, pick(k, b, p), None).unwrap();
+        let c = edge::faces(b, pick(k, b, q), None).unwrap();
+        a.into_iter().find(|f| c.contains(f)).unwrap()
+    };
+    for (r, inner, throat) in [(5.0, None, 3.0), (30.0, Some(26.0), 4.0)] {
+        let what = format!("radius {r}, throat {throat} at ({cx}, {cy})");
+        let l = throat * std::f64::consts::SQRT_2;
+        let size = ChamferSize::Distances([l; 2]);
+        let mut k = kernel();
+        let mut plate = create_box(
+            &mut k,
+            Point3::new(cx - 50.0, cy - 50.0, -10.0),
+            100.0,
+            100.0,
+            10.0,
+        )
+        .unwrap();
+        let mut round = create_cylinder(&mut k, Point3::new(cx, cy, 0.0), r, 30.0).unwrap();
+        if let Some(i) = inner {
+            let bore = create_cylinder(&mut k, Point3::new(cx, cy, -1.0), i, 32.0).unwrap();
+            round = boolean_difference(&mut k, round, bore).unwrap();
+        }
+        let top = face(&k, &plate, [cx, cy - 50.0, 0.0], [cx, cy + 50.0, 0.0]);
+        let side = face(&k, &round, [cx + r, cy, 0.0], [cx + r, cy, 30.0]);
+        let joints = [BeadJoint::Faces {
+            bodies: [1, 0],
+            faces: [side, top],
+            joint: Box::new(Curve::from(
+                create_arc(Point3::new(cx, cy, 0.0), r, -180.0, 180.0).unwrap(),
+            )),
+        }];
+        let mut body = {
+            let mut refs: Vec<&mut Brep> = vec![&mut plate, &mut round];
+            beads_among(&mut k, &mut refs, &joints, &[size], 0.0, &[], SQUARE)
+                .unwrap_or_else(|e| panic!("{what}: {e}"))
+        };
+        assert_eq!(body.face_list().len(), 12, "{what}");
+        assert_sound(&mut k, &mut body, &what);
+        let want = l * l / 2.0 * 2.0 * PI * (r + l / 3.0);
+        let got = volume_to(&k, &mut body, 1e-5);
+        assert!((got - want).abs() < 1e-3 * want, "{what}: {got} {want}");
+    }
+}
+
 /// The build is chosen per bead: in one call a straight joint between two planes (a block's
 /// foot on the plate) is the planar bead's while a curved one (the rod's foot) is the foot
 /// blend's, as each is built alone. The body is both beads, flat, legs 6: the block's foot
