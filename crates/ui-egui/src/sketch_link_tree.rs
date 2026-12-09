@@ -106,10 +106,7 @@ fn label(app: &SolveApp, link: &Link) -> String {
     let mut label = match link.kind {
         LinkKind::Intersect => format!("{}: {what}", solidcraft_ui_text::tr_label("Intersect")),
         LinkKind::Include => format!("{}: {what}", solidcraft_ui_text::tr_label("Include 3D Geometry")),
-        _ => {
-            let mut chars = what.chars();
-            chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
-        }
+        _ => what,
     };
     if let Some(p) = &link.placement
         && !p.source.is_empty()
@@ -174,7 +171,10 @@ fn row<'a>(entry: &'a Entry, depth: usize, dim: bool) -> Row<'a> {
         eye: Some(!entry.hidden),
         icon: "project",
         label: &entry.text,
-        name: true,
+        // The label is a composed, already-localized description, not a user-given name.
+        // Row rendering's name path applies bidi::visual again to RTL text; this label has
+        // already been put in display order by the catalog interpolation, so skip it.
+        name: false,
         selected: entry.selected,
         dim: dim || entry.hidden,
         color: entry.lost.then_some(Tokens::get().error),
@@ -262,10 +262,19 @@ mod tests {
         };
         assert_eq!(label(&h.app, &sketch_curve), "Sketch curve c4");
 
+        // Capitalisation belongs to the translated wording, not to a body name someone typed.
+        let mut lowercase_body = face_link.clone();
+        lowercase_body.placement = None;
+        if let LinkSource::Face { body, .. } = &mut lowercase_body.source {
+            *body = "plate".into();
+        }
+        assert_eq!(label(&h.app, &lowercase_body), "Face of plate");
+
         h.app.preferences.language = "zh".into();
         let _scope = solidcraft_ui_text::scope("zh");
         assert_eq!(label(&h.app, &face_link), "Plate 的面 (A:2)");
         assert_eq!(label(&h.app, &sketch_curve), "草图曲线 c4");
+        assert_eq!(label(&h.app, &lowercase_body), "plate 的面");
     }
 
     #[test]
