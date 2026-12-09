@@ -4,8 +4,8 @@
 
 use std::cmp::Ordering;
 
-use crate::vec::VecExt as _;
-use solidcore_record::Vec3;
+use crate::vec_geom::Vec3Geom as _;
+use cad_values::Vec3;
 
 /// Most items in a leaf.
 const LEAF: usize = 4;

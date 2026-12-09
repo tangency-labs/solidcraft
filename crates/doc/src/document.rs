@@ -282,6 +282,11 @@ pub enum ProfileSel {
     /// whatever curves its outline is drawn with after a change gave the face more or fewer
     /// edges. An outline that bounds no profile is an error, never a guess.
     LinkedFaces { links: Vec<String> },
+    /// A list that mixes forms (an index, a point, a curve pick), each entry kept as its own form
+    /// is kept alone in a list and found again that way on every evaluation, so a point still
+    /// finds its region and a curve pick its curves after a parameter change. An entry is a
+    /// selection of one profile and never a mixed list itself; the profiles come in entry order.
+    Mixed { picks: Vec<ProfileSel> },
 }
 
 /// The side of a sketch curve a region lies on: inside or outside a circle or arc (toward its
@@ -2358,6 +2363,13 @@ pub enum FeatureKind {
         /// unset. None: those fields are the feature's one group (`frame::member_groups`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         groups: Vec<crate::frame::MemberGroup>,
+        /// Each member's own turn about its line, in degrees, by its line's (or pair's) id: the member is turned further
+        /// about the centre of its profile's box, as a Rotate step turns it (so it stays where it is), not about the
+        /// anchor as the group's `angle` turns it; its orientation adds to the group's. `placed_profile` adds it to
+        /// the Rotate steps' turn ([`crate::frame::member_turns`]). Straight stock only. A member without one is not
+        /// turned further; an id no longer in the frame is passed over.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        turns: std::collections::BTreeMap<String, f64>,
     },
     /// Trim or extend frame members (#4003) to other members (butt joints), planes or planar
     /// faces: each member's end that meets a target is rebuilt flat against it, `gap` short of

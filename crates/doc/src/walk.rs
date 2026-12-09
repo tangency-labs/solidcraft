@@ -113,6 +113,7 @@ impl<T: Walk> Walk for Box<T> {
 }
 impl Walk for ProfileSel {}
 impl Walk for std::collections::BTreeMap<String, String> {}
+impl Walk for std::collections::BTreeMap<String, f64> {}
 impl Walk for crate::frame::Anchor {}
 impl Walk for crate::frame::UpAxis {}
 impl Walk for crate::frame::CornerType {}

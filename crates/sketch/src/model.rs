@@ -4,7 +4,7 @@ use cad_values::{Plane, Seg2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::link::{LinkGeom, LinkKind, LinkSource, sketch_axis_geom};
 use crate::union_find::{find, union};
@@ -2158,15 +2158,35 @@ impl Sketch {
                 union(&mut root, p, q);
             }
         }
-        let ends: Vec<Vec<usize>> =
-            self.curves.iter().map(|c| c.kind.ends().map(|(a, b)| vec![find(&mut root, a), find(&mut root, b)]).unwrap_or_default()).collect();
-        // Each ellipse with whichever of its axes are left (one may have been deleted).
+        let ends: Vec<Option<[usize; 2]>> =
+            self.curves.iter().map(|c| c.kind.ends().map(|(a, b)| [find(&mut root, a), find(&mut root, b)])).collect();
+        // The curves with an end at each root: a curve's neighbours are the curves listed at its
+        // own ends' roots, the ones that share an end root with it.
+        let mut at: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (j, e) in ends.iter().enumerate() {
+            for p in e.iter().flatten() {
+                let curves = at.entry(*p).or_default();
+                if curves.last() != Some(&j) {
+                    curves.push(j);
+                }
+            }
+        }
+        // Each ellipse with whichever of its axes are left (one may have been deleted), and the
+        // groups each curve is in.
         let ellipses: Vec<Vec<usize>> = (0..self.curves.len())
             .filter_map(|e| {
                 let (major, minor) = self.ellipse_axis_lines(e)?;
                 Some(std::iter::once(e).chain(major.map(|(l, _)| l)).chain(minor.map(|(l, ..)| l)).collect())
             })
             .collect();
+        let mut groups_of: Vec<Vec<usize>> = vec![Vec::new(); self.curves.len()];
+        for (g, group) in ellipses.iter().enumerate() {
+            for &m in group {
+                if let Some(groups) = groups_of.get_mut(m) {
+                    groups.push(g);
+                }
+            }
+        }
         let mut seen = vec![false; self.curves.len()];
         let mut stack = vec![ci];
         let mut out = Vec::new();
@@ -2178,14 +2198,19 @@ impl Sketch {
                 *s = true;
             }
             out.push(i);
-            let mine = ends.get(i).cloned().unwrap_or_default();
-            for (j, e) in ends.iter().enumerate() {
-                if !seen.get(j).copied().unwrap_or(true) && e.iter().any(|p| mine.contains(p)) {
-                    stack.push(j);
+            if let Some(Some([a, b])) = ends.get(i) {
+                for p in [Some(a), (a != b).then_some(b)].into_iter().flatten() {
+                    for &j in at.get(p).into_iter().flatten() {
+                        #[cfg(test)]
+                        crate::tests::count_chain_candidate();
+                        if !seen.get(j).copied().unwrap_or(true) {
+                            stack.push(j);
+                        }
+                    }
                 }
             }
-            for group in &ellipses {
-                if group.contains(&i) {
+            for &g in groups_of.get(i).into_iter().flatten() {
+                if let Some(group) = ellipses.get(g) {
                     stack.extend(group);
                 }
             }
