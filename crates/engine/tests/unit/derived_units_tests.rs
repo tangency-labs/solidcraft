@@ -224,6 +224,21 @@ fn press_pull_keeps_its_distance_when_the_units_change() {
     keeps_shape_through(&mut s, &["mm", "in"]);
 }
 
+/// A distance typed with a decimal comma, as a mixed number or after a formula's `=` is a bare
+/// number as much as `-2.5` is: pushed in, the face goes as deep, and the cut keeps that depth
+/// when the units change. It was stored as `-(-2,5)`, which is read in the design's units.
+#[test]
+fn press_pull_keeps_a_distance_typed_with_a_comma_or_as_a_fraction() {
+    for typed in ["-2,5", "-2 1/2", "=-2.5"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+        run(&mut s, "solid.press_pull", json!({"face": [20, 15, 20], "distance": typed}));
+        assert!(rel(shape(&mut s, "Block").volume, 40.0 * 30.0 * 17.5) < 1e-9, "{typed}");
+        assert_eq!(inputs(&s, s.doc.features.len() - 1), ["2.5"], "{typed}");
+        keeps_shape_through(&mut s, &["in", "mm"]);
+    }
+}
+
 /// A diameter that refers to a unit-less parameter is left as typed: the parameter is read in
 /// the design's units, and when they change it keeps the old one written in, so the part keeps
 /// its size as it did before.
