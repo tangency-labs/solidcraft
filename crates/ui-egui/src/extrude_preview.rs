@@ -3,8 +3,8 @@ use solidcraft_engine::geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use cad_values::{Seg2, Vec3};
 use serde_json::Value;
-use solidcore_record::{Seg2, Vec3};
 use solidcraft_engine::{Sel, doc::Document, geom::Aabb3};
 
 use crate::{
@@ -59,7 +59,7 @@ impl StraightPreview {
             }
         }
         if app.session.doc.units != "mm"
-            || ["distance2", "start_offset", "from", "to", "to_offset", "to2", "to_offset2", "through_all2", "thin"]
+            || ["distance2", "start_offset", "from", "to", "to_offset", "to2", "to_offset2", "through_all2", "thin", "to_next"]
                 .iter()
                 .any(|key| params.get(*key).is_some())
             || params.get("through_all").and_then(Value::as_bool) == Some(true)
@@ -170,11 +170,13 @@ impl StraightPreview {
             placed: None,
             centrelines: Vec::new(),
             routes: None,
+            evaluated: None,
             report: None,
             tapered: Vec::new(),
             grown: None,
             flange_corners: Vec::new(),
             flange_faces: Vec::new(),
+            plates: Vec::new(),
             replaced: Vec::new(),
             outlines: Vec::new(),
             error: crate::preview::extrusion_target_error(&app.session, commands, &app.session.model.state()),

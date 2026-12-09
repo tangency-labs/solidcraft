@@ -28,7 +28,7 @@ use std::f64::consts::TAU;
 use super::{Budget, Clip, Dashes, Group, Invalid, Item, RECORD_LIMIT, Result, meet};
 use crate::prelude::*;
 use crate::{Aabb2, EPS};
-use solidcore_record::{Region2, Seg2, Vec2};
+use cad_values::{Region2, Seg2, Vec2};
 
 /// How closely a curve's crossing of a clip's edge is found: the span of its last part's control
 /// points, in millimetres.
@@ -252,7 +252,9 @@ pub(super) fn clipped_in(group: &Group, clip: &Clip, mut budget: Option<&mut Bud
             }
             Item::Text(_) => return Err(Invalid("not supported yet: text in a clipped object (#4890 A8)")),
             Item::Picture(picture) => {
-                if clip.meets(&picture.rect) {
+                // A picture with its own clip is cut to that in place of its object's, as the grid
+                // cuts it: it stays while that window meets it.
+                if picture.clip.as_ref().unwrap_or(clip).meets(&picture.rect) {
                     charge(budget.as_deref_mut(), item.records())?;
                     items.push(item.clone());
                 }

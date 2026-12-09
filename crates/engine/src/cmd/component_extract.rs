@@ -20,8 +20,8 @@ use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::{DesignLink, Document, FeatureKind, ModelBody, ModelState};
 
 use super::{
@@ -95,10 +95,28 @@ fn same_record(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool
 
 /// Whether two bodies are the same solid, each moved by its offset.
 fn same_shape(a: &ModelBody, a_offset: &solidcraft_doc::Mat, b: &ModelBody, b_offset: &solidcraft_doc::Mat) -> Result<bool> {
-    if a.body.same(&b.body) && a_offset == b_offset {
+    if a_offset == b_offset && (a.body.same(&b.body) || same_record(&a.body, &b.body)) {
         return Ok(true);
     }
     same_solid(&solidcraft_kernel::transform_matrix(&a.body, *a_offset)?, &solidcraft_kernel::transform_matrix(&b.body, *b_offset)?)
+}
+
+/// `f` of each of `items` on all cores, results in item order: the comparisons below measure
+/// each body, an integration over its faces, and a large assembly has thousands of them to
+/// compare. A failure is the item's error, as text.
+fn on_all_cores<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> std::result::Result<R, String> + Sync) -> Vec<Result<R>> {
+    solidcraft_kernel::map_on_threads(items, 16, f)
+        .into_iter()
+        .map(|r| match r {
+            Some(r) => r.map_err(EngineError::Other),
+            None => Err(EngineError::Other("a body could not be measured".into())),
+        })
+        .collect()
+}
+
+/// The measure of each piece of each body of `bodies`, measured on all cores.
+fn pieces_of(bodies: &[&ModelBody]) -> Vec<Result<Vec<Shape>>> {
+    on_all_cores(bodies, |b| b.body.lumps().map_err(|e| e.to_string())?.iter().map(|lump| Shape::of(lump).map_err(|e| e.to_string())).collect())
 }
 
 /// Whether `a` and `b` are the same solids, whatever they are called.
@@ -121,10 +139,29 @@ fn unmatched(a: &[&ModelBody], b: &[&ModelBody]) -> Result<Option<String>> {
             None => rest.push(*x),
         }
     }
+    // Each body rebuilt under its name beside the body of that name, compared all at once (the
+    // first of a name, as the loop below finds it while names are not repeated)
+    let mut named: std::collections::HashMap<&str, &ModelBody> = std::collections::HashMap::new();
+    for y in left.iter().copied() {
+        named.entry(y.name.as_str()).or_insert(y);
+    }
+    let pairs: Vec<(&ModelBody, &ModelBody)> = rest.iter().filter_map(|x| named.get(x.name.as_str()).map(|y| (*x, *y))).collect();
+    let alike: std::collections::HashMap<(*const ModelBody, *const ModelBody), Result<bool>> = pairs
+        .iter()
+        .map(|(x, y)| (std::ptr::from_ref(*x), std::ptr::from_ref(*y)))
+        .zip(on_all_cores(&pairs, |(x, y)| Ok(same_record(&x.body, &y.body) || same_solid(&x.body, &y.body).map_err(|e| e.to_string())?)))
+        .collect();
     let mut changed = Vec::new();
     for x in rest {
+        let same = |y: &ModelBody| -> Result<bool> {
+            match alike.get(&(std::ptr::from_ref(x), std::ptr::from_ref(y))) {
+                Some(Ok(same)) => Ok(*same),
+                Some(Err(e)) => Err(EngineError::Other(e.to_string())),
+                None => Ok(same_record(&x.body, &y.body) || same_solid(&x.body, &y.body)?),
+            }
+        };
         if let Some(i) = left.iter().position(|y| y.name == x.name)
-            && (same_record(&x.body, &left[i].body) || same_solid(&x.body, &left[i].body)?)
+            && same(left[i])?
         {
             left.swap_remove(i);
         } else {
@@ -132,17 +169,17 @@ fn unmatched(a: &[&ModelBody], b: &[&ModelBody]) -> Result<Option<String>> {
         }
     }
     let mut pieces = Vec::new();
-    for y in left {
-        for lump in y.body.lumps()? {
-            pieces.push(Shape::of(&lump)?);
-        }
+    for shapes in pieces_of(&left) {
+        pieces.extend(shapes?);
     }
-    for x in changed {
-        for lump in x.body.lumps()? {
-            let shape = Shape::of(&lump)?;
-            match pieces.iter().position(|y| shape.matches(y)) {
-                Some(i) => drop(pieces.swap_remove(i)),
-                None => return Ok(Some(format!("body {}", x.name))),
+    // The changed bodies a few at a time: the first one with no same pieces ends the comparison
+    for chunk in changed.chunks(64) {
+        for (x, shapes) in chunk.iter().zip(pieces_of(chunk)) {
+            for shape in shapes? {
+                match pieces.iter().position(|y| shape.matches(y)) {
+                    Some(i) => drop(pieces.swap_remove(i)),
+                    None => return Ok(Some(format!("body {}", x.name))),
+                }
             }
         }
     }
@@ -607,10 +644,12 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
     if let [single] = own.iter().copied().collect::<Vec<_>>().as_slice() {
         occurrences.insert(*single, 0);
     }
-    if let Some(j) = source.assembly.joints.iter().find(|j| {
-        (inner.contains(&j.a.occurrence) || inner.contains(&j.b.occurrence))
-            && !(occurrences.contains_key(&j.a.occurrence) && occurrences.contains_key(&j.b.occurrence))
-    }) {
+    if let Some(j) = source
+        .assembly
+        .joints
+        .iter()
+        .find(|j| j.uses_any_occurrence(&inner) && !j.a.occurrences().chain(j.b.occurrences()).all(|o| occurrences.contains_key(&o)))
+    {
         return Err(bad(cmd, format!("joint {} connects a part of {name} to the rest of the design", j.name)));
     }
     let mut bodies = BTreeSet::new();
@@ -649,6 +688,8 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
 /// The design `sc` makes on its own, called `stem`, evaluated and checked to build the bodies it
 /// has here, with notes on what stays behind and where its link belongs in the original timeline.
 fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Session, Vec<String>, usize)> {
+    #[cfg(test)]
+    tests::PART_DESIGNS.with(|n| n.set(n.get() + 1));
     let source = &s.doc;
     let (comp, name) = (sc.comp, &sc.name);
     // Its bodies, and those of the linked parts placed inside it and elsewhere
@@ -854,11 +895,18 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
         return Err(bad(cmd, format!("{name} builds {} bodies on its own instead of {}", built.bodies.len(), bodies.len() + used_up)));
     }
     let identity = solidcraft_doc::IDENTITY;
+    let mut compared = Vec::new();
     for b in bodies {
         let (Some(was), Some(now)) = (state.body(b), built.body(b)) else {
             return Err(bad(cmd, format!("{name} does not build body {b} on its own")));
         };
-        if !same_shape(was, source.model_body_offset(was).unwrap_or(&identity), now, part.doc.model_body_offset(now).unwrap_or(&identity))? {
+        let offsets = (*source.model_body_offset(was).unwrap_or(&identity), *part.doc.model_body_offset(now).unwrap_or(&identity));
+        compared.push((b, was, now, offsets));
+    }
+    // Compared on all cores, the first that differs said
+    let same = on_all_cores(&compared, |(_, was, now, (at, now_at))| same_shape(was, at, now, now_at).map_err(|e| e.to_string()));
+    for ((b, was, _, _), same) in compared.iter().zip(same) {
+        if !same? {
             if let Some(f) = source.feature(was.feature).filter(|f| sc.pulled.contains(&f.id)) {
                 return Err(bad(cmd, format!("body {b} comes out differently on its own: {} builds it from outside {name}", f.name)));
             }
@@ -934,7 +982,7 @@ fn clear_history(s: &mut Session, sc: &Scope) {
     for group in &mut a.rigid_groups {
         group.members.retain(|o| !inner.contains(o));
     }
-    a.joints.retain(|j| !inner.contains(&j.a.occurrence) && !inner.contains(&j.b.occurrence));
+    a.joints.retain(|j| !j.uses_any_occurrence(inner));
     a.origins.retain(|o| !o.origin.occurrences().any(|id| inner.contains(&id)));
     let joints: BTreeSet<u64> = a.joints.iter().map(|j| j.id).collect();
     a.links.retain(|l| joints.contains(&l.a) && joints.contains(&l.b));
@@ -1104,6 +1152,16 @@ impl Session {
 /// `component.extract`, as the module comment describes it. The new design's file is written
 /// last, once this design is found to look as it did before.
 pub(in crate::cmd) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
+    extract_finding_copies(s, p, true)
+}
+
+/// [`extract`] without its search for identical copies, which builds each component alike as a
+/// part design of its own: Split into Part Files replies without them (#28831).
+pub(in crate::cmd) fn extract_for_split(s: &mut Session, p: &Value) -> Result<Value> {
+    extract_finding_copies(s, p, false)
+}
+
+fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Result<Value> {
     let comp = component_key(s, p, "component", CMD)?;
     let sc = scope(s, comp, CMD)?;
     let given = str_(p, "path").filter(|x| !x.trim().is_empty() && x.len() < 4096).ok_or_else(|| bad(CMD, "`path` is required"))?;
@@ -1114,7 +1172,7 @@ pub(in crate::cmd) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
     if s.path.as_deref().is_some_and(|own| absolute(Path::new(own)) == file) {
         return Err(bad(CMD, "choose another file than this design's own"));
     }
-    let stem = file.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| sc.name.clone());
+    let stem = crate::cmd::file::import::file_stem_name(&file).unwrap_or_else(|| sc.name.clone());
     let (mut part, notices, last) = part_design(s, &sc, &stem, CMD)?;
     // The display opacity of the placements inside it goes along, from where the component was.
     let mut opacity = solidcraft_doc::display_opacity::DisplayOpacity::default();
@@ -1178,7 +1236,7 @@ pub(in crate::cmd) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
     let at = s.doc.features.iter().take(last).filter(|f| !sc.inside.contains(&f.id)).count();
     clear_history(s, &sc);
     let d = s.doc_mut();
-    let id = d.add_feature(sf.kind, Some(&stem))?;
+    let id = d.add_feature_in(sf.kind, Some(&stem), comp)?;
     if let Some(i) = d.feature_index(id)
         && i != at
     {
@@ -1187,7 +1245,6 @@ pub(in crate::cmd) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let source_names = sf.body_names.clone();
     if let Some(f) = d.feature_mut(id) {
-        f.component = comp;
         f.body_names = if solids.len() == sf.body_names.len() { solids } else { sf.body_names };
         f.link_faces = faces;
     }
@@ -1202,7 +1259,7 @@ pub(in crate::cmd) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
     s.refresh();
     let mut warnings = sf.warnings;
     warnings.extend(before.check(s, CMD, &sc.name)?);
-    let copies = copies_of(s, comp)?;
+    let copies = if find_copies { copies_of(s, comp)? } else { Vec::new() };
 
     part.path = s.path.clone();
     part.execute("file.save", &json!({"path": shown}))?;
@@ -1582,8 +1639,7 @@ fn bring_history(
     }
     t.refresh();
     let path = t.doc.first_path(comp);
-    let origin =
-        crate::cmd::component_clone::Source { doc: &part.doc, model: &part.model, pending_moves: part.uncaptured_moves(), other_design: true };
+    let origin = crate::cmd::component_clone::Source::other_design(&part);
     let (mut next, copy, copied) = crate::cmd::component_clone::build_into(&t, &origin, 0, comp, path).map_err(text)?;
     let new_ids: Vec<u64> = copy["features"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
     super::move_features_to(next.doc_mut(), &new_ids, at);
@@ -1679,7 +1735,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-extract-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        // macOS's temporary folder is under /var, a link to /private/var, and a design opened from
+        // it names its links by their real path; the folder's own real path keeps the two alike.
+        // (Windows' real path is a `\\?\` path, so only macOS.)
+        if cfg!(target_os = "macos") { dir.canonicalize().unwrap_or(dir) } else { dir }
     }
 
     fn volumes(s: &Session) -> BTreeMap<String, i64> {
@@ -1870,6 +1929,48 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_refuses_a_joint_to_an_inner_part_of_a_repeated_step_assembly() {
+        use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
+
+        let dir = tempfile::tempdir().unwrap();
+        let step = dir.path().join("rig.step");
+        let beam = box_solid(Vec3::ZERO, Vec3::new(20.0, 4.0, 4.0)).unwrap();
+        let products = [
+            ExportProduct { name: "Rig".into(), bodies: Vec::new(), children: vec![(1, solidcraft_doc::IDENTITY, "Beam-1".into())] },
+            ExportProduct { name: "Beam".into(), bodies: vec![ExportBody { name: "Beam".into(), body: &beam, color: None }], children: Vec::new() },
+        ];
+        std::fs::write(&step, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+
+        let mut s = Session::default();
+        let rig = run(&mut s, "file.insert_step", json!({"path": step, "link": false}))["component"].as_u64().unwrap();
+        let beam = s.doc.occurrence_of(s.doc.find_component("Beam").unwrap()).unwrap().id;
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let second = run(&mut s, "occurrence.copy", json!({"component": rig, "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+        run(
+            &mut s,
+            "joint.create",
+            json!({"name": "Hold Beam", "type": "rigid", "a": {"occurrence": 0, "point": [0, 0, 0]},
+                "b": {"path": [second, beam], "face": [110, 2, 4]}, "quiet": true}),
+        );
+        let joint = &s.doc.assembly.joints[0];
+        assert_eq!(joint.b.occurrence, second);
+        assert_eq!(joint.b.inside, [beam]);
+        let inspected = run(&mut s, "joint.inspect", json!({"joint": "Hold Beam"}));
+        assert_eq!(inspected["joints"][0]["b"]["resolves"], true, "{inspected}");
+        assert_eq!(inspected["joints"][0]["errors"], json!([]), "{inspected}");
+
+        let before = serde_json::to_value(&*s.doc).unwrap();
+        let file = dir.path().join("extracted.sc");
+        let result = s.execute("component.extract", &json!({"component": rig, "path": file}));
+        assert!(
+            matches!(&result, Err(EngineError::BadParams { msg, .. }) if msg.contains("joint Hold Beam connects a part of rig to the rest of the design")),
+            "{result:?}"
+        );
+        assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+        assert!(!file.exists());
     }
 
     #[test]
@@ -3230,6 +3331,41 @@ mod tests {
     }
 
     #[test]
+    fn the_first_body_that_differs_is_said_however_many_are_compared() {
+        // More bodies than are measured at a time (64), each built again, so each is compared on
+        // all cores by its record and then by its measure
+        let row = |n: usize| {
+            let mut s = Session::default();
+            for i in 0..n {
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"length": 10 + i, "width": 10, "height": 10, "corner": [100 * i, 0, 0], "body_name": format!("B{i}")}),
+                );
+            }
+            s
+        };
+        let (one, two, more) = (row(70), row(70), row(72));
+        let (was, now, more) = (one.model.state(), two.model.state(), more.model.state());
+        let (was, mut now): (Vec<ModelBody>, Vec<ModelBody>) = (was.bodies.clone(), now.bodies.clone());
+        fn refs(v: &[ModelBody]) -> Vec<&ModelBody> {
+            v.iter().collect()
+        }
+        assert_eq!(unmatched(&refs(&was), &refs(&now)).unwrap(), None);
+
+        // Renamed, each is found by its shape, past the first 64 too
+        for b in &mut now {
+            b.name = format!("{} again", b.name);
+        }
+        assert_eq!(unmatched(&refs(&was), &refs(&now)).unwrap(), None);
+
+        // Two changed past the first 64: the first of them is said, as comparing one at a time said it
+        now[66].body = more.bodies[70].body.clone();
+        now[68].body = more.bodies[71].body.clone();
+        assert_eq!(unmatched(&refs(&was), &refs(&now)).unwrap(), Some("body B66".to_string()));
+    }
+
+    #[test]
     fn a_solid_the_kernel_cannot_measure_is_compared_by_its_box_and_counts() {
         // As a body read from STEP whose pieces integrate to no volume ("no mass")
         let refused = || Err(solidcraft_kernel::KernelError::Invalid("no mass".into()));
@@ -3354,5 +3490,83 @@ mod tests {
         run(&mut part, "doc.open", json!({"path": dir.join("Plate.scprt")}));
         assert!(part.doc.param("plate_h").is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Part designs built on this thread: one per extraction, and one per component alike that
+    // the search for identical copies builds.
+    thread_local! {
+        pub(super) static PART_DESIGNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// `n` boxes, each in a component of its own, moved apart: all alike, or each one taller.
+    fn alike_boxes(n: usize, alike: bool) -> Session {
+        let mut s = Session::default();
+        for i in 0..n {
+            run(&mut s, "component.activate", json!({"component": 0}));
+            let made = run(&mut s, "component.create", json!({"name": format!("P{i}"), "grounded": false}));
+            let height = if alike { 10 } else { 10 + i };
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": height, "body_name": format!("Body{i}")}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "occurrence.move", json!({"occurrence": made["occurrence"], "translate": [20 * i, 0, 0]}));
+        }
+        s
+    }
+
+    /// Split into Part Files as it was before #28831: `component.extract`, identical copies
+    /// searched, for each top-level component in turn. Its parts, warnings and copies.
+    fn split_finding_copies(s: &mut Session, dir: &Path) -> (Vec<Value>, Vec<String>, Vec<Value>) {
+        let chosen: Vec<(u64, String)> = s.doc.components.iter().filter(|c| c.id != 0 && c.parent == 0).map(|c| (c.id, c.name.clone())).collect();
+        let (mut parts, mut warnings, mut copies) = (Vec::new(), Vec::new(), Vec::new());
+        for (component, name) in chosen {
+            let path = dir.join(format!("{name}.scprt")).to_string_lossy().into_owned();
+            let done = run(s, "component.extract", json!({"component": component, "path": path}));
+            warnings.extend(done["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|w| format!("{name}: {w}")));
+            copies.push(done["copies"].clone());
+            parts.push(json!({"component": component, "name": name, "path": path}));
+        }
+        (parts, warnings, copies)
+    }
+
+    /// Split into Part Files builds one part design per part, where searching each part's
+    /// identical copies built one more for every part alike still in the design (#28831), and
+    /// splits as before: the same parts, warnings and design, and part files with the same
+    /// content.
+    #[test]
+    fn split_all_builds_no_part_design_for_copies_and_splits_as_before() {
+        let n = 4;
+        for alike in [true, false] {
+            let dir = folder(if alike { "split-alike" } else { "split-unlike" });
+            let mut s = alike_boxes(n, alike);
+            PART_DESIGNS.with(|c| c.set(0));
+            let out = run(&mut s, "component.split_all", json!({"folder": dir, "overwrite": true}));
+            let built = PART_DESIGNS.with(std::cell::Cell::get);
+            // Each part file's document.json and other authored parts, as a link fingerprints
+            // them: each save writes its caches anew, so the bytes of two saves can differ.
+            let read = |s: &Session| {
+                s.doc.links.values().map(|l| solidcraft_io::design_content_sha256(&std::fs::read(&l.path).unwrap()).unwrap()).collect::<Vec<_>>()
+            };
+            let files = read(&s);
+
+            let mut old = alike_boxes(n, alike);
+            PART_DESIGNS.with(|c| c.set(0));
+            let (parts, warnings, copies) = split_finding_copies(&mut old, &dir);
+            let built_before = PART_DESIGNS.with(std::cell::Cell::get);
+            assert_eq!(out["parts"], json!(parts), "{out}");
+            assert_eq!(out["warnings"], json!(warnings), "{out}");
+            assert!(*s.doc == *old.doc, "alike: {alike}");
+            assert_eq!(files.len(), n);
+            assert!(files == read(&old), "alike: {alike}");
+
+            assert_eq!(built, n, "alike: {alike}");
+            if alike {
+                // The first part has the three others as copies; each later one, those left.
+                assert_eq!(copies.iter().map(|c| c.as_array().unwrap().len()).collect::<Vec<_>>(), [3, 2, 1, 0]);
+                assert_eq!(built_before, 10);
+            } else {
+                assert!(copies.iter().all(|c| c == &json!([])));
+                assert_eq!(built_before, n);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

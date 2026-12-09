@@ -42,6 +42,39 @@ fn cuboid(low: V3, high: V3) -> (Vec<V3>, Vec<Tri>) {
     (points, triangles)
 }
 
+#[test]
+fn repair_identifies_closed_shells_sharing_edges_instead_of_only_reporting_holes() {
+    // The box above plugs the square opening of a plate, touching its top rim but sharing
+    // no faces. Use separate corners at the contact, as an STL gives them.
+    let outer = [[-15., -15.], [15., -15.], [15., 15.], [-15., 15.]];
+    let inner = [[-5., -5.], [5., -5.], [5., 5.], [-5., 5.]];
+    let mut points = Vec::new();
+    for (ring, z) in [(outer, 0.), (outer, 10.), (inner, 0.), (inner, 10.)] {
+        points.extend(ring.map(|[x, y]| [x, y, z]));
+    }
+    let mut triangles = Vec::new();
+    let mut quad = |[a, b, c, d]: [u32; 4]| triangles.extend([[a, b, c], [a, c, d]]);
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        quad([i, j, 4 + j, 4 + i]); // Outer wall.
+        quad([8 + j, 8 + i, 12 + i, 12 + j]); // Hole wall.
+        quad([4 + i, 4 + j, 12 + j, 12 + i]); // Top of plate.
+        quad([j, i, 8 + i, 8 + j]); // Bottom of plate.
+    }
+    let (box_points, box_triangles) = cuboid([-5., -5., 10.], [5., 5., 20.]);
+    points.extend(box_points);
+    triangles.extend(box_triangles.into_iter().map(|t| t.map(|c| c + 16)));
+
+    let answer = repair(&points, &triangles, NEVER).unwrap();
+    assert!(!answer.report.closed(), "{:?}", answer.report);
+    assert!(answer.report.shells_sharing_edges, "{:?}", answer.report);
+
+    // A genuinely open input and one with a duplicate facet are not diagnosed as shells.
+    assert!(!shells_sharing_edges(&points, &triangles[1..], NEVER).unwrap());
+    triangles.push(triangles[0]);
+    assert!(!shells_sharing_edges(&points, &triangles, NEVER).unwrap());
+}
+
 /// A closed prism of `sides` round a circle of `radius` (mm) from z = 0 to `height`, facing out;
 /// each cap is a fan about its centre. The bottom cap's triangles come first.
 fn cylinder(sides: u32, radius: f64, height: f64) -> (Vec<V3>, Vec<Tri>) {
@@ -3014,6 +3047,76 @@ fn a_shell_given_inward_in_the_notch_of_a_concave_one_is_turned_out() {
 }
 
 #[test]
+fn a_shell_crossing_another_gets_one_way_whatever_facet_comes_first() {
+    // #26939: an L-shaped prism (10 x 10 x 10 mm, a 6 x 6 mm notch) looking out, and a cuboid
+    // from [1, 1, 4] to [7, 7, 6] given looking in. Its bounds lie inside the prism's, but it
+    // crosses the prism's notch walls, so some of its probes lie in the prism's material and
+    // some in the notch. The probe that decides used to be the first in the facets' order, so
+    // the cuboid stayed a cavity or was turned out depending on which facet came first. Now the
+    // probes go in the order of their corners' places, so every order gives one answer. The
+    // test runs the cuboid's 12 facets starting at each of them, and each facet's corners
+    // starting at each corner, and asserts the cuboid's signed volume is the same every time.
+    let outline = [
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 4.0],
+        [4.0, 4.0],
+        [4.0, 10.0],
+        [0.0, 10.0],
+    ];
+    let mut points: Vec<V3> = outline.iter().map(|p| [p[0], p[1], 0.0]).collect();
+    points.extend(outline.iter().map(|p| [p[0], p[1], 10.0]));
+    let mut prism = Vec::new();
+    for i in 1..5u32 {
+        prism.push([0, i + 1, i]);
+        prism.push([6, 6 + i, 6 + i + 1]);
+    }
+    for i in 0..6u32 {
+        let j = (i + 1) % 6;
+        prism.push([i, j, 6 + j]);
+        prism.push([i, 6 + j, 6 + i]);
+    }
+    let base = points.len() as u32;
+    let (box_points, box_tris) = cuboid([1.0, 1.0, 4.0], [7.0, 7.0, 6.0]);
+    points.extend(box_points);
+    // given looking in
+    let inward: Vec<Tri> = box_tris
+        .iter()
+        .map(|t| [t[0] + base, t[2] + base, t[1] + base])
+        .collect();
+    let mut ways = Vec::new();
+    for start in 0..inward.len() {
+        for turn in 0..3 {
+            let mut order: Vec<Tri> = inward
+                .iter()
+                .cycle()
+                .skip(start)
+                .take(inward.len())
+                .map(|t| {
+                    let mut t = *t;
+                    t.rotate_left(turn);
+                    t
+                })
+                .collect();
+            let mut given = prism.clone();
+            given.append(&mut order);
+            let mut tris = given.clone();
+            by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
+            let cuboid_volume = volume(&points, tris.get(prism.len()..).unwrap_or_default());
+            ways.push((start, turn, cuboid_volume > 0.0));
+        }
+    }
+    let first = ways.first().map(|w| w.2);
+    let differing: Vec<_> = ways.iter().filter(|w| Some(w.2) != first).collect();
+    assert!(
+        differing.is_empty(),
+        "the cuboid's way depends on the facet order: {} of {} orders (start, turn, out) differ from the first: {differing:?}",
+        differing.len(),
+        ways.len()
+    );
+}
+
+#[test]
 fn a_shell_whose_centres_all_round_off_its_planes_is_still_placed() {
     // CodeRabbit's case: the L-shaped prism above, and in its notch a tetrahedron whose corners
     // are such that no facet centre lies in its facet's plane exactly once rounded, so every
@@ -3671,6 +3774,55 @@ fn rings_whose_ray_is_dense_ask_the_ray_once() {
     // 7.1 million units; before the dense search was remembered, 52.1 million (and 2,000
     // rings went past the limit)
     assert!(work < 20_000_000, "{work}");
+}
+
+/// `n` square rings of [`square_ring`], ring i from 3i + 1 to 3i + 2 mm from their common
+/// axis, all given looking in, with their coordinates turned by `turn` (so the common axis can
+/// be x or y), and the volume they hold as solids.
+fn rings_round_an_axis(n: u32, turn: fn(V3) -> V3) -> (Vec<V3>, Vec<Tri>, f64) {
+    let (mut points, mut rings) = (Vec::new(), Vec::new());
+    for i in 0..n {
+        let r = f64::from(3 * i);
+        let (p, ring) = square_ring(r + 1.0, r + 2.0);
+        let base = points.len() as u32;
+        points.extend(p.iter().map(|q| turn(*q)));
+        rings.extend(ring.iter().map(|x| x.map(|c| c + base)));
+    }
+    let solid = volume(&points, &rings);
+    let given: Vec<Tri> = rings.iter().map(|x| [x[0], x[2], x[1]]).collect();
+    (points, given, solid)
+}
+
+#[test]
+fn rings_round_x_or_y_are_searched_along_their_own_axis() {
+    // #26934: 2,000 rings round x, or round y, given looking in. A ray up z from a ring passes
+    // through the shadows of every larger ring, so the search for the shells round each ring
+    // asked it, found too many facets, and went on through every larger ring by bounds: work
+    // growing with the square of their number (73.5 million units for 2,000 rings round x,
+    // and 25,000 rings went past the limit). The ray now runs along the first axis with few
+    // facets by it: along the rings' own axis, a ray from a ring meets only that ring's
+    // neighbours. Each ring is a solid, turned out.
+    let round_x: fn(V3) -> V3 = |q| [q[2], q[0], q[1]];
+    let round_y: fn(V3) -> V3 = |q| [q[1], q[2], q[0]];
+    for (name, turn) in [("x", round_x), ("y", round_y)] {
+        let (points, given, solid) = rings_round_an_axis(2000, turn);
+        assert!(solid > 0.0);
+        let mut tris = given.clone();
+        let work = by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
+        let v = volume(&points, &tris);
+        assert!(
+            (v - solid).abs() < 1e-6 * solid,
+            "round {name}: {v} vs {solid}"
+        );
+        let turned_out: Vec<Tri> = given.iter().map(|x| [x[0], x[2], x[1]]).collect();
+        assert_eq!(
+            windings(&tris),
+            windings(&turned_out),
+            "round {name}: each ring turned out"
+        );
+        eprintln!("work for 2,000 rings round {name}: {work}");
+        assert!(work < 15_000_000, "round {name}: {work}");
+    }
 }
 
 #[test]

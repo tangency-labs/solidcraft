@@ -404,7 +404,7 @@ fn a_size_switched_between_diameter_and_radius_keeps_its_unit_and_its_text() {
 fn editing_a_coil_reopens_its_dialog_filled_in_and_ok_redefines_it() {
     // #3862: Edit Feature on a coil opens the Coil dialog with every setting it was made with,
     // not the command line; OK changes what was edited and keeps the rest.
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::doc::{CoilSection, FeatureKind};
     use solidcraft_engine::geom::prelude::*;
     let mut h = design("mm");
@@ -459,7 +459,7 @@ fn editing_a_coil_keeps_an_explicit_axis_origin_expression() {
         .run("solid.coil", json!({"axis":{"origin":["axis_x",0,0],"dir":[0,0,1]},"diameter":20,"section_size":1,"revolutions":1,"pitch":8}))
         .unwrap();
     let id = made["feature"].as_u64().unwrap();
-    h.app.session.selection = vec![solidcraft_engine::Sel::Feature { id: sketch }, solidcraft_engine::Sel::Axis { name: "Y".into() }];
+    h.app.session.selection = vec![solidcraft_engine::Sel::Feature { id: sketch }, solidcraft_engine::Sel::Axis { name: "Y".into(), feature: None }];
     h.app.edit_feature(id);
     h.frames(3);
     let d = h.app.dialog.as_ref().unwrap();
@@ -477,7 +477,9 @@ fn editing_a_coil_keeps_an_explicit_axis_origin_expression() {
 #[test]
 fn editing_a_coil_preserves_its_axis_reference_and_reverse_option() {
     let mut h = design("mm");
-    h.app.run("construct.axis.two_points", json!({"a":{"point":[30,0,0]},"b":{"point":[30,0,10]},"name":"Spin"})).unwrap();
+    let spin = h.app.run("construct.axis.two_points", json!({"a":{"point":[30,0,0]},"b":{"point":[30,0,10]},"name":"Spin"})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
     h.app.run("parameters.add", json!({"name":"offset","expression":"40 mm"})).unwrap();
     let reply = h
         .app
@@ -492,15 +494,15 @@ fn editing_a_coil_preserves_its_axis_reference_and_reverse_option() {
     h.app.edit_feature(id);
     h.frames(3);
     let d = h.app.dialog.as_ref().unwrap();
-    assert_eq!(d.inputs[1].items, vec![solidcraft_engine::Sel::Axis { name: "Spin".into() }]);
+    assert_eq!(d.inputs[1].items, vec![solidcraft_engine::Sel::Axis { name: "Spin".into(), feature: Some(spin) }]);
     assert_eq!(d.extra["reversed"], true);
-    assert_eq!(d.extra["axis"], "Spin");
+    assert_eq!(d.extra["axis"], spin.to_string());
     type_into(&mut h, "pitch", "10");
     ok(&mut h);
     match &h.app.session.doc.feature(id).unwrap().kind {
         solidcraft_engine::doc::FeatureKind::Coil { base, axis_ref, reversed, .. } => {
             assert_eq!(base[0].as_str(), "offset");
-            assert!(matches!(axis_ref, Some(solidcraft_engine::doc::AxisRef::Construction { name }) if name.as_ref() == "Spin"));
+            assert!(matches!(axis_ref, Some(solidcraft_engine::doc::AxisRef::Construction { feature }) if *feature == spin));
             assert!(*reversed);
         }
         other => panic!("expected coil: {other:?}"),
@@ -530,7 +532,7 @@ fn editing_a_coil_keeps_its_explicit_world_axis_and_saved_base() {
     assert_eq!(command(&d)["base"], json!(["offset", 0.0, 0.0]));
 
     d.active = 1;
-    d.pick(&h.app.session, solidcraft_engine::Sel::Axis { name: "Y".into() });
+    d.pick(&h.app.session, solidcraft_engine::Sel::Axis { name: "Y".into(), feature: None });
     assert_eq!(command(&d)["axis"], json!({"type":"world","axis":"Y"}));
     assert_eq!(command(&d)["base"], json!([0.0, 0.0, 0.0]));
 }
@@ -554,7 +556,7 @@ fn editing_a_coil_keeps_a_saved_sketch_coordinate_axis() {
         h.app.edit_feature(id);
         h.frames(3);
         let d = h.app.dialog.as_ref().unwrap();
-        assert_eq!(d.inputs[1].items, vec![solidcraft_engine::Sel::Axis { name: axis.into() }]);
+        assert_eq!(d.inputs[1].items, vec![solidcraft_engine::Sel::Axis { name: axis.into(), feature: None }]);
         let commands = apply_commands(&h.app, d).unwrap();
         assert_eq!(commands[0].1["params"]["axis"], json!({"type":"sketch_axis","axis":axis}));
         type_into(&mut h, "pitch", "10");
@@ -623,7 +625,7 @@ fn editing_a_coil_can_replace_a_deleted_sketch_axis() {
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["params"]["axis"], saved_axis);
 
     d.active = 1;
-    d.pick(&h.app.session, solidcraft_engine::Sel::Axis { name: "Z".into() });
+    d.pick(&h.app.session, solidcraft_engine::Sel::Axis { name: "Z".into(), feature: None });
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["params"]["axis"], json!({"type":"world","axis":"Z"}));
     h.app.dialog = Some(d);
     h.frames(2);
@@ -1078,7 +1080,7 @@ fn the_cylinder_dialog_takes_its_base_point() {
 
 #[test]
 fn a_point_picked_in_the_box_dialog_becomes_its_corner_or_centre() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = design("mm");
     // The box made here overlaps Base, which the window would join or cut (#6901): this test is
@@ -1118,7 +1120,7 @@ fn a_point_picked_in_the_box_dialog_becomes_its_corner_or_centre() {
 
 #[test]
 fn a_point_picked_in_the_box_dialog_reads_in_the_design_unit() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = design("in");
     h.app.preferences.auto_operation = false;
@@ -1246,7 +1248,7 @@ fn editing_a_sphere_torus_or_cone_shows_its_placement_and_keeps_it() {
 
 #[test]
 fn a_point_picked_in_the_sphere_or_torus_dialog_becomes_its_centre() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = design("mm");
     h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Base"})).unwrap();
@@ -1325,7 +1327,7 @@ fn the_point_input_of_the_box_sphere_and_torus_takes_snap_points() {
         h.app.start(cmd);
         h.frames(3);
         assert!(crate::snap_wake::wanted(&h.app), "{cmd}");
-        let point = solidcore_record::Vec3::new(5.0, 7.5, 0.0);
+        let point = cad_values::Vec3::new(5.0, 7.5, 0.0);
         let hit = crate::viewport::Hit::Vertex { body: String::new(), point };
         let sel = h.app.dialog.as_ref().and_then(|d| d.active_input()).and_then(|i| i.accepts(&hit, None, |_, _| false));
         let Some(sel) = sel else { panic!("{cmd}: the snap point is not taken") };

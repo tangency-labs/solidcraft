@@ -5,7 +5,7 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 
-use solidcraft_kernel::api::record::{Vec2, Vec3};
+use cad_values::{Vec2, Vec3};
 
 /// Polyline samples per spline span / conic / ellipse quarter.
 const SPAN_SAMPLES: usize = 24;
@@ -43,8 +43,8 @@ const ALONG_SAMPLES: usize = 64;
 /// the first one's start. Lines and arcs are measured exactly; other pieces over
 /// [`ALONG_SAMPLES`] chords each. The point is evaluated on its piece, so it lies on the curve.
 /// `None` without pieces or for a share that is not a number.
-pub fn point_along(segs: &[solidcraft_kernel::api::record::Seg2], at: f64) -> Option<Vec2> {
-    use solidcraft_kernel::api::record::Seg2;
+pub fn point_along(segs: &[cad_values::Seg2], at: f64) -> Option<Vec2> {
+    use cad_values::Seg2;
     let first = segs.first()?;
     if !at.is_finite() {
         return None;
@@ -255,7 +255,7 @@ pub fn spline_point(p: &[Vec2], control: bool, degree: u8, t: f64) -> Vec2 {
         return p.first().copied().unwrap_or_default();
     }
     if control {
-        return bspline_at(p, degree.clamp(1, solidcraft_kernel::api::record::MAX_BEZIER_DEGREE as u8) as usize, t);
+        return bspline_at(p, degree.clamp(1, cad_values::MAX_BEZIER_DEGREE as u8) as usize, t);
     }
     let spans = fit_spans(p);
     let n = spans.len().max(1);
@@ -745,9 +745,15 @@ pub fn spline_end_tangent_mode(p: &[Vec2], control: bool, periodic: bool, at_end
 }
 
 /// The Bézier pieces (each `degree + 1` points) of the clamped uniform B-spline over `ctrl`
-/// (Boehm knot insertion until every interior knot has multiplicity `degree`).
+/// (Boehm knot insertion until every interior knot has multiplicity `degree`). Fewer than two
+/// control points make no piece, as they make no curve in [`spline_point`] and
+/// [`spline_polyline`]: a design file can hold a spline with no points, and the span count
+/// below would be `0 - 1`.
 pub fn bspline_beziers(ctrl: &[Vec2], degree: usize) -> Vec<Vec<Vec2>> {
     let n = ctrl.len();
+    if n < 2 {
+        return Vec::new();
+    }
     let k = degree.min(n.saturating_sub(1)).max(1);
     let spans = n - k;
     let mut knots = vec![0.0; k + 1];
@@ -792,7 +798,7 @@ pub fn spline_polyline(p: &[Vec2], control: bool, degree: u8) -> Vec<Vec2> {
         return p.to_vec();
     }
     if control {
-        return bspline_polyline(p, degree.clamp(1, solidcraft_kernel::api::record::MAX_BEZIER_DEGREE as u8) as usize);
+        return bspline_polyline(p, degree.clamp(1, cad_values::MAX_BEZIER_DEGREE as u8) as usize);
     }
     let mut out = Vec::new();
     for (p0, p1, t0, t1) in fit_spans(p) {
@@ -962,6 +968,30 @@ mod tests {
             let g = (i as f64 + 0.4) / 4.0;
             assert!(bez(c, 0.4).dist(spline_point(&p, false, 3, g)) < 1e-9);
         }
+    }
+
+    /// A control spline whose list of points is empty, which no command draws but a damaged
+    /// design file can hold (the file's reader takes it), has no pieces. The span count was
+    /// `0 - 1`: "attempt to subtract with overflow" where that is checked, and where it is not
+    /// (a release build) a number of knots to push that has no end. The design opens and the
+    /// sketch's exact curves are asked for as before.
+    #[test]
+    fn a_control_spline_without_points_has_no_pieces() {
+        for degree in 1..=3 {
+            assert!(bspline_beziers(&[], degree).is_empty(), "no points, degree {degree}");
+            assert!(bspline_beziers(&[Vec2::new(1.0, 2.0)], degree).is_empty(), "one point, degree {degree}");
+        }
+        let mut sketch = crate::Sketch::new();
+        let pts: Vec<usize> =
+            [(0.0, 0.0), (10.0, 5.0), (20.0, -3.0), (30.0, 8.0)].iter().map(|(x, y)| sketch.add_point(Vec2::new(*x, *y), None).unwrap()).collect();
+        let spline = crate::CurveKind::Spline { pts, handles: Vec::new(), degree: 3, control: true, periodic: false, nurbs: None };
+        let index = sketch.add_curve(spline, Some("s1")).unwrap();
+        assert_eq!(sketch.exact_segs(index).map(|segs| segs.len()), Some(1), "four control points of degree 3 are one piece");
+        // The same sketch as a file holds it, with the spline's points gone.
+        let mut saved = serde_json::to_value(&sketch).unwrap();
+        saved["curves"][index]["pts"] = serde_json::json!([]);
+        let damaged: crate::Sketch = serde_json::from_value(saved).unwrap();
+        assert_eq!(damaged.exact_segs(index).map(|segs| segs.len()), Some(0));
     }
 
     #[test]

@@ -1404,8 +1404,8 @@ fn via_regions_keep_analytic_circles() {
     assert_eq!(region.outer.segs.len(), 1);
     assert_eq!(region.holes.len(), 1);
     assert_eq!(region.holes[0].segs.len(), 1);
-    assert!(matches!(region.outer.segs[0], solidcraft_kernel::api::record::Seg2::Arc { .. }));
-    assert!(matches!(region.holes[0].segs[0], solidcraft_kernel::api::record::Seg2::Arc { .. }));
+    assert!(matches!(region.outer.segs[0], cad_values::Seg2::Arc { .. }));
+    assert!(matches!(region.holes[0].segs[0], cad_values::Seg2::Arc { .. }));
 }
 
 #[test]
@@ -1865,8 +1865,7 @@ fn base64_wrapped(bytes: &[u8]) -> String {
 
 /// A 10 x 20 x 30 mm box as a STEP file, packed the way KiCad embeds it (one zstd frame).
 fn packed_box_step() -> Vec<u8> {
-    let block = solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10.0, 20.0, 30.0))
-        .unwrap();
+    let block = solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10.0, 20.0, 30.0)).unwrap();
     let text = solidcraft_kernel::step_export(&[&block], "").unwrap();
     ruzstd::encoding::compress_to_vec(text.as_bytes(), ruzstd::encoding::CompressionLevel::Fastest)
 }
@@ -2620,4 +2619,27 @@ fn outline_strokes_charge_the_segment_limit_before_appending() {
         assert_eq!(limited.len(), MAX_OUTLINE_SEGMENTS);
         assert_eq!(&limited[MAX_OUTLINE_SEGMENTS - expected.len()..], expected.as_slice());
     }
+}
+
+/// A board that is a link beside its project, in the other case: the folder's listing holds
+/// regular files only, so the board is found by opening each name, as before the listing.
+#[cfg(unix)]
+#[test]
+fn a_project_finds_its_board_through_a_link() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-kicad-project-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("real.kicad_pcb"), "(kicad_pcb)").unwrap();
+    std::fs::write(dir.join("demo.kicad_pro"), "{}").unwrap();
+    std::os::unix::fs::symlink(dir.join("real.kicad_pcb"), dir.join("demo.KICAD_PCB")).unwrap();
+    let found = kicad_board_path(&dir.join("demo.kicad_pro")).unwrap();
+    if dir.join("DEMO.KICAD_PRO").exists() {
+        // A disk that ignores case (macOS) opens the link under either name, so the name in the
+        // project's own case, tried first, finds it: the same board.
+        assert_eq!(found, dir.join("demo.kicad_pcb"));
+        assert_eq!(std::fs::read_to_string(&found).unwrap(), "(kicad_pcb)");
+    } else {
+        assert_eq!(found, dir.join("demo.KICAD_PCB"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -3,7 +3,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 use super::super::{Clip, Dashes, Group, Invalid, Item, ObjectKind, Scene};
 use crate::bspline::tests::Lcg;
 use crate::prelude::*;
-use solidcore_record::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2};
 
 fn p(x: f64, y: f64) -> Vec2 {
     Vec2::new(x, y)
@@ -239,8 +239,8 @@ fn what_cant_be_clipped_is_refused() {
 /// clip, isn't cut yet.
 #[test]
 fn a_fill_is_kept_or_dropped_whole() {
-    let square = |x0: f64, y0: f64, x1: f64, y1: f64| solidcore_record::Loop2::polygon(&[p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)]);
-    let fill = |outer, holes| Item::Fill { region: solidcore_record::Region2 { outer, holes } };
+    let square = |x0: f64, y0: f64, x1: f64, y1: f64| cad_values::Loop2::polygon(&[p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)]);
+    let fill = |outer, holes| Item::Fill { region: cad_values::Region2 { outer, holes } };
     let crossing = "not supported yet: a fill crossing a clip's edge (#4890 A8)";
     for clip in [rect(0.0, 0.0, 10.0, 10.0), Clip::Circle { center: p(5.0, 5.0), radius: 7.5 }] {
         for (item, kept) in [
@@ -248,7 +248,7 @@ fn a_fill_is_kept_or_dropped_whole() {
             (fill(square(20.0, 20.0, 30.0, 30.0), vec![]), Some(false)),
             // Round the clip, its hole round it too: wholly outside.
             (fill(square(-20.0, -20.0, 30.0, 30.0), vec![square(-15.0, -15.0, 25.0, 25.0)]), Some(false)),
-            (fill(solidcore_record::Loop2::polygon(&[p(8.0, 5.0), p(30.0, 0.0), p(30.0, 10.0)]), vec![]), None),
+            (fill(cad_values::Loop2::polygon(&[p(8.0, 5.0), p(30.0, 0.0), p(30.0, 10.0)]), vec![]), None),
             (fill(square(-20.0, -20.0, 30.0, 30.0), vec![]), None),
         ] {
             let scene = Scene::new(p(420.0, 297.0), vec![Group { object: 1, kind: ObjectKind::View, items: vec![item.clone()] }]);
@@ -501,8 +501,7 @@ fn shapes_at_the_clips_edge_keep_exactly_what_lies_inside() {
     // outside, where it crosses and is refused by name; one below it, touching, is dropped whole,
     // unless its top edge is two EPS inside. A fill that is the clip's own rectangle is kept.
     let scene = |item: &Item| Scene::new(p(420.0, 297.0), vec![Group { object: 1, kind: ObjectKind::View, items: vec![item.clone()] }]);
-    let fill =
-        |corners: &[Vec2]| Item::Fill { region: solidcore_record::Region2 { outer: solidcore_record::Loop2::polygon(corners), holes: vec![] } };
+    let fill = |corners: &[Vec2]| Item::Fill { region: cad_values::Region2 { outer: cad_values::Loop2::polygon(corners), holes: vec![] } };
     let own = fill(&[p(10.0, 10.0), p(60.0, 10.0), p(60.0, 40.0), p(10.0, 40.0)]);
     assert_eq!(groups_cut(&scene(&own), &[(1, rect_clip)]).ok().map(|groups| groups[0].items.clone()), Some(vec![own.clone()]));
     for s in offsets {
@@ -562,11 +561,27 @@ fn clips_are_part_of_the_scene() {
     assert!(scene.validate().is_err(), "validate checks them too");
 }
 
+/// A picture with its own clip stays while that window meets it, wherever its object's clip is:
+/// its own replaces the object's, as a detail view's window cuts its picture (#25425).
+#[test]
+fn a_picture_with_its_own_clip_stays_while_that_clip_meets_it() {
+    let own = rect(2.0, 2.0, 8.0, 8.0);
+    let picture = crate::paper::Picture { source: 1, rect: crate::Aabb2 { min: p(0.0, 0.0), max: p(10.0, 10.0) }, opacity: 1.0, clip: Some(own) };
+    let scene = Scene::new(p(420.0, 297.0), vec![Group { object: 1, kind: ObjectKind::View, items: vec![Item::Picture(picture)] }]);
+    // The object's clip misses the picture altogether.
+    let clipped = Scene { clips: vec![(1, rect(20.0, 0.0, 30.0, 10.0))], ..scene };
+    let on = clipped.prepare().unwrap().on_grid(crate::paper::grid::Grid::NANOMETRE).unwrap();
+    match on.groups.first().and_then(|g| g.items.first()) {
+        Some(crate::paper::grid::GridItem::Picture { clip: handed, .. }) => assert_eq!(*handed, Some(own)),
+        other => panic!("the picture, cut to its own clip: {other:?}"),
+    }
+}
+
 /// Pictures aren't cut here: one wholly outside its object's clip is dropped, and one meeting it is
 /// kept whole, with the clip handed on to its writer.
 #[test]
 fn a_picture_is_dropped_or_handed_on_with_the_clip_it_crosses() {
-    let picture = crate::paper::Picture { source: 1, rect: crate::Aabb2 { min: p(0.0, 0.0), max: p(10.0, 10.0) }, opacity: 1.0 };
+    let picture = crate::paper::Picture { source: 1, rect: crate::Aabb2 { min: p(0.0, 0.0), max: p(10.0, 10.0) }, opacity: 1.0, clip: None };
     let scene = Scene::new(p(420.0, 297.0), vec![Group { object: 1, kind: ObjectKind::View, items: vec![Item::Picture(picture)] }]);
     let circle = |x: f64, y: f64, radius: f64| Clip::Circle { center: p(x, y), radius };
     // The corners of the 10 mm square are 7.0711 mm from its middle; (13, 13) is 4.2426 mm from its

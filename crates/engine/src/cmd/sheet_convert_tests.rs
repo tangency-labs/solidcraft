@@ -1333,7 +1333,7 @@ fn contains(s: &Session, p: [f64; 3]) -> bool {
         .state()
         .bodies
         .first()
-        .is_some_and(|b| b.body.classify_point(solidcore_record::Vec3::new(p[0], p[1], p[2])).unwrap() == solidcraft_kernel::PointClass::Inside)
+        .is_some_and(|b| b.body.classify_point(cad_values::Vec3::new(p[0], p[1], p[2])).unwrap() == solidcraft_kernel::PointClass::Inside)
 }
 
 /// Count actual LINE geometry on an owned layer after the shared layered read.
@@ -1896,7 +1896,7 @@ fn a_converted_trays_corners_are_closed_and_relieved_as_a_flanged_trays_are() {
         // each, so each circle is counted once.
         if shape == "round" {
             let dxf = run(&mut s, "sheet.export_dxf", json!({}))["dxf"].as_str().unwrap_or_default().to_string();
-            let mut arcs: Vec<(solidcore_record::Vec2, f64)> = Vec::new();
+            let mut arcs: Vec<(cad_values::Vec2, f64)> = Vec::new();
             for g in solidcraft_io::read_dxf(&dxf).unwrap_or_default() {
                 if let solidcraft_io::Geom2::Arc { c, a, .. } = g {
                     let rr = a.dist(c);
@@ -1906,12 +1906,10 @@ fn a_converted_trays_corners_are_closed_and_relieved_as_a_flanged_trays_are() {
                 }
             }
             assert_eq!(arcs.len(), 4, "{arcs:?}");
-            let lo = solidcore_record::Vec2::new(
-                arcs.iter().map(|(c, _)| c.x).fold(f64::MAX, f64::min),
-                arcs.iter().map(|(c, _)| c.y).fold(f64::MAX, f64::min),
-            );
+            let lo =
+                cad_values::Vec2::new(arcs.iter().map(|(c, _)| c.x).fold(f64::MAX, f64::min), arcs.iter().map(|(c, _)| c.y).fold(f64::MAX, f64::min));
             for (x, y) in [(0.0, 0.0), (92.0 + ba, 0.0), (92.0 + ba, 52.0 + ba), (0.0, 52.0 + ba)] {
-                let at = lo + solidcore_record::Vec2::new(x, y);
+                let at = lo + cad_values::Vec2::new(x, y);
                 assert!(arcs.iter().any(|(c, r)| c.dist(at) < 1e-6 && (r - 4.0).abs() < 1e-6), "({x}, {y}): {arcs:?}");
             }
         }
@@ -2306,7 +2304,7 @@ fn converted_plate_attachment_ref(s: &Session, sketch: u64) -> &solidcraft_doc::
 
 fn check_converted_plate_side(s: &Session, attached: u64, fixed: u64, axis: usize, expected: f64, initial: f64) {
     use solidcraft_doc::FaceAttachmentStatus;
-    let on_axis = |p: solidcore_record::Vec3| if axis == 0 { p.x } else { p.y };
+    let on_axis = |p: cad_values::Vec3| if axis == 0 { p.x } else { p.y };
     let plane = s.model.state().sketch(attached).unwrap().plane;
     assert!((on_axis(plane.origin) - expected).abs() < 1e-6, "attached: {plane:?}; expected axis {axis} at {expected}");
     assert!(on_axis(plane.normal()) > 1.0 - 1e-9, "{plane:?}");
@@ -2509,6 +2507,45 @@ fn walls_standing_apart_round_an_opening_convert_with_their_corners_cut_on_the_d
     run(&mut s, "sheet.convert", json!({"body": "Collar", "face": [-80, 0, 0.8], "bends": bends}));
     let ring = volume(&mut s);
     assert!((four - ring).abs() < 1e-6, "walls apart {four}, ring {ring}");
+}
+
+/// Walls standing apart at a corner of the plate's outline, not of an opening, are no opening's
+/// corner: a 200 x 150 plate 0.8 thick (GI_0.8T) with walls 0.8 thick and 20 high on its south
+/// and west edges, their outer faces on the edges, each ending `gap` short of the other's inner
+/// face. Their lines on the plate's top face stop `gap` short of where they cross, and the plate's
+/// square between their ends lies past both, as round an opening's corner; but the plate runs on
+/// past the square, and the walls lie flat outward, away from each other. They convert as they
+/// did before walls standing apart round an opening did: as walls standing further apart than the
+/// sheet's thickness, which no corner of an opening reaches, with nothing cut at the corner.
+/// Walls apart by 0.5 or 0.8 were refused for a while ("the slit that parts two walls at a corner
+/// of an opening would cut the sheet apart").
+#[test]
+fn walls_standing_apart_at_a_corner_of_the_plates_outline_convert_as_walls_further_apart_do() {
+    let tray = |gap: f64| {
+        let mut s = Session::default();
+        let rule = json!({"name": "GI_0.8T", "thickness": "0.8", "bend_radius": "0.5", "k_factor": "0.44", "gap": "0.5", "corner_relief_shape": "tear", "active": true});
+        run(&mut s, "sheet.manage_rules", rule);
+        run(&mut s, "solid.box", json!({"corner": [-100, -75, 0], "length": 200, "width": 150, "height": 0.8, "body_name": "Tray"}));
+        run(&mut s, "solid.box", json!({"corner": [-99.2 + gap, -75, 0.8], "length": 199.2 - gap, "width": 0.8, "height": 20, "operation": "join"}));
+        run(&mut s, "solid.box", json!({"corner": [-100, -74.2 + gap, 0.8], "length": 0.8, "width": 149.2 - gap, "height": 20, "operation": "join"}));
+        let r = run(&mut s, "sheet.convert", json!({"body": "Tray", "face": [0, 0, 0.8], "bends": [[0, -74.2, 0.8], [-99.2, 0, 0.8]]}));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let f = flat(&mut s);
+        let mut lengths: Vec<f64> =
+            f["bends"].as_array().cloned().unwrap_or_default().iter().map(|b| b["length"].as_f64().unwrap_or(f64::NAN)).collect();
+        lengths.sort_by(f64::total_cmp);
+        (r["warning"].clone(), m["bodies"][0]["kernel"]["shells"].clone(), volume(&mut s), lengths)
+    };
+    let (warning, shells, folded, lengths) = tray(2.0);
+    assert!(warning.is_null() && shells == 1 && lengths.len() == 2, "{warning} {shells} {lengths:?}");
+    for gap in [0.5, 0.8] {
+        let (w, sh, v, l) = tray(gap);
+        assert!(w.is_null() && sh == 1, "{gap}: {w} {sh}");
+        assert!(
+            (v - folded).abs() < 1e-6 && l.len() == lengths.len() && l.iter().zip(&lengths).all(|(a, b)| (a - b).abs() < 1e-6),
+            "{gap}: {v} {l:?} vs {folded} {lengths:?}"
+        );
+    }
 }
 
 /// #11903's B_SOLID: a ring of walls 0.8 thick and 20 high round the 100 x 80 opening, closed

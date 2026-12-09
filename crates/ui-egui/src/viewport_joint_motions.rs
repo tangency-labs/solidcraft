@@ -22,10 +22,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{Document, IDENTITY, Mat, ModelState, apply_point, mat_inverse, mat_mul};
 use solidcraft_engine::geom::Aabb3;
-use solidcraft_kernel::api::record::Vec3;
 
 use super::SolveApp;
 use crate::gpu::{MotionRows, Motions, UNMOVED_SLOT};
@@ -113,8 +113,45 @@ pub(crate) fn moved_bodies(app: &SolveApp) -> Vec<usize> {
 /// Follow the drag under way: whether this frame draws it by moving its bodies, and each
 /// carrier's move.
 pub(crate) fn follow(app: &mut SolveApp) {
+    // A `motion.play` preview of a design since changed, or over moves since changed (an exploded
+    // view shown, a free move), shows nothing any more: its frame and poses go, so they don't draw
+    // over the new moves, and the next drag or study starts from the design.
+    let s = &mut app.session;
+    if let Some(shown) = s.play_preview.as_ref().filter(|p| !Arc::ptr_eq(&p.design, &s.doc) || p.pending != s.pending_moves) {
+        if s.drag_preview.as_ref().is_some_and(|d| Arc::ptr_eq(&d.design, &shown.design)) {
+            s.drag_preview = None;
+        }
+        if shown.poses {
+            s.pending_poses = None;
+        }
+        s.play_preview = None;
+    }
     let motions = app.viewport.joint_motions.take();
     app.viewport.joint_motions = next(app, motions);
+}
+
+/// The design, world and uncaptured moves the frames shown now began on: a joint drag's, a joint
+/// handle drag's, the Motion Study dialog's steps or the steps `motion.play` previews.
+fn began_on(app: &SolveApp) -> Option<(&Arc<Document>, &Arc<ModelState>, &BTreeMap<u64, Mat>)> {
+    crate::joint_drag::began_on(app)
+        .or_else(|| crate::joint_handles::began_on(app))
+        .or_else(|| crate::dialogs_motion::began_on(app))
+        // A step that shows poses is drawn from the placed world: the GPU moves only occurrences.
+        .or_else(|| play_preview(app).filter(|p| !p.poses).map(|p| (&p.design, &p.world, &p.pending)))
+}
+
+/// The steps `motion.play` previews, while one is shown on this design over the moves it began on.
+fn play_preview(app: &SolveApp) -> Option<&solidcraft_engine::PlayPreview> {
+    let s = &app.session;
+    s.play_preview.as_ref().filter(|p| {
+        Arc::ptr_eq(&p.design, &s.doc) && p.pending == s.pending_moves && s.drag_preview.as_ref().is_some_and(|d| Arc::ptr_eq(&d.design, &p.design))
+    })
+}
+
+/// A study is being played as a preview (`motion.play` with `preview`): nothing under the pointer
+/// lights up, as during a joint drag, so its steps pick nothing from the moving parts.
+pub(crate) fn playing_preview(app: &SolveApp) -> bool {
+    play_preview(app).is_some()
 }
 
 /// The motions for this frame of the drag under way (`motions`: the last frame's), its bodies
@@ -122,7 +159,7 @@ pub(crate) fn follow(app: &mut SolveApp) {
 /// none without a drag whose frames are shown, on another design, with other uncaptured moves, or
 /// without a GPU.
 fn next(app: &SolveApp, motions: Option<DragMotions>) -> Option<DragMotions> {
-    let (doc, world, pending) = crate::joint_drag::began_on(app).or_else(|| crate::joint_handles::began_on(app))?;
+    let (doc, world, pending) = began_on(app)?;
     if !Arc::ptr_eq(doc, &app.session.doc) || *pending != app.session.pending_moves || app.viewport.gpu.is_none() {
         return None;
     }
@@ -134,9 +171,12 @@ fn next(app: &SolveApp, motions: Option<DragMotions>) -> Option<DragMotions> {
     // Sorted again too when what is shown changed (a body, sketch or construction hidden or shown
     // mid-drag), and when the scene a moving body waits for its slot in has been built again.
     let waits = l.slotless && l.scene != app.viewport.key;
-    if moves.keys().any(|o| !l.moved.contains(o)) || waits || l.shown != super::base_scene_key(app) {
+    // The previous motion state is detached during follow(). Use the drag's starting world
+    // for the edge mask so a scene key lookup cannot place the drag preview on the CPU.
+    let shown = super::base_scene_key(app, &l.world);
+    if moves.keys().any(|o| !l.moved.contains(o)) || waits || l.shown != shown {
         l.moved.extend(moves.keys().copied());
-        l.sort(app);
+        l.sort(app, shown);
     }
     l.on = !l.bodies.is_empty() && !l.slotless && drawable(app, &l);
     if l.on {
@@ -201,7 +241,7 @@ impl DragMotions {
 
     /// Sort the bodies into the still ones and those the moved occurrences carry: the bodies under
     /// each moved occurrence path, each with its slot in the motion table.
-    fn sort(&mut self, app: &SolveApp) {
+    fn sort(&mut self, app: &SolveApp, shown: u64) {
         let boxes = super::body_bounds(app, &self.world);
         let arena = app.viewport.palette.lock().unwrap_or_else(|e| e.into_inner());
         let mut carriers: Vec<Carrier> = Vec::new();
@@ -263,7 +303,7 @@ impl DragMotions {
             || self.world.sketches.iter().any(|sk| solidcraft_engine::view::sketch_shown(s, sk.feature) && moves_with(sk.feature))
             || self.world.construct.iter().any(|c| s.construction_visible(&c.name) && moves_with(c.feature));
         self.carriers = carriers;
-        self.shown = super::base_scene_key(app);
+        self.shown = shown;
         self.scene = app.viewport.key;
     }
 
@@ -311,7 +351,8 @@ fn drawable(app: &SolveApp, l: &DragMotions) -> bool {
         && !(l.see_through && sorted_on_the_cpu)
         && app.ui.visual_style != 2
         // A dialog draws what it previews or picks where the world shown has it.
-        && app.dialog.is_none()
+        // The Motion Study dialog shows its steps only as these moves (`dialogs_motion::began_on`).
+        && (app.dialog.is_none() || crate::dialogs_motion::began_on(app).is_some())
         && !crate::print_face_ui::shown(app)
         && app.session.section.is_empty()
         && super::section_planes(app).is_empty()
@@ -347,7 +388,7 @@ fn lit_moves(l: &DragMotions, s: &Sel) -> bool {
 /// began on (a drag that ended, or another design's tab, has none).
 fn drawn(app: &SolveApp) -> Option<&DragMotions> {
     let l = app.viewport.joint_motions.as_ref().filter(|l| l.on)?;
-    let (doc, _, _) = crate::joint_drag::began_on(app).or_else(|| crate::joint_handles::began_on(app))?;
+    let (doc, _, _) = began_on(app)?;
     (Arc::ptr_eq(doc, &app.session.doc) && Arc::ptr_eq(&l.doc, doc)).then_some(l)
 }
 

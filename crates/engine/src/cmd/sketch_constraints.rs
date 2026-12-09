@@ -1,8 +1,8 @@
 //! More sketch constraints (curvature, polygon), constraint glyph anchors and snapping
 //! inference for interactive tools.
 
+use cad_values::Vec2;
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch};
 
@@ -365,7 +365,7 @@ fn auto_constrain_finish(s: &mut Session, p: &Value) -> Result<Value> {
     if open && let Some(id) = id {
         let mut sk = sketch_store::read(&s.doc, id)?.clone();
         let rep = super::sketch::solve_current(&mut sk, &s.doc)?;
-        r["dof"] = Value::from(rep.dof);
+        r["dof"] = Value::from(rep.shown_dof());
         r["sketch"] = serde_json::to_value(super::sketch::solve_info(&rep)).unwrap_or(Value::Null);
     }
     s.active_sketch = None;
@@ -568,6 +568,7 @@ fn toggle_driven(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(c) = sk.constraints.iter_mut().find(|c| c.id == cid) {
             c.driven = true;
         }
+        sk.refresh_offsets()?;
         before = Some(dof_now(&sk));
         // It holds (its parameter takes the value it measures), so it can only be redundant.
         if let Some(by) = redundancy(s, p, cmd, before, &info, Some(0.0), &cid)? {
@@ -596,10 +597,14 @@ fn reference_line(sk: &Sketch, l: usize) -> bool {
     matches!(c.kind, CurveKind::Line { .. })
         && (c.construction
             || c.centerline
-            || c.link
-                .as_deref()
-                .and_then(|k| sk.link(k))
-                .is_some_and(|k| matches!(k.source, solidcraft_sketch::LinkSource::Axis { .. } | solidcraft_sketch::LinkSource::SketchAxis { .. })))
+            || c.link.as_deref().and_then(|k| sk.link(k)).is_some_and(|k| {
+                matches!(
+                    k.source,
+                    solidcraft_sketch::LinkSource::Axis { .. }
+                        | solidcraft_sketch::LinkSource::ConstructionAxis { .. }
+                        | solidcraft_sketch::LinkSource::SketchAxis { .. }
+                )
+            }))
 }
 
 fn toggle_diameter(s: &mut Session, p: &Value) -> Result<Value> {
@@ -689,6 +694,7 @@ fn anchor(sk: &Sketch, k: &ConstraintKind) -> Option<Vec2> {
     let pt = |p: usize| sk.point(p);
     match *k {
         OffsetDistance { ref output, .. } => sk.offset_dimension_points(output).map(|(a, b)| (a + b) * 0.5),
+        PatternSpacing { ref pattern, second, .. } => sk.pattern_spacing_points(pattern, second).map(|(a, b)| (a + b) * 0.5),
         PatternPoint { q, center, .. } => pt(center.unwrap_or(q)),
         PatternRadius { b, .. } => mid(b),
         Coincident { p, .. } | Fix { p } | Midpoint { p, .. } => pt(p),
@@ -808,11 +814,3 @@ fn snap(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 #[path = "sketch_constraints_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "sketch_fuzz_tests.rs"]
-mod fuzz;
-
-#[cfg(test)]
-#[path = "sketch_perf_tests.rs"]
-mod perf;

@@ -834,7 +834,15 @@ fn rectangular_pattern_expressions_follow_parameters_and_survive_reopening() {
     run(&mut s, "parameters.change", json!({"name":"copies","expression":"2"}));
     assert_eq!(s.world_state().unwrap().sketch(1).unwrap().sketch.patterns[0].instances.len(), 3);
     run(&mut s, "parameters.change", json!({"name":"pitch","new_name":"step"}));
-    assert_eq!(serde_json::to_value(&s.doc.sketch(1).unwrap().patterns[0]).unwrap()["expressions"]["spacing"], "step");
+    let sk = s.doc.sketch(1).unwrap();
+    let spacings: Vec<&str> = sk
+        .constraints
+        .iter()
+        .filter(|c| matches!(c.kind, ConstraintKind::PatternSpacing { .. }))
+        .filter_map(|c| s.doc.param(c.param.as_deref()?))
+        .map(|p| p.expr.as_str())
+        .collect();
+    assert_eq!(spacings, ["step", "step / 2"], "each spacing dimension's parameter keeps its expression");
     assert!(s.execute("parameters.change", &json!({"delete":"step"})).is_err());
 }
 
@@ -1105,4 +1113,223 @@ fn rectangular_row_lengths_read_alike_everywhere_and_row_values_are_snapshotted(
     let after = &state.sketch(1).unwrap().sketch;
     assert!(point(after, &format!("{copy}.center")).dist(Vec2::new(56.8, 5.)) < 1e-6);
     assert_ne!(crate::own_values(after), before);
+}
+
+/// A fixed circle of radius 2 round (0, `y`) patterned 4 times along x, `spacing` apart, and a
+/// construction line from its centre to the first copy's; the pattern's spacing dimension.
+fn row_of_circles(s: &mut Session, y: f64, spacing: f64) -> String {
+    let c = run(s, "sketch.circle.center", json!({"center": [0, y], "radius": 2}));
+    let circle = ids(&c["curves"]).first().cloned().or_else(|| c["created"]["curves"][0].as_str().map(str::to_string)).unwrap();
+    run(s, "sketch.constraint.fix", json!({"entity": circle, "fixed": true}));
+    let pattern = run(s, "sketch.pattern.rectangular", json!({"entities": [circle], "count": 4, "spacing": spacing, "dir": [1, 0]}));
+    let dimensions = ids(&pattern["dimensions"]);
+    assert_eq!(dimensions.len(), 1, "one spacing, one dimension: {pattern}");
+    run(s, "sketch.line", json!({"points": [[0, y], [spacing, y]], "construction": true}));
+    dimensions[0].clone()
+}
+
+/// Checks the copies of pattern `index` stand at `xs` on `y`, each keeping the seed's radius.
+fn copies_at(s: &Session, index: usize, xs: [f64; 3], y: f64) {
+    let sk = sketch(s);
+    let centres: Vec<Vec2> = sk.patterns[index]
+        .instances
+        .iter()
+        .map(|i| {
+            let CurveKind::Circle { c, r } = sk.curves[sk.curve_index(&i.curves[0]).unwrap()].kind else { panic!("a circle") };
+            assert!(close(r, 2.0), "the copy keeps the seed's radius: {r}");
+            sk.points[c].pos
+        })
+        .collect();
+    assert_eq!(centres.len(), 3);
+    for (c, x) in centres.iter().zip(xs) {
+        assert!(close(c.x, x) && close(c.y, y), "{centres:?} should stand at {xs:?}");
+    }
+}
+
+#[test]
+fn a_patterns_spacing_turns_driven_and_other_constraints_set_it() {
+    // Nothing sets it: one more freedom, the copies where they were.
+    let mut s = new_sketch();
+    let k = row_of_circles(&mut s, 0.0, 10.0);
+    let t = run(&mut s, "sketch.toggle_driven", json!({"constraint": k, "driven": true}));
+    assert_eq!(t["sketch"]["dof"], 1, "{t}");
+    copies_at(&s, 0, [10.0, 20.0, 30.0], 0.0);
+
+    // Equal to a level line 12 mm long, then 15 mm.
+    run(&mut s, "sketch.line", json!({"points": [[0, -10], [12, -10]]}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "l2"}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l2.start", "fixed": true}));
+    let d = run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "type": "length", "value": 12}));
+    let e = run(&mut s, "sketch.constraint.equal", json!({"a": "l1", "b": "l2"}));
+    assert_eq!(e["sketch"]["dof"], 0, "{e}");
+    copies_at(&s, 0, [12.0, 24.0, 36.0], 0.0);
+    run(&mut s, "parameters.change", json!({"name": d["param"], "expression": "15 mm"}));
+    copies_at(&s, 0, [15.0, 30.0, 45.0], 0.0);
+    let measured = sketch(&s).constraints.iter().find(|c| c.id == k).and_then(|c| c.kind.value()).unwrap();
+    assert!(close(measured, 15.0), "the driven dimension measures the spacing: {measured}");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    reopened.active_sketch = s.active_sketch;
+    copies_at(&reopened, 0, [15.0, 30.0, 45.0], 0.0);
+
+    // Driving, the same equal is refused.
+    let mut s = new_sketch();
+    row_of_circles(&mut s, 0.0, 10.0);
+    run(&mut s, "sketch.line", json!({"points": [[0, -10], [12, -10]]}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "l2"}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l2.start", "fixed": true}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "type": "length", "value": 12}));
+    assert!(s.execute("sketch.constraint.equal", &json!({"a": "l1", "b": "l2"})).is_err());
+
+    // A second row whose driven spacing follows the first row's, 7 mm, then 9 mm.
+    let mut s = new_sketch();
+    let first = row_of_circles(&mut s, 0.0, 7.0);
+    let second = row_of_circles(&mut s, 20.0, 10.0);
+    run(&mut s, "sketch.toggle_driven", json!({"constraint": second, "driven": true}));
+    let e = run(&mut s, "sketch.constraint.equal", json!({"a": "l2", "b": "l1"}));
+    assert_eq!(e["sketch"]["dof"], 0, "{e}");
+    copies_at(&s, 1, [7.0, 14.0, 21.0], 20.0);
+    let param = sketch(&s).constraints.iter().find(|c| c.id == first).and_then(|c| c.param.clone()).unwrap();
+    run(&mut s, "parameters.change", json!({"name": param, "expression": "9 mm"}));
+    copies_at(&s, 0, [9.0, 18.0, 27.0], 0.0);
+    copies_at(&s, 1, [9.0, 18.0, 27.0], 20.0);
+}
+
+#[test]
+fn a_patterns_spacing_dimension_follows_edits_and_goes_with_its_direction() {
+    let mut s = new_sketch();
+    let k = row_of_circles(&mut s, 0.0, 10.0);
+    let pattern = sketch(&s).patterns[0].id.clone();
+    run(&mut s, "sketch.pattern.rectangular", json!({"pattern": pattern, "spacing": 11}));
+    copies_at(&s, 0, [11.0, 22.0, 33.0], 0.0);
+    let dimension = sketch(&s).constraints.iter().find(|c| c.id == k).cloned().unwrap();
+    assert!(close(dimension.kind.value().unwrap(), 11.0));
+    run(&mut s, "sketch.toggle_driven", json!({"constraint": k, "driven": true}));
+    let e = s.execute("sketch.pattern.rectangular", &json!({"pattern": pattern, "spacing": 12})).unwrap_err().to_string();
+    assert!(e.contains("make"), "{e}");
+    run(&mut s, "sketch.pattern.rectangular", json!({"pattern": pattern, "count": 5, "spacing": 11}));
+    assert_eq!(sketch(&s).patterns[0].instances.len(), 4, "the spacing it has goes with a new count");
+    assert!(sketch(&s).constraints.iter().any(|c| c.id == k && c.driven));
+    run(&mut s, "sketch.pattern.rectangular", json!({"pattern": pattern, "count": 4}));
+    run(&mut s, "sketch.toggle_driven", json!({"constraint": k, "driven": false}));
+    let one = run(&mut s, "sketch.pattern.rectangular", json!({"pattern": pattern, "distance1": "count_extent", "extent1": 30}));
+    assert!(ids(&one["dimensions"]).is_empty(), "extent sets the spacing: {one}");
+    assert!(!sketch(&s).constraints.iter().any(|c| c.id == k));
+    copies_at(&s, 0, [10.0, 20.0, 30.0], 0.0);
+}
+
+/// Checks every copy of the first pattern stands at its slot's steps of `sx` along x and `sy`
+/// along y, keeping the seed's radius.
+fn grid_at(s: &Session, sx: f64, sy: f64) {
+    let sk = sketch(s);
+    for instance in &sk.patterns[0].instances {
+        let [i, j] = instance.index;
+        let CurveKind::Circle { c, r } = sk.curves[sk.curve_index(&instance.curves[0]).unwrap()].kind else { panic!("a circle") };
+        let at = sk.points[c].pos;
+        assert!(close(r, 2.0) && close(at.x, i as f64 * sx) && close(at.y, j as f64 * sy), "{:?} {at:?} r {r}", instance.index);
+    }
+}
+
+#[test]
+fn each_direction_of_a_pattern_has_its_own_spacing_dimension_driven_on_its_own() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"id": "seed", "center": [0, 0], "radius": 2}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "seed", "fixed": true}));
+    let p = run(
+        &mut s,
+        "sketch.pattern.rectangular",
+        json!({"entities": ["seed"], "count": 3, "spacing": 10, "count2": 3, "spacing2": 8, "dir": [1, 0]}),
+    );
+    let [along, across] = <[String; 2]>::try_from(ids(&p["dimensions"])).unwrap();
+    grid_at(&s, 10.0, 8.0);
+    let line = |s: &mut Session, points: Value, construction: bool| {
+        run(s, "sketch.line", json!({"points": points, "construction": construction}))["created"]["curves"][0].as_str().unwrap().to_string()
+    };
+    let first = line(&mut s, json!([[0, 0], [10, 0]]), true);
+    let second = line(&mut s, json!([[0, 0], [0, 8]]), true);
+    let width = line(&mut s, json!([[0, -20], [12, -20]]), false);
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": width}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{width}.start"), "fixed": true}));
+    let w = run(&mut s, "sketch.dimension", json!({"entities": [width], "type": "length", "value": 12}))["param"].clone();
+    let height = line(&mut s, json!([[-20, 0], [-20, 6]]), false);
+    run(&mut s, "sketch.constraint.vertical", json!({"line": height}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{height}.start"), "fixed": true}));
+    let h = run(&mut s, "sketch.dimension", json!({"entities": [height], "type": "length", "value": 6}))["param"].clone();
+
+    // The first direction driven, the second still drives.
+    let t = run(&mut s, "sketch.toggle_driven", json!({"constraint": along, "driven": true}));
+    assert_eq!(t["sketch"]["dof"], 1, "{t}");
+    let e = run(&mut s, "sketch.constraint.equal", json!({"a": first, "b": width}));
+    assert_eq!(e["sketch"]["dof"], 0, "{e}");
+    grid_at(&s, 12.0, 8.0);
+    assert!(s.execute("sketch.constraint.equal", &json!({"a": second, "b": height})).is_err(), "the second spacing still drives");
+
+    // Then the second, each set by its own line.
+    let t = run(&mut s, "sketch.toggle_driven", json!({"constraint": across, "driven": true}));
+    assert_eq!(t["sketch"]["dof"], 1, "{t}");
+    let e = run(&mut s, "sketch.constraint.equal", json!({"a": second, "b": height}));
+    assert_eq!(e["sketch"]["dof"], 0, "{e}");
+    grid_at(&s, 12.0, 6.0);
+    run(&mut s, "parameters.change", json!({"name": w, "expression": "15 mm"}));
+    run(&mut s, "parameters.change", json!({"name": h, "expression": "5 mm"}));
+    grid_at(&s, 15.0, 5.0);
+    let sk = sketch(&s);
+    let value = |id: &str| sk.constraints.iter().find(|c| c.id == id).and_then(|c| c.kind.value()).unwrap();
+    assert!(close(value(&along), 15.0) && close(value(&across), 5.0), "each dimension measures its own spacing");
+}
+
+/// Trimming or breaking a circle of a circular pattern opens it into an arc, which has no radius
+/// of its own for the pattern to hold. It was refused with "pattern radius needs two circles or
+/// ellipses" from 0.11.0 on; now the trim goes through and the pattern's association is released,
+/// as trimming a patterned line's end releases it, with every circle left where it was (#27474).
+#[test]
+fn trimming_or_breaking_a_patterned_circle_releases_the_pattern() {
+    let build = || {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":25,"id":"big"}));
+        run(&mut s, "sketch.circle.center", json!({"center":[0,25],"radius":2.5,"id":"seed"}));
+        let copies = ids(&run(&mut s, "sketch.pattern.circular", json!({"entities":["seed"],"center":[0,0],"count":6}))["curves"]);
+        (s, copies)
+    };
+    // The outside of a circle centred on the big circle: the piece the trim takes, between the
+    // two crossings.
+    let outside = |s: &Session, id: &str| {
+        let c = point(&sketch(s), &format!("{id}.center"));
+        let u = c.normalized().unwrap();
+        (c, c + u * 2.5)
+    };
+    let pattern_relations = |s: &Session| {
+        sketch(s).constraints.iter().filter(|c| matches!(c.kind, ConstraintKind::PatternPoint { .. } | ConstraintKind::PatternRadius { .. })).count()
+    };
+    for (command, which) in [("sketch.trim", 0), ("sketch.trim", 3), ("sketch.trim", usize::MAX), ("sketch.break", 0)] {
+        let (mut s, copies) = build();
+        let target = copies.get(which).cloned().unwrap_or_else(|| "seed".into());
+        let centres: Vec<Vec2> =
+            std::iter::once("seed").chain(copies.iter().map(String::as_str)).map(|id| point(&sketch(&s), &format!("{id}.center"))).collect();
+        let (centre, at) = outside(&s, &target);
+        let before = s.doc.to_json();
+        let out = run(&mut s, command, json!({"curve": &target, "at": [at.x, at.y]}));
+        assert_eq!(out["sketch"]["solved"], true, "{command} {target}: {out}");
+        let sk = sketch(&s);
+        let CurveKind::Arc { c, a, b } = sk.curves[sk.curve_index(&target).unwrap()].kind else {
+            panic!("{command} {target}: {:?}", sk.curves[sk.curve_index(&target).unwrap()].kind)
+        };
+        assert!(sk.point(c).unwrap().dist(centre) < 1e-6, "{command} {target}");
+        for p in [a, b] {
+            assert!((sk.point(p).unwrap().dist(centre) - 2.5).abs() < 1e-6, "{command} {target}");
+        }
+        // The association goes; the circles stay where the pattern put them.
+        assert!(sk.patterns.is_empty(), "{command} {target}");
+        assert_eq!(pattern_relations(&s), 0, "{command} {target}");
+        let after: Vec<Vec2> =
+            std::iter::once("seed").chain(copies.iter().map(String::as_str)).map(|id| point(&sk, &format!("{id}.center"))).collect();
+        for (was, now) in centres.iter().zip(&after) {
+            assert!(was.dist(*now) < 1e-6, "{command} {target}: {was:?} -> {now:?}");
+        }
+        check_relations(&s);
+        // It saves and reopens, and undo brings the pattern back.
+        solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(sketch(&s).patterns.len(), 1);
+    }
 }

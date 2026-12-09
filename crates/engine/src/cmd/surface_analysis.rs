@@ -3,8 +3,8 @@
 //! continuity seams, isocurves and curvature combs) are one group: one at a time is on, and
 //! `inspect.analysis` says which or turns it off.
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_feature_fabrication::overhang::{Settings, report_body};
 use solidcraft_geom::prelude::*;
 
@@ -534,9 +534,17 @@ impl ThicknessBudget {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bodies [`thickness_shares`] has read on this thread: the work a test counts.
+    static SHARED_BODIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The share of a Thickness analysis's work each of `bodies` (the ones it measures) may do ([`ThicknessBudget::shares`]): a body that is not a closed solid needs
 /// none.
 fn thickness_shares(bodies: &[&solidcraft_doc::ModelBody]) -> Vec<ThicknessBudget> {
+    #[cfg(test)]
+    SHARED_BODIES.with(|n| n.set(n.get() + bodies.len()));
     let needs: Vec<usize> = bodies
         .iter()
         .map(|b| {
@@ -634,6 +642,12 @@ impl Session {
     pub fn thickness_map(&self, b: &solidcraft_doc::ModelBody) -> Option<std::sync::Arc<crate::ThicknessMap>> {
         if crate::on_window_thread() {
             return self.thickness_kept(b);
+        }
+        // What is kept is answered before the share is worked out: `thickness_map_within` hands
+        // a kept map back without reading its budget, and the share reads every shown body's
+        // faces, which a view asking for each body in turn would do once per body.
+        if let Some(m) = self.thickness_kept(b) {
+            return Some(m);
         }
         let budget = self.world_state().ok().and_then(|st| {
             let shown = self.thickness_bodies(&st);
@@ -1957,7 +1971,7 @@ mod tests {
         s.execute("inspect.environment_map", &json!({})).unwrap();
         assert_eq!(s.analysis, Some(SurfaceAnalysis::Environment));
         s.execute("inspect.accessibility", &json!({"direction": [0, 0, -3]})).unwrap();
-        assert_eq!(s.analysis, Some(SurfaceAnalysis::Access { dir: solidcore_record::Vec3::new(0.0, 0.0, -1.0) }));
+        assert_eq!(s.analysis, Some(SurfaceAnalysis::Access { dir: cad_values::Vec3::new(0.0, 0.0, -1.0) }));
         s.execute("inspect.curvature_map", &json!({"clear": true})).unwrap();
         assert_eq!(s.analysis, None);
         assert_eq!(s.undo.len(), undo, "no undo steps");
@@ -2137,7 +2151,7 @@ mod tests {
         let seam = s.continuity[0].clone();
         let revision = s.revision;
         s.execute("view.apply", &json!({"camera":{"target":[1,2,3],"yaw":0,"pitch":0,"distance":40}})).unwrap();
-        assert_eq!(s.camera.unwrap().target, solidcore_record::Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(s.camera.unwrap().target, cad_values::Vec3::new(1.0, 2.0, 3.0));
         // Camera apply is an echo; these real display changes advance Session's view revision.
         s.execute("browser.visibility", &json!({"items":[seam.body],"visible":false})).unwrap();
         s.execute("browser.visibility", &json!({"items":[seam.body],"visible":true})).unwrap();
@@ -2592,3 +2606,7 @@ mod tests {
         assert!(body["skipped"].is_string() && body["measured"].as_u64() == Some(0) && body["thinnest"].is_null(), "{body}");
     }
 }
+
+#[cfg(test)]
+#[path = "surface_analysis_thickness_tests.rs"]
+mod thickness_tests;

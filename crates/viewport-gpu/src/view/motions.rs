@@ -96,9 +96,14 @@ impl Motions {
     /// The first slot that moves and one past the last, as the shader's uniform takes them: both
     /// 0 when nothing moves.
     pub fn range(&self) -> [f32; 2] {
+        self.slot_range().map(|s| s as f32)
+    }
+
+    /// [`Motions::range`] as slots (the GPU cull's uniform takes them so).
+    pub fn slot_range(&self) -> [u32; 2] {
         match (self.slots.keys().next(), self.slots.keys().next_back()) {
-            (Some(first), Some(last)) => [*first as f32, (*last + 1) as f32],
-            _ => [0.0, 0.0],
+            (Some(first), Some(last)) => [*first, *last + 1],
+            _ => [0, 0],
         }
     }
 
@@ -150,6 +155,11 @@ impl MotionTable {
     /// The view every group-0 bind group binds.
     pub fn view(&self) -> &wgpu::TextureView {
         &self.view
+    }
+
+    /// The motions the table holds ([`MotionTable::set`]).
+    pub fn held(&self) -> &Motions {
+        &self.held
     }
 
     /// Bring the table to `motions`: only the slots whose motion changed are written, each run of

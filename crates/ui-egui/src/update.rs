@@ -464,7 +464,7 @@ impl InstallKind {
 /// (docs/releasing.md: `solidcraft-windows-x64.msi`, `solidcraft-linux-x86_64.AppImage`, …), or
 /// the versioned name for the packages without one. `arch` is `std::env::consts::ARCH`.
 pub fn asset_name(kind: &InstallKind, arch: &str, version: &str) -> Option<String> {
-    let linux = match arch {
+    let unix = match arch {
         "x86_64" | "aarch64" => Some(arch),
         _ => None,
     };
@@ -476,19 +476,19 @@ pub fn asset_name(kind: &InstallKind, arch: &str, version: &str) -> Option<Strin
     };
     let version = version.trim_start_matches('v');
     Some(match kind {
-        InstallKind::AppImage(_) => format!("solidcraft-linux-{}.AppImage", linux?),
-        InstallKind::Flatpak(_) => format!("solidcraft-linux-{}.flatpak", linux?),
-        InstallKind::Snap { .. } => format!("solidcraft-linux-{}.snap", linux?),
-        InstallKind::Deb => format!("solidcraft-linux-{}.deb", linux?),
-        InstallKind::Rpm => format!("solidcraft-linux-{}.rpm", linux?),
-        InstallKind::LinuxTarball => format!("solidcraft-{version}-linux-{}.tar.gz", linux?),
+        InstallKind::AppImage(_) => format!("solidcraft-linux-{}.AppImage", unix?),
+        InstallKind::Flatpak(_) => format!("solidcraft-linux-{}.flatpak", unix?),
+        InstallKind::Snap { .. } => format!("solidcraft-linux-{}.snap", unix?),
+        InstallKind::Deb => format!("solidcraft-linux-{}.deb", unix?),
+        InstallKind::Rpm => format!("solidcraft-linux-{}.rpm", unix?),
+        InstallKind::LinuxTarball => format!("solidcraft-{version}-linux-{}.tar.gz", unix?),
         InstallKind::WindowsMsi | InstallKind::WindowsMsiPerUser => format!("solidcraft-windows-{}.msi", windows?),
         InstallKind::WindowsPortable => format!("solidcraft-windows-{}-portable.zip", windows?),
         // The lone .exe updates from the portable zip: the same solidcraft.exe, compressed (the
         // raw x64 .exe is 2-3 times the download). Releases without the zip fall back to the .exe
         // (`Release::asset_for`).
         InstallKind::WindowsExe => format!("solidcraft-windows-{}-portable.zip", windows?),
-        InstallKind::MacApp(_) => "solidcraft-macos-universal.dmg".into(),
+        InstallKind::MacApp(_) => format!("solidcraft-macos-{}.dmg", unix?),
         InstallKind::Dev | InstallKind::Web | InstallKind::Other => return None,
     })
 }

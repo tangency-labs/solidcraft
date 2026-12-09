@@ -1262,7 +1262,7 @@ fn native_spatial_aa_preflight_and_host_forwarding_change_actual_edge_png() {
     let center = scene.bounds.center();
     let mut camera = solidcraft_viewport::Camera { distance: 2.0, fov: 0.0, ..Default::default() };
     camera.set_view(solidcraft_viewport::StandardView::Top);
-    camera.target = solidcore_record::Vec3::new(scene.bounds.min.x, center.y, center.z);
+    camera.target = cad_values::Vec3::new(scene.bounds.min.x, center.y, center.z);
     let doc = s.doc.clone();
     let before = (s.revision, s.evaluations, s.is_dirty(), s.undo.len(), s.redo.len());
     let mut legacy: Option<Vec<u8>> = None;
@@ -1821,7 +1821,7 @@ fn saved_cpu_optics_match_runtime_capture_pixels_prefixes_cancel_and_accounting(
     let mut s = Session::default();
     s.execute("solid.box", &json!({"length":10,"width":10,"height":3,"body_name":"Glass"})).unwrap();
     let camera = solidcraft_viewport::Camera {
-        target: solidcore_record::Vec3::new(5.0, 5.0, 1.5),
+        target: cad_values::Vec3::new(5.0, 5.0, 1.5),
         distance: 20.0,
         yaw: 0.3,
         pitch: 0.4,
@@ -2181,8 +2181,7 @@ fn saved_cpu_aging_cold_reopen_resolves_exact_target_and_changes_real_png_withou
         .unwrap();
     layers.get_mut(0).unwrap().target = Some(target.clone());
     let physical = s.execute("component.properties", &json!({})).unwrap();
-    let mut camera =
-        solidcraft_viewport::Camera { distance: 15.0, target: solidcore_record::Vec3::new(5.0, 5.0, 1.0), fov: 0.0, ..Default::default() };
+    let mut camera = solidcraft_viewport::Camera { distance: 15.0, target: cad_values::Vec3::new(5.0, 5.0, 1.0), fov: 0.0, ..Default::default() };
     camera.set_view(solidcraft_viewport::StandardView::Top);
     s.execute("render.settings.set", &json!({"name":"CPU aging","set":{"width":8,"height":8,"camera":camera,
         "job":{"method":"cpu_raytrace","options":{"progressive":{"samples_per_pixel":3,"seed":81},"aging":layers,"denoise":true,"output":{"linear_exr":true},"lights":[{"direction":[0,0,1],"color":[1,1,1],"intensity":std::f64::consts::PI}]}}}})).unwrap();
@@ -2365,7 +2364,7 @@ fn saved_cpu_general_closed_mesh_path_matches_runtime_and_actual_captured_cylind
     let mut s = Session::default();
     s.execute("solid.cylinder", &json!({"radius":5,"height":3,"body_name":"Curved"})).unwrap();
     let camera = solidcraft_viewport::Camera {
-        target: solidcore_record::Vec3::new(0.0, 0.0, 1.5),
+        target: cad_values::Vec3::new(0.0, 0.0, 1.5),
         distance: 20.0,
         yaw: 0.3,
         pitch: 0.4,
@@ -2434,7 +2433,7 @@ fn runtime_checked_hdr_keeps_two_stable_glass_targets_and_exact_cpu_options_with
     for (name, corner) in [("Saved glass", [0, 0, 0]), ("Draft glass", [4, 0, 0])] {
         s.execute("solid.box", &json!({"body_name":name,"length":2,"width":2,"height":2,"corner":corner,"operation":"new"})).unwrap();
     }
-    let camera = solidcraft_viewport::Camera { target: solidcore_record::Vec3::new(3.0, 1.0, 1.0), distance: 20.0, fov: 0.6, ..Default::default() };
+    let camera = solidcraft_viewport::Camera { target: cad_values::Vec3::new(3.0, 1.0, 1.0), distance: 20.0, fov: 0.6, ..Default::default() };
     s.execute("render.settings.set", &json!({"name":"Glass HDR","set":{"width":4,"height":3,"camera":camera,"exposure_ev":0.75,
         "job":{"method":"cpu_raytrace","transparent_background":true,"options":{"path":{"max_depth":12},"progressive":{"samples_per_pixel":3,"seed":81},
         "lights":[],"lens":{"aperture_radius_mm":0.01,"focus_distance_mm":20},"output":{"linear_exr":true}}}}})).unwrap();
@@ -2685,7 +2684,7 @@ fn saved_coat_cpu_direct_and_path_render_match_independent_normal_incidence_laye
         let channel = |i: usize| f32::from_bits(word(bytes, offset + 8 + i * 4));
         [channel(3), channel(2), channel(1), channel(0)]
     }
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_doc::render_coat::SavedCoat;
     use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
     for indirect in [false, true] {
@@ -2835,7 +2834,7 @@ fn saved_cpu_subsurface_cold_capture_matches_runtime_real_png_raw_and_one_undo_w
     let mut s = Session::default();
     s.execute("solid.box", &json!({"length":10,"width":10,"height":2,"body_name":"Scattering"})).unwrap();
     let camera = solidcraft_viewport::Camera {
-        target: solidcore_record::Vec3::new(5.0, 5.0, 0.5),
+        target: cad_values::Vec3::new(5.0, 5.0, 0.5),
         distance: 0.5,
         yaw: 0.0,
         pitch: std::f64::consts::FRAC_PI_2,
@@ -2904,7 +2903,7 @@ fn saved_cpu_atmosphere_cold_capture_start_matches_runtime_pixels_raw_and_one_un
     let mut s = Session::default();
     s.execute("solid.box", &json!({"length":10,"width":10,"height":2,"body_name":"Fog receiver"})).unwrap();
     let camera = solidcraft_viewport::Camera {
-        target: solidcore_record::Vec3::new(5.0, 5.0, 1.0),
+        target: cad_values::Vec3::new(5.0, 5.0, 1.0),
         distance: 5.0,
         yaw: 0.0,
         pitch: std::f64::consts::FRAC_PI_2,
@@ -3074,13 +3073,11 @@ mod bounded_render_preparation {
     use crate::render_preparation::{Kind, finish, prepare};
     use solidcraft_render::job::{CancelToken, CpuHost, JobId};
 
-    fn camera_bits(camera: Option<solidcraft_viewport::Camera>) -> Option<(solidcraft_viewport::UpAxis, [u64; 8])> {
-        camera.map(|camera| {
-            (
-                camera.up,
-                [camera.target.x, camera.target.y, camera.target.z, camera.yaw, camera.pitch, camera.roll, camera.distance, camera.fov]
-                    .map(f64::to_bits),
-            )
+    fn camera_bits(
+        camera: Option<solidcraft_viewport::Camera>,
+    ) -> Option<(solidcraft_viewport::UpAxis, Option<solidcraft_viewport::ViewFrame>, [u64; 8])> {
+        camera.map(|solidcraft_viewport::Camera { target, yaw, pitch, roll, distance, fov, up, frame }| {
+            (up, frame, [target.x, target.y, target.z, yaw, pitch, roll, distance, fov].map(f64::to_bits))
         })
     }
     fn fixture() -> (Session, CpuHost) {
@@ -3138,8 +3135,11 @@ mod bounded_render_preparation {
 
     #[test]
     fn cancelled_or_unverified_source_host_and_owner_changes_never_publish_a_prepared_job() {
-        for change in 0..5 {
+        for change in 0..6 {
             let (mut session, host) = fixture();
+            if change == 5 {
+                session.render_camera = Some(solidcraft_viewport::Camera::default());
+            }
             let cancel = CancelToken::default();
             let prepared = prepare(session.scratch(), Kind::Start, params(), cancel.clone()).unwrap();
             match change {
@@ -3152,6 +3152,11 @@ mod bounded_render_preparation {
                     assert!(finish(&mut unrelated, prepared).is_err());
                     assert_eq!(host.admitted_bytes(), 0);
                     continue;
+                }
+                5 => {
+                    let frame = solidcraft_viewport::ViewFrame::new(cad_values::Vec3::X, cad_values::Vec3::Z);
+                    assert!(frame.is_some());
+                    session.render_camera = Some(solidcraft_viewport::Camera { frame, ..Default::default() });
                 }
                 _ => panic!("unexpected prepared-source rejection fixture"),
             }
@@ -3916,7 +3921,7 @@ fn tessellated_cpu_sheet_saved_and_prospective_bindings_certify_and_render_witho
     let draft_name = scene.meshes[1].name.clone();
     let targets = s.execute("render.library.targets", &json!({})).unwrap();
     let draft_target = targets["items"].as_array().unwrap().iter().find(|row| row["name"] == draft_name).unwrap()["stable_target"].clone();
-    let mut camera = solidcraft_viewport::Camera { target: solidcore_record::Vec3::new(15.0, 0.0, 0.0), distance: 30.0, ..Default::default() };
+    let mut camera = solidcraft_viewport::Camera { target: cad_values::Vec3::new(15.0, 0.0, 0.0), distance: 30.0, ..Default::default() };
     camera.set_view(solidcraft_viewport::StandardView::Top);
     s.execute(
         "render.settings.set",
@@ -4153,4 +4158,55 @@ fn cpu_preflight_warns_when_estimated_work_exceeds_profile_budget() {
 
     let raster = s.execute("render.preflight", &json!({"settings": {"width": 64, "height": 64}})).unwrap();
     assert!(raster["admission"].get("estimated_work_units").is_none());
+}
+
+#[test]
+fn render_start_without_settings_camera_keeps_render_camera_after_viewport_consumes_request() {
+    let (mut s, host) = session();
+    s.execute("solid.box", &json!({"length": 20, "width": 15, "height": 10})).unwrap();
+    let fitted = s.execute("render.camera.fit", &json!({})).unwrap()["camera"].clone();
+
+    let custom = solidcraft_viewport::Camera {
+        target: cad_values::Vec3::new(1.0, 2.0, 3.0),
+        yaw: 0.7,
+        pitch: -0.3,
+        roll: 0.15,
+        distance: 42.0,
+        fov: 0.5,
+        ..Default::default()
+    };
+    assert_ne!(json!(custom), fitted);
+    s.execute("render.camera.set", &json!({"camera": custom})).unwrap();
+
+    // Simulate desktop `follow_view_request` consuming the transient viewport camera request.
+    assert_eq!(s.camera.take(), Some(custom));
+    assert!(s.camera.is_none());
+
+    let inspected = s.execute("render.camera.get", &json!({})).unwrap();
+    assert_eq!(inspected["explicit_view"], json!(true));
+    assert_eq!(inspected["camera"], json!(custom));
+
+    let no_settings = s.execute("render.preflight", &json!({})).unwrap();
+    assert_eq!(no_settings["request"]["camera"], json!(custom));
+
+    let settings_without_camera = s.execute("render.preflight", &json!({"settings": {"width": 64, "height": 48}})).unwrap();
+    assert_eq!(settings_without_camera["request"]["camera"], json!(custom));
+
+    let other = solidcraft_viewport::Camera { yaw: -0.8, pitch: 0.4, distance: 75.0, ..Default::default() };
+    let explicit_camera = s.execute("render.preflight", &json!({"settings": {"width": 64, "height": 48, "camera": other}})).unwrap();
+    assert_eq!(explicit_camera["request"]["camera"], json!(other));
+
+    let started_default = s.execute("render.start", &json!({})).unwrap();
+    let default_id: JobId = serde_json::from_value(started_default["job"].clone()).unwrap();
+    let default_status = s.execute("render.status", &json!({"job": default_id})).unwrap();
+    assert_eq!(default_status["request"]["camera"], json!(custom));
+    s.execute("render.cancel", &json!({"job": default_id})).unwrap();
+    finish(&host);
+
+    let started_small = s.execute("render.start", &json!({"settings": {"width": 16, "height": 16}})).unwrap();
+    let small_id: JobId = serde_json::from_value(started_small["job"].clone()).unwrap();
+    finish(&host);
+    let small_status = s.execute("render.status", &json!({"job": small_id})).unwrap();
+    assert_eq!(small_status["progress"]["phase"], "completed");
+    assert_eq!(small_status["request"]["camera"], json!(custom));
 }

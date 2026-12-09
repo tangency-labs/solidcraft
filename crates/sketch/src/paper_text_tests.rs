@@ -5,11 +5,11 @@
 
 use std::path::PathBuf;
 
+use cad_values::Vec2;
 use sha2::{Digest, Sha256};
 use solidcraft_geom::paper::text::{Embed, Font, TextRun};
 use solidcraft_geom::paper::{Group, Item, ObjectKind, Scene};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec2;
 
 use crate::fonts::fallback::{Han, Query};
 use crate::fonts::font_data;
@@ -331,6 +331,27 @@ fn a_right_to_left_run_falls_back_shaped_and_in_display_order() {
     assert!(xs.windows(2).all(|w| w[0] < w[1]), "left to right along the line: {xs:?}");
     assert_eq!(runs.first().unwrap().text, "ab ");
     assert_eq!(runs.last().unwrap().text, "cd");
+}
+
+#[test]
+fn hindi_text_on_paper_shapes_conjuncts_and_matras() {
+    let families = ["Nirmala UI", "Mangal", "Noto Sans Devanagari", "Kohinoor Devanagari", "Lohit Devanagari"];
+    let Some(family) = families.iter().copied().find(|name| font_data(Some(name)).is_ok()) else {
+        return;
+    };
+    let line = "नमस्ते दुनिया क्षि क्रि त्र";
+    let (runs, fonts) = paper_text(line, Some(family), "hi", AT, 5.0, 0.0, &TextStyle::default()).unwrap().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert!(!runs[0].rtl);
+    assert!(
+        runs[0].glyphs.len() < line.chars().count(),
+        "{family}: expected shaped Hindi glyphs ({} < {})",
+        runs[0].glyphs.len(),
+        line.chars().count()
+    );
+    assert!(runs[0].clusters.len() < line.chars().count(), "{family}: conjuncts/matras merge clusters: {:?}", runs[0].clusters);
+    assert_eq!(fonts.len(), 1);
+    scene(&runs, &fonts[0]).validate().unwrap();
 }
 
 /// A line its own font has all of is set as it always was, even beside one that falls back.

@@ -33,7 +33,7 @@
 //!   and each kind's PDF layer uses ObjectKind::layer, as in DXF. Empty
 //!   groups do not invent layers. Consecutive painted groups of the same kind
 //!   share one marked-content run; empty groups do not interrupt it. All present
-//!   layers start visible.
+//!   layers start visible, in a default configuration named `Layers`, which PDF/A needs.
 //!   Set [`PdfOptions::layers`] to false for the same vector marks without layers.
 //! - **Content size:** every append checks the cumulative byte limit before growing the
 //!   buffer, including inside a path/arc and the final graphics-state restore. Allocation
@@ -43,6 +43,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_2;
 use std::io::Write as _;
 
+use cad_values::{Seg2, Vec2};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use pdf_writer::{Date, Filter, Name, Pdf, Rect, Ref, TextStr};
@@ -52,7 +53,6 @@ use solidcraft_geom::paper::{
 };
 use solidcraft_geom::pixel_grid::{GridWindow, PixelGrid};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::{Seg2, Vec2};
 
 use self::text::{PageFonts, RunText, TextBook};
 use super::TEN_NANOMETRES;
@@ -245,10 +245,12 @@ pub fn paper_pdf_pages_with_metadata(
         }
         if !layers.is_empty() {
             // PDF 1.5 optional content: one group per used paper object kind.
-            // The default configuration orders all layers and starts them ON.
+            // The default configuration orders all layers and starts them ON. Its name is optional
+            // in plain PDF, but PDF/A-2 and -3 require one (ISO 19005-2/-3, 6.9; #21837).
             let mut properties = root.insert(Name(b"OCProperties")).dict();
             properties.insert(Name(b"OCGs")).array().items(layers.iter().map(|l| l.reference));
             let mut default = properties.insert(Name(b"D")).dict();
+            default.pair(Name(b"Name"), TextStr("Layers"));
             default.insert(Name(b"Order")).array().items(layers.iter().map(|l| l.reference));
             default.insert(Name(b"ON")).array().items(layers.iter().map(|l| l.reference));
             default.pair(Name(b"BaseState"), Name(b"ON"));

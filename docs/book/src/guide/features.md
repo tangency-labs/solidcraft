@@ -95,17 +95,21 @@ and a feature you edit keeps its own. Pipe, Thicken and Boundary Fill start as a
 **Choose the operation automatically** (Preferences › Design, on by default) turns this choice
 off: each window then keeps the operation it opens with, Extrude its own Join or Cut, as before.
 
-Extrude also offers **New Component**, which it never chooses by itself. It makes a New Body in a
+Extrude, Revolve, Sweep, Loft, Pipe, Thicken, Boundary Fill, Coil and the solid primitives (Box, Cylinder, Sphere, Torus and Cone) also offer **New Component**, which they never choose by themselves. It makes a New Body in a
 new component under the active one, and the active component stays as it was. Every body the
-Extrude makes goes into that one component. The **Component** box under Operation names it; left empty, it gets the
-default name (`Component1`, `Component2` and so on). When you edit the Extrude you can change
+feature makes goes into that one component. The **Component** box under Operation names it; left empty, it gets the
+default name (`Component1`, `Component2` and so on). When you edit the feature you can change
 between New Body and New Component. SolidCraft refuses the change when it would move a body or give
 a later feature another result, and names that feature: a later cut that names no bodies, for
 example, reaches the bodies of the active component, or every body when that component has none, so
-moving a body into a new component can change what it cuts. It also refuses to take an Extrude out of a component
-that has been moved or turned, by a step in the history or now, or has a joint. An Extrude made with New Component shows
+moving a body into a new component can change what it cuts. It also refuses to take the feature out of a component
+that has been moved or turned, by a step in the history or now, or has a joint. A feature made with New Component shows
 it when you edit it. Choosing another operation takes it back to the parent component, and removes
 the component if nothing else uses it.
+
+Finish Form offers New Component too, in the Form panel's Operation list. Form Surface does not,
+because it replaces a face of its source body, and neither does a Form with Unweld or Weld objects
+still to finish.
 
 **Target Bodies** shows the bodies a Join, Cut or Intersect will use, in Extrude, Revolve, Sweep,
 Loft, Coil, Pipe, Thicken and the Box, Cylinder, Sphere, Torus and Cone, and OK stores exactly
@@ -151,9 +155,9 @@ scripts.
 
 **Extrude to a picked target** (Preferences › Tools, on by default) lets a pick choose the
 extent. With it on and a profile selected in the solid Extrude dialog, picking a face away from
-its plane, a curved face, an off-plane vertex or a parallel plane automatically switches
-**Distance** to **To Object**. Coplanar faces still join the profile selection; non-parallel
-planes are not targets. Clicking into the **Profiles** box first makes the next picks profiles
+its plane, a curved face, an off-plane vertex or a plane parallel or at a slant to it
+automatically switches **Distance** to **To Object**. Coplanar faces still join the profile
+selection; a plane the extrusion runs along is not a target. Clicking into the **Profiles** box first makes the next picks profiles
 again, even off the plane. The extent can still be chosen manually. For a new extrusion without
 start or end offsets or a From Object input, the target also sets the stored distance and
 one-sided direction, so returning to **Distance** keeps that reach. Thin Extrude keeps its
@@ -173,14 +177,22 @@ each can be taken out on its own. A Join To Object saved by an earlier release j
 runs to whatever its targets say, and keeps doing so until you edit it in the Extrude window,
 which shows those bodies in **Target Bodies** too.
 
-Scripts and MCP can end an extrusion at a construction plane or point, or start it there:
-`to: {plane: "Target"}` (or just the plane's name) and `to: {construct_point: "P1"}`, and the
-same for `from`. The extrusion follows the plane or the point when a parameter moves it. A
-plane parallel to the sketch ends the extrusion on it. A plane at a slant cuts the end along
-it, as a slanted face does. A plane the extrusion runs along gives no end, so it is refused. A
-point ends the extrusion on the plane through it, parallel to the sketch. The Extrude dialog
-doesn't offer these picks yet; editing such an extrusion in the dialog keeps its plane or
-point unless you pick another target.
+**To Object** and **From Object** also take an origin or construction plane, or a construction
+point. The extrusion follows the plane or the point when a parameter moves it. A plane parallel
+to the sketch ends the extrusion on it. A plane at a slant cuts the end along it, as a slanted
+face does. A plane the extrusion runs along gives no end, so it can't be picked. A point ends
+the extrusion on the plane through it, parallel to the sketch. Editing the extrusion shows the
+plane or the point it follows. Scripts and MCP give them as `to: {plane: "Target"}` (or just the
+plane's name) and `to: {construct_point: "P1"}`, and the same for `from`.
+
+**To Next** (Extent Type, or `to_next: true` in scripts) runs each part of the profile on, one
+way, until it first meets a face of a solid body, so a boss grows up to a curved wall, a stepped
+floor or several faces at different heights, and follows them when they move. A profile that
+starts inside a body runs on until it leaves it instead, which is how a Cut To Next is made. It
+is refused, with the reason, where part of the profile meets no body, where part runs on past
+the side of a body that covers only part of it (split the profile, or use To Object), where the
+profile starts partly inside a body and partly outside, and for a Cut that starts outside every
+body. To Next doesn't yet go with Two Sides, Symmetric, a taper or a thin wall.
 
 Dragging Extrude's distance arrow stops at flat faces parallel to the profile that lie over it,
 such as the far side of the block a cut goes into: once the arrow's tip comes within a few
@@ -353,6 +365,14 @@ With **Hole Type** Countersink and Clearance, **Screw head** offers a countersun
 own. Scripts use `head: "ISO 10642"` with `clearance` on `solid.hole`: the hole type then
 defaults to countersink.
 
+Scripts and MCP can drill a hole to a construction plane or point: `to: {plane: "Floor"}` (or
+just the plane's name) drills to where the hole's axis meets the plane, and
+`to: {construct_point: "P1"}` drills level with the point, along the axis. The hole follows the
+plane or the point when a parameter moves it. A pattern's copies drill to the plane or the point
+moved with each copy, as they do to a picked point. A plane the hole runs
+along gives no end, so it is refused. The Hole dialog doesn't offer these picks yet; editing such
+a hole in the dialog keeps its plane or point unless you pick another target.
+
 A hole that comes out of the part (**Extents** All or To Object, or a depth that ends on the far
 face) can also have a seat on the far side. **Far Side** is None, Counterbore or Countersink; the
 section picture shows the seat at the bottom of the hole, with its **Far counterbore Ø** and
@@ -391,7 +411,8 @@ Fillets and chamfers handle straight edges between planar faces, whole smooth lo
 neighbouring edges with mitred or spherical corners, and closed chains of curved edges (a rolling
 ball). See the roadmap's [known limitations](https://github.com/tangency-labs/solidcraft/blob/main/docs/roadmap-detail.md#known-limitations) for the rest.
 
-**Curvature continuous** (G2) in the Fillet dialog's **Type** blends straight edges between two
+**Continuity** in the Fillet dialog chooses how a constant round meets its faces: **Tangent (G1)**,
+the circular round (the default), or **Curvature (G2)**, which blends straight edges between two
 planar faces with an exact quintic section. The tangent plane and curvature match each side
 face: curvature goes to zero at both contact rails, unlike a circular G1 fillet. Each end
 must meet one planar face; perpendicular and sloped planar ends are supported. Curved

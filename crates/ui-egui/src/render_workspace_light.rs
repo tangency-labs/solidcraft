@@ -434,11 +434,21 @@ pub(crate) fn filter_request(app: &SolveApp, mut request: Value) -> Result<Value
         return Err("render request must be an object".into());
     }
     let mut setup = if let Some(inline) = request.get("settings").filter(|value| !value.is_null()) {
-        serde_json::from_value::<RenderSetup>(inline.clone()).map_err(|e| e.to_string())?
+        let mut setup = serde_json::from_value::<RenderSetup>(inline.clone()).map_err(|e| e.to_string())?;
+        if inline.as_object().is_some_and(|o| !o.contains_key("camera"))
+            && let Some(camera) = app.session.effective_render_camera()
+        {
+            setup.camera = camera;
+        }
+        setup
     } else if let Some(name) = request.get("setup").and_then(Value::as_str) {
         app.session.doc.render.setups.get(name).cloned().ok_or_else(|| tr!(app, "render.light_missing").to_string())?
     } else {
-        RenderSetup::default()
+        let mut setup = RenderSetup::default();
+        if let Some(camera) = app.session.effective_render_camera() {
+            setup.camera = camera;
+        }
+        setup
     };
     if setup.job.is_some() {
         if let Some(weights) = solidcraft_engine::render_lights::filter(&mut setup, visibility)? {
@@ -542,9 +552,9 @@ pub(super) fn preview(app: &SolveApp) -> Result<Vec<[f32; 16]>, String> {
                 emitted_axis, inner_half_angle_radians, outer_half_angle_radians, reference_distance_mm, minimum_distance_mm, ..
             } => (emitted_axis, inner_half_angle_radians.cos(), outer_half_angle_radians.cos(), reference_distance_mm.powi(2), minimum_distance_mm),
             Geometry::Area { edge_u_mm: [ux, uy, uz], edge_v_mm: [vx, vy, vz], .. } => {
-                let normal = solidcore_record::Vec3::new(ux, uy, uz).cross(solidcore_record::Vec3::new(vx, vy, vz));
+                let normal = cad_values::Vec3::new(ux, uy, uz).cross(cad_values::Vec3::new(vx, vy, vz));
                 let area = normal.len();
-                let n = solidcraft_viewport::surface::unit_direction(normal).unwrap_or(-solidcore_record::Vec3::Z);
+                let n = solidcraft_viewport::surface::unit_direction(normal).unwrap_or(-cad_values::Vec3::Z);
                 ([n.x, n.y, n.z], 0.0, 0.0, area, 0.001)
             }
             _ => ([0.0; 3], 0.0, 0.0, 1.0, 0.001),

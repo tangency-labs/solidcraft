@@ -12,8 +12,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
@@ -120,7 +120,7 @@ pub struct Entry {
     pub path: PathBuf,
     pub name: String,
     pub kind: Kind,
-    /// A folder's designs and parts (not counting its subfolders).
+    /// A folder's designs and parts, those in its subfolders included.
     pub count: usize,
     /// The file's last modification, for the date sorts (#23334); None when it can't be read.
     pub modified: Option<std::time::SystemTime>,
@@ -205,11 +205,50 @@ pub fn sorted(mut entries: Vec<Entry>, sort: LibrarySort) -> Vec<Entry> {
     entries
 }
 
-/// How many designs and parts a folder holds directly (0 when it can't be read).
+/// How many folders deep a folder card's count looks, and how many folders it opens in all: a
+/// library on a network drive or with a huge tree does not stall its listing.
+const COUNT_DEPTH: usize = 6;
+const COUNT_FOLDERS: usize = MAX_ENTRIES;
+
+/// How many designs and parts a folder holds, the ones in its subfolders included (0 when it can't
+/// be read). A folder that holds only subfolders says how many parts they hold, so the card is
+/// worth opening (ticket 5546). Entries the listing leaves out (a leading `.` or `~`) are left out
+/// here too, and a folder is told from a part by being a folder first (`assembly.step/` is a
+/// folder, as in [`list`]). A folder is counted once even when links lead to it again, so a link
+/// back up the tree adds nothing. A folder's own parts are counted before any subfolder is read, so
+/// the number never falls below what the folder holds directly; in a tree so large that the limits
+/// of depth and folders opened cut the walk short, the parts beyond them are not counted.
 fn parts_in(dir: &Path) -> usize {
-    std::fs::read_dir(dir).map_or(0, |read| {
-        read.flatten().take(MAX_ENTRIES).filter(|i| !i.file_name().to_string_lossy().starts_with('.') && Kind::of(&i.path()).is_some()).count()
-    })
+    fn walk(dir: &Path, depth: usize, reads: &mut usize, seen: &mut std::collections::HashSet<PathBuf>) -> usize {
+        // The same folder reached again, through a link: its parts are already counted.
+        if !seen.insert(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())) {
+            return 0;
+        }
+        let Ok(read) = std::fs::read_dir(dir) else { return 0 };
+        let (mut count, mut folders) = (0, Vec::new());
+        for item in read.flatten().take(MAX_ENTRIES) {
+            let name = item.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name.starts_with('~') {
+                continue;
+            }
+            let path = item.path();
+            let is_dir = item.file_type().map(|t| if t.is_symlink() { path.is_dir() } else { t.is_dir() }).unwrap_or(false);
+            if is_dir {
+                folders.push(path);
+            } else if Kind::of(&path).is_some() {
+                count += 1;
+            }
+        }
+        for folder in folders {
+            if depth >= COUNT_DEPTH || *reads >= COUNT_FOLDERS {
+                break;
+            }
+            *reads += 1;
+            count += walk(&folder, depth + 1, reads, seen);
+        }
+        count
+    }
+    walk(dir, 0, &mut 0, &mut std::collections::HashSet::new())
 }
 
 fn root(app: &SolveApp) -> Option<PathBuf> {
@@ -444,7 +483,7 @@ fn drop_point(app: &SolveApp, proj: &crate::viewport::Proj, pos: egui::Pos2) -> 
     }
     let (o, d) = proj.ray(pos);
     let up = if app.cam.up == solidcraft_viewport::UpAxis::Y { Vec3::Y } else { Vec3::Z };
-    solidcore_record::Plane::from_normal(Vec3::ZERO, up)
+    cad_values::Plane::from_normal(Vec3::ZERO, up)
         .and_then(|ground| ground.intersect_ray(o, d))
         .filter(|p| proj.to_screen(*p).is_some())
         .unwrap_or(Vec3::ZERO)
@@ -455,6 +494,17 @@ fn drop_point(app: &SolveApp, proj: &crate::viewport::Proj, pos: egui::Pos2) -> 
 /// as Insert Design's file dialog allows it.
 pub fn insert(app: &mut SolveApp, path: &Path, at: Vec3) -> Result<(), String> {
     let hosts: Vec<String> = solidcraft_engine::io::vfs::network_host(&path.to_string_lossy()).into_iter().collect();
+    if Kind::of(path) == Some(Kind::Design) {
+        let mut request = crate::file_load::Request::new(&path.to_string_lossy(), crate::file_load::Kind::InsertDesign);
+        request.allow_hosts = hosts;
+        request.options.insert("translate".into(), json!([at.x, at.y, at.z]));
+        request.options.insert("reuse".into(), json!(true));
+        request.choose_configuration = true;
+        request.tab = Some(app.docs.active_tab());
+        let name = path.file_stem().map_or_else(String::new, |s| s.to_string_lossy().to_string());
+        request.note = Some(tr!(app, "parts_library.inserted", name = &name));
+        return crate::file_load::begin_request(app, request);
+    }
     insert_allowing(app, path, at, &hosts)
 }
 
@@ -490,8 +540,10 @@ pub fn view_drop(app: &mut SolveApp, ui: &egui::Ui, rect: egui::Rect, proj: &cra
     if ctx.input(|i| i.pointer.primary_released())
         && let Some(d) = egui::DragAndDrop::take_payload::<Dragged>(ctx)
     {
+        let deferred = Kind::of(&d.0) == Some(Kind::Design);
         match insert(app, &d.0, at) {
-            Ok(()) => say_inserted(app, &d.0),
+            Ok(()) if !deferred => say_inserted(app, &d.0),
+            Ok(()) => {}
             Err(e) => app.set_status(e, true),
         }
     }
@@ -1124,6 +1176,47 @@ mod tests {
         std::fs::write(dir.join(".hidden.step"), "x").unwrap();
     }
 
+    /// A folder card counts the designs and parts in its subfolders too, so a folder that holds only
+    /// subfolders does not say 0 (ticket 5546); hidden files and other files are not counted.
+    #[test]
+    fn a_folder_card_counts_the_parts_in_its_subfolders() {
+        let h = crate::scenario::Harness::new();
+        let deep = h.dir.join("part").join("dir1").join("dir2");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(h.dir.join("part").join("dir1").join("sp.step"), "x").unwrap();
+        std::fs::write(h.dir.join("part").join("dir1").join("sp2.stl"), "x").unwrap();
+        std::fs::write(deep.join("deep.step"), "x").unwrap();
+        std::fs::write(deep.join("notes.txt"), "x").unwrap();
+        std::fs::write(deep.join(".hidden.step"), "x").unwrap();
+        let entries = list(&h.dir).unwrap();
+        let part = entries.iter().find(|e| e.name == "part").unwrap();
+        assert_eq!(part.count, 3, "the folder holds only a subfolder, which holds three parts in all");
+        let inner = list(&h.dir.join("part")).unwrap();
+        assert_eq!(inner[0].count, 3, "dir1 counts its own two and the one in dir2");
+        let deepest = list(&h.dir.join("part").join("dir1")).unwrap();
+        assert_eq!(deepest.iter().find(|e| e.name == "dir2").unwrap().count, 1);
+    }
+
+    /// The count leaves out what the listing leaves out, treats `assembly.step/` as a folder, and
+    /// counts a folder once even when a link leads back to it.
+    #[test]
+    fn a_folder_card_count_follows_the_listing_rules() {
+        let h = crate::scenario::Harness::new();
+        let top = h.dir.join("top");
+        std::fs::create_dir_all(top.join("~cache")).unwrap();
+        std::fs::write(top.join("~cache").join("a.step"), "x").unwrap();
+        std::fs::create_dir_all(top.join("assembly.step")).unwrap();
+        std::fs::write(top.join("assembly.step").join("one.step"), "x").unwrap();
+        std::fs::write(top.join("assembly.step").join("two.step"), "x").unwrap();
+        std::fs::write(top.join("own.step"), "x").unwrap();
+        assert_eq!(parts_in(&top), 3, "own, and the two inside the folder named like a part; not the ~cache one");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&top, top.join("back")).unwrap();
+            assert_eq!(parts_in(&top), 3, "a link back to the folder adds nothing");
+        }
+    }
+
     #[test]
     fn a_folder_lists_its_subfolders_then_its_designs_and_parts() {
         let h = crate::scenario::Harness::new();
@@ -1274,6 +1367,59 @@ mod tests {
         h.frames(2);
         assert!(h.app.parts_library.shown.is_none(), "hidden");
         assert!(control(&mut h.app, &json!({"folder": h.dir.join("bracket.solidcraft").to_string_lossy()})).is_err(), "a file is not a folder");
+    }
+
+    /// A card's insertion chooses a saved row while keeping its drop position and reused
+    /// definition. The control route inserts the file's saved state directly.
+    #[test]
+    fn insert_design_configuration_library_choice_keeps_placement_and_control_stays_nonmodal() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "en".into();
+        let path = h.dir.join("family.sc");
+        let mut source = solidcraft_engine::Session::default();
+        for (command, params) in [
+            ("parameters.add", json!({"name": "L", "expression": "25 mm"})),
+            ("solid.box", json!({"length": "L", "width": 10, "height": 10})),
+            ("config.configure", json!({"params": ["L"]})),
+            ("config.row", json!({"name": "Default", "rename": "Short"})),
+            ("config.row", json!({"name": "Long", "values": {"L": "30 mm"}})),
+            ("config.activate", json!({"row": "Short"})),
+            ("file.save", json!({"path": path})),
+        ] {
+            source.execute(command, &params).unwrap();
+        }
+        let long = source.doc.configs.rows.iter().find(|row| row.name == "Long").unwrap().id;
+        let saved = std::fs::read(&path).unwrap();
+        let inserted = tr!(h.app, "parts_library.inserted", name = "family");
+        for x in [50.0, 100.0] {
+            h.app.status = None;
+            insert(&mut h.app, &path, Vec3::new(x, 0.0, 0.0)).unwrap();
+            h.settle();
+            assert!(h.app.insert_design_options.is_some(), "an interactive insertion offers the saved rows");
+            assert!(h.app.status.as_ref().is_none_or(|status| status.0 != inserted), "choosing a row has not inserted anything yet");
+            h.step(&json!({"click": {"handle": "insert_design:configuration"}})).unwrap();
+            h.step(&json!({"widget": "Long"})).unwrap();
+            h.step(&json!({"click": {"handle": "insert_design:ok"}})).unwrap();
+            h.settle();
+            assert_eq!(h.app.status.as_ref().map(|status| status.0.as_str()), Some(inserted.as_str()), "success is reported after insertion");
+        }
+        assert_eq!(h.app.session.doc.links.len(), 1, "the same row reuses its definition");
+        let link = h.app.session.doc.links.values().next().unwrap();
+        assert_eq!(link.configuration, Some(long));
+        assert_eq!(link.configuration_identity, source.doc.configs.row_identity(long));
+        assert_eq!(h.app.session.doc.occurrences.len(), 2);
+        let bounds = solidcraft_engine::view::bounds(&h.app.session).unwrap();
+        assert!((bounds.min.x - 50.0).abs() < 1e-6 && (bounds.max.x - 130.0).abs() < 1e-6, "each drop keeps its position: {bounds:?}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.doc.links.is_empty());
+
+        control(&mut h.app, &json!({"folder": h.dir.to_string_lossy()})).unwrap();
+        control(&mut h.app, &json!({"insert": "family", "at": [75, 0, 0]})).unwrap();
+        assert!(h.app.insert_design_options.is_none(), "ui.library never opens a question");
+        assert_eq!(h.app.session.doc.links.values().next().unwrap().configuration, None);
+        assert_eq!(std::fs::read(&path).unwrap(), saved, "the picker leaves the source untouched");
     }
 
     /// A part dropped on the view says which part went in. A file named like an English engine

@@ -1,8 +1,8 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::FRAC_PI_2;
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
 
 use crate::Session;
@@ -666,6 +666,42 @@ fn unground_reports_a_joint_whose_origin_was_removed() {
     assert_eq!(s.doc.occurrences.iter().find(|o| o.id == b).unwrap().transform, before);
     run(&mut s, "edit.undo", json!({}));
     assert!(s.doc.occurrences.iter().find(|o| o.id == b).unwrap().grounded);
+}
+
+/// The session keeps what the last solve after a change said of each joint it left out, for the
+/// marks the Browser and the History draw every frame (#27039): set by the edit that breaks the
+/// joint, cleared by its undo, set again by the redo, gone with the joint.
+#[test]
+fn joint_issues_follow_the_edits_that_break_and_mend_a_joint() {
+    let mut s = two_cubes();
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 3, "corner": [22, 2, -2], "operation": "join", "name": "Foot"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let joint = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "rigid", "name": "Foot joint", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [25, 5, -2]}}),
+    )["joint"]
+        .as_u64()
+        .unwrap();
+    assert!(s.joint_issues().is_empty(), "{:?}", s.joint_issues());
+    run(&mut s, "timeline.suppress", json!({"feature": "Foot"}));
+    let why = s.joint_issues().errors.get(&joint).cloned().unwrap_or_default();
+    assert!(why.contains("no longer exists"), "{:?}", s.joint_issues());
+    assert!(s.joint_issues().conflicts.is_empty(), "{:?}", s.joint_issues());
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.joint_issues().is_empty(), "{:?}", s.joint_issues());
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.joint_issues().errors.get(&joint), Some(&why));
+    run(&mut s, "joint.delete", json!({"joint": joint}));
+    assert!(s.joint_issues().is_empty(), "{:?}", s.joint_issues());
+    // Undoing the delete brings the joint back to the same design and model: still in error.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.joint_issues().errors.get(&joint), Some(&why));
+    // An edit computed on a copy and accepted here brings that copy's report with it.
+    let mut copy = s.scratch();
+    run(&mut copy, "timeline.suppress", json!({"feature": "Foot", "suppressed": false}));
+    s.accept_computed(copy).unwrap();
+    assert!(s.joint_issues().is_empty(), "{:?}", s.joint_issues());
 }
 
 #[test]
@@ -2148,6 +2184,90 @@ fn slider_crank_moves_the_piston() {
         assert!(near(place(&s, "Piston", s0), Vec3::new(x, 0.0, 0.0)), "{v}°: {:?} wants x = {x}", place(&s, "Piston", s0));
         assert!(near(place(&s, "Rod", p0), Vec3::new(15.0 * th.cos(), 15.0 * th.sin(), 0.0)));
     }
+}
+
+/// A motion study that turns a slider-crank's crank whole turns ends on its last step where it
+/// started: the full turn is followed to 360° (the pose of 0°) and does not stop short. The
+/// loop solver's work grows with how far the crank travels; a fixed budget ran out short of the
+/// last step on a crank whose loops cost more per turn (a radial engine stopped near 335° after
+/// a minute's search), and here, with the same budget per degree, short of a hundred turns.
+#[test]
+fn a_study_turning_a_crank_whole_turns_ends_where_it_started() {
+    let (mut s, p0, s0) = slider_crank();
+    run(&mut s, "motion.study", json!({"name": "Turn", "steps": 12, "keys": [{"joint": "Crank", "points": [[0, 0], [12, 360]]}]}));
+    for step in [11, 12] {
+        let r = run(&mut s, "motion.play", json!({"study": "Turn", "step": step, "preview": true}));
+        assert!(r["stopped_by_loop"].is_null() && r["conflicts"] == 0, "step {step}: {r}");
+    }
+    let r = run(&mut s, "motion.play", json!({"study": "Turn", "step": 12}));
+    assert!(r["stopped_by_loop"].is_null() && r["conflicts"] == 0, "{r}");
+    assert!((r["values"][0]["values"][0]["value"].as_f64().unwrap_or(f64::NAN) - 360.0).abs() < 1e-9, "{r}");
+    assert!(near(place(&s, "Piston", s0), s0) && near(place(&s, "Rod", p0), p0), "{:?}", place(&s, "Piston", s0));
+    // A hundred turns from 0° in one step.
+    let (mut s, p0, s0) = slider_crank();
+    run(&mut s, "motion.study", json!({"name": "Turns", "steps": 4, "keys": [{"joint": "Crank", "points": [[0, 0], [4, 36000]]}]}));
+    let r = run(&mut s, "motion.play", json!({"study": "Turns", "step": 4}));
+    assert!(r["stopped_by_loop"].is_null() && r["conflicts"] == 0, "{r}");
+    assert!((r["values"][0]["values"][0]["value"].as_f64().unwrap_or(f64::NAN) - 36000.0).abs() < 1e-9, "{r}");
+    assert!(near(place(&s, "Piston", s0), s0) && near(place(&s, "Rod", p0), p0), "{:?}", place(&s, "Piston", s0));
+}
+
+/// A study's steps played one after another start from the pose the step before left
+/// (`motion_warm`), and each shows the pose the solve from the design gives, to well within the
+/// solver's tolerance: every step of a slider-crank's turn forward, a scrub back, and the jump
+/// from the last step to the first (which solves from the design, the nearer start).
+#[test]
+fn a_study_step_after_another_starts_where_it_left_and_shows_the_same_pose() {
+    let (mut s, ..) = slider_crank();
+    run(&mut s, "motion.study", json!({"name": "Turn", "steps": 120, "keys": [{"joint": "Crank", "points": [[0, 0], [120, 360]]}]}));
+    type Moves = std::collections::BTreeMap<u64, solidcraft_doc::Mat>;
+    let study = json!(s.doc.assembly.studies[0].id);
+    let max_gap = |a: &Moves, b: &Moves| {
+        assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>());
+        a.iter().zip(b.values()).flat_map(|((_, x), y)| x.iter().flatten().zip(y.iter().flatten()).map(|(p, q)| (p - q).abs())).fold(0.0, f64::max)
+    };
+    // Where each part is shown: its move, else where the design has it. A part a step puts back
+    // within rounding of the design's placement may be a move on one side and none on the other.
+    let shown = |s: &Session| -> Moves {
+        let moves = s.drag_preview.as_ref().map(|d| &d.moves);
+        s.doc.occurrences.iter().map(|o| (o.id, moves.and_then(|m| m.get(&o.id)).copied().unwrap_or(o.transform))).collect()
+    };
+    let mut order: Vec<u32> = (0..=120).collect();
+    order.extend([100, 60, 61, 0, 120, 0]);
+    let mut warm_steps = 0;
+    for (n, &step) in order.iter().enumerate() {
+        let from = s.play_preview.as_ref().and_then(|p| p.warm.as_ref());
+        // Started warm (on the copy the last step left, not on the design) when the last step is
+        // nearer than the design, at 0°.
+        let start = crate::study_step_copy(&s, &study, f64::from(step), from);
+        let started_warm = !std::sync::Arc::ptr_eq(&start.doc, &s.doc);
+        let nearer = from.is_some_and(|w| (f64::from(step) - w.step()).abs() < f64::from(step));
+        assert_eq!(started_warm, nearer, "step {step} after {:?}", from.map(crate::WarmStart::step));
+        warm_steps += usize::from(started_warm);
+        let r = run(&mut s, "motion.play", json!({"study": "Turn", "step": step, "preview": true}));
+        assert!(r["stopped_by_loop"].is_null() && r["conflicts"] == 0, "step {step}: {r}");
+        let warm = s.play_preview.as_ref().and_then(|p| p.warm.as_ref()).expect("a clean step leaves a warm start");
+        assert_eq!(warm.step(), f64::from(step));
+        let mut cold = s.scratch();
+        run(&mut cold, "motion.play", json!({"study": "Turn", "step": step, "preview": true}));
+        let gap = max_gap(&shown(&s), &shown(&cold));
+        assert!(gap < 1e-7, "step {step} (#{n}) is {gap} from the pose solved from the design");
+    }
+    // All but the first two (step 1 is as near the design as step 0), step 0 after 61 and after
+    // 120, and 120 after 0 (as near the design's 0° as step 0's).
+    assert_eq!(warm_steps, order.len() - 5, "steps started warm");
+}
+
+/// The loop solver's work is capped however far a drive takes the crank: past the cap the drive
+/// fails with the budget's error, rather than running on, or searching for a stop the same
+/// budget can't reach and naming a joint whose loop never came apart.
+#[test]
+fn a_crank_driven_past_the_loop_work_cap_fails_with_the_budget() {
+    let (mut s, ..) = slider_crank();
+    let design = s.doc.clone();
+    let e = s.execute("joint.drive", &json!({"joint": "Crank", "value": 3.6e7})).expect_err("ten thousand turns");
+    assert!(e.to_string().contains("loop solver's work budget"), "{e}");
+    assert_eq!(*s.doc, *design, "a failed drive changes nothing");
 }
 
 /// A slotted-arm drive: a clamp turns about the origin (Yaw) and carries a pin 26 from it; an arm
@@ -6838,6 +6958,84 @@ fn joint_edit_keep_in_place_planar_and_constraint_preserve_poses() {
 }
 
 #[test]
+fn joint_edit_keep_in_place_tolerates_solver_noise_on_constraints_and_reports_real_offset() {
+    let shaft = || {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Shaft"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 5, "height": 20, "operation": "new"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": "Collar"}));
+        run(&mut s, "solid.cylinder", json!({"base": [50, 10, 30], "axis": [0, 0, 1], "radius": 5, "height": 10, "operation": "new"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let o = occ(&s, "Shaft");
+        run(&mut s, "occurrence.ground", json!({"occurrence": o, "grounded": true}));
+        s
+    };
+
+    // Sub-tolerance numerical solver residue (~2e-8 mm) is zeroed rather than blocking keep_in_place (#29399).
+    {
+        let mut s = shaft();
+        run(
+            &mut s,
+            "assembly.constraint.create",
+            json!({
+                "type": "concentric",
+                "name": "Conc",
+                "a": {"occurrence": "Shaft", "circle": [5, 0, 20]},
+                "b": {"occurrence": "Collar", "circle": [55, 10, 30]}
+            }),
+        );
+        let collar_id = occ(&s, "Collar");
+        {
+            let doc = s.doc_mut();
+            let occ_c = doc.occurrences.iter_mut().find(|o| o.id == collar_id).unwrap();
+            occ_c.transform[3][0] += 2e-8;
+            occ_c.transform[3][1] -= 1e-8;
+        }
+        let before_collar = world_of(&s, "Collar");
+        let b_top = place(&s, "Collar", Vec3::new(55.0, 10.0, 40.0));
+        let r = run(
+            &mut s,
+            "joint.edit",
+            json!({"joint": "Conc", "b": {"occurrence": "Collar", "circle": [b_top.x, b_top.y, b_top.z]}, "keep_in_place": true}),
+        );
+        assert_eq!(r["conflicts"], json!([]), "{r}");
+        assert_eq!(s.doc.assembly.joints[0].offset_xy, [0.0, 0.0]);
+        assert!(same_world(&world_of(&s, "Collar"), &before_collar));
+    }
+
+    // Genuine lateral offset (0.5 mm) on a constrained joint is still refused and reports the measured offset.
+    {
+        let mut s = shaft();
+        run(
+            &mut s,
+            "assembly.constraint.create",
+            json!({
+                "type": "concentric",
+                "name": "Conc",
+                "a": {"occurrence": "Shaft", "circle": [5, 0, 20]},
+                "b": {"occurrence": "Collar", "circle": [55, 10, 30]}
+            }),
+        );
+        let collar_id = occ(&s, "Collar");
+        {
+            let doc = s.doc_mut();
+            let occ_c = doc.occurrences.iter_mut().find(|o| o.id == collar_id).unwrap();
+            occ_c.transform[3][0] += 0.5;
+        }
+        let b_top = place(&s, "Collar", Vec3::new(55.0, 10.0, 40.0));
+        let err = s
+            .execute(
+                "joint.edit",
+                &json!({"joint": "Conc", "b": {"occurrence": "Collar", "circle": [b_top.x, b_top.y, b_top.z]}, "keep_in_place": true}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("lateral offsets require a plain joint") && err.contains("0.5000 mm"), "{err}");
+    }
+}
+
+#[test]
 fn joint_edit_keep_in_place_refuses_incompatible_origins_overrides_and_expressions_atomically() {
     // 1. Perpendicular axis on Revolute refuses without mutating s.doc.
     {
@@ -6972,4 +7170,151 @@ fn joint_edit_keep_in_place_refuses_incompatible_origins_overrides_and_expressio
         assert!(err.contains("lateral"), "{err}");
         assert_eq!(s.doc, before_doc);
     }
+}
+
+/// The name of `component`'s one body and that body's lowest world corner, where the design now
+/// places it.
+fn body_min(s: &Session, component: &str) -> (String, Vec3) {
+    let c = s.doc.find_component(component).unwrap_or(0);
+    let st = s.model.state();
+    let body = st.bodies.iter().find(|b| s.doc.model_body_component(b) == c).unwrap_or_else(|| panic!("{component} has no body"));
+    let w = s.world_state().unwrap_or_else(|e| panic!("{e}"));
+    let min = w.body(&body.name).unwrap_or_else(|| panic!("no body {}", body.name)).mesh().bounds().min;
+    (body.name.clone(), min)
+}
+
+/// #26624: Move/Copy on the body of a part a Mate holds on a plane keeps the move along that
+/// plane, which the Mate leaves free, instead of the joint solve putting the part back.
+#[test]
+fn body_move_on_a_mated_part_slides_along_the_plane() {
+    let mut s = two_cubes();
+    run(&mut s, "assembly.constraint.create", json!({"type": "mate", "name": "Mate1", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}}));
+    let (body, before) = body_min(&s, "B");
+    run(&mut s, "solid.move", json!({"bodies": [body], "translate": [10, 0, 0]}));
+    let (_, after) = body_min(&s, "B");
+    assert!(near(after, before + Vec3::new(10.0, 0.0, 0.0)), "{before:?} -> {after:?}");
+    // Off the plane the Mate holds B on it: a move up and across keeps only the move across.
+    run(&mut s, "solid.move", json!({"bodies": [body], "translate": [0, 5, 3]}));
+    let (_, last) = body_min(&s, "B");
+    assert!(near(last, after + Vec3::new(0.0, 5.0, 0.0)), "{after:?} -> {last:?}");
+    // A turn about the plane's normal stays too: B's footprint turns a quarter about its corner.
+    let corner = [last.x, last.y, last.z];
+    run(&mut s, "solid.move", json!({"bodies": [body], "axis": [0, 0, 1], "angle": "90 deg", "origin": corner}));
+    let (_, turned) = body_min(&s, "B");
+    assert!(near(turned, last - Vec3::new(10.0, 0.0, 0.0)), "{last:?} -> {turned:?}");
+}
+
+/// A grounded 10 mm cube G with `n` cubes P1…Pn stacked on it, each held to the one below by a
+/// mate and two flush constraints (locked against it), the top one flush with G on its -X face
+/// (a loop through every cube), and a cube S beside P1 on a slider along X.
+fn locked_stack(n: usize) -> Session {
+    let mut s = Session::default();
+    let cube = |s: &mut Session, name: &str, corner: [f64; 3]| {
+        run(s, "component.activate", json!({"component": "root"}));
+        run(s, "component.create", json!({"name": name, "grounded": false}));
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": corner}));
+    };
+    cube(&mut s, "G", [0.0, 0.0, 0.0]);
+    let g = occ(&s, "G");
+    run(&mut s, "occurrence.ground", json!({"occurrence": g, "grounded": true}));
+    for i in 1..=n {
+        let (below, above) = (if i == 1 { "G".to_string() } else { format!("P{}", i - 1) }, format!("P{i}"));
+        let z = 10.0 * i as f64;
+        cube(&mut s, &above, [0.0, 0.0, z]);
+        let pair = |a: [f64; 3], b: [f64; 3]| json!({"a": {"occurrence": below, "face": a}, "b": {"occurrence": above, "face": b}});
+        for (kind, name, mut p) in [
+            ("mate", format!("Mate{i}"), pair([5.0, 5.0, z], [5.0, 5.0, z])),
+            ("flush", format!("FlushX{i}"), pair([10.0, 5.0, z - 5.0], [10.0, 5.0, z + 5.0])),
+            ("flush", format!("FlushY{i}"), pair([5.0, 10.0, z - 5.0], [5.0, 10.0, z + 5.0])),
+        ] {
+            p["type"] = json!(kind);
+            p["name"] = json!(name);
+            let r = run(&mut s, "assembly.constraint.create", p);
+            assert_eq!(r["conflicts"], json!([]), "{r}");
+        }
+    }
+    let top = 10.0 * n as f64 + 5.0;
+    let r = run(
+        &mut s,
+        "assembly.constraint.create",
+        json!({"type": "flush", "name": "Around", "a": {"occurrence": "G", "face": [0, 5, 5]}, "b": {"occurrence": format!("P{n}"), "face": [0, 5, top]}}),
+    );
+    assert_eq!(r["conflicts"], json!([]), "{r}");
+    cube(&mut s, "S", [20.0, 0.0, 10.0]);
+    let r = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "slider", "name": "Slide", "a": {"occurrence": "P1", "face": [10, 5, 15]}, "b": {"occurrence": "S", "face": [20, 5, 15]}}),
+    );
+    assert_eq!(r["conflicts"], json!([]), "{r}");
+    s
+}
+
+#[test]
+fn parts_locked_by_several_constraints_solve_as_one_and_a_drag_reaches_past_their_loops() {
+    // Eight cubes, each locked to the one below by three constraints (9 values a pair), in one
+    // loop with the ground: 75 values in the loop group, past the 64 a drag works through. Each
+    // locked pair solves as one rigid joint, so the slider is the only value the drag moves.
+    let mut s = locked_stack(8);
+    let l = run(&mut s, "joint.list", json!({"dof_free_only": true}));
+    assert_eq!(l["conflicts"], json!([]), "{l}");
+    let free: Vec<(u64, u64)> =
+        l["dof"].as_array().into_iter().flatten().filter_map(|d| Some((d["occurrence"].as_u64()?, d["dof"].as_u64()?))).collect();
+    assert_eq!(free, vec![(occ(&s, "S"), 1)], "only the slider moves: {l}");
+    let at = place(&s, "S", Vec3::new(5.0, 5.0, 5.0));
+    let r = run(&mut s, "joint.reach", json!({"occurrence": "S", "at": [at.x, at.y, at.z], "point": [at.x + 12.0, at.y, at.z]}));
+    assert_eq!(r["reached"], json!(true), "{r}");
+    assert!(near(place(&s, "S", Vec3::new(5.0, 5.0, 5.0)), Vec3::new(at.x + 12.0, at.y, at.z)), "{r}");
+    for i in 1..=8 {
+        let p = format!("P{i}");
+        assert!(near(place(&s, &p, Vec3::ZERO), Vec3::ZERO), "{p} stays where its constraints put it");
+    }
+}
+
+#[test]
+fn a_pair_of_joints_that_still_lets_a_part_move_is_not_solved_as_one() {
+    // Two joints between a grounded part and P each: P keeps what they leave it, whether the
+    // pair is counted on its own or as the whole solve counts it (a ball joint as made sits at
+    // pitch 0, where its angles lock, so a pair of balls is left to the solve's own count).
+    let cases: [(&str, [(&str, Vec3, Vec3); 2], usize); 5] = [
+        ("two pins on one axis", [("revolute", Vec3::ZERO, Vec3::Z), ("revolute", Vec3::new(0.0, 0.0, 10.0), Vec3::Z)], 1),
+        ("two pins on parallel axes", [("revolute", Vec3::ZERO, Vec3::Z), ("revolute", Vec3::new(10.0, 0.0, 0.0), Vec3::Z)], 0),
+        ("a pin and a planar joint square to it", [("revolute", Vec3::ZERO, Vec3::Z), ("planar", Vec3::new(10.0, 0.0, 0.0), Vec3::Z)], 1),
+        ("two sliders on crossing lines", [("slider", Vec3::ZERO, Vec3::Z), ("slider", Vec3::ZERO, Vec3::X)], 0),
+        ("two balls", [("ball", Vec3::ZERO, Vec3::Z), ("ball", Vec3::new(10.0, 0.0, 0.0), Vec3::Z)], 1),
+    ];
+    for (what, joints, free) in cases {
+        let mut s = Session::default();
+        part(&mut s, "G", [-1.0, -1.0, -1.0]);
+        let g = occ(&s, "G");
+        run(&mut s, "occurrence.ground", json!({"occurrence": g, "grounded": true}));
+        part(&mut s, "P", [-1.0, -1.0, -1.0]);
+        for (k, (kind, p, z)) in joints.into_iter().enumerate() {
+            pin(&mut s, kind, &format!("J{k}"), "G", "P", p, z);
+        }
+        let l = run(&mut s, "joint.list", json!({"dof_free_only": true}));
+        assert_eq!(l["conflicts"], json!([]), "{what}: {l}");
+        let dof: Vec<(u64, u64)> =
+            l["dof"].as_array().into_iter().flatten().filter_map(|d| Some((d["occurrence"].as_u64()?, d["dof"].as_u64()?))).collect();
+        let want = if free == 0 { vec![] } else { vec![(occ(&s, "P"), free as u64)] };
+        assert_eq!(dof, want, "{what}: {l}");
+    }
+}
+
+#[test]
+fn a_locked_pair_follows_its_constraints_and_reports_conflicts_on_them() {
+    let mut s = locked_stack(3);
+    // A constraint of a locked pair still places it: a 4 mm gap under P2 lifts P2 and P3.
+    let r = run(&mut s, "joint.edit", json!({"joint": "Mate2", "offset": 4}));
+    assert_eq!(r["conflicts"], json!([]), "{r}");
+    assert!(near(place(&s, "P1", Vec3::ZERO), Vec3::ZERO));
+    assert!(near(place(&s, "P2", Vec3::ZERO), Vec3::new(0.0, 0.0, 4.0)));
+    assert!(near(place(&s, "P3", Vec3::ZERO), Vec3::new(0.0, 0.0, 4.0)));
+    // A loop the locked pairs can't meet names the design's own joints, not the rigid joint the
+    // solve takes for a pair.
+    let r = run(&mut s, "joint.edit", json!({"joint": "Around", "offset": 3}));
+    let names: Vec<&str> = r["conflicts"].as_array().into_iter().flatten().filter_map(|c| c["name"].as_str()).collect();
+    assert!(!names.is_empty(), "{r}");
+    let own: Vec<String> = s.doc.assembly.joints.iter().map(|j| j.name.clone()).collect();
+    assert!(names.iter().all(|n| own.iter().any(|o| o == n)), "{names:?} are not all the design's joints");
 }

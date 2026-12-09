@@ -26,7 +26,7 @@ fn coderabbit_review_alignment_accepts_circular_edges_without_a_cylindrical_wall
         .edges
         .iter()
         .position(|edge| {
-            matches!(edge.curve, solidcore_record::brep::Curve::Circle { .. })
+            matches!(edge.curve, solidcraft_kernel::api::record::brep::Curve::Circle { .. })
                 && edge.uses.iter().all(|u| {
                     !matches!(
                         solidcraft_engine::kernel::face_surface(&body.body, u.face as usize),
@@ -58,8 +58,8 @@ fn coderabbit_review_alignment_resolves_component_origin_datums_and_rejects_nest
     let mut app = two_boxes();
     let occurrence = app.session.doc.occurrences.iter().find(|o| o.name == "B:1").unwrap().id;
     for (selection, kind, field, item) in [
-        (Sel::Axis { name: format!("o:{occurrence}/origin/X") }, "origin_axis", "axis", "X"),
-        (Sel::Plane { name: format!("o:{occurrence}/origin/YZ") }, "origin_plane", "plane", "YZ"),
+        (Sel::Axis { name: format!("o:{occurrence}/origin/X"), feature: None }, "origin_axis", "axis", "X"),
+        (Sel::Plane { name: format!("o:{occurrence}/origin/YZ"), feature: None }, "origin_plane", "plane", "YZ"),
     ] {
         let reference =
             alignment_pick(&app.session, &selection, false).expect("a top-level component origin datum is a persistent alignment reference");
@@ -81,13 +81,14 @@ fn coderabbit_review_alignment_resolves_component_origin_datums_and_rejects_nest
         app.session.scratch().execute(&commands[0].0, &commands[0].1).unwrap();
     }
     let parent = app.session.doc.occurrences.iter().find(|o| o.name == "A:1").unwrap().id;
-    for selection in
-        [Sel::Axis { name: format!("o:{parent}/{occurrence}/origin/X") }, Sel::Plane { name: format!("o:{parent}/{occurrence}/origin/YZ") }]
-    {
+    for selection in [
+        Sel::Axis { name: format!("o:{parent}/{occurrence}/origin/X"), feature: None },
+        Sel::Plane { name: format!("o:{parent}/{occurrence}/origin/YZ"), feature: None },
+    ] {
         assert!(alignment_pick(&app.session, &selection, false).is_err(), "nested datums remain outside the supported scope");
     }
-    assert_eq!(alignment_pick(&app.session, &Sel::Axis { name: "X".into() }, false).unwrap()["occurrence"], 0);
-    assert_eq!(alignment_pick(&app.session, &Sel::Plane { name: "YZ".into() }, false).unwrap()["occurrence"], 0);
+    assert_eq!(alignment_pick(&app.session, &Sel::Axis { name: "X".into(), feature: None }, false).unwrap()["occurrence"], 0);
+    assert_eq!(alignment_pick(&app.session, &Sel::Plane { name: "YZ".into(), feature: None }, false).unwrap()["occurrence"], 0);
 }
 
 #[test]
@@ -103,7 +104,7 @@ fn coderabbit_review_no_cylinder_circle_marker_uses_edge_axis() {
         .edges
         .iter()
         .position(|edge| {
-            matches!(edge.curve, solidcore_record::brep::Curve::Circle { .. })
+            matches!(edge.curve, solidcraft_kernel::api::record::brep::Curve::Circle { .. })
                 && edge.uses.iter().all(|u| {
                     !matches!(
                         solidcraft_engine::kernel::face_surface(&body.body, u.face as usize),
@@ -246,13 +247,13 @@ fn secondary_alignment_edit_woken_face_point_maps_back_from_the_preview() {
 
 /// Components A (grounded) and B: a 20 x 20 x 10 box each, B 30 mm along X.
 fn two_boxes() -> SolveApp {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     crate::test_support::grounded_boxes(&[("A", 0), ("B", 30)], |id, p| s.execute(id, &p).unwrap());
     SolveApp::new(s, Services::default())
 }
 
 fn round_plates() -> SolveApp {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     for (name, x) in [("A", 0), ("B", 150)] {
         s.execute("component.activate", &json!({"component":"root"})).unwrap();
         s.execute("component.create", &json!({"name":name})).unwrap();
@@ -703,8 +704,8 @@ fn secondary_alignment_filter_covers_construction_sketch_and_nested_occurrences(
     for (side, good, bad) in [(2, "B", "A"), (3, "A", "B")] {
         d.active = side;
         for sel in [
-            Sel::Axis { name: format!("{good}Axis") },
-            Sel::Plane { name: format!("{good}Plane") },
+            Sel::Axis { name: format!("{good}Axis"), feature: None },
+            Sel::Plane { name: format!("{good}Plane"), feature: None },
             Sel::ExternalSketchCurve { sketch: features[3 - side], id: curves[3 - side].clone() },
         ] {
             assert!(
@@ -717,19 +718,29 @@ fn secondary_alignment_filter_covers_construction_sketch_and_nested_occurrences(
             );
         }
         for sel in [
-            Sel::Axis { name: format!("{bad}Axis") },
-            Sel::Plane { name: format!("{bad}Plane") },
+            Sel::Axis { name: format!("{bad}Axis"), feature: None },
+            Sel::Plane { name: format!("{bad}Plane"), feature: None },
             Sel::ExternalSketchCurve { sketch: features[side - 2], id: curves[side - 2].clone() },
-            Sel::Axis { name: "X".into() },
+            Sel::Axis { name: "X".into(), feature: None },
         ] {
             assert!(!alignment_accepts(&app.session, &d, &sel));
         }
+    }
+    // A pick with an id is the construction it names, though an older design calls it after an
+    // origin axis or plane.
+    for (name, origin, axis) in [("BAxis", "X", true), ("BPlane", "XY", false)] {
+        let id = app.session.doc.find_feature(name).unwrap().id;
+        app.session.doc_mut().features.iter_mut().find(|f| f.id == id).unwrap().name = origin.into();
+        let sel = if axis { Sel::Axis { name: origin.into(), feature: Some(id) } } else { Sel::Plane { name: origin.into(), feature: Some(id) } };
+        let pick = alignment_pick(&app.session, &sel, false).unwrap();
+        assert_eq!(pick["reference"], json!({"type": if axis { "construction" } else { "construction_plane" }, "feature": id}));
+        assert_eq!(pick["occurrence"], json!(occ(&app, "B")));
     }
     d.active = 2;
     let a = occ(&app, "A");
     let b = occ(&app, "B");
     app.session.doc_mut().occurrences.iter_mut().find(|o| o.id == b).unwrap().parent = a;
-    assert!(!alignment_accepts(&app.session, &d, &Sel::Axis { name: "BAxis".into() }));
+    assert!(!alignment_accepts(&app.session, &d, &Sel::Axis { name: "BAxis".into(), feature: None }));
 }
 
 fn settle_alignment_preview(h: &mut crate::scenario::Harness) {
@@ -1632,7 +1643,7 @@ fn arms_jointed_at_edges_and_corners_follow_a_thicker_arm() {
         ("corner", Vec3::new(100.0, 10.0, 5.0), Vec3::new(100.0, 70.0, 0.0), true),
     ];
     for (what, pa, pb, corner) in picks {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("parameters.add", &json!({"name": "T", "expression": "5 mm"})).unwrap();
         s.execute("component.create", &json!({"name": "Arm"})).unwrap();
         s.execute("solid.box", &json!({"length": 100, "width": 20, "height": "T", "corner": [0, -10, 0]})).unwrap();
@@ -1992,7 +2003,7 @@ fn edit_joint_component_labels_keep_the_nested_instance_and_root() {
 /// face its snap names is the one the pre-fill takes, however near the other face's plane lies.
 #[test]
 fn a_hole_side_shows_its_wall_not_the_plate_beside_it() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("component.create", &json!({"name": "Plate"})).unwrap();
     s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0]})).unwrap();
     s.execute("solid.cylinder", &json!({"diameter": 10, "height": 20, "base": [20, 20, -5], "operation": "cut"})).unwrap();
@@ -2019,7 +2030,7 @@ fn a_hole_side_shows_its_wall_not_the_plate_beside_it() {
 /// measured, they mesh nothing until the world changes, and then the snap follows it.
 #[test]
 fn a_picked_snap_is_measured_once_not_every_frame() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("component.create", &json!({"name": "Plate"})).unwrap();
     s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0]})).unwrap();
     s.execute("solid.cylinder", &json!({"diameter": 10, "height": 20, "base": [20, 20, -5], "operation": "cut"})).unwrap();
@@ -2462,7 +2473,7 @@ fn ok_click_survives_a_busy_preview() {
 /// under the picks and offers Create Components from Bodies, after which the same picks join.
 #[test]
 fn picks_on_one_component_say_why_and_offer_components() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 10})).unwrap();
     s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 10, "corner": [30, 0, 0]})).unwrap();
     let mut app = SolveApp::new(s, Services::default());
@@ -2522,7 +2533,7 @@ fn picks_on_one_component_say_why_and_offer_components() {
 /// between them anyway says the same in Messages, as an error.
 #[test]
 fn picks_on_two_grounded_parts_say_the_joint_moves_neither_and_offer_to_unground_one() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     for (name, x) in [("A", 0), ("B", 20)] {
         s.execute("component.activate", &json!({"component": "root"})).unwrap();
         s.execute("component.create", &json!({"name": name})).unwrap();
@@ -2592,7 +2603,7 @@ fn picks_on_two_grounded_parts_say_the_joint_moves_neither_and_offer_to_unground
 /// whichever was picked first. Editing a joint that doesn't hold says why in Messages too.
 #[test]
 fn grounded_note_covers_datum_picks_the_root_and_edits() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     for (name, x) in [("A", 0), ("B", 20)] {
         s.execute("component.activate", &json!({"component": "root"})).unwrap();
         s.execute("component.create", &json!({"name": name})).unwrap();
@@ -2621,9 +2632,9 @@ fn grounded_note_covers_datum_picks_the_root_and_edits() {
 
     // A component plane or axis of a grounded part is a side on that part, as a face is.
     for (a, b) in [
-        (Sel::Plane { name: "A/XY".into() }, face(&app, 25.0, 5.0)),
-        (face(&app, 5.0, 5.0), Sel::Axis { name: "B/Z".into() }),
-        (Sel::Plane { name: "A/XZ".into() }, Sel::Axis { name: "B/X".into() }),
+        (Sel::Plane { name: "A/XY".into(), feature: None }, face(&app, 25.0, 5.0)),
+        (face(&app, 5.0, 5.0), Sel::Axis { name: "B/Z".into(), feature: None }),
+        (Sel::Plane { name: "A/XZ".into(), feature: None }, Sel::Axis { name: "B/X".into(), feature: None }),
     ] {
         let held = note(&mut app, a.clone(), b.clone()).unwrap_or_else(|| panic!("{a:?} and {b:?} are both on grounded parts"));
         assert_eq!((held.why.as_str(), held.occurrence), (both.as_str(), occ(&app, "B")), "{a:?}, {b:?}");
@@ -2640,7 +2651,7 @@ fn grounded_note_covers_datum_picks_the_root_and_edits() {
     app.run("occurrence.ground", json!({"occurrence": a, "grounded": false})).unwrap();
     let (root_face, a_face, b_face) = (face(&app, 5.0, 45.0), face(&app, 5.0, 5.0), face(&app, 25.0, 5.0));
     assert_eq!(note(&mut app, root_face, a_face), None);
-    assert_eq!(note(&mut app, Sel::Plane { name: "A/XY".into() }, b_face), None);
+    assert_eq!(note(&mut app, Sel::Plane { name: "A/XY".into(), feature: None }, b_face), None);
     app.run("occurrence.ground", json!({"occurrence": a, "grounded": true})).unwrap();
 
     // An edit that leaves the joint not holding says why in Messages, as a new joint does.
@@ -2970,7 +2981,7 @@ fn as_built_hint_stays_for_bodies_picked_one_by_one() {
 #[test]
 fn rigid_group_bodies_in_one_component_explain_how_to_separate_them() {
     for component in [None, Some("Part")] {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         if let Some(name) = component {
             s.execute("component.create", &json!({"name": name})).unwrap();
         }
@@ -2992,7 +3003,7 @@ fn rigid_group_bodies_in_one_component_explain_how_to_separate_them() {
 
 #[test]
 fn rigid_group_preserves_two_instances_of_one_component() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     let first = s.execute("component.create", &json!({"name": "Part"})).unwrap()["occurrence"].as_u64().unwrap();
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
     let second = s.execute("occurrence.copy", &json!({"occurrence": first, "translate": [30, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
@@ -3349,7 +3360,7 @@ fn a_drag_moves_the_picked_copy_and_its_datum_through_pending_placements() {
     for (name, origin) in [("On the part", part_point), ("Datum on the copy", root_datum)] {
         doc.assembly.origins.push(NamedOrigin { name: name.into(), origin, export_frame: false });
     }
-    let mut s = Session::new(doc);
+    let mut s = solidcraft_engine_app::session_new(doc);
     let check = |s: &Session, x, z| {
         let points: Vec<_> = origins_world(s).iter().map(|(_, m)| apply_point(m, Vec3::ZERO)).collect();
         assert_eq!(points, [Vec3::new(x + 1.0, 0.0, z), Vec3::new(x, 0.0, z)]);
@@ -3462,7 +3473,7 @@ fn edit_face_features_in_a_moved_component_refill_on_their_own_body() {
 /// A crank-rocker four-bar (crank 20, coupler 50, rocker 40, ground pivots 45 apart), built as
 /// it stands with the crank at 90°: joints Crank, Crank pin, Rocker pin, Rocker.
 fn four_bar() -> SolveApp {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     let (p0, o4) = ([0.0, 20.0], [45.0, 0.0]);
     // The rocker pin: where the coupler (50 from the crank pin) meets the rocker (40 from O4).
     let (dx, dy) = (o4[0] - p0[0], o4[1] - p0[1]);
@@ -3796,11 +3807,11 @@ fn drive_lists_a_joint_inside_a_flexible_subassembly() {
     std::fs::create_dir_all(&dir).unwrap();
     let (base, arm, hinge) = (dir.join("base.sc"), dir.join("arm.sc"), dir.join("hinge.sc"));
     for (path, size) in [(&base, [40, 20, 5]), (&arm, [30, 4, 4])] {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": size[0], "width": size[1], "height": size[2], "corner": [0, 0, 0]})).unwrap();
         s.execute("file.save", &json!({"path": path})).unwrap();
     }
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("component.insert_design", &json!({"path": base, "structure": true})).unwrap();
     s.execute("component.insert_design", &json!({"path": arm, "translate": [0, 8, 5], "structure": true})).unwrap();
     let at = |part: &str| json!({"occurrence": part, "point": [0, 10, 7], "z": [0, 0, 1]});
@@ -4028,7 +4039,7 @@ fn components_from_bodies_dialog_select_all_cancel_and_ok() {
 /// row, and OK keeps them. The design is not changed until then.
 #[test]
 fn find_limits_fills_the_limits_from_where_the_door_meets_the_block() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     for (name, corner, size) in [("Door", [0, 0, 0], [100, 4, 50]), ("Block", [60, 30, 0], [20, 20, 50])] {
         for (id, p) in [
             ("component.activate", json!({"component": "root"})),
@@ -4128,7 +4139,7 @@ fn find_limits_searches_the_joint_as_edited_and_leaves_a_free_side() {
 /// (#11483); here the dialog's own thread has 64 KiB.
 #[test]
 fn interference_meshes_each_overlap_on_the_kernels_stack() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     crate::test_support::grounded_boxes(&[("A", 0), ("B", 10)], |id, p| s.execute(id, &p).unwrap());
     let r = s.execute("inspect.clearance", &json!({"clearance": 0, "nearest": 1})).unwrap();
     assert_eq!(r["overlaps"].as_array().map(Vec::len), Some(1), "{r}");
@@ -4147,7 +4158,7 @@ fn interference_meshes_each_overlap_on_the_kernels_stack() {
 /// meanwhile is dropped.
 #[test]
 fn interference_checks_off_the_window_thread_and_drops_a_check_of_a_changed_design() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     crate::test_support::grounded_boxes(&[("A", 0), ("B", 10)], |id, p| s.execute(id, &p).unwrap());
     let mut app = SolveApp::new(s, Services::default());
     app.apply_off_thread = Some(std::time::Duration::ZERO);
@@ -4191,7 +4202,7 @@ fn interference_checks_off_the_window_thread_and_drops_a_check_of_a_changed_desi
 /// and the rib's part of it; without the rib the socket is clear and only its space is shown.
 #[test]
 fn socket_reach_lists_the_rib_in_the_sockets_way_and_shows_its_space() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 5, "body_name": "Plate"})).unwrap();
     s.execute("solid.cylinder", &json!({"base": [30, 30, 5], "radius": 6.5, "height": 5, "operation": "new", "body_name": "Head"})).unwrap();
     s.execute("solid.box", &json!({"corner": [42, 0, 5], "length": 5, "width": 60, "height": 40, "operation": "new", "body_name": "Wall"})).unwrap();
@@ -4672,7 +4683,7 @@ fn an_edge_in_a_joint_input_wakes_and_lights_the_face_beside_it() {
 /// (#11426).
 #[test]
 fn joint_origin_picked_on_a_repeated_sub_assembly_is_on_that_copy() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     for (id, p) in [
         ("component.create", json!({"name": "Board", "parent": "root"})),
         ("component.create", json!({"name": "Header", "parent": "Board"})),
@@ -4733,7 +4744,7 @@ fn joint_dialog_picks_origin_plane_and_axis() {
     // 1. Pick origin plane XY in the Joint dialog.
     app.start("joint.create");
     let mut d = app.dialog.clone().unwrap();
-    let plane_sel = Sel::Plane { name: "XY".into() };
+    let plane_sel = Sel::Plane { name: "XY".into(), feature: None };
     let snap_plane = snap_of(&app.session, &plane_sel).expect("snap for XY plane");
     assert_eq!(snap_plane.kind, SnapKind::FaceCenter);
     assert_eq!(snap_plane.z, Vec3::Z);
@@ -4754,7 +4765,7 @@ fn joint_dialog_picks_origin_plane_and_axis() {
     let mut app = two_boxes();
     app.start("joint.create");
     let mut d = app.dialog.clone().unwrap();
-    let axis_sel = Sel::Axis { name: "Z".into() };
+    let axis_sel = Sel::Axis { name: "Z".into(), feature: None };
     let snap_axis = snap_of(&app.session, &axis_sel).expect("snap for Z axis");
     assert_eq!(snap_axis.kind, SnapKind::EdgeMid);
     assert_eq!(snap_axis.z, Vec3::Z);
@@ -4789,7 +4800,7 @@ fn edit_joint_preserves_plane_and_axis_sides() {
         .unwrap();
     let plane_joint_id = j_plane["joint"].as_u64().unwrap();
     let edit_plane = edit_joint(&app, plane_joint_id).unwrap();
-    assert_eq!(edit_plane.inputs[0].items, vec![Sel::Plane { name: "WorkPlane".into() }]);
+    assert_eq!(edit_plane.inputs[0].items, vec![Sel::Plane { name: "WorkPlane".into(), feature: None }]);
     let cmds = apply_commands(&app, &edit_plane).unwrap();
     assert!(cmds[0].1.get("a").is_none() && cmds[0].1.get("b").is_none(), "unchanged sides are not re-sent");
     app.run("joint.delete", json!({"joint": plane_joint_id})).unwrap();
@@ -4816,7 +4827,7 @@ fn edit_joint_preserves_plane_and_axis_sides() {
         .unwrap();
     let axis_joint_id = j_axis["joint"].as_u64().unwrap();
     let edit_axis = edit_joint(&app, axis_joint_id).unwrap();
-    assert_eq!(edit_axis.inputs[0].items, vec![Sel::Axis { name: "WorkAxis".into() }]);
+    assert_eq!(edit_axis.inputs[0].items, vec![Sel::Axis { name: "WorkAxis".into(), feature: None }]);
     let cmds = apply_commands(&app, &edit_axis).unwrap();
     assert!(cmds[0].1.get("a").is_none() && cmds[0].1.get("b").is_none(), "unchanged sides are not re-sent");
 }
@@ -5008,8 +5019,8 @@ fn secondary_alignment_review_helper_markers_follow_their_occurrence_without_a_b
     app.preview.interaction.as_mut().unwrap().to_document.clear();
     let before = app.session.doc.clone();
     for (hit, at, z) in [
-        (crate::viewport::Hit::Axis { name: "MovingAxis".into() }, Vec3::new(40.0, 10.0, 0.0), Vec3::Y),
-        (crate::viewport::Hit::Plane { name: "MovingPlane".into(), point: Vec3::ZERO }, Vec3::new(40.0, 10.0, 0.0), Vec3::X),
+        (crate::viewport::Hit::Axis { name: "MovingAxis".into(), feature: None }, Vec3::new(40.0, 10.0, 0.0), Vec3::Y),
+        (crate::viewport::Hit::Plane { name: "MovingPlane".into(), point: Vec3::ZERO, feature: None }, Vec3::new(40.0, 10.0, 0.0), Vec3::X),
         (
             crate::viewport::Hit::SketchCurve { sketch, id: "l1".into(), straight: true, point: Vec3::ZERO, ink_frame: None },
             Vec3::new(40.0, 15.0, 0.0),
@@ -5197,7 +5208,7 @@ fn joint_dialog_between_two_faces_create_and_edit_roundtrip() {
 
 /// A 20 mm cube jointed face to face onto a grounded 100 x 100 x 10 plate (the case in #23822).
 fn cube_on_plate() -> SolveApp {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     for (name, size, corner, grounded) in [("Base", [100, 100, 10], [0, 0, 0], true), ("Block", [20, 20, 20], [200, 0, 0], false)] {
         s.execute("component.activate", &json!({"component": "root"})).unwrap();
         s.execute("component.create", &json!({"name": name, "activate": true, "grounded": grounded})).unwrap();

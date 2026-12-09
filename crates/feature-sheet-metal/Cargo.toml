@@ -13,10 +13,15 @@ workspace = true
 [dependencies]
 solidcraft-math = { workspace = true }
 serde = { workspace = true }
-solidcore-record = { workspace = true }
 solidcraft-kernel = { workspace = true }
 cad-values = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+
+[features]
+default = ["solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-kernel/solidcore"]

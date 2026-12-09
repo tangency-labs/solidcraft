@@ -2,7 +2,7 @@
 # Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
 include = ["**"]
 name = "solidcraft-feature-weld"
-description = "SolidCraft welds: weld symbol marks and their drawing"
+description = "SolidCraft welds: weld symbol marks and their drawing, and the display bodies of spot, seam and projection welds"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,6 +11,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+solidcraft-kernel = { workspace = true }
 thiserror = { workspace = true }
 solidcraft-math = { workspace = true }
 cad-values = { workspace = true }
@@ -19,3 +20,9 @@ solidcraft-geom = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+
+[features]
+default = ["solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-kernel/solidcore"]
