@@ -5,8 +5,8 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{PI, TAU};
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
 
 use crate::Session;
@@ -580,6 +580,19 @@ fn edges_the_exact_solve_cant_answer_still_measure_marked_approximate() {
     assert!(r["closest_note"].as_str().is_some_and(|n| n.starts_with("approximate")), "{r}");
     let r = measure(&mut s, items);
     assert!(close(&r["distance_mm"], 15.0, 1e-9) && r.get("closest_exact").is_none(), "{r}");
+}
+
+/// Two whole bodies measure the distance between the bodies, not between their display meshes
+/// (#28236): two spheres of radius 20 whose centres are 41 apart have a gap of exactly 1 mm,
+/// which the chords of their display meshes put at 1.075 mm.
+#[test]
+fn two_bodies_measure_the_distance_between_the_bodies() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 20, "center": [0, 0, 0], "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.sphere", json!({"radius": 20, "center": [24, 23, 24], "operation": "new", "body_name": "B"}));
+    let r = measure(&mut s, vec![json!({"type": "body", "name": "A"}), json!({"type": "body", "name": "B"})]);
+    assert!(close(&r["distance_mm"], 1.0, 1e-9), "{r}");
+    assert!(r.get("closest_exact").is_none(), "{r}");
 }
 
 /// A cylinder's top circle is as long as its circumference, in the same reply: the length

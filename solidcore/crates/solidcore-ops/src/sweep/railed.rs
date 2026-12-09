@@ -231,6 +231,43 @@ pub fn loft_rails_space(
     })
 }
 
+/// Every column of a loft's section curves (`columns[k][s]`, curve `k` of section `s`, a column's
+/// curves on one degree and knots) with the spans a warp by `rails` guide rails moves, each curve
+/// the same curve ([`solidcore::sweep::loft_rails::refine_for_rails`]): for an application that
+/// makes a loft's stations and warps them along three or more rails ([`warp_rail_station`]).
+///
+/// # Errors
+/// [`Error::Refused`] in the kernel's words for a curve not valid or a column whose curves do
+/// not pair.
+pub fn refine_for_rails(
+    columns: &[Vec<super::LoftCurve>],
+    rails: usize,
+) -> Result<Vec<Vec<super::LoftCurve>>> {
+    solidcore::sweep::loft_rails::refine_for_rails(columns, rails).map_err(refused)
+}
+
+/// A loft station's curves moved so that the points three or more guide rails guide land on
+/// them, as the kernel's railed loft warps its own stations
+/// ([`solidcore::sweep::loft_rails::warp_rail_station`]): `pairs` holds each guided point, at
+/// wire parameter `gs` (a curve's index plus the fraction of its parameter range), with its
+/// rail's point; `normal` is the station's plane's normal and `size` the loft's size.
+///
+/// # Errors
+/// [`Error::Refused`] in the kernel's words: counts that disagree, a value not finite, rails
+/// along one line or too close together to follow.
+pub fn warp_rail_station(
+    station: &[super::LoftCurve],
+    gs: &[f64],
+    pairs: &[([f64; 3], [f64; 3])],
+    normal: [f64; 3],
+    size: f64,
+) -> Result<Vec<super::LoftCurve>> {
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let pairs: Vec<(Vec3, Vec3)> = pairs.iter().map(|(p, q)| (v(*p), v(*q))).collect();
+    solidcore::sweep::loft_rails::warp_rail_station(station, gs, &pairs, v(normal), size)
+        .map_err(refused)
+}
+
 /// A guide rail through `points` in order: solidcore's [`polyline`] (a degree-1 curve through
 /// them, its knots spaced as the points are in order), as ops' [`Curve::Nurbs`] with unit weights.
 ///
@@ -424,13 +461,33 @@ pub fn section_frames(
     stations: usize,
     min_in_plane: f64,
 ) -> Result<Vec<BlendFrame>> {
+    section_frames_ordered(body, None, edges, leave, stations, min_in_plane)
+}
+
+/// [`section_frames`] with `edges` as indices into the body's record through `order` (its
+/// record's [`crate::Order`]), or into the body's own edge list without one.
+///
+/// # Errors
+/// As [`section_frames`].
+pub fn section_frames_ordered(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    leave: [f64; 3],
+    stations: usize,
+    min_in_plane: f64,
+) -> Result<Vec<BlendFrame>> {
     use solidcore::sweep::section_blend::{section_frames as kernel_frames, FrameOptions};
     let arr = |v: Vec3| [v.x, v.y, v.z];
     crate::session::read_body("section_frames", body, |k, b| {
         let list = b.edge_list();
         let mut chain = Vec::with_capacity(edges.len());
         for &i in edges {
-            let Some(&e) = list.get(i) else {
+            let e = match order {
+                Some(order) => crate::order::edge(order, i).ok(),
+                None => list.get(i).copied(),
+            };
+            let Some(e) = e else {
                 return Ok(Err(Error::Argument));
             };
             chain.push(e);

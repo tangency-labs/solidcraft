@@ -283,6 +283,10 @@ new saved state only after the provider acknowledges the export. Cancelling pres
 document's previous path and dirty state. New modelling/file commands wait while the provider
 is open; completion is matched to its original session and document, including a background tab.
 Exports with companion assets include the contents of their private staging folder.
+Review markups are not supported by this iPad host: Files imports select a single document,
+not its separate `.sc.markups.json` review file. Markup commands report this limitation before
+creating or changing notes. Keep the original desktop design and its review file together;
+review notes do not accompany an iPad import or shared design copy.
 
 **File → Share Design Copy…** creates a self-contained `.sc` snapshot on a worker and presents the system
 share sheet. It does not rename, mark saved or change the current design. The temporary file

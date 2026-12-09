@@ -319,6 +319,11 @@ fn remap_plane(
                 remap_geo(g, ids, bodies, depth + 1, placements)?;
             }
         }
+        PlaneRef::Sketch { sketch } => {
+            if let Some(new) = ids.get(&sketch.0) {
+                sketch.0 = *new;
+            }
+        }
         PlaneRef::Face { name, anchor, .. } => {
             if let Some(name) = name {
                 *name = remap_topology(name, ids, bodies);
@@ -670,6 +675,7 @@ impl crate::Feature {
             }
             K::CapturePosition { moves, joints } => {
                 if let PlacementRemap::Clone(Some(clone)) = placements {
+                    moves.retain(|m| clone.occurrences.contains_key(&m.occurrence));
                     for m in moves {
                         if let Some(&mapped) = clone.occurrences.get(&m.occurrence) {
                             m.occurrence = mapped;
@@ -823,7 +829,7 @@ mod clone_tests {
             body: "Box".into(),
             path: vec![2],
             author_path: vec![1],
-            at: solidcore_record::Vec3::ZERO,
+            at: cad_values::Vec3::ZERO,
             name: "e".into(),
         };
         let original = edge.clone();

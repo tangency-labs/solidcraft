@@ -7,8 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::{FeatureKind, ids};
 
 use super::{CommandSpec, sketch_store};
@@ -337,6 +337,10 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     // the person meant the mesh, so the face stands for its body (#18464).
     let mesh_names: Vec<String> =
         s.world_state().map(|w| w.bodies.iter().filter(|b| b.body.is_mesh()).map(|b| b.name.clone()).collect()).unwrap_or_default();
+    let picked = |name: &str, feature: Option<u64>| match feature {
+        Some(id) => s.doc.feature(id),
+        None => s.doc.find_feature(name),
+    };
     for x in &items {
         match x {
             Sel::Face { body, .. } if mesh_names.contains(body) => bodies.push(body.clone()),
@@ -350,17 +354,19 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 features.push(*id);
             }
-            Sel::Plane { name } => match s.doc.find_feature(name) {
+            // The picked feature by its id when the pick carries one: another can share its name
+            // (#28984). An id that is gone deletes nothing, never a feature named like it.
+            Sel::Plane { name, feature } => match picked(name, *feature) {
                 Some(f) if matches!(f.kind, FeatureKind::ConstructionPlane { .. }) => features.push(f.id),
                 _ => skip("the origin planes can't be deleted".into()),
             },
-            Sel::Axis { name } => match s.doc.find_feature(name) {
+            Sel::Axis { name, feature } => match picked(name, *feature) {
                 Some(f) if matches!(f.kind, FeatureKind::ConstructionAxis { .. }) => features.push(f.id),
                 _ => skip("the origin axes can't be deleted".into()),
             },
             Sel::SketchMidpoint { .. } => skip("a midpoint belongs to its sketch edge".into()),
             Sel::PlacedSketchPoint { .. } => skip("a point on another copy of a part is deleted in its sketch".into()),
-            Sel::ConstructionPoint { name } => match s.doc.find_feature(name) {
+            Sel::ConstructionPoint { name, feature } => match picked(name, *feature) {
                 Some(f) if matches!(f.kind, FeatureKind::ConstructionPoint { .. }) => features.push(f.id),
                 _ => skip(format!("no construction point named \"{name}\"")),
             },
@@ -552,8 +558,8 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
 mod tests {
     use std::sync::Arc;
 
+    use cad_values::Vec2;
     use serde_json::{Value, json};
-    use solidcore_record::Vec2;
     use solidcraft_doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
     use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
     use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
@@ -989,6 +995,7 @@ mod tests {
             settings: ViewOverrides::default(),
             reference_shown_percent: 0.0,
             centre_marks: None,
+            breaks: None,
             label: None,
             rotation: 0.0,
         };
@@ -1084,6 +1091,7 @@ mod tests {
             settings: ViewOverrides::default(),
             reference_shown_percent: 0.0,
             centre_marks: None,
+            breaks: None,
             label: None,
             rotation: 0.0,
         };
@@ -1363,7 +1371,7 @@ mod tests {
         run(&mut s, "sketch.circle.center", json!({"center": [10, 10], "radius": 3, "id": "hole"}));
         let index = {
             let st = s.model.state();
-            solidcraft_sketch::profile_at_point(&st.sketch(sk).unwrap().profiles, solidcore_record::Vec2::new(30.0, 10.0)).unwrap()
+            solidcraft_sketch::profile_at_point(&st.sketch(sk).unwrap().profiles, cad_values::Vec2::new(30.0, 10.0)).unwrap()
         };
         let before = curves(&s, sk);
         assert_eq!(before.len(), 5, "four lines and a circle: {before:?}");

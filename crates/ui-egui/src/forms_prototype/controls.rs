@@ -4,7 +4,8 @@ use crate::ui_kit::BackingTooltipExt as _;
 use solidcraft_engine::doc::expr::Kind;
 use solidcraft_engine::schema::forms_prototype::FinishOptions;
 
-const OPERATIONS: [&str; 4] = ["new", "join", "cut", "intersect"];
+const OPERATIONS: [&str; 5] = ["new", "join", "cut", "intersect", "new_component"];
+const NEW_COMPONENT: usize = crate::dialogs_new_component::NEW_COMPONENT;
 
 #[derive(Clone, Copy)]
 struct Closure {
@@ -26,6 +27,7 @@ pub(super) struct Fields {
     scale: [String; 3],
     pub(super) tolerance: String,
     operation: usize,
+    component_name: String,
     projection_direction: usize,
     projection_controls: bool,
 }
@@ -45,6 +47,7 @@ impl Default for Fields {
             scale: std::array::from_fn(|_| "1".into()),
             tolerance: "0.01 mm".into(),
             operation: 0,
+            component_name: String::new(),
             projection_direction: 0,
             projection_controls: false,
         }
@@ -95,6 +98,14 @@ pub(super) fn load(app: &mut SolveApp) {
             solidcraft_engine::doc::Operation::Cut => 2,
             solidcraft_engine::doc::Operation::Intersect => 3,
         };
+    }
+    // A Form that started a component opens on New Component, with its name.
+    let doc = &app.session.doc;
+    if let Some(component) = form.editing_feature.and_then(|id| doc.component_started_by(id)) {
+        app.forms_prototype.controls.operation = NEW_COMPONENT;
+        if let Some(component) = doc.components.iter().find(|c| c.id == component) {
+            app.forms_prototype.controls.component_name.clone_from(&component.name);
+        }
     }
     let fields = &mut app.forms_prototype.controls;
     if let Some(tolerance) = &form.finish_options.tolerance {
@@ -309,14 +320,24 @@ pub(super) fn output(app: &mut SolveApp, ui: &mut egui::Ui) {
     let profile = app.session.forms_prototype.as_ref().is_some_and(|f| f.profile.is_some());
     let tolerance = tr!(app, "forms.prototype.tolerance").to_owned();
     let operation = tr!(app, "forms.prototype.operation").to_owned();
-    let options: [String; 4] =
+    let mut options: Vec<String> =
         [msg!("forms.prototype.new_body"), msg!("forms.prototype.join"), msg!("forms.prototype.cut"), msg!("forms.prototype.intersect")]
-            .map(|s| app.tr(s).to_owned());
+            .map(|s| app.tr(s).to_owned())
+            .into();
+    options.push(app.tr(msg!("cmd.component_create")).to_owned());
+    // Staged Unweld and Weld objects must stay standalone New Body Forms.
+    if app.session.forms_prototype.as_ref().is_some_and(|f| !f.parts.is_empty() || f.consumed_features().next().is_some()) {
+        options.truncate(NEW_COMPONENT);
+    }
+    let name_label = tr!(app, "ui.component_name").to_owned();
+    let name_hint = tr!(app, "ui.component_name_hint").to_owned();
     let fields = &mut app.forms_prototype.controls;
     crate::ui_kit::expr_row(ui, &tolerance, &mut fields.tolerance);
     if !profile {
         crate::ui_kit::choice_row(ui, &operation, "forms_operation", &mut fields.operation, &options.iter().map(String::as_str).collect::<Vec<_>>());
-        if fields.operation != 0 {
+        if fields.operation == NEW_COMPONENT {
+            crate::ui_kit::text_row(ui, &name_label, &mut fields.component_name, &name_hint);
+        } else if fields.operation != 0 {
             let label = tr!(app, "forms.prototype.show_combination").to_owned();
             let response = crate::ui_kit::checkbox(ui, &label, &mut app.forms_prototype.show_combination);
             crate::scenario::publish_handle("forms_show_combination", response.rect.center());
@@ -481,8 +502,13 @@ pub(super) fn project(app: &mut SolveApp, ui: &mut egui::Ui) {
 pub(super) fn projection_settings(app: &SolveApp) -> (usize, bool) {
     (app.forms_prototype.controls.projection_direction, app.forms_prototype.controls.projection_controls)
 }
+/// The boolean the Form finishes with, as an index into [`OPERATIONS`]. New Component makes new
+/// bodies, so previews take it as New Body.
 pub(super) fn operation(app: &SolveApp) -> usize {
-    app.forms_prototype.controls.operation
+    match app.forms_prototype.controls.operation {
+        NEW_COMPONENT => 0,
+        operation => operation,
+    }
 }
 pub(super) fn commit_params(app: &SolveApp) -> Result<serde_json::Value, String> {
     let fields = &app.forms_prototype.controls;
@@ -491,7 +517,18 @@ pub(super) fn commit_params(app: &SolveApp) -> Result<serde_json::Value, String>
         return Ok(json!({"tolerance":tolerance}));
     }
     let operation = OPERATIONS.get(fields.operation).copied().unwrap_or("new");
-    let params = json!({"tolerance":tolerance,"operation":operation});
+    let mut params = json!({"tolerance":tolerance,"operation":operation});
+    let started = app.session.forms_prototype.as_ref().and_then(|f| f.editing_feature).and_then(|id| app.session.doc.component_started_by(id));
+    if let Some(map) = params.as_object_mut() {
+        let name = fields.component_name.trim();
+        if fields.operation == NEW_COMPONENT {
+            if !name.is_empty() {
+                map.insert("component_name".into(), json!(name));
+            }
+        } else if started.is_some() {
+            map.insert("new_component".into(), json!(false));
+        }
+    }
     Ok(params)
 }
 pub(super) fn finish_params(app: &mut SolveApp) -> Result<serde_json::Value, String> {

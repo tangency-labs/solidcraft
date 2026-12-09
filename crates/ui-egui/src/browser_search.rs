@@ -547,14 +547,16 @@ fn nothing_found(app: &mut SolveApp, ui: &mut egui::Ui) {
 }
 
 /// World body names in a `bodies` browser group (and any nested subgroups) at `path`.
-fn group_world_bodies(session: &Session, id: u64, path: &[u64]) -> Vec<String> {
+pub(crate) fn group_world_bodies(session: &Session, id: u64, path: &[u64]) -> Vec<String> {
     let state = session.model.state();
     let doc = &session.doc;
+    // In a placement, one index names every body (`WorldNames`), not a scan of the design each.
+    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(doc, &state));
     let mut out = Vec::new();
     for g in doc.browser_groups.iter().filter(|g| g.folder == "bodies" && doc.group_within(g.id, id)) {
         for name in g.item_keys() {
             if state.body(name).is_some() && !session.body_removed_later(name) {
-                let world = if path.is_empty() { name.to_string() } else { doc.world_body_name(&state, name, g.component, path) };
+                let world = names.as_ref().map_or_else(|| name.to_string(), |names| names.name(name, g.component, path));
                 out.push(world);
             }
         }
@@ -578,7 +580,7 @@ pub(crate) fn select_found(app: &mut SolveApp) {
                 }
             }
             Some(Sel::Feature { id }) if !features.insert(*id) => {}
-            Some(Sel::Plane { name }) if !planes.insert(name.clone()) => {}
+            Some(Sel::Plane { name, .. }) if !planes.insert(name.clone()) => {}
             Some(item) => items.push(item.clone()),
             None if f.kind == Kind::Canvas => canvases.extend(f.key.parse::<u64>().ok()),
             None if f.kind == Kind::Joint => joints.extend(f.key.parse::<u64>().ok()),
@@ -601,7 +603,7 @@ pub(crate) fn select_found(app: &mut SolveApp) {
                                 }
                             } else if feat.kind.is_construction() {
                                 let sel = browser_find::construction_sel(feat);
-                                if !matches!(&sel, Sel::Plane { name } if !planes.insert(name.clone())) && !items.contains(&sel) {
+                                if !matches!(&sel, Sel::Plane { name, .. } if !planes.insert(name.clone())) && !items.contains(&sel) {
                                     items.push(sel);
                                 }
                             }

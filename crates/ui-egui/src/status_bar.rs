@@ -11,16 +11,20 @@
 //! bottom (History, the navigation bar, toasts) sit above it, and it is one of the shell's
 //! covered rects.
 
-use crate::ui_kit::BackingTooltipExt as _;
-use egui::{Color32, FontId, Rect, Sense, pos2, vec2};
-
 use crate::SolveApp;
 use crate::context_menu::Target;
-use crate::ui_kit::{Container, Edge, Surface};
+use crate::ui_intent::{Arg, MessageId, Text};
+#[cfg(test)]
+use egui::Color32;
+#[cfg(test)]
 use solidcraft_theme::Tokens;
 
+pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
+    app.present_modules(ui);
+}
+
 /// The bar's height (logical pixels).
-pub(crate) const HEIGHT: f32 = 24.0;
+pub(crate) const HEIGHT: f32 = crate::ui_kit::present::status_line::HEIGHT;
 
 /// The bar is drawn: the preference is on, outside the compact browser embed (which has no
 /// application chrome).
@@ -53,45 +57,57 @@ impl SketchState {
         }
     }
 
-    pub(crate) fn text(self) -> String {
+    pub(crate) fn message(self) -> crate::ui_intent::Text {
+        let key = match self {
+            Self::Conflict => "ui.constraints_conflict",
+            Self::Empty => "ui.no_geometry_yet",
+            Self::Full => "ui.fully_constrained",
+            Self::Under(1) => "status.under_constrained_one",
+            Self::Under(_) => "status.under_constrained",
+        };
+        let mut args = std::collections::BTreeMap::new();
+        if let Self::Under(count) = self {
+            args.insert("count".into(), Arg::Text(count.to_string()));
+        }
+        Text::Msg { id: MessageId(key.into()), args }
+    }
+
+    pub(crate) fn tint(self) -> &'static str {
         match self {
-            SketchState::Conflict => tr!("ui.constraints_conflict").to_string(),
-            SketchState::Empty => tr!("ui.no_geometry_yet").to_string(),
-            SketchState::Full => tr!("ui.fully_constrained").to_string(),
-            SketchState::Under(dof) => solidcraft_ui_text::format(
-                if dof == 1 { "status.under_constrained_one" } else { "status.under_constrained" },
-                &[("count", &dof.to_string())],
-            ),
+            Self::Conflict => "error",
+            Self::Empty => "text_dim",
+            Self::Full => "sketch_fixed",
+            Self::Under(_) => "sketch",
         }
     }
 
-    /// The colour the sketch's curves take in this state, in the window's theme: the bar is
-    /// window chrome, not part of the view.
-    pub(crate) fn colour(self, t: &Tokens) -> Color32 {
-        match self {
-            SketchState::Conflict => t.error,
-            SketchState::Empty => t.text_dim,
-            SketchState::Full => t.sketch_fixed,
-            SketchState::Under(_) => t.sketch,
-        }
+    #[cfg(test)]
+    fn text(self) -> String {
+        crate::ui_kit::present::resolve(&self.message())
+    }
+
+    #[cfg(test)]
+    fn colour(self, t: &Tokens) -> Color32 {
+        crate::ui_kit::present::status_line::colour(t, self.tint())
     }
 }
 
 /// What the bar shows now.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Contents {
+pub(crate) struct Contents<T> {
     /// "Editing Sketch1": the feature whose dialog edits it, else the sketch whose plane is being
     /// redefined, else the open sketch; nothing while idle or while a new feature is set up.
-    pub editing: Option<String>,
+    pub editing: Option<T>,
     /// The open sketch's state.
     pub sketch: Option<SketchState>,
     /// The design's units (`mm`, `cm`, `m`, `in`, `ft`).
     pub units: String,
     /// The mouse mapping's name.
-    pub navigation: String,
+    pub navigation: T,
 }
 
-pub(crate) fn contents(app: &SolveApp) -> Contents {
+/// Read the model once. The desktop and other hosts receive the same message keys.
+pub(crate) fn describe_contents(app: &SolveApp) -> Contents<Text> {
     let st = crate::open_meshing::still_world(app);
     let sketch = app.session.active_sketch.and_then(|id| st.sketch(id));
     let edited = app
@@ -103,112 +119,333 @@ pub(crate) fn contents(app: &SolveApp) -> Contents {
         .or(app.session.active_sketch)
         .and_then(|id| app.session.doc.feature(id).map(|f| f.name.clone()).or_else(|| st.sketch(id).map(|ss| ss.name.clone())));
     Contents {
-        editing: edited.map(|name| tr!("status.editing", name = &crate::i18n::tr_name(&name))),
+        editing: edited
+            .map(|name| Text::Msg { id: MessageId("status.editing".into()), args: [("name".into(), Arg::Text(crate::i18n::tr_name(&name)))].into() }),
         sketch: sketch.map(SketchState::of),
         units: app.session.doc.units.clone(),
-        navigation: crate::prefs::nav_preset(&app.preferences.nav).translated_label().to_string(),
+        navigation: Text::Msg { id: MessageId(crate::prefs::nav_preset(&app.preferences.nav).label_id.into()), args: Default::default() },
     }
 }
 
-/// Draw the bar along the window's bottom edge. Call it before the panels and the viewport take
-/// the rest of the window: the bar then spans the whole width and sits below History.
-pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
-    app.shell.status_bar = None;
-    if !shown(app) {
+#[cfg(test)]
+pub(crate) fn contents(app: &SolveApp) -> Contents<String> {
+    let Contents { editing, sketch, units, navigation } = describe_contents(app);
+    let resolve = crate::ui_kit::present::resolve;
+    Contents { editing: editing.as_ref().map(resolve), sketch, units, navigation: resolve(&navigation) }
+}
+
+/// Desktop menus anchor to the measured button. A host without screen geometry can
+/// still open and close the same target.
+pub(crate) fn toggle_menu(app: &mut SolveApp, target: Target) {
+    let handle = match target {
+        Target::Units => "status:units",
+        Target::Navigation => "status:navigation",
+        _ => return,
+    };
+    if app.viewport.context_menu.is_some() && app.menu.target == target {
+        crate::context_menu::close(app);
         return;
     }
-    let t = Tokens::get();
-    let contents = contents(app);
-    let host = Container::new(ui.ctx(), Surface::ApplicationBar);
-    let panel = host.edge("sc_status_bar", Edge::Bottom).exact_size(HEIGHT).show_separator_line(false);
-    let response = host.show_edge(ui, panel, host.edge_frame(t.toolbar), |ui| paint(app, ui, &contents)).response;
-    app.shell.status_bar = Some(response.rect);
-    crate::scenario::publish_target("status:bar", response.rect);
-}
-
-/// The items, right-aligned from the window's right edge: units, the mouse mapping, the sketch's
-/// state, what is being edited. The left end stays free (for next-step hints, #2325). An item
-/// that would not fit is left out, the leftmost first.
-fn paint(app: &mut SolveApp, ui: &mut egui::Ui, contents: &Contents) {
-    let t = Tokens::get();
-    let r = ui.max_rect();
-    let painter = ui.painter().clone();
-    painter.hline(r.x_range(), r.top() + 0.5, t.primary_border(t.border));
-    let font = FontId::proportional(t.font_body);
-    let left = r.left() + t.space_8;
-    let mut right = r.right() - t.space_6;
-
-    // The units, then the mouse mapping: flat buttons that open their menus.
-    let units = tr!("browser.units", units = &contents.units);
-    let button = menu_button(app, ui, right, Target::Units, &contents.units, &units, tr!("status.units_tip"));
-    let navigation = tr!("status.navigation", mapping = &contents.navigation);
-    let tip = tr!("status.navigation_tip");
-    let button = menu_button(app, ui, button.left() - t.space_4, Target::Navigation, &contents.navigation, &navigation, tip);
-    right = button.left() - t.space_6;
-
-    // The sketch's state, after a dot in its colour; then what is being edited.
-    let mut items: Vec<(&str, String, Color32, Option<Color32>)> = Vec::new();
-    if let Some(state) = contents.sketch {
-        let colour = state.colour(&t);
-        items.push(("status:sketch", state.text(), colour, Some(colour)));
-    }
-    if let Some(editing) = &contents.editing {
-        items.push(("status:editing", editing.clone(), t.text_dim, None));
-    }
-    for (handle, text, colour, dot) in items {
-        let galley = painter.layout_no_wrap(text.clone(), font.clone(), colour);
-        let dot_width = if dot.is_some() { t.space_8 + t.space_6 } else { 0.0 };
-        let width = dot_width + galley.size().x;
-        // A rule between this item and the one to its right.
-        let rule = right - t.space_6;
-        if rule - t.space_6 - width < left {
-            break;
-        }
-        t.secondary_vline(&painter, rule, (r.top() + t.space_6)..=(r.bottom() - t.space_6), t.border);
-        let item = Rect::from_min_max(pos2(rule - t.space_6 - width, r.top()), pos2(rule - t.space_6, r.bottom()));
-        if let Some(dot) = dot {
-            painter.circle_filled(pos2(item.left() + t.space_4, item.center().y), t.space_3 + 0.5, dot);
-        }
-        let rise = egui::galley_cap_ink_rise(&painter, &galley);
-        painter.galley(pos2(item.left() + dot_width, item.center().y - galley.size().y / 2.0 - rise), galley, colour);
-        ui.interact(item, egui::Id::unique(handle), Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
-        crate::scenario::publish_target(handle, item);
-        right = item.left();
-    }
-}
-
-/// A flat button with the kit's dropdown chevron, its right edge at `right`; a click opens (or
-/// closes) the `target` menu above the bar, its right edge on the button's.
-fn menu_button(app: &mut SolveApp, ui: &mut egui::Ui, right: f32, target: Target, text: &str, label: &str, tip: &str) -> Rect {
-    let handle = if target == Target::Units { "status:units" } else { "status:navigation" };
-    let t = Tokens::get();
-    let r = ui.max_rect();
-    let painter = ui.painter().clone();
-    let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(t.font_body), t.text);
-    let chevron = t.space_10;
-    let width = t.space_6 + galley.size().x + t.space_4 + chevron + t.space_6;
-    let button = Rect::from_min_max(pos2(right - width, r.top() + t.space_3), pos2(right, r.bottom() - t.space_3));
-    let response = ui.interact(button, egui::Id::unique(("sc_status_menu", handle)), Sense::click());
-    let open = app.viewport.context_menu.is_some() && app.menu.target == target;
-    if response.hovered() || open {
-        painter.rect_filled(button, t.control_radius, t.hover);
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let text_at = pos2(button.left() + t.space_6, button.center().y - galley.size().y / 2.0 - egui::galley_cap_ink_rise(&painter, &galley));
-    painter.galley(text_at, galley, t.text);
-    let chevron_rect = Rect::from_center_size(pos2(button.right() - t.space_6 - chevron / 2.0, button.center().y), vec2(chevron, chevron));
-    crate::ui_kit::dropdown_indicator(&painter, chevron_rect, t.text_dim);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    crate::scenario::publish_target(handle, button);
-    if response.backing_on_hover_text(tip).clicked() {
-        crate::context_menu::toggle_for(app, button, button.right_top(), target);
-    }
-    button
+    let button = solidcraft_ui_registry::rect_of(handle).unwrap_or(egui::Rect::ZERO);
+    crate::context_menu::toggle_for(app, button, button.right_top(), target);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_line_intent_opens_and_closes_units() {
+        use crate::ui_intent::{Act, ActionRef, Intent, ModuleId, NodeId, NodeKind, Phase, TestHost, UiAction};
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.home.open = false;
+        app.preferences.status_bar = true;
+        let mut rt = std::mem::take(&mut app.ui_runtime);
+        rt.visible.insert(ModuleId::new("status").unwrap());
+        let mut host = TestHost::default();
+        rt.frame(&mut app, &mut host);
+        let node = NodeId::new("status/units").unwrap();
+        let NodeKind::Action(action) = &host.find(&node).unwrap().kind else { panic!("units action") };
+        assert_eq!(action.action, ActionRef::Ui(UiAction::OpenMenu { target: node.clone() }));
+        let instance = host.last_frame().unwrap().modules[0].instance.clone();
+        let click = Intent { node, instance, act: Act::Activate, phase: Phase::Commit };
+        for open in [true, false] {
+            host.queue(click.clone());
+            assert_eq!(rt.frame(&mut app, &mut host).handled, 1);
+            assert_eq!(app.viewport.context_menu.is_some(), open);
+            assert_eq!(app.menu.target, Target::Units);
+        }
+    }
+
+    fn catalog_children(node: &crate::ui_intent::Node) -> &[crate::ui_intent::Node] {
+        use crate::ui_intent::NodeKind;
+        match &node.kind {
+            NodeKind::Group { children, .. } | NodeKind::ActionSet { children, .. } => children,
+            _ => &[],
+        }
+    }
+
+    fn catalog_snapshot(app: &SolveApp) -> crate::ui_intent::Node {
+        let frame = app.ui_runtime.describe_matching(app, |id| id.as_str() == "catalog");
+        let catalog = frame.modules.into_iter().next().expect("valid registered catalog");
+        assert_eq!(catalog.role, crate::ui_intent::Role::CommandCatalog);
+        crate::ui_intent::validate(&catalog.root).unwrap(); // Includes duplicate IDs at every depth.
+        catalog.root
+    }
+
+    fn assert_catalog_parity(app: &SolveApp) {
+        use crate::toolbar::{self, MenuPart};
+        use crate::ui_intent::{ActionRef, GroupPurpose, NodeKind, Text};
+        let root = catalog_snapshot(app);
+        assert!(matches!(root.kind, NodeKind::Group { purpose: GroupPurpose::Tabs, .. }));
+        let tabs = crate::workspace::visible_tabs(app);
+        assert_eq!(catalog_children(&root).len(), tabs.len());
+        let mut section_count = 0;
+        let mut action_count = 0;
+        for (tab, node) in tabs.iter().zip(catalog_children(&root)) {
+            let panels = toolbar::ribbon_panels(app, tab);
+            assert_eq!(node.id.as_str(), format!("catalog/{}", tab.to_ascii_lowercase().replace(' ', "_")));
+            assert_eq!(catalog_children(node).len(), panels.len(), "{tab}");
+            section_count += panels.len();
+            let start_count = action_count;
+            for ((panel, commands, shown), section) in panels.into_iter().zip(catalog_children(node)) {
+                let key = panel.to_ascii_lowercase().replace(' ', "_").replace('&', ":26");
+                assert_eq!(section.id.as_str(), format!("{}/{key}", node.id));
+                let mut expected = Vec::new();
+                let visible: Vec<_> = shown.iter().map(|pin| pin.id).collect();
+                for &pin in &shown {
+                    if crate::toolbar_custom::in_gallery(app, tab, panel, pin.id) {
+                        expected.push(pin.id);
+                    } else {
+                        let (family, selected) = toolbar::ribbon_button(app, tab, panel, pin);
+                        expected.push(selected.id);
+                        if let Some(family) = family {
+                            expected.extend_from_slice(family.commands);
+                        }
+                    }
+                }
+                let menu = toolbar::panel_menu_commands(app, &commands, &shown, &visible, false);
+                for part in toolbar::menu_parts(app, tab, panel, &menu) {
+                    match part {
+                        MenuPart::Command(c) => expected.push(c.id),
+                        MenuPart::Family { variants, .. } => expected.extend(variants.into_iter().map(|c| c.id)),
+                        _ => {}
+                    }
+                }
+                let actual: Vec<_> = catalog_children(section)
+                    .iter()
+                    .flat_map(catalog_children)
+                    .filter_map(|n| {
+                        let NodeKind::Action(a) = &n.kind else { panic!("command set child") };
+                        let ActionRef::Command { id, .. } = &a.action else { return None };
+                        assert!(matches!(a.label, Text::Msg { .. }), "{id}: {:?}", a.label);
+                        Some(id.as_str())
+                    })
+                    .collect();
+                action_count += actual.len();
+                assert_eq!(actual, expected, "{tab}/{panel}");
+                if (*tab, panel) == ("MODEL", "CREATE") {
+                    assert_eq!(&actual[..3], ["solid.extrude", "solid.revolve", "solid.hole"]);
+                }
+            }
+            if *tab == "MODEL" {
+                eprintln!("Model tab: {} sections, {} command actions", catalog_children(node).len(), action_count - start_count);
+            }
+        }
+        eprintln!("{}: {} tabs, {section_count} sections, {action_count} command actions", app.ui.tab, tabs.len());
+    }
+
+    #[test]
+    fn catalog_order_matches_model_sketch_and_drawing_ribbons() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.home.open = false;
+        assert_catalog_parity(&app);
+        app.run("sketch.create", serde_json::json!({"plane":"XY"})).unwrap();
+        assert!(crate::workspace::visible_tabs(&app).contains(&"SKETCH"));
+        app.preferences.sketch_variants.remember("sketch.rectangle.center");
+        assert_catalog_parity(&app);
+        app.run("sketch.finish", serde_json::json!({})).unwrap();
+        crate::workspace::enter(&mut app, "drawing").unwrap();
+        assert_eq!(crate::workspace::visible_tabs(&app), crate::workspace::DRAWING_TABS);
+        assert_catalog_parity(&app);
+    }
+
+    #[test]
+    fn catalog_activation_matches_ribbon_click_and_rejects_unknown_nodes() {
+        use crate::ui_intent::{Act, InstanceEpoch, Intent, NodeId, Phase, TestHost};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.frames(2);
+        h.step(&serde_json::json!({"click":{"handle":"button:solid.extrude"}})).unwrap();
+        let clicked = h.app.dialog.as_ref().and_then(|d| d.command());
+        assert_eq!(clicked, Some("solid.extrude"));
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.home.open = false;
+        let mut rt = std::mem::take(&mut app.ui_runtime);
+        let mut host = TestHost::default();
+        for path in ["catalog/model/create/solid.extrude", "catalog/model/create/absent"] {
+            host.queue(Intent {
+                node: NodeId::new(path).unwrap(),
+                instance: InstanceEpoch { module: "catalog".into(), instance: 0 },
+                act: Act::Activate,
+                phase: Phase::Commit,
+            });
+        }
+        let report = rt.frame(&mut app, &mut host);
+        assert_eq!(report.handled, 1);
+        assert_eq!(report.unroutable.len(), 1);
+        assert_eq!(app.dialog.as_ref().and_then(|d| d.command()), clicked);
+        assert!(!rt.visible.contains("catalog"));
+    }
+
+    #[test]
+    fn catalog_split_opens_its_variant_menu_and_disabled_commands_are_inert() {
+        use crate::ui_intent::{
+            Act, ActionSetPurpose, Availability, Effect, InstanceEpoch, Intent, ModuleId, NodeId, NodeKind, Phase, Priority, TestHost,
+        };
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.home.open = false;
+        app.run("sketch.create", serde_json::json!({"plane":"XY"})).unwrap();
+        app.preferences.ribbon_small_icons = true;
+        app.preferences.sketch_variants.remember("sketch.rectangle.two_point");
+        let mut rt = std::mem::take(&mut app.ui_runtime);
+        rt.visible.insert(ModuleId::new("catalog").unwrap());
+        let mut host = TestHost::default();
+        rt.frame(&mut app, &mut host);
+        let find = |path| host.find(&NodeId::new(path).unwrap()).unwrap();
+        let split = find("catalog/sketch/create/split:sketch.rectangle.two_point");
+        let NodeKind::ActionSet { purpose: ActionSetPurpose::Split { default }, children, .. } = &split.kind else { panic!("split") };
+        assert_eq!(&children[0].id, default);
+        let previous_primary = default.clone();
+        assert_eq!(children[0].hints.priority, Some(Priority::Essential));
+        assert_eq!(children[1].hints.priority, Some(Priority::Overflow));
+        assert!(matches!(find("catalog/sketch/create/gallery").kind, NodeKind::ActionSet { purpose: ActionSetPurpose::Gallery, .. }));
+        let exit = find("catalog/sketch/finish_sketch");
+        assert!(matches!(catalog_children(exit)[0].kind, NodeKind::ActionSet { purpose: ActionSetPurpose::Exit, .. }));
+        let post = |host: &mut TestHost, node: &str| {
+            host.queue(Intent {
+                node: NodeId::new(node).unwrap(),
+                instance: InstanceEpoch { module: "catalog".into(), instance: 0 },
+                act: Act::Activate,
+                phase: Phase::Commit,
+            });
+        };
+        post(&mut host, "catalog/sketch/create/split:sketch.rectangle.two_point/dropdown");
+        assert_eq!(rt.frame(&mut app, &mut host).handled, 1);
+        let [(_, Effect::OpenMenu { target, context })] = host.effects() else { panic!("variant menu") };
+        assert_eq!(target.as_str(), "catalog/sketch/create/split:sketch.rectangle.two_point");
+        let choices = context["children"].as_array().unwrap();
+        assert_eq!(choices.len(), crate::sketch_families::family("sketch.rectangle.center").unwrap().commands.len());
+        let center = choices.iter().find(|c| c["kind"]["action"]["action"]["command"]["id"] == "sketch.rectangle.center").unwrap();
+        let center = center["id"].as_str().unwrap().to_owned();
+        app.preferences.ribbon_click_ends_tool = true;
+        post(&mut host, &center);
+        post(&mut host, &center);
+        assert_eq!(rt.frame(&mut app, &mut host).handled, 2);
+        assert_eq!(app.tool.as_ref().map(|t| t.cmd), Some("sketch.rectangle.center"));
+        assert!(host.find(&previous_primary).is_none());
+        let disabled = host
+            .last_frame()
+            .unwrap()
+            .modules
+            .iter()
+            .flat_map(|m| catalog_children(&m.root))
+            .flat_map(catalog_children)
+            .flat_map(catalog_children)
+            .flat_map(catalog_children)
+            .find(|n| matches!(&n.kind, NodeKind::Action(a) if matches!(a.availability, Availability::Disabled(_))))
+            .unwrap()
+            .id
+            .clone();
+        let rev = app.session.revision;
+        post(&mut host, disabled.as_str());
+        assert_eq!(rt.frame(&mut app, &mut host).handled, 1);
+        assert_eq!(app.session.revision, rev);
+        assert_eq!(app.tool.as_ref().map(|t| t.cmd), Some("sketch.rectangle.center"));
+    }
+
+    #[test]
+    fn catalog_render_stage_actions_follow_job_readiness() {
+        use crate::ui_intent::{ActionRef, Availability, NodeKind};
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.home.open = false;
+        crate::workspace::enter(&mut app, "render").unwrap();
+        let root = catalog_snapshot(&app);
+        let jobs = &catalog_children(&catalog_children(&root)[0])[0];
+        let actions = catalog_children(&catalog_children(jobs)[0]);
+        assert_eq!(actions.len(), 2);
+        for (node, id) in actions.iter().zip(["render.start", "render.cancel"]) {
+            let NodeKind::Action(action) = &node.kind else { panic!("stage action") };
+            assert_eq!(action.action, ActionRef::Command { id: id.into(), params: None });
+            assert_eq!(action.availability == Availability::Enabled, crate::render_workspace::job_ready(&app, id).is_ok());
+        }
+    }
+
+    #[test]
+    fn catalog_units_activation_toggles_without_a_ribbon_opener() {
+        use crate::ui_intent::{Act, InstanceEpoch, Intent, NodeId, Phase, TestHost};
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.home.open = false;
+        let mut rt = std::mem::take(&mut app.ui_runtime);
+        let mut host = TestHost::default();
+        for open in [true, false] {
+            host.queue(Intent {
+                node: NodeId::new("catalog/manage/design/document.units").unwrap(),
+                instance: InstanceEpoch { module: "catalog".into(), instance: 0 },
+                act: Act::Activate,
+                phase: Phase::Commit,
+            });
+            assert_eq!(rt.frame(&mut app, &mut host).handled, 1);
+            assert_eq!(app.viewport.context_menu.is_some(), open);
+            assert_eq!(app.menu.target, crate::context_menu::Target::Units);
+        }
+    }
+
+    #[test]
+    fn catalog_hidden_description_has_translated_labels_and_engine_toggle_state() {
+        use crate::ui_intent::{ModuleId, NodeId, NodeKind, TestHost};
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "de".into();
+        let result = h.call("ui.describe", json!({"module":"catalog"}));
+        let view = &result["result"];
+        let module = &view["modules"][0];
+        assert_eq!(view["modules"].as_array().unwrap().len(), 1);
+        assert_eq!(module["id"], "catalog");
+        assert_eq!(module["visible"], false);
+        assert_eq!(module["role"], "command_catalog");
+        let model = &module["root"]["kind"]["group"]["children"][0];
+        let sections = model["kind"]["group"]["children"].as_array().unwrap();
+        let create = sections.iter().find(|s| s["id"] == "catalog/model/create").unwrap();
+        let extrude = &create["kind"]["group"]["children"][0]["kind"]["action_set"]["children"][0];
+        assert_eq!(extrude["id"], "catalog/model/create/solid.extrude");
+        let label = extrude["kind"]["action"]["label"]["msg"]["id"].as_str().unwrap();
+        assert_eq!(view["strings"][label], h.app.tr_command("solid.extrude", "Extrude"));
+        let set = &create["kind"]["group"]["children"][0];
+        eprintln!(
+            "{}",
+            json!({"id":create["id"], "kind":{"group":{"purpose":create["kind"]["group"]["purpose"], "children":[{
+                "id":set["id"], "kind":{"action_set":{"purpose":set["kind"]["action_set"]["purpose"], "children":[{
+                    "id":extrude["id"], "kind":{"action":{"label":extrude["kind"]["action"]["label"], "action":extrude["kind"]["action"]["action"]}}
+                }]}}
+            }]}}})
+        );
+        let mut rt = std::mem::take(&mut h.app.ui_runtime);
+        rt.visible.insert(ModuleId::new("catalog").unwrap());
+        let mut host = TestHost::default();
+        let id = NodeId::new("catalog/inspect/surface_quality/inspect.zebra").unwrap();
+        for on in [false, true] {
+            if on {
+                h.app.session.execute("inspect.zebra", &json!({})).unwrap();
+            }
+            rt.frame(&mut h.app, &mut host);
+            let NodeKind::Action(action) = &host.find(&id).unwrap().kind else { panic!("toggle") };
+            let state = solidcraft_engine::cmd::state::command_state(&h.app.session, &crate::toolbar::state_overlay(&h.app), "inspect.zebra");
+            assert_eq!(action.checked, state.checked);
+            assert_eq!(action.checked, Some(on));
+        }
+    }
 
     #[test]
     fn sketch_states_take_their_texts_and_the_window_themes_sketch_colours() {

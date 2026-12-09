@@ -11,8 +11,9 @@
 
 use std::sync::Arc;
 
+use cad_values::Vec2;
 use serde_json::Value;
-use solidcraft_doc::drawing::table::{Kind, MassFormat, PartsList, SheetTable};
+use solidcraft_doc::drawing::table::{Corner, Kind, MassFormat, PartsList, Place, SheetTable};
 use solidcraft_doc::drawing::{Drawing, OnSheet, SheetComponent};
 use solidcraft_doc::ids;
 use solidcraft_geom::Aabb2;
@@ -23,6 +24,7 @@ use solidcraft_sketch::PaperFonts;
 use super::CommandSpec;
 use crate::drawing_scene::sheet_id;
 use crate::drawing_table_paper::{Unplaced, drawing_space, place};
+use crate::drawing_view::Room;
 use crate::params::bad;
 use crate::schema::drawing_table::{
     AddParams, DeleteParams, DeleteResult, EditParams, InspectOverride, InspectParams, InspectResult, InspectRow, InspectWarning, KindParam, ListSet,
@@ -32,6 +34,8 @@ use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
 const ADD: &str = "drawing.table.add";
+/// Paper gap kept between a default-placed table and existing tables it moves past (#28974).
+const TABLE_GAP_MM: f64 = 5.0;
 const ADD_CONTRACT: TypedContract<AddParams> = TypedContract::new();
 const EDIT: &str = "drawing.table.edit";
 const EDIT_CONTRACT: TypedContract<EditParams> = TypedContract::new();
@@ -97,8 +101,12 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         KindParam::PartsList => Kind::PartsList(new_list(s, &record, sheet)?),
     };
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(ADD, e.to_string()))?;
+    let has_place = request.set.place.is_some();
     let mut table = SheetTable { id, sheet, table: kind.default_table(), place: kind.default_place(), kind };
     apply(s, &record, &mut table, request.set, ADD)?;
+    if !has_place {
+        clear_default_place(s, &record, &mut table);
+    }
     let list = listed(&table);
     s.edit_drawing(ADD, |d| {
         d.tables.add([Arc::new(table)]);
@@ -195,6 +203,41 @@ fn warning_word(warning: Warning) -> &'static str {
         Warning::Height => "height",
         Warning::Width => "width",
         Warning::Clipped => "clipped",
+    }
+}
+
+/// Move a default-placed table clear of tables already on its sheet and its sheet's title block
+/// (#28974), keeping it anchored to its default corner. Does nothing when the sheet has no other
+/// tables, when layout fails, or when no direction fits inside the drawing space.
+fn clear_default_place(s: &Session, d: &Drawing, table: &mut SheetTable) {
+    let Place::Anchor { corner, offset_mm: [dx, dy] } = table.place else { return };
+    if !d.tables.iter().any(|other| other.sheet == table.sheet) {
+        return;
+    }
+    let Some(sheet) = d.sheets.iter().find(|one| one.id == table.sheet) else { return };
+    let Ok(room) = Room::on(sheet, ADD) else { return };
+    let fonts = PaperFonts::new(&d.font, &d.language, true);
+    let others: Vec<Aabb2> = d
+        .tables
+        .iter()
+        .filter(|other| other.sheet == table.sheet)
+        .filter_map(|other| place(s, d, other, room.space, &fonts).ok())
+        .map(|placed| placed.layout.outline)
+        .collect();
+    if others.is_empty() {
+        return;
+    }
+    let Ok(ours) = place(s, d, table, room.space, &fonts).map(|placed| placed.layout.outline) else { return };
+    let ways = match corner {
+        Corner::TopRight => [(Vec2::ZERO, Vec2::new(0.0, -1.0)), (Vec2::ZERO, Vec2::new(-1.0, 0.0))],
+        Corner::BottomLeft => [(Vec2::ZERO, Vec2::new(0.0, 1.0)), (Vec2::ZERO, Vec2::new(1.0, 0.0))],
+        Corner::TopLeft => [(Vec2::ZERO, Vec2::new(0.0, -1.0)), (Vec2::ZERO, Vec2::new(1.0, 0.0))],
+        Corner::BottomRight => [(Vec2::ZERO, Vec2::new(0.0, 1.0)), (Vec2::ZERO, Vec2::new(-1.0, 0.0))],
+    };
+    if let Some(shift) = super::drawing_view::clear_of_with_gap(ours, &others, &room, &ways, TABLE_GAP_MM)
+        && (shift.x != 0.0 || shift.y != 0.0)
+    {
+        table.place = Place::Anchor { corner, offset_mm: [dx + shift.x, dy + shift.y] };
     }
 }
 

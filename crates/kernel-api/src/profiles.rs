@@ -1,6 +1,6 @@
 //! Bodies from profiles of curves in space ([`Profiles`]): a profile revolved or extruded, a sheet
 //! of planar faces, a ball, the pieces a record curve gives a profile, and a planar segment's
-//! Bézier spans. What the weld bodies (`crates/doc/src/weld_spot.rs`, `weld_seam.rs`) are built
+//! Bézier spans. What the weld bodies (`crates/feature-weld/src/weld_spot.rs`, `weld_seam.rs`) are built
 //! from.
 
 use cad_values::Seg2;

@@ -161,7 +161,7 @@ use crate::topology::topology_traverser::{Entity, Marks};
 use crate::topology::vertex;
 use crate::topology::vertexuse;
 use crate::topology::{
-    Brep, EdgeId, EdgeuseId, FaceId, LoopId, RegionId, ShellId, VertexId, VertexuseId,
+    Brep, BrepEdit, EdgeId, EdgeuseId, FaceId, LoopId, RegionId, ShellId, VertexId, VertexuseId,
 };
 
 // `SmBoolean` `TRUE` / `FALSE`.
@@ -1998,17 +1998,21 @@ fn face_surface(b: &Brep, face: FaceId) -> Result<&Surface> {
 /// the surface evaluations and solves. Without a guess the face's surface cache is
 /// fetched (`smsurf_GetSurfaceCache`, which makes the face's trimmed cache and its UV
 /// trim curves on `b`) and checked out with its point test off around the
-/// `GlobalPointSolve`, so every solution is kept unclassified, as upstream.
-pub fn find_sector_of_face(
+/// `GlobalPointSolve`, so every solution is kept unclassified, as upstream. That fetch is
+/// the only write: `b` is written through [`BrepEdit::edit`] there alone, so a B-rep lent
+/// copy on write ([`Brep::with_rollback_on_write`]) is not copied for a sector found from a
+/// guess.
+pub fn find_sector_of_face<'e>(
     k: &Kernel,
-    b: &mut Brep,
+    b: impl Into<BrepEdit<'e>>,
     face: FaceId,
     uv_guess: Option<Point2>,
     test_point: Point3,
     test_dir: Vec3,
 ) -> Result<(f64, Option<RegionId>)> {
+    let mut b = b.into();
     // (an exact evaluation copy: the cache lookup below changes the B-rep)
-    let surface = &face_surface(b, face)?.clone_for_evaluation()?;
+    let surface = &face_surface(&b, face)?.clone_for_evaluation()?;
     let eval = |uv: Point2| -> Result<(Point3, Vec3)> {
         // found Surface Point, Found Surface Point Normal
         let p = surface.evaluate_point(k, uv)?;
@@ -2033,7 +2037,7 @@ pub fn find_sector_of_face(
                 // with cpUVGuess do a cheap local solve
                 let solve = surface.local_point_solve::<NoObject>(
                     k,
-                    &face2::uv_domain(b, face)?,
+                    &face2::uv_domain(&b, face)?,
                     SolverOperation::Minimize,
                     test_point,
                     guess,
@@ -2057,7 +2061,7 @@ pub fn find_sector_of_face(
             let lease = if surface.trim_cache_in_use() {
                 None
             } else {
-                match crate::query::face::p2::face_surface_cache(k, b, face) {
+                match crate::query::face::p2::face_surface_cache(k, b.edit()?, face) {
                     Ok(lease) => Some(lease),
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     Err(e) => {
@@ -2070,7 +2074,7 @@ pub fn find_sector_of_face(
             // Turn off point testing so GlobalPointSolve() will keep all point
             // solutions without classifying the solution point against the trim
             // boundaries.
-            let solved = face2::uv_domain(b, face).and_then(|domain| {
+            let solved = face2::uv_domain(&b, face).and_then(|domain| {
                 surface.global_point_solve_point_test_off::<NoObject>(
                     k,
                     Some(NoObject),
@@ -2104,17 +2108,17 @@ pub fn find_sector_of_face(
     }
 
     // classify testPoint based on angle between FacePointNormal and TestVec
-    let mut fu = face2::upward_faceuse(b, face)?
+    let mut fu = face2::upward_faceuse(&b, face)?
         .ok_or_else(|| null("sm_FindSectorOfFace: face without face use"))?;
     // (upstream: `if (dot > 0.0) up else mate`, so a NaN dot product takes the mate)
     let up = norm.dot(test_vec) > 0.0;
     if !up {
-        fu = eu1::faceuse_mate(b, fu)?
+        fu = eu1::faceuse_mate(&b, fu)?
             .ok_or_else(|| null("sm_FindSectorOfFace: face use without mate"))?;
     }
-    let shell = eu1::faceuse_shell(b, fu)?
+    let shell = eu1::faceuse_shell(&b, fu)?
         .ok_or_else(|| null("sm_FindSectorOfFace: face use without shell"))?;
-    let region = eu1::shell_region(b, shell)?;
+    let region = eu1::shell_region(&b, shell)?;
     let _ = surf_pnt;
     Ok((distance, region))
 }
@@ -2997,6 +3001,17 @@ fn uv_hull(uv: &Curve) -> Result<Option<Vec<(Point3, f64)>>> {
 /// # Errors
 /// Those of the copy.
 pub(crate) fn uv_hull_over(uv: &Curve, interval: &Extent1d) -> Result<Option<Vec<(Point3, f64)>>> {
+    Ok(uv_copy_3d(uv)?.and_then(|copy| copy.piece_hull_points(interval)))
+}
+
+/// Not upstream: a 3D copy of the UV curve `uv`, made for its hulls alone ([`uv_hull_over`]):
+/// its `x` and `y` the curve's `u` and `v` at the same parameters, `z` 0 (a 2D curve has no
+/// hull points, [`Curve::piece_hull_points`]). A B-spline curve, a line or an ellipse; `None`
+/// for the other kinds and where the copy is not made 3D.
+///
+/// # Errors
+/// Those of the copy.
+pub(crate) fn uv_copy_3d(uv: &Curve) -> Result<Option<Curve>> {
     let mut copy = uv.clone_for_evaluation()?;
     let made_3d = match copy.kind_mut() {
         CurveKind::BSpline(b) => b.convert_to_3d().is_ok(),
@@ -3007,7 +3022,7 @@ pub(crate) fn uv_hull_over(uv: &Curve, interval: &Extent1d) -> Result<Option<Vec
         }
         _ => false,
     };
-    Ok(made_3d.then(|| copy.piece_hull_points(interval)).flatten())
+    Ok(made_3d.then_some(copy))
 }
 
 // ---- B-rep intersection (SmBrep::BrepIntersect) -----------------------------------------

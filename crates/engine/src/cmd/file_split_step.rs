@@ -42,6 +42,9 @@ pub(crate) struct Written {
     /// The imported bodies that fell back to open surfaces, as `file.insert_step` replies list them
     /// (`surface_bodies`); empty when none did.
     pub surface_bodies: Vec<Value>,
+    /// False when the STEP was a single leaf (one part file). Insert of that root must not pass
+    /// `structure: true`: the part file has one Import component, and keeping it would nest it.
+    pub assembly: bool,
 }
 
 /// Import `path` into a temporary session, then write leaf parts and nested assemblies under
@@ -89,6 +92,7 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
         system: system.clone(),
         content_sha256: content_sha256.clone(),
         surface_bodies: surface_bodies.clone(),
+        assembly: false,
     };
 
     let mut warnings: Vec<String> =
@@ -190,6 +194,7 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
                 top_level,
                 top_level.then_some(step_import.as_ref()).flatten(),
                 &content_sha256,
+                options.structure,
                 &mut warnings,
             )
         };
@@ -205,6 +210,7 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
     written.root = root;
     written.files = files;
     written.created = created;
+    written.assembly = true;
     Ok(written)
 }
 
@@ -523,8 +529,9 @@ fn export_owned_bodies<'a>(
     Ok(locals.iter().map(|(n, b, c)| ExportBody { name: n.clone(), body: b, color: *c }).collect())
 }
 
-/// Import exported solids into `dest` under its root component name.
-fn add_exported_bodies(dest: &mut Session, name: &str, export: &[ExportBody<'_>]) -> Result<()> {
+/// Import exported solids into `dest`. `wrap` makes a component named `name` (a leaf part). Without
+/// it the Import sits on the design itself, so an assembly file has no extra envelope component.
+fn add_exported_bodies(dest: &mut Session, name: &str, export: &[ExportBody<'_>], wrap: bool) -> Result<()> {
     if export.is_empty() {
         return Ok(());
     }
@@ -532,7 +539,22 @@ fn add_exported_bodies(dest: &mut Session, name: &str, export: &[ExportBody<'_>]
     let step = step_export_bodies(export, &header).map_err(|e| EngineError::Other(format!("split: {e}")))?;
     let sf = solidcraft_io::step_import_feature(step.as_bytes(), &format!("{name}.step")).map_err(|e| EngineError::Other(format!("split: {e}")))?;
     let layers: Vec<Option<String>> = sf.import.bodies.iter().map(|b| b.layer.clone()).collect();
-    let _ = import::add_in_component(dest, sf.kind, name, sf.body_names, &sf.invisible, &layers, name, import::Tree::Step(&sf.import), false)?;
+    if wrap {
+        let _ = import::add_in_component(dest, sf.kind, name, sf.body_names, &sf.invisible, &layers, name, import::Tree::Step(&sf.import), false)?;
+    } else {
+        let _ = import::add_into_component(
+            dest,
+            0,
+            None,
+            sf.kind,
+            name,
+            sf.body_names,
+            &sf.invisible,
+            &layers,
+            import::Tree::StepFlat(&sf.import),
+            false,
+        )?;
+    }
     Ok(())
 }
 
@@ -632,7 +654,7 @@ fn save_leaf(
     let mut locals = Vec::new();
     let export = export_owned_bodies(source, &body_names, stand_up, &mut locals)?;
     let mut part = Session::new(Document::new(&name));
-    add_exported_bodies(&mut part, &name, &export)?;
+    add_exported_bodies(&mut part, &name, &export, true)?;
     let root = part.doc.components.iter().find(|c| c.parent == 0).map(|c| c.id);
     apply_metadata(part.doc_mut(), root, &metadata, &properties, header, warnings);
     part.execute("file.save_as", &json!({"path": out.to_string_lossy(), "overwrite": true}))?;
@@ -649,6 +671,7 @@ fn save_assembly(
     top_level: bool,
     step_import: Option<&Value>,
     content_sha256: &str,
+    structure: bool,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
     #[cfg(test)]
@@ -660,17 +683,16 @@ fn save_assembly(
     // So insert_design stores paths relative to this file's folder.
     asm.path = Some(out.to_string_lossy().into_owned());
 
-    // Bodies owned by this assembly node (not by a child leaf) stay in this file.
+    // Bodies owned by this assembly node (not by a child leaf) stay in this file, on the design
+    // itself: the file *is* the assembly, so there is no extra component named after the product.
     let body_names = owned_body_names(source, component);
-    let mut root = None;
     if !body_names.is_empty() {
         let mut locals = Vec::new();
         let export = export_owned_bodies(source, &body_names, stand_up, &mut locals)?;
-        add_exported_bodies(&mut asm, &name, &export)?;
-        root = asm.doc.components.iter().find(|c| c.parent == 0).map(|c| c.id);
+        add_exported_bodies(&mut asm, &name, &export, false)?;
     }
     let header = if top_level { step_import.map(|h| (h, content_sha256)) } else { None };
-    apply_metadata(asm.doc_mut(), root, &metadata, &properties, header, warnings);
+    apply_metadata(asm.doc_mut(), None, &metadata, &properties, header, warnings);
 
     let turn = if stand_up { Some(super::quarter_turn_x()) } else { None };
     // Direct child placements: occurrences whose parent component is `component`.
@@ -694,12 +716,20 @@ fn save_assembly(
         let file = child_files.get(&child).ok_or_else(|| EngineError::Other(format!("split: no file for component {child}")))?;
         // Absolute path: `insert_design` resolves relative paths from the process cwd. Saving the
         // assembly rewrites links relative to this file's folder. `matrix` is the 3×4 form
-        // insert_design takes (columns of the document Mat), not the Mat JSON shape.
+        // insert_design takes (columns of the document Mat), not the Mat JSON shape. `parent: 0`
+        // keeps children on the design, not under an envelope component.
         let mut params = json!({
             "path": file.to_string_lossy(),
             "reuse": true,
             "matrix": matrix_param(&transform),
+            "parent": 0,
         });
+        // A leaf part file has one Import component; keeping it would nest that envelope inside
+        // the link. Only a child that is itself an assembly gets `structure`.
+        let child_is_assembly = source.doc.components.iter().any(|c| c.parent == child);
+        if structure && child_is_assembly {
+            params["structure"] = json!(true);
+        }
         if let Some(n) = occ_name.filter(|n| !n.is_empty()) {
             params["name"] = json!(n);
         }
@@ -726,6 +756,14 @@ pub(super) fn read_split_flags(p: &Value, cmd: &str, options: &mut StepOptions) 
     }
     if options.split_to_files && options.flatten {
         return Err(bad(cmd, "`flatten` and `split_to_files` cannot be used together: flattening removes the assembly tree to split"));
+    }
+    options.structure = match p.get("structure") {
+        None | Some(Value::Null) => options.split_to_files,
+        Some(Value::Bool(v)) => *v,
+        Some(_) => return Err(bad(cmd, "`structure` must be a boolean")),
+    };
+    if options.structure && !options.split_to_files {
+        return Err(bad(cmd, "`structure` is for `split_to_files`: it keeps each linked assembly's components"));
     }
     Ok(options.split_to_files)
 }
@@ -774,11 +812,14 @@ fn as_step_inserted(reply: &mut Value, written: &Written) {
 }
 
 /// Insert the split root into `s` via `component.insert_design`.
-pub(super) fn insert_root(s: &mut Session, written: &Written, name: Option<&str>, matrix: Option<Mat>) -> Result<Value> {
+pub(super) fn insert_root(s: &mut Session, written: &Written, name: Option<&str>, matrix: Option<Mat>, structure: bool) -> Result<Value> {
     let mut params = json!({
         "path": written.root.to_string_lossy(),
         "reuse": false,
     });
+    if structure && written.assembly {
+        params["structure"] = json!(true);
+    }
     if let Some(n) = name.map(str::trim).filter(|n| !n.is_empty()) {
         params["name"] = json!(n);
     }

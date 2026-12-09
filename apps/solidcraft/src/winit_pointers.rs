@@ -165,7 +165,8 @@ impl WinitPointers {
                 e.is_primary = is_primary;
                 e.buttons = u16::from(matches!(phase, Phase::Down | Phase::Move));
                 e.button = matches!(phase, Phase::Down | Phase::Up).then_some(0);
-                e.sample.pressure = touch.force.map(|f| f.normalized() as f32);
+                // Pressure calibration belongs to winit, not the CAD geometry layer.
+                e.sample.pressure = touch.force.map(|force| Force::normalized(&force) as f32);
                 if let Some(Force::Calibrated { altitude_angle: Some(altitude), .. }) = touch.force {
                     e.sample.tilt = Tilt { altitude: Some(altitude as f32), ..Tilt::default() };
                 }

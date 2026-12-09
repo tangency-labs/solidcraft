@@ -18,6 +18,10 @@
 //! Two plates set edge to edge (a box corner) have two joints along the one line, the inside and
 //! the outside corner; each is found once, not once from each plate's edge.
 //!
+//! An inside corner the two parts close within the reach is no joint: a tab through a slot with
+//! clearance has its upright edges in the slot against the slot's ends, but the clearance round
+//! them is no room for a weld; only the tab's sides on the plate's faces are found (T264).
+//!
 //! [`find_joints`] sees two parts. [`find_joints_among`] takes every part picked and cuts each
 //! run where another of them stands on it (a plate standing in a wall's corner on a base, a
 //! gusset), so no run goes through a third part, and says which stretch of the run is kept.
@@ -25,21 +29,28 @@
 //! [`welds_on_joints`] makes one weld of the current settings on each joint the user left ticked
 //! (T265: weld all found joints), its picks the joint's two faces and its stretch the one kept.
 //!
-//! The search is the kernel's (`solidcore::query::edge_contacts`, through
-//! [`Body::side_edges`], [`Body::edges_on_faces`] and [`flush_edges`]): this module only names
-//! what it finds, as apps compute no geometry.
+//! The search is the kernel's (`solidcore-ops`' `edge_contacts`, through [`Body::contacts_with`],
+//! [`open_stretches_among`] and [`Body::open_stretches`], which also cuts an inside corner's run
+//! set off its corner), and where a kept stretch lies along its run, and how far and where the run
+//! is set off its corner, is solidcore's maths ([`run::fractions`],
+//! [`run::corner_standoff`], [`run::off_corner`]): this module only names what they find, as apps
+//! compute no geometry.
 //!
 //! # Not covered
 //!
-//! Curved faces and curved edges are not searched yet (tubes, pipes, bent sheet), and a mesh part
-//! has no joints.
+//! Curved faces and curved edges are searched only for flush runs round a bend (two flanges bent
+//! round the same corner, with their [`FoundJoint::arc`]); tubes and pipes are not yet, and a mesh
+//! part has no joints.
 
-use solidcraft_kernel::{Body, Result, flush_edges};
+use cad_geom::run;
+use cad_values::Vec3;
+use solidcraft_kernel::{Body, Contact, ContactKind, Result, RunArc, open_stretches_among};
 
 use crate::weld::{WeldPick, WeldSettings};
+use crate::weld_tab_slot::tab_in_slot;
 
 /// How far apart parts may be for their joint to be found: AWS D1.1's largest fillet root
-/// opening (D1.1:2000 5.22.1, D1.1:2020 7.21.1), the widest gap the weld tolerances build.
+/// opening (D1.1:2025 7.21.1; 2000: 5.22.1), the widest gap the weld tolerances build.
 pub const DEFAULT_REACH_MM: f64 = 5.0;
 
 /// What a found joint is.
@@ -70,8 +81,11 @@ pub struct FoundJoint {
     pub faces: [PartFace; 2],
     /// `(part, record edge)`: the edge lying on the other part (inside corner), part 0's edge (flush).
     pub edge: (usize, usize),
-    /// The straight run along that edge where the joint is, its two ends.
+    /// The run along that edge where the joint is, its two ends.
     pub path: [[f64; 3]; 2],
+    /// The arc the run turns along between its two ends, where flush edges go round a bend (a
+    /// flanged sheet's corner); None for a straight run.
+    pub arc: Option<RunArc>,
     /// The gap across the joint at the path's two ends; negative where the parts overlap.
     pub gap: [f64; 2],
     /// The unit direction off the path into the open space where the weld lies: into the inside
@@ -89,6 +103,10 @@ pub struct PickedJoint {
     /// Where another part cut the joint: the stretch kept, its start and end as fractions of the
     /// run [`find_joints`] gives for the two parts alone. None: the whole run.
     pub stretch: Option<[f64; 2]>,
+    /// Where the joint's two faces meet in more than one run (a wall's edge crossing a hole in the
+    /// face it stands on): `[place, runs]`, which of those runs this is, counted from 0 in
+    /// [`find_joints`]' order, and how many there are. None where they meet once.
+    pub contact: Option<[usize; 2]>,
 }
 
 /// Why [`welds_on_joints`] gave a found joint no weld.
@@ -102,6 +120,14 @@ pub enum NotApplied {
     WrongJoint,
     /// The joint names a part the call was given no name for.
     NoPartName,
+    /// No point beside the joint's run lies on one of its two faces as the kernel bounds it, so
+    /// the face cannot be picked.
+    NoPointOnFace,
+    /// The joint is another seam round a flush tab in a slot that a joint given before it already
+    /// welds: a butt or edge weld there runs all round the slot (T264), so the slot gets one.
+    SameSlot,
+    /// The joint's run goes round a bend: welds are made along straight runs only so far.
+    RoundABend,
 }
 
 /// The welds the current settings make on the picked joints (T265: weld all found joints).
@@ -116,7 +142,7 @@ pub struct JointWelds {
 
 /// The pick group a weld of `weld_type` names its joint's two faces in, and the kinds of joint it
 /// goes in; None for a type not made along a joint.
-fn joint_group(weld_type: &str) -> Option<(&'static str, &'static [JointKind])> {
+pub(crate) fn joint_group(weld_type: &str) -> Option<(&'static str, &'static [JointKind])> {
     match weld_type {
         "fillet" => Some(("line", &[JointKind::InsideCorner])),
         "butt" => Some(("groove", &[JointKind::Flush])),
@@ -130,12 +156,14 @@ fn joint_group(weld_type: &str) -> Option<(&'static str, &'static [JointKind])> 
 /// settings on other picked joints). The app passes the joints the user left ticked and gives each
 /// weld the next number. Each weld's picks are its joint's two faces, the face of
 /// the part given first to [`find_joints_among`] first: the part's name in `names` (indexed as the
-/// parts given there), the face's record index and a point on the face across from the run's
-/// middle; [`joint_of`] finds the joint again from them. They replace the picks of `template` in the type's group (`line`, or `groove` for a butt
-/// weld); the other groups are dropped. Its `stretch` is the joint's. A fillet goes in inside
+/// parts given there), the face's record index and a point of the face across from the run's
+/// middle, inside the face's bounds as the kernel decides it ([`point_beside`]); [`joint_of`] finds
+/// the joint again from them. They replace the picks of `template` in the type's group (`line`, or
+/// `groove` for a butt weld); the other groups are dropped. Its `stretch` and `contact` are the joint's. A fillet goes in inside
 /// corners, butt and edge welds in flush joints, a tack in either; plug, spot, seam, stud and
-/// surfacing welds are not made along a joint. Nothing is built: each weld builds from its settings
-/// as one picked by hand.
+/// surfacing welds are not made along a joint. The seams round a flush tab in a slot get one butt
+/// or edge weld, on the first of them: it runs all round the slot (T264). Nothing is built: each
+/// weld builds from its settings as one picked by hand.
 pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &[&Body], names: &[&str]) -> JointWelds {
     let mut out = JointWelds::default();
     let Some((group, kinds)) = joint_group(&template.weld_type) else {
@@ -147,41 +175,77 @@ pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &
             out.not_applied.push((i, NotApplied::WrongJoint));
             continue;
         }
-        let [a, b] = picked.joint.path;
-        let middle = [0, 1, 2].map(|k| 0.5 * (a[k] + b[k]));
+        if picked.joint.arc.is_some() {
+            out.not_applied.push((i, NotApplied::RoundABend));
+            continue;
+        }
         let mut faces = picked.joint.faces;
         faces.sort_by_key(|f| f.part);
-        let mut picks = Vec::with_capacity(2);
-        for face in faces {
-            let at = picked.parts[face.part];
-            let (Some(part), Some(name)) = (parts.get(at), names.get(at)) else {
-                break;
-            };
-            picks.push(WeldPick {
-                point: None,
-                edge: None,
-                face: Some(on_face(part, face.face, middle)),
-                body: Some((*name).to_owned()),
-                index: Some(face.face),
-            });
-        }
-        if picks.len() < 2 {
+        let named = picked.parts.map(|at| parts.get(at).zip(names.get(at)));
+        let [Some(first), Some(second)] = named else {
             out.not_applied.push((i, NotApplied::NoPartName));
+            continue;
+        };
+        let tol = tolerance(&[*first.0, *second.0]);
+        let picks: Option<Vec<WeldPick>> = faces
+            .iter()
+            .map(|face| {
+                let (part, name) = if face.part == 0 { first } else { second };
+                let point = point_beside(part, face.face, &picked.joint, tol)?;
+                Some(WeldPick {
+                    point: None,
+                    edge: None,
+                    face: Some(point),
+                    body: Some((*name).to_owned()),
+                    index: Some(face.face),
+                    name: None,
+                    from_edges: None,
+                    source: None,
+                })
+            })
+            .collect();
+        let Some(picks) = picks else {
+            out.not_applied.push((i, NotApplied::NoPointOnFace));
+            continue;
+        };
+        if matches!(template.weld_type.as_str(), "butt" | "edge") && welded_round_slot(&out, group, &picks, [*first.0, *second.0], faces) {
+            out.not_applied.push((i, NotApplied::SameSlot));
             continue;
         }
         let mut settings = template.clone();
         settings.picks = [(group.to_owned(), picks)].into_iter().collect();
         settings.stretch = picked.stretch;
+        settings.contact = picked.contact;
         out.welds.push((i, settings));
     }
     out
 }
 
+/// Whether a weld in `out` already has `picks` (the same faces of the same parts) and is read, at
+/// its own picked points, as a flush tab in a slot ([`tab_in_slot`]): that weld builds all round
+/// the slot, so this seam is in it. A weld whose own read fails builds on its seam alone and
+/// covers no other. `parts` the two parts, `faces` their faces, part 0's first, as `picks` holds
+/// them.
+fn welded_round_slot(out: &JointWelds, group: &str, picks: &[WeldPick], parts: [&Body; 2], faces: [PartFace; 2]) -> bool {
+    let same = |p: &&Vec<WeldPick>| p.len() == picks.len() && p.iter().zip(picks).all(|(a, b)| a.body == b.body && a.index == b.index);
+    out.welds.iter().filter_map(|(_, w)| w.picks.get(group).filter(same)).any(|earlier| {
+        let [Some(a), Some(b)] = [0, 1].map(|k| earlier.get(k).and_then(|p| p.face)) else {
+            return false;
+        };
+        let at = [a, b];
+        (0..2).any(|k| tab_in_slot(parts[k], faces[k].face, at[k], parts[1 - k], faces[1 - k].face).ok().flatten().is_some())
+    })
+}
+
 /// The joint a weld from [`welds_on_joints`] runs along, found again between its two parts as
 /// they are placed now: `parts` are the bodies its two picks name, in pick order. The joint of
 /// [`find_joints`] between them on the two picked faces, cut to the weld's `stretch` (the gap at
-/// the cut ends read along the run's, straight between its ends on planar faces). None when the
-/// picks are not two faces in the weld type's group or the parts no longer meet on those faces.
+/// the cut ends read along the run's, straight between its ends on planar faces). Where the two
+/// faces meet more than once (a wall's edge crossing a hole in the face it stands on), the run the
+/// weld's `contact` names. A weld that names none there is refused (None) rather than given one,
+/// and so is one whose faces no longer meet in as many runs as it saved: a run gone (or added)
+/// would shift the places, so the weld is never moved onto another run. None also when the picks
+/// are not two faces in the weld type's group or the parts no longer meet on those faces.
 ///
 /// # Errors
 /// The kernel's failure reading a face or an edge.
@@ -196,60 +260,45 @@ pub fn joint_of(settings: &WeldSettings, parts: [&Body; 2], reach: f64) -> Resul
         return Ok(None);
     };
     let picked = [PartFace { part: 0, face: f }, PartFace { part: 1, face: g }];
-    let Some(mut joint) =
-        find_joints(parts, reach)?.into_iter().find(|j| kinds.contains(&j.kind) && (j.faces == picked || j.faces == [picked[1], picked[0]]))
-    else {
+    let runs: Vec<FoundJoint> = find_joints(parts, reach)?
+        .into_iter()
+        .filter(|j| j.arc.is_none() && kinds.contains(&j.kind) && (j.faces == picked || j.faces == [picked[1], picked[0]]))
+        .collect();
+    let found = match (runs.len(), settings.contact) {
+        (1, None) => runs.into_iter().next(),
+        (n, Some([i, of])) if n == of => runs.into_iter().nth(i),
+        _ => None,
+    };
+    let Some(mut joint) = found else {
         return Ok(None);
     };
-    if let Some([s, e]) = settings.stretch {
-        let [a, b] = joint.path;
-        let at = |t: f64| [0, 1, 2].map(|k| a[k] + t * (b[k] - a[k]));
-        let gap = |t: f64| joint.gap[0] + t * (joint.gap[1] - joint.gap[0]);
-        joint.path = [at(s), at(e)];
-        joint.gap = [gap(s), gap(e)];
+    if let Some(stretch) = settings.stretch {
+        (joint.path, joint.gap) = run::cut(joint.path, joint.gap, stretch);
     }
     Ok(Some(joint))
 }
 
-/// `p` moved onto planar face `face` of `part` along its normal (across a joint's gap); `p` itself
-/// when the face is not planar.
-fn on_face(part: &Body, face: usize, p: [f64; 3]) -> [f64; 3] {
-    let Some(plane) = part.planar_face(face) else {
-        return p;
-    };
-    let (o, x, y): ([f64; 3], [f64; 3], [f64; 3]) = (plane.origin.into(), plane.x.into(), plane.y.into());
-    let n = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
-    let nn = dot(n, n);
-    if !(nn.is_finite() && nn > 0.0) {
-        return p;
-    }
-    let off = dot([0, 1, 2].map(|k| p[k] - o[k]), n) / nn;
-    [0, 1, 2].map(|k| p[k] - off * n[k])
-}
-
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-/// Where `piece`'s ends lie along `run`, as fractions of its length from its start; None when it
-/// is the whole run (within `tol`), or the run has no length.
-fn fractions(run: [[f64; 3]; 2], piece: [[f64; 3]; 2], tol: f64) -> Option<[f64; 2]> {
-    let d = [0, 1, 2].map(|k| run[1][k] - run[0][k]);
-    let len2 = dot(d, d);
-    if !(len2.is_finite() && len2 > 0.0) {
-        return None;
-    }
-    let t = |p: [f64; 3]| (dot([0, 1, 2].map(|k| p[k] - run[0][k]), d) / len2).clamp(0.0, 1.0);
-    let (s, e) = (t(piece[0]), t(piece[1]));
-    let [s, e] = if s <= e { [s, e] } else { [e, s] };
-    let slack = tol / len2.sqrt();
-    (s > slack || e < 1.0 - slack).then_some([s, e]).filter(|[s, e]| s < e)
+/// A point of face `face` of `part` across from the middle of `joint`'s run, inside the face's
+/// bounds: the middle dropped onto the face's surface (across the gap of an inside corner), or,
+/// where the face stops short of it (the far face of a flush joint across its gap), the point the
+/// gap to either side of the run across it, dropped likewise. The kernel drops each point and
+/// decides it lies on the face as bounded ([`Body::point_lies_on_face`], exact); None when no such
+/// point does, or the kernel fails.
+fn point_beside(part: &Body, face: usize, joint: &FoundJoint, tol: f64) -> Option<[f64; 3]> {
+    let (tries, off) = run::beside(joint.path, joint.gap, joint.air);
+    let reach = off + tol;
+    tries.into_iter().find_map(|p| {
+        let dropped = part.point_lies_on_face(face, Vec3::from(p), reach).ok()??;
+        part.point_lies_on_face(face, dropped, tol).ok()?.map(Into::into)
+    })
 }
 
 /// The joints between `parts[0]` and `parts[1]`, as placed, no farther apart than `reach` mm.
-/// Inside corners first (part 0's edges, then part 1's), then flush joints. A corner found along
-/// an edge of each part (two plates edge to edge) is given once, from part 0's edge. A mesh part,
-/// or a `reach` that is not finite and at least 0, has none.
+/// Inside corners first (part 0's edges, then part 1's), then flush joints, then flush joints
+/// round a bend (with their [`FoundJoint::arc`]). A corner found along an edge of each part (two
+/// plates edge to edge) is given once, from part 0's edge. An inside corner's run is cut where the
+/// parts close its space within `reach` of its faces. A mesh part, or a `reach` that is not finite
+/// and at least 0, has none.
 ///
 /// # Errors
 /// The kernel's failure reading a face or an edge.
@@ -260,34 +309,34 @@ pub fn find_joints(parts: [&Body; 2], reach: f64) -> Result<Vec<FoundJoint>> {
     }
     // The coarser of the two parts' own tolerances.
     let tol = tolerance(&parts);
-    let sides = [parts[0].side_edges(tol)?, parts[1].side_edges(tol)?];
-    for x in 0..2 {
-        for j in parts[1 - x].edges_on_faces(&sides[x], reach, tol)? {
-            // The same two faces already found from the other part's edge: one corner.
-            let (on, rising) = (PartFace { part: 1 - x, face: j.face }, PartFace { part: x, face: j.rising });
-            if found.iter().any(|f: &FoundJoint| f.faces == [rising, on]) {
-                continue;
-            }
-            found.push(FoundJoint { kind: JointKind::InsideCorner, faces: [on, rising], edge: (x, j.edge), path: j.run, gap: j.gap, air: j.air });
+    for c in parts[0].contacts_with(parts[1], reach, tol)? {
+        let joint = found_joint(c);
+        if joint.kind != JointKind::InsideCorner {
+            found.push(joint);
+            continue;
+        }
+        // The contact's faces of an inside corner: the face the edge lies on, then the rising one.
+        let on = joint.faces.map(|f| (f.part, f.face));
+        for (path, gap) in open_corner(parts, on, joint.path, joint.gap, joint.air, reach, tol)? {
+            found.push(FoundJoint { path, gap, ..joint.clone() });
         }
     }
-    for j in flush_edges(&sides[0], &sides[1], reach, tol) {
-        found.push(FoundJoint {
-            kind: JointKind::Flush,
-            faces: [PartFace { part: 0, face: j.flush[0] }, PartFace { part: 1, face: j.flush[1] }],
-            edge: (0, j.edges[0]),
-            path: j.run,
-            gap: j.gap,
-            air: j.air,
-        });
-    }
     Ok(found)
+}
+
+/// The joint the kernel's contact `c` is, its bodies 0 and 1 the parts 0 and 1.
+fn found_joint(c: Contact) -> FoundJoint {
+    let kind = match c.kind {
+        ContactKind::InsideCorner => JointKind::InsideCorner,
+        ContactKind::Flush => JointKind::Flush,
+    };
+    FoundJoint { kind, faces: c.faces.map(|(part, face)| PartFace { part, face }), edge: c.edge, path: c.run, arc: c.arc, gap: c.gap, air: c.air }
 }
 
 /// The joints between every two of `parts`, as placed, no farther apart than `reach` mm
 /// ([`find_joints`] on each pair, `parts[i]` before `parts[j]` for `i < j`), each run cut where
 /// another of `parts` stands on it: where that part takes the space beside the run, the kernel's
-/// [`Body::open_stretches`], which also gives the gap at each cut end. A run wholly under another
+/// [`open_stretches_among`], which also gives the gap at each cut end. A run wholly under another
 /// part is gone. A mesh part has no joints and cuts none (its faces are not exact).
 ///
 /// # Errors
@@ -296,29 +345,100 @@ pub fn find_joints_among(parts: &[&Body], reach: f64) -> Result<Vec<PickedJoint>
     let mut out = Vec::new();
     for (i, &a) in parts.iter().enumerate() {
         for (j, &b) in parts.iter().enumerate().skip(i + 1) {
+            let pair = find_joints([a, b], reach)?;
+            if pair.is_empty() {
+                continue;
+            }
             let tol = tolerance(&[a, b]);
-            for joint in find_joints([a, b], reach)? {
-                let mut pieces = vec![(joint.path, joint.gap)];
-                for (k, other) in parts.iter().enumerate() {
-                    if k == i || k == j || other.is_mesh() {
-                        continue;
-                    }
-                    let mut kept = Vec::new();
-                    for (path, gap) in pieces {
-                        for open in other.open_stretches(path, gap, joint.air, tol)? {
-                            kept.push((open.run, open.gap));
-                        }
-                    }
-                    pieces = kept;
+            let others: Vec<&Body> = parts.iter().enumerate().filter(|&(k, _)| k != i && k != j).map(|(_, &p)| p).collect();
+            for (n, joint) in pair.iter().enumerate() {
+                // A run round a bend is kept whole: not cut by other parts, not counted among the
+                // straight runs its faces meet in.
+                if joint.arc.is_some() {
+                    out.push(PickedJoint { parts: [i, j], joint: joint.clone(), stretch: None, contact: None });
+                    continue;
                 }
-                for (path, gap) in pieces {
-                    let stretch = fractions(joint.path, path, tol);
-                    out.push(PickedJoint { parts: [i, j], joint: FoundJoint { path, gap, ..joint.clone() }, stretch });
+                let same = |k: &FoundJoint| k.arc.is_none() && k.faces == joint.faces;
+                let runs = pair.iter().filter(|k| same(k)).count();
+                let contact = (runs > 1).then(|| [pair.iter().take(n).filter(|k| same(k)).count(), runs]);
+                for open in open_stretches_among(&others, joint.path, joint.gap, joint.air, tol)? {
+                    let stretch = run::fractions(joint.path, open.run, tol);
+                    out.push(PickedJoint { parts: [i, j], joint: FoundJoint { path: open.run, gap: open.gap, ..joint.clone() }, stretch, contact });
                 }
             }
         }
     }
     Ok(out)
+}
+
+/// `joints` (from [`find_joints_among`]) joined into connected runs (T347): the flush joints
+/// between the same two parts whose runs meet end to end within `tol`, straight and round a
+/// bend, as [`run::joined`] gives them: each run as `(joint, reversed)` in order along it. A
+/// flange's top edge going round a corner is one run (straight, the bend, straight); an inside
+/// corner, and a flush joint that meets no other, is a run of its own.
+#[must_use]
+pub fn joined_runs(joints: &[PickedJoint], tol: f64) -> Vec<Vec<(usize, bool)>> {
+    let mut groups: Vec<([usize; 2], Vec<usize>)> = Vec::new();
+    let mut out = Vec::new();
+    for (i, j) in joints.iter().enumerate() {
+        if j.joint.kind != JointKind::Flush {
+            out.push((i, vec![(i, false)]));
+            continue;
+        }
+        match groups.iter_mut().find(|(parts, _)| *parts == j.parts) {
+            Some((_, members)) => members.push(i),
+            None => groups.push((j.parts, vec![i])),
+        }
+    }
+    for (_, members) in groups {
+        let paths: Vec<[[f64; 3]; 2]> = members.iter().filter_map(|&i| joints.get(i)).map(|j| j.joint.path).collect();
+        for chain in run::joined(&paths, tol) {
+            let chain: Vec<(usize, bool)> = chain.into_iter().filter_map(|(k, rev)| members.get(k).map(|&i| (i, rev))).collect();
+            if let Some(first) = chain.iter().map(|&(i, _)| i).min() {
+                out.push((first, chain));
+            }
+        }
+    }
+    // In the order of each run's lowest joint.
+    out.sort_by_key(|(first, _)| *first);
+    out.into_iter().map(|(_, chain)| chain).collect()
+}
+
+/// The stretches of an inside corner's run `corner` whose space the two parts leave open: the run
+/// moved into the corner, `reach` off both faces whatever the corner's angle, the run's `gap` off
+/// the face it lies over and the way `air` leans: `on` is that face and the rising face the run
+/// lies on, each `(part, face)` ([`run::corner_standoff`]; a rising face that is not flat is not
+/// read), cut where
+/// either part takes it ([`Body::open_stretches`]), then moved back as far. A corner the parts
+/// close within `reach` of its faces, such as a tab's edge in the clearance of the slot it goes
+/// through, is no place for a weld. All of the run when `reach` is no more than `tol` (nothing to
+/// look past), or the corner has no angle to look into. An overlap is kept: the weld judges it.
+fn open_corner(
+    parts: [&Body; 2],
+    on: [(usize, usize); 2],
+    corner: [[f64; 3]; 2],
+    gap: [f64; 2],
+    air: [f64; 3],
+    reach: f64,
+    tol: f64,
+) -> Result<Vec<([[f64; 3]; 2], [f64; 2])>> {
+    let plane =
+        |(part, face): (usize, usize)| parts.get(part).and_then(|b| b.planar_face(face)).map(|p| -> [[f64; 3]; 2] { [p.x.into(), p.y.into()] });
+    let by = plane(on[0]).and_then(|base| run::corner_standoff(air, base, plane(on[1]), gap, reach));
+    let Some(by) = by.filter(|_| reach > tol) else {
+        return Ok(vec![(corner, gap)]);
+    };
+    let mut pieces = vec![(run::off_corner(corner, air, by, false), gap)];
+    for part in parts {
+        let mut kept = Vec::new();
+        for (path, gap) in pieces {
+            for open in part.open_stretches(path, gap, air, tol)? {
+                kept.push((open.run, open.gap));
+            }
+        }
+        pieces = kept;
+    }
+    Ok(pieces.into_iter().map(|(path, gap)| (run::off_corner(path, air, by, true), gap)).collect())
 }
 
 /// The tolerance points are tested at: the coarsest of the parts' own.

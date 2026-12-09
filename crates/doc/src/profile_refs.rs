@@ -184,7 +184,9 @@ pub fn profile_selection_indices_lenient(ss: &SolvedSketch, selection: &ProfileS
 /// What a feature's profile selection falls back to when evaluated: one note per curve loop that
 /// no longer bounds a profile exactly; empty when everything matched exactly (or nothing did).
 pub fn profile_fallback_notes(ss: &SolvedSketch, selection: &ProfileSel) -> Vec<String> {
-    if !matches!(selection, ProfileSel::Curves { .. } | ProfileSel::SidedCurves { .. }) || profile_selection_indices(ss, selection).is_ok() {
+    if !matches!(selection, ProfileSel::Curves { .. } | ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. })
+        || profile_selection_indices(ss, selection).is_ok()
+    {
         return Vec::new();
     }
     profile_selection_indices_lenient(ss, selection).map(|(_, notes)| notes).unwrap_or_default()
@@ -208,8 +210,7 @@ fn is_analytic_loop(sketch: &solidcraft_sketch::Sketch, curves: &[String]) -> bo
 
 /// Whether curve `id` is an output of one of the sketch's free-form offsets.
 fn is_freeform_offset_output(sketch: &solidcraft_sketch::Sketch, id: &str) -> bool {
-    sketch.freeform_offsets.iter().any(|offset| offset.output == id)
-        || sketch.freeform_chain_offsets.iter().any(|offset| offset.outputs.iter().any(|out| out == id))
+    sketch.is_freeform_offset_output(id)
 }
 
 /// Whether curve `id` is an output of one of the sketch's offsets, free-form or analytic.
@@ -468,6 +469,24 @@ fn selection_indices(ss: &SolvedSketch, selection: &ProfileSel, mut notes: Optio
         ProfileSel::TextRegions { links } => text_region_indices(ss, links)?,
         ProfileSel::SidedCurves { loops } => sided_indices(ss, loops, notes)?,
         ProfileSel::LinkedFaces { links } => linked_face_indices(ss, links)?,
+        ProfileSel::Mixed { picks } => {
+            if picks.is_empty() || picks.len() > MAX_SELECTIONS {
+                return Err(DocError::Invalid("a mixed profile selection needs a bounded, non-empty list of picks".into()));
+            }
+            let mut indices = Vec::with_capacity(picks.len());
+            for pick in picks {
+                if matches!(pick, ProfileSel::Mixed { .. }) {
+                    return Err(DocError::Invalid("a mixed profile selection cannot hold another".into()));
+                }
+                for index in selection_indices(ss, pick, notes.as_deref_mut())? {
+                    // Picks a change of the regions brought into one region name it once.
+                    if !indices.contains(&index) {
+                        indices.push(index);
+                    }
+                }
+            }
+            indices
+        }
         ProfileSel::Points { points } => {
             let mut indices = Vec::with_capacity(points.len());
             for point in points {
@@ -667,7 +686,7 @@ const SIDE_TOL: f64 = 1e-9;
 /// each way) is [`CurveSide::Both`]. `None` when a curve is not a line, an arc or a circle, or
 /// a piece lies on no curve of the loop or on several.
 fn curve_sides(sketch: &solidcraft_sketch::Sketch, profile: &solidcraft_sketch::Profile) -> Option<std::collections::BTreeMap<String, CurveSide>> {
-    use solidcore_record::Seg2;
+    use cad_values::Seg2;
     use solidcraft_kernel::planar;
     use solidcraft_sketch::CurveKind;
     enum Carrier {
@@ -749,15 +768,18 @@ fn sided_capture(ss: &SolvedSketch, picked: &[usize]) -> Option<ProfileSel> {
 }
 
 /// The side of each curve every picked profile lies on, one loop per profile, for a pick saved by
-/// its curves ([`ProfileSel::Curves`]'s `sides`, #23291). A loop is left empty when `skip` says
-/// so (its curves are offset roles, which their offset renames), when its profile has a free
-/// curve, or when a piece of its outline lies on two curves; that loop is then saved by its
-/// curves alone. Empty when no loop has sides.
-pub fn picked_sides(ss: &SolvedSketch, picked: &[usize], skip: &[bool]) -> Vec<Vec<SidedCurve>> {
-    if picked.is_empty() || picked.len() > MAX_SELECTIONS || skip.len() != picked.len() {
+/// its curves ([`ProfileSel::Curves`]'s `sides`, #23291), whose loop `k` is `loops[k]`. A loop is
+/// left empty when `skip` says so (its curves are offset roles, which their offset renames), when
+/// its profile has a free curve, when a piece of its outline lies on two curves, or when its
+/// profile's outline is named by other curves than the loop (a drawn side lying on a projected
+/// edge is named after the projected curve, #27962): sides that don't name exactly the loop's
+/// curves are never read ([`saved_sides`]) and a design saving them would not open again. That
+/// loop is then saved by its curves alone. Empty when no loop has sides.
+pub fn picked_sides(ss: &SolvedSketch, picked: &[usize], loops: &[Vec<String>], skip: &[bool]) -> Vec<Vec<SidedCurve>> {
+    if picked.is_empty() || picked.len() > MAX_SELECTIONS || skip.len() != picked.len() || loops.len() != picked.len() {
         return Vec::new();
     }
-    let sides: Vec<Vec<SidedCurve>> = picked
+    let mut sides: Vec<Vec<SidedCurve>> = picked
         .iter()
         .zip(skip)
         .map(|(index, skip)| {
@@ -765,6 +787,12 @@ pub fn picked_sides(ss: &SolvedSketch, picked: &[usize], skip: &[bool]) -> Vec<V
             found.map(|sides| sides.into_iter().map(|(curve, side)| SidedCurve { curve, side }).collect()).unwrap_or_default()
         })
         .collect();
+    let named: Vec<bool> = (0..sides.len()).map(|k| saved_sides(loops, &sides, k).is_some()).collect();
+    for (sided, named) in sides.iter_mut().zip(named) {
+        if !named {
+            sided.clear();
+        }
+    }
     if sides.iter().all(Vec::is_empty) { Vec::new() } else { sides }
 }
 
@@ -1084,7 +1112,7 @@ pub fn capture_profile_selection(ss: &SolvedSketch, indices: &[usize]) -> Result
     }
     // Loops of offset associations keep their saved form alone: their roles are renamed by the
     // offset, so sides saved against today's names could name other curves later.
-    let sides = picked_sides(ss, &picked, &offset_loops);
+    let sides = picked_sides(ss, &picked, &loops, &offset_loops);
     Ok(ProfileSel::Curves { loops, sides })
 }
 
@@ -1092,8 +1120,8 @@ pub fn capture_profile_selection(ss: &SolvedSketch, indices: &[usize]) -> Result
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+    use cad_values::{Plane, Vec2};
     use serde_json::json;
-    use solidcore_record::{Plane, Vec2};
     use solidcraft_sketch::{Sketch, find_profiles, solve};
 
     fn rounded_source(sketch: &mut Sketch, radius: f64) -> Vec<(String, bool)> {

@@ -240,7 +240,7 @@ fn fix_all(s: &mut Session) -> Result<()> {
 /// Sketch the outline on XY at height `z0`. The arcs go in as one edit of the sketch: drawn one
 /// command at a time, each would solve the whole sketch again.
 fn sketch_outline(s: &mut Session, arcs: &[Arc], z0: f64, cmd: &str) -> Result<()> {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::CurveKind;
     run(s, "sketch.create", json!({"plane": "XY", "offset": format!("{z0} mm")}))?;
     super::sketch::edit(s, &json!({}), cmd, false, |sk, _| {

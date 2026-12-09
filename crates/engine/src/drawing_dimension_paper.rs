@@ -8,13 +8,18 @@
 //! ordinate set has no dimension lines: [`ordinate`] lays out its leaders and numbers itself, clear of
 //! what its view draws ([`ViewShape`]).
 
+use std::cell::OnceCell;
+use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
-use solidcore_record::{Seg2, Vec2};
-use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, Resolved, TextPlace};
+use cad_values::{Seg2, Vec2};
+use solidcraft_doc::drawing::Drawing;
+use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, Resolved, ResolvedTolerance, TextPlace};
 use solidcraft_doc::drawing::line_maths::{LineCoords, covers, spread_along};
 use solidcraft_doc::drawing::measure::LinearDirection;
+use solidcraft_geom::drawing_break::BreakMap;
 use solidcraft_geom::drawing_view::ViewFrame;
+use solidcraft_geom::gdt::Standard;
 use solidcraft_geom::paper::annotate::{ArrowShape, Terminator};
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::text::{Font, TextRun};
@@ -23,8 +28,34 @@ use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, EPS};
 use solidcraft_sketch::{DimFrame, DimSizes, DimText, Outcome, PaperFonts, TextStyle, dim_layout_sized, encode_text, turned_back};
 
-/// A dimension's sizes on paper, with its text above an unbroken line (ISO 129-1).
+/// A dimension's sizes on paper, defaulting to text above an unbroken line (ISO 129-1).
 const SIZES: DimSizes = DimSizes { arrow: 3.0, gap: 1.0, overshoot: 2.0, offset: 10.0, above: true };
+
+/// How a linear dimension's text sits on paper: aligned with and above an unbroken dimension line
+/// (ISO 129-1), or horizontal inside a broken dimension line (unidirectional, ASME Y14.5-2018 §1.7.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextDirection {
+    /// Aligned with, and above, an unbroken dimension line (ISO 129-1).
+    Aligned,
+    /// Horizontal, reading from the bottom of the sheet, inside a broken dimension line
+    /// (ASME Y14.5-2018 §1.7.1).
+    Unidirectional,
+}
+
+impl TextDirection {
+    /// The dimension text direction for `drawing`: unidirectional under ASME Y14.5-2018 §1.7.1,
+    /// aligned above an unbroken line under ISO 129-1.
+    pub fn of(drawing: &Drawing) -> TextDirection {
+        match drawing.gdt_standard_in_use() {
+            Standard::AsmeY14_5_2018 => TextDirection::Unidirectional,
+            Standard::Iso1101_2017Iso5459_2024 => TextDirection::Aligned,
+        }
+    }
+
+    fn sizes(self) -> DimSizes {
+        DimSizes { above: matches!(self, TextDirection::Aligned), ..SIZES }
+    }
+}
 /// A filled arrowhead, its line stopped at its base by [`stop_at_base`]: a note's leader ends in it too.
 pub(crate) const ARROW: Terminator = Terminator::Arrow { shape: ArrowShape::Filled, length_mm: SIZES.arrow, angle: PI / 9.0 };
 /// [`ARROW`]'s length from tip to base, in paper millimetres.
@@ -37,6 +68,14 @@ pub(crate) const TEXT_MM: f64 = 3.5;
 pub(crate) const ROW_MM: f64 = SIZES.offset + GAP_MM + TEXT_MM;
 /// The room two rows of dimensions take: one row and the second row's stack.
 pub(crate) const BAND_MM: f64 = ROW_MM + STACK_MM;
+/// The ISO 3098 height one step below [`TEXT_MM`] for stacked tolerances and limits.
+const TOL_MM: f64 = 2.5;
+/// Vertical gap between stacked upper and lower tolerance or limit lines.
+const STACK_GAP_MM: f64 = 0.6;
+/// Horizontal gap beside stacked deviations or suffixes.
+const TOL_HORIZ_GAP_MM: f64 = 0.7;
+/// Horizontal gap between an indicator prefix (like `Ø`) and stacked limits.
+const LIMIT_PREFIX_GAP_MM: f64 = 0.4;
 /// How close two points of a layout are when they are one point.
 const SAME_POINT_MM: f64 = 1e-6;
 /// How far apart a baseline set's dimension lines stand on paper: room for a 3.5 mm text and its
@@ -44,14 +83,15 @@ const SAME_POINT_MM: f64 = 1e-6;
 const STACK_MM: f64 = 7.0;
 /// How far short of the common line an ordinate leader whose number was moved turns towards it.
 const JOG_MM: f64 = 2.0;
-/// The nearest an ordinate set's line comes to its view's outline when it moves in to keep off another
-/// view: the spacing of the next row of dimensions ([`STACK_MM`]). It moves in [`SET_STEP_MM`] at a time.
-const NEAREST_SET_MM: f64 = STACK_MM;
+/// The minimum offset when moving a dimension set in to fit, equal to the spacing between
+/// rows of dimensions ([`STACK_MM`]).
+pub(crate) const NEAREST_SET_MM: f64 = STACK_MM;
 /// The nearest an ordinate set's line ever stands to its view's outline, whatever its offset: a gap
 /// off the outline where its leaders start, room for a moved number's [`JOG_MM`], and a gap's length
 /// of leader before it, so no leader ends where it starts or runs back towards its point.
 const SHORTEST_SET_MM: f64 = SIZES.gap + JOG_MM + SIZES.gap;
-const SET_STEP_MM: f64 = 1.0;
+/// How far to move a dimension set in at each try.
+pub(crate) const SET_STEP_MM: f64 = 1.0;
 
 /// What a dimension's view draws, centred on the view as its lines are (and turned with it), and the
 /// other views on its sheet: what an ordinate set keeps clear of. The default knows nothing of them,
@@ -216,21 +256,28 @@ pub fn paper_group(
     resolved: &Resolved,
     frame: &ViewFrame,
     rotation: f64,
+    breaks: Option<&BreakMap>,
     group: LineGroup,
+    text_direction: TextDirection,
     lettering: &PaperFonts,
     shape: ViewShape<'_>,
 ) -> Option<OnPaper> {
     let line_mm = LineKind::Thin.width_mm(group);
     let turn = Turn::of(rotation);
-    let on: Vec<Vec2> = resolved.points.iter().map(|p| turn.back(frame.to_paper(*p))).collect();
+    let on = anchor_points(resolved, frame, turn, breaks)?;
     let set = |text: Option<&str>| Text::set(text, TEXT_MM, lettering, &TextStyle::default());
-    let mut drawn = Drawn { turn, ..Drawn::default() };
+    let sizes = text_direction.sizes();
+    // Unidirectional text stays horizontal on the sheet even on a rotated view, so non-ordinate
+    // pieces are rotated onto paper axes before laying out the line break around the horizontal box.
+    let in_paper = !sizes.above && !matches!(dimension.kind, DimensionKind::Ordinate { .. });
+    let mut drawn = Drawn { turn: if in_paper { Turn::default() } else { turn }, ..Drawn::default() };
     if let DimensionKind::Ordinate { direction, .. } = &dimension.kind {
         let outline = Outline::of(shape, turn);
         ordinate(&on, *direction, dimension.offset_mm, resolved, &outline, &set, &mut drawn)?;
     } else {
-        for piece in pieces(dimension, resolved, &on, &set)? {
-            let layout = dim_layout_sized(&piece.frame, piece.at, &SIZES, piece.text.half, [None, None]);
+        for piece in pieces(dimension, resolved, &on, &set, lettering)? {
+            let piece = if in_paper { turn_piece(turn, rotation, piece) } else { piece };
+            let layout = dim_layout_sized(&piece.frame, piece.at, &sizes, piece.text.half, [None, None]);
             drawn.text(piece.text, layout.text, layout.text_dir);
             for (i, line) in layout.lines.into_iter().enumerate() {
                 drawn.line(if i < layout.extensions { LineRole::Extension } else { LineRole::Dimension }, line);
@@ -249,8 +296,30 @@ pub fn paper_group(
     for (tip, dir) in &arrows {
         items.extend(ARROW.place(*tip, *tip - *dir, line_mm).ok()?.0);
     }
-    items.extend(texts);
+    items.extend(texts.into_iter().map(|mut item| {
+        if let Item::Text(run) = &mut item {
+            run.compact_clusters();
+        }
+        item
+    }));
     Some(OnPaper { group: Group { object: dimension.id, kind: ObjectKind::Dimension, items }, fonts, why, pending, layout: laid })
+}
+
+/// Measurements and text come from the original model. Only their anchors move on paper.
+/// A point removed by a cut has no position where an extension line could attach.
+fn anchor_points(resolved: &Resolved, frame: &ViewFrame, turn: Turn, breaks: Option<&BreakMap>) -> Option<Vec<Vec2>> {
+    resolved
+        .points
+        .iter()
+        .map(|p| {
+            let paper = frame.to_paper(*p);
+            let shown = match breaks {
+                Some(map) => solidcraft_feature_drawing::view_break::paper_point(frame, map, paper).ok()??,
+                None => paper,
+            };
+            Some(turn.back(shown))
+        })
+        .collect()
 }
 
 /// The box of a text `half` in size centred on `centre` and running along `dir`, its corners as
@@ -268,11 +337,101 @@ pub(crate) fn placed(runs: Vec<TextRun>, half: Vec2, cap_mm: f64, centre: Vec2, 
     runs.into_iter().map(move |run| Item::Text(TextRun { origin: start + dir * run.origin.x + up * run.origin.y, angle: dir.angle(), ..run }))
 }
 
+/// Sets a dimension's text, laying out stacked ISO 129-1 deviations or limits when present.
+fn set_dimension_text(resolved: &Resolved, lettering: &PaperFonts) -> Text {
+    if resolved.text.is_none() {
+        return Text::set(None, TEXT_MM, lettering, &TextStyle::default());
+    }
+    match &resolved.tolerance {
+        None | Some(ResolvedTolerance::Inline(_)) => Text::set(resolved.text.as_deref(), TEXT_MM, lettering, &TextStyle::default()),
+        Some(ResolvedTolerance::Stacked { before, upper, lower, after }) => set_stacked(before, upper, lower, after, false, lettering),
+        Some(ResolvedTolerance::Limits { before, upper, lower, after }) => set_stacked(before, upper, lower, after, true, lettering),
+    }
+}
+
+fn set_stacked(before: &str, upper: &str, lower: &str, after: &str, right_align_stack: bool, lettering: &PaperFonts) -> Text {
+    let stack_h = TOL_MM + STACK_GAP_MM + TOL_MM;
+    let total_h = stack_h.max(TEXT_MM);
+    let empty_part = || Text { runs: Vec::new(), fonts: Vec::new(), half: Vec2::ZERO, why: None, pending: false };
+    let before_t = if before.is_empty() { empty_part() } else { Text::set(Some(before), TEXT_MM, lettering, &TextStyle::default()) };
+    let upper_t = Text::set(Some(upper), TOL_MM, lettering, &TextStyle::default());
+    let lower_t = Text::set(Some(lower), TOL_MM, lettering, &TextStyle::default());
+    let after_t = if after.is_empty() { empty_part() } else { Text::set(Some(after), TEXT_MM, lettering, &TextStyle::default()) };
+
+    if before_t.pending || upper_t.pending || lower_t.pending || after_t.pending {
+        return Text { runs: Vec::new(), fonts: Vec::new(), half: Vec2::new(0.0, total_h * 0.5), why: None, pending: true };
+    }
+    if let Some(why) = before_t.why.or(upper_t.why).or(lower_t.why).or(after_t.why) {
+        return Text { runs: Vec::new(), fonts: Vec::new(), half: Vec2::new(0.0, total_h * 0.5), why: Some(why), pending: false };
+    }
+
+    let before_w = if before.is_empty() { 0.0 } else { before_t.half.x * 2.0 };
+    let upper_w = upper_t.half.x * 2.0;
+    let lower_w = lower_t.half.x * 2.0;
+    let stack_w = upper_w.max(lower_w);
+    let after_w = if after.is_empty() { 0.0 } else { after_t.half.x * 2.0 };
+    let gap_before = if before.is_empty() || before.ends_with(char::is_whitespace) {
+        0.0
+    } else if right_align_stack {
+        LIMIT_PREFIX_GAP_MM
+    } else {
+        TOL_HORIZ_GAP_MM
+    };
+    let gap_after = if after.is_empty() || after.starts_with(char::is_whitespace) { 0.0 } else { TOL_HORIZ_GAP_MM };
+    let total_w = before_w + gap_before + stack_w + gap_after + after_w;
+
+    let stack_x = before_w + gap_before;
+    let upper_x = if right_align_stack { stack_x + (stack_w - upper_w) } else { stack_x };
+    let lower_x = if right_align_stack { stack_x + (stack_w - lower_w) } else { stack_x };
+    let after_x = stack_x + stack_w + gap_after;
+
+    let lower_y = TEXT_MM - total_h;
+    let upper_y = TEXT_MM - total_h + TOL_MM + STACK_GAP_MM;
+    let main_y = -(total_h - TEXT_MM) * 0.5;
+
+    let mut runs = Vec::with_capacity(before_t.runs.len() + upper_t.runs.len() + lower_t.runs.len() + after_t.runs.len());
+    let shift = |part_runs: Vec<TextRun>, dx: f64, dy: f64, out: &mut Vec<TextRun>| {
+        for mut run in part_runs {
+            run.origin.x += dx;
+            run.origin.y += dy;
+            out.push(run);
+        }
+    };
+    shift(before_t.runs, 0.0, main_y, &mut runs);
+    shift(upper_t.runs, upper_x, upper_y, &mut runs);
+    shift(lower_t.runs, lower_x, lower_y, &mut runs);
+    shift(after_t.runs, after_x, main_y, &mut runs);
+
+    let fonts = merge_fonts([before_t.fonts, upper_t.fonts, lower_t.fonts, after_t.fonts]);
+    Text { runs, fonts, half: Vec2::new(total_w * 0.5, total_h * 0.5), why: None, pending: false }
+}
+
+fn merge_fonts(groups: impl IntoIterator<Item = Vec<Font>>) -> Vec<Font> {
+    let mut by_id: BTreeMap<[u8; 32], Font> = BTreeMap::new();
+    for fonts in groups {
+        for font in fonts {
+            match by_id.get_mut(&font.id) {
+                Some(existing) => existing.glyphs.extend(font.glyphs),
+                None => {
+                    by_id.insert(font.id, font);
+                }
+            }
+        }
+    }
+    by_id.into_values().collect()
+}
+
 /// What `dimension` lays out, from what it measures on paper (`on`, as [`Resolved::points`] orders
 /// them), each text set by `set`.
-fn pieces(dimension: &Dimension, resolved: &Resolved, on: &[Vec2], set: &impl Fn(Option<&str>) -> Text) -> Option<Vec<Piece>> {
+fn pieces(
+    dimension: &Dimension,
+    resolved: &Resolved,
+    on: &[Vec2],
+    set: &impl Fn(Option<&str>) -> Text,
+    lettering: &PaperFonts,
+) -> Option<Vec<Piece>> {
     let (offset, place) = (dimension.offset_mm, &dimension.text);
-    let text = || set(resolved.text.as_deref());
+    let text = || set_dimension_text(resolved, lettering);
     match (&dimension.kind, on) {
         (DimensionKind::Linear { direction, .. } | DimensionKind::Length { direction, .. }, &[a, b]) => {
             let coords = LineCoords::forward(*direction, b - a)?;
@@ -348,11 +507,14 @@ pub(crate) fn dragged(
     resolved: &Resolved,
     frame: &ViewFrame,
     rotation: f64,
+    breaks: Option<&BreakMap>,
+    text_direction: TextDirection,
     lettering: &PaperFonts,
     drag: Drag,
 ) -> Result<(f64, TextPlace), NotDragged> {
+    let sizes = text_direction.sizes();
     let turn = Turn::of(rotation);
-    let on: Vec<Vec2> = resolved.points.iter().map(|p| turn.back(frame.to_paper(*p))).collect();
+    let on = anchor_points(resolved, frame, turn, breaks).ok_or(NotDragged::NoPlace)?;
     let drag = match drag {
         Drag::Text(p) => Drag::Text(turn.back(p)),
         Drag::Line(p) => Drag::Line(turn.back(p)),
@@ -360,17 +522,19 @@ pub(crate) fn dragged(
     let (offset, place) = (dimension.offset_mm, dimension.text);
     // The text's half size, which a linear one's lift above its line depends on.
     let half = || {
-        let text = Text::set(resolved.text.as_deref(), TEXT_MM, lettering, &TextStyle::default());
+        let text = set_dimension_text(resolved, lettering);
         if text.pending { Err(NotDragged::TextWaits) } else { Ok(text.half) }
     };
     match (&dimension.kind, on.as_slice(), drag) {
         (DimensionKind::Linear { direction, .. } | DimensionKind::Length { direction, .. }, &[a, b], _) => {
             let coords = LineCoords::forward(*direction, b - a).ok_or(NotDragged::NoPlace)?;
-            linear_dragged(a, b, coords, place, drag, &half)
+            linear_dragged(a, b, coords, place, &sizes, drag, &half)
         }
-        (DimensionKind::Cylinder { .. }, &[a0, a1, b0, b1], _) => across_dragged([a0, a1], [b0, b1], LinearDirection::Aligned, place, drag, &half),
+        (DimensionKind::Cylinder { .. }, &[a0, a1, b0, b1], _) => {
+            across_dragged([a0, a1], [b0, b1], LinearDirection::Aligned, place, &sizes, drag, &half)
+        }
         (DimensionKind::Silhouettes { direction, .. } | DimensionKind::Faces { direction, .. }, &[a0, a1, b0, b1], _) => {
-            across_dragged([a0, a1], [b0, b1], *direction, place, drag, &half)
+            across_dragged([a0, a1], [b0, b1], *direction, place, &sizes, drag, &half)
         }
         (DimensionKind::Chain { .. }, _, Drag::Text(_)) => Err(NotDragged::ChainText),
         // Its members share the line `offset` from the middle of its two ends.
@@ -404,6 +568,7 @@ fn linear_dragged(
     b: Vec2,
     coords: LineCoords,
     place: TextPlace,
+    sizes: &DimSizes,
     drag: Drag,
     half: &dyn Fn() -> Result<Vec2, NotDragged>,
 ) -> Result<(f64, TextPlace), NotDragged> {
@@ -412,7 +577,7 @@ fn linear_dragged(
         Drag::Line(p) => (encode_text(&frame, p).y, place),
         Drag::Text(p) => {
             // The layout's own lift ([`dim_layout_sized`]), read from a text placed on the line's middle.
-            let lift = dim_layout_sized(&frame, DimText::At(Vec2::ZERO), &SIZES, half()?, [None, None]).text - (a + b) * 0.5;
+            let lift = dim_layout_sized(&frame, DimText::At(Vec2::ZERO), sizes, half()?, [None, None]).text - (a + b) * 0.5;
             (encode_text(&frame, p - lift).y, TextPlace::At([p.x, p.y]))
         }
     })
@@ -425,12 +590,13 @@ fn across_dragged(
     b: [Vec2; 2],
     direction: LinearDirection,
     place: TextPlace,
+    sizes: &DimSizes,
     drag: Drag,
     half: &dyn Fn() -> Result<Vec2, NotDragged>,
 ) -> Result<(f64, TextPlace), NotDragged> {
     for positive in [true, false] {
         let (p, q, coords) = across_ends(a, b, direction, positive).ok_or(NotDragged::NoPlace)?;
-        let (offset, place) = linear_dragged(p, q, coords, place, drag, half)?;
+        let (offset, place) = linear_dragged(p, q, coords, place, sizes, drag, half)?;
         if (offset >= 0.0) == positive {
             return Ok((offset, place));
         }
@@ -438,10 +604,34 @@ fn across_dragged(
     Err(NotDragged::BetweenEnds)
 }
 
+/// `piece` rotated by `turn` (`rotation` degrees) onto paper axes, so unidirectional text stays
+/// horizontal on the sheet and its dimension-line break matches the horizontal box even on a turned view.
+fn turn_piece(turn: Turn, rotation: f64, piece: Piece) -> Piece {
+    if turn.sin == 0.0 && turn.cos == 1.0 {
+        return piece;
+    }
+    let delta = if rotation.is_finite() { rotation.to_radians() } else { 0.0 };
+    let frame = match piece.frame {
+        DimFrame::Linear { p0, p1, dir } => DimFrame::Linear { p0: turn.on(p0), p1: turn.on(p1), dir: turn.on(dir) },
+        DimFrame::Angular { vertex, d0, sweep } => DimFrame::Angular { vertex: turn.on(vertex), d0: turn.on(d0), sweep },
+        DimFrame::Radial { center, radius, diameter, arc } => {
+            DimFrame::Radial { center: turn.on(center), radius, diameter, arc: arc.map(|(from, sweep)| (from + delta, sweep)) }
+        }
+        DimFrame::ArcLength { center, radius, start, sweep } => DimFrame::ArcLength { center: turn.on(center), radius, start: start + delta, sweep },
+        DimFrame::HalfAxis { center, dir, len } => DimFrame::HalfAxis { center: turn.on(center), dir: turn.on(dir), len },
+    };
+    let at = match (piece.frame, piece.at) {
+        (DimFrame::Linear { .. }, at) => at,
+        (_, DimText::At(v)) => DimText::At(turn.on(v)),
+        (_, at) => at,
+    };
+    Piece { frame, at, text: piece.text }
+}
+
 /// A view's turn on paper about its centre, as its picture is turned
 /// ([`solidcraft_doc::drawing::view::turn_sin_cos`]).
-#[derive(Clone, Copy)]
-struct Turn {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Turn {
     sin: f64,
     cos: f64,
 }
@@ -454,7 +644,8 @@ impl Default for Turn {
 }
 
 impl Turn {
-    fn of(degrees: f64) -> Turn {
+    /// The turn of a view turned by `degrees` anticlockwise.
+    pub fn of(degrees: f64) -> Turn {
         let (sin, cos) = solidcraft_doc::drawing::view::turn_sin_cos(degrees);
         Turn { sin, cos }
     }
@@ -468,7 +659,7 @@ impl Turn {
     }
 
     /// A point on paper, on the view's own axes.
-    fn back(self, p: Vec2) -> Vec2 {
+    pub fn back(self, p: Vec2) -> Vec2 {
         Turn { sin: -self.sin, ..self }.on(p)
     }
 
@@ -542,7 +733,7 @@ fn baseline(
     nearest_first.into_iter().enumerate().map(member).collect()
 }
 
-/// An ordinate set: the origin (the first of `points`), shown as 0, and each target, each with a
+/// An ordinate set: the origin (the first of `points`), shown as 0, and each nonzero target, each with a
 /// leader out to one line `offset` past the outermost point on its side, or past its view's
 /// `outline` there when that reaches further (at least [`SHORTEST_SET_MM`]: an offset under it, 0
 /// included, draws the line there), and its number past the leader's end, reading along it.
@@ -568,8 +759,16 @@ fn ordinate(
 ) -> Option<()> {
     let (origin, targets) = points.split_first()?;
     let coords = LineCoords::forward(direction, *targets.last()? - *origin)?;
-    let numbers = std::iter::once(Some("0")).chain((0..targets.len()).map(|i| resolved.members.get(i).map(|m| m.text.as_str())));
-    let mut places: Vec<(Vec2, Text)> = points.iter().copied().zip(numbers.map(set)).collect();
+    let mut places = vec![(*origin, set(Some("0")))];
+    // The origin's 0 also covers targets at the same distance along the measured axis; a target on
+    // either side of it keeps its own number (#15539).
+    places.extend(
+        targets
+            .iter()
+            .zip(&resolved.members)
+            .filter(|(_, member)| member.measured.value.abs() > EPS)
+            .map(|(&target, member)| (target, set(Some(&member.text)))),
+    );
     places.sort_by(|(p, _), (q, _)| coords.along(*p).total_cmp(&coords.along(*q)));
     // Each number's height lies along the set's line: the tallest one's, and a gap, apart.
     let pitch = places.iter().map(|(_, text)| text.half.y * 2.0).fold(0.0, f64::max) + SIZES.gap;
@@ -579,50 +778,61 @@ fn ordinate(
     let reading = LineCoords::forward(LinearDirection::Aligned, coords.normal)?.unit;
     let at = |along: f64, across: f64| coords.unit * along + coords.normal * across;
     let reach = [points, &outline.corners].concat();
-    // Each leader and its number's centre with the set's line `distance` past the outline on `side`,
-    // never nearer than [`SHORTEST_SET_MM`].
-    let lay = |side: f64, distance: f64| -> Vec<(Vec<Vec2>, Vec2)> {
-        let end = coords.reach(&reach, side) + side * distance.max(SHORTEST_SET_MM);
-        // The way each leader runs from its point, and how far: to the line, or to where it turns.
-        let outward = coords.normal * side;
-        let pieces = places.iter().zip(ideal.iter().zip(&spread));
-        pieces
-            .map(|((p, text), (&want, &got))| {
-                let leader = if (got - want).abs() <= SAME_POINT_MM {
-                    vec![clear_start(*p, outward, side * (end - coords.across(*p)), &outline.lines), at(want, end)]
-                } else {
-                    let knee = end - side * JOG_MM;
-                    vec![clear_start(*p, outward, side * (knee - coords.across(*p)), &outline.lines), at(want, knee), at(got, end)]
-                };
-                (leader, at(got, end + side * (SIZES.gap + text.half.x)))
-            })
-            .collect()
-    };
-    // Whether a layout keeps off every other view: its leaders and its numbers' boxes, on paper.
-    let turn = out.turn;
+    let (positive, negative) = (coords.reach(&reach, 1.0), coords.reach(&reach, -1.0));
+    let (positive_starts, negative_starts) = (OnceCell::new(), OnceCell::new());
     let halves: Vec<Vec2> = places.iter().map(|(_, text)| text.half).collect();
-    let keeps_off = |laid: &[(Vec<Vec2>, Vec2)]| {
-        laid.iter().zip(&halves).all(|((leader, centre), half)| {
-            let leader: Vec<Vec2> = leader.iter().map(|p| turn.on(*p)).collect();
-            let number: Aabb2 = text_box(turn.on(*centre), turn.reading(reading), *half).into_iter().collect();
-            outline
-                .neighbours
+    // Even the nearest knee is at least a gap past the outline along the leader. Moving the
+    // knee farther out leaves the first clear point in place. Find the starts once per side.
+    let lay = |side: f64, distance: f64| {
+        let (outer, starts) = if side > 0.0 { (positive, &positive_starts) } else { (negative, &negative_starts) };
+        let starts: &Vec<Vec2> = starts.get_or_init(|| {
+            let near = outer + side * SHORTEST_SET_MM;
+            places
                 .iter()
-                .all(|other| !leader.windows(2).any(|piece| crosses_inside(piece[0], piece[1], other)) && !shares_area(&number, other))
+                .zip(ideal.iter().zip(&spread))
+                .map(|((p, _), (&want, &got))| {
+                    let knee = if (got - want).abs() <= SAME_POINT_MM { near } else { near - side * JOG_MM };
+                    clear_start(*p, coords.normal * side, side * (knee - coords.across(*p)), &outline.lines)
+                })
+                .collect()
+        });
+        let end = outer + side * distance.max(SHORTEST_SET_MM);
+        starts.iter().zip(ideal.iter().zip(&spread)).zip(&halves).map(move |((&start, (&want, &got)), half)| {
+            let knee = ((got - want).abs() > SAME_POINT_MM).then(|| at(want, end - side * JOG_MM));
+            let tip = if knee.is_some() { got } else { want };
+            (start, knee, at(tip, end), at(got, end + side * (SIZES.gap + half.x)))
+        })
+    };
+    // Check one member at a time so a blocked candidate needs no allocated polylines.
+    let turn = out.turn;
+    let keeps_off = |(side, distance)| {
+        lay(side, distance).zip(&halves).all(|((start, knee, end, centre), half)| {
+            let (start, end) = (turn.on(start), turn.on(end));
+            let knee = knee.map(|p| turn.on(p));
+            let number: Aabb2 = text_box(turn.on(centre), turn.reading(reading), *half).into_iter().collect();
+            outline.neighbours.iter().all(|other| {
+                !shares_area(&number, other)
+                    && !crosses_inside(start, knee.unwrap_or(end), other)
+                    && !knee.is_some_and(|knee| crosses_inside(knee, end, other))
+            })
         })
     };
     let side = if offset < 0.0 { -1.0 } else { 1.0 };
-    let wanted = lay(side, offset.abs());
-    let laid = if outline.neighbours.is_empty() || keeps_off(&wanted) {
+    let wanted = (side, offset.abs());
+    let chosen = if outline.neighbours.is_empty() || keeps_off(wanted) {
         wanted
     } else {
-        let nearer = (1..).map(|k| offset.abs() - SET_STEP_MM * f64::from(k)).take_while(|d| *d > NEAREST_SET_MM);
-        let nearer: Vec<f64> = nearer.chain((offset.abs() > NEAREST_SET_MM).then_some(NEAREST_SET_MM)).collect();
-        let tries = std::iter::once((-side, offset.abs())).chain(nearer.iter().map(|d| (side, *d))).chain(nearer.iter().map(|d| (-side, *d)));
-        tries.map(|(side, distance)| lay(side, distance)).find(|laid| keeps_off(laid)).unwrap_or(wanted)
+        let nearer = || {
+            let steps = (1..).map(|k| offset.abs() - SET_STEP_MM * f64::from(k)).take_while(|d| *d > NEAREST_SET_MM);
+            steps.chain((offset.abs() > NEAREST_SET_MM).then_some(NEAREST_SET_MM))
+        };
+        let mut tries = std::iter::once((-side, offset.abs())).chain(nearer().map(|d| (side, d))).chain(nearer().map(|d| (-side, d)));
+        tries.find(|&candidate| keeps_off(candidate)).unwrap_or(wanted)
     };
-    for ((leader, centre), (_, text)) in laid.into_iter().zip(places) {
+    let laid: Vec<_> = lay(chosen.0, chosen.1).collect();
+    for ((start, knee, end, centre), (_, text)) in laid.into_iter().zip(places) {
         // Each leader projects its point out to the line, as an extension line does.
+        let leader = knee.map_or_else(|| vec![start, end], |knee| vec![start, knee, end]);
         out.line(LineRole::Extension, leader);
         out.text(text, centre, reading);
     }

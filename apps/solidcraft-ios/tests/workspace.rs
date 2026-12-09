@@ -644,6 +644,37 @@ fn tablet_accessibility_tree_exposes_and_activates_the_real_finish_sketch_button
 }
 
 #[test]
+fn tablet_new_dimension_switches_from_number_pad_to_keyboard_without_losing_the_draft() {
+    use solidcraft_ui_egui::input_sources::PointerFrame;
+    let mut h = tablet_sketch_tool(false, "sketch.dimension");
+    h.app.run("sketch.line", json!({"points":[[10,10],[40,10]],"infer":false,"connect":false})).unwrap();
+    native_frames(&mut h, 3);
+    let sketch = h.app.session.active_sketch.unwrap();
+    let at = sketch_position(&mut h, [25.0, 10.0]);
+    TabletPointer::Finger.tap(&mut h, at);
+    let [x, y] = h.widget("Keyboard").expect("a new touch dimension exposes its number pad's Keyboard action");
+    assert!(h.output.ime.is_none(), "the number pad starts without requesting UIKit's keyboard");
+    TabletPointer::Finger.tap(&mut h, egui::pos2(x as f32, y as f32));
+    assert!(h.output.ime.is_some(), "Keyboard explicitly requests native text input while the draft remains open");
+    assert_eq!(h.app.session.active_sketch, Some(sketch));
+    h.frame_with_input(vec![egui::Event::Text("42".into())], PointerFrame { native_touch_pointer: true, ..Default::default() });
+    native_frames(&mut h, 3);
+    for pressed in [true, false] {
+        h.frame_with_input(
+            vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }],
+            PointerFrame { native_touch_pointer: true, ..Default::default() },
+        );
+    }
+    native_frames(&mut h, 3);
+    let sketch = h.app.session.doc.sketch(sketch).unwrap();
+    let param = sketch.constraints.iter().find_map(|constraint| constraint.param.as_deref()).expect("Return creates the driving dimension");
+    assert_eq!(h.app.session.doc.param(param).unwrap().expr, "42");
+    assert_eq!(sketch.curves.len(), 1, "editing preserves the measured line");
+    assert!(h.app.session.active_sketch.is_some(), "committing the value keeps the sketch open");
+    assert!(h.output.ime.is_none(), "Return closes the inline editor's keyboard");
+}
+
+#[test]
 fn tablet_native_dimension_field_tap_requests_keyboard_and_commits_typed_rectangle() {
     use solidcraft_ui_egui::input_sources::PointerFrame;
     let input = |h: &mut Harness, events| {
@@ -1009,13 +1040,26 @@ fn native_pencil_draws_with_a_finger_already_resting_on_the_canvas() {
         h.frames(3);
         assert!(!h.ctx.input(|input| input.pointer.primary_down()));
         h.run(&json!([{"expect":{"sketch_curves":{"own":1},"errors":0}}])).unwrap();
+        // A new Pencil stroke away from the previous endpoint ends that chain.
+        // Cancelling its preview keeps the committed segment and an empty Line tool.
+        assert_eq!(h.app.tool.as_ref().map(|tool| (tool.cmd, tool.pts.len())), Some(("sketch.line", 0)));
+        assert!(h.app.pointers.contacts().is_empty(), "the palm and cancelled Pencil have both left");
         h.run(&json!([
             {"click":{"handle":"tablet:input_mode"}},
             {"expect":{"prefs":{"pencil_mode":false}}}
         ]))
         .unwrap();
+        assert_eq!(
+            h.app.tool.as_ref().map(|tool| (tool.cmd, tool.pts.len())),
+            Some(("sketch.line", 0)),
+            "switching input preserves the cancelled draft"
+        );
+        let start = point(&mut h, 10.0);
+        finger_tap(&mut h, start, 2);
+        assert_eq!(h.app.tool.as_ref().unwrap().pts.len(), 1, "the finger places the new line's first point");
+        h.run(&json!([{"expect":{"sketch_curves":{"own":1},"errors":0}}])).unwrap();
         let c = point(&mut h, 20.0);
-        finger_tap(&mut h, c, 2);
+        finger_tap(&mut h, c, 3);
         h.run(&json!([{"expect":{"sketch_curves":{"own":2},"errors":0}}])).unwrap();
     }
 }

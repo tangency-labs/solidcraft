@@ -1,0 +1,26 @@
+{
+  "en": {
+    "status.menus_unavailable": "Shown only while the status bar is on screen"
+  },
+  "ar": {
+    "status.menus_unavailable": "يظهر فقط عندما يكون شريط الحالة معروضًا"
+  },
+  "de": {
+    "status.menus_unavailable": "Nur verfügbar, solange die Statusleiste angezeigt wird"
+  },
+  "he": {
+    "status.menus_unavailable": "זמין רק כששורת המצב מוצגת"
+  },
+  "ja": {
+    "status.menus_unavailable": "ステータスバーが表示されている間のみ使用できます"
+  },
+  "ko": {
+    "status.menus_unavailable": "상태 표시줄이 화면에 있을 때만 사용할 수 있습니다"
+  },
+  "vi": {
+    "status.menus_unavailable": "Chỉ dùng được khi thanh trạng thái đang hiển thị"
+  },
+  "zh": {
+    "status.menus_unavailable": "仅在显示状态栏时可用"
+  }
+}

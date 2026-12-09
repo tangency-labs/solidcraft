@@ -743,7 +743,13 @@ fn vertical_group_row(
         painter.line_segment([icon.left_bottom(), icon.right_top()], Stroke::new(1.5, t.text_dim));
     }
     // Folded, it carries the worst mark of its features, as a feature chip marks its own (#8592).
-    let (status, tip) = if open { (None, None) } else { crate::timeline::worst_status(app, contents) };
+    let (status, tip) = if open {
+        (None, None)
+    } else {
+        // And of its joints, at any depth (#27039).
+        let joints = crate::timeline_folders::joints_within(&app.session.doc, group.id);
+        crate::dialogs_assembly::worse_status(crate::timeline::worst_status(app, contents), crate::dialogs_assembly::worst_joint_status(app, &joints))
+    };
     if let Some(status) = status {
         let side = if names { t.space_12 } else { t.space_10 };
         let at =
@@ -1225,7 +1231,7 @@ fn feature_row_body(
         error: error.is_some(),
         warning: warning.is_some(),
         reference,
-        ink: matches!(kind, TimelineKind::Sketch).then(|| crate::sketch_state::icon_ink(app, id, sketch_state, &t)).flatten(),
+        ink: matches!(kind, TimelineKind::Sketch).then(|| rows.sketch_states.ink(app, id, &t)).flatten(),
         accent: crate::workspace::tab_accent(&t, if dragged { "SKETCH" } else { &app.ui.tab }),
     }
     .paint(ui.painter(), chip, style);

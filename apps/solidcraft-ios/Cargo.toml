@@ -10,6 +10,10 @@ publish = false
 workspace = true
 
 [features]
+default = ["cadir", "mesh-convert", "solidcore"]
+cadir = ["solidcraft-engine/cadir"]
+mesh-convert = ["solidcraft-engine/mesh-convert"]
+solidcore = ["solidcraft-engine/solidcore", "solidcraft-engine-app/solidcore"]
 # Local XCUITest builds isolate preferences, recovery and documents per test launch.
 # No input injection or model inspection is exposed by this feature.
 ui-tests = []
@@ -22,6 +26,7 @@ egui = { workspace = true }
 serde_json = { workspace = true }
 solidcraft-control = { workspace = true }
 solidcraft-engine = { workspace = true }
+solidcraft-engine-app = { workspace = true }
 solidcraft-look = { workspace = true }
 solidcraft-ui-egui = { workspace = true }
 solidcraft-ui-text = { workspace = true }
@@ -36,4 +41,5 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 
 [dev-dependencies]
+solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 solidcraft-mcp = { workspace = true }

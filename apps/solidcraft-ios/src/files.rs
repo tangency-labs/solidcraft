@@ -109,7 +109,11 @@ impl Files {
         let share = self.clone();
         Services {
             graphics_backend: Some("metal"),
-            pick_open: Some(Box::new(move |extensions| open.pick_open(extensions))),
+            pick_open: Some(Box::new(move |filters| {
+                let extensions = solidcraft_ui_egui::OpenFilter::every(filters);
+                let extensions: Vec<_> = extensions.iter().map(String::as_str).collect();
+                open.pick_open(&extensions)
+            })),
             pick_file: Some(Box::new(move |_, extensions| file.pick_open(extensions))),
             pick_save: Some(Box::new(move |name, extensions| save.pick_save(name, extensions))),
             finish_saved_file: Some(Box::new(move |path| finish.publish(path))),
@@ -307,6 +311,9 @@ fn private_path(directory: &Path, path: &Path) -> bool {
 }
 
 fn check_write(directory: &Path, id: &str, params: &serde_json::Value, session: &Session) -> Result<(), String> {
+    if id.starts_with("markup.") {
+        return Err(tr!("ui.ipad_review_sidecars_unavailable").to_string());
+    }
     let check = |path: &str| -> Result<(), String> {
         if private_path(directory, Path::new(path)) {
             Ok(())
@@ -484,6 +491,26 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn review_markups_are_refused_in_private_documents_and_worker_copies() {
+        solidcraft_ui_egui::i18n::install();
+        let _language = solidcraft_ui_text::scope("en");
+        let sandbox = Sandbox::new();
+        let files = sandbox.files();
+        let mut session = solidcraft_engine_app::session();
+        files.configure_session(&mut session);
+        let path = files.documents.join("review.sc");
+        session.execute("file.save_as", &json!({"path":path})).unwrap();
+        let commands: Vec<_> = solidcraft_engine_app::command_specs().into_iter().filter(|c| c.id.starts_with("markup.")).collect();
+        assert!(!commands.is_empty());
+        for command in commands {
+            let error = session.scratch().execute(command.id, &json!({})).unwrap_err();
+            assert!(error.to_string().contains("companion .markups.json"), "{}: {error}", command.id);
+        }
+        assert!(!files.documents.join("review.sc.markups.json").exists());
+        assert!(!session.is_dirty());
     }
 
     #[test]

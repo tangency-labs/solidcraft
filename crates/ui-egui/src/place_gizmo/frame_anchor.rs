@@ -23,9 +23,9 @@
 use std::cell::RefCell;
 use std::sync::{Arc, Weak};
 
+use cad_values::{Vec2, Vec3};
 use egui::{Pos2, vec2};
 use serde_json::Value;
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::frame::{Anchor, SectionView};
 use solidcraft_engine::doc::{Document, ModelState};

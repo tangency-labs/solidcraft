@@ -1,8 +1,8 @@
 //! Quick measurement in the view's corner (#7000): what the selection measures, computed off the
 //! window thread, shown above History, copied on a click.
 
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 
@@ -141,7 +141,7 @@ fn a_point_and_a_plane_show_the_distance_to_the_plane() {
     h.frames(2);
     // (0, 20, 30) lies 30 · cos 45° from a plane through the Y axis tilted 45° either way.
     let vertex = Sel::Vertex { body: "Body1".into(), point: Vec3::new(0.0, 20.0, 30.0) };
-    let plane = Sel::Plane { name: "Tilted".into() };
+    let plane = Sel::Plane { name: "Tilted".into(), feature: None };
     let distance = row("Distance", crate::prefs::show_mm(&h.app, 30.0 * std::f64::consts::FRAC_1_SQRT_2, 1));
     for selection in [vec![vertex.clone(), plane.clone()], vec![plane, vertex]] {
         h.app.session.selection = selection;

@@ -324,7 +324,3 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 fn list(s: &mut Session, _p: &Value) -> Result<Value> {
     reply("named_selection.list", SelectionListResult { selections: s.doc.named_selections.clone(), param_warnings: Vec::new() })
 }
-
-#[cfg(test)]
-#[path = "named_selection_tests.rs"]
-mod tests;

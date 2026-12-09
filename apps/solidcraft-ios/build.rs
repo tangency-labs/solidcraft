@@ -1,6 +1,14 @@
+#![forbid(unsafe_code)]
+
 use std::{env, error::Error, path::PathBuf, process::Command};
 
+#[path = "../solidcraft-cli/build_stamp.rs"]
+mod build_stamp;
+
 fn main() -> Result<(), Box<dyn Error>> {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../solidcraft-cli/build_stamp.rs");
+    build_stamp::stamp();
     println!("cargo:rerun-if-env-changed=SOLIDCRAFT_IOS_SIMULATOR_BUNDLE_ID");
     println!("cargo:rerun-if-changed=../../packaging/ios/package.py");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("ios") || env::var("CARGO_CFG_TARGET_ABI").as_deref() != Ok("sim") {

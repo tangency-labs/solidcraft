@@ -270,6 +270,60 @@ fn a_plate_s_side_alone_rounded_past_its_thickness_is_refused_naming_its_thickne
     assert_eq!(b.solid_count().unwrap(), 1);
 }
 
+/// A single corner arc on the same plate should give the usable radius when the
+/// rolling ball would carry its rail past the bottom.
+#[test]
+fn a_plate_s_corner_arc_alone_reports_the_radius_that_fits() {
+    use solidcore_ops::{Error, FitKind, RoomReason};
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let h = 1.1;
+    let (b, edges) = rounded_plate(h);
+    let arc = edges[4];
+    let size = match blend(&b, Blend::Round, &[arc], &[1.3], &[], Corners::Filled) {
+        Err(Error::TooLarge {
+            size,
+            kind: FitKind::Radius,
+            why: Some(RoomReason::RailLeavesFace),
+            ..
+        }) => size,
+        other => panic!("{other:?}"),
+    };
+    let margin = 1000.0 * edge_tolerance(&b.to_smb(false).unwrap(), arc);
+    assert!((size - (h - margin)).abs() <= 1e-12, "size {size}");
+    assert!((size - 1.09).abs() <= 1e-12, "size {size}");
+    let made = blend(&b, Blend::Round, &[arc], &[size], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, vec![false]);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b.solid_count().unwrap(), 1);
+}
+
+#[test]
+fn a_bore_near_the_corner_blocks_the_wall_height_certificate() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_cylinder, BooleanOp, Error, FitKind};
+
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let (plate, _) = rounded_plate(1.1);
+    let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+    let z = 7.4 * diagonal;
+    let bore = make_cylinder([22.0 + z, -12.0 - z, -1.0], 0.18, 3.0).unwrap();
+    let plate = boolean(plate, bore, BooleanOp::Subtract).unwrap().unwrap();
+    let corner = [22.0 + 8.0 * diagonal, -12.0 - 8.0 * diagonal, 1.1];
+    let arc = edges_at(&plate.to_smb(false).unwrap(), &[corner])[0];
+    let refusal = blend(&plate, Blend::Round, &[arc], &[1.3], &[], Corners::Filled).unwrap_err();
+    if let Error::TooLarge {
+        size,
+        kind: FitKind::Radius,
+        ..
+    } = refusal
+    {
+        assert!(
+            (size - 1.09).abs() > 1e-9,
+            "the cap rail meets the bore before the wall's foot sets its limit"
+        );
+    }
+}
+
 /// A round whose G^n section certificate starts with every first span unproved builds within
 /// its work budget (SolidCraft's fuzz `atomic_commands`, seed 2: its body `b27` as the rig's
 /// export gives it, edges 28 and 22 of the five-edge tangent chain at their record indices,

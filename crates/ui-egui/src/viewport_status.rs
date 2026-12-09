@@ -18,7 +18,7 @@ fn allowed(app: &SolveApp) -> Vec<StatusId> {
         ids.push(StatusId::Isolate);
     }
     if app.preferences.viewport_analysis_status {
-        ids.extend([StatusId::SurfaceAnalysis, StatusId::Continuity]);
+        ids.extend([StatusId::SurfaceAnalysis, StatusId::Continuity, StatusId::ControlNet]);
     }
     if app.preferences.viewport_section_status {
         ids.push(StatusId::Section);
@@ -154,6 +154,7 @@ pub(crate) fn presentation(app: &SolveApp, effect: &Effect) -> Option<StatusItem
         StatusSetting::Continuity { edge_count } => tr!("ui.viewport_status_edges", count = &edge_count.to_string()),
         StatusSetting::Section { origin_mm, normal, .. } => section_setting(app, origin_mm, normal)?,
         StatusSetting::Isolate { hidden } => tr!("ui.viewport_status_hidden", count = &hidden.to_string()),
+        StatusSetting::ControlNet { face_count } => tr!("ui.viewport_status_faces", count = &face_count.to_string()),
     };
     Some(StatusItem {
         id: identity(effect),
@@ -297,6 +298,16 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
     if !free.is_finite() || !free.is_positive() {
         return;
     }
+    // A navigation bar on the top edge keeps its place, and statuses that would cover it go under
+    // it (#28996). Before they are first drawn their width is unknown, so any of the row counts.
+    let summary = app.preferences.viewport_status_summary && items.len() >= 3;
+    if let Some(bar) = app.viewport.layout.as_ref().map(|layout| layout.navigation) {
+        let half = ui_kit::viewport_status_width(ctx, summary).unwrap_or(free.width()) / 2.0;
+        let reach = egui::Rangef::new(free.center().x - half, free.center().x + half);
+        if bar.is_positive() && bar.center().y < free.center().y && bar.x_range().intersects(reach) {
+            free.min.y = free.top().max(bar.bottom()).min(free.bottom());
+        }
+    }
     let modern = app.preferences.viewport_status_details;
     let descriptions: Vec<_> = effects
         .iter()
@@ -329,7 +340,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
         }
     };
     let newest = app.session.newest_status_item(&eligible(app)).map(|effect| identity(&effect));
-    let actions = if app.preferences.viewport_status_summary && items.len() >= 3 {
+    let actions = if summary {
         ui_kit::viewport_status_summary(ctx, free, &items, newest.as_deref().unwrap_or_default(), &mut app.viewport_status, key_contents)
     } else {
         ui_kit::viewport_status_row(ctx, free, &items, &mut app.viewport_status, key_contents)

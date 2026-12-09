@@ -8,12 +8,13 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use solidcraft_doc::bom::Tree;
-use solidcraft_doc::drawing::dimension::Reference;
+use solidcraft_doc::drawing::dimension::{ModelPoint, Reference, Status};
 use solidcraft_doc::drawing::fields::{FieldState, Values, no_field};
 use solidcraft_doc::drawing::note::{Anchor, Branch, End, Note, Resolved, leaders_refused};
 use solidcraft_doc::drawing::{ByNumber, Drawing, OnSheet, kept_by_number};
 use solidcraft_doc::{DocError, ids};
 use solidcraft_geom::cell::{Content, HAlign, Part};
+use solidcraft_geom::paper::Scene;
 use solidcraft_geom::paper::line::LineKind;
 use solidcraft_kernel::api::Vec2;
 use solidcraft_sketch::PaperFonts;
@@ -21,6 +22,7 @@ use solidcraft_sketch::PaperFonts;
 use super::CommandSpec;
 use super::drawing_dimension::{alone_scene, status_words};
 use super::drawing_view::{check_drawn, drawn_warning};
+use crate::drawing_dimension_paper::OnPaper;
 use crate::drawing_note_paper::{note_group, note_tips};
 use crate::drawing_scene::sheet_note_line_mm;
 use crate::drawing_view::view_on_sheet;
@@ -117,6 +119,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let mut note = Note { id: 0, anchor, at: request.at, content: request.content.0, cap_mm: request.cap_mm, align, branches, hardware: None };
     check_on_view(s, &record, &note.anchor, note.references(), ADD)?;
     note.id = record.allocate_id(&mut s.ids).map_err(|e| bad(ADD, e.to_string()))?;
+    check_intersection_leaders(s, &record, &note, ADD)?;
     let id = note.id;
     s.edit_drawing(ADD, |d| {
         d.notes.add([Arc::new(note)]);
@@ -142,6 +145,30 @@ pub(super) fn anchor(s: &Session, record: &Drawing, param: AnchorParam, at_edge:
             point: s.doc.corner_reference(&s.model, &corner.pick, &corner.path).map_err(|why| bad(cmd, why.to_string()))?,
         },
     })
+}
+
+/// Refuses a note whose intersection anchor or branch cannot be measured in its view (for example,
+/// skew lines that project parallel or end-on in that view).
+fn check_intersection_leaders(s: &Session, record: &Drawing, note: &Note, cmd: &str) -> Result<()> {
+    let has_intersection = matches!(&note.anchor, Anchor::Corner { point: ModelPoint::Intersection(_), .. })
+        || note.branches.iter().any(|b| matches!(b, Branch::Corner(ModelPoint::Intersection(_))));
+    if !has_intersection {
+        return Ok(());
+    }
+    let Some(view) = note.anchor.view() else { return Ok(()) };
+    let mut probe = record.clone();
+    probe.notes.add([Arc::new(note.clone())]);
+    let resolved = crate::drawing_view::ViewSessions::new(s)
+        .read_on(&probe, &[(note.id, view)], solidcraft_doc::Document::resolve_notes)
+        .map_err(|e| bad(cmd, e.to_string()))?;
+    if let Some(read) = resolved.into_iter().next() {
+        for end in std::iter::once(&read.anchor).chain(&read.branches) {
+            if let Status::Unmeasurable(why) = &end.status {
+                return Err(bad(cmd, why.clone()));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Refuses an object anchored at `anchor` whose leaders point at the model through `references`,
@@ -221,7 +248,7 @@ fn branch(s: &Session, pick: &BranchParam, cmd: &str) -> Result<Branch> {
 fn new_branches(s: &Session, id: u64, set: BranchesSet) -> Result<Vec<Branch>> {
     let record = s.drawing(EDIT)?;
     let note = record.notes.by_id(id).ok_or_else(|| bad(EDIT, format!("the drawing has no note {}", ids::encode(id))))?;
-    let (on_view, own) = (note.anchor.view().is_some(), usize::from(note.anchor.path().is_some()));
+    let (on_view, own) = (note.anchor.view().is_some(), usize::from(note.anchor.on_model()));
     let count = |n: usize| leaders_refused(on_view, n, own.saturating_add(n)).map_or(Ok(()), |why| Err(DocError::Invalid(why)));
     let kept = kept_by_number(&note.branches, &set.remove, set.add.len(), count).map_err(|why| match why {
         ByNumber::Past { last: Some(last) } => bad(EDIT, format!("`branches.remove` numbers this note's branches, 0 to {last}")),
@@ -231,7 +258,7 @@ fn new_branches(s: &Session, id: u64, set: BranchesSet) -> Result<Vec<Branch>> {
     })?;
     let added = set.add.iter().map(|pick| branch(s, pick, EDIT)).collect::<Result<Vec<_>>>()?;
     if let Some(view) = note.anchor.view() {
-        check_drawn(s, record, view, added.iter().map(Branch::reference), EDIT)?;
+        check_drawn(s, record, view, added.iter().flat_map(Branch::references), EDIT)?;
     }
     Ok(kept.into_iter().chain(added).collect())
 }
@@ -307,30 +334,57 @@ fn off_paper(d: &solidcraft_doc::drawing::Drawing, note: &Note, text: &str, at: 
     })
 }
 
-/// Where `note` of `d`, read as `r` and saying `text`, sits on its sheet now (sheet `at` of `d`), as
-/// the sheet draws it ([`note_group`]): on a view, through the view's frame, its leaders ending where
-/// `r` finds what they point at, moved to the view's centre; on a sheet, from the sheet's corner. Or
-/// none, with why when its status doesn't say it, in the sheet's words: its view isn't drawn, or its
-/// group alone fails the paper scene's checks; or its text still waits for a font. A text that can't
-/// be set has no box, and a leader too near its text none, and say why. It measures the view as the
-/// dimension's inspect does ([`view_on_sheet`]) and reads the model as it is evaluated.
-fn layout_on_sheet(s: &Session, d: &Drawing, note: &Note, r: &Resolved, text: &str, at: usize) -> (Option<NoteLayoutResult>, Option<String>) {
-    let (tips, centre, size, line_mm) = match note.anchor.view() {
-        Some(view) => match view_on_sheet(s, d, view, note.paths().next().is_some(), INSPECT) {
-            Ok(on) => (note_tips(s, d, note, r, &on.frame, INSPECT), on.centre, on.size, LineKind::Thin.width_mm(on.line_group)),
-            Err(why) => return (None, Some(why.to_string())),
-        },
-        None => match d.sheets.get(at).map(|sheet| sheet.sheet.size_mm()) {
-            Some(Ok(size)) => (Vec::new(), Vec2::ZERO, size, sheet_note_line_mm(d, at)),
-            Some(Err(e)) => return (None, Some(e.to_string())),
-            None => return (None, None),
-        },
-    };
+/// `note` of `d`, on view `view`, read as `r` and saying `text`, laid out as the sheet draws it
+/// ([`note_group`]): its group, through the view's frame, its leaders ending where `r` finds what
+/// they point at; its view's centre on the sheet; and the note alone on its sheet, moved there, as a
+/// scene that passes the paper scene's checks. Or why not, in the sheet's words: its view isn't
+/// drawn, its group alone fails the paper scene's checks, or its text still waits for a font.
+/// Inspect's layout ([`layout_on_sheet`]) and the Note tool's preview
+/// ([`crate::drawing_scene::note_preview_scene`]) both read it, so a draft and the note placed from
+/// it are drawn the one way. It measures the view as the dimension's inspect does ([`view_on_sheet`])
+/// and reads the model as it is evaluated.
+pub(crate) fn alone_on_view(
+    s: &Session,
+    d: &Drawing,
+    note: &Note,
+    r: &Resolved,
+    text: &str,
+    view: u64,
+) -> std::result::Result<(OnPaper, Vec2, Scene), String> {
+    let on = view_on_sheet(s, d, view, note.paths().next().is_some(), INSPECT).map_err(|why| why.to_string())?;
+    let tips = note_tips(s, d, note, r, &on.frame, INSPECT);
     // Asks for a font to fall back to and doesn't wait: add and its dry run run on the window thread.
-    let paper = note_group(note, text, &tips, line_mm, &PaperFonts::new(&d.font, &d.language, false));
-    if let Err(why) = alone_scene(&paper, centre, size) {
-        return (None, Some(why));
-    }
+    let paper = note_group(note, text, &tips, LineKind::Thin.width_mm(on.line_group), &PaperFonts::new(&d.font, &d.language, false));
+    let alone = alone_scene(&paper, on.centre, on.size)?;
+    Ok((paper, on.centre, alone))
+}
+
+/// Where `note` of `d`, read as `r` and saying `text`, sits on its sheet now (sheet `at` of `d`), as
+/// the sheet draws it ([`note_group`]): on a view, as [`alone_on_view`] lays it out, moved to the
+/// view's centre; on a sheet, from the sheet's corner. Or none, with why when its status doesn't say
+/// it, in the sheet's words: its view isn't drawn, or its group alone fails the paper scene's checks;
+/// or its text still waits for a font. A text that can't be set has no box, and a leader too near its
+/// text none, and say why.
+fn layout_on_sheet(s: &Session, d: &Drawing, note: &Note, r: &Resolved, text: &str, at: usize) -> (Option<NoteLayoutResult>, Option<String>) {
+    let (paper, centre) = match note.anchor.view() {
+        Some(view) => match alone_on_view(s, d, note, r, text, view) {
+            Ok((paper, centre, _)) => (paper, centre),
+            Err(why) => return (None, Some(why)),
+        },
+        None => {
+            let (size, line_mm) = match d.sheets.get(at).map(|sheet| sheet.sheet.size_mm()) {
+                Some(Ok(size)) => (size, sheet_note_line_mm(d, at)),
+                Some(Err(e)) => return (None, Some(e.to_string())),
+                None => return (None, None),
+            };
+            // Asks for a font to fall back to and doesn't wait: add and its dry run run on the window thread.
+            let paper = note_group(note, text, &[], line_mm, &PaperFonts::new(&d.font, &d.language, false));
+            if let Err(why) = alone_scene(&paper, Vec2::ZERO, size) {
+                return (None, Some(why));
+            }
+            (paper, Vec2::ZERO)
+        }
+    };
     // Each point plus the centre, as the sheet moves the group, so the two are the same numbers.
     let at = |p: &Vec2| {
         let p = *p + centre;
