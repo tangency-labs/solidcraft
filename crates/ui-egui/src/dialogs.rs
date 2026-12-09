@@ -9219,7 +9219,12 @@ fn feature_dialog_rename(app: &SolveApp, d: &mut Dialog) -> Result<Option<String
     match d.editing {
         None => {
             if suggested.as_deref() != Some(name.as_str()) {
-                if !extrude && app.session.doc.features.iter().any(|f| solidcraft_engine::doc::same_feature_name(&f.name, &name)) {
+                // A name belongs to the component that holds the feature (#11258): a new feature
+                // goes into the active component.
+                let component = app.session.active_component;
+                if !extrude
+                    && app.session.doc.features.iter().any(|f| f.component == component && solidcraft_engine::doc::same_feature_name(&f.name, &name))
+                {
                     return Err(format!("another feature is called `{name}`"));
                 }
                 d.extra.insert("name".into(), json!(name));
@@ -9231,7 +9236,13 @@ fn feature_dialog_rename(app: &SolveApp, d: &mut Dialog) -> Result<Option<String
             if feature.name == name {
                 return Ok(None);
             }
-            if app.session.doc.features.iter().any(|f| f.id != id && solidcraft_engine::doc::same_feature_name(&f.name, &name)) {
+            if app
+                .session
+                .doc
+                .features
+                .iter()
+                .any(|f| f.id != id && f.component == feature.component && solidcraft_engine::doc::same_feature_name(&f.name, &name))
+            {
                 return Err(format!("another feature is called `{name}`"));
             }
             Ok(Some(name))
