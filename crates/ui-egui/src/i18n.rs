@@ -698,10 +698,26 @@ mod tests {
         }
         // No catalog or pending file keeps the old wording, which told people to drag arrows.
         let old_endings = [
-            "واسحب أسهمها", "arrossegueu-ne les fletxes", "táhnete jeho šipky", "an seinen Pfeilen ziehen", "drag its arrows",
-            "arrastra sus flechas", "faites glisser ses flèches", "וגררו את החצים שלה", "矢印をドラッグします", "გადაათრიეთ მისი ისრები",
-            "화살표를 드래그합니다", "velciet tā bultiņas", "перетащите её за стрелки", "oklarını sürükleyin", "kéo các mũi tên của nó",
-            "拖动其箭头", "og træk dets pile", "arrastatu haren geziak", "trascinane le frecce", "przeciągnij jego strzałki",
+            "واسحب أسهمها",
+            "arrossegueu-ne les fletxes",
+            "táhnete jeho šipky",
+            "an seinen Pfeilen ziehen",
+            "drag its arrows",
+            "arrastra sus flechas",
+            "faites glisser ses flèches",
+            "וגררו את החצים שלה",
+            "矢印をドラッグします",
+            "გადაათრიეთ მისი ისრები",
+            "화살표를 드래그합니다",
+            "velciet tā bultiņas",
+            "перетащите её за стрелки",
+            "oklarını sürükleyin",
+            "kéo các mũi tên của nó",
+            "拖动其箭头",
+            "og træk dets pile",
+            "arrastatu haren geziak",
+            "trascinane le frecce",
+            "przeciągnij jego strzałki",
             "перетягніть її стрілки",
         ];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/locales");
@@ -711,7 +727,9 @@ mod tests {
             let catalog: BTreeMap<String, String> = serde_json::from_str(&std::fs::read_to_string(entry.path()).unwrap()).unwrap();
             hints.extend(catalog.get(id).map(|text| (entry.path(), text.clone())));
         }
-        for entry in std::fs::read_dir(dir.join("pending")).unwrap().filter_map(Result::ok).filter(|e| e.path().extension().is_some_and(|x| x == "json")) {
+        for entry in
+            std::fs::read_dir(dir.join("pending")).unwrap().filter_map(Result::ok).filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        {
             let pending: BTreeMap<String, BTreeMap<String, String>> = serde_json::from_str(&std::fs::read_to_string(entry.path()).unwrap()).unwrap();
             hints.extend(pending.values().filter_map(|messages| messages.get(id)).map(|text| (entry.path(), text.clone())));
         }
