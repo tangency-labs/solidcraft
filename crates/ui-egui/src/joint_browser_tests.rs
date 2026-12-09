@@ -1073,27 +1073,31 @@ fn model_annotations_keep_a_readable_size_on_screen_at_any_zoom() {
     h.app.home.open = false;
     h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Small"})).unwrap();
     let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
-    h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [20, 0, 5]}, "at": [20, -6]})).unwrap();
+    h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [20, 0, 5]}, "at": [-60, -40]})).unwrap();
     h.app
         .run(
             "annotation.frame.add",
-            json!({"plane": plane, "controls": {"face": [20, 0, 5]}, "at": [30, 20], "characteristic": "flatness", "tolerance_mm": 0.02}),
+            json!({"plane": plane, "controls": {"face": [20, 0, 5]}, "at": [80, 40], "characteristic": "flatness", "tolerance_mm": 0.02}),
         )
         .unwrap();
     h.frames(3);
     let view = |w: f32, ht: f32| egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, ht));
-    let sizes = |h: &Harness, rect: egui::Rect| {
-        let proj = crate::viewport::projection(&h.app, rect);
+    let rects = |h: &Harness, proj: &crate::viewport::Proj| {
         crate::model_annotations::placed(&h.app)
             .iter()
-            .map(|p| {
-                let r = crate::model_annotations::screen_rect(&h.app, p, &proj).expect("in front of the camera");
-                assert_eq!(crate::model_annotations::hit(&h.app, &proj, r.center()).map(|(id, _)| id), Some(p.id), "a click finds it where it is drawn");
-                r.size()
-            })
+            .map(|p| (p.id, crate::model_annotations::screen_rect(&h.app, p, proj).expect("in front of the camera")))
             .collect::<Vec<_>>()
     };
+    let sizes =
+        |h: &Harness, rect: egui::Rect| rects(h, &crate::viewport::projection(&h.app, rect)).iter().map(|(_, r)| r.size()).collect::<Vec<_>>();
     let small = view(1280.0, 720.0);
+    // A click finds each where it is drawn, its panel margin included.
+    let proj = crate::viewport::projection(&h.app, small);
+    for (id, r) in rects(&h, &proj) {
+        for at in [r.center(), r.left_top() + egui::vec2(-2.0, -2.0)] {
+            assert_eq!(crate::model_annotations::hit(&h.app, &proj, at).map(|(hit, _)| hit), Some(id), "a click at {at:?} on {r:?}");
+        }
+    }
     let near = sizes(&h, small);
     assert_eq!(near.len(), 2);
     // The text is at least 16 points high: the datum box (about twice the text) is well over it.

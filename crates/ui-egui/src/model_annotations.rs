@@ -51,7 +51,7 @@ const BASE_PIXELS_PER_MM: f32 = TEXT_MIN_PT / LAYOUT_TEXT_MM;
 pub(crate) fn pixels_per_mm(view: Rect, ui_scale: f32) -> f32 {
     let ui_scale = if ui_scale.is_finite() { ui_scale.clamp(0.25, 8.0) } else { 1.0 };
     let height = if view.height().is_finite() { view.height().max(0.0) } else { 0.0 };
-    (height * TEXT_VIEW_SHARE * ui_scale).max(TEXT_MIN_PT).min(TEXT_MIN_PT * 16.0) / LAYOUT_TEXT_MM
+    (height * TEXT_VIEW_SHARE * ui_scale).clamp(TEXT_MIN_PT, TEXT_MIN_PT * 16.0) / LAYOUT_TEXT_MM
 }
 
 /// [`pixels_per_mm`] for the view `proj` draws in, at the app's UI scale.
