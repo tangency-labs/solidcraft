@@ -9842,6 +9842,244 @@ fn large_near_equal_crossing_cylinders_intersect_and_cut() {
     );
 }
 
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn unit(a: [f64; 3]) -> [f64; 3] {
+    let l = det::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+    a.map(|x| x / l)
+}
+
+/// The sine and cosine of `degrees` (at most 90) by their power series, to a few units in the
+/// last place (the sum's rounding): ops computes no geometry, its tests take no trigonometry
+/// from the kernel. The planes of 0 and 90 degrees are given exactly ([`planes_14418`]).
+fn sin_cos_degrees(degrees: f64) -> (f64, f64) {
+    let x = PI * degrees / 180.0;
+    let (mut s, mut c) = (0.0, 0.0);
+    let mut term = 1.0; // (-1)^k x^n / n!, n = 2k then 2k + 1
+    for k in 0..15_u32 {
+        c += term;
+        term *= x / f64::from(2 * k + 1);
+        s += term;
+        term *= -x / f64::from(2 * k + 2);
+    }
+    (s, c)
+}
+
+/// The sketch plane XY turned `degrees` about the unit `axis` through the origin (Rodrigues'
+/// formula): its x and y directions.
+fn turned_xy(axis: [f64; 3], degrees: f64) -> ([f64; 3], [f64; 3]) {
+    let (s, c) = sin_cos_degrees(degrees);
+    let turn = |v: [f64; 3]| {
+        let (kv, k_dot_v) = (
+            cross(axis, v),
+            axis[0] * v[0] + axis[1] * v[1] + axis[2] * v[2],
+        );
+        [0, 1, 2].map(|i| v[i] * c + kv[i] * s + axis[i] * k_dot_v * (1.0 - c))
+    };
+    (turn([1.0, 0.0, 0.0]), turn([0.0, 1.0, 0.0]))
+}
+
+/// The x direction SolidCraft's Pipe gives its circle on the plane square to the path's start
+/// direction `n` (`PlaneGeom::from_normal`): z × n, or x where n is within 0.9 of z. This copies
+/// the app's choice so that the tests build what Pipe builds today. The angle itself does not
+/// matter to the kernel: what matters is that the two circles start at different angles, which
+/// [`a_sweep_whose_circle_starts_at_any_angle_intersects_and_unites_with_a_pipe_to_the_body`]
+/// tests directly.
+fn pipe_reference(n: [f64; 3]) -> [f64; 3] {
+    let cand = if n[2].abs() > 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        cross([0.0, 0.0, 1.0], n)
+    };
+    let along = cand[0] * n[0] + cand[1] * n[1] + cand[2] * n[2];
+    unit([0, 1, 2].map(|i| cand[i] - n[i] * along))
+}
+
+/// tangency-labs/solidcraft#14418: a tube of radius 3 swept from the origin along a path drawn
+/// on the plane of unit directions `e1` (x) and `e2` (y): `line` straight on along `e1` (none
+/// for 0), then a quarter turn of radius 20 towards `e2`, the profile circle's angle 0 along
+/// `reference` (square to `e1`). Pipe and Sweep make the same body with the circle started
+/// at different angles: Pipe along [`pipe_reference`], a Sweep of a circle drawn on a sketch
+/// along that sketch's x direction.
+fn tube_14418(e1: [f64; 3], e2: [f64; 3], line: f64, reference: [f64; 3]) -> Body {
+    use solidcore_ops::sweep::{sweep_placed, SweepFrame};
+    let profile = [Curve::Arc {
+        center: [0.0; 3],
+        axis: e1,
+        reference,
+        radius: 3.0,
+        start: 0.0,
+        end: TAU,
+    }];
+    let bend_start = e1.map(|x| line * x);
+    let mut path = Vec::new();
+    if line > 0.0 {
+        path.push(Curve::Line {
+            start: [0.0; 3],
+            end: bend_start,
+        });
+    }
+    path.push(Curve::Arc {
+        center: [0, 1, 2].map(|i| bend_start[i] + 20.0 * e2[i]),
+        axis: cross(e1, e2),
+        reference: e2.map(|x| -x),
+        radius: 20.0,
+        start: 0.0,
+        end: PI / 2.0,
+    });
+    sweep_placed(&profile, &path, SweepFrame::Follow, true)
+        .unwrap()
+        .0
+}
+
+/// The path planes of tangency-labs/solidcraft#14418: XY and the issue's XZ (x along x, y
+/// along z), both exact, then XY turned about x by 10, 35 and 60 degrees and turned 50 degrees
+/// about (1, 1, 1).
+fn planes_14418() -> Vec<(&'static str, [f64; 3], [f64; 3])> {
+    let x = [1.0, 0.0, 0.0];
+    let diagonal = unit([1.0, 1.0, 1.0]);
+    let mut planes = vec![("XY", x, [0.0, 1.0, 0.0])];
+    planes.extend(
+        [
+            ("10 about x", x, 10.0),
+            ("35 about x", x, 35.0),
+            ("60 about x", x, 60.0),
+        ]
+        .into_iter()
+        .map(|(what, axis, degrees)| {
+            let (e1, e2) = turned_xy(axis, degrees);
+            (what, e1, e2)
+        }),
+    );
+    planes.push(("XZ", x, [0.0, 0.0, 1.0]));
+    let (e1, e2) = turned_xy(diagonal, 50.0);
+    planes.push(("50 about (1, 1, 1)", e1, e2));
+    planes
+}
+
+/// `a` op `b` and `b` op `a` for every op (`make(false)` is `a`, `make(true)` is `b`; which
+/// torus covers the other depends on the order): the intersection and the union are the body
+/// itself (one valid solid of `counts` faces, edges and vertices, of volume `want` to 1e-6
+/// relative), and the difference is empty, as two copies of one body give.
+fn same_body_booleans(what: &str, make: impl Fn(bool) -> Body, counts: [usize; 3], want: f64) {
+    for (first, order) in [(false, "a op b"), (true, "b op a")] {
+        for op in [BooleanOp::Intersect, BooleanOp::Union] {
+            let r = boolean(make(first), make(!first), op);
+            assert!(
+                r.is_ok(),
+                "{what} {order} {op:?}: {:?} ({:?})",
+                r.as_ref().err(),
+                session::take_failure_detail()
+            );
+            let r = r.unwrap();
+            assert!(r.is_some(), "{what} {order} {op:?}: empty");
+            let r = r.unwrap();
+            let report = r.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what} {order} {op:?}: {}", report.text);
+            assert_eq!(r.solid_count().unwrap(), 1, "{what} {order} {op:?}");
+            assert_eq!(r.counts().unwrap(), counts, "{what} {order} {op:?}");
+            let v = r.volume(1e-11).unwrap();
+            assert!(
+                (v - want).abs() <= 1e-6 * want,
+                "{what} {order} {op:?}: volume {v}, closed form {want}"
+            );
+        }
+        let d = boolean(make(first), make(!first), BooleanOp::Subtract);
+        assert!(d.is_ok(), "{what} {order} Subtract: {:?}", d.as_ref().err());
+        assert!(d.unwrap().is_none(), "{what} {order} Subtract: not empty");
+    }
+}
+
+/// tangency-labs/solidcraft#14418: a pipe of diameter 6 and a sweep of a circle of radius 3
+/// along one quarter turn of radius 20 are one body, pi 3^2 (20 pi / 2) = 90 pi^2 =
+/// 888.2644 mm^3 of three faces (two caps, a torus), three edges and two vertices, but Pipe
+/// starts its circle along z x (the path's start direction) and the sweep along its sketch's x
+/// direction, here the path plane's y direction. Their tori are one surface whose tubes start
+/// at different angles. Off XY the angles differ, and the intersection and the union came out
+/// invalid (the torus face's edges a whole turn outside its domain, the check's "`UVEdge` Gap
+/// offset=360"): the boolean splits each torus face at the other's seam and merges the
+/// pieces back onto one torus, and the piece of the other torus, dropped onto it, was clipped
+/// to the tube angles 0 to 360 where this torus's tube runs from -180 or -90, so the merged
+/// face took half a turn or three quarters of one. Both are the body itself on every plane;
+/// their difference is empty, as on XY.
+#[test]
+fn a_pipe_and_a_sweep_of_one_arc_off_the_xy_plane_intersect_and_unite_to_the_body_itself() {
+    all_fixes();
+    let want = 90.0 * PI * PI;
+    for (what, e1, e2) in planes_14418() {
+        let reference = |sweep: bool| if sweep { e2 } else { pipe_reference(e1) };
+        same_body_booleans(
+            &format!("pipe and sweep on {what}"),
+            |sweep| tube_14418(e1, e2, 0.0, reference(sweep)),
+            [3, 3, 2],
+            want,
+        );
+    }
+    // On XY too, where the sweep's circle starts elsewhere (its sketch's x along z): the cause
+    // is where each circle starts, not the plane.
+    let (e1, e2) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    same_body_booleans(
+        "XY, the sweep's circle started along z",
+        |turned| tube_14418(e1, e2, 0.0, if turned { [0.0, 0.0, 1.0] } else { e2 }),
+        [3, 3, 2],
+        want,
+    );
+}
+
+/// tangency-labs/solidcraft#14418, its cause on its own: on one tilted plane (35 degrees about
+/// x), a pipe's circle starts along [`pipe_reference`], and a sweep's circle of the same tube
+/// starts 0, 37, 90, 180 or 270 degrees on from it about the path's start direction. Every
+/// pair is one body (90 pi^2 mm^3, three faces, three edges, two vertices): the intersection
+/// and the union are that body, and the difference is empty, in both orders.
+#[test]
+fn a_sweep_whose_circle_starts_at_any_angle_intersects_and_unites_with_a_pipe_to_the_body() {
+    all_fixes();
+    let want = 90.0 * PI * PI;
+    let (e1, e2) = turned_xy([1.0, 0.0, 0.0], 35.0);
+    let p = pipe_reference(e1);
+    let q = cross(e1, p);
+    let (s37, c37) = sin_cos_degrees(37.0);
+    for (degrees, start) in [
+        (0, p),
+        (37, [0, 1, 2].map(|i| c37 * p[i] + s37 * q[i])),
+        (90, q),
+        (180, p.map(|x| -x)),
+        (270, q.map(|x| -x)),
+    ] {
+        same_body_booleans(
+            &format!("a sweep's circle {degrees} degrees on from the pipe's, 35 about x"),
+            |sweep| tube_14418(e1, e2, 0.0, if sweep { start } else { p }),
+            [3, 3, 2],
+            want,
+        );
+    }
+}
+
+/// tangency-labs/solidcraft#14418's controls: two pipes, or two sweeps, of one arc start their
+/// circles at one angle and were the body itself on every plane before the fix; they still
+/// are (same closed form as above).
+#[test]
+fn two_pipes_or_two_sweeps_of_one_arc_intersect_and_unite_to_the_body_itself() {
+    all_fixes();
+    let want = 90.0 * PI * PI;
+    for (what, e1, e2) in planes_14418() {
+        for (kind, reference) in [("pipes", pipe_reference(e1)), ("sweeps", e2)] {
+            same_body_booleans(
+                &format!("two {kind} on {what}"),
+                |_| tube_14418(e1, e2, 0.0, reference),
+                [3, 3, 2],
+                want,
+            );
+        }
+    }
+}
+
 /// tangency-labs/solidcraft#27976: a Ø18 cylinder cut ending at `x = -8.0` slices
 /// 0.002 mm past the `+X` crest (`x = -7.998`) of an inner R7 cylindrical arc. For the
 /// default `solid.cylinder` seam (`ref = [0, -1, 0], start = 0.6131`), the lower rim leaf
@@ -9973,6 +10211,29 @@ fn cylinder_cut_ending_slightly_inside_inner_arc_closes_loop() {
         } else {
             ref_vol_29 = Some(vols[1]);
         }
+    }
+}
+
+/// tangency-labs/solidcraft#14418 along a path of a line and an arc: 10 straight on, then the
+/// quarter turn of radius 20. A pipe and a sweep of it are one body, pi 3^2 (10 + 10 pi) =
+/// 90 pi + 90 pi^2 mm^3, of four faces (two caps, the cylinder and the torus), five edges (the
+/// three circles, the cylinder's and the torus's seams) and three vertices (one on each
+/// circle). Each operand's cylinder and torus start their circles where its profile does.
+#[test]
+fn a_pipe_and_a_sweep_of_a_line_and_an_arc_off_the_xy_plane_intersect_and_unite_to_the_body() {
+    all_fixes();
+    let want = 90.0 * PI + 90.0 * PI * PI;
+    for (what, e1, e2) in planes_14418()
+        .into_iter()
+        .filter(|(what, _, _)| matches!(*what, "XY" | "35 about x" | "XZ"))
+    {
+        let reference = |sweep: bool| if sweep { e2 } else { pipe_reference(e1) };
+        same_body_booleans(
+            &format!("pipe and sweep along a line and an arc on {what}"),
+            |sweep| tube_14418(e1, e2, 10.0, reference(sweep)),
+            [4, 5, 3],
+            want,
+        );
     }
 }
 

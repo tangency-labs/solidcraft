@@ -399,6 +399,12 @@ fn construct<'a>(st: &'a ModelState, name: &str) -> Result<&'a ConstructGeom> {
     st.construct.iter().find(|c| c.name == name).map(|c| &c.geom).ok_or_else(|| DocError::Unknown(format!("construction `{name}`")))
 }
 
+/// The component of the feature that made the construction [`construct`] finds by `name`, whose
+/// frame its geometry is in. A name it does not find reads as the reading feature's component.
+fn construct_owner(ctx: &Ctx, name: &str) -> u64 {
+    ctx.st.construct.iter().find(|c| c.name == name).and_then(|c| ctx.doc.feature(c.feature)).map_or(ctx.component, |f| f.component)
+}
+
 /// The body and face a face reference picks, as the model is now.
 pub(crate) fn face_pick<'a>(st: &'a ModelState, g: &GeoRef) -> Result<(&'a ModelBody, usize)> {
     match g {
@@ -1231,7 +1237,7 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
     });
     if let Some(id) = later {
         let name = ctx.doc.feature(id).map_or_else(|| id.to_string(), |f| f.name.clone());
-        return Err(bad(format!("the plane `{name}` must come before the extrude in the timeline")));
+        return Err(bad(format!("`{name}` must come before the feature that uses it in the timeline")));
     }
     match &r.0 {
         // A construction plane of another component, where that component puts it (#11734).
@@ -1239,7 +1245,21 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
             let plane = crate::eval::construction_planes_in_frame(ctx.doc, ctx.st, ctx.component, plane)?;
             Ok(ObjectAt::Plane(ctx.doc.resolve_plane_in(ctx.vals, &plane, ctx.depth + 1, ctx.component, Some(ctx.st))?))
         }
-        g @ (GeoRef::ConstructPoint { .. } | GeoRef::Origin) => Ok(ObjectAt::Point(point(ctx, g)?)),
+        // A construction point of another component, where that component puts it, as for a plane.
+        g @ GeoRef::ConstructPoint { name } => {
+            let p = point(ctx, g)?;
+            let owner = construct_owner(ctx, name);
+            if owner == ctx.component || ctx.doc.occurrences.is_empty() {
+                return Ok(ObjectAt::Point(p));
+            }
+            use solidcraft_kernel::affine;
+            let inverse =
+                affine::inverse(&ctx.doc.component_transform(ctx.component)).map_err(|_| bad("the feature's component frame is invalid"))?;
+            let relative =
+                affine::then(&ctx.doc.component_transform(owner), &inverse).map_err(|_| bad("the feature's component frame is invalid"))?;
+            Ok(ObjectAt::Point(affine::apply_point(&relative, p.into()).into()))
+        }
+        GeoRef::Origin => Ok(ObjectAt::Point(point(ctx, &GeoRef::Origin)?)),
         _ => Err(bad("not supported yet: To / From Object on this reference; give a plane or a construction point")),
     }
 }

@@ -1620,7 +1620,7 @@ impl<'de> Visitor<'de> for CurveItemSeed<'_, 'de> {
                         }
                     }
                 }
-                "spline_handle_of" | "spline_control_polygon_of" => {
+                "spline_handle_of" | "spline_control_polygon_of" | "cut_from" => {
                     let raw = map.next_value::<&'de RawValue>()?;
                     if let Err(err) = check_numbers_str(raw.get(), "design", 6) {
                         return Err(fail(self.error, err));

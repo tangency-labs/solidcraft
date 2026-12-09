@@ -3843,7 +3843,11 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         let kept = joints::keep_in_place_params(&s.doc, &st, &candidate, &q_cur, forbids_lateral).map_err(|e| bad(cmd, e))?;
         check_alignment_offsets(&candidate.a, &candidate.b, kept.offset_xy, cmd)?;
         if candidate.constraint.is_some() && kept.offset_xy != [0.0, 0.0] {
-            return Err(bad(cmd, "lateral offsets require a plain joint; assembly constraints keep their reference geometry"));
+            let lat_err = f64::hypot(kept.offset_xy[0], kept.offset_xy[1]);
+            return Err(bad(
+                cmd,
+                format!("lateral offsets require a plain joint; assembly constraints keep their reference geometry (lateral offset {lat_err:.4} mm)"),
+            ));
         }
         candidate.flip = kept.flip;
         candidate.offset_xy = kept.offset_xy;
