@@ -2695,4 +2695,169 @@ mod tests {
         assert_eq!(got_edges.expect("edges")["result"], expected_edges);
         assert_eq!(got_faces.expect("faces")["result"], expected_faces);
     }
+
+    /// The desktop app (`apply_off_thread` set) with a box the user made, its checks ended. Each
+    /// test then holds a check of it running beside the window (`timeline::tick_feature_checks`)
+    /// with `running_feature_checks_for_tests`, which ends when the test says so.
+    fn desktop_window_with_a_box() -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        // An agent's design change runs here, as it did before it computed on a copy.
+        h.app.preferences.agent_off_thread = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.session.settle_feature_checks(true);
+        h.frames(1);
+        h
+    }
+
+    /// Frames until `reply` comes (the frame that settles the ended check answers).
+    fn frames_until(h: &mut crate::scenario::Harness, reply: &std::sync::mpsc::Receiver<Value>) -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            h.frames(1);
+            if let Ok(v) = reply.try_recv() {
+                return v;
+            }
+            assert!(std::time::Instant::now() < deadline, "no answer once the check ended");
+            std::thread::yield_now();
+        }
+    }
+
+    /// #29136: an agent's read that comes while the user's last edit is still being checked
+    /// waits for the check held, not on the window thread: the frames that take it return with
+    /// the check still running and nothing answered. Once the check ends, the frame that settles
+    /// it answers the read as `control::handle` answers it with every feature checked.
+    #[test]
+    fn an_agent_read_waits_held_for_running_feature_checks() {
+        let mut h = desktop_window_with_a_box();
+        let end = h.app.session.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let (read, reply) = ControlRequest::new("document.selection", json!({}));
+        tx.send(read).unwrap();
+        h.frames(2);
+        assert!(h.app.session.model.checking_features(), "no frame waited for the check");
+        assert_eq!(h.app.control_held.len(), 1, "the read waits held");
+        assert!(reply.try_recv().is_err(), "not answered before the check ends");
+        end();
+        let got = frames_until(&mut h, &reply);
+        assert!(!h.app.session.model.checking_features());
+        assert!(h.app.control_held.is_empty());
+        // What the read got is what it gets on the window thread, every feature checked.
+        let (read, _reply) = ControlRequest::new("document.selection", json!({}));
+        let crate::control::Outcome::Done(direct) = crate::control::handle(&mut h.app, &h.ctx, &read) else {
+            panic!("a selection is answered at once")
+        };
+        assert_eq!(got, direct);
+        assert_eq!(got["ok"], true, "{got}");
+    }
+
+    /// #29136: requests that come while a check runs run in the order they came once it ends:
+    /// a read sent after a design change reads the design changed, as when the window waited
+    /// for the check, though a read can otherwise answer while a design change waits.
+    #[test]
+    fn requests_held_for_running_feature_checks_keep_their_order() {
+        let mut h = desktop_window_with_a_box();
+        let end = h.app.session.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let (change, change_reply) = ControlRequest::new(
+            "engine.execute",
+            json!({"command": "solid.box", "params": {"corner": [20, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new_body"}}),
+        );
+        let (read, read_reply) = ControlRequest::new("document.revision", json!({}));
+        tx.send(change).unwrap();
+        tx.send(read).unwrap();
+        h.frames(2);
+        assert!(h.app.session.model.checking_features(), "no frame waited for the check");
+        assert!(change_reply.try_recv().is_err() && read_reply.try_recv().is_err(), "nothing answered before the check ends");
+        assert_eq!(h.app.session.model.state().bodies.len(), 1, "the design is as the user left it");
+        end();
+        let read_got = frames_until(&mut h, &read_reply);
+        let change_got = change_reply.try_recv().expect("the design change was answered first");
+        assert_eq!(change_got["ok"], true, "{change_got}");
+        assert_eq!(h.app.session.model.state().bodies.len(), 2);
+        let (read, _reply) = ControlRequest::new("document.revision", json!({}));
+        let crate::control::Outcome::Done(direct) = crate::control::handle(&mut h.app, &h.ctx, &read) else {
+            panic!("a revision is answered at once")
+        };
+        assert_eq!(read_got, direct, "the read came after the change and read it");
+    }
+
+    /// #29136 measure (`--include-ignored`): how long the window is held by an agent's read
+    /// (`document.selection`, sent after every MCP tool reply) that comes while SMLib checks the
+    /// user's last edit, a pattern of `n` x `n` holes through a plate. Before: `control::handle`
+    /// waits for the check on the window thread, as the frame that took the request did. Now:
+    /// the longest frame while the request waits held, and the time until it is answered.
+    #[test]
+    #[ignore = "measure: run with --include-ignored"]
+    fn measure_window_held_by_an_agent_read_during_feature_checks() {
+        fn plate_with_its_last_check_running(n: u32) -> crate::scenario::Harness {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.apply_off_thread = Some(crate::dialogs::APPLY_AT_ONCE);
+            let size = 10.0 * f64::from(n) + 10.0;
+            h.app.run("solid.box", json!({"body_name": "Plate", "length": size, "width": size, "height": 5})).unwrap();
+            h.app.run("solid.cylinder", json!({"radius": 2, "height": 20, "base": [10, 10, -5], "operation": "cut", "name": "Hole"})).unwrap();
+            h.app.session.settle_feature_checks(true);
+            h.frames(1);
+            // The user's edit, from the window: its check goes on beside it.
+            h.app
+                .run(
+                    "solid.pattern.rectangular",
+                    json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": n, "spacing1": 10, "dir2": [0, 1, 0], "count2": n, "spacing2": 10}),
+                )
+                .unwrap();
+            h
+        }
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        for round in 1..=2 {
+            for n in [12_u32, 20] {
+                // Before: the frame that takes the read runs `control::handle`, which waits.
+                let mut h = plate_with_its_last_check_running(n);
+                let running = h.app.session.model.checking_features();
+                let (read, _reply) = ControlRequest::new("document.selection", json!({}));
+                let started = std::time::Instant::now();
+                let _ = crate::control::handle(&mut h.app, &h.ctx, &read);
+                let before = started.elapsed();
+                drop(h);
+
+                // Now: the read is sent on the control channel and waits held.
+                let mut h = plate_with_its_last_check_running(n);
+                let started = std::time::Instant::now();
+                h.frames(1);
+                let idle_frame = started.elapsed();
+                let running_now = h.app.session.model.checking_features();
+                let (tx, rx) = std::sync::mpsc::channel();
+                h.app.control_rx = Some(rx);
+                let (read, reply) = ControlRequest::new("document.selection", json!({}));
+                let sent = std::time::Instant::now();
+                tx.send(read).unwrap();
+                let mut longest = std::time::Duration::ZERO;
+                let mut frames = 0_u32;
+                let answer = loop {
+                    let frame = std::time::Instant::now();
+                    h.frames(1);
+                    longest = longest.max(frame.elapsed());
+                    frames += 1;
+                    if let Ok(v) = reply.try_recv() {
+                        break v;
+                    }
+                    std::thread::yield_now();
+                };
+                let answered = sent.elapsed();
+                assert_eq!(answer["ok"], true, "{answer}");
+                println!(
+                    "I42_MEASURE round={round} holes={} checks_running_before={running} checks_running_now={running_now} \
+                     before_window_held_ms={:.1} now_longest_frame_ms={:.1} now_idle_frame_ms={:.1} now_answered_ms={:.1} now_frames={frames}",
+                    n * n,
+                    ms(before),
+                    ms(longest),
+                    ms(idle_frame),
+                    ms(answered),
+                );
+            }
+        }
+    }
 }

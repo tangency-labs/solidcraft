@@ -944,7 +944,9 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> 
         return crate::agent_chat::with_tool_request(app, req.chat_turn.as_ref(), |app| handle_request(app, ctx, req));
     }
     // An agent's request reads and answers with every feature checked, as a script's does: the
-    // checks the window left running end first, and its own evaluations wait for theirs.
+    // checks the window left running end first, and its own evaluations wait for theirs. A
+    // request from the control channel waits for them held, not here (`SolveApp::control_checks_wait`,
+    // #29136): it gets here once a frame has settled them.
     let background = app.session.background_checks();
     app.session.set_background_checks(false);
     app.session.settle_feature_checks(true);
@@ -963,7 +965,7 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> 
 
 /// Whether agents' requests leave feature checks running as the window's commands do
 /// (`SOLIDCRAFT_AGENT_BACKGROUND_CHECKS=1`): off by default, so a reply has every feature checked.
-fn agent_background_checks() -> bool {
+pub(crate) fn agent_background_checks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| env_switch_on(std::env::var("SOLIDCRAFT_AGENT_BACKGROUND_CHECKS").ok().as_deref()))
 }

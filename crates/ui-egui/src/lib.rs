@@ -1322,6 +1322,11 @@ pub struct SolveApp {
     /// Control requests that change the design, held while a file loads or an agent's design
     /// change computes.
     control_held: std::collections::VecDeque<ControlRequest>,
+    /// A request on the active design waits held for the SMLib checks the window's last refresh
+    /// left running ([`SolveApp::control_checks_wait`], #29136): nothing newer is taken off the
+    /// control channel until the held requests have had their turn, so they run in the order
+    /// they came, as when the window waited for the checks.
+    control_checks_waiting: bool,
     /// An agent's design change computing off the window thread ([`control_job`]).
     control_job: Option<control_job::ControlJob>,
     control_joint_drive: control_joint_drive::State,
@@ -1674,6 +1679,7 @@ impl SolveApp {
             agent_chat: Default::default(),
             ai_connect: Default::default(),
             control_held: Default::default(),
+            control_checks_waiting: false,
             control_job: None,
             control_joint_drive: Default::default(),
             assistant_waits: Vec::new(),
@@ -6321,6 +6327,23 @@ impl SolveApp {
             || self.agent.busy()
     }
 
+    /// A request on the active design would wait for the SMLib checks the window's last refresh
+    /// left running, on the window thread (`control::handle` reads and answers with every
+    /// feature checked): in the desktop app (which works off the window thread,
+    /// [`SolveApp::apply_off_thread`]), unless agents leave the checks running
+    /// (`SOLIDCRAFT_AGENT_BACKGROUND_CHECKS=1`), it waits held instead (`control_held`), and runs
+    /// on the frame that settles them (`timeline::tick_feature_checks`), with the same answer
+    /// (#29136). Headless use and tests wait in `control::handle`, as before.
+    fn control_checks_wait(&self) -> bool {
+        self.apply_off_thread.is_some() && !control::agent_background_checks() && self.session.model.checking_features()
+    }
+
+    /// Whether `req`, chosen to run next from the held requests, waits for the checks
+    /// ([`SolveApp::control_checks_wait`]): one for a background tab is answered from its tab.
+    fn held_waits_for_checks(&self, req: &ControlRequest) -> bool {
+        self.control_checks_wait() && matches!(documents::resolve_request_tab(self, req), Ok(documents::RequestTab::Active))
+    }
+
     fn control_shot_waits(&self) -> bool {
         open_meshing::active(self)
             && (self.control_held.front().is_some_and(|r| r.method == "ui.screenshot")
@@ -6492,6 +6515,9 @@ impl SolveApp {
         control_joint_drive::poll(self, ctx);
         agent_chat::bridge::poll_waits(self, ctx);
         let has_background_chat = self.docs.background_mut().any(|slot| !slot.jobs.chat_jobs.held.is_empty());
+        if self.control_held.is_empty() && self.chat_jobs.held.is_empty() {
+            self.control_checks_waiting = false;
+        }
         // Held requests (and the agent chat's, which it hands over here) run even when the app
         // has no control channel of its own.
         if self.control_rx.is_none() && self.control_held.is_empty() && self.chat_jobs.held.is_empty() && !has_background_chat {
@@ -6499,6 +6525,11 @@ impl SolveApp {
         }
         let rx = self.control_rx.take();
         for _ in 0..PER_FRAME {
+            // Requests held for the checks run first, in the order they came: until then, newer
+            // ones stay on the channel, as they did while the window waited for the checks.
+            if self.control_checks_waiting {
+                break;
+            }
             let Some(mut req) = rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { break };
             if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
                 continue;
@@ -6532,6 +6563,13 @@ impl SolveApp {
                     let _ = req.reply.send(json!({"ok": false, "error": "a file operation is in progress"}));
                 }
                 continue;
+            }
+            // It would wait for the checks on this thread (`control::handle`): it waits held,
+            // first in line, and runs on the frame that settles them (#29136).
+            if self.control_checks_wait() && self.control_held.len() < MAX_HELD {
+                self.control_held.push_front(req);
+                self.control_checks_waiting = true;
+                break;
             }
             documents::strip_document_param(&req.method, &mut req.params);
             self.dispatch_control_request(ctx, req, control_job::JobTarget::App);
@@ -6572,6 +6610,17 @@ impl SolveApp {
                 (None, Some(_)) => Some(control_job::JobTarget::Chat),
                 (None, None) => None,
             };
+            // The next in line would wait for the checks on this thread: it and the rest wait,
+            // held, for the frame that settles them (#29136).
+            let next_waits_for_checks = match next {
+                Some(control_job::JobTarget::App) => self.control_held.front().is_some_and(|req| self.held_waits_for_checks(req)),
+                Some(control_job::JobTarget::Chat) => self.chat_jobs.held.front().is_some_and(|req| self.held_waits_for_checks(req)),
+                None => false,
+            };
+            if next_waits_for_checks {
+                self.control_checks_waiting = true;
+                break;
+            }
             match next {
                 Some(control_job::JobTarget::App) => {
                     if let Some(req) = self.control_held.pop_front() {
@@ -6585,6 +6634,10 @@ impl SolveApp {
                 }
                 None => break,
             }
+        }
+        // The held requests have had their turn: the channel is read again from the next frame.
+        if !self.control_checks_wait() {
+            self.control_checks_waiting = false;
         }
         self.drain_background_chat_jobs(ctx);
     }
