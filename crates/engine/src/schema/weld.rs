@@ -299,6 +299,35 @@ mod tests {
         assert!(note["values"]["length"].as_f64().is_some_and(|l| (l - 30.0).abs() < 1e-3), "{reply}");
         assert!(s.model.weld_notices(id).is_some_and(|n| n.iter().any(|n| n.told().is_some())), "the panel's read");
     }
+    /// #24180 W19 item 2: a hole through the base under the fillet's leg (x from 5 to 9, y from 5
+    /// to 13), not crossing the joint: the weld is built over it and its note names the part.
+    #[test]
+    fn weld_status_names_the_part_with_a_hole_under_the_toe() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        s.execute("solid.box", &json!({"length":42,"width":40,"height":8,"corner":[-30,-20,0],"operation":"new","body_name":"Base"})).unwrap();
+        s.execute("solid.box", &json!({"length":4,"width":8,"height":10,"corner":[5,5,-1],"operation":"cut"})).unwrap();
+        s.execute("solid.box", &json!({"length":8,"width":40,"height":32,"corner":[-4,-20,8],"operation":"new","body_name":"Web"})).unwrap();
+        let state = s.model.state();
+        let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+        let side =
+            web.face_hits_by_ray([20.0, -15.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
+        let top = base.face_hits_by_ray([8.0, -15.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
+        let weld = json!({"weld_type":"fillet","size":{"z":4},"face":"flat","picks":{"line":[
+            {"face":side.point,"body":"Web","index":side.face},
+            {"face":top.point,"body":"Base","index":top.face}
+        ]}});
+        let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+        let schema = serde_json::to_value(output_schema_for::<WeldStatuses>()).unwrap();
+        let reply = s.execute("weld.status", &json!({"id":id})).unwrap();
+        assert!(conforms(&schema, &schema, &reply), "{reply}");
+        let entry = &reply["welds"][0];
+        assert_eq!(entry["status"], "built", "{reply}");
+        let notes = entry["notes"].as_array().unwrap_or_else(|| panic!("{reply}"));
+        let [note] = notes.as_slice() else { panic!("{reply}") };
+        assert_eq!(note["code"], "hole_under_toe", "{reply}");
+        assert_eq!(note["words"]["part"], "Base", "{reply}");
+        assert_eq!(note["values"]["joint"].as_f64(), Some(1.0), "{reply}");
+    }
     /// T309: a weld's 3D symbol place is set, partly changed and put back by command, as one undo
     /// step each; hostile places and unknown welds are refused.
     #[test]
@@ -738,15 +767,20 @@ pub struct WeldStatusEntry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub faces: Vec<usize>,
     /// built: what the user is told of it (stops_at_gap: the bead stops at a gap in joint `joint`,
-    /// a hole, cope or notch, and is built in `stretches` stretches, `length` mm in all).
+    /// a hole, cope or notch, and is built in `stretches` stretches, `length` mm in all;
+    /// hole_under_toe: a hole lies under a toe of joint `joint`'s bead in the part `part`, and the
+    /// bead is built over it).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<WeldStatusNote>,
 }
-/// A note on a built weld: its code and the numbers its words take, by name.
+/// A note on a built weld: its code, the numbers its words take, and its words, by name.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct WeldStatusNote {
     pub code: String,
     pub values: std::collections::BTreeMap<String, f64>,
+    /// Words the note names (hole_under_toe: `part`, the part the hole is in).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub words: std::collections::BTreeMap<String, String>,
 }
 /// Built: where its picks' names are now. no_longer_fits: its picks are found but a size no longer
 /// fits. lost: a part, face or edge it was picked on is gone. ambiguous: a face it was picked on is
