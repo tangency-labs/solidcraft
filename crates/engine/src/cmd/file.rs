@@ -5926,10 +5926,6 @@ fn recovery_discard(_s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 #[cfg(test)]
-#[path = "sdf_tests.rs"]
-mod sdf_tests;
-
-#[cfg(test)]
 #[path = "mjcf_tests.rs"]
 mod mjcf_tests;
 

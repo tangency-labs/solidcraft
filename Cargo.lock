@@ -6620,7 +6620,6 @@ version = "0.59.0"
 dependencies = [
  "cad-values",
  "serde",
- "solidcore-record",
  "solidcraft-feature-holes",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
