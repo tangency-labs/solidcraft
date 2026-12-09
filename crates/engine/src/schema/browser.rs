@@ -110,6 +110,10 @@ pub struct RepairDone {
     /// healed without growing tolerances, in a line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seam_healed: Option<String>,
+    /// Remaining seam defects (`SmFace::Test #29`, `#31`, `#36`, `SmVertexuse::Test #5`,
+    /// `SmSurface::Test #6`) healed by extending, rotating or splitting faces, in a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seam_defects_healed: Option<String>,
     /// That heal failed inside the kernel, and why: the repair went on from the part as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heal_failed: Option<String>,

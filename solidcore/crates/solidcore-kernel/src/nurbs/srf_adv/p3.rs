@@ -455,6 +455,31 @@ pub fn extend_by_param_dist(
         dir == Direction::U,
         end == CurveEnd::Start,
         cont,
+        false,
+        0,
+    )
+}
+
+/// The [`ExtendContinuity::G1R`] extension of [`extend_by_param_dist`] that keeps the source's
+/// control net and knots bit for bit: the old boundary knot is never removed, so the surface
+/// over its original domain is exactly the source (for heals that keep trims as they are).
+///
+/// # Errors
+///
+/// As [`extend_by_param_dist`].
+pub fn extend_ruled_keeping_source(
+    sur: &Surface,
+    par: f64,
+    dir: Direction,
+    end: CurveEnd,
+) -> Result<Surface> {
+    extend_rec(
+        sur,
+        par,
+        dir == Direction::U,
+        end == CurveEnd::Start,
+        ExtendContinuity::G1R,
+        true,
         0,
     )
 }
@@ -466,6 +491,7 @@ fn extend_rec(
     udir: bool,
     start: bool,
     cont: ExtendContinuity,
+    keep_source: bool,
     depth: usize,
 ) -> Result<Surface> {
     const OP: &str = OP_EXTEND;
@@ -509,8 +535,8 @@ fn extend_rec(
             } else {
                 par - 0.4671 * (ur - u0)
             };
-            let first = extend_rec(sur, d2, udir, start, cont, depth + 1)?;
-            return extend_rec(&first, par, udir, start, cont, depth + 1);
+            let first = extend_rec(sur, d2, udir, start, cont, keep_source, depth + 1)?;
+            return extend_rec(&first, par, udir, start, cont, keep_source, depth + 1);
         }
     }
 
@@ -706,6 +732,9 @@ fn extend_rec(
             }
         }
         let qs = reorient(Surface::new(qw, idx.p, idx.q, uq, vq)?, udir);
+        if keep_source {
+            return Ok(qs);
+        }
         // Try to remove one knot from the old end.
         return Ok(remove_knot_conditional(&qs, uu, 1, MODEL_TOL, real_dir)?.surface);
     }

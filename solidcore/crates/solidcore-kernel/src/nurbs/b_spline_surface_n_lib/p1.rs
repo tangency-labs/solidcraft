@@ -130,9 +130,13 @@ use crate::nurbs::math::{
 };
 use crate::nurbs::srf_adv::p1::eval_pt_derivs_unbounded;
 use crate::nurbs::srf_adv::p3::{
-    create_swung_srf, create_trans_sweep_srf, extend_by_param_dist, ExtendContinuity,
+    create_swung_srf, create_trans_sweep_srf, extend_by_param_dist, extend_ruled_keeping_source,
+    ExtendContinuity,
 };
 use crate::nurbs::srf_adv::p4::create_coons_srf as bilinear_coons_srf;
+
+/// A ruled extension of a NURBS surface to a parameter past one end of a direction.
+type RuledExtend = fn(&Surface, f64, Direction, CurveEnd) -> Result<Surface>;
 use crate::nurbs::srf_adv::p6::{
     create_sweep_scale_traced, fill_n_sided_hole, SweepScaleOptions, SweepTrace,
 };
@@ -1749,14 +1753,12 @@ impl BSplineSurface {
         new_u_or_v_param: f64,
         cross_section_surf_param: SurfParamType,
     ) -> Result<()> {
-        self.expand_boundary_impl(
-            new_u_or_v_param,
-            cross_section_surf_param,
-            ExtendContinuity::Cmax,
-            true,
-        )
+        self.expand_boundary_impl(new_u_or_v_param, cross_section_surf_param, None)
     }
 
+    /// Extends the surface by one ruled span past its boundary to `new_u_or_v_param`, keeping
+    /// the source's control net and knots bit for bit (no knot is removed), so every point and
+    /// parameter of the original domain stays exactly as it was.
     pub(crate) fn expand_boundary_span_ruled(
         &mut self,
         new_u_or_v_param: f64,
@@ -1765,8 +1767,7 @@ impl BSplineSurface {
         self.expand_boundary_impl(
             new_u_or_v_param,
             cross_section_surf_param,
-            ExtendContinuity::G1R,
-            false,
+            Some(extend_ruled_keeping_source),
         )
     }
 
@@ -1774,10 +1775,10 @@ impl BSplineSurface {
         &mut self,
         new_u_or_v_param: f64,
         cross_section_surf_param: SurfParamType,
-        cont: ExtendContinuity,
-        require_same_size: bool,
+        ruled: Option<RuledExtend>,
     ) -> Result<()> {
         const OP: &str = OP_EXPAND;
+        let require_same_size = ruled.is_none();
         let uv_domain = self.natural_uv_domain();
 
         let sur_p = surface_nurb(self, OP)?;
@@ -1797,8 +1798,13 @@ impl BSplineSurface {
         };
 
         // pass the call along
-        let sur_q = extend_by_param_dist(sur_p, new_u_or_v_param, dflg, end, cont)
-            .map_err(SolidError::nurbs_routine(OP))?;
+        let sur_q = match ruled {
+            Some(extend) => extend(sur_p, new_u_or_v_param, dflg, end),
+            None => {
+                extend_by_param_dist(sur_p, new_u_or_v_param, dflg, end, ExtendContinuity::Cmax)
+            }
+        }
+        .map_err(SolidError::nurbs_routine(OP))?;
 
         // verify that surP is the same size as surQ when requested
         let same_size = !require_same_size

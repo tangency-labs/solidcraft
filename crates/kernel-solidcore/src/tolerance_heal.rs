@@ -759,6 +759,8 @@ pub(crate) fn heal_periodic_seams(body: &Body, own: Option<&CheckFailure>) -> Re
 pub struct SeamDefectHeal {
     /// Multi-turn wound faces whose unused domain end was extended off coincidence.
     pub extended_wound_faces: usize,
+    /// Open near-closed B-spline faces extended by ruled spans past a missing-seam vertex.
+    pub extended_open_faces: usize,
     /// Periodic faces whose seam was rotated into an uncovered boundary gap.
     pub rotated_faces: usize,
     /// Full-period or blocked faces split cleanly along a seam.
@@ -769,6 +771,31 @@ pub struct SeamDefectHeal {
     pub face_source: Vec<usize>,
     /// SMLib's check of the healed body (`None` when it passes).
     pub check: Option<CheckFailure>,
+}
+
+impl SeamDefectHeal {
+    /// The seam-defect heal in a line, for a repair report.
+    pub fn summary(&self) -> String {
+        let mut done = Vec::new();
+        if self.extended_wound_faces > 0 {
+            done.push(format!("{} wound faces extended", self.extended_wound_faces));
+        }
+        if self.extended_open_faces > 0 {
+            done.push(format!("{} open faces extended", self.extended_open_faces));
+        }
+        if self.rotated_faces > 0 {
+            done.push(format!("{} seams rotated", self.rotated_faces));
+        }
+        if self.split_faces > 0 {
+            done.push(format!("{} faces split at seam", self.split_faces));
+        }
+        format!(
+            "{} (check fails {} tests now, was {})",
+            if done.is_empty() { "repaired".into() } else { done.join(", ") },
+            self.failed[1],
+            self.failed[0],
+        )
+    }
 }
 
 /// Result of attempting periodic/multi-turn seam repair on a `Body`.
@@ -852,6 +879,7 @@ pub(crate) fn repair_seam_defects(body: &Body, own: Option<&CheckFailure>) -> Re
     let before_failures = if before.failures > 0 { before.failures } else { own.map_or(0, |o| o.failures) };
     let seam_heal = SeamDefectHeal {
         extended_wound_faces: report.extended_wound_faces,
+        extended_open_faces: report.extended_open_faces,
         rotated_faces: report.rotated_faces,
         split_faces: report.split_faces,
         failed: [before_failures, check.as_ref().map_or(0, |c| c.failures)],

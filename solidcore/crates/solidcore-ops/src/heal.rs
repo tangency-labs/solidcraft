@@ -1283,6 +1283,8 @@ pub struct SeamHealReport {
     pub kept: bool,
     /// Multi-turn wound faces whose unused domain end was extended off coincidence.
     pub extended_wound_faces: usize,
+    /// Open near-closed B-spline faces extended by ruled spans past a missing-seam vertex.
+    pub extended_open_faces: usize,
     /// Periodic faces whose seam was rotated into an uncovered boundary gap.
     pub rotated_faces: usize,
     /// Full-period or blocked faces split cleanly along a seam.
@@ -1303,6 +1305,7 @@ fn seam_defect_refusal_text(r: &SeamDefectRefusal) -> String {
 
 fn summarise_seams(healed: &SeamDefectHealed, report: &mut SeamHealReport) {
     report.extended_wound_faces = healed.extended_wound_faces.len();
+    report.extended_open_faces = healed.extended_open_faces.len();
     report.rotated_faces = healed.rotated_faces.len();
     report.split_faces = healed.split_faces.len();
     report.refused = healed
@@ -1330,17 +1333,25 @@ pub fn heal_seam_defects(
         after: None,
         kept: false,
         extended_wound_faces: 0,
+        extended_open_faces: 0,
         rotated_faces: 0,
         split_faces: 0,
         refused: Vec::new(),
         why_not: None,
     };
+    {
+        let g = body.lock();
+        let unique: std::collections::BTreeSet<_> = order.faces.iter().copied().collect();
+        if unique.len() != order.faces.len()
+            || order.faces.len() != g.face_list().len()
+            || order.faces.iter().any(|&f| g.face(f).is_err())
+        {
+            return Err(Error::Argument);
+        }
+    }
     let made = run_on("heal_seam_defects", &[("brep", body)], |k| {
-        let (mut a, copies, tolerances) = {
+        let (mut a, copies, tolerances, max_existing) = {
             let g = body.lock();
-            if order.faces.iter().any(|&f| g.face(f).is_err()) {
-                return Ok(Err(Error::Argument));
-            }
             let (a, map) = brep_copy_mapped(k, &g)?;
             let Some(copies) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
                 EntityRef::Face(f) => Some(f),
@@ -1349,22 +1360,29 @@ pub fn heal_seam_defects(
                 return Ok(Err(Error::Exception));
             };
             let mut tolerances = Vec::new();
+            let mut max_existing = g.tolerance();
             for &f in g.face_list() {
                 if let Ok(Some(EntityRef::Face(c))) = map.get_at(Some(EntityRef::Face(f))) {
-                    tolerances.push((EntityRef::Face(c), g.face(f)?.tolerance));
+                    let t = g.face(f)?.tolerance;
+                    max_existing = max_existing.max(t);
+                    tolerances.push((EntityRef::Face(c), t));
                 }
             }
             for &e in g.edge_list() {
                 if let Ok(Some(EntityRef::Edge(c))) = map.get_at(Some(EntityRef::Edge(e))) {
-                    tolerances.push((EntityRef::Edge(c), g.edge(e)?.tolerance));
+                    let t = g.edge(e)?.tolerance;
+                    max_existing = max_existing.max(t);
+                    tolerances.push((EntityRef::Edge(c), t));
                 }
             }
             for &v in g.vertex_list() {
                 if let Ok(Some(EntityRef::Vertex(c))) = map.get_at(Some(EntityRef::Vertex(v))) {
-                    tolerances.push((EntityRef::Vertex(c), g.vertex(v)?.tolerance));
+                    let t = g.vertex(v)?.tolerance;
+                    max_existing = max_existing.max(t);
+                    tolerances.push((EntityRef::Vertex(c), t));
                 }
             }
-            (a, copies, tolerances)
+            (a, copies, tolerances, max_existing)
         };
         let expect = Expect::of(k, &mut a)?;
         let healed = match kernel_heal_seam_defects(k, &mut a) {
@@ -1372,25 +1390,14 @@ pub fn heal_seam_defects(
             Err(e) if e.is_cancelled() => return Err(e),
             Err(e) => return Ok(Ok(Err(format!("the seam heal failed: {e}")))),
         };
-        let mut grew = 0usize;
-        for (x, before) in tolerances {
-            let after = match x {
-                EntityRef::Face(f) => a.face(f).ok().map(|r| r.tolerance),
-                EntityRef::Edge(e) => a.edge(e).ok().map(|r| r.tolerance),
-                EntityRef::Vertex(v) => a.vertex(v).ok().map(|r| r.tolerance),
-                _ => None,
-            };
-            if after.is_some_and(|t| t > before || t.is_nan()) {
-                grew += 1;
-            }
-        }
+        let grew = count_grown_seam_tolerances(&a, &tolerances, max_existing);
         if grew > 0 {
             return Ok(Ok(Err(format!(
                 "the seam heal would grow {grew} tolerances"
             ))));
         }
         Ok(Ok(match finish(k, a, expect)? {
-            Ok(a) => Ok((a, healed, copies)),
+            Ok(a) => Ok((a, healed, copies, tolerances, max_existing)),
             Err(e) => Err(format!("the healed copy fails the result contract: {e:?}")),
         }))
     });
@@ -1407,7 +1414,7 @@ pub fn heal_seam_defects(
             return Ok((None, report));
         }
     };
-    let (healed_brep, healed, copies) = match made {
+    let (healed_brep, healed, copies, tolerances, max_existing) = match made {
         Ok(made) => made,
         Err(why) => {
             report.why_not = Some(why);
@@ -1449,6 +1456,16 @@ pub fn heal_seam_defects(
         return Ok((None, report));
     }
     let (record, healed_order) = candidate.to_record()?;
+    // `finish` and `to_record` build missing trims on the candidate, which can raise an edge's
+    // tolerance after the check above; the kept body and record must keep every input tolerance.
+    let rec_grew = {
+        let g = candidate.lock();
+        count_grown_seam_tolerances(&g, &tolerances, max_existing)
+    };
+    if rec_grew > 0 {
+        report.why_not = Some(format!("the seam heal would grow {rec_grew} tolerances"));
+        return Ok((None, report));
+    }
     let mut parent_of: BTreeMap<FaceId, usize> = copies
         .iter()
         .enumerate()

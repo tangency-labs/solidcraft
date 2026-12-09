@@ -474,9 +474,10 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         let changed_after_heal = report.reoriented || !report.rebuilt.is_empty() || !report.sewn.is_empty() || report.holes.iter().any(|h| h.patched);
         report.check = if !changed_after_heal {
             report
-                .seam_healed
+                .seam_defects_healed
                 .as_ref()
                 .map(|s| s.check.clone())
+                .or_else(|| report.seam_healed.as_ref().map(|s| s.check.clone()))
                 .or_else(|| report.cusp_healed.as_ref().map(|c| c.check.clone()))
                 .or_else(|| report.gap_repaired.as_ref().map(|g| g.check.clone()))
                 .or_else(|| report.healed.as_ref().map(|h| h.check.clone()))

@@ -5162,6 +5162,55 @@ fn heal_seam_defects_extends_integer_turn_wound_cylinder() {
 }
 
 #[test]
+fn heal_seam_defects_keeps_the_tolerance_of_an_off_face_edge_without_a_trim() {
+    // The wound cylinder the seam heal extends, with its end ruling moved off the face by more
+    // than its own tolerance (its ends still within the vertices') and its trim deleted: a trim
+    // built for it later (by `finish` or `to_record`) would raise its tolerance, which the kept
+    // body and record must never show.
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::topology::edgeuse::p1 as eu1;
+    use solidcore::{Point3, Vec3};
+
+    let rec = wound_helix_cylinder_record(12);
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let k = solidcore::Kernel::default();
+    let ruling_tol = 1e-6;
+    {
+        let mut g = body.lock();
+        let e = order.edges[1];
+        let eu = g.edge(e).unwrap().edgeuses[0];
+        eu1::delete_uv_trim_curve(&mut g, eu).unwrap();
+        let shift = Axis2Placement::new(
+            Point3::new(5.0e-5, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        g.edge_mut(e)
+            .unwrap()
+            .curve
+            .as_mut()
+            .unwrap()
+            .transform(&k, &shift, None)
+            .unwrap();
+        g.edge_mut(e).unwrap().tolerance = ruling_tol;
+    }
+    let (before, _) = body.to_record().unwrap();
+    let (healed, report) = solidcore_ops::heal::heal_seam_defects(&body, &order).unwrap();
+    match healed {
+        Some(healed) => {
+            assert!(report.kept);
+            no_tolerance_grew(&before, &healed.record, 0.0);
+            let g = healed.body.lock();
+            let most = before.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+            for &e in g.edge_list() {
+                assert!(g.edge(e).unwrap().tolerance <= most);
+            }
+        }
+        None => assert!(!report.kept, "{report:?}"),
+    }
+}
+
+#[test]
 fn heal_seam_defects_rotates_periodic_bspline_surface() {
     use std::f64::consts::FRAC_PI_2;
 
@@ -5208,14 +5257,34 @@ fn heal_seam_defects_splits_blocked_near_miss_cylinder() {
         x_axis: [ca, sa, 0.0],
         y_axis: [-sa, ca, 0.0],
     };
-    let quarter_u_for_angle = |a: f64| -> f64 {
-        let mut ang = a.rem_euclid(TAU);
-        if (a - TAU).abs() < 1e-12 {
-            ang = TAU;
+    // The angle's parameter on the cylinder net's quarter grid.
+    let quarter_u_for_angle = |a: f64| -> f64 { cad_geom::forms::param(a.rem_euclid(TAU)) };
+    // The local (cos, sin) of the cylinder net `full_cylinder_nurbs` at parameter `u`.
+    let net_dir_at = |u: f64| -> [f64; 2] {
+        use std::f64::consts::FRAC_1_SQRT_2;
+        let ring = [
+            ([1.0, 0.0], 1.0),
+            ([1.0, 1.0], FRAC_1_SQRT_2),
+            ([0.0, 1.0], 1.0),
+            ([-1.0, 1.0], FRAC_1_SQRT_2),
+            ([-1.0, 0.0], 1.0),
+            ([-1.0, -1.0], FRAC_1_SQRT_2),
+            ([0.0, -1.0], 1.0),
+            ([1.0, -1.0], FRAC_1_SQRT_2),
+            ([1.0, 0.0], 1.0),
+        ];
+        let q = u.floor().clamp(0.0, 3.0);
+        let t = u - q;
+        let i = 2 * q as usize;
+        let b = [(1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t];
+        let (mut x, mut y, mut w) = (0.0, 0.0, 0.0);
+        for (j, bj) in b.iter().enumerate() {
+            let (p, wj) = ring[i + j];
+            x += bj * wj * p[0];
+            y += bj * wj * p[1];
+            w += bj * wj;
         }
-        let q = (ang / std::f64::consts::FRAC_PI_2).floor().min(3.0);
-        let local = ang - q * std::f64::consts::FRAC_PI_2;
-        q + ((local / 2.0).tan()) / (1.0 + (local / 2.0).tan())
+        [x / w, y / w]
     };
     let rot_frame = |z: f64, a0: f64| Frame {
         origin: [0.0, 0.0, z],
@@ -5260,6 +5329,14 @@ fn heal_seam_defects_splits_blocked_near_miss_cylinder() {
     let a3 = span_angle;
     let u0 = quarter_u_for_angle(0.0 - seam_angle);
     let u3 = quarter_u_for_angle(a3 - seam_angle);
+    // Each ruling's trim must lie on its 3D edge (within the tolerance) before the repair, so
+    // the only defect is the near-miss seam.
+    for (u, a) in [(u0, 0.0), (u3, a3)] {
+        let [c, s] = net_dir_at(u);
+        let local = a - seam_angle;
+        let off = r * ((c - local.cos()).powi(2) + (s - local.sin()).powi(2)).sqrt();
+        assert!(off < tol, "ruling trim at u={u} lies {off} mm off its edge");
+    }
     let rec = Record {
         version: solidcore_record::brep::VERSION,
         tolerance: tol,
@@ -5669,7 +5746,8 @@ fn heal_seam_defects_extends_non_periodic_near_closed_bspline_patch() {
         report.why_not, report.refused
     );
     assert!(report.refused.is_empty(), "refused={:?}", report.refused);
-    assert_eq!(report.extended_wound_faces, 1);
+    assert_eq!(report.extended_open_faces, 1);
+    assert_eq!(report.extended_wound_faces, 0);
     let healed = healed.unwrap();
     let after = healed.body.check(CheckLevel::All).unwrap();
     assert!(

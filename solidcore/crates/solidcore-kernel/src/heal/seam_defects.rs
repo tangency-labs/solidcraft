@@ -70,6 +70,9 @@ pub enum SeamDefectRefusal {
 pub struct SeamDefectHealed {
     /// Multi-turn wound faces whose unused domain end was extended off coincidence.
     pub extended_wound_faces: Vec<FaceId>,
+    /// Open (non-periodic) near-closed B-spline faces whose surface was extended by ruled spans
+    /// past its natural boundary so a missing-seam vertex sector no longer touches it.
+    pub extended_open_faces: Vec<FaceId>,
     /// Periodic faces whose seam was rotated into an uncovered gap.
     pub rotated_faces: Vec<FaceId>,
     /// Full-period or blocked faces split cleanly along a seam: `(source_face, created_faces)`.
@@ -85,6 +88,7 @@ impl SeamDefectHealed {
     #[must_use]
     pub fn any_changed(&self) -> bool {
         !self.extended_wound_faces.is_empty()
+            || !self.extended_open_faces.is_empty()
             || !self.rotated_faces.is_empty()
             || !self.split_faces.is_empty()
     }
@@ -290,19 +294,22 @@ pub fn heal_seam_defects(k: &mut Kernel, b: &mut Brep) -> Result<SeamDefectHeale
             let backup = b.snapshot()?;
             match try_heal_multi_turn_face(k, b, f) {
                 Ok(true) => {
-                    if verify_local_edit_non_regression(
+                    match verify_local_edit_non_regression(
                         k,
                         b,
                         before_local.as_ref(),
                         &[f],
                         &before_edges,
-                    )?
-                    .is_some()
-                    {
-                        b.restore(backup);
-                    } else {
-                        out.extended_wound_faces.push(f);
-                        continue;
+                    ) {
+                        Ok(None) => {
+                            out.extended_wound_faces.push(f);
+                            continue;
+                        }
+                        Ok(Some(_)) => b.restore(backup),
+                        Err(e) => {
+                            b.restore(backup);
+                            return Err(e);
+                        }
                     }
                 }
                 Err(e) if e.is_unported_or_cancelled() => {
@@ -315,31 +322,45 @@ pub fn heal_seam_defects(k: &mut Kernel, b: &mut Brep) -> Result<SeamDefectHeale
             }
         }
 
+        // Why the bounded repair declined, so a cone it refuses is not then reported as an
+        // unsupported surface kind by the periodic dispatch (which has no closed direction for it).
+        let mut bounded_refusal: Option<String> = None;
         if defect.bounded_analytic_boundary {
             let backup = b.snapshot()?;
             match try_heal_bounded_analytic_face(k, b, f) {
-                Ok(true) => {
-                    if verify_local_edit_non_regression(
+                Ok(Ok(())) => {
+                    match verify_local_edit_non_regression(
                         k,
                         b,
                         before_local.as_ref(),
                         &[f],
                         &before_edges,
-                    )?
-                    .is_some()
-                    {
-                        b.restore(backup);
-                    } else {
-                        out.rotated_faces.push(f);
-                        continue;
+                    ) {
+                        Ok(None) => {
+                            out.rotated_faces.push(f);
+                            continue;
+                        }
+                        Ok(Some(why)) => {
+                            b.restore(backup);
+                            bounded_refusal = Some(format!("local check regression: {why}"));
+                        }
+                        Err(e) => {
+                            b.restore(backup);
+                            return Err(e);
+                        }
                     }
                 }
                 Err(e) if e.is_unported_or_cancelled() => {
                     b.restore(backup);
                     return Err(e);
                 }
-                Ok(false) | Err(_) => {
+                Ok(Err(why)) => {
                     b.restore(backup);
+                    bounded_refusal = Some(why);
+                }
+                Err(e) => {
+                    b.restore(backup);
+                    bounded_refusal = Some(e.to_string());
                 }
             }
         }
@@ -348,7 +369,7 @@ pub fn heal_seam_defects(k: &mut Kernel, b: &mut Brep) -> Result<SeamDefectHeale
         match try_heal_periodic_face(k, b, f, defect) {
             Ok(Ok(applied)) => {
                 let affected_faces = match &applied {
-                    AppliedEdit::Extended | AppliedEdit::Rotated => vec![f],
+                    AppliedEdit::ExtendedOpen | AppliedEdit::Rotated => vec![f],
                     AppliedEdit::Split(created) => {
                         let mut af = Vec::with_capacity(1 + created.len());
                         af.push(f);
@@ -356,13 +377,20 @@ pub fn heal_seam_defects(k: &mut Kernel, b: &mut Brep) -> Result<SeamDefectHeale
                         af
                     }
                 };
-                if let Some(why) = verify_local_edit_non_regression(
+                let verdict = match verify_local_edit_non_regression(
                     k,
                     b,
                     before_local.as_ref(),
                     &affected_faces,
                     &before_edges,
-                )? {
+                ) {
+                    Ok(verdict) => verdict,
+                    Err(e) => {
+                        b.restore(backup);
+                        return Err(e);
+                    }
+                };
+                if let Some(why) = verdict {
                     b.restore(backup);
                     out.refused_faces.push((
                         f,
@@ -373,8 +401,8 @@ pub fn heal_seam_defects(k: &mut Kernel, b: &mut Brep) -> Result<SeamDefectHeale
                     continue;
                 }
                 match applied {
-                    AppliedEdit::Extended => {
-                        out.extended_wound_faces.push(f);
+                    AppliedEdit::ExtendedOpen => {
+                        out.extended_open_faces.push(f);
                     }
                     AppliedEdit::Rotated => {
                         out.rotated_faces.push(f);
@@ -389,6 +417,12 @@ pub fn heal_seam_defects(k: &mut Kernel, b: &mut Brep) -> Result<SeamDefectHeale
             }
             Ok(Err(refusal)) => {
                 b.restore(backup);
+                let refusal = match (refusal, bounded_refusal) {
+                    (SeamDefectRefusal::UnsupportedSurface, Some(why)) => {
+                        SeamDefectRefusal::ValidationFailed(format!("bounded repair: {why}"))
+                    }
+                    (refusal, _) => refusal,
+                };
                 out.refused_faces.push((f, refusal));
             }
             Err(e) => {
@@ -424,12 +458,18 @@ impl FaceDefect {
 }
 
 enum AppliedEdit {
-    Extended,
+    ExtendedOpen,
     Rotated,
     Split(Vec<FaceId>),
 }
 
+/// What seam defects face `f` has. Inspection may build missing UV trims (sector checks need
+/// them) but holds their tolerance raises, so it never grows a tolerance of `b`.
 fn inspect_face_defect(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<Option<FaceDefect>> {
+    k.with_held_trim_raise(|k| inspect_face_defect_held(k, b, f))
+}
+
+fn inspect_face_defect_held(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<Option<FaceDefect>> {
     let check =
         has_seam_problem_in_brep_mut::<HealLoopHandle>(k, b, f, HasSeamProblemOptions::default())?;
     let vertex_missing = face_has_missing_seam_vertex(k, b, f)?;
@@ -531,6 +571,31 @@ fn is_multi_turn_closed_cone(k: &Kernel, surface: &Surface, face_tol: f64) -> Re
     }
 }
 
+/// The distinct u knot values of a rational spline record, ascending.
+fn distinct_u_knots(rec: &EvalSurface) -> Option<Vec<f64>> {
+    let (EvalSurface::RationalSpline { u_knots, .. } | EvalSurface::Spline { u_knots, .. }) = rec
+    else {
+        return None;
+    };
+    let mut out: Vec<f64> = Vec::new();
+    for &t in u_knots {
+        if out.last() != Some(&t) {
+            out.push(t);
+        }
+    }
+    Some(out)
+}
+
+/// Whether every break of `old` is the break of `new` at the same index (`new` may run further).
+fn breaks_on_grid(old: &[f64], new: &[f64]) -> bool {
+    old.len() >= 2
+        && old.len() <= new.len()
+        && old
+            .iter()
+            .zip(new)
+            .all(|(&a, &b)| (a - b).abs() <= 1e-12 * (1.0 + a.abs().max(b.abs())))
+}
+
 fn bspline_unique_u_spans(rec: &EvalSurface) -> Option<usize> {
     let EvalSurface::RationalSpline { u_knots, .. } = rec else {
         return None;
@@ -559,6 +624,7 @@ fn try_heal_multi_turn_face(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<b
     };
     let old_nat = old_surface.natural_uv_domain_with_nurb(k)?;
 
+    let mut old_u_breaks: Option<Vec<f64>> = None;
     let (eval_label, domain_rad, u_shift) = match old_surface.kind() {
         SurfaceKind::Cone(cone) => {
             if cone.rev.swap_uv || cone.inside_out {
@@ -611,6 +677,7 @@ fn try_heal_multi_turn_face(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<b
             let Some(eval_label) = wound_label(k, &rec, dom)? else {
                 return Ok(false);
             };
+            old_u_breaks = distinct_u_knots(&rec);
             let domain_rad = [
                 [0.0, (n_spans as f64 + 1.0) * FRAC_PI_2],
                 [old_nat.v_interval().min(), old_nat.v_interval().max()],
@@ -629,6 +696,17 @@ fn try_heal_multi_turn_face(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<b
             }
         }
     }
+    // The rebuilt spline runs on unit-width quarters and the trims are kept as they are, so a
+    // source whose u breaks are not that same grid has another parameterisation between them:
+    // refuse it rather than prove identity from samples.
+    if let Some(old_breaks) = old_u_breaks.as_deref() {
+        let Some(new_breaks) = distinct_u_knots(&wound_rec) else {
+            return Ok(false);
+        };
+        if !breaks_on_grid(old_breaks, &new_breaks) {
+            return Ok(false);
+        }
+    }
     let built = face_surface(
         k,
         &wound_rec,
@@ -642,11 +720,18 @@ fn try_heal_multi_turn_face(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<b
     let mut new_surface = built.surface;
     let new_nat = new_surface.natural_uv_domain_with_nurb(k)?;
 
-    // Check that the extended surface keeps the exact existing parameterisation over `old_uv`.
+    // Check that the extended surface keeps the exact existing parameterisation over `old_uv`,
+    // sampling inside every quarter (not only on quarter boundaries).
     let old_u = old_uv.u_interval();
     let old_v = old_uv.v_interval();
-    for iu in 0..=4 {
-        let u = old_u.min() + old_u.length() * (f64::from(iu) / 4.0);
+    let u_samples = (8.0 * (old_u.length() / FRAC_PI_2).ceil()).clamp(16.0, 512.0);
+    let u_steps = if u_samples.is_finite() {
+        u_samples as u32
+    } else {
+        16
+    };
+    for iu in 0..=u_steps {
+        let u = old_u.min() + old_u.length() * (f64::from(iu) / f64::from(u_steps));
         for iv in 0..=2 {
             let v = old_v.min() + old_v.length() * (f64::from(iv) / 2.0);
             let uv = Point2::new(u, v);
@@ -699,15 +784,19 @@ fn try_heal_multi_turn_face(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<b
 
 /// Widens and rotates a bounded partial cone/cylinder whose trimmed loop sits on its natural
 /// boundary so the boundary lies strictly inside the widened surface with zero tolerance growth.
-fn try_heal_bounded_analytic_face(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
+fn try_heal_bounded_analytic_face(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+) -> Result<std::result::Result<(), String>> {
     let Some(old_surface) = fp2::surface(b, f)?.cloned() else {
-        return Ok(false);
+        return Ok(Err("face without surface".into()));
     };
     let SurfaceKind::Cone(cone) = old_surface.kind() else {
-        return Ok(false);
+        return Ok(Err("not a cone or cylinder".into()));
     };
     if !cone.rev.is_bounded()? || cone.rev.swap_uv {
-        return Ok(false);
+        return Ok(Err("cone not bounded or its parameters swapped".into()));
     }
     let (origin, x, y) = cone.rev.position.canonical();
     let z = x.cross(y);
@@ -719,7 +808,7 @@ fn try_heal_bounded_analytic_face(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Re
     for e in fp4::edges(b, f, None, false, None)? {
         let edge_rec = b.edge(e)?;
         let Some(c) = edge_rec.curve.as_ref() else {
-            return Ok(false);
+            return Ok(Err("boundary edge without curve".into()));
         };
         let ivl = edge_rec.interval;
         for step in 0..=4 {
@@ -738,12 +827,12 @@ fn try_heal_bounded_analytic_face(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Re
         }
     }
     if angles.is_empty() || !h_min.is_finite() || !h_max.is_finite() {
-        return Ok(false);
+        return Ok(Err("boundary angles or heights not measurable".into()));
     }
     angles.sort_by(f64::total_cmp);
 
     let (Some(&first_angle), Some(&last_angle)) = (angles.first(), angles.last()) else {
-        return Ok(false);
+        return Ok(Err("boundary angles not measurable".into()));
     };
     let mut max_gap = (first_angle + TAU) - last_angle;
     let mut gap_start = last_angle;
@@ -777,7 +866,7 @@ fn try_heal_bounded_analytic_face(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Re
         let v0 = v_min - v_pad;
         let height = v_span + 2.0 * v_pad;
         if !(height > 0.0 && height.is_finite()) {
-            return Ok(false);
+            return Ok(Err("widened cylinder has no height".into()));
         }
         let mut next = Cone::new_cylinder_bounded(
             origin + z * v0,
@@ -809,7 +898,7 @@ fn try_heal_bounded_analytic_face(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Re
         let r_top = cone.base_radius + v1 * slope;
         let height = v1 - v0;
         if !(height > 0.0 && height.is_finite() && r_bot > min_r && r_top > min_r) {
-            return Ok(false);
+            return Ok(Err("widened cone would reach its apex".into()));
         }
         let mut next = Cone::new_bounded(
             origin + z * v0,
@@ -831,7 +920,7 @@ fn try_heal_bounded_analytic_face(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Re
     let snap = ToleranceSnapshot::capture(b)?;
     let (mut cand, map) = brep_copy_mapped(k, b)?;
     let Some(EntityRef::Face(cf)) = map.get_at(Some(EntityRef::Face(f)))? else {
-        return Ok(false);
+        return Ok(Err("missing mapped face".into()));
     };
     let surface_for_cand = new_surface.clone();
     if let Err(e) = edit_brep(k, &mut cand, |k, cand, scope| {
@@ -840,22 +929,23 @@ fn try_heal_bounded_analytic_face(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Re
         if e.is_unported_or_cancelled() {
             return Err(e);
         }
-        return Ok(false);
+        return Ok(Err(format!("replace_surface_and_trims: {e}")));
     }
-    if snap.verify_mapped(&cand, &map).is_err() {
-        return Ok(false);
+    if let Err(why) = snap.verify_mapped(&cand, &map) {
+        return Ok(Err(why));
     }
-    if !face_is_seam_clean(k, &mut cand, cf)?
-        || face_has_loop_outside_natural_boundary(k, &cand, cf)?
-    {
-        return Ok(false);
+    if !face_is_seam_clean(k, &mut cand, cf)? {
+        return Ok(Err("face not seam-clean on the widened surface".into()));
+    }
+    if face_has_loop_outside_natural_boundary(k, &cand, cf)? {
+        return Ok(Err("a loop still leaves the widened surface".into()));
     }
 
     edit_brep(k, b, |k, b, scope| {
         replace_surface_and_trims(k, b, scope.env, f, new_surface)
     })?;
     b.refresh_cached_topology();
-    Ok(true)
+    Ok(Ok(()))
 }
 
 fn face_is_seam_clean(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
@@ -897,7 +987,7 @@ fn try_heal_periodic_face(
         if defect.vertex_missing {
             if let Some(res) = try_heal_non_periodic_near_closed_face(k, b, f, &surface, &snap)? {
                 return Ok(match res {
-                    Ok(()) => Ok(AppliedEdit::Extended),
+                    Ok(()) => Ok(AppliedEdit::ExtendedOpen),
                     Err(why) => Err(SeamDefectRefusal::ValidationFailed(why)),
                 });
             }
@@ -1027,12 +1117,21 @@ fn try_heal_non_periodic_near_closed_face(
         } else {
             crate::geom::vector2d::Vec2::new(0.0, 1.0)
         };
-        let mid_v = old_uv.v_interval().evaluate(0.5);
-        let mid_u = old_uv.u_interval().evaluate(0.5);
+        // Probe the natural limits of the direction being extended across the trimmed range
+        // of the other direction.
+        let other = if dir == SurfParamType::U {
+            old_uv.v_interval()
+        } else {
+            old_uv.u_interval()
+        };
         let mut max_tol_2d = 0.0_f64;
-        for sample_u in [ivl.min(), mid_u, ivl.max()] {
-            for sample_v in [old_uv.v_interval().min(), mid_v, old_uv.v_interval().max()] {
-                let uv = Point2::new(sample_u, sample_v);
+        for along in [ivl.min(), ivl.evaluate(0.5), ivl.max()] {
+            for across in [other.min(), other.evaluate(0.5), other.max()] {
+                let uv = if dir == SurfParamType::U {
+                    Point2::new(along, across)
+                } else {
+                    Point2::new(across, along)
+                };
                 if let Ok(t2d) =
                     crate::surface::surface::p1::map_to_2d_dir(k, tol_3d, uv, dir_vec, surface)
                 {
@@ -2205,6 +2304,39 @@ mod tests {
     }
 
     #[test]
+    fn wound_extension_refuses_a_source_off_the_quarter_grid() {
+        // A two-turn wound spline whose u breaks are not unit quarters: rebuilding it on unit
+        // quarters agrees with it only at the half-turn breaks 0, 2, 4, 6, 8, so the trims kept
+        // as they are would map elsewhere between them.
+        let rec = |breaks: &[f64]| {
+            let mut u_knots = vec![breaks[0]; 3];
+            for &t in &breaks[1..breaks.len() - 1] {
+                u_knots.extend([t, t]);
+            }
+            u_knots.extend([breaks[breaks.len() - 1]; 3]);
+            EvalSurface::RationalSpline {
+                u_knots,
+                v_knots: vec![0.0, 0.0, 1.0, 1.0],
+                homogeneous: Vec::new(),
+            }
+        };
+        let unit: Vec<f64> = (0..=9).map(f64::from).collect();
+        let nonuniform = [0.0, 0.8, 2.0, 2.8, 4.0, 4.8, 6.0, 6.8, 8.0];
+        let new = distinct_u_knots(&rec(&unit)).unwrap();
+        let old_bad = distinct_u_knots(&rec(&nonuniform)).unwrap();
+        assert_eq!(old_bad, nonuniform.to_vec());
+        assert!(!breaks_on_grid(&old_bad, &new));
+        let old_good = distinct_u_knots(&rec(&unit[..9])).unwrap();
+        assert!(breaks_on_grid(&old_good, &new));
+        // Unit quarters shifted off the grid's start are refused too.
+        let shifted: Vec<f64> = (0..=8).map(|i| f64::from(i) + 0.25).collect();
+        assert!(!breaks_on_grid(
+            &distinct_u_knots(&rec(&shifted)).unwrap(),
+            &new
+        ));
+    }
+
+    #[test]
     fn non_periodic_near_closed_bspline_missing_seam_vertex_extends_cleanly() {
         use crate::curve::curve::Curve;
         use crate::curve::line::Line;
@@ -2255,7 +2387,8 @@ mod tests {
             "refused={:?}",
             healed.refused_faces
         );
-        assert_eq!(healed.extended_wound_faces, vec![f]);
+        assert_eq!(healed.extended_open_faces, vec![f]);
+        assert!(healed.extended_wound_faces.is_empty());
         assert!(!face_has_missing_seam_vertex(&mut k, &mut b, f).unwrap());
         assert!(face_is_seam_clean(&mut k, &mut b, f).unwrap());
         for &(fid, prev) in &snap.faces {
