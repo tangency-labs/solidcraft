@@ -828,13 +828,6 @@ fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
     if let Some((f, by)) = curved_neighbour(&rec, &del, takes) {
         let refused = curved_refusal(&rec, by, f);
         if del.iter().any(|&g| matches!(surf_of(&rec, g), Some(Surf::Plane { .. }))) {
-            // Extending the neighbours does not look at the rest of the part: a cone run on
-            // through other material (a pin's tip under an overhang) would overlap it.
-            match guard("delete face", || cone_run(body, faces))? {
-                ConeRun::Healed(healed) => return Ok(healed),
-                ConeRun::Blocked => return Err(refused),
-                ConeRun::Not => {}
-            }
             return guard("delete face", || heal_extending_curved(body, &rec, &del))?.ok_or(refused);
         }
         return delete_rounds(body, &del, refused);
@@ -1060,33 +1053,15 @@ fn on_neighbours(body: &Body, result: Body, neighbour: impl Fn(usize) -> Option<
     Ok(Some(result.with_history(History { operands: 1, faces, edges }, &[body])?))
 }
 
-/// What [`cone_run`] makes of a selection.
-enum ConeRun {
-    /// Not a wall (and its floor) or a pin's top under a chamfer's cone, or the plug cannot be made.
-    Not,
-    /// That shape, but the plug is not all air or the union fails its check: the cone would run
-    /// on into other material of the part.
-    Blocked,
-    Healed(Body),
-}
-
-fn heal_by_cone(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
-    Ok(match cone_run(body, faces)? {
-        ConeRun::Healed(healed) => Some(healed),
-        ConeRun::Not | ConeRun::Blocked => None,
-    })
-}
-
 /// Run a hole's chamfer on to its apex where the hole's wall is deleted (with its floor, for a
 /// blind hole): the chamfer's cone has nothing left to stop at, so the hole becomes a cone to a
 /// point, or a conical through hole where the apex lies past the underside. Like
 /// [`heal_by_wedge`] this is a boolean: the plug between the wall and the cone run on
 /// ([`solidcore_ops::cone_plug::plug`], which checks the shape and gives the profile) is turned
 /// about the cone's axis and added to the body, which trims it against every other face of the
-/// part. Asked once the plain heal has refused, and before the plain heal that extends the
-/// neighbours, which does not look at the rest of the part: a cone run on through other material
-/// is refused here. No selection the plain heal takes on its own changes. [`ConeRun::Not`] where the selection is not that shape, or the boolean fails.
-fn cone_run(body: &Body, faces: &[usize]) -> Result<ConeRun> {
+/// part. Asked only once the plain heal has refused, so no selection the plain heal takes
+/// changes. `None` where the selection is not that shape, or the boolean or its check fails.
+fn heal_by_cone(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
     use solidcore_ops::cone_plug::{Cone, Cylinder, EndPlane, plug};
     use solidcore_record::{Loop2, Plane, Region2, Vec2};
     let rec = crate::native::brep_record(body)?;
@@ -1103,7 +1078,7 @@ fn cone_run(body: &Body, faces: &[usize]) -> Result<ConeRun> {
         match surf_of(&rec, f) {
             Some(Surf::Cylinder { o, a, r, convex: false }) => walls.push(Cylinder { o: arr(o), a: arr(a), r }),
             Some(Surf::Plane { n, d }) => ends.push(EndPlane { n: arr(n), d, kept: false }),
-            _ => return Ok(ConeRun::Not),
+            _ => return Ok(None),
         }
     }
     // The faces beside the deleted ones: the chamfer's cone at the rim, planes at the far end.
@@ -1123,7 +1098,7 @@ fn cone_run(body: &Body, faces: &[usize]) -> Result<ConeRun> {
                             ends.push(EndPlane { n: arr(n), d, kept: true });
                         }
                     }
-                    _ => return Ok(ConeRun::Not),
+                    _ => return Ok(None),
                 }
             }
         }
@@ -1137,46 +1112,45 @@ fn cone_run(body: &Body, faces: &[usize]) -> Result<ConeRun> {
         .map(arr)
         .collect();
     let tol = body.size().max(1e-9) * 1e-6;
-    let Some(p) = plug(&cones, &rims, &walls, &ends, &reach, tol) else { return Ok(ConeRun::Not) };
+    let Some(p) = plug(&cones, &rims, &walls, &ends, &reach, tol) else { return Ok(None) };
     if body.classify_point(Vec3::from(p.middle))? != crate::PointClass::OnBoundary {
-        return Ok(ConeRun::Not);
+        return Ok(None);
     }
     if body.classify_point(Vec3::from(p.inside))? != crate::PointClass::Outside {
-        return Ok(ConeRun::Not);
+        return Ok(None);
     }
     let past = if p.beyond_air { crate::PointClass::Outside } else { crate::PointClass::Inside };
     for q in &p.beyond {
         if body.classify_point(Vec3::from(*q))? != past {
-            return Ok(ConeRun::Not);
+            return Ok(None);
         }
     }
-    let Some(plane) = Plane::new(Vec3::from(p.origin), Vec3::from(p.x), Vec3::from(p.axis)) else { return Ok(ConeRun::Not) };
+    let Some(plane) = Plane::new(Vec3::from(p.origin), Vec3::from(p.x), Vec3::from(p.axis)) else { return Ok(None) };
     let outline: Vec<Vec2> = p.profile.iter().map(|&[rho, h]| Vec2::new(rho, h)).collect();
     let region = Region2 { outer: Loop2::polygon(&outline), holes: vec![] };
     let Ok(Some(tool)) = crate::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).map(|mut b| b.pop()) else {
-        return Ok(ConeRun::Not);
+        return Ok(None);
     };
-    let Ok(Some(result)) = crate::boolean(body, &tool, crate::BoolOp::Union) else { return Ok(ConeRun::Not) };
+    let Ok(Some(result)) = crate::boolean(body, &tool, crate::BoolOp::Union) else { return Ok(None) };
     // The plug must be all air: where it reaches other material of the part (a pin's tip under
     // an overhang), the union would join them.
     let (Some(before), Some(after), Some(plug_volume)) = (body.volume_at(0.0), result.volume_at(0.0), tool.volume_at(0.0)) else {
-        return Ok(ConeRun::Not);
+        return Ok(None);
     };
     if ((after - before) - plug_volume).abs() > 1e-6 * plug_volume + 1e-9 * before {
-        return Ok(ConeRun::Blocked);
+        return Ok(None);
     }
     if !matches!(checked_locally(body, &result), Ok(None)) {
-        return Ok(ConeRun::Blocked);
+        return Ok(None);
     }
     // The plug's cone lies on the chamfer's, its end on the face the wall ended on.
     let tool_rec = crate::native::brep_record(&tool)?;
     let (cone_face, end_face) = (cone_faces.first().copied(), end_faces.first().copied());
-    let healed = on_neighbours(body, result, |g| match surf_of(&tool_rec, g) {
+    on_neighbours(body, result, |g| match surf_of(&tool_rec, g) {
         Some(Surf::Cone { .. }) => cone_face,
         Some(Surf::Plane { .. }) => end_face,
         _ => None,
-    })?;
-    Ok(healed.map_or(ConeRun::Blocked, ConeRun::Healed))
+    })
 }
 
 /// A selection of curved faces the planar healer refuses (`refused`) because a neighbour is
