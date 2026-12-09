@@ -6834,6 +6834,9 @@ pub struct Document {
     /// Weld graphics, independent of timeline features and bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::weld::deserialize_records")]
     pub welds: Vec<crate::weld::WeldRecord>,
+    /// The design's execution class to EN 1090-2 (#24180 W43), for its welds as one weldment.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::weld::deserialize_execution_class")]
+    pub weld_execution_class: Option<crate::weld::ExecutionClass>,
     /// Bend notes (RFC 0025, §4.6): where each shows a sheet-metal bend's note, whose text is
     /// read from the bend. Off until asked for (`sheet.bend_notes.add`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -7247,6 +7250,7 @@ impl Document {
             notes: Vec::new(),
             annotations: Default::default(),
             welds: Vec::new(),
+            weld_execution_class: None,
             bend_notes: Vec::new(),
             visibility: Visibility::default(),
             drawings: Vec::new(),

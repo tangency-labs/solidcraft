@@ -27,6 +27,42 @@ pub const BACKING_ROOTS: &[&str] = &["backing_permanent", "backing_removable"];
 pub const POSITIONS: &[&str] = &["PA", "PB", "PC", "PD", "PE", "PF", "PG", "PH", "PJ", "PK"];
 /// Quality-level standards, each with levels B, C and D; saved as e.g. `ISO 10042-C`.
 pub const QUALITY_STANDARDS: &[&str] = &["ISO 5817", "ISO 10042", "ISO 13919-1", "ISO 13919-2"];
+
+/// A design's execution class to EN 1090-2 (#24180 W43): the class name only; the app derives no
+/// requirement from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExecutionClass {
+    #[serde(rename = "EXC1")]
+    Exc1,
+    #[serde(rename = "EXC2")]
+    Exc2,
+    #[serde(rename = "EXC3")]
+    Exc3,
+    #[serde(rename = "EXC4")]
+    Exc4,
+}
+impl ExecutionClass {
+    pub const ALL: [ExecutionClass; 4] = [Self::Exc1, Self::Exc2, Self::Exc3, Self::Exc4];
+    /// Its name, `EXC1` to `EXC4`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Exc1 => "EXC1",
+            Self::Exc2 => "EXC2",
+            Self::Exc3 => "EXC3",
+            Self::Exc4 => "EXC4",
+        }
+    }
+    /// The class named `name`, if it is one.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.name() == name)
+    }
+}
+/// A saved execution class, read leniently: a name this build does not know is dropped rather than
+/// refusing the design.
+pub fn deserialize_execution_class<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ExecutionClass>, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.as_ref().and_then(serde_json::Value::as_str).and_then(ExecutionClass::named))
+}
 pub const NDT_METHODS: &[&str] = &["VT", "PT", "MT", "UT", "RT"];
 /// A label shown in place of W<n>.
 pub const MAX_LABEL_BYTES: usize = 16;
