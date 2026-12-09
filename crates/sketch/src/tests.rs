@@ -5884,3 +5884,23 @@ fn a_batch_adds_constraints_as_one_at_a_time_does() {
     assert_eq!((before, after), ((2000, 2000), (0, 0)), "searches of every constraint and of every id");
     assert_eq!(batched, one_by_one);
 }
+
+/// A component too large for a pose a short way off (over 400 unknowns): a slide some row reads
+/// stays a freedom there. The line's point `p` has a distance to each of 201 free points straight
+/// above it, which read its slide only to second order; only `q`'s slide, which nothing reads, is
+/// left out.
+#[test]
+fn a_read_slide_stays_a_freedom_in_a_component_too_large_to_step() {
+    let mut sk = Sketch::new();
+    let p = sk.add_point(v(0.0, 0.0), None).unwrap();
+    let q = sk.add_point(v(10.0, 0.0), None).unwrap();
+    let l = sk.add_line_pts(p, q, None).unwrap();
+    sk.curves[l].infinite = true;
+    sk.curves[l].construction = true;
+    for i in 1..=201 {
+        let x = sk.add_point(v(0.0, i as f64), None).unwrap();
+        sk.add_constraint(ConstraintKind::Distance { p, q: x, value: i as f64 }, None).unwrap();
+    }
+    let rep = crate::solve(&mut sk);
+    assert!(rep.ok() && (rep.dof, rep.sliding, rep.shown_dof()) == (205, 1, 204), "{rep:?}");
+}
