@@ -1591,16 +1591,49 @@ fn gap_at(sides: &Sides<'_>, s: &NetSurface, at: Ivl, t: f64) -> Result<Option<f
 /// in, [`curve_derivs_over`]), to its point at `y`, the span's that starts there. `None`
 /// when it is not enclosed.
 fn jump_size(cn: &NurbsCurve, y: f64) -> Result<Option<f64>> {
+    step_at_knot(cn, y, 0)
+}
+
+/// How far the curve `cn`'s first derivative steps at its knot `y` ([`kinks`]), rounded up:
+/// [`jump_size`] of `C'`, the one-sided derivatives taken as that takes the one-sided
+/// points. A joint of two spans that is smooth in fact (a curve cut into Bézier pieces)
+/// steps by the rounding of its control points only.
+fn turn_size(cn: &NurbsCurve, y: f64) -> Result<Option<f64>> {
+    step_at_knot(cn, y, 1)
+}
+
+/// The size, rounded up, of the step of the curve `cn`'s derivative of order `d` at its
+/// knot `y`: from its enclosure over the last units in the last place before `y` (the
+/// span's that ends there, which holds that span's limit at `y`) to its value at `y` (the
+/// span's that starts there). `None` when it is not enclosed.
+fn step_at_knot(cn: &NurbsCurve, y: f64, d: usize) -> Result<Option<f64>> {
     let before = y - (y.abs() * f64::EPSILON).max(f64::MIN_POSITIVE);
     if !(before.is_finite() && before < y) {
         return Ok(None);
     }
-    let after = curve_derivs_over(cn, Ivl::from(y), 0, None)?;
-    let limit = curve_derivs_over(cn, Ivl::new(before, y), 0, None)?;
-    let (Some(&after), Some(&limit)) = (after.first(), limit.first()) else {
+    let after = curve_derivs_over(cn, Ivl::from(y), d, None)?;
+    let limit = curve_derivs_over(cn, Ivl::new(before, y), d, None)?;
+    let (Some(&after), Some(&limit)) = (after.get(d), limit.get(d)) else {
         return Ok(None);
     };
     Ok(norm_upper(minus(after, limit)))
+}
+
+/// The times `ψ` may cross one parameter of the curve in the piece `[a, b]`, `p1` its
+/// derivative there: once where it does not turn there (the identity, or `ψ'` of one
+/// sign), else as often as a polynomial of its degree may on each of its spans the piece
+/// meets.
+fn crossings(sides: &Sides<'_>, [a, b]: [f64; 2], p1: Ivl) -> usize {
+    if is_identity(sides.psi) || p1.lo >= 0.0 || p1.hi <= 0.0 {
+        return 1;
+    }
+    let knots = sides
+        .psi
+        .u
+        .chunk_by(|x, y| x == y)
+        .filter(|run| run.first().is_some_and(|&x| a < x && x < b))
+        .count();
+    sides.psi.p.max(1).saturating_mul(knots + 1)
 }
 
 /// The end values and the first-order term of a piece `[a, b]` that `g` jumps in
@@ -1632,19 +1665,7 @@ fn across_jumps(
         .copied()
         .filter(|&y| r0.lo <= y && y <= r0.hi)
         .collect();
-    // (the times `ψ` may cross one parameter of the curve in the piece: once where it does
-    // not turn there, else as often as a polynomial of its degree may on each of its spans)
-    let crossings = if identity || p1.lo >= 0.0 || p1.hi <= 0.0 {
-        1
-    } else {
-        let knots = sides
-            .psi
-            .u
-            .chunk_by(|x, y| x == y)
-            .filter(|run| run.first().is_some_and(|&x| a < x && x < b))
-            .count();
-        sides.psi.p.max(1).saturating_mul(knots + 1)
-    };
+    let crossings = crossings(sides, [a, b], p1);
     if of_trim.len() + crossings.saturating_mul(of_curve.len()) < 2 {
         return Ok(Some((ends, term)));
     }
@@ -1760,12 +1781,34 @@ fn cached_trim_endpoint(
 /// parameter at no piece's end, and only its enclosure says what the piece sweeps. A corner
 /// inside the enclosure, were it only by the enclosure's rounding, is taken as crossed: the
 /// first-order term holds either way.
+///
+/// The first-order term falls only with the piece's length, so a piece across a corner of
+/// the curve is cut until that term closes it, and so is each half that still holds the
+/// corner. Where the corner is a joint that is smooth in fact, the second-order term with
+/// the joint's own step added ([`across_joints`]) is far smaller. It is tried where the
+/// first-order bound is above `enough`, the bound the caller needs, and taken only where it
+/// is at most `enough`: a piece then closes where it would have been cut, with a bound the
+/// caller accepts as it is, and every other piece is bounded as before.
 fn piece_reparametrised(
     sides: &Sides<'_>,
     s: &NetSurface,
     a: f64,
     b: f64,
     centre: bool,
+    endpoint: impl FnMut(f64) -> Result<Option<f64>>,
+) -> Result<Option<PieceBound>> {
+    piece_reparametrised_within(sides, s, a, b, centre, f64::NEG_INFINITY, endpoint)
+}
+
+/// [`piece_reparametrised`] for a caller that needs a bound of at most `enough`
+/// ([`bisect_core`] closes such a piece as it stands).
+fn piece_reparametrised_within(
+    sides: &Sides<'_>,
+    s: &NetSurface,
+    a: f64,
+    b: f64,
+    centre: bool,
+    enough: f64,
     mut endpoint: impl FnMut(f64) -> Result<Option<f64>>,
 ) -> Result<Option<PieceBound>> {
     let Sides {
@@ -1818,15 +1861,117 @@ fn piece_reparametrised(
             return Ok(None);
         };
         let first_order = (ends, h * Ivl::from(m));
-        let Some((ends, term)) = across_jumps(sides, s, [a, b], [r0, p1], first_order, endpoint)?
+        let Some((first_ends, term)) =
+            across_jumps(sides, s, [a, b], [r0, p1], first_order, endpoint)?
         else {
             return Ok(None);
         };
-        return Ok(PieceBound::with(ends, term, slack));
+        let first = PieceBound::with(first_ends, term, slack);
+        let within = |p: &PieceBound| (Ivl::from(p.ends) + Ivl::from(p.with_slack)).hi <= enough;
+        if ends <= enough && !first.as_ref().is_some_and(within) {
+            let cpp = plus(scaled(*c2, p1 * p1), scaled(*c1, p2));
+            let second = across_joints(sides, s, [a, b], [r0, p1], &wd, cpp, surf_centre)?;
+            let second = second.and_then(|(term, slack)| PieceBound::with(ends, term, slack));
+            if second.as_ref().is_some_and(within) {
+                return Ok(second);
+            }
+        }
+        return Ok(first);
     }
     let cpp = plus(scaled(*c2, p1 * p1), scaled(*c1, p2));
     let term = second_term(s, &wd, cp, cpp, h, surf_centre)?;
     Ok(term.and_then(|(term, slack)| PieceBound::with(ends, term, slack)))
+}
+
+/// The second-order term, with the surface's slack, of a piece `[a, b]` that holds corners
+/// of the curve and no other ([`piece_reparametrised`]): `h² / 8 sup |g''| + h / 4 Σ |e_i|`,
+/// the `e_i` the steps of `g'` at the corners. `r0` is the range `ψ` sweeps over the piece
+/// and `p1` its derivative there, `wd` the trim's derivatives, `cpp` the second of `C o ψ`
+/// with `C`'s hulled over the spans `r0` meets. `None` where the piece has a
+/// corner of the trim, a jump of either, or a knot line the surface is not C¹ across, or
+/// the term is not enclosed.
+///
+/// `g` is continuous on the piece, and C¹ apart from the parameters `s_i` where `ψ` crosses
+/// a corner `y` of the curve: the trim has no corner inside the piece, `ψ` has none at all
+/// ([`bound_trim_pair`] refuses one that has), the surface is C¹ over the trim's box, and
+/// the curve is continuous at a corner. Between those parameters `g'` is Lipschitz with
+/// `g''` in the enclosure `cpp - (S o W)''` where it exists (the spans' second derivatives
+/// hulled, as the second-order term has them). With `ℓ` the chord of the end values,
+/// `d = g - ℓ` vanishes at both ends, has `d'' = g''`, and `d'` steps by `e_i` at `s_i`, so
+///
+/// `d(t) = -∫ G(t, s) g''(s) ds - Σ G(t, s_i) e_i`,
+///
+/// with `G(t, s) = (min(t, s) - a)(b - max(t, s)) / h` the Green's function of `-d''` with
+/// zero ends: `0 <= G <= h / 4` and `∫ G(t, s) ds = (t - a)(b - t) / 2 <= h² / 8`. Hence
+/// `|g| <= |ℓ| + h² / 8 sup |g''| + h / 4 Σ |e_i|`, and `|ℓ|` is at most the larger end
+/// value.
+///
+/// At `s_i` the step is `e_i = (C'(y+) - C'(y-)) ψ'(s_i)`: `S o W` and `ψ` are C¹ there.
+/// Its size is at most the curve's own step ([`turn_size`]) times the largest `|ψ'|` over
+/// the piece. Each corner in `r0` is counted as often as `ψ` may cross it
+/// ([`crossings`]); where `ψ` only touches it, or stays on it, `ψ' = 0` there and `g'` does
+/// not step. A corner that is in `r0` by the enclosure's rounding alone is counted too,
+/// which only adds to the bound.
+fn across_joints(
+    sides: &Sides<'_>,
+    s: &NetSurface,
+    [a, b]: [f64; 2],
+    [r0, p1]: [Ivl; 2],
+    wd: &[V3<Ivl>],
+    cpp: V3<Ivl>,
+    centre: bool,
+) -> Result<Option<(Ivl, f64)>> {
+    if sides.trim_kinks.iter().any(|&x| a < x && x < b)
+        || sides.trim_jumps.iter().any(|&x| a <= x && x <= b)
+        || sides.curve_jumps.iter().any(|&y| r0.lo <= y && y <= r0.hi)
+    {
+        return Ok(None);
+    }
+    let mut steps = Ivl::from(0.0);
+    for &y in sides
+        .curve_kinks
+        .iter()
+        .filter(|&&y| r0.lo < y && y < r0.hi)
+    {
+        let Some(size) = turn_size(sides.curve, y)? else {
+            return Ok(None);
+        };
+        steps = steps + Ivl::from(size);
+    }
+    let speed = p1.lo.abs().max(p1.hi.abs());
+    let times = crossings(sides, [a, b], p1) as f64;
+    let h = Ivl::from(b) - Ivl::from(a);
+    let partials = match s.partials_with(wd, 2, 1, centre) {
+        Ok(p) => p,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let Some((second, slack)) = second_order_term(partials, wd, cpp, h) else {
+        return Ok(None);
+    };
+    let joints = h * Ivl::from(0.25) * Ivl::from(times) * Ivl::from(speed) * steps;
+    Ok(Some((second + joints, slack)))
+}
+
+/// `h² / 8 sup |c2 - (S o W)''|` with the surface's slack, where the surface is C¹ across
+/// every knot line the trim's box crosses and `p` are its partials there:
+/// `(S o W)'' = S_uu u'^2 + 2 S_uv u'v' + S_vv v'^2 + S_u u'' + S_v v''`. `None` when it is
+/// not enclosed.
+fn second_order_term(
+    (p, slack): (Partials<Ivl>, f64),
+    wd: &[V3<Ivl>],
+    c2: V3<Ivl>,
+    h: Ivl,
+) -> Option<(Ivl, f64)> {
+    let (w1, w2) = (wd.get(1)?, wd.get(2)?);
+    let (u1, v1) = (w1.x, w1.y);
+    let (u2, v2) = (w2.x, w2.y);
+    let mut swpp = scaled(p.at(2, 0), u1 * u1);
+    swpp = plus(swpp, scaled(p.at(1, 1), Ivl::from(2.0) * u1 * v1));
+    swpp = plus(swpp, scaled(p.at(0, 2), v1 * v1));
+    swpp = plus(swpp, scaled(p.at(1, 0), u2));
+    swpp = plus(swpp, scaled(p.at(0, 1), v2));
+    norm_upper(minus(c2, swpp)).map(|m| (h * h * Ivl::from(m) * Ivl::from(0.125), slack))
 }
 
 /// The second-order term of a piece of length `h` of `g = C~ - S(W)`, where `wd` are `W`'s
@@ -1844,21 +1989,12 @@ fn second_term(
     h: Ivl,
     centre: bool,
 ) -> Result<Option<(Ivl, f64)>> {
-    let (Some(w1), Some(w2)) = (wd.get(1), wd.get(2)) else {
+    let (Some(w1), Some(_)) = (wd.get(1), wd.get(2)) else {
         return Ok(None);
     };
     let (u1, v1) = (w1.x, w1.y);
-    let (u2, v2) = (w2.x, w2.y);
-    // The second order, where the surface is C^1 across every knot line the box crosses:
-    // (S o W)'' = S_uu u'^2 + 2 S_uv u'v' + S_vv v'^2 + S_u u'' + S_v v''
-    let second_order = |(p, slack): (Partials<Ivl>, f64)| {
-        let mut swpp = scaled(p.at(2, 0), u1 * u1);
-        swpp = plus(swpp, scaled(p.at(1, 1), Ivl::from(2.0) * u1 * v1));
-        swpp = plus(swpp, scaled(p.at(0, 2), v1 * v1));
-        swpp = plus(swpp, scaled(p.at(1, 0), u2));
-        swpp = plus(swpp, scaled(p.at(0, 1), v2));
-        norm_upper(minus(c2, swpp)).map(|m| (h * h * Ivl::from(m) * Ivl::from(0.125), slack))
-    };
+    // The second order, where the surface is C^1 across every knot line the box crosses
+    let second_order = |p: (Partials<Ivl>, f64)| second_order_term(p, wd, c2, h);
     let term = match s.partials_with(wd, 2, 1, centre) {
         Ok(p) => {
             let Some(term) = second_order(p) else {
@@ -7707,7 +7843,7 @@ fn bound_trim_pair(
                     false,
                     |a, b| {
                         k.check_cancelled(OP)?;
-                        piece_reparametrised(&sides, net, a, b, true, end)
+                        piece_reparametrised_within(&sides, net, a, b, true, enough_gap, end)
                     },
                     Some(&mut look),
                 )?
@@ -7853,7 +7989,7 @@ fn bound_trim_pair(
                 leap,
                 |a, b| {
                     k.check_cancelled(OP)?;
-                    piece_reparametrised(&sides, net, a, b, centre, end)
+                    piece_reparametrised_within(&sides, net, a, b, centre, enough_gap, end)
                 },
                 Some(&mut look),
             )
@@ -10061,6 +10197,115 @@ mod tests {
         .unwrap()
         .expect("the gap is enclosed");
         (bound, pieces)
+    }
+
+    /// [`reparametrised_pieces`] for a caller that needs a bound of at most `enough`.
+    fn reparametrised_pieces_within(
+        curve: &NurbsCurve,
+        trim: &NurbsCurve,
+        psi: &NurbsCurve,
+        net: &NetSurface,
+        floor: f64,
+        enough: f64,
+    ) -> (f64, usize) {
+        let range = [0.0, 1.0];
+        let sides = Sides {
+            curve,
+            trim,
+            psi,
+            curve_kinks: kinks(curve, 0.0, 1.0),
+            trim_kinks: kinks(trim, 0.0, 1.0),
+            curve_jumps: jumps(curve, 0.0, 1.0),
+            trim_jumps: jumps(trim, 0.0, 1.0),
+            range,
+        };
+        let mut pieces = 0;
+        let bound = bisect(
+            range,
+            FIRST_PIECES,
+            &[],
+            CLOSE_RELATIVE,
+            floor,
+            [enough, f64::INFINITY],
+            None,
+            |a, b| {
+                pieces += 1;
+                piece_reparametrised_within(&sides, net, a, b, false, enough, |t| {
+                    reparametrised_endpoint(&sides, net, t)
+                })
+            },
+        )
+        .unwrap()
+        .expect("the gap is enclosed");
+        (bound, pieces)
+    }
+
+    /// tangency-labs/solidcraft#23139: a joint of the curve that is smooth in fact costs no
+    /// piece where the bound needed is within reach of the second order. The curve is one
+    /// parabola over a straight trim on a plane, `lift (2 t - t²)` above it, cut into two
+    /// Bézier pieces at `0.99` (de Casteljau's points, so its two spans meet with one
+    /// tangent up to their rounding). Through a fitted `ψ` the gap rises to `lift` at the
+    /// end with `|g''| = 2 lift`: a first piece, `1 / 32` long, has a second-order term of
+    /// `lift / 4096`, so each is within `1.001 lift` as it stands, the last one too, whose
+    /// larger end value is `lift`. Across the joint that piece was bounded to the first
+    /// order, `lift + h sup |g'| = lift (1 + 2 / 32²)`, above `1.001 lift`, and cut.
+    ///
+    /// A corner that is one keeps its cost: the curve of two straight pieces that meet
+    /// `lift` above the trim at `0.51` has, over the first piece `[0.5, 0.53125]`, end
+    /// values of `0.9804 lift` and `0.9566 lift` and no second derivative on either side,
+    /// and its bound is `lift`, not the `0.99 lift` asked for.
+    #[test]
+    fn a_smooth_joint_of_the_curve_costs_no_piece_through_psi() {
+        let t = Top::new();
+        let lift = 2.0e-4;
+        let (a, b) = ([0.2, 0.3], [0.8, 0.35]);
+        let half = [0.5, 0.325];
+        let data = |c: &Curve, two_d: bool| exact_curve_data(c, two_d).unwrap().unwrap().0;
+        let probes = [a, half, b].map(|f| Point2::new(t.uv(f).x, t.uv(f).y));
+        let net = NetSurface::of_exact(&t.k, &t.surface, &probes)
+            .unwrap()
+            .unwrap();
+        let psi = hermite_psi(&[(0.0, 0.0), (1.0, 1.0)], [0.0, 1.0]).unwrap();
+        assert!(!is_identity(&psi));
+        let trim = Top::curve(&[t.uv(a), t.uv(b)], 1, vec![0.0, 0.0, 1.0, 1.0], true);
+        let wn = data(&trim, true);
+
+        // (the parabola's Bézier points, and de Casteljau's at the joint)
+        let y = 0.99;
+        let [b0, b1, b2] = [t.point(a, 0.0), t.point(half, lift), t.point(b, lift)];
+        let between = |p: Point3, q: Point3| p + (q - p) * y;
+        let (l1, r1) = (between(b0, b1), between(b1, b2));
+        let joint = between(l1, r1);
+        let smooth = Top::curve(
+            &[b0, l1, joint, r1, b2],
+            2,
+            vec![0.0, 0.0, 0.0, y, y, 1.0, 1.0, 1.0],
+            false,
+        );
+        let cn = data(&smooth, false);
+        assert_eq!(kinks(&cn, 0.0, 1.0), [y]);
+        let (g, pieces) = reparametrised_pieces_within(&cn, &wn, &psi, &net, 1e-9, 1.001 * lift);
+        assert_eq!(pieces, FIRST_PIECES, "the pieces of the bisection");
+        assert!(
+            g >= lift * (1.0 - 1.0e-12) && g <= 1.001 * lift,
+            "{g:e} against {lift:e}"
+        );
+
+        let corner = 0.51;
+        let peak = [0.2 + 0.6 * corner, 0.3 + 0.05 * corner];
+        let cornered = Top::curve(
+            &[t.point(a, 0.0), t.point(peak, lift), t.point(b, 0.0)],
+            1,
+            vec![0.0, 0.0, corner, 1.0, 1.0],
+            false,
+        );
+        let cn = data(&cornered, false);
+        assert_eq!(kinks(&cn, 0.0, 1.0), [corner]);
+        let (g, _) = reparametrised_pieces_within(&cn, &wn, &psi, &net, 1e-9, 0.99 * lift);
+        assert!(
+            g >= lift * (1.0 - 1.0e-12) && g <= lift * (1.0 + 2.0 * CLOSE_RELATIVE),
+            "{g:e} against {lift:e}"
+        );
     }
 
     /// tangency-labs/solidcraft#25065: a corner of the curve at a piece's end, at equal

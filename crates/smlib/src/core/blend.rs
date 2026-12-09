@@ -542,6 +542,33 @@ fn chamfer_sides_with(body: &Body, edges: Edges<'_>, distance: f64, second: Cham
     Ok(w)
 }
 
+/// `smlib_chamfer_end`: a thread's end chamfered by the cut of its cone, the construction a
+/// chamfer of a threaded rim takes ([`solidcore_ops::blend::chamfer_end_by_cone`], on a copy of
+/// the body): the crest's circle about `axis` (the end face's outward normal) through `centre`,
+/// of `radius`, the chamfer's foot `distance` in from it along the face (out from it in a
+/// `bore`) and `depth` down the crest's wall, which runs on `wall` from the end face.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn chamfer_end(
+    body: &Body,
+    centre: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    distance: f64,
+    depth: f64,
+    bore: bool,
+    wall: f64,
+) -> Result<Body> {
+    if !centre.iter().chain(&axis).all(|x| x.is_finite()) || !size_ok(radius) || !size_ok(distance) || !size_ok(depth) || wall.is_nan() {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_chamfer_end";
+    let w = copy(CALL, body)?;
+    ops(CALL, &w, || {
+        solidcore_ops::blend::chamfer_end_by_cone(&w, centre, axis, radius, distance, depth, bore, wall, solidcore_ops::Contract::Closed)
+    })?;
+    Ok(w)
+}
+
 /// A tangent conic round between two setback rails.
 pub(crate) fn fillet_two_distances(body: &Body, points: &[[f64; 3]], tolerance: f64, distances: [f64; 2], flip: bool) -> Result<Body> {
     if !points_ok(points, false) || !tolerance_ok(tolerance) || !distances.into_iter().all(size_ok) {
