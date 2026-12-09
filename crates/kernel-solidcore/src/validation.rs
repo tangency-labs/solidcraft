@@ -243,12 +243,32 @@ impl DecodedCheck {
 /// ([`solidcraft_smlib::Brep::check_owned`]). Preserves [`KernelError::Internal`] when the
 /// solidcore wrapper catches a panic.
 pub(crate) fn check_decoded(what: &str, record: &Record) -> Result<DecodedCheck> {
+    check_decoded_scoped(what, record, false)
+}
+
+/// [`check_decoded`] at the stitch's scope (`check_stitched`): the tolerance pass holds to
+/// [`solidcore_ops::check::ValidityScope::Stitched`], as a stitch's own check does.
+fn check_decoded_scoped(what: &str, record: &Record, stitched: bool) -> Result<DecodedCheck> {
     let brep = match solidcraft_smlib::Brep::from_record(record, true) {
         Ok(b) => b,
         Err(solidcraft_smlib::Error::Record(u)) => return Ok(DecodedCheck::Refused(u.to_string())),
         Err(e) => return Err(crate::smlib_error(format!("{what}: re-import"), e)),
     };
-    brep.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e))
+    let check = if stitched { brep.check_stitched(CheckLevel::All) } else { brep.check_owned(CheckLevel::All) };
+    check.map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e))
+}
+
+/// [`check_imported`] at the stitch's scope: a kept stitch's edges carry the tolerances the
+/// stitch set, and its feature-end check holds the tolerance pass to them
+/// ([`check_decoded_scoped`]) as the stitch's own check did, not to the rule for every body.
+fn check_imported_stitched(what: &str, body: &Body) -> Result<DecodedCheck> {
+    if let Some(held) = held_check(body) {
+        return held;
+    }
+    match body.smlib().and_then(|b| b.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))) {
+        Ok(copy) => copy.check_stitched(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e)),
+        Err(_) => check_decoded_scoped(what, body.record(), true),
+    }
 }
 
 /// [`check_decoded`] of `body`'s record, on the form [`Body::smlib`] keeps for the operations
@@ -511,14 +531,21 @@ pub fn is_result_only_check_refusal(err: &KernelError) -> bool {
 
 /// SMLib's full check of a body a feature keeps, once a step of the feature left its check to
 /// the end: an error with the check's reason unless it passes. Checked on the body's decoded
-/// record as SMLib imports it for every later operation ([`check_imported`]). A mesh body has
+/// record as SMLib imports it for every later operation ([`check_imported`]); a body a stitch
+/// made is checked at the stitch's scope ([`check_imported_stitched`]). A mesh body has
 /// nothing to check.
 pub fn check_kept(body: &Body) -> Result<()> {
     if body.is_mesh() {
         return Ok(());
     }
     match body.unchecked.as_deref().and_then(|u| u.take(&body.record).map(|o| (u, o))) {
-        Some((u, operands)) => verdict(&u.what, Some(body), check_imported(&u.what, body), &operands),
+        Some((u, operands)) => {
+            // A stitch sets the tolerances of the edges it sewn: its kept body's check holds the
+            // tolerance pass to the stitch's scope, as the stitch's own check did, so a gap the
+            // stitch took is not refused only because its check moved to the feature's end.
+            let check = if u.what == "SMLib stitch" { check_imported_stitched(&u.what, body) } else { check_imported(&u.what, body) };
+            verdict(&u.what, Some(body), check, &operands)
+        }
         None if body.held_body().is_some() => verdict("SMLib", Some(body), check_imported("SMLib", body), &[]),
         None => verdict(
             "SMLib",
@@ -1158,6 +1185,67 @@ mod tests {
         assert!(!carried_curve_faults(&detail(edge), &[Ok(report(edge))]));
         assert!(!carried_curve_faults(&detail(&format!("{cusp14}\n{edge}")), &[Ok(report(&format!("{cusp14}\n{edge}")))]));
         assert!(!carried_curve_faults(&detail(cusp14), &[Ok(report(cusp14)), Err(solidcraft_smlib::Error::Cancelled("check"))]));
+    }
+
+    #[test]
+    fn the_kept_check_of_a_stitched_body_holds_the_stitchs_tolerances() {
+        use crate::stitch;
+        use crate::surfaces::patch_region;
+        use solidcore_record::brep as b;
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        use solidcraft_smlib::{Brep as SmBrep, CheckLevel};
+
+        // Two square patches side by side on z = 0, sharing the edge x = 1: the stitch sews them
+        // into one body with that edge shared.
+        let square = |x0: f64| {
+            patch_region(
+                &Plane::XY,
+                &Region2 {
+                    outer: Loop2 {
+                        segs: vec![
+                            Seg2::Line { a: Vec2::new(x0, 0.0), b: Vec2::new(x0 + 1.0, 0.0) },
+                            Seg2::Line { a: Vec2::new(x0 + 1.0, 0.0), b: Vec2::new(x0 + 1.0, 1.0) },
+                            Seg2::Line { a: Vec2::new(x0 + 1.0, 1.0), b: Vec2::new(x0, 1.0) },
+                            Seg2::Line { a: Vec2::new(x0, 1.0), b: Vec2::new(x0, 0.0) },
+                        ],
+                    },
+                    holes: vec![],
+                },
+            )
+            .unwrap()
+        };
+        let sewn = stitch(&[&square(0.0), &square(1.0)], 1e-6).unwrap();
+        let mut r = sewn.record().clone();
+        let shared = r.edges.iter().filter(|e| e.uses.len() == 2).count();
+        assert_eq!(shared, 1, "the stitch sews the shared edge");
+        // As issue_2975's lifted sheets do: the stored shared edge lifted 0.004 above the faces'
+        // plane, its zone (0.02) covering the lift, and vertex tolerances of 0.006 that do not
+        // cover half of it. The stitch sews the gap (its scope takes it); the rule for every
+        // body refuses it (a vertex gap past half the vertex tolerance).
+        let mut lifted = false;
+        for e in &mut r.edges {
+            if e.uses.len() == 2
+                && let b::Curve::Line { start, end } = &mut e.curve
+            {
+                start[2] += 0.004;
+                end[2] += 0.004;
+                e.tolerance = 0.02;
+                lifted = true;
+            }
+        }
+        assert!(lifted);
+        for v in &mut r.vertices {
+            v.tolerance = 0.006;
+        }
+        r.tolerance = 1e-4;
+        let body = crate::Body::from_record(r.clone()).unwrap();
+        // The rule for every body refuses what the stitch took:
+        let every = SmBrep::from_record(&r, true).unwrap().check(CheckLevel::All).unwrap();
+        assert!(!every.is_valid(), "{every}");
+        // so a kept stitch whose check moved to the feature's end must not gain that refusal:
+        // its check holds the tolerance pass to the stitch's scope, as its inline check did.
+        let kept = body.left_unchecked("SMLib stitch", &[]);
+        validating(Validation::EachFeature, || check_kept(&kept)).0.unwrap();
     }
 
     #[test]
