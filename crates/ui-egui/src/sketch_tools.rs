@@ -1700,11 +1700,6 @@ pub(crate) fn take_ended() -> bool {
     ENDED.with(|e| e.replace(false))
 }
 
-/// This click ends its tool: the job is done.
-pub(crate) fn end_tool() {
-    ENDED.with(|e| e.set(true));
-}
-
 /// Start Repair Link for `link` of the sketch being edited: the next model reference clicked
 /// becomes its source.
 pub(crate) fn start_repair(app: &mut SolveApp, link: &str) {

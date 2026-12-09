@@ -290,7 +290,7 @@ pub fn finish(app: &mut SolveApp) -> bool {
 }
 
 /// The chain's last segment ends on the point its first began at: the outline is closed, and the
-/// Line tool is done.
+/// chain ends.
 pub fn closed(app: &SolveApp, t: &Tool) -> bool {
     if t.cmd != LINE && !in_arc_mode(t) {
         return false;
@@ -331,8 +331,12 @@ pub fn place_arc(app: &mut SolveApp, tool: &mut Tool, end: &(Vec2, Option<String
         if let Some(start) = drawn_from {
             tool.chain.placed(id, start);
         }
-        if closed(app, tool) {
-            crate::sketch_tools::end_tool();
+        // The outline is closed: the chain ends, and the Line tool waits for a new one.
+        if closed(app, tool)
+            && let Some(line) = Tool::for_command(LINE)
+        {
+            *tool = line;
+            app.set_tool_hint(crate::tools::hint(LINE));
         }
     }
 }

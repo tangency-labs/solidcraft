@@ -52,8 +52,11 @@
  },
  {
   "expect": {
-   "tool": null
+   "tool": "sketch.line"
   }
+ },
+ {
+  "key": "Escape"
  },
  {
   "expect": {
