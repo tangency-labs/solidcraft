@@ -122,13 +122,16 @@ pub(super) fn chamfer_by_cone(
 /// bore) and `depth` down the crest's wall, which runs on `wall` from the end face
 /// ([`RimCone::at_end`]). The same cut and refusals as a chamfer of a threaded rim picked by
 /// its edges ([`chamfer_by_cone`]), so a thread's own chamfered end and a chamfer of its rim
-/// after it are one construction; it builds on a threaded end and on a plain one alike. The
-/// material within the section is held to no more than the ring's volume.
+/// after it are one construction; it builds on a threaded end and on a plain one alike. What
+/// lies within the section is the thread's own end, laid out from the thread, so it is not
+/// read for material the chamfer would run into.
 /// The faces the cut made are returned by index in `body`'s native face list.
 ///
 /// # Errors
-/// [`Error::Argument`] where the numbers make no section ([`RimCone::at_end`]); otherwise as
-/// [`chamfer_by_cone`] once its plan applies.
+/// [`Error::Argument`] where the numbers make no section ([`RimCone::at_end`]);
+/// [`Error::Unsupported`] where the cut leaves none of the part. The kernel's errors from the
+/// revolve, the boolean and the faces' checks; the contract's refusals;
+/// [`Error::ChangedMeanwhile`] as for [`chamfer_by_cone`].
 #[allow(clippy::too_many_arguments)]
 pub fn chamfer_end_by_cone(
     body: &Body,
@@ -172,7 +175,7 @@ pub fn chamfer_end_by_cone(
         &cone,
         expect,
         contract,
-        Within::NoMoreThanTheRing,
+        Within::TheThreadsOwn,
     )
 }
 
@@ -183,14 +186,16 @@ enum Within {
     /// ([`RimCone::holds_only_the_ring`]): a rim found by its edges, where nothing but those
     /// faces says the material is the thread's.
     OnlyTheRing,
-    /// No more than the ring, by its volume: a thread's end laid out from the thread itself (its
-    /// crest, its free end, the wall's length), whose walls are the thread's whatever surfaces
-    /// they are (a taper's flanks, a runout's, a boss's extruded side).
-    NoMoreThanTheRing,
+    /// Whatever the thread left there: a thread's end laid out from the thread itself (its
+    /// crest, its free end, the wall's length), where what lies within the section is the
+    /// thread's and its end's, whatever surfaces they are (a taper's flanks, a runout's, a
+    /// boss's extruded side, the end a part was made with).
+    TheThreadsOwn,
 }
 
 /// The cut of `snapshot` (a copy of `body`, `seen` its count when copied) by `cone`'s section
-/// turned about its axis, its checks (the material within it `held` to the ring), and `body`
+/// turned about its axis, its checks (the material within it `held` to the ring for a rim found
+/// by its edges), and `body`
 /// given the result: the construction a threaded rim's chamfer and a thread's chamfered end
 /// share. The faces the cut made are returned.
 ///
@@ -206,26 +211,27 @@ fn cut_by_cone(
     held: Within,
 ) -> Result<Vec<usize>> {
     let cutter = tool(cone)?;
-    let Some(within) = boolean(snapshot.copy()?, cutter.copy()?, BooleanOp::Intersect)? else {
-        return Err(Error::Unsupported(
-            "the cone of a threaded rim's chamfer holds none of the part",
-        ));
-    };
-    let alone = cone.takes_only_the_ring(within.volume(1e-8)?)
-        && (held == Within::NoMoreThanTheRing
-            || read_body("chamfer_by_cone", &within, |_, b| {
+    if held == Within::OnlyTheRing {
+        let Some(within) = boolean(snapshot.copy()?, cutter.copy()?, BooleanOp::Intersect)? else {
+            return Err(Error::Unsupported(
+                "the cone of a threaded rim's chamfer holds none of the part",
+            ));
+        };
+        let alone = cone.takes_only_the_ring(within.volume(1e-8)?)
+            && read_body("chamfer_by_cone", &within, |_, b| {
                 Ok(Ok::<_, Error>(cone.holds_only_the_ring(b)?))
-            })??);
-    if !alone {
-        let p = cone.at([cone.radius, 0.0]);
-        return Err(Error::TooLarge {
-            size: 0.0,
-            kind: FitKind::Distance,
-            at: Some([p.x, p.y, p.z]),
-            face: None,
-            why: Some(RoomReason::RunsIntoMaterial),
-            builds: false,
-        });
+            })??;
+        if !alone {
+            let p = cone.at([cone.radius, 0.0]);
+            return Err(Error::TooLarge {
+                size: 0.0,
+                kind: FitKind::Distance,
+                at: Some([p.x, p.y, p.z]),
+                face: None,
+                why: Some(RoomReason::RunsIntoMaterial),
+                builds: false,
+            });
+        }
     }
     let Some(out) = boolean(snapshot, cutter, BooleanOp::Subtract)? else {
         return Err(Error::Unsupported(
@@ -238,7 +244,8 @@ fn cut_by_cone(
         }
         Ok(Ok(cone.cone_faces(b)?))
     })??;
-    if made.is_empty() {
+    // a thread's end whose cone the part's own end already clears takes nothing more
+    if made.is_empty() && held == Within::OnlyTheRing {
         return Err(Error::Unsupported(
             "the cut of a threaded rim's chamfer made no face on its cone",
         ));
