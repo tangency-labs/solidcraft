@@ -23,7 +23,8 @@
 //! dispatch moves up family by family.
 //!
 //! Some calls kernel-api has no method for yet are plain forwards to solidcore's adapter, whose
-//! version stays the one implementation: the closest point on a body, [`point_closest`].
+//! version stays the one implementation: the closest point on a body, [`point_closest`]; the cap
+//! check after a split, [`splitface::has_cap_at`].
 //!
 //! solidcore comes with the `solidcore` feature, on by default. Without it (the stub build that
 //! `cargo xtask kernel-stub` reads, §3 "The acceptance test") the router has no kernel: no
@@ -153,6 +154,8 @@ pub use sheets::{
     revolve_sheet_whole_curves, sweep_sheet, sweep_sheet_point_path_whole_curves, sweep_sheet_point_path_with, sweep_sheet_points,
     sweep_sheet_points_with, sweep_sheet_whole_curves, sweep_sheet_with,
 };
+#[cfg(feature = "solidcore")]
+pub mod splitface;
 /// The stub kernel: the router's answers in a build without solidcore (§3, "The acceptance test").
 #[cfg(not(feature = "solidcore"))]
 pub mod stub;
