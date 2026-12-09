@@ -416,7 +416,7 @@ fn with_a_copy_selected_a_drag_on_another_free_part_moves_that_part() {
 
 /// With the free cube selected under a grounded lid, a drag over the lid moves the cube; with a
 /// construction plane between the lid's top and the cube, the plane stops the drag reaching the
-/// cube, as a plane in front of a part stops a drag on it.
+/// cube, as a plane in front of a part stops a drag on it, and the press takes the grounded lid.
 #[test]
 fn a_selected_part_is_not_grabbed_through_a_plane_in_front_of_it() {
     let (mut h, _, cube) = two_parts();
@@ -443,15 +443,9 @@ fn a_selected_part_is_not_grabbed_through_a_plane_in_front_of_it() {
     let face = hits.iter().position(|hit| matches!(hit, crate::viewport::Hit::Face { body, .. } if cube_bodies.contains(body)));
     assert!(plane.is_some_and(|p| face.is_some_and(|f| p < f)), "the plane lies in front of the cube: {hits:?}");
     press_and_move(&mut h, a, b, Default::default());
-    assert!(
-        h.app.viewport.occurrence_drag.is_none() && h.app.viewport.boxsel.is_some(),
-        "the plane in front stops the drag: drag {}, box {}, refused {}, plane resize {}, status {:?}",
-        h.app.viewport.occurrence_drag.is_some(),
-        h.app.viewport.boxsel.is_some(),
-        h.app.viewport.refused_press,
-        crate::plane_resize::dragging(),
-        status(&h)
-    );
+    // The press grabs the grounded lid in front of the plane instead: it stays, and says why.
+    assert!(h.app.viewport.occurrence_drag.is_none() && h.app.viewport.boxsel.is_none(), "the plane in front stops the drag");
+    assert!(status(&h).contains("Lid") && status(&h).contains("grounded"), "{:?}", status(&h));
     release(&mut h, b);
     assert!(origin(&h, &[cube]).dist(Vec3::ZERO) < 1e-9, "{:?}", origin(&h, &[cube]));
 }
