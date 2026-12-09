@@ -2777,13 +2777,16 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// it to its edges and grows its tolerance to cover them. A curve with no certain
     /// hull, or one reaching past the tolerance, is not absorbed: the capture distance,
     /// which only says how far apart definitions are merged, never decides it. Returns that
-    /// definition with the hull points of every definition's curve, which it records
-    /// ([`VertexDefinition::absorb_hull`]) so that a later move keeps them covered.
+    /// definition with the hull points of every definition's curve, which it takes over
+    /// ([`VertexDefinition::take_over_hull`]) so that a later move keeps them covered.
     ///
     /// Not upstream (tangency-labs/solidcore#3514): a curve is held as well when `start` combined
-    /// definitions away and its ball, widened to cover every point they had
-    /// ([`ProtoVertex::cover_absorbed`]), holds the curve's certified hull: the proto vertex
-    /// already made the points the curve joins one point, so the curve is a piece of it.
+    /// definitions away and the ball that covers every point they had
+    /// ([`ProtoVertex::absorbed_reach`], not the rest of the proto vertex's tolerance) holds
+    /// the curve's certified hull: the proto vertex already made the points the curve joins
+    /// one point, so the curve is a piece of it. The definition then grows to cover the hull
+    /// ([`VertexDefinition::take_over_hull`]), so only while that growth reaches no other
+    /// definition ([`Self::growth_reaches_another`]).
     /// Splitting it instead put a new definition, with the classifications of the one
     /// that stays, back at a point the proto vertex had combined away, and the two
     /// vertices that made in one B-rep, farther apart than their tolerances, could not
@@ -2792,7 +2795,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// radius is the computed distance of the farthest absorbed point, which can be the
     /// curve's own end, so a hull point is outside it only when proved so (its distance
     /// shrunk by its rounding and the hull's error, as two points are one unless proved
-    /// apart: docs/booleans.md, "One point or two").
+    /// apart: docs/booleans.md, "One point or two"); a hull point whose error spans the
+    /// ball is not known to be inside ([`curve_piece_not_beyond`]).
     fn curve_inside_one_vertex(
         &self,
         k: &Kernel,
@@ -2815,22 +2819,42 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         }
         let v0 = self.vd_ref(vd0)?;
         let (centre, reach) = (v0.position(), v0.tolerance(k));
-        // the ball of the points the proto vertex combined away, all of them covered
+        // the ball of the points the proto vertex combined away, and no more of its tolerance
         let ball = self
             .proto_vertex(start)
-            .filter(|p| !p.absorbed_points().is_empty() && !p.absorbed_unbounded())
-            .map(|p| (p.position(), p.tolerance(k)));
+            .and_then(|p| Some((p.position(), p.absorbed_reach()?)));
         let mut hull = Vec::new();
+        let mut beyond_vd0 = false;
         for &ed in eds {
             let d = self.ed_ref(ed)?;
             let ivl = d.xsect_interval();
             let curve = curve_of(brep, d.xsect_curve_3d())?;
-            let in_ball = ball.is_some_and(|(at, r)| curve_piece_not_beyond(curve, &ivl, at, r));
-            if !curve_piece_within(curve, &ivl, centre, reach) && !in_ball {
+            if !curve_piece_within(curve, &ivl, centre, reach) {
+                if !ball.is_some_and(|(at, r)| curve_piece_not_beyond(curve, &ivl, at, r)) {
+                    return Ok(None);
+                }
+                beyond_vd0 = true;
+            }
+            // (both tests hold only with a certain hull)
+            hull.extend(curve.piece_hull_points(&ivl).into_iter().flatten());
+        }
+        // The definition grows to cover the hull (`VertexDefinition::take_over_hull`), which
+        // holds only while that keeps clear of every other definition.
+        if beyond_vd0 {
+            // (as `covering_tolerance` measures, with the new points)
+            let Some(mut grown) = v0.covering_tolerance(k, centre) else {
+                return Ok(None);
+            };
+            for &(p, err) in &hull {
+                let d = p.distance(centre) * (1.0 + gamma(8)) + 2.0 * err;
+                if !d.is_finite() {
+                    return Ok(None);
+                }
+                grown = grown.max(d);
+            }
+            if self.growth_reaches_another(k, centre, reach, centre, grown, Some(start), &[vd0])? {
                 return Ok(None);
             }
-            // (`curve_piece_within` holds only with a certain hull)
-            hull.extend(curve.piece_hull_points(&ivl).into_iter().flatten());
         }
         Ok(Some((vd0, hull)))
     }
@@ -2963,9 +2987,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 if let Some((vd0, hull)) = inside {
                     // The edges that end on our proto vertex end on our curve, up to its
                     // length away from the vertex: ImprintIntersections fits the vertex
-                    // to them. The definition keeps the curve's hull covered if a later
-                    // split moves it.
-                    self.vd_mut(vd0)?.absorb_hull(hull);
+                    // to them. The definition covers the curve's hull, growing to it where
+                    // only its proto vertex's ball held the curve, and keeps it covered if a
+                    // later split moves it.
+                    self.vd_mut(vd0)?.take_over_hull(k, &hull)?;
                     let start = self.pv_live(start)?;
                     self.proto_vertex_mut(start)
                         .ok_or(dangling("proto vertex is deleted"))?
@@ -4119,7 +4144,9 @@ fn curve_piece_within(curve: &Curve, interval: &Extent1d, centre: Point3, reach:
 /// Not upstream (tangency-labs/solidcore#3514): whether no point of `curve` over `interval` is proved
 /// farther than `reach` from `centre`, on the same certain hull as [`curve_piece_within`]:
 /// every point's distance shrunk by its own rounding, less twice its coordinates' error
-/// bound, must be at most `reach`. `false` when the curve has no such certain hull, or for
+/// bound, must be at most `reach`. A point whose error spans the reach (twice the bound not
+/// below it) is not known at the ball's scale, so it is not taken as inside, as a distance
+/// that cannot be computed is not. `false` when the curve has no such certain hull, or for
 /// non-finite data or reach.
 fn curve_piece_not_beyond(curve: &Curve, interval: &Extent1d, centre: Point3, reach: f64) -> bool {
     let Some(points) = curve.piece_hull_points(interval) else {
@@ -4128,7 +4155,7 @@ fn curve_piece_not_beyond(curve: &Curve, interval: &Extent1d, centre: Point3, re
     !points.is_empty()
         && points.iter().all(|&(p, err)| {
             let d = p.distance(centre) * (1.0 - gamma(8)) - 2.0 * err;
-            d.is_finite() && d <= reach
+            d.is_finite() && 2.0 * err < reach && d <= reach
         })
 }
 
@@ -5699,6 +5726,70 @@ mod tests {
         }
     }
 
+    /// tangency-labs/solidcore#3514: a 5e-5 line from a definition of tolerance 1e-5 to a
+    /// point its proto vertex combined away (absorbed, the ball covering it) is a piece of
+    /// that proto vertex: dropped, the proto vertex marked, and the definition grown to
+    /// cover the line. With another definition 5.5e-5 away, clear of the definition's ball
+    /// but not of the grown one, it is not absorbed and upstream's split runs.
+    #[test]
+    fn a_self_loop_inside_its_proto_vertex_ball_grows_the_definition_over_it() {
+        for neighbour in [false, true] {
+            let k = Kernel::default();
+            let mut geo = Geo::default();
+            geo.curves.push(line([0.0, 0.0, 0.0], [5e-5, 0.0, 0.0]));
+            let mut m = manager();
+            m.set_capture_distance(0.01);
+            let p = Point3::new(0.0, 0.0, 0.0);
+            let pv = m.new_proto_vertex(p, 1e-5).unwrap();
+            m.add_proto_vertex(pv);
+            let (pc1, pc2) = (region_pc(R0), region_pc(R1));
+            let vd = VertexDefinition::new(&k, &geo, &pc1, &pc2, p, 1e-5, 1e-9, None).unwrap();
+            let vd = m.insert_vertex_definition(vd).unwrap();
+            m.add_vertex_definition(pv, vd).unwrap();
+            let ball = m.proto_vertex_mut(pv).unwrap();
+            ball.absorb(&[Point3::new(5e-5, 0.0, 0.0)], true);
+            ball.cover_absorbed();
+            if neighbour {
+                let q = Point3::new(5.5e-5, 0.0, 0.0);
+                let other = m.new_proto_vertex(q, 1e-5).unwrap();
+                m.add_proto_vertex(other);
+                let d = VertexDefinition::new(&k, &geo, &pc1, &pc2, q, 1e-5, 1e-9, None).unwrap();
+                let d = m.insert_vertex_definition(d).unwrap();
+                m.add_vertex_definition(other, d).unwrap();
+            }
+
+            let mut cc = CurveClassification::new(&k);
+            cc.set_curve(Some(H(0, ClassObjectKind::Curve)), false);
+            let ivl = geo.curves[0].natural_interval();
+            let mut ci1 = CurveInterval::with_interval(&k, &ivl, Some(&cc));
+            ci1.mid = region_pc(R0);
+            let mut ci2 = CurveInterval::with_interval(&k, &ivl, Some(&cc));
+            ci2.mid = region_pc(R1);
+            let pe = m
+                .create_proto_edge(&k, &mut geo, Some(pv), Some(pv), &cc, &ci1, &cc, &ci2)
+                .unwrap();
+            assert!(5e-5 >= 2.0 * m.proto_edge(pe).unwrap().raw_tolerance());
+            let result = m.resolve_proto_edge(&k, &mut geo, pe);
+            assert_eq!(
+                m.proto_vertex(pv).unwrap().absorbed_proto_edge(),
+                !neighbour
+            );
+            let def = m.vertex_def(vd).unwrap();
+            if neighbour {
+                // the split branch ran (see `assert_split_attempted`)
+                assert!(result.is_err());
+                assert!(def.absorbed_hull().is_empty());
+                assert_eq!(m.proto_edge(pe).unwrap().num_edge_definitions(), 1);
+            } else {
+                assert_eq!(result.unwrap().len(), 1, "the line's copy is deleted");
+                assert_eq!(m.proto_edge(pe).unwrap().num_edge_definitions(), 0);
+                assert_eq!(def.position(), p);
+                let (line, ivl) = (&geo.curves[0], geo.curves[0].natural_interval());
+                assert!(curve_piece_within(line, &ivl, p, def.tolerance(&k)));
+            }
+        }
+    }
+
     #[test]
     fn resolve_self_loop_inside_one_vertex_is_absorbed() {
         // tangency-labs/solidcore#1058 (WR-306): both ends of the line find the one vertex
@@ -5787,6 +5878,11 @@ mod tests {
         assert!(!curve_piece_within(&near, &ivl, o, 5e-5));
         assert!(!curve_piece_not_beyond(&near, &ivl, o, 4e-5));
         assert!(!curve_piece_not_beyond(&near, &ivl, o, f64::NAN));
+        // far from the origin the hull's error grows with the coordinates, not past this
+        let far = line([1e6, 0.0, 0.0], [1e6 + 5e-5, 0.0, 0.0]);
+        let (ivl, at) = (far.natural_interval(), Point3::new(1e6, 0.0, 0.0));
+        assert!(curve_piece_not_beyond(&far, &ivl, at, 6e-5));
+        assert!(!curve_piece_not_beyond(&far, &ivl, at, 4e-5));
     }
 
     /// WR-306 (#17888 review): a definition that absorbed a self-loop and is then moved by a

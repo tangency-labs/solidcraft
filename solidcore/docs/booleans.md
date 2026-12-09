@@ -659,7 +659,13 @@ point goes to the closest proto vertex it is not proved apart from, so a point w
 reaches a second proto vertex (one made after it, or merely farther) leaves two proto vertices that
 nothing proves two places: once every face pair's proto vertices are made, each such pair is
 combined (`combine_proto_vertices_not_proved_apart`), and a proto edge between them becomes a
-self-loop that is dropped within its ends' reach or refused (WR-214). A box corner 1.58e-5 inside a
+self-loop that is dropped within its ends' reach or refused (WR-214). A self-loop also stays a
+piece of its proto vertex when its certified hull is not proved outside the ball that covers the
+points the proto vertex combined away, and its definition then grows over the hull unless that
+reaches another definition (tangency-labs/solidcore#3514): a frustum's seam crossing a disc's plane
+1e-10 outside its rounded rim leaves an arc 2.75e-5 long between the seam point and the rim
+crossing the proto vertex took in, and splitting it put the crossing back as a second vertex of the
+disc that one frustum vertex could not be related to. A box corner 1.58e-5 inside a
 0.5 mm sphere (tess0033) crosses the sphere along its three edges 2.2e-5, 2.3e-5 and 9.9e-5 from the
 corner; the far crossing, on an edge 15° off the sphere, is fixed only to 1.2e-4 along it by one of
 its arcs, which reaches the corner: one point, the box and the sphere meeting there. A wall/round curve

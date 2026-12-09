@@ -2298,6 +2298,27 @@ impl ProtoVertex {
         self.absorbed_unbounded
     }
 
+    /// Not upstream (tangency-labs/solidcore#3514): the radius [`ProtoVertex::cover_absorbed`]
+    /// widens the tolerance to, the largest computed distance from the position to an
+    /// absorbed point rounded up by `γ_4`, whatever the tolerance holds besides; `None`
+    /// without absorbed points, when one could not be computed or a distance is not finite.
+    #[must_use]
+    pub fn absorbed_reach(&self) -> Option<f64> {
+        use crate::nurbs::math::gamma;
+        if self.absorbed_points.is_empty() || self.absorbed_unbounded {
+            return None;
+        }
+        let mut reach = 0.0_f64;
+        for &at in &self.absorbed_points {
+            let r = self.position.distance(at) * (1.0 + gamma(4));
+            if !r.is_finite() {
+                return None;
+            }
+            reach = reach.max(r);
+        }
+        Some(reach)
+    }
+
     /// Not upstream (#16637): records the computed points of vertex definitions combined
     /// away at this proto vertex, and whether every point of them was computed. It does not
     /// change the tolerance: the caller places the vertex ([`ProtoVertex::set_position`])

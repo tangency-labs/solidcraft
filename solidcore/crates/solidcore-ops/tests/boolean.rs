@@ -125,6 +125,23 @@ fn a_tilted_frustum_joins_a_disc_beside_its_rounded_rim() {
     for inside in [[0.0, 0.0, 4.0], point(10.0, 0.0)] {
         assert_eq!(joined.classify_point(inside).unwrap(), PointClass::Inside);
     }
+    // The frustum's upper half lies in the disc: the union keeps both operands' volume
+    // less the part they share, which their intersection holds.
+    let (a, b) = (volume(&disc), volume(&frustum));
+    let common = boolean(
+        disc.copy().unwrap(),
+        frustum.copy().unwrap(),
+        BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap();
+    let shared = volume(&common);
+    assert!(shared > 0.0 && shared < a.min(b), "{shared} of {a} and {b}");
+    assert!(
+        near(volume(&joined), a + b - shared),
+        "{} != {a} + {b} - {shared}",
+        volume(&joined)
+    );
 }
 
 /// The public repro in solidcraft#20408 joins two swept parts along their matching collars.
