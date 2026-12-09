@@ -46,6 +46,137 @@ use solidcore_ops::{
     Order, SetBack, Turn, Unblendable,
 };
 
+#[test]
+fn a_slotted_sphere_with_rounded_rims_can_round_its_floor_ring() {
+    use solidcore::surface::procedural_blend::exact::ExactClass;
+    use solidcore::topology::face::p2 as face;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::PointClass::{Inside, Outside};
+    use solidcore_ops::{make_sphere, BooleanOp};
+
+    all_fixes();
+    let sphere_radius = 25.0;
+    let half_width = 7.5;
+    let floor = 16.0;
+    let radius = 1.0;
+    let stock = make_sphere([0.0; 3], sphere_radius).unwrap();
+    let tool = make_box([-half_width, -30.0, floor], [2.0 * half_width, 60.0, 30.0]).unwrap();
+    let body = boolean(stock, tool, BooleanOp::Subtract).unwrap().unwrap();
+
+    // Round both whole wall-to-sphere arcs, including pieces split by the sphere's seam.
+    let rim_seeds = [-half_width, half_width].map(|x| {
+        let y = 5.0;
+        edge_at(
+            &body,
+            [x, y, (sphere_radius * sphere_radius - x * x - y * y).sqrt()],
+        )
+    });
+    let rim = tangent_chain(&body, None, &rim_seeds, &[], 2.0_f64.to_radians())
+        .unwrap()
+        .members;
+    blend(&body, Blend::Round, &rim, &[2.0], &[], Corners::Filled).unwrap();
+
+    // The reproduction picks the two straight edges and the four turns on the rim
+    // rounds directly. Its coordinates on the curved edges are approximate picks.
+    let floor_picks = [
+        [-half_width, 0.0, floor],
+        [-8.195882457590468, 15.766073534529255, floor],
+        [-8.195878090402207, -15.766078196027316, floor],
+        [half_width, 0.0, floor],
+        [8.195878069047849, 15.766078219386133, floor],
+        [8.19588234118163, -15.766073659632859, floor],
+    ];
+    let (k, brep) = kernel_copy(&body);
+    let ring = floor_picks.map(|pick| {
+        let point = Vec3::from_array(pick);
+        let (index, hit, tolerance) = brep
+            .edge_list()
+            .iter()
+            .enumerate()
+            .map(|(index, &edge)| {
+                let hit = edge_closest_point(&k, &brep, edge, point).unwrap();
+                (index, hit.closest, edge::tolerance(&brep, edge).unwrap())
+            })
+            .min_by(|a, b| a.1.distance.total_cmp(&b.1.distance))
+            .unwrap();
+        assert!(hit.distance < radius, "pick {pick:?}: {hit:?}");
+        assert!((hit.point.z - floor).abs() <= brep.tolerance().max(tolerance));
+        index
+    });
+    let distinct = ring.into_iter().collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(distinct.len(), 6, "picks: {ring:?}");
+    let rounded = blend(&body, Blend::Round, &ring, &[radius], &[], Corners::Filled).unwrap();
+    assert_eq!(rounded.dropped, vec![false; 6]);
+    body.check_solid().unwrap();
+    let check = body.check(CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "{check:?}");
+    assert_eq!(body.solid_count().unwrap(), 1);
+    assert_eq!(body.to_record().unwrap().0.shells.len(), 1);
+    // The eight input faces stay and the six picks each add one band. The
+    // wall-to-rim joins and the ends on the sphere each split four vertices in
+    // two. The closed sphere boundary gives E = V + F - 2.
+    assert_eq!(body.counts().unwrap(), [14, 34, 22]);
+
+    // The two straight floor edges between planes give exact cylinders. The
+    // other four floor edges turn on the R2 faces and give procedural rounds.
+    {
+        let brep = body.kernel();
+        let mut cylinders = 0;
+        let mut turns = 0;
+        for &face_id in brep.face_list() {
+            let surface = face::surface(&brep, face_id).unwrap().unwrap();
+            match surface.procedural_blend() {
+                Some(BlendRef::Exact { round, .. }) if round.class == ExactClass::Line => {
+                    assert_eq!(round.radius().to_bits(), radius.to_bits());
+                    cylinders += 1;
+                }
+                Some(BlendRef::Procedural(round)) => {
+                    for side in [0, 1] {
+                        assert_eq!(
+                            round.offset(side).unwrap().abs().to_bits(),
+                            radius.to_bits()
+                        );
+                    }
+                    turns += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!([cylinders, turns], [2, 4]);
+    }
+
+    // At y = 0 each concave round is a quarter circle with centre one radius in
+    // from the wall and above the floor. The two diagonal probes lie at squared
+    // distances 0.72 and 1.28 times r² from that centre.
+    for sign in [-1.0, 1.0] {
+        for (diagonal, class) in [(0.6, Outside), (0.8, Inside)] {
+            let x = half_width - radius + diagonal * radius;
+            let z = floor + radius - diagonal * radius;
+            assert_eq!(body.classify_point([sign * x, 0.0, z]).unwrap(), class);
+        }
+    }
+
+    // The rim cuts stop at the floor. The floor's blend balls touch that plane,
+    // so the volume removed or added there lies within one diameter of the plane.
+    // Below that band the sphere is intact. Above it the whole slot is empty.
+    let sphere_volume = 4.0 * PI / 3.0 * sphere_radius.powi(3);
+    let cap_height = sphere_radius - (floor - 2.0 * radius);
+    let lower = sphere_volume - PI * cap_height.powi(2) * (sphere_radius - cap_height / 3.0);
+    // In every section at |x| <= half_width the slot contains a circular segment
+    // of at least the radius at |x| = half_width. Integrate that common segment
+    // over the slot width to bound the missing volume from below.
+    let slice_radius_sq = sphere_radius.powi(2) - half_width.powi(2);
+    let z = floor + 2.0 * radius;
+    let segment = slice_radius_sq * det::acos(z / slice_radius_sq.sqrt())
+        - z * (slice_radius_sq - z * z).sqrt();
+    let upper = sphere_volume - 2.0 * half_width * segment;
+    let actual = volume(&body);
+    assert!(
+        (lower..upper).contains(&actual),
+        "{actual} vs {lower}..{upper}"
+    );
+}
+
 /// The two rails cut a triangle from the meridian of the revolved 35-degree lip (#25319).
 /// Its area times the circumference at its centroid is the volume removed.
 #[test]
