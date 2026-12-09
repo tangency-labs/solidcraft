@@ -2212,16 +2212,20 @@ fn component_name(app: &SolveApp, id: u64) -> String {
     crate::dialogs_part_size::browser_label(app, id, &name)
 }
 
+fn document_colour([r, g, b]: [u8; 3]) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
 fn component_colour_at(app: &SolveApp, pos: usize) -> Option<Color32> {
     let c = app.session.doc.components.get(pos)?;
-    let [r, g, b] = match c.identification_color {
+    let rgb = match c.identification_color {
         Some(rgb) => rgb,
         None if app.session.colored_components.is_some() => {
             solidcraft_engine::doc::component_color::automatic_color(c.identification_color_index.unwrap_or(pos as u64))
         }
         None => return None,
     };
-    Some(Color32::from_rgb(r, g, b))
+    Some(document_colour(rgb))
 }
 
 /// The identification colour a component's rows are marked with (#16677): the colour it was
@@ -2237,10 +2241,7 @@ fn component_colour_bar(app: &SolveApp, component: u64) -> Option<Color32> {
     if let Some(pos) = app.session.doc.components.iter().position(|c| c.id == component) {
         return component_colour_at(app, pos);
     }
-    app.session.colored_components.as_ref().map(|_| {
-        let [r, g, b] = solidcraft_engine::doc::component_color::automatic_color(0);
-        Color32::from_rgb(r, g, b)
-    })
+    app.session.colored_components.as_ref().map(|_| document_colour(solidcraft_engine::doc::component_color::automatic_color(0)))
 }
 
 /// Theme-tuned colour for a component and its nested Browser rows' vertical colour tab (#27671):
@@ -2257,8 +2258,7 @@ fn component_tab_color(app: &SolveApp, cache: &cache::Cache, component: u64) -> 
             return Some(colour);
         }
     } else if component != 0 && app.session.colored_components.is_some() {
-        let [r, g, b] = solidcraft_engine::doc::component_color::automatic_color(0);
-        return Some(Color32::from_rgb(r, g, b));
+        return Some(document_colour(solidcraft_engine::doc::component_color::automatic_color(0)));
     }
     let highlights = solidcraft_theme::Tokens::get().library_highlights;
     const ORDER: [usize; 5] = [1, 2, 4, 3, 0];
