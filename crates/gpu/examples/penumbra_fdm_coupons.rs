@@ -30,6 +30,7 @@ fn run(host: &ImageHost, out: &Path, key: &str, num: u64, r: ImageRequest, o: Jo
     Ok(())
 }
 fn main() -> R<()> {
+    solidcraft_engine_app::install();
     let mut a = std::env::args_os().skip(1);
     let input = a.next().ok_or("missing .sc input folder")?;
     let input = Path::new(&input);

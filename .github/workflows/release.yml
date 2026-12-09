@@ -126,8 +126,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: x86_64, runner: blacksmith-8vcpu-ubuntu-2204, deb: amd64 }
-          - { arch: aarch64, runner: blacksmith-8vcpu-ubuntu-2204-arm, deb: arm64 }
+          - { arch: x86_64, runner: blacksmith-16vcpu-ubuntu-2204, deb: amd64 }
+          - { arch: aarch64, runner: blacksmith-16vcpu-ubuntu-2204-arm, deb: arm64 }
     env:
       SOLIDCRAFT_VERSION: ${{ needs.version.outputs.version }}
       SOLIDCRAFT_BUILD_DATE: ${{ needs.version.outputs.date }}
@@ -409,7 +409,7 @@ jobs:
     name: macOS build ${{ matrix.arch }}
     needs: version
     if: needs.version.outputs.build == 'true'
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: blacksmith-12vcpu-macos-15
     strategy:
       fail-fast: false
       matrix:
@@ -504,7 +504,7 @@ jobs:
     if: needs.version.outputs.build == 'true'
     # Blacksmith, like every other job. SignPath only signs builds from GitHub-hosted runners, so
     # its steps stay off (WINDOWS_SIGNING=off) until Azure Artifact Signing replaces it.
-    runs-on: blacksmith-8vcpu-windows-2025
+    runs-on: blacksmith-16vcpu-windows-2025
     # The installer icon is the committed assets/icons/app/windows/exports/solidcraft.ico.
     # actions: read lets the SignPath action read this job's details and fetch the uploaded
     # artifact with GITHUB_TOKEN (the workflow default above grants contents: read only).
@@ -661,7 +661,7 @@ jobs:
     name: Web (wasm)
     needs: version
     if: needs.version.outputs.build == 'true'
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     env:
       SOLIDCRAFT_VERSION: ${{ needs.version.outputs.version }}
       TRUNK_VERSION: 0.21.14
