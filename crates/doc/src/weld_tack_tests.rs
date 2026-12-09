@@ -196,6 +196,23 @@ fn a_tack_on_a_butt_joint_is_half_a_dome() {
     near(vol(&tacks.bodies[0]), 2.0 * quarter(L), "the tack across the seam");
 }
 
+/// Across a root gap the faces' planes miss the dome's axis (no `wedge`), so the ellipsoid is cut
+/// by the prism of the section between them: the tack is its slab between the two faces.
+#[test]
+fn a_tack_across_a_root_gap_is_the_slab_of_the_dome_between_the_faces() {
+    let g = 2.0;
+    let a = bx([-50.0, -30.0, -8.0], [-g / 2.0, 30.0, 0.0]);
+    let b = bx([g / 2.0, -30.0, -8.0], [50.0, 30.0, 0.0]);
+    let joint = TackJoint {
+        path: vec![line([0.0, -30.0, 0.0], [0.0, 30.0, 0.0])],
+        faces: [(&a, face_at(&a, [-g / 2.0, 0.0, -4.0])), (&b, face_at(&b, [g / 2.0, 0.0, -4.0]))],
+    };
+    let tacks = tack_weld(&joint, &TackPlacement::Count { count: 1, length: L }).unwrap();
+    // the ellipsoid's section at x across the gap is an ellipse of area π (L/2) r (1 - x²/r²)
+    let r = L / LENGTH_OVER_RADIUS;
+    near(vol(&tacks.bodies[0]), PI * (L / 2.0) * r * (g - g.powi(3) / (12.0 * r * r)), "the tack in the gap");
+}
+
 #[test]
 fn a_point_off_the_joint_is_moved_onto_it_and_one_too_far_is_refused() {
     let (plate, stem, path) = tee(8.0);

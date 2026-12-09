@@ -58,7 +58,7 @@ use solidcore_record::Plane;
 use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::api::{Loop2, Plane as Frame, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
-use solidcraft_kernel::{Body, BoolOp, KernelError, PointClass, affine, half_space, revolve};
+use solidcraft_kernel::{Body, BoolOp, KernelError, PointClass, affine, half_space, intersect_prism, revolve};
 
 use crate::weld_joints::FoundJoint;
 use crate::weld_seam::{add, len, scale, sub};
@@ -489,17 +489,38 @@ fn dome(joint: &TackJoint, path: &Path, i: usize, s: f64, length: f64, r: f64, t
         None => {
             let place = [axis(t, length / 2.0), axis(into, r), axis(side, r), [p[0], p[1], p[2], 1.0]];
             let mut body = profiles::ball([0.0; 3], 1.0, Some(&place))?;
-            // the flat faces' planes before the parts (the same set either way): cut by one part
-            // first, the dome has a face in that part's plane, where the other part's face often
-            // lies too, and the second cut across the two took 10-25 times as long
-            for ((n, foot), is_flat) in normals.into_iter().zip(feet).zip(flat) {
-                // a curved face's tangent plane would cut the dome off where the face curves away
-                if !is_flat {
-                    continue;
+            let dot = |a: [f64; 3], b: [f64; 3]| affine::distance_along([0.0; 3], a, b);
+            if flat == [true, true] && normals.iter().all(|&n| dot(n, t).abs() <= SQUARE) {
+                // both planes run along the joint (a groove's root gap keeps them off the dome's
+                // axis, so no `wedge`): one boolean with the prism of the section between them,
+                // where a cut per plane took 50-200 ms each
+                let local = |v: [f64; 3]| [dot(v, into), dot(v, side)];
+                let reach = 2.0 * r;
+                let mut section = vec![[-reach, -reach], [reach, -reach], [reach, reach], [-reach, reach]];
+                for (n, foot) in normals.into_iter().zip(feet) {
+                    section = clip_to_half_plane(&section, local(n), local(sub(foot, p)));
                 }
-                // the flat face's plane; keep the side its outward normal points to
-                let plane = Plane::from_normal(foot.into(), n).ok_or(TackRefusal::Invalid("a face's plane the kernel cannot make"))?;
-                body = half_space(&body, &plane, true)?.0.ok_or(TackRefusal::Buried { tack: i })?;
+                if section.len() < 3 {
+                    return Err(TackRefusal::Buried { tack: i });
+                }
+                let v = |q: [f64; 2]| Vec2::new(q[0], q[1]);
+                let segs = (0..section.len()).map(|k| Seg2::Line { a: v(section[k]), b: v(section[(k + 1) % section.len()]) }).collect();
+                let frame = Frame { origin: Vec3::from(p), x: Vec3::from(into), y: Vec3::from(side) };
+                body = intersect_prism(&body, &frame, &Region2 { outer: Loop2 { segs }, holes: Vec::new() }, -length, length)?
+                    .ok_or(TackRefusal::Buried { tack: i })?;
+            } else {
+                // the flat faces' planes before the parts (the same set either way): cut by one part
+                // first, the dome has a face in that part's plane, where the other part's face often
+                // lies too, and the second cut across the two took 10-25 times as long
+                for ((n, foot), is_flat) in normals.into_iter().zip(feet).zip(flat) {
+                    // a curved face's tangent plane would cut the dome off where the face curves away
+                    if !is_flat {
+                        continue;
+                    }
+                    // the flat face's plane; keep the side its outward normal points to
+                    let plane = Plane::from_normal(foot.into(), n).ok_or(TackRefusal::Invalid("a face's plane the kernel cannot make"))?;
+                    body = half_space(&body, &plane, true)?.0.ok_or(TackRefusal::Buried { tack: i })?;
+                }
             }
             body
         }
@@ -558,7 +579,26 @@ fn vertices_behind(part: &Body, planes: &[([f64; 3], [f64; 3])], tol: f64) -> bo
     planes.iter().any(|&(on, normal)| points.iter().all(|&p| affine::distance_along(on, normal, p) <= tol))
 }
 
-/// How far from square to the joint (the cosine) a face's normal may be for [`wedge`].
+/// The convex polygon `section` (corners in order) cut to the side of the line through `on` that
+/// `normal` points to. A corner on the line is kept once, with no crossing made beside it.
+fn clip_to_half_plane(section: &[[f64; 2]], normal: [f64; 2], on: [f64; 2]) -> Vec<[f64; 2]> {
+    let height = |q: [f64; 2]| normal[0] * (q[0] - on[0]) + normal[1] * (q[1] - on[1]);
+    let mut out = Vec::new();
+    for (k, &a) in section.iter().enumerate() {
+        let b = section[(k + 1) % section.len()];
+        let (ha, hb) = (height(a), height(b));
+        if ha >= 0.0 {
+            out.push(a);
+        }
+        if (ha > 0.0 && hb < 0.0) || (ha < 0.0 && hb > 0.0) {
+            let f = ha / (ha - hb);
+            out.push([a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])]);
+        }
+    }
+    out
+}
+
+/// How far from square to the joint (the cosine) a face's normal may be for [`wedge`] and [`dome`]'s prism.
 const SQUARE: f64 = 1e-9;
 
 /// [`dome`]'s ellipsoid centred at `p` (`half` along the unit `t`, `r` across) kept on the outer
