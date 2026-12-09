@@ -13791,25 +13791,14 @@ fn blend_edge_reach(size: f64) -> f64 {
     size * 0.05 + 1e-3
 }
 
-/// Whether `b` can have an edge within `reach` of `p`: false only when `p` is outside the body's
-/// outline box grown by `reach` and a twentieth of its diagonal. Every edge's points lie in that
-/// box, but for a circle or an ellipse the box takes 17 points of the arc, so it can miss up to
-/// about 1 % of its extent; the twentieth covers that. Anything not finite keeps the full search.
-fn edge_may_reach(b: &ModelBody, p: Vec3, reach: f64) -> bool {
-    let bb = b.outline_bounds();
-    if !p.is_finite() || bb.is_empty() || !bb.min.is_finite() || !bb.max.is_finite() {
-        return true;
-    }
-    bb.inflated(reach + bb.diagonal() * 0.05).contains(p)
-}
-
 /// How far `p` is from the nearest edge of `b`, when within [`blend_edge_reach`].
 fn edge_within_reach(b: &ModelBody, p: Vec3) -> Option<f64> {
     if b.body.is_mesh() {
         return None;
     }
     let size = b.body.size();
-    if !edge_may_reach(b, p, blend_edge_reach(size)) {
+    // A body whose (kept) box is out of reach has no edge that near: its edges are not sampled.
+    if !Body::outline_may_reach(b.outline_bounds(), p, blend_edge_reach(size)) {
         return None;
     }
     #[cfg(test)]
@@ -14128,7 +14117,7 @@ fn edge_through(b: &ModelBody, p: Vec3) -> Option<f64> {
     }
     let size = b.body.size();
     let reach = (size * 2e-3).max(1e-3);
-    if !edge_may_reach(b, p, reach) {
+    if !Body::outline_may_reach(b.outline_bounds(), p, reach) {
         return None;
     }
     #[cfg(test)]
