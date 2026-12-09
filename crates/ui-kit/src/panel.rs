@@ -811,6 +811,13 @@ impl<'a> Panel<'a> {
         self
     }
 
+    /// How much taller the card with this `id` wanted to be on the last frame than it was: the
+    /// part of its body that scrolled out of sight. A card placed by its bottom edge is placed for
+    /// its whole height.
+    pub fn wanted_height(ctx: &egui::Context, id: egui::Id) -> f32 {
+        ctx.data(|d| d.get_temp::<f32>(id.with("body_wants"))).filter(|h| h.is_finite()).unwrap_or(0.0)
+    }
+
     /// The scrolling body's height on the last frame, for a card the user resizes.
     pub fn last_body_height(&self, ctx: &egui::Context) -> Option<f32> {
         ctx.data(|d| d.get_temp(self.id.with("body_height")))
@@ -1050,6 +1057,7 @@ impl<'a> Panel<'a> {
                         if self.body_height.is_none() { scroll.inner_rect.height().min(scroll.content_size.y) } else { scroll.inner_rect.height() };
                     ui.ctx().data_mut(|d| {
                         d.insert_temp(self.id.with("body_height"), shown);
+                        d.insert_temp(self.id.with("body_wants"), (scroll.content_size.y - shown).max(0.0));
                         let scrolls = scroll.content_size.y > scroll.inner_rect.height() + 0.5;
                         d.insert_temp(self.id.with("body_scrollbar"), scrolls.then_some(scroll.inner_rect));
                     });

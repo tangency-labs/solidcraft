@@ -6606,7 +6606,7 @@ fn bar_dock_key(d: &Dialog) -> &'static str {
 }
 
 /// A tool dialog docked beside the navigation bar: its anchor (top-right corner) there and the
-/// size it was placed for, the size it had when last drawn (`guess` before it ever was). None:
+/// size it had when last drawn (`guess` before it ever was), which it is placed from. None:
 /// the tool `key` is not docked, or there is no bar or no room in `bounds`.
 pub(crate) fn bar_docked(
     app: &SolveApp,
@@ -6618,9 +6618,10 @@ pub(crate) fn bar_docked(
 ) -> Option<(egui::Pos2, egui::Vec2)> {
     let side = app.preferences.dialog_dock.get(key).and_then(|s| crate::canvas::BarDock::from_pref(s))?;
     let bar = crate::canvas::nav_bar_in(ctx, bounds)?;
-    let size = ctx.memory(|m| m.area_rect(window)).map_or(guess, |r| r.size());
-    let r = crate::canvas::dialog_by_bar(bar, bounds, side, size)?;
-    Some((egui::pos2(r.right(), r.top().max(bounds.top())), size))
+    let drawn = ctx.memory(|m| m.area_rect(window)).map_or(guess, |r| r.size());
+    // Placed for its whole height: a card held short by the room below its top would stay short.
+    let r = crate::canvas::dialog_by_bar(bar, bounds, side, drawn + egui::vec2(0.0, crate::ui_kit::Panel::wanted_height(ctx, window)))?;
+    Some((egui::pos2(r.right(), r.top().max(bounds.top())), drawn))
 }
 
 /// After a dialog docked beside the bar is drawn at `rect`: placed for another size (it grew or
@@ -6632,6 +6633,7 @@ pub(crate) fn settle_bar_docked(ctx: &egui::Context, placed: Option<(egui::Pos2,
         && (rect.size() - size).abs().max_elem() > 0.5
     {
         ctx.request_discard("docked dialog resized");
+        ctx.request_repaint();
     }
 }
 
