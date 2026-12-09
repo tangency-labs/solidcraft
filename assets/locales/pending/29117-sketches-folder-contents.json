@@ -1,0 +1,17 @@
+{
+  "de": {
+    "browser.sketches_all_tip": "Alt-Klick auf das Auge des Ordners (Wahltaste-Klick unter macOS) bewirkt dasselbe.",
+    "browser.sketches_hide_all": "Alle Skizzen ausblenden",
+    "browser.sketches_show_all": "Alle Skizzen einblenden"
+  },
+  "en": {
+    "browser.sketches_all_tip": "Alt-click the folder's eye (Option-click on macOS) to do the same.",
+    "browser.sketches_hide_all": "Hide All Sketches",
+    "browser.sketches_show_all": "Show All Sketches"
+  },
+  "fr": {
+    "browser.sketches_all_tip": "Alt+clic sur l'œil du dossier (Option+clic sur macOS) fait la même chose.",
+    "browser.sketches_hide_all": "Masquer toutes les esquisses",
+    "browser.sketches_show_all": "Afficher toutes les esquisses"
+  }
+}

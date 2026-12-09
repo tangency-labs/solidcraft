@@ -4067,6 +4067,7 @@ mod tests {
             "ui.updateView",
             "ui.folderVisible",
             "ui.groupContentsVisible",
+            "ui.sketchesFolderVisible",
             "ui.originAll",
             "ui.originPart",
             "ui.lookAt",
