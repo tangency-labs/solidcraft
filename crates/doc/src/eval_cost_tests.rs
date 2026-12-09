@@ -44,6 +44,8 @@ pub(crate) struct Counts {
     pub mesh_digested: usize,
     pub joint_faces: usize,
     pub faces_at: usize,
+    /// Measurements [`ModelBody::edge_measures`] made of a body's edges (`model.edges`).
+    pub edge_measures: usize,
     /// Kernel asks [`ModelBody::smooth_edges`] made for the edges it did not know yet.
     pub smooth_edges: usize,
     pub measures: usize,
@@ -104,6 +106,7 @@ thread_local! {
             mesh_digested: 0,
             joint_faces: 0,
             faces_at: 0,
+            edge_measures: 0,
             smooth_edges: 0,
             measures: 0,
             body_searches: 0,
@@ -239,6 +242,7 @@ pub(crate) fn add(delta: Counts) {
         mesh_digested,
         joint_faces,
         faces_at,
+        edge_measures,
         smooth_edges,
         measures,
         body_searches,
@@ -284,6 +288,7 @@ pub(crate) fn add(delta: Counts) {
         c.mesh_digested += mesh_digested;
         c.joint_faces += joint_faces;
         c.faces_at += faces_at;
+        c.edge_measures += edge_measures;
         c.smooth_edges += smooth_edges;
         c.measures += measures;
         c.body_searches += body_searches;
@@ -517,6 +522,78 @@ fn face_measurements_are_bounded_and_take_any_tolerance() {
         assert!((measured_area(&body, 1e-3) - 2200.0).abs() < 1e-6);
     });
     assert_eq!(work.faces_at, 1, "a dropped measurement is made again, once: {work:?}");
+}
+
+/// `model.edges` measures a body's edges once per geometry and tolerance (#29328): every call
+/// answers what measuring them again answers, bit for bit, errors included; snapshots share the
+/// measurement, and a replaced body is measured anew.
+mod edge_measures {
+    use super::*;
+
+    /// What `model.edges` measured on every call before: [`kernel::Body::edges`], then each
+    /// edge's `mid` and `length` on its exact curve where the kernel gives one. `Debug` of an
+    /// `f64` round-trips, so equal text is equal bits.
+    fn measured_again(body: &kernel::Body, tol: f64) -> std::result::Result<String, String> {
+        let edges = body.edges(tol).map_err(|e| e.to_string())?;
+        let old: Vec<EdgeMeasure> = edges
+            .iter()
+            .map(|e| {
+                let (mid, length) = super::super::exact_mid_and_length(body, e.index).unwrap_or((e.mid, e.length));
+                EdgeMeasure { index: e.index, mid, length, start: e.points.first().copied(), end: e.points.last().copied() }
+            })
+            .collect();
+        Ok(format!("{old:?}"))
+    }
+
+    fn listed(body: &ModelBody, tol: f64) -> std::result::Result<String, String> {
+        body.edge_measures(tol).map(|edges| format!("{edges:?}")).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn edges_are_measured_once_per_body_and_tolerance() {
+        let mut state = ModelState::default();
+        state.bodies.push(ModelBody::new("Pin".into(), kernel::cylinder(Vec3::ZERO, Vec3::Z, 2.0, 10.0).unwrap(), 0));
+        let snapshot = state.clone();
+        let expected = measured_again(&state.bodies[0].body, 0.02);
+        let work = counted(|| {
+            for _ in 0..8 {
+                assert_eq!(listed(&state.bodies[0], 0.02), expected);
+                assert_eq!(listed(&snapshot.bodies[0], 0.02), expected);
+            }
+        });
+        assert_eq!(work.edge_measures, 1, "every call and every snapshot shares one measurement: {work:?}");
+
+        // Body is public; a clone's old measurement must never mask a direct replacement.
+        state.bodies[0].body = kernel::cylinder(Vec3::ZERO, Vec3::Z, 3.0, 10.0).unwrap();
+        let replaced = measured_again(&state.bodies[0].body, 0.02);
+        assert_ne!(replaced, expected);
+        let work = counted(|| {
+            for _ in 0..3 {
+                assert_eq!(listed(&state.bodies[0], 0.02), replaced);
+                assert_eq!(listed(&snapshot.bodies[0], 0.02), expected);
+            }
+        });
+        assert_eq!(work.edge_measures, 1, "only the replaced body is measured, and the snapshot keeps its own: {work:?}");
+    }
+
+    /// Straight edges, circles and a hole's rims, at any tolerance (hostile ones included): the
+    /// same answer or the same error as measuring again, and a bounded number kept.
+    #[test]
+    fn edges_answer_as_measuring_them_again_at_any_tolerance() {
+        let plate = kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 5.0)).unwrap();
+        let bore = kernel::cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::Z, 4.0, 7.0).unwrap();
+        let holed = kernel::boolean(&plate, &bore, kernel::BoolOp::Cut).unwrap().unwrap();
+        for body in [plate, bore, holed] {
+            let model_body = ModelBody::new("B".into(), body.clone(), 0);
+            for tol in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0, 1e-3, 0.08, 1e300] {
+                let direct = measured_again(&body, tol);
+                for _ in 0..2 {
+                    assert_eq!(listed(&model_body, tol), direct, "tolerance {tol}");
+                }
+            }
+            assert_eq!(model_body.edge_measures.lock().unwrap().len(), super::super::EDGES_KEPT, "the measurements kept are bounded");
+        }
+    }
 }
 
 /// A point inside display edge `edge` of `body`: halfway along a straight edge, or a middle
