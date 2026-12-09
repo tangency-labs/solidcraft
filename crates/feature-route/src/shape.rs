@@ -600,6 +600,12 @@ impl Problem {
             Some(sh) => sh.spans.iter().map(|sp| sp.tangents.len()).collect(),
             None => held.iter().map(|l| if total > 0.0 { ((options.segments as f64 * l / total).round() as usize).max(4) } else { 4 }).collect(),
         };
+        // The cap is on the segments the solve takes, which is not what was asked for: rounding
+        // moves each span's share by less than one, and the floor of 4 a span has no limit of
+        // its own (a route of 1,025 anchors took 4,096 segments: a matrix 11,264 square, 1 GB).
+        if n.iter().sum::<usize>() > MAX_SEGMENTS + spans {
+            return Err(ShapeError::Invalid("the route's spans take more than 1024 segments between them, at least 4 each: fewer anchors"));
+        }
         let fixed_start: Vec<Option<Vec3>> = (0..spans).map(|s| directions[s]).collect();
         let fixed_end: Vec<Option<Vec3>> = (0..spans).map(|s| directions[s + 1]).collect();
         let mut col = 0;
@@ -1495,6 +1501,12 @@ mod tests {
         // The dense Newton matrix is bounded before it is made.
         let many = ShapeOptions { segments: MAX_SEGMENTS + 1, ..ShapeOptions::default() };
         assert!(matches!(shape(&a, &[2.0], None, many), Err(ShapeError::Invalid(_))));
+        // It is the segments the solve takes that are bounded, not only the ones asked for: at
+        // the floor of 4 a span, 400 spans take 1,600 whatever was asked. The most anchors the
+        // route commands take (64) are far inside.
+        let chain: Vec<ShapeAnchor> = (0..=400).map(|i| tied(v(f64::from(i), 0.0, 0.0))).collect();
+        assert!(matches!(shape(&chain, &[1.0; 400], None, ShapeOptions::default()), Err(ShapeError::Invalid(_))));
+        assert!(shape(&chain[..64], &[1.0; 63], None, ShapeOptions::default()).is_ok());
     }
 
     #[test]
