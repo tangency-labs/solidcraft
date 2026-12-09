@@ -95,7 +95,7 @@ pub struct MoveEngagement {
     pub samples: usize,
     /// The largest engaged arc anywhere on it (radians).
     pub max_arc: f64,
-    /// The radial depth of cut that arc stands for: `R(1 − cos(arc/2))` (mm).
+    /// The radial depth of cut that arc stands for: `R(1 − cos arc)` (mm).
     pub max_depth: f64,
     /// The largest chip thickness, `feed / (rpm · flutes) · sin(arc/2)` (mm); `None` without a
     /// spindle speed or feed.
