@@ -959,6 +959,34 @@ fn a_hole_too_narrow_or_a_shaft_too_thick_takes_the_threads_size() {
     assert!((over_crests(&s, "Shaft") - 8.0).abs() < 1e-6, "{}", over_crests(&s, "Shaft"));
 }
 
+/// #17146: an 80 x 50 x 8 plate with a Ø24 boss 14 high on it and a Ø12 bore down through both,
+/// and a Ø3 hole drilled in from the plate's side along y at x = 40, z = 4, which runs into the
+/// bore (y 19 … 31), so the hole's wall is open there. A modelled M3 thread in the hole's near
+/// part was refused: "this 3 mm hole is too wide for a modelled M3 thread ... its wall is open
+/// along the thread". It builds with no warning: the hole is set to M3's minor diameter,
+/// D1 = 3 − 1.082532 · 0.5, and the thread cut into that, back out to at most the 3 mm it was. So
+/// the part gains less than the ring between the two diameters over the 19 mm to the bore.
+#[test]
+fn a_modelled_thread_in_a_hole_that_runs_into_a_bore_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 8, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 12, "height": 14, "base": [40, 25, 8], "operation": "join", "targets": ["Plate"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 22, "base": [40, 25, 0], "operation": "cut", "targets": ["Plate"]}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 1.5, "height": 50, "base": [40, 0, 4], "axis": [0, 1, 0], "operation": "cut", "targets": ["Plate"]}),
+    );
+    let before = exact_volume(&s, "Plate");
+    let made = run(&mut s, "solid.thread", json!({"face": [38.5, 5, 4], "designation": "M3", "modeled": true}));
+    assert!(made["warning"].is_null(), "{made}");
+    assert!(s.model.state().body("Plate").unwrap().body.validity().is_empty());
+    let d1 = 3.0 - 1.082532 * 0.5;
+    let gained = exact_volume(&s, "Plate") - before;
+    let ring = PI / 4.0 * (9.0 - d1 * d1) * 19.0;
+    assert!(gained > 0.0 && gained < ring, "{gained} of at most {ring}");
+}
+
 /// #15925: a modelled thread on a Ø44 x 30 shaft was refused, "this 44 mm shaft is too thick for
 /// a modelled M42 thread; make the shaft 42 mm for M42". A modelled thread sets its face to the
 /// thread's size first, so each builds with no warning: M42 turns the shaft down to 42 mm over

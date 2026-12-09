@@ -1193,3 +1193,103 @@ fn auto_mark_inspect_reports_excessive_limits_and_clears_when_disabled() {
     assert_eq!(unset_result["enabled"], false);
     assert!(unset_result.get("reason").is_none());
 }
+
+/// #28793: picking a face by a point on it must not be refused as "on 2 faces" when another
+/// body merely has a face within its 5 % pick reach. Genuine ties (touching coplanar faces,
+/// shared edges) remain refused, and the 5 % fallback stays for points off every face.
+#[test]
+fn face_dimension_point_pick_prefers_exact_face_over_nearby_body() {
+    let front_view = |s: &mut Session| -> Value {
+        let drawing = run(s, "drawing.create", json!({"standard_views": true}));
+        let views = drawing["sheets"][0]["views"].as_array().unwrap();
+        let front = views.iter().find(|v| v["name"] == "Front" || v["label"] == "Front" || v["direction"] == "front").unwrap_or(&views[0]);
+        front["id"].clone()
+    };
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"name": "Plate", "length": 650, "width": 600, "height": 18}));
+    run(&mut s, "solid.box", json!({"operation": "new", "name": "Plate 2", "length": 650, "width": 600, "height": 18, "corner": [0, 0, 22]}));
+    let front = front_view(&mut s);
+
+    // Exact repro from #28793: top and bottom of Plate with Plate 2 4 mm above (well inside 5 % ≈ 44 mm).
+    let r = run(
+        &mut s,
+        "drawing.dimension.add",
+        json!({"view": front, "dry_run": true, "kind": {"faces": {"a": [325, 300, 18], "b": [325, 300, 0], "direction": "vertical"}}}),
+    );
+    assert!((r["value"].as_f64().unwrap() - 18.0).abs() < 1e-6, "{r}");
+
+    // Gap between the two parallel panels: each pick lies exactly on its own panel's face.
+    let gap = run(
+        &mut s,
+        "drawing.dimension.add",
+        json!({"view": front, "dry_run": true, "kind": {"faces": {"a": [325, 300, 22], "b": [325, 300, 18], "direction": "vertical"}}}),
+    );
+    assert!((gap["value"].as_f64().unwrap() - 4.0).abs() < 1e-6, "{gap}");
+
+    // Slightly rounded point (0.01 mm off Plate's top face, 3.99 mm from Plate 2) still picks Plate.
+    let near = run(
+        &mut s,
+        "drawing.dimension.add",
+        json!({"view": front, "dry_run": true, "kind": {"faces": {"a": [325, 300, 18.01], "b": [325, 300, 0], "direction": "vertical"}}}),
+    );
+    assert!((near["value"].as_f64().unwrap() - 18.0).abs() < 1e-6, "{near}");
+
+    // Shared edge on one body is genuinely on 2 faces and stays refused.
+    let edge_err = s
+        .execute(
+            "drawing.dimension.add",
+            &json!({"view": front, "dry_run": true, "kind": {"faces": {"a": [0, 300, 18], "b": [325, 300, 0], "direction": "vertical"}}}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(edge_err.contains("is on 2 faces"), "{edge_err}");
+
+    // Far-away point is refused as "no face".
+    let far_err = s
+        .execute(
+            "drawing.dimension.add",
+            &json!({"view": front, "dry_run": true, "kind": {"faces": {"a": [325, 300, 200], "b": [325, 300, 0], "direction": "vertical"}}}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(far_err.contains("no face at"), "{far_err}");
+
+    // Genuine coplanar touch between two bodies stays refused as ambiguous.
+    let mut s_touch = Session::default();
+    run(&mut s_touch, "solid.box", json!({"name": "Bottom", "length": 100, "width": 100, "height": 18}));
+    run(&mut s_touch, "solid.box", json!({"operation": "new", "name": "Top", "length": 100, "width": 100, "height": 18, "corner": [0, 0, 18]}));
+    let front = front_view(&mut s_touch);
+    let touch_err = s_touch
+        .execute(
+            "drawing.dimension.add",
+            &json!({"view": front, "dry_run": true, "kind": {"faces": {"a": [50, 50, 18], "b": [50, 50, 0], "direction": "vertical"}}}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(touch_err.contains("is on 2 faces"), "{touch_err}");
+
+    // Single body: 5 % pick reach still catches a rough pick off every face.
+    let mut s_one = Session::default();
+    run(&mut s_one, "solid.box", json!({"name": "Plate", "length": 650, "width": 600, "height": 18}));
+    let front = front_view(&mut s_one);
+    let rough = run(
+        &mut s_one,
+        "drawing.dimension.add",
+        json!({"view": front, "dry_run": true, "kind": {"faces": {"a": [325, 300, 19.0], "b": [325, 300, 0], "direction": "vertical"}}}),
+    );
+    assert!((rough["value"].as_f64().unwrap() - 18.0).abs() < 1e-6, "{rough}");
+
+    // Small body 0.1 mm above a much larger slab: a pick 0.005 mm off the small body's face
+    // resolves to the small body rather than being stolen by the slab's larger relative tier.
+    let mut s_scale = Session::default();
+    run(&mut s_scale, "solid.box", json!({"name": "Slab", "length": 1000, "width": 1000, "height": 20}));
+    run(&mut s_scale, "solid.box", json!({"operation": "new", "name": "Pin", "length": 10, "width": 10, "height": 10, "corner": [500, 500, 20.1]}));
+    let front = front_view(&mut s_scale);
+    let small = run(
+        &mut s_scale,
+        "drawing.dimension.add",
+        json!({"view": front, "dry_run": true, "kind": {"faces": {"a": [505, 505, 20.095], "b": [505, 505, 30.1], "direction": "vertical"}}}),
+    );
+    assert!((small["value"].as_f64().unwrap() - 10.0).abs() < 1e-6, "{small}");
+}
