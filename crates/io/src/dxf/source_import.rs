@@ -191,9 +191,18 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                     DxfShape::SourcePolyline { vertices, closed: entity.get(70).is_some_and(|v| (v as i64) & 1 == 1) }
                 }
                 "POLYLINE" => {
+                    // Group 70 says what the VERTEX records are (DXF reference, POLYLINE and
+                    // VERTEX): a polygon mesh (16) or a polyface mesh (64) is a surface, whose
+                    // records are not the corners of one line; a spline-fit polyline keeps the
+                    // control points of its frame (VERTEX flag 16) beside the points of its curve.
+                    let flag = |record: &Ent, bits: i64| record.get(70).is_some_and(|v| (v as i64) & bits != 0);
+                    let mesh = flag(&entity, 16 | 64);
                     let mut vertices = Vec::new();
                     while iter.peek().is_some_and(|v| v.kind == "VERTEX") {
                         let Some(vertex) = iter.next() else { break };
+                        if mesh || flag(&vertex, 16) {
+                            continue;
+                        }
                         if let (Some(x), Some(y)) = (vertex.get(10), vertex.get(20)) {
                             budget.charge(1, std::mem::size_of::<DxfVertex>())?;
                             budget.copied(1)?;
@@ -204,7 +213,7 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                     if iter.peek().is_some_and(|v| v.kind == "SEQEND") {
                         iter.next();
                     }
-                    DxfShape::SourcePolyline { vertices, closed: entity.get(70).is_some_and(|v| (v as i64) & 1 == 1) }
+                    if mesh { omitted("POLYLINE")? } else { DxfShape::SourcePolyline { vertices, closed: flag(&entity, 1) } }
                 }
                 "ELLIPSE" => match (entity.get(10), entity.get(20), entity.get(11), entity.get(21), entity.get(40)) {
                     (Some(x), Some(y), Some(mx), Some(my), Some(ratio)) => DxfShape::SourceEllipse {
