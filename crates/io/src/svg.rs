@@ -225,8 +225,52 @@ fn attr<'a>(a: &'a [(String, String)], k: &str) -> Option<&'a str> {
     a.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str())
 }
 
-fn num_attr(a: &[(String, String)], k: &str) -> f64 {
-    attr(a, k).map(numbers).and_then(|v| v.first().copied()).unwrap_or(0.0)
+/// A length in user units (SVG 1.1, 7.10): a pixel is one user unit and each other unit is so
+/// many pixels, so `10mm` is not 10 user units. A unit that is no fixed number of pixels (one
+/// that depends on a font or on the window) is not read. `None` without a number.
+fn user_units(v: &str, px_mm: f64) -> Option<f64> {
+    let v = v.trim();
+    let number = numbers(v).first().copied()?;
+    // A plain number, or a number of pixels, is user units as it stands.
+    if v.ends_with("px") || !v.ends_with(|c: char| c.is_ascii_alphabetic()) {
+        return Some(number);
+    }
+    Some(length_mm(v, px_mm).map_or(number, |mm| mm / px_mm))
+}
+
+/// The coordinates and lengths an element gives, in user units: a length with a unit as that
+/// many pixels ([`user_units`]), a percentage as that share of the viewport the element stands
+/// in (SVG 1.1, 7.10). A percentage of a viewport whose size is not known is read as its number.
+struct Lengths<'a> {
+    /// The element's attributes.
+    a: &'a [(String, String)],
+    /// One pixel in millimetres.
+    px_mm: f64,
+    /// The viewport the element stands in.
+    viewport: Viewport,
+}
+
+impl Lengths<'_> {
+    /// A coordinate or length along x: a percentage is of the viewport's width.
+    fn x(&self, k: &str) -> f64 {
+        self.read(k, self.viewport.width)
+    }
+    /// A coordinate or length along y: a percentage is of the viewport's height.
+    fn y(&self, k: &str) -> f64 {
+        self.read(k, self.viewport.height)
+    }
+    /// A length along no axis (a circle's radius): a percentage is of the viewport's diagonal
+    /// over the square root of two.
+    fn r(&self, k: &str) -> f64 {
+        self.read(k, self.viewport.width.zip(self.viewport.height).map(|(w, h)| w.hypot(h) / std::f64::consts::SQRT_2))
+    }
+    fn read(&self, k: &str, whole: Option<f64>) -> f64 {
+        let Some(v) = attr(self.a, k) else { return 0.0 };
+        match (v.trim().strip_suffix('%'), whole) {
+            (Some(percent), Some(whole)) => numbers(percent).first().map_or(0.0, |p| p / 100.0 * whole),
+            _ => user_units(v, self.px_mm).unwrap_or(0.0),
+        }
+    }
 }
 
 /// Length with a unit, in millimetres (None without a unit or for %).
@@ -604,15 +648,16 @@ fn root_transform(a: &[(String, String)], px_mm: f64) -> (Tf, Option<[f64; 4]>) 
     (Tf([sx, 0.0, 0.0, -sy, -ox * sx, oy * sy]), sheet)
 }
 
-/// The length an element gives, in user units: an absolute length as it is, a percentage as that
-/// share of the viewport it stands in, and `None` where the element gives none.
-fn length_in(a: &[(String, String)], k: &str, viewport: Option<f64>) -> Option<f64> {
+/// The length an element gives, in user units: an absolute length as that many pixels
+/// ([`user_units`]), a percentage as that share of the viewport it stands in, and `None` where the
+/// element gives none.
+fn length_in(a: &[(String, String)], k: &str, px_mm: f64, viewport: Option<f64>) -> Option<f64> {
     let v = attr(a, k)?.trim();
     if let Some(percent) = v.strip_suffix('%') {
         let percent = numbers(percent).first().copied()?;
         return Some(percent / 100.0 * viewport?);
     }
-    numbers(v).first().copied()
+    user_units(v, px_mm)
 }
 
 /// The viewport the root element establishes, in user units: its `viewBox` when it has one, else
@@ -631,10 +676,10 @@ fn root_viewport(a: &[(String, String)], px_mm: f64) -> Viewport {
 /// The box a referenced element is drawn in, in user units: the size the reference gives, else the
 /// size the element declares, else the whole viewport the reference stands in (SVG 1.1 gives an
 /// unsized instance 100% dimensions).
-fn instance_box(a: &[(String, String)], r: Reference) -> Viewport {
+fn instance_box(a: &[(String, String)], px_mm: f64, r: Reference) -> Viewport {
     Viewport {
-        width: r.size.width.or_else(|| length_in(a, "width", r.containing.width)).or(r.containing.width),
-        height: r.size.height.or_else(|| length_in(a, "height", r.containing.height)).or(r.containing.height),
+        width: r.size.width.or_else(|| length_in(a, "width", px_mm, r.containing.width)).or(r.containing.width),
+        height: r.size.height.or_else(|| length_in(a, "height", px_mm, r.containing.height)).or(r.containing.height),
     }
 }
 
@@ -651,8 +696,8 @@ enum Ref {
 /// in the box the reference gives it, its `viewBox` scaled to fit the box and centred in it
 /// (SVG 1.1 `preserveAspectRatio`, which we do not read). A box of no size, or a `viewBox` of no
 /// size, draws nothing.
-fn reference_tf(a: &[(String, String)], r: Reference) -> Ref {
-    let box_ = instance_box(a, r);
+fn reference_tf(a: &[(String, String)], px_mm: f64, r: Reference) -> Ref {
+    let box_ = instance_box(a, px_mm, r);
     // A box of no size holds nothing: the shapes it would hold are left out.
     if box_.width.is_some_and(|w| w <= 0.0) || box_.height.is_some_and(|h| h <= 0.0) {
         return Ref::Nothing;
@@ -850,7 +895,7 @@ impl SvgReader<'_> {
             let mut pointed: Option<(Tf, Viewport)> = None;
             let mut nothing = false;
             if referenced {
-                match reference_tf(&a, target.unwrap_or_default()) {
+                match reference_tf(&a, self.px_mm, target.unwrap_or_default()) {
                     Ref::Draw(t, box_) => pointed = Some((t, box_)),
                     Ref::Nothing => nothing = true,
                 }
@@ -887,11 +932,13 @@ impl SvgReader<'_> {
             if !tf.is_finite() {
                 return Err(IoError::Invalid(OUT_OF_RANGE.into()));
             }
+            // What the element gives as coordinates and lengths, in user units.
+            let l = Lengths { a: &a, px_mm: self.px_mm, viewport: containing };
             match name.as_str() {
                 "path" => path(&mut self.out, tf, attr(&a, "d").unwrap_or(""))?,
-                "line" => self.out.line(tf, Vec2::new(num_attr(&a, "x1"), num_attr(&a, "y1")), Vec2::new(num_attr(&a, "x2"), num_attr(&a, "y2")))?,
+                "line" => self.out.line(tf, Vec2::new(l.x("x1"), l.y("y1")), Vec2::new(l.x("x2"), l.y("y2")))?,
                 "rect" => {
-                    let (x, y, w, h) = (num_attr(&a, "x"), num_attr(&a, "y"), num_attr(&a, "width"), num_attr(&a, "height"));
+                    let (x, y, w, h) = (l.x("x"), l.y("y"), l.x("width"), l.y("height"));
                     if w > 0.0 && h > 0.0 {
                         let c = [Vec2::new(x, y), Vec2::new(x + w, y), Vec2::new(x + w, y + h), Vec2::new(x, y + h)];
                         for i in 0..4 {
@@ -900,15 +947,15 @@ impl SvgReader<'_> {
                     }
                 }
                 "circle" => {
-                    let r = num_attr(&a, "r");
+                    let r = l.r("r");
                     if r > 0.0 {
-                        self.out.elliptic(tf, Vec2::new(num_attr(&a, "cx"), num_attr(&a, "cy")), r, r, 0.0, 0.0, std::f64::consts::TAU)?;
+                        self.out.elliptic(tf, Vec2::new(l.x("cx"), l.y("cy")), r, r, 0.0, 0.0, std::f64::consts::TAU)?;
                     }
                 }
                 "ellipse" => {
-                    let (rx, ry) = (num_attr(&a, "rx"), num_attr(&a, "ry"));
+                    let (rx, ry) = (l.x("rx"), l.y("ry"));
                     if rx > 0.0 && ry > 0.0 {
-                        self.out.elliptic(tf, Vec2::new(num_attr(&a, "cx"), num_attr(&a, "cy")), rx, ry, 0.0, 0.0, std::f64::consts::TAU)?;
+                        self.out.elliptic(tf, Vec2::new(l.x("cx"), l.y("cy")), rx, ry, 0.0, 0.0, std::f64::consts::TAU)?;
                     }
                 }
                 "polyline" | "polygon" => {
@@ -923,8 +970,8 @@ impl SvgReader<'_> {
                     }
                 }
                 "text" => {
-                    let size = attr(&a, "font-size").map(numbers).and_then(|v| v.first().copied()).unwrap_or(16.0);
-                    pending_text = Some((tf, Vec2::new(num_attr(&a, "x"), num_attr(&a, "y")), size));
+                    let size = attr(&a, "font-size").and_then(|v| user_units(v, self.px_mm)).unwrap_or(16.0);
+                    pending_text = Some((tf, Vec2::new(l.x("x"), l.y("y")), size));
                 }
                 "use" => {
                     // A reference draws the element it points at, where the reference stands
@@ -939,9 +986,12 @@ impl SvgReader<'_> {
                         }
                         // The size the reference gives the element it points at: an absolute size
                         // as it is, a percentage as that share of the viewport it stands in.
-                        let size = Viewport { width: length_in(&a, "width", containing.width), height: length_in(&a, "height", containing.height) };
+                        let size = Viewport {
+                            width: length_in(&a, "width", self.px_mm, containing.width),
+                            height: length_in(&a, "height", self.px_mm, containing.height),
+                        };
                         // The reference's own placement, appended to its transformation.
-                        let at = tf.mul(Tf::translate(num_attr(&a, "x"), num_attr(&a, "y")));
+                        let at = tf.mul(Tf::translate(l.x("x"), l.y("y")));
                         self.read_reference(id, at, depth, Reference { size, containing })?;
                     }
                 }
@@ -1580,6 +1630,62 @@ mod tests {
         assert!((line(&format!(r##"{symbol}<use href="#s" width="50%"/>"##)) - 50.0).abs() < 1e-9);
         // A size in user units is what it says.
         assert!((line(&format!(r##"{symbol}<use href="#s" width="20" height="20"/>"##)) - 20.0).abs() < 1e-9);
+    }
+
+    /// SVG 1.1, 7.10: a shape's coordinate or length may carry a unit, and is then that many
+    /// pixels (a pixel being one user unit), not that many user units; a percentage is that share
+    /// of the viewport the shape stands in. A circle of `r="20mm"` is 20 mm in radius.
+    #[test]
+    fn a_shape_keeps_the_units_its_lengths_are_given_in() {
+        let read = |body: &str| read_svg(&format!(r##"<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>"##)).unwrap();
+        let near = |a: Vec2, x: f64, y: f64| a.dist(Vec2::new(x, y)) < 1e-9;
+        let g = read(r#"<circle cx="50mm" cy="30mm" r="20mm"/>"#);
+        assert!(matches!(g[..], [Geom2::Circle(c, r)] if near(c, 50.0, -30.0) && (r - 20.0).abs() < 1e-9), "{g:?}");
+        let g = read(r#"<line x1="1cm" y1="0" x2="1in" y2="72pt"/>"#);
+        assert!(matches!(g[..], [Geom2::Line(a, b)] if near(a, 10.0, 0.0) && near(b, 25.4, -25.4)), "{g:?}");
+        // 2pc is a third of an inch; 96px is an inch.
+        let g = read(r#"<rect x="1cm" y="2pc" width="100mm" height="96px"/>"#);
+        let top = -25.4 / 3.0;
+        assert!(
+            matches!(g[..], [Geom2::Line(a, b), Geom2::Line(_, c), ..] if near(a, 10.0, top) && near(b, 110.0, top) && near(c, 110.0, top - 25.4)),
+            "{g:?}"
+        );
+        assert_eq!(g.len(), 4);
+        let g = read(r#"<ellipse cx="1in" cy="0" rx="20mm" ry="10mm"/>"#);
+        assert!(
+            matches!(g[..], [Geom2::Ellipse { c, major, minor }] if near(c, 25.4, 0.0) && (major.dist(c) - 20.0).abs() < 1e-3 && (minor - 10.0).abs() < 1e-3),
+            "{g:?}"
+        );
+        let g = read(r#"<text x="10mm" y="20mm" font-size="10mm">A</text>"#);
+        assert!(matches!(&g[..], [Geom2::Text { at, height, .. }] if near(*at, 10.0, -20.0) && (height - 7.0).abs() < 1e-9), "{g:?}");
+        let symbol = r##"<defs><symbol id="s" viewBox="0 0 10 10"><path d="M0 0 L10 0"/></symbol></defs>"##;
+        let g = read(&format!(r##"{symbol}<use href="#s" x="10mm" y="1cm" width="50mm" height="50mm"/>"##));
+        assert!(matches!(g[..], [Geom2::Line(a, b)] if near(a, 10.0, -10.0) && near(b, 60.0, -10.0)), "{g:?}");
+        // A plain number and a number of pixels are what they were: 96 to the inch.
+        for x2 in ["96", "96px", " 96 ", "9.6e1"] {
+            let g = read(&format!(r#"<line x1="0" y1="0" x2="{x2}" y2="0"/>"#));
+            assert!(matches!(g[..], [Geom2::Line(a, b)] if a == Vec2::ZERO && b == Vec2::new(96.0 * PX_MM, 0.0)), "{x2}: {g:?}");
+        }
+        // A unit is a number of pixels, so a `viewBox` scales it like any other length: here a
+        // user unit is 2 mm, and an inch is 96 of them.
+        let g = read_svg(r#"<svg width="100mm" height="100mm" viewBox="0 0 50 50"><circle cx="25" cy="25" r="1in"/></svg>"#).unwrap();
+        assert!(matches!(g[..], [Geom2::Circle(c, r)] if near(c, 50.0, -50.0) && (r - 192.0).abs() < 1e-9), "{g:?}");
+        // A file read at another resolution keeps the lengths that carry their own unit.
+        let g =
+            read_svg_drawing_at(r#"<svg><line x1="0" y1="0" x2="1in" y2="0"/><line x1="0" y1="0" x2="0" y2="72"/></svg>"#, 72.0).unwrap().geometry;
+        assert!(matches!(g[..], [Geom2::Line(_, b), Geom2::Line(_, d)] if near(b, 25.4, 0.0) && near(d, 0.0, -25.4)), "{g:?}");
+        // A percentage is of the viewport: of its width along x, of its height along y.
+        let sized = |body: &str| read_svg(&format!(r##"<svg width="200mm" height="100mm" viewBox="0 0 200 100">{body}</svg>"##)).unwrap();
+        let g = sized(r#"<rect x="25%" y="50%" width="50%" height="50%"/>"#);
+        assert!(
+            matches!(g[..], [Geom2::Line(a, b), Geom2::Line(_, c), ..] if near(a, 50.0, -50.0) && near(b, 150.0, -50.0) && near(c, 150.0, -100.0)),
+            "{g:?}"
+        );
+        let g = sized(r#"<line x1="0%" y1="100%" x2="100%" y2="0%"/>"#);
+        assert!(matches!(g[..], [Geom2::Line(a, b)] if near(a, 0.0, -100.0) && near(b, 200.0, 0.0)), "{g:?}");
+        // A radius in percent is of the viewport's diagonal over the square root of two.
+        let g = read_svg(r#"<svg width="300mm" height="400mm" viewBox="0 0 300 400"><circle cx="50%" cy="50%" r="50%"/></svg>"#).unwrap();
+        assert!(matches!(g[..], [Geom2::Circle(c, r)] if near(c, 150.0, -200.0) && (r - 250.0 / std::f64::consts::SQRT_2).abs() < 1e-9), "{g:?}");
     }
 
     /// #15538: a reference that gives the element it points at a box of no size, or an element
