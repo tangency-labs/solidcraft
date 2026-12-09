@@ -364,7 +364,8 @@ mod fit_members_side_by_side {
     use super::*;
     use serde_json::json;
 
-    /// [`fit_members`] as it was: every end of `fits` fitted in turn.
+    /// [`fit_members`] as it was: every end of `fits` fitted in turn. `swapped` names each fitted face for the other end
+    /// (`corner_end` for `corner_start`), to show the parity fingerprint tells roles apart.
     fn fit_members_reference(
         segments: &[(String, Vec3, Vec3)],
         regions: &[Region2],
@@ -373,6 +374,7 @@ mod fit_members_side_by_side {
         fits: &[Fit],
         (out, crossed, dropped): (&mut [Option<Traced>], &[bool], &mut [bool]),
         (coped, gap): (bool, f64),
+        swapped: bool,
     ) -> Result<()> {
         let no_member = |m: usize| DocError::Invalid(format!("no member {m}"));
         let mut tools: HashMap<(usize, u64), kernel::Body> = HashMap::new();
@@ -392,7 +394,7 @@ mod fit_members_side_by_side {
             let (id, a, b) = segments.get(f.member).ok_or_else(|| no_member(f.member))?;
             let (end, toward) = if f.at_start { (*a, *a - *b) } else { (*b, *b - *a) };
             let middle = placed(f.member, (*a + *b) * 0.5).to_world(inside);
-            let end_role = if f.at_start { "corner_start" } else { "corner_end" };
+            let end_role = if f.at_start != swapped { "corner_start" } else { "corner_end" };
             let named: Vec<Traced> = f
                 .against
                 .iter()
@@ -458,15 +460,34 @@ mod fit_members_side_by_side {
         Some(Laid { segs, axes, ats, ends, fits, crossed, cut })
     }
 
-    /// A body to the bit: its counts, its box, each edge's faces and points, and whether it has a lineage.
+    /// A body's geometry to the bit: its counts, its box and each edge's faces and points.
+    fn shape_bits(body: &kernel::Body) -> String {
+        let at = |p: Vec3| [p.x, p.y, p.z].map(f64::to_bits);
+        let bounds = body.exact_bounds().ok().map(|b| [at(b.min), at(b.max)]);
+        let edges: Vec<(Vec<u32>, Vec<[u64; 3]>)> =
+            body.edge_faces_and_points().into_iter().map(|(faces, points)| (faces, points.into_iter().map(at).collect())).collect();
+        let counts = (body.face_count(), body.edge_count(), body.vertex_count());
+        format!("{counts:?} {bounds:?} {edges:?}")
+    }
+
+    /// A body to the bit: its geometry ([`shape_bits`]), and each face's name, whether it follows exact history, its
+    /// synonyms and its aliases, as one Frame Member feature names them from the body's lineage, under one body name.
     fn body_bits(t: &Option<Traced>) -> Option<String> {
         let t = t.as_ref()?;
-        let at = |p: Vec3| [p.x, p.y, p.z].map(f64::to_bits);
-        let bounds = t.body.exact_bounds().ok().map(|b| [at(b.min), at(b.max)]);
-        let edges: Vec<(Vec<u32>, Vec<[u64; 3]>)> =
-            t.body.edge_faces_and_points().into_iter().map(|(faces, points)| (faces, points.into_iter().map(at).collect())).collect();
-        let counts = (t.body.face_count(), t.body.edge_count(), t.body.vertex_count(), t.lineage.is_some());
-        Some(format!("{counts:?} {bounds:?} {edges:?}"))
+        let feature: Feature = serde_json::from_value(json!({"id": 7, "name": "Frame", "type": "frame_member", "path_sketch": 1,
+            "profile": {"source": "library", "profile": {"kind": "rect_tube", "width": "40", "height": "40", "wall": "3"}}}))
+        .unwrap();
+        let origin = crate::naming::NamingOrigin { feature, before: std::sync::Arc::new(ModelState::default()), depth: 1, mats: Vec::new() };
+        let mut body = ModelBody::new("Member".into(), t.body.clone(), 7);
+        body.names = crate::naming::NameCell::traced(Some(std::sync::Arc::new(origin)), t.lineage.clone().map(std::sync::Arc::new));
+        let names = crate::naming::names(&body);
+        let faces: Vec<(&String, bool, Option<(&[String], &[String])>)> = names
+            .faces
+            .iter()
+            .enumerate()
+            .map(|(k, name)| (name, names.verified(k), names.info.get(k).map(|i| (i.synonyms.as_slice(), i.aliases.as_slice()))))
+            .collect();
+        Some(format!("{} {faces:?}", shape_bits(&t.body)))
     }
 
     /// The result, each member to the bit and which were dropped (none of either on an error).
@@ -480,7 +501,7 @@ mod fit_members_side_by_side {
             let placed = placer(&l.axes, &l.ats);
             let members = (&mut out[..], &l.crossed[..], &mut dropped[..]);
             let result = if reference {
-                fit_members_reference(&l.segs, regions, &placed, &l.ends, fits, members, (coped, gap))
+                fit_members_reference(&l.segs, regions, &placed, &l.ends, fits, members, (coped, gap), false)
             } else {
                 fit_members(&l.segs, regions, &placed, &l.ends, fits, members, (coped, gap))
             };
@@ -512,6 +533,32 @@ mod fit_members_side_by_side {
             // The rails have no cut end, so no body yet ([`cut_members`]); every rung is fitted.
             assert!(l.fits.iter().all(|f| out[f.member].is_some()), "{out:?}");
             assert_ne!(out, l.cut.iter().map(body_bits).collect::<Vec<_>>(), "nothing was fitted");
+            // Each rung's faces are named, from history, for both of its fitted ends.
+            for f in &l.fits {
+                let names = out[f.member].as_deref().unwrap_or_default();
+                assert!(names.contains("corner_start:") && names.contains("corner_end:"), "{names}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_swapped_end_role_changes_the_fingerprint() {
+        // The old loop naming each fitted face for the other end: the same geometry, other face names, which the
+        // fingerprint the parity tests compare tells apart.
+        let regions = rect();
+        let l = laid(&ladder(6), &regions, false, 0.0).unwrap();
+        let fitted = |swapped: bool| {
+            let (mut out, mut dropped) = (l.cut.clone(), vec![false; l.segs.len()]);
+            let placed = placer(&l.axes, &l.ats);
+            let members = (&mut out[..], &l.crossed[..], &mut dropped[..]);
+            fit_members_reference(&l.segs, &regions, &placed, &l.ends, &l.fits, members, (false, 0.0), swapped).unwrap();
+            out
+        };
+        let (plain, swapped) = (fitted(false), fitted(true));
+        let shapes = |out: &[Option<Traced>]| out.iter().map(|t| t.as_ref().map(|t| shape_bits(&t.body))).collect::<Vec<_>>();
+        assert_eq!(shapes(&plain), shapes(&swapped));
+        for f in &l.fits {
+            assert_ne!(body_bits(&plain[f.member]), body_bits(&swapped[f.member]), "member {}", f.member);
         }
     }
 
