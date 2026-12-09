@@ -156,24 +156,29 @@ const TAB_TURNING_COMMANDS: &[&str] = &[
     "component.finish_edit",
 ];
 
-/// Whether command `id` (resolved as the engine resolves it) turns the app to another design tab.
-fn turns_tab_command(id: Option<&str>) -> bool {
+/// Whether command `id` (resolved as the engine resolves it) with `params` turns the app to another
+/// design tab: one of [`TAB_TURNING_COMMANDS`], or `document.close` told which tab to show next.
+fn turns_tab_command(id: Option<&str>, params: Option<&Value>) -> bool {
     let Some(id) = id.and_then(solidcraft_engine::normalize_command_id) else {
         return false;
     };
     let id = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
     TAB_TURNING_COMMANDS.iter().any(|c| c.eq_ignore_ascii_case(id))
+        || (id.eq_ignore_ascii_case("document.close") && params.and_then(|p| p.get("then_activate")).is_some_and(|t| !t.is_null()))
 }
 
 /// Whether `name`/`args` may turn the app to another design tab (#27584): `new_design`, `open`,
 /// `documents` `new` or `switch`, or one of [`TAB_TURNING_COMMANDS`] through `execute`,
-/// `call_command` or a `batch` step. A batch read from a file (`path`) may hold such a step.
+/// `call_command` or a `batch` step. A batch from a file reaches here with the file's steps as
+/// its `commands`; one still naming its `path` could not be read here, so its steps are unknown.
 fn turns_tab(name: &str, args: &Value) -> bool {
     match name {
         "new_design" | "open" => true,
         "documents" => matches!(args.get("action").and_then(Value::as_str), Some("new" | "switch")),
-        "execute" => turns_tab_command(args.get("command").and_then(Value::as_str)),
-        "call_command" => turns_tab_command(args.get("id").and_then(Value::as_str)),
+        "execute" | "call_command" => {
+            let id = args.get(if name == "execute" { "command" } else { "id" }).and_then(Value::as_str);
+            turns_tab_command(id, args.get("params"))
+        }
         // Any `file.new` too, not only one in a new tab: it replaces the design shown, and the
         // steps after it act on that design, as before.
         "batch" => {
@@ -208,13 +213,21 @@ fn with_own_document(name: &str, args: &Value, own: Option<&str>) -> Option<Valu
 /// The start of the app's error when no open tab matches a call's `document`.
 const NO_TAB_MATCHES: &str = "no open design matches `document`";
 
-/// What a call that named no `document` is told when this client's own tab is closed.
-fn own_tab_gone(own: &str) -> String {
-    format!(
+/// Tell a call that named no `document` why it was refused, when `own_args` gave it this client's
+/// own tab and the app found that tab closed.
+fn say_own_tab_gone(result: &mut Value, own_args: Option<&Value>) {
+    let Some(own) = own_args.and_then(|a| a["document"].as_str()) else { return };
+    if result["isError"] != true || !Agent::result_says(result, NO_TAB_MATCHES) {
+        return;
+    }
+    let text = format!(
         "The design tab this client last created or switched to (document {own}) is no longer open, so the call \
          did not act on another tab. Name a tab with `document`, switch to one with `documents` (action switch), or \
          open or create a design."
-    )
+    );
+    if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
+        content.push(json!({"type": "text", "text": text}));
+    }
 }
 
 /// What every MCP client is told at `initialize`: how to plan, build and verify a part. It stays
@@ -673,8 +686,27 @@ impl Tools for Agent {
     }
 
     fn call_with_progress(&mut self, name: &str, args: &Value, progress: Option<&ProgressReporter>) -> Value {
-        // Bridged, a call that names no `document` acts on this client's own tab (#27584).
+        // The open design's folder counts, and goes on counting for the rest of this run when a
+        // save-as or open moves the design elsewhere (#7181).
+        let open = self.backend.design_path();
+        self.scope = self.scope.take().map(|s| s.with_design(open.as_deref()));
+        let scope = self.scope.clone();
+        // Bridged, a call that names no `document` acts on this client's own tab (#27584). A batch
+        // from a file is judged by the file's steps, read once, as the batch reads them: the batch
+        // then runs those same steps, as if given inline.
+        let given = args;
         let bridged = !self.backend.in_process();
+        let file_args = if name == "batch" && self.own_tabs && bridged {
+            vfs::scoped(scope.clone(), || crate::tools::batch_file_steps(args)).and_then(|steps| {
+                let mut map = args.as_object()?.clone();
+                map.remove("path");
+                map.insert("commands".into(), Value::Array(steps));
+                Some(Value::Object(map))
+            })
+        } else {
+            None
+        };
+        let args = file_args.as_ref().unwrap_or(args);
         let own_args = with_own_document(name, args, self.own_document.as_deref().filter(|_| bridged && self.own_tabs));
         let args = own_args.as_ref().unwrap_or(args);
         let track_changes = self.notifications_active() && tool_may_change_design(name, args);
@@ -682,11 +714,6 @@ impl Tools for Agent {
             self.ensure_design_baseline();
         }
         let options = self.listed;
-        // The open design's folder counts, and goes on counting for the rest of this run when a
-        // save-as or open moves the design elsewhere (#7181).
-        let open = self.backend.design_path();
-        self.scope = self.scope.take().map(|s| s.with_design(open.as_deref()));
-        let scope = self.scope.clone();
         let ctx = CallContext { progress: progress.cloned(), cancel: self.cancel.clone() };
         self.backend.set_progress(progress.cloned());
         self.backend.set_cancel_flag(self.cancel.clone());
@@ -705,13 +732,7 @@ impl Tools for Agent {
             let named = name != "batch" && result["isError"] != true && !Self::result_unavailable(&result);
             self.own_document = if named { document_id_from_tool_result(&result) } else { None };
         }
-        if let Some(own) = own_args.as_ref().and_then(|a| a["document"].as_str())
-            && result["isError"] == true
-            && Self::result_says(&result, NO_TAB_MATCHES)
-            && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
-        {
-            content.push(json!({"type": "text", "text": own_tab_gone(own)}));
-        }
+        say_own_tab_gone(&mut result, own_args.as_ref());
         #[cfg(not(target_arch = "wasm32"))]
         if !matches!(name, "find_commands" | "skill_reference" | "running")
             && !Self::result_unavailable(&result)
@@ -725,7 +746,7 @@ impl Tools for Agent {
         // resolves a relative one against its own working folder.
         let dry_run_batch = name == "batch" && args.get("dry_run").and_then(Value::as_bool) == Some(true);
         if result["isError"] != true && !dry_run_batch {
-            for file in design_files(name, args).iter().filter(|f| std::path::Path::new(f).is_absolute()) {
+            for file in design_files(name, given).iter().filter(|f| std::path::Path::new(f).is_absolute()) {
                 self.scope = self.scope.take().map(|s| s.with_design_file(file));
             }
         }
@@ -1005,9 +1026,11 @@ impl Server {
                                 && let Some((mut remote, options, scope_paths, own)) = side_probe(side)
                             {
                                 let side_out = reader_out.clone();
-                                let args = with_own_document(&tool_name, &args, own.as_deref()).unwrap_or(args);
+                                let own_args = with_own_document(&tool_name, &args, own.as_deref());
                                 scope.spawn(move || {
-                                    let mut result = vfs::scoped(scope_paths, || call_tool_with(&mut remote, &tool_name, &args, options));
+                                    let args = own_args.as_ref().unwrap_or(&args);
+                                    let mut result = vfs::scoped(scope_paths, || call_tool_with(&mut remote, &tool_name, args, options));
+                                    say_own_tab_gone(&mut result, own_args.as_ref());
                                     if options.structured {
                                         structure(&mut result);
                                     }

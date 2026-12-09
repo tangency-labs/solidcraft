@@ -8665,6 +8665,15 @@ fn bridged_calls_without_document_act_on_the_tab_this_client_turned_to() {
     show("made-1");
     assert_eq!(tool(&mut s, "save", json!({}))["saved"], "made-2");
 
+    // A batch read from a file is judged by its steps, as one given inline: this one only saves,
+    // so it saves this client's tab, and the tab stays its own.
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("save.json");
+    std::fs::write(&script, r#"[{"command": "file.save", "params": {}}]"#).unwrap();
+    let ran = tool(&mut s, "batch", json!({"path": script.to_string_lossy(), "rollback": false}));
+    assert_eq!(ran["results"][0]["saved"], "made-2", "{ran}");
+    assert_eq!(tool(&mut s, "save", json!({}))["saved"], "made-2");
+
     // A batch whose first step replaces the design shown runs as before: none of its requests
     // names this client's tab (its save must reach the new design), and the client then follows
     // the tab shown.

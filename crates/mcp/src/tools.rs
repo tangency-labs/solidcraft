@@ -808,11 +808,11 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
         ),
     ];
     for def in &mut defs {
-        if let Some(name) = def["name"].as_str()
-            && is_document_targeted_tool(name)
+        let arg = def["name"].as_str().filter(|name| is_document_targeted_tool(name)).map(document_arg);
+        if let Some(arg) = arg
             && let Some(props) = def.pointer_mut("/inputSchema/properties").and_then(Value::as_object_mut)
         {
-            props.entry("document").or_insert_with(document_arg);
+            props.entry("document").or_insert(arg);
         }
     }
     defs
@@ -838,10 +838,18 @@ pub(crate) fn is_document_targeted_tool(name: &str) -> bool {
     )
 }
 
-fn document_arg() -> Value {
+/// The `document` argument of `tool`. Its default follows the server: pictures show the window,
+/// and clients sharing one HTTP server have no tab of their own (#27584).
+fn document_arg(tool: &str) -> Value {
+    let default = if matches!(tool, "screenshot" | "compare_picture") {
+        "the active tab"
+    } else {
+        "the active tab; bridged to the app over stdio, the tab this client last made with `new_design` `new_tab: true` or showed with \
+         `document.activate` (refused once that tab is closed)"
+    };
     json!({
         "anyOf": [{"type": "string"}, {"type": "integer"}],
-        "description": "Target open tab by `document_id`, `tab_id`, file path, or title (default: bridged to the app, the tab this client last made with `new_design` `new_tab: true` or showed with `document.activate`, else the active tab)"
+        "description": format!("Target open tab by `document_id`, `tab_id`, file path, or title (default: {default})")
     })
 }
 
@@ -2340,6 +2348,12 @@ fn design_joints(b: &mut dyn Backend, a: &Map<String, Value>, d: &mut Value) {
             Err(e) => json!({"omitted": omitted, "error": e}),
         };
     }
+}
+
+/// The steps of the script file a `batch` call names as `path`, read as the batch reads them;
+/// `None` when it names none or the file can't be read (the batch then fails unsent).
+pub(crate) fn batch_file_steps(args: &Value) -> Option<Vec<Value>> {
+    script_file(args.as_object()?).ok().flatten()
 }
 
 /// The steps of the script file `batch` was given as `path` (`None`: it was given `commands`).
