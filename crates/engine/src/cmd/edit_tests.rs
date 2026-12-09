@@ -1847,9 +1847,9 @@ fn renaming_a_feature_evaluates_nothing() {
     assert_eq!(failed(&s), failed(&fresh));
 }
 
-/// #4353: a construction plane is also named outside the features: by a sketch's projection of
-/// it, a canvas placed on it and the hidden list. Renaming it renames it there too, and undo
-/// takes the old name back.
+/// #4353: a construction plane is also used outside the features: by a sketch's projection of
+/// it, a canvas placed on it and the hidden list. Renamed, it stays the plane of each, and undo
+/// takes the old name back. The projection keeps the plane by its id (#28953).
 #[test]
 fn renaming_a_plane_keeps_its_projections_canvases_and_hidden_state() {
     let mut s = Session::default();
@@ -1864,7 +1864,7 @@ fn renaming_a_plane_keeps_its_projections_canvases_and_hidden_state() {
     run(&mut s, "sketch.finish", json!({}));
     let plane_link = |s: &Session| match &s.doc.find_feature("Profile").unwrap().kind {
         solidcraft_doc::FeatureKind::Sketch { sketch, .. } => match &sketch.links[0].source {
-            solidcraft_sketch::LinkSource::Plane { name } => name.clone(),
+            solidcraft_sketch::LinkSource::ConstructionPlane { feature } => s.doc.feature_label(*feature),
             other => panic!("{other:?}"),
         },
         other => panic!("{other:?}"),

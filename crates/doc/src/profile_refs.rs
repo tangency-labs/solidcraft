@@ -6,8 +6,9 @@ use crate::{CurveSide, DocError, ProfileSel, Result, SidedCurve, SolvedSketch, W
 
 const MAX_SELECTIONS: usize = 128;
 /// An exact model profile may have many independent spline-drawn holes (#18759). Its
-/// curve count and per-boundary sizes are still bounded below.
-const MAX_MODEL_WHOLE_HOLES: usize = 1024;
+/// curve count and per-boundary sizes are still bounded below. A design is read with the same
+/// limit (`format_stream.rs`), so what a pick accepts opens again.
+pub(crate) const MAX_MODEL_WHOLE_HOLES: usize = 1024;
 /// Drawing fills retain their separate 128-hole policy until their own limits are reviewed.
 pub(crate) const WHOLE_MAX_HOLES: usize = 128;
 pub(crate) const WHOLE_MAX_BOUNDARY_CURVES: usize = 512;
@@ -1321,6 +1322,12 @@ mod tests {
             validate_whole(std::slice::from_ref(&large)).unwrap_or_else(|e| panic!("{count} holes should be accepted: {e}"));
             let duplicate = validate_whole(&[large.clone(), large]).unwrap_err().to_string();
             assert!(duplicate.contains("duplicate identity"), "{duplicate}");
+        }
+        // What a pick accepts, a design reads back: the reader stopped at 128 holes, so a design
+        // with such an extrude was saved and then refused as damaged.
+        for count in [129, 707, MAX_MODEL_WHOLE_HOLES] {
+            let saved = serde_json::to_string(&ProfileSel::WholeBoundaries { profiles: vec![profile(count, 4)] }).unwrap();
+            crate::format::validate_profile_selection(&saved).unwrap_or_else(|e| panic!("{count} holes should be read back: {e}"));
         }
         let exceeded = validate_whole(&[profile(MAX_MODEL_WHOLE_HOLES + 1, 4)]).unwrap_err().to_string();
         assert!(exceeded.contains("1024 holes"), "{exceeded}");

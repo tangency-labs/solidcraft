@@ -253,7 +253,9 @@ pub(super) fn clipped_in(group: &Group, clip: &Clip, mut budget: Option<&mut Bud
             }
             Item::Text(_) => return Err(Invalid("not supported yet: text in a clipped object (#4890 A8)")),
             Item::Picture(picture) => {
-                if clip.meets(&picture.rect) {
+                // A picture with its own clip is cut to that in place of its object's, as the grid
+                // cuts it: it stays while that window meets it.
+                if picture.clip.as_ref().unwrap_or(clip).meets(&picture.rect) {
                     charge(budget.as_deref_mut(), item.records())?;
                     items.push(item.clone());
                 }

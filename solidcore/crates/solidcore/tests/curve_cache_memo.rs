@@ -181,6 +181,42 @@ fn memo_on_and_off_give_bit_identical_results() {
     assert!(differ.is_empty(), "{differ:#?}");
 }
 
+/// The edge loops of a curve classification build the source curve's cache once and keep it
+/// across the edges while their insertions write nothing to the geometry (#25640): before, an
+/// edge with an intersection always dropped it, so the next edge built it again. The B-spline
+/// skins' cases count 4, 6, 2 and 4 builds, where dropping it after every edge with an
+/// intersection counted 6, 10, 2 and 6; the analytic cases build none (their intersections
+/// take the analytic path). Each case still runs to its result, which
+/// [`memo_on_and_off_give_bit_identical_results`] compares.
+#[test]
+fn edge_loops_build_the_source_cache_again_only_after_a_write() {
+    let mut built = Vec::new();
+    for name in CASES {
+        let mut k = kernel(true);
+        k.work_counters.reset();
+        let out = observe(&mut k, name);
+        assert!(
+            out.starts_with("Ok("),
+            "{name}: {}",
+            out.lines().next().unwrap_or("")
+        );
+        built.push((name, k.work_counters.edge_source_caches_built()));
+    }
+    assert_eq!(
+        built,
+        [
+            ("box-cyl-hole", 0),
+            ("sphere-and-box", 0),
+            ("torus-minus-box", 0),
+            ("cyl-union-cyl", 0),
+            ("skin-minus-skin", 4),
+            ("skin-and-box", 6),
+            ("skin-minus-cyl", 2),
+            ("skin-and-sphere", 4),
+        ]
+    );
+}
+
 #[test]
 fn curves_and_breps_stay_send() {
     // `Brep` shares its edge arenas with a classification snapshot through an `Arc`,

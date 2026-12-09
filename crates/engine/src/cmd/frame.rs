@@ -1144,15 +1144,14 @@ fn multi_trim(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A member from a parameter: its body name, or `{feature, line}`. It is kept by its feature's
-/// name and its line, so a trim follows the member when its body is rebuilt or renamed.
+/// id (#28953) and its line, so a trim follows the member when its body is rebuilt or renamed.
 fn member_ref(s: &Session, v: &Value, cmd: &str) -> Result<TrimMemberRef> {
-    let feature_name = |id: u64| s.doc.feature(id).map(|f| f.name.clone());
     match v {
         Value::String(body) => {
             let st = s.model.state();
             if let Some(rec) = st.frame_member(body.trim()) {
-                let feature = feature_name(rec.feature).ok_or_else(|| bad(cmd, format!("the feature of `{}` is gone", body.trim())))?;
-                return Ok(TrimMemberRef { feature: feature.into(), line: rec.line.clone() });
+                let feature = s.doc.feature(rec.feature).ok_or_else(|| bad(cmd, format!("the feature of `{}` is gone", body.trim())))?;
+                return Ok(TrimMemberRef { feature: feature.id.into(), line: rec.line.clone() });
             }
             // A path member has no trim record. Resolve its actual member so evaluation can
             // explain the unsupported combination explicitly.
@@ -1164,11 +1163,19 @@ fn member_ref(s: &Session, v: &Value, cmd: &str) -> Result<TrimMemberRef> {
             let line = frame::member_of_body(&s.doc, &st, source, body.trim())
                 .map_err(|e| bad(cmd, e.to_string()))?
                 .ok_or_else(|| bad(cmd, format!("`{}` is not a frame member's body", body.trim())))?;
-            Ok(TrimMemberRef { feature: source.name.clone().into(), line })
+            Ok(TrimMemberRef { feature: source.id.into(), line })
         }
         Value::Object(o) => {
+            let member = |f: &solidcraft_doc::Feature| matches!(f.kind, FeatureKind::FrameMember { .. });
             let f = match o.get("feature") {
-                Some(Value::String(n)) => s.doc.find_feature(n.trim()),
+                // A name that several Frame Member features share is refused with their ids (#28953).
+                Some(Value::String(n)) => match s.doc.find_one_feature(n.trim(), member) {
+                    Ok(f) => f.or_else(|| s.doc.find_feature(n.trim())),
+                    Err(ids) => {
+                        let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                        return Err(bad(cmd, format!("several frame member features are called `{}` (ids {ids}): give its id", n.trim())));
+                    }
+                },
                 Some(Value::Number(n)) => n.as_u64().and_then(|id| s.doc.feature(id)),
                 _ => None,
             }
@@ -1182,7 +1189,7 @@ fn member_ref(s: &Session, v: &Value, cmd: &str) -> Result<TrimMemberRef> {
                 .map(str::trim)
                 .filter(|l| !l.is_empty() && l.len() <= 128)
                 .ok_or_else(|| bad(cmd, "a member's `line` must be its line's id"))?;
-            Ok(TrimMemberRef { feature: f.name.clone().into(), line: line.to_string() })
+            Ok(TrimMemberRef { feature: f.id.into(), line: line.to_string() })
         }
         _ => Err(bad(cmd, "a member is its body's name or {feature, line}")),
     }

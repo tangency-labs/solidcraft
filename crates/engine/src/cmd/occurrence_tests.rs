@@ -2745,11 +2745,12 @@ fn resolver_order_is_feature_first_at_every_site() {
     run(&mut s, "construct.axis.two_planes", json!({"a": "XY", "b": "XZ", "name": &axis_key}));
     run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "2 mm", "name": &plane_key}));
 
-    // construct.geo: a saved reference keeps the feature's name.
+    // construct.geo: a saved reference keeps the feature's id.
+    let axis_id = s.doc.find_feature(&axis_key).unwrap().id;
     run(&mut s, "construct.plane.perpendicular", json!({"plane": "XY", "line": {"axis": &axis_key}, "name": "Geo axis"}));
     let f = s.doc.features.iter().find(|f| f.name == "Geo axis").unwrap();
     let FeatureKind::ConstructionPlane { plane: PlaneRef::Perpendicular { line, .. } } = &f.kind else { panic!("{:?}", f.kind) };
-    assert!(matches!(line.as_ref(), solidcraft_doc::construct::GeoRef::Axis { name } if *name == axis_key), "{line:?}");
+    assert!(matches!(line.as_ref(), solidcraft_doc::construct::GeoRef::Axis { feature } if *feature == axis_id), "{line:?}");
 
     // named_axis_line: the axis is where the feature is now (the root origin), not the datum's.
     run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": &axis_key, "angle": "30 deg", "name": "Axis line"}));
@@ -2757,14 +2758,14 @@ fn resolver_order_is_feature_first_at_every_site() {
     let FeatureKind::ConstructionPlane { plane: PlaneRef::AtAngle { axis_origin, .. } } = &f.kind else { panic!("{:?}", f.kind) };
     assert!(s.doc.eval_point(axis_origin).unwrap().dist(Vec3::ZERO) < 1e-9, "{axis_origin:?}");
 
-    // axis_param: a revolve saves the construction axis by name, not the datum.
+    // axis_param: a revolve saves the construction axis by its id, not the datum.
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [15, 15]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": &axis_key, "angle": "180 deg", "name": "Revolved"}));
     let f = s.doc.features.iter().find(|f| f.name == "Revolved").unwrap();
-    let FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::Construction { name }, .. } = &f.kind else { panic!("{:?}", f.kind) };
-    assert_eq!(name.to_string(), axis_key);
+    let FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::Construction { feature }, .. } = &f.kind else { panic!("{:?}", f.kind) };
+    assert_eq!(feature.0, axis_id);
 
     // plane_param: a sketch on the named plane is attached to the feature, not the datum.
     let sid = run(&mut s, "sketch.create", json!({"plane": &plane_key, "name": "On the feature"}))["sketch"].as_u64().unwrap();

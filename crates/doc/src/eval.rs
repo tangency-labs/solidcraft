@@ -4833,6 +4833,23 @@ fn json_strings<'a>(v: &'a serde_json::Value, out: &mut std::collections::BTreeS
     }
 }
 
+/// The feature ids of the construction points, axes and planes that sketch links in `v` name
+/// (#28953): `{"type": "construction_axis", "feature": 7}` and the like.
+fn json_construction_ids(v: &serde_json::Value, out: &mut std::collections::BTreeSet<u64>) {
+    match v {
+        serde_json::Value::Array(a) => a.iter().for_each(|x| json_construction_ids(x, out)),
+        serde_json::Value::Object(o) => {
+            if let (Some(serde_json::Value::String(kind)), Some(id)) = (o.get("type"), o.get("feature").and_then(serde_json::Value::as_u64))
+                && matches!(kind.as_str(), "construction_point" | "construction_axis" | "construction_plane")
+            {
+                out.insert(id);
+            }
+            o.values().for_each(|x| json_construction_ids(x, out));
+        }
+        _ => {}
+    }
+}
+
 /// The construction planes, axes and points feature `f` names (#6183), and those they are built
 /// on in turn, as `st` holds them (or by their definitions, for one not evaluated by then). A
 /// pattern or mirror also reads those its replayed features name. Taking any string in the
@@ -4878,6 +4895,8 @@ fn construct_digest(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
                 ids.insert(id.0);
             }
         });
+        // A sketch's links to construction geometry carry plain feature ids (#28953).
+        json_construction_ids(&json, &mut ids);
         for c in constructions
             .iter()
             .filter_map(|&idx| doc.features.get(idx))
@@ -4888,7 +4907,7 @@ fn construct_digest(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
             }
             named = true;
             c.name.hash(&mut h);
-            match st.map(|st| st.construct.iter().filter(|x| x.name == c.name).collect::<Vec<_>>()).filter(|v| !v.is_empty()) {
+            match st.map(|st| st.construct.iter().filter(|x| x.feature == c.id).collect::<Vec<_>>()).filter(|v| !v.is_empty()) {
                 // Evaluated already: as it came out (it may stand on faces and edges).
                 Some(done) => serde_json::to_string(&done).unwrap_or_default().hash(&mut h),
                 None => {
@@ -5498,9 +5517,9 @@ impl PlacementReads {
                 }
                 None => self.all = true,
             },
-            L::ConstructionPoint { name } => match doc.find_feature(name) {
-                Some(point) => {
-                    self.components.insert(point.component);
+            L::ConstructionPoint { feature } | L::ConstructionAxis { feature } | L::ConstructionPlane { feature } => match doc.feature(*feature) {
+                Some(construct) => {
+                    self.components.insert(construct.component);
                 }
                 None => self.all = true,
             },
@@ -5545,7 +5564,7 @@ impl PlacementReads {
         use crate::construct::GeoRef as G;
         match g {
             G::Point { .. } | G::Origin | G::World { .. } | G::Datum { .. } => {}
-            G::Axis { name } | G::ConstructPoint { name } => match doc.find_feature(name.as_ref()) {
+            G::Axis { feature } | G::ConstructPoint { feature } => match doc.feature(feature.0) {
                 Some(feat) => {
                     if feat.component != comp {
                         self.components.insert(feat.component);
@@ -6051,7 +6070,14 @@ fn link_reads(st: &ModelState, source: &solidcraft_sketch::LinkSource, read: &mu
         L::ConstructionPoint { .. } => None,
         // In the sketch's own frame (construction axes it names are in its key), or text. A view
         // edge is refused in a model sketch, whatever the model holds.
-        L::Origin | L::Axis { .. } | L::SketchAxis { .. } | L::Plane { .. } | L::Text { .. } | L::ViewEdge { .. } => Some(()),
+        L::Origin
+        | L::Axis { .. }
+        | L::ConstructionAxis { .. }
+        | L::SketchAxis { .. }
+        | L::Plane { .. }
+        | L::ConstructionPlane { .. }
+        | L::Text { .. }
+        | L::ViewEdge { .. } => Some(()),
     }
 }
 
@@ -6227,8 +6253,8 @@ impl Feature {
                     read.sketches.push(*axis_sk);
                     Some(())
                 }
-                crate::AxisRef::Construction { name } => {
-                    if !doc.find_feature(name.as_ref()).is_some_and(|x| x.component == self.component) {
+                crate::AxisRef::Construction { feature } => {
+                    if !doc.feature(feature.0).is_some_and(|x| x.component == self.component) {
                         return None;
                     }
                     Some(())
@@ -7537,8 +7563,8 @@ fn plane_construction_owners(doc: &Document, comp: u64, p: &PlaneRef, out: &mut 
 fn geo_construction_owners(doc: &Document, comp: u64, g: &crate::construct::GeoRef, out: &mut std::collections::BTreeSet<u64>) {
     match g {
         crate::construct::GeoRef::Plane { plane } => plane_construction_owners(doc, comp, plane, out),
-        crate::construct::GeoRef::Axis { name } | crate::construct::GeoRef::ConstructPoint { name } => {
-            if let Some(owner) = doc.find_feature(name.as_ref()).map(|f| f.component)
+        crate::construct::GeoRef::Axis { feature } | crate::construct::GeoRef::ConstructPoint { feature } => {
+            if let Some(owner) = doc.feature(feature.0).map(|f| f.component)
                 && owner != comp
             {
                 out.insert(owner);
@@ -7794,9 +7820,9 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         // The Coil reads the axis in its own frame, using the same owner as axis evaluation.
         let owner = match axis {
             AxisRef::World { .. } => Some(0),
-            AxisRef::Construction { name } | AxisRef::Model { geo: crate::construct::GeoRef::Axis { name } } => {
-                st.and_then(|st| st.construct.iter().find(|c| c.name == *name)).map(|c| doc.feature(c.feature).map_or(0, |feature| feature.component))
-            }
+            AxisRef::Construction { feature } | AxisRef::Model { geo: crate::construct::GeoRef::Axis { feature } } => st
+                .and_then(|st| st.construct.iter().find(|c| c.feature == feature.0))
+                .map(|c| doc.feature(c.feature).map_or(0, |feature| feature.component)),
             AxisRef::SketchLine { sketch: Some(sketch), .. } => doc.feature(*sketch).map(|s| s.component),
             AxisRef::Model { geo: crate::construct::GeoRef::PlacedEdge { path, author_path, .. } } => {
                 reads.paths.push(path.clone());
@@ -7827,8 +7853,8 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                     reads.sketch(doc, *sketch);
                 }
             }
-            AxisRef::Construction { name } => {
-                if let Some(owner) = doc.find_feature(name.as_ref()).map(|feature| feature.component)
+            AxisRef::Construction { feature } => {
+                if let Some(owner) = doc.feature(feature.0).map(|feature| feature.component)
                     && owner != f.component
                 {
                     reads.components.insert(owner);
@@ -8147,8 +8173,8 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                                 reads.components.insert(src.component);
                             }
                         }
-                        AxisRef::Construction { name } => {
-                            if let Some(owner) = doc.find_feature(name.as_ref()).map(|feature| feature.component)
+                        AxisRef::Construction { feature } => {
+                            if let Some(owner) = doc.feature(feature.0).map(|feature| feature.component)
                                 && owner != src.component
                             {
                                 reads.components.insert(owner);
@@ -14445,8 +14471,8 @@ fn edge_within_reach(b: &ModelBody, p: Vec3) -> Option<f64> {
         return None;
     }
     let size = b.body.size();
-    // A body whose (kept) box is out of reach has no edge that near: its edges are not sampled.
-    if !Body::outline_may_reach(b.outline_bounds(), p, blend_edge_reach(size)) {
+    // A body whose edges' box is out of reach has no edge that near: its edges are not sampled.
+    if !b.body.edges_may_reach(p, blend_edge_reach(size)) {
         return None;
     }
     #[cfg(test)]
@@ -14765,7 +14791,7 @@ fn edge_through(b: &ModelBody, p: Vec3) -> Option<f64> {
     }
     let size = b.body.size();
     let reach = (size * 2e-3).max(1e-3);
-    if !Body::outline_may_reach(b.outline_bounds(), p, reach) {
+    if !b.body.edges_may_reach(p, reach) {
         return None;
     }
     #[cfg(test)]
@@ -15627,7 +15653,7 @@ pub(crate) fn revolve_axis(
     ss: &SolvedSketch,
     axis: &AxisRef,
     st: &ModelState,
-    construct: &dyn Fn(&str) -> Result<(Vec3, Vec3)>,
+    construct: &dyn Fn(crate::FeatureId) -> Result<(Vec3, Vec3)>,
     sketch_line: &dyn Fn(u64, &str) -> Result<(Vec3, Vec3)>,
 ) -> Result<(Vec2, Vec2)> {
     match axis {
@@ -15668,8 +15694,8 @@ pub(crate) fn revolve_axis(
             let (o, d) = crate::construct::model_axis_in(doc, st, geo, component)?;
             line_in_sketch_plane(ss, o, d)
         }
-        AxisRef::Construction { name } => {
-            let (o, d) = construct(name)?;
+        AxisRef::Construction { feature } => {
+            let (o, d) = construct(*feature)?;
             line_in_sketch_plane(ss, o, d)
         }
     }
@@ -15712,14 +15738,13 @@ fn line_in_sketch_plane(ss: &SolvedSketch, origin: Vec3, dir: Vec3) -> Result<(V
 /// A construction point `name` of the timeline so far, as evaluated, in the frame `frame` places
 /// in the world: the frame a sketch is evaluated in, its component's placement or the placement
 /// of the face it is attached to (#12075). The point is kept in its own component's frame.
-pub(crate) fn construction_point_in(doc: &Document, st: &ModelState, name: &str, author: u64, frame: &Mat) -> Result<Vec3> {
-    let c = st
-        .construct
-        .iter()
-        .find(|c| c.name == name)
-        .ok_or_else(|| DocError::Unknown(format!("construction point `{name}` (it must come earlier in the timeline)")))?;
+pub(crate) fn construction_point_in(doc: &Document, st: &ModelState, feature: crate::FeatureId, author: u64, frame: &Mat) -> Result<Vec3> {
+    let c =
+        st.construct.iter().find(|c| c.feature == feature.0).ok_or_else(|| {
+            DocError::Unknown(format!("construction point `{}` (it must come earlier in the timeline)", doc.feature_label(feature.0)))
+        })?;
     let crate::construct::ConstructGeom::Point(p) = &c.geom else {
-        return Err(DocError::Invalid(format!("`{name}` is not a construction point")));
+        return Err(DocError::Invalid(format!("`{}` is not a construction point", c.name)));
     };
     if doc.occurrences.is_empty() {
         return Ok(*p);
@@ -15736,27 +15761,41 @@ pub(crate) fn construction_point_in(doc: &Document, st: &ModelState, name: &str,
     Ok(crate::apply_point(&relative, *p))
 }
 
-/// A construction axis `name` of the timeline so far, as evaluated, in the frame of component
-/// `comp`: a point on it and its direction. Without a document (`doc` None) it is taken in its
-/// own component's frame.
-pub(crate) fn construction_axis_in(doc: Option<&Document>, st: &ModelState, name: &str, comp: u64) -> Result<(Vec3, Vec3)> {
-    construction_axis_in_with(doc, st, name, comp, None)
+/// The construction axis `feature` of the timeline so far, as evaluated, in the frame of
+/// component `comp`: a point on it and its direction. Without a document (`doc` None) it is
+/// taken in its own component's frame.
+pub(crate) fn construction_axis_in(doc: Option<&Document>, st: &ModelState, feature: crate::FeatureId, comp: u64) -> Result<(Vec3, Vec3)> {
+    construction_axis_in_with(doc, st, feature, comp, None)
 }
 
 /// [`construction_axis_in`] in an explicit `frame` placing `author` in the world (for a sketch on
 /// a face or occurrence, #9324/#12075).
-pub(crate) fn construction_axis_in_frame(doc: &Document, st: &ModelState, name: &str, author: u64, frame: &Mat) -> Result<(Vec3, Vec3)> {
-    construction_axis_in_with(Some(doc), st, name, author, Some(frame))
+pub(crate) fn construction_axis_in_frame(
+    doc: &Document,
+    st: &ModelState,
+    feature: crate::FeatureId,
+    author: u64,
+    frame: &Mat,
+) -> Result<(Vec3, Vec3)> {
+    construction_axis_in_with(Some(doc), st, feature, author, Some(frame))
 }
 
-fn construction_axis_in_with(doc: Option<&Document>, st: &ModelState, name: &str, author: u64, frame: Option<&Mat>) -> Result<(Vec3, Vec3)> {
+fn construction_axis_in_with(
+    doc: Option<&Document>,
+    st: &ModelState,
+    feature: crate::FeatureId,
+    author: u64,
+    frame: Option<&Mat>,
+) -> Result<(Vec3, Vec3)> {
+    // A missing axis is named as the design knew it (#28953): a deleted one by the name it had.
+    let label = || doc.map_or_else(|| format!("#{}", feature.0), |d| d.feature_label(feature.0));
     let c = st
         .construct
         .iter()
-        .find(|c| c.name == name)
-        .ok_or_else(|| DocError::Unknown(format!("construction axis `{name}` (it must come earlier in the timeline)")))?;
+        .find(|c| c.feature == feature.0)
+        .ok_or_else(|| DocError::Unknown(format!("construction axis `{}` (it must come earlier in the timeline)", label())))?;
     let crate::construct::ConstructGeom::Axis { origin, dir } = &c.geom else {
-        return Err(DocError::Invalid(format!("`{name}` is not a construction axis")));
+        return Err(DocError::Invalid(format!("`{}` is not a construction axis", c.name)));
     };
     let Some(doc) = doc else { return Ok((*origin, *dir)) };
     let owner = doc.feature(c.feature).map_or(0, |f| f.component);
@@ -19739,16 +19778,16 @@ fn feature_tools_with_constructor(
             // edge, a cylinder, a flat end face's round outline), as the model is now.
             let mut picked_diameter = None;
             let (base, direction) = match axis_ref {
-                Some(AxisRef::Construction { name }) => {
+                Some(AxisRef::Construction { feature }) => {
                     let recorded = sketch.and_then(|sk| {
                         let profile_owner = doc.feature(sk.0)?.component;
-                        let axis = st.construct.iter().find(|axis| axis.name == *name)?;
+                        let axis = st.construct.iter().find(|axis| axis.feature == feature.0)?;
                         (doc.feature(axis.feature)?.component == profile_owner).then(|| crate::body_transfer::profile_frame(doc, f, sk.0)).flatten()
                     });
                     if let Some(frame) = recorded {
                         // The axis belongs to the transferred profile: read both through the
                         // same recorded boundary, not the profile's current component placement.
-                        let (origin, direction) = construction_axis_in(None, st, name, f.component)?;
+                        let (origin, direction) = construction_axis_in(None, st, *feature, f.component)?;
                         // line_in_frame maps into its argument's local frame. Its argument must
                         // therefore be the inverse of the owner-to-feature transfer frame.
                         let inverse = solidcraft_kernel::affine::inverse(&frame)
@@ -19758,7 +19797,7 @@ fn feature_tools_with_constructor(
                         (origin.into(), direction.into())
                     } else {
                         // An independent axis still follows its live component placement.
-                        construction_axis_in(Some(doc), st, name, f.component)?
+                        construction_axis_in(Some(doc), st, *feature, f.component)?
                     }
                 }
                 Some(AxisRef::Model { geo }) => match geo {
@@ -23013,7 +23052,7 @@ fn source_pattern_transforms(
             // else through its origin, whose expressions follow the parameters (#10852).
             let (origin, axis) = match (axis_ref, axis_feature) {
                 (Some(g), _) => crate::construct::model_axis_in(Some(doc), &*construction_state(doc, st, component)?, g, component)?,
-                (None, Some(name)) => construction_axis_in(Some(doc), st, name, component)?,
+                (None, Some(feature)) => construction_axis_in(Some(doc), st, *feature, component)?,
                 (None, None) => {
                     let [x, y, z] = origin;
                     let o = Vec3::new(val(vals, x, Kind::Length)?, val(vals, y, Kind::Length)?, val(vals, z, Kind::Length)?);
@@ -26313,6 +26352,7 @@ fn hole_threads(
             && let Some(next) = thread::cut_apart_taps(st, &own.ons, false)?
         {
             *st = next;
+            record_taps(st, id, &own.ons);
             return Ok(0);
         }
     }
@@ -26323,7 +26363,12 @@ fn hole_threads(
             continue;
         }
         let done = plan(st, p, walls).and_then(|t| match t {
-            Tapped::Cut(on) => on.into_iter().try_for_each(|o| thread::cut(st, o, (crate::thread_forms::ThreadTip::None, None, None)).map(drop)),
+            Tapped::Cut(on) => on.into_iter().try_for_each(|o| {
+                let info = o.info.clone();
+                thread::cut(st, o, (crate::thread_forms::ThreadTip::None, None, None))?;
+                st.modelled_threads.entry(id).or_default().push(info);
+                Ok(())
+            }),
             Tapped::Listed(threads) => {
                 st.threads.extend(threads);
                 Ok(())
@@ -26343,6 +26388,12 @@ struct TapBatch {
     ons: Vec<thread::ThreadOn>,
     /// A spot could not be planned: the copies go one by one, as before.
     failed: bool,
+}
+
+/// Lists the modelled taps `ons` just cut as feature `id`'s modelled threads, as a Thread feature
+/// lists its own (`model.threads`, thread engagement).
+fn record_taps(st: &mut ModelState, id: u64, ons: &[thread::ThreadOn]) {
+    st.modelled_threads.entry(id).or_default().extend(ons.iter().map(|o| o.info.clone()));
 }
 
 /// Threads the hole copies at every axis group of one source: the modelled taps that lie apart
@@ -26368,6 +26419,7 @@ fn hole_threads_copies(
             && let Some(next) = thread::cut_apart_taps(st, &batch.ons, false)?
         {
             *st = next;
+            record_taps(st, id, &batch.ons);
             return Ok(0);
         }
     }
@@ -28897,7 +28949,7 @@ fn eval_feature_kind(
                     match ids.as_slice() {
                         [] => return Err(DocError::Invalid("a sketch tool needs its line or its curves".into())),
                         [one] if *extend && !mb.is_surface() && sketch_curve_is_line(doc, st, sketch.0, one)? => {
-                            split_by_plane_traced(&input, &sketch_line_plane_in(doc, st, sketch.0, one)?)?
+                            split_body_by_plane(&input, &sketch_line_plane_in(doc, st, sketch.0, one)?, "the plane through the sketch line", body)?
                         }
                         _ => {
                             // In the sketch's own frame, as a straight line's plane is read, so a
@@ -28941,7 +28993,7 @@ fn eval_feature_kind(
                                 .ok_or_else(|| DocError::Invalid(format!("the component holding `{body}` has a singular placement")))?;
                             placed_plane(&crate::mat_mul(&inverse, &source), &plane)?
                         };
-                        split_by_plane_traced(&input, &plane)?
+                        split_body_by_plane(&input, &plane, "the plane of the tool face", body)?
                     } else {
                         // Faces used as they are cut where they are shown: a tool placed
                         // differently from the body is moved into the body's frame (#9305).
@@ -29054,7 +29106,7 @@ fn eval_feature_kind(
                 }
                 None => {
                     let pl = doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?;
-                    split_by_plane_traced(&input, &pl)?
+                    split_body_by_plane(&input, &pl, "the splitting plane", body)?
                 }
             };
             if parts.len() < 2 {
@@ -30787,7 +30839,14 @@ fn link_reads_own_frames(link: &solidcraft_sketch::Link) -> bool {
     use solidcraft_sketch::LinkSource;
     link.frozen
         || (link.placement.is_some() && link.sketch_placements.is_empty())
-        || matches!(link.source, LinkSource::Text { .. } | LinkSource::SketchAxis { .. } | LinkSource::Origin | LinkSource::Axis { .. })
+        || matches!(
+            link.source,
+            LinkSource::Text { .. }
+                | LinkSource::SketchAxis { .. }
+                | LinkSource::Origin
+                | LinkSource::Axis { .. }
+                | LinkSource::ConstructionAxis { .. }
+        )
 }
 
 /// Whether `plane` is given by the origin planes and numbers alone.
@@ -32813,6 +32872,20 @@ fn split_by_plane_traced(input: &Traced, plane: &Plane) -> Result<Vec<Traced>> {
         if let Some(part) = half_traced(input, plane, positive)? {
             parts.push(part);
         }
+    }
+    Ok(parts)
+}
+
+/// [`split_by_plane_traced`] for Split Body, refused where the whole of `body` is on one side of
+/// the plane: the plane misses the body, or only touches it (it lies on one of its faces), so
+/// there is nothing to split off (#11226, #7514). The kernel decides the sides exactly. `tool`
+/// says where the plane came from, as the user gave it ("the plane through the sketch line").
+fn split_body_by_plane(input: &Traced, plane: &Plane, tool: &str, body: &crate::BodyName) -> Result<Vec<Traced>> {
+    let parts = split_by_plane_traced(input, plane)?;
+    if parts.len() == 1 {
+        return Err(DocError::Invalid(format!(
+            "{tool} does not cut `{body}`: the whole body is on one side of it, so there is nothing to split off"
+        )));
     }
     Ok(parts)
 }

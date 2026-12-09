@@ -1482,7 +1482,7 @@ fn a_projected_plane_of_another_component_lands_where_the_two_planes_meet() {
         &st,
         &Plane::XY,
         LinkKind::Project,
-        &LinkSource::Plane { name: "Mid".into() },
+        &LinkSource::ConstructionPlane { feature: mid },
         Some(&(7, PART_FRAME)),
     )
     .unwrap();
@@ -1695,7 +1695,7 @@ fn model_plane_resolution_places_both_cached_and_uncached_construction_planes() 
             });
         }
         let mut target = solidcraft_sketch::ModelPlane {
-            source: LinkSource::Plane { name: "Shelf".into() },
+            source: LinkSource::ConstructionPlane { feature: id },
             face_name: None,
             resolved: None,
             resolved_face: None,

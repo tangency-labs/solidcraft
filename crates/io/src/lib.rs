@@ -96,6 +96,7 @@ pub use design::write_design_container_with_provenance;
 pub use design::write_design_container_with_thumbnail;
 pub use design::write_drawing_container;
 pub use design::write_recovery_container;
+pub use design::write_recovery_container_reusing;
 pub use design::written_design_provenance_chain;
 pub use glb::DEFAULT_COLOR as GLB_DEFAULT_COLOR;
 pub use glb::GlbOptions;
@@ -252,6 +253,7 @@ pub use svg::decode_svg;
 pub use svg::read_svg;
 pub use svg::read_svg_drawing;
 pub use svg::read_svg_drawing_at;
+pub use svg::read_svg_with_fields;
 pub use svg::svg_nothing_to_import;
 pub use svg::svg_sheet;
 pub use svg::svg_sheet_at;
@@ -303,13 +305,16 @@ pub use sdf::sdf_model;
 pub use sdf::sdf_robot;
 pub use threemf::MAX_3MF_BYTES;
 pub use threemf::MeshObject;
+pub use threemf::PartsAs;
 pub use threemf::model_xml;
 pub use threemf::model_xml_parts;
+pub use threemf::model_xml_parts_as;
 pub use threemf::model_xml_with;
 pub use threemf::read_3mf;
 pub use threemf::weld;
 pub use threemf::write_3mf;
 pub use threemf::write_3mf_parts;
+pub use threemf::write_3mf_parts_as;
 pub use threemf::write_3mf_with;
 pub use urdf::UrdfOptions;
 pub use urdf::UrdfPackage;
@@ -2148,6 +2153,23 @@ pub fn export_with_parts_noted(
     quality: MeshQuality,
     thumbnail: Option<&[u8]>,
 ) -> Result<(Vec<u8>, Vec<String>)> {
+    export_with_parts_as_noted(state, bodies, parts, PartsAs::Components, format, name, meta, quality, thumbnail)
+}
+
+/// [`export_with_parts_noted`], with a 3MF's parts written as `parts_as` says
+/// ([`model_xml_parts_as`]): [`PartsAs::OneMesh`] for a file a slicer is sent (#28199).
+#[allow(clippy::too_many_arguments)]
+pub fn export_with_parts_as_noted(
+    state: &ModelState,
+    bodies: &[String],
+    parts: &[(String, Vec<String>)],
+    parts_as: PartsAs,
+    format: Format,
+    name: &str,
+    meta: &Metadata,
+    quality: MeshQuality,
+    thumbnail: Option<&[u8]>,
+) -> Result<(Vec<u8>, Vec<String>)> {
     let sel = selected(state, bodies)?;
     let (bytes, notes) = match format {
         Format::StlBinary | Format::StlAscii => {
@@ -2190,7 +2212,7 @@ pub fn export_with_parts_noted(
             let (kept_bodies, objs): (Vec<_>, Vec<_>) = items.into_iter().unzip();
             let index = |n: &String| kept_bodies.iter().position(|b| &b.name == n);
             let parts: Vec<(String, Vec<usize>)> = parts.iter().map(|(p, names)| (p.clone(), names.iter().filter_map(index).collect())).collect();
-            let bytes = write_3mf_parts(&objs, &parts, &threemf_metadata(meta), thumbnail)?;
+            let bytes = write_3mf_parts_as(&objs, &parts, &threemf_metadata(meta), thumbnail, parts_as)?;
             (bytes, notes)
         }
         Format::Design => return Err(IoError::Format("sc (save the document instead)".into())),

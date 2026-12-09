@@ -276,6 +276,9 @@ mod tests {
         assert_eq!(from_tag(saved.iter().copied()), Some(used));
         assert_eq!(from_tag([("offset", u64::from(version(Family::Offset)) + 1)]), None, "another number");
         assert_eq!(from_tag([("warp", 1)]), None, "a family this build does not know");
+        // The exact plane/cone rim result changed for both families.
+        assert_eq!(from_tag([("boolean", 2)]), None);
+        assert_eq!(from_tag([("split", 2)]), None);
         assert_eq!(from_tag([]), Some(Used::default()));
     }
 }

@@ -1123,7 +1123,7 @@ fn model_plane_constraints_never_mix_component_planes_with_world_fixed_points() 
     let q = sk.add_drawn_wire_in(&[v(3.0, 4.0, 20.0)], WireSpace::World).unwrap();
     let p = sk.wire_point(&q).unwrap();
     let plane = PlaneOf::Model(Box::new(ModelPlane {
-        source: crate::LinkSource::Plane { name: "Shelf".into() },
+        source: crate::LinkSource::ConstructionPlane { feature: 7 },
         face_name: None,
         resolved_face: None,
         resolved: Some(cad_values::Plane::new(v(0.0, 0.0, 10.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)).unwrap()),

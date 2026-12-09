@@ -6970,6 +6970,84 @@ fn joint_edit_keep_in_place_planar_and_constraint_preserve_poses() {
 }
 
 #[test]
+fn joint_edit_keep_in_place_tolerates_solver_noise_on_constraints_and_reports_real_offset() {
+    let shaft = || {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Shaft"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 5, "height": 20, "operation": "new"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": "Collar"}));
+        run(&mut s, "solid.cylinder", json!({"base": [50, 10, 30], "axis": [0, 0, 1], "radius": 5, "height": 10, "operation": "new"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let o = occ(&s, "Shaft");
+        run(&mut s, "occurrence.ground", json!({"occurrence": o, "grounded": true}));
+        s
+    };
+
+    // Sub-tolerance numerical solver residue (~2e-8 mm) is zeroed rather than blocking keep_in_place (#29399).
+    {
+        let mut s = shaft();
+        run(
+            &mut s,
+            "assembly.constraint.create",
+            json!({
+                "type": "concentric",
+                "name": "Conc",
+                "a": {"occurrence": "Shaft", "circle": [5, 0, 20]},
+                "b": {"occurrence": "Collar", "circle": [55, 10, 30]}
+            }),
+        );
+        let collar_id = occ(&s, "Collar");
+        {
+            let doc = s.doc_mut();
+            let occ_c = doc.occurrences.iter_mut().find(|o| o.id == collar_id).unwrap();
+            occ_c.transform[3][0] += 2e-8;
+            occ_c.transform[3][1] -= 1e-8;
+        }
+        let before_collar = world_of(&s, "Collar");
+        let b_top = place(&s, "Collar", Vec3::new(55.0, 10.0, 40.0));
+        let r = run(
+            &mut s,
+            "joint.edit",
+            json!({"joint": "Conc", "b": {"occurrence": "Collar", "circle": [b_top.x, b_top.y, b_top.z]}, "keep_in_place": true}),
+        );
+        assert_eq!(r["conflicts"], json!([]), "{r}");
+        assert_eq!(s.doc.assembly.joints[0].offset_xy, [0.0, 0.0]);
+        assert!(same_world(&world_of(&s, "Collar"), &before_collar));
+    }
+
+    // Genuine lateral offset (0.5 mm) on a constrained joint is still refused and reports the measured offset.
+    {
+        let mut s = shaft();
+        run(
+            &mut s,
+            "assembly.constraint.create",
+            json!({
+                "type": "concentric",
+                "name": "Conc",
+                "a": {"occurrence": "Shaft", "circle": [5, 0, 20]},
+                "b": {"occurrence": "Collar", "circle": [55, 10, 30]}
+            }),
+        );
+        let collar_id = occ(&s, "Collar");
+        {
+            let doc = s.doc_mut();
+            let occ_c = doc.occurrences.iter_mut().find(|o| o.id == collar_id).unwrap();
+            occ_c.transform[3][0] += 0.5;
+        }
+        let b_top = place(&s, "Collar", Vec3::new(55.0, 10.0, 40.0));
+        let err = s
+            .execute(
+                "joint.edit",
+                &json!({"joint": "Conc", "b": {"occurrence": "Collar", "circle": [b_top.x, b_top.y, b_top.z]}, "keep_in_place": true}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("lateral offsets require a plain joint") && err.contains("0.5000 mm"), "{err}");
+    }
+}
+
+#[test]
 fn joint_edit_keep_in_place_refuses_incompatible_origins_overrides_and_expressions_atomically() {
     // 1. Perpendicular axis on Revolute refuses without mutating s.doc.
     {

@@ -319,6 +319,17 @@ pub fn write_recovery_container(doc: &Document, draft: Option<&[u8]>) -> Result<
     write_container(doc, DesignCompression::Fast, None, None, None, max_design(), ContainerContents::Recovery(draft), None)
 }
 
+/// [`write_recovery_container`] copying an import's blob from `previous`, the copy this one
+/// replaces, as it is stored there instead of deflating it again, when that part holds the same
+/// content (see [`write_design_container_reusing`]). This writer wrote it, at the same level, so
+/// the bytes are the same as without it. A copy that cannot be copied from never fails this one.
+pub fn write_recovery_container_reusing(doc: &Document, draft: Option<&[u8]>, previous: &[u8]) -> Result<Vec<u8>> {
+    match write_container(doc, DesignCompression::Fast, None, None, None, max_design(), ContainerContents::Recovery(draft), Some(previous)) {
+        Err(_) if !crate::safe_write::cancelled() => write_recovery_container(doc, draft),
+        result => result,
+    }
+}
+
 /// [`write_design_container_with_thumbnail`] reusing what `reuse` already holds: `reuse` is the
 /// container the design was opened from, and an import's blob it holds is copied as it is stored
 /// there instead of being encoded again, when its entry carries the content this save writes (its
@@ -6896,5 +6907,59 @@ mod tests {
         assert_eq!(links_single.unwrap(), read_design_link_paths_bytes(untagged).unwrap());
         assert!(sha_single.is_err());
         assert!(design_content_sha256(untagged).is_err());
+    }
+
+    /// An autosave copies an import's STEP from the copy it replaces instead of deflating it again,
+    /// and writes the same bytes (#29329). Another import, or a copy that cannot be read, is not
+    /// copied from: the copy is written as with nothing to copy from.
+    #[test]
+    fn a_recovery_copy_copies_an_unchanged_import_from_the_previous_copy() {
+        let import = |step: &str| {
+            let mut doc = Document::new("Recovery");
+            let kind = FeatureKind::Import {
+                file: "large.step".into(),
+                step: step.to_owned().into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            };
+            doc.add_feature(kind, None).unwrap();
+            doc
+        };
+        let step: String = (0..4000).map(|i| format!("#{i}=CARTESIAN_POINT('',({}.{},{}.5,0.));\n", i % 97, i % 13, i % 31)).collect();
+        let doc = import(&step);
+        let draft = Some(br#"{"test":"draft"}"#.as_slice());
+        let first = write_recovery_container(&doc, draft).unwrap();
+        assert_eq!(write_recovery_container_reusing(&doc, draft, &first).unwrap(), first, "the same bytes");
+        let edited = import(&format!("{step}/* edited */\n"));
+        assert_eq!(write_recovery_container_reusing(&edited, draft, &first).unwrap(), write_recovery_container(&edited, draft).unwrap());
+        for broken in [&first[..first.len() / 2], b"not a container".as_slice(), &[]] {
+            assert_eq!(write_recovery_container_reusing(&doc, draft, broken).unwrap(), first, "a copy that cannot be read");
+        }
+
+        // The part is copied as it is stored: a previous copy holding it deflated at another level
+        // passes that on, and the new copy reads back as the same design and draft.
+        let name = parts(&first).into_keys().find(|n| n.ends_with(".step")).unwrap();
+        let mut source = zip::ZipArchive::new(Cursor::new(first.as_slice())).unwrap();
+        let mut planted = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for i in 0..source.len() {
+            let entry = source.by_index_raw(i).unwrap();
+            if entry.name().unwrap() != name.as_str() {
+                planted.raw_copy_file(entry).unwrap();
+                continue;
+            }
+            drop(entry);
+            let level9 = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).compression_level(Some(9));
+            planted.start_file(name.as_str(), level9).unwrap();
+            planted.write_all(step.as_bytes()).unwrap();
+        }
+        let planted = planted.finish().unwrap().into_inner();
+        let stored = |bytes: &[u8]| zip::ZipArchive::new(Cursor::new(bytes)).unwrap().by_name(&name).unwrap().compressed_size();
+        assert_ne!(stored(&planted), stored(&first), "the planted part is stored otherwise");
+        let copied = write_recovery_container_reusing(&doc, draft, &planted).unwrap();
+        assert_eq!(stored(&copied), stored(&planted), "the part was copied, not deflated again");
+        let (back, back_draft) = read_recovery_container(&copied).unwrap();
+        assert_eq!((back.to_json(), back_draft.as_deref()), (doc.to_json(), draft));
     }
 }

@@ -2916,11 +2916,11 @@ fn revolve_puts_a_corner_next_to_the_axis_on_it() {
     assert!(a.min.dist(b.min) < 1e-9 && a.max.dist(b.max) < 1e-9, "{a:?} vs {b:?}");
 }
 
-/// #29324: a body whose outline box, grown as `Body::outline_may_reach` grows it, does not hold a
-/// pick has no edge within reach of it: on a box and on tilted cylinders (their rims are not in
-/// the box's planes), with picks from on an edge to far off; anything not finite keeps the search.
+/// #29324: `Body::edges_may_reach` never rules out a body with an edge within reach of a pick
+/// (what `nearest_edge` finds): on a box and on tilted cylinders (their rims are not in the box's
+/// planes), with picks from on an edge to far off; anything not finite keeps the search.
 #[test]
-fn outline_may_reach_never_rules_out_an_edge_within_reach() {
+fn edges_may_reach_never_rules_out_an_edge_within_reach() {
     let mut seed = 29324u64;
     let mut rnd = move || {
         seed ^= seed << 13;
@@ -2930,30 +2930,30 @@ fn outline_may_reach_never_rules_out_an_edge_within_reach() {
     };
     let mut bodies = vec![box_solid(Vec3::new(1.0, 2.0, 3.0), Vec3::new(11.0, 5.0, 4.0)).unwrap()];
     for k in 0..6 {
-        let axis = Vec3::new(rnd() - 0.5, rnd() - 0.5, 0.1 + rnd()).normalized().unwrap();
+        let axis = Vec3::new(rnd() - 0.5, rnd() - 0.5, 0.1 + rnd());
         bodies.push(cylinder(Vec3::new(rnd() * 50.0, rnd() * 50.0, 0.0), axis, 1.0 + f64::from(k) * 4.0, 0.5 + rnd() * 20.0).unwrap());
     }
     let (mut ruled_out, mut checked) = (0, 0);
     for body in &bodies {
         let size = body.size();
-        let (outline, tol, reach) = (body.outline_bounds(), (size * 1e-3).max(1e-3), size * 0.05 + 1e-3);
+        let (tol, reach) = ((size * 1e-3).max(1e-3), size * 0.05 + 1e-3);
+        let lines = body.edge_polylines(tol).unwrap();
         for _ in 0..400 {
-            let lines = body.edge_polylines(tol).unwrap();
             let line = &lines[(rnd() * lines.len() as f64) as usize];
-            let dir = Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5).normalized().unwrap_or(Vec3::X);
-            let p = line[(rnd() * line.len() as f64) as usize] + dir * (size * 10f64.det_powf(rnd() * 3.0 - 2.0));
+            // Any direction, from a hundredth of the body's size to ten times it.
+            let off = Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5) * (size * 10f64.det_powf(rnd() * 3.0 - 2.0));
+            let p = line[(rnd() * line.len() as f64) as usize] + off;
             let (_, d) = body.nearest_edge(p, tol).unwrap().unwrap();
             checked += 1;
-            if !Body::outline_may_reach(outline, p, reach) {
+            if !body.edges_may_reach(p, reach) {
                 ruled_out += 1;
-                assert!(d > reach, "{p:?} is {d} from an edge, within {reach}, but outside {outline:?}");
+                assert!(d > reach, "{p:?} is {d} from an edge, within {reach}, but ruled out");
             }
         }
-        assert!(Body::outline_may_reach(outline, Vec3::new(f64::NAN, 0.0, 0.0), reach));
-        assert!(Body::outline_may_reach(outline, Vec3::new(f64::INFINITY, 0.0, 0.0), reach));
+        assert!(body.edges_may_reach(Vec3::new(f64::NAN, 0.0, 0.0), reach));
+        assert!(body.edges_may_reach(Vec3::new(f64::INFINITY, 0.0, 0.0), reach));
     }
     assert!(ruled_out > checked / 4, "{ruled_out} of {checked} ruled out");
-    assert!(Body::outline_may_reach(solidcraft_geom::Aabb3::EMPTY, Vec3::new(1e300, 0.0, 0.0), 1.0));
 }
 
 /// Boolean identities on primitives the robustness runs found failing: cylinders tangent to box

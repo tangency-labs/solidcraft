@@ -2407,12 +2407,12 @@ fn edited_extrude_to_a_reference_shows_it_and_keeps_it() {
         h.app.run("parameters.add", json!({"name":"H","expression":"25 mm"})).unwrap();
         h.app.run("construct.plane.offset", json!({"base":"XY","offset":"H","name":"Ceiling"})).unwrap();
         h.app.run("construct.point.vertex", json!({"point":{"point":[5,5,25]},"name":"Tip"})).unwrap();
-        // A plane is saved by its feature id, so it shows with it; a point is saved by its name.
-        let ceiling = h.app.session.doc.find_feature("Ceiling").unwrap().id;
+        // Both are saved by their feature id, so they show with it (#28953).
+        let id = |name: &str| h.app.session.doc.find_feature(name).unwrap().id;
         let shown = if to.get("plane").is_some() {
-            solidcraft_engine::Sel::Plane { name: "Ceiling".into(), feature: Some(ceiling) }
+            solidcraft_engine::Sel::Plane { name: "Ceiling".into(), feature: Some(id("Ceiling")) }
         } else {
-            solidcraft_engine::Sel::ConstructionPoint { name: "Tip".into(), feature: None }
+            solidcraft_engine::Sel::ConstructionPoint { name: "Tip".into(), feature: Some(id("Tip")) }
         };
         let mut h = make_in(h, json!({"to": to}));
         let stored = extent(&h).to_ref;
