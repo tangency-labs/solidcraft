@@ -164,6 +164,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "linked_bodies?: bool (the bodies of linked designs and linked STEP files, with a linked design's mesh bodies; false: the file keeps each link without its bodies, opening the design reads them from the linked files again, and a container has no saved model; a link whose file cannot be read now keeps its bodies and is named in warnings; default: as the design was last saved or opened, true for a new design); ",
             "preview?: bool (saved display meshes, default: false); ",
             "overwrite?: bool (replace the design's file even though another program or computer changed it since it was opened or saved; without it that save is refused); ",
+            "create_folders?: bool (default false: refuse when the parent folder does not exist; true: create any missing parent folders under `path` inside the allowed folders); ",
             "sign?: bool (the app's own Save only: sign the save with GnuPG, appending a provenance record; container only; a script or agent is refused); ",
             "signing_key?: fingerprint or user id (default: GnuPG's default signing key) → signature: {method, fingerprint, user_id?} when signed",
         )),
@@ -182,6 +183,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "linked_bodies?: bool (the bodies of linked designs and linked STEP files, with a linked design's mesh bodies; false: the file keeps each link without its bodies, opening the design reads them from the linked files again, and a container has no saved model; a link whose file cannot be read now keeps its bodies and is named in warnings; default: as the design was last saved or opened, true for a new design); ",
             "preview?: bool (saved display meshes, default: false); ",
             "overwrite?: bool (as file.save, when `path` is the design's own file); ",
+            "create_folders?: bool (default false: refuse when the parent folder does not exist; true: create any missing parent folders under `path` inside the allowed folders); ",
             "sign?: bool and signing_key? (as file.save, and likewise only from the app's own Save)",
         )),
     CommandSpec::new("file.package", "Package", crate::checked!("file.package", package)).any_part()
@@ -3159,11 +3161,16 @@ fn write(
     cache: bool,
     linked_bodies: Option<bool>,
     overwrite: bool,
+    create_folders: bool,
     sign: bool,
     signing_key: Option<&str>,
 ) -> Result<Value> {
     // A path outside the agent's folders says so first, whatever its name.
-    solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(e.to_string()))?;
+    if create_folders {
+        solidcraft_io::vfs::check_new(path).map_err(|e| EngineError::Other(e.to_string()))?;
+    } else {
+        solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(e.to_string()))?;
+    }
     if s.forms_prototype.is_some() {
         return Err(bad(cmd, "finish or cancel the active Form before saving the design"));
     }
@@ -3212,7 +3219,9 @@ fn write(
     // The save's own level, else the design's, else the default; a level given here is this
     // save's alone, and nothing is shown or asked about it (#19988).
     let level = solidcraft_io::saved_model_level(cache_level, s.doc.metadata.cache_level(), None);
-    let mut r = solidcraft_io::with_saved_model_level(Some(level), || write_file(s, path, format, compression, preview, cache, sign, signing_key));
+    let mut r = solidcraft_io::with_saved_model_level(Some(level), || {
+        write_file(s, path, format, compression, preview, cache, create_folders, sign, signing_key)
+    });
     if let (Ok(reply), Some(warning)) = (r.as_mut(), link_warning)
         && let Some(reply) = reply.as_object_mut()
     {
@@ -3241,6 +3250,7 @@ fn write_file(
     compression: &str,
     preview: bool,
     cache: bool,
+    create_folders: bool,
     sign: bool,
     signing_key: Option<&str>,
 ) -> Result<Value> {
@@ -3249,7 +3259,7 @@ fn write_file(
         "compact" => solidcraft_io::DesignCompression::Compact,
         _ => return Err(bad("file.save", "compression must be fast or compact")),
     };
-    write_bytes(s, path, format, compression, preview, cache, sign, signing_key)
+    write_bytes(s, path, format, compression, preview, cache, create_folders, sign, signing_key)
 }
 
 /// Report a requested model cache missing from the file just written. Inspecting the
@@ -3385,6 +3395,7 @@ fn write_bytes(
     compression: solidcraft_io::DesignCompression,
     preview: bool,
     cache: bool,
+    create_folders: bool,
     sign: bool,
     signing_key: Option<&str>,
 ) -> Result<Value> {
@@ -3464,6 +3475,13 @@ fn write_bytes(
     // Atomic, keeping the version being replaced as `<file>.bak`; a watched save reports how far
     // the write is and stops on Cancel until the file is replaced.
     let host_save = host_saving(s);
+    if !host_save
+        && create_folders
+        && let Some(parent) = std::path::Path::new(path).parent().filter(|p| !p.as_os_str().is_empty())
+    {
+        let parent_str = parent.to_string_lossy();
+        solidcraft_io::vfs::create_new_dir_all(&parent_str).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    }
     // What a host writes later is not known here: every cached digest is forgotten.
     let to_write = if host_save { None } else { files_to_write(s, path) };
     // The drawings kept in files of their own go first: a drawing file that can't be written
@@ -4333,6 +4351,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         bool_(p, "cache").unwrap_or(true),
         bool_(p, "linked_bodies"),
         bool_(p, "overwrite").unwrap_or(false),
+        bool_(p, "create_folders").unwrap_or(false),
         bool_(p, "sign").unwrap_or(false),
         str_(p, "signing_key"),
     )
@@ -4370,6 +4389,7 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
         bool_(p, "cache").unwrap_or(true),
         bool_(p, "linked_bodies"),
         bool_(p, "overwrite").unwrap_or(false),
+        bool_(p, "create_folders").unwrap_or(false),
         bool_(p, "sign").unwrap_or(false),
         str_(p, "signing_key"),
     )
@@ -4410,7 +4430,7 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // The rebuild cache and display meshes stay out: opening the package rebuilds the model from
     // the history. No links are left, so every imported body is in the file.
-    let saved = write(&mut package, cmd, &path, format, compression, None, false, false, Some(true), false, false, None)?;
+    let saved = write(&mut package, cmd, &path, format, compression, None, false, false, Some(true), false, false, false, None)?;
     let mut warnings = unlinked.warnings;
     warnings.extend(saved["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
     serde_json::to_value(PackageResult {
@@ -9403,6 +9423,34 @@ Shape { geometry Box { size 2 2 2 } }",
         s.execute("file.save_as", &json!({"path":dir.join("Bracket v3.solidcraft")})).unwrap();
         assert_eq!(s.doc.name, "Bracket v3");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_as_create_folders_is_opt_in_and_scoped() {
+        let base = name_dir("create-folders");
+        let (allowed, outside) = (base.join("allowed"), base.join("outside"));
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let target = allowed.join("Vendor").join("PartA").join("part_a.sc");
+        let target_str = target.to_string_lossy().into_owned();
+        let scope = solidcraft_io::vfs::PathScope::new([allowed.clone()]);
+        solidcraft_io::vfs::scoped(Some(scope), || {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+            let err = s.execute("file.save_as", &json!({"path": target_str})).unwrap_err().to_string();
+            assert!(err.contains("its folder does not exist"), "{err}");
+            assert!(!allowed.join("Vendor").exists());
+            let bad_ext = allowed.join("Vendor").join("Bad").join("bad.step");
+            assert!(s.execute("file.save_as", &json!({"path": bad_ext, "create_folders": true})).is_err());
+            assert!(!allowed.join("Vendor").exists(), "validation failure must leave no directory");
+            let outside_target = outside.join("Nested").join("escape.sc");
+            assert!(s.execute("file.save_as", &json!({"path": outside_target, "create_folders": true})).is_err());
+            assert!(!outside.join("Nested").exists());
+            let saved = s.execute("file.save_as", &json!({"path": target_str, "create_folders": true})).unwrap();
+            assert_eq!(saved["path"], target_str);
+            assert!(target.is_file());
+        });
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

@@ -81,6 +81,90 @@ pub struct FileTransferParams {
     #[serde(default, deserialize_with = "destination_required")]
     #[schemars(schema_with = "path_schema", transform = drop_default)]
     pub destination: Option<String>,
+    /// Create any missing parent folders under `destination`, inside the allowed folders.
+    /// Default: false.
+    #[serde(default)]
+    pub create_folders: Option<bool>,
+}
+
+fn pattern_optional<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if !s.trim().is_empty() && s.len() <= 256 && !s.contains('\0') => Ok(Some(s)),
+        _ => Err(D::Error::custom(whole("A valid pattern must be a non-empty string under 257 bytes"))),
+    }
+}
+
+fn pattern_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "Optional case-insensitive wildcard filter on entry names supporting `*` and `?`.",
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": not_blank_pattern()
+    })
+}
+
+fn limit_optional<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| (1..=1000).contains(n))
+            .map(Some)
+            .ok_or_else(|| D::Error::custom(whole("`limit` must be an integer between 1 and 1000"))),
+    }
+}
+
+/// List the files and folders directly inside an allowed folder (`file.list`).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = path_only_required)]
+pub struct FileListParams {
+    // Optional in the type and required in the schema (`path_only_required`).
+    /// The folder to list inside the allowed paths.
+    #[serde(default, deserialize_with = "path_required")]
+    #[schemars(schema_with = "path_schema", transform = drop_default)]
+    pub path: Option<String>,
+    /// Optional case-insensitive wildcard filter (`*` and `?`) applied to entry names.
+    #[serde(default, deserialize_with = "pattern_optional", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "pattern_schema")]
+    pub pattern: Option<String>,
+    /// Maximum number of matching entries returned (`1..=1000`; default `200`).
+    #[serde(default, deserialize_with = "limit_optional", skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 1000))]
+    pub limit: Option<usize>,
+}
+
+/// One folder or regular file returned by `file.list`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FileListEntry {
+    /// File or folder name inside `path`.
+    pub name: String,
+    /// Either `"folder"` or `"file"`.
+    pub kind: String,
+    /// Size in bytes for regular files; omitted for folders or unreadable metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Last modification timestamp in ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`), when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<String>,
+}
+
+/// What `file.list` returns: sorted direct children of `path`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FileListResult {
+    /// The listed folder path.
+    pub path: String,
+    /// Matching folders and regular files, folders first then sorted by name.
+    pub entries: Vec<FileListEntry>,
+    /// Number of matching entries found up to the scan cap before `limit` truncation.
+    pub total: usize,
+    /// Whether entries were omitted because `limit` or the scan cap was reached.
+    pub truncated: bool,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 /// Move a saved design file to the system Trash, as `file.trash` reads its parameters. What is

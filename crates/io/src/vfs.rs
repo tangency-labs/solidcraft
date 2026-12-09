@@ -14,6 +14,22 @@ pub struct FileStat {
     pub stamp: Option<(std::time::SystemTime, u64)>,
 }
 
+/// Kind of entry returned by [`list_dir`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DirEntryKind {
+    Folder,
+    File,
+}
+
+/// Metadata for a regular file or folder directly inside a directory listed by [`list_dir`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirEntry {
+    pub name: String,
+    pub kind: DirEntryKind,
+    pub size: Option<u64>,
+    pub modified_secs: Option<u64>,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
     use super::*;
@@ -142,6 +158,46 @@ mod imp {
         out.sort();
         Ok(out)
     }
+    /// Direct regular-file and folder children of `dir`, sorted folders-first then case-insensitively
+    /// by name. Symbolic links and hidden entries disallowed by the active [`PathScope`] are skipped.
+    /// Stops after scanning `max_scan` matching-kind entries (`truncated = true`).
+    pub fn list_dir(dir: &str, max_scan: usize) -> Result<(Vec<DirEntry>, bool)> {
+        check(dir)?;
+        touched();
+        if !std::fs::metadata(dir)?.is_dir() {
+            return Err(Error::new(ErrorKind::InvalidInput, "not a folder"));
+        }
+        let canonical = std::fs::canonicalize(dir)?;
+        let mut out = Vec::new();
+        let mut truncated = false;
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let ft = entry.file_type()?;
+            let kind = if ft.is_dir() {
+                DirEntryKind::Folder
+            } else if ft.is_file() {
+                DirEntryKind::File
+            } else {
+                continue;
+            };
+            let file_name = entry.file_name();
+            if SCOPE.with(|s| s.borrow().as_ref().is_some_and(|scope| scope.hides_name(&canonical, &file_name))) {
+                continue;
+            }
+            if out.len() >= max_scan {
+                truncated = true;
+                break;
+            }
+            let meta = entry.metadata().ok();
+            let size = (kind == DirEntryKind::File).then(|| meta.as_ref().map(|m| m.len())).flatten();
+            let modified_secs = meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+            out.push(DirEntry { name: file_name.to_string_lossy().into_owned(), kind, size, modified_secs });
+        }
+        out.sort_by(|a, b| {
+            a.kind.cmp(&b.kind).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())).then_with(|| a.name.cmp(&b.name))
+        });
+        Ok((out, truncated))
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -261,6 +317,9 @@ mod imp {
     }
     pub fn list(prefix: &str) -> Vec<(String, u64)> {
         FILES.with(|f| f.borrow().iter().filter(|(p, _)| p.starts_with(prefix)).map(|(p, b)| (p.clone(), b.len() as u64)).collect())
+    }
+    pub fn list_dir(_dir: &str, _max_scan: usize) -> Result<(Vec<DirEntry>, bool)> {
+        Err(Error::new(ErrorKind::Unsupported, "Listing local folders requires the desktop app"))
     }
 }
 
@@ -678,6 +737,12 @@ impl PathScope {
         let visible = |rel: &std::path::Path| !rel.components().any(|c| hidden(c.as_os_str()));
         let inside_design = || self.design_roots.iter().any(|r| p.strip_prefix(r).is_ok_and(visible));
         self.roots.iter().any(|r| p.strip_prefix(r).is_ok_and(|rel| !self.roots_skip_hidden || visible(rel))) || inside_design()
+    }
+
+    /// Whether a direct child `name` under the already-authorized `dir_canonical` would be rejected
+    /// as hidden by [`Self::contains`].
+    fn hides_name(&self, dir_canonical: &std::path::Path, name: &std::ffi::OsStr) -> bool {
+        hidden(name) && !self.roots.iter().any(|r| !self.roots_skip_hidden && dir_canonical.strip_prefix(r).is_ok())
     }
 
     /// The "folder does not exist" error for a path whose folder is missing, but only when the
@@ -1453,6 +1518,51 @@ mod tests {
             assert!(read_in_library(&s(library.join("a.wrl")), &[], &["wrl"], 64).is_none(), "no library, nothing served");
             // A file of the library that is too big for the cap is the caller's error, not a refusal.
             assert!(read_in_library(&a, &libraries, &["wrl"], 2).unwrap().is_err());
+        });
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn list_dir_respects_scope_hidden_symlinks_and_scan_limit() {
+        use super::{DirEntryKind, PathScope, list_dir, scoped};
+        let base = std::env::temp_dir().join(format!("solidcraft-vfs-listdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, out) = (base.join("root"), base.join("out"));
+        std::fs::create_dir_all(root.join("Zeta")).unwrap();
+        std::fs::create_dir_all(root.join("alpha")).unwrap();
+        std::fs::create_dir_all(root.join(".hidden_dir")).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(root.join("Beta.sc"), b"12345").unwrap();
+        std::fs::write(root.join("alpha.step"), b"step").unwrap();
+        std::fs::write(root.join(".hidden_file"), b"secret").unwrap();
+        std::fs::write(out.join("outside.sc"), b"out").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(out.join("outside.sc"), root.join("link.sc")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&out, root.join("link_dir")).unwrap();
+        let s = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
+
+        let scope = PathScope::new([root.clone()]).without_hidden();
+        scoped(Some(scope), || {
+            let (entries, truncated) = list_dir(&s(root.clone()), 100).unwrap();
+            assert!(!truncated);
+            let names: Vec<(&str, DirEntryKind, Option<u64>)> = entries.iter().map(|e| (e.name.as_str(), e.kind, e.size)).collect();
+            assert_eq!(
+                names,
+                vec![
+                    ("alpha", DirEntryKind::Folder, None),
+                    ("Zeta", DirEntryKind::Folder, None),
+                    ("alpha.step", DirEntryKind::File, Some(4)),
+                    ("Beta.sc", DirEntryKind::File, Some(5)),
+                ]
+            );
+            let (capped, cap_trunc) = list_dir(&s(root.clone()), 2).unwrap();
+            assert_eq!(capped.len(), 2);
+            assert!(cap_trunc);
+            let out_err = list_dir(&s(out.clone()), 100).unwrap_err();
+            assert_eq!(out_err.kind(), std::io::ErrorKind::PermissionDenied);
+            let file_err = list_dir(&s(root.join("Beta.sc")), 100).unwrap_err();
+            assert_eq!(file_err.kind(), std::io::ErrorKind::InvalidInput);
         });
         let _ = std::fs::remove_dir_all(&base);
     }

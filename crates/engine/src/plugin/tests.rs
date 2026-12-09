@@ -1022,6 +1022,7 @@ fn file_scopes_require_separate_read_and_write_approvals() {
         "file.insert_mesh",
         "file.insert_gerber",
         "file.gerber_files",
+        "file.list",
         "sketch.insert_dxf",
         "sketch.insert_svg",
     ] {

@@ -191,6 +191,7 @@ const FILE_EXTENSIONS: &[&str] = &[
 
 /// Commands that read or write the file their `path` names although their id has no file verb.
 const FILE_PATH_COMMANDS: &[&str] = &[
+    "file.list",
     "assembly.bom",
     "assembly.propagate",
     "inspect.where_used",
@@ -1159,6 +1160,14 @@ mod tests {
         assert_eq!(asking_keys("engine.batch", &batch, 0), ["file.save", "file.export"]);
         assert_eq!(asking_keys("engine.batch", &json!({"commands": [{"command": "solid.box"}]}), 0), ["batch"]);
         assert_eq!(asking_keys("engine.execute", &json!({"command": "File.Save"}), 0), ["file.save"]);
+    }
+
+    #[test]
+    fn file_list_is_read_only_and_asks_for_path_in_app_only_mode() {
+        solidcraft_engine_app::install();
+        assert!(reads_only("file.list") && is_file_verb("file.list"));
+        assert!(matches!(command("file.list", &json!({"path": "/tmp/lib"}), 0), Verdict::Ask(_)));
+        assert_eq!(command_as("file.list", &json!({"path": "/tmp/lib"}), 0, Reach::OwnFiles), Verdict::Run { change: false });
     }
 
     #[test]

@@ -463,6 +463,7 @@ fn input_only_command(id: &str) -> bool {
             | "file.insert_mesh"
             | "file.insert_gerber"
             | "file.gerber_files"
+            | "file.list"
             | "sketch.insert_dxf"
             | "sketch.insert_svg"
     )
