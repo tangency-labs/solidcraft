@@ -327,6 +327,14 @@ fn a_weld_on_a_run_another_part_cuts_keeps_its_stretch_and_builds_only_there() {
             crate::weld_fillet_apart::fillet_weld_between([&base, &wall], &joint, 6.0, &options, &saved, crate::weld_tolerance::Level::C).unwrap();
         let volume = bead.body.volume_at(1e-9).unwrap();
         assert!((volume - 18.0 * 55.0).abs() < 1e-6 * volume, "volume {volume}");
+        // the weld as the playground builds it: its stretch only, not the whole 120 mm corner
+        // through the plate (Test_Frame: 9-12 mm stretches built their tube's whole 28 mm side)
+        let built = |w: &WeldSettings| {
+            let got = crate::weld_build::build_weld(w, &[("Base", &base), ("Wall", &wall)]).unwrap_or_else(|e| panic!("{e}"));
+            got.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>()
+        };
+        let (part, whole) = (built(&saved), built(&WeldSettings { stretch: None, ..saved.clone() }));
+        assert!((part / whole - 55.0 / 120.0).abs() < 0.01, "{part} of {whole}");
     }
     assert_eq!((base.record(), wall.record()), (&ra, &rb), "a part changed");
     // A weld on the whole run saves no stretch.

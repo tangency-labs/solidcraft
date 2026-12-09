@@ -622,6 +622,21 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
         "rounded" => End::Round,
         _ => End::Square,
     };
+    // a weld on the stretch of its joint left where another part stands on it (T241: weld all
+    // found joints): along that stretch only, which the gap builder takes as its joint; the
+    // direct and kernel builds below run the whole edge, through the other part
+    if s.stretch.is_some()
+        && !far
+        && let [a, b] = order[..]
+    {
+        let pair = [parts[a].1, parts[b].1];
+        let gone = || WeldBuildRefusal::Picks("the two parts no longer meet along the stretch of the joint this weld was made on");
+        if matches!(size, FilletSize::Legs([z1, z2]) if z1 != z2) {
+            return Err(WeldBuildRefusal::NotBuiltYet("unequal legs on a stretch of a joint"));
+        }
+        let joint = crate::weld_joints::joint_of(s, pair, DEFAULT_REACH_MM)?.ok_or_else(gone)?;
+        return fillet_apart(s, pair, &joint, size, face, level, gone());
+    }
     // a straight corner of two flat faces, a round part standing on a flat one, a flat face
     // along a cylinder: the bead made directly as an exact prism or ring with its flat, convex
     // or concave face, in a moment (no blend to build and certify)
@@ -840,45 +855,57 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
             let Some(joint) = corner else {
                 return Err(e.into());
             };
-            let legs = match size {
-                FilletSize::Legs([z, _]) => z,
-                // the throat's equal legs at the corner's own angle θ, as the direct build takes
-                // them: (a + a concave face's depth) / cos(θ / 2) (a·√2 only at 90°; a sloped
-                // frame member stands at 30-60°)
-                FilletSize::Throat(a) => {
-                    let normal = |f: crate::weld_joints::PartFace| pair[f.part].face_plane_normal(f.face).ok().flatten().map(|n| n.value);
-                    let [on, rising] = joint.faces;
-                    let (Some(n), Some(m)) = (normal(on), normal(rising)) else {
-                        return Err(e.into());
-                    };
-                    // the outward normals open by 180° less θ: cos(θ / 2) = √((1 - n·m) / 2)
-                    let half = ((1.0 - dot(n, m)) / 2.0).max(0.0).sqrt();
-                    if half < 1e-6 {
-                        return Err(e.into());
-                    }
-                    let dip = if let FilletFace::Concave { depth } = face { depth } else { 0.0 };
-                    (a + dip) / half
-                }
-            };
-            let options = FillOptions { face: contour(s), second_face: None, depth: None };
-            let mut reduced = Vec::new();
-            let f = match (fillet_weld_between(pair, joint, legs, &options, s, level), options.face) {
-                // a convex face too high for a sharp corner's narrow face: built at the height
-                // that fits, the user told (Q135)
-                (Err(crate::weld_fillet_apart::FilletRefusal::Fill { fit: Some(height), .. }), Contour::Convex { height: asked })
-                    if height > 0.0 && height < asked =>
-                {
-                    reduced.push(WeldNotice::FaceHeightReduced { asked, height });
-                    fillet_weld_between(pair, joint, legs, &FillOptions { face: Contour::Convex { height }, ..options }, s, level)?
-                }
-                (built, _) => built?,
-            };
-            let mut notices: Vec<WeldNotice> = f.notices.into_iter().map(WeldNotice::FilletApart).collect();
-            notices.extend(reduced);
-            Ok(BuiltWeld { bodies: vec![f.body], notices })
+            fillet_apart(s, pair, joint, size, face, level, e.into())
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// The fillet along `joint` between the two parts `pair`, by the gap builder: equal legs only.
+/// `refusal` for a joint it cannot take (faces not planar, or parallel).
+fn fillet_apart(
+    s: &WeldSettings,
+    pair: [&Body; 2],
+    joint: &FoundJoint,
+    size: FilletSize,
+    face: FilletFace,
+    level: Level,
+    refusal: WeldBuildRefusal,
+) -> Result<BuiltWeld> {
+    let legs = match size {
+        FilletSize::Legs([z, _]) => z,
+        // the throat's equal legs at the corner's own angle θ, as the direct build takes them:
+        // (a + a concave face's depth) / cos(θ / 2) (a·√2 only at 90°; a sloped frame member
+        // stands at 30-60°)
+        FilletSize::Throat(a) => {
+            let normal = |f: crate::weld_joints::PartFace| pair[f.part].face_plane_normal(f.face).ok().flatten().map(|n| n.value);
+            let [on, rising] = joint.faces;
+            let (Some(n), Some(m)) = (normal(on), normal(rising)) else {
+                return Err(refusal);
+            };
+            // the outward normals open by 180° less θ: cos(θ / 2) = √((1 - n·m) / 2)
+            let half = ((1.0 - dot(n, m)) / 2.0).max(0.0).sqrt();
+            if half < 1e-6 {
+                return Err(refusal);
+            }
+            let dip = if let FilletFace::Concave { depth } = face { depth } else { 0.0 };
+            (a + dip) / half
+        }
+    };
+    let options = FillOptions { face: contour(s), second_face: None, depth: None };
+    let mut reduced = Vec::new();
+    let f = match (fillet_weld_between(pair, joint, legs, &options, s, level), options.face) {
+        // a convex face too high for a sharp corner's narrow face: built at the height that
+        // fits, the user told (Q135)
+        (Err(crate::weld_fillet_apart::FilletRefusal::Fill { fit: Some(height), .. }), Contour::Convex { height: asked }) if height > 0.0 && height < asked => {
+            reduced.push(WeldNotice::FaceHeightReduced { asked, height });
+            fillet_weld_between(pair, joint, legs, &FillOptions { face: Contour::Convex { height }, ..options }, s, level)?
+        }
+        (built, _) => built?,
+    };
+    let mut notices: Vec<WeldNotice> = f.notices.into_iter().map(WeldNotice::FilletApart).collect();
+    notices.extend(reduced);
+    Ok(BuiltWeld { bodies: vec![f.body], notices })
 }
 
 /// The joints a fillet's picks name, and how many picks name none. An edge is its own part's
