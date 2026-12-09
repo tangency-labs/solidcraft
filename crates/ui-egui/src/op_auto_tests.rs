@@ -117,6 +117,49 @@ fn with_the_preference_off_the_window_keeps_its_operation() {
     assert_eq!(bodies(&h).len(), 1, "the Join apart makes one body in two pieces");
 }
 
+/// #29393: a Cut that keeps the material it removes, from a circle on the side of a cube. The
+/// window first joins outward; Reverse Direction, Cut and Keep Removed Material follow, as a
+/// person sets them. Every check and preview runs the cut as a Join or a New Body, which keeps
+/// nothing: they drop Keep Removed Material instead of showing its refusal. The 2 mm circle,
+/// 4 deep, takes π × 2² × 4 = 50.27 mm³ out of the cube as a body of its own.
+#[test]
+fn a_cut_that_keeps_what_it_removes_is_checked_without_an_error() {
+    let mut h = cube();
+    h.app.run("sketch.create", json!({"plane": {"face": [10, 5, 5]}, "project_edges": false})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [5, 5], "diameter": 4})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    checked(&mut h);
+    // The window's error, and the preview's once it has finished.
+    let errors = |h: &mut Harness, step: &str| {
+        h.frames_after_preview(2);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!((&d.error, &h.app.preview.error), (&None, &None), "{step}");
+    };
+    errors(&mut h, "open");
+    if let Some(Kind::Extrude { distance, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *distance = "4 mm".into();
+    }
+    checked(&mut h);
+    h.step(&json!({"widget": "Reverse Direction"})).unwrap();
+    checked(&mut h);
+    errors(&mut h, "reversed");
+    pick_extrude(&mut h, CUT);
+    checked(&mut h);
+    errors(&mut h, "cut");
+    h.step(&json!({"widget": tr!("ui.cut_keep_removed")})).unwrap();
+    checked(&mut h);
+    errors(&mut h, "keep");
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("keep_removed"), Some(&json!(true)));
+    ok(&mut h);
+    assert_eq!(bodies(&h).len(), 2, "{:?}", bodies(&h));
+    let state = h.app.session.model.state();
+    let kept = state.bodies.iter().find(|b| b.name != "Base").unwrap();
+    let volume = kept.measure().unwrap().volume;
+    assert!((volume - std::f64::consts::PI * 16.0).abs() < 1e-3, "{volume}");
+}
+
 /// Pick Extrude's operation as its form does: by hand, so Extrude's own choice stops too.
 fn pick_extrude(h: &mut Harness, to: usize) {
     pick(h, to);
