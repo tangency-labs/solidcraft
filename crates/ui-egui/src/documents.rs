@@ -2715,7 +2715,17 @@ pub(crate) fn linked_hierarchy_reserved(
                     || (s.agent_chat.has_active_turn()
                         && !matches!((req_turn, s.agent_chat.active_turn().as_ref()), (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b)))
             });
-        if peer_turn_holds || slot_turn_holds {
+        // An assistant pair operating on isolated sessions/subtrees can compute in parallel across
+        // CPU cores: in shared-session mode (#26674), a Dedicated assistant enforces exclusive
+        // subtree write-locking (`check_main_write_lock` / `check_background_slot_lock`) and strict
+        // subtree confinement (`check_dedicated_confinement`), so Master Main and Dedicated child
+        // turns never touch overlapping designs; in per-tab mode (`!agent_shared_session`), each
+        // tab's assistant stays confined to its own tab under user coordination. External MCP
+        // requests (`req_turn.is_none()`) and modal/interactive edits above still reserve the hierarchy.
+        let peer_is_dedicated = (idx == app.docs.active && app.docs.active_dedicated_chat) || app.docs.slot(idx).is_some_and(|s| s.dedicated_chat);
+        let isolated_assistant_pair =
+            req_turn.is_some() && (!app.preferences.agent_shared_session || crate::agent_chat::turn_is_dedicated(app, req_turn) || peer_is_dedicated);
+        if (peer_turn_holds || slot_turn_holds) && !isolated_assistant_pair {
             return Some(format!(
                 "Linked design \"{name}\" is reserved by an active Assistant turn; wait for it to finish before modifying linked designs."
             ));

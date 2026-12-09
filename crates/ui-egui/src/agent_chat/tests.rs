@@ -12492,3 +12492,243 @@ fn background_tab_releases_kernel_forms_only_after_assistant_turn_and_jobs_finis
     );
     assert!(app.session.model.state().bodies[0].body.holds_kernel_form(), "active tab forms must never be released");
 }
+
+/// Companion multi-core parallelism for `#26674`: Master assembly's Main assistant and a locked
+/// sub-assembly's Dedicated assistant own disjoint sessions/subtrees and can execute modeling
+/// commands concurrently off-thread without false `linked_hierarchy_reserved` refusals, while
+/// write-locks, subtree confinement, and interactive sketch reservations stay enforced.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_assistant_and_main_run_parallel_off_thread_across_master_and_linked_subassembly() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-parallel-master-dedicated-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sub_path = dir.join("sub_asm.solidcraft");
+    let master_path = dir.join("master_asm.solidcraft");
+
+    let mut sub = solidcraft_engine::Session::default();
+    sub.doc_mut().name = "SubAsm".into();
+    sub.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+    sub.execute("file.save_as", &json!({"path": sub_path})).unwrap();
+
+    let (mut app, main_script, ctx) = app_with_script();
+    app.home.open = false;
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+    app.preferences.agent_off_thread = true;
+    app.preferences.update_changed_links = false;
+    app.apply_off_thread = Some(std::time::Duration::from_secs(5));
+    let (main_tx, main_rx) = channel();
+    app.agent_chat.tools_rx = Some(main_rx);
+
+    app.run("component.insert_design", json!({"path": sub_path})).unwrap();
+    app.session.doc_mut().name = "MasterAsm".into();
+    app.run("file.save_as", json!({"path": master_path})).unwrap();
+    let sub_doc_id = sub.document_id.clone();
+    let master_doc_id = app.session.document_id.clone();
+    let initial_master_features = app.session.doc.features.len();
+
+    crate::documents::open_tab(&mut app, sub).unwrap();
+    open_dedicated_chat(&mut app, None);
+    let ded_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded_script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    let (ded_tx, ded_rx) = channel();
+    app.agent_chat.tools_rx = Some(ded_rx);
+
+    // Start both turns (Main on Tab 0 MasterAsm in background, Dedicated on Tab 1 SubAsm in foreground).
+    send(&mut app, &ctx, "add box on subassembly".into());
+    crate::documents::switch(&mut app, 0);
+    send(&mut app, &ctx, "add box on master".into());
+    assert!(app.agent_chat.has_active_turn());
+    assert!(app.docs.slot(1).unwrap().dedicated_chat);
+    assert!(app.docs.slot(1).unwrap().agent_chat.has_active_turn());
+
+    // Submit modeling commands concurrently to Master (Main) and SubAsm (Dedicated).
+    let master_reply = ask(&main_tx, "engine.execute", boxed(40.0));
+    let sub_reply = ask(&ded_tx, "engine.execute", boxed(80.0));
+    let start = std::time::Instant::now();
+    frame(&mut app);
+    assert!(start.elapsed() < std::time::Duration::from_secs(2), "concurrent Main + Dedicated offload must skip serial 5s inline wait");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let (mut got_master, mut got_sub) = (None, None);
+    while got_master.is_none() || got_sub.is_none() {
+        poll(&mut app, &ctx);
+        app.drain_control(&ctx);
+        app.poll_control_jobs(&ctx);
+        if got_master.is_none() {
+            got_master = master_reply.try_recv().ok();
+        }
+        if got_sub.is_none() {
+            got_sub = sub_reply.try_recv().ok();
+        }
+        assert!(std::time::Instant::now() < deadline, "parallel Main + Dedicated jobs did not finish");
+        std::thread::yield_now();
+    }
+    let master_res = got_master.unwrap();
+    let sub_res = got_sub.unwrap();
+    assert_eq!(master_res["ok"], true, "Main on MasterAsm should run in parallel: {master_res}");
+    assert_eq!(sub_res["ok"], true, "Dedicated on SubAsm should run in parallel: {sub_res}");
+    assert_eq!(app.session.doc.features.len(), initial_master_features + 1);
+    assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), 2);
+
+    // Security invariants stay intact: Main cannot write locked SubAsm, Dedicated cannot escape to MasterAsm.
+    let main_on_sub = pump_and_drain_reply(
+        &mut app,
+        &ctx,
+        &ask(&main_tx, "engine.execute", json!({"document": sub_doc_id, "command": "solid.box", "params": boxed(120.0)["params"]})),
+    );
+    assert_eq!(main_on_sub["ok"], false, "Main must still be blocked from locked Dedicated tab: {main_on_sub}");
+    let ded_on_master = pump_and_drain_reply(
+        &mut app,
+        &ctx,
+        &ask(&ded_tx, "engine.execute", json!({"document": master_doc_id, "command": "solid.box", "params": boxed(140.0)["params"]})),
+    );
+    assert_eq!(ded_on_master["ok"], false, "Dedicated must stay confined inside its subtree: {ded_on_master}");
+
+    // Interactive sketch on MasterAsm still reserves SubAsm via `linked_hierarchy_reserved`.
+    app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let blocked_by_sketch = pump_and_drain_reply(&mut app, &ctx, &ask(&ded_tx, "engine.execute", boxed(160.0)));
+    assert_eq!(blocked_by_sketch["ok"], false, "{blocked_by_sketch}");
+    assert!(blocked_by_sketch["error"].as_str().unwrap_or_default().contains("active sketch"), "{blocked_by_sketch}");
+    app.run("sketch.finish", json!({})).unwrap();
+
+    ended(&main_script, "");
+    ended(&ded_script, "");
+    poll(&mut app, &ctx);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// In per-tab mode (`agent_shared_session == false`), independent per-tab assistants on linked
+/// tabs run concurrently without false `linked_hierarchy_reserved` turn refusals, while interactive
+/// sketches still protect the hierarchy.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn per_tab_assistants_run_parallel_off_thread_across_linked_assembly_tabs() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-parallel-pertab-linked-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part_path = dir.join("child_part.solidcraft");
+
+    let mut part = solidcraft_engine::Session::default();
+    part.doc_mut().name = "ChildPart".into();
+    part.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+    part.execute("file.save_as", &json!({"path": part_path})).unwrap();
+
+    let (mut app, script_a, ctx) = app_with_script();
+    app.home.open = false;
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = false;
+    app.preferences.agent_off_thread = true;
+    app.preferences.update_changed_links = false;
+    app.apply_off_thread = Some(std::time::Duration::ZERO);
+    let (tx_a, rx_a) = channel();
+    app.agent_chat.tools_rx = Some(rx_a);
+
+    app.run("component.insert_design", json!({"path": part_path})).unwrap();
+    app.session.doc_mut().name = "ParentAssy".into();
+    let initial_parent_features = app.session.doc.features.len();
+    send(&mut app, &ctx, "edit parent".into());
+
+    crate::documents::open_tab(&mut app, part).unwrap();
+    let script_b = Script::default();
+    app.agent_chat.backend = Some(Box::new(script_b.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    let (tx_b, rx_b) = channel();
+    app.agent_chat.tools_rx = Some(rx_b);
+    send(&mut app, &ctx, "edit child".into());
+
+    let parent_reply = ask(&tx_a, "engine.execute", boxed(50.0));
+    let child_reply = ask(&tx_b, "engine.execute", boxed(90.0));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let (mut got_parent, mut got_child) = (None, None);
+    while got_parent.is_none() || got_child.is_none() {
+        poll(&mut app, &ctx);
+        app.drain_control(&ctx);
+        app.poll_control_jobs(&ctx);
+        if got_parent.is_none() {
+            got_parent = parent_reply.try_recv().ok();
+        }
+        if got_child.is_none() {
+            got_child = child_reply.try_recv().ok();
+        }
+        assert!(std::time::Instant::now() < deadline, "per-tab linked assistants did not finish");
+        std::thread::yield_now();
+    }
+    assert_eq!(got_parent.unwrap()["ok"], true);
+    assert_eq!(got_child.unwrap()["ok"], true);
+    assert_eq!(app.docs.slot(0).unwrap().session.doc.features.len(), initial_parent_features + 1);
+    assert_eq!(app.session.doc.features.len(), 2);
+
+    // Interactive sketch on active ChildPart still blocks ParentAssy edits.
+    app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let blocked = pump_and_drain_reply(&mut app, &ctx, &ask(&tx_a, "engine.execute", boxed(110.0)));
+    assert_eq!(blocked["ok"], false, "{blocked}");
+    assert!(blocked["error"].as_str().unwrap_or_default().contains("active sketch"), "{blocked}");
+    app.run("sketch.finish", json!({})).unwrap();
+
+    ended(&script_a, "");
+    ended(&script_b, "");
+    poll(&mut app, &ctx);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With a non-zero `apply_off_thread` budget (5 s here), concurrent commands on two tabs skip the
+/// inline synchronous wait and spawn both OS worker threads in the same frame instead of serializing
+/// `2 * apply_off_thread` on the window thread.
+#[test]
+fn concurrent_multi_tab_offload_skips_serial_inline_wait() {
+    let (mut app, script_a, ctx) = app_with_script();
+    app.home.open = false;
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = false;
+    app.preferences.agent_off_thread = true;
+    app.apply_off_thread = Some(std::time::Duration::from_secs(5));
+    let (tx_a, rx_a) = channel();
+    app.agent_chat.tools_rx = Some(rx_a);
+    send(&mut app, &ctx, "tab a box".into());
+
+    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    let script_b = Script::default();
+    app.agent_chat.backend = Some(Box::new(script_b.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    let (tx_b, rx_b) = channel();
+    app.agent_chat.tools_rx = Some(rx_b);
+    send(&mut app, &ctx, "tab b box".into());
+
+    let reply_a = ask(&tx_a, "engine.execute", boxed(10.0));
+    let reply_b = ask(&tx_b, "engine.execute", boxed(30.0));
+
+    let start = std::time::Instant::now();
+    frame(&mut app);
+    assert!(start.elapsed() < std::time::Duration::from_secs(2), "single frame with concurrent tabs must not block on 5s inline wait");
+    assert!(app.chat_jobs.job.is_some(), "active tab should offload immediately without blocking inline");
+    assert!(
+        app.docs.slot(0).unwrap().jobs.chat_jobs.job.is_some(),
+        "background tab should offload immediately onto its own worker thread in the same frame"
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let (mut got_a, mut got_b) = (None, None);
+    while got_a.is_none() || got_b.is_none() {
+        poll(&mut app, &ctx);
+        app.drain_control(&ctx);
+        app.poll_control_jobs(&ctx);
+        if got_a.is_none() {
+            got_a = reply_a.try_recv().ok();
+        }
+        if got_b.is_none() {
+            got_b = reply_b.try_recv().ok();
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(got_a.unwrap()["ok"], true);
+    assert_eq!(got_b.unwrap()["ok"], true);
+
+    ended(&script_a, "");
+    ended(&script_b, "");
+    poll(&mut app, &ctx);
+}

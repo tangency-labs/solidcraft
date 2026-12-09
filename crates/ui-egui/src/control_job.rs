@@ -1068,7 +1068,7 @@ fn batch_runs(p: &Value) -> Vec<Option<(String, Value)>> {
 
 /// Wait the app's wait for a worker: `Some(result)` when it finished within it.
 fn within_wait(app: &SolveApp, rx: &Receiver<Option<Value>>) -> Option<Option<Value>> {
-    within_wait_duration(app.apply_off_thread, rx)
+    within_wait_duration(app.offload_wait_for(None), rx)
 }
 
 fn within_wait_duration(wait: Option<std::time::Duration>, rx: &Receiver<Option<Value>>) -> Option<Option<Value>> {
@@ -1192,6 +1192,25 @@ impl SolveApp {
                 },
             }));
         }
+    }
+
+    /// Effective synchronous wait before offloading a job: returns `Duration::ZERO` when another
+    /// tab already has active or queued assistant/control work so concurrent assistants launch all
+    /// their OS worker threads on the same frame without serial `apply_off_thread` UI stalls.
+    fn offload_wait_for(&self, bg_tab: Option<u64>) -> Option<std::time::Duration> {
+        let wait = self.apply_off_thread?;
+        if wait.is_zero() {
+            return Some(wait);
+        }
+        let other_tab_busy = match bg_tab {
+            None => self.docs.background_slots().any(|s| s.jobs.chat_jobs.is_busy()),
+            Some(tab_id) => {
+                self.control_job.is_some()
+                    || self.chat_jobs.is_busy()
+                    || self.docs.background_slots().any(|s| s.tab != tab_id && s.jobs.chat_jobs.is_busy())
+            }
+        };
+        Some(if other_tab_busy { std::time::Duration::ZERO } else { wait })
     }
 
     /// Take a control request off the window thread when it computes long (see the module
@@ -1981,6 +2000,8 @@ impl SolveApp {
         let apply_gate = self.apply_gate.clone();
         let mut need_repaint = false;
         let lock_info = crate::agent_chat::background_lock_info(self);
+        let active_busy = self.control_job.is_some() || self.chat_jobs.is_busy();
+        let bg_busy_tabs: Vec<u64> = self.docs.background_slots().filter(|s| s.jobs.chat_jobs.is_busy()).map(|s| s.tab).collect();
         let mut check_idle_release = false;
         let (saved_events, saved_recent_paths, revoked_plugins) = {
             let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, .. } = self;
@@ -2069,12 +2090,14 @@ impl SolveApp {
                     req.started.store(true, Ordering::Relaxed);
                     need_repaint = true;
                     let slot_chat = if from_main { shared_chat.as_deref_mut() } else { None };
+                    let other_tab_busy = active_busy || bg_busy_tabs.iter().any(|&t| t != slot.tab);
+                    let slot_wait = apply_off_thread.map(|w| if other_tab_busy { std::time::Duration::ZERO } else { w });
                     let Some(req) = offload_background_chat_control(
                         slot,
                         &mut bg,
                         slot_chat,
                         req,
-                        apply_off_thread,
+                        slot_wait,
                         quality,
                         #[cfg(test)]
                         &apply_gate,
@@ -2112,7 +2135,7 @@ impl SolveApp {
         let persist_design_present = self.services.persist_design.is_some();
         let start_page = self.home.open;
         let quality = crate::prefs::drawn_quality(self);
-        let apply_off_thread = self.apply_off_thread;
+        let apply_off_thread = self.offload_wait_for(Some(tab_id));
         #[cfg(test)]
         let apply_gate = self.apply_gate.clone();
         let lock_info = crate::agent_chat::background_lock_info(self);
