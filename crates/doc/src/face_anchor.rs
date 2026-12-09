@@ -535,7 +535,7 @@ impl Document {
                     };
                     let (mut resolved, note) = found;
                     // The middle of the face as it is now, on the face's plane.
-                    if *centred && let Some(centre) = doc.face_anchor_centre(anchor, author, state) {
+                    if *centred && let Some(centre) = doc.face_anchor_centre(anchor, author, state, saved) {
                         resolved.origin = resolved.to_world(resolved.to_local(centre));
                     }
                     *plane = PlaneRef::Custom { plane: resolved };
@@ -566,13 +566,16 @@ pub enum FaceAttachmentStatus {
 }
 
 /// The area centroid of faces `indices` of `body` together, in the body's own coordinates, from
-/// each face's exact surface and trim (`Body::face_centroid`). `None` when they have no area.
+/// each face's exact surface and trim (`Body::face_centroid`). `None` when there are none, or any
+/// of them can't be measured: a centre of only some of the pieces would be the wrong one.
 pub fn face_centroid(body: &ModelBody, indices: &[usize]) -> Option<Vec3> {
-    let (area, moment) = indices
-        .iter()
-        .filter_map(|i| body.body.face_centroid(*i).ok().flatten())
-        .filter(|(a, c)| *a > 0.0 && c.is_finite())
-        .fold((0.0, Vec3::ZERO), |(a, m), (fa, c)| (a + fa, m + c * fa));
+    let mut area = 0.0;
+    let mut moment = Vec3::ZERO;
+    for index in indices {
+        let (a, c) = body.body.face_centroid(*index).ok().flatten().filter(|(a, c)| *a > 0.0 && c.is_finite())?;
+        area += a;
+        moment = moment + c * a;
+    }
     (area > 0.0).then(|| moment * (1.0 / area)).filter(|c| c.is_finite())
 }
 
@@ -783,11 +786,20 @@ impl Document {
     }
 
     /// The middle of the face an attachment holds, as `state` has it, in the author's frame: the
-    /// area centroid of its pieces together. `None` when the face or its area can't be found, so
-    /// the plane keeps the origin the attachment gives it.
-    pub fn face_anchor_centre(&self, anchor: &FaceAnchor, author: u64, state: &ModelState) -> Option<Vec3> {
+    /// area centroid of its pieces together. The pieces are the ones the attachment resolves to
+    /// ([`Document::resolve_face_anchor_saved`]), with its fallback to the cap that faces the way
+    /// the `saved` plane does. `None` when the face or its area can't be found, so the plane keeps
+    /// the origin the attachment gives it.
+    pub fn face_anchor_centre(&self, anchor: &FaceAnchor, author: u64, state: &ModelState, saved: &Plane) -> Option<Vec3> {
         let body = self.anchored_body(state, &anchor.target)?;
-        let (indices, _) = self.anchored_face_indices(state, body, &anchor.target).ok()?;
+        let indices = match self.anchored_face_indices(state, body, &anchor.target) {
+            Ok((indices, _)) => indices,
+            Err(_) => {
+                self.certify_config_face(&anchor.target).ok()?;
+                let to_body = crate::mat_inverse(&anchor.source_to_author(self, author, body).ok()?)?;
+                self.lineage_cap_end_at(body, &anchor.target, &crate::map_plane(&to_body, saved)?)?
+            }
+        };
         let centre = face_centroid(body, &indices)?;
         Some(crate::apply_point(&anchor.source_to_author(self, author, body).ok()?, centre))
     }

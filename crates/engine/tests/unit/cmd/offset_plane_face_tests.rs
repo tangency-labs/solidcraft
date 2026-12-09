@@ -400,6 +400,11 @@ fn offset_plane_from_a_sketch_sits_over_the_middle_of_the_sketch() {
     assert!((plane(&s, "OverTop").origin.z - 28.0).abs() < 1e-9, "{:?}", plane(&s, "OverTop"));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 
+    // Deleting the sketch takes the plane built on it along.
+    run(&mut s, "timeline.delete", json!({"features": ["OnTop"]}));
+    assert!(s.doc.find_feature("OverTop").is_none());
+    assert!(s.doc.find_feature("OverSketch").is_some());
+
     // Not a sketch, or no such sketch: refused, nothing added.
     for base in [json!({"sketch": "Block"}), json!({"sketch": 9999}), json!({"sketch": true}), json!({"sketch": sketch, "offset": 1})] {
         let features = s.doc.features.len();

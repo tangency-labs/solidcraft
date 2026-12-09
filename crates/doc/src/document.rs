@@ -210,11 +210,10 @@ pub enum PlaneRef {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         centred: bool,
     },
-    /// The plane a sketch lies on (`sketch`, always a [`crate::construct::GeoRef::SketchPlane`]),
-    /// found again on each evaluation, with its axes and its origin at the middle of the sketch's
-    /// geometry: the centre of the box round its curves in its own axes, or the sketch's own
-    /// origin when it has none. Offset Plane from a sketch.
-    Sketch { sketch: Box<crate::construct::GeoRef> },
+    /// The plane sketch `sketch` lies on, found again on each evaluation, with its axes and its
+    /// origin at the middle of the sketch's geometry: the centre of the box round its curves in
+    /// its own axes, or the sketch's own origin when it has none. Offset Plane from a sketch.
+    Sketch { sketch: crate::SketchId },
 }
 
 /// Complete source curves of an outer boundary and each of its holes. Unlike a

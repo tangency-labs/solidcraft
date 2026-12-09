@@ -277,7 +277,7 @@ fn capture_impl(
                 }
                 .ok_or_else(|| bad(cmd, "invalid selected planar face"))?;
                 // The face's middle, on its plane; the axes stay as the face gives them.
-                let picked = match solidcraft_doc::face_anchor::face_centroid(body, &[index]).filter(|_| centred) {
+                let picked = match centred.then(|| solidcraft_doc::face_anchor::face_centroid(body, &[index])).flatten() {
                     Some(middle) => {
                         let middle = apply_point(&relative, middle);
                         Plane::new(picked.to_world(picked.to_local(middle)), picked.x, picked.y)

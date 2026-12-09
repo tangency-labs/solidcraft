@@ -1960,13 +1960,17 @@ impl Dialog {
                 }
                 continue;
             }
-            // A sketch selected for Offset Plane stands for the plane it lies on.
+            // A sketch selected for Offset Plane, or a curve of one, stands for the plane it lies on.
+            let whole_sketch = match sel {
+                Sel::SketchCurve { sketch: Some(id), .. } | Sel::ExternalSketchCurve { sketch: id, .. } => Sel::Feature { id: *id },
+                _ => sel.clone(),
+            };
             if matches!(d.kind, Kind::OffsetPlane { .. })
-                && offset_base_sketch(s, sel).is_some()
+                && offset_base_sketch(s, &whole_sketch).is_some()
                 && let Some(inp) = d.inputs.first_mut()
                 && inp.items.is_empty()
             {
-                inp.items.push(sel.clone());
+                inp.items.push(whole_sketch);
                 continue;
             }
             // Planar-only inputs take planar faces only.
@@ -10973,6 +10977,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             if matches!(d.kind, Kind::Split { .. }) && k == "split_tool_mode" {
                 continue;
             }
+            // So is an older Offset Plane's kept origin: it goes as `centred` (above).
+            if matches!(d.kind, Kind::OffsetPlane { .. }) && k == "keep_origin" {
+                continue;
+            }
             if fillet && !dense::fillet_option_applies(&d.extra, k) {
                 continue;
             }
@@ -12141,10 +12149,7 @@ pub(crate) fn plane_sel(s: &Session, pl: &PlaneRef) -> Option<Sel> {
         // The point picked on the face: the plane's origin can lie off the face (#3567).
         PlaneRef::Face { at, .. } => face_sel(s, *at),
         PlaneRef::Flipped { base, .. } => plane_sel(s, base),
-        PlaneRef::Sketch { sketch } => match sketch.as_ref() {
-            solidcraft_engine::doc::construct::GeoRef::SketchPlane { sketch } => Some(Sel::Feature { id: *sketch }),
-            _ => None,
-        },
+        PlaneRef::Sketch { sketch } => Some(Sel::Feature { id: sketch.0 }),
         _ => None,
     }
 }

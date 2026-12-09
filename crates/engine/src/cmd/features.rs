@@ -5962,7 +5962,7 @@ fn plane_offset(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "a sketch base is {\"sketch\": id or name} alone"));
         }
         let sketch = sketch_id(s, Some(sketch), cmd, "base.sketch")?;
-        let base = PlaneRef::Sketch { sketch: Box::new(solidcraft_doc::construct::GeoRef::SketchPlane { sketch }) };
+        let base = PlaneRef::Sketch { sketch: solidcraft_doc::SketchId(sketch) };
         return add_feature(s, p, FeatureKind::ConstructionPlane { plane: offset(base) });
     }
     // A planar body face: attached exactly, as a sketch on that face is, so the plane follows it,

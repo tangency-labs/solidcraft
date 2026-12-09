@@ -287,6 +287,11 @@ fn offset_plane_takes_a_sketch_as_its_plane() {
     // It reopens with the sketch picked.
     let reopened = crate::dialogs::for_feature(&h.app, id, None).unwrap();
     assert_eq!(reopened.inputs[0].items, vec![Sel::Feature { id: sketch }]);
+    // A curve of the sketch selected first stands for the sketch too.
+    h.app.session.selection = vec![Sel::SketchCurve { id: "l1".into(), sketch: Some(sketch) }];
+    h.app.start("construct.plane.offset");
+    h.frames(1);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Feature { id: sketch }]);
 }
 
 /// An Offset Plane on a face from a design saved before planes took the face's middle: editing it
@@ -302,6 +307,7 @@ fn an_older_offset_plane_on_a_face_keeps_its_origin_when_edited() {
     let d = crate::dialogs::for_feature(&app, old.id, None).unwrap();
     let (edit, p) = apply_commands(&app, &d).unwrap().remove(0);
     assert_eq!(p["params"]["centred"], json!(false), "{p}");
+    assert!(p["params"].get("keep_origin").is_none(), "{p}");
     app.session.execute(&edit, &p).unwrap();
     let state = app.session.model.state();
     let plane = state.construct.iter().find(|c| c.name == "Old").map(|c| c.geom.clone());

@@ -606,7 +606,8 @@ pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
             }
         }
         // Named origin planes, construction planes and placement datums are the component's own.
-        PlaneRef::Origin { .. } | PlaneRef::Datum { .. } | PlaneRef::Construction { .. } => {}
+        // A sketch's plane is found where the sketch is.
+        PlaneRef::Origin { .. } | PlaneRef::Datum { .. } | PlaneRef::Construction { .. } | PlaneRef::Sketch { .. } => {}
         PlaneRef::Tangent { face, at, reference, .. } => {
             *at = apply_point(m, *at);
             map_geo_ref(m, face);
@@ -620,7 +621,6 @@ pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
         | PlaneRef::ThreePoints { .. }
         | PlaneRef::AlongPath { .. }
         | PlaneRef::Perpendicular { .. }
-        | PlaneRef::Sketch { .. }
         | PlaneRef::SquareToLine { .. } => {
             for r in p.refs_mut() {
                 map_geo_ref(m, r);

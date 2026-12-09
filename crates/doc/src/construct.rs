@@ -1970,10 +1970,7 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             let b = ctx.doc.resolve_plane_in(ctx.vals, base, ctx.depth + 1, ctx.component, Some(ctx.st))?;
             Ok(kernel::datum::plane_through_point(&b, point(ctx, at)?)?)
         }
-        PlaneRef::Sketch { sketch } => match sketch.as_ref() {
-            GeoRef::SketchPlane { sketch } => sketch_centre_plane(ctx.st, *sketch),
-            _ => Err(bad("pick a sketch")),
-        },
+        PlaneRef::Sketch { sketch } => sketch_centre_plane(ctx.st, sketch.0),
         _ => ctx.doc.resolve_plane_in(ctx.vals, p, ctx.depth + 1, ctx.component, Some(ctx.st)),
     }
 }
@@ -2161,7 +2158,7 @@ impl PlaneRef {
                 v.extend(reference.as_deref_mut());
                 v
             }
-            PlaneRef::AlongPath { path, .. } | PlaneRef::Sketch { sketch: path } => vec![path.as_mut()],
+            PlaneRef::AlongPath { path, .. } => vec![path.as_mut()],
             PlaneRef::ThroughPoint { base, point } => {
                 let mut refs = base.refs_mut();
                 refs.push(point.as_mut());

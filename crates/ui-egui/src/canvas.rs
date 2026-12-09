@@ -425,23 +425,28 @@ pub(crate) fn blend_grow_dir(m: &Mesh, index: usize, p: Vec3) -> Option<Vec3> {
     Some(if edge_concave(&sides, p).unwrap_or(false) { n } else { -n })
 }
 
-type FaceMiddle = (std::sync::Arc<solidcraft_engine::doc::ModelState>, String, usize, Option<Vec3>);
+type FaceMiddle = (std::sync::Weak<solidcraft_engine::doc::ModelState>, String, usize, Option<Vec3>);
 
 thread_local! {
-    /// The last face [`face_middle`] found the middle of, until the model changes.
+    /// The last face [`face_middle`] found the middle of, until the model changes. The model is
+    /// held weakly, so a model gone since is not kept alive by it.
     static FACE_MIDDLE: std::cell::RefCell<Option<FaceMiddle>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The middle (area centroid) of face `index` of `body` as `st` has it: where an Offset Plane
 /// from that face has its origin. Kept for the frames that draw the same pick again.
 fn face_middle(st: &std::sync::Arc<solidcraft_engine::doc::ModelState>, body: &str, index: usize) -> Option<Vec3> {
-    let known = FACE_MIDDLE
-        .with(|c| c.borrow().as_ref().filter(|(k, b, i, _)| std::sync::Arc::ptr_eq(k, st) && b == body && *i == index).map(|(.., middle)| *middle));
+    let known = FACE_MIDDLE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|(k, b, i, _)| k.upgrade().is_some_and(|k| std::sync::Arc::ptr_eq(&k, st)) && b == body && *i == index)
+            .map(|(.., middle)| *middle)
+    });
     if let Some(middle) = known {
         return middle;
     }
     let middle = st.body(body).and_then(|b| solidcraft_engine::doc::face_anchor::face_centroid(b, &[index]));
-    FACE_MIDDLE.with(|c| *c.borrow_mut() = Some((st.clone(), body.to_string(), index, middle)));
+    FACE_MIDDLE.with(|c| *c.borrow_mut() = Some((std::sync::Arc::downgrade(st), body.to_string(), index, middle)));
     middle
 }
 
