@@ -2253,16 +2253,11 @@ echo 'RESULT'
     #[test]
     fn a_finding_the_check_passes_is_a_warning_that_says_it_does_not_block() {
         let slow = Finding { case: "fillets/2852".into(), fails: vec!["slower: 0.38 s vs 0.05 s (7.6×)".into()], ..Finding::default() };
-        for mode in ["warn"] {
-            let lines = annotations_as(std::slice::from_ref(&slow), &BTreeMap::new(), Some(mode));
-            assert_eq!(lines.len(), 1, "{lines:?}");
-            assert!(
-                lines[0].starts_with("::warning title=Speed and quality gate (not blocking)%3A fillets/2852::Not blocking"),
-                "{mode}: {}",
-                lines[0]
-            );
-            assert!(lines[0].contains("Finding: slower: 0.38 s vs 0.05 s (7.6×).") && !lines[0].contains("This change makes"), "{}", lines[0]);
-        }
+        let mode = "warn";
+        let lines = annotations_as(std::slice::from_ref(&slow), &BTreeMap::new(), Some(mode));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("::warning title=Speed and quality gate (not blocking)%3A fillets/2852::Not blocking"), "{mode}: {}", lines[0]);
+        assert!(lines[0].contains("Finding: slower: 0.38 s vs 0.05 s (7.6×).") && !lines[0].contains("This change makes"), "{}", lines[0]);
         for mode in [None, Some("fail"), Some("WARN ")] {
             let lines = annotations_as(std::slice::from_ref(&slow), &BTreeMap::new(), mode);
             assert!(
@@ -2346,13 +2341,12 @@ echo 'RESULT'
     fn a_report_the_check_passes_starts_with_why_and_never_says_fail() {
         let slow = Finding { case: "fillets/2852".into(), fails: vec!["slower: 0.38 s vs 0.05 s (7.6×)".into()], ..Finding::default() };
         let stale: BTreeMap<String, String> = [("fillets/other".to_string(), "3x why".to_string())].into();
-        for mode in ["warn"] {
-            let (md, pass) = verdict_with("fillets", std::slice::from_ref(&slow), &stale, 2, true, blocks(Some(mode)));
-            let md = enforce(md, pass, Some(mode)).expect("a mode that does not block passes");
-            assert!(md.starts_with("_Shown, not failed"), "{md}");
-            assert!(!md.contains("**FAIL**") && !md.contains("Why this fails"), "{md}");
-            assert!(md.contains("| fillets/2852 | shown (not blocking) |") && md.contains("cargo xtask perf --area fillets"), "{md}");
-        }
+        let mode = "warn";
+        let (md, pass) = verdict_with("fillets", std::slice::from_ref(&slow), &stale, 2, true, blocks(Some(mode)));
+        let md = enforce(md, pass, Some(mode)).expect("a mode that does not block passes");
+        assert!(md.starts_with("_Shown, not failed"), "{md}");
+        assert!(!md.contains("**FAIL**") && !md.contains("Why this fails"), "{md}");
+        assert!(md.contains("| fillets/2852 | shown (not blocking) |") && md.contains("cargo xtask perf --area fillets"), "{md}");
         let (md, pass) = verdict_with("fillets", std::slice::from_ref(&slow), &stale, 2, true, true);
         let md = enforce(md, pass, None).expect_err("a blocking run fails");
         assert!(md.contains("| fillets/2852 | **FAIL** |") && md.contains("**Why this fails.**"), "{md}");
@@ -2421,14 +2415,13 @@ echo 'RESULT'
             blocking.contains("**FAIL**: tests/kernel-cases/SLOWDOWNS_ACCEPTED accepts `ladder/01-primitives/999-none`, which is not a case"),
             "{blocking}"
         );
-        for mode in [Some("warn")] {
-            let mut shown = String::new();
-            assert!(!unknown_acceptances(&mut shown, &unknown, blocks(mode)));
-            assert!(shown.contains("shown (not blocking): tests/kernel-cases/SLOWDOWNS_ACCEPTED accepts"), "{mode:?}: {shown}");
-            assert!(!shown.contains("FAIL"), "{mode:?}: {shown}");
-            // The check's verdict is the mode's: a run that does not block passes with the line.
-            assert!(enforce(shown.clone(), false, mode).is_ok(), "{mode:?}");
-        }
+        let mode = Some("warn");
+        let mut shown = String::new();
+        assert!(!unknown_acceptances(&mut shown, &unknown, blocks(mode)));
+        assert!(shown.contains("shown (not blocking): tests/kernel-cases/SLOWDOWNS_ACCEPTED accepts"), "{mode:?}: {shown}");
+        assert!(!shown.contains("FAIL"), "{mode:?}: {shown}");
+        // The check's verdict is the mode's: a run that does not block passes with the line.
+        assert!(enforce(shown.clone(), false, mode).is_ok(), "{mode:?}");
         // against an older main run the line fails the check, as every other finding there
         let mut older = String::new();
         assert!(!unknown_acceptances(&mut older, &unknown, blocks(Some("older"))));
