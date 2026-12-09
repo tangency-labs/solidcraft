@@ -13,8 +13,8 @@ use crate::math::det;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use super::extrude::{
-    extrude_region, level_on_plane, plane_gap, plane_rise, symmetric_offset_intervals,
-    symmetric_offset_probe_points,
+    extrude_region, half_planes_about, level_on_plane, plane_gap, plane_rise,
+    symmetric_offset_intervals, symmetric_offset_probe_points,
 };
 use super::extrude::{plane_raised, slab_sides};
 use super::measure::{equivalent, section};
@@ -5179,6 +5179,39 @@ fn a_plane_meets_the_line_along_the_extrusion_at_its_closed_form_level() {
     let square = [rectangle(p(0.0, 0.0), p(1.0, 1.0))];
     assert!(plane_rise(&xy(), &wall, &square).is_err());
     assert!(plane_gap(&xy(), &xy(), &wall, &square).is_err());
+}
+
+#[test]
+fn a_plane_holding_a_turns_axis_gives_a_point_on_each_half() {
+    use crate::geom::vector3d::Vec3;
+    // The plane x = y through the z axis: its halves lie along (1, 1, 0) and (-1, -1, 0), one
+    // unit off the axis, whatever length the axis is given with. The normal is
+    // x × y = (r, -r, 0), and m̂ × â = (r, -r, 0) × (0, 0, 1) = (-r, -r, 0) comes first.
+    let diagonal = Frame {
+        origin: [0.0, 0.0, 5.0],
+        x_axis: [FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0.0],
+        y_axis: [0.0, 0.0, 1.0],
+    };
+    let at = Vec3::new(0.0, 0.0, 2.0);
+    let [a, b] = half_planes_about(at, Vec3::new(0.0, 0.0, 3.0), &diagonal).unwrap();
+    let r = FRAC_1_SQRT_2;
+    for (got, want) in [(a, Vec3::new(-r, -r, 2.0)), (b, Vec3::new(r, r, 2.0))] {
+        assert!((got - want).length() <= 4.0 * f64::EPSILON, "{got:?}");
+    }
+    // An axis at a slant to the plane, or along it but off it, is not held; nor an axis or a
+    // plane with no direction.
+    let slant = Vec3::new(0.0, 1e-6, 1.0);
+    assert!(half_planes_about(at, slant, &diagonal).is_err());
+    assert!(half_planes_about(
+        Vec3::new(1e-6, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        &diagonal
+    )
+    .is_err());
+    assert!(half_planes_about(at, Vec3::new(0.0, 0.0, 0.0), &diagonal).is_err());
+    assert!(half_planes_about(at, Vec3::new(f64::NAN, 0.0, 1.0), &diagonal).is_err());
+    // The xy plane square to the z axis does not hold it.
+    assert!(half_planes_about(at, Vec3::new(0.0, 0.0, 1.0), &xy()).is_err());
 }
 
 #[test]
