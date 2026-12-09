@@ -23,8 +23,8 @@ pub fn above(a: f64, b: f64) -> bool {
     matches!(a.partial_cmp(&b), Some(core::cmp::Ordering::Greater))
 }
 
-/// The next double above and below `x`, shared with the applications: `cad-nurbs`.
-pub use cad_nurbs::{next_down, next_up};
+/// The next double above and below `x`, shared with the applications: `solidcore-nurbs`.
+pub use solidcore_nurbs::{next_down, next_up};
 
 /// The answer of comparing a certified quantity with a tolerance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

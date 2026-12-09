@@ -44,14 +44,13 @@
 //! with the shared types and a checklist: docs/book/src/dev/schemas.md.
 
 pub mod assembly_stability;
-mod check;
+#[doc(hidden)]
+pub mod check;
 #[cfg_attr(target_arch = "wasm32", path = "record_wasm.rs")]
 mod record;
 #[doc(hidden)]
 pub mod types;
 
-#[cfg(test)]
-mod coverage_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -101,6 +100,7 @@ pub mod drawing_sheet;
 pub mod drawing_sketch;
 pub mod drawing_symbol;
 pub mod drawing_table;
+pub mod drawing_template_import;
 pub mod drawing_view;
 pub mod edit;
 pub mod end_cap;
