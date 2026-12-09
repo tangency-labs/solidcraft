@@ -18694,3 +18694,145 @@ fn round_on_curved_slab_at_step_tolerance_fits_its_end_faces() {
         }
     }
 }
+
+/// Helper: an analytical half-cylinder (R = 10, y >= 0, z in [0, 10]) extruded from a
+/// semicircle and its diameter, matching the operand of `cov-fillet-g2-corner-beside-a-cylinder`.
+fn half_cylinder_r10_h10() -> Body {
+    let profile = [
+        Curve::Arc {
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 10.0,
+            start: 0.0,
+            end: PI,
+        },
+        Curve::Line {
+            start: [-10.0, 0.0, 0.0],
+            end: [10.0, 0.0, 0.0],
+        },
+    ];
+    extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        10.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
+/// solidcore#3397: rounding the two top edges of an R10 x H10 half-cylinder (the circular arc
+/// between the top plane and upright cylinder, and the straight diameter between the top and
+/// flat planes) with constant-radius G2 (`r = 2`) creates two tangential mitre corners at
+/// `(±10, 0, 10)`. Marching SSI stopped ~1.95e-3 mm short of the rail crossing `X`, leaving
+/// an uncapped face and `NotSolid`. With `section_mitre` extended to upright cylinders and
+/// constant-radius `G^n` rounds of matching order and thumbweight, both mitres are certified
+/// within 4e-5 mm and the solid's volume matches the exact equal-area slice integral
+/// (`1529.403386 mm^3`).
+#[test]
+fn g2_mitre_between_plane_and_upright_cylinder_is_proved() {
+    const TRIM_TOL: f64 = 4e-5;
+    all_fixes();
+    let body = half_cylinder_r10_h10();
+    let e_arc = edge_at(&body, [0.0, 10.0, 10.0]);
+    let e_diam = edge_at(&body, [0.0, 0.0, 10.0]);
+    let made = blend(
+        &body,
+        Blend::Curvature,
+        &[e_arc, e_diam],
+        &[2.0, 2.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert_eq!(body.counts().unwrap(), [6, 10, 6]);
+    assert_eq!(made.made.len(), 2);
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let (lo, hi) = body.bounds().unwrap();
+    assert!(
+        lo[1] >= -1e-9 && hi[2] <= 10.0 + 1e-9,
+        "bounds {lo:?}..{hi:?}"
+    );
+    let vol = body.volume(1e-9).unwrap();
+    let want = 1529.403_385_587;
+    assert!(
+        rel(vol, want) < 1e-6,
+        "volume {vol} differs from analytical slice integral {want}"
+    );
+    let order = body.own_order();
+    for edge in 0..order.edges.len() {
+        let gap = body.edge_trim_gap_bound(&order, edge, TRIM_TOL).unwrap();
+        assert!(
+            gap.is_some(),
+            "edge {edge}'s trim is not proved within {TRIM_TOL}"
+        );
+    }
+}
+
+/// solidcore#3397: a vertical G2 round (`r = 2`) on the convex edge where an R10 cylinder meets
+/// the plane `y = 0` has a Hartmann Taylor-jet section that dips ~2.96e-4 mm across `y = 0` on
+/// the removed portion of its own side edge. Previously `end_sections_fit` flagged that same-side
+/// excursion as `cliff_overflow`, routing to `trim_at_creases` (which cannot clip a blend against
+/// its own support face and failed with `NotFound`). Excluding excursions that leave and re-enter
+/// the same own side run lets `merge_fillet` build a valid G2 solid (`[5, 9, 6]`, analytical
+/// volume `~1559.804 mm^3`), while larger radii where the dip breaks the trim loop (`r = 4`)
+/// remain cleanly refused.
+#[test]
+fn g2_vertical_round_between_convex_cylinder_and_plane_fits_its_end_faces() {
+    use solidcore_ops::continuity::ContinuityTolerances;
+    all_fixes();
+    let body = half_cylinder_r10_h10();
+    let e_vert = edge_at(&body, [10.0, 0.0, 5.0]);
+    let made = blend(
+        &body,
+        Blend::Curvature,
+        &[e_vert],
+        &[2.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert_eq!(body.counts().unwrap(), [5, 9, 6]);
+    assert_eq!(made.made.len(), 1);
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let vol = body.volume(1e-9).unwrap();
+    let want = 1559.803_58;
+    assert!(rel(vol, want) < 1e-5, "volume {vol} off from {want}");
+    let (_, order) = body.to_record().unwrap();
+    let all_edges: Vec<usize> = (0..9).collect();
+    let tols = ContinuityTolerances {
+        gap_mm: 1e-4,
+        angle_rad: 1e-3,
+        curvature_per_mm: 1e-5,
+        curvature_change_per_mm2: 1.0,
+        curvature_change_rate_per_mm3: 10.0,
+    };
+    let cont = body.continuity_report(&order, &all_edges, 9, tols).unwrap();
+    let g2_seams = cont
+        .seams
+        .iter()
+        .filter(|s| s.order_at_stations.is_some_and(|o| o >= 2))
+        .count();
+    assert_eq!(
+        g2_seams, 2,
+        "both rails of the G2 round must be G2: {:?}",
+        cont.seams
+    );
+
+    // At r = 4 the Taylor-jet dip (-0.051 mm) breaks the trim loop and must stay refused.
+    let body_r4 = half_cylinder_r10_h10();
+    let e_vert_r4 = edge_at(&body_r4, [10.0, 0.0, 5.0]);
+    assert!(blend(
+        &body_r4,
+        Blend::Curvature,
+        &[e_vert_r4],
+        &[4.0],
+        &[],
+        Corners::Filled,
+    )
+    .is_err());
+}

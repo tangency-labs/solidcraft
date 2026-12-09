@@ -2623,8 +2623,10 @@ fn open_g2_setback_beside_a_cylinder_returns_its_hole() {
     let [hole] = made.holes.as_slice() else {
         panic!("the one setback vertex must leave one hole");
     };
-    let [faces, edges, _] = body.counts().unwrap();
-    assert!(hole.edges.len() >= 3);
+    let [faces, edges, vertices] = body.counts().unwrap();
+    assert_eq!((faces, edges, vertices), (7, 23, 17));
+    assert_eq!(made.made.len(), 3);
+    assert_eq!(hole.edges.len(), 12);
     assert!(hole
         .edges
         .iter()
