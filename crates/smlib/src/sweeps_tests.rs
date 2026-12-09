@@ -34,6 +34,33 @@ fn extrusions_straight_and_drafted() {
     assert_close(solid_volume(&b, "frustum"), PI * 4.0 / 3.0 * (25.0 + r2 * r2 + 5.0 * r2), 1e-6, "drafted disc");
 }
 
+/// #29629: a section from a drawing with two consecutive arcs of nearly one circle (centres
+/// 6.4e-6 apart, radii 0.5 and 0.5000059) and three lines, extruded 100. The arcs join into one
+/// that ends where the lines start, and the prism is a valid closed solid of the section's area
+/// (its lines' shoelace sum and each arc's segment, r² (θ - sin θ) / 2) times 100: 705.5612549.
+/// The joined arc ended 5.7e-6 from the line after it, and the check refused the body.
+#[test]
+fn an_extrusion_of_arcs_of_nearly_one_circle_is_valid() {
+    let arc = |c: [f64; 2], radius: f64, from: f64, to: f64| Curve::Arc {
+        center: [c[0], c[1], -50.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius,
+        start: from.to_radians(),
+        end: to.to_radians(),
+    };
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], a[1], -50.0], end: [b[0], b[1], -50.0] };
+    let profile = [
+        arc([-5.930429996274423, -22.47064000154307], 0.4999999868724225, 314.9999998231548, 359.99999896937163),
+        arc([-5.930435892062919, -22.470642463827772], 0.5000058826669371, 0.00028112310683724997, 52.775691578052836),
+        line([-5.627963834513, -22.072501110659005], [-7.82419, -20.57688]),
+        line([-7.82419, -20.57688], [-10.573654433848, -23.326345566151]),
+        line([-10.573654433848, -23.326345566151], [-5.576876616055, -22.824193383945]),
+    ];
+    let b = Brep::extrude(&profile, [0.0, 0.0, 1.0], 100.0, 0.0, DraftCorner::default(), true).unwrap();
+    assert_close(solid_volume(&b, "nearly one circle"), 705.5612549265004, 1e-6, "nearly one circle");
+}
+
 /// Two cubic pieces of a closed spline that run within 3e-7 mm of one straight line, from the
 /// design of #22584, closed into a stadium by two half circles and a line, drafted 10 degrees
 /// outward over 80 mm. Each piece's wall is a ruled patch a plane fits to within the zone
