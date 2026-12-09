@@ -114,6 +114,10 @@ fn a_modelled_tapped_hole_is_listed_by_model_threads() {
     let saved = s.model.saved(&s.doc).expect("a checked model keeps its cache");
     s.model = solidcraft_doc::Model::adopt(&s.doc, &saved).expect("the saved model cache is adopted");
     check(&mut s, "reopened");
+    // A model cache saved before the record was kept lists none, so it is evaluated again.
+    let mut old_cache = s.model.saved(&s.doc).unwrap();
+    old_cache.records.as_object_mut().unwrap().remove("tapped_thread_records");
+    assert!(solidcraft_doc::Model::adopt(&s.doc, &old_cache).is_err());
 }
 
 /// #26387: the grouped modelled path cuts the bodies and returns before the per-face loop, so
