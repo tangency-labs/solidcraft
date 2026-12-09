@@ -585,10 +585,16 @@ fn right_click_opens_the_shared_menu_on_what_is_under_the_pointer() {
     h.step(&json!({"click": screen(140.0, 180.0), "button": "right"})).unwrap();
     h.frames(3);
     let rows = labels(&h);
-    assert_eq!(&rows[..3], ["Edit View", "Projected View", "Delete"], "{rows:?}");
+    assert_eq!(&rows[..4], ["Edit View", "Projected View", "Section View", "Delete"], "{rows:?}");
     crate::context_menu::pick(&mut h.app, "Edit View").unwrap();
     h.frames(3);
     assert!(crate::drawing_workspace::inspector_visible(&h.app), "Edit opens the view's options, as a double-click does");
+    crate::drawing_workspace::close_panel(&mut h.app);
+    h.step(&json!({"click": screen(140.0, 180.0), "button": "right"})).unwrap();
+    h.frames(3);
+    crate::context_menu::pick(&mut h.app, "Section View").unwrap();
+    h.frames(3);
+    assert!(crate::drawing_workspace::placing_section(&h.app), "Section View opens the Section tool");
     crate::drawing_workspace::close_panel(&mut h.app);
 
     // The menu's tools start as their ribbon buttons do. With a tool in hand a right-click puts
@@ -607,6 +613,16 @@ fn right_click_opens_the_shared_menu_on_what_is_under_the_pointer() {
     h.call("ui.menu", json!({"x": screen(140.0, 180.0)[0], "y": screen(140.0, 180.0)[1]}));
     h.frames(4);
     assert_eq!(labels(&h).first().map(String::as_str), Some("Edit View"));
+    h.call("ui.menu", json!({"close": true}));
+
+    // A turned view's Section View is shown but off: its cutting line isn't drawn on turned paper yet.
+    let turned = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [300, 120]})).unwrap();
+    h.app.run("drawing.view.edit", json!({"view": turned["view"], "set": {"rotation": 90}})).unwrap();
+    settle(&mut h);
+    h.step(&json!({"click": screen(300.0, 120.0), "button": "right"})).unwrap();
+    h.frames(3);
+    assert_eq!(labels(&h).first().map(String::as_str), Some("Edit View"), "the turned view is under the pointer");
+    assert_eq!(crate::context_menu::pick(&mut h.app, "Section View").unwrap_err(), "`Section View` is disabled");
     h.call("ui.menu", json!({"close": true}));
 }
 
@@ -3349,14 +3365,14 @@ fn right_click_on_a_line_hides_its_body_in_that_view() {
     h.step(&json!({"click": on_screen(140.0, 150.0), "button": "right"})).unwrap();
     h.frames(3);
     let rows = menu_labels(&h);
-    assert_eq!(&rows[..3], ["Edit View", "Projected View", "Delete"], "{rows:?}");
+    assert_eq!(&rows[..4], ["Edit View", "Projected View", "Section View", "Delete"], "{rows:?}");
     h.call("ui.menu", json!({"close": true}));
 
     // On the door's left edge.
     h.step(&json!({"click": on_screen(290.0, 150.0), "button": "right"})).unwrap();
     h.frames(3);
     let rows = menu_labels(&h);
-    assert_eq!(&rows[..4], ["Edit View", "Projected View", "Hide in This View", "Delete"], "{rows:?}");
+    assert_eq!(&rows[..5], ["Edit View", "Projected View", "Section View", "Hide in This View", "Delete"], "{rows:?}");
     let undo = h.app.session.undo.len();
     crate::context_menu::pick(&mut h.app, "Hide in This View").unwrap();
     settle(&mut h);

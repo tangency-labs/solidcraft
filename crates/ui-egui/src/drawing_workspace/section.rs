@@ -37,6 +37,9 @@ pub(crate) struct Draft {
     pub(crate) end: Option<Vec2>,
     /// The sheet the clicks are on: another sheet shown starts the tool again.
     pub(crate) sheet: Option<u64>,
+    /// The view chosen before the tool started, from its right-click menu: the first click starts
+    /// that view's line wherever it is.
+    pub(crate) parent: Option<u64>,
 }
 
 fn tr(id: &'static str) -> &'static str {
@@ -113,7 +116,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     match (draft.start, draft.end) {
         (None, _) => {
             if clicked {
-                match view_near(objects, point) {
+                match draft.parent.or_else(|| view_near(objects, point)) {
                     Some(view) => draft.start = Some((view, point)),
                     None => app.set_status(tr!("ui.drawing_section.pick_view"), true),
                 }
@@ -216,6 +219,27 @@ mod tests {
         let centre = d.view_centre(sections[0].id).unwrap();
         assert!(centre.y > 150.0 && (centre.x - 150.0).abs() < 1e-6, "above the front view, lined up with it: {centre:?}");
         assert!(h.app.drawing_workspace.options.is_none(), "the tool is put away");
+    }
+
+    /// Section View on a view's right-click menu opens the tool with that view picked (#19405): the
+    /// first click starts that view's line even far from every view, and three clicks make its
+    /// section. A view that isn't there opens nothing.
+    #[test]
+    fn the_menu_opens_the_tool_for_its_view() {
+        let (mut h, sheet, front, objects) = front_view();
+        assert!(!crate::drawing_workspace::start_section(&mut h.app, front + 999), "no such view");
+        assert!(crate::drawing_workspace::start_section(&mut h.app, front));
+        assert_eq!(h.app.drawing_workspace.options, Some(super::super::Tool::Section));
+        let painter = egui::Painter::new(egui::Context::default(), egui::LayerId::background(), egui::Rect::EVERYTHING);
+        let at = OnScreen::for_test();
+        let undo = h.app.session.undo.len();
+        on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(20.0, 150.0), true);
+        assert_eq!(h.app.drawing_workspace.section.and_then(|d| d.start), Some((front, Vec2::new(20.0, 150.0))));
+        on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(60.0, 150.0), true);
+        on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(40.0, 200.0), true);
+        let d = h.app.session.drawing("drawing.inspect").unwrap().clone();
+        assert_eq!(d.views.iter().filter(|v| matches!(v.kind, ViewKind::Section { parent, .. } if parent == front)).count(), 1);
+        assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
     }
 
     /// The line starts only on or near a view; a second click on the first point ends nothing; and

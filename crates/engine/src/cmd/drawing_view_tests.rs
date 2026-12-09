@@ -5651,6 +5651,29 @@ fn a_section_line_drawn_on_the_sheet_is_the_same_cut() {
     }
 }
 
+/// A cutting line that crosses no part of its parent view is refused as the section is made, in
+/// plain words, and nothing changes (#19405). The block's front view at 1:2 spans model 0..100 x
+/// 0..20. A line far off the sheet, one 50 mm above the block with its arrows down (the block kept
+/// whole, nothing cut) and the same with its arrows up (the block cut away) are refused. A short
+/// line beside the block at its height is carried on past its ends, so it crosses the block and is
+/// made.
+#[test]
+fn a_section_line_that_misses_its_parent_is_refused() {
+    let mut s = block_drawing();
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    let parent = ids::encode(front);
+    for p in [
+        json!({"parent": parent, "line_mm": {"kind": "full", "points": [[900.0, 900.0], [950.0, 900.0]], "arrows": "right"}}),
+        json!({"parent": parent, "line": {"kind": "full", "points": [[-10.0, 70.0], [110.0, 70.0]], "arrows": "right"}}),
+        json!({"parent": parent, "line": {"kind": "full", "points": [[-10.0, 70.0], [110.0, 70.0]], "arrows": "left"}}),
+    ] {
+        let why = create_refused(&mut s, SECTION, p.clone());
+        assert!(why.contains(SECTION) && why.contains("doesn't cross any part of the parent view"), "{p}: {why}");
+    }
+    let beside = json!({"kind": "full", "points": [[150.0, 10.0], [160.0, 10.0]], "arrows": "right"});
+    create(&mut s, SECTION, json!({"parent": parent, "line": beside}));
+}
+
 /// Seeded random cutting lines drawn on the sheet (`line_mm`). Each value is good seven times in
 /// eight (points across the front view, a full cut, a real side) and hostile otherwise, so calls
 /// reach both the command and its refusals: none panics, not even inside the command; a refusal

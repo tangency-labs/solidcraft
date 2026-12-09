@@ -538,6 +538,17 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
     true
 }
 
+/// Section View on view `parent`'s right-click menu: the tool, as the ribbon's button opens it, with
+/// that view picked, so the first click starts its line.
+pub(crate) fn start_section(app: &mut SolveApp, parent: u64) -> bool {
+    let sheet = app.session.drawing("drawing.inspect").ok().and_then(|d| d.view(parent)).map(|view| view.sheet);
+    if sheet.is_none() || !start(app, "drawing.view.section.planned") || !placing_section(app) {
+        return false;
+    }
+    app.drawing_workspace.section = Some(section::Draft { sheet, parent: Some(parent), ..section::Draft::default() });
+    true
+}
+
 pub(crate) fn start_projected(app: &mut SolveApp, parent: u64) -> bool {
     if !prepare_editor(app, "drawing.view.projected") {
         return false;
@@ -1954,7 +1965,7 @@ mod tests {
         h.frames(3);
         let menu = crate::context_menu::describe(&h.app);
         let rows: Vec<&str> = menu["items"].as_array().unwrap().iter().filter_map(|item| item["label"].as_str()).collect();
-        assert_eq!(&rows[..3], ["Edit View", "Projected View", "Delete"], "{rows:?}");
+        assert_eq!(&rows[..4], ["Edit View", "Projected View", "Section View", "Delete"], "{rows:?}");
         crate::context_menu::close(&mut h.app);
         h.frames(2);
 

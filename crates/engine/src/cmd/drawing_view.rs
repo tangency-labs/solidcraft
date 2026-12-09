@@ -2634,7 +2634,7 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
     let request: SectionParams = crate::schema::read(SECTION, p)?;
     let record = s.drawing(SECTION)?.clone();
     let (parent, sheet) = find(&record, request.parent.0, SECTION).map(|v| (v.id, v.sheet))?;
-    record.can_project_from(parent).map_err(|e| bad(SECTION, e.to_string()))?;
+    record.can_section(parent).map_err(|e| bad(SECTION, e.to_string()))?;
     let line = match (request.line, request.line_mm) {
         (Some(_), Some(_)) => return Err(bad(SECTION, "give `line` or `line_mm`, not both")),
         (None, None) => return Err(bad(SECTION, "`line` or `line_mm` is needed: the cutting line across the parent")),
@@ -2668,7 +2668,7 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
     staged.add_views([Arc::new(view.clone())]);
     staged.validate().map_err(|e| bad(SECTION, e.to_string()))?;
     let resolved = staged.resolve_view(id).map_err(|e| bad(SECTION, e.to_string()))?;
-    if let Some(why) = crate::drawing_view::not_cut_yet(&resolved) {
+    if let Some(why) = crate::drawing_view::not_cut_yet(&resolved).or_else(|| crate::drawing_view::cuts_nothing(s, &staged, id)) {
         return Err(bad(SECTION, why));
     }
     if request.place.is_none() {
