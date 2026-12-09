@@ -156,7 +156,7 @@ mod imp {
     use crate::{KernelError, Result, guard, record};
 
     fn failed(what: &str, step: &str, e: impl crate::Cause) -> KernelError {
-        KernelError::smlib(format!("SMLib {what}: {step}"), e)
+        crate::smlib_error(format!("SMLib {what}: {step}"), e)
     }
 
     /// How far a pick may lie from its edge.
@@ -228,7 +228,7 @@ mod imp {
         const SAMPLES: usize = 512;
         let record = body.kernel_record();
         let e = record.edges.get(i)?;
-        let eval = solidcraft_kernel_services::brep::eval::CurveEval::new(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
+        let eval = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
         let [t0, t1] = e.interval;
         let at = |k: usize| eval.point(t0 + (t1 - t0) * k as f64 / SAMPLES as f64);
         let mut best = f64::INFINITY;
@@ -252,7 +252,7 @@ mod imp {
         // SMLib's own form of the body: the record it blends (an op internal, as for the picks).
         let record = body.kernel_record();
         let e = record.edges.get(i)?;
-        let eval = solidcraft_kernel_services::brep::eval::CurveEval::new(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
+        let eval = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
         let [t0, t1] = e.interval;
         eval.point(t0 + (t1 - t0) * 0.5)
     }

@@ -14,24 +14,34 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::{Curve, CurveKind};
-use crate::error::{Result, SolidError};
+use crate::error::{ignored, Result, SolidError};
+use crate::geom::assert_array::AssertArray;
 use crate::geom::certified::next_up;
+use crate::geom::extent1d::Extent1d;
 use crate::geom::tol::LARGE_SMALL_SIZE_RATIO;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::Vec3;
-use crate::heal::gap::{Gap, VertexEdgeGap, VertexFaceGap};
+use crate::heal::gap::{EdgeEdgeGap, EdgeFaceGap, Gap, VertexEdgeGap, VertexFaceGap};
 use crate::heal::stitch::bounds;
+use crate::heal::tolerance_defects::{planar_trim, plane_map, re_ended_ends};
 use crate::kernel::Kernel;
 use crate::math::{Point3, UNDEF_DOUBLE};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::query::curve_surface_gap::{
     curve_face_gap_bound_within, line_evaluation_slack, point_face_gap_bound,
 };
+use crate::surface::surface::p2::DropCurveFail;
+use crate::surface::surface::Surface;
 use crate::topology::brep::validation::{
     edge_tube_reaches_trimmed, vertex_ball_reaches, GROWTH_PAST_RATIO,
 };
+use crate::topology::edge::NotifyEnv;
 use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::{edge, vertex, vertexuse, Brep, EdgeId, FaceId, VertexId, VertexuseId};
+use crate::topology::edgeuse::p3 as eu3;
+use crate::topology::{
+    edge, face, loopuse, trimming_tools, vertex, vertexuse, Brep, EdgeId, EdgeuseId, FaceId,
+    LoopId, ObjectHandle, VertexId, VertexuseId,
+};
 
 const OP: &str = "heal::bad_gaps";
 
@@ -77,7 +87,16 @@ pub struct GrownVertex {
     pub certified_gap: f64,
 }
 
-/// Why an edge or vertex failing `Bad Gap` was not repaired.
+/// An edge whose 3D curve endpoint(s) and UV trims were snapped onto its vertex(es).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EdgeSnap {
+    /// Snapped edge id.
+    pub edge: EdgeId,
+    /// Largest 3D endpoint move distance, mm.
+    pub distance: f64,
+}
+
+/// Why an edge, vertex, or loop failing `Bad Gap` or trimming checks was not repaired.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GapRefusal {
     /// Certified gap exceeds caller's repair limit.
@@ -117,6 +136,20 @@ pub enum GapRefusal {
     TubeReachesOtherTopology,
     /// Grown vertex tolerance ball may reach non-incident topology.
     BallReachesOtherTopology,
+    /// Edge curve endpoint is farther from its vertex than `vertex.tolerance + edge.tolerance`.
+    EdgeEndOffVertex {
+        /// Endpoint distance to vertex, mm.
+        distance: f64,
+        /// Allowed vertex + edge zone tolerance, mm.
+        tolerance: f64,
+    },
+    /// Loop UV trimming junction gap exceeds its loop tolerance (`SmTrimmingTools::Test #0–#2`).
+    TrimmingGap {
+        /// Measured junction gap (3D mm or UV units depending on failing test).
+        gap: f64,
+        /// Loop tolerance limit for the failing check.
+        tolerance: f64,
+    },
     /// Edge curve kind has no certified enclosure.
     UncertifiedCurve,
     /// Incident face surface or gap has no certified enclosure.
@@ -125,7 +158,7 @@ pub enum GapRefusal {
     MissingGeometry,
 }
 
-/// Summary of certified `Bad Gap` repairs attempted on a `Brep`.
+/// Summary of certified `Bad Gap` and trimming repairs attempted on a `Brep`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BadGapHealed {
     /// Vertices re-centered onto their incident curve ends.
@@ -134,10 +167,16 @@ pub struct BadGapHealed {
     pub grown_edges: Vec<GrownEdge>,
     /// Vertices whose tolerances grew to cover gaps or incident edge tolerances.
     pub grown_vertices: Vec<GrownVertex>,
-    /// Edges that failed `Test #4` and could not be repaired safely.
+    /// Edges whose 3D curve endpoints were snapped onto their vertices (with rebuilt UV trims).
+    pub snapped_edges: Vec<EdgeSnap>,
+    /// Number of edgeuses whose stale UV trim curves were rebuilt on failing loops.
+    pub rebuilt_trims: usize,
+    /// Edges that failed `Test #4` or `Test #61` and could not be repaired safely.
     pub refused_edges: Vec<(EdgeId, GapRefusal)>,
     /// Vertices that failed `Test #0–#3` and could not be repaired safely.
     pub refused_vertices: Vec<(VertexId, GapRefusal)>,
+    /// Loops that failed `SmTrimmingTools::Test #0–#2` and could not be repaired safely.
+    pub refused_loops: Vec<(LoopId, GapRefusal)>,
 }
 
 fn bump_ulps(x: f64, count: usize) -> f64 {
@@ -303,6 +342,7 @@ fn recenter_move_passes(
     old_trim: f64,
     cur_tol: f64,
     max_gap: f64,
+    vertex_ratio_limit: f64,
 ) -> Result<bool> {
     reset_vertex_gap_caches(b, v)?;
     let (new_worst, _) = vertex_gaps_and_ends(k, b, v)?;
@@ -315,10 +355,30 @@ fn recenter_move_passes(
     {
         return Ok(false);
     }
+    let needed_tol = if new_worst > cur_tol / 2.0 {
+        bump_ulps((Ivl::from(2.0) * Ivl::from(new_worst)).hi, GUARD_ULPS).max(cur_tol)
+    } else {
+        cur_tol
+    };
+    if needed_tol > MAX_ZONE_TOL || (needed_tol > cur_tol && needed_tol >= vertex_ratio_limit) {
+        return Ok(false);
+    }
+    if needed_tol > cur_tol {
+        b.vertex_mut(v)?.tolerance = needed_tol;
+        let reaches = probe_vertex_ball_reaches(k, b, v);
+        b.vertex_mut(v)?.tolerance = cur_tol;
+        return Ok(!reaches?);
+    }
     Ok(!probe_vertex_ball_reaches(k, b, v)?)
 }
 
-fn try_recenter_vertex(k: &Kernel, b: &mut Brep, v: VertexId, max_gap: f64) -> Result<Option<f64>> {
+fn try_recenter_vertex(
+    k: &Kernel,
+    b: &mut Brep,
+    v: VertexId,
+    max_gap: f64,
+    vertex_ratio_limit: f64,
+) -> Result<Option<f64>> {
     let cur_tol = b.vertex(v)?.tolerance;
     let (old_worst, ends) = vertex_gaps_and_ends(k, b, v)?;
     if !(old_worst.is_finite() && old_worst > cur_tol / 2.0) {
@@ -345,7 +405,17 @@ fn try_recenter_vertex(k: &Kernel, b: &mut Brep, v: VertexId, max_gap: f64) -> R
         return Ok(None);
     };
     b.vertex_mut(v)?.point = target;
-    match recenter_move_passes(k, b, v, target, old_worst, old_trim, cur_tol, max_gap) {
+    match recenter_move_passes(
+        k,
+        b,
+        v,
+        target,
+        old_worst,
+        old_trim,
+        cur_tol,
+        max_gap,
+        vertex_ratio_limit,
+    ) {
         Ok(true) => Ok(Some(move_dist)),
         Ok(false) => {
             b.vertex_mut(v)?.point = old_point;
@@ -384,6 +454,150 @@ fn record_vertex_growth(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn certify_curve_face_gaps(
+    k: &Kernel,
+    b: &Brep,
+    faces: &BTreeSet<FaceId>,
+    curve: &Curve,
+    interval: Extent1d,
+    min_bound: f64,
+    max_gap: f64,
+) -> Result<std::result::Result<f64, GapRefusal>> {
+    if faces.is_empty() {
+        return Ok(Err(GapRefusal::MissingGeometry));
+    }
+    let Some(bs) = curve_as_bspline(k, curve)? else {
+        return Ok(Err(GapRefusal::UncertifiedCurve));
+    };
+    let range = [interval.min(), interval.max()];
+    if !(range[0].is_finite() && range[1].is_finite() && range[0] < range[1]) {
+        return Ok(Err(GapRefusal::MissingGeometry));
+    }
+    let line_slack = match curve.kind() {
+        CurveKind::Line(l) => match line_evaluation_slack(l, false) {
+            Some(s) if s.is_finite() && s >= 0.0 => s,
+            _ => return Ok(Err(GapRefusal::UncertifiedCurve)),
+        },
+        _ => 0.0,
+    };
+    if line_slack > max_gap {
+        return Ok(Err(GapRefusal::NotCertifiedWithinMaxGap { max_gap }));
+    }
+    let net_over = (Ivl::from(max_gap) - Ivl::from(line_slack)).lo.max(0.0);
+
+    let floor = (b.tolerance() * 1.0e-3).max(1.0e-12);
+    let mut certified_max = 0.0_f64;
+    for &f in faces {
+        k.check_cancelled(OP)?;
+        let Some(bound) =
+            curve_face_gap_bound_within(k, b, f, bs.as_ref(), range, floor, [min_bound, net_over])?
+        else {
+            return Ok(Err(GapRefusal::UncertifiedSurface));
+        };
+        if !bound.is_finite() {
+            return Ok(Err(GapRefusal::NotCertifiedWithinMaxGap { max_gap }));
+        }
+        let total = if line_slack > 0.0 {
+            (Ivl::from(bound) + Ivl::from(line_slack)).hi
+        } else {
+            bound
+        };
+        if !total.is_finite() {
+            return Ok(Err(GapRefusal::NotCertifiedWithinMaxGap { max_gap }));
+        }
+        if total > max_gap {
+            return Ok(Err(GapRefusal::ExceedsMaxGap {
+                gap: total,
+                max_gap,
+            }));
+        }
+        certified_max = certified_max.max(total);
+    }
+    Ok(Ok(certified_max))
+}
+
+struct EdgeRecordState {
+    old_tolerance: f64,
+    new_tolerance: f64,
+    certified_gap: f64,
+}
+
+fn record_edge_growth(
+    grown: &mut BTreeMap<EdgeId, EdgeRecordState>,
+    initial: &BTreeMap<EdgeId, f64>,
+    e: EdgeId,
+    new_tol: f64,
+    certified_gap: f64,
+) {
+    let old_tol = initial.get(&e).copied().unwrap_or(new_tol);
+    let entry = grown.entry(e).or_insert(EdgeRecordState {
+        old_tolerance: old_tol,
+        new_tolerance: old_tol,
+        certified_gap: 0.0,
+    });
+    entry.new_tolerance = entry.new_tolerance.max(new_tol);
+    entry.certified_gap = entry.certified_gap.max(certified_gap);
+}
+
+fn check_edge_tolerance_caps(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    curve: &Curve,
+    interval: Extent1d,
+    new_e_tol: f64,
+    edge_ratio_limit: f64,
+    vertex_ratio_limit: f64,
+) -> Result<std::result::Result<Vec<(VertexId, f64)>, GapRefusal>> {
+    if new_e_tol > MAX_ZONE_TOL {
+        return Ok(Err(GapRefusal::ExceedsMaxZone {
+            needed: new_e_tol,
+            limit: MAX_ZONE_TOL,
+        }));
+    }
+    if new_e_tol >= edge_ratio_limit {
+        return Ok(Err(GapRefusal::ExceedsRatioLimit {
+            needed: new_e_tol,
+            limit: edge_ratio_limit,
+        }));
+    }
+    let edge_length = match curve.approximate_length(k, &interval, 5, false) {
+        Ok((len, _)) => len,
+        Err(err) if err.is_unported_or_cancelled() => return Err(err),
+        Err(_) => return Ok(Err(GapRefusal::MissingGeometry)),
+    };
+    if !edge_length.is_finite() || new_e_tol >= edge_length {
+        return Ok(Err(GapRefusal::ExceedsEdgeLength {
+            needed: new_e_tol,
+            edge_length,
+        }));
+    }
+
+    let (start_v, end_v) = edge::start_end_vertices(b, e)?;
+    let mut end_verts = Vec::new();
+    for v in [start_v, end_v].into_iter().flatten() {
+        if !end_verts.iter().any(|(existing, _)| *existing == v) {
+            let old_v = b.vertex(v)?.tolerance;
+            let needed_v = old_v.max(new_e_tol);
+            if needed_v > MAX_ZONE_TOL {
+                return Ok(Err(GapRefusal::ExceedsMaxZone {
+                    needed: needed_v,
+                    limit: MAX_ZONE_TOL,
+                }));
+            }
+            if needed_v >= vertex_ratio_limit {
+                return Ok(Err(GapRefusal::ExceedsRatioLimit {
+                    needed: needed_v,
+                    limit: vertex_ratio_limit,
+                }));
+            }
+            end_verts.push((v, old_v));
+        }
+    }
+    Ok(Ok(end_verts))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_heal_edge(
     k: &Kernel,
     b: &mut Brep,
@@ -391,8 +605,9 @@ fn try_heal_edge(
     max_gap: f64,
     edge_ratio_limit: f64,
     vertex_ratio_limit: f64,
+    initial_e_tols: &BTreeMap<EdgeId, f64>,
     initial_v_tols: &BTreeMap<VertexId, f64>,
-    grown_edges: &mut Vec<GrownEdge>,
+    grown_edges: &mut BTreeMap<EdgeId, EdgeRecordState>,
     grown_vertices: &mut BTreeMap<VertexId, VertexRecordState>,
     refused_edges: &mut Vec<(EdgeId, GapRefusal)>,
 ) -> Result<()> {
@@ -424,142 +639,33 @@ fn try_heal_edge(
             faces.insert(f);
         }
     }
-    if faces.is_empty() {
-        refused_edges.push((e, GapRefusal::MissingGeometry));
-        return Ok(());
-    }
-    let Some(bs) = curve_as_bspline(k, &curve)? else {
-        refused_edges.push((e, GapRefusal::UncertifiedCurve));
-        return Ok(());
-    };
-
-    let range = [interval.min(), interval.max()];
-    if !(range[0].is_finite() && range[1].is_finite() && range[0] < range[1]) {
-        refused_edges.push((e, GapRefusal::MissingGeometry));
-        return Ok(());
-    }
-    let line_slack = match curve.kind() {
-        CurveKind::Line(l) => match line_evaluation_slack(l, false) {
-            Some(s) if s.is_finite() && s >= 0.0 => s,
-            _ => {
-                refused_edges.push((e, GapRefusal::UncertifiedCurve));
+    let certified_max =
+        match certify_curve_face_gaps(k, b, &faces, &curve, interval, cur_tol, max_gap)? {
+            Ok(g) => g,
+            Err(reason) => {
+                refused_edges.push((e, reason));
                 return Ok(());
             }
-        },
-        _ => 0.0,
-    };
-    if line_slack > max_gap {
-        refused_edges.push((e, GapRefusal::NotCertifiedWithinMaxGap { max_gap }));
-        return Ok(());
-    }
-    let net_over = (Ivl::from(max_gap) - Ivl::from(line_slack)).lo.max(0.0);
-
-    let floor = (b.tolerance() * 1.0e-3).max(1.0e-12);
-    let mut certified_max = 0.0_f64;
-    for f in faces {
-        k.check_cancelled(OP)?;
-        let Some(bound) =
-            curve_face_gap_bound_within(k, b, f, bs.as_ref(), range, floor, [cur_tol, net_over])?
-        else {
-            refused_edges.push((e, GapRefusal::UncertifiedSurface));
-            return Ok(());
         };
-        if !bound.is_finite() {
-            refused_edges.push((e, GapRefusal::NotCertifiedWithinMaxGap { max_gap }));
-            return Ok(());
-        }
-        let total = if line_slack > 0.0 {
-            (Ivl::from(bound) + Ivl::from(line_slack)).hi
-        } else {
-            bound
-        };
-        if !total.is_finite() {
-            refused_edges.push((e, GapRefusal::NotCertifiedWithinMaxGap { max_gap }));
-            return Ok(());
-        }
-        if total > max_gap {
-            refused_edges.push((
-                e,
-                GapRefusal::ExceedsMaxGap {
-                    gap: total,
-                    max_gap,
-                },
-            ));
-            return Ok(());
-        }
-        certified_max = certified_max.max(total);
-    }
 
     let bumped = bump_ulps(certified_max, GUARD_ULPS);
     let new_e_tol = bumped.max(cur_tol).max(b.tolerance());
-    if new_e_tol > MAX_ZONE_TOL {
-        refused_edges.push((
-            e,
-            GapRefusal::ExceedsMaxZone {
-                needed: new_e_tol,
-                limit: MAX_ZONE_TOL,
-            },
-        ));
-        return Ok(());
-    }
-    if new_e_tol >= edge_ratio_limit {
-        refused_edges.push((
-            e,
-            GapRefusal::ExceedsRatioLimit {
-                needed: new_e_tol,
-                limit: edge_ratio_limit,
-            },
-        ));
-        return Ok(());
-    }
-    let edge_length = match curve.approximate_length(k, &interval, 5, false) {
-        Ok((len, _)) => len,
-        Err(err) if err.is_unported_or_cancelled() => return Err(err),
-        Err(_) => {
-            refused_edges.push((e, GapRefusal::MissingGeometry));
+    let end_verts = match check_edge_tolerance_caps(
+        k,
+        b,
+        e,
+        &curve,
+        interval,
+        new_e_tol,
+        edge_ratio_limit,
+        vertex_ratio_limit,
+    )? {
+        Ok(v) => v,
+        Err(reason) => {
+            refused_edges.push((e, reason));
             return Ok(());
         }
     };
-    if !edge_length.is_finite() || new_e_tol >= edge_length {
-        refused_edges.push((
-            e,
-            GapRefusal::ExceedsEdgeLength {
-                needed: new_e_tol,
-                edge_length,
-            },
-        ));
-        return Ok(());
-    }
-
-    let (start_v, end_v) = edge::start_end_vertices(b, e)?;
-    let mut end_verts = Vec::new();
-    for v in [start_v, end_v].into_iter().flatten() {
-        if !end_verts.iter().any(|(existing, _)| *existing == v) {
-            let old_v = b.vertex(v)?.tolerance;
-            let needed_v = old_v.max(new_e_tol);
-            if needed_v > MAX_ZONE_TOL {
-                refused_edges.push((
-                    e,
-                    GapRefusal::ExceedsMaxZone {
-                        needed: needed_v,
-                        limit: MAX_ZONE_TOL,
-                    },
-                ));
-                return Ok(());
-            }
-            if needed_v >= vertex_ratio_limit {
-                refused_edges.push((
-                    e,
-                    GapRefusal::ExceedsRatioLimit {
-                        needed: needed_v,
-                        limit: vertex_ratio_limit,
-                    },
-                ));
-                return Ok(());
-            }
-            end_verts.push((v, old_v));
-        }
-    }
 
     // Apply transactionally, then verify tube and incident vertex-ball clearances.
     b.edge_mut(e)?.tolerance = new_e_tol;
@@ -575,39 +681,10 @@ fn try_heal_edge(
         Ok(())
     };
 
-    let clearance: Result<Option<GapRefusal>> = match probe_edge_tube_reaches_trimmed(k, b, e) {
-        Ok(true) => Ok(Some(GapRefusal::TubeReachesOtherTopology)),
-        Ok(false) => {
-            let mut res = Ok(None);
-            for &(v, old_v) in &end_verts {
-                if b.vertex(v).is_ok_and(|vr| vr.tolerance > old_v) {
-                    match probe_vertex_ball_reaches(k, b, v) {
-                        Ok(true) => {
-                            res = Ok(Some(GapRefusal::BallReachesOtherTopology));
-                            break;
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            res = Err(e);
-                            break;
-                        }
-                    }
-                }
-            }
-            res
-        }
-        Err(e) => Err(e),
-    };
-
-    match clearance {
+    match verify_edge_clearance(k, b, e, &end_verts) {
         Ok(None) => {
             if new_e_tol > cur_tol {
-                grown_edges.push(GrownEdge {
-                    edge: e,
-                    old_tolerance: cur_tol,
-                    new_tolerance: new_e_tol,
-                    certified_gap: certified_max,
-                });
+                record_edge_growth(grown_edges, initial_e_tols, e, new_e_tol, certified_max);
             }
             for &(v, old_v) in &end_verts {
                 let final_v = b.vertex(v)?.tolerance;
@@ -720,6 +797,23 @@ impl VertexGaps {
         }
         Ok(Ok(certified_max))
     }
+}
+
+fn verify_edge_clearance(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    end_verts: &[(VertexId, f64)],
+) -> Result<Option<GapRefusal>> {
+    if probe_edge_tube_reaches_trimmed(k, b, e)? {
+        return Ok(Some(GapRefusal::TubeReachesOtherTopology));
+    }
+    for &(v, old_v) in end_verts {
+        if b.vertex(v).is_ok_and(|vr| vr.tolerance > old_v) && probe_vertex_ball_reaches(k, b, v)? {
+            return Ok(Some(GapRefusal::BallReachesOtherTopology));
+        }
+    }
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -986,7 +1080,806 @@ fn other_needs(k: &Kernel, b: &mut Brep, e: EdgeId, limit: f64) -> Result<Option
     )
 }
 
-/// Repairs `SmBrep::Test #0–#4 Bad Gap` defects on `b` up to `max_gap` by:
+struct EdgeuseTrimSnapshot {
+    eu: EdgeuseId,
+    uv_trim_curve: Option<Curve>,
+    max_edge_face_gap: EdgeFaceGap,
+    edge_ccw_edge_gap: EdgeEdgeGap,
+    drop_curve_fail: Option<Box<DropCurveFail<ObjectHandle>>>,
+}
+
+impl EdgeuseTrimSnapshot {
+    fn capture(b: &Brep, eu: EdgeuseId) -> Result<Self> {
+        let rec = b.edgeuse(eu)?;
+        Ok(Self {
+            eu,
+            uv_trim_curve: rec.uv_trim_curve.clone(),
+            max_edge_face_gap: rec.max_edge_face_gap,
+            edge_ccw_edge_gap: rec.edge_ccw_edge_gap,
+            drop_curve_fail: rec.drop_curve_fail.clone(),
+        })
+    }
+
+    fn restore(self, b: &mut Brep) -> Result<()> {
+        let rec = b.edgeuse_mut(self.eu)?;
+        rec.uv_trim_curve = self.uv_trim_curve;
+        rec.max_edge_face_gap = self.max_edge_face_gap;
+        rec.edge_ccw_edge_gap = self.edge_ccw_edge_gap;
+        rec.drop_curve_fail = self.drop_curve_fail;
+        Ok(())
+    }
+}
+
+struct EdgeSnapSnapshot {
+    edge: EdgeId,
+    curve: Option<Curve>,
+    interval: Extent1d,
+    e_tol: f64,
+    v_tols: Vec<(VertexId, f64)>,
+    trims: Vec<EdgeuseTrimSnapshot>,
+}
+
+impl EdgeSnapSnapshot {
+    fn capture(b: &Brep, e: EdgeId) -> Result<Self> {
+        let ed = b.edge(e)?;
+        let (start_v, end_v) = edge::start_end_vertices(b, e)?;
+        let mut v_tols = Vec::new();
+        for v in [start_v, end_v].into_iter().flatten() {
+            if !v_tols.iter().any(|(existing, _)| *existing == v) {
+                v_tols.push((v, b.vertex(v)?.tolerance));
+            }
+        }
+        let mut trims = Vec::new();
+        for &eu in &ed.edgeuses {
+            trims.push(EdgeuseTrimSnapshot::capture(b, eu)?);
+        }
+        Ok(Self {
+            edge: e,
+            curve: ed.curve.clone(),
+            interval: ed.interval,
+            e_tol: ed.tolerance,
+            v_tols,
+            trims,
+        })
+    }
+
+    fn restore(self, b: &mut Brep, env: &mut NotifyEnv<'_>) -> Result<()> {
+        let had_curve = self.curve.is_some();
+        edge::replace_3d_curve(b, self.edge, self.curve, env)?;
+        if had_curve {
+            edge::set_interval(b, self.edge, &self.interval)?;
+        }
+        b.edge_mut(self.edge)?.tolerance = self.e_tol;
+        for (v, tol) in self.v_tols {
+            b.vertex_mut(v)?.tolerance = tol;
+            reset_vertex_gap_caches(b, v)?;
+        }
+        for trim in self.trims {
+            trim.restore(b)?;
+        }
+        Ok(())
+    }
+}
+
+fn loop_trim_failures(
+    k: &Kernel,
+    b: &mut Brep,
+    surface: &Surface,
+    l: LoopId,
+    face_tol: f64,
+) -> Result<Vec<(u64, f64, f64)>> {
+    let mut arr = AssertArray::default();
+    ignored(trimming_tools::check_loop(
+        k,
+        b,
+        surface,
+        l,
+        face_tol,
+        Some(&mut arr),
+    ))?;
+    Ok(arr
+        .reports()
+        .iter()
+        .filter(|r| !r.ok && !r.is_warning() && matches!(r.test_index, 0..=2))
+        .map(|r| (r.test_index, r.value, r.tol3d))
+        .collect())
+}
+
+fn faces_loop_failures(
+    k: &Kernel,
+    b: &mut Brep,
+    faces: &BTreeSet<FaceId>,
+) -> Result<BTreeMap<LoopId, usize>> {
+    let mut counts = BTreeMap::new();
+    for &f in faces {
+        let (surface_opt, face_tol) = {
+            let rec = b.face(f)?;
+            (rec.surface.clone(), rec.tolerance)
+        };
+        let Some(surface) = surface_opt else {
+            continue;
+        };
+        for l in face::p2::loops(b, f, false, None)? {
+            let fails = loop_trim_failures(k, b, &surface, l, face_tol)?;
+            counts.insert(l, fails.len());
+        }
+    }
+    Ok(counts)
+}
+
+fn rebuild_edgeuse_trim(k: &Kernel, b: &mut Brep, e: EdgeId, eu: EdgeuseId) -> Result<()> {
+    eu1::delete_uv_trim_curve(b, eu)?;
+    let Some(f) = eu1::face(b, eu)? else {
+        return Ok(());
+    };
+    let (surface_opt, domain) = {
+        let rec = b.face(f)?;
+        (rec.surface.clone(), rec.uv_domain)
+    };
+    let curve_opt = b.edge(e)?.curve.clone();
+    let exact = match (surface_opt.as_ref(), curve_opt.as_ref()) {
+        (Some(surface), Some(curve)) => match plane_map(k, surface, &domain)? {
+            Some(map) => {
+                let trimmed = if let CurveKind::Line(_) = curve.kind() {
+                    let ivl = b.edge(e)?.interval;
+                    if ivl.min().is_finite() && ivl.max().is_finite() && ivl.min() < ivl.max() {
+                        let p0 = curve.evaluate_point(k, ivl.min())?;
+                        let p1 = curve.evaluate_point(k, ivl.max())?;
+                        crate::curve::line::Line::create_line_segment(3, p0, p1, Some(&ivl))
+                            .ok()
+                            .map(Curve::from)
+                    } else {
+                        None
+                    }
+                } else {
+                    edge::create_trimmed_nurbs_curve(k, b, e)?
+                };
+                match trimmed.as_ref() {
+                    Some(tc) => planar_trim(tc, &map)?,
+                    None => None,
+                }
+            }
+            None => None,
+        },
+        _ => None,
+    };
+    match exact {
+        Some(trim) => {
+            eu1::set_uv_trim_curve(
+                b,
+                eu,
+                eu1::UvTrimCurveArg::New(Box::new(trim)),
+                0.0,
+                true,
+                None,
+            )?;
+        }
+        None => {
+            k.with_held_trim_raise_ref(|k| {
+                eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)
+            })?
+            .status?;
+        }
+    }
+    Ok(())
+}
+
+/// Verifies every loop edgeuse on `e` holds a UV trim curve and proves an enclosed upper bound
+/// on `||S(uv(t)) - C(t)||` over `e`'s active interval within `max_gap`.
+fn prove_edge_trim_gap(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    target_tol: f64,
+    max_gap: f64,
+) -> Result<std::result::Result<f64, GapRefusal>> {
+    let ed = b.edge(e)?;
+    if ed.curve.is_none()
+        || !(ed.interval.min().is_finite()
+            && ed.interval.max().is_finite()
+            && ed.interval.min() < ed.interval.max())
+    {
+        return Ok(Err(GapRefusal::MissingGeometry));
+    }
+    let mut has_loop_use = false;
+    for &eu in &ed.edgeuses {
+        if eu1::is_loop_edgeuse(b, eu)? {
+            has_loop_use = true;
+            if eu1::uv_trim_curve(b, eu)?.0.is_none() {
+                return Ok(Err(GapRefusal::MissingGeometry));
+            }
+        }
+    }
+    if !has_loop_use {
+        return Ok(Err(GapRefusal::MissingGeometry));
+    }
+    let check_tol = target_tol.min(max_gap);
+    if check_tol > 0.0 {
+        if let Some(bound) = crate::query::api_queries::edge_trim_gap_bound(k, b, e, check_tol)? {
+            if bound.is_finite() && bound <= max_gap {
+                return Ok(Ok(bound));
+            }
+        }
+    }
+    let Some(mut hi) = crate::query::api_queries::edge_trim_gap_bound(k, b, e, max_gap)? else {
+        return Ok(Err(GapRefusal::NotCertifiedWithinMaxGap { max_gap }));
+    };
+    if !hi.is_finite() {
+        return Ok(Err(GapRefusal::NotCertifiedWithinMaxGap { max_gap }));
+    }
+    if hi > max_gap {
+        return Ok(Err(GapRefusal::ExceedsMaxGap { gap: hi, max_gap }));
+    }
+    let mut lo = check_tol.max(0.0);
+    if hi > lo {
+        for _ in 0..8 {
+            let mid = if lo > 0.0 { (lo * hi).sqrt() } else { 0.5 * hi };
+            if !(mid > lo && mid < hi) || hi <= lo * 1.05 {
+                break;
+            }
+            match crate::query::api_queries::edge_trim_gap_bound(k, b, e, mid)? {
+                Some(bound) if bound.is_finite() && bound <= hi => hi = bound,
+                _ => lo = mid,
+            }
+        }
+    }
+    Ok(Ok(hi))
+}
+
+struct EdgeEndTargets {
+    snap_start: Option<Point3>,
+    snap_end: Option<Point3>,
+    worst_off_vertex: Option<(f64, f64)>,
+}
+
+/// Returns endpoint snap targets and worst `SmBrep::Test #61` violation for edge `e`.
+/// When `half_tol_vertex` is `Some(v)`, an end at `v` is also flagged if its distance exceeds
+/// `v.tolerance / 2.0`.
+fn edge_off_vertex_ends(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    half_tol_vertex: Option<VertexId>,
+) -> Result<EdgeEndTargets> {
+    let (start_v, end_v) = edge::start_end_vertices(b, e)?;
+    let ed = b.edge(e)?;
+    let Some(curve) = ed.curve.as_ref() else {
+        return Ok(EdgeEndTargets {
+            snap_start: None,
+            snap_end: None,
+            worst_off_vertex: None,
+        });
+    };
+    let ivl = ed.interval;
+    if !(ivl.min().is_finite() && ivl.max().is_finite()) {
+        return Ok(EdgeEndTargets {
+            snap_start: None,
+            snap_end: None,
+            worst_off_vertex: None,
+        });
+    }
+    let e_tol = ed.tolerance;
+    let p0 = curve.evaluate_point(k, ivl.min())?;
+    let p1 = curve.evaluate_point(k, ivl.max())?;
+
+    let mut snap_start = None;
+    let mut snap_end = None;
+    let mut worst_off_vertex: Option<(f64, f64)> = None;
+
+    for (v_opt, pt, slot) in [(start_v, p0, &mut snap_start), (end_v, p1, &mut snap_end)] {
+        let Some(v) = v_opt else {
+            continue;
+        };
+        let vr = b.vertex(v)?;
+        let d = pt.distance(vr.point);
+        let tol61 = vr.tolerance + e_tol;
+        if !d.is_finite() || d > tol61 {
+            if worst_off_vertex.is_none_or(|(prev_d, _)| d > prev_d) {
+                worst_off_vertex = Some((d, tol61));
+            }
+            *slot = Some(vr.point);
+        } else if half_tol_vertex == Some(v) && d > vr.tolerance / 2.0 {
+            *slot = Some(vr.point);
+        }
+    }
+    Ok(EdgeEndTargets {
+        snap_start,
+        snap_end,
+        worst_off_vertex,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_snap_edge_ends(
+    k: &Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    e: EdgeId,
+    snap_start: Option<Point3>,
+    snap_end: Option<Point3>,
+    max_gap: f64,
+    edge_ratio_limit: f64,
+    vertex_ratio_limit: f64,
+    initial_e_tols: &BTreeMap<EdgeId, f64>,
+    initial_v_tols: &BTreeMap<VertexId, f64>,
+    grown_edges: &mut BTreeMap<EdgeId, EdgeRecordState>,
+    grown_vertices: &mut BTreeMap<VertexId, VertexRecordState>,
+) -> Result<std::result::Result<EdgeSnap, GapRefusal>> {
+    if snap_start.is_none() && snap_end.is_none() {
+        return Ok(Err(GapRefusal::MissingGeometry));
+    }
+    let (start_v, end_v) = edge::start_end_vertices(b, e)?;
+    let (old_curve, old_ivl, cur_e_tol, edgeuses) = {
+        let ed = b.edge(e)?;
+        (
+            ed.curve.clone(),
+            ed.interval,
+            ed.tolerance,
+            ed.edgeuses.clone(),
+        )
+    };
+    let Some(old_curve) = old_curve else {
+        return Ok(Err(GapRefusal::MissingGeometry));
+    };
+
+    let mut snap_dist = 0.0_f64;
+    for (pt_opt, t) in [(snap_start, old_ivl.min()), (snap_end, old_ivl.max())] {
+        let Some(target) = pt_opt else {
+            continue;
+        };
+        let end_pt = old_curve.evaluate_point(k, t)?;
+        let d = end_pt.distance(target);
+        if !d.is_finite() {
+            return Ok(Err(GapRefusal::MissingGeometry));
+        }
+        if d > max_gap {
+            return Ok(Err(GapRefusal::ExceedsMaxGap { gap: d, max_gap }));
+        }
+        snap_dist = snap_dist.max(d);
+    }
+
+    let Some(new_curve) = re_ended_ends(k, b, e, snap_start, snap_end)? else {
+        return Ok(Err(GapRefusal::UncertifiedCurve));
+    };
+    let new_ivl = new_curve.natural_interval();
+    if !(new_ivl.min().is_finite() && new_ivl.max().is_finite() && new_ivl.min() < new_ivl.max()) {
+        return Ok(Err(GapRefusal::MissingGeometry));
+    }
+    let new_len = match new_curve.approximate_length(k, &new_ivl, 5, false) {
+        Ok((len, _)) => len,
+        Err(err) if err.is_unported_or_cancelled() => return Err(err),
+        Err(_) => return Ok(Err(GapRefusal::UncertifiedCurve)),
+    };
+    if !new_len.is_finite() || new_len <= b.tolerance() {
+        return Ok(Err(GapRefusal::ExceedsEdgeLength {
+            needed: cur_e_tol.max(b.tolerance()),
+            edge_length: new_len,
+        }));
+    }
+
+    for (v_opt, snapped, t) in [
+        (start_v, snap_start.is_some(), new_ivl.min()),
+        (end_v, snap_end.is_some(), new_ivl.max()),
+    ] {
+        let Some(v) = v_opt else {
+            continue;
+        };
+        let vr = b.vertex(v)?;
+        let d = match bounds::point_at_curve(vr.point, &new_curve, t) {
+            Ok(d) => d,
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            Err(_) => return Ok(Err(GapRefusal::UncertifiedCurve)),
+        };
+        let limit = if snapped {
+            vr.tolerance / 2.0
+        } else {
+            vr.tolerance + cur_e_tol
+        };
+        if !d.is_finite() || d > limit {
+            return Ok(Err(GapRefusal::EdgeEndOffVertex {
+                distance: d,
+                tolerance: limit,
+            }));
+        }
+    }
+
+    let mut faces = BTreeSet::<FaceId>::new();
+    for &eu in &edgeuses {
+        if let Some(f) = eu1::face(b, eu)? {
+            faces.insert(f);
+        }
+    }
+    let certified_max =
+        match certify_curve_face_gaps(k, b, &faces, &new_curve, new_ivl, cur_e_tol, max_gap)? {
+            Ok(g) => g,
+            Err(reason) => return Ok(Err(reason)),
+        };
+    let new_e_tol = bump_ulps(certified_max, GUARD_ULPS)
+        .max(cur_e_tol)
+        .max(b.tolerance());
+    let mut end_verts = match check_edge_tolerance_caps(
+        k,
+        b,
+        e,
+        &new_curve,
+        new_ivl,
+        new_e_tol,
+        edge_ratio_limit,
+        vertex_ratio_limit,
+    )? {
+        Ok(v) => v,
+        Err(reason) => return Ok(Err(reason)),
+    };
+
+    let snapshot = EdgeSnapSnapshot::capture(b, e)?;
+    let before_loops = faces_loop_failures(k, b, &faces)?;
+
+    let apply: Result<std::result::Result<(f64, f64), GapRefusal>> = (|| {
+        edge::replace_3d_curve(b, e, Some(new_curve.clone()), env)?;
+        b.edge_mut(e)?.tolerance = new_e_tol;
+        for &(v, old_v) in &end_verts {
+            b.vertex_mut(v)?.tolerance = old_v.max(new_e_tol);
+        }
+        for &eu in &edgeuses {
+            eu1::delete_uv_trim_curve(b, eu)?;
+        }
+        for &eu in &edgeuses {
+            if eu1::uv_trim_curve(b, eu)?.0.is_some() {
+                continue;
+            }
+            if let Err(err) = rebuild_edgeuse_trim(k, b, e, eu) {
+                if err.is_unported_or_cancelled() {
+                    return Err(err);
+                }
+                return Ok(Err(GapRefusal::UncertifiedSurface));
+            }
+        }
+
+        for &eu in &edgeuses {
+            b.edgeuse_mut(eu)?.max_edge_face_gap.reset();
+        }
+        // Neutralize any uncertified tolerance raise inside `edgeuse::p3::finish` before checking
+        // the certified trim-image enclosure.
+        b.edge_mut(e)?.tolerance = new_e_tol;
+        for &(v, pre_v) in &snapshot.v_tols {
+            b.vertex_mut(v)?.tolerance = pre_v.max(new_e_tol);
+        }
+
+        let trim_gap = match prove_edge_trim_gap(k, b, e, new_e_tol, max_gap)? {
+            Ok(g) => g,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let final_gap = certified_max.max(trim_gap);
+        let final_e_tol = bump_ulps(final_gap, GUARD_ULPS).max(new_e_tol);
+        let final_ivl = b.edge(e)?.interval;
+        if final_e_tol > new_e_tol {
+            end_verts = match check_edge_tolerance_caps(
+                k,
+                b,
+                e,
+                &new_curve,
+                final_ivl,
+                final_e_tol,
+                edge_ratio_limit,
+                vertex_ratio_limit,
+            )? {
+                Ok(v) => v,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            b.edge_mut(e)?.tolerance = final_e_tol;
+            for &(v, pre_v) in &snapshot.v_tols {
+                b.vertex_mut(v)?.tolerance = pre_v.max(final_e_tol);
+            }
+        }
+        end_verts.clone_from(&snapshot.v_tols);
+        for &(v, _) in &end_verts {
+            reset_vertex_gap_caches(b, v)?;
+        }
+        if let Some(reason) = verify_edge_clearance(k, b, e, &end_verts)? {
+            return Ok(Err(reason));
+        }
+        let after_loops = faces_loop_failures(k, b, &faces)?;
+        for (l, &before_n) in &before_loops {
+            let after_n = after_loops.get(l).copied().unwrap_or(0);
+            if after_n > before_n {
+                let mut worst = (0.0_f64, 0.0_f64);
+                let f = b.loop_(*l)?.face;
+                if let Some(surface) = b.face(f)?.surface.clone() {
+                    let face_tol = b.face(f)?.tolerance;
+                    if let Some((_, val, lim)) = loop_trim_failures(k, b, &surface, *l, face_tol)?
+                        .into_iter()
+                        .next()
+                    {
+                        worst = (val, lim);
+                    }
+                }
+                return Ok(Err(GapRefusal::TrimmingGap {
+                    gap: worst.0,
+                    tolerance: worst.1,
+                }));
+            }
+        }
+        Ok(Ok((final_e_tol, final_gap)))
+    })();
+
+    match apply {
+        Ok(Ok((final_e_tol, final_gap))) => {
+            if final_e_tol > cur_e_tol {
+                record_edge_growth(grown_edges, initial_e_tols, e, final_e_tol, final_gap);
+            }
+            for &(v, old_v) in &end_verts {
+                let final_v = b.vertex(v)?.tolerance;
+                if final_v > old_v {
+                    record_vertex_growth(grown_vertices, initial_v_tols, v, final_v, 0.0);
+                }
+            }
+            Ok(Ok(EdgeSnap {
+                edge: e,
+                distance: snap_dist,
+            }))
+        }
+        Ok(Err(reason)) => {
+            snapshot.restore(b, env)?;
+            Ok(Err(reason))
+        }
+        Err(err) => {
+            let _ = snapshot.restore(b, env);
+            Err(err)
+        }
+    }
+}
+
+fn vertex_still_has_bad_gap(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<bool> {
+    reset_vertex_gap_caches(b, v)?;
+    let cur_tol = b.vertex(v)?.tolerance;
+    for e in vertex::edges(b, v, None)? {
+        if cur_tol < b.edge(e)?.tolerance {
+            return Ok(true);
+        }
+    }
+    for vu in vertex::vertexuses(b, v)? {
+        if let Some(g) = vertexuse::vertex_edge_gap(k, b, vu, true)? {
+            if !g.gap_3d.is_finite() || g.gap_3d > cur_tol / 2.0 {
+                return Ok(true);
+            }
+        }
+        if let Some(g) = vertexuse::vertex_face_gap(k, b, vu, true)? {
+            if !g.gap_3d.is_finite() || g.gap_3d > cur_tol / 2.0 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn find_loop_offender_edgeuses(
+    k: &Kernel,
+    b: &mut Brep,
+    surface: &Surface,
+    l: LoopId,
+) -> Result<Vec<EdgeuseId>> {
+    let eus = loopuse::loop_edgeuses(b, l)?;
+    let Some(&last_eu) = eus.last() else {
+        return Ok(Vec::new());
+    };
+    let mut bad = Vec::new();
+    let mut all_gap_eus = Vec::new();
+    let mut prev = last_eu;
+    for &cur in &eus {
+        let cur_uv = trimming_tools::edge_uv_extremes(k, b, cur)?;
+        let prev_uv = trimming_tools::edge_uv_extremes(k, b, prev)?;
+        if prev_uv.end.distance(cur_uv.start) > 1.0e-10 {
+            all_gap_eus.push(prev);
+            all_gap_eus.push(cur);
+            let prev_3d = surface.evaluate_point(k, prev_uv.end)?;
+            let cur_3d = surface.evaluate_point(k, cur_uv.start)?;
+            let mut junction_off = false;
+            if let Some(v) = loopuse::junction_vertex(b, prev, cur)? {
+                let vr = b.vertex(v)?;
+                if prev_3d.distance(vr.point) > vr.tolerance / 2.0
+                    || cur_3d.distance(vr.point) > vr.tolerance / 2.0
+                {
+                    junction_off = true;
+                }
+            }
+            if junction_off {
+                bad.push(prev);
+                bad.push(cur);
+            }
+        }
+        prev = cur;
+    }
+    let chosen = if bad.is_empty() { all_gap_eus } else { bad };
+    let mut dedup = Vec::new();
+    for eu in chosen {
+        if !dedup.contains(&eu) {
+            dedup.push(eu);
+        }
+    }
+    Ok(dedup)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_rebuild_loop_trims(
+    k: &Kernel,
+    b: &mut Brep,
+    surface: &Surface,
+    l: LoopId,
+    face_tol: f64,
+    before_count: usize,
+    pass2_refused: &BTreeSet<EdgeId>,
+    max_gap: f64,
+    edge_ratio_limit: f64,
+    vertex_ratio_limit: f64,
+    initial_e_tols: &BTreeMap<EdgeId, f64>,
+    initial_v_tols: &BTreeMap<VertexId, f64>,
+    grown_edges: &mut BTreeMap<EdgeId, EdgeRecordState>,
+    grown_vertices: &mut BTreeMap<VertexId, VertexRecordState>,
+) -> Result<usize> {
+    let candidates = find_loop_offender_edgeuses(k, b, surface, l)?;
+    let mut edge_eus: Vec<(EdgeuseId, EdgeId)> = Vec::new();
+    for eu in candidates {
+        let Some(e) = eu1::edge(b, eu)? else {
+            continue;
+        };
+        if pass2_refused.contains(&e) {
+            continue;
+        }
+        edge_eus.push((eu, e));
+    }
+    if edge_eus.is_empty() {
+        return Ok(0);
+    }
+
+    // Snapshot every edgeuse (including all radial uses on affected edges), edge interval &
+    // tolerance, and end-vertex tolerances before editing.
+    let mut trim_snaps = Vec::new();
+    let mut seen_eus = BTreeSet::new();
+    let mut seen_edges: BTreeMap<EdgeId, (f64, Extent1d)> = BTreeMap::new();
+    let mut seen_verts = BTreeMap::new();
+    for &(_, e) in &edge_eus {
+        let ed = b.edge(e)?;
+        for &candidate_eu in &ed.edgeuses {
+            if seen_eus.insert(candidate_eu) {
+                trim_snaps.push(EdgeuseTrimSnapshot::capture(b, candidate_eu)?);
+            }
+        }
+        seen_edges.entry(e).or_insert((ed.tolerance, ed.interval));
+        let (sv, ev) = edge::start_end_vertices(b, e)?;
+        for v in [sv, ev].into_iter().flatten() {
+            seen_verts.entry(v).or_insert(b.vertex(v)?.tolerance);
+        }
+    }
+
+    let restore_all = |b: &mut Brep,
+                       trims: Vec<EdgeuseTrimSnapshot>,
+                       edges: &BTreeMap<EdgeId, (f64, Extent1d)>,
+                       verts: &BTreeMap<VertexId, f64>|
+     -> Result<()> {
+        for (&e, &(tol, ivl)) in edges {
+            if b.edge(e)?.curve.is_some() {
+                edge::set_interval(b, e, &ivl)?;
+            }
+            b.edge_mut(e)?.tolerance = tol;
+        }
+        for snap in trims {
+            snap.restore(b)?;
+        }
+        for (&v, &tol) in verts {
+            b.vertex_mut(v)?.tolerance = tol;
+            reset_vertex_gap_caches(b, v)?;
+        }
+        Ok(())
+    };
+
+    let attempt: Result<bool> = (|| {
+        for &(eu, _) in &edge_eus {
+            eu1::delete_uv_trim_curve(b, eu)?;
+        }
+        for &(eu, e) in &edge_eus {
+            if eu1::uv_trim_curve(b, eu)?.0.is_some() {
+                continue;
+            }
+            if let Err(err) = rebuild_edgeuse_trim(k, b, e, eu) {
+                if err.is_unported_or_cancelled() {
+                    return Err(err);
+                }
+                return Ok(false);
+            }
+        }
+
+        // Restore pre-attempt edge/vertex tolerances so uncertified `edgeuse::p3::finish` raises
+        // do not leak into subsequent clearance checks or tolerance caps.
+        for (&e, &(old_e_tol, _)) in &seen_edges {
+            b.edge_mut(e)?.tolerance = old_e_tol;
+        }
+        for (&v, &pre_v_tol) in &seen_verts {
+            b.vertex_mut(v)?.tolerance = pre_v_tol;
+        }
+
+        let mut grown_updates = Vec::new();
+        for (&e, &(old_e_tol, _)) in &seen_edges {
+            let (curve_opt, interval, eus) = {
+                let ed = b.edge(e)?;
+                (ed.curve.clone(), ed.interval, ed.edgeuses.clone())
+            };
+            let Some(curve) = curve_opt else {
+                return Ok(false);
+            };
+            for &eu in &eus {
+                b.edgeuse_mut(eu)?.max_edge_face_gap.reset();
+            }
+            let Ok(trim_gap) = prove_edge_trim_gap(k, b, e, old_e_tol, max_gap)? else {
+                return Ok(false);
+            };
+            let needed_tol = if trim_gap > old_e_tol {
+                bump_ulps(trim_gap, GUARD_ULPS).max(old_e_tol)
+            } else {
+                old_e_tol
+            };
+            let Ok(end_verts) = check_edge_tolerance_caps(
+                k,
+                b,
+                e,
+                &curve,
+                interval,
+                needed_tol,
+                edge_ratio_limit,
+                vertex_ratio_limit,
+            )?
+            else {
+                return Ok(false);
+            };
+            b.edge_mut(e)?.tolerance = needed_tol;
+            for &(v, _) in &end_verts {
+                let cur_v = b.vertex(v)?.tolerance;
+                b.vertex_mut(v)?.tolerance = cur_v.max(needed_tol);
+                reset_vertex_gap_caches(b, v)?;
+            }
+            let clearance_verts: Vec<(VertexId, f64)> = end_verts
+                .iter()
+                .map(|&(v, old_v)| (v, seen_verts.get(&v).copied().unwrap_or(old_v)))
+                .collect();
+            if verify_edge_clearance(k, b, e, &clearance_verts)?.is_some() {
+                return Ok(false);
+            }
+            grown_updates.push((e, old_e_tol, needed_tol, trim_gap, clearance_verts));
+        }
+
+        let after_fails = loop_trim_failures(k, b, surface, l, face_tol)?;
+        if after_fails.len() >= before_count {
+            return Ok(false);
+        }
+
+        for (e, old_e_tol, needed_tol, max_face_gap, end_verts) in grown_updates {
+            if needed_tol > old_e_tol {
+                record_edge_growth(grown_edges, initial_e_tols, e, needed_tol, max_face_gap);
+            }
+            for (v, old_v) in end_verts {
+                let final_v = b.vertex(v)?.tolerance;
+                if final_v > old_v {
+                    record_vertex_growth(grown_vertices, initial_v_tols, v, final_v, 0.0);
+                }
+            }
+        }
+        Ok(true)
+    })();
+
+    match attempt {
+        Ok(true) => Ok(edge_eus.len()),
+        Ok(false) => {
+            restore_all(b, trim_snaps, &seen_edges, &seen_verts)?;
+            Ok(0)
+        }
+        Err(err) => {
+            let _ = restore_all(b, trim_snaps, &seen_edges, &seen_verts);
+            Err(err)
+        }
+    }
+}
+
+/// Repairs `SmBrep::Test #0–#4 Bad Gap`, `SmBrep::Test #61`, and `SmTrimmingTools::Test #0–#2`
+/// defects on `b` up to `max_gap` by:
 /// 1. Re-centering displaced vertices onto their incident curve ends' bounding-box midpoint when it
 ///    strictly shrinks their worst vertex gap and stays within `max_gap` and trim bounds.
 /// 2. Growing failing edge tolerances (`Test #4`) to certified edge-to-face gap bounds after
@@ -994,12 +1887,19 @@ fn other_needs(k: &Kernel, b: &mut Brep, e: EdgeId, limit: f64) -> Result<Option
 /// 3. Growing failing vertex tolerances (`Test #0–#3`) and enforcing vertex >= incident edge
 ///    tolerance (`Invariant 5`) to certified vertex-to-edge/face bounds after proving ball clearance
 ///    and ratio limits (`Test #82`).
+/// 4. Snapping off-vertex 3D curve endpoints (when vertex tolerance growth is refused or `#61` /
+///    loop trimming fails) and rebuilding stale UV trim curves within certified gaps and clearances.
 ///
 /// # Errors
 ///
 /// [`SolidError::InvalidInput`] for non-positive or non-finite `max_gap`, dangling topology, or
 /// kernel cancellation / out-of-fuel / unported errors.
-pub fn heal_bad_gaps(k: &Kernel, b: &mut Brep, max_gap: f64) -> Result<BadGapHealed> {
+pub fn heal_bad_gaps(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    max_gap: f64,
+) -> Result<BadGapHealed> {
     if !(max_gap.is_finite() && max_gap > 0.0) {
         return Err(SolidError::invalid_input(
             OP,
@@ -1010,6 +1910,11 @@ pub fn heal_bad_gaps(k: &Kernel, b: &mut Brep, max_gap: f64) -> Result<BadGapHea
     let edge_ratio_limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
     let vertex_ratio_limit = GROWTH_PAST_RATIO * LARGE_SMALL_SIZE_RATIO * b.tolerance();
 
+    let mut initial_e_tols = BTreeMap::new();
+    let edges = b.edge_list().to_vec();
+    for &e in &edges {
+        initial_e_tols.insert(e, b.edge(e)?.tolerance);
+    }
     let mut initial_v_tols = BTreeMap::new();
     let vertices = b.vertex_list().to_vec();
     for &v in &vertices {
@@ -1019,7 +1924,7 @@ pub fn heal_bad_gaps(k: &Kernel, b: &mut Brep, max_gap: f64) -> Result<BadGapHea
     let mut moved_vertices = Vec::new();
     for &v in &vertices {
         k.check_cancelled(OP)?;
-        if let Some(distance) = try_recenter_vertex(k, b, v, max_gap)? {
+        if let Some(distance) = try_recenter_vertex(k, b, v, max_gap, vertex_ratio_limit)? {
             moved_vertices.push(VertexMove {
                 vertex: v,
                 distance,
@@ -1027,10 +1932,9 @@ pub fn heal_bad_gaps(k: &Kernel, b: &mut Brep, max_gap: f64) -> Result<BadGapHea
         }
     }
 
-    let mut grown_edges = Vec::new();
+    let mut grown_edge_map = BTreeMap::new();
     let mut grown_vertex_map = BTreeMap::new();
     let mut refused_edges = Vec::new();
-    let edges = b.edge_list().to_vec();
     for &e in &edges {
         k.check_cancelled(OP)?;
         try_heal_edge(
@@ -1040,12 +1944,15 @@ pub fn heal_bad_gaps(k: &Kernel, b: &mut Brep, max_gap: f64) -> Result<BadGapHea
             max_gap,
             edge_ratio_limit,
             vertex_ratio_limit,
+            &initial_e_tols,
             &initial_v_tols,
-            &mut grown_edges,
+            &mut grown_edge_map,
             &mut grown_vertex_map,
             &mut refused_edges,
         )?;
     }
+
+    let pass2_refused: BTreeSet<EdgeId> = refused_edges.iter().map(|&(e, _)| e).collect();
 
     let mut refused_vertices = Vec::new();
     for &v in &vertices {
@@ -1062,6 +1969,191 @@ pub fn heal_bad_gaps(k: &Kernel, b: &mut Brep, max_gap: f64) -> Result<BadGapHea
         )?;
     }
 
+    // Pass 4a: collect edges whose curve ends miss a refused vertex (> v_tol / 2) or fail #61.
+    let mut snap_targets: BTreeMap<EdgeId, (Option<Point3>, Option<Point3>)> = BTreeMap::new();
+    let merge_snap = |targets: &mut BTreeMap<EdgeId, (Option<Point3>, Option<Point3>)>,
+                      e: EdgeId,
+                      s: Option<Point3>,
+                      t: Option<Point3>| {
+        let entry = targets.entry(e).or_insert((None, None));
+        if entry.0.is_none() {
+            entry.0 = s;
+        }
+        if entry.1.is_none() {
+            entry.1 = t;
+        }
+    };
+
+    for &(v, _) in &refused_vertices {
+        for e in vertex::edges(b, v, None)? {
+            if pass2_refused.contains(&e) {
+                continue;
+            }
+            let t = edge_off_vertex_ends(k, b, e, Some(v))?;
+            if t.snap_start.is_some() || t.snap_end.is_some() {
+                merge_snap(&mut snap_targets, e, t.snap_start, t.snap_end);
+            }
+        }
+    }
+    for &e in &edges {
+        if pass2_refused.contains(&e) {
+            continue;
+        }
+        let t = edge_off_vertex_ends(k, b, e, None)?;
+        if t.worst_off_vertex.is_some() && (t.snap_start.is_some() || t.snap_end.is_some()) {
+            merge_snap(&mut snap_targets, e, t.snap_start, t.snap_end);
+        }
+    }
+
+    let mut snapped_edges = Vec::new();
+    let mut snap_refusals: BTreeMap<EdgeId, GapRefusal> = BTreeMap::new();
+    for (e, (snap_s, snap_t)) in snap_targets {
+        k.check_cancelled(OP)?;
+        match try_snap_edge_ends(
+            k,
+            b,
+            env,
+            e,
+            snap_s,
+            snap_t,
+            max_gap,
+            edge_ratio_limit,
+            vertex_ratio_limit,
+            &initial_e_tols,
+            &initial_v_tols,
+            &mut grown_edge_map,
+            &mut grown_vertex_map,
+        )? {
+            Ok(snapped) => snapped_edges.push(snapped),
+            Err(reason) => {
+                snap_refusals.insert(e, reason);
+            }
+        }
+    }
+
+    // Pass 4b: re-evaluate refused vertices after edge snapping.
+    let prev_refused_vertices = core::mem::take(&mut refused_vertices);
+    for (v, _) in prev_refused_vertices {
+        k.check_cancelled(OP)?;
+        if vertex_still_has_bad_gap(k, b, v)? {
+            try_heal_vertex(
+                k,
+                b,
+                v,
+                max_gap,
+                vertex_ratio_limit,
+                &initial_v_tols,
+                &mut grown_vertex_map,
+                &mut refused_vertices,
+            )?;
+        }
+    }
+
+    // Pass 4c: check and repair SmTrimmingTools::Test #0-#2 on loops.
+    let mut rebuilt_trims = 0usize;
+    let mut refused_loops = Vec::new();
+    let snapped_set: BTreeSet<EdgeId> = snapped_edges.iter().map(|s| s.edge).collect();
+    let faces = b.face_list().to_vec();
+    for f in faces {
+        k.check_cancelled(OP)?;
+        let (surface_opt, face_tol) = {
+            let rec = b.face(f)?;
+            (rec.surface.clone(), rec.tolerance)
+        };
+        let Some(surface) = surface_opt else {
+            continue;
+        };
+        for l in face::p2::loops(b, f, false, None)? {
+            let mut fails = loop_trim_failures(k, b, &surface, l, face_tol)?;
+            if fails.is_empty() {
+                continue;
+            }
+            // First try snapping any remaining off-vertex curve ends at the loop's junctions.
+            for eu in find_loop_offender_edgeuses(k, b, &surface, l)? {
+                let Some(e) = eu1::edge(b, eu)? else {
+                    continue;
+                };
+                if pass2_refused.contains(&e) || snapped_set.contains(&e) {
+                    continue;
+                }
+                let t = edge_off_vertex_ends(k, b, e, None)?;
+                if t.snap_start.is_some() || t.snap_end.is_some() {
+                    match try_snap_edge_ends(
+                        k,
+                        b,
+                        env,
+                        e,
+                        t.snap_start,
+                        t.snap_end,
+                        max_gap,
+                        edge_ratio_limit,
+                        vertex_ratio_limit,
+                        &initial_e_tols,
+                        &initial_v_tols,
+                        &mut grown_edge_map,
+                        &mut grown_vertex_map,
+                    )? {
+                        Ok(snapped) => snapped_edges.push(snapped),
+                        Err(reason) => {
+                            snap_refusals.entry(e).or_insert(reason);
+                        }
+                    }
+                }
+            }
+            fails = loop_trim_failures(k, b, &surface, l, face_tol)?;
+            if !fails.is_empty() {
+                rebuilt_trims += try_rebuild_loop_trims(
+                    k,
+                    b,
+                    &surface,
+                    l,
+                    face_tol,
+                    fails.len(),
+                    &pass2_refused,
+                    max_gap,
+                    edge_ratio_limit,
+                    vertex_ratio_limit,
+                    &initial_e_tols,
+                    &initial_v_tols,
+                    &mut grown_edge_map,
+                    &mut grown_vertex_map,
+                )?;
+                fails = loop_trim_failures(k, b, &surface, l, face_tol)?;
+            }
+            if let Some((_, gap, tolerance)) = fails.into_iter().next() {
+                refused_loops.push((l, GapRefusal::TrimmingGap { gap, tolerance }));
+            }
+        }
+    }
+
+    // Record any remaining #61 off-vertex edge failures not already in refused_edges.
+    for &e in &edges {
+        if pass2_refused.contains(&e) {
+            continue;
+        }
+        let targets = edge_off_vertex_ends(k, b, e, None)?;
+        if let Some((distance, tolerance)) = targets.worst_off_vertex {
+            let reason = snap_refusals
+                .remove(&e)
+                .unwrap_or(GapRefusal::EdgeEndOffVertex {
+                    distance,
+                    tolerance,
+                });
+            refused_edges.push((e, reason));
+        }
+    }
+
+    let grown_edges = grown_edge_map
+        .into_iter()
+        .filter(|(_, s)| s.new_tolerance > s.old_tolerance)
+        .map(|(edge, s)| GrownEdge {
+            edge,
+            old_tolerance: s.old_tolerance,
+            new_tolerance: s.new_tolerance,
+            certified_gap: s.certified_gap,
+        })
+        .collect();
+
     let grown_vertices = grown_vertex_map
         .into_iter()
         .filter(|(_, s)| s.new_tolerance > s.old_tolerance)
@@ -1077,14 +2169,18 @@ pub fn heal_bad_gaps(k: &Kernel, b: &mut Brep, max_gap: f64) -> Result<BadGapHea
         moved_vertices,
         grown_edges,
         grown_vertices,
+        snapped_edges,
+        rebuilt_trims,
         refused_edges,
         refused_vertices,
+        refused_loops,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::topology::brep::p3::edit_brep;
     use crate::topology::brep::validation::{check_brep, CheckLevel};
 
     #[test]
@@ -1125,21 +2221,69 @@ mod tests {
         let before = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
         assert!(!before.is_valid(), "expected Bad Gap failures before heal");
 
-        let healed = heal_bad_gaps(&k, &mut b, 0.2).unwrap();
+        let healed = edit_brep(&mut k, &mut b, |k, b, scope| {
+            heal_bad_gaps(k, b, scope.env, 0.2)
+        })
+        .unwrap();
         assert!(!healed.moved_vertices.is_empty());
         assert!(!healed.grown_edges.is_empty());
 
-        let after = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        let after_check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
         assert!(
-            after.is_valid(),
+            after_check.is_valid(),
             "expected valid brep after heal_bad_gaps, failed: {:?}",
-            after
+            after_check
                 .reports
                 .reports()
                 .iter()
-                .chain(after.pointer_reports.reports().iter())
+                .chain(after_check.pointer_reports.reports().iter())
                 .filter(|r| !r.ok)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn rebuild_edgeuse_trim_preserves_non_unit_line_interval() {
+        use crate::curve::line::Line;
+
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)
+                .unwrap();
+        let e = b
+            .edge_list()
+            .iter()
+            .copied()
+            .find(|&e| {
+                matches!(
+                    b.edge(e).unwrap().curve.as_ref().map(Curve::kind),
+                    Some(CurveKind::Line(_))
+                )
+            })
+            .unwrap();
+        let (sv, ev) = edge::start_end_vertices(&b, e).unwrap();
+        let p0 = vertex::point(&b, sv.unwrap()).unwrap();
+        let p1 = vertex::point(&b, ev.unwrap()).unwrap();
+        let custom_ivl = Extent1d::from_min_max(2.0, 4.0);
+        let new_line = Line::create_line_segment(3, p0, p1, Some(&custom_ivl)).unwrap();
+        let eus = b.edge(e).unwrap().edgeuses.clone();
+        edit_brep(&mut k, &mut b, |k, b, scope| {
+            edge::replace_3d_curve(b, e, Some(Curve::from(new_line)), scope.env)?;
+            edge::set_interval(b, e, &custom_ivl)?;
+            for &eu in &eus {
+                rebuild_edgeuse_trim(k, b, e, eu)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        for &eu in &eus {
+            if let Some(trim) = eu1::uv_trim_curve(&b, eu).unwrap().0 {
+                assert_eq!(trim.natural_interval(), custom_ivl);
+            }
+        }
+        assert!(check_brep(&mut k, &mut b, CheckLevel::Level2)
+            .unwrap()
+            .is_valid());
     }
 }

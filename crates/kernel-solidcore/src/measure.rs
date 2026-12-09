@@ -148,9 +148,8 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
 /// `b.mass`'s lock while this runs and stores the result there, so another thread asking for
 /// either waits for this one instead of integrating again.
 fn integrate(b: &Body) -> Result<crate::body::MassKept> {
-    let m = crate::guard("SMLib mass properties", || {
-        b.smlib()?.mass_properties(ACCURACY).map_err(|e| crate::KernelError::smlib("SMLib mass properties", e))
-    })?;
+    let m =
+        crate::guard("SMLib mass properties", || b.smlib()?.mass_properties(ACCURACY).map_err(|e| crate::smlib_error("SMLib mass properties", e)))?;
     let tensor = m.inertia_tensor();
     let inertia = (m.volume > 0.0 && tensor.iter().flatten().all(|x| x.is_finite())).then_some(tensor);
     let [x, y, z] = m.centroid;
@@ -323,6 +322,13 @@ pub fn reaches_past_plane(b: &Body, plane: &solidcore_record::Plane, tol: f64) -
         Some(past) => Ok(past),
         None => Ok(levels_along(b, plane)?[1] > tol),
     }
+}
+
+/// The cosine of the angle between the directions `a` and `b` in a plane, held to `[-1, 1]`
+/// (solidcore-ops' `measure::direction_cosine_2d`). `None` when either has no length or a
+/// coordinate is not finite.
+pub fn direction_cosine_2d(a: [f64; 2], b: [f64; 2]) -> Option<f64> {
+    solidcore_ops::measure::direction_cosine_2d(a, b).ok().flatten()
 }
 
 /// Whether the endless line through `o` along `d` meets the box `b`, its sides included (never an
@@ -1004,5 +1010,76 @@ mod tests {
         let mirrored =
             crate::transform_matrix(&post, [[0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]]).unwrap();
         near(measure_inertia(&mirrored).unwrap().unwrap(), [axial, side, side]);
+    }
+
+    /// #28853: rows of `copies` copies of `templates` cylinders, each template before its copies
+    /// (translated, turned a quarter about X, or turned by a seeded angle about its axis), and a
+    /// clone of the first template last. Built afresh on each call, so no box is measured yet.
+    fn rows_of_copies(templates: usize, copies: usize) -> Vec<Body> {
+        let mut seed = 28853u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut bodies = Vec::new();
+        for t in 0..templates {
+            let base = Vec3::new(0.0, 60.0 * t as f64, 0.0);
+            bodies.push(cylinder(base, Vec3::Z, 2.0 + 0.5 * t as f64, 10.0).unwrap());
+            for c in 1..=copies {
+                let along = Vec3::new(30.0 * c as f64, 0.0, 0.0);
+                let (axis, angle) = match c % 3 {
+                    0 => (Vec3::Z, 0.0),
+                    1 => (Vec3::X, std::f64::consts::FRAC_PI_2),
+                    _ => (Vec3::Z, 0.1 + next()),
+                };
+                bodies.push(transform(&bodies[bodies.len() - c], along, base, axis, angle).unwrap());
+            }
+        }
+        bodies.push(bodies[0].clone());
+        bodies
+    }
+
+    /// The threads pull one body per template first, so the templates are measured side by side:
+    /// in body order the first 16 pulls reach one bounds cell, now every template's.
+    #[test]
+    fn copies_of_several_templates_measure_each_template_first() {
+        let bodies = rows_of_copies(4, 20);
+        let (order, cells) = crate::ops::cold_cells_first(&bodies);
+        assert_eq!(cells, 4);
+        assert_eq!(order[..4], [0, 21, 42, 63]);
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..bodies.len()).collect::<Vec<_>>(), "a permutation");
+        assert!(order[4..].windows(2).all(|w| w[0] < w[1]), "the rest in body order");
+        let reached =
+            |order: &[usize]| order.iter().take(16).filter_map(|&i| bodies[i].cold_bounds_key()).collect::<std::collections::BTreeSet<_>>().len();
+        let (before, after) = (reached(&(0..bodies.len()).collect::<Vec<_>>()), reached(&order));
+        println!("bounds cells reached by the first 16 pulls: body order {before}, cells first {after}");
+        assert_eq!((before, after), (1, 4));
+        // A template measured is no longer a cell to measure, nor are its copies.
+        bodies[0].exact_bounds().unwrap();
+        assert_eq!(crate::ops::cold_cells_first(&bodies).1, 3);
+    }
+
+    /// The boxes `union_apart` compares are, bit for bit and in body order, those measured one
+    /// body after another as before #28853, on threads or not.
+    #[test]
+    fn grown_bounds_match_measuring_in_body_order() {
+        let bits = |b: Aabb3| [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z].map(f64::to_bits);
+        let before = |bodies: &[Body]| -> Vec<([u64; 6], bool)> {
+            bodies.iter().map(|b| b.conservative_bounds().map(|(bb, exact)| (bits(bb.inflated(2.0 * b.tolerance())), exact)).unwrap()).collect()
+        };
+        for (templates, copies) in [(4, 20), (1, 6), (3, 2)] {
+            let want = before(&rows_of_copies(templates, copies));
+            let bodies = rows_of_copies(templates, copies);
+            // One template measured beforehand: it and its copies are read, not measured.
+            bodies[0].exact_bounds().unwrap();
+            let got: Vec<([u64; 6], bool)> = crate::ops::grown_bounds(&bodies).unwrap().into_iter().map(|(b, exact)| (bits(b), exact)).collect();
+            assert_eq!(got, want, "{templates} templates of {copies} copies");
+            assert!(got.iter().any(|(_, exact)| !exact) && got.iter().any(|(_, exact)| *exact));
+        }
+        let rows = rows_of_copies(3, 4);
+        let joined = crate::union_apart(&rows[..15]).unwrap().expect("rows apart");
+        assert_eq!(joined.lumps().map_or(0, |l| l.len()), 15);
     }
 }

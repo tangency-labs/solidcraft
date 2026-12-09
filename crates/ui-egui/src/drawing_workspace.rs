@@ -11,6 +11,7 @@ use crate::SolveApp;
 use crate::ui_kit::{self, Container, Edge, Surface};
 use solidcraft_theme::Tokens;
 
+pub(crate) mod breaks;
 pub(crate) mod browser;
 pub(crate) mod detail;
 pub(crate) mod dimension;
@@ -38,6 +39,7 @@ pub struct State {
     gdt: Option<gdt::Draft>,
     view_edit: Option<panels::ViewEdit>,
     detail: Option<detail::Draft>,
+    breaks: Option<breaks::Draft>,
     export: Option<export::ExportForm>,
     dimension: Option<dimension::Draft>,
     dimension_hover: Option<dimension::Hover>,
@@ -108,6 +110,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.gdt = None;
         app.drawing_workspace.view_edit = None;
         app.drawing_workspace.detail = None;
+        app.drawing_workspace.breaks = None;
         app.drawing_workspace.dimension = None;
         app.drawing_workspace.dimension_hover = None;
         app.drawing_workspace.dimension_edit = None;
@@ -335,6 +338,10 @@ pub(crate) fn placing_view(app: &SolveApp) -> bool {
     app.drawing_workspace.placement.is_some()
 }
 
+pub(crate) fn placing_break(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::Break)
+}
+
 pub(crate) fn placing_detail(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Detail)
 }
@@ -386,6 +393,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.note = None;
     app.drawing_workspace.view_edit = None;
     app.drawing_workspace.detail = None;
+    app.drawing_workspace.breaks = None;
     app.drawing_workspace.export = None;
     app.drawing_workspace.dimension = None;
     app.drawing_workspace.dimension_hover = None;
@@ -402,6 +410,9 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
 /// own: Esc clears the selection, as in a sketch, and the panel goes with it. With no panel open,
 /// Esc closes the Drawing Settings window.
 pub(crate) fn escape_panel(app: &mut SolveApp) -> bool {
+    if placing_break(app) && app.drawing_workspace.breaks.as_mut().is_some_and(|draft| draft.first.take().is_some()) {
+        return true;
+    }
     let state = &app.drawing_workspace;
     if state.shown_for.is_some() && state.options.and_then(Tool::object) == state.shown_for {
         return false;
@@ -513,6 +524,10 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
         "drawing.view.base" | "drawing.view.base.planned" => {
             app.drawing_workspace.placement = placement::Placement::new(app);
             app.drawing_workspace.options = Some(Tool::Base);
+        }
+        "drawing.view.break" => {
+            breaks::start(app);
+            app.drawing_workspace.options = Some(Tool::Break);
         }
         "drawing.gdt" => {
             gdt::start(app, gdt::Kind::Frame, None);
@@ -935,7 +950,7 @@ fn sheet_card(
         if open {
             app.drawing_workspace.sheet_menu = None;
         } else {
-            open_sheet_menu(app, drawing.id, row, menu);
+            open_sheet_menu(app, drawing.id, row, ui_kit::MenuAnchor::Rect(menu));
         }
     }
 }
@@ -951,11 +966,12 @@ pub(super) enum MenuRow {
 struct SheetMenu {
     owner: (u64, u64),
     row: MenuRow,
-    anchor: Rect,
+    /// The button the menu hangs from, or the point of the right-click that opened it.
+    anchor: ui_kit::MenuAnchor,
     first: bool,
 }
 
-fn open_sheet_menu(app: &mut SolveApp, drawing: u64, row: MenuRow, anchor: Rect) {
+fn open_sheet_menu(app: &mut SolveApp, drawing: u64, row: MenuRow, anchor: ui_kit::MenuAnchor) {
     app.drawing_workspace.sheet_menu = Some(SheetMenu { owner: (app.session.uid, drawing), row, anchor, first: true });
 }
 
@@ -998,7 +1014,7 @@ fn show_sheet_menu(app: &mut SolveApp, ctx: &egui::Context) {
         }
     };
     let id = egui::Id::unique(("drawing_sheet_actions", menu.owner, menu.row));
-    let output = ui_kit::Menu::popup(ctx, id, ui_kit::MenuAnchor::Rect(menu.anchor), &items, menu.first);
+    let output = ui_kit::Menu::popup(ctx, id, menu.anchor, &items, menu.first);
     menu.first = false;
     if let Some(action) = output.picked {
         if action.id == "delete" {
@@ -1493,6 +1509,10 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         gdt::panel(app, ui);
     } else if let Some(Tool::Edit(view)) = app.drawing_workspace.options {
         if panels::view_editor(app, ui, view) {
+            close_panel(app);
+        }
+    } else if app.drawing_workspace.options == Some(Tool::Break) {
+        if breaks::panel(app, ui) {
             close_panel(app);
         }
     } else if app.drawing_workspace.options == Some(Tool::Detail) {
@@ -2150,6 +2170,216 @@ mod tests {
         assert_eq!(notes(&h), 0, "one undo step takes it away");
     }
 
+    fn native_break_fixture(width: u32, height: u32) -> (Harness, u64, u64) {
+        use serde_json::json;
+        use solidcraft_engine::doc::ids::decode;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.drawing_sheets_visibility = "multiple".into();
+        h.call("ui.resize", json!({"width":width,"height":height}));
+        h.app.run("solid.box", json!({"length":240,"width":70,"height":20})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","view":"front","scale":"1:1","position_mm":[160,160]})).unwrap();
+        let view = decode(made["view"].as_str().unwrap()).unwrap();
+        let sheet = active_sheet(&h.app).unwrap();
+        h.app.ui.tab = "DRAWING LAYOUT".into();
+        native_break_ready(&mut h, sheet);
+        (h, view, sheet)
+    }
+
+    fn native_break_ready(h: &mut Harness, sheet: u64) {
+        use solidcraft_engine::drawing_scene;
+        drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+        for _ in 0..32 {
+            if !drawing_scene::step(&mut h.app.session) {
+                break;
+            }
+        }
+        h.frames(6);
+    }
+
+    fn native_break_start(h: &mut Harness) {
+        h.step(&serde_json::json!({"click":{"handle":"button:drawing.view.break"}})).unwrap();
+        h.frames(3);
+        assert!(placing_break(&h.app));
+        assert!(inspector_visible(&h.app));
+        assert_eq!(inspector_title(&h.app), "Break View");
+    }
+
+    fn native_sheet_click(h: &mut Harness, x_mm: f64, y_mm: f64) {
+        let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+        let x = paper.left() + paper.width() * (x_mm as f32 / 420.0);
+        let y = paper.bottom() - paper.height() * (y_mm as f32 / 297.0);
+        h.step(&serde_json::json!({"click":[x,y]})).unwrap();
+        h.frames(3);
+    }
+
+    fn native_break_count(h: &Harness, view: u64) -> usize {
+        h.app.session.drawing("test").unwrap().view(view).unwrap().breaks.as_ref().map_or(0, |breaks| breaks.bands.len())
+    }
+
+    /// The ribbon starts the native tool on the real sheet. Each pair commits one break; the tool
+    /// stays in hand, Escape drops it, and Undo removes only the last pair. Both panel sizes work.
+    #[test]
+    fn native_break_tool_repeats_on_the_sheet_at_both_window_sizes() {
+        for (width, height) in [(1280, 720), (960, 640)] {
+            let (mut h, view, sheet) = native_break_fixture(width, height);
+            native_break_start(&mut h);
+            native_sheet_click(&mut h, 110.0, 160.0);
+            assert!(h.app.drawing_workspace.breaks.as_ref().unwrap().first.is_some());
+            native_sheet_click(&mut h, 160.0, 160.0);
+            assert_eq!(native_break_count(&h, view), 1);
+            assert!(placing_break(&h.app), "another pair can follow");
+            native_break_ready(&mut h, sheet);
+            native_sheet_click(&mut h, 180.0, 160.0);
+            native_sheet_click(&mut h, 195.0, 160.0);
+            assert_eq!(native_break_count(&h, view), 2);
+            assert!(h.app.drawing_workspace.breaks.as_ref().unwrap().first.is_none());
+            h.step(&serde_json::json!({"key":"Escape"})).unwrap();
+            h.frames(2);
+            assert!(!placing_break(&h.app));
+            assert!(h.app.drawing_workspace.breaks.is_none());
+            h.app.run("edit.undo", serde_json::json!({})).unwrap();
+            assert_eq!(native_break_count(&h, view), 1, "one undo removes the last pair");
+        }
+    }
+
+    /// Pointer drags on the real angle and gap tracks work at both panel sizes. Saving the
+    /// oblique angle cannot introduce a redraw requirement through its presentation round trip:
+    /// another pair is accepted with the same angle and paper gap.
+    #[test]
+    fn native_break_oblique_angle_allows_a_second_pair() {
+        use serde_json::json;
+        for (width, height) in [(1280, 720), (960, 640)] {
+            let (mut h, view, sheet) = native_break_fixture(width, height);
+            native_break_start(&mut h);
+            for (label, fraction) in [("Cut line angle for all breaks", 1.0 / 3.0), ("Gap on paper", 0.5)] {
+                let track = crate::scenario::rect_of(&format!("dialog:slider_track:{label}")).unwrap();
+                let range = track.x_range().shrink(track.height() / 2.5);
+                assert!(range.span() > 0.0, "{width}×{height}: usable {label} track {track:?}");
+                let start = track.center();
+                let end = egui::pos2(egui::lerp(range, fraction), track.center().y);
+                h.step(&json!({"drag":[[start.x,start.y],[end.x,end.y]],"steps":8})).unwrap();
+                h.frames(3);
+            }
+            let degrees = h.app.drawing_workspace.breaks.as_ref().unwrap().angle_degrees;
+            assert!((-80.0..=-40.0).contains(&degrees), "{width}×{height}: pointer chose an oblique angle: {degrees}");
+            native_sheet_click(&mut h, 110.0, 160.0);
+            native_sheet_click(&mut h, 160.0, 160.0);
+            assert_eq!(native_break_count(&h, view), 1);
+            let saved = h.app.session.drawing("test").unwrap().view(view).unwrap().breaks.as_ref().unwrap();
+            let (angle, gap) = (saved.line_angle, saved.bands[0].gap_mm);
+            assert!((angle - degrees.to_radians()).abs() < 1e-12, "the picked angle is saved");
+            assert!((9.0..=12.0).contains(&gap), "{width}×{height}: pointer changed the default 5 mm gap: {gap}");
+            native_break_ready(&mut h, sheet);
+            native_sheet_click(&mut h, 180.0, 160.0);
+            native_sheet_click(&mut h, 195.0, 160.0);
+            let saved = h.app.session.drawing("test").unwrap().view(view).unwrap().breaks.as_ref().unwrap();
+            assert_eq!(saved.bands.len(), 2);
+            assert_eq!(saved.line_angle, angle);
+            assert!(saved.bands.iter().all(|band| band.gap_mm == gap));
+        }
+    }
+
+    /// Opening a file or command-created break must not round its angle or gap to the
+    /// interactive slider's steps or range. The next pair uses precisely the saved values.
+    #[test]
+    fn native_break_preserves_saved_angle_and_gap_when_the_controls_only_paint() {
+        use serde_json::json;
+        for (degrees, gap) in [(-42.5_f64, 1.25), (270.0, 0.125)] {
+            let (mut h, view, sheet) = native_break_fixture(1280, 720);
+            let angle = degrees.to_radians();
+            h.app
+                .run(
+                    "drawing.view.break",
+                    json!({
+                        "view": solidcraft_engine::doc::ids::encode(view), "angle_rad": angle,
+                        "breaks":[{"start":40,"end":60,"gap_mm":gap}]
+                    }),
+                )
+                .unwrap();
+            native_break_ready(&mut h, sheet);
+            h.app.session.selection = vec![solidcraft_engine::Sel::Drawing { drawing: h.app.session.open_drawing.unwrap(), object: view }];
+            native_break_start(&mut h);
+            h.frames(5);
+            let shown = h.app.drawing_workspace.breaks.as_ref().unwrap();
+            assert_eq!(shown.angle_degrees, angle.to_degrees());
+            native_sheet_click(&mut h, 170.0, 160.0);
+            native_sheet_click(&mut h, 190.0, 160.0);
+            let saved = h.app.session.drawing("test").unwrap().view(view).unwrap().breaks.as_ref().unwrap();
+            assert_eq!(saved.bands.len(), 2);
+            assert_eq!(saved.line_angle, angle);
+            assert!(saved.bands.iter().all(|band| band.gap_mm == gap));
+        }
+    }
+
+    /// A pending pick never joins a line in another view. Escape discards that pair while keeping
+    /// the tool in hand; a further Escape leaves it.
+    #[test]
+    fn native_break_tool_switches_views_and_cancels_pending_picks() {
+        use serde_json::json;
+        let (mut h, first, sheet) = native_break_fixture(1280, 720);
+        let other = h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","view":"front","scale":"1:2","position_mm":[170,80]})).unwrap();
+        let other = solidcraft_engine::doc::ids::decode(other["view"].as_str().unwrap()).unwrap();
+        native_break_ready(&mut h, sheet);
+        native_break_start(&mut h);
+        native_sheet_click(&mut h, 110.0, 160.0);
+        assert_eq!(h.app.drawing_workspace.breaks.as_ref().unwrap().view, Some(first));
+        let pending = h.app.drawing_workspace.breaks.as_ref().unwrap().first;
+        native_sheet_click(&mut h, 400.0, 270.0);
+        assert_eq!(h.app.drawing_workspace.breaks.as_ref().unwrap().first, pending, "empty paper cannot finish a pair");
+        assert_eq!(native_break_count(&h, first), 0);
+        native_sheet_click(&mut h, 140.0, 80.0);
+        let draft = h.app.drawing_workspace.breaks.as_ref().unwrap();
+        assert_eq!(draft.view, Some(other));
+        assert!(draft.first.is_some());
+        assert_eq!(native_break_count(&h, first), 0);
+        assert_eq!(native_break_count(&h, other), 0);
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+        assert!(placing_break(&h.app), "Escape first cancels only the unfinished pair");
+        let draft = h.app.drawing_workspace.breaks.as_ref().unwrap();
+        assert_eq!(draft.view, Some(other));
+        assert!(draft.first.is_none());
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+        assert!(h.app.drawing_workspace.breaks.is_none(), "Escape without a pending pair leaves the tool");
+    }
+
+    /// Rotating cuts never silently reuses offsets measured along their old normal. The explicit
+    /// redraw action removes them in one command, retaining the chosen angle for the new pair.
+    #[test]
+    fn native_break_angle_change_requires_deliberate_redraw() {
+        use serde_json::json;
+        let (mut h, view, sheet) = native_break_fixture(1280, 720);
+        native_break_start(&mut h);
+        native_sheet_click(&mut h, 110.0, 160.0);
+        native_sheet_click(&mut h, 160.0, 160.0);
+        native_break_ready(&mut h, sheet);
+        h.app.drawing_workspace.breaks.as_mut().unwrap().angle_degrees = -42.0;
+        h.frames(2);
+        assert_eq!(native_break_count(&h, view), 1);
+        let saved = h.app.session.drawing("test").unwrap().view(view).unwrap().breaks.as_ref().unwrap();
+        assert_eq!(saved.line_angle, -std::f64::consts::FRAC_PI_2, "existing cuts keep their original normal");
+        assert!(inspector_visible(&h.app));
+        assert!(h.widget("Redraw all breaks").is_some(), "the inspector exposes its redraw button to accessibility");
+        assert_eq!(
+            crate::scenario::handle_at("drawing:break:clear"),
+            crate::scenario::rect_of("drawing:break:clear").map(|rect| rect.center()),
+            "the visible redraw button is also an interaction target"
+        );
+        h.step(&json!({"click":{"handle":"drawing:break:clear"}})).unwrap();
+        h.frames(2);
+        assert_eq!(native_break_count(&h, view), 0);
+        assert_eq!(h.app.drawing_workspace.breaks.as_ref().unwrap().angle_degrees, -42.0);
+        native_break_ready(&mut h, sheet);
+        native_sheet_click(&mut h, 110.0, 160.0);
+        native_sheet_click(&mut h, 160.0, 160.0);
+        let saved = h.app.session.drawing("test").unwrap().view(view).unwrap().breaks.as_ref().unwrap();
+        assert!((saved.line_angle - (-42_f64).to_radians()).abs() < 1e-12);
+    }
+
     /// A blank sheet's ribbon offers every tool that has a working panel: a click opens it.
     #[test]
     fn a_blank_sheets_working_tools_open_from_the_ribbon() {
@@ -2672,10 +2902,15 @@ mod tests {
         let (drawing, sheet) = (h.app.session.open_drawing.unwrap(), first.unwrap());
         crate::sheet_views::open_in(&mut h.app, drawing, sheet, false).unwrap();
         h.frames(8);
-        h.step(&serde_json::json!({"click":{"handle":format!("drawing:browser:sheet:{second}")},"button":"right"})).unwrap();
+        let row = serde_json::json!({"handle":format!("drawing:browser:sheet:{second}")});
+        let at = h.at(&row).unwrap();
+        h.step(&serde_json::json!({"click":row,"button":"right"})).unwrap();
         h.frames(3);
 
         assert_eq!(active_sheet(&h.app), first);
+        // The menu opens at the pointer, not in the middle of the drawing (#28755).
+        let item = h.widget("Delete Sheet").expect("the sheet's menu is open");
+        assert!((item[0] - at[0]).abs() < 200.0 && (item[1] - at[1]).abs() < 300.0, "menu item at {item:?}, right-click at {at:?}");
         h.step(&serde_json::json!({"widget":"Delete Sheet"})).unwrap();
         h.frames(3);
         h.step(&serde_json::json!({"click":{"handle":"dialog:ok"}})).unwrap();

@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 from typing import Any, Sequence
 
@@ -27,26 +28,50 @@ def _version_tuple(text: str) -> tuple[int, int] | None:
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 
-def path_cli_ok(path: str, version: str) -> tuple[bool, str]:
-    """Whether a ``solidcraft-cli`` found on PATH may stand in for this package's own version:
-    it must start and be the same minor version or newer. Returns (usable, why not)."""
+def path_cli_ok(path: str, version: str, where: str = "found on PATH") -> tuple[bool, str]:
+    """Whether a ``solidcraft-cli`` found on PATH (or ``where``) may stand in for this package's own
+    version: it must start and be the same minor version or newer. Returns (usable, why not)."""
     try:
         r = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=30, check=False)
     except (OSError, subprocess.SubprocessError) as e:
-        return False, f"{path} (found on PATH) cannot start: {e}"
+        return False, f"{path} ({where}) cannot start: {e}"
     if r.returncode != 0:
         why = (r.stderr.strip().splitlines() or [f"exit status {r.returncode}"])[-1]
-        return False, f"{path} (found on PATH) failed to start: {why}"
+        return False, f"{path} ({where}) failed to start: {why}"
     want, got = _version_tuple(version), _version_tuple(r.stdout)
     if want and got and got < want:
-        return False, f"{path} (found on PATH) is {r.stdout.strip()}, older than this package's {version}"
+        return False, f"{path} ({where}) is {r.stdout.strip()}, older than this package's {version}"
     return True, ""
+
+
+def installed_app_clis() -> list[str]:
+    """Where an installed SolidCraft app keeps its ``solidcraft-cli``, best first. That file is a
+    small launcher beside the app that runs the app itself as the CLI (``SolidCraft --cli``), so an
+    installed app needs no second copy.
+    Places a package puts on ``PATH`` anyway (``/usr/bin``) are listed too, for a ``PATH`` that
+    lacks them (a launcher started from a desktop menu)."""
+    home = os.path.expanduser("~")
+    if os.name == "nt":
+        roots = [os.environ.get("ProgramFiles"), os.environ.get("LOCALAPPDATA") and os.path.join(os.environ["LOCALAPPDATA"], "Programs")]
+        return [os.path.join(r, "SolidCraft", _download.EXE) for r in roots if r]
+    if sys.platform == "darwin":
+        bundle = os.path.join("SolidCraft.app", "Contents", "MacOS", "solidcraft-cli")
+        return [os.path.join("/Applications", bundle), os.path.join(home, "Applications", bundle)]
+    # The deb, rpm and Arch packages; the Snap's command; the AppImage's wrapper; Nix; FreeBSD.
+    return [
+        "/usr/bin/solidcraft-cli",
+        "/usr/local/bin/solidcraft-cli",
+        "/snap/bin/solidcraft.cli",
+        os.path.join(os.environ.get("XDG_BIN_HOME") or os.path.join(home, ".local", "bin"), "solidcraft-cli"),
+        os.path.join(home, ".nix-profile", "bin", "solidcraft-cli"),
+    ]
 
 
 def locate_cli() -> tuple[str, str]:
     """``(path, where it came from)`` of the ``solidcraft-cli`` to run: ``$SOLIDCRAFT_CLI``, one
     bundled in the package, the one downloaded earlier for this version, one on ``PATH`` of the same
-    minor version or newer, then a download of this version's own (``_download``)."""
+    minor version or newer, then the installed SolidCraft app's of the same minor version or newer
+    (``installed_app_clis``), then a download of this version's own (``_download``)."""
     env = os.environ.get("SOLIDCRAFT_CLI")
     if env:
         return env, "SOLIDCRAFT_CLI"
@@ -63,6 +88,12 @@ def locate_cli() -> tuple[str, str]:
         ok, skipped = path_cli_ok(found, version)
         if ok:
             return found, "found on PATH"
+    for app in installed_app_clis():
+        if os.path.isfile(app) and os.access(app, os.X_OK) and app != found:
+            ok, why = path_cli_ok(app, version, "the installed SolidCraft app")
+            if ok:
+                return app, "the installed SolidCraft app"
+            skipped = f"{skipped}; {why}" if skipped else why
     if not version:
         raise SolidCraftError(f"solidcraft-cli not found; {skipped + '; ' if skipped else ''}{_download.HINT}")
     if _download.disabled():

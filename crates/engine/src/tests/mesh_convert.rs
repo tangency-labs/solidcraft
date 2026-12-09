@@ -3,64 +3,8 @@ use cad_values::Vec3;
 use solidcraft_derive::json;
 use solidcraft_doc::{Document, FeatureKind, MeshData};
 
-/// A design whose only feature imports a 10 x 20 x 30 mm box as the mesh body `Mesh`. The
-/// schema tests (`schema/mesh_tests.rs`) convert it too.
-pub(crate) fn imported_box() -> Session {
-    let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
-    let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
-    let mut doc = Document::default();
-    doc.add_feature(
-        FeatureKind::MeshImport {
-            file: "public-safe-box.stl".into(),
-            meshes: vec![MeshData {
-                name: "Mesh".into(),
-                positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
-                triangles: mesh.triangles.iter().flatten().copied().collect(),
-                color: Some([0.2, 0.5, 0.8]),
-                corner_normals: Default::default(),
-                fan_diagonals: Default::default(),
-            }],
-        },
-        Some("Imported mesh"),
-    )
-    .unwrap();
-    Session::new(doc)
-}
-
-/// A closed box with planar grids dense enough to have interior collapsible edges.
-pub(crate) fn subdivided_box() -> Session {
-    let mut s = imported_box();
-    let FeatureKind::MeshImport { meshes, .. } = &mut s.doc_mut().features[0].kind else { panic!("mesh") };
-    let mesh = &mut meshes[0];
-    let mut positions = Vec::new();
-    let mut triangles = Vec::new();
-    let faces = [
-        ([0., 0., 0.], [0., 3., 0.], [3., 0., 0.]),
-        ([0., 0., 12.], [3., 0., 0.], [0., 3., 0.]),
-        ([0., 0., 0.], [3., 0., 0.], [0., 0., 3.]),
-        ([0., 12., 0.], [0., 0., 3.], [3., 0., 0.]),
-        ([0., 0., 0.], [0., 0., 3.], [0., 3., 0.]),
-        ([12., 0., 0.], [0., 3., 0.], [0., 0., 3.]),
-    ];
-    for (origin, u, v) in faces {
-        let base = (positions.len() / 3) as u32;
-        for y in 0..=4 {
-            for x in 0..=4 {
-                positions.extend((0..3).map(|i| origin[i] + u[i] * f64::from(x) + v[i] * f64::from(y)));
-            }
-        }
-        for y in 0..4 {
-            for x in 0..4 {
-                let a = base + y * 5 + x;
-                triangles.extend([a, a + 1, a + 6, a, a + 6, a + 5]);
-            }
-        }
-    }
-    mesh.positions = positions.into();
-    mesh.triangles = triangles.into();
-    s.refresh();
-    s
-}
+// In src/test_helpers.rs, shared with tests/unit/; other modules' tests name them here.
+pub(crate) use super::{imported_box, subdivided_box};
 
 #[test]
 fn reduction_persists_a_separate_mesh_for_conversion_and_undo() {
@@ -1577,6 +1521,10 @@ fn open_names_an_unsupported_file_instead_of_the_design_readers_complaint() {
     }
     let broken = s.execute("doc.open", &json!({"path": write("broken.sc", b"PK\x03\x04not a design")})).unwrap_err().to_string();
     assert!(!broken.contains("can't open"), "{broken}");
+    for missing_native in ["missing.scprt", "missing.scasm", "missing.scdwg"] {
+        let err = s.execute("doc.open", &json!({"path": dir.join(missing_native).to_string_lossy()})).unwrap_err().to_string();
+        assert!(!err.contains("can't open") && !err.contains("Preferences › Plugins"), "{missing_native}: {err}");
+    }
     // A design that was copied under another name opens as it did.
     let mut saved = Session::default();
     let design = dir.join("design.sc");

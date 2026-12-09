@@ -200,7 +200,7 @@ fn solve_pair<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     if let Some(relative) = met(&vals) {
         return locked(&vals).then_some(Pair { relative, moved: Values::new() });
     }
-    let (moved, stuck) = close_loops(&tree, &closing, &asm, &Held::new(), &mut vals);
+    let (moved, stuck, _) = close_loops(&tree, &closing, &asm, &Held::new(), &mut vals);
     if !stuck.is_empty() {
         return None;
     }
