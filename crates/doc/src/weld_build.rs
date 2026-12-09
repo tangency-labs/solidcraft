@@ -284,7 +284,7 @@ fn size(s: &WeldSettings, key: &'static str) -> Result<f64> {
 }
 
 /// The weld's quality level (`ISO 5817-B`), C when it names none.
-fn level(s: &WeldSettings) -> Level {
+pub fn level(s: &WeldSettings) -> Level {
     match s.quality.as_deref().and_then(|q| q.rsplit_once('-')).map(|(_, l)| l) {
         Some("B") => Level::B,
         Some("D") => Level::D,

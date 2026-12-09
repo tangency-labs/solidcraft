@@ -207,7 +207,8 @@ mod weld_tests {
         // two T joints 500 mm apart, a fillet in each
         let tees = [(0.0, "Plate A", "Stem A"), (500.0, "Plate B", "Stem B")];
         for (x, plate, stem) in tees {
-            s.execute("solid.box", &json!({"length":100,"width":60,"height":8,"corner":[x - 50.0,-30,-8],"operation":"new","body_name":plate})).unwrap();
+            s.execute("solid.box", &json!({"length":100,"width":60,"height":8,"corner":[x - 50.0,-30,-8],"operation":"new","body_name":plate}))
+                .unwrap();
             s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[x - 50.0,-4,0],"operation":"new","body_name":stem})).unwrap();
         }
         let state = s.world_state().unwrap();
@@ -234,6 +235,43 @@ mod weld_tests {
         assert_eq!(after.len(), 2);
         assert!(!after[0].body.same_shape(&before[0].body), "the weld on the moved stem is built again");
         assert!(after[1].body.same_shape(&before[1].body), "the weld 500 mm from it is kept as it was");
+    }
+    #[test]
+    fn a_moved_parts_welds_are_carried_and_stop_fitting_past_the_gap_tolerance() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":200,"width":60,"height":8,"corner":[-100,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem"})).unwrap();
+        let state = s.world_state().unwrap();
+        let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+            let body = &state.body(name).unwrap().body;
+            let index = (0..body.face_count())
+                .find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+                .unwrap();
+            json!({"face":p,"body":name,"index":index})
+        };
+        let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
+        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":line}})).unwrap();
+        let world = s.world_state().unwrap();
+        let _ = s.with_weld_beads(world.clone());
+        let shift = |x: f64, y: f64, z: f64| {
+            let mut m = solidcraft_doc::IDENTITY;
+            m[3] = [x, y, z, 1.0];
+            m
+        };
+        let carried = s.welds_carried_by(&world, &["Stem".to_string()]);
+        assert_eq!(carried.len(), 1, "the stem's fillet goes with it");
+        let weld = &carried[0];
+        assert!(!weld.beads.is_empty());
+        assert!(weld.fits(&solidcraft_doc::IDENTITY), "where it was built");
+        assert!(weld.fits(&shift(10.0, 0.0, 0.0)), "slid along the joint, on the longer plate still");
+        assert!(weld.fits(&shift(0.0, 0.0, 0.2)), "a gap within ISO 5817 level C");
+        assert!(!weld.fits(&shift(0.0, 0.0, 5.0)), "lifted 5 mm off the plate");
+        assert!(weld.fits(&shift(0.0, 10.0, 0.0)), "pushed across the plate, on it still");
+        assert!(!weld.fits(&shift(0.0, 0.0, -3.0)), "pushed 3 mm into the plate");
+        let both = s.welds_carried_by(&world, &["Plate".to_string(), "Stem".to_string()]);
+        assert!(both.len() == 1 && both[0].fits(&shift(0.0, 0.0, 50.0)), "both parts moved: the weld moves whole");
+        s.set_weld_hidden(s.doc.welds[0].id, true);
+        assert!(s.welds_carried_by(&world, &["Stem".to_string()]).is_empty(), "a hidden weld is not drawn");
     }
     #[test]
     fn weld_edit_replaces_the_weld_keeping_its_identity_and_number() {

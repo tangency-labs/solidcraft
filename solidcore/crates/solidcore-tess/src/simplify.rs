@@ -24,6 +24,8 @@ use solidcore_record::Vec3;
 
 mod nearest;
 
+pub use nearest::MeshDistance;
+
 /// Most triangles [`levels`] simplifies (more: no levels).
 pub const MAX_TRIANGLES: usize = 50_000_000;
 
@@ -156,17 +158,8 @@ impl<'a> Surface<'a> {
     /// original triangle `p` is likely near (where it came from), so the search starts close.
     fn distance_beyond(&self, p: Vec3, beyond: f64, near: u32) -> f64 {
         let best = std::cell::Cell::new(self.to_triangle(p, near));
-        let gap = |b: &Aabb3| {
-            let d = |v: f64, lo: f64, hi: f64| (lo - v).max(v - hi).max(0.0);
-            Vec3::new(
-                d(p.x, b.min.x, b.max.x),
-                d(p.y, b.min.y, b.max.y),
-                d(p.z, b.min.z, b.max.z),
-            )
-            .len()
-        };
         self.bvh.visit(
-            |b| best.get() > beyond && gap(b) < best.get(),
+            |b| best.get() > beyond && b.gap(p) < best.get(),
             |t| best.set(best.get().min(self.to_triangle(p, t))),
         );
         best.get()
