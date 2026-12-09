@@ -6338,10 +6338,27 @@ impl SolveApp {
         self.apply_off_thread.is_some() && !control::agent_background_checks() && self.session.model.checking_features()
     }
 
-    /// Whether `req`, chosen to run next from the held requests, waits for the checks
-    /// ([`SolveApp::control_checks_wait`]): one for a background tab is answered from its tab.
-    fn held_waits_for_checks(&self, req: &ControlRequest) -> bool {
-        self.control_checks_wait() && matches!(documents::resolve_request_tab(self, req), Ok(documents::RequestTab::Active))
+    /// Whether a request on the active design that would run now waits held for the checks
+    /// ([`SolveApp::control_checks_wait`]). Checks that end within [`dialogs::APPLY_AT_ONCE`] (the
+    /// time OK gives a feature before computing it off the window thread) are waited for here and
+    /// settled as a frame settles them, so the request runs in the frame it came, as before; the
+    /// window waits for them once, not again while requests are held for them.
+    fn control_checks_hold(&mut self) -> bool {
+        if !self.control_checks_wait() {
+            return false;
+        }
+        if self.control_checks_waiting || cfg!(target_arch = "wasm32") {
+            return true;
+        }
+        let deadline = std::time::Instant::now() + dialogs::APPLY_AT_ONCE;
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            self.session.settle_feature_checks(false);
+            if !self.control_checks_wait() {
+                return false;
+            }
+        }
+        true
     }
 
     fn control_shot_waits(&self) -> bool {
@@ -6564,9 +6581,9 @@ impl SolveApp {
                 }
                 continue;
             }
-            // It would wait for the checks on this thread (`control::handle`): it waits held,
-            // first in line, and runs on the frame that settles them (#29136).
-            if self.control_checks_wait() && self.control_held.len() < MAX_HELD {
+            // It would wait for the checks on this thread (`control::handle`): unless they end
+            // at once, it waits held, first in line, and runs on the frame that settles them (#29136).
+            if self.control_held.len() < MAX_HELD && self.control_checks_hold() {
                 self.control_held.push_front(req);
                 self.control_checks_waiting = true;
                 break;
@@ -6612,12 +6629,13 @@ impl SolveApp {
             };
             // The next in line would wait for the checks on this thread: it and the rest wait,
             // held, for the frame that settles them (#29136).
-            let next_waits_for_checks = match next {
-                Some(control_job::JobTarget::App) => self.control_held.front().is_some_and(|req| self.held_waits_for_checks(req)),
-                Some(control_job::JobTarget::Chat) => self.chat_jobs.held.front().is_some_and(|req| self.held_waits_for_checks(req)),
-                None => false,
-            };
-            if next_waits_for_checks {
+            let next_on_the_active_design = match next {
+                Some(control_job::JobTarget::App) => self.control_held.front(),
+                Some(control_job::JobTarget::Chat) => self.chat_jobs.held.front(),
+                None => None,
+            }
+            .is_some_and(|req| matches!(documents::resolve_request_tab(self, req), Ok(documents::RequestTab::Active)));
+            if next_on_the_active_design && self.control_checks_hold() {
                 self.control_checks_waiting = true;
                 break;
             }
