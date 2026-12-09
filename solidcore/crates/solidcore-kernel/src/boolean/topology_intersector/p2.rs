@@ -1051,12 +1051,15 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // in place to one half; for a B-spline that drops the other half's knots, so
         // `merge_point_class` and `merge_edge_interval` (and the target-side imprint) would
         // clamp evaluations on the discarded half to the split vertex.
-        let curve_copy = curve_of(&*brep, Some(curve))?.clone();
-        let snapshot = brep
-            .insert_curve(curve_copy)
-            .ok_or(invalid(OP_IIR_EDGE, "curve store is full"))?;
-        crv_class1.set_curve(Some(snapshot), false);
-        crv_class2.set_curve(Some(snapshot), false);
+        let curve_ref_live = curve_of(&*brep, Some(curve))?;
+        if matches!(curve_ref_live.kind(), CurveKind::BSpline(_)) {
+            let curve_copy = curve_ref_live.clone();
+            let snapshot = brep
+                .insert_curve(curve_copy)
+                .ok_or(invalid(OP_IIR_EDGE, "curve store is full"))?;
+            crv_class1.set_curve(Some(snapshot), false);
+            crv_class2.set_curve(Some(snapshot), false);
+        }
 
         // merge curveClassifications into Breps
         let (merge, status) = if swap_order {
