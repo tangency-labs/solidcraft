@@ -671,6 +671,19 @@ Each occurrence of a linked subassembly is a *rigid occurrence* or a *flexible o
 - **Elsewhere:** sub-assembly, nested assembly.
 - **For translators:** see *subassembly*; this entry is the linked kind.
 
+### Make symmetric
+
+A Form edit that pairs the control points through the cage layout and mirrors one side onto the
+other about a plane, then keeps the Form symmetric about that plane.
+
+- **In SolidCraft:** `form.prototype.make_symmetric` with `axis` or `plane`, `keep` and
+  `tolerance`; `form.prototype.inspect` reports the plane as `symmetry_plane`; a Form's saved
+  `symmetry` carries `normal` for a tilted plane.
+- **Don't use:** mirror (Mirror copies bodies or features), symmetrize.
+- **Elsewhere:** symmetrize, make symmetric.
+- **For translators:** not Mirror, which makes a mirrored copy; this changes one Form so that its
+  two halves match.
+
 ### master spline
 
 One tooth left out, or one space filled, in a shaft spline, so that the hub goes on in one position only.

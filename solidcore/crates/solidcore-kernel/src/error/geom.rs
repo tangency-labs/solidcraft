@@ -687,6 +687,7 @@ mod tests {
             "form_match",
             "form_pipe",
             "form_subdivision",
+            "form_symmetry",
         ] {
             assert_eq!(
                 super::super::query::tests::bare_statuses_in(area, 1),

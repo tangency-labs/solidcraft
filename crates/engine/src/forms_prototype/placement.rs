@@ -2,6 +2,7 @@
 use super::*;
 use crate::doc::{Mat, forms::Placement};
 use crate::kernel::form_maths::{self as affine, Fit};
+use solidcraft_feature_forms::symmetry::Symmetry;
 use std::collections::BTreeSet;
 
 pub(super) fn placed_surface(mut surface: SurfacePreview, placement: &Placement) -> SurfacePreview {
@@ -138,11 +139,18 @@ impl Form {
             }
         }
         if let Some(symmetry) = &mut definition.symmetry {
-            let axis = [Vec3::X, Vec3::Y, Vec3::Z].get(symmetry.axis).copied().ok_or_else(|| error("invalid symmetry axis"))?;
-            symmetry.origin *= solidcraft_kernel::form_maths::component_along(local(axis), axis);
+            let skewed = "this scale would skew the mirror plane; disable symmetry before applying it";
+            if symmetry.normal.is_some() {
+                let plane = symmetry.plane().map_err(error)?.mapped(local).ok_or_else(|| error(skewed))?;
+                *symmetry = Symmetry::of(plane, std::mem::take(&mut symmetry.partners));
+            } else {
+                let axis = [Vec3::X, Vec3::Y, Vec3::Z].get(symmetry.axis).copied().ok_or_else(|| error("invalid symmetry axis"))?;
+                symmetry.origin *= solidcraft_kernel::form_maths::component_along(local(axis), axis);
+            }
+            let plane = symmetry.plane().map_err(error)?;
             for (i, &j) in symmetry.partners.iter().enumerate() {
-                if symmetry.reflect(definition.cage.point(i).map_err(error)?).dist(definition.cage.point(j).map_err(error)?) > 2e-6 {
-                    return Err(error("this scale would skew the mirror plane; disable symmetry before applying it"));
+                if plane.reflect(definition.cage.point(i).map_err(error)?).dist(definition.cage.point(j).map_err(error)?) > 2e-6 {
+                    return Err(error(skewed));
                 }
             }
         }

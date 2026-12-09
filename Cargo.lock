@@ -6187,6 +6187,7 @@ name = "solidcore-forms"
 version = "1.0.1"
 dependencies = [
  "cad-geom",
+ "cad-values",
  "solidcore-kernel",
 ]
 
@@ -6661,6 +6662,7 @@ dependencies = [
 name = "solidcraft-feature-forms"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "serde",
  "serde_json",

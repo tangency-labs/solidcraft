@@ -8,6 +8,7 @@ use solidcraft_geom::Mesh;
 pub mod edit;
 pub mod fitting;
 pub mod hierarchy;
+pub mod make_symmetric;
 pub mod matching;
 pub mod pipe_network;
 pub mod primitives;

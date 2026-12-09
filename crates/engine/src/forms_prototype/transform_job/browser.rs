@@ -177,6 +177,10 @@ fn structure(definition: &doc::forms::Definition) -> Result<Value> {
     }
     if let Some(symmetry) = object.get_mut("symmetry").and_then(Value::as_object_mut) {
         symmetry.remove("origin");
+        // A scale also turns a plane that stands on no coordinate axis.
+        if symmetry.remove("normal").is_some() {
+            symmetry.remove("axis");
+        }
     }
     if let Some(pipe) = object.get_mut("pipe").and_then(Value::as_object_mut) {
         pipe.remove("follow_path");
