@@ -1,0 +1,1 @@
+offset: allow snapping closed offset B-spline seams onto adjacent non-planar faces and tighten far-from-origin point-face gap bounds (#29626)

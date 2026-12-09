@@ -4866,11 +4866,11 @@ fn closed_rims_on_seam(
 }
 
 /// Whether vertex `v`, one end of seam `seam` on `seam_face`, may move to `point` (on the net's
-/// seam) within the tolerances it already has. Its other edges are the rim on the planar cap:
-/// one closed edge, or the rim split into several edges at `v` (a cap circle made of two arcs,
-/// T-202's group). Each of their ends at `v` and each of their faces other than `seam_face`
-/// must stay within the tolerance pass's gaps of `point`; their curves and other vertices do
-/// not move.
+/// seam) within the tolerances it already has. Its other edges are the rim on the adjacent face
+/// (a planar cap, cylinder/cone wall, or other certified surface): one closed edge, or the rim
+/// split into several edges at `v` (a cap circle made of two arcs, T-202's group). Each of their
+/// ends at `v` and each of their faces other than `seam_face` must stay within the tolerance
+/// pass's gaps of `point`; their curves and other vertices do not move.
 fn rim_vertex_move_fits(
     k: &Kernel,
     brep: &Brep,
@@ -4925,12 +4925,35 @@ fn rim_vertex_move_fits(
             if f == seam_face {
                 continue;
             }
-            // Shrinking can discard the cap's UV trim before this step. Its plane
-            // already determines the UV witness without the lost trim.
-            let Some(SurfaceKind::Plane(plane)) = face::surface(brep, f)?.map(Surface::kind) else {
+            // Shrinking can discard the adjacent face's UV trim before this step. A plane
+            // projects directly and any other surface drops onto its UV domain, then
+            // `point_face_gap_bound` certifies the gap within `tolerance`.
+            let Some(other_surface) = face::surface(brep, f)? else {
                 return Ok(false);
             };
-            let uv = plane.project_point_to_uv_domain(point);
+            let uv = if let SurfaceKind::Plane(plane) = other_surface.kind() {
+                plane.project_point_to_uv_domain(point)
+            } else {
+                let uv_domain = brep.face(f)?.uv_domain;
+                let solutions = match other_surface.drop_point_fast::<NoObject>(
+                    k,
+                    &uv_domain,
+                    SolverOperation::Minimize,
+                    point,
+                    None,
+                    tolerance,
+                    None,
+                    SolutionRequested::Single,
+                ) {
+                    Ok(s) => s,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => return Ok(false),
+                };
+                let Some(sol) = solutions.get(0) else {
+                    return Ok(false);
+                };
+                Point2::new(sol.start.param(0)?, sol.start.param(1)?)
+            };
             if !point_face_gap_bound(k, brep, f, point, uv)?.is_some_and(|gap| gap <= tolerance) {
                 return Ok(false);
             }
