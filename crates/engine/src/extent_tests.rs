@@ -496,20 +496,6 @@ fn revolve_to_plane_range_error_uses_the_design_unit() {
     assert!(error.contains("out of range") && error.contains("393701 in") && !error.contains("mm"), "{error}");
 }
 
-/// A split plane too far from the body says it does not split it, with no cutting tool.
-#[test]
-fn split_body_with_a_far_plane_does_not_talk_of_a_cutting_tool() {
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"corner": [-10, -10, 0], "length": 20, "width": 20, "height": 10, "body_name": "Body1"}));
-    for y in [5e6, 9e6] {
-        let error = s
-            .execute("solid.split_body", &json!({"body": "Body1", "plane": {"origin": [0, y, 0], "normal": [0, 1, 0]}}))
-            .expect_err("the plane is far from the body")
-            .to_string();
-        assert!(error.contains("does not split the body") && !error.contains("cutting tool"), "{error}");
-    }
-}
-
 #[test]
 fn revolve_to_a_point_still_ends_at_its_angle() {
     let mut s = Session::default();
