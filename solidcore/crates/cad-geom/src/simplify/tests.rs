@@ -276,7 +276,7 @@ fn indexed_facets_weld_in_corner_order() {
 }
 
 /// Timing, not a check (`SOLIDCORE_TESS_BENCH_STL=part.stl cargo test --release -p
-/// solidcore-tess --lib simplify_timing -- --ignored --nocapture`): the levels of a binary STL.
+/// cad-geom --lib simplify_timing -- --ignored --nocapture`): the levels of a binary STL.
 #[test]
 #[ignore = "timing, not a check"]
 fn simplify_timing() {
@@ -319,7 +319,7 @@ fn level(positions: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> Level {
 }
 
 /// The normal of the corner of triangle `t` of `mesh` that stands at `at`.
-fn normal_at(mesh: &crate::Mesh, t: usize, at: Vec3) -> Vec3 {
+fn normal_at(mesh: &cad_mesh::Mesh, t: usize, at: Vec3) -> Vec3 {
     let tri = mesh.triangles[t];
     let k = tri
         .iter()
@@ -404,7 +404,7 @@ fn a_crease_stays_sharp_when_smoothed() {
 /// Corner normals `(0, 0, 1)` and `(-0, 0, 1)` light the same: a mesh of such facets is flat.
 #[test]
 fn flat_facets_are_flat_whatever_the_sign_of_a_zero_normal() {
-    let mut mesh = crate::Mesh {
+    let mut mesh = cad_mesh::Mesh {
         positions: vec![
             Vec3::new(0.0, 0.0, 0.0),
             Vec3::new(1.0, 0.0, 0.0),

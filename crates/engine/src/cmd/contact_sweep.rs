@@ -39,6 +39,9 @@ const OUT_OF_TRANSFORMS: &str = "motion exceeds contact sweep transform budget; 
 const OUT_OF_INTERSECTIONS: &str = "motion exceeds contact sweep intersection budget; simplify the contact set or use smaller increments";
 const OUT_OF_COLLISION_WORK: &str = "motion exceeds contact sweep collision budget; simplify the contact set or use smaller increments";
 const OUT_OF_GAP_WORK: &str = "gaps exceed the work budget; check fewer parts or leave out report_gaps";
+/// A drive whose closed loops took more work to follow than one solve may spend (the budget grows
+/// with how far the driven values travel, up to a cap): the loops were not followed to the end.
+pub(super) const OUT_OF_LOOP_WORK: &str = "motion exceeds the loop solver's work budget; drive the joint in smaller increments";
 
 /// Which work cap an error is, for the checks that stop there with what they found instead of
 /// failing (#5963): `samples`, `intersections` or `work`; `None`: another error.
@@ -51,6 +54,7 @@ pub(super) fn ran_out(e: &crate::EngineError) -> Option<&'static str> {
         (OUT_OF_INTERSECTIONS, "intersections"),
         (OUT_OF_COLLISION_WORK, "work"),
         (OUT_OF_GAP_WORK, "work"),
+        (OUT_OF_LOOP_WORK, "work"),
     ]
     .into_iter()
     .find(|(m, _)| msg.starts_with(m))
