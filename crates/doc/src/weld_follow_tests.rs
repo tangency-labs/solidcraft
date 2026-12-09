@@ -722,7 +722,8 @@ fn a_butt_weld_round_two_tubes_whose_face_is_too_high_names_the_height_that_fits
 fn a_built_weld_s_beads_are_shown_apart_from_the_bodies() {
     // #15131: the tee's fillet weld builds its bead after every feature, in the bead colour, named
     // after the weld, for the Welds folder only: the model's state keeps the two parts. A weld
-    // that does not build has no bead, and an unchanged weld is not built again
+    // that no longer builds keeps its last good shape, one that never built has no bead, and
+    // an unchanged weld is not built again
     let features = tee(0.0, 60.0);
     let mut doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), ..crate::Document::default() };
     doc = crate::format::read(&doc.to_json()).unwrap();
@@ -756,10 +757,30 @@ fn a_built_weld_s_beads_are_shown_apart_from_the_bodies() {
     doc.welds[0].label = Some("Rail".into());
     model.lay_weld_beads(&doc);
     assert_eq!(model.weld_beads()[0].name, "Rail bead");
-    // a weld too large for its joint builds nothing: no bead
+    // a weld made too large for its joint builds nothing: it keeps its last good shape (#24180
+    // W67), marked as such for the view to draw in the error colour; laid again, the same
+    let good = model.weld_beads()[0].body.clone();
     doc.welds[0].settings.size.insert("z".into(), 500.0);
+    for _ in 0..2 {
+        model.lay_weld_beads(&doc);
+        let kept = model.weld_beads();
+        assert_eq!((kept.len(), kept[0].name.as_str(), kept[0].feature), (1, "Rail bead", 3));
+        assert_eq!(kept[0].body.solid_id(), good.solid_id(), "the last good shape");
+        assert!(model.weld_shows_last_good(kept[0].feature));
+    }
+    // made to fit again: built again, in the bead colour
+    doc.welds[0].settings = weld.clone();
+    model.lay_weld_beads(&doc);
+    assert_eq!(model.weld_beads()[0].body.color(), Some(crate::weld_beads::BEAD_COLOR));
+    assert!(!model.weld_shows_last_good(3));
+    // a weld that never built in this session has no last good shape: no bead
+    let mut too_large = doc.welds[0].clone();
+    (too_large.id, too_large.number) = (4, 2);
+    too_large.settings.size.insert("z".into(), 500.0);
+    doc.welds = vec![too_large];
     model.lay_weld_beads(&doc);
     assert!(model.weld_beads().is_empty());
+    assert!(!model.weld_shows_last_good(4));
     // no welds: no beads
     doc.welds.clear();
     model.lay_weld_beads(&doc);

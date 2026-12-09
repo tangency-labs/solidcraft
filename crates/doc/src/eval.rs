@@ -8646,6 +8646,12 @@ impl Model {
         self.beads.on(&self.state()).unwrap_or_else(|| Arc::from([]))
     }
 
+    /// Whether the weld `id` does not build now and its beads are its last good shape (#24180 W67),
+    /// to be drawn in the theme's error colour rather than as a built bead.
+    pub fn weld_shows_last_good(&self, id: u64) -> bool {
+        self.beads.shows_last_good(id)
+    }
+
     /// The state after the last feature evaluated, without a failed sketch held for its editor.
     fn evaluated_state(&self) -> Arc<ModelState> {
         self.results.iter().rev().find(|r| !r.skipped).map(|r| r.state.clone()).unwrap_or_else(|| self.empty.clone())

@@ -631,6 +631,10 @@ pub struct WeldStatusEntry {
     /// ambiguous: the pieces it was split into (that part's face indices), offered to pick from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub faces: Vec<usize>,
+    /// For every status but built: true when its bead on show is its last good shape (drawn in the theme's error colour),
+    /// kept from when it last built in this session; left out when it shows none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub last_good_shape: bool,
 }
 /// Built: where its picks' names are now. no_longer_fits: its picks are found but a size no longer
 /// fits. lost: a part, face or edge it was picked on is gone. ambiguous: a face it was picked on is
