@@ -1495,6 +1495,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         .filter_map(|b| b.split_from.clone().map(|from| (b.name.clone(), from)))
         .collect();
     carry_looks(s, &pieces);
+    let split = split_note(&s.model.state(), &pieces);
     let fname = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     // A warning (a reference found again elsewhere, a reduced radius) is part of
     // the reply: a script or an agent sees it without asking the timeline (#616).
@@ -1521,11 +1522,68 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         warning,
         component: None,
         notice,
-        note: r.as_ref().and_then(solidcraft_doc::FeatureResult::hole_start_note),
+        note: [r.as_ref().and_then(solidcraft_doc::FeatureResult::hole_start_note), split].into_iter().flatten().reduce(|a, b| format!("{a} {b}")),
         ms: r.map(|r| r.ms),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// What a cut or intersect that split bodies into pieces (`(piece, body)`, the pieces new to this
+/// feature) tells the user (#29302): each body's pieces with their volumes, the one that keeps the
+/// body's name first, so a person or a script notices that later features naming the body reach
+/// only that piece. None when nothing was split.
+fn split_note(st: &solidcraft_doc::ModelState, pieces: &[(String, String)]) -> Option<String> {
+    let mut split: Vec<&str> = pieces.iter().map(|(_, from)| from.as_str()).collect();
+    split.dedup();
+    split.sort_unstable();
+    split.dedup();
+    let sentences: Vec<String> = split
+        .into_iter()
+        .map(|from| {
+            let names: Vec<&str> = std::iter::once(from)
+                .filter(|from| st.body(from).is_some())
+                .chain(pieces.iter().filter(|(_, f)| f == from).map(|(piece, _)| piece.as_str()))
+                .collect();
+            let shown: Vec<String> = names
+                .iter()
+                .map(|name| {
+                    let volume = st.body(name).filter(|b| b.is_closed()).and_then(|b| b.measure().ok()).map(|m| m.volume);
+                    match volume {
+                        Some(v) => format!("`{name}` ({} mm³)", show_volume(v)),
+                        None => format!("`{name}`"),
+                    }
+                })
+                .collect();
+            let listed = match shown.split_last() {
+                Some((last, [])) => last.clone(),
+                Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+                None => String::new(),
+            };
+            format!("`{from}` was split into {} bodies: {listed}.", names.len())
+        })
+        .collect();
+    (!sentences.is_empty()).then(|| sentences.join(" "))
+}
+
+/// A volume in mm³ for a message: whole cubic millimetres with thousands grouped (19,000), or three
+/// decimals below one.
+fn show_volume(v: f64) -> String {
+    if !v.is_finite() {
+        return "?".into();
+    }
+    if v.abs() < 1.0 {
+        return format!("{v:.3}");
+    }
+    let digits = format!("{:.0}", v.abs());
+    let mut grouped = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(c);
+    }
+    if v < 0.0 { format!("-{grouped}") } else { grouped }
 }
 
 type FaceProfile = (u64, Option<ProfileSel>, Option<String>);

@@ -362,6 +362,10 @@ pub struct Curve {
     /// The control spline owning this polygon side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spline_control_polygon_of: Option<String>,
+    /// The linked curve this sketch-owned piece was cut from (#8979). The piece is tied to it
+    /// by constraints and follows it when the link rebuilds; the source is hidden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_from: Option<String>,
 }
 
 impl Curve {
@@ -1447,6 +1451,7 @@ impl Sketch {
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            cut_from: None,
         });
         Ok(self.curves.len() - 1)
     }
@@ -1487,6 +1492,7 @@ impl Sketch {
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            cut_from: None,
         });
         Ok(self.curves.len() - 1)
     }
@@ -1524,6 +1530,7 @@ impl Sketch {
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            cut_from: None,
         });
         Ok(self.curves.len() - 1)
     }
@@ -2720,6 +2727,7 @@ impl Sketch {
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            cut_from: None,
         });
         Ok(self.curves.len() - 1)
     }
@@ -3085,6 +3093,8 @@ impl Sketch {
         self.keep_ties_through(&orphans);
         self.remove_points(&orphans);
         self.prune_links();
+        // A source deleted by id leaves its pieces plain curves of the sketch (#8979).
+        self.release_cut_pieces();
         self.prune_patterns();
         let axes = self.prune_groups();
         self.remove_group_axes(axes);
