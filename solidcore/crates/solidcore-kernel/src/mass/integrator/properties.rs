@@ -645,7 +645,7 @@ pub fn face_properties(
 ) -> Result<PreciseProperties> {
     face_properties_in(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         f,
         orientation,
         accuracy,
@@ -2070,7 +2070,8 @@ fn gap_closure(
             if eu1::uv_trim_curve(b, eu)?.0.is_none() {
                 match b {
                     QueryTopology::Mutable(b) => {
-                        eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
+                        eu3::get_or_create_uv_trim_curve(k, b.edit()?, eu, false, false, true)?
+                            .status?;
                     }
                     QueryTopology::Prepared(_) | QueryTopology::Requested(..) => {
                         return Err(SolidError::PreparationRequired { operation: OP });
@@ -2426,7 +2427,7 @@ pub fn brep_properties_in_box(
 ) -> Result<PreciseProperties> {
     properties_in_box(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         accuracy,
         origin,
         behavior,
@@ -2457,7 +2458,7 @@ pub fn brep_properties_in_box_terms(
     let mut terms = Vec::new();
     let total = properties_in_box(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         accuracy,
         origin,
         behavior,
@@ -2689,7 +2690,7 @@ fn area_estimate(bbox: &Extent3d) -> f64 {
 }
 /// `SmApiFaceComputeArea`: rejects a non-finite accuracy and integrates only area.
 pub fn face_area(k: &Kernel, b: &mut Brep, f: FaceId, accuracy: f64) -> Result<f64> {
-    face_area_in(k, &mut QueryTopology::Mutable(b), f, accuracy)
+    face_area_in(k, &mut QueryTopology::Mutable(b.into()), f, accuracy)
 }
 
 /// [`face_area`] of a B-rep read only, whose UV trim curves exist: the same area, bit for
@@ -2726,7 +2727,7 @@ fn face_area_in(k: &Kernel, b: &mut QueryTopology<'_>, f: FaceId, accuracy: f64)
 /// `SmApiFaceComputeCentroid`: rejects a non-finite accuracy; one area/first-moment
 /// integration.
 pub fn face_centroid(k: &Kernel, b: &mut Brep, f: FaceId, accuracy: f64) -> Result<(f64, Point3)> {
-    face_centroid_in(k, &mut QueryTopology::Mutable(b), f, accuracy)
+    face_centroid_in(k, &mut QueryTopology::Mutable(b.into()), f, accuracy)
 }
 
 /// [`face_centroid`] of a B-rep read only, whose UV trim curves exist: the same area and
@@ -2778,7 +2779,7 @@ fn face_centroid_in(
 pub fn brep_area(k: &Kernel, b: &mut Brep, accuracy: f64) -> Result<f64> {
     area_about(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         accuracy,
         AreaAbout::FaceMiddle,
     )
@@ -2806,7 +2807,7 @@ pub enum AreaAbout {
 pub fn brep_area_about(k: &Kernel, b: &mut Brep, accuracy: f64, about: AreaAbout) -> Result<f64> {
     area_about(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         estimate_accuracy(accuracy)?,
         about,
     )
@@ -3032,7 +3033,7 @@ pub fn brep_mass_properties(
 ) -> Result<MassProperties> {
     let r = estimate(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         accuracy,
         &MassPropertyRequest::api(density, origin),
         attributes,
@@ -3182,7 +3183,7 @@ pub fn brep_mass_properties_estimated(
     no_unsure_region(b)?;
     estimate(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         accuracy,
         request,
         attributes,
@@ -3284,7 +3285,7 @@ fn estimate(
         return Err(SolidError::invalid_input(OP, "not a manifold solid"));
     }
     let bbox = match b {
-        QueryTopology::Mutable(b) => qbrep::calculate_tight_bounding_box(k, &mut **b)?,
+        QueryTopology::Mutable(b) => qbrep::calculate_tight_bounding_box(k, b.edit()?)?,
         QueryTopology::Prepared(b) | QueryTopology::Requested(b, _) => {
             qbrep::calculate_tight_bounding_box(k, LazyBrep::Prepared(b))?
         }
@@ -3480,7 +3481,7 @@ fn estimate_moved(
     };
     let mut r = estimate(
         &work,
-        &mut QueryTopology::Mutable(&mut copy),
+        &mut QueryTopology::Mutable((&mut copy).into()),
         accuracy,
         &moved,
         &attributes,
@@ -3718,6 +3719,56 @@ mod tests {
             assert_eq!(y[0], (b - a) * c, "{c}");
         }
     }
+    /// The closure polygons' volume group against closed forms. A planar polygon at height
+    /// `h` (normal +z) has `∫ z n_z dA = h A`, `∫ x z n_z dA = h A x̄` and `∫ x² z n_z dA =
+    /// h ∫ x² dA`; the fan of ruled triangles integrates these degree-2 integrands exactly
+    /// (3-point Gauss rules, exact to degree 5), so each agrees to rounding: a few dozen
+    /// operations of relative error `EPSILON` each. A changed rule weight or node moves them
+    /// by its own size.
+    #[test]
+    fn polygon_closure_meets_the_closed_forms() {
+        let tol = 64.0 * f64::EPSILON;
+        // (points, area, x̄, ȳ, ∫x² dA, ∫xy dA)
+        let square = [
+            Vec3::new(0.0, 0.0, 2.0),
+            Vec3::new(1.0, 0.0, 2.0),
+            Vec3::new(1.0, 1.0, 2.0),
+            Vec3::new(0.0, 1.0, 2.0),
+        ];
+        let triangle = [
+            Vec3::new(0.0, 0.0, 2.0),
+            Vec3::new(2.0, 0.0, 2.0),
+            Vec3::new(0.0, 3.0, 2.0),
+        ];
+        // the triangle x/2 + y/3 <= 1: ∫x² dA = ∫0..2 3 x² (1 - x/2) dx = 2 and
+        // ∫xy dA = ∫0..2 x (9/2) (1 - x/2)² dx = 2² 3² / 24 = 1.5
+        for (points, area, cx, cy, xx, xy) in [
+            (&square[..], 1.0, 0.5, 0.5, 1.0 / 3.0, 0.25),
+            (&triangle[..], 3.0, 2.0 / 3.0, 1.0, 2.0, 1.5),
+        ] {
+            let mut out = [0.0; 13];
+            polygon_closure(points, &mut out);
+            let h = 2.0;
+            // the closure's orientation is the caller's; read it from the volume term
+            let sign = out[0].signum();
+            let want = [
+                (0, h * area),
+                (1, h * area * cx),
+                (2, h * area * cy),
+                (3, h * h * area / 2.0),
+                (4, h * xx),
+                (9, h * xy),
+            ];
+            for (i, w) in want {
+                let got = sign * out[i];
+                assert!(
+                    (got - w).abs() <= tol * w.abs(),
+                    "term {i}: {got} against the closed form {w} ({points:?})"
+                );
+            }
+        }
+    }
+
     /// The fixed rule takes only what its degree argument covers
     /// (tangency-labs/solidcore#3325): a plane's trims proved inside its analytic domain
     /// over a base inside it, or any trims with its out-of-bounds evaluation on; not trims
@@ -3784,7 +3835,8 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .clone();
-            let trims = boundary(&k, &mut QueryTopology::Mutable(&mut cylinder), f).unwrap();
+            let trims =
+                boundary(&k, &mut QueryTopology::Mutable((&mut cylinder).into()), f).unwrap();
             if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
                 assert!(!polynomial_iso_lines(&surface, &trims, 0.0, 0.0));
                 continue;

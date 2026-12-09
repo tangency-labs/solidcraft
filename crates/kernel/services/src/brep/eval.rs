@@ -595,3 +595,52 @@ fn solve3(rows: [Vec3; 3], rhs: [f64; 3]) -> Option<Vec3> {
     let x = (bc * rhs[0] + ca * rhs[1] + ab * rhs[2]) * (1.0 / det);
     x.is_finite().then_some(x)
 }
+
+const _: () = assert!(solidcraft_kernel_api::eval::MAX_PARTIAL_ORDER == crate::plan_glue::partials::MAX_PARTIAL_ORDER);
+
+impl solidcraft_kernel_api::eval::CurveEval for CurveEval {
+    fn point(&self, t: f64) -> Option<Vec3> {
+        CurveEval::point(self, t)
+    }
+    fn derivs(&self, t: f64) -> Option<(Vec3, Vec3)> {
+        CurveEval::derivs(self, t)
+    }
+}
+
+impl solidcraft_kernel_api::eval::SurfaceEval for SurfaceEval {
+    fn point(&self, uv: [f64; 2]) -> Option<Vec3> {
+        SurfaceEval::point(self, uv)
+    }
+    fn derivs(&self, u: f64, v: f64) -> Option<(Vec3, Vec3, Vec3)> {
+        SurfaceEval::derivs(self, u, v)
+    }
+    fn partials(&self, u: f64, v: f64) -> Option<solidcraft_kernel_api::eval::Partials> {
+        SurfaceEval::partials(self, u, v)
+    }
+    fn domain(&self) -> solidcraft_kernel_api::eval::ParamDomain {
+        let Domain { range, period } = SurfaceEval::domain(self);
+        solidcraft_kernel_api::eval::ParamDomain { range, period }
+    }
+    fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
+        SurfaceEval::project(self, p, near, accept)
+    }
+    fn form(&self) -> solidcraft_kernel_api::eval::SurfaceForm<'_> {
+        use solidcraft_kernel_api::eval::{FormFrame, SurfaceForm};
+        let frame = |a: &Axes| FormFrame { origin: a.o, x: a.x, y: a.y, z: a.z };
+        match self {
+            SurfaceEval::Eval(EvalSurface::Plane { origin, du, dv }, _) => {
+                SurfaceForm::Plane { origin: from_kernel(*origin), du: from_kernel(*du), dv: from_kernel(*dv) }
+            }
+            SurfaceEval::Eval(EvalSurface::Nurbs { degree, knots, count, ctrl, .. }, _) => {
+                SurfaceForm::Nurbs { degree: *degree, knots: [&knots[0], &knots[1]], count: *count, ctrl }
+            }
+            SurfaceEval::Eval(EvalSurface::Revolved { .. }, _) => SurfaceForm::Other,
+            SurfaceEval::Cylinder { axes, radius } => SurfaceForm::Cylinder { frame: frame(axes), radius: *radius },
+            SurfaceEval::Cone { axes, radius_at_origin, slope } => {
+                SurfaceForm::Cone { frame: frame(axes), radius_at_origin: *radius_at_origin, slope: *slope }
+            }
+            SurfaceEval::Sphere { axes, radius } => SurfaceForm::Sphere { frame: frame(axes), radius: *radius },
+            SurfaceEval::Torus { axes, major, minor, tube } => SurfaceForm::Torus { frame: frame(axes), major: *major, minor: *minor, tube: *tube },
+        }
+    }
+}

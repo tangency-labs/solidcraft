@@ -167,25 +167,16 @@ impl Construction {
     }
 }
 
-/// The shipped kernel's (solidcore's) table: the orders it builds for each construction. It is
-/// only the fallback for when no registered kernel answers, or when the active one does not build
-/// an order. It is here, not in solidcore's adapter, only so `Continuity::built_by` can be
-/// kernel-api's own method. It goes once the router always answers (`docs/design/kernel-layer.md`
-/// §3, step 6): kernel-api should hold no single kernel's data. The adapter answers with it
-/// (`solidcraft_kernel_solidcore::solidcore_levels`).
-///
-/// HAND-OFF POINT: when solidcore learns a higher order for a construction, raise its `highest`
-/// here; every command, dialog and kernel entry point reads it through the kernel query.
-pub fn shipped_levels(by: Construction) -> ContinuityLevels {
-    let (lowest, highest) = match by {
-        Construction::Patch => (Continuity::G0, Continuity::G4),
-        Construction::Bridge | Construction::LoftEnds => (Continuity::G0, Continuity::G3),
-        Construction::Network => (Continuity::G0, Continuity::G2),
-        Construction::Match => (Continuity::G1, Continuity::G3),
-        Construction::BlendCurve => (Continuity::G1, Continuity::G4),
-        Construction::Fillet | Construction::FilletCorner | Construction::Extend => (Continuity::G1, Continuity::G2),
-    };
-    ContinuityLevels::new(lowest, highest)
+/// The kernel an order falls back to when the active kernel does not build it: the kernel we
+/// ship, by name, with the orders it builds for the construction. kernel-api holds no kernel's
+/// table (`docs/design/kernel-layer.md` §3, step 6): the router passes the shipped kernel's, which
+/// its adapter answers, and the adapter passes its own for its own entry checks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Shipped {
+    /// The kernel's name, as a refusal gives it.
+    pub kernel: &'static str,
+    /// The orders it builds.
+    pub levels: ContinuityLevels,
 }
 
 /// An order neither the active kernel nor the kernel we ship builds for a construction: the
@@ -196,20 +187,23 @@ pub struct NotBuilt(pub String);
 
 impl Continuity {
     /// This order if it can be built for `by`: by the active kernel ([`crate::asked::active`]),
-    /// or else by the kernel we ship ([`shipped_levels`]), which then builds it and counts the
-    /// fallback ([`crate::asked::fell_back`]). Otherwise a refusal naming the kernel and the
-    /// order. Never a silent downgrade.
-    pub fn built_by(self, by: Construction) -> Result<Continuity, NotBuilt> {
-        let shipped = shipped_levels(by);
+    /// or else by `shipped`, the kernel we ship, which then builds it and counts the fallback
+    /// ([`crate::asked::fell_back`]). Otherwise a refusal naming the kernel and the order. Never a
+    /// silent downgrade. `shipped` is `None` in a build without the kernel we ship: with no kernel
+    /// active either, every order is refused.
+    pub fn built_by(self, by: Construction, shipped: Option<Shipped>) -> Result<Continuity, NotBuilt> {
         let Some(kernel) = crate::asked::active() else {
-            return shipped.check(self, by, "solidcore").map_err(NotBuilt);
+            return match shipped {
+                Some(shipped) => shipped.levels.check(self, by, shipped.kernel).map_err(NotBuilt),
+                None => Err(NotBuilt(format!("not supported yet: no kernel in this build builds {} at {}", by.what(), self.as_str()))),
+            };
         };
         let levels = kernel.continuity_levels(by);
         if levels.builds(self) {
             return Ok(self);
         }
         let name = kernel.backend().to_string();
-        if shipped.builds(self) {
+        if shipped.is_some_and(|shipped| shipped.levels.builds(self)) {
             crate::asked::fell_back(&format!("{} at {}: {name} does not build it", by.what(), self.as_str()));
             return Ok(self);
         }
@@ -233,6 +227,16 @@ impl ContinuityLevels {
     /// What a kernel that says nothing builds: the construction's lowest order up to tangent (G1).
     pub fn default_for(by: Construction) -> Self {
         Self::new(by.lowest(), Continuity::G1.max(by.lowest()))
+    }
+
+    /// The orders offered for `by`: the active kernel's ([`crate::asked::active`]), else
+    /// `shipped`'s (the kernel we ship, when no other is active), else what a kernel that says
+    /// nothing builds.
+    pub fn asked(by: Construction, shipped: Option<Shipped>) -> Self {
+        match crate::asked::active() {
+            Some(kernel) => kernel.continuity_levels(by),
+            None => shipped.map_or_else(|| Self::default_for(by), |shipped| shipped.levels),
+        }
     }
 
     /// Whether `g` is one of them.
@@ -297,5 +301,19 @@ mod tests {
         let e =
             ContinuityLevels::new(Continuity::G1, Continuity::G3).check(Continuity::G0, Construction::Match, "solidcore").err().unwrap_or_default();
         assert!(e.contains("a match surface takes g1, g2 or g3"), "{e}");
+    }
+
+    /// With no kernel active, an order is checked against the kernel we ship, by its name; a build
+    /// without one refuses every order and offers what a kernel that says nothing builds.
+    #[test]
+    fn with_no_kernel_active_the_shipped_kernel_answers() {
+        let shipped = Some(Shipped { kernel: "shipped", levels: ContinuityLevels::new(Continuity::G0, Continuity::G2) });
+        assert_eq!(Continuity::G2.built_by(Construction::Network, shipped), Ok(Continuity::G2));
+        let e = Continuity::G3.built_by(Construction::Network, shipped).err().map(|e| e.0).unwrap_or_default();
+        assert!(e.contains("not supported yet") && e.contains("by shipped") && e.contains("g3"), "{e}");
+        assert_eq!(ContinuityLevels::asked(Construction::Network, shipped).offered(), [Continuity::G0, Continuity::G1, Continuity::G2]);
+        let e = Continuity::G0.built_by(Construction::Patch, None).err().map(|e| e.0).unwrap_or_default();
+        assert!(e.contains("no kernel in this build builds a patch at g0"), "{e}");
+        assert_eq!(ContinuityLevels::asked(Construction::Patch, None), ContinuityLevels::default_for(Construction::Patch));
     }
 }

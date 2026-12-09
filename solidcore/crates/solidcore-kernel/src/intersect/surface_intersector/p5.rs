@@ -934,9 +934,19 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
 
             // Trace an intersection curve onto m_vCurvePoints.
             let input_trace_direction = self.base.curve_trace_direction;
-            let traced_ok = ignored(self.base.trace_curve(k, start, &out.curves_3d))?;
+            self.base.boundary_start = Some(start);
+            let traced = self.base.trace_curve(k, start, &out.curves_3d);
+            self.base.boundary_start = None;
+            let traced_ok = ignored(traced)?;
             // (the bound is no status upstream ignores)
             self.base.check_trace_budget()?;
+            if traced_ok.is_none() {
+                // Not upstream: a failed trace flushes no curve, so its points are dropped
+                // here. Left in the curve, the next trace went on from its last point, and
+                // the curve it flushed began with all of them.
+                self.base.curve_points.clear();
+                self.base.lone_start_on_found_curve = None;
+            }
             if traced_ok.is_some() {
                 // StartPoint's UVTangent is tangent to the Surface domain boundary:
                 // trace the curve in both directions
@@ -1324,6 +1334,71 @@ mod tests {
 
     fn corner(u: f64, v: f64) -> Extent2d {
         Extent2d::from_bounds(u - 0.1, v - 0.1, u + 0.1, v + 0.1)
+    }
+
+    /// The cut of fuzz seed 141 (SolidCraft's boolean regression): a R10 sphere about
+    /// (22.5, -10, -12.5) against a R22.5 cylinder about z whose seam is at +x. They meet in a
+    /// closed curve that touches the seam at (22.5, 0, -12.5) and stays inside the domain. Its
+    /// trace starts there, at a boundary point, and the step that comes back round lands on it
+    /// exactly. The trace never tested for that and went round until it stopped at 5,000
+    /// points, which then began the curve the interior trace flushed. Now it closes there: one
+    /// curve, once round (about 60.2 long), on a trace of about 150 points.
+    #[test]
+    fn a_closed_curve_touching_the_seam_is_traced_once_round() {
+        let k = &Kernel::default();
+        let mut c = crate::surface::cone::Cone::new_cylinder_bounded(
+            Vec3::new(0.0, 0.0, -27.5),
+            Vec3::X,
+            Vec3::Y,
+            22.5,
+            0.0,
+            360.0,
+            27.5,
+            false,
+            false,
+            false,
+        );
+        c.make_nurb(k).unwrap();
+        let cylinder = Surface::from(c);
+        let sphere = Surface::from(
+            Sphere::new(
+                k,
+                Vec3::new(22.5, -10.0, -12.5),
+                Vec3::X,
+                Vec3::Y,
+                Extent2d::from_bounds(0.0, -90.0, 360.0, 90.0),
+                10.0,
+                crate::surface::sphere::SphereOptions::default(),
+            )
+            .unwrap(),
+        );
+        let d1 = cylinder.natural_uv_domain_with_nurb(k).unwrap();
+        let d2 = sphere.natural_uv_domain_with_nurb(k).unwrap();
+        let out =
+            do_intersection(k, &cylinder, &d1, &sphere, &d2, [true, true], None, None).unwrap();
+        let lengths: Vec<(f64, usize)> = out
+            .curves_3d
+            .iter()
+            .map(|c| {
+                let i = c.natural_interval();
+                let n = 20_000;
+                let at = |j: usize| {
+                    c.evaluate_point(k, i.min() + (i.max() - i.min()) * j as f64 / n as f64)
+                        .unwrap()
+                };
+                ((0..n).map(|j| at(j).distance(at(j + 1))).sum(), n)
+            })
+            .collect();
+        let long: Vec<f64> = lengths
+            .iter()
+            .map(|&(l, _)| l)
+            .filter(|&l| l > 1.0)
+            .collect();
+        assert_eq!(long.len(), 1, "one closed curve: {lengths:?}");
+        assert!(
+            (long[0] - 60.2).abs() < 0.1,
+            "once round, about 60.2 long: {lengths:?}"
+        );
     }
 
     #[test]
@@ -2149,5 +2224,349 @@ mod tests {
             "disjoint"
         );
         assert!(!meets(&copy, &dom, &dom), "two surfaces");
+    }
+
+    /// #27461's case in small: one large curved patch, `z = f(y)` with `f` a parabola
+    /// rising 8 mm over its 100 mm width (degree 1 by 2, one Bezier patch), as a lofted
+    /// side is.
+    fn curved_band() -> Surface {
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let net = [0.0, 100.0]
+            .iter()
+            .map(|&x| {
+                vec![
+                    CPoint::new(x, 0.0, 0.0, 1.0),
+                    CPoint::new(x, 50.0, 16.0, 1.0),
+                    CPoint::new(x, 100.0, 0.0, 1.0),
+                ]
+            })
+            .collect();
+        let nurb = NurbSurface::new(
+            net,
+            1,
+            2,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .expect("net");
+        Surface::from(BSplineSurface::from_nurb(nurb, false))
+    }
+
+    /// The band's height at `y`: `32 t (1 - t)` with `t = y / 100`.
+    fn band_height(y: f64) -> f64 {
+        let t = y / 100.0;
+        32.0 * t * (1.0 - t)
+    }
+
+    /// A 20 by 20 grid of 5 mm bilinear patches over the band's square at the heights
+    /// `height(x, y)`: many small patches, as a shell's dense offset net has.
+    fn grid_of(height: impl Fn(f64, f64) -> f64) -> Surface {
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let at = |i: usize| 5.0 * f64::from(u32::try_from(i).expect("small"));
+        let net = (0..=20)
+            .map(|i| {
+                (0..=20)
+                    .map(|j| CPoint::new(at(i), at(j), height(at(i), at(j)), 1.0))
+                    .collect()
+            })
+            .collect();
+        let knots = || {
+            let mut k = vec![0.0];
+            k.extend((0..=20).map(|i| at(i) / 100.0));
+            k.push(1.0);
+            k
+        };
+        let nurb = NurbSurface::new(net, 1, 1, knots(), knots()).expect("net");
+        Surface::from(BSplineSurface::from_nurb(nurb, false))
+    }
+
+    /// #27461: a large curved patch and a dense grid 2 mm below it, as a lofted face and its
+    /// shell's offset are. The large patch's pseudo box (8 mm thick) meets the boxes of the
+    /// grid's patches across the gap, and before the hull test each such pair started a
+    /// local solve and a tangent search that found nothing. Now every pair is proved apart
+    /// (counted by `ssi_leaf_pairs_apart`; none without the test), so the start points are
+    /// not solved (`ssi_starts_skipped`), and the intersection is still empty. The tolerance
+    /// is 0.01 mm, as a Boolean's is of this size order (the default, a thousandth of the
+    /// surfaces' scale, would be 0.1 mm here): the grid's chords lie below the parabola they sample, so the surfaces are
+    /// at least 2 mm apart everywhere.
+    #[test]
+    fn a_dense_surface_parallel_to_a_large_curved_patch_is_proved_apart_pair_by_pair() {
+        let k = Kernel::default();
+        let band = curved_band();
+        let below = grid_of(|_, y| band_height(y) - 2.0);
+        let d1 = band.natural_uv_domain_with_nurb(&k).unwrap();
+        let d2 = below.natural_uv_domain_with_nurb(&k).unwrap();
+        let r =
+            do_intersection(&k, &band, &d1, &below, &d2, [true, true], Some(0.01), None).unwrap();
+        assert!(r.curves_3d.is_empty(), "{} curves", r.curves_3d.len());
+        let apart = k.work_counters.ssi_leaf_pairs_apart();
+        assert!(apart > 0, "no leaf pair proved apart");
+        // every pair is apart, so no start point is solved
+        let skipped = k.work_counters.ssi_starts_skipped();
+        assert!(skipped > 0, "no start point skipped");
+    }
+
+    /// #27461: the hull test drops no real intersection. The band cut by a dense flat grid at
+    /// height 4 meets it along the two lines where `f(y) = 4`, `y = 50 (1 -+ 1 / sqrt 2)`
+    /// (`32 t (1 - t) = 4`), across the whole width. The surfaces meet, so no start point is
+    /// skipped: each is solved as before the hull test. The bounds are loose on
+    /// purpose: the curves' ends at the band's x = 100 side lie up to 0.04 mm off the grid and
+    /// 0.35 mm off the line, with and without the hull test alike (the same on `main`), so
+    /// the test checks that both crossings are found, not how closely their ends are fitted.
+    #[test]
+    fn the_hull_test_keeps_every_crossing_of_a_large_curved_patch() {
+        let k = Kernel::default();
+        let band = curved_band();
+        let flat = grid_of(|_, _| 4.0);
+        let d1 = band.natural_uv_domain_with_nurb(&k).unwrap();
+        let d2 = flat.natural_uv_domain_with_nurb(&k).unwrap();
+        let r = do_intersection(&k, &band, &d1, &flat, &d2, [true, true], None, None).unwrap();
+        let half = 50.0 * (1.0 - 1.0 / 2.0_f64.sqrt());
+        let lines = [half, 100.0 - half];
+        let mut found = [false; 2];
+        for c in &r.curves_3d {
+            let ivl = c.natural_interval();
+            let ends = [ivl.min(), ivl.max()].map(|t| c.evaluate_point(&k, t).unwrap());
+            for p in ends {
+                assert!((p.z - 4.0).abs() < 0.1, "end {p:?} off the grid's height");
+            }
+            let line = lines
+                .iter()
+                .position(|&y| ends.iter().all(|p| (p.y - y).abs() < 1.0))
+                .unwrap_or_else(|| panic!("a curve {ends:?} on neither line"));
+            // across the band's whole width
+            let (x0, x1) = (ends[0].x.min(ends[1].x), ends[0].x.max(ends[1].x));
+            assert!(x0 < 1e-6 && x1 > 100.0 - 1e-6, "curve spans {x0}..{x1}");
+            found[line] = true;
+        }
+        assert_eq!(found, [true, true], "{} curves", r.curves_3d.len());
+        // the surfaces meet, so every start point is solved, as before the hull test
+        assert_eq!(k.work_counters.ssi_starts_skipped(), 0);
+    }
+
+    /// #27461: where the surfaces cross in part of their range, the hull test proves the pairs
+    /// far from the crossing apart, but no start point is dropped, so the intersection is bit
+    /// for bit the one without the test. The grid is tilted (`0.04 x`), so it lies 2 mm below
+    /// the band at x = 0 and crosses it near x = 50. The first version of this change dropped
+    /// the start points of the pairs proved apart and kept the rest. A dropped start point can
+    /// lead Newton to the crossing elsewhere, so the same curve was traced from another start
+    /// and its knots moved (5 golden units differed). Dropped start points show here in the
+    /// count of start points solved, which must equal the count without the test. The curves
+    /// themselves are the same on this small case even with the dropped starts (checked on 20
+    /// tilts and offsets): the goldens are where a moved knot shows.
+    #[test]
+    fn a_partial_crossing_gives_the_same_curves_with_and_without_the_hull_test() {
+        use crate::intersect::adv_surface_intersector::HULL_TEST_OFF;
+        let run = |off: bool| {
+            HULL_TEST_OFF.with(|c| c.set(off));
+            let k = Kernel::default();
+            let band = curved_band();
+            let tilted = grid_of(|x, y| band_height(y) - 2.0 + 0.04 * x);
+            let d1 = band.natural_uv_domain_with_nurb(&k).unwrap();
+            let d2 = tilted.natural_uv_domain_with_nurb(&k).unwrap();
+            let r = do_intersection(&k, &band, &d1, &tilted, &d2, [true, true], Some(0.01), None);
+            HULL_TEST_OFF.with(|c| c.set(false));
+            let apart = k.work_counters.ssi_leaf_pairs_apart();
+            let skipped = k.work_counters.ssi_starts_skipped();
+            let solved = k.work_counters.ssi_starts_solved();
+            (r.unwrap(), apart, skipped, solved)
+        };
+        let (with, apart, skipped, solved) = run(false);
+        let (without, apart_off, _, solved_off) = run(true);
+        assert!(
+            !with.curves_3d.is_empty(),
+            "the tilted grid crosses the band"
+        );
+        // the case reaches the mixed path: pairs were proved apart, yet none was skipped
+        assert!(apart > 0, "no leaf pair proved apart");
+        assert_eq!(apart_off, 0, "the switch turns the hull test off");
+        assert_eq!(
+            skipped, 0,
+            "the surfaces cross, so every start point is solved"
+        );
+        assert!(solved > 0, "no start point solved");
+        assert_eq!(solved, solved_off, "start points dropped by the hull test");
+        assert_eq!(
+            format!("{with:?}"),
+            format!("{without:?}"),
+            "the curves differ with the hull test"
+        );
+    }
+
+    #[test]
+    fn two_transverse_crossings_do_not_generate_a_spurious_curve() {
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let k = Kernel::default();
+        let band = {
+            let net = [0.0, 100.0]
+                .iter()
+                .map(|&x| {
+                    vec![
+                        CPoint::new(x, 0.0, 0.0, 1.0),
+                        CPoint::new(x, 50.0, 16.0, 1.0),
+                        CPoint::new(x, 100.0, 0.0, 1.0),
+                    ]
+                })
+                .collect();
+            Surface::from(BSplineSurface::from_nurb(
+                NurbSurface::new(
+                    net,
+                    1,
+                    2,
+                    vec![0.0, 0.0, 1.0, 1.0],
+                    vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                )
+                .unwrap(),
+                false,
+            ))
+        };
+        let grid = {
+            let at = |i: usize| 5.0 * i as f64;
+            let net = (0..=20)
+                .map(|i| {
+                    (0..=20)
+                        .map(|j| CPoint::new(at(i), at(j), 4.0, 1.0))
+                        .collect()
+                })
+                .collect();
+            let knots = || {
+                let mut k = vec![0.0];
+                k.extend((0..=20).map(|i| at(i) / 100.0));
+                k.push(1.0);
+                k
+            };
+            Surface::from(BSplineSurface::from_nurb(
+                NurbSurface::new(net, 1, 1, knots(), knots()).unwrap(),
+                false,
+            ))
+        };
+        let d1 = band.natural_uv_domain_with_nurb(&k).unwrap();
+        let d2 = grid.natural_uv_domain_with_nurb(&k).unwrap();
+        let ys = [
+            50.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2),
+            50.0 * (1.0 + std::f64::consts::FRAC_1_SQRT_2),
+        ];
+        for tol in [None, Some(0.10)] {
+            for (order, (a, da, b, db)) in [(&band, &d1, &grid, &d2), (&grid, &d2, &band, &d1)]
+                .into_iter()
+                .enumerate()
+            {
+                let result = do_intersection(&k, a, da, b, db, [true, true], tol, None)
+                    .unwrap_or_else(|err| panic!("tol={tol:?}, order={order}: {err:?}"));
+                let mut counts = [0; 2];
+                let mut full_span = true;
+                let mut max_residual = 0.0_f64;
+                for (curve, kind) in result.curves_3d.iter().zip(&result.curve_types) {
+                    if *kind != TsectCurveType::Crossing {
+                        continue;
+                    }
+                    let ivl = curve.natural_interval();
+                    let at = |f: f64| {
+                        curve
+                            .evaluate_point(&k, ivl.min() + f * (ivl.max() - ivl.min()))
+                            .unwrap()
+                    };
+                    let (start, end) = (at(0.0), at(1.0));
+                    full_span &= (start.x.min(end.x)).abs() <= 1e-4
+                        && (start.x.max(end.x) - 100.0).abs() <= 1e-4;
+                    let line = usize::from(at(0.5).y > 50.0);
+                    counts[line] += 1;
+                    for n in 0..=20 {
+                        let p = at(f64::from(n) / 20.0);
+                        let t = p.y / 100.0;
+                        max_residual = max_residual
+                            .max((p.z - 4.0).abs())
+                            .max((p.z - 32.0 * t * (1.0 - t)).abs())
+                            .max((p.y - ys[line]).abs());
+                    }
+                }
+                assert_eq!(counts, [1, 1], "tol={tol:?}, order={order}");
+                assert!(
+                    full_span && max_residual < 1e-6,
+                    "tol={tol:?}, order={order}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nearby_transverse_crossings_remain_separate() {
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+
+        let k = Kernel::default();
+        let linear_knots = || vec![0.0, 0.0, 1.0, 1.0];
+        let length = 10.0_f64;
+        // A quadratic arch z = 0.32*t*(1-t) intersected at z = 0.04.
+        // The roots are independent of the intersector and stay distinct at either width.
+        for width in [0.4_f64, 0.08] {
+            let net = [0.0, length]
+                .into_iter()
+                .map(|x| {
+                    vec![
+                        CPoint::new(x, 0.0, 0.0, 1.0),
+                        CPoint::new(x, width / 2.0, 0.16, 1.0),
+                        CPoint::new(x, width, 0.0, 1.0),
+                    ]
+                })
+                .collect();
+            let arch = NurbSurface::new(
+                net,
+                1,
+                2,
+                linear_knots(),
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap();
+            let net = [0.0, length]
+                .into_iter()
+                .map(|x| {
+                    vec![
+                        CPoint::new(x, 0.0, 0.04, 1.0),
+                        CPoint::new(x, width, 0.04, 1.0),
+                    ]
+                })
+                .collect();
+            let plane = NurbSurface::new(net, 1, 1, linear_knots(), linear_knots()).unwrap();
+            let [a, b] = [arch, plane].map(|s| Surface::from(BSplineSurface::from_nurb(s, false)));
+            let da = a.natural_uv_domain_with_nurb(&k).unwrap();
+            let db = b.natural_uv_domain_with_nurb(&k).unwrap();
+            let eps = 1e-5_f64;
+            let delta = std::f64::consts::FRAC_1_SQRT_2;
+            let expected = [width / 2.0 * (1.0 - delta), width / 2.0 * (1.0 + delta)];
+
+            for tol in [None, Some(0.01)] {
+                for (order, (s0, d0, s1, d1)) in [(&a, &da, &b, &db), (&b, &db, &a, &da)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let r = do_intersection(&k, s0, d0, s1, d1, [true, true], tol, None).unwrap();
+                    assert_eq!(
+                        r.curve_types,
+                        [TsectCurveType::Crossing; 2],
+                        "width={width} tol={tol:?} order={order}"
+                    );
+                    let mut lines = [0; 2];
+                    for c in &r.curves_3d {
+                        let iv = c.natural_interval();
+                        let p = |t| c.evaluate_point(&k, iv.evaluate(t)).unwrap();
+                        let (start, mid, end) = (p(0.0), p(0.5), p(1.0));
+                        assert!(start.x.min(end.x).abs() < eps);
+                        assert!((start.x.max(end.x) - length).abs() < eps);
+                        let line = usize::from(mid.y > width / 2.0);
+                        lines[line] += 1;
+                        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                            let s = p(t);
+                            assert!((s.y - expected[line]).abs() < eps, "{s:?}");
+                            assert!((s.z - 0.04).abs() < eps, "{s:?}");
+                        }
+                    }
+                    assert_eq!(lines, [1, 1], "separate analytic roots");
+                }
+            }
+        }
     }
 }
