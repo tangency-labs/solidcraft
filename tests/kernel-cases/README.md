@@ -251,7 +251,7 @@ command that checks its case on your machine, in its annotation and in the job s
   again. It compares your branch with its merge-base, while CI compares with main as it is now:
   merge the current upstream/main into your branch first, so both use the same main.
 - **A nightly finding:** check out that run's main commit and run the command its annotation
-  names, `cargo xtask perf --base <last night's main> --area <area>` (or `--ladder`). The nightly
+  names, `cargo xtask perf --base-commit <last night's main> --area <area>` (or `--ladder`). The nightly
   compared tonight's main with last night's; the pull-request command would compare tonight's
   main with itself and show nothing.
 
@@ -295,7 +295,8 @@ is on main, so this is where you see it first:
 cargo xtask perf --area fillets       # one area against main (upstream/main, else origin/main)
 cargo xtask perf --ladder             # the ladder
 cargo xtask perf                      # the areas this change reaches (CI's plan) and the ladder
-cargo xtask perf --all                # every area; --base REF for another base
+cargo xtask perf --all                # every area; --base REF for another base (its merge-base),
+                                      # --base-commit REF for that commit itself
 cargo xtask perf --cli A --base-cli B # two builds you already have
 ```
 

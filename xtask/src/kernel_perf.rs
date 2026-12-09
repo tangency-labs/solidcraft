@@ -918,20 +918,25 @@ pub(crate) fn enforce(md: String, pass: bool, mode: Option<&str>) -> Result<Stri
 /// so its build is incremental), and runs those areas and the ladder on both.
 ///
 /// `--base REF` (default `upstream/main`, else `origin/main`): the base, from its merge-base with
-/// HEAD. `--cli BIN` / `--base-cli BIN`: builds already made, instead of building. `--area AREA`
+/// HEAD. `--base-commit REF`: that commit itself, as a nightly finding's command names last night's
+/// main (a base that is not an ancestor of HEAD has another merge-base). `--cli BIN` / `--base-cli BIN`: builds already made, instead of building. `--area AREA`
 /// (repeatable), `--ladder` or `--all`: these instead of the plan's. `--jobs N`: cases at a time
 /// in the areas (the ladder runs one at a time). Output in `target/perf/<area>/`.
 pub fn run_local(rest: &[&str]) -> Result<(), String> {
     let arg = |name: &str| rest.iter().position(|a| *a == name).and_then(|i| rest.get(i + 1)).map(|s| s.to_string());
-    let base_ref = match arg("--base") {
+    let (base_ref, exact) = match base_arg(rest) {
         Some(r) => r,
-        None => ["upstream/main", "origin/main"]
-            .into_iter()
-            .find(|r| git(&["rev-parse", "--verify", "-q", r]).is_ok())
-            .ok_or("no upstream/main or origin/main: give --base REF")?
-            .to_string(),
+        None => (
+            ["upstream/main", "origin/main"]
+                .into_iter()
+                .find(|r| git(&["rev-parse", "--verify", "-q", r]).is_ok())
+                .ok_or("no upstream/main or origin/main: give --base REF")?
+                .to_string(),
+            false,
+        ),
     };
-    let merge_base = git(&["merge-base", "HEAD", &base_ref])?;
+    let merge_base =
+        if exact { git(&["rev-parse", "--verify", &format!("{base_ref}^{{commit}}")])? } else { git(&["merge-base", "HEAD", &base_ref])? };
     let merge_base = merge_base.trim();
     let mut areas: Vec<String> =
         rest.iter().enumerate().filter(|(_, a)| **a == "--area").filter_map(|(i, _)| rest.get(i + 1).map(|a| a.to_string())).collect();
@@ -1004,6 +1009,13 @@ fn git(args: &[&str]) -> Result<String, String> {
     } else {
         Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()))
     }
+}
+
+/// `perf`'s base: `--base-commit REF` (the commit itself, `true`) or `--base REF` (its merge-base
+/// with HEAD, `false`).
+fn base_arg(rest: &[&str]) -> Option<(String, bool)> {
+    let arg = |name: &str| rest.iter().position(|a| *a == name).and_then(|i| rest.get(i + 1)).map(|s| s.to_string());
+    arg("--base-commit").map(|r| (r, true)).or_else(|| arg("--base").map(|r| (r, false)))
 }
 
 /// The rig areas the files changed since `merge_base` reach (committed or not), as CI's plan
@@ -1142,10 +1154,11 @@ fn reproduce_against(case: &str, nightly_base: Option<&str>) -> String {
 
 /// The command that checks `case` locally as CI compared it: for a pull request, the branch with
 /// its merge-base (`cargo xtask perf <scope>`); for a nightly run against `nightly_base`, this
-/// run's main commit with last night's (`--base <commit>`), the comparison the nightly made.
+/// run's main commit with last night's itself (`--base-commit <commit>`), the comparison the
+/// nightly made.
 fn perf_command(case: &str, nightly_base: Option<&str>) -> String {
     match nightly_base {
-        Some(base) => format!("cargo xtask perf --base {base} {}", perf_scope(case)),
+        Some(base) => format!("cargo xtask perf --base-commit {base} {}", perf_scope(case)),
         None => format!("cargo xtask perf {}", perf_scope(case)),
     }
 }
@@ -1184,7 +1197,7 @@ pub(crate) fn annotations_as(findings: &[Finding], accepted: &BTreeMap<String, S
 
 /// [`annotations_as`] for a run against `nightly_base`, last night's main commit (the nightly sets
 /// `KERNEL_PERF_BASE_SHA`): its findings are main's own, so the command that checks one locally
-/// compares main with that commit (`cargo xtask perf --base <commit>`). Merging main into a branch,
+/// compares main with that commit (`cargo xtask perf --base-commit <commit>`). Merging main into a branch,
 /// the advice for a pull request's finding, would compare with main as it is now and could not
 /// show a difference main brought since last night.
 pub(crate) fn annotations_against(
@@ -1213,8 +1226,8 @@ pub(crate) fn annotations_against(
     let message = |finding: String, help: &str, case: &str| {
         let local = match nightly_base {
             Some(base) => format!(
-                " To check it on your machine, check out this run's main commit and run `cargo xtask perf --base {base} {}`: it builds that commit and last night's main ({base}) and compares them.",
-                perf_scope(case)
+                " To check it on your machine, check out this run's main commit and run `{}`: it builds that commit and last night's main ({base}) and compares them.",
+                perf_command(case, Some(base))
             ),
             None => format!(
                 " Before you push again, check it on your machine: `cargo xtask perf {}` builds your branch and its merge-base with upstream/main, then compares them. Merge the current upstream/main into your branch first: CI compares with main as it is now, and an older merge-base can hide a difference that main brought.",
@@ -2258,7 +2271,7 @@ echo 'RESULT'
     fn a_nightly_finding_is_checked_against_last_nights_main() {
         let f = Finding { case: "fillets/2852".into(), fails: vec!["2.4x slower".into()], ..Finding::default() };
         let nightly = annotations_against(std::slice::from_ref(&f), &BTreeMap::new(), Some("warn"), Some("0123abcd"));
-        assert!(nightly[0].contains("cargo xtask perf --base 0123abcd --area fillets"), "{}", nightly[0]);
+        assert!(nightly[0].contains("cargo xtask perf --base-commit 0123abcd --area fillets"), "{}", nightly[0]);
         assert!(!nightly[0].contains("Merge the current upstream/main"), "{}", nightly[0]);
         let pr = annotations_against(std::slice::from_ref(&f), &BTreeMap::new(), None, None);
         assert!(pr[0].contains("cargo xtask perf --area fillets") && pr[0].contains("Merge the current upstream/main"), "{}", pr[0]);
@@ -2266,6 +2279,18 @@ echo 'RESULT'
         for line in nightly.iter().chain(&pr) {
             assert!(!line.contains("  "), "{line}");
         }
+    }
+
+    /// #28191 review: `--base-commit REF` compares with that commit itself, `--base REF` with its
+    /// merge-base with HEAD. A nightly command names last night's main with `--base-commit`: a run
+    /// started by hand can take a base that is not an ancestor of HEAD, and its merge-base would be
+    /// another commit than the one the nightly compared with.
+    #[test]
+    fn base_commit_names_the_commit_itself() {
+        assert_eq!(base_arg(&["--base-commit", "0123abcd", "--area", "fillets"]), Some(("0123abcd".into(), true)));
+        assert_eq!(base_arg(&["--base", "upstream/main"]), Some(("upstream/main".into(), false)));
+        assert_eq!(base_arg(&["--area", "fillets"]), None);
+        assert!(perf_command("fillets/2852", Some("0123abcd")).starts_with("cargo xtask perf --base-commit 0123abcd "));
     }
 
     /// #28191 review: a nightly run's job summary names the command its annotations name. Against
@@ -2279,8 +2304,8 @@ echo 'RESULT'
         let findings = [slow, renumbered];
         let (nightly, _) = verdict_against("every area", &findings, &BTreeMap::new(), 2, false, false, Some("0123abcd"));
         assert!(nightly.contains("with this run's main commit checked out") && nightly.contains("last night's main (0123abcd)"), "{nightly}");
-        assert!(nightly.contains("   cargo xtask perf --base 0123abcd --area fillets      # the gate"), "{nightly}");
-        assert!(nightly.contains("check out this run's main commit and run: `cargo xtask perf --base 0123abcd --area drafts`"), "{nightly}");
+        assert!(nightly.contains("   cargo xtask perf --base-commit 0123abcd --area fillets      # the gate"), "{nightly}");
+        assert!(nightly.contains("check out this run's main commit and run: `cargo xtask perf --base-commit 0123abcd --area drafts`"), "{nightly}");
         let (pr, _) = verdict_with("every area", &findings, &BTreeMap::new(), 2, false, false);
         assert!(!pr.contains("--base"), "{pr}");
         assert!(
