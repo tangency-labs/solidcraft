@@ -4234,7 +4234,8 @@ impl SolveApp {
             return;
         }
         // Installed Slicers only answers with what it found: started from command search or a
-        // key, it says so in the status line instead of doing nothing visible (#29524).
+        // key the user bound, it says so in the status line instead of doing nothing visible
+        // (#29524).
         if id == "file.slicers" {
             match self.run(id, json!({})) {
                 Ok(found) => {
@@ -4259,7 +4260,6 @@ impl SolveApp {
         }
     }
 
-    /// Does starting `id` open a tool or a dialog?
     /// The status line for Installed Slicers' result: the slicers' names, or that none was found.
     pub(crate) fn slicers_found_status(&self, found: &Value) -> String {
         let names: Vec<&str> = found["slicers"].as_array().into_iter().flatten().filter_map(|s| s["name"].as_str()).collect();
@@ -4270,6 +4270,7 @@ impl SolveApp {
         }
     }
 
+    /// Does starting `id` open a tool or a dialog?
     pub(crate) fn interactive(&self, id: &str) -> bool {
         matches!(id, "form.prototype.create" | "form.pipe" | "form.surface")
             || tools::Tool::for_command(id).is_some()
