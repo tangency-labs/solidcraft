@@ -2,8 +2,9 @@
 use crate::scenario::Harness;
 use crate::sketch_display::{curve_sample, projection_key};
 use crate::viewport::{Hit, Proj, pick, projection};
+use cad_values::{Plane, Vec2, Vec3};
 use serde_json::json;
-use solidcraft_engine::geom::{Plane, Vec2, Vec3};
+use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::render::{SampledPath, SamplingQuality};
 use std::sync::Arc;
 
@@ -51,7 +52,7 @@ fn pixel_circle_fit_exact_half_chord_hover_click_and_model_invariance() {
     let sid = circle(&mut h);
     let baseline = h.app.session.doc.to_json();
     let history = (h.app.session.undo.len(), h.app.session.redo.len());
-    let state = h.app.session.world_state();
+    let state = h.app.session.world_state().unwrap();
     let ss = state.sketch(sid).unwrap();
     let plane = ss.plane;
     let index = ss.sketch.curve_index("c1").unwrap();
@@ -97,7 +98,7 @@ fn pixel_cache_full_view_resize_and_hidpi_invalidate_within_same_grid_bucket() {
     h.app.cam.target = Vec3::ZERO;
     let baseline = h.app.session.doc.to_json();
     let history = (h.app.session.undo.len(), h.app.session.redo.len());
-    let state = h.app.session.world_state();
+    let state = h.app.session.world_state().unwrap();
     assert_eq!(state.bodies.len(), 1, "body batch invariance needs an actual mesh");
     let ss = state.sketch(sid).unwrap();
     let index = ss.sketch.curve_index("c1").unwrap();
@@ -159,13 +160,10 @@ fn pixel_adapter_uses_exact_ellipse_periodic_fit_and_control_spline_spans() {
         h.settle();
         let baseline = h.app.session.doc.to_json();
         let sid = h.app.session.active_sketch.unwrap();
-        let state = h.app.session.world_state();
+        let state = h.app.session.world_state().unwrap();
         let ss = state.sketch(sid).unwrap();
         let exact = ss.sketch.exact_segs(0).unwrap();
-        assert!(
-            exact.iter().all(|s| !matches!(s, solidcraft_engine::geom::Seg2::Line { .. })),
-            "freeform display must reach the exact span extractor"
-        );
+        assert!(exact.iter().all(|s| !matches!(s, cad_values::Seg2::Line { .. })), "freeform display must reach the exact span extractor");
         let proj = projection(&h.app, h.app.viewport.rect.unwrap());
         let path = curve_sample(&h.app, sid, 0, &ss.plane, &proj);
         assert_eq!(path.quality, SamplingQuality::Complete, "{command}");
@@ -202,7 +200,7 @@ fn pixel_curve_second_nested_rotated_occurrence_uses_its_world_plane() {
     h.app.run("browser.visibility", json!({"paths":[[first]],"visible":false})).unwrap();
     let sid = circle(&mut h);
     let baseline = h.app.session.doc.to_json();
-    let state = h.app.session.world_state();
+    let state = h.app.session.world_state().unwrap();
     let ss = state.sketch(sid).unwrap();
     assert!(ss.plane.origin.dist(Vec3::new(20.0, 30.0, 40.0)) < 1e-8);
     let tilt = 35.0f64.to_radians();
@@ -227,7 +225,7 @@ fn pixel_annulus_fill_keeps_hole_and_cpu_bridge_matches_cached_boundaries() {
     h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":0.5})).unwrap();
     h.settle();
     let baseline = h.app.session.doc.to_json();
-    let state = h.app.session.world_state();
+    let state = h.app.session.world_state().unwrap();
     let ss = state.sketch(sid).unwrap();
     let proj = projection(&h.app, h.app.viewport.rect.unwrap());
     let ppp = h.app.viewport.pixels_per_point();
@@ -271,7 +269,7 @@ fn pixel_frame_budget_does_not_cache_unbounded_empty_curve_results() {
     let mut h = Harness::new();
     let sid = circle(&mut h);
     let baseline = h.app.session.doc.to_json();
-    let state = h.app.session.world_state();
+    let state = h.app.session.world_state().unwrap();
     let mut plane = state.sketch(sid).unwrap().plane;
     let proj = projection(&h.app, h.app.viewport.rect.unwrap());
     let mut limited = 0;
@@ -309,7 +307,7 @@ fn a_large_sketch_drawn_first_leaves_a_later_sketch_its_curves() {
     h.app.run("sketch.line", json!({"points":[[-30,-30],[-10,-20]],"ids":["new"]})).unwrap();
     h.settle();
     let proj = projection(&h.app, h.app.viewport.rect.unwrap());
-    let state = h.app.session.world_state();
+    let state = crate::open_meshing::session_world(&h.app.session);
     let drawing = state.sketches.iter().find(|s| s.name == "Drawing").unwrap().clone();
     let after = state.sketches.iter().find(|s| s.name == "After").unwrap().clone();
     drop(state);
@@ -343,7 +341,7 @@ fn zoomed_in_ring_fill_fits_the_hover_highlight_budget() {
     h.settle();
     let baseline = h.app.session.doc.to_json();
     let sid = h.app.session.active_sketch.unwrap();
-    let state = h.app.session.world_state();
+    let state = h.app.session.world_state().unwrap();
     let ss = state.sketch(sid).unwrap();
     let proj = projection(&h.app, h.app.viewport.rect.unwrap());
     let ppp = h.app.viewport.pixels_per_point();
@@ -358,4 +356,49 @@ fn zoomed_in_ring_fill_fits_the_hover_highlight_budget() {
         assert!((39.9..=45.1).contains(&r), "fill triangle outside the ring: r = {r}");
     }
     assert_eq!(h.app.session.doc.to_json(), baseline);
+}
+
+/// T-5058: a curve's exact pieces are cut once per model state. Another view samples the curve
+/// again but keeps its pieces, the dash pattern drawn from them is the one cut on the spot, and a
+/// new state cuts them again. Cutting a projected 500-point rim on every frame the view moved
+/// took most of each frame of a sketch on a rounded spline's top face.
+#[test]
+fn a_curves_exact_pieces_are_cut_once_per_model_state() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Wave"})).unwrap();
+    let points: Vec<[f64; 2]> = (0..60).map(|i| [f64::from(i) * 2.0, (f64::from(i) * 0.7).sin() * 10.0]).collect();
+    h.app.run("sketch.spline.fit_point", json!({ "points": points })).unwrap();
+    h.settle();
+    let sid = h.app.session.active_sketch.unwrap();
+    let state = h.app.session.world_state().unwrap();
+    let ss = state.sketch(sid).unwrap();
+    let index = (0..ss.sketch.curves.len()).find(|&i| ss.sketch.curves[i].kind.is_freeform()).unwrap();
+    let cuts = |h: &Harness| h.app.viewport.display.lock().unwrap().cut;
+    let mut seen = Vec::new();
+    for view in ["top", "iso", "front", "fit"] {
+        h.step(&json!({"call":"ui.view","params":{"view":view}})).unwrap();
+        h.settle();
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let sampled = curve_sample(&h.app, sid, index, &ss.plane, &proj);
+        assert!(!sampled.parts.is_empty(), "{view}");
+        for part in &sampled.parts {
+            assert_eq!(
+                crate::sketch_display::stroke_pattern_drawn(&h.app, sid, &ss.sketch, index, &ss.plane, part),
+                crate::sketch_display::stroke_pattern(&ss.sketch, index, &ss.plane, part),
+                "{view}"
+            );
+        }
+        seen.push((projection_key(&proj, h.app.viewport.pixels_per_point()), cuts(&h)));
+    }
+    assert!(seen.windows(2).any(|w| w[0].0 != w[1].0), "the views must differ: {seen:?}");
+    let first = seen[0].1;
+    assert!(seen.iter().all(|&(_, cut)| cut == first), "a new view cut the pieces again: {seen:?}");
+    h.app.run("sketch.line", json!({"points":[[0,-20],[40,-20]]})).unwrap();
+    h.settle();
+    let state = h.app.session.world_state().unwrap();
+    let ss = state.sketch(sid).unwrap();
+    let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+    let _ = curve_sample(&h.app, sid, index, &ss.plane, &proj);
+    assert!(cuts(&h) > first, "a new model state keeps the last one's pieces");
 }

@@ -1,6 +1,7 @@
 //! Structured configuration rule editing and non-mutating row preview.
 use crate::SolveApp;
 use crate::ui_kit;
+use crate::ui_kit::BackingTooltipExt as _;
 use egui::Ui;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::config::{Column, ConfigRule, RuleCondition, RuleEffect, RuleOperator};
@@ -12,12 +13,22 @@ pub struct Editor {
     preview: Option<Value>,
 
     preview_revision: u64,
+    preview_bands: [bool; 3],
     pub(super) new_values: std::collections::BTreeMap<String, String>,
     pub(super) adding_row: bool,
     pub(super) focus_new_row: bool,
+    /// The row being renamed (its name, the text typed so far), opened by a double-click on its name.
+    pub(super) renaming: Option<(String, String)>,
     pub(super) drafts: std::collections::BTreeMap<(String, String), String>,
     /// The configuration table at a design revision: the command's answer and its shown cells.
     pub(super) table: Option<std::sync::Arc<(u64, Value, super::Table)>>,
+    /// The Add Column menu's filter text, and whether the menu was open last frame (the filter
+    /// takes focus when the menu opens and is cleared when it closes).
+    pub(super) column_filter: String,
+    pub(super) column_menu_open: bool,
+    /// After Update: the changes the table has no column for (`config.update_from_design`'s
+    /// `not_captured`), at the design revision the update made.
+    pub(super) not_captured: Option<(u64, Vec<String>)>,
 }
 impl Default for Editor {
     fn default() -> Self {
@@ -27,6 +38,7 @@ impl Default for Editor {
                 name: "New rule".into(),
                 enabled: true,
                 length_unit: None,
+                enforce_on_edit: false,
                 condition: RuleCondition::Always,
                 effect: RuleEffect::DriveParameter { parameter: String::new(), expression: "10".into() },
             },
@@ -34,16 +46,21 @@ impl Default for Editor {
             preview: None,
 
             preview_revision: 0,
+            preview_bands: [true; 3],
             new_values: Default::default(),
             adding_row: false,
             focus_new_row: false,
+            renaming: None,
             drafts: Default::default(),
             table: None,
+            column_filter: String::new(),
+            column_menu_open: false,
+            not_captured: None,
         }
     }
 }
 fn choose(ui: &mut Ui, id: &str, value: &mut String, options: &[String]) {
-    let mut labels = vec![crate::i18n::tr_label("Choose…")];
+    let mut labels = vec![solidcraft_ui_text::tr_label("Choose…")];
     labels.extend(options.iter().map(String::as_str));
     let mut selected = options.iter().position(|o| o == value).map_or(0, |i| i + 1);
     let before = selected;
@@ -56,7 +73,8 @@ fn choose(ui: &mut Ui, id: &str, value: &mut String, options: &[String]) {
         "preview_configuration" => "Configuration",
         _ => id,
     };
-    ui_kit::row(ui, label, |ui| ui_kit::dropdown(ui, id, &mut selected, &labels));
+    let response = ui_kit::row(ui, label, |ui| ui_kit::dropdown(ui, id, &mut selected, &labels));
+    crate::scenario::publish_handle(&format!("config:choice:{id}"), response.rect.center());
     if before != selected
         && let Some(choice) = selected.checked_sub(1).and_then(|i| options.get(i))
     {
@@ -80,58 +98,71 @@ pub(super) fn show(ui: &mut Ui, app: &mut SolveApp, error: &mut Option<String>, 
     let features: Vec<(u64, String)> = app.session.doc.features.iter().map(|f| (f.id, f.name.clone())).collect();
     let suppression_features: Vec<(u64, String)> =
         features.iter().filter(|(id, _)| app.session.doc.configs.columns.contains(&Column::Suppress(*id))).cloned().collect();
+    // A rule's target must be a column of the table (the engine refuses any other), so the Then
+    // lists leave out what has none; a note then says so, where When lists everything (#10532).
+    let unlisted_features = suppression_features.len() < features.len();
+    let unlisted_parameters = all_parameters.iter().any(|p| !parameters.contains(p));
     ui_kit::divider(ui, "configuration_rules");
-    ui_kit::text(ui, crate::i18n::tr_label("Configuration rules"), ui_kit::Text::Heading("rules_heading"));
+    ui_kit::text(ui, solidcraft_ui_text::tr_label("Configuration rules"), ui_kit::Text::Heading("rules_heading"));
     ui_kit::text(
         ui,
-        crate::i18n::tr_label("Rules run from top to bottom. Matched drives change effective values."),
+        solidcraft_ui_text::tr_label("Rules run from top to bottom. Matched drives change effective values."),
         ui_kit::Text::Note("rules_drives"),
     );
-    ui_kit::text(ui, crate::i18n::tr_label("Matched restrictions check the final values."), ui_kit::Text::Note("rules_restrictions"));
-    for (index, rule) in rules.iter().enumerate() {
-        ui.push_id(&rule.id, |ui| {
-            let summary = match &rule.effect {
-                RuleEffect::DriveParameter { parameter, expression } => format!("Drives {parameter} = {expression}"),
-                RuleEffect::DriveSuppression { feature, value } => format!(
-                    "Drives suppression {} = {value}",
-                    features.iter().find(|f| f.0 == *feature).map(|f| f.1.as_str()).unwrap_or("missing feature")
-                ),
-                RuleEffect::ParameterRange { parameter, minimum, maximum } => format!("Restricts {parameter}: {minimum} through {maximum}"),
-                RuleEffect::AllowParameterValues { parameter, expressions } => format!("Restricts {parameter}: {}", expressions.join(", ")),
-            };
-            let actions_width = ["Edit", "↑", "↓", "Delete"].iter().map(|label| ui_kit::ContentWidth::button(ui, label)).sum::<f32>()
-                + crate::theme::Tokens::get().space_4 * 3.0;
+    ui_kit::text(ui, solidcraft_ui_text::tr_label("Matched restrictions check the final values."), ui_kit::Text::Note("rules_restrictions"));
+    let t = solidcraft_theme::Tokens::get();
+    let columns = [
+        ui_kit::Column::new("Enabled", 0.0).min_content_width(t.form_close_size),
+        ui_kit::Column::new("Rule name", 0.8).flex().min_content_width(t.form_label_width),
+        ui_kit::Column::new("Then", 1.4).flex().min_content_width(t.form_label_width),
+        ui_kit::Column::new("Actions", 0.0)
+            .icon_only()
+            .min_content_width(ui_kit::ContentWidth::button(ui, "Edit") + 3.0 * t.control_height + 3.0 * ui.spacing().item_spacing.x),
+    ];
+    ui_kit::table_custom(ui, "configuration_rules", &columns, tr!("manage.empty"), |ui, table| {
+        table.headers(ui, |_, _| false);
+        for (index, rule) in rules.iter().enumerate() {
             let mut enabled = rule.enabled;
-            if ui_kit::summary_row(ui, &rule.name, &summary, &mut enabled, actions_width, |ui| {
-                if ui_kit::button(ui, crate::i18n::tr_label("Edit"), ui_kit::Button::Normal).clicked() {
-                    editor.rule = rule.clone();
-                }
-                let up = ui_kit::button(ui, "↑", ui_kit::Button::Enabled(index > 0)).on_hover_text(crate::i18n::tr_label("Move earlier"));
-                crate::scenario::publish_handle(&format!("config:rule:{}:up", rule.id), up.rect.center());
-                if up.clicked() {
-                    *error = app.run("config.rule", json!({"id":rule.id,"index":index-1})).err();
-                }
-                if ui_kit::button(ui, "↓", ui_kit::Button::Enabled(index + 1 < rules.len()))
-                    .on_hover_text(crate::i18n::tr_label("Move later"))
-                    .clicked()
-                {
-                    *error = app.run("config.rule", json!({"id":rule.id,"index":index+1})).err();
-                }
-                if ui_kit::button(ui, crate::i18n::tr_label("Delete"), ui_kit::Button::Normal).clicked() {
-                    *error = app.run("config.rule", json!({"id":rule.id,"delete":true})).err();
-                }
-            }) {
+            table.row(ui, &rule.id, false, |row| {
+                row.cell(|ui| {
+                    let response = ui_kit::checkbox(ui, "", &mut enabled).backing_on_hover_text(solidcraft_ui_text::tr_label("Enable rule"));
+                    crate::scenario::publish_handle(&format!("config:rule:{}:enabled", rule.id), response.rect.center());
+                });
+                row.cell(|ui| ui_kit::text(ui, &rule.name, ui_kit::Text::NameCell(true)));
+                row.cell(|ui| ui_kit::text(ui, &effect_summary(&rule.effect, &features), ui_kit::Text::Cell));
+                row.cell(|ui| {
+                    if ui_kit::button(ui, solidcraft_ui_text::tr_label("Edit"), ui_kit::Button::Normal).clicked() {
+                        editor.rule = rule.clone();
+                    }
+                    for (glyph, tip, side, target) in [
+                        (ui_kit::MOVE_UP, "Move earlier", "up", index.checked_sub(1)),
+                        (ui_kit::MOVE_DOWN, "Move later", "down", (index + 1 < rules.len()).then_some(index + 1)),
+                    ] {
+                        let response = ui_kit::compact_button(ui, glyph, tip, target.is_some(), false);
+                        crate::scenario::publish_handle(&format!("config:rule:{}:{side}", rule.id), response.rect.center());
+                        if response.clicked()
+                            && let Some(target) = target
+                        {
+                            *error = app.run("config.rule", json!({"id":rule.id,"index":target})).err();
+                        }
+                    }
+                    if ui_kit::bin_button(ui, "Delete").clicked() {
+                        *error = app.run("config.rule", json!({"id":rule.id,"delete":true})).err();
+                    }
+                });
+            });
+            if enabled != rule.enabled {
                 let mut updated = rule.clone();
                 updated.enabled = enabled;
                 *error = app.run("config.rule", json!({"rule":updated})).err();
             }
-        });
-    }
+        }
+    });
     ui_kit::section(ui, "rule_editor", "Add or edit rule", false, |ui| {
         ui.vertical(|ui| {
             expression(ui, "Rule name", &mut editor.rule.name);
-            ui_kit::checkbox(ui, crate::i18n::tr_label("Enabled"), &mut editor.rule.enabled);
-            if ui_kit::button(ui, crate::i18n::tr_label("New"), ui_kit::Button::Small).clicked() {
+            ui_kit::checkbox(ui, solidcraft_ui_text::tr_label("Enabled"), &mut editor.rule.enabled);
+            if ui_kit::button(ui, solidcraft_ui_text::tr_label("New"), ui_kit::Button::Small).clicked() {
                 editor.rule = Editor::default().rule;
             }
         });
@@ -173,17 +204,20 @@ pub(super) fn show(ui: &mut Ui, app: &mut SolveApp, error: &mut Option<String>, 
             RuleEffect::DriveParameter { parameter, expression: value } => {
                 ui.vertical(|ui| {
                     choose(ui, "effect_parameter", parameter, &parameters);
+                    columns_note(ui, unlisted_parameters, "config.rule_parameter_columns");
                     expression(ui, "Value", value);
                 });
             }
             RuleEffect::DriveSuppression { feature, value } => {
                 ui.vertical(|ui| {
                     feature_choice(ui, "effect_feature", feature, &suppression_features);
-                    ui_kit::checkbox(ui, crate::i18n::tr_label("Suppressed"), value);
+                    columns_note(ui, unlisted_features, "config.rule_suppression_columns");
+                    ui_kit::checkbox(ui, solidcraft_ui_text::tr_label("Suppressed"), value);
                 });
             }
             RuleEffect::ParameterRange { parameter, minimum, maximum } => {
                 choose(ui, "range_parameter", parameter, &parameters);
+                columns_note(ui, unlisted_parameters, "config.rule_parameter_columns");
                 ui.vertical(|ui| {
                     expression(ui, "Minimum", minimum);
                 });
@@ -193,6 +227,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut SolveApp, error: &mut Option<String>, 
             }
             RuleEffect::AllowParameterValues { parameter, expressions } => {
                 choose(ui, "allowed_parameter", parameter, &parameters);
+                columns_note(ui, unlisted_parameters, "config.rule_parameter_columns");
                 let mut text = expressions.join("; ");
                 if ui_kit::row(ui, "Allowed expressions, separated by semicolons", |ui| ui_kit::text_field(ui, &mut text, "").1) {
                     *expressions = text.split(';').map(|s| s.trim().to_string()).collect();
@@ -242,73 +277,110 @@ pub(super) fn show(ui: &mut Ui, app: &mut SolveApp, error: &mut Option<String>, 
             editor.preview = None;
         }
         if let Some(preview) = &editor.preview {
-            ui_kit::section(ui, "rule_preview", &format!("Preview: {}", preview["active"].as_str().unwrap_or("row")), false, |ui| {
-                report(ui, crate::i18n::tr_label("Preview leaves the current design unchanged."));
-                if let Some(styles) = preview["styles"].as_array() {
-                    for style in styles {
-                        report(
-                            ui,
-                            format!(
-                                "{}: {} (shared definition)",
-                                style["target"].as_str().unwrap_or("Appearance"),
-                                if style["dormant"].as_bool() == Some(true) { "dormant" } else { "resolved" }
-                            ),
-                        );
-                    }
-                }
-                if let Some(trace) = preview["trace"].as_array() {
-                    for entry in trace {
-                        report(
-                            ui,
-                            format!(
-                                "{} — {}",
-                                entry["name"].as_str().unwrap_or("rule"),
-                                if entry["matched"].as_bool() == Some(true) { "matched" } else { "skipped" }
-                            ),
-                        );
-                        if entry["matched"].as_bool() == Some(true)
-                            && let Ok(effect) = serde_json::from_value::<RuleEffect>(entry["effect"].clone())
-                        {
-                            report(
-                                ui,
-                                match effect {
-                                    RuleEffect::DriveParameter { parameter, expression } => format!("Driven: {parameter} = {expression}"),
-                                    RuleEffect::DriveSuppression { feature, value } => format!(
-                                        "Driven: {} is {}",
-                                        features.iter().find(|f| f.0 == feature).map(|f| f.1.as_str()).unwrap_or("feature"),
-                                        if value { "suppressed" } else { "unsuppressed" }
-                                    ),
-                                    RuleEffect::ParameterRange { parameter, minimum, maximum } => {
-                                        format!("Restricted: {parameter}, {minimum} through {maximum}")
+            let title = tr!("config.rules.preview", row = preview["active"].as_str().unwrap_or_default());
+            ui_kit::section(ui, "rule_preview", &title, false, |ui| {
+                ui_kit::text(ui, solidcraft_ui_text::tr_label("Preview leaves the current design unchanged."), ui_kit::Text::Note("rule_report"));
+                let columns = [
+                    ui_kit::Column::new("Name", 1.0).flex().min_content_width(t.form_label_width),
+                    ui_kit::Column::new("Status", 0.6).flex().min_content_width(t.form_close_size * 3.0),
+                    ui_kit::Column::new("Result", 1.4).flex().min_content_width(t.form_label_width),
+                ];
+                ui_kit::table_custom(ui, "configuration_preview", &columns, tr!("manage.empty"), |ui, table| {
+                    table.headers(ui, |_, _| false);
+                    for ((key, label), open) in [
+                        ("styles", tr!("render.appearances")),
+                        ("trace", solidcraft_ui_text::tr_label("Rules")),
+                        ("parameters", tr!("ui.parameters")),
+                    ]
+                    .into_iter()
+                    .zip(&mut editor.preview_bands)
+                    {
+                        let entries: Vec<_> = preview[key]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|entry| {
+                                key != "parameters" || entry["name"].as_str().is_some_and(|name| all_parameters.iter().any(|p| p == name))
+                            })
+                            .collect();
+                        if entries.is_empty() {
+                            continue;
+                        }
+                        table.group(ui, key, label, entries.len(), open);
+                        if !*open {
+                            continue;
+                        }
+                        for (index, entry) in entries.into_iter().enumerate() {
+                            let (name, status, result) = match key {
+                                "styles" => (
+                                    entry["target"].as_str().unwrap_or_else(|| solidcraft_ui_text::tr_label("Appearance")),
+                                    solidcraft_ui_text::tr(if entry["dormant"].as_bool() == Some(true) {
+                                        msg!("config.rules.dormant")
+                                    } else {
+                                        msg!("config.rules.resolved")
+                                    }),
+                                    tr!("config.rules.shared_definition").to_owned(),
+                                ),
+                                "trace" => {
+                                    let matched = entry["matched"].as_bool() == Some(true);
+                                    let result = if matched {
+                                        serde_json::from_value::<RuleEffect>(entry["effect"].clone())
+                                            .ok()
+                                            .map(|effect| effect_summary(&effect, &features))
+                                            .unwrap_or_default()
+                                    } else {
+                                        String::new()
+                                    };
+                                    (
+                                        entry["name"].as_str().unwrap_or_else(|| solidcraft_ui_text::tr_label("Rule")),
+                                        (if matched { tr!("config.rules.matched") } else { tr!("config.rules.skipped") }),
+                                        result,
+                                    )
+                                }
+                                _ => (entry["name"].as_str().unwrap_or_default(), "", entry["expression"].as_str().unwrap_or_default().to_owned()),
+                            };
+                            table.row(ui, &format!("{key}:{index}"), false, |row| {
+                                row.cell(|ui| ui_kit::text(ui, name, ui_kit::Text::NameCell(false)));
+                                row.cell(|ui| ui_kit::text(ui, status, ui_kit::Text::Cell));
+                                row.cell(|ui| {
+                                    let response =
+                                        ui_kit::text(ui, &result, if key == "parameters" { ui_kit::Text::MonoCell } else { ui_kit::Text::Cell });
+                                    if key == "parameters" {
+                                        crate::scenario::publish_handle(&format!("config:preview:param:{name}"), response.rect.center());
                                     }
-                                    RuleEffect::AllowParameterValues { parameter, expressions } => {
-                                        format!("Restricted: {parameter}, {}", expressions.join("; "))
-                                    }
-                                },
-                            );
+                                });
+                            });
                         }
                     }
-                }
-                if let Some(parameters) = preview["parameters"].as_array() {
-                    for parameter in parameters {
-                        if let Some(name) = parameter["name"].as_str()
-                            && all_parameters.iter().any(|p| p == name)
-                        {
-                            let response = ui_kit::text(
-                                ui,
-                                &format!("{name} = {}", parameter["expression"].as_str().unwrap_or("")),
-                                ui_kit::Text::Report("preview_parameter", false),
-                            );
-                            crate::scenario::publish_handle(&format!("config:preview:param:{name}"), response.rect.center());
-                        }
-                    }
-                }
+                });
             });
         }
     });
 }
-fn report(ui: &mut Ui, text: impl AsRef<str>) {
-    ui_kit::text(ui, crate::i18n::tr_label(text.as_ref()), ui_kit::Text::Report("rule_report", false));
+/// Under a Then list that leaves some out (`unlisted`): only the table's columns are listed, and
+/// how to add one.
+fn columns_note(ui: &mut Ui, unlisted: bool, message: &'static str) {
+    if unlisted {
+        ui_kit::text(ui, solidcraft_ui_text::tr_by_id(message), ui_kit::Text::Note(message));
+    }
+}
+fn effect_summary(effect: &RuleEffect, features: &[(u64, String)]) -> String {
+    match effect {
+        RuleEffect::DriveParameter { parameter, expression } => tr!("config.rules.drive", parameter = parameter, expression = expression),
+        RuleEffect::DriveSuppression { feature, value } => {
+            tr!(
+                "config.rules.suppression",
+                feature = features.iter().find(|f| f.0 == *feature).map(|f| f.1.as_str()).unwrap_or_else(|| solidcraft_ui_text::tr_label("Feature")),
+                value = &value.to_string()
+            )
+        }
+        RuleEffect::ParameterRange { parameter, minimum, maximum } => {
+            tr!("config.rules.range", parameter = parameter, minimum = minimum, maximum = maximum)
+        }
+        RuleEffect::AllowParameterValues { parameter, expressions } => {
+            tr!("config.rules.allowed", parameter = parameter, values = &expressions.join(", "))
+        }
+    }
 }
 
 fn feature_choice(ui: &mut Ui, id: &str, feature: &mut u64, features: &[(u64, String)]) {
@@ -376,7 +448,7 @@ fn condition_editor(ui: &mut Ui, condition: &mut RuleCondition, parameters: &[St
         RuleCondition::Suppression { feature, value } => {
             ui.vertical(|ui| {
                 feature_choice(ui, "condition_feature", feature, features);
-                ui_kit::checkbox(ui, crate::i18n::tr_label("Suppressed"), value);
+                ui_kit::checkbox(ui, solidcraft_ui_text::tr_label("Suppressed"), value);
             });
         }
         RuleCondition::All { conditions } | RuleCondition::Any { conditions } => {
@@ -385,7 +457,7 @@ fn condition_editor(ui: &mut Ui, condition: &mut RuleCondition, parameters: &[St
                 ui.push_id(index, |ui| {
                     ui.indent("condition_group", |ui| {
                         condition_editor(ui, child, parameters, features, depth + 1);
-                        if ui_kit::button(ui, crate::i18n::tr_label("Remove condition"), ui_kit::Button::Small).clicked() {
+                        if ui_kit::button(ui, solidcraft_ui_text::tr_label("Remove condition"), ui_kit::Button::Small).clicked() {
                             remove = Some(index);
                         }
                     });

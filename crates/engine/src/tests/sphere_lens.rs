@@ -1,5 +1,6 @@
 //! #2750: a negative extrude of the overlap between a circle and a dome outline.
 use super::*;
+use solidcraft_derive::json;
 
 #[test]
 fn negative_lens_extrude_cuts_a_partial_sphere_and_reopens() {
@@ -28,8 +29,8 @@ fn negative_lens_extrude_cuts_a_partial_sphere_and_reopens() {
         let body = &state.bodies[0].body;
         assert!(body.validity().is_empty(), "{:?}", body.validity());
         assert!(solidcraft_kernel::measure(body).unwrap().bbox.max.z < 20.01, "no lid across the opening");
-        assert!(body.contains(Vec3::new(0., -10., 2.)));
-        assert!(!body.contains(Vec3::new(0., -10., 15.)));
+        assert_eq!(body.classify_point(Vec3::new(0., -10., 2.)).unwrap(), solidcraft_kernel::PointClass::Inside);
+        assert_eq!(body.classify_point(Vec3::new(0., -10., 15.)).unwrap(), solidcraft_kernel::PointClass::Outside);
     };
     check(&mut s);
     let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());

@@ -1,0 +1,8 @@
+{
+ "sources": [],
+ "what": "a square thread on a d10 x 30 cylinder: refused, the thread service lists no square size that small",
+ "source": "invariants",
+ "method": "ISO, ASME and DIN define no square thread; the thread service lists one encyclopedia table's sizes, 22 to 100 mm (en.wikipedia.org, \"Square thread form\"), so a d10 shaft takes none of them: the right answer is a refusal saying none fits",
+ "outcome": "refused",
+ "refusal": "no Square thread fits a 10.00 mm shaft"
+}

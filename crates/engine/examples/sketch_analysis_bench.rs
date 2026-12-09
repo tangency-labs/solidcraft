@@ -4,7 +4,7 @@ use std::{error::Error, io::Write, path::PathBuf, sync::Arc, time::Instant};
 
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
-use solidcraft_geom::Vec2;
+use solidcraft_kernel::api::record::Vec2;
 use solidcraft_sketch::{ConstraintKind, Sketch, profiling::capture};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;

@@ -4,9 +4,9 @@
 use crate::dialogs::Kind;
 use crate::dialogs_surface::Surf;
 use crate::scenario::Harness;
+use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::doc::{FeatureKind, kernel::Continuity};
-use solidcraft_engine::geom::Vec3;
 
 fn ok(h: &mut Harness) {
     h.frames(2);
@@ -47,7 +47,7 @@ fn edges_at_each_end_make_a_blend_and_come_back_in_an_edit() {
     d.inputs[0].items = vec![from];
     d.inputs[1].items = vec![to];
     let Kind::Surface(Surf::Blend { continuity, bulge, .. }) = &mut d.kind else { panic!("{:?}", d.kind) };
-    *continuity = [2, 1];
+    *continuity = [Continuity::G2, Continuity::G1];
     *bulge = [0.5, 0.0];
     ok(&mut h);
     let name = h.app.session.doc.features.last().unwrap().name.clone();
@@ -55,7 +55,7 @@ fn edges_at_each_end_make_a_blend_and_come_back_in_an_edit() {
     assert_eq!((a.as_str(), b.as_str()), ("A", "B"));
     assert_eq!(continuity, [Continuity::G2, Continuity::G1]);
     assert_eq!((bulge, seam, stitch), ([0.5, 0.0], None, false));
-    assert_eq!(h.app.session.world_state().bodies.len(), 3, "a new surface body beside the boxes");
+    assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 3, "a new surface body beside the boxes");
     // A blend made by the command with a seam the dialog does not show: an edit keeps it.
     h.app.session.execute("edit.undo", &json!({})).unwrap();
     h.app
@@ -69,7 +69,7 @@ fn edges_at_each_end_make_a_blend_and_come_back_in_an_edit() {
     h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
     h.frames(8);
     let d = h.app.dialog.as_mut().unwrap();
-    assert!(matches!(d.kind, Kind::Surface(Surf::Blend { continuity: [2, 1], stitch: false, .. })), "{:?}", d.kind);
+    assert!(matches!(d.kind, Kind::Surface(Surf::Blend { continuity: [Continuity::G2, Continuity::G1], stitch: false, .. })), "{:?}", d.kind);
     assert_eq!((d.inputs[0].items.len(), d.inputs[1].items.len()), (1, 1), "{:?}", d.inputs);
     let Kind::Surface(Surf::Blend { stitch, .. }) = &mut d.kind else { panic!() };
     *stitch = true;
@@ -78,5 +78,55 @@ fn edges_at_each_end_make_a_blend_and_come_back_in_an_edit() {
     assert_eq!(continuity, [Continuity::G2, Continuity::G1]);
     assert_eq!(seam, Some([Vec3::new(0.0, 10.0, 10.0), Vec3::new(0.0, 20.0, 15.0)]));
     assert!(stitch);
-    assert_eq!(h.app.session.world_state().bodies.len(), 1, "stitched onto both boxes");
+    assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 1, "stitched onto both boxes");
+}
+
+/// Where the faces at the picked edges do not hold the way to the other end, the blend is refused
+/// until it is given `align` points (#24876): the dialog's Align points take them, one per end in
+/// pick order, and an edit brings them back as picks.
+#[test]
+fn align_points_picked_in_the_dialog_let_a_refused_blend_build() {
+    let mut h = Harness::new();
+    for (cmd, p) in [
+        ("solid.box", json!({"length": 120, "width": 80, "height": 40, "corner": [0, 0, 0], "body_name": "Body1"})),
+        ("solid.fillet", json!({"body": "Body1", "edges": [[0, 0, 20], [120, 0, 20], [0, 80, 20], [120, 80, 20]], "radius": "10 mm"})),
+        ("solid.fillet", json!({"body": "Body1", "edges": [[0, 40, 40], [60, 80, 40], [60, 0, 40], [120, 40, 40]], "radius": "6 mm"})),
+        ("surface.unstitch", json!({"body": "Body1", "faces": [[60, 40, 40]]})),
+        ("solid.remove", json!({"bodies": ["Body2"]})),
+        ("surface.unstitch", json!({"body": "Body1", "faces": [[1.757, 40, 38.243], [118.243, 40, 38.243]]})),
+        ("solid.remove", json!({"bodies": ["Body4"]})),
+        ("solid.remove", json!({"bodies": ["Body3"]})),
+    ] {
+        h.app.run(cmd, p).unwrap();
+    }
+    let s = &h.app.session;
+    let from = crate::dialogs::edge_sel(s, Vec3::new(0.0, 40.0, 34.0)).unwrap();
+    let to = crate::dialogs::edge_sel(s, Vec3::new(120.0, 40.0, 34.0)).unwrap();
+    let wall = |x: f64| crate::dialogs::face_sel(s, Vec3::new(x, 40.0, 10.0)).unwrap();
+    let (near, far) = (wall(0.0), wall(120.0));
+    h.step(&json!({"call":"ui.start","params":{"command":"surface.blend"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget("Align points").is_some());
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![from];
+    d.inputs[1].items = vec![to];
+    // One point is not one for each end.
+    d.inputs[2].items = vec![near.clone()];
+    let (Kind::Surface(k), inputs) = (d.kind.clone(), d.inputs.clone()) else { panic!("{:?}", d.kind) };
+    let err = crate::dialogs_surface::commands(&h.app, &k, &inputs, &Default::default()).unwrap_err();
+    assert!(err.contains("two align points"), "{err}");
+    h.app.dialog.as_mut().unwrap().inputs[2].items = vec![near, far];
+    ok(&mut h);
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let align = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+        FeatureKind::SurfaceBlend { align, .. } => align.map(|[p, q]| [p.0, q.0]),
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(align(&h), Some([Vec3::new(0.0, 40.0, 10.0), Vec3::new(120.0, 40.0, 10.0)]));
+    assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 2, "the blend beside the open box");
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[2].items.len(), 2);
+    ok(&mut h);
+    assert_eq!(align(&h), Some([Vec3::new(0.0, 40.0, 10.0), Vec3::new(120.0, 40.0, 10.0)]));
 }

@@ -52,9 +52,11 @@
 //! - **A crown** fills the middle out along the surface's own normals, on control points clear of
 //!   the loop, so it moves neither the loop nor the conditions across it.
 
-use crate::Vec3;
 use crate::bspline::{HPoint, NurbsSurface, SplineError, SplineResult, invalid};
-use crate::fill::{Band, Grid, MAX_LOOP_POINTS, SMOOTHNESS, inside_loop, segments_meet};
+use crate::fill::{Grid, MAX_LOOP_POINTS, SMOOTHNESS, inside_loop, segments_meet};
+use crate::fill_solve::Band;
+use crate::prelude::*;
+use cad_values::Vec3;
 
 /// Most spans of the surface along the domain's longer side.
 pub const MAX_GENERAL_SPANS: usize = 64;
@@ -91,6 +93,10 @@ pub struct Across {
     pub normal: Vec3,
     /// G2: the neighbour's curvature vector along `leave` (unit speed).
     pub bend: Option<Vec3>,
+    /// G2 and up: the neighbour as a height over its tangent plane to the order asked
+    /// ([`crate::linkage::Jet`], on the frame `normal × leave`, `leave`), which the conditions of
+    /// [`crate::fill_iso`] read. `None` where only `bend` is known.
+    pub jet: Option<crate::linkage::Jet>,
 }
 
 /// One sample of the loop.
@@ -163,7 +169,7 @@ pub fn fill_general(
     if sides == 0 || sides.saturating_mul(16) > MAX_LOOP_POINTS / 2 {
         return Err(SplineError::TooLarge(format!("a loop of {sides} sides (at most {})", MAX_LOOP_POINTS / 32)));
     }
-    if !(spec.tol.is_finite() && spec.tol > 0.0) || !(spec.angle_tol.is_finite() && spec.angle_tol > 0.0) {
+    if !spec.tol.is_finite() || spec.tol <= 0.0 || !spec.angle_tol.is_finite() || spec.angle_tol <= 0.0 {
         return invalid("the fill tolerances must be positive");
     }
     // A range test also throws out NaN.
@@ -226,7 +232,9 @@ pub fn fill_general(
 fn finite_station(s: &Station) -> bool {
     s.p.is_finite()
         && s.up.is_finite()
-        && s.across.is_none_or(|a| a.leave.is_finite() && a.normal.is_finite() && a.bend.is_none_or(|b| b.is_finite()))
+        && s.across.is_none_or(|a| {
+            a.leave.is_finite() && a.normal.is_finite() && a.bend.is_none_or(|b| b.is_finite()) && a.jet.is_none_or(|j| j.is_finite())
+        })
 }
 
 /// How close a grid came: what [`fill_general`] reports when none is close enough.
@@ -528,8 +536,8 @@ struct System {
 }
 
 impl System {
-    fn new(n: usize, bw: usize) -> System {
-        System { band: Band::new(n, bw), rhs: [vec![0.0; n], vec![0.0; n], vec![0.0; n]], rows: 0 }
+    fn new(n: usize, bw: usize) -> SplineResult<System> {
+        Ok(System { band: Band::new(n, bw)?, rhs: [vec![0.0; n], vec![0.0; n], vec![0.0; n]], rows: 0 })
     }
 
     /// One least-squares row: `Σ coefficient · control = target`.
@@ -818,7 +826,7 @@ fn fit_grid<'a>(
 fn fit_positions<'a>(grid: &'a Grid, data: &[([f64; 2], Vec3)]) -> SplineResult<Net<'a>> {
     let [cu, cv] = grid.count;
     let n = cu * cv;
-    let mut sys = System::new(n, 3 * cu + 3);
+    let mut sys = System::new(n, 3 * cu + 3)?;
     for (q, p) in data {
         let b = Basis::at(grid, *q).ok_or_else(|| SplineError::Invalid("a station is off the grid".into()))?;
         sys.row(&b.terms(cu, &[(0, 0, 1.0)]), *p);
@@ -885,7 +893,7 @@ fn fit_coupled<'a>(grid: &'a Grid, data: &[([f64; 2], Vec3)], rows: &mut [Hermit
     let u_fast = cu <= cv;
     let fast = if u_fast { cu } else { cv };
     let index = |i: usize, j: usize, c: usize| if u_fast { (j * cu + i) * 3 + c } else { (i * cv + j) * 3 + c };
-    let mut band = Band::new(3 * n, 3 * (3 * fast + 3) + 2);
+    let mut band = Band::new(3 * n, 3 * (3 * fast + 3) + 2)?;
     let mut rhs = vec![0.0; 3 * n];
     let mut count = 0usize;
     // A row on the three coordinates: `Σ_c Σ_t coefficient_t · weight_c · control_{t,c} = target`.
@@ -1085,7 +1093,7 @@ fn crown(surface: NurbsSurface, net: &Net, st: &[Station], dev: &Developed, crow
     if crown == 0.0 {
         return Ok(surface);
     }
-    // The side the neighbours' normals face, by the patch's normals at the G1/G2 stations.
+    // The side the neighbours' normals face, by the patch's normals at the stations of G1 and up.
     let mut side = 0.0;
     for (s, q) in st.iter().zip(&dev.d) {
         if let (Some(a), Some((n, _, _))) = (s.across, net.frame(*q)) {
@@ -1093,7 +1101,7 @@ fn crown(surface: NurbsSurface, net: &Net, st: &[Station], dev: &Developed, crow
         }
     }
     if side == 0.0 {
-        return Err(SplineError::Unsupported("crowning a patch with no g1 or g2 edge to say which side is out".into()));
+        return Err(SplineError::Unsupported("crowning a patch with no g1 or higher edge to say which side is out".into()));
     }
     let sign = side.signum();
     let along = |g: [f64; 2]| net.frame(g).map(|(n, _, _)| n * sign);

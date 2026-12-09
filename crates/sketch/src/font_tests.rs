@@ -2,9 +2,10 @@
 //! known by hand; the repository's second font (BIZ UDPGothic, `assets/fonts/biz-udp-gothic`) stands for
 //! a real one.
 
+use solidcraft_geom::prelude::*;
 use std::path::PathBuf;
 
-use solidcraft_geom::Vec2;
+use cad_values::Vec2;
 
 use crate::fonts::find_family_in;
 use crate::tests::v;
@@ -265,6 +266,60 @@ fn fonts_resolve_by_file_by_installed_name_or_to_the_built_in_one() {
 }
 
 #[test]
+fn registry_files_are_searchable_and_listed_without_their_parent_folder() {
+    let folder = Folder::new("registry-file");
+    let file = PathBuf::from(folder.font());
+    let sources = [file.clone(), file];
+    assert_eq!(crate::families_in(&sources), ["Tiny Block"]);
+    let full = find_family_in(&sources, "Tiny Block Regular").unwrap().expect("registry file full name");
+    assert_eq!(full.bytes(), tiny_font().as_slice());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_font_registered_with_fontconfig_is_found_by_family() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    const FONT_FILE: &str = "SOLIDCRAFT_TEST_FONTCONFIG_FILE";
+    if let Some(file) = std::env::var_os(FONT_FILE) {
+        assert!(!crate::font_dirs().contains(&PathBuf::from(&file)), "drawing font search keys must stay compact");
+        let font = font_data(Some("Tiny Block")).unwrap();
+        assert_eq!(font.path(), Some(std::path::Path::new(&file)));
+        assert!(crate::installed_families().iter().any(|family| family == "Tiny Block"));
+        return;
+    }
+
+    // Give only the child process a Fontconfig listing. The font lives outside all search folders.
+    let folder = Folder::new("fontconfig\nregistered");
+    let list = folder.0.join("fc-list");
+    std::fs::write(&list, "#!/bin/sh\nprintf '%s\"' \"$SOLIDCRAFT_TEST_FONTCONFIG_FILE\"\n").unwrap();
+    std::fs::set_permissions(list, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "font_tests::a_font_registered_with_fontconfig_is_found_by_family", "--nocapture"])
+        .env("PATH", &folder.0)
+        .env(FONT_FILE, folder.font())
+        .env_remove("SOLIDCRAFT_FONT_DIRS")
+        .env_remove("CRAFT_FONTS_DIR")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+}
+
+#[test]
+fn a_warm_family_cache_still_resolves_full_names() {
+    let folder = Folder::new("warm-full-name");
+    let dirs = std::slice::from_ref(&folder.0);
+    assert!(find_family_in(dirs, "Tiny Block").unwrap().is_some());
+    assert_eq!(crate::families_in(dirs), ["Tiny Block"]);
+    for _ in 0..2 {
+        let full = find_family_in(dirs, "Tiny Block Regular").unwrap().expect("full name after family cache warmup");
+        assert_eq!(full.bytes(), tiny_font().as_slice());
+    }
+}
+
+#[test]
 fn unknown_fonts_and_unreadable_files_are_errors() {
     let folder = Folder::new("errors");
     let message = |name: &str| font_data(Some(name)).err().unwrap().to_string();
@@ -435,13 +490,37 @@ fn a_font_is_kept_in_the_design_and_old_designs_read_without_one() {
 }
 
 #[test]
+fn installed_families_skip_names_the_family_api_cannot_use() {
+    let folder = Folder::new("invalid-family-names");
+    // The family API accepts at most 1024 bytes on one line, and treats paths and font
+    // extensions as files. Such name-table entries must not become picker choices.
+    for (index, name) in ["Bad/Family".to_owned(), "Bad.ttf".to_owned(), "Bad\nFamily".to_owned(), "a".repeat(1025)].iter().enumerate() {
+        std::fs::write(folder.0.join(format!("invalid-{index}.ttf")), build_font(name, &[])).unwrap();
+    }
+    assert_eq!(crate::families_in(std::slice::from_ref(&folder.0)), ["Tiny Block"]);
+}
+
+#[test]
+fn installed_families_skip_faces_without_outlines() {
+    let folder = Folder::new("no-outlines");
+    let file = folder.0.join("bitmap-only.ttf");
+    let mut bytes = build_font("No Outlines", &[]);
+    // Remove the glyf directory entry's identity, leaving its name table intact. There is
+    // no CFF/CFF2 table either, so this face cannot supply sketch outlines.
+    let table = bytes[12..].as_chunks_mut::<16>().0.iter_mut().find(|record| record.starts_with(b"glyf")).unwrap();
+    table[..4].copy_from_slice(b"none");
+    std::fs::write(&file, bytes).unwrap();
+    assert!(crate::families_in(&[file]).is_empty());
+}
+
+#[test]
 fn installed_families_are_listed_by_name_once_without_the_built_in_one() {
     let folder = Folder::new("families");
     // A second copy of the tiny font, the built-in font and the repository's second font: each family once,
     // sorted; the built-in family is not among the installed ones, broken files and other files are skipped.
     std::fs::write(folder.0.join("copy.ttf"), tiny_font()).unwrap();
     std::fs::copy(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/liberation-sans/LiberationSans-Regular.ttf"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/fonts/liberation-sans/LiberationSans-Regular.ttf"),
         folder.0.join("lib.ttf"),
     )
     .unwrap();
@@ -453,4 +532,117 @@ fn installed_families_are_listed_by_name_once_without_the_built_in_one() {
         assert!(find_family_in(std::slice::from_ref(&folder.0), family).unwrap().is_some(), "{family}");
     }
     assert!(crate::families_in(&[folder.0.join("missing")]).is_empty());
+}
+
+/// The left and right ends of a text's outline, from every point its curves give (the same points move with the text,
+/// so a letter's ends in a word are its ends alone, moved along).
+fn reach(geometry: &[LinkGeom]) -> (f64, f64) {
+    let xs: Vec<f64> = geometry
+        .iter()
+        .flat_map(|g| match g {
+            LinkGeom::Line(a, b) => vec![a.x, b.x],
+            LinkGeom::Conic { a, apex, b, .. } => vec![a.x, apex.x, b.x],
+            LinkGeom::Spline { pts, .. } => pts.iter().map(|p| p.x).collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    (xs.iter().copied().fold(f64::INFINITY, f64::min), xs.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+}
+
+/// Checks a right-to-left word set in `font` at 10 mm: the letters stand from right to left in reading order, so the
+/// first letter is the line's right end and the last one its left end, and the line is as wide as its letters side by
+/// side.
+fn check_right_to_left(font: Option<&str>, word: &str) {
+    let data = font_data(font).unwrap();
+    let m = TextMetrics::new(&data, &TextStyle::default()).unwrap();
+    let draw = |text: &str| text_geometry_in(font, text, Vec2::ZERO, 10.0, 0.0).unwrap();
+    let (first, last) = (word.chars().next().unwrap().to_string(), word.chars().next_back().unwrap().to_string());
+    let (width, first_width) = (m.line_width(word, 10.0).unwrap(), m.line_width(&first, 10.0).unwrap());
+    let (left, right) = reach(&draw(word));
+    // The first letter's right end, moved to where it stands at the right end of the line; the last letter at the start.
+    assert!((right - (width - first_width + reach(&draw(&first)).1)).abs() < 1e-6, "right end {right}");
+    assert!((left - reach(&draw(&last)).0).abs() < 1e-6, "left end {left}");
+}
+
+#[test]
+fn hebrew_reads_right_to_left_in_the_built_in_font() {
+    // Shalom in reading order: shin first, final mem last.
+    check_right_to_left(None, "\u{5E9}\u{5DC}\u{5D5}\u{5DD}");
+    // A left-to-right word before it keeps its place; the Hebrew after it still ends at the line's right end.
+    let font = font_data(None).unwrap();
+    let m = TextMetrics::new(&font, &TextStyle::default()).unwrap();
+    let line = "ab \u{5E9}\u{5DC}\u{5D5}\u{5DD}";
+    let (_, right) = reach(&text_geometry_in(None, line, Vec2::ZERO, 10.0, 0.0).unwrap());
+    let shin = reach(&text_geometry_in(None, "\u{5E9}", Vec2::ZERO, 10.0, 0.0).unwrap()).1;
+    let shin_width = m.line_width("\u{5E9}", 10.0).unwrap();
+    assert!((right - (m.line_width(line, 10.0).unwrap() - shin_width + shin)).abs() < 1e-6);
+    let (left, _) = reach(&text_geometry_in(None, line, Vec2::ZERO, 10.0, 0.0).unwrap());
+    assert!((left - reach(&text_geometry_in(None, "a", Vec2::ZERO, 10.0, 0.0).unwrap()).0).abs() < 1e-6, "a stays first");
+    // Text without right-to-left characters keeps its width.
+    assert!(m.line_width("ab", 10.0).unwrap() > 0.0);
+    // A line break inside the line ends a paragraph of the bidirectional algorithm; the text after it still counts.
+    let after = "\u{5D1}\u{5D1}\u{5D1}\u{5D1}";
+    assert!(m.line_width(&format!("\u{5D0}\n{after}"), 10.0).unwrap() > m.line_width(after, 10.0).unwrap());
+}
+
+#[test]
+fn arabic_letters_join_in_an_arabic_font() {
+    // An installed Arabic font; a machine without one has nothing to check.
+    let Ok(font) = font_data(Some("Noto Naskh Arabic")) else { return };
+    let m = TextMetrics::new(&font, &TextStyle::default()).unwrap();
+    // "Algeria" in reading order. Set one letter at a time every letter takes its isolated form and width.
+    let word = "\u{627}\u{644}\u{62C}\u{632}\u{627}\u{626}\u{631}";
+    let isolated: f64 = word.chars().map(|c| m.line_width(&c.to_string(), 10.0).unwrap()).sum();
+    let joined = m.line_width(word, 10.0).unwrap();
+    assert!(joined > 0.0 && joined < isolated, "joined {joined} isolated {isolated}");
+    // Its first letter, an alef, never joins to the one after it: it stands at the line's right end.
+    check_right_to_left(Some("Noto Naskh Arabic"), word);
+}
+
+#[test]
+fn hindi_and_indic_conjuncts_shape_with_harfrust() {
+    let families = ["Nirmala UI", "Mangal", "Noto Sans Devanagari", "Kohinoor Devanagari", "Lohit Devanagari"];
+    let Some((family, font)) = families.iter().find_map(|name| font_data(Some(name)).ok().map(|f| (*name, f))) else {
+        return;
+    };
+    let m = TextMetrics::new(&font, &TextStyle::default()).unwrap();
+    let face = ttf_parser::Face::parse(font.bytes(), font.index).unwrap();
+    let k = m.scale(10.0).unwrap();
+
+    // Hindi greeting: conjuncts (स्त) and matras/marks shape into fewer glyphs than codepoints.
+    let greeting = "नमस्ते दुनिया";
+    let shaped = m.laid_out(greeting, k);
+    let unshaped_ids: Vec<_> = greeting.chars().filter_map(|c| face.glyph_index(c)).collect();
+    let shaped_ids: Vec<_> = shaped.glyphs.iter().map(|g| g.id).collect();
+    assert!(
+        shaped_ids.len() < greeting.chars().count(),
+        "{family}: expected conjunct/mark shaping for {greeting}, got {} glyphs vs {} chars",
+        shaped_ids.len(),
+        greeting.chars().count()
+    );
+    assert_ne!(shaped_ids, unshaped_ids, "{family}: shaped glyphs must differ from codepoint-by-codepoint glyphs");
+    assert!(!text_geometry_in(Some(family), greeting, Vec2::ZERO, 10.0, 0.0).unwrap().is_empty());
+
+    // Conjuncts and pre-base matra reordering: क्षि, क्रि, त्र.
+    for sample in ["क्षि", "क्रि", "त्र"] {
+        let laid = m.laid_out(sample, k);
+        let raw: Vec<_> = sample.chars().filter_map(|c| face.glyph_index(c)).collect();
+        let got: Vec<_> = laid.glyphs.iter().map(|g| g.id).collect();
+        assert!(
+            got.len() < sample.chars().count(),
+            "{family}: expected ligature/conjunct shaping for {sample}, got {} glyphs vs {} chars",
+            got.len(),
+            sample.chars().count()
+        );
+        assert_ne!(got, raw, "{family}: {sample} must not be laid out codepoint-by-codepoint");
+    }
+
+    // Mixed Latin + Devanagari must still shape the Devanagari piece with its own script.
+    let mixed = m.laid_out("abc क्षि", k);
+    let pure_dev = m.laid_out("क्षि", k);
+    assert_eq!(
+        mixed.glyphs.len(),
+        "abc ".chars().count() + pure_dev.glyphs.len(),
+        "{family}: mixed-script Latin prefix must not disable Devanagari shaping"
+    );
 }

@@ -1,0 +1,27 @@
+{
+ "sources": [],
+ "what": "a rectangular pocket's floor edges and rim edges rounded r2 in one fillet with the default turn, Auto: every corner mitred, the rim rounds' and the floor rounds' (5 mm walls: 1 mm of flat wall left between them; T-4834)",
+ "source": "analytic",
+ "method": "plate 60x40x10 with the pocket 30x20x5 (x 15..45, y 10..30, floor z = 5, sharp vertical corners): V0 = 21000. The floor rounds and the rim rounds touch different parts of the walls (2 + 2 < 5), so they add up. A = r^2 (1 - pi/4), M = r^3 (5/6 - pi/4) = 0.383481. Floor rounds: concave rounds at concave corner edges, mitred: + (100 A - 4 r^3 (5/3 - pi/2)) = + (100 A - 8 M). Rim rounds: convex rounds at concave corner edges, mitred as in every-pocket-rim-edges-r2: - (100 A + 8 M). V = 21000 - 16 M = 20993.8643. Faces 19, every corner mitred. Graded to 1e-7 relative: a swept rim (Swept, the turn Auto was before) differs by (8 - 2 pi) M = 0.6584 mm^3 at the rim's four corners, 3.1e-05 of the volume.",
+ "body_count": 1,
+ "volume_mm3": 20993.864298248205,
+ "faces": 19,
+ "bbox": {
+  "min": [
+   0,
+   0,
+   0
+  ],
+  "max": [
+   60,
+   40,
+   10
+  ]
+ },
+ "continuity": {
+  "order": "g1"
+ },
+ "tolerance": {
+  "rel": 1e-07
+ }
+}

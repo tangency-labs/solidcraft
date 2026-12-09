@@ -1,0 +1,841 @@
+//! Equation curves (#8352): the points of a sketch curve worked out from its formulas over the
+//! design's parameters. The formulas are evaluated at evenly spaced values of the curve's
+//! variable; the sketch draws a cubic fit spline through those points. How many points: as many
+//! as it takes for the spline to stay within the curve's tolerance of the formulas, checked
+//! between the points, up to the most a spline takes. When the parameters change, the same
+//! number of points is placed again (`Document::apply_equation_values`), before every solve.
+//!
+//! A `z` formula (#12662) gives a 3D curve: the sketch keeps it as a drawn 3D curve (a wire),
+//! whose smooth spline is the centripetal Catmull–Rom curve through the points, so the same
+//! point count and tolerance rule applies to it ([`sample3`], [`fit3`]).
+
+use solidcraft_geom::prelude::*;
+use std::collections::BTreeMap;
+
+use cad_values::Vec2;
+use cad_values::Vec3;
+use solidcraft_geom::catmull_rom;
+use solidcraft_sketch::{
+    EquationCurve, MAX_COORD, MAX_EQUATION_TEXT, MAX_SPLINE_POINTS, Sketch, VariableUnit, bezier_distance, bezier_distance3, fit_beziers_mode,
+};
+
+use crate::expr::{self, Defaults, Kind, Value};
+use crate::{DocError, Result};
+
+/// The tolerance a new equation curve gets (mm).
+pub const DEFAULT_TOLERANCE: f64 = 0.01;
+/// The tightest and loosest tolerances (mm).
+pub const MIN_TOLERANCE: f64 = 1e-4;
+pub const MAX_TOLERANCE: f64 = 10.0;
+/// The fewest points a fit starts from.
+const FIRST_COUNT: usize = 9;
+/// The widest range of the variable.
+const MAX_RANGE: f64 = 1e6;
+/// How many times the point count is raised before the fit gives up.
+const MAX_ROUNDS: usize = 12;
+
+/// An equation curve's points and how well the spline through them follows the formulas.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EquationFit {
+    /// The spline's points in order; a closed curve's last point is its first one again.
+    pub points: Vec<Vec2>,
+    /// The curve ends where it starts: the spline closes smoothly there.
+    pub closed: bool,
+    /// The largest distance (mm) found between the spline and the formulas.
+    pub deviation: f64,
+}
+
+/// A 3D equation curve's points (#12662) and how well the 3D spline through them follows the
+/// formulas.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EquationFit3 {
+    /// The drawn 3D curve's fit points in order; a closed curve's last point is its first again.
+    pub points: Vec<Vec3>,
+    /// The curve ends where it starts: the spline closes smoothly there.
+    pub closed: bool,
+    /// The largest distance (mm) found between the spline and the formulas.
+    pub deviation: f64,
+}
+
+/// Why a range cannot give the variable its unit (#9333): a length and an angle have no unit in
+/// common, and two plain numbers have none to give.
+const RANGE_UNIT_REFUSED: &str =
+    "with the variable in its range's unit, start and end must both be lengths, or one a length and the other a plain number";
+
+/// How bare numbers read in the formulas: lengths in the design's unit (areas and volumes in its
+/// square and cube), and angles in degrees, as everywhere else in the expression language (#19630). A curve saved before that reads
+/// radians still: its `radians_trig` mark, set as the design opens, keeps its angles as they
+/// were, so an older design keeps its curves.
+fn defaults(vals: &BTreeMap<String, Value>, radians_trig: bool) -> Defaults {
+    let len = vals.get(crate::eval::DESIGN_LEN).map(|v| v.v).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0);
+    let mut d = Defaults::for_unit("", len);
+    if radians_trig {
+        d.ang = 1.0;
+    }
+    d
+}
+
+fn checked_text<'a>(what: &str, e: &'a str) -> Result<&'a str> {
+    let e = e.trim();
+    if e.is_empty() {
+        return Err(DocError::Invalid(format!("{what} is empty")));
+    }
+    if e.chars().count() > MAX_EQUATION_TEXT {
+        return Err(DocError::Invalid(format!("{what} is longer than {MAX_EQUATION_TEXT} characters")));
+    }
+    Ok(e)
+}
+
+/// The variable as the formulas see it, where it is `at` (a number, or the design's unit).
+fn variable_value(eq: &EquationCurve, at: f64, d: Defaults) -> Value {
+    match eq.variable_unit {
+        VariableUnit::Number => Value::num(at),
+        VariableUnit::Range => Value::length(at * d.len),
+    }
+}
+
+/// A formula's value (mm) where the variable is `at`. The variable hides a parameter of its name.
+fn formula(vals: &BTreeMap<String, Value>, e: &str, variable: &str, at: Value, d: Defaults) -> Result<f64> {
+    let lookup = |n: &str| {
+        if n == variable { Ok(at) } else { vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))) }
+    };
+    let v = expr::eval_with_defaults(e, &lookup, d)?.to_kind_in(Kind::Length, d)?;
+    if v.is_finite() && v.abs() < MAX_COORD { Ok(v) } else { Err(DocError::Expr("the curve goes out of range".into())) }
+}
+
+/// Read a range bound as a number, keeping its kind for range validation. A length is in the
+/// design's unit. An angle that the expression yields gives its value in radians, as before;
+/// the default angle unit affects evaluation, not this conversion to the variable's number.
+fn range_end(vals: &BTreeMap<String, Value>, e: &str, d: Defaults) -> Result<(f64, Kind)> {
+    let v = expr::eval_with_defaults(e, &|n| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))), d)?;
+    let (out, kind) = match v.kind() {
+        Some(kind @ (Kind::Unitless | Kind::Angle)) => (v.v, kind),
+        Some(Kind::Length) => (v.v / d.len, Kind::Length),
+        Some(Kind::Mass | Kind::Volume | Kind::Area) | None => {
+            return Err(DocError::Expr(format!("expected a number, an angle or a length, got {}", v.describe())));
+        }
+    };
+    if out.is_finite() { Ok((out, kind)) } else { Err(DocError::Expr("not a finite number".into())) }
+}
+
+/// The variable's range, checked.
+fn range(vals: &BTreeMap<String, Value>, eq: &EquationCurve, d: Defaults) -> Result<(f64, f64)> {
+    let (a, start) = range_end(vals, checked_text("the start", &eq.start)?, d).map_err(|e| DocError::Expr(format!("start: {e}")))?;
+    let (b, end) = range_end(vals, checked_text("the end", &eq.end)?, d).map_err(|e| DocError::Expr(format!("end: {e}")))?;
+    // A plain number beside a length is in the design's unit, as `range_end` already reads it.
+    if eq.variable_unit == VariableUnit::Range
+        && !matches!((start, end), (Kind::Length, Kind::Length | Kind::Unitless) | (Kind::Unitless, Kind::Length))
+    {
+        return Err(DocError::Invalid(RANGE_UNIT_REFUSED.into()));
+    }
+    if (b - a).abs() <= 1e-12 * a.abs().max(b.abs()).max(1.0) {
+        return Err(DocError::Invalid("the start and the end of the range must differ".into()));
+    }
+    if (b - a).abs() > MAX_RANGE {
+        return Err(DocError::Invalid(format!("the range is wider than {MAX_RANGE}")));
+    }
+    Ok((a, b))
+}
+
+/// The curve's point where the variable is `at`.
+fn point_at(vals: &BTreeMap<String, Value>, eq: &EquationCurve, at: f64, d: Defaults) -> Result<Vec2> {
+    let variable = eq.variable();
+    let value = variable_value(eq, at, d);
+    let x = match &eq.x {
+        Some(e) => formula(vals, e, variable, value, d).map_err(|e| DocError::Expr(format!("x: {e}")))?,
+        // The explicit form: x is the variable, in the design's unit.
+        None => {
+            let x = at * d.len;
+            if !(x.is_finite() && x.abs() < MAX_COORD) {
+                return Err(DocError::Expr("the curve goes out of range".into()));
+            }
+            x
+        }
+    };
+    let y = formula(vals, &eq.y, variable, value, d).map_err(|e| DocError::Expr(format!("y: {e}")))?;
+    Ok(Vec2::new(x, y))
+}
+
+/// The formulas' points at `count` evenly spaced values of the variable, from start to end.
+fn samples(vals: &BTreeMap<String, Value>, eq: &EquationCurve, (a, b): (f64, f64), count: usize, d: Defaults) -> Result<Vec<Vec2>> {
+    let last = count.saturating_sub(1).max(1) as f64;
+    (0..count)
+        .map(|i| {
+            let at = a + (b - a) * (i as f64 / last);
+            point_at(vals, eq, at, d).map_err(|e| DocError::Expr(format!("at {} = {}: {e}", eq.variable(), short(at))))
+        })
+        .collect()
+}
+
+/// A number short enough for a message.
+fn short(v: f64) -> String {
+    let s = format!("{v:.6}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// The size of the curve: the larger side of its box (for closing tolerances).
+fn extent(points: &[Vec2]) -> f64 {
+    let (mut lo, mut hi) = (Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY));
+    for p in points {
+        lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
+        hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
+    }
+    (hi.x - lo.x).max(hi.y - lo.y).max(0.0)
+}
+
+/// Does a curve through these samples end where it starts?
+fn closes(points: &[Vec2]) -> bool {
+    match (points.first(), points.last()) {
+        (Some(a), Some(b)) => points.len() >= 4 && a.dist(*b) <= 1e-7 * extent(points).max(1.0),
+        _ => false,
+    }
+}
+
+/// Refuse samples a spline cannot pass through: two in a row on the same spot, or all of them.
+fn check_samples(points: &[Vec2], closed: bool) -> Result<()> {
+    let size = extent(points);
+    if size <= 1e-9 {
+        return Err(DocError::Invalid("the formulas give the same point all along the range".into()));
+    }
+    let spans = if closed { points.len().saturating_sub(1) } else { points.len() };
+    for w in points.windows(2).take(spans) {
+        if let [p, q] = w
+            && p.dist(*q) <= 1e-9 * size.max(1.0)
+        {
+            return Err(DocError::Invalid("the curve stands still between two of its points: narrow the range or use fewer points".into()));
+        }
+    }
+    Ok(())
+}
+
+/// Distance from `q` to the cubic Bézier `b`, sampled finely.
+/// How far the spline through `points` strays from the formulas: the largest distance from the
+/// formulas' points to the spline's piece between two samples, a quarter, a half and three
+/// quarters of the way along, and at one more place that moves by the golden ratio from span to
+/// span. A wave in step with the samples is zero at the first three in every span, so the spline
+/// through its zeros was taken for a flat line 1 mm off it (#10404); the fourth falls on a
+/// different part of the wave in each span.
+fn deviation(vals: &BTreeMap<String, Value>, eq: &EquationCurve, (a, b): (f64, f64), points: &[Vec2], closed: bool, d: Defaults) -> Result<f64> {
+    const GOLDEN: f64 = 0.618_033_988_749_895;
+    let pieces = fit_beziers_mode(points, closed).map_err(|e| DocError::Invalid(e.to_string()))?;
+    let step = (b - a) / points.len().saturating_sub(1).max(1) as f64;
+    let mut worst: f64 = 0.0;
+    for (i, piece) in pieces.iter().enumerate() {
+        let moving = ((i + 1) as f64 * GOLDEN).fract();
+        for k in [0.25, 0.5, 0.75, moving] {
+            let q = point_at(vals, eq, a + step * (i as f64 + k), d)?;
+            worst = worst.max(bezier_distance(piece, q));
+        }
+    }
+    Ok(worst)
+}
+
+/// The curve's 3D point where the variable is `at` (#12662): x(t), y(t) and z(t) in the sketch's
+/// own 3D coordinates.
+fn point_at3(vals: &BTreeMap<String, Value>, eq: &EquationCurve, at: f64, d: Defaults) -> Result<Vec3> {
+    let (Some(x_expr), Some(z_expr)) = (&eq.x, &eq.z) else {
+        return Err(DocError::Invalid("a 3D curve takes x(t), y(t) and z(t)".into()));
+    };
+    let variable = eq.variable();
+    let value = variable_value(eq, at, d);
+    let x = formula(vals, x_expr, variable, value, d).map_err(|e| DocError::Expr(format!("x: {e}")))?;
+    let y = formula(vals, &eq.y, variable, value, d).map_err(|e| DocError::Expr(format!("y: {e}")))?;
+    let z = formula(vals, z_expr, variable, value, d).map_err(|e| DocError::Expr(format!("z: {e}")))?;
+    Ok(Vec3::new(x, y, z))
+}
+
+/// The formulas' 3D points at `count` evenly spaced values of the variable, from start to end.
+fn samples3(vals: &BTreeMap<String, Value>, eq: &EquationCurve, (a, b): (f64, f64), count: usize, d: Defaults) -> Result<Vec<Vec3>> {
+    let last = count.saturating_sub(1).max(1) as f64;
+    (0..count)
+        .map(|i| {
+            let at = a + (b - a) * (i as f64 / last);
+            point_at3(vals, eq, at, d).map_err(|e| DocError::Expr(format!("at {} = {}: {e}", eq.variable(), short(at))))
+        })
+        .collect()
+}
+
+/// The size of a 3D curve: the larger side of its box (for closing tolerances).
+fn extent3(points: &[Vec3]) -> f64 {
+    let (mut lo, mut hi) =
+        (Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY), Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY));
+    for p in points {
+        lo = Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+        hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+    }
+    (hi.x - lo.x).max(hi.y - lo.y).max(hi.z - lo.z).max(0.0)
+}
+
+/// Does a 3D curve through these samples end where it starts?
+fn closes3(points: &[Vec3]) -> bool {
+    match (points.first(), points.last()) {
+        (Some(a), Some(b)) => points.len() >= 4 && a.dist(*b) <= 1e-7 * extent3(points).max(1.0),
+        _ => false,
+    }
+}
+
+/// Refuse 3D samples a spline cannot pass through: two in a row on the same spot, or all of them.
+fn check_samples3(points: &[Vec3], closed: bool) -> Result<()> {
+    let size = extent3(points);
+    if size <= 1e-9 {
+        return Err(DocError::Invalid("the formulas give the same point all along the range".into()));
+    }
+    let spans = if closed { points.len().saturating_sub(1) } else { points.len() };
+    for w in points.windows(2).take(spans) {
+        if let [p, q] = w
+            && p.dist(*q) <= 1e-9 * size.max(1.0)
+        {
+            return Err(DocError::Invalid("the curve stands still between two of its points: narrow the range or use fewer points".into()));
+        }
+    }
+    Ok(())
+}
+
+/// How far the 3D spline through `points` strays from the formulas: the largest distance from the
+/// formulas' points a quarter, a half and three quarters of the way between two samples to the
+/// spline's piece between them. The drawn curve's spline is the centripetal Catmull–Rom curve
+/// through the points ([`solidcraft_geom::catmull_rom::beziers`]).
+fn deviation3(vals: &BTreeMap<String, Value>, eq: &EquationCurve, (a, b): (f64, f64), points: &[Vec3], d: Defaults) -> Result<f64> {
+    let pieces = match points.len() {
+        0 | 1 => return Ok(0.0),
+        // Two points: a straight curve, its one piece the line between them.
+        2 => vec![[points[0], points[0], points[1], points[1]]],
+        _ => catmull_rom::beziers(points).ok_or_else(|| DocError::Invalid("the 3D curve's spline is not finite".into()))?,
+    };
+    let step = (b - a) / points.len().saturating_sub(1).max(1) as f64;
+    let mut worst: f64 = 0.0;
+    for (i, piece) in pieces.iter().enumerate() {
+        // Probes at fractions of a piece that the sample grid and the quarters never land on, so a
+        // spline that swings out between two samples is measured, not passed (#12662).
+        for k in [0.25, 0.382, 0.5, 0.618, 0.75] {
+            let q = point_at3(vals, eq, a + step * (i as f64 + k), d)?;
+            worst = worst.max(bezier_distance3(piece, q));
+        }
+    }
+    Ok(worst)
+}
+
+/// Check an equation's text and tolerance before any evaluation.
+pub fn check(eq: &EquationCurve) -> Result<()> {
+    if let Some(x) = &eq.x {
+        checked_text("x(t)", x)?;
+    }
+    checked_text(if eq.x.is_some() { "y(t)" } else { "y(x)" }, &eq.y)?;
+    if let Some(z) = &eq.z {
+        if eq.x.is_none() {
+            return Err(DocError::Invalid("an explicit curve y = f(x) is a plane curve: leave out `z`".into()));
+        }
+        checked_text("z(t)", z)?;
+    }
+    checked_text("the start", &eq.start)?;
+    checked_text("the end", &eq.end)?;
+    if !(eq.tolerance.is_finite() && (MIN_TOLERANCE..=MAX_TOLERANCE).contains(&eq.tolerance)) {
+        return Err(DocError::Invalid(format!("the tolerance must be from {MIN_TOLERANCE} mm to {MAX_TOLERANCE} mm")));
+    }
+    Ok(())
+}
+
+/// The points of `count` samples (a closed curve's last one is its first), whether it closes,
+/// and how far the spline through them strays.
+pub fn sample(vals: &BTreeMap<String, Value>, eq: &EquationCurve, count: usize, closed: Option<bool>) -> Result<EquationFit> {
+    check(eq)?;
+    if !(2..=MAX_SPLINE_POINTS).contains(&count) {
+        return Err(DocError::Invalid(format!("an equation curve takes 2 to {MAX_SPLINE_POINTS} points")));
+    }
+    let d = defaults(vals, eq.radians_trig);
+    let span = range(vals, eq, d)?;
+    let mut points = samples(vals, eq, span, count, d)?;
+    let closed = closed.unwrap_or_else(|| closes(&points)) && count >= 4;
+    if closed
+        && let Some(first) = points.first().copied()
+        && let Some(last) = points.last_mut()
+    {
+        *last = first;
+    }
+    check_samples(&points, closed)?;
+    let deviation = deviation(vals, eq, span, &points, closed, d)?;
+    Ok(EquationFit { points, closed, deviation })
+}
+
+/// The points of an equation curve, as few as keep the spline within its tolerance of the
+/// formulas. Refused when even the most points a spline takes are not close enough.
+pub fn fit(vals: &BTreeMap<String, Value>, eq: &EquationCurve) -> Result<EquationFit> {
+    let mut count = FIRST_COUNT;
+    for _ in 0..MAX_ROUNDS {
+        let fit = sample(vals, eq, count, None)?;
+        if fit.deviation <= eq.tolerance {
+            return Ok(fit);
+        }
+        if count >= MAX_SPLINE_POINTS {
+            return Err(DocError::Invalid(format!(
+                "even {MAX_SPLINE_POINTS} points stray {} mm from the formulas, more than the tolerance of {} mm: raise the tolerance or narrow the range",
+                short(fit.deviation),
+                short(eq.tolerance)
+            )));
+        }
+        // A cubic fit's error falls with the fourth power of the spacing: aim a little past
+        // what that asks for, at least half as many points again.
+        let ratio = (fit.deviation / eq.tolerance).powf(0.25) * 1.2;
+        let next = (count as f64 * ratio.max(1.5)).ceil();
+        count = if next.is_finite() && next < MAX_SPLINE_POINTS as f64 { next as usize } else { MAX_SPLINE_POINTS };
+    }
+    Err(DocError::Invalid("the equation curve's points could not be fitted".into()))
+}
+
+/// The 3D points of `count` samples (#12662; a closed curve's last one is its first), whether it
+/// closes, and how far the 3D spline through them strays.
+pub fn sample3(vals: &BTreeMap<String, Value>, eq: &EquationCurve, count: usize, closed: Option<bool>) -> Result<EquationFit3> {
+    check(eq)?;
+    if eq.z.is_none() {
+        return Err(DocError::Invalid("a 3D equation curve takes a z(t) formula".into()));
+    }
+    if !(2..=MAX_SPLINE_POINTS).contains(&count) {
+        return Err(DocError::Invalid(format!("an equation curve takes 2 to {MAX_SPLINE_POINTS} points")));
+    }
+    let d = defaults(vals, eq.radians_trig);
+    let span = range(vals, eq, d)?;
+    let mut points = samples3(vals, eq, span, count, d)?;
+    let closed = closed.unwrap_or_else(|| closes3(&points)) && count >= 4;
+    if closed
+        && let Some(first) = points.first().copied()
+        && let Some(last) = points.last_mut()
+    {
+        *last = first;
+    }
+    check_samples3(&points, closed)?;
+    let deviation = deviation3(vals, eq, span, &points, d)?;
+    Ok(EquationFit3 { points, closed, deviation })
+}
+
+/// The 3D points of an equation curve, as few as keep the spline within its tolerance of the
+/// formulas. Refused when even the most points a spline takes are not close enough.
+pub fn fit3(vals: &BTreeMap<String, Value>, eq: &EquationCurve) -> Result<EquationFit3> {
+    let mut count = FIRST_COUNT;
+    for _ in 0..MAX_ROUNDS {
+        let fit = sample3(vals, eq, count, None)?;
+        if fit.deviation <= eq.tolerance {
+            return Ok(fit);
+        }
+        if count >= MAX_SPLINE_POINTS {
+            return Err(DocError::Invalid(format!(
+                "even {MAX_SPLINE_POINTS} points stray {} mm from the formulas, more than the tolerance of {} mm: raise the tolerance or narrow the range",
+                short(fit.deviation),
+                short(eq.tolerance)
+            )));
+        }
+        let ratio = (fit.deviation / eq.tolerance).powf(0.25) * 1.2;
+        let next = (count as f64 * ratio.max(1.5)).ceil();
+        count = if next.is_finite() && next < MAX_SPLINE_POINTS as f64 { next as usize } else { MAX_SPLINE_POINTS };
+    }
+    Err(DocError::Invalid("the equation curve's points could not be fitted".into()))
+}
+
+impl crate::Document {
+    /// Place the points of the sketch's equation curves where their formulas put them now (in
+    /// place), with the number of points each has. Their points are fixed, so the solve keeps
+    /// them there; a 3D curve's fit points are the drawn 3D curve's, which the solve does not
+    /// touch. A curve that is gone or is no longer of the kind it was made as is left as it is.
+    pub fn apply_equation_values(&self, vals: &BTreeMap<String, Value>, sk: &mut Sketch) -> Result<()> {
+        for k in 0..sk.equations.len() {
+            let Some(eq) = sk.equations.get(k).cloned() else { continue };
+            if eq.is_3d() {
+                let Some(wi) = sk.wire_index(&eq.curve) else { continue };
+                let Some(w) = sk.wires.get(wi).filter(|w| w.link.is_none()) else { continue };
+                // The same number of points, but whether the curve closes comes from the points
+                // the formulas give now, not from the ones it had (#12662).
+                let count = w.fit.len();
+                let fit = sample3(vals, &eq, count, None).map_err(|e| DocError::Expr(format!("equation curve {}: {e}", eq.curve)))?;
+                sk.place_equation_wire_points(wi, &fit.points)?;
+                continue;
+            }
+            let Some(ci) = sk.curve_index(&eq.curve) else { continue };
+            let Some(solidcraft_sketch::CurveKind::Spline { pts, control: false, periodic, .. }) = sk.curves.get(ci).map(|c| &c.kind) else {
+                continue;
+            };
+            let (count, closed) = (pts.len(), *periodic);
+            let fit = sample(vals, &eq, count, Some(closed)).map_err(|e| DocError::Expr(format!("equation curve {}: {e}", eq.curve)))?;
+            sk.place_equation_points(ci, &fit.points)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eq(x: Option<&str>, y: &str, start: &str, end: &str) -> EquationCurve {
+        EquationCurve {
+            curve: String::new(),
+            x: x.map(str::to_string),
+            y: y.into(),
+            z: None,
+            start: start.into(),
+            end: end.into(),
+            tolerance: DEFAULT_TOLERANCE,
+            variable_unit: VariableUnit::Number,
+            radians_trig: false,
+        }
+    }
+
+    /// The same curve lifted off the plane by a `z(t)` formula (#12662).
+    fn eq3(x: &str, y: &str, z: &str, start: &str, end: &str) -> EquationCurve {
+        EquationCurve { z: Some(z.into()), ..eq(Some(x), y, start, end) }
+    }
+
+    /// The same curve with its variable in its range's unit.
+    fn with_range_unit(eq: EquationCurve) -> EquationCurve {
+        EquationCurve { variable_unit: VariableUnit::Range, ..eq }
+    }
+
+    /// The same curve with its plain numbers in trig reading radians, as one saved before they
+    /// read degrees (#19630).
+    fn with_radians(eq: EquationCurve) -> EquationCurve {
+        EquationCurve { radians_trig: true, ..eq }
+    }
+
+    fn with_a(mm: f64, design_len: Option<f64>) -> BTreeMap<String, Value> {
+        let mut vals = BTreeMap::new();
+        vals.insert("a".to_string(), Value::length(mm));
+        if let Some(len) = design_len {
+            vals.insert(crate::eval::DESIGN_LEN.to_string(), Value::num(len));
+        }
+        vals
+    }
+
+    #[test]
+    fn a_circle_closes_and_stays_within_the_tolerance() {
+        let vals = BTreeMap::new();
+        // A curve saved before plain numbers read degrees (#19630) keeps reading radians.
+        let radians = with_radians(eq(Some("10 * cos(t)"), "10 * sin(t)", "0", "2 * pi"));
+        // The same circle written now: the variable runs in degrees, `rad` spells radians out.
+        let degrees = eq(Some("10 * cos(t)"), "10 * sin(t)", "0", "360");
+        let explicit_radians = eq(Some("10 * cos(t rad)"), "10 * sin(t rad)", "0 deg", "360 deg");
+        let legacy_bounds = with_radians(eq(Some("10 * cos(t)"), "10 * sin(t)", "0 deg", "360 deg"));
+        for e in [radians, degrees, explicit_radians, legacy_bounds] {
+            let fit = fit(&vals, &e).unwrap();
+            assert!(fit.closed);
+            assert!(fit.deviation <= DEFAULT_TOLERANCE, "{}", fit.deviation);
+            for p in &fit.points {
+                assert!((p.len() - 10.0).abs() < 1e-9, "{p:?}");
+            }
+            assert_eq!(fit.points.first(), fit.points.last());
+        }
+    }
+
+    #[test]
+    fn angle_bounds_keep_their_radian_scalar_even_in_new_curves() {
+        let vals = BTreeMap::new();
+        let e = eq(None, "x / 2", "0", "90 deg");
+        let simple = fit(&vals, &e).unwrap();
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        assert_eq!(simple.points.last(), Some(&Vec2::new(half_pi, half_pi / 2.0)));
+        // The default still applies while evaluating the bound expression itself.
+        let compound = eq(None, "x / 2", "0", "1 + 90 deg");
+        let fit = fit(&vals, &compound).unwrap();
+        let radians = 91.0_f64.to_radians();
+        assert!((fit.points.last().unwrap().x - radians).abs() < 1e-12);
+    }
+
+    /// A new curve reads plain numbers in trig as degrees, like the rest of the expression
+    /// language (#19630): `sin(90)` is 1.
+    #[test]
+    fn a_new_curve_reads_sin_90_as_one() {
+        let vals = BTreeMap::new();
+        let fit = fit(&vals, &eq(None, "sin(90)", "0 mm", "10 mm")).unwrap();
+        assert!(!fit.points.is_empty());
+        for p in &fit.points {
+            assert!((p.y - 1.0).abs() < 1e-12, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn the_variable_hides_a_parameter_and_parameters_drive_the_curve() {
+        let mut vals = BTreeMap::new();
+        vals.insert("t".to_string(), Value::length(1000.0));
+        vals.insert("amp".to_string(), Value::length(5.0));
+        // Saved before plain numbers read degrees: the mark keeps its radians (#19630).
+        let fit = fit(&vals, &with_radians(eq(None, "amp * sin(x / 10)", "0 mm", "100 mm"))).unwrap();
+        assert!(!fit.closed);
+        let (first, last) = (fit.points[0], *fit.points.last().unwrap());
+        assert!((first - Vec2::new(0.0, 0.0)).len() < 1e-9, "{first:?}");
+        assert!((last.x - 100.0).abs() < 1e-9 && (last.y - 5.0 * 10f64.sin()).abs() < 1e-9, "{last:?}");
+        assert!(fit.points.iter().all(|p| p.y.abs() <= 5.0 + 1e-9));
+    }
+
+    #[test]
+    fn a_design_in_inches_reads_bare_numbers_in_inches() {
+        let mut vals = BTreeMap::new();
+        vals.insert(crate::eval::DESIGN_LEN.to_string(), Value::num(25.4));
+        let fit = fit(&vals, &eq(Some("t"), "2", "0", "1")).unwrap();
+        let last = *fit.points.last().unwrap();
+        assert!((last - Vec2::new(25.4, 50.8)).len() < 1e-9, "{last:?}");
+    }
+
+    /// A bare number beside an area or a volume is in the design's unit squared or cubed, as a
+    /// parameter's is (`Defaults::for_unit`): beside a square inch, 3 is 3 in², not 3 mm².
+    #[test]
+    fn a_design_in_inches_reads_bare_areas_and_volumes_in_square_and_cubic_inches() {
+        let vals = with_a(25.4, Some(25.4));
+        let area = fit(&vals, &eq(Some("t"), "sqrt(a * a + 3)", "0", "1")).unwrap();
+        let volume = fit(&vals, &eq(Some("t"), "(a * a * a + 7) / (a * a)", "0", "1")).unwrap();
+        for (fit, y) in [(area, 50.8), (volume, 203.2)] {
+            let last = *fit.points.last().unwrap();
+            assert!((last - Vec2::new(25.4, y)).len() < 1e-9, "{last:?}");
+        }
+    }
+
+    /// Plain numbers read degrees in the formulas' trig calls, constants as well as the variable
+    /// (#19630): the same `cos(0.5)` a sketch point reads in degrees, now here too; `rad`
+    /// spells radians out. A curve saved before the change keeps its radians.
+    #[test]
+    fn plain_numbers_read_degrees_in_trig_calls_and_rad_spells_radians_out() {
+        let vals = BTreeMap::new();
+        let deg = fit(&vals, &eq(None, "cos(0.5)", "0 mm", "10 mm")).unwrap();
+        for p in &deg.points {
+            assert!((p.y - 0.5f64.to_radians().cos()).abs() < 1e-9, "{p:?}");
+        }
+        let rad = fit(&vals, &eq(None, "cos(0.5 rad)", "0 mm", "10 mm")).unwrap();
+        for p in &rad.points {
+            assert!((p.y - 0.5f64.cos()).abs() < 1e-9, "{p:?}");
+        }
+        let marked = fit(&vals, &with_radians(eq(None, "cos(0.5)", "0 mm", "10 mm"))).unwrap();
+        for p in &marked.points {
+            assert!((p.y - 0.5f64.cos()).abs() < 1e-9, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn more_points_where_the_tolerance_is_tighter() {
+        let vals = BTreeMap::new();
+        let mut e = with_radians(eq(Some("t * cos(t)"), "t * sin(t)", "0", "6 * pi"));
+        e.tolerance = 0.1;
+        let loose = fit(&vals, &e).unwrap();
+        e.tolerance = 0.005;
+        let tight = fit(&vals, &e).unwrap();
+        assert!(tight.points.len() > loose.points.len(), "{} vs {}", tight.points.len(), loose.points.len());
+        assert!(tight.deviation <= 0.005 && loose.deviation <= 0.1);
+    }
+
+    /// A wave in step with the samples is zero at a quarter, a half and three quarters of every
+    /// span, and was drawn as a flat line through its zeros at 9 points, its whole height off it
+    /// (#10404). Now each is drawn following its wave, measured densely within twice its
+    /// tolerance, or refused as too fine for it; the coarser three are drawn. Angles are in
+    /// degrees (#19630): `64 * 180 * x` is the issue's `64 * pi * x` in radians. Near-miss
+    /// frequencies keep the moving spot from being tuned to the issue's.
+    #[test]
+    fn a_wave_in_step_with_the_samples_is_not_drawn_flat() {
+        let vals = BTreeMap::new();
+        let mut drawn = 0;
+        for (y, tol) in [
+            ("sin(64 * 180 * x)", 0.0001),
+            ("sin(64 * 180 * x)", 0.01),
+            ("sin(64 * 180 * x)", 0.1),
+            ("sin(32 * 180 * x)", 0.1),
+            ("0.01 * sin(64 * 180 * x)", 0.001),
+            ("sin(800 * 180 * x)", 0.01),
+            ("sin(2048 * 180 * x)", 0.0001),
+            ("sin(63 * 180 * x)", 0.01),
+            ("sin(96 * 180 * x)", 0.01),
+            ("sin(799 * 180 * x)", 0.01),
+        ] {
+            let mut e = eq(None, y, "0", "1");
+            e.tolerance = tol;
+            let Ok(f) = fit(&vals, &e) else { continue };
+            drawn += 1;
+            // The distance to the spline is the least over its pieces; the piece under the place
+            // and its two neighbours can only give that or more, so the bound holds for the spline.
+            let pieces = fit_beziers_mode(&f.points, f.closed).unwrap();
+            let d = defaults(&vals, e.radians_trig);
+            let far = (0..=5_000)
+                .map(|k| {
+                    let at = k as f64 / 5_000.0;
+                    let q = point_at(&vals, &e, at, d).unwrap();
+                    let under = ((at * pieces.len() as f64) as usize).min(pieces.len() - 1);
+                    pieces[under.saturating_sub(1)..(under + 2).min(pieces.len())]
+                        .iter()
+                        .map(|piece| bezier_distance(piece, q))
+                        .fold(f64::INFINITY, f64::min)
+                })
+                .fold(0.0, f64::max);
+            assert!(far <= 2.0 * tol, "{y} at {tol} mm: {} points, {far} mm off at worst", f.points.len());
+        }
+        assert_eq!(drawn, 3, "the three coarser waves are drawn, the finer ones refused");
+    }
+
+    #[test]
+    fn hostile_formulas_and_ranges_are_refused() {
+        let vals = BTreeMap::new();
+        for (x, y, a, b, tol) in [
+            (Some("t"), "sqrt(t)", "-1", "1", DEFAULT_TOLERANCE),
+            (Some("t"), "1 / t", "-1", "1", DEFAULT_TOLERANCE),
+            (Some("t"), "t", "0", "0", DEFAULT_TOLERANCE),
+            (Some("t"), "t", "0", "1e300", DEFAULT_TOLERANCE),
+            (Some("t"), "t", "0", "nan", DEFAULT_TOLERANCE),
+            (Some("t"), "t", "0", "(2 mm)^3", DEFAULT_TOLERANCE),
+            (Some("t"), "t", "2 mm * 2 mm", "9", DEFAULT_TOLERANCE),
+            (Some("t * 1 deg"), "t", "0", "1", DEFAULT_TOLERANCE),
+            (Some("1e300 * t"), "t", "0", "1", DEFAULT_TOLERANCE),
+            (Some("5"), "5", "0", "1", DEFAULT_TOLERANCE),
+            (Some(""), "t", "0", "1", DEFAULT_TOLERANCE),
+            (Some("t"), "t", "0", "1", f64::NAN),
+            (Some("t"), "t", "0", "1", 0.0),
+            (Some("t"), "unknown_name * t", "0", "1", DEFAULT_TOLERANCE),
+            (Some("t"), "sin(1e5 * t)", "0", "1000", 1e-4),
+        ] {
+            let mut e = eq(x, y, a, b);
+            e.tolerance = tol;
+            assert!(fit(&vals, &e).is_err(), "{x:?} {y} {a}..{b} {tol}");
+        }
+        let long = "t + ".repeat(400) + "t";
+        assert!(fit(&vals, &eq(Some(&long), "t", "0", "1")).is_err());
+    }
+
+    /// The issue's parabola (#9333): y = a^2 / (4 t) over t from a to 3a, where t is a length.
+    /// Every point is exact, and the curve is the same in millimetres whatever the design's unit.
+    #[test]
+    fn a_variable_in_its_ranges_unit_gives_the_exact_parabola_in_any_design_unit() {
+        for design_len in [None, Some(25.4)] {
+            let vals = with_a(10.0, design_len);
+            let e = with_range_unit(eq(Some("t"), "a ^ 2 / (4 * t)", "a", "3 * a"));
+            let fit = fit(&vals, &e).unwrap();
+            let (first, last) = (fit.points[0], *fit.points.last().unwrap());
+            assert!((first - Vec2::new(10.0, 2.5)).len() < 1e-9, "{design_len:?} {first:?}");
+            assert!((last - Vec2::new(30.0, 100.0 / 120.0)).len() < 1e-9, "{design_len:?} {last:?}");
+            for p in &fit.points {
+                assert!((p.y - 100.0 / (4.0 * p.x)).abs() < 1e-9 && (10.0 - 1e-9..=30.0 + 1e-9).contains(&p.x), "{design_len:?} {p:?}");
+            }
+            assert!(fit.deviation <= DEFAULT_TOLERANCE);
+        }
+    }
+
+    /// The explicit form names its variable x; bare numbers beside it are in the design's unit.
+    #[test]
+    fn the_explicit_form_and_bare_numbers_follow_the_design_unit() {
+        let vals = with_a(25.4, Some(25.4));
+        let fit = fit(&vals, &with_range_unit(eq(None, "x + 1", "0", "a"))).unwrap();
+        let (first, last) = (fit.points[0], *fit.points.last().unwrap());
+        assert!((first - Vec2::new(0.0, 25.4)).len() < 1e-9, "{first:?}");
+        assert!((last - Vec2::new(25.4, 50.8)).len() < 1e-9, "{last:?}");
+    }
+
+    /// The rule the issue settled for the range's two ends (#9333).
+    #[test]
+    fn a_range_gives_its_unit_only_from_lengths_and_plain_numbers_beside_them() {
+        // A plain number beside a length is in the design's unit, on either side.
+        for (design_len, unit) in [(None, 1.0), (Some(25.4), 25.4)] {
+            let vals = with_a(100.0, design_len);
+            let up = fit(&vals, &with_range_unit(eq(Some("t"), "t / 2", "1", "a"))).unwrap();
+            assert!((up.points[0] - Vec2::new(unit, unit / 2.0)).len() < 1e-9, "{:?}", up.points[0]);
+            assert!((*up.points.last().unwrap() - Vec2::new(100.0, 50.0)).len() < 1e-9);
+            let down = fit(&vals, &with_range_unit(eq(Some("t"), "t / 2", "a", "1"))).unwrap();
+            assert!((down.points[0] - Vec2::new(100.0, 50.0)).len() < 1e-9);
+            assert!((*down.points.last().unwrap() - Vec2::new(unit, unit / 2.0)).len() < 1e-9);
+        }
+        // Nothing else: a length and an angle, and ends with no length to give.
+        let vals = with_a(10.0, None);
+        for (a, b) in [("a", "90 deg"), ("90 deg", "a"), ("0 deg", "90 deg"), ("0", "90 deg"), ("90 deg", "0"), ("0", "1")] {
+            let why = fit(&vals, &with_range_unit(eq(Some("t"), "t", a, b))).unwrap_err().to_string();
+            assert!(
+                why.contains(
+                    "with the variable in its range's unit, start and end must both be lengths, or one a length and the other a plain number"
+                ),
+                "{a}..{b}: {why}"
+            );
+        }
+        // Off, the same ranges build, with the variable a plain number.
+        assert!(fit(&vals, &eq(Some("t"), "t", "a", "90 deg")).is_ok());
+    }
+
+    /// Off (#9333): the variable is a plain number over a length range, as saved curves expect.
+    #[test]
+    fn without_the_flag_the_variable_stays_a_plain_number() {
+        let vals = with_a(10.0, None);
+        let plain = fit(&vals, &eq(Some("t"), "t * t / 20", "0 mm", "40 mm")).unwrap();
+        let last = *plain.points.last().unwrap();
+        assert!((last - Vec2::new(40.0, 80.0)).len() < 1e-9, "{last:?}");
+        assert!(fit(&vals, &eq(Some("t"), "a ^ 2 / (4 * t)", "a", "3 * a")).unwrap_err().to_string().contains("an area"));
+        // On, that plain-number formula is a length squared, and is refused rather than misread.
+        assert!(fit(&vals, &with_range_unit(eq(Some("t"), "t * t / 20", "0 mm", "40 mm"))).is_err());
+    }
+
+    #[test]
+    fn hostile_formulas_with_the_variable_in_its_ranges_unit_are_refused() {
+        let vals = with_a(10.0, Some(25.4));
+        for (x, y, a, b) in [
+            ("t", "a ^ 2 / (4 * t)", "0", "a"),
+            ("t", "sqrt(t)", "a", "3 * a"),
+            ("t", "t ^ 1000", "a", "3 * a"),
+            ("t", "t", "a", "a"),
+            ("t", "t", "0", "1e300 mm"),
+            ("t", "t", "a", "1e308 in"),
+            ("t", "t", "a", "nan"),
+            ("t", "t", "a * a", "3 * a"),
+            ("1e300 * t", "t", "a", "3 * a"),
+            ("sin(t)", "t", "a", "3 * a"),
+            ("t", "unknown_name * t", "a", "3 * a"),
+        ] {
+            assert!(fit(&vals, &with_range_unit(eq(Some(x), y, a, b))).is_err(), "{x} {y} {a}..{b}");
+        }
+    }
+
+    /// A helix (#12662): x = 10 cos t, y = 10 sin t, z = t / 2 over two turns. Every point is on
+    /// the cylinder and on the helix, and the spline stays within the tolerance of the formulas.
+    #[test]
+    fn a_3d_curve_follows_its_formulas_within_the_tolerance() {
+        let vals = BTreeMap::new();
+        let e = with_radians(eq3("10 * cos(t)", "10 * sin(t)", "t / 2", "0", "4 * pi"));
+        let fit = fit3(&vals, &e).unwrap();
+        assert!(!fit.closed);
+        assert!(fit.deviation <= DEFAULT_TOLERANCE, "{}", fit.deviation);
+        for p in &fit.points {
+            assert!((Vec2::new(p.x, p.y).len() - 10.0).abs() < 1e-9, "{p:?}");
+            assert!((p.x - 10.0 * (2.0 * p.z).cos()).abs() < 1e-9 && (p.y - 10.0 * (2.0 * p.z).sin()).abs() < 1e-9, "{p:?}");
+        }
+        let (first, last) = (fit.points[0], *fit.points.last().unwrap());
+        assert!((first - Vec3::new(10.0, 0.0, 0.0)).len() < 1e-9, "{first:?}");
+        assert!((last.z - 2.0 * std::f64::consts::PI).abs() < 1e-9, "{last:?}");
+    }
+
+    /// A full turn at one height is a 3D circle: it closes on itself, its last point the first.
+    #[test]
+    fn a_3d_curve_that_ends_where_it_starts_closes() {
+        let vals = BTreeMap::new();
+        let fit = fit3(&vals, &with_radians(eq3("12 * cos(t)", "12 * sin(t)", "5", "0", "2 * pi"))).unwrap();
+        assert!(fit.closed);
+        assert_eq!(fit.points.first(), fit.points.last());
+        assert!(fit.deviation <= DEFAULT_TOLERANCE);
+        assert!(fit.points.iter().all(|p| (p.z - 5.0).abs() < 1e-9), "a flat circle at z = 5");
+    }
+
+    /// The explicit form is a plane curve: it takes no `z`, which `check` refuses.
+    #[test]
+    fn the_explicit_form_takes_no_z() {
+        let vals = BTreeMap::new();
+        let mut e = eq(None, "x / 2", "0", "10");
+        e.z = Some("x".into());
+        assert!(check(&e).is_err());
+        assert!(fit3(&vals, &e).is_err());
+        // A 3D curve needs all three formulas.
+        assert!(sample3(&vals, &eq(Some("t"), "t", "0", "1"), 9, None).is_err());
+    }
+
+    #[test]
+    fn hostile_3d_formulas_and_ranges_are_refused() {
+        let vals = BTreeMap::new();
+        for (x, y, z, a, b) in [
+            ("t", "t", "sqrt(t)", "-1", "1"),
+            ("t", "t", "1 / t", "-1", "1"),
+            ("t", "t", "t", "0", "0"),
+            ("t", "t", "t", "0", "1e300"),
+            ("t", "t", "t", "0", "nan"),
+            ("t", "t", "1e300 * t", "0", "1"),
+            ("5", "5", "5", "0", "1"),
+            ("t", "sin(1e5 * t)", "t", "0", "1000"),
+        ] {
+            assert!(fit3(&vals, &eq3(x, y, z, a, b)).is_err(), "{x} {y} {z} {a}..{b}");
+        }
+        let long = "t + ".repeat(400) + "t";
+        assert!(fit3(&vals, &eq3("t", "t", &long, "0", "1")).is_err());
+    }
+}

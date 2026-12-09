@@ -1,0 +1,392 @@
+//! Contracts and result types for the surface analyses, the commands in
+//! `cmd/surface_analysis.rs`; the handlers validate domain ranges.
+use super::types::LengthExpr;
+use super::{AxisDir, Point3, present};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// `true`, `false` or null, with the handler's message for anything else.
+fn flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(serde::de::Error::custom("must be true or false")),
+    }
+}
+
+/// Say which view analysis is on (zebra, draft, overhang, curvature map, environment map,
+/// accessibility, continuity, isocurves or curvature combs: one at a time), or turn it off.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct AnalysisParams {
+    /// Turn the view analysis on now off.
+    #[serde(default, deserialize_with = "flag")]
+    pub off: Option<bool>,
+}
+
+/// What `inspect.analysis` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AnalysisState {
+    /// The command id of the view analysis on (after `off`), or null when none is.
+    pub active: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ZebraParams {
+    /// Stripe frequency across the view, including fractional values. Default 12; 1…200.
+    pub stripes: Option<f64>,
+    pub clear: Option<bool>,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DraftParams {
+    /// Nonzero pull direction. Default +Z; normalised by the handler.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "AxisDir")]
+    pub pull: Option<AxisDir>,
+    /// Threshold in degrees, 0 inclusive to 90 exclusive. Default 1.
+    pub angle: Option<f64>,
+    pub clear: Option<bool>,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct OverhangParams {
+    /// Build axis or nonzero build direction. Default +Z.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "AxisDir")]
+    pub direction: Option<AxisDir>,
+    /// Overhang limit in degrees from vertical, 0…90 inclusive. Default 45.
+    #[schemars(range(min = 0.0, max = 90.0))]
+    pub angle: Option<f64>,
+    /// Additional angle a region may reach above the limit before being highlighted. Default 0.
+    #[schemars(range(min = 0.0, max = 90.0))]
+    pub angle_tolerance_deg: Option<f64>,
+    /// Turn Overhang Analysis off.
+    pub clear: Option<bool>,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct OverhangReportParams {
+    /// Placed body name. Omit to measure all visible bodies together on one build plate.
+    pub body: Option<String>,
+    /// Build axis or nonzero build direction. Default +Z.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "AxisDir")]
+    pub direction: Option<AxisDir>,
+    /// Overhang limit in degrees from vertical, 0…90 inclusive. Default 45.
+    #[schemars(range(min = 0.0, max = 90.0))]
+    pub angle: Option<f64>,
+    /// Additional angle a region may reach above the limit before being measured. Default 0.
+    #[schemars(range(min = 0.0, max = 90.0))]
+    pub angle_tolerance_deg: Option<f64>,
+}
+/// The overhanging regions of the measured bodies, estimated from their trimmed B-rep faces.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct OverhangReport {
+    /// The unit build direction in world coordinates.
+    pub direction: [f64; 3],
+    pub angle_deg: f64,
+    pub angle_tolerance_deg: f64,
+    /// The limit plus the tolerance, capped at 90°. A face exactly at this angle passes.
+    pub effective_angle_deg: f64,
+    /// The lowest body point projected along the build direction from the world origin.
+    pub plate_level_mm: Option<f64>,
+    /// Sum of the measured face areas. When incomplete, it describes only the measured faces.
+    pub total_area_mm2: f64,
+    /// Number of measured faces with a positive overhanging area.
+    pub face_count: usize,
+    pub steepest_angle_deg: Option<f64>,
+    /// Estimated point of the steepest overhang, in world mm.
+    pub steepest_point_mm: Option<[f64; 3]>,
+    /// Estimated lowest point along the build direction, in world mm.
+    pub lowest_point_mm: Option<[f64; 3]>,
+    pub faces: Vec<OverhangFace>,
+    /// Bodies or faces that could not be measured, with the reason.
+    pub unchecked: Vec<UncheckedOverhang>,
+    /// Whether all requested geometry was checked.
+    pub complete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct OverhangFace {
+    /// The placed body name.
+    pub body: String,
+    /// Zero-based B-rep face index of this revision, as in `model.faces`.
+    pub face: usize,
+    /// Area of this face past the angle limit, in mm².
+    pub area_mm2: f64,
+    /// The steepest angle measured on this overhang in degrees from vertical.
+    pub steepest_angle_deg: f64,
+    /// Estimated point of the steepest overhang, in world mm.
+    pub steepest_point_mm: [f64; 3],
+    /// Estimated lowest point along the build direction, in world mm.
+    pub lowest_point_mm: [f64; 3],
+}
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UncheckedOverhang {
+    pub body: String,
+    /// The face index, or null if the whole body could not be measured.
+    pub face: Option<usize>,
+    pub reason: String,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct EnvironmentParams {
+    pub clear: Option<bool>,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct AccessibilityParams {
+    /// Nonzero direction the tool comes from. Default +Z.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "AxisDir")]
+    pub direction: Option<AxisDir>,
+    pub clear: Option<bool>,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct CurvatureParams {
+    /// Radius in mm shown red, greater than 1e-6 and less than 1e9.
+    /// Default a tenth of the largest model diagonal, or 10 mm for an empty model.
+    pub radius: Option<f64>,
+    pub clear: Option<bool>,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ThicknessParams {
+    /// The thinnest wall wanted: a number in the design's length unit, or an expression. More
+    /// than 0 and less than 1e6 mm. Default 1 mm.
+    #[serde(default)]
+    pub min: Option<LengthExpr>,
+    /// The thickest wall wanted: a number in the design's length unit, or an expression. More than
+    /// `min` and less than 1e6 mm. Default none.
+    #[serde(default)]
+    pub max: Option<LengthExpr>,
+    pub clear: Option<bool>,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum EdgePick {
+    Index { index: usize },
+    Point(Point3),
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ContinuityParams {
+    /// Body name; otherwise visible bodies. At most 64 bodies in one call.
+    pub body: Option<String>,
+    /// At most 512 edge indices or points. Empty/absent measures all seams.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<EdgePick>")]
+    pub edges: Option<Vec<EdgePick>>,
+    /// Integer stations per edge, 3…257. Default 33.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub samples: Option<f64>,
+    /// Positional tolerance in mm, 0…1e9 exclusive. Default .001.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub gap_tolerance_mm: Option<f64>,
+    /// Normal angle tolerance in degrees. Default 1.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub angle_tolerance_deg: Option<f64>,
+    /// Curvature tolerance in inverse mm. Default .01.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub curvature_tolerance_per_mm: Option<f64>,
+    /// Tolerance on the jump of the curvature's change across the seam (G3) in inverse mm².
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub curvature_change_tolerance_per_mm2: Option<f64>,
+    /// Tolerance on the jump of that change's rate (G4) in inverse mm³.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub curvature_change_rate_tolerance_per_mm3: Option<f64>,
+    /// Preserve other measured seams, replacing only matching body/edge records.
+    pub add: Option<bool>,
+    pub clear: Option<bool>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Analysis {
+    Zebra {
+        stripes: f64,
+    },
+    Draft {
+        pull: [f64; 3],
+        angle: f64,
+    },
+    Overhang {
+        direction: [f64; 3],
+        angle: f64,
+        angle_tolerance_deg: f64,
+    },
+    Curvature {
+        radius: f64,
+    },
+    Environment,
+    Access {
+        dir: [f64; 3],
+    },
+    /// The thinnest and thickest wall wanted (mm), as given.
+    Thickness {
+        min: f64,
+        max: Option<f64>,
+    },
+}
+#[derive(Serialize, JsonSchema)]
+pub struct AnalysisResult {
+    pub analysis: Option<Analysis>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+/// A point a Thickness analysis measured at.
+#[derive(Serialize, JsonSchema)]
+pub struct ThicknessPlace {
+    /// The thickness there (mm).
+    pub thickness: f64,
+    /// The point on the body's surface, in world coordinates (mm).
+    pub point: [f64; 3],
+    /// The body face the point is on.
+    pub face: usize,
+}
+/// The thinnest place of every body measured.
+#[derive(Serialize, JsonSchema)]
+pub struct BodyPlace {
+    pub body: String,
+    /// The thickness there (mm).
+    pub thickness: f64,
+    /// The point on the body's surface, in world coordinates (mm).
+    pub point: [f64; 3],
+    /// The body face the point is on.
+    pub face: usize,
+}
+/// What a Thickness analysis measured on one body.
+#[derive(Serialize, JsonSchema)]
+pub struct BodyThickness {
+    pub body: String,
+    /// Points measured: positions of the body's display mesh, spread over every face.
+    pub measured: usize,
+    /// Points that could not be measured.
+    pub unmeasured: usize,
+    /// Why nothing was measured on the body, if nothing was (a surface body, a mesh body, too
+    /// many points).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
+    /// Why some points were not measured, when it is not for want of a normal or a hit: the
+    /// analysis's work for the body was spent (a large or blended body), or it was stopped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_measured: Option<String>,
+    /// The thinnest of the points measured.
+    pub thinnest: Option<ThicknessPlace>,
+    /// The thickest of the points measured.
+    pub thickest: Option<ThicknessPlace>,
+    /// How many of the points measured are thinner than `min`.
+    pub below_min: usize,
+    /// How many of the points measured are thicker than `max`, when there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub above_max: Option<usize>,
+}
+/// What `inspect.thickness` returns.
+#[derive(Serialize, JsonSchema)]
+pub struct ThicknessResult {
+    pub analysis: Option<Analysis>,
+    /// Each shown body, as measured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bodies: Vec<BodyThickness>,
+    /// The shown bodies past the 64 one call measures, by name: not in `bodies` or `thinnest`
+    /// (the viewport still shades them).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
+    /// In the desktop app, the shown bodies still being measured beside the window, by name: not
+    /// in `bodies` or `thinnest` yet. The view colours each as it is done; run the command again
+    /// for their numbers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub measuring: Vec<String>,
+    /// The thinnest place of all the bodies measured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinnest: Option<BodyPlace>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+#[derive(Serialize, JsonSchema)]
+pub struct Metric {
+    pub value: f64,
+    pub at: [f64; 3],
+    pub edge_fraction: f64,
+}
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Smooth,
+    CurvatureJump,
+    Sharp,
+    Gap,
+}
+#[derive(Serialize, JsonSchema)]
+pub struct EdgeReport {
+    pub edge: usize,
+    pub length_mm: f64,
+    pub samples: usize,
+    pub gap_mm: Metric,
+    pub normal_angle_deg: Metric,
+    pub curvature_jump_per_mm: Metric,
+    pub curvature_change_jump_per_mm2: Metric,
+    pub curvature_change_rate_jump_per_mm3: Metric,
+    /// The highest continuity order met along the whole edge (`g0`…`g4`), null where the faces do
+    /// not meet.
+    pub order: Option<String>,
+    pub verdict: Verdict,
+}
+#[derive(Serialize, JsonSchema)]
+pub struct BodyReport {
+    pub body: String,
+    pub edges: Vec<EdgeReport>,
+    pub skipped: usize,
+    pub unmeasured: usize,
+}
+#[derive(Serialize, JsonSchema)]
+pub struct Tolerances {
+    pub gap_mm: f64,
+    pub angle_deg: f64,
+    pub curvature_per_mm: f64,
+    pub curvature_change_per_mm2: f64,
+    pub curvature_change_rate_per_mm3: f64,
+}
+#[derive(Serialize, JsonSchema)]
+pub struct Summary {
+    pub edges: usize,
+    pub smooth: usize,
+    pub curvature_jump: usize,
+    pub sharp: usize,
+    pub gap: usize,
+    pub skipped: usize,
+    pub unmeasured: usize,
+    /// How many edges meet each order.
+    pub orders: serde_json::Map<String, Value>,
+    pub worst: Option<Verdict>,
+}
+#[derive(Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ContinuityResult {
+    Cleared {
+        analysis: String,
+        cleared: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        param_warnings: Vec<String>,
+    },
+    Measured {
+        analysis: String,
+        samples: usize,
+        tolerances: Tolerances,
+        bodies: Vec<BodyReport>,
+        summary: Summary,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        param_warnings: Vec<String>,
+    },
+}

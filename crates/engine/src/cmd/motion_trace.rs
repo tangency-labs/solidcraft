@@ -1,6 +1,7 @@
 //! Associative trace definitions and dependency checks. Sampling uses the existing motion
 //! driver on a scratch session; only a changed generated wire is handed to the evaluator.
 
+use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -8,7 +9,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::joints::{self, JointOrigin, Snap};
 use solidcraft_doc::motion::{MotionTrace, TraceMotion};
 use solidcraft_doc::{IDENTITY, apply_point};
-use solidcraft_geom::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::params::{bad, bool_};
 use crate::{Result, Session};
@@ -51,22 +52,14 @@ pub(super) fn source(s: &Session, p: &Value, cmd: &str) -> Result<MotionTrace> {
     let (occurrence, local) = super::traced_point(s, p, cmd)?;
     let point = match p.get("point_ref") {
         Some(v) => {
-            let mut reference = v.clone();
             // The origin parser uses an occurrence's first placement. A trace can name a
             // different nested instance; convert its world pick to that canonical frame.
-            let id = occurrence.last().copied().unwrap_or(0);
-            let placed = placed_world(s, &occurrence)?;
-            let inverse = solidcraft_doc::mat_inverse(&placed).ok_or_else(|| bad(cmd, "invalid occurrence placement"))?;
-            let canonical = joints::occurrence_world(&s.doc, id);
-            for key in ["face", "circle", "edge", "point", "corner"] {
-                if let Some(at) = reference.get(key).and_then(crate::params::vec3) {
-                    let at = apply_point(&canonical, apply_point(&inverse, at));
-                    reference[key] = json!([at.x, at.y, at.z]);
-                }
-            }
-            if let Some(z) = reference.get("z").and_then(crate::params::vec3) {
-                let z = solidcraft_doc::apply_vector(&canonical, solidcraft_doc::apply_vector(&inverse, z));
-                reference["z"] = json!([z.x, z.y, z.z]);
+            placed_world(s, &occurrence)?;
+            let mut reference = super::super::joints::in_first_placement(s, v, &occurrence, cmd)?;
+            // The trace's `occurrence` names the placement, and the reference now sits in its
+            // part's first placement: a pick's `path` would anchor it on the copy a second time.
+            if let Some(m) = reference.as_object_mut() {
+                m.remove("path");
             }
             let o = super::super::joints::origin_param(s, Some(&reference), cmd)?;
             if o.occurrence != occurrence.last().copied().unwrap_or(0) {
@@ -74,7 +67,7 @@ pub(super) fn source(s: &Session, p: &Value, cmd: &str) -> Result<MotionTrace> {
             }
             o
         }
-        None => JointOrigin { occurrence: occurrence.last().copied().unwrap_or(0), snap: Snap::Point { point: local, z: None, x: None } },
+        None => JointOrigin::new(occurrence.last().copied().unwrap_or(0), Snap::Point { point: local, z: None, x: None }),
     };
     let referenced = apply_point(&joints::resolve_origin(&s.doc, &s.model.state(), &point)?, Vec3::ZERO);
     if referenced.dist(local) > 1e-4 {
@@ -168,7 +161,7 @@ fn inputs(s: &Session, t: &MotionTrace) -> Result<Value> {
     // The plan reads only driving inputs, not the picked point or displayed placement.
     let p = params(t, at);
     placed_world(s, &t.occurrence)?;
-    let (default, given, plan) = super::motion_plan(s, &p, CMD)?;
+    let (default, given, mut plan) = super::motion_plan(s, &p, CMD)?;
     let n = super::sample_count(&p, default.min(super::MAX_TRACE), super::MAX_TRACE, CMD)?;
     let (occurrences, ids) = graph(s, t);
     let st = s.model.state();
@@ -179,12 +172,14 @@ fn inputs(s: &Session, t: &MotionTrace) -> Result<Value> {
         let mut definition = j.clone();
         definition.name.clear();
         definition.values = seeds.get(&j.id).map(|q| (*q).clone()).unwrap_or_default();
-        let (offset, angle, q) = joints::expressed(&params, &definition)?;
+        let (offset_xy, offset, angle, q) = joints::expressed(&params, &definition)?;
+        definition.offset_xy = offset_xy;
         definition.offset = offset;
         definition.angle = angle;
         definition.values = q;
+        definition.limits = joints::expressed_limits(&params, &definition)?;
         definition.exprs = Default::default();
-        let fa = joints::resolve_origin(&s.doc, &st, &j.a)?;
+        let fa = definition.offset_frame_a(joints::resolve_origin(&s.doc, &st, &j.a)?);
         let fb = joints::resolve_origin(&s.doc, &st, &j.b)?;
         joints.push(json!([definition, fa, fb]));
     }
@@ -211,7 +206,26 @@ fn inputs(s: &Session, t: &MotionTrace) -> Result<Value> {
         })
         .collect();
     let study = match &t.motion {
-        TraceMotion::Study { study } => s.doc.assembly.studies.iter().find(|m| m.id == *study).map(|m| json!([m.steps, m.keys])),
+        TraceMotion::Study { study } => match s.doc.assembly.studies.iter().find(|m| m.id == *study) {
+            Some(m) => {
+                let resolved = if m.has_model_keys() { m.clone() } else { super::resolve_study(s, m, CMD)? };
+                let config_rows: Vec<_> = resolved
+                    .configs
+                    .iter()
+                    .map(|c| {
+                        s.doc
+                            .configs
+                            .row(solidcraft_doc::config::RowKey::Name(&c.config))
+                            .map(|row| json!([row.name, row.cells]))
+                            .unwrap_or(Value::Null)
+                    })
+                    .collect();
+                let config_table =
+                    if resolved.configs.is_empty() { Value::Null } else { json!([&s.doc.configs.columns, &s.doc.configs.rules, config_rows]) };
+                Some(json!([resolved.steps, resolved.keys, resolved.configs, resolved.params, config_table]))
+            }
+            None => None,
+        },
         _ => None,
     };
     let contact = if s.doc.assembly.contact_enabled {
@@ -225,7 +239,8 @@ fn inputs(s: &Session, t: &MotionTrace) -> Result<Value> {
     // A plan fills unkeyed coordinates from the current pose. They belong to the retained
     // branch seed instead; normalizing the small value vectors avoids copying the document
     // merely to check whether a cached trace is still valid.
-    let mut ends = [plan(s, 0, n), plan(s, n - 1, n)];
+    let mut scratch = s.scratch();
+    let mut ends = [plan(&mut scratch, 0, n)?, plan(&mut scratch, n - 1, n)?];
     for end in &mut ends {
         for (id, values) in end {
             if let Some(seed) = seeds.get(id) {
@@ -254,6 +269,7 @@ fn seeded(s: &Session, t: &MotionTrace) -> Session {
 pub(super) fn remember(s: &mut Session, t: &MotionTrace) {
     let key = inputs(s, t).map_err(|e| e.to_string());
     if let Ok(key) = &key
+        // design-only: a motion trace's wire is in one of the design's sketches.
         && let Some(points) = s.doc.sketch(t.sketch).ok().and_then(|sk| sk.wires.iter().find(|w| w.id == t.wire)).map(|w| w.fit.clone())
     {
         remember_points(s, t.sketch, key.clone(), points);
@@ -278,7 +294,7 @@ fn same_points(a: &[Vec3], b: &[Vec3]) -> bool {
 fn sample(s: &Session, t: &MotionTrace) -> Result<Vec<Vec3>> {
     let at = local(s, t)?;
     let mut scratch = seeded(s, t);
-    scratch.pending_moves.clear();
+    scratch.clear_pending_moves();
     let world = placed_world(&scratch, &t.occurrence)?;
     let p = params(t, apply_point(&world, at));
     let (mut points, _) = super::sample_trace(&scratch, &p, CMD)?;
@@ -292,8 +308,9 @@ fn sample(s: &Session, t: &MotionTrace) -> Result<Vec<Vec3>> {
 /// Refresh generated curves once after the input model and joint origins are current. A
 /// failed dependency retains the last curve and publishes a warning instead of a stale success.
 pub(crate) fn refresh(s: &mut Session) {
-    // Designs without associations pay no dependency-walk or geometry-check cost.
-    if s.doc.assembly.traces.is_empty() {
+    // Designs without associations (and scratch evaluation copies) pay no trace-refresh cost
+    // and must not recursively re-enter `inputs`/`sample` during `StudyModelApplier` resets.
+    if s.is_copy || s.doc.assembly.traces.is_empty() {
         s.motion_traces.entries = Default::default();
         s.motion_traces.history = Default::default();
         return;
@@ -330,6 +347,7 @@ pub(crate) fn refresh(s: &mut Session) {
         let unchanged = s.motion_traces.entries.get(&t.sketch).is_some_and(|old| old.inputs == key);
         if unchanged
             && cached.as_ref().is_none_or(|points| {
+                // design-only: a motion trace's wire is in one of the design's sketches.
                 s.doc.sketch(t.sketch).ok().and_then(|sk| sk.wires.iter().find(|w| w.id == t.wire)).is_some_and(|w| same_points(&w.fit, points))
             })
         {
@@ -352,14 +370,18 @@ pub(crate) fn refresh(s: &mut Session) {
             remember_points(s, t.sketch, key.clone(), points.clone());
         }
         let error = match result {
+            // design-only: a motion trace's wire is in one of the design's sketches.
             Ok(points) => match s.doc.sketch(t.sketch).ok().and_then(|sk| sk.wires.iter().find(|w| w.id == t.wire)) {
                 Some(wire) if same_points(&wire.fit, &points) => None,
                 Some(_) => {
+                    // design-only: a motion trace's wire is in one of the design's sketches.
                     if let Ok(sk) = s.doc_mut().sketch_mut(t.sketch)
                         && let Some(wire) = sk.wires.iter_mut().find(|w| w.id == t.wire)
                     {
                         wire.pts = solidcraft_sketch::fit_polyline(&points);
                         wire.fit = points;
+                        // Its points are new: 3D constraints on the old ones go (#10608).
+                        sk.drop_wire_constraints_on(&t.wire);
                         changed = true;
                     }
                     None
@@ -372,6 +394,7 @@ pub(crate) fn refresh(s: &mut Session) {
     }
     if changed {
         s.model.evaluate(&s.doc);
+        s.evaluations = s.evaluations.saturating_add(1);
         s.revision += 1;
     }
     for t in &traces {
@@ -403,7 +426,7 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc_mut().assembly.traces.remove(i);
         Arc::make_mut(&mut s.motion_traces.entries).remove(&id);
         Arc::make_mut(&mut s.motion_traces.history).remove(&id);
-        return Ok(json!({"sketch":id,"auto_update":false}));
+        return reply(id, false);
     }
     let mut t = s.doc.assembly.traces.get(i).cloned().ok_or_else(|| bad(CMD, "trace is missing"))?;
     if p.get("study").is_some() || p.get("joint").is_some() {
@@ -429,5 +452,11 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     {
         *slot = t;
     }
-    Ok(json!({"sketch":id,"auto_update":true}))
+    reply(id, true)
+}
+
+/// Edit Motion Trace's reply, from its type.
+fn reply(sketch: u64, auto_update: bool) -> Result<Value> {
+    let edited = crate::schema::motion_trace::MotionTraceEdited { sketch, auto_update, param_warnings: Vec::new() };
+    serde_json::to_value(edited).map_err(|e| bad(CMD, e.to_string()))
 }

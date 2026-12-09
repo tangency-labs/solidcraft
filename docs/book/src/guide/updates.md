@@ -22,6 +22,11 @@ up straight away, and again once a day while it stays open.
 **Preferences ▸ General ▸ Updates** has **Check for updates automatically** (on by default) and
 **Check now**, which checks right away and shows the window even for a version you skipped.
 
+**Help ▸ Check for updates** runs the same check, including from the macOS menu bar. The window
+shows progress, offers the installation or download when a newer version exists, or says
+**SolidCraft is up to date.** If the check fails, it shows the error instead. Manual checks work
+even when automatic checks are turned off; builds that cannot check explain that in the window.
+
 ## Updating in one click
 
 Where SolidCraft can replace itself safely, the window also has **Update now**:
@@ -31,22 +36,24 @@ Where SolidCraft can replace itself safely, the window also has **Update now**:
 | AppImage | Downloads the new AppImage next to the old one, verifies it, renames it over the old file and offers **Restart now**; a file named like a release (`solidcraft-<version>-linux-<arch>.AppImage`) takes the new release's name, so tools such as Gearlever keep finding its update data, and any other name is kept |
 | Windows installer (`.msi`) | **Install (closes SolidCraft)**: downloads and verifies the `.msi`, closes SolidCraft (asking about unsaved designs first) and starts the installer |
 | Windows portable `.zip` or `.exe` | Downloads and verifies the package, swaps in the new `solidcraft.exe` (and `solidcraft-cli.exe`) and offers **Restart now**; the old file is removed at the next start |
-| macOS | **Download and open**: downloads and verifies the `.dmg` and opens it; drag SolidCraft to Applications to replace the old copy |
-| `.tar.gz` | Downloads the new archive, verifies it, unpacks it over the installed folder and offers **Restart now**. The previous folder is kept beside it as `<name>.old` until the next start. A folder you can't write fails with a message, and **Download** is the way to update it |
+| macOS | **Download and open**: downloads and verifies the `.dmg` and opens it; quit SolidCraft, then drag the new SolidCraft to Applications to replace the old copy (macOS won't replace an app that is running) |
+| `.tar.gz` | Downloads the new archive, verifies it, unpacks it over the installed folder and offers **Restart now**. The previous folder is kept beside it as `<name>.old` until the next start. This runs only when that folder is clearly an unpacked release: it is named `solidcraft-<version>-linux-<arch>`, or it holds only the files a release archive ships (and it is not your home directory or `~/.local`). A copied `~/.local/bin/solidcraft`, a binary loose in another folder, or a folder that also holds your own files is left alone, and **Download** is how you update it |
 | Flatpak, Snap, `.deb`, `.rpm` | Nothing: your package manager updates these (the window shows the command) |
 
 Every download is verified before anything changes: its SHA-256 must match the release's
 `SHA256SUMS.txt`, fetched over HTTPS from the same release, and, once the project signs its
 releases, that list must carry a valid signature by SolidCraft's release key that names the
-release (see [releasing](https://github.com/bherbruck/solidcraft/blob/main/docs/releasing.md#update-signing)).
+release (see [releasing](https://github.com/tangency-labs/solidcraft/blob/main/docs/releasing.md#update-signing)).
 A download that doesn't verify is deleted and the installed copy is left as it was; **Download**
 still gets the package for a manual install. On macOS SolidCraft opens the disk image rather than
-replacing the app itself, because the app is ad-hoc signed and not notarized: replacing it in the
-background would install code macOS can't vouch for without you seeing it.
+replacing the app itself: you drag the new app to Applications, as you did the first time. The
+app and the disk image are signed with a Developer ID and notarized by Apple, so macOS opens the
+new copy without a warning.
 
-Update now needs write access to the installed file (or, for a `.tar.gz`, to its folder): an
-AppImage or archive in a folder you can't write to fails with a message, and **Download** is the
-way to update it.
+Update now needs write access to the installed file (or, for a `.tar.gz`, to its folder and the
+folder that contains it). An AppImage or archive in a folder you can't write fails with a message,
+and **Download** is the way to update it. A `.tar.gz` whose folder is not an unpacked release keeps
+**Download** as well.
 
 ## Updating from 0.11 to 0.14
 
@@ -66,14 +73,14 @@ affected.
 One HTTPS request each time SolidCraft starts, and once a day while it stays open:
 
 ```text
-GET https://api.github.com/repos/bherbruck/solidcraft/releases/latest
+GET https://api.github.com/repos/tangency-labs/solidcraft/releases/latest
 User-Agent: SolidCraft-update-check
 Accept: application/vnd.github+json
 X-GitHub-Api-Version: 2022-11-28
 ```
 
 **Update now** then downloads `SHA256SUMS.txt` (and its signature) and the one package from the
-release's own `github.com/bherbruck/solidcraft/releases/download/…` links, with the same
+release's own `github.com/tangency-labs/solidcraft/releases/download/…` links, with the same
 User-Agent. That's all: no version number, no machine or user identifier, no usage data, no cookies. GitHub
 sees the request like any other visit to the API (your IP address, the time); see
 [GitHub's privacy statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement).
@@ -83,18 +90,48 @@ SolidCraft compares the answer with its own version on your computer.
   again an hour later (or at the next start, whichever comes first).
 - GitHub's rate limit for anonymous requests (60 an hour per address) is respected: when GitHub
   says to wait, SolidCraft waits that long, Check now and the check at start included.
+- An administrator can set the hours between checks while SolidCraft stays open with the policy
+  `UpdateCheckInterval`, 1 to 168 ([Managed deployment](managed-deployment.md)). The check at
+  start stays. SolidCraft 0.54 or later.
 - Turning off **Check for updates automatically** stops the checks; only **Check now** asks.
 - Setting the environment variable `SOLIDCRAFT_UPDATE_CHECK=0` turns all checks off, for
   example on managed machines.
+- On Windows an organization can turn the checks off, or keep them on, for everyone with a
+  policy: see [Managing SolidCraft in an organization](managed-deployment.md).
+- An organization can also point the checks, and the packages **Update now** downloads, at its
+  own server with the policy `UpdateFeedUrl` (SolidCraft 0.54 or later): an https address that
+  answers in the shape of GitHub's `releases/latest` (the minimal JSON is in
+  [Your own update feed](managed-deployment.md#your-own-update-feed)). Then the request above
+  goes to that address instead of GitHub, with the same `User-Agent`. Packages are still
+  verified against the `SHA256SUMS.txt` of the same answer. When the feed fails, that check fails
+  (the log says so) and tries again at the next check; GitHub is never asked.
 
 Builds you compile yourself, the Flatpak and the browser app never check, and Preferences shows
 no check controls for them. The browser app updates itself: reload the page to get the latest
 version. When the network is unavailable, or the update can't finish downloading in time, the
 saved version opens instead, and the download continues for the next reload.
 
+## Managed by a launcher
+
+When a launcher such as the ArtCraft Launcher installed SolidCraft, it also updates it. SolidCraft
+notices this in two ways:
+
+- the environment variable `SOLIDCRAFT_MANAGED_BY` is set; its value is the launcher's name, for
+  example `ArtCraft Launcher`, and
+- the ArtCraft Launcher's `installed.json` (in its per-user data folder, read-only) lists this
+  SolidCraft: its recorded path is this executable, this AppImage or `.app`, or the folder this
+  executable was unpacked into.
+
+SolidCraft then still checks for a newer release, and the pill and **Check now** work as before, but
+the window says **Update available: update SolidCraft in ArtCraft Launcher** and offers only
+**Skip this version** and **Remind me later**. There is no **Update now**, **Download** or
+AppImage replacement, so the launcher's record of what is installed stays right. Without the
+variable or a record, nothing changes. Setting `SOLIDCRAFT_UPDATE_CHECK=0` still turns the checks
+off.
+
 ## Which file Download gets
 
-Releases attach the main packages under fixed names (see [releasing](https://github.com/bherbruck/solidcraft/blob/main/docs/releasing.md)),
+Releases attach the main packages under fixed names (see [releasing](https://github.com/tangency-labs/solidcraft/blob/main/docs/releasing.md)),
 and SolidCraft picks the one matching how it was installed:
 
 | Installed as | Detected by | Download | How to update |
@@ -105,11 +142,20 @@ and SolidCraft picks the one matching how it was installed:
 | Snap from a downloaded file | `SNAP_REVISION` starts with `x` | `solidcraft-linux-<arch>.snap` | `sudo snap install --dangerous ./solidcraft-linux-<arch>.snap` |
 | `.deb` | under `/usr`, dpkg knows `solidcraft` | `solidcraft-linux-<arch>.deb` | `sudo apt install ./solidcraft-linux-<arch>.deb` |
 | `.rpm` | under `/usr`, an rpm database exists | `solidcraft-linux-<arch>.rpm` | `sudo dnf install ./solidcraft-linux-<arch>.rpm` |
-| `.tar.gz` | anywhere else on Linux | `solidcraft-<version>-linux-<arch>.tar.gz` | **Update now** unpacks it over the old copy |
-| Windows installer | under Program Files, or in the folder the installer recorded | `solidcraft-windows-<arch>.msi` | Run the installer |
+| `.tar.gz` | anywhere else on Linux | `solidcraft-<version>-linux-<arch>.tar.gz` | **Update now** unpacks it over an unpacked release folder; otherwise unpack the archive yourself |
+| Windows installer | under Program Files, or in the folder the installer recorded (an install just for you is updated just for you, with no administrator) | `solidcraft-windows-<arch>.msi` | Run the installer |
 | Windows portable | `solidcraft-cli.exe` beside it | `solidcraft-windows-<arch>-portable.zip` | Unzip over the old copy |
-| Windows `.exe` | anywhere else on Windows | `SolidCraft-<version>-windows-x64.exe` | Replace the old `.exe` |
-| macOS | inside `SolidCraft.app` | `solidcraft-macos-universal.dmg` | Drag the new app to Applications |
+| Windows `.exe` | anywhere else on Windows | `solidcraft-windows-<arch>-portable.zip` (its `solidcraft.exe`; `SolidCraft-<version>-windows-x64.exe` for releases without the zip) | Replace the old `.exe` with the zip's `solidcraft.exe` |
+| macOS | inside `SolidCraft.app` | `solidcraft-macos-<arch>.dmg` | Quit SolidCraft, then drag the new app to Applications |
+
+On macOS, SolidCraft 0.56 and older update from `solidcraft-macos-universal.dmg`, which runs on
+both kinds of Mac. Releases still publish it beside the two new disk images for now, so those
+versions keep updating in one click.
+
+Releases from 0.58.0 on no longer attach the raw `SolidCraft-<version>-windows-x64.exe`. A
+standalone `.exe` of SolidCraft 0.53 or older looks only for that file, so its Download button
+opens the release page: download the `.msi` or the portable zip once by hand, and later versions
+update themselves.
 
 The window shows the command for Snap, `.deb` and `.rpm` installations, with a Copy button. The
 Flatpak has no network permission and Flatpak itself (or your software center) offers its

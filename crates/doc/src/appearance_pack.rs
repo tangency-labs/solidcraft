@@ -47,7 +47,7 @@ pub struct Provenance {
 pub const ORIGINAL: Provenance = Provenance {
     author: "SolidCraft contributors",
     license: "MIT OR Apache-2.0",
-    source: "assets/appearances/starter_pack.rs",
+    source: "crates/doc/embedded/assets/appearances/starter_pack.rs",
     kind: "original illustrative optical authoring; not measured material data",
 };
 
@@ -154,10 +154,7 @@ impl VisualPreset {
         match self.recipe {
             Recipe::Opaque(r) => r.color,
             // A UI swatch of the transmission values, not rendered glass or absorption.
-            Recipe::Glass(r) => r.transmission_linear_rgb.map(|v| {
-                let encoded = if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
-                (encoded.clamp(0.0, 1.0) * 255.0).round() as u8
-            }),
+            Recipe::Glass(r) => r.transmission_linear_rgb.map(solidcraft_color::srgb::encode8),
         }
     }
 
@@ -175,7 +172,7 @@ impl VisualPreset {
     }
 }
 
-#[path = "../../../assets/appearances/starter_pack.rs"]
+#[path = "../embedded/assets/appearances/starter_pack.rs"]
 mod data;
 pub use data::STARTER_PACK;
 

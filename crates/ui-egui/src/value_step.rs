@@ -11,7 +11,7 @@
 use egui::{Event, Key, Modifiers, MouseWheelUnit};
 
 fn enabled_id() -> egui::Id {
-    egui::Id::new("value_step_enabled")
+    egui::Id::unique("value_step_enabled")
 }
 
 /// Turn stepping on or off for this frame, from the preference (the app calls this every frame).
@@ -65,6 +65,26 @@ pub(crate) fn step(ui: &egui::Ui, resp: &egui::Response, text: &mut String) -> b
     true
 }
 
+/// The wheel notches over a drag-or-type number field (the kit's `DragValue` fields: a length, an
+/// angle, a count, the section details' Offset) while it is being edited, signed, one per notch
+/// and ten with Shift. The field steps by that many arrow presses. The wheel is then this
+/// field's, so nothing under it scrolls or zooms. 0 with stepping off, the field without the
+/// keyboard, or the pointer off it.
+pub(crate) fn drag_notches(ui: &egui::Ui, id: egui::Id, hovered: bool) -> i64 {
+    let wheel_key = id.with("value_step_wheel");
+    if !hovered {
+        ui.data_mut(|d| d.remove::<f32>(wheel_key));
+        return 0;
+    }
+    if !enabled(ui.ctx()) || !ui.memory(|m| m.has_focus(id)) {
+        return 0;
+    }
+    // Read the wheel before claiming it: the claim takes the events.
+    let tenths = wheel_tenths(ui, wheel_key);
+    crate::navigation::claim_wheel(ui.ctx());
+    tenths / 10
+}
+
 /// One step in tenths for these modifiers: 10 (one), 100 with Shift, 1 with Alt. `None` with Ctrl
 /// or Cmd held, which keep their own meaning (the text cursor's Up/Down, the wheel's zoom).
 fn tenths_for(m: Modifiers) -> Option<i64> {
@@ -80,7 +100,7 @@ fn tenths_for(m: Modifiers) -> Option<i64> {
 }
 
 /// This frame's Up/Down presses, key repeats included, in signed tenths.
-fn key_tenths(i: &egui::InputState) -> i64 {
+pub(crate) fn key_tenths(i: &egui::InputState) -> i64 {
     i.events
         .iter()
         .filter_map(|e| match e {
@@ -94,7 +114,7 @@ fn key_tenths(i: &egui::InputState) -> i64 {
 /// This frame's wheel notches over the field in signed tenths. Scrolling up steps up. A mouse
 /// wheel reports lines (a notch each); a trackpad reports points, which add up across frames in
 /// `key` until they make a notch (a line's worth, `line_scroll_speed`).
-fn wheel_tenths(ui: &egui::Ui, key: egui::Id) -> i64 {
+pub(crate) fn wheel_tenths(ui: &egui::Ui, key: egui::Id) -> i64 {
     let speed = ui.ctx().options(|o| o.input_options.line_scroll_speed).max(1.0);
     let mut pending = ui.data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0);
     let mut out = 0i64;
@@ -167,7 +187,22 @@ fn plain(text: &str) -> Option<Plain> {
 fn stepped(text: &str, tenths: i64) -> Option<String> {
     let p = plain(text)?;
     let places = if tenths % 10 == 0 { p.places } else { p.places.max(1) };
-    let v = p.value + tenths as f64 / 10.0;
+    rewritten(text, &p, p.value + tenths as f64 / 10.0, places)
+}
+
+/// `text` with its plain number moved by what `by` answers for the unit it is written in (the
+/// text after the number, empty for none): an amount and the decimal places it needs, written
+/// with at least the places the number had (`dim_view::window` steps by a length or an angle
+/// this way). `None` when `text` is not a plain number or `by` has no answer.
+pub(crate) fn shifted(text: &str, by: impl FnOnce(&str) -> Option<(f64, usize)>) -> Option<String> {
+    let p = plain(text)?;
+    let (amount, places) = by(text.get(p.end..)?.trim())?;
+    rewritten(text, &p, p.value + amount, places.max(p.places))
+}
+
+/// `text` with its plain number `p` replaced by `v` written with `places` decimals, in the decimal
+/// mark it had.
+fn rewritten(text: &str, p: &Plain, v: f64, places: usize) -> Option<String> {
     if !v.is_finite() {
         return None;
     }

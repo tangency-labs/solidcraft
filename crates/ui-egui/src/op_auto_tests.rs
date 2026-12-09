@@ -1,0 +1,783 @@
+//! Feature windows choose Join, New Body or Cut from what their material does (#6901).
+
+use std::time::{Duration, Instant};
+
+use cad_values::Vec3;
+use serde_json::json;
+
+use super::{CUT, JOIN, NEW};
+use crate::dialogs::Kind;
+use crate::scenario::Harness;
+
+/// A 10 mm cube at the origin, named `Base`.
+fn cube() -> Harness {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"})).unwrap();
+    h
+}
+
+fn rect_sketch(h: &mut Harness, p0: [f64; 2], p1: [f64; 2]) {
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": p0, "p1": p1})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+}
+
+/// Frames until the window's check for its current inputs is in. A test sets the window's fields
+/// directly, so one frame runs first: until the window has drawn a frame with them, `pending` and
+/// `busy` still describe the inputs before (as `extrude_auto_to_object_tests` does).
+fn checked(h: &mut Harness) {
+    h.frames(1);
+    let began = Instant::now();
+    while (h.app.op_check.busy() || h.app.dialog.as_ref().is_some_and(|d| d.op_auto.pending)) && began.elapsed() < Duration::from_secs(60) {
+        h.frames(1);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    h.frames(2);
+}
+
+fn op(h: &mut Harness) -> usize {
+    match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        Some(
+            Kind::Extrude { operation, .. } | Kind::Revolve { operation, .. } | Kind::Primitive { operation, .. } | Kind::Loft { operation, .. },
+        ) => *operation,
+        other => panic!("a feature window: {other:?}"),
+    }
+}
+
+/// Select the operation through its bound field, including reselecting the displayed option.
+fn pick(h: &mut Harness, to: usize) {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use solidcraft_panel_layout::form::{Element, Field};
+
+    struct Select(usize);
+    impl ToolBody for Select {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            assert_eq!(fields.len(), 1);
+            let field = fields.into_iter().next().unwrap();
+            let Element::Choice { selected, picked: Some(picked), options, .. } = field.element else { panic!("operation choice") };
+            assert!(self.0 < options.len());
+            *selected = self.0;
+            *picked = true;
+        }
+    }
+
+    let d = h.app.dialog.as_mut().unwrap();
+    let value = match &mut d.kind {
+        Kind::Pipe { operation, .. } | Kind::Surface(crate::dialogs_surface::Surf::Thicken { operation, .. }) => operation,
+        kind => super::operation(kind).unwrap(),
+    };
+    assert!(super::op_row(&mut Select(to), "operation", value, &mut d.op_auto));
+}
+
+fn bodies(h: &Harness) -> Vec<String> {
+    h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect()
+}
+
+fn ok(h: &mut Harness) {
+    h.step(&json!({"key": "Enter"})).unwrap();
+    checked(h);
+    let began = Instant::now();
+    while h.app.dialog.is_some() && began.elapsed() < Duration::from_secs(60) {
+        h.frames(1);
+    }
+    assert!(h.app.dialog.is_none(), "OK closes the window");
+}
+
+#[test]
+fn an_extrude_apart_is_a_new_body_and_one_touching_joins() {
+    for (p0, p1, want) in [([30.0, 0.0], [40.0, 10.0], NEW), ([10.0, 0.0], [20.0, 10.0], JOIN), ([10.0, 5.0], [20.0, 15.0], JOIN)] {
+        let mut h = cube();
+        rect_sketch(&mut h, p0, p1);
+        h.step(&json!({"start": "solid.extrude"})).unwrap();
+        checked(&mut h);
+        assert_eq!(op(&mut h), want, "{p0:?}–{p1:?}");
+        // A Join the check evaluated is OK's: it isn't computed again.
+        let cmds = h.app.dialog.as_ref().and_then(|d| crate::dialogs::apply_commands(&h.app, d).ok()).unwrap_or_default();
+        assert_eq!(h.app.op_check.joined_for(&cmds, h.app.session.revision).is_some(), want == JOIN, "{p0:?}–{p1:?}");
+        ok(&mut h);
+        assert_eq!(bodies(&h).len(), if want == NEW { 2 } else { 1 }, "{p0:?}–{p1:?}");
+    }
+}
+
+#[test]
+fn with_the_preference_off_the_window_keeps_its_operation() {
+    assert!(serde_json::from_value::<crate::prefs::Prefs>(json!({})).unwrap().auto_operation, "on for saved settings without it");
+    let mut h = cube();
+    h.app.preferences.auto_operation = false;
+    rect_sketch(&mut h, [30.0, 0.0], [40.0, 10.0]);
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    checked(&mut h);
+    assert_eq!(op(&mut h), JOIN, "Extrude keeps its own Join, as before");
+    // The Join it keeps is evaluated ahead all the same, for OK to take (T-4536).
+    let cmds = h.app.dialog.as_ref().and_then(|d| crate::dialogs::apply_commands(&h.app, d).ok()).unwrap_or_default();
+    assert!(h.app.op_check.joined_for(&cmds, h.app.session.revision).is_some());
+    ok(&mut h);
+    assert_eq!(bodies(&h).len(), 1, "the Join apart makes one body in two pieces");
+}
+
+/// Pick Extrude's operation as its form does: by hand, so Extrude's own choice stops too.
+fn pick_extrude(h: &mut Harness, to: usize) {
+    pick(h, to);
+    if let Some(Kind::Extrude { auto_op, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *auto_op = false;
+    }
+}
+
+/// A Join picked by hand is evaluated ahead, off the window thread, and OK takes that evaluation
+/// rather than running the boolean again; New Body picked by hand runs nothing ahead (T-4536).
+#[test]
+fn a_join_picked_by_hand_is_evaluated_ahead_for_ok() {
+    let mut h = cube();
+    rect_sketch(&mut h, [10.0, 0.0], [20.0, 10.0]);
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    if let Some(Kind::Extrude { distance, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *distance = "5 mm".into();
+    }
+    checked(&mut h);
+    assert_eq!(op(&mut h), JOIN, "the window chooses Join for the block touching the cube");
+    pick_extrude(&mut h, NEW);
+    checked(&mut h);
+    assert_eq!(op(&mut h), NEW);
+    assert!(!h.app.op_check.busy() && h.app.op_check.joined.is_none(), "nothing runs ahead for New Body");
+    pick_extrude(&mut h, JOIN);
+    // The pick is taken in, and the Join started, on the next frame.
+    h.frames(1);
+    checked(&mut h);
+    assert_eq!(op(&mut h), JOIN);
+    let cmds = h.app.dialog.as_ref().and_then(|d| crate::dialogs::apply_commands(&h.app, d).ok()).unwrap_or_default();
+    let joined = h.app.op_check.joined_for(&cmds, h.app.session.revision);
+    assert!(
+        joined.is_some(),
+        "the Join is evaluated ahead: {cmds:?} vs {:?}, running {}, done {:?}",
+        h.app.op_check.joined.as_ref().map(|(c, r, _)| (c, r)),
+        h.app.op_check.running.is_some(),
+        h.app.op_check.done
+    );
+    // Its preview is the joined body, from that evaluation.
+    let began = Instant::now();
+    while (h.app.preview.busy || !h.app.preview.replaced.iter().any(|b| b == "Base")) && began.elapsed() < Duration::from_secs(60) {
+        h.frames(1);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(h.app.preview.replaced, ["Base"], "the joined body stands in for the cube");
+    assert!(h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
+    ok(&mut h);
+    assert_eq!(bodies(&h), ["Base"]);
+    let volume = h.app.session.model.state().body("Base").map(|b| solidcraft_engine::kernel::measure(&b.body).unwrap().volume).unwrap_or(0.0);
+    // The 10 mm cube and the 10 × 10 × 5 mm block beside it.
+    assert!((volume - 1500.0).abs() < 1e-6, "{volume}");
+}
+
+/// A check for inputs since changed is asked to stop and left behind, and the latest inputs are
+/// checked once they stand still (T-4536); it no longer runs to its end first.
+#[test]
+fn a_check_for_inputs_since_changed_is_stopped() {
+    // A larger body, so the first check is still running when the distance changes.
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "Base"})).unwrap();
+    for (x, y) in [(-10, -10), (10, -10), (-10, 10), (10, 10)] {
+        h.app.run("solid.cylinder", json!({"radius": 3, "height": 10, "base": [x, y, 0], "operation": "cut"})).unwrap();
+    }
+    rect_sketch(&mut h, [20.0, -5.0], [30.0, 5.0]);
+    h.app.start("solid.extrude");
+    h.frames(1);
+    let first = h.app.op_check.progress.clone();
+    assert!(first.is_some(), "the window's first inputs are checked at once");
+    if let Some(Kind::Extrude { distance, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *distance = "7 mm".into();
+    }
+    h.frames(1);
+    assert!(first.is_some_and(|p| p.is_cancelled()), "the check of the old distance is told to stop");
+    assert!(h.app.op_check.busy(), "the new distance waits to stand still, then is checked");
+    checked(&mut h);
+    assert_eq!(op(&mut h), JOIN);
+    let cmds = h.app.dialog.as_ref().and_then(|d| crate::dialogs::apply_commands(&h.app, d).ok()).unwrap_or_default();
+    assert!(h.app.op_check.joined_for(&cmds, h.app.session.revision).is_some(), "the Join of the latest inputs is OK's");
+}
+
+/// Extruded up from the face of a body, the body is the window's Target Body and drawn lit. While
+/// the Join of each new distance runs, the preview is the tool over that lit body; once it is in,
+/// the joined body stands in for it, drawn lit too. On every frame between, a preview is drawn
+/// and the body is lit, so it doesn't flash from lit to unlit at each change of the inputs (in
+/// 0.56 the joined body was drawn unlit, and the body flickered while a distance was typed or
+/// dragged).
+#[test]
+fn a_join_shown_in_the_preview_keeps_its_body_lit_while_the_inputs_change() {
+    let mut h = cube();
+    h.app.run("sketch.create", json!({"plane": {"face": [5, 5, 10]}})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    let started = h.call("ui.start", json!({"command": "solid.extrude", "params": {"sketch": "Sketch1"}}));
+    assert_eq!(started["ok"], true, "{started}");
+    let lit = |h: &Harness| -> usize {
+        let selected = crate::preview::colors(&h.app).selected;
+        let Some(scene) = h.app.preview.slot.lock().ok().and_then(|s| s.clone()) else { return 0 };
+        let scene = scene.merged();
+        scene
+            .tris
+            .chunks(crate::gpu::TRI_SIZE)
+            .filter(|v| {
+                v.get(24..28).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).and_then(|i| scene.palette.get(crate::gpu::PaletteIndex(i)))
+                    == Some(selected)
+            })
+            .count()
+    };
+    let joined = |h: &Harness| h.app.preview.replaced.iter().any(|b| b == "Base");
+    let settle = |h: &mut Harness| {
+        let began = Instant::now();
+        while (h.app.preview.busy || h.app.op_check.busy() || !joined(h)) && began.elapsed() < Duration::from_secs(60) {
+            h.frames(1);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    settle(&mut h);
+    assert!(joined(&h), "the joined body stands in for the cube: {:?}", h.app.preview.error);
+    assert!(h.app.highlighted().iter().any(|s| matches!(s, solidcraft_engine::Sel::Body { name } if name == "Base")), "the cube is lit");
+    let mut tool_frames = 0;
+    for distance in ["12 mm", "14 mm", "6 mm"] {
+        if let Some(Kind::Extrude { distance: d, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *d = distance.into();
+        }
+        let began = Instant::now();
+        loop {
+            h.frames(1);
+            let pv = &h.app.preview;
+            assert!(pv.active && pv.error.is_none(), "{distance}: a preview is drawn on every frame ({:?})", pv.error);
+            if joined(&h) {
+                assert!(lit(&h) > 0, "{distance}: the joined body stands in for the lit cube, and is drawn lit");
+            } else {
+                tool_frames += 1;
+                assert!(pv.replaced.is_empty(), "{distance}: the tool alone, over the cube the view lights");
+            }
+            if !h.app.preview.busy && !h.app.op_check.busy() && joined(&h) || began.elapsed() > Duration::from_secs(60) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(joined(&h), "{distance}: the Join of the new distance comes in");
+    }
+    assert!(tool_frames > 0, "the tool shows while the Join of a new distance runs");
+}
+
+#[test]
+fn with_new_body_by_default_the_window_opens_and_stays_in_new_body() {
+    assert!(!serde_json::from_value::<crate::prefs::Prefs>(json!({})).unwrap().new_body_default, "off for saved settings without it");
+    // An extrude touching the cube would join, and a sphere inside it would cut.
+    let mut h = cube();
+    h.app.preferences.new_body_default = true;
+    rect_sketch(&mut h, [10.0, 0.0], [20.0, 10.0]);
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    h.frames(3);
+    assert!(!h.app.op_check.busy(), "no check runs");
+    assert_eq!(op(&mut h), NEW);
+    ok(&mut h);
+    assert_eq!(bodies(&h).len(), 2, "the touching extrude is a body of its own");
+    let mut h = cube();
+    h.app.preferences.new_body_default = true;
+    h.step(&json!({"start": "solid.sphere"})).unwrap();
+    if let Some(Kind::Primitive { fields, at, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        fields.iter_mut().for_each(|(_, v)| *v = "4 mm".into());
+        *at = Some((Vec3::new(5.0, 5.0, 5.0), Some(Vec3::Z)));
+    }
+    h.frames(3);
+    assert_eq!(op(&mut h), NEW, "the sphere inside the cube stays a new body");
+    // Picked by hand, another operation is the window's.
+    pick(&mut h, JOIN);
+    h.frames(2);
+    assert_eq!(op(&mut h), JOIN);
+}
+
+#[test]
+fn closing_the_window_stops_its_check() {
+    // A larger body, so the check is still running when the window closes.
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "Base"})).unwrap();
+    for (x, y) in [(-10, -10), (10, -10), (-10, 10), (10, 10)] {
+        h.app.run("solid.cylinder", json!({"radius": 3, "height": 10, "base": [x, y, 0], "operation": "cut"})).unwrap();
+    }
+    rect_sketch(&mut h, [20.0, -5.0], [30.0, 5.0]);
+    h.app.start("solid.extrude");
+    h.frames(1);
+    let progress = h.app.op_check.progress.clone();
+    h.app.dialog = None;
+    h.frames(1);
+    assert!(!h.app.op_check.busy(), "nothing waits for a window that is gone");
+    assert!(h.app.op_check.done.is_none() && h.app.op_check.joined.is_none(), "what it found is forgotten");
+    if let Some(progress) = progress {
+        assert!(progress.is_cancelled(), "the running check was told to stop");
+    }
+}
+
+#[test]
+fn a_ring_round_a_hole_joins() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "Base"})).unwrap();
+    h.app.run("solid.cylinder", json!({"radius": 5, "height": 10, "operation": "cut"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 5})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    checked(&mut h);
+    if let Some(d) = h.app.dialog.as_mut() {
+        // The ring alone, not the disc inside it.
+        d.inputs[0].items.retain(|s| {
+            matches!(s, solidcraft_engine::Sel::Profile { index, .. } if *index == 1) || !matches!(s, solidcraft_engine::Sel::Profile { .. })
+        });
+    }
+    checked(&mut h);
+    assert_eq!(op(&mut h), JOIN);
+}
+
+#[test]
+fn primitives_and_revolves_join_cut_or_stand_apart() {
+    let at = |h: &mut Harness, point: [f64; 3]| {
+        if let Some(Kind::Primitive { at, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *at = Some((Vec3::new(point[0], point[1], point[2]), Some(Vec3::Z)));
+        }
+    };
+    for (point, want) in [([50.0, 0.0, 0.0], NEW), ([5.0, 5.0, 10.0], JOIN), ([5.0, 5.0, 5.0], CUT)] {
+        let mut h = cube();
+        h.step(&json!({"start": "solid.sphere"})).unwrap();
+        if let Some(Kind::Primitive { fields, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            fields.iter_mut().for_each(|(_, v)| *v = "4 mm".into());
+        }
+        at(&mut h, point);
+        checked(&mut h);
+        assert_eq!(op(&mut h), want, "sphere at {point:?}");
+    }
+}
+
+#[test]
+fn a_hand_picked_operation_stays_even_while_the_check_runs() {
+    // Picked before the first check is in: that check doesn't undo it.
+    let mut h = cube();
+    rect_sketch(&mut h, [30.0, 0.0], [40.0, 10.0]);
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    pick(&mut h, JOIN);
+    checked(&mut h);
+    assert_eq!(op(&mut h), JOIN, "Join picked by hand stays, apart or not");
+    // The same in a window without Extrude's own choice.
+    let mut h = cube();
+    h.step(&json!({"start": "solid.sphere"})).unwrap();
+    h.frames(1);
+    pick(&mut h, NEW);
+    checked(&mut h);
+    assert_eq!(op(&mut h), NEW, "New Body picked by hand on a body stays");
+}
+
+#[test]
+fn ok_runs_what_the_check_chose() {
+    // Enter at once: OK waits for the check, then makes a new body for the block apart.
+    let mut h = cube();
+    rect_sketch(&mut h, [30.0, 0.0], [40.0, 10.0]);
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    ok(&mut h);
+    assert_eq!(bodies(&h).len(), 2, "{:?}", bodies(&h));
+}
+
+#[test]
+fn hidden_bodies_take_no_part() {
+    let mut h = cube();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Other"})).unwrap();
+    h.app.run("browser.visibility", json!({"items": ["Base"], "visible": false})).unwrap();
+    // A block on the hidden cube: apart from what is shown.
+    rect_sketch(&mut h, [10.0, 0.0], [20.0, 10.0]);
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    checked(&mut h);
+    assert_eq!(op(&mut h), NEW, "the hidden cube is not joined");
+    // Join picked by hand, its Target Bodies left at All, joins every body it touches: the
+    // hidden cube too. The automatic choice alone goes by what is shown.
+    pick(&mut h, JOIN);
+    ok(&mut h);
+    let st = h.app.session.model.state();
+    let volume = st.body("Base").map(|b| solidcraft_engine::doc::kernel::measure(&b.body).unwrap().volume);
+    assert!(volume.is_some_and(|v| (v - 2000.0).abs() < 1e-6), "the hidden cube took the block: {volume:?}");
+    // Nothing shown: New Body at once.
+    let mut h = cube();
+    h.app.run("browser.visibility", json!({"items": ["Base"], "visible": false})).unwrap();
+    rect_sketch(&mut h, [10.0, 0.0], [20.0, 10.0]);
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    h.frames(2);
+    assert_eq!(op(&mut h), NEW);
+}
+
+#[test]
+fn extrude_cut_at_all_leaves_a_mesh_as_it_is() {
+    let mut h = Harness::new();
+    let path = h.dir.join("scan.obj");
+    std::fs::write(&path, "v 0 0 0\nv 4 0 0\nv 0 4 0\nf 1 2 3\n").unwrap();
+    let scan = h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
+    h.app.run("component.activate", json!({"component": scan["component"]})).unwrap();
+    for (name, x) in [("Block", 10), ("Hidden", 30)] {
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name})).unwrap();
+    }
+    h.app.run("browser.visibility", json!({"items": ["Hidden"], "visible": false})).unwrap();
+    rect_sketch(&mut h, [0.0, 0.0], [15.0, 5.0]);
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    pick(&mut h, CUT);
+    // Cut stays: chosen by hand.
+    if let Some(d) = h.app.dialog.as_mut() {
+        d.op_auto.manual = true;
+        if let Kind::Extrude { auto_op, .. } = &mut d.kind {
+            *auto_op = false;
+        }
+    }
+    // Target Bodies at All: every body the cut touches, hidden or not, and a cut that touches a
+    // solid leaves a mesh as it is.
+    let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds[0].1["all_bodies_touched"], json!(true));
+    ok(&mut h);
+    let st = h.app.session.model.state();
+    let volume = |name: &str| st.body(name).and_then(|b| solidcraft_engine::doc::kernel::measure(&b.body).ok()).map(|m| m.volume);
+    assert!(volume("Block").is_some_and(|v| v < 999.0), "the block is cut: {:?}", volume("Block"));
+    assert!(volume("Hidden").is_some_and(|v| (v - 1000.0).abs() < 1e-6), "the hidden box is clear of it");
+    assert!(st.bodies.iter().any(|b| b.body.is_mesh()), "the scan stays a mesh");
+}
+
+/// Pipe and Thicken have Target Bodies too: two 20 mm boxes, the second hidden, a path through
+/// both at half height. At All a Cut cuts both, the hidden one too, as an Extrude's does; with
+/// the shown box picked there it cuts that one alone, and an edit keeps it as the one target.
+#[test]
+fn a_pipe_or_thicken_cut_cuts_the_bodies_in_target_bodies() {
+    let volume = |h: &Harness, name: &str| {
+        let st = crate::open_meshing::session_world(&h.app.session);
+        st.body(name).and_then(|b| solidcraft_engine::doc::kernel::measure(&b.body).ok()).map(|m| m.volume)
+    };
+    let mut found = Vec::new();
+    for tool in ["solid.pipe", "surface.thicken"] {
+        for picked in [&[][..], &["A"][..]] {
+            let mut h = Harness::new();
+            h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "A"})).unwrap();
+            h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [40, 0, 0], "body_name": "B"})).unwrap();
+            h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Mid"})).unwrap();
+            h.app.run("sketch.create", json!({"plane": "Mid"})).unwrap();
+            h.app.run("sketch.line", json!({"points": [[-10, 10], [70, 10]], "ids": ["path"]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            let mut sels = vec![solidcraft_engine::Sel::SketchCurve { id: "path".into(), sketch: None }];
+            if tool == "surface.thicken" {
+                h.app.run("surface.extrude", json!({"curves": ["path"], "distance": 4, "body_name": "Sheet"})).unwrap();
+                sels = vec![solidcraft_engine::Sel::Body { name: "Sheet".into() }];
+            }
+            h.app.run("browser.visibility", json!({"items": ["B"], "visible": false})).unwrap();
+            h.app.session.selection = sels;
+            h.app.start(tool);
+            match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+                Some(Kind::Pipe { diameter, operation, .. }) => (*diameter, *operation) = ("6 mm".into(), CUT),
+                Some(Kind::Surface(crate::dialogs_surface::Surf::Thicken { thickness, operation, .. })) => {
+                    (*thickness, *operation) = ("2 mm".into(), CUT)
+                }
+                other => panic!("{tool}: {other:?}"),
+            }
+            h.frames(2);
+            let shown = h.app.dialog.as_ref().and_then(crate::dialogs::targets::bodies);
+            assert_eq!(shown, Some(vec![]), "{tool}: Target Bodies start at All");
+            crate::dialogs::targets::pick(h.app.dialog.as_mut().unwrap(), &h.app.session, picked);
+            h.frames(2);
+            ok(&mut h);
+            // Editing it keeps what it was made with.
+            let id = h.app.session.doc.features.last().map(|f| f.id);
+            let edit = id.and_then(|id| crate::dialogs::for_feature(&h.app, id, None)).and_then(|d| crate::dialogs::apply_commands(&h.app, &d).ok());
+            let kept = edit.as_ref().and_then(|c| c.first()).map(|(_, p)| p["params"].get("targets").cloned());
+            found.push((tool, picked.len(), volume(&h, "A").unwrap_or_default(), volume(&h, "B").unwrap_or_default(), kept));
+        }
+    }
+    // Pipe: 6 mm across 20 mm takes 180π (565.49 mm3); Thicken: 20 x 4 x 2 takes 160 mm3.
+    for (tool, picked, a, b, kept) in &found {
+        let cut = if *tool == "solid.pipe" { 180.0 * std::f64::consts::PI } else { 160.0 };
+        let (b_want, kept_want) = if *picked == 0 { (8000.0 - cut, None) } else { (8000.0, Some(json!(["A"]))) };
+        assert!(
+            (a - (8000.0 - cut)).abs() < 1.0 && (b - b_want).abs() < 1.0 && *kept == Some(kept_want),
+            "at All both boxes are cut; with A picked, A alone, and an edit keeps it: {found:?}"
+        );
+    }
+}
+
+/// An Emboss or Deboss with no Target Face joins or cuts every body its profile reaches; from its
+/// window it leaves a hidden body alone too: two 20 mm boxes, the second hidden, a 10 mm square
+/// over each on the plane of their tops. With every body hidden it is refused. An Emboss with a
+/// Target Face keeps that face's body as its one target.
+#[test]
+fn an_emboss_with_no_target_face_from_its_window_leaves_hidden_bodies_alone() {
+    let volume = |h: &Harness, name: &str| {
+        let st = crate::open_meshing::session_world(&h.app.session);
+        st.body(name).and_then(|b| solidcraft_engine::doc::kernel::measure(&b.body).ok()).map(|m| m.volume)
+    };
+    let setup = |hide: &[&str]| {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "A"})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [40, 0, 0], "body_name": "B"})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [80, 0, 0], "body_name": "C"})).unwrap();
+        h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "Lid"})).unwrap();
+        let sketch = h.app.run("sketch.create", json!({"plane": "Lid"})).unwrap()["sketch"].as_u64().unwrap_or_default();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [15, 15]})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [45, 5], "p1": [55, 15]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("browser.visibility", json!({"items": hide, "visible": false})).unwrap();
+        h.app.session.selection = (0..2).map(|index| solidcraft_engine::Sel::Profile { sketch, index }).collect();
+        h.app.start("solid.emboss");
+        h
+    };
+    let mut found = Vec::new();
+    for (deboss, hide) in [(false, &["B"][..]), (true, &["B"][..]), (false, &["A", "B", "C"][..])] {
+        let mut h = setup(hide);
+        let Some(mut d) = h.app.dialog.clone() else { panic!("no Emboss window") };
+        let Kind::Emboss { deboss: mode, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+        *mode = deboss;
+        let cmds = match crate::dialogs::apply_commands(&h.app, &d) {
+            Ok(cmds) => cmds,
+            Err(e) => {
+                found.push((deboss, hide.len(), volume(&h, "B").unwrap_or_default(), Some(json!(e)), None));
+                continue;
+            }
+        };
+        let sent = cmds.first().map(|(_, p)| p["targets"].clone());
+        for (cmd, p) in cmds {
+            h.app.run(&cmd, p).unwrap();
+        }
+        // Editing it keeps the shown boxes as its targets.
+        let id = h.app.session.doc.features.last().map(|f| f.id);
+        let edit = id.and_then(|id| crate::dialogs::for_feature(&h.app, id, None)).and_then(|d| crate::dialogs::apply_commands(&h.app, &d).ok());
+        let kept = edit.as_ref().and_then(|c| c.first()).map(|(_, p)| p["params"]["targets"].clone());
+        found.push((deboss, hide.len(), volume(&h, "B").unwrap_or_default(), sent, kept));
+    }
+    // The square over the hidden B meets no shown body. Joined, it goes into A as a separate
+    // piece, as any Join tool that meets none of its targets does; that rule is not this test's.
+    let refusal = json!(tr!("dialog.no_shown_body_show_one").to_string());
+    for (deboss, hidden, b, sent, kept) in &found {
+        let ok = if *hidden == 1 {
+            let shown = Some(json!(["A", "C"]));
+            (b - 8000.0).abs() < 1e-6 && *sent == shown && *kept == shown
+        } else {
+            (b - 8000.0).abs() < 1e-6 && *sent == Some(refusal.clone())
+        };
+        assert!(ok, "deboss={deboss}: the hidden B untouched, the shown boxes are the targets and stay so, nothing shown is refused: {found:?}");
+    }
+    // A Target Face on A, with B hidden: A stays the one target, not every shown box.
+    let mut h = setup(&["B"]);
+    if let Some(d) = h.app.dialog.as_mut()
+        && let Some(input) = d.inputs.get_mut(1)
+    {
+        input.items = vec![solidcraft_engine::Sel::Face { body: "A".into(), index: 0, point: Vec3::new(10.0, 10.0, 20.0) }];
+    }
+    let cmds = h.app.dialog.as_ref().map(|d| crate::dialogs::apply_commands(&h.app, d));
+    let targets = cmds.as_ref().and_then(|c| c.as_ref().ok()).and_then(|c| c.first()).map(|(_, p)| p["targets"].clone());
+    assert_eq!(targets, Some(json!(["A"])), "a Target Face keeps its body as the one target: {cmds:?}");
+}
+
+/// A saved New Body feature changed to Cut in its edit window shows Target Bodies at All, as a
+/// new Cut does, and cuts only the body picked there: two 20 mm boxes, the second hidden, and a
+/// tool body that runs through both.
+#[test]
+fn a_new_body_edited_to_cut_cuts_the_bodies_in_target_bodies() {
+    let volume = |h: &Harness, name: &str| {
+        let st = crate::open_meshing::session_world(&h.app.session);
+        st.body(name).and_then(|b| solidcraft_engine::doc::kernel::measure(&b.body).ok()).map(|m| m.volume)
+    };
+    let mut found = Vec::new();
+    for tool in ["solid.box", "solid.revolve", "solid.pipe", "surface.thicken"] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "A"})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [40, 0, 0], "body_name": "B"})).unwrap();
+        h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Mid"})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "Mid", "name": "S"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[-10, 10], [70, 10]], "ids": ["path"]})).unwrap();
+        if tool == "solid.revolve" {
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [5, 12], "p1": [55, 14]})).unwrap();
+        }
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let mut made = match tool {
+            "solid.box" => json!({"length": 40, "width": 10, "height": 10, "corner": [10, 5, 5]}),
+            "solid.revolve" => json!({"sketch": "S", "axis": "path"}),
+            "solid.pipe" => json!({"path_sketch": "S", "path": ["path"], "diameter": 6}),
+            _ => {
+                h.app.run("surface.extrude", json!({"curves": ["path"], "distance": 4, "body_name": "Sheet"})).unwrap();
+                json!({"bodies": ["Sheet"], "thickness": 2})
+            }
+        };
+        made["operation"] = json!("new");
+        made["name"] = json!("Tool");
+        h.app.run(tool, made).unwrap_or_else(|e| panic!("{tool}: {e}"));
+        h.app.run("browser.visibility", json!({"items": ["B"], "visible": false})).unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Tool"}})).unwrap();
+        h.frames(2);
+        pick(&mut h, CUT);
+        h.frames(2);
+        let shown = h.app.dialog.as_ref().and_then(crate::dialogs::targets::bodies);
+        assert_eq!(shown, Some(vec![]), "{tool}: a New Body had no bodies of its own: All");
+        crate::dialogs::targets::pick(h.app.dialog.as_mut().unwrap(), &h.app.session, &["A"]);
+        h.frames(2);
+        ok(&mut h);
+        found.push((tool, volume(&h, "A").unwrap_or_default(), volume(&h, "B").unwrap_or_default()));
+    }
+    // Box: 10 x 10 x 10 of each box. Revolve: a ring of radii 2 and 4 over 15 mm, 180π
+    // (565.49 mm3). Pipe: 6 mm across 20 mm, 180π. Thicken: 20 x 4 x 2.
+    for (tool, a, b) in &found {
+        let cut = match *tool {
+            "solid.box" => 1000.0,
+            "surface.thicken" => 160.0,
+            _ => 180.0 * std::f64::consts::PI,
+        };
+        assert!((a - (8000.0 - cut)).abs() < 1.0 && (b - 8000.0).abs() < 1e-6, "{tool}: the picked box A is cut, B untouched: {found:?}");
+    }
+}
+
+/// The same edit to Join with Target Bodies at All joins both boxes, the hidden one too; with every
+/// body hidden, a Cut at All cuts them both; a saved Cut that named no bodies keeps naming none
+/// when edited after a body is hidden.
+#[test]
+fn a_new_body_edited_to_join_or_cut_at_all_takes_hidden_bodies_too() {
+    let volume = |h: &Harness, name: &str| {
+        let st = crate::open_meshing::session_world(&h.app.session);
+        st.body(name).and_then(|b| solidcraft_engine::doc::kernel::measure(&b.body).ok()).map(|m| m.volume)
+    };
+    // Two 20 mm boxes and a 40 x 10 x 10 tool box through both, made as `operation`.
+    let design = |operation: &str| {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "A"})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [40, 0, 0], "body_name": "B"})).unwrap();
+        let tool = json!({"length": 40, "width": 10, "height": 10, "corner": [10, 5, 5], "operation": operation, "name": "Tool", "body_name": "T"});
+        h.app.run("solid.box", tool).unwrap();
+        h
+    };
+    let edit = |h: &mut Harness, to: Option<usize>| {
+        h.app.run("select.clear", json!({})).unwrap();
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Tool"}})).unwrap();
+        h.frames(2);
+        if let Some(to) = to {
+            pick(h, to);
+        }
+    };
+    // Join: one body of both boxes and the tool (8000 + 8000 + 4000 - 1000 - 1000).
+    let mut h = design("new");
+    h.app.run("browser.visibility", json!({"items": ["B"], "visible": false})).unwrap();
+    edit(&mut h, Some(JOIN));
+    ok(&mut h);
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let total: f64 = st.bodies.iter().filter_map(|b| solidcraft_engine::doc::kernel::measure(&b.body).ok()).map(|m| m.volume).sum();
+    assert!(st.bodies.len() == 1 && (total - 18000.0).abs() < 1e-6, "A and the hidden B joined: {} bodies, {total}", st.bodies.len());
+    // Every body hidden: the Cut at All cuts both (8000 - 1000 each), and the tool is gone.
+    let mut h = design("new");
+    h.app.run("browser.visibility", json!({"items": ["A", "B"], "visible": false})).unwrap();
+    edit(&mut h, Some(CUT));
+    ok(&mut h);
+    let kept = [volume(&h, "A"), volume(&h, "B"), volume(&h, "T")];
+    assert!(kept[..2].iter().all(|v| v.is_some_and(|v| (v - 7000.0).abs() < 1e-6)) && kept[2].is_none(), "{kept:?}");
+    // A saved Cut that named no bodies (both were shown) keeps naming none when edited with B hidden.
+    let mut h = design("cut");
+    h.app.run("browser.visibility", json!({"items": ["B"], "visible": false})).unwrap();
+    edit(&mut h, None);
+    let sent = h.app.dialog.as_ref().and_then(|d| crate::dialogs::apply_commands(&h.app, d).ok());
+    let targets = sent.as_ref().and_then(|c| c.first()).map(|(_, p)| p["params"].get("targets").cloned());
+    assert_eq!(targets, Some(None), "the saved Cut keeps its saved targets: {sent:?}");
+}
+
+#[test]
+fn into_a_hidden_body_with_nothing_shown_is_a_new_body_until_it_is_shown() {
+    // The profile on the hidden cube's base, extruded into it (#9919).
+    let mut h = cube();
+    h.app.run("browser.visibility", json!({"items": ["Base"], "visible": false})).unwrap();
+    rect_sketch(&mut h, [0.0, 0.0], [10.0, 10.0]);
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    checked(&mut h);
+    assert_eq!(op(&mut h), NEW, "nothing shown to cut");
+    let preview = h.app.dialog.as_ref().map(|d| crate::dialogs::apply_commands(&h.app, d));
+    assert!(preview.is_some_and(|c| c.is_ok_and(|c| !c.is_empty())), "the extrude runs");
+    // Shown while the window is open: the extrude goes into it, a Cut.
+    h.app.run("browser.visibility", json!({"items": ["Base"], "visible": true})).unwrap();
+    checked(&mut h);
+    assert_eq!(op(&mut h), CUT, "the shown cube is cut");
+    // Hidden again: New Body again.
+    h.app.run("browser.visibility", json!({"items": ["Base"], "visible": false})).unwrap();
+    checked(&mut h);
+    assert_eq!(op(&mut h), NEW);
+    ok(&mut h);
+    assert_eq!(bodies(&h).len(), 2, "{:?}", bodies(&h));
+}
+
+#[test]
+fn an_edited_feature_keeps_its_operation() {
+    let mut h = cube();
+    rect_sketch(&mut h, [30.0, 0.0], [40.0, 10.0]);
+    h.app.run("solid.extrude", json!({"distance": 5, "operation": "join", "name": "Apart"})).unwrap();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Apart"}})).unwrap();
+    checked(&mut h);
+    assert_eq!(op(&mut h), JOIN, "the saved Join stays");
+}
+
+/// Two 10 mm cubes that a 4 mm box window set to Cut reaches: `A` in the root component and `B` in
+/// `Plate` (#20647).
+fn two_cubes() -> Harness {
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name": "Plate"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [1, 1, -5], "body_name": "B", "operation": "new"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [1, 1, 1], "body_name": "A", "operation": "new"})).unwrap();
+    h.app.start("solid.box");
+    h.frames(2);
+    if let Some(d) = h.app.dialog.as_mut()
+        && let Kind::Primitive { fields, operation, .. } = &mut d.kind
+    {
+        for (_, value) in fields.iter_mut() {
+            *value = "4".into();
+        }
+        *operation = CUT;
+        d.op_auto.manual = true;
+    }
+    h.frames(2);
+    h
+}
+
+fn cut_volume(h: &Harness, body: &str) -> f64 {
+    h.app.session.world_state().unwrap().body(body).unwrap().measure().unwrap().volume
+}
+
+/// A Cut made from the root while it had no body of its own takes part in every body (`*`).
+/// Edited later, with a body of the root's own, it shows All, and OK unchanged keeps `*`: it
+/// still cuts the part's body, not only the root's.
+#[test]
+fn an_unchanged_ok_keeps_a_cut_that_takes_every_body() {
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name": "Plate"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [1, 1, -5], "body_name": "B", "operation": "new"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [4, 4]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"distance": 3, "operation": "cut"})).unwrap();
+    let cut = h.app.session.doc.features.last().unwrap().name.clone();
+    assert_eq!(h.app.session.doc.features.last().unwrap().participants, ["*"]);
+    // The root now has a body of its own, away from the cut.
+    h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [30, 30, 0], "body_name": "A", "operation": "new"})).unwrap();
+    assert!((cut_volume(&h, "B") - 988.0).abs() < 0.5, "B lost the 2x2x3 cut: {}", cut_volume(&h, "B"));
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": cut}})).unwrap();
+    h.frames(8);
+    assert_eq!(h.app.dialog.as_ref().and_then(crate::dialogs::targets::bodies), Some(vec![]), "All");
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let f = h.app.session.doc.find_feature(&cut).unwrap();
+    assert_eq!(f.participants, ["*"], "still every body");
+    assert!((cut_volume(&h, "B") - 988.0).abs() < 0.5, "B is still cut: {}", cut_volume(&h, "B"));
+}
+
+/// A Cut's Target Bodies take bodies of any component: picking both cubes cuts both, picking `A`
+/// leaves `B` in its other component alone (#20647).
+#[test]
+fn a_cut_cuts_the_bodies_of_any_component_in_its_target_bodies() {
+    for picked in [&["A", "B"][..], &["A"][..]] {
+        let mut h = two_cubes();
+        crate::dialogs::targets::pick(h.app.dialog.as_mut().unwrap(), &h.app.session, picked);
+        h.frames(2);
+        let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let (cmd, p) = commands.first().cloned().unwrap();
+        assert_eq!(p["targets"], json!(picked), "{p}");
+        h.app.run(&cmd, p).unwrap();
+        assert!((cut_volume(&h, "A") - 973.0).abs() < 0.5, "A lost the 3x3x3 the box reaches: {}", cut_volume(&h, "A"));
+        let b = if picked.len() == 2 { 964.0 } else { 1000.0 };
+        assert!((cut_volume(&h, "B") - b).abs() < 0.5, "B lost the 3x3x4 the box reaches only when picked: {}", cut_volume(&h, "B"));
+    }
+}

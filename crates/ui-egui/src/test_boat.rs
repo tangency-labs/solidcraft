@@ -9,16 +9,17 @@
 //! camera takes (`navigation::device_camera`), so calibration, reassigned axes, invert, speed and
 //! the zoom direction all show. Pan and zoom are held so the boat never leaves its box.
 
+use solidcraft_engine::geom::prelude::*;
 use std::sync::OnceLock;
 
+use cad_values::Vec3;
 use egui::{Pos2, Rect, pos2};
-use solidcraft_engine::geom::Vec3;
-use solidcraft_engine::render::Camera;
+use solidcraft_viewport::Camera;
 
 use crate::space_mouse::DeviceMotion;
-use crate::theme::Tokens;
+use solidcraft_theme::Tokens;
 
-const DATA: &[u8] = include_bytes!("../../../assets/models/test_boat.bin");
+const DATA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/models/test_boat.bin"));
 
 /// The model: triangles in millimetres about its centre. Each vertex has its own normal (smooth
 /// where the surface is, split at creases); each triangle has the face normal and centre that the
@@ -116,10 +117,10 @@ pub(crate) fn step(
     height: f64,
     radius: f64,
     aspect: f64,
-    reverse_zoom: bool,
     free_orbit: bool,
+    horizon_lock: bool,
 ) {
-    crate::navigation::device_camera(cam, motion, seconds, height, true, reverse_zoom, free_orbit);
+    crate::navigation::device_camera(cam, motion, seconds, height, true, free_orbit, horizon_lock, None, None);
     cam.fov = FOV;
     // Zoom within limits: the nearest still shows the whole boat in the shorter side of the box.
     let shorter = aspect.min(1.0);
@@ -175,8 +176,8 @@ pub(crate) fn show(
     ui: &mut egui::Ui,
     boat: &mut Option<Boat>,
     motion: Option<DeviceMotion>,
-    reverse_zoom: bool,
     free_orbit: bool,
+    horizon_lock: bool,
     size: egui::Vec2,
 ) -> Option<Rect> {
     let model = model()?;
@@ -188,7 +189,7 @@ pub(crate) fn show(
     state.seen = now;
     if let Some(motion) = motion {
         let aspect = f64::from(rect.width()) / f64::from(rect.height().max(1.0));
-        step(&mut state.cam, motion.motion, motion.seconds, f64::from(rect.height()), model.radius, aspect, reverse_zoom, free_orbit);
+        step(&mut state.cam, motion.motion, motion.seconds, f64::from(rect.height()), model.radius, aspect, free_orbit, horizon_lock);
     }
     let painter = ui.painter_at(rect);
     painter.rect(rect, t.radius_sm, t.dialog_body, egui::Stroke::new(1.0, t.dialog_rule), egui::StrokeKind::Inside);

@@ -1,0 +1,24 @@
+[package]
+name = "craft-plugin"
+description = "App-independent command plugin contracts, manifests and permissions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Lets a test host stop the clock a call's time limit reads (`PluginHost::time_limit_clock_stopped`).
+# Enable it only as a dev-dependency.
+test-support = []
+
+[dependencies]
+image = { workspace = true, features = ["jpeg"] }
+naga = { workspace = true, features = ["wgsl-in", "wgsl-out"] }
+schemars = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }

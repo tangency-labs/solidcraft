@@ -1,0 +1,25 @@
+# The sources whose change must rerun the surfaces area: one git pathspec glob a line.
+# The commands.
+crates/engine/src/cmd/surface.rs
+crates/engine/src/cmd/surface_boundary.rs
+crates/engine/src/cmd/surface_match.rs
+crates/engine/src/params.rs
+# Their evaluation.
+crates/doc/src/eval_surface.rs
+# The kernel code they call.
+crates/kernel-solidcore/src/boundary.rs
+crates/kernel-solidcore/src/boundary_network.rs
+crates/kernel-solidcore/src/bridge.rs
+crates/kernel-solidcore/src/fair.rs
+crates/kernel-solidcore/src/fill*.rs
+crates/kernel-solidcore/src/loft*.rs
+crates/kernel-solidcore/src/matchsurf.rs
+crates/kernel-solidcore/src/surface_extend.rs
+crates/kernel-solidcore/src/surface_offset.rs
+crates/kernel-solidcore/src/surface_ruled.rs
+crates/kernel-solidcore/src/surface_trim.rs
+crates/kernel-solidcore/src/surface_untrim.rs
+crates/kernel-solidcore/src/surfaces.rs
+crates/kernel-solidcore/src/sweep*.rs
+# SMLib and the rig itself.
+tests/kernel-cases/surfaces/**

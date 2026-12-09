@@ -10,22 +10,27 @@
 //! What "put in place" means per installation:
 //! - AppImage: the new AppImage is written next to the old one and renamed over it (atomic on
 //!   one file system; the running copy keeps its old inode), then SolidCraft offers a restart.
-//! - Windows installer: the `.msi` is started with `msiexec /i … /passive` as SolidCraft exits.
+//! - Windows installer: the `.msi` uses `msiexec /i … /passive REBOOT=ReallySuppress`
+//!   as SolidCraft exits, preventing an unattended system restart (#18774). A "just for me"
+//!   install adds `ALLUSERS=2 MSIINSTALLPERUSER=1`, so the update stays in the user's own context.
 //! - Windows portable `.zip` / standalone `.exe`: the running `solidcraft.exe` is renamed to
 //!   `solidcraft.exe.old` (Windows allows renaming a running executable), the new one takes its
-//!   name, and SolidCraft offers a restart; the `.old` file is deleted at the next start.
-//! - macOS: the `.dmg` is verified and opened; the user drags the app to Applications. SolidCraft
-//!   is ad-hoc signed and not notarized, so replacing the bundle in place would install code the
-//!   system can't vouch for without the user seeing it.
-//! - Linux `.tar.gz`: the new archive is unpacked over the installed folder (the one that contains
-//!   `bin/solidcraft`, or the program's own folder) and SolidCraft offers a restart. The previous
-//!   folder is kept beside it as `<name>.old` until the next start. A folder that can't be renamed
-//!   is left as it was.
+//!   name, and SolidCraft offers a restart; the `.old` file is deleted at the next start. A
+//!   standalone `.exe` takes the new `solidcraft.exe` out of the portable zip (a smaller
+//!   download), or the release's raw `.exe` when it has no zip; its CLI is not added beside it.
+//! - macOS: the `.dmg` is verified and held until the user chooses Quit and update. The
+//!   disk image opens after SolidCraft exits, then the user drags the app to Applications.
+//!   The bundle is never replaced in place from the background (#18844).
+//! - Linux `.tar.gz`: the new archive is unpacked over the installed folder and SolidCraft offers
+//!   a restart. Only a folder that is clearly an unpacked release is replaced: its name is
+//!   `solidcraft-<version>-linux-<arch>`, or it holds only the files a release archive ships.
+//!   Anything else (`~/.local`, a loose binary, a folder that also holds the user's files) keeps
+//!   Download. The previous folder is kept beside it as `<name>.old` until the next start.
 //! - Flatpak, Snap, `.deb`, `.rpm`: never replaced; the window shows the command.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
@@ -47,18 +52,19 @@ const MAX_UNZIPPED: u64 = 1 << 30;
 
 /// The host's HTTPS download to a file: calls `progress(done, total)` as it goes and stops when
 /// that returns false.
-pub type HttpDownload = Arc<dyn Fn(&str, &Path, &dyn Fn(u64, Option<u64>) -> bool) -> Result<(), FetchError> + Send + Sync>;
+pub use solidcraft_engine::plugin::github::HttpDownload;
 
 /// How an installation is updated in place.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Method {
     /// Replace this AppImage file.
     AppImage(PathBuf),
-    /// Run the downloaded `.msi`.
-    Msi,
+    /// Run the downloaded `.msi`; `per_user` for a "just for me" install.
+    Msi { per_user: bool },
     /// Swap the running executable (at this path) for the portable zip's one.
     PortableZip(PathBuf),
-    /// Swap the running executable (at this path) for the downloaded `.exe`.
+    /// Swap the running executable (at this path) for the downloaded `.exe`, or for the
+    /// `solidcraft.exe` in the downloaded portable zip.
     Exe(PathBuf),
     /// Open the downloaded disk image.
     Dmg,
@@ -70,7 +76,8 @@ pub enum Method {
 pub fn method(kind: &InstallKind, exe: Option<&Path>) -> Option<Method> {
     match kind {
         InstallKind::AppImage(path) => Some(Method::AppImage(path.clone())),
-        InstallKind::WindowsMsi => Some(Method::Msi),
+        InstallKind::WindowsMsi => Some(Method::Msi { per_user: false }),
+        InstallKind::WindowsMsiPerUser => Some(Method::Msi { per_user: true }),
         InstallKind::WindowsPortable => exe.map(|e| Method::PortableZip(e.to_path_buf())),
         InstallKind::WindowsExe => exe.map(|e| Method::Exe(e.to_path_buf())),
         InstallKind::MacApp(_) => Some(Method::Dmg),
@@ -81,25 +88,18 @@ pub fn method(kind: &InstallKind, exe: Option<&Path>) -> Option<Method> {
 
 /// The folder an unpacked Linux install lives in: the parent of `bin/` when the program is
 /// `…/bin/solidcraft`, otherwise the program's own folder. `/` is not an install folder.
+/// This is only the path. Update now replaces it only when it is clearly an unpacked release.
 pub fn tarball_prefix(exe: &Path) -> Option<PathBuf> {
     let parent = exe.parent()?;
     let prefix = if parent.file_name().is_some_and(|name| name == "bin") { parent.parent()?.to_path_buf() } else { parent.to_path_buf() };
     prefix.parent().is_some().then_some(prefix)
 }
 
-/// A `.tar.gz` folder Update now may replace. A top-level directory (`/opt`, `/usr/local` is under
-/// `/usr` and is not this kind) or the user's home would mean renaming far more than the install.
+/// A `.tar.gz` folder Update now may replace. A copied `~/.local/bin/solidcraft`, a binary loose
+/// in another folder, or a folder that also holds the user's own files is left alone.
 fn installable_tarball_prefix(exe: &Path) -> Option<PathBuf> {
     let prefix = tarball_prefix(exe)?;
-    let parent = prefix.parent()?;
-    if parent.parent().is_none() {
-        return None;
-    }
-    let home = std::env::var_os("HOME").into_iter().chain(std::env::var_os("USERPROFILE"));
-    if home.into_iter().any(|dir| prefix == Path::new(&dir)) {
-        return None;
-    }
-    Some(prefix)
+    may_replace_tarball_folder(&prefix).then_some(prefix)
 }
 
 /// What to do once the package is verified and in place.
@@ -109,8 +109,8 @@ pub enum Outcome {
     Restart(PathBuf),
     /// Start this installer (program, arguments) after SolidCraft exits.
     Installer(PathBuf, Vec<String>),
-    /// The disk image was opened for the user.
-    Opened(PathBuf),
+    /// A verified disk image, waiting until the user quits to open in Finder (#18844).
+    DmgReady(PathBuf),
 }
 
 /// `SHA256SUMS.txt` lines (`<hex>  <name>` or `<hex> *<name>`): the lowercase hex for `name`.
@@ -157,6 +157,22 @@ pub fn relaunch_after(installer: &Path, args: &[String], exe: &Path) -> (PathBuf
     )
 }
 
+/// Start Finder only after the running process has fully exited. The native host spawns
+/// this detached helper during App::drop, while its own process may still hold the old app
+/// bundle open. Passing the path as an argument avoids interpreting it as shell source.
+pub fn open_dmg_after_exit(dmg: &Path, parent_pid: u32) -> (PathBuf, Vec<String>) {
+    (
+        PathBuf::from("/bin/sh"),
+        vec![
+            "-c".into(),
+            "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open \"$2\"".into(),
+            "solidcraft-dmg-update".into(),
+            parent_pid.to_string(),
+            dmg.to_string_lossy().to_string(),
+        ],
+    )
+}
+
 /// `sums` is signed by `key` (minisign, prehashed) with a trusted comment naming `tag`.
 pub fn verify_signature(sums: &[u8], signature: &str, key: &str, tag: &str) -> Result<(), String> {
     let key = minisign_verify::PublicKey::from_base64(key.trim()).map_err(|e| format!("update signing key: {e}"))?;
@@ -176,16 +192,52 @@ pub struct Progress {
     pub done: AtomicU64,
     pub total: AtomicU64,
     pub cancel: AtomicBool,
+    /// Final release and whether the refresh failed; absent while checking.
+    selected: Mutex<Option<(Release, bool)>>,
+}
+
+impl Progress {
+    pub fn selection(&self) -> Option<(Release, bool)> {
+        self.selected.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn message(&self) -> String {
+        let selected = self.selected.lock().unwrap_or_else(|e| e.into_inner());
+        match selected.as_ref() {
+            None => tr!("update.refresh_checking").to_string(),
+            Some((release, fallback)) => solidcraft_ui_text::format(
+                if *fallback { "update.refresh_fallback" } else { "update.refresh_selected" },
+                &[("version", release.version())],
+            ),
+        }
+    }
 }
 
 /// What the update needs from the host.
 pub struct Net {
     pub get: super::HttpGet,
     pub download: HttpDownload,
+    pub feed: Option<PathBuf>,
+    /// The organization's update feed (policy `UpdateFeedUrl`), the only place asked (GitHub is never asked while it is set).
+    pub feed_url: Option<String>,
 }
 
-/// Download, verify and apply `release` for `method`. Runs on a background thread. `staging` is
-/// a folder for downloads that aren't written next to their target (the `.msi`, the `.dmg`).
+/// GET `url` unless Cancel was pressed; check again after the response so a cancel during the
+/// wait still ends the install without starting the package download (#8908).
+fn get_unless_cancelled(net: &Net, progress: &Progress, url: &str) -> Result<Vec<u8>, FetchError> {
+    if progress.cancel.load(Ordering::Relaxed) {
+        return Err(FetchError::Failed("cancelled".into()));
+    }
+    let body = (net.get)(url)?;
+    if progress.cancel.load(Ordering::Relaxed) {
+        return Err(FetchError::Failed("cancelled".into()));
+    }
+    Ok(body)
+}
+
+/// Refresh the feed, then download, verify and apply the newest release for `method`, falling
+/// back to `release` when the check fails. Runs on a background thread. `staging` holds downloads
+/// that are not written next to their target (the `.msi`, the `.dmg`).
 pub fn run(
     release: &Release,
     kind: &InstallKind,
@@ -195,12 +247,42 @@ pub fn run(
     staging: &Path,
     progress: &Progress,
 ) -> Result<Outcome, String> {
+    // Honour Cancel before each network wait: feed refresh and checksum fetches used to run
+    // without looking at the flag, so Cancel looked dead until the body download started (#8908).
+    if progress.cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    // The release shown may be stale by now: install the newest one the feed names, or the one
+    // shown when the feed can't be read.
+    // The organization's feed is authoritative when it answers: its release is installed when it
+    // is newer than this build (even if older than the one shown: the administrator may have
+    // rolled back). A release the feed offered is never swapped for one from GitHub, which the
+    // organization has not approved and the user has not seen. When a feed is set and fails, the
+    // install fails with a plain message and GitHub is never asked. Only a release GitHub offered
+    // is refreshed from GitHub.
+    let (release, fallback) = match super::fetch_latest(net.feed.as_deref(), Some(&net.get), net.feed_url.as_deref()) {
+        Ok(latest) if latest.from_feed => {
+            if !super::is_newer(&latest.tag, super::current_version()) {
+                return Err(format!("the update feed now names {}, which is not newer than this version", latest.tag));
+            }
+            (latest, false)
+        }
+        Ok(_) if release.from_feed => (release.clone(), true),
+        Ok(latest) if super::is_newer(&latest.tag, &release.tag) => (latest, false),
+        Ok(_) => (release.clone(), false),
+        Err(e) if net.feed_url.is_some() && net.feed.is_none() => return Err(format!("the update feed failed ({e}); nothing was installed")),
+        Err(_) => (release.clone(), true),
+    };
+    *progress.selected.lock().unwrap_or_else(|e| e.into_inner()) = Some((release.clone(), fallback));
+    if progress.cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
     let asset = release.asset_for(kind, arch).ok_or_else(|| format!("this release has no package for a {} on {arch}", kind.label()))?;
     if asset.size > MAX_PACKAGE {
         return Err(format!("{} is too large ({} bytes)", asset.name, asset.size));
     }
     let sums_url = release.assets.iter().find(|a| a.name == SUMS).map(|a| a.url.clone()).ok_or_else(|| format!("this release has no {SUMS}"))?;
-    let sums = (net.get)(&sums_url).map_err(|e| format!("{SUMS}: {e}"))?;
+    let sums = get_unless_cancelled(net, progress, &sums_url).map_err(|e| format!("{SUMS}: {e}"))?;
     if let Some(key) = PUBLIC_KEY {
         let sig_url = release
             .assets
@@ -208,7 +290,7 @@ pub fn run(
             .find(|a| a.name == SUMS_SIG)
             .map(|a| a.url.clone())
             .ok_or_else(|| format!("this release isn't signed (no {SUMS_SIG})"))?;
-        let sig = (net.get)(&sig_url).map_err(|e| format!("{SUMS_SIG}: {e}"))?;
+        let sig = get_unless_cancelled(net, progress, &sig_url).map_err(|e| format!("{SUMS_SIG}: {e}"))?;
         verify_signature(&sums, &String::from_utf8_lossy(&sig), key, &release.tag)?;
     }
     let sums = String::from_utf8_lossy(&sums);
@@ -219,7 +301,7 @@ pub fn run(
     let part = match method {
         Method::AppImage(target) => sibling(target, ".update")?,
         Method::Exe(exe) => sibling(exe, ".update")?,
-        Method::Msi | Method::Dmg | Method::PortableZip(_) | Method::Tarball(_) => {
+        Method::Msi { .. } | Method::Dmg | Method::PortableZip(_) | Method::Tarball(_) => {
             std::fs::create_dir_all(staging).map_err(|e| format!("{}: {e}", staging.display()))?;
             staging.join(&asset.name)
         }
@@ -257,11 +339,11 @@ pub fn run(
 }
 
 /// Where an AppImage called `path` goes once it holds `version`: if its name is a release name
-/// (`solidcraft-<version>-linux-<arch>.AppImage`, or the old `solvecraft-` one), the new release's name
+/// (`solidcraft-<version>-linux-<arch>.AppImage`), the new release's name
 /// in the same folder; any other name (renamed by the user, or without a version) is kept.
 pub fn release_named(path: &Path, version: &str, arch: &str) -> PathBuf {
     let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    let rest = name.strip_prefix("solidcraft-").or_else(|| name.strip_prefix("solvecraft-"));
+    let rest = name.strip_prefix("solidcraft-");
     if rest.is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()) && r.contains("-linux-") && r.ends_with(".appimage")) {
         path.with_file_name(format!("solidcraft-{}-linux-{arch}.AppImage", version.trim_start_matches('v')))
     } else {
@@ -276,6 +358,17 @@ pub fn apply(method: &Method, package: &Path) -> Result<Outcome, String> {
             make_executable(package)?;
             std::fs::rename(package, target).map_err(|e| format!("replacing {}: {e}", target.display()))?;
             Ok(Outcome::Restart(target.clone()))
+        }
+        Method::Exe(exe) if is_zip(package) => {
+            let new = sibling(exe, ".new")?;
+            if !unzip_one(package, "solidcraft.exe", &new)? {
+                return Err("the portable zip has no solidcraft.exe".into());
+            }
+            let _ = std::fs::remove_file(package);
+            swap(exe, &new).inspect_err(|_| {
+                let _ = std::fs::remove_file(&new);
+            })?;
+            Ok(Outcome::Restart(exe.clone()))
         }
         Method::Exe(exe) => {
             swap(exe, package)?;
@@ -306,16 +399,175 @@ pub fn apply(method: &Method, package: &Path) -> Result<Outcome, String> {
             }
             Ok(Outcome::Restart(exe.clone()))
         }
-        Method::Msi => Ok(Outcome::Installer(PathBuf::from("msiexec"), vec!["/i".into(), package.to_string_lossy().to_string(), "/passive".into()])),
-        Method::Dmg => Ok(Outcome::Opened(package.to_path_buf())),
+        // /passive is non-interactive. Without REBOOT=ReallySuppress, Windows Installer may
+        // restart the user's computer to replace a still-running solidcraft-cli.exe (#18774).
+        // Windows Installer finds the installed version only in its own context, so a per-user
+        // install is updated per-user; without the two properties the MSI defaults to all users.
+        Method::Msi { per_user } => {
+            let mut args = vec!["/i".into(), package.to_string_lossy().to_string(), "/passive".into(), "REBOOT=ReallySuppress".into()];
+            if *per_user {
+                args.extend(["ALLUSERS=2".into(), "MSIINSTALLPERUSER=1".into()]);
+            }
+            Ok(Outcome::Installer(PathBuf::from("msiexec"), args))
+        }
+        Method::Dmg => Ok(Outcome::DmgReady(package.to_path_buf())),
         Method::Tarball(prefix) => apply_tarball(prefix, package),
     }
+}
+
+/// App ids a release archive has shipped under (`packaging/env.sh`, `docs/compatibility.md`).
+const RELEASE_APP_IDS: &[&str] = &["io.tangencylabs.solidcraft", "ai.storyteller.solidcraft", "ai.storyteller.solvecraft"];
+/// Files `copy_docs` puts in `share/doc/solidcraft/`.
+const RELEASE_DOC_FILES: &[&str] = &["README.md", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "THIRD-PARTY-LICENSES.txt"];
+/// A release tree is a few dozen files. More than this is not one unpacked archive.
+const MAX_RELEASE_ENTRIES: u32 = 256;
+
+/// `solidcraft-<version>-linux-<arch>`, the top folder of a release `.tar.gz`.
+fn is_release_folder_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("solidcraft-") else { return false };
+    let Some((version, arch)) = rest.rsplit_once("-linux-") else { return false };
+    if version.is_empty() || !version.contains('.') || !version.starts_with(|c: char| c.is_ascii_digit()) {
+        return false;
+    }
+    if !version.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+        return false;
+    }
+    matches!(arch, "x86_64" | "aarch64" | "riscv64")
+}
+
+/// Home, and `~/.local` wherever it sits: that name is the per-user hierarchy, never a release folder.
+fn is_protected_user_folder(prefix: &Path) -> bool {
+    if prefix.file_name().is_some_and(|name| name == ".local") {
+        return true;
+    }
+    std::env::var_os("HOME").into_iter().chain(std::env::var_os("USERPROFILE")).any(|dir| prefix == Path::new(&dir))
+}
+
+/// Replace `prefix` only when it is an unpacked release. A missing folder may still be one when
+/// its name is the archive's top folder (the running program's directory exists in production).
+/// A folder we cannot list, a symlink, or any path a release archive does not ship is refused,
+/// so a user's own files are never renamed away.
+fn may_replace_tarball_folder(prefix: &Path) -> bool {
+    // `/opt` and `/usr` are one level under the root: renaming them would take the whole machine.
+    if prefix.parent().is_none_or(|parent| parent.parent().is_none()) {
+        return false;
+    }
+    if is_protected_user_folder(prefix) {
+        return false;
+    }
+    match std::fs::symlink_metadata(prefix) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            prefix.file_name().and_then(|name| name.to_str()).is_some_and(is_release_folder_name)
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => false,
+        Ok(_) => release_tree_is_only_release_files(prefix),
+        Err(_) => false,
+    }
+}
+
+fn release_tree_is_only_release_files(prefix: &Path) -> bool {
+    let mut saw_program = false;
+    let mut count = 0u32;
+    walk_release_tree(prefix, prefix, &mut saw_program, &mut count) && saw_program
+}
+
+/// Every entry under `dir` is something a release `.tar.gz` ships (`packaging/linux/package.sh`),
+/// including older app ids. Symlinks are refused. False means stop: this is not that tree.
+fn walk_release_tree(root: &Path, dir: &Path, saw_program: &mut bool, count: &mut u32) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        *count = count.saturating_add(1);
+        if *count > MAX_RELEASE_ENTRIES {
+            return false;
+        }
+        let path = entry.path();
+        let Ok(rel) = path.strip_prefix(root) else { return false };
+        if !is_release_relative(rel) {
+            return false;
+        }
+        let Ok(kind) = entry.file_type() else { return false };
+        if kind.is_symlink() {
+            return false;
+        } else if kind.is_dir() {
+            if !walk_release_tree(root, &path, saw_program, count) {
+                return false;
+            }
+        } else if kind.is_file() {
+            if rel == Path::new("bin").join("solidcraft") {
+                *saw_program = true;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_release_relative(rel: &Path) -> bool {
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        let std::path::Component::Normal(part) = component else { return false };
+        let Some(part) = part.to_str() else { return false };
+        parts.push(part);
+    }
+    is_release_parts(&parts)
+}
+
+fn is_release_parts(parts: &[&str]) -> bool {
+    match parts {
+        ["bin"] => true,
+        ["bin", "solidcraft" | "solidcraft-cli" | "solvecraft-cli"] => true,
+        ["lib"] | ["lib", "solidcraft"] => true,
+        ["lib", "solidcraft", "SolidCraft.sym.gz"] => true,
+        ["share"] | ["share", "applications"] | ["share", "mime"] | ["share", "mime", "packages"] | ["share", "metainfo"] => true,
+        ["share", "icons"] | ["share", "icons", "hicolor"] => true,
+        ["share", "doc"] | ["share", "doc", "solidcraft"] => true,
+        ["share", "applications", file] => is_desktop_file(file),
+        ["share", "mime", "packages", file] => app_id_file(file, ".xml"),
+        ["share", "metainfo", file] => app_id_file(file, ".metainfo.xml"),
+        ["share", "icons", "hicolor", size] | ["share", "icons", "hicolor", size, "apps"] | ["share", "icons", "hicolor", size, "mimetypes"] => {
+            is_icon_size(size)
+        }
+        ["share", "icons", "hicolor", size, "apps", file] => is_icon_size(size) && app_id_file(file, ".png"),
+        ["share", "icons", "hicolor", size, "mimetypes", file] => is_icon_size(size) && is_mimetype_icon(file),
+        ["share", "doc", "solidcraft", file] => RELEASE_DOC_FILES.contains(file),
+        _ => false,
+    }
+}
+
+fn app_id_file(file: &str, suffix: &str) -> bool {
+    RELEASE_APP_IDS.iter().any(|id| file.strip_prefix(id).is_some_and(|rest| rest == suffix))
+}
+
+fn is_desktop_file(file: &str) -> bool {
+    app_id_file(file, ".desktop") || app_id_file(file, ".workshop-links.desktop")
+}
+
+fn is_icon_size(name: &str) -> bool {
+    let Some((width, height)) = name.split_once('x') else { return false };
+    !width.is_empty() && width.chars().all(|c| c.is_ascii_digit()) && width == height
+}
+
+fn is_mimetype_icon(file: &str) -> bool {
+    RELEASE_APP_IDS.iter().any(|id| {
+        file.strip_prefix(id)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .and_then(|rest| rest.strip_suffix(".png"))
+            .is_some_and(|kind| !kind.is_empty() && kind.chars().all(|c| c.is_ascii_lowercase() || c == '-'))
+    })
 }
 
 /// Unpack a verified release `.tar.gz` over `prefix`. The archive's top folder is stripped.
 /// The previous tree is renamed to `<name>.old` and removed at the next start, so a running
 /// program keeps its files until then. A failure puts the previous tree back.
 fn apply_tarball(prefix: &Path, package: &Path) -> Result<Outcome, String> {
+    if !may_replace_tarball_folder(prefix) {
+        return Err(format!(
+            "{} is not an unpacked release, so it was left as it was. Update now only replaces a folder named solidcraft-<version>-linux-<arch>, or one that holds only the files a release archive ships",
+            prefix.display()
+        ));
+    }
     let parent = prefix.parent().ok_or_else(|| format!("{} has no folder", prefix.display()))?;
     let name = prefix
         .file_name()
@@ -455,6 +707,12 @@ pub fn swap(target: &Path, new: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `path` starts like a zip archive (an `.exe` starts with `MZ`).
+fn is_zip(path: &Path) -> bool {
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && magic == *b"PK\x03\x04"
+}
+
 /// Copy the zip entry whose file name is `name` (in any folder) to `to`. False: no such entry.
 fn unzip_one(zip: &Path, name: &str, to: &Path) -> Result<bool, String> {
     let file = std::fs::File::open(zip).map_err(|e| format!("{}: {e}", zip.display()))?;
@@ -507,6 +765,7 @@ pub fn clean_up_after_update(exe: Option<&Path>) {
     }
     // Only the Linux archive's program is named `solidcraft` with no extension. An AppImage or
     // `solidcraft.exe` keeps its own `.old` file, handled above, and its folders are left alone.
+    // A folder that is not an unpacked release (for example `~/.local`) is not removed either.
     let Some(exe) = exe.filter(|path| path.file_name().is_some_and(|name| name == "solidcraft")) else { return };
     let Some(prefix) = installable_tarball_prefix(exe) else { return };
     let Some(name) = prefix.file_name().and_then(|n| n.to_str()) else { return };

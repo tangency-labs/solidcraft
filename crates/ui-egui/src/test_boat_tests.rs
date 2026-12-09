@@ -154,3 +154,25 @@ fn test_boat_far_faces_come_first_and_a_page_opened_again_starts_afresh() {
     reset(&mut state);
     assert!(state.is_none());
 }
+
+#[test]
+fn test_boat_horizon_lock_matches_navigation_and_off_still_rolls() {
+    let radius = boat().radius;
+    for free_orbit in [false, true] {
+        for horizon_lock in [false, true] {
+            let mut cam = Boat::new(radius).cam;
+            let mut expected = cam;
+            let m = motion([0.0; 3], [0.0, 0.0, 0.5]);
+            for _ in 0..20 {
+                step(&mut cam, m, 0.05, 150.0, radius, 1.4, free_orbit, horizon_lock);
+                crate::navigation::device_camera(&mut expected, m, 0.05, 150.0, true, free_orbit, horizon_lock, None, None);
+                assert_eq!(cam, expected);
+            }
+            if horizon_lock {
+                assert!(cam.roll.abs() < 1e-9);
+            } else {
+                assert!(cam.roll.abs() > 1e-6);
+            }
+        }
+    }
+}

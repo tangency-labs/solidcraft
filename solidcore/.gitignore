@@ -1,0 +1,24 @@
+# Upstream checkout, the reading reference (cloned locally / in CI, never committed)
+/upstream
+
+# All build output: cargo target-dir and local tool output
+/bin
+target/
+/build/
+# Editors / OS
+*.swp
+*~
+.DS_Store
+.idea/
+.vscode/
+
+# Third-party test corpora (scripts/fetch-ssi-corpus.sh); never committed
+/corpus
+__pycache__/
+
+# Unit wall times of `goldens --jobs` (queue order only); never committed
+/reports/goldens/
+# Solids report: the primitives example's --json output; never committed
+/reports/solids/
+# Mutation-testing reports (scripts/mutants.sh); never committed
+/reports/mutants/

@@ -3,11 +3,94 @@ use crate::dialogs::Kind;
 use crate::scenario::Harness;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
+use solidcraft_engine::geom::prelude::*;
 
 fn result(h: &Harness) -> &Value {
     match &h.app.dialog.as_ref().unwrap().kind {
         Kind::Measure { result: Some(r), .. } => r,
         _ => panic!("expected a measurement result"),
+    }
+}
+
+/// Opening the tool must populate its readout before another paint, including when started
+/// through the same control request as a toolbar or shortcut command.
+#[test]
+fn measure_starts_with_selected_vertices_edges_and_faces() {
+    for kind in ["vertex", "edge", "face"] {
+        for count in 1..=2 {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.run("solid.box", json!({"length": 30, "width": 40, "height": 12, "body_name": "Box"})).unwrap();
+            let points = match kind {
+                "edge" => [[15., 0., 0.], [15., 40., 0.]],
+                "face" => [[15., 20., 0.], [15., 20., 12.]],
+                _ => [[0., 0., 0.], [30., 40., 12.]],
+            };
+            let items: Vec<Value> = points
+                .into_iter()
+                .take(count)
+                .map(|point| match kind {
+                    "vertex" => json!({"type":kind,"body":"Box","point":point}),
+                    _ => {
+                        let st = crate::open_meshing::session_world(&h.app.session);
+                        let mesh = st.body("Box").unwrap().mesh();
+                        let point = cad_values::Vec3::from(point);
+                        let index = if kind == "edge" {
+                            mesh.edges.iter().position(|e| e.windows(2).any(|w| point.dist_to_segment(w[0], w[1]) < 1e-6)).unwrap()
+                        } else {
+                            mesh.triangles
+                                .iter()
+                                .zip(&mesh.tri_face)
+                                .find_map(|(tri, face)| {
+                                    let t = mesh.tri(tri)?;
+                                    t.iter().all(|p| (p.z - point.z).abs() < 1e-6).then_some(*face as usize)
+                                })
+                                .unwrap()
+                        };
+                        json!({"type":kind,"body":"Box","index":index,"point":point})
+                    }
+                })
+                .collect();
+            h.app.run("select.set", json!({"items":items})).unwrap();
+            let expected = h.app.session.measure_items(&h.app.session.selection);
+            assert!(expected.get("error").is_none(), "{expected}");
+            let (req, _rx) = crate::control::ControlRequest::new("ui.start", json!({"command":"inspect.measure"}));
+            crate::control::handle(&mut h.app, &h.ctx, &req);
+            let d = h.app.dialog.as_ref().unwrap();
+            assert_eq!(d.inputs[0].items.len(), count, "{kind}");
+            assert!(h.app.session.selection.is_empty(), "selection belongs to the dialog");
+            assert_eq!(*result(&h), expected, "{kind}: result is ready before painting");
+            h.call("ui.view", json!({"view":"fit"}));
+            if count == 2 {
+                assert!(crate::scenario::handle_at("measure:label").is_some(), "{kind}: distance is visible without repicking");
+            }
+            if kind == "vertex"
+                && count == 2
+                && let Ok(dir) = std::env::var("SOLIDCRAFT_MEASURE_EVIDENCE")
+            {
+                h.ctx = egui::Context::default();
+                crate::fonts::setup_bundled_fonts(&h.ctx);
+                let mut textures = std::collections::HashMap::new();
+                for frame in 0..6 {
+                    let mut output = h.ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 1000.))),
+                            time: Some(frame as f64 / 60.),
+                            ..Default::default()
+                        },
+                        |ui| h.app.ui(ui),
+                    );
+                    crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
+                    output.textures_delta.clear();
+                    if frame == 5 {
+                        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 1000.));
+                        let image = crate::ui_kit::test_raster(&h.ctx, output.shapes, output.pixels_per_point, bounds, &textures);
+                        std::fs::create_dir_all(&dir).unwrap();
+                        image.save(std::path::Path::new(&dir).join("measure-preselection.png")).unwrap();
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -37,6 +120,60 @@ fn painted_text(h: &mut Harness) -> Vec<String> {
     output.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None }).collect()
 }
 
+/// A point's complete position must be painted, not merely retained in an ellipsized galley.
+#[test]
+fn point_coordinates_are_not_truncated_in_the_measure_panel() {
+    for layout in ["floating", "compact"] {
+        for decimals in [2, 8] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.length_decimals = decimals;
+            h.call("ui.set", json!({"layout":layout}));
+            let point = [-99.56, -75.0, 12.345678];
+            h.app.run("solid.box", json!({"corner":point,"length":1,"width":1,"height":1,"body_name":"Box"})).unwrap();
+            h.app.session.selection = vec![Sel::Vertex { body: "Box".into(), point: point.into() }];
+            h.app.start("inspect.measure");
+            h.call("ui.view", json!({"view":"fit"}));
+            h.frames(6);
+            let line = crate::quick_measure::item_lines(&h.app, &result(&h)["items"][0]).remove(0);
+            h.ctx = egui::Context::default();
+            crate::fonts::setup_bundled_fonts(&h.ctx);
+            let mut textures = std::collections::HashMap::new();
+            let mut last = None;
+            for frame in 0..6 {
+                let mut output = h.ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                        time: Some(frame as f64 / 60.0),
+                        ..Default::default()
+                    },
+                    |ui| h.app.ui(ui),
+                );
+                crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
+                output.textures_delta.clear();
+                last = Some(output);
+            }
+            let output = last.unwrap();
+            if let Ok(dir) = std::env::var("SOLIDCRAFT_MEASURE_EVIDENCE") {
+                let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+                let image = crate::ui_kit::test_raster(&h.ctx, output.shapes.clone(), output.pixels_per_point, bounds, &textures);
+                std::fs::create_dir_all(&dir).unwrap();
+                image.save(std::path::Path::new(&dir).join(format!("coordinates-{layout}-{decimals}.png"))).unwrap();
+            }
+            let painted = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().contains(&line) => Some((s.clip_rect, t)),
+                    _ => None,
+                })
+                .expect("the position is painted");
+            assert!(!painted.1.galley.elided, "{layout}, {decimals} decimals: {line}");
+            assert!(painted.0.expand(1.0).contains_rect(painted.1.visual_bounding_rect()), "the complete position stays inside its clip");
+        }
+    }
+}
+
 fn component_rects() -> Vec<egui::Rect> {
     ["measure:label", "measure:label:x", "measure:label:y", "measure:label:z"].into_iter().map(|key| crate::scenario::rect_of(key).unwrap()).collect()
 }
@@ -57,9 +194,26 @@ fn measure_dialog_shows_the_obtuse_corner_of_selected_lines() {
     }
 }
 
+/// A datum plane and the origin's axis measure against points: the shapes run on, so the
+/// distances are exact rather than sampled.
+#[test]
+fn a_datum_plane_and_a_point_measure_their_distance() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.ui.show_browser = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Box"})).unwrap();
+    h.app.session.selection = vec![Sel::Plane { name: "XY".into() }, Sel::Vertex { body: "Box".into(), point: [5.0, 5.0, 10.0].into() }];
+    h.app.start("inspect.measure");
+    h.settle();
+    let d = result(&h)["distance_mm"].as_f64().unwrap();
+    assert!((d - 10.0).abs() < 1e-9, "{d}");
+}
+
 #[test]
 fn measurement_axis_distances_follow_the_upstream_centre_min_and_max_choices() {
     let mut h = Harness::new();
+    h.app.preferences.language = "en".into();
     h.app.home.open = false;
     h.app.set_origin_shown(false);
     h.app.ui.show_browser = false;
@@ -77,7 +231,7 @@ fn measurement_axis_distances_follow_the_upstream_centre_min_and_max_choices() {
     assert!(measured["distance_mm"].as_f64().unwrap() < 50. && measured["max"].as_f64().unwrap() > 50.);
 
     for (label, distance, from, to) in [
-        ("Centre to centre", "center_distance", "center_from", "center_to"),
+        ("Center to center", "center_distance", "center_from", "center_to"),
         ("Min", "distance_mm", "from", "to"),
         ("Max", "max", "max_from", "max_to"),
     ] {
@@ -142,7 +296,7 @@ fn measurement_axis_distances_can_be_disabled_saved_and_restored_in_preferences(
     assert!(serde_json::from_value::<crate::prefs::Prefs>(json!({})).unwrap().measure_axis_distances, "existing settings get the default-on option");
     let mut h = vertex_measurement([0., 0., 0.], [-3., 4., -12.]);
     let measurement = result(&h).clone();
-    h.call("ui.prefs", json!({"open":"Graphics"}));
+    h.call("ui.prefs", json!({"open":"Tools"}));
     // The kit's 24 pt rows scroll inside the bounded Preferences page.
     let page = crate::scenario::rect_of("prefs:page_body").unwrap();
     for _ in 0..8 {
@@ -166,17 +320,107 @@ fn measurement_axis_distances_can_be_disabled_saved_and_restored_in_preferences(
     let mut restored = crate::SolveApp::new(Default::default(), Default::default());
     restored.load_prefs(&h.app.prefs());
     assert!(!restored.preferences.measure_axis_distances, "disabled preference survives restart");
-    h.call("ui.prefs", json!({"open":"Graphics","measure_axis_distances":true}));
+    h.call("ui.prefs", json!({"open":"Tools","measure_axis_distances":true}));
     assert!(crate::scenario::handle_at("measure:label:x").is_some());
     h.call("ui.prefs", json!({"button":"cancel"}));
     assert!(!h.app.preferences.measure_axis_distances, "Cancel restores the saved choice");
-    h.call("ui.prefs", json!({"open":"Graphics"}));
+    h.call("ui.prefs", json!({"open":"Tools"}));
     h.call("ui.prefs", json!({"button":"defaults"}));
     assert!(h.app.preferences.measure_axis_distances);
     h.call("ui.prefs", json!({"button":"apply"}));
     h.call("ui.prefs", json!({"measure_axis_distances":false}));
     h.call("ui.prefs", json!({"button":"cancel"}));
     assert!(h.app.preferences.measure_axis_distances, "Cancel restores the last Apply");
+}
+
+/// The view numbers the picks as the panel does (#6020): "1" beside the first pick's end of the
+/// line, "2" beside the second's, in every view and whichever way round they were picked, clear
+/// of the distance label.
+#[test]
+fn the_view_numbers_the_two_picks() {
+    for reverse in [false, true] {
+        let (a, b) = ([0., 0., 0.], [-3., 4., -12.]);
+        let (first, second) = if reverse { (b, a) } else { (a, b) };
+        let mut h = vertex_measurement(first, second);
+        for view in ["iso", "top", "front", "right"] {
+            h.call("ui.view", json!({"view": view}));
+            let texts = painted_text(&mut h);
+            assert!(texts.iter().any(|t| t == "1") && texts.iter().any(|t| t == "2"), "{view}: {texts:?}");
+            let mut at = |p: [f64; 3]| {
+                let r = h.call("ui.at", json!({ "world": p }))["result"].clone();
+                egui::pos2(r[0].as_f64().unwrap() as f32, r[1].as_f64().unwrap() as f32)
+            };
+            let (pa, pb) = (at(first), at(second));
+            let label = crate::scenario::rect_of("measure:label").unwrap();
+            for (n, own, other) in [("1", pa, pb), ("2", pb, pa)] {
+                let r = crate::scenario::rect_of(&format!("measure:item:{n}")).unwrap();
+                assert!(r.center().distance(own) < r.center().distance(other), "{view}, reverse={reverse}: {n} beside its own pick");
+                assert!(r.center().distance(own) < 40.0, "{view}: {n} is {} from its pick", r.center().distance(own));
+                assert!(!r.intersects(label), "{view}: {n} covers the distance");
+            }
+        }
+        h.call("ui.key", json!({"key": "Escape"}));
+        assert!(crate::scenario::handles("measure:item:1").is_empty(), "the numbers go with the measure");
+    }
+}
+
+/// The labels in the view can be dragged away from the part (#8510): each follows the pointer,
+/// keeps a leader to what it measures, picks nothing and starts no box selection on the way, and
+/// goes back to its own place on a double-click or with the next measurement.
+#[test]
+fn the_measure_labels_drag_away_from_the_part_and_back() {
+    let mut h = vertex_measurement([0., 0., 0.], [-3., 4., -12.]);
+    h.call("ui.view", json!({"view": "iso"}));
+    painted_text(&mut h);
+    let own = component_rects();
+    let measurement = result(&h).clone();
+    let picks = h.call("ui.selection", json!({}))["result"].clone();
+    let drag = |h: &mut Harness, from: egui::Pos2, by: egui::Vec2| {
+        h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": from.x + by.x, "y1": from.y + by.y, "steps": 6}));
+        painted_text(h);
+    };
+    // The distance, then the Z part, each dragged by the grabbed point away from the part.
+    for (i, by) in [(0, egui::vec2(180.0, -130.0)), (3, egui::vec2(-160.0, 90.0))] {
+        let from = component_rects()[i].left_top() + egui::vec2(6.0, 4.0);
+        let before = component_rects();
+        drag(&mut h, from, by);
+        let after = component_rects();
+        let moved = after[i].min - before[i].min;
+        assert!((moved - by).length() < 1.0, "label {i} follows the pointer: moved {moved:?}, dragged {by:?}");
+        if i == 3 {
+            assert_eq!(after[..3], before[..3], "only the dragged label moves");
+        }
+        assert_eq!(*result(&h), measurement, "dragging a label measures nothing new");
+        assert_eq!(h.call("ui.selection", json!({}))["result"], picks, "dragging a label picks nothing");
+        assert!(h.app.viewport.boxsel.is_none(), "dragging a label starts no box selection");
+    }
+    let dragged = component_rects();
+    assert!(!dragged[0].intersects(own[0]), "the distance left its place over the part: {:?} vs {:?}", dragged[0], own[0]);
+    // The view turns: a dragged label stays away from the line by the same amount.
+    h.call("ui.view", json!({"view": "front"}));
+    painted_text(&mut h);
+    let turned = component_rects();
+    h.call("ui.view", json!({"view": "iso"}));
+    painted_text(&mut h);
+    assert_eq!(component_rects()[0], dragged[0], "back in the same view, back in the same place");
+    assert!(turned.iter().all(|r| r.is_finite()));
+    // A double-click puts the distance back.
+    let at = dragged[0].center();
+    h.call("ui.click", json!({"x": at.x, "y": at.y, "double": true}));
+    painted_text(&mut h);
+    assert_eq!(component_rects()[0], own[0], "a double-click puts the label back");
+    // Another measurement puts the Z part back too.
+    let offsets = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Measure { labels, .. } => (0..4).map(|i| labels.offset(i)).collect::<Vec<_>>(),
+        _ => panic!("expected the Measure dialog"),
+    };
+    assert_ne!(offsets(&h)[3], egui::Vec2::ZERO);
+    if let Some(input) = h.app.dialog.as_mut().and_then(|d| d.inputs.first_mut()) {
+        input.items = [[0., 0., 0.], [-3., 4., 0.]].into_iter().map(|p| Sel::Vertex { body: "Box".into(), point: p.into() }).collect();
+    }
+    painted_text(&mut h);
+    assert!((result(&h)["distance_mm"].as_f64().unwrap() - 5.).abs() < 1e-8, "measured the new picks");
+    assert!(offsets(&h).iter().all(|o| *o == egui::Vec2::ZERO), "{:?}", offsets(&h));
 }
 
 #[test]
@@ -202,6 +446,28 @@ fn the_distance_row_has_a_copy_button_that_copies_the_shown_value() {
     assert_eq!(copied, [want]);
 }
 
+/// With the pointer on an offset's row, the view draws that offset alone.
+#[test]
+fn hovering_an_offset_row_draws_only_that_offset() {
+    for dual in [false, true] {
+        let mut h = vertex_measurement([0., 0., 0.], [3., 4., 12.]);
+        if let Some(Kind::Measure { dual_units, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *dual_units = dual;
+        }
+        h.frames(4);
+        let drawn = || ["x", "y", "z"].map(|axis| crate::scenario::rect_of(&format!("measure:label:{axis}")).is_some());
+        assert_eq!(drawn(), [true; 3]);
+        let row = if dual { "dialog:report:measure_value_ΔY" } else { "dialog:report:ΔY" };
+        let at = crate::scenario::rect_of(row).unwrap().center();
+        h.call("ui.move", json!({"x": at.x, "y": at.y}));
+        h.frames(3);
+        assert_eq!(drawn(), [false, true, false], "dual units: {dual}");
+        h.call("ui.move", json!({"x": 5, "y": 5}));
+        h.frames(3);
+        assert_eq!(drawn(), [true; 3]);
+    }
+}
+
 /// STL outlines are real distances even though they are not B-rep operands.
 #[test]
 fn measure_imported_stl_edges_and_vertices_from_viewport_clicks() {
@@ -220,9 +486,10 @@ fn measure_imported_stl_edges_and_vertices_from_viewport_clicks() {
     h.call("ui.view", json!({"view":"fit"}));
     h.frames(4);
 
+    // Off the edges' middles (z = 5): a click there picks the woken middle point (#5912).
     for offset in [0., 40.] {
         h.app.start("inspect.measure");
-        h.step(&json!({"click":{"world":[offset + 20.,0,5]}})).unwrap();
+        h.step(&json!({"click":{"world":[offset + 20.,0,3]}})).unwrap();
         assert!(
             matches!(h.app.dialog.as_ref().unwrap().inputs[0].items.as_slice(), [Sel::Edge { .. }]),
             "must select the outline, not the whole STL face"
@@ -231,7 +498,7 @@ fn measure_imported_stl_edges_and_vertices_from_viewport_clicks() {
         assert!((result(&h)["items"][0]["length_mm"].as_f64().unwrap() - 10.).abs() < 1e-6);
         let texts = painted_text(&mut h);
         assert!(texts.iter().any(|text| text.contains("10.00 mm")), "{texts:?}");
-        h.step(&json!({"click":{"world":[offset,0,5]}})).unwrap();
+        h.step(&json!({"click":{"world":[offset,0,3]}})).unwrap();
         assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.iter().all(|s| matches!(s, Sel::Edge { .. })));
         assert!((result(&h)["distance_mm"].as_f64().unwrap() - 20.).abs() < 1e-6);
         assert!(result(&h)["angle_deg"].as_f64().unwrap().abs() < 1e-6);
@@ -246,5 +513,355 @@ fn measure_imported_stl_edges_and_vertices_from_viewport_clicks() {
         assert!((result(&h)["distance_mm"].as_f64().unwrap() - 20.).abs() < 1e-6);
         h.call("ui.key", json!({"key":"Escape"}));
         h.app.session.selection.clear();
+    }
+}
+
+/// The Measure tool lists a face's perimeter after its area, and the outer and inner lengths when
+/// the face has a hole (#12048).
+#[test]
+fn measure_lists_a_faces_perimeter_after_its_area() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"})).unwrap();
+    h.app.run("solid.cylinder", json!({"radius": 5, "height": 12, "base": [30, 20, -1], "operation": "cut"})).unwrap();
+    let rows = |h: &mut Harness, point: [f64; 3]| {
+        let r = h.app.session.execute("inspect.measure", &json!({"items":[{"type":"face","body":"Plate","point":point}]})).unwrap();
+        crate::quick_measure::item_lines(&h.app, &r["items"][0])
+    };
+    let holed = rows(&mut h, [5., 5., 10.]);
+    let circle = crate::prefs::show_mm(&h.app, std::f64::consts::TAU * 5.0, 1);
+    let total = crate::prefs::show_mm(&h.app, 200.0 + std::f64::consts::TAU * 5.0, 1);
+    let outer = crate::prefs::show_mm(&h.app, 200.0, 1);
+    assert!(holed[0].starts_with("Area  "), "{holed:?}");
+    assert_eq!(holed[1..], [format!("Perimeter  {total}"), format!("Outer perimeter  {outer}"), format!("Inner perimeter  {circle}")], "{holed:?}");
+    let plain = rows(&mut h, [5., 0., 5.]);
+    assert_eq!(plain.len(), 2, "a face with no hole has one perimeter row: {plain:?}");
+    assert!(plain[1].starts_with("Perimeter  "), "{plain:?}");
+}
+
+/// Snap points (#5912): hovering each hole's rim wakes its centre, and clicking the
+/// centres measures centre to centre: 30 mm between Ø6 and Ø8 holes at x = 15 and x = 45.
+#[test]
+fn measure_takes_woken_hole_centres() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.ui.show_browser = false;
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10})).unwrap();
+    h.app.run("solid.cylinder", json!({"radius": 3, "height": 12, "base": [15, 20, -1], "operation": "cut"})).unwrap();
+    h.app.run("solid.cylinder", json!({"radius": 4, "height": 12, "base": [45, 20, -1], "operation": "cut"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.cam.distance = 160.0;
+    h.settle();
+    h.app.start("inspect.measure");
+    for (rim, centre) in [([18, 20, 10], [15, 20, 10]), ([49, 20, 10], [45, 20, 10])] {
+        h.step(&json!({ "move": { "world": rim } })).unwrap();
+        h.step(&json!({ "click": { "world": centre } })).unwrap();
+    }
+    let picked: Vec<Sel> = h.app.dialog.as_ref().unwrap().inputs.iter().flat_map(|i| i.items.clone()).collect();
+    assert!(matches!(picked.as_slice(), [Sel::Vertex { .. }, Sel::Vertex { .. }]), "{picked:?}");
+    assert!((result(&h)["distance_mm"].as_f64().unwrap() - 30.0).abs() < 1e-6, "{}", result(&h));
+}
+
+/// A sphere's woken centre lies inside its own face: it is picked through that face.
+#[test]
+fn measure_takes_a_spheres_woken_centre_through_its_face() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.ui.show_browser = false;
+    h.app.run("solid.sphere", json!({"center": [30, 30, 30], "radius": 10})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.cam.distance = 160.0;
+    h.settle();
+    h.app.start("inspect.measure");
+    h.step(&json!({ "move": { "world": [35.774, 35.774, 35.774] } })).unwrap();
+    let centre = cad_values::Vec3::new(30.0, 30.0, 30.0);
+    assert!(
+        h.app.viewport.woken.points.iter().any(|p| p.at.dist(centre) < 1e-6),
+        "hover {:?} woken {:?}",
+        h.app.viewport.hover,
+        h.app.viewport.woken
+    );
+    h.step(&json!({ "click": { "world": [30, 30, 30] } })).unwrap();
+    let picked = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+    assert!(matches!(picked.as_slice(), [Sel::Vertex { point, .. }] if point.dist(centre) < 1e-6), "{picked:?}");
+}
+
+/// A woken centre doesn't take a click on its own rim: zoomed out, a Ø6 hole's centre is
+/// within a woken point's reach of the rim, and a click on the rim still measures the rim.
+#[test]
+fn a_click_on_a_small_rim_measures_the_rim_not_its_woken_centre() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.ui.show_browser = false;
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10})).unwrap();
+    h.app.run("solid.cylinder", json!({"radius": 3, "height": 12, "base": [15, 20, -1], "operation": "cut"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.cam.distance = 400.0;
+    h.settle();
+    h.app.start("inspect.measure");
+    // On the rim at -55 degrees: away from the two vertices the kernel splits the circle at.
+    h.step(&json!({ "move": { "world": [16.72073, 17.54254, 10] } })).unwrap();
+    assert!(!h.app.viewport.woken.points.is_empty(), "the rim wakes its centre: hover {:?}, woken {:?}", h.app.viewport.hover, h.app.viewport.woken);
+    h.step(&json!({ "click": { "world": [16.72073, 17.54254, 10] } })).unwrap();
+    let picked = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+    assert!(matches!(picked.as_slice(), [Sel::Edge { .. }]), "{picked:?}");
+}
+
+/// In a sketch, hovering a line wakes its middle, and a click there takes the middle, not the
+/// line it lies on (#5912).
+#[test]
+fn measure_takes_a_sketch_lines_woken_middle() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.ui.show_browser = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [40, 10]]})).unwrap();
+    h.app.cam.distance = 120.0;
+    h.settle();
+    h.app.start("inspect.measure");
+    h.step(&json!({ "move": { "sketch": [10, 2.5] } })).unwrap();
+    let middle = cad_values::Vec3::new(20.0, 5.0, 0.0);
+    assert!(h.app.viewport.woken.points.iter().any(|p| p.at.dist(middle) < 1e-9), "{:?}", h.app.viewport.woken);
+    h.step(&json!({ "click": { "sketch": [20, 5] } })).unwrap();
+    let picked = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+    assert!(matches!(picked.as_slice(), [Sel::Vertex { point, .. }] if point.dist(middle) < 1e-9), "{picked:?}");
+}
+
+#[test]
+fn dual_measure_converts_original_lengths_and_area_without_changing_document_units() {
+    let mut h = Harness::new();
+    h.app.preferences.length_decimals = 2;
+    for (unit, primary, dual) in [
+        ("mm", "6.50 mm", "6.50 mm [0.2559 in]"),
+        ("in", "0.2559 in", "0.2559 in [6.50 mm]"),
+        ("cm", "0.65 cm", "0.65 cm [0.2559 in]"),
+        ("m", "0.01 m", "0.01 m [0.2559 in]"),
+        ("ft", "0.02 ft", "0.02 ft [6.50 mm]"),
+    ] {
+        h.app.run("document.units", json!({"units":unit})).unwrap();
+        assert_eq!(crate::prefs::show_measure(&h.app, 6.5, 1, false), primary);
+        assert_eq!(crate::prefs::show_measure(&h.app, 6.5, 1, true), dual);
+        assert_eq!(h.app.session.doc.units, unit);
+    }
+    h.app.run("document.units", json!({"units":"mm"})).unwrap();
+    assert_eq!(crate::prefs::show_measure(&h.app, 645.16, 2, true), "645.16 mm² [1.000 in²]");
+    assert_eq!(crate::prefs::show_measure(&h.app, 16387.064, 3, true), "16387.06 mm³ [1.000 in³]");
+    let lines = crate::quick_measure::item_lines_with_units(&h.app, &json!({"type":"face", "area_mm2":645.16, "perimeter_mm":101.6}), true);
+    assert!(lines.iter().any(|s| s.contains("645.16 mm² [1.000 in²]")), "{lines:?}");
+    assert!(lines.iter().any(|s| s.contains("101.60 mm [4.000 in]")), "{lines:?}");
+    let lines =
+        crate::quick_measure::item_lines_with_units(&h.app, &json!({"type":"edge", "diameter":6.5, "radius":3.25, "circumference":20.42}), true);
+    assert!(lines[0].contains("6.50 mm [0.2559 in]"), "{lines:?}");
+}
+
+#[test]
+fn dual_measure_toggle_updates_panel_and_viewport_and_can_be_turned_off() {
+    let mut h = vertex_measurement([0., 0., 0.], [3., 4., 12.]);
+    h.app.preferences.length_decimals = 2;
+    let units = h.app.session.doc.units.clone();
+    let before = result(&h).clone();
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { dual_units: false, .. }));
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    h.frames(3);
+    let text = painted_text(&mut h);
+    assert!(text.iter().filter(|s| s.contains("13.00 mm [0.5118 in]")).count() >= 2, "panel and viewport: {text:?}");
+    assert_eq!(h.app.session.doc.units, units);
+    assert_eq!(*result(&h), before);
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    h.frames(3);
+    assert!(!painted_text(&mut h).iter().any(|s| s.contains("[0.5118 in]")));
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    h.frames(3);
+    dual_measure_evidence(&mut h, "dual-measure-distance.png");
+}
+
+/// Optional full-size UI evidence from the same rendered controls exercised by the test.
+fn dual_measure_evidence(h: &mut Harness, name: &str) {
+    let Ok(dir) = std::env::var("SOLIDCRAFT_DUAL_MEASURE_EVIDENCE") else { return };
+    h.ctx = egui::Context::default();
+    crate::fonts::setup_bundled_fonts(&h.ctx);
+    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 720.));
+    let mut textures = std::collections::HashMap::new();
+    for frame in 0..6 {
+        let mut output =
+            h.ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(frame as f64 / 60.), ..Default::default() }, |ui| h.app.ui(ui));
+        crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
+        output.textures_delta.clear();
+        if frame == 5 {
+            let image = crate::ui_kit::test_raster(&h.ctx, output.shapes, output.pixels_per_point, bounds, &textures);
+            std::fs::create_dir_all(&dir).unwrap();
+            image.save(std::path::Path::new(&dir).join(name)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn dual_measure_shows_a_selected_edges_length_in_both_units() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.length_decimals = 2;
+    h.app.run("solid.box", json!({"length":6.5,"width":10,"height":5,"body_name":"Box"})).unwrap();
+    let point = cad_values::Vec3::new(3.25, 0., 0.);
+    let index = {
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let mesh = st.body("Box").unwrap().mesh();
+        mesh.edges.iter().position(|e| e.windows(2).any(|w| point.dist_to_segment(w[0], w[1]) < 1e-6)).unwrap()
+    };
+    h.app.session.selection = vec![Sel::Edge { body: "Box".into(), index, point }];
+    h.app.start("inspect.measure");
+    h.call("ui.view", json!({"view":"fit"}));
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    h.frames(3);
+    let text = painted_text(&mut h);
+    assert!(text.iter().any(|s| s.contains("Length  6.50 mm [0.2559 in]")), "{text:?}");
+    dual_measure_evidence(&mut h, "dual-measure-edge.png");
+}
+
+/// A 400 × 40 × 5 panel with 3 mm holes at x = 22.5, 111.25, 200 and 377.5 on y = 20: three at
+/// a pitch of 88.75 and one 177.5 further on, where a hole is left out. Measure is open on it.
+fn panel_with_a_row_of_holes() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.length_decimals = 2;
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":400,"width":40,"height":5,"corner":[0,0,0],"body_name":"Panel"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Holes"})).unwrap();
+    for x in [22.5, 111.25, 200.0, 377.5] {
+        h.app.run("sketch.circle.center", json!({"center":[x, 20],"diameter":3})).unwrap();
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"distance":5,"operation":"cut"})).unwrap();
+    h.app.start("inspect.measure");
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h
+}
+
+/// The wall of the panel's hole at `x`, as a click on it picks it.
+fn hole_wall(h: &Harness, x: f64) -> Sel {
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let mesh = st.body("Panel").unwrap().mesh();
+    let on_wall = |p: &cad_values::Vec3| ((p.x - x).hypot(p.y - 20.0) - 1.5).abs() < 1e-3;
+    let index =
+        mesh.triangles.iter().zip(&mesh.tri_face).find_map(|(tri, face)| mesh.tri(tri)?.iter().all(on_wall).then_some(*face as usize)).unwrap();
+    Sel::Face { body: "Panel".into(), index, point: cad_values::Vec3::new(x + 1.5, 20.0, 2.5) }
+}
+
+fn pick_hole(h: &mut Harness, x: f64) {
+    let sel = hole_wall(h, x);
+    let mut d = h.app.dialog.take().unwrap();
+    d.pick(&h.app.session, sel);
+    h.app.dialog = Some(d);
+}
+
+fn measure_picks(h: &Harness) -> usize {
+    h.app.dialog.as_ref().unwrap().inputs[0].items.len()
+}
+
+/// Measure's "Spacing of several holes" option (#10170): off, a third pick starts over as it
+/// always did; on, round picks add up and the panel lists the gaps in order along the row, the
+/// span and whether the spacing is even, with each gap labelled in the view.
+#[test]
+fn measure_spacing_option_lists_the_gaps_of_a_row_of_holes() {
+    let mut h = panel_with_a_row_of_holes();
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { spacing: false, .. }), "the option starts off");
+    for x in [22.5, 111.25] {
+        pick_hole(&mut h, x);
+    }
+    let text = painted_text(&mut h);
+    assert!((result(&h)["center_distance"].as_f64().unwrap() - 88.75).abs() < 1e-9, "{}", result(&h));
+    assert!(result(&h).get("spacing").is_none() && !text.iter().any(|s| s.contains("Even spacing")), "{text:?}");
+    pick_hole(&mut h, 200.0);
+    assert_eq!(measure_picks(&h), 1, "off, a third pick starts over from itself");
+
+    h.step(&json!({"click":{"handle":"measure:spacing"}})).unwrap();
+    h.frames(3);
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { spacing: true, .. }));
+    for x in [22.5, 111.25] {
+        pick_hole(&mut h, x);
+    }
+    assert_eq!(measure_picks(&h), 3, "on, the picks add up");
+    // The panel measures the new picks in one frame and the view draws them in the next.
+    h.frames(2);
+    let text = painted_text(&mut h);
+    let sp = result(&h)["spacing"].clone();
+    assert_eq!((&sp["pattern"], &sp["even"]), (&json!("line"), &json!(true)), "{sp}");
+    // Picked 200, 22.5, 111.25: items 1, 2, 3. The row runs from the end picked first: 1, 3, 2.
+    for want in ["Row of 3", "Gap 1–3  88.75 mm", "Gap 3–2  88.75 mm", "Span  177.50 mm", "Even spacing  88.75 mm", "Item 3  Ø  3.00 mm"] {
+        assert!(text.iter().any(|s| s == want), "{want}: {text:?}");
+    }
+    assert_eq!(text.iter().filter(|s| *s == "88.75 mm").count(), 2, "each gap is labelled in the view: {text:?}");
+    for handle in ["measure:gap:1", "measure:gap:2", "measure:item:1", "measure:item:2", "measure:item:3"] {
+        assert!(crate::scenario::handle_at(handle).is_some(), "{handle}");
+    }
+    assert!(crate::scenario::handle_at("measure:gap:3").is_none() && crate::scenario::handle_at("measure:label").is_none());
+    spacing_evidence(&mut h, "measure-spacing-even-row.png");
+
+    // The hole left out: its gap is the one that differs.
+    pick_hole(&mut h, 377.5);
+    h.frames(2);
+    let text = painted_text(&mut h);
+    for want in ["Row of 4", "Gap 1–4 (differs)  177.50 mm", "Span  355.00 mm", "Uneven spacing, most gaps  88.75 mm"] {
+        assert!(text.iter().any(|s| s == want), "{want}: {text:?}");
+    }
+    assert!(text.iter().any(|s| s == "177.50 mm") && crate::scenario::handle_at("measure:gap:3").is_some(), "{text:?}");
+    spacing_evidence(&mut h, "measure-spacing-hole-left-out.png");
+
+    // A gap's label drags away from the part, as a distance's does.
+    let own = crate::scenario::rect_of("measure:gap:1").unwrap();
+    let from = own.left_top() + egui::vec2(6.0, 4.0);
+    h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": from.x + 40.0, "y1": from.y - 60.0, "steps": 6}));
+    painted_text(&mut h);
+    let moved = crate::scenario::rect_of("measure:gap:1").unwrap().min - own.min;
+    assert!((moved - egui::vec2(40.0, -60.0)).length() < 1.0, "the gap's label follows the pointer: {moved:?}");
+    assert_eq!(measure_picks(&h), 4, "dragging a label picks nothing");
+
+    // Something that is not round among them is said, not measured.
+    let top = {
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let mesh = st.body("Panel").unwrap().mesh();
+        let index = mesh
+            .triangles
+            .iter()
+            .zip(&mesh.tri_face)
+            .find_map(|(tri, f)| mesh.tri(tri)?.iter().all(|p| (p.z - 5.0).abs() < 1e-6).then_some(*f as usize));
+        Sel::Face { body: "Panel".into(), index: index.unwrap(), point: cad_values::Vec3::new(300.0, 20.0, 5.0) }
+    };
+    let mut d = h.app.dialog.take().unwrap();
+    d.pick(&h.app.session, top);
+    h.app.dialog = Some(d);
+    h.frames(2);
+    let text = painted_text(&mut h);
+    assert!(text.iter().any(|s| s.contains("three or more round edges or holes")), "{text:?}");
+    assert!(crate::scenario::handle_at("measure:gap:1").is_none(), "nothing measured, nothing drawn");
+
+    // Off again, the next pick starts over.
+    h.step(&json!({"click":{"handle":"measure:spacing"}})).unwrap();
+    h.frames(3);
+    pick_hole(&mut h, 22.5);
+    assert_eq!(measure_picks(&h), 1);
+}
+
+/// Optional full-size evidence of the spacing measurement's panel and view labels.
+fn spacing_evidence(h: &mut Harness, name: &str) {
+    let Ok(dir) = std::env::var("SOLIDCRAFT_MEASURE_SPACING_EVIDENCE") else { return };
+    let ctx = egui::Context::default();
+    crate::fonts::setup_bundled_fonts(&ctx);
+    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 1000.));
+    let mut textures = std::collections::HashMap::new();
+    for frame in 0..6 {
+        let mut output =
+            ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(frame as f64 / 60.), ..Default::default() }, |ui| h.app.ui(ui));
+        crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
+        output.textures_delta.clear();
+        if frame == 5 {
+            let image = crate::ui_kit::test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures);
+            std::fs::create_dir_all(&dir).unwrap();
+            image.save(std::path::Path::new(&dir).join(name)).unwrap();
+        }
     }
 }

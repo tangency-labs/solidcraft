@@ -73,7 +73,15 @@ impl Mcp {
     fn start(server: &Value) -> Option<Mcp> {
         let program = server.get("command")?.as_str()?;
         let args: Vec<String> = server.get("args")?.as_array()?.iter().filter_map(|a| a.as_str().map(str::to_string)).collect();
-        let mut child = Command::new(program).args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+        let env: Vec<(String, String)> = server
+            .get("env")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| Some((entry.get("name")?.as_str()?.to_string(), entry.get("value")?.as_str()?.to_string())))
+            .collect();
+        let mut child =
+            Command::new(program).args(&args).envs(env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
         let stdin = child.stdin.take()?;
         let stdout = BufReader::new(child.stdout.take()?);
         let mut m = Mcp { child, stdin, stdout, next: 0 };
@@ -177,7 +185,7 @@ fn main() {
                     send(&json!({"jsonrpc": "2.0", "id": 900, "method": "session/request_permission", "params": {
                         "sessionId": session,
                         // Named as the Claude Code adapter names an MCP tool.
-                        "toolCall": {"toolCallId": "t1", "title": "mcp__solidcraft__batch"},
+                        "toolCall": {"toolCallId": "t1", "title": "mcp__solidcraft-app__batch", "kind": "other"},
                         "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "reject", "name": "Reject", "kind": "reject_once"}],
                     }}));
                     // Wait for the answer (other lines are not expected meanwhile).
