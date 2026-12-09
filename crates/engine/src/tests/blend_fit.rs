@@ -6,6 +6,7 @@ use std::f64::consts::PI;
 use std::path::Path;
 
 use solidcraft_derive::json;
+use solidcraft_kernel::api::DisplayPlan as _;
 
 use super::{run, volume};
 use crate::Session;
@@ -62,6 +63,35 @@ fn chamfer_that_fits_still_builds() {
     }
 }
 
+/// #12906: a window 30 mm wide cut through a wall 3 mm thick. The chamfer of the window's top
+/// edge runs across the window's top face, which is as wide as the wall is thick, so 3 mm fits
+/// and a wider one would leave the wall through its far side. It failed inside the blend
+/// (status 1001), naming no size. It is refused as too large, naming a distance that builds:
+/// the wall's 3 mm, or the few micrometres more the kernel's tolerance lets through.
+#[test]
+fn an_equal_chamfer_wider_than_its_wall_is_refused_naming_the_largest_that_fits() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 3, "height": 180}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 5, "height": 150, "corner": [35, -1, 15], "operation": "cut"}));
+    let edge = json!([[50, 0, 165]]);
+    let mut fits = 0.0;
+    for d in [4.0, 8.0] {
+        let e = s.execute("solid.chamfer", &json!({"edges": edge, "distance": d})).unwrap_err().to_string();
+        assert!(!e.contains("1001"), "{d}: {e}");
+        assert!(e.contains("the chamfer is larger than the faces beside its edges allow"), "{d}: {e}");
+        let named: f64 = e
+            .split_once("the largest distance that fits is ")
+            .and_then(|(_, rest)| rest.split_once(" mm"))
+            .and_then(|(n, _)| n.parse().ok())
+            .unwrap_or_else(|| panic!("{d}: no distance named: {e}"));
+        assert!((3.0..3.01).contains(&named), "{d}: {named}: {e}");
+        fits = named;
+    }
+    // 100 x 3 x 180 less the window's 30 x 3 x 150
+    assert!((volume(&mut s) - 40500.0).abs() < 1e-6, "the part stays as it was");
+    run(&mut s, "solid.chamfer", json!({"edges": edge, "distance": fits}));
+}
+
 /// #199's bar, 14 x 6 x 10, its four upright edges rounded: past a full round of its 6 mm ends
 /// the two rounds on each end would cross. Refused, naming 3 mm: the kernel's refusal carries a
 /// size and the edge it was found for (`SolidError::FilletRefused`), and the message names the
@@ -93,6 +123,49 @@ fn blends_crossing_each_other_are_refused_naming_the_largest_that_fits() {
     let e = s.execute("solid.fillet", &json!({"edges": edges, "radius": 3})).unwrap_err().to_string();
     assert!(e.contains("it builds at a radius of 2 mm"), "{e}");
     assert!((volume(&mut s) - 3200.0).abs() < 1e-6, "the part stays as it was");
+}
+
+/// #15984: a 42.2 x 30.2 plate 4 thick with R4 corners and two 3.2 mm square holes, one by a
+/// corner at (-17, -11) and one beside it, its outline and both holes' top edges chamfered
+/// together. 0.8 mm was refused with "retained band interval outside exact arithmetic range":
+/// the check for parallel bands across the top face squared expansions out of range. It is
+/// refused as too large, naming the largest that fits. The corner hole's outer corner is
+/// 1.5 √2 from the R4 arc's centre, so 4 − 1.5 √2 from the arc. The hole's mitred chamfer
+/// reaches d √2 along that diagonal and the outline's d in from the arc. The two meet at
+/// d = (4 − 1.5 √2) / (1 + √2) = 0.77818, named rounded down. Below it the chamfers build.
+/// The outline (perimeter P = 2 (42.2 + 30.2) − 32 + 8π, offset inwards with corners whose
+/// turning totals 2π) takes off P d²/2 − π d³/3. Each hole (perimeter 12.8, offset outwards
+/// with four mitred corners) takes off 12.8 d²/2 + 4 d³/3.
+#[test]
+fn chamfering_a_plate_and_a_hole_by_its_round_corner_too_far_names_the_largest_that_fits() {
+    for neighbour in [[-8.5, -11.0], [-17.0, -5.5]] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+        run(&mut s, "sketch.rectangle.rounded", json!({"p0": [-21.1, -15.1], "p1": [21.1, 15.1], "radius": 4}));
+        let mut edges = vec![json!([0, -15.1, 4]), json!([21.1, 0, 4]), json!([0, 15.1, 4]), json!([-21.1, 0, 4])];
+        let c = 19.928427;
+        edges.extend([[c, -c + 6.0], [c, c - 6.0], [-c, c - 6.0], [-c, -c + 6.0]].map(|[x, y]| json!([x, y, 4])));
+        for [x, y] in [[-17.0, -11.0], neighbour] {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x - 1.6, y - 1.6], "p1": [x + 1.6, y + 1.6]}));
+            edges.extend([[x, y - 1.6], [x - 1.6, y], [x, y + 1.6], [x + 1.6, y]].map(|[x, y]| json!([x, y, 4])));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 4}));
+        let plate = (42.2 * 30.2 - (4.0 - PI) * 16.0 - 2.0 * 3.2 * 3.2) * 4.0;
+        assert!((volume(&mut s) - plate).abs() < 1e-6, "{neighbour:?}: {}", volume(&mut s));
+        let limit = (4.0 - 1.5 * 2f64.sqrt()) / (1.0 + 2f64.sqrt());
+        assert!((limit - 0.77818).abs() < 1e-5, "{limit}");
+        let e = s.execute("solid.chamfer", &json!({"edges": edges, "distance": 0.8})).unwrap_err().to_string();
+        assert!(e.contains("the largest distance that fits is 0.7781 mm"), "{neighbour:?}: {e}");
+        assert!((volume(&mut s) - plate).abs() < 1e-6, "{neighbour:?}: the part stays as it was");
+        let d = 0.778;
+        run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": d}));
+        let perimeter = 2.0 * (42.2 + 30.2) - 32.0 + 8.0 * PI;
+        let outline = perimeter * d * d / 2.0 - PI * d * d * d / 3.0;
+        let hole = 12.8 * d * d / 2.0 + 4.0 * d * d * d / 3.0;
+        let want = plate - outline - 2.0 * hole;
+        assert!((volume(&mut s) - want).abs() < 1e-6 * want, "{neighbour:?}: {} vs {want}", volume(&mut s));
+    }
 }
 
 /// #10849: an oversized `solid.fillet` reports SMLib's largest fitting radius directly in its
@@ -834,4 +907,78 @@ fn a_sliver_rim_rounded_with_certify_off_meshes_every_face() {
         let meshed = plan.faces_with_triangles(body.face_count());
         assert!(meshed.iter().all(|&m| m), "faces left out of the mesh: {meshed:?}");
     });
+}
+
+/// [T-4812](https://tickets.solidcraft.io/t/4812) certified: the rim's round along the first
+/// round, where the sliver runs down to its lowest, was refused as cutting the part in pieces.
+/// At one of its 32 sections the plane solve had found a ball touching the faces' extensions
+/// about 32 mm from the edge (the band's own section there lies about 6 mm out, as at its
+/// neighbours), and that ball's section lies wholly outside the part. The part is not cut
+/// there: the round with Certify geometry off builds one valid body through the same place.
+/// Certified, the rim is no longer refused as cutting the part.
+#[test]
+fn a_sliver_rim_certified_is_not_refused_as_cutting_the_part() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/t4812-spline-cut-sliver-rim-round.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let cuts: Vec<String> = s
+        .model
+        .results
+        .iter()
+        .filter_map(|r| r.error.as_ref().filter(|e| e.contains("cut the part in pieces")).map(|e| format!("{}: {e}", r.name)))
+        .collect();
+    assert!(cuts.is_empty(), "{cuts:?}");
+}
+
+/// [T-4812](https://tickets.solidcraft.io/t/4812) with Certify geometry on: the rim's rounds along
+/// the r 10 round (Fillet3, Fillet4) are certified on the r 10 round's definition. That round's
+/// feet cross its spline wall's old end (u = 1, where the wall's tangent extension starts: `C^1`),
+/// and the rim's crossing station sits there; the definition's enclosure over a box across that
+/// line was refused at the order the certificate needs, at every budget, so both rounds failed
+/// "not certified". The box is now taken on the wall's piece the feet are in. Every feature
+/// builds and every body passes the check.
+#[test]
+fn a_sliver_rim_along_a_round_on_an_extended_spline_wall_is_certified() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/t4812-spline-cut-sliver-rim-round.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let names: Vec<&str> = s.model.results.iter().map(|r| r.name.as_str()).collect();
+    assert!(names.contains(&"Fillet3") && names.contains(&"Fillet4"), "{names:?}");
+    let state = s.model.state();
+    for b in &state.bodies {
+        assert!(b.body.validity().is_empty(), "{:?}", b.body.validity());
+    }
+}
+
+/// #851's knife-edge part, its three edges at the arc's front corner (the front's top edge, the
+/// arc's top edge and the front upright at the arc) rounded R1000: no corner where the rounds
+/// meet is found ("Unable to Compute Geometry"), which solidcore refuses as too large naming no
+/// size. The exact fit is refused saying so; `fit: reduce` searches down and builds (the rounds
+/// build at 2, 5 and 9 and fail from 10), where before it failed with the corner's bare status.
+#[test]
+fn a_huge_round_whose_corner_fails_is_reduced_to_one_that_builds() {
+    let mut s = Session::default();
+    let x0 = 41.166666666666664;
+    run(&mut s, "solid.box", json!({"length": x0, "width": 21, "height": 10, "corner": [0, -21, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 21, "width": 21, "height": 10, "corner": [x0, -21, 0], "body_name": "Corner"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 21, "height": 10, "base": [x0 + 21.0, -21, 0], "body_name": "Round"}));
+    run(&mut s, "solid.combine", json!({"target": "Corner", "tools": ["Round"], "operation": "cut"}));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Corner"], "operation": "join"}));
+    let before = volume(&mut s);
+    let edges = json!([[20, -21, 10], [47.3174, -6.1508, 10], [41.1667, -21, 5]]);
+    let e = s.execute("solid.fillet", &json!({"edges": edges, "radius": 1000})).unwrap_err().to_string();
+    assert!(e.contains("no corner where its rounds meet could be built at this size"), "{e}");
+    assert!(!e.contains("status 1001"), "{e}");
+    let out = run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 1000, "fit": "reduce"}));
+    let applied = out["radius_applied"].as_f64().unwrap_or_else(|| panic!("{out}"));
+    assert!(applied > 2.0 && applied < 10.0, "{out}");
+    // Each round takes at most its square corner less the ball's quarter disc, (1 - π/4) r², along
+    // its edge: the front top edge 41.17 long, the front upright 10, and the arc's top edge a
+    // quarter of the 21 mm wall (the material lies outside the wall, so at most (21 + r) / 21 of
+    // the arc's length); the corner they meet in is counted twice over.
+    let removed = before - volume(&mut s);
+    let most = (1.0 - PI / 4.0) * applied * applied * (41.17 + 10.0 + PI / 2.0 * (21.0 + applied));
+    assert!(removed > 0.0 && removed < most, "removed {removed} at r {applied}, at most {most}");
 }

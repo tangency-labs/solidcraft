@@ -20,7 +20,7 @@ mod smlib {
     use crate::{KernelError, Result, record};
 
     fn failed(what: &str, e: impl crate::Cause) -> KernelError {
-        KernelError::smlib(format!("SMLib boolean: {what}"), e)
+        crate::smlib_error(format!("SMLib boolean: {what}"), e)
     }
 
     /// An operand in SMLib, with where each of its faces and edges is in the body's order: the
@@ -138,7 +138,10 @@ mod smlib {
         };
         let body = with_history(body, history, a, b);
         if let Some((sa, sb)) = check_operands {
-            checked_decoded(&body, &[&sa, &sb])?;
+            checked_decoded(&body, &[&sa, &sb], (op == BoolOp::Cut).then_some((a, b)))?;
+        }
+        if step == Step::Defer && op == BoolOp::Cut {
+            return Ok(Some(body.left_cut_unchecked("SMLib boolean", &[a, b], a.solid_id())));
         }
         Ok(Some(left(body, step, &[a, b])))
     }
@@ -197,7 +200,7 @@ mod smlib {
         };
         let body = body.with_checked_history(history, &record::counts(bodies));
         if step == Step::Check {
-            checked_decoded(&body, &operand_refs)?;
+            checked_decoded(&body, &operand_refs, None)?;
         }
         Ok(left(body, step, bodies))
     }
@@ -210,7 +213,7 @@ mod smlib {
 
     /// An error when SMLib's check refuses `body` as [`Body::smlib`] imports it (for a
     /// non-manifold result, already the separate solids export split it into; #22138).
-    fn checked_decoded(body: &Body, operands: &[&solidcraft_smlib::Brep]) -> Result<()> {
+    fn checked_decoded(body: &Body, operands: &[&solidcraft_smlib::Brep], cut: Option<(&Body, &Body)>) -> Result<()> {
         let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded("SMLib boolean", body.record())? else {
             return Ok(());
         };
@@ -220,8 +223,12 @@ mod smlib {
         if crate::validation::inherited(&detail, &checks) || crate::validation::inherited_untouched_curve_cusps(body, &detail, &checks) {
             return Ok(());
         }
+        let face = cut.and_then(|(a, b)| {
+            crate::validation::grazing_cut_face(body, &detail, &checks, a.face_count(), b.face_count()).map(|face| (a.solid_id(), face))
+        });
         let detail = crate::validation::with_fold_note(&detail, &checks);
-        Err(failed(&crate::validation::refuses(checks.into_iter()), detail))
+        let why = crate::validation::refuses(checks.into_iter());
+        Err(crate::validation::cut_refusal(format!("SMLib boolean: {why}: {detail}"), face))
     }
 
     /// `body` with `history` where it describes `body` made from `a` and `b`.

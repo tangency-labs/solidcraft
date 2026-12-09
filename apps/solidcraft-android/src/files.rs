@@ -68,6 +68,10 @@ impl Files {
             pick_save: Some(Box::new(move |name, extensions| save.pick_save(name, extensions))),
             finish_saved_file: Some(Box::new(move |path| finish.publish(path))),
             share_file: Some(Box::new(move |path| share.transfer(path, true, None))),
+            // This preview explicitly selects GLES for ANativeWindow ownership;
+            // a saved desktop backend preference cannot change that selection.
+            graphics_backend: Some("gl"),
+            graphics_backend_override: true,
             ..Services::default()
         }
     }
@@ -400,6 +404,13 @@ fn private_path(directory: &Path, path: &Path) -> bool {
 }
 
 fn check_write(directory: &Path, id: &str, params: &serde_json::Value, session: &Session) -> Result<(), String> {
+    // SAF grants the chosen document, not its neighbours. Review notes live in
+    // a separate sidecar that this host cannot import or publish with Save Copy.
+    // Refuse reads too: an empty list would falsely imply an imported design
+    // has no reviews. The session check also covers panel/intent command paths.
+    if id.starts_with("markup.") {
+        return Err(solidcraft_ui_egui::tr!("ui.android_review_sidecars_unavailable").into());
+    }
     let check = |path: &str| {
         if private_path(directory, Path::new(path)) {
             Ok(())
@@ -590,6 +601,46 @@ mod tests {
         assert!(receiver.recv().unwrap().is_err());
         assert!(!staged.exists());
         assert_eq!(std::fs::read(original).unwrap(), b"original");
+    }
+
+    #[test]
+    fn review_commands_refuse_missing_sidecars_without_losing_embedded_pictures() {
+        use solidcraft_ui_egui::scenario::Harness;
+
+        let sandbox = Sandbox::new();
+        let mut h = Harness::new();
+        let files = Files { documents: sandbox.0.join("Documents"), bridge: Rc::new(Bridge), state: Rc::default(), ctx: h.ctx.clone() };
+        let original = files.documents.join("Imported.sc");
+        // A .sc imported without permission to its neighbouring sidecar can
+        // still contain review pictures. The host must retain those bytes.
+        let image = "markups/00000000000000000000000000000001.png";
+        let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+        h.app.session.doc_mut().markup_images.insert(image.into(), png.clone().into());
+        h.app.session.execute("file.save_as", &json!({"path":original})).unwrap();
+        let original_bytes = std::fs::read(&original).unwrap();
+        files.configure_session(&mut h.app.session);
+
+        // The review list calls the session directly; panel writes and intent
+        // actions use SolveApp::run. Both must give the same explicit refusal.
+        let error = h.app.session.execute("markup.list", &json!({})).unwrap_err();
+        assert!(error.to_string().contains(".markups.json"));
+        for id in ["markup.add", "markup.edit", "markup.reply", "markup.image", "markup.resolve", "markup.reject", "markup.reopen", "markup.delete"] {
+            let error = h.app.run(id, json!({"text":"Review note","at":[0,0,0],"markup":1,"reason":"Done","remove":image})).unwrap_err();
+            assert!(error.contains(".markups.json"), "{id}: {error}");
+        }
+        assert!(!files.documents.join("Imported.sc.markups.json").exists());
+        assert_eq!(std::fs::read(&original).unwrap(), original_bytes);
+        assert_eq!(h.app.session.doc.markup_images[image].as_bytes(), png);
+
+        // Refusing review commands does not block ordinary design edits or
+        // saving a copy, and a copied container retains every embedded picture.
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        assert!(h.app.session.is_dirty());
+        let copy = files.prepare_save("Copy", Some("sc")).unwrap();
+        h.app.session.execute("file.save_as", &json!({"path":copy})).unwrap();
+        let copied = solidcraft_engine::io::read_design(&std::fs::read(copy).unwrap()).unwrap();
+        assert_eq!(copied.markup_images[image].as_bytes(), png);
+        assert_eq!(std::fs::read(original).unwrap(), original_bytes);
     }
 
     #[test]

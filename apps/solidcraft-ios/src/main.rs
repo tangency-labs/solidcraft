@@ -189,8 +189,11 @@ fn main() -> eframe::Result {
     if !cfg!(target_os = "ios") {
         return Err(eframe::Error::AppCreation("Run solidcraft-ios in an iPad Simulator or on a signed iPad".into()));
     }
+    solidcraft_engine_app::install();
     solidcraft_engine::kernel::start();
     solidcraft_engine::kernel::rigor::follow_designs();
+    solidcraft_engine::io::set_source_commit(env!("SOLIDCRAFT_COMMIT"));
+    solidcraft_ui_egui::help::set_build(env!("SOLIDCRAFT_SHORT_COMMIT"), env!("SOLIDCRAFT_BUILD_DATE"));
     solidcraft_ui_egui::i18n::install();
     solidcraft_look::install_tables();
     solidcraft_ui_egui::workspace::install_tabs();

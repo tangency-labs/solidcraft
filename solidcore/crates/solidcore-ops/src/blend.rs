@@ -36,7 +36,9 @@
 //! sides and the variable rounds take it in their `_with` forms. The blend corner's Roll-over takes the proof
 //! under either contract, once its passes have built: there the proof chooses between two
 //! constructions. Proved, a blend also refuses rounds that leave a face whose boundary crosses
-//! itself ([`Error::RoundsCross`]); closed, it tests the result as topology only.
+//! itself ([`Error::RoundsCross`]); closed, it tests the result as topology only. Under either,
+//! a result must pass the validity check at level 2 where the body it was given is a solid that
+//! does (`Expect::with_valid`); a corner opened into holes is a sheet and is not held to it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -51,7 +53,7 @@ use solidcore::blend::blend_corner::separate_ends::{
 };
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{
-    chains_among, BlendRefusal, NotBlendable, SetbackTooShortWhy,
+    chain_continuation, chains_among, BlendRefusal, NotBlendable, SetbackTooShortWhy,
 };
 use solidcore::blend::chain_seams::{
     seam_turns_for_open_round, seam_turns_off_chain, seams_back, sphere_seam_turns_off_chain,
@@ -89,15 +91,24 @@ use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use solidcore::{Brep, EntityRef, Kernel, SolidError, Vec3};
 
-use crate::body::{finish, finish_under, Body, Contract, Expect, Proof};
+use crate::body::{finish, finish_under, Body, Contract, Expect, FinishJudge, Proof};
 use crate::error::status;
 use crate::session::{answer, measure_body, read_body, with_body};
 use crate::tangent::Chain;
 use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 
+mod carry_on;
 mod exact_round;
+mod rim_cone;
 mod room;
+pub use carry_on::{
+    carry_on, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause, StepFailure,
+};
+pub use rim_cone::chamfer_end_by_cone;
 pub use room::{band_room, BandRoom, EndRoom, Room};
+pub use solidcore::blend::fit_search::{
+    fit_step, largest_that_fits, FitRefusal, FitSearch, FIT_CANDIDATES,
+};
 
 /// A fillet chain removed from a copy, with the input record entities that survive the edit.
 #[derive(Debug)]
@@ -364,6 +375,11 @@ pub struct BlendOptions {
     /// What is tested of the body and required of the result ([`Contract::Closed`] unless
     /// asked).
     pub contract: Contract,
+    /// Who judges that the result of a blend of a solid that passes the validity check at
+    /// level 2 passes it too: the caller's [`FinishJudge`], on the body it keeps of the result,
+    /// in place of the level-2 check of the result (which still decides where the judge does
+    /// not pass it). `None` (the default): the level-2 check alone.
+    pub judge: Option<FinishJudge>,
 }
 
 /// A corner set back: its vertex and the setback along each of its edges.
@@ -584,6 +600,8 @@ pub enum Refusal {
         at: Option<[f64; 3]>,
         /// Whether a setback of `least` builds the corner.
         builds: bool,
+        /// [`Error::SetbackTooShort::rails_cross`].
+        rails_cross: Option<f64>,
     },
     /// [`Error::NoRoom`]: larger than its faces allow, unsized.
     NoRoom,
@@ -619,11 +637,13 @@ impl From<Refusal> for Error {
                 least,
                 at,
                 builds,
+                rails_cross,
             } => Error::SetbackTooShort {
                 vertex,
                 least,
                 at,
                 builds,
+                rails_cross,
             },
             Refusal::NoRoom => Error::NoRoom,
             Refusal::CornerUnsupported { why, at } => Error::CornerUnsupported { why, at },
@@ -727,6 +747,7 @@ fn session_refusal_in(
             least,
             at: info.location.map(|p| [p.x, p.y, p.z]),
             builds: fill && !call.patches,
+            rails_cross: (why == SetbackTooShortWhy::RailsCross).then_some(least),
         };
         return Ok(SessionRefusal {
             refusal,
@@ -1217,6 +1238,35 @@ struct Pass<'a> {
     /// The call's contract: under [`Contract::Proved`] the pass refuses rounds that leave a
     /// face whose boundary crosses itself.
     contract: Contract,
+    /// The blend's concave-overflow trim: set on the session, and noted where it took it.
+    trim: &'a ConcaveTrim,
+}
+
+/// A blend's concave-overflow trim (owner 2026-12-06: overflow builds, never a new refusal):
+/// whether its sessions trim a concave round whose rail runs off its face across convex rims
+/// by the planar walls beyond them ([`FilletSession::set_concave_overflow_trim`]), and whether
+/// a session took that trim ([`FilletSession::took_concave_overflow_trim`]), as each session
+/// reports it. [`blend_session`] builds a blend that took it and failed again with it off.
+struct ConcaveTrim {
+    /// The trim is on.
+    on: bool,
+    /// A session of the blend took the trim (what its sessions reported).
+    taken: std::cell::Cell<bool>,
+}
+
+impl ConcaveTrim {
+    /// The trim on (every blend but [`blend_session`]'s retry), not taken yet.
+    fn on() -> Self {
+        Self::with(true)
+    }
+
+    /// The trim `on` or off, not taken yet.
+    fn with(on: bool) -> Self {
+        Self {
+            on,
+            taken: std::cell::Cell::new(false),
+        }
+    }
 }
 
 /// A pass's part in the blend corner's Roll-over (#10876,
@@ -1514,12 +1564,13 @@ fn pass_on(
             step = corners(&mut s, p.section, p.setbacks);
         }
         s.set_mark_corner_patches(p.patches);
+        s.set_concave_overflow_trim(p.trim.on);
         let call = SessionCall {
             corner,
             patches: p.patches,
             chamfer: p.section.chamfer(),
         };
-        match step {
+        let ran = match step {
             // the marks go with the session: read them before it drops
             Ok(Ok(set_back)) => match s.do_filleting(k, None) {
                 Ok(()) => s.corner_patch_faces().map(|marked| Ok((set_back, marked))),
@@ -1563,7 +1614,13 @@ fn pass_on(
                     Ok(Err(Refused::Error(error)))
                 }
             }
+        };
+        // what the session reports of the blend's concave-overflow trim, kept for
+        // [`blend_session`]'s retry
+        if s.took_concave_overflow_trim() {
+            p.trim.taken.set(true);
         }
+        ran
     };
     let (set_back, marked) = match done? {
         Ok(d) => d,
@@ -1661,6 +1718,7 @@ fn together<'a>(
     edge_turns: &'a [(EdgeId, EdgeEndTurns)],
     earlier: &'a [FaceId],
     contract: Contract,
+    trim: &'a ConcaveTrim,
 ) -> Pass<'a> {
     Pass {
         edges,
@@ -1675,6 +1733,7 @@ fn together<'a>(
         chamfer_corner: ChamferCorner::Mitre,
         roll_over: RollOverStep::No,
         contract,
+        trim,
     }
 }
 
@@ -1720,6 +1779,7 @@ fn separated_end_passes(
     sizes: &[f64],
     kind: Blend,
     contract: Contract,
+    trim: &ConcaveTrim,
 ) -> solidcore::Result<Option<Result<()>>> {
     let section = if kind == Blend::Chamfer {
         SectionKind::Chamfer
@@ -1775,14 +1835,14 @@ fn separated_end_passes(
         pass_or_refuse(
             k,
             b,
-            together(edges, section, Turn::Mitre, &[], &[], contract),
+            together(edges, section, Turn::Mitre, &[], &[], contract, trim),
         )
         .map(|result| result.map(|_| ()))
     };
     groups.build(k, b, pass_group).map(Some)
 }
 
-/// Chamfers whose Ends meet across an unblended edge, built in the kernel's two passes
+/// Chamfers whose Ends meet across an unblended edge, built in the kernel's passes
 /// ([`solidcore::blend::blend_corner::crossing_ends`]), each the ordinary chamfer pass;
 /// `None` where the kernel plans no passes.
 fn crossing_end_passes(
@@ -1793,8 +1853,10 @@ fn crossing_end_passes(
     turn: Turn,
     chamfer_corner: ChamferCorner,
     contract: Contract,
+    trim: &ConcaveTrim,
 ) -> solidcore::Result<Option<Result<()>>> {
-    let CrossingEndPlan::Passes(passes) = crossing_end_plan(k, b, picked, sizes)? else {
+    let facet = chamfer_corner == ChamferCorner::Facet;
+    let CrossingEndPlan::Passes(passes) = crossing_end_plan(k, b, picked, sizes, facet)? else {
         return Ok(None);
     };
     let pass_group = |k: &mut Kernel, b: &mut Brep, edges: &[EdgeId], sizes: &[f64]| {
@@ -1818,6 +1880,7 @@ fn crossing_end_passes(
             chamfer_corner,
             roll_over: RollOverStep::No,
             contract,
+            trim,
         };
         pass_or_refuse(k, b, p).map(|result| result.map(|_| ()))
     };
@@ -1896,6 +1959,7 @@ fn mixed_saddle_passes(
     expect: Expect,
     dropped: &mut [bool],
     crossing: &mut Vec<[usize; 2]>,
+    trim: &ConcaveTrim,
 ) -> solidcore::Result<Option<Result<Blended>>> {
     let MixedSaddlePlan::Passes(plan) = mixed_saddle_plan(k, b, picked, sizes)? else {
         return Ok(None);
@@ -1916,6 +1980,7 @@ fn mixed_saddle_passes(
             &[],
             &[],
             options.contract,
+            trim,
         ),
     );
     let first_log = std::mem::replace(&mut k.blend_face_log, outer_log);
@@ -1987,6 +2052,7 @@ fn mixed_saddle_passes(
         &mut pass2_crossing,
         Some(expect),
         false,
+        trim,
     );
     let pass2_log = std::mem::replace(&mut k.blend_face_log, outer_log);
     let pass2 = pass2_res?;
@@ -2058,6 +2124,7 @@ fn overflow_first(
     coupled: &[[EdgeId; 2]],
     dropped: &mut [bool],
     contract: Contract,
+    trim: &ConcaveTrim,
 ) -> solidcore::Result<Result<Brep>> {
     let order = b.edge_list().to_vec();
     let fresh_list = fresh.edge_list().to_vec();
@@ -2097,6 +2164,7 @@ fn overflow_first(
             chamfer_corner: ChamferCorner::Mitre,
             roll_over: RollOverStep::No,
             contract,
+            trim,
         };
         // (#10843) an edge whose blend alone fails (a corner arc of a plate's outline, whose
         // trace alone has no section where it runs on into unblended sides) is not classified:
@@ -2169,7 +2237,15 @@ fn overflow_first(
         let one = pass_or_refuse(
             k,
             &mut fresh,
-            together(&again, section(&sizes), turn, &all_turns, &[], contract),
+            together(
+                &again,
+                section(&sizes),
+                turn,
+                &all_turns,
+                &[],
+                contract,
+                trim,
+            ),
         )?;
         if let Err(e) = one {
             return Ok(Err(e));
@@ -2184,6 +2260,7 @@ fn overflow_first(
         &lead_turns,
         &[],
         contract,
+        trim,
     );
     let first = match pass_or_refuse(k, &mut fresh, lead_pass)? {
         Ok(made) => made.faces,
@@ -2217,6 +2294,7 @@ fn overflow_first(
             &rest_turns,
             &first,
             contract,
+            trim,
         );
         if let Err(e) = pass_or_refuse(k, &mut fresh, second)? {
             return Ok(Err(e));
@@ -2252,6 +2330,7 @@ fn chain_alone(
     alone: Alone<'_>,
     expect: Expect,
     contract: Contract,
+    trim: &ConcaveTrim,
 ) -> solidcore::Result<Result<Brep>> {
     let (chain, sizes, ends, turned, chain_turns) =
         if let Some(off) = chain_off_seams(k, &mut copy, alone.chain, alone.sizes)? {
@@ -2308,6 +2387,7 @@ fn chain_alone(
             &chain_turns,
             &[],
             contract,
+            trim,
         )
     };
     if let Err(e) = pass_or_refuse(k, &mut copy, p)? {
@@ -2339,6 +2419,7 @@ fn roll_over(
     roll_overs: &[RollOver],
     dropped: &mut [bool],
     contract: Contract,
+    trim: &ConcaveTrim,
 ) -> solidcore::Result<Result<Brep>> {
     let order = b.edge_list().to_vec();
     let fresh_list = fresh.edge_list().to_vec();
@@ -2411,6 +2492,7 @@ fn roll_over(
             &lead_turns,
             &[],
             contract,
+            trim,
         ),
     )? {
         Ok(made) => made.faces,
@@ -2479,6 +2561,7 @@ fn roll_over(
                 &remnant_turns,
                 &first,
                 contract,
+                trim,
             )
         };
         if let Err(e) = pass_or_refuse(k, &mut fresh, p)? {
@@ -2574,7 +2657,11 @@ const NO_COMMENT: &str = "<no comment>";
 /// block's top edges where a sphere trims its corners) are built in turns and mitred where they
 /// cross; so are rounds whose rails lie on each other's run-ons past free ends of their edges
 /// (rounds of one radius either side of a notch in one edge, on one surface), where built
-/// together they fail.
+/// together they fail. An equal chamfer of one rim of a bore or a boss that a modelled
+/// thread's groove crosses, which the kernel refuses, is the cut by the chamfer's cone
+/// ([`solidcore::blend::rim_cone`]): it takes the whole rim, whichever of its edges are
+/// picked, and its distance runs from the crest's circle (the bore or the shaft as the thread
+/// left it) along the flat face and down the crest's wall.
 ///
 /// # Errors
 /// [`Error::Argument`] for no edges, an index past its list or repeated, sizes neither one nor
@@ -2772,6 +2859,40 @@ fn blend_impl(
         options,
         InTurn::No,
     );
+    let made = match made {
+        // a round of one radius whose corner could not be built: refused as too large, naming
+        // no size, so a caller that fits the size (a fillet's `fit: reduce`) looks for one that
+        // builds (#851: r 1000 at a ball vertex builds at 9)
+        Err(e) if corner_not_computed(&e) && one_radius(kind, sizes) => Err(Error::TooLarge {
+            size: 0.0,
+            kind: FitKind::Radius,
+            at: None,
+            face: None,
+            why: Some(RoomReason::CornerNotBuilt),
+            builds: false,
+        }),
+        made => made,
+    };
+    // a failure the kernel gave no reason for (its bare step failure, class `Failed`), of edges
+    // whose tangent chain runs on past an end of theirs: the blend cannot end there (the kernel
+    // builds such an end only for a round alone, WR-674), so it is refused naming that end, not
+    // the step that failed past it. A failure of any other class keeps its class, status and
+    // statement.
+    let made = match made {
+        Err(
+            e @ Error::BlendFailed {
+                class: solidcore::error::ErrorKind::Failed,
+                ..
+            },
+        ) => match chain_runs_on(body, order, edges) {
+            Some((edge, continues_into)) => Err(Error::ContinuesInto {
+                edge,
+                continues_into,
+            }),
+            None => Err(e),
+        },
+        made => made,
+    };
     let Err(Error::TooLarge {
         size: estimate,
         kind: fit,
@@ -2855,6 +2976,64 @@ fn blend_impl(
     }
 }
 
+/// Not the kernel's: where one of the edges of `body` at record indices `edges` (through
+/// `order`, or the body's own edge order) runs on tangentially at its end into an edge with a
+/// blend that is not among them, as a tangent chain takes it on
+/// ([`chain_continuation`], at [`BAND_CHAIN_TANGENCY`], the executive's 10 degrees): that edge's
+/// index and the index of the edge it runs on into. `None` where none does, or where the
+/// question cannot be asked (a copy the kernel cannot make, a query that fails): asked only of a
+/// blend that has failed, it decides nothing but the refusal's reason.
+fn chain_runs_on(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+) -> Option<(usize, usize)> {
+    let run = |k: &mut Kernel, b: &mut Brep, list: &[EdgeId]| {
+        let mut picked = Vec::new();
+        for &i in edges {
+            match list.get(i) {
+                Some(&e) => picked.push(e),
+                None => return Ok(None),
+            }
+        }
+        let Some((e, _, f)) = chain_continuation(k, b, &picked, BAND_CHAIN_TANGENCY)? else {
+            return Ok(None);
+        };
+        let at = |x: EdgeId| list.iter().position(|&y| y == x);
+        Ok(at(e).zip(at(f)))
+    };
+    match order {
+        Some(order) => {
+            let (copy, mapped) = body.copy_with_order(order).ok()?;
+            with_body("chain_runs_on", &copy, |k, b| run(k, b, &mapped.edges))
+                .ok()
+                .flatten()
+        }
+        None => measure_body("chain_runs_on", body, |k, b| {
+            let list = b.edge_list().to_vec();
+            run(k, b, &list)
+        })
+        .ok()
+        .flatten(),
+    }
+}
+
+/// Whether `e` is the fillet executive's corner failure "Fillet Corner Error: Unable to Compute
+/// Geometry" (status 1001): no geometry was found for a corner where the rounds meet.
+#[allow(deprecated)] // the status the corner step reports
+fn corner_not_computed(e: &Error) -> bool {
+    matches!(e, Error::BlendFailed { status: 1001, phrase, .. }
+        if phrase.contains("Fillet Corner Error: Unable to Compute Geometry"))
+}
+
+/// Whether `kind` and `sizes` are rounds of one radius on every edge.
+fn one_radius(kind: Blend, sizes: &[f64]) -> bool {
+    matches!(kind, Blend::Round)
+        && sizes
+            .first()
+            .is_some_and(|s| s.is_finite() && *s > 0.0 && sizes.iter().all(|x| x == s))
+}
+
 thread_local! {
     /// [`with_estimated_sizes`] is running on this thread.
     static ESTIMATED_SIZES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2907,7 +3086,14 @@ fn blend_impl_in(
 ) -> Result<Blended> {
     let turn = options.turn;
     let one_size = sizes.len() == 1;
+    // an index repeated is refused here, before any early construction (the threaded rim's
+    // cone, the turns) that does not go through `each_once`
+    let repeated = edges
+        .iter()
+        .enumerate()
+        .any(|(i, e)| edges.iter().take(i).any(|x| x == e));
     if edges.is_empty()
+        || repeated
         || !(one_size || sizes.len() == edges.len())
         || !(edge_turns.is_empty() || edge_turns.len() == edges.len())
         || !sizes.iter().all(|&s| size_ok(s))
@@ -2941,6 +3127,20 @@ fn blend_impl_in(
         };
         if let Some(made) = turned_over_in_turns(body, asked, options)? {
             return Ok(made);
+        }
+        // (not upstream, #12993) an equal chamfer of a bore's rim (or a boss's) that a modelled
+        // thread's groove crosses, an event of the geometry ([`rim_cone::chamfer_by_cone`]: the
+        // kernel's plan). The executives refuse every such rim, where the flat face narrows to
+        // a point beside the groove, so there the chamfer is the cut by its cone and nothing
+        // else is tried; on any other edge the plan does not apply and the blend goes on as
+        // before
+        if let Some(made) = rim_cone::chamfer_by_cone(body, order, edges, &each, options.contract)?
+        {
+            return Ok(Blended {
+                dropped: vec![false; edges.len()],
+                holes: Vec::new(),
+                made,
+            });
         }
     }
     // (#26813) rounds whose chain passes a vertex where two plane faces only touch: the round
@@ -3111,7 +3311,15 @@ fn blend_impl_in(
         {
             // a run-out that cannot be built (`body` untouched) leaves the kernel's refusal,
             // which says what to change, the answer
-            match blend_running_out(body, order, kind, edges, &each, options.contract) {
+            match blend_running_out(
+                body,
+                order,
+                kind,
+                edges,
+                &each,
+                options.contract,
+                options.judge,
+            ) {
                 Ok(Some(made)) => {
                     return Ok(Blended {
                         dropped: vec![false; edges.len()],
@@ -4124,8 +4332,9 @@ fn sharp_edge_of_made(k: &Kernel, b: &mut Brep, e: EdgeId) -> solidcore::Result<
 /// some of them have no length: a plate's upright edges rounded at half its thickness, whose
 /// two corner balls are one ([`exact_round::full_round_shorts`]). Built in two turns on a copy
 /// of `body`: those short edges first, then the rest with the arcs the first turn left on the
-/// faces it rounds to, so no round of no length is ever asked. Here (one radius, convex edges,
-/// square corners whose balls coincide) either order takes the same solid. One fillet session
+/// faces it rounds to, so no round of no length is ever asked. Here (one radius, convex short
+/// edges square to the planes they end on, corners whose balls coincide) either order takes the
+/// same solid, whatever angle the short edges' own faces make (solidcore#3577). One fillet session
 /// merges once, and the arcs the second turn rounds do not exist until the first is merged, so
 /// this is two turns, not one kernel form. `body` takes the result. `None`, `body` untouched,
 /// where the rounds are not such, an asked edge is not found again or a turn is refused.
@@ -4214,12 +4423,50 @@ fn blend_session(
     options: BlendOptions,
     crossing: &mut Vec<[usize; 2]>,
 ) -> Result<Blended> {
-    with_body("blend", body, |k, b| {
+    let run = |crossing: &mut Vec<[usize; 2]>, trim: &ConcaveTrim| {
+        with_body("blend", body, |k, b| {
+            blend_session_on(
+                k, b, order, kind, edges, each, edge_turns, setbacks, corners, options, crossing,
+                trim,
+            )
+        })?
+    };
+    let trim = ConcaveTrim::on();
+    match run(crossing, &trim) {
+        // A concave round trimmed by the walls past its face's convex rims (keep-surface
+        // overflow, as a session reported taking it) that then failed: the blend without that
+        // trim on the untouched `body`, so it is refused as before the trim, never worse (a
+        // named size, not a bare failure).
+        Err(e) if trim.taken.get() && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) => {
+            crossing.clear();
+            run(crossing, &ConcaveTrim::with(false))
+        }
+        other => other,
+    }
+}
+
+/// [`blend_session`]'s run on the kernel's body, its sessions' concave-overflow trim `trim`.
+#[allow(clippy::too_many_arguments)]
+fn blend_session_on(
+    k: &mut Kernel,
+    b: &mut Brep,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    each: &[f64],
+    edge_turns: &[EdgeTurn],
+    setbacks: &[SetBack],
+    corners: Corners,
+    options: BlendOptions,
+    crossing: &mut Vec<[usize; 2]>,
+    trim: &ConcaveTrim,
+) -> solidcore::Result<Result<Blended>> {
+    {
         // the faces the blend makes, as the kernel's fillet sessions mark them: its log on for
         // this blend, whatever the caller had it at, and put back after
         let outer = k.blend_face_log.replace(BlendFaceLog::default());
         let ran = blend_on_body(
-            k, b, order, kind, edges, each, edge_turns, setbacks, corners, options, crossing,
+            k, b, order, kind, edges, each, edge_turns, setbacks, corners, options, crossing, trim,
         );
         let ours = std::mem::replace(&mut k.blend_face_log, outer);
         let made: HashSet<FaceId> = ours
@@ -4240,7 +4487,7 @@ fn blend_session(
                 .collect();
             blended
         }))
-    })?
+    }
 }
 
 /// [`blend_impl`] on the kernel's body: every pass, its corners and refusals, the body
@@ -4260,10 +4507,11 @@ fn blend_on_body(
     corners: Corners,
     options: BlendOptions,
     crossing: &mut Vec<[usize; 2]>,
+    trim: &ConcaveTrim,
 ) -> solidcore::Result<Result<Blended>> {
     blend_on_body_inner(
         k, b, order, kind, edges, each, edge_turns, setbacks, corners, options, crossing, None,
-        true,
+        true, trim,
     )
 }
 
@@ -4282,6 +4530,7 @@ fn blend_on_body_inner(
     crossing: &mut Vec<[usize; 2]>,
     expect_override: Option<Expect>,
     allow_mixed_saddle: bool,
+    trim: &ConcaveTrim,
 ) -> solidcore::Result<Result<Blended>> {
     let turn = options.turn;
     let has_swept = any_swept(turn, edge_turns);
@@ -4309,8 +4558,9 @@ fn blend_on_body_inner(
     let contract = options.contract;
     let expect = match expect_override {
         Some(e) => e,
-        None => Expect::under(k, b, Proof::default(), contract)?,
-    };
+        None => blend_expect(k, b, contract)?,
+    }
+    .judged_by(options.judge);
     let mut dropped = vec![false; edges.len()];
     if picked.len() > 1
         && back.is_empty()
@@ -4319,7 +4569,7 @@ fn blend_on_body_inner(
         && options.chamfer_corner == ChamferCorner::Mitre
         && matches!(kind, Blend::Chamfer | Blend::Round)
     {
-        if let Some(made) = separated_end_passes(k, b, &picked, each, kind, contract)? {
+        if let Some(made) = separated_end_passes(k, b, &picked, each, kind, contract, trim)? {
             if let Err(e) = made {
                 return Ok(Err(e));
             }
@@ -4373,6 +4623,7 @@ fn blend_on_body_inner(
             expect,
             &mut dropped,
             crossing,
+            trim,
         )? {
             return Ok(res);
         }
@@ -4382,10 +4633,17 @@ fn blend_on_body_inner(
         Blend::Curvature => |s| Section::Curvature(s),
         Blend::Chord => |s| Section::Chord(s),
         Blend::Chamfer => {
-            // chamfers whose Ends meet across an unblended edge: two passes (#17026)
-            if let Some(made) =
-                crossing_end_passes(k, b, &picked, each, turn, options.chamfer_corner, contract)?
-            {
+            // chamfers whose Ends meet across an unblended edge: in passes (#17026)
+            if let Some(made) = crossing_end_passes(
+                k,
+                b,
+                &picked,
+                each,
+                turn,
+                options.chamfer_corner,
+                contract,
+                trim,
+            )? {
                 if let Err(e) = made {
                     return Ok(Err(e));
                 }
@@ -4430,6 +4688,7 @@ fn blend_on_body_inner(
                 chamfer_corner: options.chamfer_corner,
                 roll_over: RollOverStep::No,
                 contract,
+                trim,
             };
             let mut stopped = Stopped::default();
             let refused = match pass(k, b, p, &mut stopped)? {
@@ -4589,6 +4848,7 @@ fn blend_on_body_inner(
         chamfer_corner: ChamferCorner::Mitre,
         roll_over: step,
         contract,
+        trim,
     };
     let made = pass(k, b, p, &mut stopped)?;
     // the blend corner's Roll-over (#10876): the corners step refused it; it is built in two
@@ -4616,6 +4876,7 @@ fn blend_on_body_inner(
                 &stopped.roll_overs,
                 &mut rolled_picks,
                 contract,
+                trim,
             )
             .and_then(|r| match r {
                 // taken only where it is proved a solid as the input is
@@ -4679,7 +4940,7 @@ fn blend_on_body_inner(
                     turn,
                     edge_turns,
                 };
-                match chain_alone(k, copy, input, alone, expect, contract) {
+                match chain_alone(k, copy, input, alone, expect, contract, trim) {
                     Ok(Ok(rolled)) => {
                         *b = rolled;
                         return Ok(Ok(Blended {
@@ -4723,6 +4984,7 @@ fn blend_on_body_inner(
             &coupled,
             &mut first_picks,
             contract,
+            trim,
         )? {
             Ok(made) => {
                 *b = made;
@@ -5168,6 +5430,15 @@ fn spread_dropped(picks: &[bool], places: &[usize], dropped: &mut [bool]) {
     }
 }
 
+/// What a blend's result must be, as its input `b` says, under `contract`
+/// ([`Expect::under`]), and valid at level 2 where `b` is ([`Expect::with_valid`]).
+///
+/// # Errors
+/// Those of [`Expect::under`] and of the check.
+fn blend_expect(k: &mut Kernel, b: &mut Brep, contract: Contract) -> solidcore::Result<Expect> {
+    Expect::under(k, b, Proof::default(), contract)?.with_valid(k, b)
+}
+
 /// The result contract on the body in place ([`finish_under`]).
 fn done(
     k: &mut Kernel,
@@ -5187,7 +5458,8 @@ fn done(
 
 /// What a Roll-over's result must be to be taken: proved a solid as the untouched `input` is,
 /// under either contract. `expect` is that already where the call runs proved; else the input
-/// is proved now, on a copy.
+/// is proved now, on a copy, and the result is held to the input's validity as `expect` holds
+/// it ([`Expect::valid_as`]).
 fn proved_as_given(
     k: &mut Kernel,
     input: &Brep,
@@ -5198,7 +5470,7 @@ fn proved_as_given(
         return Ok(expect);
     }
     let mut as_given = brep_copy(k, input)?;
-    Expect::of(k, &mut as_given)
+    Ok(Expect::of(k, &mut as_given)?.valid_as(expect))
 }
 
 /// One edge round an opened corner's hole, by the kernel's ids.
@@ -5847,6 +6119,7 @@ fn blend_running_out(
     edges: &[usize],
     each: &[f64],
     contract: Contract,
+    judge: Option<FinishJudge>,
 ) -> Result<Option<Vec<usize>>> {
     use solidcore::blend::run_out::{plan, RunOutKind};
     let kind = match kind {
@@ -5878,7 +6151,7 @@ fn blend_running_out(
         let Some(plans) = plan(k, b, &picked, kind, each)? else {
             return Ok(Ok(None));
         };
-        let expect = Expect::under(k, b, Proof::default(), contract)?;
+        let expect = blend_expect(k, b, contract)?.judged_by(judge);
         Ok(Ok::<_, Error>(Some((plans, expect))))
     })??;
     let Some((plans, expect)) = planned else {
@@ -6486,12 +6759,13 @@ pub fn fillet_two_distances(
         let Some(along) = first_faces(k, b, None, &picked, Along::Facing([0.0, 0.0, 1.0]))? else {
             return Ok(Err(Error::Argument));
         };
-        let expect = Expect::under(k, b, Proof::default(), contract)?;
+        let expect = blend_expect(k, b, contract)?;
         let section = Section::Conic {
             sizes: &sizes,
             along: &along,
         };
-        let pass = together(&picked, section, Turn::Mitre, &[], &[], contract);
+        let trim = ConcaveTrim::on();
+        let pass = together(&picked, section, Turn::Mitre, &[], &[], contract, &trim);
         if let Err(e) = pass_or_refuse(k, b, pass)? {
             return Ok(Err(e));
         }
@@ -6593,7 +6867,7 @@ fn chamfer_sides_impl(
         let Some(faces) = first_faces(k, b, order, &picked, along)? else {
             return Ok(Err(Error::Argument));
         };
-        let expect = Expect::under(k, b, Proof::default(), contract)?;
+        let expect = blend_expect(k, b, contract)?;
         // a piece of the chain a closed face's seam cuts off shorter than the chamfer reaches:
         // the seam moved off the chain first, the pieces joined (#19691)
         let reach = size.right_wedge_reach();
@@ -6657,6 +6931,8 @@ fn chamfer_sides_impl(
             chamfer_corner: ChamferCorner::Mitre,
             roll_over: RollOverStep::No,
             contract,
+            // not a [`blend_session`]: no retry, the trim on
+            trim: &ConcaveTrim::on(),
         };
         if let Err(e) = pass_or_refuse(k, b, p)? {
             // A fixed angle scales both setbacks with the first distance. Explicit
@@ -6952,7 +7228,7 @@ pub fn fillet_variable_chain_from(
                 "a radius law along edges that are not one open tangent chain",
             )));
         };
-        let expect = Expect::under(k, b, Proof::default(), contract)?;
+        let expect = blend_expect(k, b, contract)?;
         let (r0, r1) = (
             radii.first().copied().unwrap_or(0.0),
             radii.last().copied().unwrap_or(0.0),
@@ -6971,6 +7247,8 @@ pub fn fillet_variable_chain_from(
             chamfer_corner: ChamferCorner::Mitre,
             roll_over: RollOverStep::No,
             contract,
+            // not a [`blend_session`]: no retry, the trim on
+            trim: &ConcaveTrim::on(),
         };
         if let Err(e) = pass_or_refuse(k, b, p)? {
             return Ok(Err(e));
@@ -7039,7 +7317,7 @@ fn fillet_variable_impl(
         // across the cliff there (docs/generic-blend.md §3.4), and the construction's own
         // checks refuse what does not build (§3.3 to §3.5)
         let law = FilletLaw::of_radii(degree, knots, radii, reversed)?;
-        let expect = Expect::under(k, b, Proof::default(), contract)?;
+        let expect = blend_expect(k, b, contract)?;
         let (r0, r1) = (
             radii.first().copied().unwrap_or(0.0),
             radii.last().copied().unwrap_or(0.0),
@@ -7058,6 +7336,8 @@ fn fillet_variable_impl(
             chamfer_corner: ChamferCorner::Mitre,
             roll_over: RollOverStep::No,
             contract,
+            // not a [`blend_session`]: no retry, the trim on
+            trim: &ConcaveTrim::on(),
         };
         if let Err(e) = pass_or_refuse(k, b, p)? {
             return Ok(Err(e));

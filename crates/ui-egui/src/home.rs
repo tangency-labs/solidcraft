@@ -1335,7 +1335,7 @@ mod tests {
     /// the design's own. Past [`PICTURE_MAX_BODIES`] no picture is made.
     #[test]
     fn a_designs_picture_is_left_out_past_a_count_of_its_placed_bodies() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &serde_json::json!({"length": 5, "width": 5, "height": 5, "body_name": "Own"})).unwrap();
         let c = s.execute("component.create", &serde_json::json!({"name": "Part", "grounded": false})).unwrap();
         for k in 0..10 {
@@ -1507,7 +1507,7 @@ mod tests {
         for (i, sample) in solidcraft_engine::sample::samples().into_iter().enumerate() {
             let began = std::time::Instant::now();
             let script = (sample.script)();
-            let mut session = Session::default();
+            let mut session = solidcraft_engine_app::session();
             session.run_script(&script).unwrap();
             let png = solidcraft_engine::thumbnail::encode(&render(&session).unwrap()).unwrap();
             std::fs::write(dir.join(format!("{i}.png")), &png).unwrap();
@@ -1532,7 +1532,7 @@ mod tests {
         let bytes = b"{\"thumbnail_test\":true}";
         std::fs::write(&path, bytes).unwrap();
         let key = path.to_string_lossy().to_string();
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &serde_json::json!({"length":10,"width":10,"height":10})).unwrap();
         s.path = Some(key.clone());
         let image = remember_file(&s, &key).unwrap();
@@ -1553,7 +1553,7 @@ mod tests {
         if !crate::gpu::test_picture_renderer() {
             return;
         }
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         for body in &session.world_state().unwrap().bodies {
             body.mesh();
@@ -1602,7 +1602,7 @@ mod tests {
         std::fs::create_dir_all(&own).unwrap();
         let blank = solidcraft_viewport::png(THUMB[0], THUMB[1], vec![0; THUMB[0] * THUMB[1] * 4]).unwrap();
         let visible = solidcraft_viewport::png(THUMB[0], THUMB[1], vec![128; THUMB[0] * THUMB[1] * 4]).unwrap();
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         for (name, embedded) in [("visible", &visible), ("blank", &blank)] {
             let bytes = solidcraft_engine::io::write_design_container_with_thumbnail(
@@ -1705,7 +1705,7 @@ mod tests {
     #[test]
     fn pictures_of_designs_opened_one_after_another_are_all_kept() {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         let keys: Vec<String> = (0..3)
             .map(|i| {
@@ -1743,11 +1743,11 @@ mod tests {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("solidcraft-import-thumb-{}-{nonce}.step", std::process::id()));
         let key = path.to_string_lossy().into_owned();
-        let mut part = Session::default();
+        let mut part = solidcraft_engine_app::session();
         part.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         part.execute("file.export", &serde_json::json!({"path":key})).unwrap();
         let original = std::fs::read(&path).unwrap();
-        let mut opened = Session::default();
+        let mut opened = solidcraft_engine_app::session();
         opened.execute("doc.open", &serde_json::json!({"path":key})).unwrap();
         assert!(opened.path.is_none(), "an imported file is an unsaved design");
         let mut home = HomeState::default();
@@ -1778,7 +1778,7 @@ mod tests {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("solidcraft-fast-thumb-{}-{nonce}.solidcraft", std::process::id()));
         let key = path.to_string_lossy().into_owned();
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         for b in &s.world_state().unwrap().bodies {
             b.mesh();
@@ -1802,7 +1802,7 @@ mod tests {
     #[test]
     fn closing_stops_the_cold_recent_pictures_instead_of_waiting_for_them() {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let mut part = Session::default();
+        let mut part = solidcraft_engine_app::session();
         part.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         let keys: Vec<String> = (0..4)
             .map(|n| {
@@ -1871,7 +1871,7 @@ mod tests {
         assert!(!h.app.agent_chat.open);
 
         // Deliver a ready sample during Home's paint, after the panel services' frame tick.
-        h.app.home.samples.insert(0, Session::default());
+        h.app.home.samples.insert(0, solidcraft_engine_app::session());
         h.app.home.wanted = Some(0);
         h.frames(3);
         assert!(!h.app.home.open);
@@ -1983,6 +1983,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn sample_card_makes_a_picture_and_opens() {
+        solidcraft_engine_app::install();
         if !crate::gpu::test_picture_renderer() {
             return;
         }

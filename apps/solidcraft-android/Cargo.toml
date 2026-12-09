@@ -26,7 +26,7 @@ print_stderr = "deny"
 default = ["cadir", "mesh-convert", "solidcore"]
 cadir = ["solidcraft-engine/cadir"]
 mesh-convert = ["solidcraft-engine/mesh-convert"]
-solidcore = ["solidcraft-engine/solidcore"]
+solidcore = ["solidcraft-engine/solidcore", "solidcraft-engine-app/solidcore"]
 
 [dependencies]
 eframe = { workspace = true, features = ["default_fonts", "links", "wgpu_no_default_features"] }
@@ -35,6 +35,7 @@ log = { workspace = true }
 serde_json = { workspace = true }
 solidcraft-control = { workspace = true }
 solidcraft-engine = { workspace = true }
+solidcraft-engine-app = { workspace = true }
 solidcraft-look = { workspace = true }
 solidcraft-ui-egui = { workspace = true }
 solidcraft-ui-text = { workspace = true }
@@ -47,3 +48,8 @@ android_logger = "0.15"
 eframe = { workspace = true, features = ["android-native-activity"] }
 jni = "0.22.4"
 wgpu = { workspace = true, features = ["vulkan", "gles"] }
+
+[dev-dependencies]
+# Standalone boundary tests construct Sessions before opening any SolveApp.
+# As in the desktop host, install every command family at test-binary load.
+solidcraft-engine-app = { workspace = true, features = ["test-support"] }

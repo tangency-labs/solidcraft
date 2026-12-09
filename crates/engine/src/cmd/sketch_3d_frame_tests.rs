@@ -2211,6 +2211,50 @@ fn coincident_3d_accepts_a_model_vertex_and_the_whole_3d_line() {
     assert!(start.cross(direction).len() / direction.len() < 1e-7, "{start:?}, {direction:?}");
 }
 
+/// Parallel, Perpendicular and Collinear take a model edge picked with a drawn 3D line (#27810):
+/// the edge is included first, at its true height, and a refused pick leaves no included edge.
+#[test]
+fn relations_3d_include_a_picked_model_edge_first() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 30, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 6, "height": 20, "body_name": "Pin"}));
+    let sketch = sketch_3d_on_xy(&mut s);
+    let draw = |s: &mut Session, points: Value| run(s, "sketch.line3d", json!({"points": points}))["curves"][0].as_str().unwrap().to_string();
+    let ends = |s: &Session, w: &str| (fit(s, w, 0), fit(s, w, 1) - fit(s, w, 0));
+    // The box's upright edge through the origin, from (0,0,0) to (0,0,20).
+    let upright = json!({"body": "Block", "edge": [0, 0, 10]});
+
+    let a = draw(&mut s, json!([[80, 0, 0], [90, 10, 40]]));
+    let result = run(&mut s, "sketch.constraint.parallel", json!({"a": a, "b": upright}));
+    assert!(result["constraint"].is_string(), "{result}");
+    let (_, d) = ends(&s, &a);
+    assert!(d.len() > 1.0 && d.cross(Vec3::new(0.0, 0.0, 1.0)).len() / d.len() < 1e-7, "{d:?}");
+    // The edge came into the sketch as a fixed 3D curve that keeps its height.
+    let sk = s.doc.sketch(sketch).unwrap();
+    let linked: Vec<_> = sk.wires.iter().filter(|w| w.link.is_some()).collect();
+    assert_eq!(linked.len(), 1);
+    assert!(linked[0].pts.iter().any(|p| (p.z - 20.0).abs() < 1e-7), "{:?}", linked[0].pts);
+
+    // The model edge may be the first operand.
+    let b = draw(&mut s, json!([[80, 40, 5], [95, 50, 30]]));
+    let result = run(&mut s, "sketch.constraint.perpendicular", json!({"a": upright, "b": b}));
+    assert!(result["constraint"].is_string(), "{result}");
+    let (_, d) = ends(&s, &b);
+    assert!(d.len() > 1.0 && d.z.abs() / d.len() < 1e-7, "{d:?}");
+
+    let c = draw(&mut s, json!([[1, 1, 25], [3, 2, 60]]));
+    let result = run(&mut s, "sketch.constraint.collinear", json!({"a": c, "b": upright}));
+    assert!(result["constraint"].is_string(), "{result}");
+    let (start, d) = ends(&s, &c);
+    assert!(d.len() > 1.0 && start.x.abs() < 1e-7 && start.y.abs() < 1e-7 && d.x.abs() < 1e-7 && d.y.abs() < 1e-7, "{start:?}, {d:?}");
+
+    // A round edge is no line: the command is refused and the edge is not left in the sketch.
+    let before = s.doc.to_json();
+    let error = s.execute("sketch.constraint.parallel", &json!({"a": a, "b": {"body": "Pin", "edge": [3, 0, 20]}})).unwrap_err();
+    assert!(error.to_string().contains("this takes two lines"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
 #[test]
 fn a_3d_line_held_to_an_included_model_edge_follows_the_model() {
     let mut s = Session::default();

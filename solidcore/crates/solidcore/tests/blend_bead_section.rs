@@ -32,7 +32,7 @@ use solidcore::blend::weld_bead::{
 use solidcore::boolean::api_brep::boolean_union;
 use solidcore::curve::curve::Curve;
 use solidcore::error::blend::{BlendFailure, WeldGap};
-use solidcore::error::FitMeasure;
+use solidcore::error::{Bound, Failure, FitMeasure, Remedy};
 use solidcore::error::{ErrorKind, Reason, SolidError};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::axis2_placement::Axis2Placement;
@@ -1059,6 +1059,8 @@ fn a_bead_apart_past_its_sagitta_bound_is_refused_with_the_bound() {
     assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
     let fit = err.fit().unwrap();
     assert_eq!(fit.measure, FitMeasure::Sagitta, "{err}");
+    // a smaller sagitta builds, and so does the fit itself (the retry below)
+    assert_eq!((fit.bound, fit.inclusive), (Bound::AtMost, true), "{err}");
     let want = 50.0_f64.sqrt() / 2.0 * det::tan(3.0 * PI / 8.0);
     // the fit is the float below the planar bead's closed-form bound: never past the closed
     // form, and within rounding of it
@@ -1264,6 +1266,74 @@ fn a_bead_round_a_rod_on_a_plate_is_sound() {
             let want = l * l / 2.0 * 2.0 * PI * (15.0 + l / 3.0);
             let got = volume_to(&k, &mut body, 1e-5);
             assert!((got - want).abs() < 1e-3 * want, "{got} {want}");
+        }
+    }
+}
+
+/// A stud of radius 5 and a pipe 60 x 4 (outer radius 30, bore 26) standing on a plate: the
+/// bead round each foot, at throats 3 and 4 (legs `a sqrt 2`), is a sound body of 12 faces,
+/// both as one body and with the plate and the round part as two bodies apart. As one body, flat,
+/// its volume is the triangle swept round the axis (Pappus, to the fit). The pipe's beads took
+/// 5 to 23 s each in a release build, a second for each of their new trims' distance proofs,
+/// before those proofs closed at the largest gap (T349).
+#[test]
+fn beads_round_a_stud_and_a_pipe_on_a_plate_are_sound() {
+    use solidcore::blend::weld_bead::{beads_among, BeadJoint};
+    use solidcore::boolean::api_brep::boolean_difference;
+    // the face of `b` the edges nearest `p` and `q` share
+    let face = |k: &Kernel, b: &Brep, p: [f64; 3], q: [f64; 3]| -> FaceId {
+        let a = edge::faces(b, pick(k, b, p), None).unwrap();
+        let c = edge::faces(b, pick(k, b, q), None).unwrap();
+        a.into_iter().find(|f| c.contains(f)).unwrap()
+    };
+    // a plate 100 square, its top at z = 0, and a round part of outer radius `r` standing on it
+    // (hollow to `inner` when given), 30 high
+    let parts = |k: &mut Kernel, r: f64, inner: Option<f64>| -> [Brep; 2] {
+        let plate = create_box(k, Point3::new(-50.0, -50.0, -10.0), 100.0, 100.0, 10.0).unwrap();
+        let mut round = create_cylinder(k, Point3::ZERO, r, 30.0).unwrap();
+        if let Some(i) = inner {
+            let bore = create_cylinder(k, Point3::new(0.0, 0.0, -1.0), i, 32.0).unwrap();
+            round = boolean_difference(k, round, bore).unwrap();
+        }
+        [plate, round]
+    };
+    for (r, inner) in [(5.0, None), (30.0, Some(26.0))] {
+        for throat in [3.0, 4.0] {
+            let l = throat * std::f64::consts::SQRT_2;
+            let size = ChamferSize::Distances([l; 2]);
+            let what = format!("radius {r}, throat {throat}");
+            // one body
+            let mut k = kernel();
+            let [plate, round] = parts(&mut k, r, inner);
+            let mut part = boolean_union(&mut k, plate, round).unwrap();
+            let joint = pick(&k, &part, [r, 0.0, 0.0]);
+            let mut body =
+                weld_bead_body(&mut k, &mut part, &[joint], &[size], 0.0, &[], &[], SQUARE)
+                    .unwrap_or_else(|e| panic!("{what}, one body: {e}"));
+            assert_eq!(body.face_list().len(), 12, "{what}, one body");
+            assert_sound(&mut k, &mut body, &format!("{what}, one body"));
+            let want = l * l / 2.0 * 2.0 * PI * (r + l / 3.0);
+            let got = volume_to(&k, &mut body, 1e-5);
+            assert!((got - want).abs() < 1e-3 * want, "{what}: {got} {want}");
+            // two parts apart
+            let mut k = kernel();
+            let [mut plate, mut round] = parts(&mut k, r, inner);
+            let top = face(&k, &plate, [0.0, -50.0, 0.0], [0.0, 50.0, 0.0]);
+            let side = face(&k, &round, [r, 0.0, 0.0], [r, 0.0, 30.0]);
+            let joints = [BeadJoint::Faces {
+                bodies: [1, 0],
+                faces: [side, top],
+                joint: Box::new(Curve::from(
+                    create_arc(Point3::ZERO, r, -180.0, 180.0).unwrap(),
+                )),
+            }];
+            let mut body = {
+                let mut refs: Vec<&mut Brep> = vec![&mut plate, &mut round];
+                beads_among(&mut k, &mut refs, &joints, &[size], 0.0, &[], SQUARE)
+                    .unwrap_or_else(|e| panic!("{what}, two parts: {e}"))
+            };
+            assert_eq!(body.face_list().len(), 12, "{what}, two parts");
+            assert_sound(&mut k, &mut body, &format!("{what}, two parts"));
         }
     }
 }
@@ -2075,7 +2145,8 @@ fn a_toe_past_its_face_is_refused_with_the_leg_that_fits() {
 /// A sagitta past its bound is refused with the bound: between planes at 90 degrees with 5 mm
 /// legs the concave bound is (c / 2) tan(22.5 degrees) = 1.4645, the sagitta that fits a hair
 /// below it, which builds. Round the T-joint a concave bead too deep names a depth that fits,
-/// and a bead a tenth shallower than it builds. Neither part changes.
+/// and a bead a tenth shallower than it builds. Neither part changes. The fit is the refusal's
+/// remedy.
 #[test]
 fn a_sagitta_past_its_bound_is_refused_with_the_sagitta_that_fits() {
     let mut k = kernel();
@@ -2089,6 +2160,11 @@ fn a_sagitta_past_its_bound_is_refused_with_the_sagitta_that_fits() {
     assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
     let fit = err.fit().unwrap();
     assert_eq!(fit.measure, FitMeasure::Sagitta, "{err}");
+    assert_eq!(
+        err.failure().and_then(Failure::remedy),
+        Some(Remedy::Resize { fit: Some(fit) }),
+        "{err}"
+    );
     let bound = 5.0 * 2f64.sqrt() / 2.0 * det::tan(PI / 8.0);
     assert!((fit.size - bound).abs() <= 1e-6, "{err}: against {bound}");
     assert!(weld_bead_body(
@@ -3889,6 +3965,7 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
     let joint = pick(&k, &b, at);
     for leg in [1.0, 1e6] {
         let mut no_size = 0;
+        let mut none_builds = 0;
         for face in edge::faces(&b, joint, None).unwrap() {
             let size = ChamferSize::Distances([leg, 5.0]);
             let along = [Some(pair_first(&b, joint, face))];
@@ -3901,6 +3978,24 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
                 matches!(planar.blend_failure(), Some(BlendFailure::NoRoom(_))),
                 "{leg} along {face:?}, planar: {planar:?}"
             );
+            // where it finds that no leg builds (the narrow face) it names no fit, as no size
+            // is one; a fit it names is a size the body builds
+            match planar.fit() {
+                None => {
+                    assert_eq!(
+                        planar.none_builds(),
+                        Some(FitMeasure::Leg),
+                        "{leg} along {face:?}, planar: {planar:?}"
+                    );
+                    none_builds += 1;
+                }
+                Some(fit) => {
+                    assert!(
+                        fit.size >= smallest && planar.none_builds().is_none(),
+                        "{leg} along {face:?}, planar: {planar:?}"
+                    );
+                }
+            }
             // the whole edge named: the foot blend's
             let err = weld_bead_body(
                 &mut k,
@@ -3921,6 +4016,8 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
                 ),
                 "{leg} along {face:?}: {err:?}"
             );
+            // nor that no leg builds: the feet missed are samples, not a proof
+            assert_eq!(err.none_builds(), None, "{leg} along {face:?}: {err:?}");
             match err.fit() {
                 None => no_size += 1,
                 Some(fit) => assert!(fit.size >= smallest, "{leg} along {face:?}: {err:?}"),
@@ -3929,6 +4026,10 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
         assert!(
             no_size >= 1,
             "{leg}: the narrow face's refusal names a size"
+        );
+        assert!(
+            none_builds >= 1,
+            "{leg}: no planar refusal finds that no leg builds"
         );
     }
     let size = ChamferSize::Distances([1.0, 5.0]);
@@ -3945,6 +4046,7 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
         .unwrap();
     assert!(format!("{err:?}").contains("NoToeAtLeg"), "{err:?}");
     assert_eq!(err.fit().map(|f| f.size), None, "{err:?}");
+    assert_eq!(err.none_builds(), None, "{err:?}");
 }
 
 /// A leg below the body's resolution is refused for its size by the welds' one entry point
@@ -6611,6 +6713,25 @@ fn the_pair_angle_and_the_inside_corners_are_read_without_changing_the_part() {
         "the flanges are no corner"
     );
     assert!(smb(&k, &b) == before, "the sheet changed");
+}
+
+/// A read of the edge's uses that fails is `inside_corners`' error, not "no corner here": a corner
+/// whose face has lost its surface gives back the read's own error ("a face with no surface"),
+/// where a pair refused as invalid input would have left an empty list.
+#[test]
+fn a_failed_read_of_an_edge_use_is_the_inside_corners_error() {
+    let mut k = kernel();
+    let (mut b, at) = corner(&mut k, FRAC_PI_2);
+    let e = pick(&k, &b, at);
+    let corners = inside_corners(&k, &b, e).unwrap();
+    let [face, _] = corners[0];
+    b.face_mut(face).unwrap().surface = None;
+    let err = inside_corners(&k, &b, e).expect_err("a face with no surface read as no corner");
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+    assert!(
+        err.to_string().contains("a face with no surface"),
+        "not the read's error: {err}"
+    );
 }
 
 mod among {

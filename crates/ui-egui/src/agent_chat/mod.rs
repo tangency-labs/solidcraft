@@ -222,7 +222,7 @@ fn decode_picture(bytes: &[u8]) -> Option<egui::ColorImage> {
     limits.max_image_height = Some(20_000);
     limits.max_alloc = Some(1 << 30);
     reader.limits(limits);
-    let rgba = solidcraft_engine::upright_image::decode_upright(reader).ok()?.0.to_rgba8();
+    let rgba = solidcraft_engine::render::image_orientation::decode_upright(reader).ok()?.0.to_rgba8();
     let size = [usize::try_from(rgba.width()).ok()?, usize::try_from(rgba.height()).ok()?];
     Some(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
 }
@@ -586,6 +586,9 @@ pub struct AgentChat {
     /// Only while dispatching this conversation's own admitted tool request. Window state:
     /// creating/opening a design may carry the conversation, but a person's tab switch may not.
     pub(crate) following_document: bool,
+    /// Active tool turn currently dispatching on `SolveApp`, including when the turn belongs to a
+    /// parked background conversation rather than the visible tab's `AgentChat`.
+    pub(crate) active_tool_turn: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub items: Vec<Item>,
     /// Transcript items evicted from the front of [`Self::items`] when it passed [`MAX_ITEMS`], so
     /// external cursors (`assistant.read` / `assistant.wait`) keep monotonic indices and detect
@@ -897,6 +900,7 @@ impl AgentChat {
         std::mem::swap(self, other);
         std::mem::swap(&mut self.open, &mut other.open);
         std::mem::swap(&mut self.following_document, &mut other.following_document);
+        std::mem::swap(&mut self.active_tool_turn, &mut other.active_tool_turn);
         std::mem::swap(&mut self.settings, &mut other.settings);
         std::mem::swap(&mut self.control_starter, &mut other.control_starter);
         std::mem::swap(&mut self.models_cache, &mut other.models_cache);
@@ -1677,11 +1681,48 @@ pub(crate) fn assistant_tip(app: &SolveApp, mark: AssistantMark) -> String {
     }
 }
 
-/// `solidcraft-cli` next to this program, else on the search path.
+/// Set once by a program that runs the CLI itself when started with `--cli` (the SolidCraft app:
+/// one executable is the window and the CLI on every platform).
+#[cfg(not(target_arch = "wasm32"))]
+static RUNS_CLI: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// This program runs the CLI when started with `--cli`, so the agent chat starts it, not a
+/// `solidcraft-cli` file, as the agent's MCP server. Call before the window opens.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_runs_cli() {
+    let _ = RUNS_CLI.set(());
+}
+
+/// The program and its leading arguments that run the CLI for the agent chat's MCP bridge:
+/// `SOLIDCRAFT_CLI` when set, else this app's own executable with `--cli` (it is the CLI; no file
+/// beside it to find or lose), else a `solidcraft-cli` found by [`find_cli`] (a host that is not
+/// the app, such as tests).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn bridge_cli() -> Option<(std::path::PathBuf, Vec<String>)> {
+    if let Some(p) = cli_override() {
+        return Some((p, Vec::new()));
+    }
+    if RUNS_CLI.get().is_some()
+        && let Some(exe) = std::env::current_exe().ok().filter(|p| p.is_file())
+    {
+        return Some((exe, vec!["--cli".to_string()]));
+    }
+    find_cli().map(|p| (p, Vec::new()))
+}
+
+/// `SOLIDCRAFT_CLI`, when it names a file.
+#[cfg(not(target_arch = "wasm32"))]
+fn cli_override() -> Option<std::path::PathBuf> {
+    solidcraft_engine::geom::env::var("CLI").map(std::path::PathBuf::from).filter(|p| p.is_file())
+}
+
+/// `solidcraft-cli` next to this program, else on the search path: the command an assistant
+/// outside SolidCraft is given (Help > Connect, the AI connect switch), which must outlive this
+/// window.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn find_cli() -> Option<std::path::PathBuf> {
     let name = if cfg!(windows) { "solidcraft-cli.exe" } else { "solidcraft-cli" };
-    if let Some(p) = solidcraft_engine::geom::env::var("CLI").map(std::path::PathBuf::from).filter(|p| p.is_file()) {
+    if let Some(p) = cli_override() {
         return Some(p);
     }
     std::env::current_exe()
@@ -1768,7 +1809,7 @@ pub(crate) fn connect_on(
         chat.tools_tx = Some(tx);
         chat.tools_rx = Some(rx);
     }
-    let cli = find_cli();
+    let cli = bridge_cli();
     let embedded = services.agent_mcp.is_some() && entry.kind.is_api() && chat.tools_tx.is_some();
     if !embedded && chat.tools_port.is_none() {
         chat.notice(tr!("ui.agent_chat_no_control"), true);
@@ -1781,7 +1822,7 @@ pub(crate) fn connect_on(
         chat.notice(hint, true);
     }
     let allow_paths = configured_allow_paths(&preferences.agent_allowed_paths);
-    let bridge = cli.zip(chat.tools_port).map(|(cli, port)| acp::McpBridge { cli, port, allow_paths });
+    let bridge = cli.zip(chat.tools_port).map(|((cli, cli_args), port)| acp::McpBridge { cli, cli_args, port, allow_paths });
     chat.tools_available = Some(embedded || bridge.is_some());
     chat.tools_bridged = embedded || bridge.is_some();
     let wake = ctx.clone();
@@ -2085,7 +2126,8 @@ fn poll_model_probes(app: &mut SolveApp, ctx: &egui::Context) {
 /// Stop the agent (and everything it started); the conversation stays.
 pub fn disconnect(app: &mut SolveApp) {
     crate::edit_in_place::forget_after_turn(app);
-    if let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab())
+    let background_target = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab());
+    if let Some(tab) = background_target
         && let Some(slot) = app.docs.slot_for_tab_mut(tab)
     {
         app.agent_chat.disconnect_document(&mut slot.session, false);
@@ -2098,6 +2140,9 @@ pub fn disconnect(app: &mut SolveApp) {
         for slot in app.docs.background_mut() {
             slot.jobs.chat_jobs.cancel_chat();
         }
+        crate::documents::release_idle_background_forms(app);
+    } else if let Some(tab) = background_target {
+        crate::documents::release_background_forms_for_tab(app, tab);
     }
 }
 
@@ -2178,6 +2223,30 @@ pub(crate) fn with_tool_request_on<T>(
     result
 }
 
+fn turn_belongs_to_any_chat(app: &SolveApp, active: &Arc<std::sync::atomic::AtomicBool>) -> bool {
+    if !active.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    app.agent_chat.turn.as_ref().is_some_and(|turn| Arc::ptr_eq(active, &turn.active))
+        || app.docs.background_slots().any(|slot| slot.agent_chat.turn.as_ref().is_some_and(|turn| Arc::ptr_eq(active, &turn.active)))
+}
+
+/// The live Assistant turn currently executing a request on `SolveApp`, whether owned by the active
+/// tab or a parked background conversation.
+pub(crate) fn dispatching_turn(app: &SolveApp) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+    app.agent_chat.active_tool_turn.clone().or_else(|| app.agent_chat.following_document.then(|| app.agent_chat.active_turn()).flatten())
+}
+
+/// Current `target_tab` for `turn` across active and background conversations.
+pub(crate) fn turn_target_tab(app: &SolveApp, turn: &Arc<std::sync::atomic::AtomicBool>) -> Option<u64> {
+    if app.agent_chat.active_turn().is_some_and(|active| Arc::ptr_eq(&active, turn)) {
+        return Some(app.agent_chat.target_tab().unwrap_or_else(|| app.docs.current_tab()));
+    }
+    app.docs.background_slots().find_map(|slot| {
+        slot.agent_chat.active_turn().is_some_and(|active| Arc::ptr_eq(&active, turn)).then(|| slot.agent_chat.target_tab().unwrap_or(slot.tab))
+    })
+}
+
 /// Mark the origin only for this synchronous dispatch. Deferred work carries the same trusted
 /// turn flag and enters here when it applies; JSON parameters cannot opt into continuation.
 pub(crate) fn with_tool_request<T>(
@@ -2188,6 +2257,7 @@ pub(crate) fn with_tool_request<T>(
     let own = active.is_some_and(|active| {
         active.load(std::sync::atomic::Ordering::Relaxed) && app.agent_chat.turn.as_ref().is_some_and(|turn| Arc::ptr_eq(active, &turn.active))
     });
+    let any_turn = active.filter(|active| turn_belongs_to_any_chat(app, active)).cloned();
     // A batch may replace the design and then roll back to its checkpoint. Keep the turn's
     // original undo boundary when that happens, including edits made before the batch.
     let before = app
@@ -2196,9 +2266,11 @@ pub(crate) fn with_tool_request<T>(
         .as_ref()
         .filter(|_| own)
         .map(|t| (app.session.doc.clone(), app.session.document_id.clone(), t.start.clone(), t.start_undo.clone()));
+    let previous_turn = std::mem::replace(&mut app.agent_chat.active_tool_turn, any_turn);
     let previous = std::mem::replace(&mut app.agent_chat.following_document, own);
     let result = run(app);
     app.agent_chat.following_document = previous;
+    app.agent_chat.active_tool_turn = previous_turn;
     if let Some((doc, document, start, start_undo)) = before
         && let Some(turn) = app.agent_chat.turn.as_mut()
         && active.is_some_and(|active| Arc::ptr_eq(active, &turn.active))
@@ -3177,6 +3249,7 @@ pub fn continue_task(app: &mut SolveApp) {
 /// fresh session with the selected agent; the agent and its mode stay, the design's undo
 /// history is untouched.
 pub fn new_chat(app: &mut SolveApp) {
+    let background_target = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab());
     let running = app.agent_chat.state() == State::Busy;
     if running {
         cancel(app);
@@ -3188,6 +3261,9 @@ pub fn new_chat(app: &mut SolveApp) {
         for slot in app.docs.background_mut() {
             slot.jobs.chat_jobs.cancel_all();
         }
+        crate::documents::release_idle_background_forms(app);
+    } else if let Some(tab) = background_target {
+        crate::documents::release_background_forms_for_tab(app, tab);
     }
     #[cfg(not(target_arch = "wasm32"))]
     let saved_tier_choice =
@@ -4122,15 +4198,25 @@ fn toggle_model_changes(app: &mut SolveApp, index: usize) {
 /// The requests the agent's tools sent through the chat's endpoint: each one passes the gate.
 fn pump_tools(app: &mut SolveApp) {
     if let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab()) {
-        let SolveApp { agent_chat, docs, preferences, policy, control_held, .. } = app;
+        let SolveApp { agent_chat, docs, preferences, policy, control_held, chat_jobs, .. } = app;
         if let Some(slot) = docs.slot_for_tab_mut(tab) {
-            pump_tools_for(agent_chat, &mut slot.session, preferences, policy, &mut slot.jobs.chat_jobs.held, Some(control_held), false);
+            pump_tools_for(
+                agent_chat,
+                &mut slot.session,
+                preferences,
+                policy,
+                &mut slot.jobs.chat_jobs.held,
+                Some(control_held),
+                Some(&mut chat_jobs.held),
+                false,
+            );
         }
         return;
     }
-    pump_tools_for(&mut app.agent_chat, &mut app.session, &app.preferences, &app.policy, &mut app.chat_jobs.held, None, true);
+    pump_tools_for(&mut app.agent_chat, &mut app.session, &app.preferences, &app.policy, &mut app.chat_jobs.held, None, None, true);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pump_tools_for(
     chat: &mut AgentChat,
     session: &mut solidcraft_engine::Session,
@@ -4138,6 +4224,7 @@ fn pump_tools_for(
     policy: &crate::policy::Policy,
     out_held: &mut std::collections::VecDeque<ControlRequest>,
     mut foreground_held: Option<&mut std::collections::VecDeque<ControlRequest>>,
+    mut document_routed_held: Option<&mut std::collections::VecDeque<ControlRequest>>,
     foreground: bool,
 ) {
     let Some(rx) = chat.tools_rx.take() else { return };
@@ -4251,7 +4338,11 @@ fn pump_tools_for(
                     }
                     turn.changes += 1;
                 }
-                if let Some(fg) = foreground_held.as_deref_mut()
+                if let Some(doc_queue) = document_routed_held.as_deref_mut()
+                    && req.params.get("document").is_some_and(|v| !v.is_null())
+                {
+                    doc_queue.push_back(req);
+                } else if let Some(fg) = foreground_held.as_deref_mut()
                     && requires_foreground_in_shared_session(&req)
                 {
                     fg.push_back(req);
@@ -4354,7 +4445,8 @@ fn poll_background_events(
     entries: &[agents::Entry],
     viewport_dark: bool,
     show_grid: bool,
-) {
+) -> bool {
+    let mut turn_ended = false;
     let events = chat.backend.as_mut().map(|b| b.poll()).unwrap_or_default();
     for e in events {
         let ready = matches!(e, Event::Ready { .. });
@@ -4373,6 +4465,7 @@ fn poll_background_events(
             Some(Outcome::TurnEnd) => {
                 end_turn_on(chat, session);
                 after_turn_background(chat, session, cam, preferences, entries, viewport_dark, show_grid);
+                turn_ended = true;
             }
             Some(Outcome::Permission(Question { key, .. })) if chat.turn.is_none() => {
                 if let Some(b) = chat.backend.as_mut() {
@@ -4441,6 +4534,7 @@ fn poll_background_events(
             start_turn_with_on(chat, session, None, text, image, at, files, None, view_png);
         }
     }
+    turn_ended
 }
 
 fn after_turn_background(
@@ -4524,6 +4618,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
     let entries = agents::entries(app);
     let current_tab = app.docs.current_tab();
     let slot_count = app.docs.count();
+    let mut release_idle = false;
     for idx in 0..slot_count {
         if idx == app.docs.active {
             continue;
@@ -4537,7 +4632,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
             let SolveApp { session, chat_jobs, control_held, docs, preferences, policy, agent_chat, .. } = app;
             take_loaded_on(&mut chat, ctx);
             if target == current_tab {
-                poll_background_events(&mut chat, session, &cam_copy, preferences, policy, &entries, viewport_dark, show_grid);
+                let _ = poll_background_events(&mut chat, session, &cam_copy, preferences, policy, &entries, viewport_dark, show_grid);
                 for (id, signed_in) in chat.login_results.drain() {
                     agent_chat.login_results.insert(id.clone(), signed_in);
                     agent_chat.settings.tests.remove(&id);
@@ -4545,9 +4640,9 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
                 for (endpoint, models) in chat.models_cache.drain() {
                     agent_chat.models_cache.insert(endpoint, models);
                 }
-                pump_tools_for(&mut chat, session, preferences, policy, &mut chat_jobs.held, Some(control_held), false);
+                pump_tools_for(&mut chat, session, preferences, policy, &mut chat_jobs.held, Some(control_held), None, false);
             } else if let Some(target_slot) = docs.slot_for_tab_mut(target) {
-                poll_background_events(
+                release_idle |= poll_background_events(
                     &mut chat,
                     &mut target_slot.session,
                     &target_slot.cam,
@@ -4571,6 +4666,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
                     policy,
                     &mut target_slot.jobs.chat_jobs.held,
                     Some(control_held),
+                    Some(&mut chat_jobs.held),
                     false,
                 );
             }
@@ -4589,10 +4685,12 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
             }
             continue;
         }
-        let SolveApp { docs, preferences, policy, agent_chat, .. } = app;
+        let SolveApp { docs, preferences, policy, agent_chat, control_held, chat_jobs, .. } = app;
         let Some(slot) = docs.slot_mut(idx) else { continue };
         take_loaded_on(&mut slot.agent_chat, ctx);
-        poll_background_events(&mut slot.agent_chat, &mut slot.session, &slot.cam, preferences, policy, &entries, viewport_dark, show_grid);
+        if poll_background_events(&mut slot.agent_chat, &mut slot.session, &slot.cam, preferences, policy, &entries, viewport_dark, show_grid) {
+            release_idle = true;
+        }
         for (id, signed_in) in slot.agent_chat.login_results.drain() {
             agent_chat.login_results.insert(id.clone(), signed_in);
             agent_chat.settings.tests.remove(&id);
@@ -4600,12 +4698,24 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
         for (endpoint, models) in slot.agent_chat.models_cache.drain() {
             agent_chat.models_cache.insert(endpoint, models);
         }
-        pump_tools_for(&mut slot.agent_chat, &mut slot.session, preferences, policy, &mut slot.jobs.chat_jobs.held, None, false);
+        pump_tools_for(
+            &mut slot.agent_chat,
+            &mut slot.session,
+            preferences,
+            policy,
+            &mut slot.jobs.chat_jobs.held,
+            (!preferences.agent_follow_opened_tabs).then_some(control_held),
+            Some(&mut chat_jobs.held),
+            false,
+        );
         if slot.jobs.chat_jobs.has_chat_work() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         } else if matches!(slot.agent_chat.state(), State::Busy | State::Starting) || !slot.agent_chat.held.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
+    }
+    if release_idle {
+        crate::documents::release_idle_background_forms(app);
     }
 }
 
@@ -4653,8 +4763,12 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         match app.agent_chat.on_event(e) {
             Some(Outcome::TurnEnd) => {
                 let ended_on_other_tab = !is_turn_on_active_tab(app);
+                let target_tab = app.agent_chat.target_tab();
                 end_turn(app);
                 after_turn(app, ctx, ended_on_other_tab);
+                if ended_on_other_tab && let Some(tab) = target_tab {
+                    crate::documents::release_background_forms_for_tab(app, tab);
+                }
             }
             Some(Outcome::Permission(Question { key, .. })) if app.agent_chat.turn.is_none() => {
                 if let Some(b) = app.agent_chat.backend.as_mut() {
@@ -4752,11 +4866,14 @@ pub fn refresh(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
-    std::thread::spawn(move || {
+    let looking = crate::worker::spawn("agent discovery", move || {
         let _ = tx.send(discover::detect());
         ctx.request_repaint();
     });
-    app.agent_chat.detecting = Some(rx);
+    // No thread to look on (#26214): nothing is being looked for, so it can be asked for again.
+    if looking.is_ok() {
+        app.agent_chat.detecting = Some(rx);
+    }
 }
 
 /// Choose the model for this chat (the header's model picker): the agent switches to it, and it is

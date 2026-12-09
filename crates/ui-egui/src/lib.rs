@@ -25,6 +25,7 @@ pub mod agent_cursor;
 pub mod agent_label;
 pub mod ai_connect;
 pub use solidcraft_ui_kit::app_bar;
+pub(crate) mod assemble_snap;
 #[cfg(feature = "bench-support")]
 #[doc(hidden)]
 pub mod bench_support;
@@ -63,6 +64,8 @@ mod control_joint_pose;
 mod control_params;
 pub mod control_switch;
 pub mod crash_ui;
+pub mod creative_mode;
+pub(crate) mod creative_tools;
 pub mod deferred;
 pub mod delete;
 pub mod design_properties;
@@ -103,6 +106,7 @@ pub mod dialogs_pulley;
 pub mod dialogs_rotate_member;
 pub mod dialogs_save_mesh;
 pub mod dialogs_scan_align;
+pub mod dialogs_sdf;
 pub mod dialogs_shaft_spline;
 pub mod dialogs_sheet;
 pub mod dialogs_surface;
@@ -119,6 +123,7 @@ mod dimension_create_ui_tests;
 mod dock_dialog_ui_tests;
 pub mod documents;
 pub mod drag_extrude;
+pub mod drag_fillet;
 pub mod drag_snap;
 pub mod easyprint_ui;
 pub mod edit_clipboard;
@@ -164,11 +169,13 @@ pub mod icons;
 pub mod import_options;
 pub mod inference;
 pub mod input_sources;
+mod insert_design_options;
 pub mod insert_handles;
 pub mod install;
 pub mod issue_report;
 pub mod joint_drag;
 pub(crate) mod joint_handles;
+pub(crate) mod joint_references;
 pub(crate) mod joint_symbols;
 pub(crate) mod keyboard_profiles;
 pub mod keymap;
@@ -203,8 +210,11 @@ pub mod messages;
 pub(crate) mod model_annotations;
 pub(crate) mod model_gdt;
 pub(crate) mod model_notes;
+pub(crate) mod model_weld_symbols;
 pub(crate) mod motion;
+pub(crate) mod motion_study_job;
 pub mod occurrence_drag;
+pub mod occurrence_rotate;
 #[cfg(test)]
 mod pattern_arrow_tests;
 #[cfg(test)]
@@ -324,6 +334,7 @@ mod pattern_skip;
 pub mod pen_buttons;
 pub mod pen_detection;
 pub mod pen_offer;
+pub(crate) mod pen_wheel;
 pub mod pencil;
 pub mod personal_sheet_rules;
 pub(crate) mod pick_index;
@@ -375,6 +386,7 @@ pub(crate) mod refused_part;
 mod render_ui;
 pub mod render_workspace;
 pub mod resume_ui;
+mod review_pins;
 #[cfg(test)]
 mod revolve_edit_tests;
 #[cfg(test)]
@@ -410,6 +422,8 @@ mod sketch3d_frame_ui_tests;
 mod sketch_attachment_ui;
 #[cfg(test)]
 mod sketch_attachment_ui_tests;
+#[cfg(test)]
+mod sketch_cloud_snap_ui_tests;
 mod sketch_construction;
 mod sketch_cursor_readout;
 pub mod sketch_dims;
@@ -610,9 +624,6 @@ pub struct UiState {
     pub lasso_select: bool,
     /// What a click on the model picks (#4255, `select.mode`).
     pub pick_mode: solidcraft_engine::PickMode,
-    /// Project's session-only opt-in for projection actions and occurrence-aware picking.
-    /// Off keeps the existing menus and picking. Never exported in preferences.
-    pub project_link_tools: bool,
     /// 0: shaded with edges, 1: shaded, 2: wireframe, 3: shaded with hidden edges.
     pub visual_style: u8,
     /// A soft shadow on the ground under the model (seen from above).
@@ -626,6 +637,35 @@ pub struct UiState {
     pub tool_cursor: bool,
     /// The colours picked last in any colour picker, newest first (#9234); kept between runs.
     pub recent_colors: Vec<[u8; 3]>,
+}
+
+impl UiState {
+    /// Keeps the session-only fields (`#[serde(skip)]`) of `now`: `ui.set` reads the rest from
+    /// JSON, which never carries them, so without this a `ui.set {perspective}` turned the Sketch
+    /// Palette's display choices and the open ribbon state back to their defaults.
+    pub(crate) fn keep_session_only(&mut self, now: &UiState) {
+        let UiState {
+            sketch_return_tab,
+            ribbon_open,
+            spline_degree,
+            spline_degree_last,
+            blend_curve_continuity,
+            ribbon_context,
+            dimension_hide_design_unit,
+            constraint_glyphs_selected_only,
+            sketch_open_view,
+            ..
+        } = now;
+        self.sketch_return_tab.clone_from(sketch_return_tab);
+        self.ribbon_open = *ribbon_open;
+        self.spline_degree.clone_from(spline_degree);
+        self.spline_degree_last = *spline_degree_last;
+        self.blend_curve_continuity = *blend_curve_continuity;
+        self.ribbon_context.clone_from(ribbon_context);
+        self.dimension_hide_design_unit = *dimension_hide_design_unit;
+        self.constraint_glyphs_selected_only = *constraint_glyphs_selected_only;
+        self.sketch_open_view = *sketch_open_view;
+    }
 }
 
 impl Default for UiState {
@@ -657,7 +697,6 @@ impl Default for UiState {
             render_pick: "face".into(),
             lasso_select: false,
             pick_mode: Default::default(),
-            project_link_tools: false,
             visual_style: 0,
             ground_shadow: true,
             up_axis: Default::default(),
@@ -1002,6 +1041,9 @@ pub struct SolveApp {
     pub(crate) remembered_commands: Vec<dialogs::RememberedCommand>,
     /// Radius of the last new Fillet applied this session, for the next new Fillet dialog.
     pub(crate) last_fillet_radius: String,
+    /// The Flange window's last Profile Sketch choice for a new edge flange, read once from
+    /// egui's persisted memory (where it is kept across sessions) when the window first draws.
+    pub(crate) flange_profile_sketch: Option<bool>,
     /// The Change Parameters window, when open.
     pub params: Option<params_dialog::ParamsDialog>,
     /// The Design Properties window, when open.
@@ -1037,6 +1079,8 @@ pub struct SolveApp {
     pub messages: messages::Messages,
     /// An editable local issue draft and optional captured app frame.
     pub issue_report: issue_report::ReportState,
+    /// Review pins over the view (`view.review`); window state, never saved in the design.
+    pub(crate) review: review_pins::State,
     /// Problem reports on the ticket server: sign-in, sending, the offline queue.
     pub tickets: tickets::Tickets,
     /// The Crash Reports window.
@@ -1180,6 +1224,8 @@ pub struct SolveApp {
     pub import_options: Option<import_options::Ask>,
     /// Files waiting for the current import dialog, in the order they were received.
     pub(crate) import_options_waiting: std::collections::VecDeque<import_options::Prompt>,
+    /// A linked design waiting for the configuration chosen in its saved file.
+    pub(crate) insert_design_options: Option<insert_design_options::Ask>,
     /// Keep its components, as last chosen in Insert Design's panel (`dialogs_insert_design`):
     /// a paste of a copied occurrence brings its design the same way. Off at start; not saved.
     pub(crate) insert_design_keeps_components: bool,
@@ -1288,6 +1334,7 @@ pub struct SolveApp {
     /// the view during a tool or a dialog too (`navigation::handle`).
     pub(crate) pen_seen: bool,
     held_pen_release: Option<egui::Pos2>,
+    held_pen_line_press: Option<egui::Pos2>,
     /// The pen contact whose bare tip press goes on from the last frame (`Pointers::bare_tip_press`).
     tip_pressing: Option<i64>,
     /// egui's click distance and duration before the pen took the pointer, restored afterwards.
@@ -1302,6 +1349,11 @@ pub struct SolveApp {
     /// Control requests that change the design, held while a file loads or an agent's design
     /// change computes.
     control_held: std::collections::VecDeque<ControlRequest>,
+    /// A request on the active design waits held for the SMLib checks the window's last refresh
+    /// left running ([`SolveApp::control_checks_wait`], #29136): nothing newer is taken off the
+    /// control channel until the held requests have had their turn, so they run in the order
+    /// they came, as when the window waited for the checks.
+    control_checks_waiting: bool,
     /// An agent's design change computing off the window thread ([`control_job`]).
     control_job: Option<control_job::ControlJob>,
     control_joint_drive: control_joint_drive::State,
@@ -1419,6 +1471,9 @@ impl SolveApp {
     }
 
     pub fn new(mut session: Session, services: Services) -> Self {
+        // The command families that live in crates of their own, before the first command lookup (every program and
+        // test that opens a window comes through here; a second call does nothing).
+        solidcraft_engine_app::install();
         session.model_focus = true;
         // Long work asked for on this thread is left to workers ([`thickness_job`]).
         solidcraft_engine::mark_window_thread();
@@ -1508,6 +1563,7 @@ impl SolveApp {
             snaps: Default::default(),
             remembered_commands: Vec::new(),
             last_fillet_radius: String::new(),
+            flange_profile_sketch: None,
             params: None,
             design_properties: None,
             existing_drawing: None,
@@ -1525,6 +1581,7 @@ impl SolveApp {
             help: help::HelpState::default(),
             messages: messages::Messages::default(),
             issue_report: issue_report::ReportState::default(),
+            review: review_pins::State::default(),
             tickets: tickets::Tickets::new(),
             crashes: crash_ui::CrashUi::default(),
             updater: update::Updater::default(),
@@ -1591,6 +1648,7 @@ impl SolveApp {
             mesh_units: None,
             import_options: None,
             import_options_waiting: Default::default(),
+            insert_design_options: None,
             insert_design_keeps_components: false,
             plugin_menu: Default::default(),
             plugin_screens: Default::default(),
@@ -1646,6 +1704,7 @@ impl SolveApp {
             touch_nav_seen: None,
             pen_seen: false,
             held_pen_release: None,
+            held_pen_line_press: None,
             synthetic_press: false,
             synthetic_buttons: 0,
             control_rx: None,
@@ -1653,6 +1712,7 @@ impl SolveApp {
             agent_chat: Default::default(),
             ai_connect: Default::default(),
             control_held: Default::default(),
+            control_checks_waiting: false,
             control_job: None,
             control_joint_drive: Default::default(),
             assistant_waits: Vec::new(),
@@ -2184,7 +2244,7 @@ impl SolveApp {
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         // The rules below name registered ids; a command spelled in another case is the same
         // command (the engine runs it), so it meets the same rules.
-        let id = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
+        let id = solidcraft_engine_app::find_command(id).map_or(id, |spec| spec.id);
         crate::sketch_view::sync(self)?;
         self.sketch_view_named = params.get("view").is_some_and(|view| !view.is_null());
         let finished_sketch = crate::sketch_view::prepare_edit(self, id, &params)?;
@@ -2256,7 +2316,10 @@ impl SolveApp {
         if self.session.provisional && solidcraft_engine::waits_for_rebuild(id) {
             return file_load::wait_for_rebuild(self, id, params);
         }
-        if matches!(id, "view.next_tab" | "view.previous_tab") && self.agent_chat.following_document && !self.preferences.agent_shared_session {
+        if matches!(id, "view.next_tab" | "view.previous_tab")
+            && (self.agent_chat.following_document || agent_chat::dispatching_turn(self).is_some())
+            && !self.preferences.agent_shared_session
+        {
             return Err(documents::per_tab_cycle_refusal(id));
         }
         // `new_tab`: the design opens in a tab of its own and the active one stays as it was.
@@ -2362,7 +2425,10 @@ impl SolveApp {
             && params.get("direction").is_none()
             && params.get("motion").is_none()
         {
-            self.cam_anim = self.cam_anim.map(Self::screen_up_turn);
+            // The custom navigator turns about the model's middle, not about the camera's target:
+            // the animation keeps that point where it is on screen all the way round (#27674).
+            let pivot = params.get("pivot").and_then(solidcraft_engine::params::vec3);
+            self.cam_anim = self.cam_anim.map(|animation| Self::screen_up_turn(animation).about(pivot));
         }
         issue_report::ticket::step_params(self, id, params);
         if self.session.revision != revision {
@@ -2420,7 +2486,7 @@ impl SolveApp {
         }
         crate::sketch_view::consume_finishes(self);
         // The engine has no edit in place to start or finish; the window does, and says when it can't.
-        let r = match solidcraft_engine::find_command(id).map(|spec| spec.id) {
+        let r = match solidcraft_engine_app::find_command(id).map(|spec| spec.id) {
             // `queued`: it waits for the end of the agent's turn.
             Some("component.edit_in_place") => r.and_then(|v| edit_in_place::command_ran(self, &v).map(|queued| with_queued(v, queued))),
             Some("component.finish_edit") => r.and_then(|v| edit_in_place::finish_command(self).map(|queued| with_queued(v, queued))),
@@ -2487,7 +2553,7 @@ impl SolveApp {
                 forms_prototype::opened(self);
             }
             if v.get("form_restored").and_then(Value::as_bool) == Some(true)
-                && solidcraft_engine::find_command(id).is_some_and(|spec| spec.id == "edit.restore_checkpoint")
+                && solidcraft_engine_app::find_command(id).is_some_and(|spec| spec.id == "edit.restore_checkpoint")
             {
                 *self.forms_prototype = Default::default();
                 self.viewport.invalidate_view_uploads();
@@ -2590,7 +2656,19 @@ impl SolveApp {
                 }
                 // The command and the preference are one setting.
                 "diagnostics.validation" => self.preferences.validation = self.session.validation(),
-                "view.grid" => self.ui.show_grid = v.get("on").and_then(Value::as_bool).unwrap_or(!self.ui.show_grid),
+                "view.grid" => {
+                    if let Some(sketch) = crate::sketch_view::active_sketch(self) {
+                        let current = !viewport::active_view(self).hide_grid;
+                        let on = v.get("on").and_then(Value::as_bool).unwrap_or(!current);
+                        if on != current
+                            && let Err(error) = self.run("sketch.options", json!({"sketch": sketch, "grid": on}))
+                        {
+                            self.set_status(error, true);
+                        }
+                    } else {
+                        self.ui.show_grid = v.get("on").and_then(Value::as_bool).unwrap_or(!self.ui.show_grid);
+                    }
+                }
                 "view.ground_shadow" if v.get("mode").is_none() => {
                     self.ui.ground_shadow = v.get("on").and_then(Value::as_bool).unwrap_or(!self.ui.ground_shadow);
                 }
@@ -2612,7 +2690,15 @@ impl SolveApp {
                         browser::close_shared_panel(self, "browser");
                     }
                 }
-                "view.next_tab" | "view.previous_tab" => documents::cycle(self, id == "view.next_tab"),
+                "view.review" => review_pins::set_open(self, v.get("visible").and_then(Value::as_bool)),
+                "view.next_tab" | "view.previous_tab" => {
+                    let from_assistant = self.agent_chat.following_document || agent_chat::dispatching_turn(self).is_some();
+                    if from_assistant && !self.preferences.agent_follow_opened_tabs {
+                        documents::cycle_background(self, id == "view.next_tab");
+                    } else {
+                        documents::cycle(self, id == "view.next_tab");
+                    }
+                }
                 "view.toolbar_reset_all" => toolbar_custom::reset_all(self),
                 "view.ribbon_tabs_only" => {
                     let on = v.get("on").and_then(Value::as_bool).unwrap_or(!self.preferences.ribbon_tabs_only);
@@ -2858,7 +2944,7 @@ impl SolveApp {
     }
 
     fn finish_command_inner(&mut self, id: &str, r: &Result<Value, String>, notify_live_save: bool) {
-        let id = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
+        let id = solidcraft_engine_app::find_command(id).map_or(id, |spec| spec.id);
         issue_report::ticket::record_step(self, id, r);
         match r {
             Ok(v) => {
@@ -2997,8 +3083,31 @@ impl SolveApp {
             self.set_status(tr!(self, "ui.repeat_nothing").to_string(), false);
             return false;
         };
+        // A sketch tool once the sketch is gone (Undo took it back) has nothing to draw in: say
+        // so as guidance, not as a failure of the tool (#28162).
+        if let Some(why) = self.repeat_refusal() {
+            self.set_status(why, false);
+            return false;
+        }
         self.start(&id);
         true
+    }
+
+    /// Why Repeat can't start the last command here: it is refused because no sketch is being
+    /// edited, and starting it would not open one first.
+    pub(crate) fn repeat_refusal(&self) -> Option<String> {
+        let (id, label) = self.last_command.as_ref()?;
+        let spec = solidcraft_engine_app::find_command(id)?;
+        // On the ANNOTATE tab, Dimension dimensions the model: it needs no sketch.
+        if workspace::starts_a_sketch(self, id) || (id == "sketch.dimension" && model_gdt::dimensions_on_a_plane(self)) {
+            return None;
+        }
+        // The refusal is compared, not the predicate: the 3D sketch tools give the same one.
+        let why = (spec.enabled)(&self.session).err()?;
+        if solidcraft_engine::cmd::in_sketch(&self.session).err().as_ref() != Some(&why) {
+            return None;
+        }
+        Some(format!("{}: {}", self.tr_command(id, label), self.tr_label(&why)))
     }
 
     /// Start a command the way a toolbar click does: interactive tools, menus and dialogs for commands
@@ -3044,6 +3153,8 @@ impl SolveApp {
         let mut request = file_load::Request::new(path, file_load::Kind::InsertDesign);
         request.allow_hosts = solidcraft_engine::io::vfs::network_host(path).into_iter().collect();
         request.note = note;
+        request.choose_configuration = true;
+        request.tab = Some(self.docs.active_tab());
         for (key, on) in options {
             request.options.insert((*key).into(), json!(on));
         }
@@ -3218,7 +3329,7 @@ impl SolveApp {
         // A tool or dialog started, for usage statistics (`usage_stats`), even if it is cancelled.
         #[cfg(feature = "usage-stats")]
         if self.session.count_usage
-            && let Some(spec) = solidcraft_engine::find_command(id)
+            && let Some(spec) = solidcraft_engine_app::find_command(id)
         {
             solidcraft_engine::usage::note(solidcraft_engine::usage::Bucket::Tools, spec.id);
             // Timed from here until it is applied or cancelled (`usage_stats::tick`).
@@ -3438,7 +3549,7 @@ impl SolveApp {
         // Sketch, on the selected plane or planar face or else on the plane picked next, and then
         // the tool, as the tool's shortcut does outside a sketch (`keymap::press`).
         if workspace::starts_a_sketch(self, id)
-            && let Some(then) = solidcraft_engine::find_command(id).map(|c| c.id)
+            && let Some(then) = solidcraft_engine_app::find_command(id).map(|c| c.id)
         {
             self.start("sketch.create");
             if let Some(d) = self.dialog.as_mut().filter(|d| matches!(d.kind, dialogs::Kind::Sketch)) {
@@ -3455,7 +3566,7 @@ impl SolveApp {
         // A disabled command starts nothing, however it was reached. The toolbar greys its
         // button, but a shortcut, the command palette and the control channel all land here.
         // Its reason goes to the status line, so the refusal is never silent.
-        if let Some(info) = solidcraft_engine::find_command(id).map(|c| c.info(&self.session))
+        if let Some(info) = solidcraft_engine_app::find_command(id).map(|c| c.info(&self.session))
             && let Some(why) = info.disabled_reason
         {
             let label = self.tr_command(id, info.label).to_string();
@@ -3510,6 +3621,7 @@ impl SolveApp {
                 | "view.browser"
                 | "view.timeline"
                 | "view.parts_library"
+                | "view.review"
                 | "view.next_tab"
                 | "view.previous_tab"
                 | "tab.view.open"
@@ -3525,6 +3637,7 @@ impl SolveApp {
         // place, so the ribbon keeps its tab however the menu was opened (#10540).
         let choice = match id {
             "view.visual_style" => Some(context_menu::Target::VisualStyle),
+            "view.apply" => Some(context_menu::Target::RestoreView),
             "view.tool" => Some(context_menu::Target::ViewTool),
             "select.filter" => Some(context_menu::Target::SelectionFilter),
             "select.mode" => Some(context_menu::Target::SelectionMode),
@@ -3649,7 +3762,11 @@ impl SolveApp {
             self.file_load.home_at_start = self.home.open;
         }
         dim_view::cancel();
-        self.tool = None;
+        // Finish Sketch adds the spline still being placed, so it has to reach `finish_sketch`
+        // with its drawing tool (#7958). Every other command ends the tool it replaces.
+        if id != "sketch.finish" {
+            self.tool = None;
+        }
         self.home.open = false;
         if dialogs_sheet::start_export(self, id) || toolbar::start_export(self, id) {
             return;
@@ -3775,7 +3892,7 @@ impl SolveApp {
         if !section_edit && !sketch_tools::start_hook(self, id) {
             return;
         }
-        if remember_variant && solidcraft_engine::find_command(id).is_some_and(|c| c.info(&self.session).enabled) {
+        if remember_variant && solidcraft_engine_app::find_command(id).is_some_and(|c| c.info(&self.session).enabled) {
             self.preferences.sketch_variants.remember(id);
         }
         if id == "document.units" {
@@ -3875,7 +3992,7 @@ impl SolveApp {
             }
             // The panel is the Extrude one, but Press Pull is the command that runs: the ribbon
             // shows Press Pull as the running command, and Repeat repeats it (#14359).
-            if press_pull_panel && let Some(spec) = solidcraft_engine::find_command("solid.press_pull") {
+            if press_pull_panel && let Some(spec) = solidcraft_engine_app::find_command("solid.press_pull") {
                 self.last_command = Some((spec.id.to_string(), spec.label.to_string()));
             }
             return;
@@ -3892,13 +4009,22 @@ impl SolveApp {
         // The Annotate tab's tools enter Annotate mode first, as a sketch tool opens its sketch;
         // after an open editor is cancelled, so it puts its timeline back first.
         model_gdt::enter_mode_for(self, id);
-        let starts_edit = solidcraft_engine::find_command(id).is_some_and(|spec| self.session.command_starts_edit(spec, &Value::Null));
+        let starts_edit = solidcraft_engine_app::find_command(id).is_some_and(|spec| self.session.command_starts_edit(spec, &Value::Null));
         let previous_sketch = self.session.active_sketch.filter(|_| starts_edit);
         self.pre_command_cam = previous_sketch.is_some().then(|| self.settled_cam());
         if let (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus") = (previous_sketch, id) {
             for sel in &mut self.session.selection {
                 if let solidcraft_engine::Sel::SketchPoint { id } = sel {
                     *sel = solidcraft_engine::Sel::ExternalSketchPoint { sketch, id: id.clone() };
+                }
+            }
+        }
+        // A curve selected in the open sketch names no sketch. Once the sketch is finished, another
+        // sketch's curve can have the same id, so a construction command gets it with its sketch.
+        if let Some(sketch) = previous_sketch.filter(|_| id.starts_with("construct.")) {
+            for sel in &mut self.session.selection {
+                if let solidcraft_engine::Sel::SketchCurve { sketch: owner @ None, .. } = sel {
+                    *owner = Some(sketch);
                 }
             }
         }
@@ -3947,7 +4073,7 @@ impl SolveApp {
 
     /// The rest of [`SolveApp::start`], once any sketch `id` ends is finished.
     pub(crate) fn start_interactive(&mut self, id: &str, finished_sketch: Option<u64>) {
-        if let Some(spec) = solidcraft_engine::find_command(id)
+        if let Some(spec) = solidcraft_engine_app::find_command(id)
             && self.interactive(id)
             && id != "sketch.create"
         {
@@ -4018,7 +4144,7 @@ impl SolveApp {
                 t.line_type = 3;
             }
             // A selection the constraint takes whole runs it at once (`CommandSpec::for_selection`).
-            if let Some(params) = solidcraft_engine::find_command(id).and_then(|c| c.for_selection(&self.session)) {
+            if let Some(params) = solidcraft_engine_app::find_command(id).and_then(|c| c.for_selection(&self.session)) {
                 if self.run(id, params).is_ok() {
                     let _ = self.session.execute("select.clear", &json!({}));
                     self.set_status("Constraint applied", false);
@@ -4041,8 +4167,10 @@ impl SolveApp {
             if tools::takes_axis_curve(id)
                 && let [first, second] = self.session.selection.as_slice()
                 && let Some((curve, s, axis, curve_first)) = match (first, second) {
-                    (solidcraft_engine::Sel::SketchCurve { id: c, sketch: s }, solidcraft_engine::Sel::Axis { name }) => Some((c, s, name, true)),
-                    (solidcraft_engine::Sel::Axis { name }, solidcraft_engine::Sel::SketchCurve { id: c, sketch: s }) => Some((c, s, name, false)),
+                    (solidcraft_engine::Sel::SketchCurve { id: c, sketch: s }, solidcraft_engine::Sel::Axis { name, .. }) => Some((c, s, name, true)),
+                    (solidcraft_engine::Sel::Axis { name, .. }, solidcraft_engine::Sel::SketchCurve { id: c, sketch: s }) => {
+                        Some((c, s, name, false))
+                    }
                     _ => None,
                 }
                 && s.is_none_or(|sid| Some(sid) == active)
@@ -4513,6 +4641,12 @@ impl SolveApp {
     }
 
     fn leave_sketch(&mut self, command: &str) {
+        // Finish Sketch adds a spline that is still being placed, as a right-click does (#7958);
+        // a spline the command refuses keeps the sketch open with its points. Cancel Sketch
+        // leaves without what was not finished.
+        if command == "sketch.finish" && !sketch_tools::commit_pending_spline(self) {
+            return;
+        }
         self.prepare_sketch_exit();
         if self.session.sketch_restore_marker().is_some() {
             // Finishing now restores the marker in the engine: evaluate the complete
@@ -4642,6 +4776,10 @@ impl SolveApp {
         v.extend(agent_chat::model_changes_targets(self));
         v.extend(sketch_text::highlighted(self));
         v.extend(sketch_text_move::highlighted(self));
+        // A picked joint lights the faces, edges and planes it uses (#27919).
+        if !self.tree.picked_joints.is_empty() {
+            v.extend(joint_references::references_of(self, self.tree.picked_joints.iter().copied()));
+        }
         v
     }
 
@@ -4727,6 +4865,12 @@ impl SolveApp {
             return self.cam.aligned_standard_view(ORTHO_FACE_TOLERANCE).is_none();
         }
         self.ui.perspective
+    }
+
+    /// Whether the grid is shown in the painted or active view: the open sketch's Sketch Grid
+    /// option while editing a sketch in that view, or the viewport's Grid switch otherwise (#28838).
+    pub fn grid_shown(&self) -> bool {
+        if crate::sketch_view::active_sketch(self).is_some() { !viewport::active_view(self).hide_grid } else { self.ui.show_grid }
     }
 
     /// Now on the clock the status message ages on: the wall clock ([`now_ms`]), or the frame
@@ -5555,6 +5699,7 @@ impl SolveApp {
         verify_job::tick(self);
         thickness_job::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
+        timeline::tick_open_rebuild(self, ctx);
         timeline::tick_feature_checks(self, ctx);
         edit_in_place::tick(self);
         browser_links::refresh(self, ctx, fresh_input);
@@ -5600,8 +5745,12 @@ impl SolveApp {
             self.follow_view_frame();
         }
         self.step_view_animation(ctx);
+        // An agent's requests: a step of their own, which a frame stuck in them names (#29140).
+        frame_watch::step(self, "background ticks");
+        frame_watch::enters(self, "control jobs");
         self.poll_control_jobs(ctx);
         self.drain_control(ctx);
+        frame_watch::step(self, "control jobs");
         self.follow_view_request(true);
         self.return_from_extrude_view();
         self.return_from_feature_edit();
@@ -5665,6 +5814,9 @@ impl SolveApp {
         }
         let watch = self.design_watch;
         control::publish_design(self, watch);
+        if !fresh_input {
+            frame_watch::logic_only_ends(self);
+        }
     }
 
     /// Input for another viewport of the same app. Shared jobs are serviced by the root window.
@@ -5720,7 +5872,11 @@ impl SolveApp {
                 tool.brush.cancel();
             }
         }
-        select_other::area_chip_input(self, raw);
+        if input.lost {
+            select_other::cancel_area_chip_touch(self, raw);
+        } else {
+            select_other::area_chip_input(self, raw);
+        }
         pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         pencil::handle_interactions(self, ctx, &input);
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
@@ -5763,28 +5919,79 @@ impl SolveApp {
     /// Take in the platform's raw pointer events without Pencil mode's filtering, which is for the
     /// web app only; then the usual hook. The desktop app calls this before each frame.
     pub fn raw_input_hook_with_pointers(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
-        select_other::area_chip_input(self, raw);
+        if input.lost {
+            select_other::cancel_area_chip_touch(self, raw);
+        } else {
+            select_other::area_chip_input(self, raw);
+        }
         pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
         self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
-        let _ = self.pointers.begin_frame(input, &raw.events);
+        let taps = self.pointers.begin_frame(input, &raw.events);
         pencil::pen_hold_menu(self, ctx, raw);
-        self.raw_input_hook(raw);
+        self.raw_input_hook_with_pen_press(raw, taps.pen_release, taps.pen_press.filter(|_| !taps.lost), taps.lost);
+        self.pen_line_input(&taps);
     }
 
     /// Process a frame with what the platform says about its taps (a pen tip lifted, a finger
     /// down): Pencil mode first keeps a finger in the view from clicking there.
     pub fn raw_input_hook_with_taps(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, taps: pencil::PlatformTaps) {
-        select_other::area_chip_input(self, raw);
+        if taps.lost {
+            select_other::cancel_area_chip_touch(self, raw);
+        } else {
+            select_other::area_chip_input(self, raw);
+        }
         pencil::filter(self, ctx, raw, &taps);
         pencil::pen_hold_menu(self, ctx, raw);
-        self.raw_input_hook_with_pen(raw, taps.pen_release);
+        self.raw_input_hook_with_pen_press(raw, taps.pen_release, taps.pen_press.filter(|_| !taps.lost), taps.lost);
+        self.pen_line_input(&taps);
+    }
+
+    /// A lost stroke is discarded before painting: its owning tile may be hidden. It cancels
+    /// whichever path owns it, the one-segment line or the draw-on-a-face stroke.
+    fn pen_line_input(&mut self, taps: &pencil::PlatformTaps) {
+        if taps.lost {
+            pencil::cancel_sketch_stroke(self);
+            self.viewport.pen_line_press = None;
+            self.held_pen_line_press = None;
+        }
+        self.viewport.pen_line_lost = taps.lost && self.viewport.pen_line_stroke.is_some();
+        if self.viewport.pen_line_lost {
+            self.pen_release = None;
+            if let Some((_, _, previous)) = self.viewport.pen_line_stroke.take()
+                && self.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line" && t.pts.len() == 1)
+            {
+                self.tool = Some(previous);
+            }
+        }
     }
 
     /// Process a frame with a platform-identified pen-tip release in egui coordinates.
     pub fn raw_input_hook_with_pen(&mut self, raw: &mut egui::RawInput, pen_release: Option<egui::Pos2>) {
+        self.raw_input_hook_with_pen_press(raw, pen_release, None, false);
+    }
+
+    fn raw_input_hook_with_pen_press(
+        &mut self,
+        raw: &mut egui::RawInput,
+        pen_release: Option<egui::Pos2>,
+        pen_press: Option<egui::Pos2>,
+        lost: bool,
+    ) {
+        if lost && self.held_pen_line_press.take().is_some() {
+            // The held frame may also carry keys or text; only its pointer contact is invalid.
+            self.held_click.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::PointerButton { .. } | egui::Event::PointerMoved(_) | egui::Event::PointerGone | egui::Event::Touch { .. }
+                )
+            });
+            self.held_pen_release = None;
+        }
         select_other::area_chip_input(self, raw);
         self.pen_release = pen_release;
+        self.viewport.pen_line_press = pen_press;
+        self.viewport.pen_line_lost = false;
         let later = self.control_click.remap(&mut raw.events);
         self.synthetic_input(raw);
         finite_input(raw);
@@ -5808,6 +6015,7 @@ impl SolveApp {
             events.append(&mut raw.events);
             raw.events = events;
             self.pen_release = self.pen_release.or(self.held_pen_release.take());
+            self.viewport.pen_line_press = self.viewport.pen_line_press.or(self.held_pen_line_press.take());
         }
         let button = raw.events.iter().position(|e| matches!(e, egui::Event::PointerButton { .. }));
         if let Some(i) = button {
@@ -5822,6 +6030,7 @@ impl SolveApp {
                     self.held_click = clicks;
                 }
                 self.held_pen_release = self.pen_release.take();
+                self.held_pen_line_press = self.viewport.pen_line_press.take();
             }
         }
     }
@@ -5944,6 +6153,7 @@ impl SolveApp {
 
     /// Lay out the whole window.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        frame_watch::ui_begins(self);
         let _touch_components = ui_kit::touch::host_style(ui.ctx(), tablet::chrome(self));
         let host = self.view_windows.current_window();
         let opening_host = self.view_windows.opening_host(Some(host));
@@ -6037,6 +6247,10 @@ impl SolveApp {
         timeline::tick_playback(self, ui.ctx());
         if !self.home.open && view_windows::is_clean(self) {
             view_windows::show_clean(self, ui);
+            if matches!(self.dialog.as_ref().map(|dialog| &dialog.kind), Some(dialogs::Kind::InsertDesign(_))) {
+                dialogs::show(self, ui.ctx());
+            }
+            insert_design_options::show(self, ui.ctx());
             return;
         }
         if !self.embedded && !self.embed_editor {
@@ -6050,6 +6264,7 @@ impl SolveApp {
         file_load::show(self, ui.ctx());
         // A file's import options are asked on Home too, where Open and Import start.
         import_options::show(self, ui.ctx());
+        insert_design_options::show(self, ui.ctx());
         open_meshing::show(self, ui.ctx());
         documents::prompt(self, ui.ctx());
         open_elsewhere::show(self, ui.ctx());
@@ -6121,6 +6336,8 @@ impl SolveApp {
         if render_workspace::active(self) {
             render_workspace::inspector_panel::owner_overlays(self, ui.ctx());
             render_ui::overlays(self, ui);
+        } else {
+            creative_mode::overlays(self, ui);
         }
         // Refresh persistent chrome before the host's early confirmation pair.
         self.viewport.host_windows = ui_kit::Container::host_window_regions(ui.ctx());
@@ -6226,10 +6443,45 @@ impl SolveApp {
         // guard, so without the save here it changed the design the save was taken up for (#6003).
         self.file_load.holds_tab(self.docs.current_tab(), self.session.path.as_deref())
             || self.file_picker.is_some()
+            || self.insert_design_options.is_some()
             || self.saving.is_some()
             || self.control_job.is_some()
             || self.chat_jobs.job.is_some()
             || self.agent.busy()
+    }
+
+    /// A request on the active design would wait for the SMLib checks the window's last refresh
+    /// left running, on the window thread (`control::handle` reads and answers with every
+    /// feature checked): in the desktop app (which works off the window thread,
+    /// [`SolveApp::apply_off_thread`]), unless agents leave the checks running
+    /// (`SOLIDCRAFT_AGENT_BACKGROUND_CHECKS=1`), it waits held instead (`control_held`), and runs
+    /// on the frame that settles them (`timeline::tick_feature_checks`), with the same answer
+    /// (#29136). Headless use and tests wait in `control::handle`, as before.
+    fn control_checks_wait(&self) -> bool {
+        self.apply_off_thread.is_some() && !control::agent_background_checks() && self.session.model.checking_features()
+    }
+
+    /// Whether a request on the active design that would run now waits held for the checks
+    /// ([`SolveApp::control_checks_wait`]). Checks that end within [`dialogs::APPLY_AT_ONCE`] (the
+    /// time OK gives a feature before computing it off the window thread) are waited for here and
+    /// settled as a frame settles them, so the request runs in the frame it came, as before; the
+    /// window waits for them once, not again while requests are held for them.
+    fn control_checks_hold(&mut self) -> bool {
+        if !self.control_checks_wait() {
+            return false;
+        }
+        if self.control_checks_waiting || cfg!(target_arch = "wasm32") {
+            return true;
+        }
+        let deadline = std::time::Instant::now() + dialogs::APPLY_AT_ONCE;
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            self.session.settle_feature_checks(false);
+            if !self.control_checks_wait() {
+                return false;
+            }
+        }
+        true
     }
 
     fn control_shot_waits(&self) -> bool {
@@ -6239,6 +6491,10 @@ impl SolveApp {
     }
 
     fn request_must_hold(&self, req: &ControlRequest, waits: bool, shot_waits: bool) -> bool {
+        self.request_must_hold_for(req, control_job::JobTarget::App, waits, shot_waits)
+    }
+
+    fn request_must_hold_for(&self, req: &ControlRequest, target: control_job::JobTarget, waits: bool, shot_waits: bool) -> bool {
         shot_waits
             || (!control_job::is_read_only_request(req) && waits && control_job::changes_the_design(&req.method))
             // An in-place link or point-cloud reload updates the shown design asynchronously (e.g.
@@ -6246,6 +6502,7 @@ impl SolveApp {
             // rather than reading stale geometry.
             || (control_job::reads_design_contents(req)
                 && self.file_load.updating_tab(self.docs.current_tab(), self.session.path.as_deref()))
+            || self.copy_read_answering_full(req, target)
             || (req.chat_turn.is_some() && agent_chat::is_busy_in_background(self))
             || (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
             // A screenshot shows the whole design: it waits until an opened one is meshed.
@@ -6258,7 +6515,7 @@ impl SolveApp {
         }
         if matches!(req.method.as_str(), "engine.execute" | "command")
             && let Some(cmd) = req.params.get("command").or_else(|| req.params.get("id")).and_then(Value::as_str)
-            && let Some(id) = solidcraft_engine::find_command(cmd).map(|s| s.id)
+            && let Some(id) = solidcraft_engine_app::find_command(cmd).map(|s| s.id)
             && matches!(id, "document.list" | "document.activate" | "doc.open" | "file.new" | "view.next_tab" | "view.previous_tab")
         {
             return false;
@@ -6266,7 +6523,13 @@ impl SolveApp {
         true
     }
 
-    fn dispatch_control_request(&mut self, ctx: &egui::Context, mut req: ControlRequest, target: control_job::JobTarget) {
+    fn dispatch_control_request(&mut self, ctx: &egui::Context, req: ControlRequest, target: control_job::JobTarget) {
+        let was = frame_watch::request_begins(self, &req);
+        self.dispatch_control_request_now(ctx, req, target);
+        frame_watch::request_ends(self, was);
+    }
+
+    fn dispatch_control_request_now(&mut self, ctx: &egui::Context, mut req: ControlRequest, target: control_job::JobTarget) {
         if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
             return;
         }
@@ -6311,6 +6574,82 @@ impl SolveApp {
         control::post_request_open_close(self);
     }
 
+    fn route_background_tab_request(&mut self, ctx: &egui::Context, tab_id: u64, mut req: ControlRequest, max_held: usize) {
+        documents::strip_document_param(&req.method, &mut req.params);
+        if Self::is_mutating_existing_tab(&req)
+            && let Some(reason) = documents::linked_hierarchy_reserved(self, tab_id, req.chat_turn.as_ref())
+        {
+            let _ = req.reply.send(json!({"ok": false, "error": reason}));
+            return;
+        }
+        let is_doc_close = req.method == "document.close"
+            || (matches!(req.method.as_str(), "engine.execute" | "command")
+                && req
+                    .params
+                    .get("command")
+                    .or_else(|| req.params.get("id"))
+                    .and_then(Value::as_str)
+                    .and_then(solidcraft_engine::find_command)
+                    .is_some_and(|spec| spec.id == "document.close"));
+        if is_doc_close {
+            let reply = match control::request_scope(self, &req.params) {
+                Ok(scope) => {
+                    let mut params =
+                        if req.method == "document.close" { req.params.clone() } else { req.params.get("params").cloned().unwrap_or(Value::Null) };
+                    if let Some(o) = params.as_object_mut() {
+                        o.remove("allow_paths");
+                        o.remove("design_folders");
+                        o.remove("allow_open_design");
+                        o.remove("param_check");
+                    }
+                    solidcraft_engine::io::vfs::scoped(scope, || match documents::close_clean_tab(self, tab_id, &params) {
+                        Ok(result) => json!({"ok": true, "result": result}),
+                        Err(error) => json!({"ok": false, "error": error}),
+                    })
+                }
+                Err(error) => json!({"ok": false, "error": error}),
+            };
+            let _ = req.reply.send(reply);
+            return;
+        }
+        if control_job::is_read_only_request(&req)
+            && !(control_job::reads_design_contents(&req)
+                && self.docs.slot_for_tab(tab_id).is_some_and(|s| self.file_load.holds_tab(tab_id, s.session.path.as_deref())))
+            && !(self.apply_off_thread.is_some()
+                && self.docs.slot_for_tab(tab_id).is_some_and(|s| {
+                    s.jobs.chat_jobs.answering.len() >= control_job::MAX_ANSWERING && control_job::copy_read_for(&s.session, &req).is_some()
+                }))
+        {
+            self.run_background_control_request(ctx, tab_id, req);
+            return;
+        }
+        if let Some(slot) = self.docs.slot_for_tab_mut(tab_id) {
+            if slot.jobs.chat_jobs.held.len() < max_held {
+                slot.jobs.chat_jobs.held.push_back(req);
+                ctx.request_repaint();
+            } else {
+                let _ = req.reply.send(json!({"ok": false, "error": "too many requests queued for background design"}));
+            }
+        } else {
+            let _ = req.reply.send(json!({"ok": false, "error": "no open design matches `document` (document.list names the open designs)"}));
+        }
+    }
+
+    fn dispatch_held_request(&mut self, ctx: &egui::Context, mut req: ControlRequest, target: control_job::JobTarget, max_held: usize) {
+        match documents::resolve_request_tab(self, &req) {
+            Ok(documents::RequestTab::Active) => {
+                documents::strip_document_param(&req.method, &mut req.params);
+                self.dispatch_control_request(ctx, req, target);
+            }
+            Ok(documents::RequestTab::Background(tab_id)) => {
+                self.route_background_tab_request(ctx, tab_id, req, max_held);
+            }
+            Err(error) => {
+                let _ = req.reply.send(json!({"ok": false, "error": error}));
+            }
+        }
+    }
+
     fn drain_control(&mut self, ctx: &egui::Context) {
         /// Requests run on this thread, so a flood would starve rendering. The rest stay
         /// queued for the next frame.
@@ -6322,6 +6661,9 @@ impl SolveApp {
         control_joint_drive::poll(self, ctx);
         agent_chat::bridge::poll_waits(self, ctx);
         let has_background_chat = self.docs.background_mut().any(|slot| !slot.jobs.chat_jobs.held.is_empty());
+        if self.control_held.is_empty() && self.chat_jobs.held.is_empty() {
+            self.control_checks_waiting = false;
+        }
         // Held requests (and the agent chat's, which it hands over here) run even when the app
         // has no control channel of its own.
         if self.control_rx.is_none() && self.control_held.is_empty() && self.chat_jobs.held.is_empty() && !has_background_chat {
@@ -6329,6 +6671,11 @@ impl SolveApp {
         }
         let rx = self.control_rx.take();
         for _ in 0..PER_FRAME {
+            // Requests held for the checks run first, in the order they came: until then, newer
+            // ones stay on the channel, as they did while the window waited for the checks.
+            if self.control_checks_waiting {
+                break;
+            }
             let Some(mut req) = rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { break };
             if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
                 continue;
@@ -6340,68 +6687,14 @@ impl SolveApp {
                     continue;
                 }
             };
-            documents::strip_document_param(&req.method, &mut req.params);
-            let check_tab = match target_tab {
-                documents::RequestTab::Active => self.docs.current_tab(),
-                documents::RequestTab::Background(tab_id) => tab_id,
-            };
-            if Self::is_mutating_existing_tab(&req)
-                && let Some(reason) = documents::linked_hierarchy_reserved(self, check_tab, req.chat_turn.as_ref())
-            {
-                let _ = req.reply.send(json!({"ok": false, "error": reason}));
+            if let documents::RequestTab::Background(tab_id) = target_tab {
+                self.route_background_tab_request(ctx, tab_id, req, MAX_HELD);
                 continue;
             }
-            if let documents::RequestTab::Background(tab_id) = target_tab {
-                let is_doc_close = req.method == "document.close"
-                    || (matches!(req.method.as_str(), "engine.execute" | "command")
-                        && req
-                            .params
-                            .get("command")
-                            .or_else(|| req.params.get("id"))
-                            .and_then(Value::as_str)
-                            .and_then(solidcraft_engine::find_command)
-                            .is_some_and(|spec| spec.id == "document.close"));
-                if is_doc_close {
-                    let reply = match control::request_scope(self, &req.params) {
-                        Ok(scope) => {
-                            let mut params = if req.method == "document.close" {
-                                req.params.clone()
-                            } else {
-                                req.params.get("params").cloned().unwrap_or(Value::Null)
-                            };
-                            if let Some(o) = params.as_object_mut() {
-                                o.remove("allow_paths");
-                                o.remove("design_folders");
-                                o.remove("allow_open_design");
-                                o.remove("param_check");
-                            }
-                            solidcraft_engine::io::vfs::scoped(scope, || match documents::close_clean_tab(self, tab_id, &params) {
-                                Ok(result) => json!({"ok": true, "result": result}),
-                                Err(error) => json!({"ok": false, "error": error}),
-                            })
-                        }
-                        Err(error) => json!({"ok": false, "error": error}),
-                    };
-                    let _ = req.reply.send(reply);
-                    continue;
-                }
-                if control_job::is_read_only_request(&req)
-                    && !(control_job::reads_design_contents(&req)
-                        && self.docs.slot_for_tab(tab_id).is_some_and(|s| self.file_load.holds_tab(tab_id, s.session.path.as_deref())))
-                {
-                    self.run_background_control_request(ctx, tab_id, req);
-                    continue;
-                }
-                if let Some(slot) = self.docs.slot_for_tab_mut(tab_id) {
-                    if slot.jobs.chat_jobs.held.len() < MAX_HELD {
-                        slot.jobs.chat_jobs.held.push_back(req);
-                        ctx.request_repaint();
-                    } else {
-                        let _ = req.reply.send(json!({"ok": false, "error": "too many requests queued for background design"}));
-                    }
-                } else {
-                    let _ = req.reply.send(json!({"ok": false, "error": "no open design matches `document` (document.list names the open designs)"}));
-                }
+            if Self::is_mutating_existing_tab(&req)
+                && let Some(reason) = documents::linked_hierarchy_reserved(self, self.docs.current_tab(), req.chat_turn.as_ref())
+            {
+                let _ = req.reply.send(json!({"ok": false, "error": reason}));
                 continue;
             }
             let waits = self.control_waits();
@@ -6417,6 +6710,14 @@ impl SolveApp {
                 }
                 continue;
             }
+            // It would wait for the checks on this thread (`control::handle`): unless they end
+            // at once, it waits held, first in line, and runs on the frame that settles them (#29136).
+            if self.control_held.len() < MAX_HELD && self.control_checks_hold() {
+                self.control_held.push_front(req);
+                self.control_checks_waiting = true;
+                break;
+            }
+            documents::strip_document_param(&req.method, &mut req.params);
             self.dispatch_control_request(ctx, req, control_job::JobTarget::App);
         }
         self.control_rx = rx;
@@ -6435,33 +6736,67 @@ impl SolveApp {
             }
             let waits = self.control_waits();
             let shot_waits = self.control_shot_waits();
-            let control_ready = self.control_held.front().filter(|req| !self.request_must_hold(req, waits, shot_waits)).map(|r| r.serial);
-            let chat_ready = self.chat_jobs.held.front().filter(|req| !self.request_must_hold(req, waits, shot_waits)).map(|r| r.serial);
+            let control_ready = self
+                .control_held
+                .front()
+                .filter(|req| !self.request_must_hold_for(req, control_job::JobTarget::App, waits, shot_waits))
+                .map(|r| r.serial);
+            let chat_ready = self
+                .chat_jobs
+                .held
+                .front()
+                .filter(|req| {
+                    !matches!(documents::resolve_request_tab(self, req), Ok(documents::RequestTab::Active))
+                        || !self.request_must_hold_for(req, control_job::JobTarget::Chat, waits, shot_waits)
+                })
+                .map(|r| r.serial);
             let next = match (control_ready, chat_ready) {
                 (Some(a), Some(b)) => Some(if a <= b { control_job::JobTarget::App } else { control_job::JobTarget::Chat }),
                 (Some(_), None) => Some(control_job::JobTarget::App),
                 (None, Some(_)) => Some(control_job::JobTarget::Chat),
                 (None, None) => None,
             };
+            // The next in line would wait for the checks on this thread: it and the rest wait,
+            // held, for the frame that settles them (#29136).
+            let next_on_the_active_design = match next {
+                Some(control_job::JobTarget::App) => self.control_held.front(),
+                Some(control_job::JobTarget::Chat) => self.chat_jobs.held.front(),
+                None => None,
+            }
+            .is_some_and(|req| matches!(documents::resolve_request_tab(self, req), Ok(documents::RequestTab::Active)));
+            if next_on_the_active_design && self.control_checks_hold() {
+                self.control_checks_waiting = true;
+                break;
+            }
             match next {
                 Some(control_job::JobTarget::App) => {
                     if let Some(req) = self.control_held.pop_front() {
-                        self.dispatch_control_request(ctx, req, control_job::JobTarget::App);
+                        self.dispatch_held_request(ctx, req, control_job::JobTarget::App, MAX_HELD);
                     }
                 }
                 Some(control_job::JobTarget::Chat) => {
                     if let Some(req) = self.chat_jobs.held.pop_front() {
-                        self.dispatch_control_request(ctx, req, control_job::JobTarget::Chat);
+                        self.dispatch_held_request(ctx, req, control_job::JobTarget::Chat, MAX_HELD);
                     }
                 }
                 None => break,
             }
+        }
+        // The held requests have had their turn: the channel is read again from the next frame.
+        if !self.control_checks_wait() {
+            self.control_checks_waiting = false;
         }
         self.drain_background_chat_jobs(ctx);
     }
 
     /// Run a control request here, now, and reply (or queue the screenshot it asks for).
     pub(crate) fn run_control(&mut self, ctx: &egui::Context, req: ControlRequest) {
+        let was = frame_watch::request_begins(self, &req);
+        self.run_control_now(ctx, req);
+        frame_watch::request_ends(self, was);
+    }
+
+    fn run_control_now(&mut self, ctx: &egui::Context, req: ControlRequest) {
         if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
             return;
         }
@@ -6478,7 +6813,7 @@ impl SolveApp {
             return;
         }
         let reply = req.reply.clone();
-        match control::handle(self, ctx, &req) {
+        match control::handle_saving_off_thread(self, ctx, &req) {
             control::Outcome::Done(v) => {
                 if self.preferences.plugin_grants != self.session.plugin_state.grants {
                     if let Err(e) = plugins::persist_grants(self) {
@@ -6535,9 +6870,10 @@ impl SolveApp {
 
     fn collect_screenshots(&mut self, ctx: &egui::Context) {
         self.refuse_out_of_scope_shots();
-        let report = issue_report::pending(self);
+        let report = issue_report::pending(self) || review_pins::pending(self);
         let shots = self.shots.collect(ctx, now_ms(), report, control::save_screenshot);
         for (token, image) in shots {
+            review_pins::receive(self, token, image.clone());
             issue_report::receive(self, token, image);
         }
     }
@@ -6648,7 +6984,7 @@ fn with_queued(mut result: Value, queued: bool) -> Value {
 
 /// A command's name as people see it (its label), for the status bar.
 pub fn command_label(id: &str) -> &str {
-    solidcraft_engine::find_command(id).map_or(id, |c| c.label)
+    solidcraft_engine_app::find_command(id).map_or(id, |c| c.label)
 }
 
 /// Format a file path for user-facing notices and labels.

@@ -26,9 +26,9 @@ use crate::wire::{Wire, arc_from_3_points, arc_polyline};
 
 #[path = "wire_dual.rs"]
 mod dual;
+use cad_geom::constraint::values::{arc_circle_points, circle_points, plane_normal, plane_point};
+use cad_geom::constraint::{self, circumcenter, circumradius, size, unit, weight};
 use dual::{Dual, Num, V};
-use solidcraft_kernel::planar::{arc_circle_points, circle_points, plane_normal, plane_point};
-use solidcraft_kernel::services::constraint::{self, circumcenter, circumradius, size, unit, weight};
 
 /// Every residual below this (mm) ends the solve.
 const TOL: f64 = 1e-10;
@@ -523,7 +523,7 @@ impl WireConstraintKind {
         match self {
             WireConstraintKind::Coincident { .. } => out.extend((p(0) - p(1)).xyz()),
             WireConstraintKind::PointOnLine { .. } => {
-                out.extend(constraint::point_on_curve(p(0), at.get(1..).unwrap_or(&[])));
+                out.extend(constraint::values::point_on_curve(p(0), at.get(1..).unwrap_or(&[])));
             }
             WireConstraintKind::Fix { at, .. } => out.extend((p(0) - dual::of(*at)).xyz()),
             WireConstraintKind::AlongAxis { axis, .. } => {
@@ -609,7 +609,7 @@ impl WireConstraintKind {
                 out.push(if *reversed { -d } else { d } - T::num(*value));
             }
             WireConstraintKind::PointOnCurve { .. } => {
-                out.extend(constraint::point_on_curve(p(0), at.get(1..).unwrap_or(&[])));
+                out.extend(constraint::values::point_on_curve(p(0), at.get(1..).unwrap_or(&[])));
             }
             WireConstraintKind::PlaneAngle { plane, reversed, value, .. } => {
                 out.extend(constraint::plane_angle_residual(p(0), p(1), dual::of(plane_frame(plane).1), *reversed, *value));
@@ -1347,31 +1347,89 @@ impl Sketch {
         before - self.wire_constraints.len()
     }
 
+    /// How many points of a [`Sketch::wire_point_fixed`] walk rescan the constraints each. Most
+    /// walks end there (a fixed point, one joined to nothing or to a few curve ends), with no
+    /// index to build; a longer walk reads the constraints once and goes on from where it is.
+    const WIRE_WALK_DIRECT: usize = 8;
+
     /// Whether a fit point is fixed, itself or through the points joined to it.
     pub fn wire_point_fixed(&self, p: &WirePoint) -> bool {
-        let mut joined = vec![p.clone()];
+        // The points reached, in walk order.
+        let mut joined = vec![p];
+        // The index, built the first time the walk goes past the direct scans, and the points it
+        // has reached (`joined` as a set).
+        let mut index: Option<(_, _, std::collections::HashSet<&WirePoint>)> = None;
         let mut k = 0;
-        while let Some(q) = joined.get(k).cloned() {
+        while let Some(&q) = joined.get(k) {
             k += 1;
             if k > 4096 {
                 break;
             }
-            for c in &self.wire_constraints {
-                match &c.kind {
-                    WireConstraintKind::Fix { p, .. } if *p == q => return true,
-                    // Joined to fixed geometry (an included curve's end, a 2D point).
-                    WireConstraintKind::Coincident { a, b }
-                        if (*a == q && self.drawn_wire(&b.wire).is_none()) || (*b == q && self.drawn_wire(&a.wire).is_none()) =>
-                    {
-                        return true;
+            if k <= Self::WIRE_WALK_DIRECT {
+                for c in &self.wire_constraints {
+                    #[cfg(test)]
+                    point_fixed_tests::SCANS.with(|n| n.set(n.get() + 1));
+                    match &c.kind {
+                        WireConstraintKind::Fix { p, .. } if p == q => return true,
+                        // Joined to fixed geometry (an included curve's end, a 2D point).
+                        WireConstraintKind::Coincident { a, b }
+                            if (a == q && self.drawn_wire(&b.wire).is_none()) || (b == q && self.drawn_wire(&a.wire).is_none()) =>
+                        {
+                            return true;
+                        }
+                        WireConstraintKind::Coincident { a, b } if a == q && !joined.contains(&b) => joined.push(b),
+                        WireConstraintKind::Coincident { a, b } if b == q && !joined.contains(&a) => joined.push(a),
+                        _ => {}
                     }
-                    WireConstraintKind::Coincident { a, b } if *a == q && !joined.contains(b) => joined.push(b.clone()),
-                    WireConstraintKind::Coincident { a, b } if *b == q && !joined.contains(a) => joined.push(a.clone()),
-                    _ => {}
+                }
+                continue;
+            }
+            let (fixed, adj, visited) = index.get_or_insert_with(|| {
+                let (fixed, adj) = self.wire_joins();
+                (fixed, adj, joined.iter().copied().collect())
+            });
+            if fixed.contains(q) {
+                return true;
+            }
+            for &n in adj.get(q).into_iter().flatten() {
+                if visited.insert(n) {
+                    joined.push(n);
                 }
             }
         }
         false
+    }
+
+    /// The 3D constraints read once for a long [`Sketch::wire_point_fixed`] walk: the points
+    /// fixed on their own (a `Fix`, or joined to fixed geometry: an included curve's end, a 2D
+    /// point) and each point's joined points, in constraint order.
+    fn wire_joins(&self) -> (std::collections::HashSet<&WirePoint>, HashMap<&WirePoint, Vec<&WirePoint>>) {
+        #[cfg(test)]
+        point_fixed_tests::INDEXES.with(|n| n.set(n.get() + 1));
+        let drawn: std::collections::HashSet<&str> =
+            self.wires.iter().filter(|w| w.link.is_none() && !w.fit.is_empty()).map(|w| w.id.as_str()).collect();
+        let (mut fixed, mut adj) = (std::collections::HashSet::new(), HashMap::<_, Vec<_>>::new());
+        for c in &self.wire_constraints {
+            #[cfg(test)]
+            point_fixed_tests::SCANS.with(|n| n.set(n.get() + 1));
+            match &c.kind {
+                WireConstraintKind::Fix { p, .. } => {
+                    fixed.insert(p);
+                }
+                WireConstraintKind::Coincident { a, b } => {
+                    if !drawn.contains(b.wire.as_str()) {
+                        fixed.insert(a);
+                    }
+                    if !drawn.contains(a.wire.as_str()) {
+                        fixed.insert(b);
+                    }
+                    adj.entry(a).or_default().push(b);
+                    adj.entry(b).or_default().push(a);
+                }
+                _ => {}
+            }
+        }
+        (fixed, adj)
     }
 
     /// The driving 3D constraints that hold as the curves are now (no solve): what a move or an
@@ -2260,3 +2318,7 @@ fn group_rank(blocks: &[Block], n: usize, rows: usize, x: &[f64], work: &mut f64
 #[cfg(test)]
 #[path = "wire_solve_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "wire_point_fixed_tests.rs"]
+mod point_fixed_tests;

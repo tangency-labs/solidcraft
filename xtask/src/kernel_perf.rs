@@ -3,12 +3,15 @@
 //! slower or worse. Without it, a change that made an operation 10 times slower merged green
 //! whenever its answer stayed right (#25995, one of 15 reported in one month).
 //!
-//! - **Where main's numbers come from.** In CI, from main's own rig run of the same cases (its
-//!   `results.json`, which every run on main keeps): no second build per pull request
-//!   (`--base-results`). A case over the line on its first run here is run [`CONFIRM_RUNS`] more
-//!   times on this build, and fails only when its fastest run is still that much slower than main's
-//!   recorded run. Locally, `cargo xtask perf` builds main and runs both, alternating
-//!   (`--base-cli`).
+//! - **Where it runs.** Nightly and locally, never per pull request: timing a pull request took a
+//!   second build and repeated runs on every kernel change. The nightly run (the Kernel speed
+//!   nightly workflow) runs tonight's main against last night's build of main on one runner and
+//!   opens or updates one issue for what got dramatically slower or worse. Locally, `cargo xtask
+//!   perf` builds main and runs both, alternating (`--base-cli`): run it before you push a kernel
+//!   speed change. Pull requests and merge groups keep only the result-number check
+//!   (`--versions-only`, [`unversioned`]), read from main's recorded run (`--base-results`), which
+//!   needs no build and no repeated run. `--base-results` without it compares the time too, a case
+//!   over the line getting [`CONFIRM_RUNS`] more runs on this build.
 //! - **Time, A/B on one machine (`--base-cli`).** Both builds run each case on the same runner. A case is over
 //!   [`SLOWDOWN_FACTOR`] times and [`SLOWDOWN_MIN_S`] seconds slower on its first run, then gets
 //!   [`CONFIRM_RUNS`] more runs on each build, alternating one at a time. It fails only when the
@@ -35,8 +38,8 @@
 //! The thresholds are wide on purpose. The gate on one build against itself saw the ladder's cases
 //! of 0.25 s or more differ by at most 1.07× on a quiet machine, and 1.45× on a busy one (#26304,
 //! 170 cases). So a failure is a real regression, never noise. The gate does not catch smaller
-//! slowdowns, which add up over many changes. Nothing catches them yet: a nightly comparison with
-//! the best version is a planned follow-up of #26304, not part of this gate.
+//! slowdowns, which add up over many changes: a nightly comparison with the best version is a
+//! planned follow-up of #26304.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -87,6 +90,9 @@ pub(crate) struct Finding {
     pub warns: Vec<String>,
     /// What got better (twice as fast, or fewer triangles), for the summary.
     pub better: Vec<String>,
+    /// A feature whose result changed with the same inputs and the same result numbers
+    /// ([`unversioned`]): fails, and no acceptance covers it.
+    pub unversioned: Option<String>,
     /// How many times as long the case took as on the base (the fastest runs), when both timed it.
     pub ratio: Option<f64>,
 }
@@ -180,8 +186,59 @@ pub(crate) fn needs_confirming(pr: &Value, base: &Value) -> bool {
 
 /// Compare one case's result with its base's. `pr_runs` and `base_runs` are its times, the first
 /// run's and the confirming runs' (only the first when it needed no confirming).
+/// The result-version check: a feature whose result this build makes otherwise than main, with the
+/// same inputs, must carry a raised result number (`RESULT_VERSIONS` in
+/// crates/kernel/src/result_versions.rs, raised by a file in its `result_versions/pending/`). A model saved by one build is taken by another up to the
+/// first feature whose fingerprint differs or whose tag holds a number the other build does not
+/// have; past it everything is evaluated again, so only features before it are checked: the first
+/// whose bodies (`digest`) differ fails, with what to raise. Read from the `features` both runs
+/// recorded (no evaluation of its own); a run without them (a main from before the check) checks
+/// nothing.
+pub(crate) fn unversioned(pr: &Value, base: &Value) -> Option<String> {
+    let (now, then) = (pr["features"].as_array()?, base["features"].as_array()?);
+    let numbers = pr["result_versions"].as_object()?;
+    for (k, (p, b)) in now.iter().zip(then).enumerate() {
+        if p["fingerprint"] != b["fingerprint"] {
+            return None;
+        }
+        // Main's tag, as its saved model would keep it: a feature without one is evaluated again,
+        // and so is one whose number for a family is not this build's.
+        let tag = b["results"].as_object()?;
+        if tag.iter().any(|(family, n)| numbers.get(family) != Some(n)) {
+            return None;
+        }
+        if p["digest"] == b["digest"] {
+            continue;
+        }
+        let name = p["name"].as_str().unwrap_or("?");
+        let families: Vec<String> = tag.iter().map(|(f, n)| format!("{f} {n}")).collect();
+        return Some(if families.is_empty() {
+            format!(
+                "result changed without a new result number: feature {} ({name}) makes other bodies than on main from the same inputs, \
+                 and it calls no numbered kernel family, so a design saved by main would keep main's result for it. Change its \
+                 fingerprint (fingerprint() in crates/doc/src/eval.rs) for the feature kind whose code changed",
+                k + 1
+            )
+        } else {
+            let names: Vec<&str> = tag.keys().map(String::as_str).collect();
+            format!(
+                "result changed without a new result number: feature {} ({name}) makes other bodies than on main from the same inputs, \
+                 and the kernel families it calls keep their numbers ({}), so a design saved by main would keep main's result for it. \
+                 Raise the number of the family whose operations now give another result ({}) in RESULT_VERSIONS by adding one \
+                 file, crates/kernel/src/result_versions/pending/<family>-<what-changed>.txt, holding `<family>: <why>` (never \
+                 edit the table); if the feature's own code changed and not the kernel's, change its fingerprint \
+                 (fingerprint() in crates/doc/src/eval.rs) instead",
+                k + 1,
+                families.join(", "),
+                names.join(" or ")
+            )
+        });
+    }
+    None
+}
+
 pub(crate) fn compare(case: &str, pr: &Value, base: &Value, pr_runs: &[f64], base_runs: &[f64]) -> Finding {
-    let mut out = Finding { case: case.to_string(), ..Finding::default() };
+    let mut out = Finding { case: case.to_string(), unversioned: unversioned(pr, base), ..Finding::default() };
     // A case that does not run to its end on both builds, or whose status changed, has no time or
     // output to compare: its status is the rig's gate's to grade (KNOWN_FAILING, the ladder's
     // golden). One that now passes is worth saying.
@@ -417,11 +474,19 @@ pub(crate) fn verdict_with(what: &str, findings: &[Finding], accepted: &BTreeMap
     let mut md = String::new();
     let mut pass = true;
     let failing: BTreeSet<&str> = findings.iter().filter(|f| !f.fails.is_empty()).map(|f| f.case.as_str()).collect();
-    let rows: Vec<&Finding> = findings.iter().filter(|f| !(f.fails.is_empty() && f.warns.is_empty() && f.better.is_empty())).collect();
+    let rows: Vec<&Finding> =
+        findings.iter().filter(|f| !(f.fails.is_empty() && f.warns.is_empty() && f.better.is_empty() && f.unversioned.is_none())).collect();
     let (mut fails, mut warns, mut better) = (0, 0, 0);
     let mut table = String::from("| Case | Result | Against main |\n|---|---|---|\n");
     for f in &rows {
-        let (result, what) = if !f.fails.is_empty() {
+        let (result, what) = if let Some(m) = &f.unversioned {
+            // No acceptance covers it: the fix is one number. Its other failures count as usual.
+            pass = false;
+            if !f.fails.is_empty() && !covered(f, accepted) {
+                fails += 1;
+            }
+            ("**FAIL**", std::iter::once(m.clone()).chain(f.fails.iter().cloned()).collect::<Vec<_>>().join("; "))
+        } else if !f.fails.is_empty() {
             match accepted.get(&f.case) {
                 Some(why) if covered(f, accepted) => ("accepted", format!("{} (accepted: {why})", f.fails.join("; "))),
                 Some(why) => {
@@ -451,9 +516,11 @@ pub(crate) fn verdict_with(what: &str, findings: &[Finding], accepted: &BTreeMap
         pass = false;
         let _ = writeln!(table, "| {c} | **FAIL** | listed in {ACCEPTED} but not slower or worse: remove its line |");
     }
+    let unversioned = findings.iter().filter(|f| f.unversioned.is_some()).count();
+    let renumber = if unversioned == 0 { String::new() } else { format!(", {unversioned} with another result and no new result number") };
     let _ = writeln!(
         md,
-        "### Speed and quality against main: {what}\n\n{compared} cases compared: {fails} dramatically slower or worse, {} accepted, {warns} warnings, {better} better.\n",
+        "### Speed and quality against main: {what}\n\n{compared} cases compared: {fails} dramatically slower or worse{renumber}, {} accepted, {warns} warnings, {better} better.\n",
         failing.len() - fails
     );
     if !rows.is_empty() || !stale.is_empty() {
@@ -462,6 +529,7 @@ pub(crate) fn verdict_with(what: &str, findings: &[Finding], accepted: &BTreeMap
     if !unaccepted.is_empty() {
         md += &explain(&unaccepted, recorded);
     }
+    md += &renumber_help(unversioned);
     if !stale.is_empty() {
         let _ = write!(
             md,
@@ -470,6 +538,27 @@ pub(crate) fn verdict_with(what: &str, findings: &[Finding], accepted: &BTreeMap
         );
     }
     (md, pass)
+}
+
+/// Why cases fail on their result number and what to do, for `unversioned` of them (nothing for none).
+fn renumber_help(unversioned: usize) -> String {
+    let mut md = String::new();
+    if unversioned > 0 {
+        let _ = write!(
+            md,
+            "\n**Why {} on its result number.** A design keeps each feature's result when it is saved, tagged with the number \
+             of every kernel family (make, boolean, blend, offset, split, exchange) the feature called. Another build opens it at once \
+             with those results, up to the first feature whose inputs or numbers differ, and evaluates the rest. Each case above makes \
+             another result for a feature whose inputs and numbers are the same as on main, so a design saved by main would show \
+             main's result for it, not this build's. **What to do:** raise the number the message names by one in `RESULT_VERSIONS` \
+             by adding one file to this pull request, `crates/kernel/src/result_versions/pending/<family>-<what-changed>.txt`, \
+             holding one line, `<family>: <why>` (its README.md; never edit the table, so two pull requests never conflict). Designs then rebuild that family's features once when they \
+             open. If the change is the feature's own code and not the kernel's, change its fingerprint in fingerprint() \
+             (crates/doc/src/eval.rs) instead, so only that kind of feature is rebuilt.\n",
+            if unversioned == 1 { "this case fails".to_string() } else { format!("these {unversioned} cases fail") }
+        );
+    }
+    md
 }
 
 /// What a failure means, in words for someone who does not know the gate: one line per kind of
@@ -514,8 +603,9 @@ fn explain(failing: &[&Finding], recorded: bool) -> String {
         )
     } else {
         format!(
-            "Each case is a small model that CI builds with your branch and with main, on the same machine, \
-             and a slowdown was measured {CONFIRM_RUNS} more times on each, so it is not a slow or busy runner."
+            "Each case is a small model built with your branch and with main, on the same machine (yours with \
+             `cargo xtask perf`, a CI runner in the nightly run), and a slowdown was measured {CONFIRM_RUNS} more times on \
+             each, so it is not a slow or busy machine."
         )
     };
     let mut md = format!(
@@ -545,14 +635,14 @@ fn explain(failing: &[&Finding], recorded: bool) -> String {
     let _ = write!(
         md,
         "   ```\n\n\
-         2. Look in the functions the message names, fix the cause and push: the check runs again. Re-running CI without a change \
-         gives the same result, as each failure is already confirmed.\n\
+         2. Look in the functions the message names, fix the cause, and run the command above again before you push: it is the \
+         same comparison. Running it again without a change gives the same result, as each failure is already confirmed.\n\
          3. If the slowdown is the point of your change (an exact result where an approximate one was, a model that used to be refused), \
          add `<case> <limit> <why>` to `{ACCEPTED}` (the limit is how many times as slow it may get, like `3x`) and say why in the pull request. That line is a request: a maintainer decides, \
          and adds the `slowdown-accepted` label if they agree. Nothing else is needed from you.\n\n\
-         **When this check stops blocking your pull request.** Nobody has to unblock it by hand. Either you push code that no longer makes \
-         the case dramatically slower or worse, and the check passes on that push (remove any line you added for the case). Or a maintainer \
-         accepts the slowdown: with your line in the list and their `slowdown-accepted` label on the PR, the check passes.\n\n\
+         **When this is settled.** Nobody has to unblock it by hand. Either the code no longer makes \
+         the case dramatically slower or worse, and the comparison passes (remove any line you added for the case). Or a maintainer \
+         accepts the slowdown: with your line in the list and their `slowdown-accepted` label on the PR, it counts as accepted.\n\n\
          More: tests/kernel-cases/README.md, \"The speed and quality gate\".\n"
     );
     md
@@ -591,6 +681,9 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
         }
         (None, None) => return Ok(String::new()),
     };
+    if o.versions_only {
+        return versions_gate(o, list, results, &base_owned, &rel);
+    }
     let recorded = base_one.is_none();
     // One case at a time from here: the confirming runs must not share the machine.
     let pr_one = o.with_cli(o.cli.as_deref().unwrap_or_default(), o.out.join("confirm"));
@@ -610,7 +703,7 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
         let mut finding = if recorded { compare_recorded(&rel(case), pr, b, &pr_runs) } else { compare(&rel(case), pr, b, &pr_runs, &base_runs) };
         finding.case = rel(case);
         runs.push(json!({"case": rel(case), "pr_seconds": pr_runs, "base_seconds": base_runs, "pr_work": pr["work"]["calls"], "base_work": b["work"]["calls"],
-            "pr_mesh": pr["mesh"], "base_mesh": b["mesh"], "fails": finding.fails, "warns": finding.warns, "better": finding.better}));
+            "pr_mesh": pr["mesh"], "base_mesh": b["mesh"], "fails": finding.fails, "warns": finding.warns, "better": finding.better, "unversioned": finding.unversioned}));
         findings.push(finding);
     }
     let accepted = new_acceptances(&read_accepted(&o.accepted)?, o.accepted_base.as_deref().unwrap_or_default())?;
@@ -621,6 +714,10 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
     for c in unknown {
         pass = false;
         let _ = writeln!(md, "\n**FAIL**: {ACCEPTED} accepts `{c}`, which is not a case under tests/kernel-cases/.");
+    }
+    // Whether an acceptance covers each case's failures: the nightly report leaves those out.
+    for (run, finding) in runs.iter_mut().zip(&findings) {
+        run["accepted"] = json!(!finding.fails.is_empty() && covered(finding, &accepted));
     }
     crate::kernel_cases::save_json(&o.out, "perf.json", &runs)?;
     // On GitHub, each failure is an annotation too: it shows on the pull request's checks, by
@@ -637,6 +734,54 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
         }
     }
     enforce(md, pass, std::env::var("KERNEL_PERF_GATE").ok().as_deref())
+}
+
+/// The result-number check alone (`--versions-only`, pull requests and merge groups): each case's
+/// features against main's recorded run ([`unversioned`]), read from what both runs recorded. No
+/// time is compared and nothing runs again, so it costs nothing past the cases' own run; the speed
+/// comparison runs nightly and with `cargo xtask perf`.
+fn versions_gate(o: &Options, list: &[PathBuf], results: &[Value], base: &[Value], rel: &dyn Fn(&Path) -> String) -> Result<String, String> {
+    let findings: Vec<Finding> = list
+        .iter()
+        .zip(results)
+        .zip(base)
+        .map(|((case, pr), b)| Finding { case: rel(case), unversioned: unversioned(pr, b), ..Finding::default() })
+        .collect();
+    let what = if o.ladder { "the ladder".to_string() } else { o.area.clone().unwrap_or_else(|| "every area".into()) };
+    let (md, pass) = versions_verdict(&what, &findings);
+    let runs: Vec<Value> = findings.iter().map(|f| json!({"case": f.case, "unversioned": f.unversioned})).collect();
+    crate::kernel_cases::save_json(&o.out, "perf.json", &runs)?;
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        for line in annotations(&findings, &BTreeMap::new()) {
+            println!("{line}");
+        }
+    }
+    if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(summary) {
+            let _ = writeln!(file, "{md}");
+        }
+    }
+    enforce(md, pass, std::env::var("KERNEL_PERF_GATE").ok().as_deref())
+}
+
+/// The result-number check's verdict over `findings`, as Markdown, and whether it passes.
+pub(crate) fn versions_verdict(what: &str, findings: &[Finding]) -> (String, bool) {
+    let failing: Vec<&Finding> = findings.iter().filter(|f| f.unversioned.is_some()).collect();
+    let mut md = format!(
+        "### Result numbers against main: {what}\n\n{} cases compared: {} with another result and no new result number. \
+         Speed is compared nightly and by `cargo xtask perf` before you push, not here.\n",
+        findings.len(),
+        failing.len()
+    );
+    if !failing.is_empty() {
+        md += "\n| Case | Result | Against main |\n|---|---|---|\n";
+        for f in &failing {
+            let _ = writeln!(md, "| {} | **FAIL** | {} |", f.case, f.unversioned.as_deref().unwrap_or_default().replace('|', "/"));
+        }
+        md += &renumber_help(failing.len());
+    }
+    (md, failing.is_empty())
 }
 
 /// The gate's verdict as the mode says: `warn` (the repository variable KERNEL_PERF_GATE, for a
@@ -658,7 +803,7 @@ pub(crate) fn enforce(md: String, pass: bool, mode: Option<&str>) -> Result<Stri
     }
 }
 
-/// `cargo xtask perf`: the gate before pushing, as CI runs it. Picks the rig areas this change
+/// `cargo xtask perf`: the gate before pushing, as the nightly runs it. Picks the rig areas this change
 /// reaches (the same plan as CI, from the files changed since the base, uncommitted ones too),
 /// builds this tree's CLI and the base's (in `target/perf-base`, a worktree kept for the next run
 /// so its build is incremental), and runs those areas and the ladder on both.
@@ -817,7 +962,7 @@ fn base_tree(perf_base: &Path, rev: &str) -> Result<PathBuf, String> {
     Ok(src)
 }
 
-/// The CLI a build just made in `release` (a `target/release` folder). Cargo links the binary it
+/// The CLI a build just made in `release` (a `target/profiling` folder). Cargo links the binary it
 /// built in `deps/` to `solidcraft-cli` beside it, and on Windows that link fails without an error
 /// while a process runs the old one (an MCP server, an app): `solidcraft-cli.exe` is then the old
 /// build. The newer of the two is the one just built, so the gate never compares a stale CLI.
@@ -837,14 +982,15 @@ fn fresh_exe(release: &Path) -> String {
     pick.to_string_lossy().to_string()
 }
 
-/// `cargo build --release -p solidcraft-cli` in `dir`, into `target` when given, and the CLI it
-/// made. The path is the one Cargo reports for the build, so a target directory set elsewhere
-/// (`CARGO_TARGET_DIR`, a Cargo config) is followed and an old binary in `target/release` is never
+/// `cargo build --profile profiling -p solidcraft-cli` in `dir` (the release profile without
+/// LTO, as CI's rig and nightly build it: the same optimised code, without the link that alone
+/// takes over 10 minutes and 10 GB), into `target` when given, and the CLI it made. The path is the one Cargo reports for the build, so a target directory set elsewhere
+/// (`CARGO_TARGET_DIR`, a Cargo config) is followed and an old binary in `target/profiling` is never
 /// compared instead; [`fresh_exe`] then picks the build itself over a link a process holds.
 fn build(dir: &Path, target: Option<&Path>) -> Result<String, String> {
-    println!("perf: building solidcraft-cli (release) in {}", dir.display());
+    println!("perf: building solidcraft-cli (profiling: release without LTO) in {}", dir.display());
     let mut c = crate::cargo();
-    c.current_dir(dir).args(["build", "--release", "--locked", "-p", "solidcraft-cli", "--message-format=json-render-diagnostics"]);
+    c.current_dir(dir).args(["build", "--profile", "profiling", "--locked", "-p", "solidcraft-cli", "--message-format=json-render-diagnostics"]);
     if let Some(t) = target {
         c.env("CARGO_TARGET_DIR", t);
     }
@@ -878,7 +1024,7 @@ pub(crate) fn reproduce(case: &str) -> String {
     };
     format!(
         "cargo xtask perf {scope}      # the gate, as CI ran it\n\
-         SOLIDCRAFT_PROFILE=1 target/release/solidcraft-cli kernel-cases tests/kernel-cases/{case}      # where its time goes (and target/perf-base/target/release/ for main's)"
+         SOLIDCRAFT_PROFILE=1 target/profiling/solidcraft-cli kernel-cases tests/kernel-cases/{case}      # where its time goes (and target/perf-base/target/profiling/ for main's)"
     )
 }
 
@@ -886,6 +1032,11 @@ pub(crate) fn reproduce(case: &str) -> String {
 /// message is one line, as the workflow command needs; `%`, CR and LF are escaped as GitHub reads them.
 pub(crate) fn annotations(findings: &[Finding], accepted: &BTreeMap<String, String>) -> Vec<String> {
     let escape = |s: &str| s.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A");
+    let numbers = findings.iter().filter_map(|f| {
+        let m = f.unversioned.as_ref()?;
+        let title = escape(&format!("Result number: {}", f.case)).replace(':', "%3A").replace(',', "%2C");
+        Some(format!("::error title={title}::{}", escape(m)))
+    });
     findings
         .iter()
         .filter(|f| !f.fails.is_empty() && !covered(f, accepted))
@@ -896,6 +1047,7 @@ pub(crate) fn annotations(findings: &[Finding], accepted: &BTreeMap<String, Stri
                         The job summary says what it means and what to do: fix it, or ask a maintainer to accept it.";
             format!("::error title={title}::{}", escape(&format!("{}. {help}", f.fails.join("; "))))
         })
+        .chain(numbers)
         .collect()
 }
 
@@ -1021,6 +1173,49 @@ echo 'RESULT'
         // A case main has no record of (new in this change): nothing to compare, nothing fails.
         let (new, runs) = run(&[30.0], "new", &[dir.join("area/new-case")]);
         assert!(new.is_ok() && runs == "1", "{new:?} {runs}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The result-number check alone (`--versions-only`, CI's pull requests and merge groups):
+    /// against main's recorded run it compares the features, never the time, and runs nothing again.
+    /// A case three times slower, or with a mesh far denser, passes after one run; a feature whose
+    /// bodies changed with the same numbers fails.
+    #[cfg(unix)]
+    #[test]
+    fn the_result_number_check_alone_times_nothing_and_runs_nothing_again() {
+        let dir = std::env::temp_dir().join(format!("kernel-perf-versions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("area/case")).unwrap();
+        let list = vec![dir.join("area/case")];
+        let feature = |digest: &str| json!([{"name": "F1", "fingerprint": "a", "results": {"blend": 1}, "digest": digest}]);
+        let recorded = dir.join("main-results.json");
+        std::fs::write(
+            &recorded,
+            json!([{"area": "area", "case": "case", "status": "pass", "seconds": 1.0, "features": feature("d1"), "result_versions": {"blend": 1},
+                    "mesh": {"triangles": 12, "open_edges": 0, "over_shared_edges": 0, "unmeshed": 0}}])
+            .to_string(),
+        )
+        .unwrap();
+        let run = |rest: Value, tag: &str| {
+            let pr = fake_cli(&dir, &format!("pr-{tag}"), &[3.0], &rest);
+            let args = ["--cli", pr.as_str(), "--base-results", recorded.to_str().unwrap(), "--versions-only", "--jobs", "1"];
+            let o = crate::kernel_cases::options(&args, "x").unwrap().with_cli(&pr, dir.join(format!("out-{tag}")));
+            assert!(o.versions_only);
+            let results = crate::kernel_cases::run_all(&o, &list);
+            let verdict = gate(&o, &list, &results);
+            (verdict, std::fs::read_to_string(format!("{pr}.runs")).unwrap_or_default().trim().to_string())
+        };
+        let mesh = json!({"triangles": 50_000, "open_edges": 0, "over_shared_edges": 0, "unmeshed": 0});
+        let (slow, runs) = run(json!({"features": feature("d1"), "result_versions": {"blend": 1}, "mesh": mesh}), "slow");
+        let slow = slow.unwrap();
+        assert!(slow.contains("1 cases compared: 0 with another result") && !slow.contains("slower"), "{slow}");
+        assert_eq!(runs, "1", "no confirming runs");
+        let (changed, runs) = run(json!({"features": feature("x1"), "result_versions": {"blend": 1}}), "changed");
+        let changed = changed.unwrap_err();
+        assert!(changed.contains("**FAIL** | result changed without a new result number") && changed.contains("RESULT_VERSIONS"), "{changed}");
+        assert_eq!(runs, "1");
+        // Without main's recorded run there is nothing to compare with.
+        assert!(crate::kernel_cases::options(&["--versions-only"], "x").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1362,7 +1557,7 @@ echo 'RESULT'
         assert!(!pass);
         for part in [
             "**Why this fails.** This change makes 1 case dramatically",
-            "not a slow or busy runner",
+            "not a slow or busy machine",
             "**What it means:**",
             "**slower**: the case takes more than 2× as long",
             "**What to do:**",
@@ -1370,8 +1565,8 @@ echo 'RESULT'
             "a maintainer decides",
             "`slowdown-accepted` label",
             // The author learns the block lifts on its own: a push that fixes it, or a maintainer's acceptance.
-            "**When this check stops blocking your pull request.** Nobody has to unblock it by hand.",
-            "the check passes on that push",
+            "**When this is settled.** Nobody has to unblock it by hand.",
+            "the comparison passes",
         ] {
             assert!(md.contains(part), "{part} missing from:\n{md}");
         }
@@ -1748,5 +1943,88 @@ echo 'RESULT'
         assert!(md.contains("not slower or worse: remove its line"), "{md}");
         let (md, pass) = verdict("a", &[], &BTreeMap::new(), 0);
         assert!(pass && !md.contains("| Case |"), "{md}");
+    }
+
+    /// A run's features as the CLI records them: (fingerprint, tag, digest) each, with this
+    /// build's numbers.
+    fn features(numbers: Value, list: &[(&str, Value, &str)]) -> Value {
+        let features: Vec<Value> = list
+            .iter()
+            .enumerate()
+            .map(|(k, (fp, tag, digest))| json!({"name": format!("F{}", k + 1), "fingerprint": fp, "results": tag, "digest": digest}))
+            .collect();
+        json!({"status": "pass", "features": features, "result_versions": numbers})
+    }
+
+    #[test]
+    fn a_result_that_changes_needs_a_raised_number() {
+        let one = json!({"make": 1, "boolean": 1, "blend": 1});
+        let base = features(
+            one.clone(),
+            &[("a", json!({"make": 1}), "d1"), ("b", json!({"blend": 1, "boolean": 1}), "d2"), ("c", json!({"make": 1}), "d3")],
+        );
+        // The same bodies: nothing to say.
+        assert_eq!(unversioned(&base, &base), None);
+        // The fillet makes another result with the same inputs and numbers: it fails, naming its families.
+        let changed = features(
+            one.clone(),
+            &[("a", json!({"make": 1}), "d1"), ("b", json!({"blend": 1, "boolean": 1}), "x2"), ("c", json!({"make": 1}), "x3")],
+        );
+        let m = unversioned(&changed, &base).expect("fails");
+        assert!(
+            m.contains("feature 2 (F2)") && m.contains("blend 1, boolean 1") && m.contains("blend or boolean") && m.contains("RESULT_VERSIONS"),
+            "{m}"
+        );
+        assert!(cmp(&changed, &base).unversioned.is_some());
+        // Its blend number raised: a saved model is evaluated again from it, so it and all after it pass.
+        let raised = features(
+            json!({"make": 1, "boolean": 1, "blend": 2}),
+            &[("a", json!({"make": 1}), "d1"), ("b", json!({"blend": 2, "boolean": 1}), "x2"), ("c", json!({"make": 1}), "x3")],
+        );
+        assert_eq!(unversioned(&raised, &base), None);
+        // Another fingerprint (the feature's inputs, or its code's salt): evaluated again too.
+        let salted = features(
+            one.clone(),
+            &[("a", json!({"make": 1}), "d1"), ("b2", json!({"blend": 1, "boolean": 1}), "x2"), ("c2", json!({"make": 1}), "x3")],
+        );
+        assert_eq!(unversioned(&salted, &base), None);
+        // A number raised before it covers it, but one raised only for a family it did not call does not.
+        let first = features(
+            json!({"make": 2, "boolean": 1, "blend": 1}),
+            &[("a", json!({"make": 2}), "d1"), ("b", json!({"blend": 1, "boolean": 1}), "x2")],
+        );
+        assert_eq!(unversioned(&first, &base), None);
+        let other = features(
+            json!({"make": 1, "boolean": 1, "blend": 1, "split": 2}),
+            &[("a", json!({"make": 1}), "d1"), ("b", json!({"blend": 1, "boolean": 1}), "x2")],
+        );
+        assert!(unversioned(&other, &base).is_some());
+        // A feature main kept no tag for is evaluated again from there.
+        let untagged = features(one.clone(), &[("a", Value::Null, "d1"), ("b", json!({"blend": 1, "boolean": 1}), "d2")]);
+        assert_eq!(unversioned(&changed, &untagged), None);
+        // A feature that calls no numbered family is the feature's own code: its fingerprint.
+        let plain = features(one.clone(), &[("a", json!({}), "d1")]);
+        let moved = features(one, &[("a", json!({}), "x1")]);
+        assert!(unversioned(&moved, &plain).is_some_and(|m| m.contains("no numbered kernel family") && m.contains("fingerprint()")));
+        // A main from before the check recorded no features: nothing is checked.
+        assert_eq!(unversioned(&changed, &case(1.0, 1, 1, 1)), None);
+    }
+
+    #[test]
+    fn a_result_number_failure_fails_the_verdict_whatever_is_accepted() {
+        let f =
+            Finding { case: "a/x".into(), unversioned: Some("result changed without a new result number: feature 2".into()), ..Finding::default() };
+        let accepted: BTreeMap<String, String> = [("a/x".to_string(), "3x why".to_string())].into();
+        let (md, pass) = verdict("a", std::slice::from_ref(&f), &accepted, 1);
+        assert!(!pass && md.contains("**FAIL** | result changed without a new result number") && md.contains("RESULT_VERSIONS"), "{md}");
+        assert!(md.contains("1 cases compared: 0 dramatically slower or worse, 1 with another result and no new result number"), "{md}");
+        assert!(md.contains("**Why this case fails on its result number.**"), "{md}");
+        let notes = annotations(std::slice::from_ref(&f), &BTreeMap::new());
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].starts_with("::error title=Result number%3A a/x::result changed"), "{}", notes[0]);
+        // A slowdown on the same case still counts as one, and is not taken for accepted.
+        let both = Finding { fails: vec!["slower".into()], ..f };
+        let (md, pass) = verdict("a", std::slice::from_ref(&both), &BTreeMap::new(), 1);
+        assert!(!pass && md.contains("1 dramatically slower or worse, 1 with another result and no new result number, 0 accepted"), "{md}");
     }
 }

@@ -1190,6 +1190,15 @@ final class SolidCraftUITests: XCTestCase {
                 found = refined.first(where: matchesMeasurement)
                 if found != nil { return true }
             }
+            // Vision can omit a small dimension entirely when it downsamples a
+            // tall portrait canvas. Read overlapping bands at their native scale;
+            // neither the expected number nor the unit is supplied to OCR.
+            for top in stride(from: region.minY, to: region.maxY, by: 160) {
+                let band = CGRect(x: region.minX, y: top, width: region.width, height: 200).intersection(region)
+                guard let rows = try? self.recognizeText(in: band) else { continue }
+                found = rows.first(where: matchesMeasurement)
+                if found != nil { return true }
+            }
             return false
         }
         guard let found else { throw TestFailure.visibleState("Dimension \(value) mm") }

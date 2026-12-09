@@ -110,7 +110,8 @@ fn action_button(
         response.scroll_to_me(None);
     }
     let rise = egui::galley_cap_ink_rise(ui.painter(), &galley);
-    ui.painter().galley(pos2(rect.left() + t.space_8, rect.center().y - galley.size().y / 2.0 - rise), galley, colour);
+    let text_rect = egui::Align2::LEFT_CENTER.anchor_size(rect.left_center() + vec2(t.space_8, 0.0), galley.size());
+    ui.painter().galley(text_rect.min - vec2(0.0, rise), galley, colour);
     let arrow = Rect::from_center_size(pos2(rect.right() - t.space_8 - chevron / 2.0, rect.center().y), vec2(chevron, chevron));
     crate::dropdown_indicator(ui.painter(), arrow, t.text_dim);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &label));
@@ -142,7 +143,8 @@ fn readout(ui: &mut egui::Ui, instance: &InstanceEpoch, node: &Node, text: &str)
         ui.painter().circle_filled(pos2(rect.left() + t.space_8 + t.space_4, rect.center().y), t.space_3 + 0.5, dot);
     }
     let rise = egui::galley_cap_ink_rise(ui.painter(), &galley);
-    ui.painter().galley(pos2(rect.left() + inset, rect.center().y - galley.size().y / 2.0 - rise), galley, colour);
+    let text_rect = egui::Align2::LEFT_CENTER.anchor_size(rect.left_center() + vec2(inset, 0.0), galley.size());
+    ui.painter().galley(text_rect.min - vec2(0.0, rise), galley, colour);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
     publish(ui, node, rect);
 }

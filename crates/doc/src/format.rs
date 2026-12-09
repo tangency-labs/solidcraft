@@ -447,7 +447,7 @@ fn v13_to_v14(v: &mut Value) -> Result<()> {
                 links.iter_mut().filter_map(|l| l.get_mut("face_name")).for_each(mark);
             }
             o.insert("shell_piece_order".into(), Value::Bool(true));
-            references(f);
+            visit_picked_names(f, &mut mark);
         }
     }
     if let Some(Value::Array(joints)) = v.get_mut("assembly").and_then(|a| a.get_mut("joints")) {
@@ -471,20 +471,20 @@ fn v13_to_v14(v: &mut Value) -> Result<()> {
     Ok(())
 }
 
-/// Mark the `name` of every face or edge reference in `v` (see [`v13_to_v14`]).
-fn references(v: &mut Value) {
+/// Visit the `name` of every picked face or edge, wherever a feature stores the reference.
+pub(crate) fn visit_picked_names(v: &mut Value, visit: &mut dyn FnMut(&mut Value)) {
     match v {
         Value::Object(o) => {
             let reference = matches!(o.get("type").and_then(Value::as_str), Some("face" | "edge")) && o.contains_key("at");
             for (key, x) in o.iter_mut() {
                 if reference && key == "name" {
-                    mark(x);
+                    visit(x);
                 } else {
-                    references(x);
+                    visit_picked_names(x, visit);
                 }
             }
         }
-        Value::Array(a) => a.iter_mut().for_each(references),
+        Value::Array(a) => a.iter_mut().for_each(|x| visit_picked_names(x, visit)),
         _ => {}
     }
 }
@@ -2115,6 +2115,7 @@ mod tests {
             format: "png".into(),
             data: png.into(),
             pixels: [4, 2],
+            orientation: 1,
             plane: crate::PlaneRef::Offset { base: Box::new(crate::PlaneRef::Origin { name: "XY".into() }), distance: "qqlb * 2".into() },
             center: cad_values::Vec2::ZERO,
             width: 40.0,
@@ -2306,6 +2307,7 @@ mod tests {
             corner_relief_shape: shape.map(Into::into),
             corner_relief: size.map(Into::into),
             height_from: None,
+            profile: None,
             bend_relief_shape: None,
             corners: Vec::new(),
             offset: None,

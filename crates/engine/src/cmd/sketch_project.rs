@@ -252,8 +252,21 @@ fn source_into(s: &Session, v: &Value, cmd: &str, target: Option<u64>) -> Result
         RefForm::Body(b) => Ok(LinkSource::Body { body: b.to_string() }),
         RefForm::Point(p) => point_source(s, p, cmd),
         RefForm::Axis(a) => axis_source(s, a, cmd),
-        RefForm::Plane(p) => Ok(LinkSource::Plane { name: p.to_string() }),
+        RefForm::Plane(p) => Ok(LinkSource::Plane { name: plane_source_name(s, p) }),
         RefForm::Origin => Ok(LinkSource::Origin),
+    }
+}
+
+/// The name a projected plane is kept by: an origin plane or a component's origin plane as given,
+/// a construction plane by its own name, which an id or another letter case finds here and the
+/// rebuild reads exactly (#28984). Anything else as given, for the projection to refuse.
+fn plane_source_name(s: &Session, p: &str) -> String {
+    if cad_values::Plane::named(p).is_some() {
+        return p.to_string();
+    }
+    match s.doc.find_feature(p) {
+        Some(f) if matches!(f.kind, FeatureKind::ConstructionPlane { .. }) => f.name.clone(),
+        _ => p.to_string(),
     }
 }
 
@@ -658,29 +671,70 @@ pub(super) type PlacedBodies = Vec<(String, String, u64, Vec<u64>, solidcraft_do
 /// `before` (the placed bodies before the rename) now names what that body is called in `doc`.
 /// `renamed` is the body renamed (old name, new name), if one was.
 pub(super) fn follow_placed_renames(doc: &mut Document, st: &solidcraft_doc::ModelState, before: &PlacedBodies, renamed: Option<(&str, &str)>) {
-    let renames: std::collections::HashMap<String, String> = {
-        let names = solidcraft_doc::WorldNames::new(doc, st);
-        before
-            .iter()
-            .filter(|(world, own, ..)| world != own)
-            .filter_map(|(world, own, component, path, _)| {
-                let source = match renamed {
-                    Some((old, new)) if own == old => new,
-                    _ => own.as_str(),
-                };
-                let now = names.name(source, *component, path);
-                (now != *world).then(|| (world.clone(), now))
-            })
-            .collect()
-    };
-    if renames.is_empty() {
-        return;
+    apply_placed_renames(doc, st, before, |own| match renamed {
+        Some((old, new)) if own == old => Some(new),
+        _ => None,
+    });
+}
+
+/// Batch variant of [`follow_placed_renames`] operating on a [`Session`] after model refresh so
+/// `WorldNames` sees the post-batch body set. Only mutates `s.doc` and returns `true` when at
+/// least one placed reference changed.
+pub(super) fn follow_placed_renames_batch_session(
+    s: &mut Session,
+    st: &solidcraft_doc::ModelState,
+    before: &PlacedBodies,
+    renamed: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    if renamed.is_empty() {
+        return false;
     }
+    let renames = collect_placed_renames(&s.doc, st, before, |own| renamed.get(own).map(String::as_str));
+    if renames.is_empty() {
+        return false;
+    }
+    apply_placed_rename_map(s.doc_mut(), &renames)
+}
+
+fn collect_placed_renames<'r>(
+    doc: &Document,
+    st: &solidcraft_doc::ModelState,
+    before: &PlacedBodies,
+    resolve_source: impl Fn(&str) -> Option<&'r str>,
+) -> std::collections::HashMap<String, String> {
+    let names = solidcraft_doc::WorldNames::new(doc, st);
+    before
+        .iter()
+        .filter(|(world, own, ..)| world != own)
+        .filter_map(|(world, own, component, path, _)| {
+            let source = resolve_source(own.as_str()).unwrap_or(own.as_str());
+            let now = names.name(source, *component, path);
+            (now != *world).then(|| (world.clone(), now))
+        })
+        .collect()
+}
+
+fn apply_placed_renames<'r>(
+    doc: &mut Document,
+    st: &solidcraft_doc::ModelState,
+    before: &PlacedBodies,
+    resolve_source: impl Fn(&str) -> Option<&'r str>,
+) {
+    let renames = collect_placed_renames(doc, st, before, resolve_source);
+    if !renames.is_empty() {
+        apply_placed_rename_map(doc, &renames);
+    }
+}
+
+fn apply_placed_rename_map(doc: &mut Document, renames: &std::collections::HashMap<String, String>) -> bool {
+    let mut changed = false;
     for f in &mut doc.features {
         match &mut f.kind {
             FeatureKind::Sketch { sketch, .. } => {
                 for link in &mut sketch.links {
-                    rename_link_body(&mut link.source, &renames);
+                    if rename_link_body(&mut link.source, renames) {
+                        changed = true;
+                    }
                 }
             }
             // So do a combine's tools (#20040).
@@ -688,15 +742,17 @@ pub(super) fn follow_placed_renames(doc: &mut Document, st: &solidcraft_doc::Mod
                 for tool in tools {
                     if let Some(new) = renames.get(tool.0.as_str()) {
                         tool.0.clone_from(new);
+                        changed = true;
                     }
                 }
             }
             _ => {}
         }
     }
+    changed
 }
 
-fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap<String, String>) {
+fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap<String, String>) -> bool {
     match source {
         LinkSource::Edge { body, .. }
         | LinkSource::Face { body, .. }
@@ -707,19 +763,21 @@ fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap
         | LinkSource::Spun { body, .. } => {
             if let Some(new) = renames.get(body.as_str()) {
                 body.clone_from(new);
+                true
+            } else {
+                false
             }
         }
-        LinkSource::Intersection { a, b } => {
-            rename_link_body(a, renames);
-            rename_link_body(b, renames);
-        }
+        LinkSource::Intersection { a, b } => rename_link_body(a, renames) | rename_link_body(b, renames),
         LinkSource::FaceOffset { body, from, .. } => {
+            let mut changed = false;
             if let Some(new) = renames.get(body.as_str()) {
                 body.clone_from(new);
+                changed = true;
             }
-            rename_link_body(from, renames);
+            changed | rename_link_body(from, renames)
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -1224,7 +1282,7 @@ fn project_operands_with(s: &mut Session, p: &Value, cmd: &str, keys: &[&str], e
         }
     }
     sketch_store::write(&mut doc, id, sk)?;
-    *s.doc_mut() = doc;
+    s.set_doc(doc);
     Ok(out)
 }
 
@@ -1305,7 +1363,7 @@ pub(super) fn project_operand_array(s: &mut Session, p: &Value, cmd: &str, key: 
         o.insert(key.into(), Value::Array(out));
     }
     sketch_store::write(&mut doc, id, sk)?;
-    *s.doc_mut() = doc;
+    s.set_doc(doc);
     Ok(params)
 }
 
@@ -1611,7 +1669,7 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
     if let Some((mut d, sk)) = doc {
         let id = target.ok_or_else(|| bad(cmd, "no model sketch is being edited"))?;
         sketch_store::write(&mut d, id, sk)?;
-        *s.doc_mut() = d;
+        s.set_doc(d);
     }
     Ok(out)
 }
@@ -1637,7 +1695,8 @@ pub(super) fn project_internal_faces(s: &mut Session, id: u64, body: &str, indic
     let mut sk = sketch_store::read(&doc, id)?.clone();
     let mut links = Vec::with_capacity(indices.len());
     for &index in indices {
-        let resolved = solidcraft_doc::project::resolve_face_indices(&state, &plane, LinkKind::Project, body, &[index], &Default::default(), None)?;
+        let resolved =
+            solidcraft_doc::project::resolve_face_indices(&state, &plane, LinkKind::Project, body, &[index], &Default::default(), None, false)?;
         let link = sk.add_link_with_wires(LinkKind::Project, resolved.source, &resolved.geom, &resolved.wires)?;
         sk.set_link_curve_edges(&link, &resolved.geom, &resolved.edge_names);
         if let Some(entry) = sk.links.iter_mut().find(|entry| entry.id == link) {
@@ -1646,7 +1705,7 @@ pub(super) fn project_internal_faces(s: &mut Session, id: u64, body: &str, indic
         links.push(link);
     }
     sketch_store::write(&mut doc, id, sk)?;
-    *s.doc_mut() = doc;
+    s.set_doc(doc);
     Ok(links)
 }
 
@@ -1676,22 +1735,10 @@ pub(super) fn auto_project_face(s: &mut Session, id: u64, _at: Vec3) -> Result<O
         link.auto_face = true;
     }
     sketch_store::write(&mut doc, id, sk)?;
-    *s.doc_mut() = doc;
+    s.set_doc(doc);
     Ok(Some(link))
 }
 
 #[cfg(test)]
 #[path = "sketch_project_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "sketch_project_side_tests.rs"]
-mod side_tests;
-
-#[cfg(test)]
-#[path = "sketch_project_edge_tests.rs"]
-mod edge_tests;
-
-#[cfg(test)]
-#[path = "sketch_model_plane_tests.rs"]
-mod model_plane_tests;

@@ -1580,6 +1580,7 @@ fn check_preference_source(
 /// Called on the actual hidden transition, including a control-channel Home
 /// open/close interval between paints. No tick, destruction or owner rebind.
 pub(crate) fn hide_app_host(app: &mut crate::SolveApp) {
+    app.shell.status_bar = None;
     if let Some(integration) = &mut app.panel_runtime
         && let Err(reason) = integration.hide_in_app()
     {
@@ -1873,6 +1874,7 @@ impl crate::SolveApp {
         self.shell.history = None;
         self.shell.workspace_panels.clear();
         crate::tablet_workspace::prepare(self, ui.ctx(), render_domain);
+        crate::review_pins::register(self);
         self.publish_tab_accent(ui.ctx());
         crate::browser::publish_row_prefs(self, ui.ctx());
         let prepared = self.prepare_workspace_panels(ui, render_domain, true);

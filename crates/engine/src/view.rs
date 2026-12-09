@@ -928,10 +928,22 @@ fn sketch_lines_in(
         }
     }
     // Virtual sharp corners (kept by fillets and chamfers): thin extension lines from the
-    // curves to the corner, like construction geometry.
+    // curves to the corner, like construction geometry. An arc's extension comes as short pieces
+    // end to end: they join into one polyline, so its dashes run on instead of restarting at each.
     for (_, ext) in sk.virtual_corners() {
+        let mut run: Vec<Vec2> = Vec::new();
         for (a, b) in ext {
-            out.push((vec![plane.to_world(a), plane.to_world(b)], p.sketch_construction, true));
+            if !run.is_empty() && run.last() != Some(&a) {
+                out.push((run.iter().map(|q| plane.to_world(*q)).collect(), p.sketch_construction, true));
+                run.clear();
+            }
+            if run.is_empty() {
+                run.push(a);
+            }
+            run.push(b);
+        }
+        if !run.is_empty() {
+            out.push((run.iter().map(|q| plane.to_world(*q)).collect(), p.sketch_construction, true));
         }
     }
     // 3D curves are in world coordinates already.
@@ -1020,7 +1032,8 @@ pub fn spline_handle_display_line(sk: &Sketch, i: usize) -> Option<(Vec2, Vec2)>
 
 /// Point roles shown and picked individually. Associated offsets keep their generated
 /// fit nodes private until their association is broken, except an open offset's two ends,
-/// which other curves snap and constrain to. Build once per sketch/frame.
+/// which other curves snap and constrain to. A projected control point spline shows its two
+/// ends only. Build once per sketch/frame.
 pub struct SketchPointVisibility<'a> {
     hidden: std::collections::HashSet<&'a str>,
 }
@@ -1052,7 +1065,11 @@ impl<'a> SketchPointVisibility<'a> {
             .filter(|p| p.link.as_deref().is_some_and(|l| text.contains(l) || concealed.contains(l)))
             .map(|p| p.id.as_str())
             .collect();
-        for curve in sk.curves.iter().filter(|c| outputs.contains(c.id.as_str())) {
+        // A projected (linked) control point spline is fixed to its source and its control points
+        // lie off the curve and cannot be moved, so they only cluttered it: it shows as the curve
+        // and its two ends.
+        let projected = |c: &&solidcraft_sketch::Curve| c.link.is_some() && matches!(c.kind, CurveKind::Spline { control: true, .. });
+        for curve in sk.curves.iter().filter(|c| outputs.contains(c.id.as_str()) || projected(c)) {
             let ends = curve.kind.ends();
             let interior = curve.kind.point_ids().into_iter().filter(|i| ends.is_none_or(|(a, b)| *i != a && *i != b));
             hidden.extend(interior.filter_map(|i| sk.points.get(i).map(|p| p.id.as_str())));
@@ -1872,7 +1889,8 @@ fn consumed_sketches(doc: &solidcraft_doc::Document) -> impl Iterator<Item = u64
         | FeatureKind::SheetTab { sketch, .. }
         | FeatureKind::SheetBead { sketch, .. }
         | FeatureKind::Hole { points: Some(SketchPoints { sketch, single: false, .. }), .. }
-        | FeatureKind::SheetPerforate { sketch: Some(sketch), .. } => Some(sketch.0),
+        | FeatureKind::SheetPerforate { sketch: Some(sketch), .. }
+        | FeatureKind::SheetFlange { profile: Some(sketch), .. } => Some(sketch.0),
         _ => None,
     })
 }

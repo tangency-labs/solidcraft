@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "ui.android_review_sidecars_unavailable": "تتطلب تعليقات المراجعة ملف .markups.json منفصلًا، ولا يستطيع Android فتحه أو حفظه بعد. استخدم تطبيق سطح المكتب لمراجعة هذا التصميم."
+  },
+  "de": {
+    "ui.android_review_sidecars_unavailable": "Review-Anmerkungen benötigen eine separate .markups.json-Datei, die Android noch nicht öffnen oder speichern kann. Verwende die Desktop-App, um dieses Modell zu prüfen."
+  },
+  "en": {
+    "ui.android_review_sidecars_unavailable": "Review markups require a separate .markups.json file, which Android cannot open or save yet. Use the desktop app to review this design."
+  },
+  "he": {
+    "ui.android_review_sidecars_unavailable": "סימוני סקירה דורשים קובץ .markups.json נפרד, ש-Android עדיין אינו יכול לפתוח או לשמור. השתמשו ביישום למחשב כדי לסקור את התכנון הזה."
+  },
+  "ja": {
+    "ui.android_review_sidecars_unavailable": "レビューの注釈には別の .markups.json ファイルが必要ですが、Android ではまだ開いたり保存したりできません。この設計のレビューにはデスクトップアプリを使用してください。"
+  },
+  "ko": {
+    "ui.android_review_sidecars_unavailable": "검토 주석에는 별도의 .markups.json 파일이 필요하지만 Android에서는 아직 이 파일을 열거나 저장할 수 없습니다. 이 설계를 검토하려면 데스크톱 앱을 사용하세요."
+  },
+  "vi": {
+    "ui.android_review_sidecars_unavailable": "Chú thích đánh giá cần một tệp .markups.json riêng mà Android chưa thể mở hoặc lưu. Hãy dùng ứng dụng máy tính để đánh giá thiết kế này."
+  },
+  "zh": {
+    "ui.android_review_sidecars_unavailable": "审阅批注需要单独的 .markups.json 文件，Android 目前还无法打开或保存该文件。请使用桌面应用审阅此设计。"
+  }
+}

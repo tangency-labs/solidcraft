@@ -778,8 +778,10 @@ fn plane_target(s: &Session, id: u64, v: &Value, cmd: &str) -> Result<Option<sol
         return Ok(Some(PlaneOf::Origin(origin)));
     }
     let source = match v {
+        // Kept by the plane's own name: an id or another letter case finds it here, and the
+        // rebuild reads its exact name (#28984).
         Value::String(name) if s.doc.find_feature(name).is_some_and(|f| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionPlane { .. })) => {
-            (LinkSource::Plane { name: name.clone() }, None)
+            (LinkSource::Plane { name: s.doc.find_feature(name).map_or_else(|| name.clone(), |f| f.name.clone()) }, None)
         }
         Value::Object(o) if o.contains_key("face") => {
             let at = o.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "`face` must be [x,y,z], a point on a planar face"))?;
@@ -1030,8 +1032,9 @@ pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, cor
 
 /// `sketch.constraint.parallel`, `.perpendicular`, `.collinear`, `.equal` and `.tangent` on 3D
 /// refs: two drawn 3D lines (equal: or two drawn 3D arcs; tangent: a line and an arc that meet;
-/// parallel: or a line and an origin plane, `xy`, `yz` or `xz`). `None` when neither operand is
-/// 3D, for the planar command.
+/// parallel: or a line and an origin plane, `xy`, `yz` or `xz`; parallel, perpendicular and
+/// collinear: or a line and a model edge `{edge: [x,y,z], body?}`, which is included first).
+/// `None` when neither operand is 3D, for the planar command.
 pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<Constrained>> {
     if s.sheet_sketching() {
         return Ok(None);
@@ -1051,6 +1054,18 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
         Some(v) if !three(plane_key) => plane_target(s, id, v, cmd)?,
         _ => None,
     };
+    // A model edge picked with the drawn line, `{edge: [x,y,z], body?}`, is included first
+    // (#27810), at its true height, as 3D Coincident takes it. Equal and Tangent take drawn
+    // curves only.
+    let takes_fixed_line = matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular" | "sketch.constraint.collinear");
+    let included;
+    let p = if plane.is_none() && takes_fixed_line && p.get(plane_key).is_some_and(|v| v.get("edge").is_some()) {
+        included = super::sketch_project::project_3d_coincident_operands(s, p, cmd)?;
+        &included
+    } else {
+        p
+    };
+    let text = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
     let sk = sketch_store::read(&s.doc, id)?;
     let line_of = text(line_key).unwrap_or_default();
     let other = p.get(plane_key).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_default();

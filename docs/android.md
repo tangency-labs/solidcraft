@@ -60,6 +60,13 @@ working and exported files. Exports with companion files are
 shared as a ZIP bundle. Share uses temporary read grants through a non-exported
 content provider. File copying runs on a worker thread.
 
+Review markups are not available in this preview. Their notes and threads live
+in a separate `.markups.json` file beside the design, which the single-document
+Android picker cannot import or save. Review reads and writes explicitly refuse
+instead of showing a misleading empty review list or creating notes that would
+be lost on export. Use the desktop app for reviews. Existing pictures embedded
+in a `.sc` design remain intact when editing and saving a copy on Android.
+
 Preferences and document recovery live under Android's private files directory.
 The shared autosave worker keeps recent edits and checkpoints when the activity
 loses focus or suspends. Uninstalling the app removes its private files; export
@@ -118,23 +125,26 @@ The host tests cover safe-area conversion, file boundaries/cancellation, and
 pen/finger separation. The shared UI scenarios exercise the same presenters as
 the iPad app.
 
-The first local APK was built, signed, installed and exercised on an ARM64
-Android API 37.1 tablet emulator with 16 KiB pages (2560 × 1600). The smoke test
-created a sketch on the XY plane, drew a rectangle by tapping opposite corners,
-extruded it by 10 mm, saved a `.sc` copy through Android's document picker, and
-reopened that copy. The former TLS-key exhaustion on sketch creation did not
-recur. The top status bar stayed hidden in the app, including after returning
-from the system file picker; system-owned screens retain their normal bars.
-Rotation and background/resume also retained the hidden status bar. Both themes
-were visually checked. Automated checks passed: 25 native-host tests, 13 shared
-tablet UI scenarios, four package-policy tests and two focused UTF-16 tests.
-These are focused preview checks, not a full workspace test run. Drag drawing,
-multi-touch and physical pen behaviour still need device validation.
+The initial preview was exercised on an ARM64 Android API 37.1 tablet emulator
+with 16 KiB pages (2560 × 1600), including both themes, keyboard search, rotation,
+and background recovery. The top status bar stayed hidden in the app; system
+file-picker screens retained their normal bars.
 
-The final always-Save-Copy correction was verified with a host regression that
-fails under the previous policy and passes with the fix, including cancellation
-and recovery of subsequent edits. The APK was rebuilt after this correction;
-the emulator smoke test above predates it and needs repeating for that policy.
+During the main integration on 9 December 2026, local build 0.59.0 (2) was
+installed on the same emulator. A finger drag drew a rectangle without moving
+the camera, and the sketch was extruded by 10 mm. Saving a `.sc` copy through the
+system picker, cancelling a subsequent Save As with unsaved edits, reopening the
+saved copy, and background/resume all passed. No fatal exception, signal, panic,
+or TLS-key exhaustion appeared in that run. This smoke test includes the
+always-Save-Copy policy and the new upstream document-specific save completion;
+it predates the subsequent shared geometry fixes.
+
+Build 0.59.0 (3), including those geometry fixes, also launched successfully,
+recovered the finger-drawn sketch, and completed a 10 mm extrusion with Undo
+and Redo. A new copy saved through the system picker reopened with its solid
+intact, and background/resume retained the model. Its process log contained no
+fatal exception or panic. These checks used the emulator; physical stylus and
+multi-touch behaviour remain unverified.
 
 Before sharing broadly, test a representative Samsung tablet: drawing,
 two-finger navigation, selecting edges, pen hover and pressure, palm rejection,

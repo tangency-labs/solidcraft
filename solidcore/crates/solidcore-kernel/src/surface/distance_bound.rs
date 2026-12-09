@@ -477,33 +477,7 @@ pub fn surface_distance_lower_bound(
     want: f64,
 ) -> Result<f64> {
     validate_distance_request(p, want)?;
-    let (pieces, slack) = pieces_about(k, surf, uv_box, p)?;
-    let want_net = want + slack;
-    let mut made = pieces.len();
-    let mut heap: BinaryHeap<Piece> = pieces.into_iter().collect();
-    let off = |lower: f64| (lower - slack).max(0.0);
-    loop {
-        // (empty only at the start, for a box within the range's rounding but past every
-        // patch, or a decomposition with no patch: each piece popped later is bounded or
-        // replaced by its quarters)
-        let nearest = heap
-            .pop()
-            .ok_or_else(|| SolidError::query(OP, QueryFailure::NoPatchInBox))?;
-        if nearest.lower >= want_net || made >= MAX_PATCHES {
-            return Ok(off(nearest.lower));
-        }
-        // the piece's centre is a point of the net over the box: nearer than the target, no
-        // bound reaches it
-        let (centre, _) = nearest.centre();
-        if (centre[0] * centre[0] + centre[1] * centre[1] + centre[2] * centre[2]).sqrt() < want_net
-        {
-            return Ok(off(nearest.lower));
-        }
-        for q in nearest.quarters()? {
-            heap.push(q);
-        }
-        made += 4;
-    }
+    BezierPatches::of(k, surf)?.distance_lower_bound(uv_box, p, want)
 }
 
 /// A certified lower bound of the distance from `p` to a clamped 3D B-spline curve.
@@ -712,6 +686,49 @@ impl BezierPatches {
         })
     }
 
+    /// [`surface_distance_lower_bound`] on these patches: the same bound, for a caller that
+    /// bounds the distance from many points to one surface without decomposing it for each.
+    ///
+    /// # Errors
+    ///
+    /// As [`surface_distance_lower_bound`]'s, but for making the patches.
+    pub fn distance_lower_bound(
+        &self,
+        uv_box: Option<&Extent2d>,
+        p: Point3,
+        want: f64,
+    ) -> Result<f64> {
+        validate_distance_request(p, want)?;
+        let (pieces, slack) = self.pieces_about(uv_box, p)?;
+        let want_net = want + slack;
+        let mut made = pieces.len();
+        let mut heap: BinaryHeap<Piece> = pieces.into_iter().collect();
+        let off = |lower: f64| (lower - slack).max(0.0);
+        loop {
+            // (empty only at the start, for a box within the range's rounding but past every
+            // patch, or a decomposition with no patch: each piece popped later is bounded or
+            // replaced by its quarters)
+            let nearest = heap
+                .pop()
+                .ok_or_else(|| SolidError::query(OP, QueryFailure::NoPatchInBox))?;
+            if nearest.lower >= want_net || made >= MAX_PATCHES {
+                return Ok(off(nearest.lower));
+            }
+            // the piece's centre is a point of the net over the box: nearer than the target,
+            // no bound reaches it
+            let (centre, _) = nearest.centre();
+            if (centre[0] * centre[0] + centre[1] * centre[1] + centre[2] * centre[2]).sqrt()
+                < want_net
+            {
+                return Ok(off(nearest.lower));
+            }
+            for q in nearest.quarters()? {
+                heap.push(q);
+            }
+            made += 4;
+        }
+    }
+
     /// The pieces of the surface over `uv_box` about `p`, and the slack, exactly as
     /// [`pieces_about`] gives them.
     ///
@@ -745,7 +762,9 @@ impl BezierPatches {
                 ));
             }
         }
+        // (the room is only asked for once: a failed reservation leaves the pushes to grow it)
         let mut pieces = Vec::new();
+        let _ = pieces.try_reserve_exact(patches.iter().map(Vec::len).sum());
         for patch in patches.iter().flatten() {
             let (pu, pv) = patch.degrees();
             let (uk, vk) = (patch.u_knots(), patch.v_knots());
@@ -773,6 +792,10 @@ impl BezierPatches {
                 b1 = (b1 + 8.0 * f64::EPSILON).min(1.0);
             }
             let mut c = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+            let count = patch.rows().map(<[_]>::len).sum();
+            for v in &mut c {
+                let _ = v.try_reserve_exact(count);
+            }
             let mut err = 0.0_f64;
             let p_size = p.x.abs().max(p.y.abs()).max(p.z.abs());
             for prow in patch.rows() {

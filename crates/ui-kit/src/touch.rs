@@ -20,10 +20,9 @@ pub fn host_style(ctx: &egui::Context, enabled: bool) -> impl Drop + use<> {
     }
     let previous = active(ctx);
     ctx.data_mut(|d| d.insert_temp(Id::unique("sc_touch_components"), enabled));
-    let mut t = Tokens::get();
-    if enabled {
-        t.control_height = target_size();
-        t.form_button_height = target_size();
+    fn metrics(t: &mut Tokens) {
+        t.control_height = t.space_24 * 2.0;
+        t.form_button_height = t.control_height;
         // The shared footer reserves ten points above and below its actions.
         t.form_footer_height = t.form_button_height + t.space_10 * 2.0;
         t.control_radius = t.space_12 as u8;
@@ -32,7 +31,7 @@ pub fn host_style(ctx: &egui::Context, enabled: bool) -> impl Drop + use<> {
         t.radius_lg = (t.space_24 - t.space_4) as u8;
         t.radius_xl = t.radius_lg;
     }
-    Restore { ctx: ctx.clone(), previous, _tokens: solidcraft_theme::scoped_tokens(t) }
+    Restore { ctx: ctx.clone(), previous, _tokens: solidcraft_theme::scoped_control_metrics(enabled.then_some(metrics)) }
 }
 
 pub(crate) fn active(ctx: &egui::Context) -> bool {
@@ -294,8 +293,8 @@ pub fn bar_button_at(ui: &mut Ui, id: Id, item: &Item, rect: Rect, caption: Opti
             );
             job.wrap.max_rows = 1;
             let text = painter.layout_job(job);
-            let x = rect.center().x - (text.size().x + arrow) / 2.0;
-            painter.galley(pos2(x, rect.center().y - text.size().y / 2.0), text, ink);
+            let text_rect = Rect::from_center_size(rect.center(), text.size() + vec2(arrow, 0.0));
+            painter.galley(text_rect.min, text, ink);
             if item.lazy_children {
                 let c = pos2(rect.right() - t.space_8 - arrow / 2.0, rect.center().y);
                 let stroke = t.control_border_stroke(t.form_dim);
@@ -369,11 +368,8 @@ fn paint_row(ui: &mut Ui, id: Id, item: &Item, rect: Rect, label: Arc<egui::Gall
         } else {
             t.form_ink
         };
-        ui.painter().with_clip_rect(ui.clip_rect().intersect(rect)).galley(
-            pos2(rect.left() + left, rect.center().y - label.size().y / 2.0),
-            label,
-            ink,
-        );
+        let text_rect = egui::Align2::LEFT_CENTER.anchor_size(rect.left_center() + vec2(left, 0.0), label.size());
+        ui.painter().with_clip_rect(ui.clip_rect().intersect(rect)).galley(text_rect.min, label, ink);
         if response.enabled() && item.selection_applicable == Some(true) {
             // Before the existing check/chevron gutters. The slot stays reserved when the
             // selection changes, so neither the label nor the following rows jump.
@@ -401,8 +397,10 @@ pub fn section_header(ui: &mut Ui, id: Id, item: &Item, title: &str, trailing: &
     let response = interact(ui, id, item, rect);
     paint_background(ui, item, &response, rect, false);
     let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
-    painter.galley(pos2(rect.left() + t.space_8, rect.center().y - heading.size().y / 2.0), heading, t.form_dim);
-    painter.galley(pos2(rect.right() - t.space_8 - note.size().x, rect.center().y - note.size().y / 2.0), note, t.form_dim);
+    let heading_rect = egui::Align2::LEFT_CENTER.anchor_size(rect.left_center() + vec2(t.space_8, 0.0), heading.size());
+    let note_rect = egui::Align2::RIGHT_CENTER.anchor_size(rect.right_center() - vec2(t.space_8, 0.0), note.size());
+    painter.galley(heading_rect.min, heading, t.form_dim);
+    painter.galley(note_rect.min, note, t.form_dim);
     separator(ui, rect);
     if response.has_focus() {
         painter.add(crate::native_button_focus(ui, &response, rect));
@@ -757,6 +755,26 @@ mod tests {
         assert_eq!(selected, 1);
         assert!(!active(&ctx));
         assert_eq!(Tokens::get(), base);
+    }
+
+    #[test]
+    fn host_style_keeps_live_theme_changes_and_restores_only_metrics() {
+        let ctx = context();
+        let _palette = solidcraft_theme::scoped_tokens(Tokens::dark());
+        for enabled in [false, true] {
+            solidcraft_theme::set_custom(Some(solidcraft_theme::Custom { dark: solidcraft_theme::is_dark(), tokens: Tokens::dark() }));
+            let changed = solidcraft_theme::Custom { dark: solidcraft_theme::is_dark(), tokens: Tokens::light() };
+            {
+                let _touch = host_style(&ctx, enabled);
+                solidcraft_theme::set_custom(Some(changed));
+                assert_eq!(Tokens::get().panel, changed.tokens.panel);
+                if enabled {
+                    assert!(Tokens::get().control_height >= 48.0);
+                }
+            }
+            assert_eq!(solidcraft_theme::custom(), Some(changed), "a host scope must not roll back a theme change");
+            assert_eq!(Tokens::get().control_height, changed.tokens.control_height);
+        }
     }
 
     #[test]

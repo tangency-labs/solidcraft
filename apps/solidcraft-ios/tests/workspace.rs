@@ -152,6 +152,94 @@ impl TabletPointer {
         self.tap(h, at);
     }
 
+    fn swipe(self, h: &mut Harness, surface: &str, down: bool) {
+        let bounds = rect_of(surface).unwrap_or_else(|| panic!("missing scroll surface {surface}"));
+        let top = bounds.top() + 32.0;
+        let bottom = bounds.bottom() - 32.0;
+        let distance = (bottom - top).min(160.0);
+        assert!(distance >= 48.0, "{surface} must leave room for a touch scroll");
+        let (from, to) = if down { (top, top + distance) } else { (bottom, bottom - distance) };
+        self.send(h, egui::TouchPhase::Start, egui::pos2(bounds.center().x, from));
+        for step in 1..=24 {
+            self.send(h, egui::TouchPhase::Move, egui::pos2(bounds.center().x, egui::lerp(from..=to, step as f32 / 24.0)));
+        }
+        self.send(h, egui::TouchPhase::End, egui::pos2(bounds.center().x, to));
+        native_frames(h, 24);
+    }
+
+    fn reveal(self, h: &mut Harness, handle: &str, surface: &str) -> egui::Rect {
+        for down in [false, true] {
+            for _ in 0..24 {
+                if let Some(rect) = rect_of(handle) {
+                    let bounds = rect_of(surface).unwrap();
+                    assert!(bounds.contains_rect(rect) && h.ctx.content_rect().contains_rect(rect), "{handle} must be fully visible");
+                    assert!(rect.width() >= 48.0 && rect.height() >= 48.0, "{handle} must remain touch-sized");
+                    return rect;
+                }
+                self.swipe(h, surface, down);
+            }
+        }
+        panic!("{self:?} scrolling never exposed {handle}");
+    }
+
+    fn open_tools(self, h: &mut Harness) {
+        if rect_of("tablet:tools:hide").is_none() {
+            self.handle(h, "tablet:tools:tabs");
+        }
+        assert!(rect_of("tablet:tools:hide").is_some(), "the touch tool list is expanded");
+    }
+
+    fn section(self, h: &mut Harness, section: &str) {
+        self.open_tools(h);
+        // The shared back row is a real widget, not a separately published scenario handle.
+        let back_id = egui::Id::unique("touch_section_back");
+        if h.ctx.read_response(back_id).is_some() {
+            for _ in 0..24 {
+                let back = h.ctx.read_response(back_id).expect("expanded section keeps its back row");
+                if rect_of("tablet:tools:scroll").unwrap().contains_rect(back.rect) {
+                    self.tap(h, back.rect.center());
+                    break;
+                }
+                self.swipe(h, "tablet:tools:scroll", true);
+            }
+            assert!(h.ctx.read_response(back_id).is_none(), "Back returns to the section overview");
+        }
+        let handle = format!("tablet:section:{section}");
+        self.reveal(h, &handle, "tablet:tools:scroll");
+        self.handle(h, &handle);
+    }
+
+    fn command_target(self, h: &mut Harness, command: &str) -> String {
+        self.open_tools(h);
+        let handle = format!("toolbar:{command}");
+        if rect_of(&handle).is_none() {
+            let section = match command {
+                "sketch.create" => "catalog/model/sketch",
+                "sketch.finish" | "sketch.cancel" => "catalog/sketch/finish_sketch",
+                _ => "catalog/sketch/create",
+            };
+            self.section(h, section);
+            self.reveal(h, &handle, "tablet:tools:scroll");
+        }
+        handle
+    }
+
+    fn command(self, h: &mut Harness, command: &str) {
+        let target = self.command_target(h, command);
+        self.handle(h, &target);
+    }
+
+    fn sheet_pick(self, h: &mut Harness, id: &str) {
+        let handle = format!("tablet:sheet:{id}");
+        self.reveal(h, &handle, "tablet:sheet:scroll");
+        self.handle(h, &handle);
+    }
+
+    fn menu_pick(self, h: &mut Harness, id: &str) {
+        self.handle(h, "tablet:header:menu");
+        self.sheet_pick(h, id);
+    }
+
     fn drag(self, h: &mut Harness, from: egui::Pos2, to: egui::Pos2) {
         self.send(h, egui::TouchPhase::Start, from);
         for step in 1..=4 {
@@ -185,9 +273,9 @@ fn native_design_workspace() -> Harness {
     h
 }
 
-/// Start the sketch through the same ribbon and origin-plane pick as a person on the iPad.
+/// Start the sketch through the touch command list and origin-plane pick used on the iPad.
 fn native_create_sketch(h: &mut Harness, pointer: TabletPointer) {
-    pointer.handle(h, "button:sketch.create");
+    pointer.command(h, "sketch.create");
     assert!(h.app.dialog.is_some(), "Create Sketch must request a plane");
     let [x, y] = h.at(&json!({"plane":"XY"})).unwrap();
     pointer.tap(h, egui::pos2(x as f32, y as f32));
@@ -197,29 +285,20 @@ fn native_create_sketch(h: &mut Harness, pointer: TabletPointer) {
 }
 
 fn native_rectangle(h: &mut Harness, pointer: TabletPointer) {
-    pointer.handle(h, "button:sketch.rectangle.two_point");
+    pointer.command(h, "sketch.rectangle.two_point");
     assert_eq!(h.app.tool.as_ref().map(|tool| tool.cmd), Some("sketch.rectangle.two_point"));
     let from = sketch_position(h, [-15.0, -10.0]);
     let to = sketch_position(h, [5.0, 5.0]);
     pointer.drag(h, from, to);
 }
 
-fn native_circle_target(h: &mut Harness, pointer: TabletPointer) -> &'static str {
-    if handle_at("button:sketch.circle.center").is_some() {
-        return "button:sketch.circle.center";
-    }
-    if handle_at("dropdown:sketch.circle.center").is_none() {
-        // The narrow ribbon keeps Rectangle pinned; Circle is reached through Create.
-        pointer.handle(h, "ribbon:section:SKETCH:CREATE");
-        pointer.handle(h, "create_family:Circle");
-    }
-    assert!(handle_at("dropdown:sketch.circle.center").is_some(), "Create > Circle exposes the centre/radius command");
-    "dropdown:sketch.circle.center"
+fn native_circle_target(h: &mut Harness, pointer: TabletPointer) -> String {
+    pointer.command_target(h, "sketch.circle.center")
 }
 
 fn native_circle(h: &mut Harness, pointer: TabletPointer) {
     let target = native_circle_target(h, pointer);
-    pointer.handle(h, target);
+    pointer.handle(h, &target);
 }
 
 #[test]
@@ -239,7 +318,7 @@ fn native_ribbon_sketch_workflow_draws_undoes_redoes_and_finishes() {
         h.run(&json!([{"expect":{"sketch_curves":{"own":0},"errors":0}}])).unwrap();
         pointer.handle(&mut h, "tablet:header:redo");
         h.run(&json!([{"expect":{"sketch_curves":{"own":4},"errors":0}}])).unwrap();
-        pointer.handle(&mut h, "button:sketch.finish");
+        pointer.command(&mut h, "sketch.finish");
         h.run(&json!([{"expect":{"sketching":false,"tool":null,"dialog":null,"features":1,"errors":0}}])).unwrap();
         assert_eq!(h.app.session.doc.sketch(sketch).unwrap().curves.len(), 4);
         assert!(!h.ctx.input(|input| input.pointer.any_down()));
@@ -252,7 +331,7 @@ fn native_ribbon_tool_switch_discards_only_uncommitted_geometry() {
     for pointer in [TabletPointer::Finger, TabletPointer::Pencil] {
         let mut h = native_design_workspace();
         native_create_sketch(&mut h, pointer);
-        pointer.handle(&mut h, "button:sketch.rectangle.two_point");
+        pointer.command(&mut h, "sketch.rectangle.two_point");
         let first = sketch_position(&mut h, [-15.0, -10.0]);
         pointer.tap(&mut h, first);
         assert_eq!(h.app.tool.as_ref().unwrap().pts.len(), 1);
@@ -263,7 +342,7 @@ fn native_ribbon_tool_switch_discards_only_uncommitted_geometry() {
         let edge = sketch_position(&mut h, [3.0, 0.0]);
         pointer.drag(&mut h, centre, edge);
         h.run(&json!([{"expect":{"sketch_curves":{"own":1},"errors":0}}])).unwrap();
-        pointer.handle(&mut h, "button:sketch.rectangle.two_point");
+        pointer.command(&mut h, "sketch.rectangle.two_point");
         assert!(h.app.tool.as_ref().unwrap().pts.is_empty());
         pointer.tap(&mut h, first);
         pointer.handle(&mut h, "view:confirm:cancel");
@@ -279,13 +358,13 @@ fn native_sketch_cancel_and_repeated_sessions_preserve_the_finished_design() {
     let mut h = native_design_workspace();
     native_create_sketch(&mut h, TabletPointer::Finger);
     native_rectangle(&mut h, TabletPointer::Finger);
-    TabletPointer::Finger.handle(&mut h, "button:sketch.finish");
+    TabletPointer::Finger.command(&mut h, "sketch.finish");
     let finished = h.app.session.doc.to_json();
     for pointer in [TabletPointer::Pencil, TabletPointer::Finger] {
         native_create_sketch(&mut h, pointer);
         native_rectangle(&mut h, pointer);
         h.run(&json!([{"expect":{"sketch_curves":{"own":4},"errors":0}}])).unwrap();
-        pointer.handle(&mut h, "button:sketch.cancel");
+        pointer.command(&mut h, "sketch.cancel");
         assert_eq!(h.app.session.doc.to_json(), finished, "{pointer:?} Cancel keeps the previously finished sketch");
         assert!(h.app.session.active_sketch.is_none());
         assert!(h.app.tool.is_none());
@@ -294,7 +373,7 @@ fn native_sketch_cancel_and_repeated_sessions_preserve_the_finished_design() {
     }
     native_create_sketch(&mut h, TabletPointer::Pencil);
     native_rectangle(&mut h, TabletPointer::Pencil);
-    TabletPointer::Pencil.handle(&mut h, "button:sketch.finish");
+    TabletPointer::Pencil.command(&mut h, "sketch.finish");
     h.run(&json!([{"expect":{"sketching":false,"features":2,"tool":null,"errors":0}}])).unwrap();
 }
 
@@ -302,25 +381,25 @@ fn native_sketch_cancel_and_repeated_sessions_preserve_the_finished_design() {
 fn native_input_mode_switch_preserves_the_tool_and_confirmed_first_corner() {
     let mut h = native_design_workspace();
     native_create_sketch(&mut h, TabletPointer::Pencil);
-    TabletPointer::Pencil.handle(&mut h, "button:sketch.rectangle.two_point");
+    TabletPointer::Pencil.command(&mut h, "sketch.rectangle.two_point");
     let first = sketch_position(&mut h, [-15.0, -10.0]);
     TabletPointer::Pencil.tap(&mut h, first);
     let before = h.app.tool.as_ref().unwrap().pts.clone();
     assert_eq!(before.len(), 1);
-    TabletPointer::Finger.handle(&mut h, "tablet:input_mode");
+    TabletPointer::Finger.menu_pick(&mut h, "input_mode");
     assert!(!h.app.preferences.pencil_mode);
     assert_eq!(h.app.tool.as_ref().unwrap().pts, before);
     let second = sketch_position(&mut h, [5.0, 5.0]);
     TabletPointer::Finger.tap(&mut h, second);
     h.run(&json!([{"expect":{"sketch_curves":{"own":4},"errors":0}}])).unwrap();
-    TabletPointer::Finger.handle(&mut h, "tablet:input_mode");
+    TabletPointer::Finger.menu_pick(&mut h, "input_mode");
     assert!(h.app.preferences.pencil_mode);
     assert_eq!(h.app.tool.as_ref().unwrap().cmd, "sketch.rectangle.two_point");
     let from = sketch_position(&mut h, [10.0, -10.0]);
     let to = sketch_position(&mut h, [20.0, 0.0]);
     TabletPointer::Pencil.drag(&mut h, from, to);
     h.run(&json!([{"expect":{"sketch_curves":{"own":8},"errors":0}}])).unwrap();
-    TabletPointer::Finger.handle(&mut h, "button:sketch.finish");
+    TabletPointer::Finger.command(&mut h, "sketch.finish");
     h.run(&json!([{"expect":{"sketching":false,"tool":null,"errors":0}}])).unwrap();
 }
 
@@ -357,12 +436,12 @@ fn native_interrupted_ribbon_press_preserves_the_active_sketch_tool() {
         for focus_lost in [false, true] {
             let mut h = native_design_workspace();
             native_create_sketch(&mut h, pointer);
-            pointer.handle(&mut h, "button:sketch.rectangle.two_point");
+            pointer.command(&mut h, "sketch.rectangle.two_point");
             let first = sketch_position(&mut h, [-15.0, -10.0]);
             pointer.tap(&mut h, first);
             let before = h.app.tool.as_ref().unwrap().pts.clone();
             let target = native_circle_target(&mut h, pointer);
-            let button = handle_at(target).unwrap();
+            let button = handle_at(&target).unwrap();
             pointer.send(&mut h, egui::TouchPhase::Start, button);
             if focus_lost {
                 h.frame_with_input(
@@ -420,7 +499,7 @@ fn native_selection_and_navigation_after_finish_do_not_restart_a_sketch_tool() {
         native_rectangle(&mut h, pointer);
         let sketch = h.app.session.active_sketch.unwrap();
         let bottom = h.app.session.doc.sketch(sketch).unwrap().curves[0].id.clone();
-        pointer.handle(&mut h, "button:sketch.finish");
+        pointer.command(&mut h, "sketch.finish");
         let finished = h.app.session.doc.to_json();
         let edge = screen(&mut h, [-5.0, -10.0, 0.0]);
         pointer.tap(&mut h, edge);
@@ -440,7 +519,8 @@ fn native_coalesced_ribbon_and_corner_taps_work_without_hover_or_duplicate_actio
     for pointer in [TabletPointer::Finger, TabletPointer::Pencil] {
         let mut h = native_design_workspace();
         native_create_sketch(&mut h, pointer);
-        pointer.quick_handle(&mut h, "button:sketch.rectangle.two_point");
+        let target = pointer.command_target(&mut h, "sketch.rectangle.two_point");
+        pointer.quick_handle(&mut h, &target);
         assert_eq!(h.app.tool.as_ref().map(|tool| tool.cmd), Some("sketch.rectangle.two_point"));
         let from = sketch_position(&mut h, [-15.0, -10.0]);
         let to = sketch_position(&mut h, [5.0, 5.0]);
@@ -448,7 +528,8 @@ fn native_coalesced_ribbon_and_corner_taps_work_without_hover_or_duplicate_actio
         pointer.quick_handle(&mut h, "view:confirm:cancel");
         assert!(h.app.tool.is_none());
         h.run(&json!([{"expect":{"sketching":true,"sketch_curves":{"own":4},"errors":0}}])).unwrap();
-        pointer.quick_handle(&mut h, "button:sketch.finish");
+        let target = pointer.command_target(&mut h, "sketch.finish");
+        pointer.quick_handle(&mut h, &target);
         h.run(&json!([{"expect":{"sketching":false,"features":1,"tool":null,"dialog":null,"errors":0}}])).unwrap();
         assert!(h.app.pointers.contacts().is_empty());
         assert!(!h.ctx.input(|input| input.pointer.any_down()));
@@ -641,6 +722,37 @@ fn tablet_accessibility_tree_exposes_and_activates_the_real_finish_sketch_button
         1
     );
     assert_eq!(h.app.session.doc.sketch(sketch_id).unwrap().curves.len(), 4, "the committed sketch survives accessibility activation");
+}
+
+#[test]
+fn tablet_new_dimension_switches_from_number_pad_to_keyboard_without_losing_the_draft() {
+    use solidcraft_ui_egui::input_sources::PointerFrame;
+    let mut h = tablet_sketch_tool(false, "sketch.dimension");
+    h.app.run("sketch.line", json!({"points":[[10,10],[40,10]],"infer":false,"connect":false})).unwrap();
+    native_frames(&mut h, 3);
+    let sketch = h.app.session.active_sketch.unwrap();
+    let at = sketch_position(&mut h, [25.0, 10.0]);
+    TabletPointer::Finger.tap(&mut h, at);
+    let [x, y] = h.widget("Keyboard").expect("a new touch dimension exposes its number pad's Keyboard action");
+    assert!(h.output.ime.is_none(), "the number pad starts without requesting UIKit's keyboard");
+    TabletPointer::Finger.tap(&mut h, egui::pos2(x as f32, y as f32));
+    assert!(h.output.ime.is_some(), "Keyboard explicitly requests native text input while the draft remains open");
+    assert_eq!(h.app.session.active_sketch, Some(sketch));
+    h.frame_with_input(vec![egui::Event::Text("42".into())], PointerFrame { native_touch_pointer: true, ..Default::default() });
+    native_frames(&mut h, 3);
+    for pressed in [true, false] {
+        h.frame_with_input(
+            vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }],
+            PointerFrame { native_touch_pointer: true, ..Default::default() },
+        );
+    }
+    native_frames(&mut h, 3);
+    let sketch = h.app.session.doc.sketch(sketch).unwrap();
+    let param = sketch.constraints.iter().find_map(|constraint| constraint.param.as_deref()).expect("Return creates the driving dimension");
+    assert_eq!(h.app.session.doc.param(param).unwrap().expr, "42");
+    assert_eq!(sketch.curves.len(), 1, "editing preserves the measured line");
+    assert!(h.app.session.active_sketch.is_some(), "committing the value keeps the sketch open");
+    assert!(h.output.ime.is_none(), "Return closes the inline editor's keyboard");
 }
 
 #[test]
@@ -904,28 +1016,8 @@ fn native_pencil_takes_over_a_pending_finger_shape_at_its_own_origin() {
 }
 
 fn document_menu_pick(h: &mut Harness, id: &str) {
-    h.run(&json!([{"click":{"handle":"tablet:header:documents"}}])).unwrap();
-    if rect_of(id).is_some() {
-        h.run(&json!([{"click":{"handle":id}}])).unwrap();
-        return;
-    }
-    let scroll_at =
-        ["tablet:view.browser", "tablet:view.timeline", "tablet:document:0", "tablet:view:new", "tablet:view:close", "tablet:document:close"]
-            .into_iter()
-            .find_map(rect_of)
-            .unwrap()
-            .center();
-    h.call("ui.scroll", json!({"x":scroll_at.x,"y":scroll_at.y,"delta":1000}));
-    h.frames(15);
-    for _ in 0..6 {
-        if rect_of(id).is_some() {
-            h.run(&json!([{"click":{"handle":id}}])).unwrap();
-            return;
-        }
-        h.call("ui.scroll", json!({"x":scroll_at.x,"y":scroll_at.y,"delta":-160}));
-        h.frames(15);
-    }
-    panic!("document menu item {id} is not reachable by scrolling");
+    TabletPointer::Finger.handle(h, "tablet:header:documents");
+    TabletPointer::Finger.sheet_pick(h, id);
 }
 
 fn pencil_frame(h: &mut Harness, phase: egui::TouchPhase, pos: egui::Pos2, mirror: bool) {
@@ -1009,13 +1101,19 @@ fn native_pencil_draws_with_a_finger_already_resting_on_the_canvas() {
         h.frames(3);
         assert!(!h.ctx.input(|input| input.pointer.primary_down()));
         h.run(&json!([{"expect":{"sketch_curves":{"own":1},"errors":0}}])).unwrap();
-        h.run(&json!([
-            {"click":{"handle":"tablet:input_mode"}},
-            {"expect":{"prefs":{"pencil_mode":false}}}
-        ]))
-        .unwrap();
+        // A new Pencil stroke away from the previous endpoint ends that chain.
+        // Cancelling its preview keeps the committed segment and an empty Line tool.
+        assert_eq!(h.app.tool.as_ref().map(|tool| (tool.cmd, tool.pts.len())), Some(("sketch.line", 0)));
+        assert!(h.app.pointers.contacts().is_empty(), "the palm and cancelled Pencil have both left");
+        TabletPointer::Finger.menu_pick(&mut h, "input_mode");
+        h.run(&json!([{"expect":{"prefs":{"pencil_mode":false}}}])).unwrap();
+        assert_eq!(h.app.tool.as_ref().map(|tool| (tool.cmd, tool.pts.len())), Some(("sketch.line", 0)), "the menu preserves the cancelled draft");
+        let start = point(&mut h, 10.0);
+        finger_tap(&mut h, start, 2);
+        assert_eq!(h.app.tool.as_ref().unwrap().pts.len(), 1, "the finger places the new line's first point");
+        h.run(&json!([{"expect":{"sketch_curves":{"own":1},"errors":0}}])).unwrap();
         let c = point(&mut h, 20.0);
-        finger_tap(&mut h, c, 2);
+        finger_tap(&mut h, c, 3);
         h.run(&json!([{"expect":{"sketch_curves":{"own":2},"errors":0}}])).unwrap();
     }
 }
@@ -1466,7 +1564,9 @@ fn tablet_preference_round_trip_preserves_desktop_choices() {
         {"call":"ui.prefs","params":{"ribbon_tabs_only":true,"tablet_layout":true}}
     ]))
     .unwrap();
-    document_menu_pick(&mut h, "tablet:view.browser");
+    let browser_before = h.app.ui.show_browser;
+    TabletPointer::Finger.handle(&mut h, "tablet:view.browser");
+    assert_ne!(h.app.ui.show_browser, browser_before, "the corner control toggles Browser");
     // View toggles commit their panel placement on the following host frame.
     h.frames(3);
     let browser_requested =
@@ -1498,39 +1598,26 @@ fn tablet_preference_round_trip_preserves_desktop_choices() {
 
 #[test]
 fn tablet_ribbon_keeps_solidcraft_controls_touch_sized_inside_each_window() {
-    let mut h = Harness::new();
-    h.run(&json!([
-        {"call":"ui.home","params":{"open":false}},
-        {"call":"ui.prefs","params":{"tablet_layout":true,"ribbon_tabs_only":false}}
-    ]))
-    .unwrap();
+    let mut h = native_design_workspace();
     for (width, height) in [(1280, 720), (1024, 768), (768, 1024), (800, 600)] {
         h.run(&json!([{ "call":"ui.resize", "params":{"width":width,"height":height} }])).unwrap();
-        assert!(rect_of("tablet:rail").is_none(), "the private tool rail is gone");
-        let ribbon = rect_of("toolbar").unwrap();
-        assert!(h.ctx.content_rect().contains_rect(ribbon), "ribbon stays inside {width} x {height}");
-        for id in ["ribbon:workspace", "tab:MODEL", "button:sketch.create"] {
+        TabletPointer::Finger.open_tools(&mut h);
+        let tools = rect_of("tablet:tools").unwrap();
+        assert!(h.ctx.content_rect().contains_rect(tools), "tool list stays inside {width} x {height}");
+        assert!(rect_of("toolbar").is_none(), "the touch host replaces the desktop ribbon band");
+        for id in ["tablet:tools:tabs", "tablet:tools:hide", "toolbar:sketch.create"] {
             let rect = rect_of(id).unwrap_or_else(|| panic!("missing {id} at {width} x {height}"));
-            assert!(ribbon.contains_rect(rect), "{id} stays inside the ribbon at {width} x {height}: {rect:?}");
+            assert!(tools.contains_rect(rect), "{id} stays inside the tool list at {width} x {height}: {rect:?}");
             assert!(rect.width() >= 48.0 && rect.height() >= 48.0, "{id} keeps a 48-point touch target: {rect:?}");
         }
-        let layout = &h.app.universal_panel_frame().unwrap().layout;
-        let capacity = solidcraft_ui_egui::panel_runtime::egui_rect(layout.capacity);
-        assert!(capacity.top() >= ribbon.bottom(), "panels reserve the top ribbon");
-        assert!(capacity.left() < 24.0, "no left rail takes panel capacity");
         let header = rect_of("tablet:header").unwrap();
         assert!(h.ctx.content_rect().contains_rect(header));
+        assert_eq!(rect_of("tablet:header:file"), rect_of("tablet:header:documents"), "File is an alias of the document control");
+        let layout = &h.app.universal_panel_frame().unwrap().layout;
+        let capacity = solidcraft_ui_egui::panel_runtime::egui_rect(layout.capacity);
+        assert!(capacity.top() >= header.bottom(), "panels leave the floating header clear");
         let mut header_buttons = Vec::new();
-        for id in [
-            "tablet:header:home",
-            "tablet:header:file",
-            "tablet:header:save",
-            "tablet:header:undo",
-            "tablet:header:redo",
-            "tablet:header:documents",
-            "tablet:input_mode",
-            "tablet:header:settings",
-        ] {
+        for id in ["tablet:header:home", "tablet:header:documents", "tablet:header:workspace", "tablet:header:search", "tablet:header:menu"] {
             let rect = rect_of(id).unwrap();
             assert!(header.contains_rect(rect), "{id} stays inside the header at {width} x {height}");
             assert!(rect.width() >= 48.0 && rect.height() >= 48.0, "{id} keeps a 48-point touch target: {rect:?}");
@@ -1538,6 +1625,19 @@ fn tablet_ribbon_keeps_solidcraft_controls_touch_sized_inside_each_window() {
                 assert!(!rect.intersects(*other), "{id} does not overlap another header action");
             }
             header_buttons.push(rect);
+        }
+        for action in ["undo", "redo"] {
+            let id = format!("tablet:header:{action}");
+            if let Some(rect) = rect_of(&id) {
+                let history = rect_of("tablet:history").unwrap();
+                assert!(history.contains_rect(rect) && h.ctx.content_rect().contains_rect(history));
+                assert!(!history.intersects(header), "history has its own separate card");
+                assert!(rect.width() >= 48.0 && rect.height() >= 48.0);
+            } else {
+                TabletPointer::Finger.handle(&mut h, "tablet:header:menu");
+                TabletPointer::Finger.reveal(&mut h, &format!("tablet:sheet:{action}"), "tablet:sheet:scroll");
+                h.run(&json!([{"key":"Escape"}])).unwrap();
+            }
         }
         for id in ["fit", "home", "selection_mode", "visual_style", "display"] {
             let rect = rect_of(&format!("nav:slot:{id}")).unwrap();
@@ -1548,11 +1648,13 @@ fn tablet_ribbon_keeps_solidcraft_controls_touch_sized_inside_each_window() {
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     for (width, height) in [(1024, 768), (768, 1024), (800, 600)] {
         h.run(&json!([{ "call":"ui.resize", "params":{"width":width,"height":height} }])).unwrap();
-        let ribbon = rect_of("toolbar").unwrap();
-        let finish = rect_of("button:sketch.finish").unwrap();
-        let cancel = rect_of("button:sketch.cancel").unwrap();
-        assert!(ribbon.contains_rect(finish) && ribbon.contains_rect(cancel), "sketch completion stays reachable at {width} x {height}");
-        assert!(finish.height() >= 48.0 && cancel.height() >= 48.0);
+        TabletPointer::Finger.section(&mut h, "catalog/sketch/finish_sketch");
+        TabletPointer::Finger.reveal(&mut h, "toolbar:sketch.cancel", "tablet:tools:scroll");
+        let finish = rect_of("toolbar:sketch.finish").unwrap();
+        let cancel = rect_of("toolbar:sketch.cancel").unwrap();
+        let scroll = rect_of("tablet:tools:scroll").unwrap();
+        assert!(scroll.contains_rect(finish) && scroll.contains_rect(cancel), "sketch completion stays reachable at {width} x {height}");
+        assert!(finish.width() >= 48.0 && finish.height() >= 48.0 && cancel.width() >= 48.0 && cancel.height() >= 48.0);
         assert!(!finish.intersects(cancel));
         for id in ["view:confirm:ok", "view:confirm:cancel"] {
             let rect = rect_of(id).unwrap();
@@ -1566,21 +1668,25 @@ fn tablet_ribbon_keeps_solidcraft_controls_touch_sized_inside_each_window() {
 fn tablet_folded_ribbon_stays_open_between_finger_taps() {
     let mut h = tablet_box();
     h.run(&json!([{"call":"ui.prefs","params":{"ribbon_tabs_only":true}}])).unwrap();
-    assert!(rect_of("ribbon:folded").is_some());
-    let tab = rect_of("tab:MODEL").unwrap();
-    assert!(tab.height() >= 48.0);
+    TabletPointer::Finger.open_tools(&mut h);
+    TabletPointer::Finger.handle(&mut h, "tablet:tools:hide");
+    assert!(rect_of("toolbar:sketch.create").is_none(), "tucking hides the command list");
+    let tab = rect_of("tablet:tools:tabs").unwrap();
+    assert!(tab.width() >= 48.0 && tab.height() >= 48.0);
     finger_tap(&mut h, tab.center(), 10);
-    assert!(rect_of("ribbon:open").is_some(), "lifting the finger must not close the folded ribbon");
-    let create = rect_of("button:sketch.create").unwrap();
+    let create = rect_of("toolbar:sketch.create").expect("lifting the finger keeps the tool list open");
     finger_tap(&mut h, create.center(), 11);
     assert!(h.app.dialog.is_some(), "the next finger tap starts the shared Create Sketch action");
-    assert!(!h.app.ui.ribbon_open, "starting a command folds the ribbon again");
+    assert!(rect_of("tablet:tools:hide").is_none(), "starting a command tucks the list to free the canvas");
+    assert!(h.app.preferences.ribbon_tabs_only, "touch navigation preserves the desktop ribbon preference");
     h.run(&json!([{"key":"Escape"}])).unwrap();
-    let tab = rect_of("tab:MODEL").unwrap();
-    finger_tap(&mut h, tab.center(), 12);
-    assert!(rect_of("ribbon:open").is_some());
-    finger_tap(&mut h, egui::pos2(800.0, 550.0), 13);
-    assert!(!h.app.ui.ribbon_open, "a tap outside dismisses the ribbon");
+    TabletPointer::Finger.open_tools(&mut h);
+    TabletPointer::Finger.handle(&mut h, "tablet:tools:tabs");
+    assert!(rect_of("tablet:sheet:tab:MODEL").is_some(), "the tab sheet survives the finger lift");
+    let outside = egui::pos2(h.ctx.content_rect().right() - 8.0, h.ctx.content_rect().center().y);
+    finger_tap(&mut h, outside, 13);
+    assert!(rect_of("tablet:sheet:scroll").is_none(), "a tap outside dismisses the tab sheet");
+    assert!(h.app.dialog.is_none() && h.app.tool.is_none(), "dismissing the sheet does not activate a command");
 }
 
 #[test]
@@ -1604,44 +1710,38 @@ fn tablet_pencil_keeps_group_menu_open_when_hover_follow_is_enabled() {
     let mut h = tablet_box();
     h.app.preferences.ribbon_menus_follow_hover = true;
     h.frames(3);
-    let group = rect_of("ribbon:section:MODEL:CREATE").unwrap().center();
-    pencil_frame(&mut h, egui::TouchPhase::Start, group, true);
-    pencil_frame(&mut h, egui::TouchPhase::End, group, true);
-    h.frames(3);
-    assert!(rect_of("toolbar_dropdown").is_some(), "lifting the Pencil must preserve the opened group menu");
-    assert!(rect_of("dropdown:solid.box").is_some(), "shared SolidCraft commands stay reachable");
+    TabletPointer::Pencil.section(&mut h, "catalog/model/create");
+    assert!(h.ctx.read_response(egui::Id::unique("touch_section_back")).is_some(), "lifting the Pencil preserves the expanded section");
+    TabletPointer::Pencil.reveal(&mut h, "toolbar:solid.box", "tablet:tools:scroll");
+    assert!(h.app.dialog.is_none() && h.app.tool.is_none(), "opening a section does not run its first command");
+    TabletPointer::Pencil.handle(&mut h, "toolbar:solid.box");
+    assert!(h.app.dialog.is_some() || h.app.tool.is_some(), "the next Pencil tap starts the shared Box command");
 }
 
 #[test]
 fn tablet_header_keeps_input_mode_documents_and_settings_accessible() {
-    let mut h = Harness::new();
-    h.run(&json!([
-        {"call":"ui.home","params":{"open":false}},
-        {"call":"ui.prefs","params":{"tablet_layout":true,"pencil_mode":true}},
-        {"click":{"handle":"tablet:input_mode"}},
-        {"expect":{"prefs":{"pencil_mode":false}}},
-        {"click":{"handle":"tablet:input_mode"}},
-        {"expect":{"prefs":{"pencil_mode":true}}},
-        {"click":{"handle":"tablet:header:documents"}},
-        {"expect":{"shown_handles":["tablet:document:0"]}},
-        {"key":"Escape"},
-        {"click":{"handle":"tablet:header:settings"}},
-        {"expect":{"prefs":{"dialog":"General"}}}
-    ]))
-    .unwrap();
+    let mut h = native_design_workspace();
+    TabletPointer::Finger.menu_pick(&mut h, "input_mode");
+    assert!(!h.app.preferences.pencil_mode);
+    TabletPointer::Finger.menu_pick(&mut h, "input_mode");
+    assert!(h.app.preferences.pencil_mode);
+    TabletPointer::Finger.handle(&mut h, "tablet:header:documents");
+    TabletPointer::Finger.reveal(&mut h, "tablet:sheet:document:0", "tablet:sheet:scroll");
+    h.run(&json!([{"key":"Escape"}])).unwrap();
+    TabletPointer::Finger.menu_pick(&mut h, "preferences");
+    h.run(&json!([{"expect":{"prefs":{"dialog":"General"}}}])).unwrap();
 }
 
 #[test]
 fn tablet_header_fits_narrow_ipad_windows() {
-    let mut h = Harness::new();
-    h.app.home.open = false;
-    h.app.preferences.tablet_layout = true;
+    let mut h = native_design_workspace();
     for width in [320, 480, 600] {
         h.run(&json!([{"call":"ui.resize","params":{"width":width,"height":600}}])).unwrap();
         let header = rect_of("tablet:header").unwrap();
         assert!(h.ctx.content_rect().contains_rect(header));
+        assert_eq!(rect_of("tablet:header:file"), rect_of("tablet:header:documents"), "aliases refer to the same button");
         let mut controls = Vec::new();
-        for id in ["tablet:header:home", "tablet:header:file", "tablet:header:documents", "tablet:input_mode", "tablet:header:settings"] {
+        for id in ["tablet:header:home", "tablet:header:documents", "tablet:header:workspace", "tablet:header:search", "tablet:header:menu"] {
             let rect = rect_of(id).unwrap();
             assert!(rect.is_finite() && rect.width() >= 48.0 && rect.height() >= 48.0, "{id} at {width}: {rect:?}");
             assert!(header.contains_rect(rect));
@@ -1650,10 +1750,14 @@ fn tablet_header_fits_narrow_ipad_windows() {
             }
             controls.push(rect);
         }
-        if let Some(save) = rect_of("tablet:header:save") {
-            assert!(header.contains_rect(save));
-            assert!(controls.iter().all(|other| !save.intersects(*other)));
+        TabletPointer::Finger.handle(&mut h, "tablet:header:menu");
+        for id in ["input_mode", "preferences"] {
+            TabletPointer::Finger.reveal(&mut h, &format!("tablet:sheet:{id}"), "tablet:sheet:scroll");
         }
+        h.run(&json!([{"key":"Escape"}])).unwrap();
+        TabletPointer::Finger.handle(&mut h, "tablet:header:documents");
+        TabletPointer::Finger.reveal(&mut h, "tablet:sheet:save", "tablet:sheet:scroll");
+        h.run(&json!([{"key":"Escape"}])).unwrap();
     }
 }
 
@@ -1662,12 +1766,12 @@ fn tablet_document_menu_keeps_views_and_unsaved_close_protection() {
     let mut h = tablet_box();
     let count = |h: &Harness| solidcraft_ui_egui::documents::views_info(&h.app, h.app.docs.active).len();
     let before = count(&h);
-    document_menu_pick(&mut h, "tablet:view:new");
+    document_menu_pick(&mut h, "view:new");
     assert_eq!(count(&h), before + 1);
-    document_menu_pick(&mut h, "tablet:view:close");
+    document_menu_pick(&mut h, "view:close");
     assert_eq!(count(&h), before);
     assert!(h.app.session.is_dirty());
-    document_menu_pick(&mut h, "tablet:document:close");
+    document_menu_pick(&mut h, "document:close");
     assert_eq!(h.app.docs.closing, Some(h.app.docs.active), "touch closing retains the unsaved-changes prompt");
     h.run(&json!([{"key":"Escape"}])).unwrap();
     assert!(h.app.docs.closing.is_none());
@@ -1700,11 +1804,16 @@ fn tablet_large_model_remains_selectable_and_undoable_on_mini_and_narrow_windows
         h.app.fit_view();
         native_frames(&mut h, 8);
         let content = h.ctx.content_rect();
-        for handle in ["tablet:header:documents", "tablet:header:settings", "tablet:input_mode", "ribbon:workspace", "nav:slot:fit"] {
+        for handle in ["tablet:header:documents", "tablet:header:menu", "tablet:header:workspace", "tablet:header:search", "nav:slot:fit"] {
             let rect = rect_of(handle).unwrap_or_else(|| panic!("missing {handle} at {width} x {height}"));
             assert!(rect.width() >= 48.0 && rect.height() >= 48.0, "{handle} remains touch-sized");
             assert!(content.contains_rect(rect), "{handle} is reachable at {width} x {height}: {rect:?}");
         }
+        TabletPointer::Finger.handle(&mut h, "tablet:header:menu");
+        for id in ["input_mode", "preferences"] {
+            TabletPointer::Finger.reveal(&mut h, &format!("tablet:sheet:{id}"), "tablet:sheet:scroll");
+        }
+        h.run(&json!([{"key":"Escape"}])).unwrap();
         let edge = screen(&mut h, [5.0, 0.0, 10.0]);
         assert!(content.contains(edge), "the fitted model remains in the current window");
         finger_tap(&mut h, edge, 900);
@@ -1720,8 +1829,10 @@ fn tablet_large_model_remains_selectable_and_undoable_on_mini_and_narrow_windows
             let target = if rect_of(&header).is_some() {
                 header
             } else {
-                TabletPointer::Finger.handle(&mut h, "tablet:header:documents");
-                format!("tablet:document:{action}")
+                TabletPointer::Finger.handle(&mut h, "tablet:header:menu");
+                let target = format!("tablet:sheet:{action}");
+                TabletPointer::Finger.reveal(&mut h, &target, "tablet:sheet:scroll");
+                target
             };
             let rect = rect_of(&target).unwrap_or_else(|| panic!("missing history action {target} at width {width}"));
             assert!(content.contains_rect(rect) && rect.width() >= 48.0 && rect.height() >= 48.0);

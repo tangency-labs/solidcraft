@@ -29,8 +29,6 @@ pub(crate) use jobs::{
 };
 mod library;
 mod library_data;
-#[cfg(test)]
-mod light_union_tests;
 mod lights;
 mod optical_bindings;
 mod physical_library;
@@ -173,7 +171,7 @@ CommandSpec::new("render.shot.remove", "Remove Render Shot", crate::checked!("re
     .contract(&shots::CONTRACT)
     .output(crate::schema::output_schema_for::<crate::schema::render_shots::ShotChange>)
     .params("name, expected_revision:u64. Removes only that saved setup in one undo; retains resources, geometry and captured results."),
-CommandSpec::new("render.library.preview", "Inspect Original Surface Map", crate::checked!("render.library.preview", library::preview)).icon("appearance").noundo().doc_only()
+CommandSpec::new("render.library.preview", "Inspect Render Library Source", crate::checked!("render.library.preview", library::preview)).icon("appearance").noundo().doc_only()
     .contract(&library::PREVIEW_CONTRACT)
     .output(crate::schema::output_schema_for::<crate::schema::render_library::LibraryPreview>)
     .params("id: SURF-*. Returns bounded hash-verified original base-color PNG bytes and source-map fidelity label, not a rendered material thumbnail. No external paths, rendering or document edits."),

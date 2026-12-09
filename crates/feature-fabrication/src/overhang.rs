@@ -1,6 +1,6 @@
 //! Overhang measurements from a body's trimmed CAD surfaces.
 
-use solidcraft_kernel::{FaceSurface, KernelError, Result, body::Body, face_surface};
+use solidcraft_kernel::{Body, FaceSurface, KernelError, Result, face_surface};
 use solidcraft_kernel_api::TrimmedFace;
 use solidcraft_math::{Vec3, Vec3Geom};
 

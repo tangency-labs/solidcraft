@@ -69,7 +69,7 @@ fn off_faces(b: &crate::Body, p: Vec3, keep: impl Fn(&solidcore_record::brep::Su
         .iter()
         .filter(|f| keep(f.nurbs.as_ref().unwrap_or(&f.surface)))
         .filter_map(|f| {
-            let s = solidcraft_kernel_services::brep::eval::SurfaceEval::new(&f.surface).ok()?;
+            let s = solidcore_ops::eval_surface::ExactSurface::new(&f.surface).ok()?;
             let uv = s.project(p, None, f64::INFINITY)?;
             Some(s.point(uv)?.dist(p))
         })
@@ -453,7 +453,7 @@ fn a_cubic_section_and_an_arc_section_take_three_rails() {
                         !matches!(f.surface, solidcore_record::brep::Surface::Plane { .. } | solidcore_record::brep::Surface::PlaneThrough { .. })
                     })
                     .filter_map(|f| {
-                        let s = solidcraft_kernel_services::brep::eval::SurfaceEval::new(&f.surface).ok()?;
+                        let s = solidcore_ops::eval_surface::ExactSurface::new(&f.surface).ok()?;
                         let uv = s.project(Vec3::new(x, y, 0.0), None, f64::INFINITY)?;
                         Some(s.point(uv)?.dist(Vec3::new(x, y, 0.0)))
                     })
@@ -723,6 +723,63 @@ fn two_rails_to_the_apex_of_a_pyramid() {
     assert!(close(volume(&b), 4000.0, 1e-4), "volume {}", volume(&b));
 }
 
+/// A rail up the side of a loft to the point 30 mm above the origin, from `(x, y)` on the base at
+/// z = 0, `r(t)` of the way out at t = z / 30 (1 at the base, 0 at the apex).
+fn to_apex_from(x: f64, y: f64, r: impl Fn(f64) -> f64) -> Vec<Vec3> {
+    (0..=60).map(|i| f64::from(i) / 60.0).map(|t| Vec3::new(x * r(t), y * r(t), 30.0 * t)).collect()
+}
+
+/// Straight rails up all four corners of a square of half side 10 to the point 30 mm up: the
+/// pyramid, 20² · 30 / 3 = 4000, as with two (#20985: more than two rails were refused).
+#[test]
+fn four_rails_to_the_apex_of_a_pyramid() {
+    let apex = Vec3::new(0.0, 0.0, 30.0);
+    let rails: Vec<Vec<Vec3>> =
+        [(10.0, 10.0), (-10.0, 10.0), (-10.0, -10.0), (10.0, -10.0)].iter().map(|&(x, y)| to_apex_from(x, y, |t| 1.0 - t)).collect();
+    let b = crate::loft_to_point_with_rails(&at(0.0), &square(10.0), apex, &rails, RailFit::Scale).unwrap();
+    assert!(close(volume(&b), 4000.0, 1e-4), "volume {}", volume(&b));
+    let worst = rails.iter().flatten().map(|p| off(&b, *p)).fold(0.0, f64::max);
+    assert!(worst < 1e-3, "a rail is {worst} mm off the loft");
+}
+
+/// Three straight rails a third of a turn apart up a cone of radius 20 and height 30: the cone,
+/// π r² h / 3 = 4000π.
+#[test]
+fn three_rails_up_a_cone_leave_the_cone() {
+    let apex = Vec3::new(0.0, 0.0, 30.0);
+    let rails: Vec<Vec<Vec3>> =
+        (0..3).map(|i| 2.0 * PI * f64::from(i) / 3.0).map(|a| to_apex_from(20.0 * a.cos(), 20.0 * a.sin(), |t| 1.0 - t)).collect();
+    let b = crate::loft_to_point_with_rails(&at(0.0), &circle(20.0), apex, &rails, RailFit::Scale).unwrap();
+    let want = 4000.0 * PI;
+    assert!(close(volume(&b), want, 1e-4), "volume {} vs {want}", volume(&b));
+    let worst = rails.iter().flatten().map(|p| off(&b, *p)).fold(0.0, f64::max);
+    assert!(worst < 1e-3, "a rail is {worst} mm off the loft");
+}
+
+/// Four rails curving in up the corners of a square of half side 10, each 1 − t² of the way out
+/// at t = z / 30: each station is the square of half side 10 (1 − t²), so the volume is
+/// 12000 ∫₀¹ (1 − t²)² dt = 6400.
+#[test]
+fn four_curved_rails_to_the_apex_shape_every_station() {
+    let apex = Vec3::new(0.0, 0.0, 30.0);
+    let rails: Vec<Vec<Vec3>> =
+        [(10.0, 10.0), (-10.0, 10.0), (-10.0, -10.0), (10.0, -10.0)].iter().map(|&(x, y)| to_apex_from(x, y, |t| 1.0 - t * t)).collect();
+    let b = crate::loft_to_point_with_rails(&at(0.0), &square(10.0), apex, &rails, RailFit::Scale).unwrap();
+    assert!(close(volume(&b), 6400.0, 1e-3), "volume {}", volume(&b));
+    let worst = rails.iter().flatten().map(|p| off(&b, *p)).fold(0.0, f64::max);
+    assert!(worst < 1e-2, "a rail is {worst} mm off the loft");
+}
+
+/// Three rails of which two start at the same corner of the base cannot be told apart there:
+/// refused, naming why.
+#[test]
+fn three_rails_two_from_one_point_are_refused() {
+    let apex = Vec3::new(0.0, 0.0, 30.0);
+    let rails: Vec<Vec<Vec3>> = [(10.0, 10.0), (10.0, 10.0), (-10.0, -10.0)].iter().map(|&(x, y)| to_apex_from(x, y, |t| 1.0 - t)).collect();
+    let e = crate::loft_to_point_with_rails(&at(0.0), &square(10.0), apex, &rails, RailFit::Scale).unwrap_err();
+    assert!(e.to_string().contains("meet a section at the same point"), "{e}");
+}
+
 /// A rail that ends beside the apex does not reach the point the loft goes to: refused.
 #[test]
 fn a_rail_that_misses_the_apex_is_refused() {
@@ -865,7 +922,7 @@ pub(crate) fn knot_crease(b: &crate::Body) -> f64 {
 }
 
 /// The unit normal of `e` at (u, v), by solidcore's normal of a surface's partials.
-fn surface_normal(e: &solidcraft_kernel_services::brep::eval::SurfaceEval, u: f64, v: f64) -> Option<Vec3> {
+fn surface_normal(e: &solidcore_ops::eval_surface::ExactSurface, u: f64, v: f64) -> Option<Vec3> {
     e.derivs(u, v).and_then(|(_, du, dv)| solidcore_ops::form_curves::selection_normal(du, dv))
 }
 
@@ -873,9 +930,9 @@ fn normal_angle(a: Vec3, b: Vec3) -> f64 {
     a.dot(b).abs().min(1.0).acos().to_degrees()
 }
 
-fn knot_creases(b: &crate::Body) -> (f64, Vec<solidcraft_kernel_services::brep::eval::SurfaceEval>) {
+fn knot_creases(b: &crate::Body) -> (f64, Vec<solidcore_ops::eval_surface::ExactSurface>) {
+    use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::brep as rb;
-    use solidcraft_kernel_services::brep::eval::SurfaceEval;
     let (normal, angle) = (surface_normal, normal_angle);
     let mut worst = 0.0f64;
     let mut evals = Vec::new();
@@ -889,7 +946,7 @@ fn knot_creases(b: &crate::Body) -> (f64, Vec<solidcraft_kernel_services::brep::
             rb::Surface::RationalSpline { u_knots, v_knots, homogeneous } => (u_knots, v_knots, homogeneous.len(), homogeneous[0].len()),
             other => panic!("a loft face that is not a spline: {other:?}"),
         };
-        let e = SurfaceEval::new(s).unwrap();
+        let e = ExactSurface::new(s).unwrap();
         let range = |k: &Vec<f64>, n: usize| (k[k.len() - n - 1], k[n]);
         let (u0, u1) = range(uk, rows);
         let (v0, v1) = range(vk, cols);
@@ -937,13 +994,13 @@ fn knot_creases(b: &crate::Body) -> (f64, Vec<solidcraft_kernel_services::brep::
 
 /// The largest angle (degrees) between the normals of two of the surfaces `evals` where an edge
 /// of `b` lies on both.
-fn edge_creases(b: &crate::Body, evals: &[solidcraft_kernel_services::brep::eval::SurfaceEval]) -> f64 {
+fn edge_creases(b: &crate::Body, evals: &[solidcore_ops::eval_surface::ExactSurface]) -> f64 {
     let (normal, angle) = (surface_normal, normal_angle);
     let mut worst = 0.0f64;
     // Where two faces meet: each edge's points with the normals of the faces they lie on.
     for edge in &b.record().edges {
         let curve = edge.nurbs.as_ref().unwrap_or(&edge.curve);
-        let Ok(c) = solidcraft_kernel_services::brep::eval::CurveEval::new(curve) else { continue };
+        let Ok(c) = solidcore_ops::eval_curve::ExactCurve::read(curve) else { continue };
         for j in 1..32 {
             let t = edge.interval[0] + (edge.interval[1] - edge.interval[0]) * f64::from(j) / 32.0;
             let Some(p) = c.point(t) else { continue };

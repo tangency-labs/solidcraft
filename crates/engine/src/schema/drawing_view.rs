@@ -228,7 +228,7 @@ impl JsonSchema for StyleParam {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         let names: Vec<Value> = VisualStyle::ALL.iter().filter_map(|s| serde_json::to_value(s).ok()).collect();
         json_schema!({
-            "description": "How the model draws: visible (the default), visible_hidden, shaded, shaded_visible or shaded_visible_hidden.",
+            "description": "How the model draws: visible (the default), visible_hidden, shaded, shaded_visible, shaded_visible_hidden or unlit_visible (assigned colours without lighting, with visible edges).",
             "type": "string",
             "enum": names
         })
@@ -880,6 +880,8 @@ pub struct ViewBodyResult {
 pub struct InspectResult {
     pub view: String,
     pub sheet: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub breaks: Option<super::drawing_break::SavedBreaks>,
     /// `base`, `projected`, `section`, `pictorial`, `auxiliary` or `flat`.
     pub kind: &'static str,
     /// The design it draws: its own source, or its base view's.
@@ -1919,7 +1921,3 @@ pub struct MeasurementResult {
     /// `exact`, or `approximate` for an edge found again only by its pieces.
     pub status: &'static str,
 }
-
-#[cfg(test)]
-#[path = "drawing_view_tests.rs"]
-mod tests;

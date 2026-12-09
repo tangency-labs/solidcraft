@@ -36,6 +36,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
+use crate::geom::tol::xsect_tol_3d_from_zones;
 use crate::intersect::curve_class::p1::{CurveClassification, CurveInterval};
 use crate::intersect::curve_class::p2::ResetOptions;
 use crate::intersect::point_class::{PointClassType, PointClassification};
@@ -932,12 +933,40 @@ impl FilletSolver {
                         continue;
                     }
                     // The section's ends lie on the side edges: a first or last run off the
-                    // face no longer than the classification's tolerance is its end on
-                    // that edge.
+                    // face no longer than the classification's intersection tolerance against
+                    // the boundary entity it meets (`approx_tol + entity_tol`, matching
+                    // `curve_class::p9::edge_solutions`) is its end on that edge.
                     if j == 0 || j + 1 == n {
                         let a = section.evaluate_point(k, ivl.interval.min())?;
                         let b = section.evaluate_point(k, ivl.interval.max())?;
-                        if a.distance(b) <= approx_tol {
+                        let mut boundary_zone = 0.0_f64;
+                        for pc in [&ivl.start, &ivl.end] {
+                            match (pc.point_class(), pc.object()) {
+                                (PointClassType::Edge, Some(o)) => {
+                                    if let Ok(EntityRef::Edge(e)) = o.target_entity() {
+                                        let zone = target.edge(e)?.tolerance;
+                                        if zone.is_finite() && zone > boundary_zone {
+                                            boundary_zone = zone;
+                                        }
+                                    }
+                                }
+                                (PointClassType::Vertex, Some(o)) => {
+                                    if let Ok(EntityRef::Vertex(v)) = o.target_entity() {
+                                        let zone = target.vertex(v)?.tolerance;
+                                        if zone.is_finite() && zone > boundary_zone {
+                                            boundary_zone = zone;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        let end_tol = if boundary_zone > 0.0 {
+                            xsect_tol_3d_from_zones(k, boundary_zone, approx_tol)
+                        } else {
+                            approx_tol
+                        };
+                        if a.distance(b) <= end_tol {
                             continue;
                         }
                     }

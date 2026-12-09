@@ -64,6 +64,7 @@ pub use design::large_file_text;
 pub use design::read_container_bytes;
 pub use design::read_design_file;
 pub use design::read_design_file_once;
+pub use design::read_design_file_to_show;
 pub use design::read_design_geometry;
 pub use design::read_design_link_paths;
 pub use design::read_design_link_paths_bytes;
@@ -104,6 +105,7 @@ mod legacy_dir;
 pub mod library;
 pub mod library_files;
 pub mod limits;
+pub mod markups;
 pub mod mjcf;
 #[cfg(test)]
 mod mutate;
@@ -151,6 +153,7 @@ pub mod safe_write;
 pub mod safe_zip;
 pub mod sdf;
 mod sketch2d;
+mod step_pmi;
 mod svg;
 mod svg_out;
 /// Explicit development-test seams; absent from ordinary production builds.
@@ -241,6 +244,7 @@ pub use safe_write::backup_path;
 pub use safe_write::write_atomic;
 pub use sketch2d::Geom2;
 pub use sketch2d::MAX_DRAWING_BYTES;
+pub use step_pmi::PmiReport;
 pub use svg::CurveWarning;
 pub use svg::SVG_DEFAULT_DPI;
 pub use svg::SvgDrawing;
@@ -321,9 +325,27 @@ use solidcraft_doc::{Document, Metadata, ModelState};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{MassProperties, Mesh, weld_distance};
 
-/// Source commit of the checkout at build time, or `"unknown"` without Git.
-/// Identifies committed source; uncommitted changes are not marked.
-pub const SOURCE_COMMIT: &str = env!("SOLIDCRAFT_SOURCE_COMMIT");
+static SOURCE_COMMIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Records the commit the running program was built from, for [`source_commit`] and the import
+/// caches' key. Each program stamps it in its own build script and calls this when it starts, so
+/// a new commit rebuilds the program, not this crate and every crate above it. The first call
+/// wins.
+pub fn set_source_commit(commit: &'static str) {
+    let _ = SOURCE_COMMIT.set(commit);
+}
+
+/// The commit the running program was built from ([`set_source_commit`]): `"unknown"` without
+/// Git, or in a program that never set it (a test or an example). Identifies committed source;
+/// uncommitted changes are not marked.
+pub fn source_commit() -> &'static str {
+    source_commit_set().unwrap_or("unknown")
+}
+
+/// The commit [`set_source_commit`] recorded, if the program set one.
+pub(crate) fn source_commit_set() -> Option<&'static str> {
+    SOURCE_COMMIT.get().copied()
+}
 
 /// Design file extension: new designs, autosaves and recovery files are written as `.sc`.
 pub const DESIGN_EXT: &str = "sc";
@@ -1344,9 +1366,20 @@ fn weld_eps(b: &solidcraft_kernel::Body) -> f64 {
     weld_distance(b.size())
 }
 
-/// Unit-density [`MassProperties`] of a body from its welded display mesh at standard quality,
-/// the mesh URDF links take their inertia from; `None` when that mesh does not close (an open
-/// surface).
+/// Unit-density mass properties about a closed body's centre for reports and robot exports.
+/// Use the kernel's exact integral when available. Mesh bodies and bodies held by a kernel
+/// without an inertia integral use their welded mesh.
+pub fn inertia_properties(b: &solidcraft_kernel::Body) -> Result<Option<MassProperties>> {
+    if let Some(inertia) = solidcraft_kernel::measure_inertia(b)? {
+        // The same integration cached the volume and centroid.
+        let m = solidcraft_kernel::measure_mass(b)?;
+        return Ok(Some(MassProperties { volume: m.volume, centroid: m.centroid, inertia }));
+    }
+    mass_properties(b)
+}
+
+/// Unit-density [`MassProperties`] of the body's welded display mesh at standard quality.
+/// Returns `None` when that mesh does not close.
 pub fn mass_properties(b: &solidcraft_kernel::Body) -> Result<Option<MassProperties>> {
     let m = display_mesh_at(b, MeshQuality::Standard)?;
     let (positions, triangles) = weld(&m.positions, &m.triangles, weld_eps(b));
@@ -1699,7 +1732,24 @@ pub fn export_named_step(
     name: &str,
     meta: &Metadata,
 ) -> Result<(Vec<u8>, Vec<String>)> {
-    export_step_bodies(&selected(state, bodies)?, name, meta, Some(names))
+    export_step_bodies(&selected(state, bodies)?, name, meta, Some(names), None).map(|(bytes, notes, _)| (bytes, notes))
+}
+
+/// A flat STEP export of the given bodies (all when `bodies` is empty) with the model annotations'
+/// datums and geometric tolerances as AP242 semantic PMI (RFC 0025 S3), and face names when
+/// `names` has any. What could not be written is listed in the report, never dropped silently.
+pub fn export_step_with_pmi(
+    state: &ModelState,
+    bodies: &[String],
+    names: Option<&StepFaceNames>,
+    name: &str,
+    meta: &Metadata,
+    annotations: &solidcraft_doc::annotations::Annotations,
+    units: &str,
+) -> Result<(Vec<u8>, Vec<String>, PmiReport)> {
+    let (bytes, notes, report) =
+        export_step_bodies(&selected(state, bodies)?, name, meta, names.filter(|n| !n.is_empty()), Some((annotations, units)))?;
+    Ok((bytes, notes, report.unwrap_or_default()))
 }
 
 fn export_step_bodies(
@@ -1707,42 +1757,55 @@ fn export_step_bodies(
     name: &str,
     meta: &Metadata,
     names: Option<&StepFaceNames>,
-) -> Result<(Vec<u8>, Vec<String>)> {
+    pmi: Option<(&solidcraft_doc::annotations::Annotations, &str)>,
+) -> Result<(Vec<u8>, Vec<String>, Option<PmiReport>)> {
     let (bodies, notes) = exact_bodies(selected, "STEP")?;
     let header = step_header(format!("{name}.step"), meta);
     let exported: Vec<_> =
         bodies.iter().map(|b| solidcraft_kernel::ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }).collect();
-    let Some(names) = names else {
-        return Ok((solidcraft_kernel::step_export_bodies(&exported, &header)?.into_bytes(), notes));
-    };
-    let by_body: std::collections::BTreeMap<_, _> = bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+    if names.is_none() && pmi.is_none() {
+        return Ok((solidcraft_kernel::step_export_bodies(&exported, &header)?.into_bytes(), notes, None));
+    }
     let mut resolved = std::collections::BTreeMap::new();
-    for (body, wanted) in names {
-        let index = *by_body.get(body.as_str()).ok_or_else(|| IoError::Invalid(format!("STEP face names: body {body} is outside the export")))?;
-        let placed = bodies.get(index).ok_or(IoError::Empty)?;
-        let refs = solidcraft_doc::naming::face_names(placed);
-        let mut seen = std::collections::BTreeSet::new();
-        for (face, reference) in refs.iter().enumerate() {
-            if let Some(label) = wanted.get(reference) {
-                if label.trim().is_empty() || label.chars().any(char::is_control) || reference.is_empty() || !seen.insert(reference) {
-                    return Err(IoError::Invalid(format!("STEP face names: invalid name or ambiguous reference on {body}, face {reference}")));
+    if let Some(names) = names {
+        let by_body: std::collections::BTreeMap<_, _> = bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+        for (body, wanted) in names {
+            let index = *by_body.get(body.as_str()).ok_or_else(|| IoError::Invalid(format!("STEP face names: body {body} is outside the export")))?;
+            let placed = bodies.get(index).ok_or(IoError::Empty)?;
+            let refs = solidcraft_doc::naming::face_names(placed);
+            let mut seen = std::collections::BTreeSet::new();
+            for (face, reference) in refs.iter().enumerate() {
+                if let Some(label) = wanted.get(reference) {
+                    if label.trim().is_empty() || label.chars().any(char::is_control) || reference.is_empty() || !seen.insert(reference) {
+                        return Err(IoError::Invalid(format!("STEP face names: invalid name or ambiguous reference on {body}, face {reference}")));
+                    }
+                    resolved.insert((index, face), label.as_str());
                 }
-                resolved.insert((index, face), label.as_str());
+            }
+            if let Some(missing) = wanted.keys().find(|key| !seen.contains(key)) {
+                return Err(IoError::Invalid(format!("STEP face names: body {body} has no face {missing}")));
             }
         }
-        if let Some(missing) = wanted.keys().find(|key| !seen.contains(key)) {
-            return Err(IoError::Invalid(format!("STEP face names: body {body} has no face {missing}")));
-        }
     }
-    let out = solidcraft_kernel::step_export_bodies_with_face_names(&exported, &header, |body, face| {
-        resolved.get(&(body, face)).copied().unwrap_or_default().to_owned()
-    })?;
+    let (pmi, report) = match pmi {
+        Some((annotations, units)) => {
+            let (pmi, report) = step_pmi::step_pmi(annotations, units, &bodies);
+            (pmi, Some(report))
+        }
+        None => (solidcraft_kernel::StepPmi::default(), None),
+    };
+    let out = solidcraft_kernel::step_export_bodies_with_pmi(
+        &exported,
+        &header,
+        |body, face| resolved.get(&(body, face)).copied().unwrap_or_default().to_owned(),
+        &pmi,
+    )?;
     for ((body, face), label) in resolved {
         if out.face_ids.get(body).and_then(|ids| ids.get(face)).copied().unwrap_or(0) == 0 {
             return Err(IoError::Invalid(format!("STEP face names: the face named {label} belongs to no exported shell")));
         }
     }
-    Ok((out.text.into_bytes(), notes))
+    Ok((out.text.into_bytes(), notes, report))
 }
 
 /// The OBJ export of the given bodies of a model (all when `bodies` is empty): the mesh file
@@ -2109,7 +2172,10 @@ pub fn export_with_parts_noted(
             let meshes: Vec<(String, Mesh)> = items.into_iter().map(|(b, m)| (b.name.clone(), m)).collect();
             (obj(&meshes).into_bytes(), notes)
         }
-        Format::Step => export_step_bodies(&sel, name, meta, None)?,
+        Format::Step => {
+            let (bytes, notes, _) = export_step_bodies(&sel, name, meta, None, None)?;
+            (bytes, notes)
+        }
         Format::Iges => {
             let (exact, notes) = exact_bodies(&sel, "IGES")?;
             let bs: Vec<solidcraft_kernel::ExportBody> =
@@ -2568,7 +2634,7 @@ mod tests {
 
     #[test]
     fn blend_editable_cages_preserve_units_faces_creases_and_multiple_objects() {
-        use solidcraft_geom::subdivision::{EdgeCrease, VertexCrease, primitives::Parameters};
+        use solidcraft_feature_forms::{EdgeCrease, VertexCrease, primitives::Parameters};
         let mut cage = Parameters { segments: [1; 3], dimensions: [4., 6., 8.], ..Default::default() }.build().unwrap();
         let edge = [cage.faces[0][0], cage.faces[0][1]];
         cage.edge_creases.push(EdgeCrease { edge, sharpness: 2.5 });
@@ -2615,7 +2681,7 @@ mod tests {
 
     #[test]
     fn blend_hostile_headers_layouts_pointers_and_truncation_are_errors() {
-        let cage = solidcraft_geom::subdivision::primitives::Parameters { segments: [1; 3], ..Default::default() }.build().unwrap();
+        let cage = solidcraft_feature_forms::primitives::Parameters { segments: [1; 3], ..Default::default() }.build().unwrap();
         let bytes = blend::write(&[blend::Object { name: "Hostile reference".into(), cage, levels: 2 }]).unwrap();
         for n in (0..bytes.len()).step_by(37) {
             assert!(blend::read(&bytes[..n]).is_err(), "truncated at {n}");

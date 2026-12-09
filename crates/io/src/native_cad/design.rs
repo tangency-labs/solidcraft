@@ -638,6 +638,7 @@ impl Builder {
             symmetric,
             convention: RevolveConvention::SketchNormal,
             join_profile_arcs: false,
+            join_profile_curves: false,
             to: None,
         };
         let id = self.add(kind, name)?;
@@ -794,6 +795,49 @@ impl Merge {
     }
 }
 
+/// Joins the curve ends closer than [`SAME_POINT`]. A grid of twice that cell size only picks the
+/// pairs to test (`dist` decides); a non-finite or huge coordinate tests every pair. A component's
+/// root is its lowest key whatever the order of the unions, so the pairs may come in any order.
+fn merge_ends(keys: &[(Locus, Vec2)], merge: &mut Merge) {
+    let ends: Vec<(usize, Vec2)> =
+        keys.iter().enumerate().filter(|(_, ((_, r), _))| matches!(r, Role::Start | Role::End)).map(|(i, (_, p))| (i, *p)).collect();
+    let gridded = ends.iter().all(|(_, p)| p.x.abs() < 1e9 && p.y.abs() < 1e9);
+    let cell = |p: Vec2| ((p.x / (2.0 * SAME_POINT)).floor() as i64, (p.y / (2.0 * SAME_POINT)).floor() as i64);
+    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    let mut near: Vec<usize> = Vec::new();
+    for (n, &(j, b)) in ends.iter().enumerate() {
+        near.clear();
+        if gridded {
+            let (cx, cy) = cell(b);
+            for c in (cx - 1..=cx + 1).flat_map(|x| (cy - 1..=cy + 1).map(move |y| (x, y))) {
+                near.extend(grid.get(&c).into_iter().flatten());
+            }
+            grid.entry((cx, cy)).or_default().push(n);
+        } else {
+            near.extend(0..n);
+        }
+        for &m in &near {
+            #[cfg(test)]
+            PAIRS_TESTED.with(|c| c.set(c.get() + 1));
+            if let Some(&(i, a)) = ends.get(m)
+                && a.dist(b) < SAME_POINT
+            {
+                merge.union(i, j);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Pairs of curve ends tested by [`merge_ends`] on this thread.
+    static PAIRS_TESTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "design_merge_ends_tests.rs"]
+mod merge_ends_tests;
+
 /// A FreeCAD sketch as ours: its geometry, with the constraints that keep it. Returns the sketch
 /// and how many of its constraints were kept out of how many.
 fn build_sketch(arenas: &Arenas, sid: &str, doc: &mut Document) -> Result<(Sketch, usize, usize), String> {
@@ -843,16 +887,7 @@ fn build_sketch(arenas: &Arenas, sid: &str, doc: &mut Document) -> Result<(Sketc
     let index: HashMap<Locus, usize> = keys.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)).collect();
     let mut merge = Merge { parent: (0..keys.len()).collect() };
     // Curve ends at one place are one point (FreeCAD joins tangent ends without a coincidence).
-    let ends: Vec<usize> = keys.iter().enumerate().filter(|(_, ((_, r), _))| matches!(r, Role::Start | Role::End)).map(|(i, _)| i).collect();
-    for (n, &i) in ends.iter().enumerate() {
-        for &j in ends.iter().skip(n + 1) {
-            if let (Some((_, a)), Some((_, b))) = (keys.get(i), keys.get(j))
-                && a.dist(*b) < SAME_POINT
-            {
-                merge.union(i, j);
-            }
-        }
-    }
+    merge_ends(&keys, &mut merge);
     // Coincidences FreeCAD states.
     for c in &constraints {
         let def = c.get("definition").unwrap_or(&Value::Null);

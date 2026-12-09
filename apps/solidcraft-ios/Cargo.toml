@@ -12,7 +12,7 @@ workspace = true
 [features]
 default = ["cadir", "mesh-convert", "solidcore"]
 # Ship the same kernel as the other app roots; workspace dependencies disable defaults.
-solidcore = ["solidcraft-engine/solidcore"]
+solidcore = ["solidcraft-engine/solidcore", "solidcraft-engine-app/solidcore"]
 # Keep the native app's existing exact imports and mesh conversion after those
 # capabilities became explicit app-root features in the shared engine.
 cadir = ["solidcraft-engine/cadir"]
@@ -29,6 +29,7 @@ egui = { workspace = true }
 serde_json = { workspace = true }
 solidcraft-control = { workspace = true }
 solidcraft-engine = { workspace = true }
+solidcraft-engine-app = { workspace = true }
 solidcraft-look = { workspace = true }
 solidcraft-ui-egui = { workspace = true }
 solidcraft-ui-text = { workspace = true }
@@ -43,4 +44,5 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 
 [dev-dependencies]
+solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 solidcraft-mcp = { workspace = true }

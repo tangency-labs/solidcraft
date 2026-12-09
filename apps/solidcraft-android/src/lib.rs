@@ -160,6 +160,11 @@ mod host {
         static INITIALIZED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
         INITIALIZED
             .get_or_init(|| {
+                // Install command families moved out of the core engine before
+                // constructing a Session or performing the first command lookup.
+                solidcraft_engine_app::install();
+                solidcraft_engine::io::set_source_commit(env!("SOLIDCRAFT_COMMIT"));
+                solidcraft_ui_egui::help::set_build(env!("SOLIDCRAFT_SHORT_COMMIT"), env!("SOLIDCRAFT_BUILD_DATE"));
                 solidcraft_engine::kernel::start();
                 solidcraft_engine::kernel::rigor::follow_designs();
                 solidcraft_ui_egui::i18n::install();

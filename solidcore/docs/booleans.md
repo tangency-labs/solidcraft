@@ -116,7 +116,10 @@ it already shares with A borders. In a difference, where the region found for an
 is none of those (`region_cannot_take_face`, `merge/p1.rs`), it was read wrong at a single edge,
 and the face's region is looked for again among the shared ones
 (`find_brep_region_of_other_face_with_void`). A union and an intersection leave that failure to
-the radial-sector recovery in `solidcore-ops`.
+the radial-sector recovery in `solidcore-ops`; there, `boolean` and each pair of `union_all` not
+proved apart unite with that lookup from the start (`boolean_union_constrained`). The lookup only
+prefers such a region: with none, the face keeps the region read at one edge. The one-by-one
+retry of `union_copies` still starts with the plain union.
 
 Between steps 2 and 3, `mark_common` (`merge/p4.rs`) closes intersection loops that end at a common
 vertex used by one common edge (`close_intersection_loop`) and, with more than one such vertex,
@@ -190,6 +193,34 @@ the tolerance and its top, before the middle. The sector's region gives the clas
 reads its void flag.
 
 A sector whose faces coincide is the coincident case of §5.
+
+**Two edges at one place.** An operand can hold two edges between the same two vertices, each with
+faces of its own, proved within the sum of their tolerances (`edges_beside`, `merge/p4.rs`): where
+it thins to a knife within the tolerance, or where it touches itself along edges never glued into
+one. Two edges of one face are the sides of a sliver of it and do not count. A loft that comes down
+tangent to an insert's floor meets the round of a bin's pocket corner along the edge of the insert's
+bottom and along the edge of its top, 1.66e-5 apart against 2e-5. The relation step mates the other
+operand's edge with one of them only (`mate_stands_beside`), so the radial sector read at that
+common edge holds the faces of one edge and misses those of the other: the sector of the knife's
+bottom faces put the bin's wall, which rises above the knife, in the insert's material. In a union,
+difference or intersection that radial sector classifies no face; the face is classified at another
+of its common edges, or by a point (§4.3), and stays unclassified where every point it tries is on
+the boundary. The coincident-face case of §5 at such an edge is unchanged. The edge left unmated
+lies on the other operand's boundary too, so it stops the flood as a common edge does
+(`mark_edges_beside_common`): the flood from the insert's bottom inside the bin's corner otherwise
+went on across it to the insert's top and side, outside the bin, and the union deleted them. Last,
+before the other operand's faces are copied, the faces kept on the two sides of such a place are
+joined on one edge (`remate_edges_beside`): where none of the mate's faces is copied and the edge
+beside the mate has a face that is, the common edge is mated with that edge instead; where the
+common edge keeps no face of its own operand and an edge beside it does, the mate is mated with that
+edge. A pair is mated only when `coincidence_bound` proves it within the sum of the two edges'
+tolerances, the bound by which two edges of one operand stand at one place, and the edge the copied
+faces take then covers that bound and the other edge's tolerance
+([validity-and-tolerances.md](validity-and-tolerances.md) §8). Left as it was, the insert's top was
+copied onto an edge of its own beside the bin's floor arc, where the bin's wall stayed, each edge
+with one face, and the solid leaked out through the slit between them.
+
+![A section across the bin's floor arc at its rounded pocket corner. The bin lies below its floor and beyond its corner wall; the insert sits on the floor, its top coming down to the floor past the wall in a knife. At the wall the bin's edge E43 (floor | wall) and the insert's bottom edge E42 meet at one point; the insert's top edge E45 lies just above it, 1.66e-5 from E42 against 2e-5, drawn enlarged. Before, E43 was mated with E42 only; now E45 stops the flood, the sector at E42 classifies no face, and E43 is mated with E45 before the copy.](booleans/edges-at-one-place.svg)
 
 ### 4.3 Away from the edges: a ray
 
@@ -1162,6 +1193,7 @@ small error.
 | an imprint fails half way | both bodies are partly imprinted | the imprint's error is returned, not overwritten (`topology_intersector/p2.rs`) | |
 | union deletes a face between the outside and a solid | the solid merges into the infinite region | after post-processing, a union is refused with `SM_ERR` naming the face (`merge/p4.rs`) if the solid side of any such face (the uses of that solid's faces that stay) lies in no solid region, even when another solid region is left; when none of those uses is left, it is refused if no solid region is left | a leak whose solid's remaining face uses all end in solid regions is kept without a check that the union is right (no known input records one) |
 | result not a solid | an open or inward body from solid operands | ops refuses with `Error::NotSolid` under the closed contract, or `Error::NotSolidBecause` naming the test under the proved contract | |
+| a pairwise union builds a curve the check refuses | the union of two valid bodies builds a 2D curve that fails `SmBSplineCurve` Test #13 (Bad CurveCusp; #26689, the join of 14 coils) | `union_all` puts a solid result that a pair's boolean built through the validity check (pointers and `AssertValid`, no volume) under the closed contract too, and refuses it with `Error::NotSolidBecause`; `boolean` under the closed contract returns it | a kernel fix for the curve |
 | a join of many bodies fails one pairwise union | a pair the level scheme cannot classify (`compute_point_parameters` finds no single nearest point on a face's surface, `union_all`) refuses the whole join; the cause is unresolved, as for any pairing | the typed refusal (`Error::NotOneFoot`, its count carried) is retried on fresh copies one body at a time against the result so far, a mitigation that builds the join without classifying that pair; a pair that keeps failing fails the join, and any other failure keeps its own error (`core/boolean.rs`, `union_all_fifteen_chain` in `core/boolean_tests.rs`) | a kernel fix for the classification itself |
 | result empty | no faces left | ops returns `None` (`boolean`) or `Error::Empty` (`union_all`, `imprint`) | |
 

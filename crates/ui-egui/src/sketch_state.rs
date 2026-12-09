@@ -78,15 +78,19 @@ pub(crate) fn icon_ink(app: &SolveApp, id: u64, state: Option<SketchState>, t: &
     ink_with(app, id, app.session.doc.sketch_color(id), state, t)
 }
 
-/// [`icon_ink`] with the sketch's own colour `own` already looked up. A conflict keeps its red
-/// even when `state` is not shown (the preference is off): it is read from the model then.
+/// [`icon_ink`] with the sketch's own colour `own` already looked up. A conflict takes the place of
+/// the own colour in red even when `state` is not shown (the preference is off): it is read from
+/// the model then. A sketch without its own colour shows no state while the preference is off.
 fn ink_with(app: &SolveApp, id: u64, own: Option<[u8; 3]>, state: Option<SketchState>, t: &Tokens) -> Option<Color32> {
     let editing = app.session.active_sketch == Some(id);
     let conflict = || {
         state == Some(SketchState::Conflict) || app.session.model.state().sketch(id).is_some_and(|ss| SketchState::of(ss) == SketchState::Conflict)
     };
-    let own = own.filter(|_| !editing && !conflict());
-    own.map(|[r, g, b]| Color32::from_rgb(r, g, b)).or_else(|| state.and_then(|state| state.ink(t)))
+    match own.filter(|_| !editing) {
+        Some(_) if conflict() => Some(t.error),
+        Some([r, g, b]) => Some(Color32::from_rgb(r, g, b)),
+        None => state.and_then(|state| state.ink(t)),
+    }
 }
 
 /// Every solved sketch's state, by its feature id: one pass over the model's solved sketches;

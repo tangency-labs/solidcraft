@@ -495,15 +495,32 @@ fn bare_room(
     open: &[FaceId],
     wall: f64,
 ) -> solidcore::Result<Result<()>> {
-    Ok(room(k, b, open, wall)?.map_err(|e| match e {
+    Ok(bare(room(k, b, open, wall)?))
+}
+
+/// [`bare_room`] of a body proved a valid solid facing out just before, unchanged since
+/// ([`room_of_proved`]).
+fn bare_room_of_proved(
+    k: &mut Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> solidcore::Result<Result<()>> {
+    Ok(bare(room_of_proved(k, b, open, wall)?))
+}
+
+/// A room refusal as the bare [`Error::NoRoom`].
+fn bare(room: Result<()>) -> Result<()> {
+    room.map_err(|e| match e {
         Error::WallLeavesNoRoom { .. } => Error::NoRoom,
         e => e,
-    }))
+    })
 }
 
 /// [`room`] for a body the caller has just proved a valid solid facing out (an [`Expect`]
-/// made under [`Contract::Proved`] that is a solid's, `b` unchanged since): the room test does
-/// not prove it again ([`shell_wall_room_of_proved`]).
+/// made under [`Contract::Proved`] that is a solid's, `b` unchanged since), or one that counts
+/// as a solid by its topology under [`Contract::Closed`]: the room test does not prove it
+/// (again) ([`shell_wall_room_of_proved`]).
 fn room_of_proved(
     k: &mut Kernel,
     b: &mut Brep,
@@ -582,12 +599,15 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
 
 /// [`shell`] under `contract`. [`Contract::Proved`] is [`shell`]'s own: the input proved a
 /// valid solid facing out before the room test, and the result proved so too. Under
-/// [`Contract::Closed`] the input counts as a solid by its topology and the result is given by
-/// the topology test alone ([`finish_closed`]), for a caller that checks the result itself
-/// (SolidCraft checks every wall it tries once): the proof is not made a second time.
+/// [`Contract::Closed`] the input counts as a solid by its topology, its orientation taken as
+/// given (the room test proves nothing of it, as a boolean under Closed proves nothing of its
+/// operands), and the result is given by the topology test alone ([`finish_closed`]), for a
+/// caller that checks the result itself (SolidCraft checks every wall it tries once): the proof
+/// is not made a second time.
 ///
 /// # Errors
-/// Those of [`shell`], the result's under `contract`.
+/// Those of [`shell`], the result's under `contract`; under [`Contract::Closed`] a closed
+/// manifold input is not refused for failing the validity check or facing in.
 pub fn shell_with(
     body: &Body,
     order: &Order,
@@ -616,11 +636,12 @@ pub fn shell_with(
         )]
         let inward = -thickness;
         if thickness < 0.0 && expect.solid() {
-            // a solid's expect under the proved contract proved the input just now
-            let room = match contract {
-                Contract::Proved => room_of_proved(k, b, &open, inward)?,
-                Contract::Closed => room(k, b, &open, inward)?,
-            };
+            // Proved: the expect proved the input a valid solid facing out just now. Closed: the
+            // input counts as a solid by its topology (the contract), so its orientation is
+            // taken as given, as a boolean or a blend under Closed takes its operands'; proving
+            // it here cost the certified volume sign and a validity check on every shell
+            // (T-5017: a third of a refusal) and stood for no proof the caller asked for
+            let room = room_of_proved(k, b, &open, inward)?;
             if let Err(e) = room {
                 return Ok(Err(e));
             }
@@ -649,6 +670,26 @@ pub fn shell_with(
 /// [`Error::BlendsNotFollowed`] for either of the last two where the kernel says why;
 /// [`Error::NoEffect`] for a move that moved nothing; the kernel's other refusals.
 pub fn offset_faces(body: &Body, order: &Order, faces: &[usize], distance: f64) -> Result<()> {
+    offset_faces_with(body, order, faces, distance, Contract::Proved)
+}
+
+/// [`offset_faces`] under `contract`. [`Contract::Proved`] is [`offset_faces`]'s own: the input
+/// proved a valid solid facing out before the move, and the result proved so too. Under
+/// [`Contract::Closed`] the input counts as a solid by its topology, its orientation taken as
+/// given (as [`shell_with`] and a boolean under Closed take theirs), and the result is given by
+/// the topology test alone ([`finish_closed`]), for a caller that checks the result itself
+/// (SolidCraft checks every feature's body once): no proof is made of either.
+///
+/// # Errors
+/// Those of [`offset_faces`], the result's under `contract`; under [`Contract::Closed`] a
+/// closed manifold input is not refused for failing the validity check or facing in.
+pub fn offset_faces_with(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    distance: f64,
+    contract: Contract,
+) -> Result<()> {
     if !distance_ok(distance) || faces.is_empty() {
         return Err(Error::Argument);
     }
@@ -657,7 +698,8 @@ pub fn offset_faces(body: &Body, order: &Order, faces: &[usize], distance: f64) 
             Ok(f) => f,
             Err(e) => return Ok(Err(e)),
         };
-        let expect = Expect::of_held(k, b, proof)?;
+        // (the input's proof taken where the body holds one that stands; Closed: the topology)
+        let expect = Expect::under(k, b, proof, contract)?;
         // a solid facing out: a manifold body facing in has no inside to move faces into
         if !expect.solid() {
             return Ok(Err(Error::Argument));
@@ -675,7 +717,9 @@ pub fn offset_faces(body: &Body, order: &Order, faces: &[usize], distance: f64) 
                 reason = "the asked distance's size: a sign, not geometry"
             )]
             let inward = -distance;
-            if let Err(e) = bare_room(k, b, &others, inward)? {
+            // (Proved: the expect above proved the body, or read its proof, so it is not proved
+            // again; Closed: its orientation is taken as given)
+            if let Err(e) = bare_room_of_proved(k, b, &others, inward)? {
                 return Ok(Err(e));
             }
         }
@@ -686,7 +730,10 @@ pub fn offset_faces(body: &Body, order: &Order, faces: &[usize], distance: f64) 
             ));
         }
         let moved = std::mem::take(b);
-        replace_keeping(k, b, moved, expect, kept)
+        match contract {
+            Contract::Proved => replace_keeping(k, b, moved, expect, kept),
+            Contract::Closed => replace_closed(k, b, moved, expect),
+        }
     })?
 }
 
@@ -707,6 +754,56 @@ pub fn transform_face(
     axis: [f64; 3],
     angle: f64,
 ) -> Result<bool> {
+    transform_face_with(
+        body,
+        order,
+        face,
+        Motion {
+            translate,
+            origin,
+            axis,
+            angle,
+        },
+        Contract::Proved,
+    )
+}
+
+/// A face's motion for [`transform_face_with`]: rotated about `axis` through `origin` by `angle`
+/// radians, then moved by `translate` (mm).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Motion {
+    /// The move after the turn.
+    pub translate: [f64; 3],
+    /// A point on the turn's axis.
+    pub origin: [f64; 3],
+    /// The turn's axis.
+    pub axis: [f64; 3],
+    /// The turn, in radians.
+    pub angle: f64,
+}
+
+/// [`transform_face`] under `contract`. [`Contract::Proved`] is [`transform_face`]'s own: the
+/// input proved a valid solid facing out, and the result proved so too. Under
+/// [`Contract::Closed`] the input counts as a solid by its topology, its orientation taken as
+/// given, and the result is given by the topology test alone ([`finish_closed`]), for a caller
+/// that checks the result itself: no proof is made of either.
+///
+/// # Errors
+/// Those of [`transform_face`], the result's under `contract`; under [`Contract::Closed`] a
+/// closed manifold input is not refused for failing the validity check or facing in.
+pub fn transform_face_with(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    motion: Motion,
+    contract: Contract,
+) -> Result<bool> {
+    let Motion {
+        translate,
+        origin,
+        axis,
+        angle,
+    } = motion;
     let picked = order::face(order, face)?;
     let motion = FaceMotion::new(
         Vec3::from_array(translate),
@@ -719,7 +816,7 @@ pub fn transform_face(
         if !b.face_list().contains(&picked) {
             return Ok(Err(Error::Argument));
         }
-        let expect = Expect::of_held(k, b, proof)?;
+        let expect = Expect::under(k, b, proof, contract)?;
         if !expect.solid() {
             return Ok(Err(Error::Argument));
         }
@@ -732,7 +829,11 @@ pub fn transform_face(
             return Ok(Err(status(e, &in_order(order))));
         }
         let moved = std::mem::take(b);
-        Ok(replace_keeping(k, b, moved, expect, kept)?.map(|()| true))
+        Ok(match contract {
+            Contract::Proved => replace_keeping(k, b, moved, expect, kept)?,
+            Contract::Closed => replace_closed(k, b, moved, expect)?,
+        }
+        .map(|()| true))
     })?
 }
 
@@ -869,13 +970,28 @@ pub fn thicken_closed(body: &Body, thickness: f64, symmetric: bool) -> Result<()
 /// [`Error::Argument`] for a distance not finite, zero or past 1e6; [`Error::Empty`] for a
 /// result without faces (a sphere moved in to its centre); the kernel's refusals.
 pub fn offset_sheet(body: &Body, distance: f64) -> Result<()> {
+    offset_sheet_with(body, distance, Contract::Proved)
+}
+
+/// [`offset_sheet`] under `contract`. [`Contract::Proved`] is [`offset_sheet`]'s own: a closed
+/// input proved a valid solid facing out, and its result proved so too. Under
+/// [`Contract::Closed`] a closed input counts as a solid by its topology and the result is
+/// given by the topology test alone ([`finish_closed`]), for a caller that checks the result
+/// itself: no proof is made of either.
+///
+/// # Errors
+/// Those of [`offset_sheet`], the result's under `contract`.
+pub fn offset_sheet_with(body: &Body, distance: f64, contract: Contract) -> Result<()> {
     if !distance_ok(distance) {
         return Err(Error::Argument);
     }
     with_body_proof("SmApiOffsetBrepFull", body, |k, b, proof, kept| {
-        let expect = Expect::of_held(k, b, proof)?;
+        let expect = Expect::under(k, b, proof, contract)?;
         match offset_brep_simple(k, b, offset_options(distance)) {
-            Ok(made) => replace_keeping(k, b, made, expect, kept),
+            Ok(made) => match contract {
+                Contract::Proved => replace_keeping(k, b, made, expect, kept),
+                Contract::Closed => replace_closed(k, b, made, expect),
+            },
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
     })?
