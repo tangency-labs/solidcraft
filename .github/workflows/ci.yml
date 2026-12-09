@@ -693,6 +693,8 @@ jobs:
           cargo test -p xtask skills --locked
       - name: Design format pending changes
         run: bash scripts/test-format-pending.sh
+      - name: Kernel result pending changes
+        run: bash scripts/test-result-versions-pending.sh
       - name: Web app offline use and updates (headless Chrome)
         # Not blocking while #14591 is open: the check "the open v3 page was given another build's
         # file after the update" fails in about one queue batch in a few, with no PR to blame. A
