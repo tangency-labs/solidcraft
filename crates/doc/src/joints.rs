@@ -4975,7 +4975,7 @@ pub fn keep_in_place_params(
     let theta = f64::atan2(bx.y, bx.x);
     let q = |i: usize| q_cur.get(i).copied().unwrap_or(0.0);
 
-    let (flip, offset_xy, offset, angle, values) = match j.kind {
+    let (flip, mut offset_xy, offset, angle, values) = match j.kind {
         JointKind::Rigid => {
             require_parallel("axes")?;
             (aligned_flip, [snap_zero(p.x), snap_zero(p.y)], snap_zero(p.z), snap_zero(theta), Vec::new())
@@ -5123,6 +5123,9 @@ pub fn keep_in_place_params(
             (flip, [0.0, 0.0], snap_zero(p.z), 0.0, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(wrap_pi(turn)), snap_zero(wrap_pi(spin))])
         }
     };
+    if forbids_lateral && offset_xy != [0.0, 0.0] && f64::hypot(offset_xy[0], offset_xy[1]) <= POS_TOL {
+        offset_xy = [0.0, 0.0];
+    }
 
     if !offset_xy[0].is_finite()
         || !offset_xy[1].is_finite()
