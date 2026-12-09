@@ -12,7 +12,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 /// `cmd/motion_analysis.rs`'s tests: study `Push` takes it from 10 mm away until it touches A,
 /// and study `Through` 5 mm into A.
 fn rail() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let run = |s: &mut Session, id: &str, p: Value| {
         s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     };
