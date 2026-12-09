@@ -2658,6 +2658,33 @@ mod tests {
         );
     }
 
+    /// Some writers store a whole circle as an ARC from 0 to 360 degrees. Its two ends meet, so
+    /// as an arc it has no length and the sketch insert dropped it: it imports as its circle.
+    #[test]
+    fn sketch_import_reads_a_whole_turn_arc_as_its_circle() {
+        let read = |entities: &str| read_dxf(&format!("0~SECTION~2~ENTITIES~{entities}0~ENDSEC~0~EOF~").replace('~', "\n")).unwrap();
+        let circle = vec![Geom2::Circle(Vec2::new(4.0, 2.0), 1.5)];
+        assert_eq!(read("0~ARC~10~4~20~2~40~1.5~50~0~51~360~"), circle);
+        // Any start, either way round, and more than one turn: the same circle.
+        assert_eq!(read("0~ARC~10~4~20~2~40~1.5~50~90~51~450~"), circle);
+        assert_eq!(read("0~ARC~10~4~20~2~40~1.5~50~360~51~0~"), circle);
+        assert_eq!(read("0~ARC~10~4~20~2~40~1.5~50~0~51~720~"), circle);
+        // With the Z axis reversed the centre mirrors, as a circle's does.
+        assert_eq!(read("0~ARC~10~-4~20~2~40~1.5~50~0~51~360~210~0~220~0~230~-1~"), circle);
+        // In a block, placed by its INSERT.
+        let block = "0~SECTION~2~BLOCKS~0~BLOCK~2~B~10~0~20~0~0~ARC~10~0~20~0~40~1.5~50~0~51~360~0~ENDBLK~0~ENDSEC~";
+        let inserted = read_dxf(&format!("{block}0~SECTION~2~ENTITIES~0~INSERT~2~B~10~4~20~2~0~ENDSEC~0~EOF~").replace('~', "\n")).unwrap();
+        assert_eq!(inserted, circle);
+        // A full turn converted from radians, written a hair short of 360, is one too.
+        assert_eq!(read("0~ARC~10~4~20~2~40~1.5~50~0~51~359.99999999999994~"), circle);
+        // An arc short of a whole turn stays an arc, and so does a very short one across a whole
+        // angle, with the Z axis reversed or not: the turn is judged on the file's own angles.
+        for arc in ["50~0~51~359~", "50~359.9999999999~51~0.0000000001~", "50~179.9999999999~51~180.0000000001~230~-1~"] {
+            let read = read(&format!("0~ARC~10~4~20~2~40~1.5~{arc}"));
+            assert!(matches!(read.as_slice(), [Geom2::Arc { .. }]), "{arc}: {read:?}");
+        }
+    }
+
     #[test]
     fn sketch_import_places_reversed_ocs_circles_in_world_xy() {
         let dxf = concat!(
