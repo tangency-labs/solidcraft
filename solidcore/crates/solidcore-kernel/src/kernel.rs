@@ -251,7 +251,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 71;
+const COUNTERS: usize = 72;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -1349,6 +1349,7 @@ impl WorkCounters {
             edge_tight_box_solves,
             fit_gap_calcs,
             ball_sections,
+            geometry_owner_visits,
         } = self;
         [
             face_pairs,
@@ -1422,6 +1423,7 @@ impl WorkCounters {
             edge_tight_box_solves,
             fit_gap_calcs,
             ball_sections,
+            geometry_owner_visits,
         ]
     }
 
