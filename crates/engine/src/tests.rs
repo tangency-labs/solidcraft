@@ -7201,6 +7201,26 @@ fn extrude_to_and_from_objects() {
     assert!(s.execute("solid.extrude", &json!({"sketch": "P", "to": "nope"})).is_err());
 }
 
+/// Undo with a sketch open for editing and nothing changed in it closes the editing and leaves the
+/// features alone (#29572): Edit Sketch adds no undo step of its own, so Undo used to go back to
+/// the step before it and take the last feature with it.
+#[test]
+fn undo_in_an_untouched_sketch_edit_keeps_the_last_feature() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 5, "name": "First", "body_name": "A"}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 8, "name": "Second", "body_name": "B"}));
+    let features = s.doc.features.len();
+    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    assert!(s.active_sketch.is_some());
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.active_sketch.is_none(), "the untouched edit is closed");
+    assert_eq!(s.doc.features.len(), features, "no feature was taken back");
+    assert!(s.doc.find_feature("Second").is_some());
+}
+
 /// Extrude From a cylinder's side (#24031): the start follows the surface, z(y) = 18 - sqrt(49 - y²),
 /// and so does the end, 5 higher. Each end has area 3 * 14 * asin(2/7); translation by 5 leaves
 /// volume 3 * 4 * 5 and mean z = mean(z(y)) + 2.5.
