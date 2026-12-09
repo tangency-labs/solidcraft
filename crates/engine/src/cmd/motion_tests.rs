@@ -4616,3 +4616,63 @@ fn route_check_reports_where_a_cable_of_set_length_is_too_short() {
     let e = s.execute("route.check", &json!({"route": made["route"], "lengths": [50.0], "joint": "Hinge", "from": 0, "to": 90})).unwrap_err();
     assert!(e.to_string().contains("its own lengths"), "{e}");
 }
+
+fn placed_part(id: u64, component: u64, parent: u64, x: f64) -> solidcraft_doc::Occurrence {
+    let mut transform = solidcraft_doc::IDENTITY;
+    transform[0][0] = 1.0 + x / 7.0;
+    transform[0][3] = x;
+    transform[1][2] = x * 0.1;
+    solidcraft_doc::Occurrence {
+        id,
+        component,
+        parent,
+        name: format!("part{id}"),
+        transform,
+        base_transform: None,
+        grounded: false,
+        bom_type: None,
+        expressed_moves: Vec::new(),
+    }
+}
+
+/// Three levels, the second component placed twice, one id used twice and one parent that does
+/// not exist.
+fn placed_parts() -> solidcraft_doc::Document {
+    solidcraft_doc::Document {
+        occurrences: vec![
+            placed_part(1, 1, 0, 10.0),
+            placed_part(2, 2, 1, 3.3),
+            placed_part(3, 2, 1, 5.1),
+            placed_part(4, 4, 2, 0.7),
+            placed_part(4, 5, 2, 9.9),
+            placed_part(6, 6, 77, 2.2),
+        ],
+        ..solidcraft_doc::Document::default()
+    }
+}
+
+/// `positions` against the search for each occurrence's world that it used to make, on `doc`.
+fn positions_same_as_old(doc: solidcraft_doc::Document) {
+    let bits = |m: &solidcraft_doc::Mat| m.iter().flatten().map(|x| x.to_bits()).collect::<Vec<u64>>();
+    let s = Session::new(doc);
+    let got = super::positions(&s);
+    let old_world = |id| solidcraft_doc::joints::occurrence_world(&s.doc, id);
+    let old: Vec<(String, solidcraft_doc::Mat)> = s.doc.occurrences.iter().map(|o| (o.name.clone(), old_world(o.id))).collect();
+    assert!(got.len() >= old.len());
+    for ((name, world), (was_name, was)) in got.iter().zip(&old) {
+        assert_eq!((name, bits(world)), (was_name, bits(was)));
+    }
+}
+
+/// #27896: each occurrence's world is looked up once for the design, and `positions` puts it
+/// where the search for each one did, to the bit.
+#[test]
+fn positions_are_where_each_occurrence_is_as_before() {
+    positions_same_as_old(placed_parts());
+    // With a flexible occurrence's copy posed, which `positions` lists after the occurrences.
+    let mut doc = placed_parts();
+    let transform = placed_part(0, 0, 0, 4.4).transform;
+    doc.assembly.poses = vec![solidcraft_doc::joints::PlacedPose { occurrence: 2, through: Vec::new(), inner: 4, transform }];
+    doc.assembly.order_poses();
+    positions_same_as_old(doc);
+}
