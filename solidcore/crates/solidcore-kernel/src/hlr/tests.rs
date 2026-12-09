@@ -8387,4 +8387,54 @@ fn edge_on_cylinder_caps_project_as_analytic_lines() {
             .any(|g| matches!(g, Seg2::Conic { .. })),
         "oblique circular rims must remain conics"
     );
+
+    // Multi-turn circular edge (`[0, 20π]`) seen edge-on preserves its full 30 mm projected span
+    // as exact analytic lines instead of collapsing to a zero-length chord.
+    let multi_curve = C3::Arc {
+        o: Vec3::ZERO,
+        x: Vec3::X,
+        y: Vec3::Y,
+        r: [15., 15.],
+        range: [0., 20. * std::f64::consts::PI],
+    };
+    let multi = Track {
+        placement: 0,
+        curve: &multi_curve,
+        range: [0., 20. * std::f64::consts::PI],
+        source: Source::Edge {
+            edge: 0,
+            tangent: false,
+        },
+        acc: CurveAccuracy::Analytic,
+        own: Vec::new(),
+        bound: 0.,
+        own_eps: 1e-6,
+        samples: vec![(0., [15., 0.]), (20. * std::f64::consts::PI, [15., 0.])],
+        sags: vec![0.],
+        splits: Vec::new(),
+    };
+    let piece = Piece {
+        t: [0., 20. * std::f64::consts::PI],
+        visibility: Visibility::Visible,
+        covered: false,
+        points: vec![[15., 0.], [15., 0.]],
+        sag: 0.,
+        geometry: Vec::new(),
+        accuracy: CurveAccuracy::Analytic,
+    };
+    let (segs, acc) = piece_geometry(&multi, &piece, &identity(0, [0.; 3]), &side);
+    assert_eq!(acc, CurveAccuracy::Analytic);
+    let (mut mx0, mut mx1) = (f64::MAX, f64::MIN);
+    for g in &segs {
+        let Seg2::Line { a, b } = *g else {
+            panic!("expected exact line, got {g:?}");
+        };
+        assert!(a.y.abs() < 1e-12 && b.y.abs() < 1e-12, "{g:?}");
+        mx0 = mx0.min(a.x).min(b.x);
+        mx1 = mx1.max(a.x).max(b.x);
+    }
+    assert!(
+        (mx0 + 15.).abs() < 1e-9 && (mx1 - 15.).abs() < 1e-9,
+        "multi-turn edge-on circle span: {mx0}..{mx1}"
+    );
 }

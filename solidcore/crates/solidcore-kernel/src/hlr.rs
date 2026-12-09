@@ -2718,43 +2718,72 @@ fn piece_geometry(
                 let basis = if u2_len2 >= v2_len2 { u2 } else { v2 };
                 let basis_len = det::hypot(basis.x, basis.y);
                 if basis_len > 0. {
+                    if !(a0.is_finite() && a1.is_finite()) {
+                        return chords();
+                    }
                     let dir = Vec2::new(basis.x / basis_len, basis.y / basis_len);
                     let cu = u2.x * dir.x + u2.y * dir.y;
                     let cv = v2.x * dir.x + v2.y * dir.y;
+                    let amp = det::hypot(cu, cv);
                     let phi = det::atan2(cv, cu);
                     let pt = |a: f64| {
                         let along = cu * det::cos(a) + cv * det::sin(a);
                         Vec2::new(o2.x + dir.x * along, o2.y + dir.y * along)
                     };
+                    let (lo, hi) = if a0 <= a1 { (a0, a1) } else { (a1, a0) };
                     let mut out = Vec::new();
                     let mut prev = pt(a0);
-                    let (lo, hi) = if a0 <= a1 { (a0, a1) } else { (a1, a0) };
+                    let end = pt(a1);
+                    if hi - lo >= std::f64::consts::TAU {
+                        // A span of one full turn or more (e.g. `[0, 20π]`) covers the entire
+                        // projected diameter `[-amp, +amp]`. Emit at most three exact segments
+                        // across both extrema so multi-turn circular edges never lose span.
+                        let ext_plus = Vec2::new(o2.x + dir.x * amp, o2.y + dir.y * amp);
+                        let ext_minus = Vec2::new(o2.x - dir.x * amp, o2.y - dir.y * amp);
+                        if det::hypot(prev.x - ext_plus.x, prev.y - ext_plus.y) > 1e-12 * amp {
+                            out.push(Seg2::Line {
+                                a: prev,
+                                b: ext_plus,
+                            });
+                            prev = ext_plus;
+                        }
+                        out.push(Seg2::Line {
+                            a: prev,
+                            b: ext_minus,
+                        });
+                        prev = ext_minus;
+                        if det::hypot(prev.x - end.x, prev.y - end.y) > 1e-12 * amp {
+                            out.push(Seg2::Line { a: prev, b: end });
+                        }
+                        return (out, CurveAccuracy::Analytic);
+                    }
                     if hi - lo > 2e-12 {
                         let pi = std::f64::consts::PI;
                         let lo_k = ((lo - phi) / pi).floor();
                         let hi_k = ((hi - phi) / pi).ceil();
-                        if lo_k.is_finite()
+                        if !(lo_k.is_finite()
                             && hi_k.is_finite()
                             && hi_k >= lo_k
-                            && hi_k - lo_k <= 16.
+                            && hi_k - lo_k <= 4.)
                         {
-                            let count = (hi_k - lo_k) as u32;
-                            for step in 0..=count {
-                                let k = if a0 <= a1 {
-                                    lo_k + f64::from(step)
-                                } else {
-                                    hi_k - f64::from(step)
-                                };
-                                let e = phi + k * pi;
-                                if e > lo + 1e-12 && e < hi - 1e-12 {
-                                    let cur = pt(e);
-                                    out.push(Seg2::Line { a: prev, b: cur });
-                                    prev = cur;
-                                }
+                            return chords();
+                        }
+                        let count = (hi_k - lo_k) as u32;
+                        for step in 0..=count {
+                            let k = if a0 <= a1 {
+                                lo_k + f64::from(step)
+                            } else {
+                                hi_k - f64::from(step)
+                            };
+                            let e = phi + k * pi;
+                            if e > lo + 1e-12 && e < hi - 1e-12 {
+                                let cur = pt(e);
+                                out.push(Seg2::Line { a: prev, b: cur });
+                                prev = cur;
                             }
                         }
                     }
-                    out.push(Seg2::Line { a: prev, b: pt(a1) });
+                    out.push(Seg2::Line { a: prev, b: end });
                     return (out, CurveAccuracy::Analytic);
                 }
             }
