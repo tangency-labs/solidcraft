@@ -824,10 +824,7 @@ impl ModelBody {
             if crate::is_identity(&m) {
                 return mesh.bounds();
             }
-            mesh.positions.iter().fold(solidcraft_geom::Aabb3::EMPTY, |mut b, p| {
-                b.add(crate::apply_point(&m, *p));
-                b
-            })
+            solidcraft_geom::Aabb3::of_moved(&mesh.positions, &m)
         })
     }
 
