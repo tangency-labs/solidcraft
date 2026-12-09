@@ -1162,6 +1162,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         bend_notes: _,
         // The names of deleted features only label error messages.
         deleted_feature_names: _,
+        // Manufacturing data (tools, setups, operations) feeds no feature's geometry.
+        manufacture: _,
     } = a;
     (Arc::ptr_eq(render, &b.render) || *render == b.render)
         && *format == b.format

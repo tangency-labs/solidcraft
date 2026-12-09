@@ -2,8 +2,9 @@
 
 use std::f64::consts::TAU;
 
+use cad_values::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::{Vec2, Vec3};
+use solidcraft_geom::prelude::*;
 
 use crate::piece::wrap;
 

@@ -1,8 +1,9 @@
 //! Programs as G-code: [`emit`] writes one through a [`Post`], [`parse`] reads the motion
 //! back (the subset `emit` writes), which is how the output is checked.
 
+use cad_values::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::{Vec2, Vec3};
+use solidcraft_geom::prelude::*;
 
 use crate::path::{Move, Toolpath, arc_sweep};
 use crate::post::{CommentStyle, Post, Values, fill};

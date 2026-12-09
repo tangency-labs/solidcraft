@@ -14787,8 +14787,6 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             painter.circle_stroke(pos, 6.0, Stroke::new(2.0, t.sel_edge));
         }
     }
-    crate::cam_ui::draw(app, painter, proj);
-    let st = app.session.world_state();
     for item in &app.session.selection {
         if let Sel::ExternalSketchPoint { sketch, id } = item
             && let Some(ss) = st.sketch(*sketch)
@@ -14813,6 +14811,7 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             painter.rect_filled(Rect::from_center_size(sp, vec2(4.0, 4.0)), 0.0, Color32::from_rgba_unmultiplied(r, g, b, a));
         }
     }
+    crate::cam_ui::draw(app, painter, proj);
     let Some(sid) = crate::sketch_view::active_sketch(app) else { return };
     // While a dimension's value is typed, its points where that value puts them.
     let st = crate::dim_view::preview_world(app).unwrap_or(st);

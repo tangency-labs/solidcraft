@@ -30,7 +30,7 @@ fn pocket_op() -> Value {
 }
 
 /// The cutting moves of a program, read back from its text.
-fn cuts(gcode: &str) -> Vec<solidcraft_geom::Vec3> {
+fn cuts(gcode: &str) -> Vec<cad_values::Vec3> {
     let moves = solidcraft_cam::parse(gcode).unwrap();
     Toolpath { moves }.points(0.01).into_iter().filter(|(_, cutting)| *cutting).map(|(p, _)| p).collect()
 }
@@ -66,7 +66,7 @@ fn pocket_from_a_sketch_to_gcode() {
     // The tool ramps in: straight-down feeds only go through air, to the top of the material
     // and then to the depth the pass before cleared, never to a new depth.
     let moves = solidcraft_cam::parse(gcode).unwrap();
-    let mut at = solidcraft_geom::Vec3::ZERO;
+    let mut at = cad_values::Vec3::ZERO;
     for m in &moves {
         let Some(to) = m.target() else { continue };
         if matches!(m, Move::Feed { .. }) && to.x == at.x && to.y == at.y {

@@ -394,6 +394,7 @@ pub const TAB_ACCENTS: TabTable = TabTable::new(&[
     tab_style("INSERT", AccentRamp::Main, None),
     tab_style("INSPECT", AccentRamp::Main, None),
     tab_style("ANNOTATE", AccentRamp::Main, None),
+    tab_style("MANUFACTURE", AccentRamp::Main, None),
     tab_style("MANAGE", AccentRamp::Main, None),
     tab_style("VIEW", AccentRamp::Main, None),
     tab_style("RENDER", AccentRamp::Render, None),
@@ -976,6 +977,11 @@ pub const SECTIONS: &[Section] = &[
     // Freehand marks on the model (owner 2026-12-07: the 3D Brush moves here from the sketch tabs).
     Section { tab: "ANNOTATE", panel: "MARKUP", promoted: 1, ids: &["sketch.brush_3d"] },
     Section { tab: "ANNOTATE", panel: "FINISH ANNOTATE", promoted: 2, ids: &["annotation.finish", "annotation.cancel"] },
+    // Manufacturing: the machine's tool library and the setups, then the operations that cut.
+    Section { tab: "MANUFACTURE", panel: "SETUP", promoted: 2, ids: &["cam.setup.create", "cam.library.list"] },
+    Section { tab: "MANUFACTURE", panel: "MILLING", promoted: 3, ids: &["cam.op.face", "cam.op.contour", "cam.op.pocket"] },
+    Section { tab: "MANUFACTURE", panel: "DRILLING", promoted: 2, ids: &["cam.op.drill"] },
+    Section { tab: "MANUFACTURE", panel: "ACTIONS", promoted: 3, ids: &["cam.list", "cam.toolpath", "cam.simulate", "cam.post"] },
     Section {
         tab: "MANAGE",
         panel: "PARAMETERS",
@@ -1211,6 +1217,8 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("assemble.begin", "Start"),
     ("assemble.cancel", "Cancel"),
     ("assemble.finish", "Finish"),
+    ("cam.list", "Mfg"),
+    ("cam.toolpath", "Toolpaths"),
     ("component.activate.parent", "Parent"),
     ("component.capture_position", "Capture Pos."),
     ("component.create", "New Comp."),
@@ -1523,6 +1531,7 @@ pub fn tab_icon(tab: &str) -> &'static str {
         "INSERT" => "import",
         "INSPECT" => "measure",
         "ANNOTATE" => "drawing_gdt",
+        "MANUFACTURE" => "cam_setup",
         "MANAGE" => "params",
         "VIEW" => "camera",
         _ => SPECIALTY_TABS.iter().find(|o| o.tab == tab).map_or("", |o| o.icon),
@@ -2332,6 +2341,7 @@ mod tests {
             ("INSERT", main, None),
             ("INSPECT", main, None),
             ("ANNOTATE", main, None),
+            ("MANUFACTURE", main, None),
             ("MANAGE", main, None),
             ("VIEW", main, None),
             ("RENDER", render, None),
@@ -2930,7 +2940,7 @@ mod tests {
         let rows: Vec<_> = crate::toolbar_custom::toolbar_items(&h.app).into_iter().filter(|i| i.id == "ui.toolbarTab").collect();
         assert_eq!(
             rows.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
-            ["Model", "Surface", "Assemble", "Insert", "Inspect", "Annotate", "Manage", "View", "Sheet Metal", "Weldments"]
+            ["Model", "Surface", "Assemble", "Insert", "Inspect", "Annotate", "Manufacture", "Manage", "View", "Sheet Metal", "Weldments"]
         );
         assert!(rows.iter().all(|i| i.shortcut == "current"), "all existing tabs stay on by default");
         h.step(&json!({"click":{"handle":"ribbon:add_tab"}})).unwrap();

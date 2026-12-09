@@ -128,7 +128,6 @@ pub use edit_start::EditStart;
 pub use edit_start::RefreshedSketchModel;
 pub use edit_start::SketchDomain;
 pub use edit_start::SketchFinishEvent;
-pub use cmd::{CommandInfo, CommandSpec, auto_operation, command_specs, find_command};
 pub use solidcraft_cam as cam;
 pub use solidcraft_doc as doc;
 pub use solidcraft_doc::Visibility;
@@ -7807,6 +7806,8 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         kernel,
         // The names of deleted features change only with the features.
         deleted_feature_names: _,
+        // Manufacturing data: toolpaths are worked out on demand, so it changes no body.
+        manufacture: _,
     } = a;
     *plugin_data == b.plugin_data
         && *plugin_data_omissions == b.plugin_data_omissions

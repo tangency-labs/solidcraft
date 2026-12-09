@@ -3,8 +3,9 @@
 
 use std::f64::consts::PI;
 
+use cad_values::{Region2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::{Region2, Vec2, Vec3};
+use solidcraft_geom::prelude::*;
 
 use crate::check::verify;
 use crate::offset::{Shape, reversed};

@@ -1071,7 +1071,6 @@ pub struct SolveApp {
     material_card_review: Option<material_card_review::ReviewWindow>,
     /// The Manufacture window and the toolpaths it shows.
     pub manufacture: cam_ui::CamUi,
-    pub palette: palette::Palette,
     /// Context menus, rename box and Properties window.
     pub menu: context_menu::MenuState,
     /// Mouse gestures: the ring of tools and its customization window.
@@ -1606,7 +1605,6 @@ impl SolveApp {
             bom: None,
             material_card_review: None,
             manufacture: Default::default(),
-            palette: palette::Palette::default(),
             menu: context_menu::MenuState::default(),
             gesture: mouse_gesture::State::default(),
             tree,

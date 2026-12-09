@@ -2,9 +2,9 @@
 //! Toolpaths are not stored; they are worked out from this and the evaluated model, so they
 //! follow parameter changes.
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use solidcraft_cam::{Side, Tool};
-use solidcraft_geom::Vec3;
 
 use crate::ProfileSel;
 
