@@ -482,6 +482,28 @@ fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                 ],
             );
         }
+        // intermittent lengths (6b): weld length and gap or pitch, from the path's start (or the
+        // From/To start), as many as fit unless a count is typed
+        render(sink, [Field::toggle("spans", "Intermittent", &mut state.spans)]);
+        if state.spans {
+            render(sink, [Field::choice("span_by_gap", "Spacing", &mut state.span_by_gap, &["Pitch (centre to centre)", "Gap (end to start)"])]);
+            let (key, label, text) = if state.span_by_gap == 1 {
+                ("span_gap", "Gap, mm", &mut state.span_gap)
+            } else {
+                ("span_pitch", "Pitch, mm", &mut state.span_pitch)
+            };
+            render(
+                sink,
+                [
+                    Field::text("span_length", "Weld length, mm", &mut state.span_length, "10"),
+                    Field::text(key, label, text, "30"),
+                    Field::text("span_count", "Count (empty: as many as fit)", &mut state.span_count, ""),
+                ],
+            );
+            if state.staggered_shown() {
+                render(sink, [Field::toggle("staggered", "Staggered (other side in the gaps)", &mut state.staggered)]);
+            }
+        }
     });
 }
 
@@ -712,8 +734,6 @@ pub(super) fn symbol_window(ctx: &egui::Context, state: &mut WeldPanelState) -> 
 /// finished and made, how it looks, then the rare things, its symbol, and what is wrong with it.
 pub(super) fn fields(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick: bool) -> WeldPanelEvent {
     let mut event = WeldPanelEvent::None;
-    // (welds in spans along the joint are not built yet: never kept)
-    state.spans = false;
     types(host, state, &mut event);
     where_section(host, state, can_pick, &mut event);
     size::show(host, state, &mut event);

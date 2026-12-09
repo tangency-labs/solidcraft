@@ -657,8 +657,8 @@ fn an_intermittent_fillet_over_an_opening_in_its_base_lies_on_the_stretch_picked
     assert!(reach[0] >= -1e-6 && reach[1] <= 65.0 + 1e-6, "on the stretch picked: {reach:?}");
 }
 
-/// T345: a weld type that builds no intermittent lengths yet builds whole from a record that saves
-/// them, with a notice: a butt weld (built apart) and surfacing (built by the shared path).
+/// T345: a weld type that has no length to lay intermittent lengths along builds whole from a
+/// record that saves them, with a notice: surfacing (built by the shared path).
 #[test]
 fn intermittent_lengths_on_a_weld_that_builds_none_are_a_notice() {
     let spans = Some(WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 30.0 });
@@ -669,16 +669,93 @@ fn intermittent_lengths_on_a_weld_that_builds_none_are_a_notice() {
     let built = build_weld(&s, &[("lower", &lower), ("upper", &upper)]).unwrap();
     assert!(!built.bodies.is_empty());
     assert_eq!(built.notices, vec![WeldNotice::SpansNotShown], "surfacing");
+}
+
+/// 6b: butt, edge and seam welds lay intermittent lengths along their path as a fillet does, each
+/// a piece of its own; the lengths are placed alike from either end, so either saved start gives
+/// the same reach. Butt, groove 120 long (z): 3 of 20 at a pitch of 50 keep 60/120 of the bead;
+/// within a From/To of 100 from 10, 2 of 20 at 50 keep 40/120. Edge, 30 long: 2 of 10 at 20 keep
+/// 20/30. Seam, 20 long: 2 of 5 at 15 are two pieces of each piece of the whole seam, as long.
+#[test]
+fn butt_edge_and_seam_welds_lay_intermittent_lengths() {
+    let volume = |bodies: &[Body]| -> f64 { bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum() };
+    let spans = |count, length_mm, pitch_mm| Some(WeldSpans { count, length_mm, pitch_mm });
+    let not_whole = |notices: &[WeldNotice]| notices.iter().all(|n| !matches!(n, WeldNotice::SpansNotShown | WeldNotice::ExtentNotShown));
 
     let [left, right] = [block([-40.0, -8.0, 0.0], [-0.5, 0.0, 120.0]), block([0.5, -8.0, 0.0], [40.0, 0.0, 120.0])];
+    let parts = [("left", &left), ("right", &right)];
     let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
     let (lw, rw, lo, ro) = ([-0.5, -4.0, 60.0], [0.5, -4.0, 60.0], [-20.0, 0.0, 60.0], [20.0, 0.0, 60.0]);
     let groove = vec![face("left", face_at(&left, x, lw), lw), face("right", face_at(&right, x, rw), rw)];
     let area = vec![face("left", face_at(&left, y, lo), lo), face("right", face_at(&right, y, ro), ro)];
-    let s = saved("butt", &[("h", 1.0)], vec![("groove", groove), ("area", area)], |s| (s.face, s.spans) = ("flat".into(), spans.clone()));
-    let built = build_weld(&s, &[("left", &left), ("right", &right)]).unwrap();
-    assert!(!built.bodies.is_empty());
-    assert!(built.notices.contains(&WeldNotice::SpansNotShown), "butt: {:?}", built.notices);
+    let mut s = saved("butt", &[("h", 1.0)], vec![("groove", groove), ("area", area)], |s| s.face = "flat".into());
+    let whole = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
+    s.spans = spans(3, 20.0, 50.0);
+    let built = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
+    assert!(not_whole(&built.notices), "butt: {:?}", built.notices);
+    assert_eq!(built.bodies.len(), 3 * whole.bodies.len(), "butt pieces");
+    let (got, all) = (volume(&built.bodies), volume(&whole.bodies));
+    assert!((got - all * 60.0 / 120.0).abs() < 1e-6, "butt: {got} of {all}");
+    assert!(near2(reach_along(&built.bodies, 2), [0.0, 120.0]), "butt: {:?}", reach_along(&built.bodies, 2));
+    (s.spans, s.extent) = (spans(2, 20.0, 50.0), Some([10.0, 100.0]));
+    let within = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
+    assert!((volume(&within.bodies) - volume(&whole.bodies) * 40.0 / 120.0).abs() < 1e-6, "butt within From/To: {}", volume(&within.bodies));
+
+    let (a, b) = (block([0.0, 0.0, -15.0], [3.0, 30.0, 0.0]), block([3.0, 0.0, -15.0], [6.0, 30.0, 0.0]));
+    let parts = [("a", &a), ("b", &b)];
+    let (p, q) = ([1.5, 15.0, 0.0], [4.5, 15.0, 0.0]);
+    let area = vec![face("a", face_at(&a, UP, p), p), face("b", face_at(&b, UP, q), q)];
+    let mut s = saved("edge", &[("w", 6.0)], vec![("area", area)], |_| {});
+    let whole = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
+    s.spans = spans(2, 10.0, 20.0);
+    let built = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
+    assert!(not_whole(&built.notices), "edge: {:?}", built.notices);
+    assert_eq!(built.bodies.len(), 2, "edge pieces");
+    let (got, all) = (volume(&built.bodies), volume(&whole.bodies));
+    assert!((got - all * 20.0 / 30.0).abs() < 1e-6, "edge: {got} of {all}");
+    assert!(near2(reach_along(&built.bodies, 1), [0.0, 30.0]), "edge: {:?}", reach_along(&built.bodies, 1));
+
+    let (skin, web) = (sheet(0.0, 1.0), block([-0.6, -15.0, -10.0], [0.6, 15.0, 0.0]));
+    let parts = [("skin", &skin), ("web", &web)];
+    let (start, end, bottom) = ([0.0, -10.0, 1.0], [0.0, 10.0, 1.0], [0.0, 0.0, -10.0]);
+    let top = face_at(&skin, UP, start);
+    let area = vec![face("web", face_at(&web, UP, bottom), bottom)];
+    let mut s = saved("seam", &[("w", 2.4)], vec![("line", vec![face("skin", top, start), face("skin", top, end)]), ("area", area)], |s| {
+        s.process = Some("52".into());
+    });
+    let whole = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
+    s.spans = spans(2, 5.0, 15.0);
+    let built = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
+    assert!(not_whole(&built.notices), "seam: {:?}", built.notices);
+    assert_eq!(built.bodies.len(), 2 * whole.bodies.len(), "seam pieces");
+    assert!(volume(&built.bodies) < volume(&whole.bodies), "seam: {} of {}", volume(&built.bodies), volume(&whole.bodies));
+    assert!(near2(reach_along(&built.bodies, 1), reach_along(&whole.bodies, 1)), "seam: {:?}", reach_along(&built.bodies, 1));
+}
+
+/// 6b: a fillet on both sides lays its other side's lengths from the same end; staggered, half a
+/// pitch on, in the gaps opposite. 2 of 10 at a pitch of 20 along the web's 40 foot (y -20 to 20):
+/// each side reaches 30 of the 40, both sides the same 30, staggered the two ends of the foot.
+#[test]
+fn a_staggered_fillet_s_other_side_lies_in_the_gaps_opposite() {
+    let [web, base] = web_on_base(false);
+    let parts = [("web", &web), ("base", &base)];
+    let reaches = |staggered: bool| {
+        let mut s = intermittent(&web, &base, ["web", "base"], WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 20.0 }, false);
+        (s.both_sides, s.staggered) = (true, staggered);
+        let built = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
+        let volume: f64 = built.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+        assert!((volume - 12.5 * 40.0).abs() < 1e-6, "staggered {staggered}: {volume}");
+        let side = |near: bool| {
+            let bodies: Vec<Body> = built.bodies.iter().filter(|b| (b.exact_bounds().unwrap().max.x < 0.0) == near).cloned().collect();
+            reach_along(&bodies, 1)
+        };
+        (side(true), side(false))
+    };
+    let (near, far) = reaches(false);
+    assert!(near2(near, far) && (near[1] - near[0] - 30.0).abs() < 1e-6, "not staggered: {near:?}, {far:?}");
+    let (near, far) = reaches(true);
+    assert!((near[1] - near[0] - 30.0).abs() < 1e-6 && (far[1] - far[0] - 30.0).abs() < 1e-6, "staggered: {near:?}, {far:?}");
+    assert!(near2([near[0].min(far[0]), near[1].max(far[1])], [-20.0, 20.0]) && !near2(near, far), "staggered: {near:?}, {far:?}");
 }
 
 /// The reach along `k` (0 x, 1 y, 2 z) of `bodies` together.

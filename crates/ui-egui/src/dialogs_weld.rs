@@ -506,9 +506,10 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
         "blend_toes":blended && !no_overlap,
         "sheet_picked":p.sheet_picked,
         "tangent_chain":p.tangent_chain,
-        "spans":if p.spans {
-            let count = p.span_count.trim().parse::<u32>().map_err(|_| tr!("ui.weld.create.invalid_spans").to_string())?;
-            Some(json!({"count":count,"length_mm":p.span_length,"pitch_mm":p.span_pitch}))
+        // intermittent lengths on the types that lay them (6b), as many as fit when no count is typed
+        "spans":if p.spans && p.extent_built() {
+            let count = p.span_count_value().ok_or_else(|| tr!("ui.weld.create.invalid_spans").to_string())?;
+            Some(json!({"count":count,"length_mm":p.span_length,"pitch_mm":p.span_pitch_text()}))
         } else {None},
         // From/To: on the types that build it, with a length typed (an empty start is 0)
         "extent":(p.extent && p.extent_built() &&!p.extent_length.trim().is_empty()).then(|| {
@@ -516,7 +517,8 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
             json!([start, p.extent_length])
         }),
         "both_sides":both_sides,
-        "staggered":p.staggered,
+        // staggered: a fillet's intermittent lengths on both sides only (6b)
+        "staggered":p.staggered_shown() && p.staggered,
         "sharp_mitre":p.sharp_mitre,
         "merge_crossing":p.merge_crossing,
         "different_halves":p.different_halves,
@@ -798,6 +800,13 @@ pub(crate) fn edit(app: &mut SolveApp, id: u64) {
     if let Some([from, length]) = s.extent {
         (p.extent_start, p.extent_length) = (from.to_string(), length.to_string());
     }
+    // intermittent lengths as saved: count, length and pitch (6b)
+    p.spans = s.spans.is_some();
+    if let Some(r) = &s.spans {
+        (p.span_count, p.span_length, p.span_pitch, p.span_by_gap) = (r.count.to_string(), r.length_mm.to_string(), r.pitch_mm.to_string(), 0);
+        p.span_gap = (r.pitch_mm - r.length_mm).to_string();
+    }
+    p.staggered = s.staggered;
     state.editing = Some(id);
     // the saved start is kept apart: it is no pick of the user's
     state.start = s.picks.get("start").and_then(|start| serde_json::to_value(start).ok());

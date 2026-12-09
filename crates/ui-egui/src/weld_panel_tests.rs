@@ -751,6 +751,27 @@ fn weld_symbol_spans_use_length_count_and_centre_pitch_only_when_supported() {
     }
 }
 
+/// 6b: with no count typed, intermittent lengths are as many whole ones as fit along the path told
+/// by the preview (within From/To); spaced by a gap, the pitch saved is the length plus the gap.
+#[test]
+fn weld_intermittent_count_fits_the_path_and_a_gap_gives_the_pitch() {
+    let mut state = WeldPanelState { spans: true, span_length: "10".into(), span_pitch: "40".into(), ..Default::default() };
+    assert_eq!(state.span_count_value(), None, "no path length told yet");
+    state.path_length = Some(130.0);
+    assert_eq!(state.span_count_value(), Some(4), "10 at 40 along 130: 0, 40, 80, 120");
+    state.path_length = Some(129.0);
+    assert_eq!(state.span_count_value(), Some(3));
+    (state.extent, state.extent_start, state.extent_length) = (true, "20".into(), "200".into());
+    assert_eq!(state.span_count_value(), Some(3), "From/To past the path's end: 109 left");
+    state.span_count = "2".into();
+    assert_eq!(state.span_count_value(), Some(2), "typed");
+    (state.span_by_gap, state.span_gap) = (1, "5".into());
+    assert_eq!((state.span_pitch_text().as_str(), state.span_pitch_value()), ("(10) + (5)", Some(15.0)));
+    assert!(!state.staggered_shown(), "one side");
+    state.both_sides = true;
+    assert!(state.staggered_shown());
+}
+
 #[test]
 fn weld_symbol_settings_change_painted_geometry_or_labels() {
     let baseline = WeldPanelState::default();
@@ -780,7 +801,7 @@ fn weld_symbol_settings_change_painted_geometry_or_labels() {
     state.both_sides = true;
     variants.push(("both", state));
     let mut state = baseline.clone();
-    state.spans = true;
+    (state.spans, state.span_count) = (true, "4".into());
     variants.push(("spans", state));
     let mut state = baseline.clone();
     state.process = "141".into();

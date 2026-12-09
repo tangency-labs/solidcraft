@@ -214,9 +214,14 @@ pub struct WeldPanelState {
     pub surfacing_rows: bool,
     pub sheet_picked: bool,
     pub tangent_chain: bool,
+    /// Intermittent lengths (6b): how many (empty: as many as fit along the path), each
+    /// `span_length` long, `span_pitch` apart centre to centre or `span_gap` apart end to start
+    /// (`span_by_gap`).
     pub span_count: String,
     pub span_pitch: String,
     pub span_length: String,
+    pub span_gap: String,
+    pub span_by_gap: usize,
     pub spans: bool,
     /// From/To (6a): the weld covers part of its path, `extent_length` long from `extent_start`
     /// (mm, expressions) after the path's start.
@@ -303,9 +308,11 @@ impl Default for WeldPanelState {
             surfacing_rows: false,
             sheet_picked: false,
             tangent_chain: false,
-            span_count: "4".into(),
+            span_count: String::new(),
             span_pitch: "40".into(),
             span_length: "10".into(),
+            span_gap: "30".into(),
+            span_by_gap: 0,
             spans: false,
             extent: false,
             extent_start: "0".into(),
@@ -367,6 +374,45 @@ impl WeldPanelState {
             WeldType::Butt | WeldType::Edge | WeldType::Seam => true,
             _ => false,
         }
+    }
+
+    /// Staggered is offered: a fillet's intermittent lengths on both sides (6b).
+    pub fn staggered_shown(&self) -> bool {
+        self.spans && self.both_sides && self.weld_type == WeldType::Fillet && self.extent_built()
+    }
+
+    /// The intermittent lengths' pitch as saved (an expression): typed, or the length plus the
+    /// gap (6b).
+    pub fn span_pitch_text(&self) -> String {
+        if self.span_by_gap == 1 { format!("({}) + ({})", self.span_length.trim(), self.span_gap.trim()) } else { self.span_pitch.clone() }
+    }
+
+    /// The intermittent lengths' pitch as a number, where the boxes hold numbers.
+    pub fn span_pitch_value(&self) -> Option<f64> {
+        let number = crate::ui_kit::parse_number;
+        if self.span_by_gap == 1 { Some(number(&self.span_length)? + number(&self.span_gap)?) } else { number(&self.span_pitch) }
+    }
+
+    /// How many intermittent lengths: the count typed, else as many whole ones as fit along the
+    /// path (within From/To), as long as the preview has told the path's length (6b).
+    pub fn span_count_value(&self) -> Option<u32> {
+        if !self.span_count.trim().is_empty() {
+            return self.span_count.trim().parse().ok();
+        }
+        let number = crate::ui_kit::parse_number;
+        let (length, pitch, path) = (number(&self.span_length)?, self.span_pitch_value()?, self.path_length?);
+        let room = if self.extent {
+            let start = if self.extent_start.trim().is_empty() { 0.0 } else { number(&self.extent_start)? };
+            number(&self.extent_length)?.min(path - start)
+        } else {
+            path
+        };
+        if !(length > 0.0 && pitch > 0.0 && room.is_finite()) {
+            return None;
+        }
+        // a length ending within a hair of the path's end fits
+        let more = ((room - length) / pitch + 1e-9).floor().clamp(0.0, 9999.0);
+        Some(more as u32 + 1)
     }
 
     /// A fillet sized by two legs: chosen in the panel, or a leg has a value (a saved weld's).
