@@ -99,23 +99,26 @@ fn tube_with_a_bar_on_top() -> Body {
     boolean(&tube, &bar, BoolOp::Union).unwrap().unwrap()
 }
 
-/// T-5609: a chamfer of the tube's outer top rim as wide as the wall leaves the bar joined on
-/// the rim touching the tube along a line. The chamfer never takes the bar away with it: it
-/// builds with the bar kept, or it is refused.
+/// T-5609: a chamfer of the tube's outer top rim narrower than the wall builds with the bar
+/// joined on the rim kept; one as wide as the wall (or wider) leaves the bar touching the tube
+/// along a line, and is refused naming why, never built with the bar taken away.
 #[test]
 fn chamfer_never_removes_a_joined_bar() {
     let body = tube_with_a_bar_on_top();
     let before = measure(&body).unwrap().volume;
-    for d in [0.5, 0.99, 1.0, 1.2] {
-        match chamfer_carrying_face(&body, &[Vec3::new(0.0, 5.0, 10.0)], d) {
-            Ok(b) => {
-                let m = measure(&b).unwrap();
-                assert!((m.bbox.max.z - 14.0).abs() < 1e-6, "{d}: the bar is gone: {:?}", m.bbox);
-                assert!(b.contains(Vec3::new(0.0, -1.6, 12.0)), "{d}: the bar is gone");
-                assert!(m.volume < before && m.volume > before - 20.0, "{d}: {} of {before}", m.volume);
-            }
-            Err(e) => eprintln!("{d}: refused: {e}"),
-        }
+    let rim = [Vec3::new(0.0, 5.0, 10.0)];
+    for d in [0.5, 0.99] {
+        let b = chamfer_carrying_face(&body, &rim, d).unwrap_or_else(|e| panic!("{d}: {e}"));
+        let m = measure(&b).unwrap();
+        assert!((m.bbox.max.z - 14.0).abs() < 1e-6, "{d}: the bar is gone: {:?}", m.bbox);
+        assert!(b.contains(Vec3::new(0.0, -1.6, 12.0)), "{d}: the bar is gone");
+        // what a chamfer of the whole rim takes at most: its triangle d²/2 round the rim
+        let most = 0.5 * d * d * 2.0 * PI * 5.0;
+        assert!(m.volume < before && m.volume > before - most, "{d}: {} of {before}", m.volume);
+    }
+    for d in [1.0, 1.2] {
+        let e = chamfer_carrying_face(&body, &rim, d).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("would take off part of the body beyond its sheet"), "{d}: {e}");
     }
 }
 
