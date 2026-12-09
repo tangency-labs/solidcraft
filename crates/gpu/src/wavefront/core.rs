@@ -42,8 +42,7 @@ const SHADER: &str = concat!(
     include_str!("hdr_stub.wgsl")
 );
 pub(super) const LIGHT_CAP: usize = 16;
-pub(super) const TRIANGLE_BYTES: u64 = 144;
-pub(super) const NODE_BYTES: u64 = 32;
+use super::geometry_admission::{NODE_BYTES, TRIANGLE_BYTES};
 
 #[derive(Clone, Copy)]
 pub(super) enum Light {
@@ -394,7 +393,7 @@ impl Device {
             // Request a larger binding envelope only on the experimental Final
             // device; this request does not allocate or relax job admission.
             let supported = adapter.limits();
-            let binding = supported.max_storage_buffer_binding_size.min(supported.max_buffer_size).min(256 << 20);
+            let binding = super::geometry_admission::final_binding_request(supported.max_buffer_size, supported.max_storage_buffer_binding_size);
             limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.max(binding);
             limits.max_buffer_size = limits.max_buffer_size.max(binding);
         }

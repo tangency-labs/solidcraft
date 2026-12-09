@@ -79,19 +79,25 @@ See [machine-readable evidence](../../tools/penumbra/evidence/tiled-final-film.j
 
 ## Dense geometry capacity
 
-Tiled Final admits up to 1,250,000 triangles, subject to a negotiated storage
-binding of up to 256 MiB and a 2 GiB work estimate. A shared, physical
-host-memory ledger and the packed-buffer checks still apply. The normal host
-and older 750,000-triangle benchmark retain their existing caps.
+Tiled Final has no fixed triangle-count ceiling. Packed triangle and BVH
+buffers must each fit the adapter-negotiated storage/buffer envelope and their
+native index/address ranges. Geometry, preparation, film and encoding still
+share the 2 GiB per-job qualification envelope, and the host's reservation
+ledger also applies under its configured memory policy. The 4,096-body
+qualification, optical/material constraints, normal host and older
+750,000-triangle benchmark are unchanged. Film tiling does not page geometry;
+an adapter with too small a single storage binding still refuses explicitly.
 
-On Radeon RX 9070 XT, the synthetic 511-body / 1,250,000-triangle fixture
+In the earlier fixed-ceiling implementation, the synthetic 511-body /
+1,250,000-triangle fixture on Radeon RX 9070 XT
 completed at 7680×4320, 2× supersampling, 2 spp (8 subpixel paths per
 output pixel), with decoded PNG and a matching full-window linear RGBA EXR.
-Preflight estimated 1,841,185,696 bytes. The 1,250,002-triangle case refused.
+Preflight estimated 1,841,185,696 bytes. The former policy refused 1,250,002 triangles.
 Software Vulkan negotiated only 128 MiB per binding, correctly refused the
 1,250,000-triangle tier, passed 8K 2× preflight at 800,000 triangles and
 rendered that fallback fixture at 513×289. This is a geometry and film test,
-not an optical quality or performance claim.
+not an optical quality or performance claim. The current example probes
+1,250,002 triangles when the adapter permits, with the same lower-tier fallback.
 
 ```sh
 PENUMBRA_CAPACITY_8K=1 cargo run --release -p solidcraft-gpu --example penumbra_tiled_scene_capacity -- /path/to/new-results

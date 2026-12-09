@@ -169,7 +169,6 @@ fn prepare_run(
 // Tiled Final is opt-in. The shared native memory ledger, the local
 // working/encode estimate and each negotiated GPU binding still apply.
 pub(super) const TILED_WORK_LIMIT: u64 = 2048 << 20;
-pub(super) const TILED_GEOMETRY_TRIANGLES: u64 = 1_250_000;
 const _: () = assert!(super::LIMITS.max_dimension <= 8192);
 
 /// Route a native image job to bounded film tiles without changing the
