@@ -1972,4 +1972,110 @@ fn partially_named_face_keeps_arc_ids_and_constraints_across_resize_and_rebuild(
     assert!(!update.rebuilt);
     assert!(update.dropped.is_empty());
     assert_eq!(ssk.link_curves(&slink).iter().map(|c| ssk.curves[*c].id.clone()).collect::<Vec<_>>(), sids);
+
+    // Case 6: named circle A moves while a new unnamed circle B takes A's old centre in a rebuild.
+    // Both the saved curve ID and constraints (PointOnCurve) must resolve consistently to A.
+    let mut csk = Sketch::new();
+    let c0 = vec![LinkGeom::Circle(Vec2::new(0.0, 0.0), 5.0)];
+    let c0_names = vec!["hole-A".to_string()];
+    let clink = csk.add_link(LinkKind::Project, face(), &c0).unwrap();
+    csk.set_link_curve_edges(&clink, &c0, &c0_names);
+    let old_a_idx = csk.link_curves(&clink)[0];
+    let old_a_id = csk.curves[old_a_idx].id.clone();
+    let rider = csk.add_point(Vec2::new(5.0, 0.0), None).unwrap();
+    csk.add_constraint(ConstraintKind::PointOnCurve { p: rider, c: old_a_idx }, None).unwrap();
+    let c1 = vec![LinkGeom::Circle(Vec2::new(0.0, 0.0), 5.0), LinkGeom::Circle(Vec2::new(30.0, 0.0), 5.0)];
+    let c1_names = vec!["hole-B".to_string(), "hole-A".to_string()];
+    let update = csk.update_link_named_detail(&clink, &c1, &c1_names).unwrap();
+    assert!(update.rebuilt);
+    assert!(update.dropped.is_empty());
+    let new_a_idx = csk.curve_index(&old_a_id).expect("hole-A kept its saved curve id");
+    let CurveKind::Circle { c: centre_a, .. } = csk.curves[new_a_idx].kind else { panic!("expected circle") };
+    assert!(csk.points[centre_a].pos.dist(Vec2::new(30.0, 0.0)) < 1e-9, "saved id followed named hole-A");
+    assert!(
+        csk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::PointOnCurve { c, .. } if c == new_a_idx)),
+        "PointOnCurve must point to the same curve as saved id (hole-A, not hole-B): {:?}",
+        csk.constraints
+    );
+
+    // Case 7: a lone named line moves and reverses `(0,0)->(4,0)` to `(4,10)->(0,10)` in a
+    // rebuild. Because its traversal direction is unknown, an offset referencing it is reported as
+    // unresolved instead of silently flipping to the opposite side.
+    let mut osk = Sketch::new();
+    let l0 = vec![LinkGeom::Line(Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0))];
+    let l0_names = vec!["edge-1".to_string()];
+    let olink = osk.add_link(LinkKind::Intersect, face(), &l0).unwrap();
+    osk.set_link_curve_edges(&olink, &l0, &l0_names);
+    let src_id = osk.curves[osk.link_curves(&olink)[0]].id.clone();
+    let out = osk.add_line(Vec2::new(0.0, 1.0), Vec2::new(4.0, 1.0), None, None, None).unwrap();
+    let out_id = osk.curves[out].id.clone();
+    osk.offsets.push(crate::offset::OffsetChain {
+        sources: vec![(src_id.clone(), true)],
+        outputs: vec![out_id],
+        distance: 1.0,
+        closed: false,
+        topology: None,
+    });
+    osk.refresh_offsets().unwrap();
+    let l1 = vec![LinkGeom::Line(Vec2::new(4.0, 10.0), Vec2::new(0.0, 10.0)), LinkGeom::Line(Vec2::new(20.0, 0.0), Vec2::new(24.0, 0.0))];
+    let l1_names = vec!["edge-1".to_string(), "edge-2".to_string()];
+    osk.update_link_named_detail(&olink, &l1, &l1_names).unwrap();
+    assert!(osk.curve_index(&src_id).is_some(), "curve id itself is preserved");
+    assert!(osk.refresh_offsets().is_err(), "offset must report unresolved when moved line direction is unknown");
+
+    // Case 8: a named spline reversed with a different degree (or reversed with the same degree)
+    // must NOT be updated in place by `named_point_map` so a constraint on its left end cannot
+    // jump to the opposite end.
+    let mut spl = Sketch::new();
+    let sp0 = vec![LinkGeom::Spline {
+        pts: vec![Vec2::new(0.0, 0.0), Vec2::new(5.0, 1.0), Vec2::new(10.0, 0.0)],
+        control: true,
+        degree: 2,
+        periodic: false,
+        nurbs: None,
+    }];
+    let sp_names = vec!["spl-1".to_string()];
+    let splink = spl.add_link(LinkKind::Project, face(), &sp0).unwrap();
+    spl.set_link_curve_edges(&splink, &sp0, &sp_names);
+    let CurveKind::Spline { pts: ref sp_pts, .. } = spl.curves[spl.link_curves(&splink)[0]].kind else {
+        panic!("expected spline");
+    };
+    let left_end = sp_pts[0];
+    let pin = spl.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    spl.add_constraint(ConstraintKind::Coincident { p: pin, q: left_end }, None).unwrap();
+    let sp1 = vec![LinkGeom::Spline {
+        pts: vec![Vec2::new(10.0, 0.0), Vec2::new(5.0, 2.0), Vec2::new(0.0, 0.0)],
+        control: true,
+        degree: 1,
+        periodic: false,
+        nurbs: None,
+    }];
+    let update = spl.update_link_named_detail(&splink, &sp1, &sp_names).unwrap();
+    assert!(update.rebuilt, "reversed/re-degreed spline must take the rebuild path, not in-place index pairing");
+    assert!(solve(&mut spl).ok());
+    let pin_now = spl.points[pin].pos;
+    assert!(pin_now.dist(Vec2::new(0.0, 0.0)) < 1e-6, "left-end constraint stayed at x=0, not x=10: {pin_now:?}");
+
+    // Case 9: far from the origin (`x = 1_000_000`), two unnamed holes spaced 0.5 mm apart that
+    // both shift 0.9 mm must NOT pass Pass B's exact-geometry fallback (unscaled tolerance).
+    let far = |shift: f64, half: f64| {
+        let cx = 1_000_000.0;
+        vec![
+            LinkGeom::Line(Vec2::new(cx - half, -half), Vec2::new(cx + half, -half)),
+            LinkGeom::Line(Vec2::new(cx + half, -half), Vec2::new(cx + half, half)),
+            LinkGeom::Line(Vec2::new(cx + half, half), Vec2::new(cx - half, half)),
+            LinkGeom::Line(Vec2::new(cx - half, half), Vec2::new(cx - half, -half)),
+            LinkGeom::Circle(Vec2::new(cx - 0.25 + shift, 0.0), 0.1),
+            LinkGeom::Circle(Vec2::new(cx + 0.25 + shift, 0.0), 0.1),
+        ]
+    };
+    let mut fsk = Sketch::new();
+    let f0 = far(0.0, 2.0);
+    let flink = fsk.add_link(LinkKind::Project, face(), &f0).unwrap();
+    fsk.set_link_curve_edges(&flink, &f0, &partial_hole_names);
+    let saved_fsk = fsk.clone();
+    let f1 = far(0.9, 4.0);
+    assert!(fsk.update_link_named(&flink, &f1, &partial_hole_names).is_err(), "0.9 mm shift at x=1e6 must not match as stationary");
+    assert_eq!(fsk.points, saved_fsk.points);
+    assert_eq!(fsk.curves, saved_fsk.curves);
 }
