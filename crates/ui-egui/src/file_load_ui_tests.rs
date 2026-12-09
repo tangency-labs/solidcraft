@@ -475,6 +475,34 @@ fn a_file_load_is_checked_at_the_requests_own_level() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The row's Update Links asks only about its own component's server, and after Allow once
+/// starts a worker scoped to that component.
+#[cfg(unix)]
+#[test]
+fn scoped_update_links_asks_only_for_its_components_host() {
+    use crate::network_prompt::{Answer, NetworkPrompt, Then, answer};
+    let mut h = crate::scenario::Harness::new();
+    let mut ids = Vec::new();
+    for host in ["selected.example", "other.example"] {
+        let id = h.app.run("component.create", json!({"name": host})).unwrap()["component"].as_u64().unwrap();
+        h.app
+            .session
+            .doc_mut()
+            .links
+            .insert(id, solidcraft_engine::doc::DesignLink { path: format!(r"\\{host}\share\part.solidcraft"), ..Default::default() });
+        ids.push(id);
+    }
+    crate::network_prompt::update_links_for(&mut h.app, Some(vec![ids[0]]));
+    assert_eq!(h.app.network_prompt, Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![ids[0]])) }));
+    assert!(h.app.file_load.idle());
+    answer(&mut h.app, Answer::Once);
+    let request = h.app.file_load.current_request().expect("scoped worker after consent");
+    assert_eq!(request.kind, crate::file_load::Kind::UpdateLinks);
+    assert_eq!(request.options.get("components"), Some(&json!([ids[0]])));
+    assert_eq!(request.allow_hosts, vec!["selected.example"]);
+    h.app.file_load.cancel();
+}
+
 /// A design may link to a file on another computer (`\\host\share\…`); on Windows reading it, or
 /// only asking whether it is there, connects to that computer and may send it the user's sign-in.
 /// Update Links and Open Linked Design ask first, naming the server: Cancel reads nothing, Allow
@@ -517,7 +545,7 @@ fn update_links_and_open_linked_design_ask_before_a_network_location() {
     // Update Links asks, naming the server, and Cancel reads nothing.
     let assembly = h.app.session.doc.clone();
     h.app.start("component.update_links");
-    let asked = Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::UpdateLinks });
+    let asked = Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::UpdateLinks(None) });
     assert_eq!(h.app.network_prompt, asked);
     assert!(h.app.file_load.idle(), "nothing is read while it asks");
     h.frames(2);
@@ -550,6 +578,22 @@ fn update_links_and_open_linked_design_ask_before_a_network_location() {
     h.app.preferences.network_hosts.clear();
     crate::prefs::apply_network(&h.app.preferences);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pending network question belongs to the design it was asked for: switching designs drops it,
+/// so its component ids are never applied to another design.
+#[test]
+fn switching_designs_drops_a_pending_network_question() {
+    use crate::network_prompt::{NetworkPrompt, Then};
+    let mut h = crate::scenario::Harness::new();
+    crate::documents::new_tab(&mut h.app);
+    h.settle();
+    assert_eq!(h.app.docs.active, 1, "a second design is open");
+    h.app.network_prompt = Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![1])) });
+    crate::documents::switch(&mut h.app, 0);
+    assert_eq!(h.app.docs.active, 0);
+    assert_eq!(h.app.network_prompt, None);
+    assert!(h.app.file_load.idle());
 }
 
 /// Reload from file on a cloud whose file a design names on another computer asks first, naming
@@ -2114,6 +2158,260 @@ fn removing_an_importer_forgets_every_entry_and_preferences_cancel_cannot_restor
     restored.load_prefs(&h.app.prefs());
     assert!(!restored.preferences.plugin_importer_options.contains_key("sample"));
     assert_eq!(restored.preferences.plugin_importer_options["other"]["convert"].values["size"], 4);
+}
+
+/// A saved family whose active Short row is different from the Long row offered for insertion.
+fn insert_design_configuration_source(path: &std::path::Path) -> (Session, u64) {
+    let mut source = Session::default();
+    for (command, params) in [
+        ("parameters.add", json!({"name": "L", "expression": "25 mm"})),
+        ("solid.box", json!({"length": "L", "width": 10, "height": 10})),
+        ("config.configure", json!({"params": ["L"]})),
+        ("config.row", json!({"name": "Default", "rename": "Short"})),
+        ("config.row", json!({"name": "Long", "values": {"L": "30 mm"}})),
+        ("config.activate", json!({"row": "Short"})),
+        ("file.save", json!({"path": path})),
+    ] {
+        source.execute(command, &params).unwrap();
+    }
+    let long = source.doc.configs.rows.iter().find(|row| row.name == "Long").unwrap().id;
+    (source, long)
+}
+
+#[test]
+fn insert_design_configuration_picker_uses_the_chosen_row_or_the_saved_state() {
+    for choice in [None, Some("Long"), Some("Saved state")] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "en".into();
+        let path = h.dir.join("family.sc");
+        let (source, long) = insert_design_configuration_source(&path);
+        let short = source.doc.configs.active_row().unwrap().id;
+        let saved = std::fs::read(&path).unwrap();
+        let before = h.app.session.doc.clone();
+        let undo = h.app.session.undo.len();
+
+        // The real Browse entry point, not a test-only setter or engine command.
+        h.step(&json!({"choose_file": "family.sc"})).unwrap();
+        h.app.start("component.insert_design");
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.settle();
+        let ask = h.app.insert_design_options.as_ref().expect("a saved family asks which row to insert");
+        assert_eq!(ask.selected, 1, "the saved active row is selected by default");
+        assert_eq!(ask.rows.rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), ["Short", "Long"]);
+        assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &before));
+        assert_eq!(h.app.session.undo.len(), undo);
+        assert!(h.app.run("file.new", json!({})).is_err(), "the target design stays put while the question is open");
+        let state = h.call("ui.inspect", json!({}));
+        assert!(state["result"]["windows"].as_array().unwrap().iter().any(|window| window == "component.insert_design"));
+
+        if let Some(choice) = choice {
+            h.step(&json!({"click": {"handle": "insert_design:configuration"}})).unwrap();
+            h.step(&json!({"widget": choice})).unwrap();
+        }
+        h.step(&json!({"click": {"handle": "insert_design:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.insert_design_options.is_none());
+        let link = h.app.session.doc.links.values().next().expect("the selected design was inserted");
+        let (configuration, volume) = match choice {
+            Some("Saved state") => (None, 2500.0),
+            Some("Long") => (Some(long), 3000.0),
+            _ => (Some(short), 2500.0),
+        };
+        assert_eq!(link.configuration, configuration);
+        let measured = h.app.session.execute("inspect.measure", &json!({})).unwrap();
+        assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - volume).abs() < 1e-6);
+        assert_eq!(h.app.session.undo.len(), undo + 1, "inserting is one undo step; choosing is none");
+        assert_eq!(std::fs::read(&path).unwrap(), saved, "the source is never activated or saved by the picker");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.doc.links.is_empty());
+    }
+}
+
+#[test]
+fn insert_design_configuration_picker_can_be_used_in_clean_view() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.language = "en".into();
+    let (_, long) = insert_design_configuration_source(&h.dir.join("family.sc"));
+    h.app.run("tab.window.clean", json!({"window": 0, "on": true})).unwrap();
+    assert!(crate::view_windows::is_clean(&h.app));
+
+    h.step(&json!({"choose_file": "family.sc"})).unwrap();
+    h.app.start("component.insert_design");
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.insert_design_options.is_some());
+    h.step(&json!({"click": {"handle": "insert_design:configuration"}})).unwrap();
+    h.step(&json!({"widget": "Long"})).unwrap();
+    h.step(&json!({"click": {"handle": "insert_design:ok"}})).unwrap();
+    h.settle();
+    let link = h.app.session.doc.links.values().next().expect("the selected design was inserted");
+    assert_eq!(link.configuration, Some(long));
+    assert!(crate::view_windows::is_clean(&h.app));
+
+    let before = h.app.session.doc.clone();
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"choose_file": "family.sc"})).unwrap();
+    h.app.start("component.insert_design");
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.insert_design_options.is_some() && h.app.file_load_holds());
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.settle();
+    assert!(h.app.insert_design_options.is_none() && !h.app.file_load_holds());
+    assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &before));
+    assert_eq!(h.app.session.undo.len(), undo);
+    assert!(crate::view_windows::is_clean(&h.app));
+
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert!(!crate::view_windows::is_clean(&h.app), "Escape leaves clean view when no question is open");
+}
+
+#[test]
+fn insert_design_configuration_cancel_and_escape_leave_the_design_and_source_unchanged() {
+    for escape in [false, true] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("family.solidcraft");
+        insert_design_configuration_source(&path);
+        let source = std::fs::read(&path).unwrap();
+        let before = h.app.session.doc.clone();
+        let undo = h.app.session.undo.len();
+        h.app.insert_design_async(&path.to_string_lossy(), None, &[]);
+        h.settle();
+        assert!(h.app.insert_design_options.is_some());
+        if escape {
+            h.step(&json!({"key": "Escape"})).unwrap();
+        } else {
+            h.step(&json!({"click": {"handle": "insert_design:cancel"}})).unwrap();
+        }
+        h.settle();
+        assert!(h.app.insert_design_options.is_none() && h.app.file_load.idle());
+        assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &before));
+        assert_eq!(h.app.session.undo.len(), undo);
+        assert_eq!(std::fs::read(&path).unwrap(), source);
+    }
+}
+
+#[test]
+fn insert_design_configuration_picker_keeps_the_saved_rows_of_an_unsaved_open_source() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let path = h.dir.join("family.sc");
+    let (mut source, _) = insert_design_configuration_source(&path);
+    source.execute("config.row", &json!({"name": "Unsaved", "values": {"L": "40 mm"}})).unwrap();
+    crate::documents::open_tab(&mut h.app, source).unwrap();
+    crate::documents::switch(&mut h.app, 0);
+    h.app.start("component.insert_design");
+    h.frames(3);
+    let picked = h.call("ui.menuPick", json!({"item": "ui.insertOpenDesign"}));
+    assert_eq!(picked["ok"], true, "{picked}");
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    let ask = h.app.insert_design_options.as_ref().expect("the open source also asks");
+    assert_eq!(ask.rows.rows.len(), 2, "an unsaved row is not in the file being linked");
+    h.step(&json!({"click": {"handle": "insert_design:ok"}})).unwrap();
+    h.settle();
+    assert_eq!(h.app.session.doc.links.len(), 1);
+    assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| !error && text.contains("unsaved changes")));
+}
+
+#[test]
+fn insert_design_configuration_list_errors_do_not_fall_back_to_inserting() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let path = h.dir.join("bad.sc");
+    std::fs::write(&path, "not a design").unwrap();
+    let before = h.app.session.doc.clone();
+    h.app.insert_design_async(&path.to_string_lossy(), None, &[]);
+    h.settle();
+    assert!(h.app.insert_design_options.is_none() && h.app.file_load.idle());
+    assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &before));
+    assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.contains("Could not read configurations")));
+}
+
+#[test]
+fn insert_design_configuration_picker_refuses_a_row_replaced_after_it_was_offered() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let path = h.dir.join("family.sc");
+    let (mut source, _) = insert_design_configuration_source(&path);
+    source.execute("config.row", &json!({"name": "Victim", "values": {"L": "35 mm"}})).unwrap();
+    let row = source.doc.configs.rows.iter().find(|row| row.name == "Victim").unwrap().id;
+    source.execute("file.save", &json!({"path": path})).unwrap();
+    let before = h.app.session.doc.clone();
+    let undo = h.app.session.undo.len();
+    h.app.insert_design_async(&path.to_string_lossy(), None, &[]);
+    h.settle();
+    let ask = h.app.insert_design_options.as_mut().unwrap();
+    ask.selected = ask.rows.rows.iter().position(|choice| choice.id == row).unwrap() + 1;
+    let identity = ask.rows.row_identity(row);
+
+    source.execute("edit.undo", &json!({})).unwrap();
+    source.execute("config.row", &json!({"name": "Replacement", "values": {"L": "35 mm"}})).unwrap();
+    assert_eq!(source.doc.configs.rows.iter().find(|choice| choice.name == "Replacement").unwrap().id, row);
+    assert_ne!(source.doc.configs.row_identity(row), identity);
+    source.execute("file.save", &json!({"path": path})).unwrap();
+    h.step(&json!({"click": {"handle": "insert_design:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.insert_design_options.is_none() && h.app.file_load.idle());
+    assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &before));
+    assert_eq!(h.app.session.undo.len(), undo);
+    assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.contains("was replaced")));
+}
+
+#[test]
+fn insert_design_configuration_picker_preserves_user_row_names_in_a_translated_window() {
+    for name in ["Open".to_string(), format!("{}Open", "Long configuration name ".repeat(5))] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "ja".into();
+        h.call("ui.resize", json!({"width": 800, "height": 600}));
+        let path = h.dir.join("family.sc");
+        let (mut source, long) = insert_design_configuration_source(&path);
+        source.execute("config.row", &json!({"name": long, "rename": name})).unwrap();
+        source.execute("file.save", &json!({"path": path})).unwrap();
+        h.app.insert_design_async(&path.to_string_lossy(), None, &[]);
+        h.settle();
+        h.step(&json!({"click": {"handle": "insert_design:configuration"}})).unwrap();
+        // A name also used by a command stays literal; long names stay selectable in a small window.
+        h.step(&json!({"widget": name})).unwrap();
+        h.step(&json!({"click": {"handle": "insert_design:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.insert_design_options.is_none());
+        assert_eq!(h.app.session.doc.links.values().next().unwrap().configuration, Some(long));
+    }
+}
+
+#[test]
+fn insert_design_configuration_programmatic_insertion_never_opens_the_picker() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let path = h.dir.join("family.sc");
+    let (_, long) = insert_design_configuration_source(&path);
+    let reply = h.call("engine.execute", json!({"command": "component.insert_design", "params": {"path": path, "configuration": long}}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(h.app.insert_design_options.is_none());
+    assert_eq!(h.app.session.doc.links.values().next().unwrap().configuration, Some(long));
+}
+
+#[test]
+fn insert_design_configuration_picker_skips_a_design_without_saved_rows() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let path = h.dir.join("ordinary.sc");
+    let mut source = Session::default();
+    source.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    source.execute("file.save", &json!({"path": path})).unwrap();
+    assert!(source.doc.configs.rows.is_empty());
+    h.app.insert_design_async(&path.to_string_lossy(), None, &[]);
+    h.settle();
+    assert!(h.app.insert_design_options.is_none() && h.app.file_load.idle());
+    assert_eq!(h.app.session.doc.links.len(), 1, "a design without saved rows inserts directly");
 }
 
 #[test]

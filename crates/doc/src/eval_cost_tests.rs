@@ -44,6 +44,8 @@ pub(crate) struct Counts {
     pub mesh_digested: usize,
     pub joint_faces: usize,
     pub faces_at: usize,
+    /// Kernel asks [`ModelBody::smooth_edges`] made for the edges it did not know yet.
+    pub smooth_edges: usize,
     pub measures: usize,
     pub body_searches: usize,
     pub feature_searches: usize,
@@ -102,6 +104,7 @@ thread_local! {
             mesh_digested: 0,
             joint_faces: 0,
             faces_at: 0,
+            smooth_edges: 0,
             measures: 0,
             body_searches: 0,
             feature_searches: 0,
@@ -187,6 +190,23 @@ fn body_clones<R>(f: impl FnOnce() -> R) -> (R, usize) {
     (result, BODY_CLONES.with(Cell::get))
 }
 
+thread_local! {
+    static PLAN_MESHES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A display plan evaluated into a mesh on this thread by [`ModelBody::plan_mesh_at`].
+pub(super) fn count_plan_mesh() {
+    PLAN_MESHES.with(|c| c.set(c.get() + 1));
+}
+
+/// Run `f` and return its result alongside the display plans [`ModelBody::plan_mesh_at`]
+/// evaluated into a mesh on this thread while it ran.
+fn plan_meshes<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    let before = PLAN_MESHES.with(Cell::get);
+    let result = f();
+    (result, PLAN_MESHES.with(Cell::get) - before)
+}
+
 /// A search on this thread through all of a design's features for one.
 pub(crate) fn count_feature_search() {
     count(|c| c.feature_searches += 1);
@@ -236,6 +256,7 @@ pub(crate) fn add(delta: Counts) {
         mesh_digested,
         joint_faces,
         faces_at,
+        smooth_edges,
         measures,
         body_searches,
         feature_searches,
@@ -280,6 +301,7 @@ pub(crate) fn add(delta: Counts) {
         c.mesh_digested += mesh_digested;
         c.joint_faces += joint_faces;
         c.faces_at += faces_at;
+        c.smooth_edges += smooth_edges;
         c.measures += measures;
         c.body_searches += body_searches;
         c.feature_searches += feature_searches;
@@ -512,6 +534,66 @@ fn face_measurements_are_bounded_and_take_any_tolerance() {
         assert!((measured_area(&body, 1e-3) - 2200.0).abs() < 1e-6);
     });
     assert_eq!(work.faces_at, 1, "a dropped measurement is made again, once: {work:?}");
+}
+
+/// A point inside display edge `edge` of `body`: halfway along a straight edge, or a middle
+/// vertex of a curved one (its polyline's vertices lie on the curve).
+fn inside_edge(body: &ModelBody, edge: usize) -> Vec3 {
+    let mesh = body.mesh();
+    match mesh.edges.get(edge).map(Vec::as_slice) {
+        Some([a, b]) => a.lerp(*b, 0.5),
+        Some(points) => points.get(points.len() / 2).copied().unwrap_or_default(),
+        None => Vec3::ZERO,
+    }
+}
+
+/// A Fillet dialog with a picked face asks which of the face's edges are smooth joins at every
+/// frame it draws: the kernel is asked once per edge, snapshots share the answers, and a replaced
+/// body never answers with the old one's.
+#[test]
+fn smooth_edges_are_worked_out_once_per_body() {
+    let block = kernel::box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
+    let rounded = kernel::fillet(&block, &[Vec3::new(20.0, 20.0, 10.0)], 5.0).unwrap();
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Block".into(), rounded.clone(), 0));
+    let snapshot = state.clone();
+    let body = &state.bodies[0];
+    let edges: Vec<usize> = (0..body.mesh().edges.len()).collect();
+    let direct = kernel::smooth_picks(&rounded, &edges.iter().map(|&e| inside_edge(body, e)).collect::<Vec<_>>()).unwrap();
+    assert!(direct.contains(&true) && direct.contains(&false), "the round meets its sides smoothly and the rest sharply: {direct:?}");
+
+    let (first, half) = edges.split_at(edges.len() / 2);
+    let work = counted(|| {
+        assert_eq!(body.smooth_edges(first, |e| inside_edge(body, e)).as_deref(), Some(&direct[..first.len()]));
+        for _ in 0..8 {
+            assert_eq!(body.smooth_edges(first, |e| inside_edge(body, e)).as_deref(), Some(&direct[..first.len()]));
+            let shared = &snapshot.bodies[0];
+            assert_eq!(shared.smooth_edges(first, |e| inside_edge(shared, e)).as_deref(), Some(&direct[..first.len()]));
+        }
+    });
+    assert_eq!(work.smooth_edges, 1, "every frame and every snapshot shares one ask: {work:?}");
+
+    // Edges not asked about yet are the only ones the kernel is asked for.
+    let work = counted(|| {
+        for _ in 0..3 {
+            assert_eq!(body.smooth_edges(&edges, |e| inside_edge(body, e)), Some(direct.clone()));
+            assert_eq!(body.smooth_edges(half, |e| inside_edge(body, e)).as_deref(), Some(&direct[first.len()..]));
+        }
+    });
+    assert_eq!(work.smooth_edges, 1, "{work:?}");
+
+    // Body is public; a clone's old answers must never mask a direct replacement.
+    state.bodies[0].body = block.clone();
+    let replaced = &state.bodies[0];
+    let sharp = kernel::smooth_picks(&block, &[Vec3::new(20.0, 20.0, 10.0)]).unwrap();
+    let work = counted(|| {
+        for _ in 0..3 {
+            assert_eq!(replaced.smooth_edges(&[0], |_| Vec3::new(20.0, 20.0, 10.0)), Some(sharp.clone()));
+            let shared = &snapshot.bodies[0];
+            assert_eq!(shared.smooth_edges(&edges, |e| inside_edge(shared, e)), Some(direct.clone()));
+        }
+    });
+    assert_eq!(work.smooth_edges, 1, "only the replaced body is asked again, and the snapshot keeps its own: {work:?}");
 }
 
 /// `parts` imported files of two boxes each, every one in its own component placed away from
@@ -2025,6 +2107,7 @@ fn a_revolve_to_its_own_part_keeps_its_result_when_another_part_moves() {
         symmetric: false,
         convention: Default::default(),
         join_profile_arcs: false,
+        join_profile_curves: false,
         to: Some(serde_json::from_value(serde_json::json!([5.0, 5.0, 4.0])).unwrap()),
     };
     let revolve = add_named(&mut doc, kind);
@@ -2052,6 +2135,35 @@ fn an_extrude_from_a_face_without_a_name_extrudes_again_when_any_part_moves() {
     doc.feature_mut(extrude).unwrap().face_names.clear();
     let mut model = Model::new();
     model.evaluate(&doc);
+    assert!((centroid_of(&model, extrude).z - 7.0).abs() < 1e-6, "{:?}", centroid_of(&model, extrude));
+    place(&mut doc, other, rigid(Vec3::new(0.0, 40.0, 3.0), Vec3::ZERO, Vec3::Z, 0.0));
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 1);
+}
+
+/// A From on a construction plane names no face (#8527), and the plane can stand on any part:
+/// moving any part extrudes again, as a From face without a name does.
+#[test]
+fn an_extrude_from_a_construction_plane_extrudes_again_when_any_part_moves() {
+    let mut doc = Document::new("from a plane");
+    let (_, other, sketch) = two_plates_and_a_sketch(&mut doc, "XY", [Vec2::new(2.0, 2.0), Vec2::new(8.0, 8.0)]);
+    let extent = serde_json::json!({
+        "distance": "6",
+        "from": [5.0, 5.0, 4.0],
+        "from_ref": {"type": "plane", "plane": {"type": "offset", "base": {"type": "origin", "name": "XY"}, "distance": "4"}},
+    });
+    let kind = FeatureKind::Extrude {
+        thin: None,
+        sketch: SketchId(sketch),
+        profiles: ProfileSel::All,
+        extent: serde_json::from_value(extent).unwrap(),
+        operation: Operation::NewBody,
+        targets: vec![],
+    };
+    let extrude = doc.add_feature(kind, None).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
     assert!((centroid_of(&model, extrude).z - 7.0).abs() < 1e-6, "{:?}", centroid_of(&model, extrude));
     place(&mut doc, other, rigid(Vec3::new(0.0, 40.0, 3.0), Vec3::ZERO, Vec3::Z, 0.0));
     model.evaluate(&doc);
@@ -3631,6 +3743,7 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         points: None,
         auto_thread_diameter: false,
         saved_drill_for: None,
+        clearance: None,
         thread: modelled.then(|| "M8".into()),
         thread_depth: modelled.then(|| "6".into()),
         hand: crate::thread_forms::ThreadHand::Right,
@@ -4260,6 +4373,7 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         measure_from: Default::default(),
         auto_thread_diameter: false,
         saved_drill_for: None,
+        clearance: None,
         hardware: None,
         from_position: false,
         position_in_component: false,
@@ -4413,6 +4527,7 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         measure_from: Default::default(),
         auto_thread_diameter: false,
         saved_drill_for: None,
+        clearance: None,
         hardware: None,
         from_position: false,
         position_in_component: false,
@@ -4500,6 +4615,7 @@ fn a_flange_lays_its_sheet_out_once() {
         corner_relief_shape: None,
         corner_relief: None,
         height_from: None,
+        profile: None,
         bend_relief_shape: None,
         corners: Vec::new(),
         offset: None,
@@ -7636,6 +7752,7 @@ fn editing_external_sketch_line_axis_invalidates_revolve_and_pattern_cache() {
                 symmetric: false,
                 convention: Default::default(),
                 join_profile_arcs: false,
+                join_profile_curves: false,
                 to: None,
             },
             Some("RevB"),
@@ -7705,6 +7822,7 @@ fn editing_external_sketch_line_axis_invalidates_revolve_and_pattern_cache() {
                 symmetric: false,
                 convention: Default::default(),
                 join_profile_arcs: false,
+                join_profile_curves: false,
                 to: None,
             },
             Some("RevC"),
@@ -9908,6 +10026,7 @@ fn capture_position_flushes_joints_for_foreign_revolve_axis_in_adopt() {
                 symmetric: false,
                 convention: Default::default(),
                 join_profile_arcs: false,
+                join_profile_curves: false,
                 to: None,
             },
             Some("RevRoot"),
@@ -10452,6 +10571,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 thread: None,
                 auto_thread_diameter: false,
                 saved_drill_for: None,
+                clearance: None,
                 thread_depth: None,
                 hand: Default::default(),
                 thread_class: None,
@@ -11664,7 +11784,13 @@ fn cross_component_thin_extrude_recomputes_and_matches_fresh() {
                 extent: serde_json::from_value(serde_json::json!({"distance": "5"})).unwrap(),
                 operation: Operation::NewBody,
                 targets: Vec::new(),
-                thin: Some(ThinWall { curves: vec!["l".into()], thickness: "2".into(), side: ThinSide::Center, thickness2: None }),
+                thin: Some(ThinWall {
+                    curves: vec!["l".into()],
+                    thickness: "2".into(),
+                    side: ThinSide::Center,
+                    thickness2: None,
+                    whole_curves: false,
+                }),
             },
             None,
         )
@@ -12454,6 +12580,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     thread: None,
                     auto_thread_diameter: false,
                     saved_drill_for: None,
+                    clearance: None,
                     thread_depth: None,
                     hand: Default::default(),
                     thread_class: None,
@@ -12967,6 +13094,7 @@ fn imports_stay_cached_while_their_feature_is_in_the_design() {
             blocked: Arc::from(vec![format!("b{n}")]),
         }),
         unchecked: None,
+        results: None,
     };
     let mut c = EvalCache::default();
     c.changes.budget = 1;
@@ -13000,6 +13128,7 @@ fn kept_results_are_bounded_by_bytes() {
         ms: 1.0,
         state: Arc::new(ModelState::default()),
         unchecked: None,
+        results: None,
     };
     let kept = KeptResults::default();
     kept.put(1, &e, super::kept_bytes() + 1);
@@ -14861,4 +14990,647 @@ fn counted_states_are_states_the_cache_already_holds_weakly() {
     model.evaluate(&doc);
     assert!(!model.is_stale());
     all_noted(&model, "after live frames and a Move");
+}
+
+/// At Normal display quality a body's display plan is planned at the reference mesh's own
+/// tolerance, so [`ModelBody::plan_mesh_at`] takes [`ModelBody::mesh`] when it is made rather than
+/// evaluating the same plan a second time (#28219). These tests hold the function as it was
+/// ([`old_plan_mesh_at`]) as the reference: the same meshes to the bit at every level, whichever
+/// of the two meshes is asked for first, and one evaluation fewer at Normal.
+mod plan_mesh_once_tests {
+    use super::*;
+    use crate::display_quality::DisplayQuality;
+    use crate::eval::placed_mesh::PlacedMesh;
+    use solidcraft_geom::Mesh;
+    use solidcraft_kernel::Body;
+
+    /// [`ModelBody::plan_mesh_at`] before #28219, what its cell was filled with: a placed copy's
+    /// definition's plan mesh moved, else this body's plan evaluated.
+    fn old_plan_mesh_at(mb: &ModelBody, q: DisplayQuality) -> Option<Arc<Mesh>> {
+        match mb.mesh_placement.as_deref() {
+            Some(placed) => placed.plan_mesh(q, &mb.name),
+            None => mb.display_plan_at(q).and_then(|plan| mb.body.mesh_of(&plan).ok()).map(Arc::new),
+        }
+    }
+
+    /// Every number of `m` by its bits, every index and flag, with the lengths between.
+    fn bits(m: &Mesh) -> Vec<u64> {
+        let mut out = vec![m.positions.len() as u64];
+        for p in &m.positions {
+            out.extend([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
+        }
+        out.push(m.normals.len() as u64);
+        for n in &m.normals {
+            out.extend([n.x.to_bits(), n.y.to_bits(), n.z.to_bits()]);
+        }
+        out.push(m.triangles.len() as u64);
+        out.extend(m.triangles.iter().flatten().map(|i| u64::from(*i)));
+        out.push(m.tri_face.len() as u64);
+        out.extend(m.tri_face.iter().map(|f| u64::from(*f)));
+        out.push(m.edges.len() as u64);
+        for edge in &m.edges {
+            out.push(edge.len() as u64);
+            for p in edge {
+                out.extend([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
+            }
+        }
+        out.push(u64::from(m.display_only_edges));
+        for flags in [&m.seams, &m.smooth_edges, &m.sharp_edges] {
+            out.push(flags.len() as u64);
+            out.extend(flags.iter().map(|f| u64::from(*f)));
+        }
+        out.push(m.edge_faces.len() as u64);
+        for faces in &m.edge_faces {
+            out.push(faces.len() as u64);
+            out.extend(faces.iter().map(|f| u64::from(*f)));
+        }
+        out
+    }
+
+    fn same(a: &Option<Arc<Mesh>>, b: &Option<Arc<Mesh>>) -> bool {
+        a.as_deref().map(bits) == b.as_deref().map(bits)
+    }
+
+    /// xorshift64*: numbers in [0, 1) from a fixed seed.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> f64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
+        }
+
+        fn between(&mut self, lo: f64, hi: f64) -> f64 {
+            lo + (hi - lo) * self.next()
+        }
+    }
+
+    /// Solids of every kind of face the planner meets (planes, cylinders, spheres, tori), from well
+    /// under a millimetre (where the chord tolerance is its 1 µm floor at Normal) to metres, and
+    /// `random` more from a fixed seed.
+    fn bodies(seed: u64, random: usize) -> Vec<(String, Body)> {
+        let mut out = vec![
+            ("tiny box".to_string(), kernel::box_solid(Vec3::ZERO, Vec3::new(0.1, 0.2, 0.05)).unwrap()),
+            ("tiny cylinder".to_string(), kernel::cylinder(Vec3::ZERO, Vec3::Z, 0.1, 0.2).unwrap()),
+            ("cylinder".to_string(), kernel::cylinder(Vec3::ZERO, Vec3::Z, 20.0, 50.0).unwrap()),
+            ("sphere".to_string(), kernel::sphere(Vec3::new(3.0, -2.0, 1.0), 37.5).unwrap()),
+            ("large torus".to_string(), kernel::torus(Vec3::ZERO, 1500.0, 200.0).unwrap()),
+        ];
+        let mut rng = Rng(seed);
+        for i in 0..random {
+            let at = Vec3::new(rng.between(-100.0, 100.0), rng.between(-100.0, 100.0), rng.between(-100.0, 100.0));
+            let scale = 10f64.powf(rng.between(-1.0, 3.0));
+            let body = match i % 4 {
+                0 => {
+                    kernel::box_solid(at, at + Vec3::new(scale * rng.between(0.2, 1.0), scale * rng.between(0.2, 1.0), scale * rng.between(0.2, 1.0)))
+                }
+                1 => {
+                    let axis = Vec3::new(rng.between(-1.0, 1.0), rng.between(-1.0, 1.0), rng.between(0.3, 1.0));
+                    let axis = axis * (1.0 / (axis.x * axis.x + axis.y * axis.y + axis.z * axis.z).sqrt());
+                    kernel::cylinder(at, axis, scale * rng.between(0.1, 0.5), scale * rng.between(0.2, 1.0))
+                }
+                2 => kernel::sphere(at, scale * rng.between(0.2, 0.5)),
+                _ => kernel::torus(at, scale * 0.5, scale * rng.between(0.05, 0.4)),
+            };
+            out.push((format!("random {i}"), body.unwrap()));
+        }
+        out
+    }
+
+    fn fresh(name: &str, body: &Body) -> ModelBody {
+        ModelBody::new(name.to_string(), body.clone(), 1)
+    }
+
+    /// At every level the plan mesh is the old function's to the bit, whether the reference mesh is
+    /// made before it or after; at Normal, made before, it is that very mesh.
+    #[test]
+    fn plan_meshes_are_the_old_ones_whichever_mesh_comes_first() {
+        for (name, body) in bodies(0x5EED_2821_9000_0001, 12) {
+            for q in DisplayQuality::ALL {
+                let old = old_plan_mesh_at(&fresh(&name, &body), q);
+                assert!(old.is_some(), "{name} {q:?}: a solid has a plan");
+
+                let after = fresh(&name, &body);
+                let reference = after.mesh();
+                let new = after.plan_mesh_at(q);
+                assert!(same(&new, &old), "{name} {q:?}: asked after the reference mesh");
+                let shared = new.as_ref().is_some_and(|m| Arc::ptr_eq(m, &reference));
+                assert_eq!(shared, q == DisplayQuality::Normal, "{name} {q:?}: the reference mesh is taken at Normal only");
+
+                let before = fresh(&name, &body);
+                let new = before.plan_mesh_at(q);
+                assert!(same(&new, &old), "{name} {q:?}: asked before the reference mesh");
+                assert!(!new.as_ref().is_some_and(|m| Arc::ptr_eq(m, &before.mesh())), "{name} {q:?}: no reference to take yet");
+            }
+        }
+    }
+
+    /// Bodies that keep their display plan (an import's) or their meshes give the same meshes as
+    /// before, and share at Normal too.
+    #[test]
+    fn bodies_keeping_their_plans_or_meshes_give_the_old_meshes() {
+        for (name, body) in bodies(0x0BAD_5EED_0000_2821, 4) {
+            for (how, kept) in [("plans", body.keeping_plans()), ("meshes", body.keeping_meshes())] {
+                for q in DisplayQuality::ALL {
+                    let old = old_plan_mesh_at(&fresh(&name, &kept), q);
+                    let mb = fresh(&name, &kept);
+                    let reference = mb.mesh();
+                    let new = mb.plan_mesh_at(q);
+                    assert!(same(&new, &old), "{name} keeping {how}, {q:?}");
+                    let shared = new.as_ref().is_some_and(|m| Arc::ptr_eq(m, &reference));
+                    assert_eq!(shared, q == DisplayQuality::Normal, "{name} keeping {how}, {q:?}");
+                }
+            }
+        }
+    }
+
+    /// A placed copy of a part shows its definition's plan mesh moved, as before: nothing is taken
+    /// from the copy's own reference mesh and nothing more is evaluated here.
+    #[test]
+    fn placed_copies_give_their_definitions_plan_mesh_moved_as_before() {
+        let m = crate::rigid(Vec3::new(10.0, 20.0, 30.0), Vec3::ZERO, Vec3::Z, 0.7);
+        let placed = |source: &ModelBody| {
+            let mut p = ModelBody::new("Copy".into(), kernel::transform_matrix(&source.body, m).unwrap(), 1);
+            p.mesh_placement = Some(Arc::new(PlacedMesh::new(source, &m).unwrap()));
+            p
+        };
+        let body = kernel::cylinder(Vec3::ZERO, Vec3::Z, 2.0, 8.0).unwrap();
+        for q in DisplayQuality::ALL {
+            let old = old_plan_mesh_at(&placed(&fresh("Part", &body)), q);
+            let copy = placed(&fresh("Part", &body));
+            let reference = copy.mesh();
+            let (new, evaluated) = plan_meshes(|| copy.plan_mesh_at(q));
+            assert!(same(&new, &old), "{q:?}");
+            assert_eq!(evaluated, 0, "{q:?}: the definition's plan mesh, moved");
+            assert!(!new.as_ref().is_some_and(|m| Arc::ptr_eq(m, &reference)), "{q:?}");
+        }
+    }
+
+    /// A mesh body has no plan, so no plan mesh, at any level, its reference mesh made or not.
+    #[test]
+    fn a_mesh_body_has_no_plan_mesh_at_any_level() {
+        let body = kernel::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]).unwrap();
+        for q in DisplayQuality::ALL {
+            assert!(old_plan_mesh_at(&fresh("Mesh", &body), q).is_none());
+            let mb = fresh("Mesh", &body);
+            assert!(!mb.mesh().triangles.is_empty());
+            let (new, evaluated) = plan_meshes(|| mb.plan_mesh_at(q));
+            assert!(new.is_none() && evaluated == 0, "{q:?}");
+        }
+    }
+
+    /// The count this change is for: with the reference mesh made, Normal evaluates nothing more;
+    /// the other levels, and Normal asked first, evaluate their plan once, as before.
+    #[test]
+    fn normal_evaluates_no_plan_once_the_reference_mesh_is_made() {
+        let body = kernel::cylinder(Vec3::ZERO, Vec3::Z, 20.0, 50.0).unwrap();
+        let mb = fresh("Body1", &body);
+        let reference = mb.mesh();
+        for q in DisplayQuality::ALL {
+            let (mesh, evaluated) = plan_meshes(|| mb.plan_mesh_at(q));
+            let expected = usize::from(q != DisplayQuality::Normal);
+            assert_eq!(evaluated, expected, "{q:?}");
+            let (again, evaluated) = plan_meshes(|| mb.plan_mesh_at(q));
+            assert_eq!(evaluated, 0, "{q:?}: made once per level");
+            assert!(Arc::ptr_eq(&mesh.unwrap(), &again.unwrap()));
+        }
+        assert!(Arc::ptr_eq(&mb.plan_mesh_at(DisplayQuality::Normal).unwrap(), &reference));
+        let first = fresh("Body1", &body);
+        let (_, evaluated) = plan_meshes(|| first.plan_mesh_at(DisplayQuality::Normal));
+        assert_eq!(evaluated, 1, "no reference mesh made yet: the plan is evaluated, as before");
+    }
+
+    /// The bench's bodies: the fixed-seed solids, a plate with a grid of 20 holes cut through it and
+    /// a block with its four upright edges rounded: many faces and curved edges, where evaluating a
+    /// plan and flagging its edges costs the most.
+    fn bench_bodies() -> Vec<(String, Body)> {
+        let mut out = bodies(0x00C0_FFEE_0000_2821, 24);
+        let mut plate = kernel::box_solid(Vec3::ZERO, Vec3::new(120.0, 80.0, 10.0)).unwrap();
+        for i in 0..5 {
+            for j in 0..4 {
+                let at = Vec3::new(15.0 + 22.5 * f64::from(i), 13.0 + 18.0 * f64::from(j), -1.0);
+                let hole = kernel::cylinder(at, Vec3::Z, 4.0, 12.0).unwrap();
+                plate = kernel::boolean(&plate, &hole, kernel::BoolOp::Cut).unwrap().unwrap();
+            }
+        }
+        out.push(("plate with 20 holes".to_string(), plate));
+        let block = kernel::box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 20.0)).unwrap();
+        let upright = [Vec3::new(0.0, 0.0, 10.0), Vec3::new(60.0, 0.0, 10.0), Vec3::new(60.0, 40.0, 10.0), Vec3::new(0.0, 40.0, 10.0)];
+        out.push(("filleted block".to_string(), kernel::fillet(&block, &upright, 6.0).unwrap()));
+        out
+    }
+
+    /// `f`'s result and the milliseconds it took.
+    fn timed<T>(f: impl FnOnce() -> T) -> (T, f64) {
+        let started = std::time::Instant::now();
+        let out = f();
+        (out, started.elapsed().as_secs_f64() * 1e3)
+    }
+
+    fn median(mut values: Vec<f64>) -> f64 {
+        values.sort_by(f64::total_cmp);
+        values[values.len() / 2]
+    }
+
+    /// The plan mesh at Normal of bodies as the app holds them when the viewport asks for it (the
+    /// model has made the reference mesh, the GPU viewport the display plan it draws): before, the
+    /// plan evaluated again; after, the reference mesh taken. The isolated call is timed apart from
+    /// the reference mesh and the plan, then the whole (both made, then the plan mesh) end to end.
+    /// Each side meshes a set of bodies of its own (records not shared, so neither finds the other's
+    /// meshes in the kernel's recent meshes), and every pass makes every mesh again.
+    /// `cargo test -p solidcraft-doc --lib eval::cost_tests::plan_mesh_once_tests::bench_plan_mesh_at_normal -- --ignored --nocapture`
+    #[test]
+    #[ignore = "bench: prints the meshes evaluated and the time taken before and after"]
+    fn bench_plan_mesh_at_normal() {
+        const PASSES: usize = 7;
+        let q = DisplayQuality::Normal;
+        let sets = [bench_bodies(), bench_bodies()];
+        let ready = |name: &str, body: &Body| {
+            let mb = fresh(name, body);
+            let reference = mb.mesh();
+            assert!(mb.display_plan_at(q).is_some(), "{name}: a solid has a plan");
+            (mb, reference)
+        };
+        let (mut call_before, mut call_after, mut whole_before, mut whole_after) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut plans_before, mut plans_after) = (0, 0);
+        for pass in 0..PASSES {
+            let (mut call_old, mut call_new, mut whole_old, mut whole_new) = (0.0, 0.0, 0.0, 0.0);
+            for ((name, before_body), (_, after_body)) in sets[0].iter().zip(&sets[1]) {
+                let ((old_mb, _), made_old) = timed(|| ready(name, before_body));
+                let (old, old_ms) = timed(|| old_plan_mesh_at(&old_mb, q));
+                let ((new_mb, reference), made_new) = timed(|| ready(name, after_body));
+                let ((new, evaluated), new_ms) = timed(|| plan_meshes(|| new_mb.plan_mesh_at(q)));
+                assert!(same(&new, &old), "{name}: the same mesh to the bit");
+                assert!(new.as_ref().is_some_and(|m| Arc::ptr_eq(m, &reference)), "{name}: the reference mesh itself");
+                if pass == 0 {
+                    plans_before += 1;
+                    plans_after += evaluated;
+                }
+                call_old += old_ms;
+                call_new += new_ms;
+                whole_old += made_old + old_ms;
+                whole_new += made_new + new_ms;
+            }
+            call_before.push(call_old);
+            call_after.push(call_new);
+            whole_before.push(whole_old);
+            whole_after.push(whole_new);
+        }
+        let n = sets[0].len();
+        let (before, after) = (n + plans_before, n + plans_after);
+        let (call_before, call_after) = (median(call_before), median(call_after));
+        let (whole_before, whole_after) = (median(whole_before), median(whole_after));
+        println!("| Scenario | Before | After | Speedup |");
+        println!("|---|---|---|---|");
+        println!("| Meshes evaluated at Normal, {n} bodies (reference + plan) | {before} | {after} | {:.2}x |", before as f64 / after as f64);
+        println!("| Plan meshes evaluated at Normal | {plans_before} | {plans_after} | - |");
+        println!(
+            "| `plan_mesh_at(Normal)`, reference and plan made, {n} bodies, ms (median of {PASSES}) | {call_before:.3} | {call_after:.3} | {:.1}x |",
+            call_before / call_after
+        );
+        println!(
+            "| End to end: reference mesh, plan, plan mesh, {n} bodies, ms (median of {PASSES}) | {whole_before:.1} | {whole_after:.1} | {:.2}x |",
+            whole_before / whole_after
+        );
+        assert_eq!(plans_after, 0);
+        assert_eq!(after * 2, before);
+    }
+}
+
+/// [`construction_state`] in a design with components: the placed model each root construction,
+/// Move turn and pattern on an edge is built on takes the bodies the last such call of the
+/// evaluation placed, and is the model placing every body afresh gives (#28144).
+pub(in crate::eval) mod construction_state {
+    use super::place;
+    use crate::eval::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static PLACED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// `n` bodies [`world_state_placed`] placed on this thread, each a B-rep transform.
+    pub(in crate::eval) fn count_placed(n: usize) {
+        PLACED.with(|c| c.set(c.get() + n));
+    }
+
+    /// What `f` gives, and the bodies it placed on this thread.
+    fn placed_in<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        PLACED.with(|c| c.set(0));
+        let out = f();
+        (out, PLACED.with(Cell::get))
+    }
+
+    /// [`construction_state`] before #28144, as it was: every call places every body afresh.
+    fn construction_state_before<'a>(doc: &Document, st: &'a ModelState, comp: u64) -> Result<std::borrow::Cow<'a, ModelState>> {
+        if comp == 0 && !doc.occurrences.is_empty() {
+            // Where the design has each body: what is built on it must not depend on the pose a
+            // flexible subassembly stands in (`Document::placements_as_designed`).
+            return Ok(std::borrow::Cow::Owned(world_state_as_designed(doc, st)?));
+        }
+        state_in_frame(doc, st, comp)
+    }
+
+    /// Everything a construction can read of a model, every number by its exact bits (`{:?}` writes
+    /// an `f64` so that it reads back the same): each body's name, owner, frames, face names, exact
+    /// edges and display mesh, then the sketches, constructions and threads.
+    fn picture(st: &ModelState) -> String {
+        let mut out = format!("bodies counted {}\n", st.body_counter);
+        for b in &st.bodies {
+            let edges: Vec<usize> = (0..b.body.edge_count()).collect();
+            let curves = kernel::edge_geometry(&b.body, &edges).map(|g| format!("{g:?}")).unwrap_or_else(|e| format!("no edges: {e}"));
+            let mesh = b.mesh();
+            out += &format!(
+                "{} {} {} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {} {} {:?} {:?} {:?} {curves}\n",
+                b.name,
+                b.feature,
+                b.component,
+                b.transferred,
+                b.key,
+                b.source_key,
+                b.source_name,
+                *b.source_transform,
+                b.support_frame(),
+                b.imported,
+                b.repair_issue,
+                crate::naming::face_names(b),
+                b.body.face_count(),
+                b.body.edge_count(),
+                mesh.positions,
+                mesh.triangles,
+                mesh.tri_face,
+            );
+        }
+        for s in &st.sketches {
+            out += &format!("sketch {} {:?}\n", s.feature, s.plane);
+        }
+        out += &format!("{:?}\n{:?}\n{:?}\n", st.construct, st.threads, st.modelled_threads);
+        out
+    }
+
+    /// [`construction_state`] for `comp` (its picture, or its error) and the bodies it placed.
+    fn reusing(doc: &Document, st: &ModelState, comp: u64) -> (std::result::Result<String, String>, usize) {
+        placed_in(|| construction_state(doc, st, comp).map(|c| picture(&c)).map_err(|e| e.to_string()))
+    }
+
+    /// The same with the code before #28144.
+    fn afresh(doc: &Document, st: &ModelState, comp: u64) -> (std::result::Result<String, String>, usize) {
+        placed_in(|| construction_state_before(doc, st, comp).map(|c| picture(&c)).map_err(|e| e.to_string()))
+    }
+
+    /// A box in a component of its own for each placement, the component placed there: the design
+    /// and its components.
+    fn design(placements: &[crate::Mat]) -> (Document, Vec<u64>) {
+        let mut doc = Document::new("placed parts");
+        let mut comps = Vec::new();
+        for (i, m) in placements.iter().enumerate() {
+            let name = format!("Part {i}");
+            let comp = doc.add_component(Some(name.as_str()), 0).unwrap();
+            place(&mut doc, comp, *m);
+            let block = FeatureKind::Box {
+                corner: crate::point_expr(Vec3::ZERO),
+                length: (10 + i).to_string().into(),
+                width: "6".into(),
+                height: "4".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            };
+            let name = format!("Block {i}");
+            let id = doc.add_feature(block, Some(name.as_str())).unwrap();
+            doc.feature_mut(id).unwrap().component = comp;
+            comps.push(comp);
+        }
+        (doc, comps)
+    }
+
+    /// `doc` evaluated feature after feature, every feature built: each state then holds the
+    /// evaluator's cache, as every state the timeline's own loop makes does.
+    fn evaluated(doc: &Document) -> Model {
+        let mut model = Model::new();
+        crate::eval::parallel::with_cores(1, || model.evaluate(doc));
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        model
+    }
+
+    /// A fixed-seed generator of numbers in [0, 1).
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn unit(&mut self) -> f64 {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            ((self.unit() * n as f64) as usize).min(n.saturating_sub(1))
+        }
+    }
+
+    /// A placement turned about a random axis and moved anywhere within 100 mm.
+    fn turned(r: &mut Lcg) -> crate::Mat {
+        let axis = Vec3::new(r.unit() - 0.5, r.unit() - 0.5, r.unit() + 0.1);
+        let at = Vec3::new(200.0 * r.unit() - 100.0, 200.0 * r.unit() - 100.0, 50.0 * r.unit());
+        crate::rigid(at, Vec3::new(r.unit(), r.unit(), r.unit()), axis, 6.0 * r.unit())
+    }
+
+    /// The placements no assembly is made with: a mirror image, a part 1e300 mm away, and a
+    /// placement with a NaN or an infinite term.
+    fn odd(which: usize) -> crate::Mat {
+        let mut m = crate::IDENTITY;
+        match which {
+            0 => {
+                m[0][0] = -1.0;
+                m[3][0] = 40.0;
+            }
+            1 => m[3][0] = 1e300,
+            2 => m[3][1] = f64::NAN,
+            _ => m[3][2] = f64::INFINITY,
+        }
+        m
+    }
+
+    fn three_parts() -> Vec<crate::Mat> {
+        vec![
+            crate::rigid(Vec3::new(30.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.5),
+            crate::rigid(Vec3::new(0.0, 40.0, 5.0), Vec3::new(1.0, 2.0, 3.0), Vec3::new(1.0, 1.0, 0.0), 1.2),
+            crate::rigid(Vec3::new(-20.0, -15.0, 0.0), Vec3::ZERO, Vec3::X, -0.7),
+        ]
+    }
+
+    /// The second call of an evaluation places nothing; one after a part moved places that part's
+    /// body alone. Each gives the model placing every body gives, which places all three each time.
+    #[test]
+    fn a_second_call_places_nothing_and_one_after_a_move_only_the_moved_part() {
+        let (mut doc, comps) = design(&three_parts());
+        let model = evaluated(&doc);
+        let st = model.state();
+        let (want, placed) = afresh(&doc, &st, 0);
+        assert_eq!(placed, 3);
+        assert!(want.is_ok(), "{want:?}");
+        let (first, placed) = reusing(&doc, &st, 0);
+        assert_eq!((&first, placed), (&want, 3));
+        for _ in 0..3 {
+            let (again, placed) = reusing(&doc, &st, 0);
+            assert_eq!(placed, 0, "an unchanged body under an unchanged placement is placed once");
+            assert_eq!(again, want);
+        }
+        place(&mut doc, comps[1], crate::rigid(Vec3::new(5.0, 50.0, 0.0), Vec3::ZERO, Vec3::Y, 0.4));
+        let (want, placed) = afresh(&doc, &st, 0);
+        assert_eq!(placed, 3);
+        let (got, placed) = reusing(&doc, &st, 0);
+        assert_eq!((got, placed), (want, 1));
+        // A component's own model is not the root's: it is the model in its frame, as before.
+        for comp in comps {
+            assert_eq!(reusing(&doc, &st, comp).0, afresh(&doc, &st, comp).0);
+        }
+    }
+
+    /// A part placed in place, mirrored, far away, or by a matrix with a NaN or an infinite term: the
+    /// same model or the same error as placing every body afresh. A call that fails keeps the bodies
+    /// placed before it, and one at the identity places none.
+    #[test]
+    fn odd_placements_give_the_same_model_or_error_and_a_failure_keeps_the_placed_bodies() {
+        let parts = three_parts();
+        let (mut doc, comps) = design(&parts);
+        let model = evaluated(&doc);
+        let st = model.state();
+        let (first, placed) = reusing(&doc, &st, 0);
+        assert_eq!(placed, 3);
+        assert_eq!(first, afresh(&doc, &st, 0).0);
+        for bad in [odd(2), odd(3)] {
+            place(&mut doc, comps[1], bad);
+            let (want, _) = afresh(&doc, &st, 0);
+            assert!(want.is_err(), "{want:?}");
+            assert_eq!(reusing(&doc, &st, 0).0, want);
+            place(&mut doc, comps[1], parts[1]);
+            let (again, placed) = reusing(&doc, &st, 0);
+            assert_eq!((again, placed), (first.clone(), 0), "a failed call keeps what the call before it placed");
+        }
+        place(&mut doc, comps[1], crate::IDENTITY);
+        let (want, placed_afresh) = afresh(&doc, &st, 0);
+        assert_eq!(placed_afresh, 2);
+        assert_eq!(reusing(&doc, &st, 0), (want, 0));
+        for which in [0, 1] {
+            place(&mut doc, comps[1], odd(which));
+            let (want, _) = afresh(&doc, &st, 0);
+            assert_eq!(reusing(&doc, &st, 0).0, want);
+            // A part placed is placed once; one that cannot be placed is tried again.
+            let tried = usize::from(want.is_err());
+            let (again, placed) = reusing(&doc, &st, 0);
+            assert_eq!((again, placed), (want, tried));
+        }
+    }
+
+    /// Random designs of one to four parts, each call after a random edit (a part moved, put in
+    /// place, put at an odd placement, or nothing changed): the root's model and each component's
+    /// are those the code before gives.
+    #[test]
+    fn random_designs_and_edits_give_the_model_placing_every_body_afresh_gives() {
+        let mut r = Lcg(0x2814_4000_0000_0001);
+        for _ in 0..6 {
+            let parts = 1 + r.below(4);
+            let placements: Vec<crate::Mat> = (0..parts).map(|_| turned(&mut r)).collect();
+            let (mut doc, comps) = design(&placements);
+            let model = evaluated(&doc);
+            let st = model.state();
+            for _ in 0..10 {
+                let comp = comps[r.below(parts)];
+                match r.below(6) {
+                    0 => place(&mut doc, comp, turned(&mut r)),
+                    1 => place(&mut doc, comp, crate::IDENTITY),
+                    2 => place(&mut doc, comp, odd(r.below(4))),
+                    _ => {}
+                }
+                for c in [0, comp] {
+                    assert_eq!(reusing(&doc, &st, c).0, afresh(&doc, &st, c).0, "component {c}");
+                }
+            }
+        }
+    }
+
+    /// `parts` boxes, each in a component of its own placed turned and apart, then `datums` root
+    /// construction points and axes on a corner and an edge of each in turn, where each is shown.
+    fn assembly(parts: usize, datums: usize) -> (Document, Vec<u64>) {
+        let placements: Vec<crate::Mat> = (0..parts)
+            .map(|i| crate::rigid(Vec3::new(40.0 * i as f64, 15.0, -5.0 * i as f64), Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0), 0.3 + 0.1 * i as f64))
+            .collect();
+        let (mut doc, _) = design(&placements);
+        let mut ids = Vec::new();
+        for k in 0..datums {
+            let m = &placements[k % parts];
+            let kind = if k % 2 == 0 {
+                let at = crate::apply_point(m, Vec3::new(0.0, 6.0, 4.0));
+                FeatureKind::ConstructionPoint { def: crate::construct::PointDef::At { point: crate::construct::GeoRef::Vertex { at, edges: None } } }
+            } else {
+                let at = crate::apply_point(m, Vec3::new(0.0, 3.0, 0.0));
+                FeatureKind::ConstructionAxis { def: crate::construct::AxisDef::Edge { edge: crate::construct::GeoRef::Edge { at, name: None } } }
+            };
+            let name = format!("Datum {k}");
+            let id = doc.add_feature(kind, Some(name.as_str())).unwrap();
+            doc.feature_mut(id).unwrap().component = 0;
+            ids.push(id);
+        }
+        (doc, ids)
+    }
+
+    /// The bodies an evaluation of [`assembly`] places, and the bodies the code before placed for
+    /// the same datums (each placing every part). Every datum is checked against the one built on the
+    /// model placed afresh.
+    fn placed_by_evaluation(parts: usize, datums: usize) -> (usize, usize) {
+        let (doc, ids) = assembly(parts, datums);
+        let mut model = Model::new();
+        let ((), after) = placed_in(|| crate::eval::parallel::with_cores(1, || model.evaluate(&doc)));
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let vals = evaluation_values(&doc).0;
+        let shown = model.state();
+        let mut before = 0;
+        for id in &ids {
+            let st = model.state_before(*id);
+            let (cst, placed) = placed_in(|| construction_state_before(&doc, &st, 0));
+            before += placed;
+            let cst = cst.unwrap();
+            let ctx = crate::construct::Ctx { doc: &doc, vals: &vals, st: &cst, depth: 0, component: 0 };
+            let (geom, bodies) = match &doc.feature(*id).unwrap().kind {
+                FeatureKind::ConstructionPoint { def } => (
+                    crate::construct::ConstructGeom::Point(crate::construct::resolve_point(&ctx, def).unwrap()),
+                    crate::construct::source_bodies(&ctx, &def.refs()),
+                ),
+                FeatureKind::ConstructionAxis { def } => {
+                    let (origin, dir) = crate::construct::resolve_axis(&ctx, def).unwrap();
+                    (crate::construct::ConstructGeom::Axis { origin, dir }, crate::construct::source_bodies(&ctx, &def.refs()))
+                }
+                other => panic!("not a datum: {other:?}"),
+            };
+            let built = shown.construct.iter().find(|c| c.feature == *id).unwrap();
+            assert_eq!(format!("{:?} {:?}", built.geom, built.bodies), format!("{geom:?} {bodies:?}"), "datum {id}");
+        }
+        (before, after)
+    }
+
+    /// Eight root datums on six placed parts: the evaluation places the six parts once, where each
+    /// datum placed all six again (48), and builds every datum where the code before built it.
+    #[test]
+    fn root_datums_of_one_evaluation_place_the_assembly_once() {
+        let (before, after) = placed_by_evaluation(6, 8);
+        assert_eq!(before, 48);
+        assert_eq!(after, 6);
+        assert!(before >= 8 * after, "{before} before, {after} after");
+    }
+
+    /// Bodies placed by an evaluation of root datums on placed parts, before and after #28144.
+    /// `cargo test -p solidcraft-doc --lib eval::cost_tests::construction_state -- --ignored --nocapture`
+    #[test]
+    #[ignore = "bench: prints the bodies placed before and after"]
+    fn bench_root_datums_on_placed_parts() {
+        println!("| Scenario | Before | After | Speedup |");
+        println!("|---|---|---|---|");
+        for (parts, datums) in [(8, 8), (32, 12), (64, 16)] {
+            let (before, after) = placed_by_evaluation(parts, datums);
+            let speedup = before as f64 / after.max(1) as f64;
+            println!("| {parts} parts, {datums} root datums: bodies placed | {before} | {after} | {speedup:.1}x |");
+        }
+    }
 }
