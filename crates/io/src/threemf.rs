@@ -474,12 +474,33 @@ pub fn model_xml_with(objects: &[MeshObject], metadata: &[(&str, &str)]) -> Stri
     model_xml_parts(objects, &[], metadata)
 }
 
-/// [`model_xml_with`], with `parts`: each a name and the indices of two or more `objects` written
-/// as one object whose `<components>` are their meshes, built once, so a slicer loads them as
-/// one object with parts (#8139). An index out of range or already in an earlier part is left
-/// out of it, and a part left with fewer than two objects is not made: those objects are built
-/// on their own, as every object not in a part is.
+/// How [`model_xml_parts_as`] writes a part (two or more objects that go together).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PartsAs {
+    /// One object whose `<components>` are the meshes of its objects (#8139): a reader that
+    /// keeps an object's components together keeps them as parts of one object.
+    #[default]
+    Components,
+    /// One object with one mesh that holds the triangles of each of its objects, each object
+    /// indexed on its own so it stays a closed shell of its own, and its triangles keep its
+    /// colour (#28199). Every slicer places such an object as one, where SuperSlicer
+    /// 2.7.62 splits an object with components into its parts and drops each onto the bed,
+    /// so a body that stood above or beside another ends up inside it. A part with a face
+    /// tagged object is written as components: one mesh has one face numbering.
+    OneMesh,
+}
+
+/// [`model_xml_parts_as`] with its parts written as [`PartsAs::Components`].
 pub fn model_xml_parts(objects: &[MeshObject], parts: &[(String, Vec<usize>)], metadata: &[(&str, &str)]) -> String {
+    model_xml_parts_as(objects, parts, metadata, PartsAs::Components)
+}
+
+/// [`model_xml_with`], with `parts`: each a name and the indices of two or more `objects` written
+/// as one object, as `parts_as` says, built once, so a slicer loads them as one object (#8139).
+/// An index out of range or already in an earlier part is left out of it, and a part left with
+/// fewer than two objects is not made: those objects are built on their own, as every object not
+/// in a part is.
+pub fn model_xml_parts_as(objects: &[MeshObject], parts: &[(String, Vec<usize>)], metadata: &[(&str, &str)], parts_as: PartsAs) -> String {
     let mut x = String::new();
     x.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     let ft = if objects.iter().any(MeshObject::tagged) { format!(" xmlns:ft=\"{FACE_TAGS_NS}\"") } else { String::new() };
@@ -513,7 +534,39 @@ pub fn model_xml_parts(objects: &[MeshObject], parts: &[(String, Vec<usize>)], m
         }
         x.push_str("  </basematerials>\n");
     }
+    // Each part's kept members, in the order given (a member already in an earlier part, out of
+    // range or named twice is left out), and the parts written as one mesh.
+    let mut in_part = vec![false; objects.len()];
+    let mut kept_parts: Vec<(&String, Vec<usize>)> = Vec::new();
+    for (name, members) in parts {
+        let mut kept: Vec<usize> = Vec::new();
+        for &k in members {
+            if k < objects.len() && !in_part[k] && !kept.contains(&k) {
+                kept.push(k);
+            }
+        }
+        if kept.len() < 2 {
+            continue;
+        }
+        for &k in &kept {
+            in_part[k] = true;
+        }
+        kept_parts.push((name, kept));
+    }
+    let one_mesh = |members: &[usize]| parts_as == PartsAs::OneMesh && members.iter().all(|&k| objects.get(k).is_some_and(|o| !o.tagged()));
+    let mut merged = vec![false; objects.len()];
+    for (_, kept) in kept_parts.iter().filter(|(_, kept)| one_mesh(kept)) {
+        for &k in kept {
+            if let Some(slot) = merged.get_mut(k) {
+                *slot = true;
+            }
+        }
+    }
     for (k, o) in objects.iter().enumerate() {
+        // a member of a part written as one mesh is written in that part's object only
+        if merged.get(k).copied().unwrap_or(false) {
+            continue;
+        }
         let id = k + 2;
         let own = first.get(k).copied().unwrap_or(0);
         let mat = if colored { format!(" pid=\"1\" pindex=\"{own}\"") } else { String::new() };
@@ -545,26 +598,19 @@ pub fn model_xml_parts(objects: &[MeshObject], parts: &[(String, Vec<usize>)], m
     }
     // Each part an object after the meshes it names (a component refers back), built in their
     // place; the meshes in it are not built on their own.
-    let mut in_part = vec![false; objects.len()];
     let mut built: Vec<usize> = Vec::new();
-    for (name, members) in parts {
-        let mut kept: Vec<usize> = Vec::new();
-        for &k in members {
-            if k < objects.len() && !in_part[k] && !kept.contains(&k) {
-                kept.push(k);
-            }
-        }
-        if kept.len() < 2 {
-            continue;
-        }
+    for (name, kept) in &kept_parts {
         let id = objects.len() + 2 + built.len();
-        let _ = writeln!(x, "  <object id=\"{id}\" type=\"model\" name=\"{}\">", esc(name));
-        x.push_str("   <components>\n");
-        for &k in &kept {
-            in_part[k] = true;
-            let _ = writeln!(x, "    <component objectid=\"{}\"/>", k + 2);
+        if one_mesh(kept) {
+            one_mesh_object(&mut x, id, name, objects, kept, colored.then_some(first.as_slice()));
+        } else {
+            let _ = writeln!(x, "  <object id=\"{id}\" type=\"model\" name=\"{}\">", esc(name));
+            x.push_str("   <components>\n");
+            for &k in kept {
+                let _ = writeln!(x, "    <component objectid=\"{}\"/>", k + 2);
+            }
+            x.push_str("   </components>\n  </object>\n");
         }
-        x.push_str("   </components>\n  </object>\n");
         built.push(id);
     }
     x.push_str(" </resources>\n <build>\n");
@@ -576,6 +622,42 @@ pub fn model_xml_parts(objects: &[MeshObject], parts: &[(String, Vec<usize>)], m
     }
     x.push_str(" </build>\n</model>\n");
     x
+}
+
+/// One object `id` named `name` whose mesh holds the triangles of `members` of `objects`
+/// ([`PartsAs::OneMesh`]): each member indexed on its own (its vertices welded among its own
+/// only, so two bodies that touch stay two closed shells), after the vertices of the members
+/// before it. With `first` (the base material index of each object's own colour, when the file
+/// is coloured) the object takes its first member's colour and each triangle its own member's
+/// colour or face look.
+fn one_mesh_object(x: &mut String, id: usize, name: &str, objects: &[MeshObject], members: &[usize], first: Option<&[usize]>) {
+    let lead = members.first().and_then(|&k| first.and_then(|f| f.get(k))).copied();
+    let mat = lead.map_or(String::new(), |own| format!(" pid=\"1\" pindex=\"{own}\""));
+    let _ = writeln!(x, "  <object id=\"{id}\" type=\"model\" name=\"{}\"{mat}>", esc(name));
+    x.push_str("   <mesh>\n    <vertices>\n");
+    let meshes: Vec<(usize, (Vec<[f64; 3]>, Vec<Tri>))> = members.iter().filter_map(|&k| objects.get(k).map(|o| (k, indexed(o)))).collect();
+    for (_, (verts, _)) in &meshes {
+        for v in verts {
+            let _ = writeln!(x, "     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>", v[0] as f32, v[1] as f32, v[2] as f32);
+        }
+    }
+    x.push_str("    </vertices>\n    <triangles>\n");
+    let mut base = 0u32;
+    for (k, (verts, tris)) in &meshes {
+        let own = first.and_then(|f| f.get(*k)).copied();
+        let looks = objects.get(*k).map_or(0, |o| o.looks.len());
+        for t in tris {
+            let [a, b, c] = t.v.map(|i| i.saturating_add(base));
+            let _ = write!(x, "     <triangle v1=\"{a}\" v2=\"{b}\" v3=\"{c}\"");
+            if let Some(own) = own {
+                let look = if t.look > 0 && (t.look as usize) <= looks { t.look as usize } else { 0 };
+                let _ = write!(x, " pid=\"1\" p1=\"{}\"", own + look);
+            }
+            x.push_str("/>\n");
+        }
+        base = base.saturating_add(u32::try_from(verts.len()).unwrap_or(u32::MAX));
+    }
+    x.push_str("    </triangles>\n   </mesh>\n  </object>\n");
 }
 
 /// A 3MF package of meshes.
@@ -596,6 +678,17 @@ pub fn write_3mf_parts(
     metadata: &[(&str, &str)],
     thumbnail: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
+    write_3mf_parts_as(objects, parts, metadata, thumbnail, PartsAs::Components)
+}
+
+/// [`write_3mf_parts`] with its parts written as `parts_as` says ([`model_xml_parts_as`]).
+pub fn write_3mf_parts_as(
+    objects: &[MeshObject],
+    parts: &[(String, Vec<usize>)],
+    metadata: &[(&str, &str)],
+    thumbnail: Option<&[u8]>,
+    parts_as: PartsAs,
+) -> Result<Vec<u8>> {
     if objects.is_empty() {
         return Err(IoError::Empty);
     }
@@ -612,7 +705,7 @@ pub fn write_3mf_parts(
     let rels = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"{MODEL_REL}\"/>\n{thumbnail_rel}</Relationships>\n"
     );
-    let model = model_xml_parts(objects, parts, metadata);
+    let model = model_xml_parts_as(objects, parts, metadata, parts_as);
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let package = [("[Content_Types].xml", content_types.as_bytes()), ("_rels/.rels", rels.as_bytes()), ("3D/3dmodel.model", model.as_bytes())];
     for (name, data) in package.into_iter().chain(thumbnail.map(|png| ("Metadata/thumbnail.png", png))) {
@@ -1419,6 +1512,47 @@ pub(crate) mod tests {
         }
         let x = model_xml_parts(&objects, &[("A".into(), vec![0, 1]), ("B".into(), vec![1, 2])], &[]);
         assert!(x.contains("name=\"A\"") && !x.contains("name=\"B\""), "{x}");
+    }
+
+    /// #28199: a part written as one mesh is one object with no components, whose mesh holds the
+    /// triangles of every member, each member indexed on its own: two members on the same points
+    /// (bodies that touch) keep their own vertices, so each stays a closed shell. Each triangle
+    /// keeps its member's colour, the object takes the first member's. An object not in the part
+    /// is built on its own as before, and a part with a face tagged member stays components.
+    #[test]
+    fn a_part_written_as_one_mesh_keeps_each_member_a_shell_of_its_own() {
+        let mut cube = tetra("Cube");
+        cube.color = Some([1.0, 0.0, 0.0]);
+        let mut dome = tetra("Dome");
+        dome.color = Some([0.0, 0.0, 1.0]);
+        let objects = [cube, dome, tetra("Loose")];
+        let parts = [("Bracket:1".to_string(), vec![0, 1])];
+        let x = model_xml_parts_as(&objects, &parts, &[], PartsAs::OneMesh);
+        assert!(!x.contains("<components>"), "{x}");
+        assert_eq!(x.matches("<mesh>").count(), 2, "the part's mesh and Loose's: {x}");
+        // base materials: Cube 0, Dome 1, Loose 2; Loose is id 4, the part id 5
+        assert!(x.contains("<object id=\"5\" type=\"model\" name=\"Bracket:1\" pid=\"1\" pindex=\"0\">"), "{x}");
+        let part = x.split("name=\"Bracket:1\"").nth(1).and_then(|r| r.split("</object>").next()).unwrap_or_default();
+        assert_eq!(part.matches("<vertex ").count(), 8, "both members' vertices, not welded together: {part}");
+        assert_eq!(part.matches("<triangle ").count(), 8, "{part}");
+        assert_eq!(part.matches("p1=\"0\"").count(), 4, "Cube's triangles in its colour: {part}");
+        assert_eq!(part.matches("p1=\"1\"").count(), 4, "Dome's triangles in its colour: {part}");
+        assert!(part.contains("<triangle v1=\"4\" v2=\"6\" v3=\"5\""), "Dome's first triangle after Cube's vertices: {part}");
+        let build = x.split("<build>").nth(1).unwrap_or_default();
+        assert_eq!(build.matches("<item ").count(), 2, "{x}");
+        assert!(build.contains("objectid=\"4\"") && build.contains("objectid=\"5\""), "{x}");
+        // Read back: Loose, then the part with every triangle of its members.
+        let bytes = write_3mf_parts_as(&objects, &parts, &[], None, PartsAs::OneMesh).unwrap();
+        let (read, warnings) = read_3mf(&bytes).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(read.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Loose", "Bracket:1"]);
+        assert_eq!(read[1].triangles.len(), 8);
+        // Components stay the default, and a part with a tagged member stays components.
+        assert_eq!(model_xml_parts_as(&objects, &parts, &[], PartsAs::Components), model_xml_parts(&objects, &parts, &[]));
+        let mut tagged = objects.clone();
+        tagged[0].tri_faces = vec![1, 1, 1, 1];
+        tagged[0].faces = 1;
+        assert_eq!(model_xml_parts_as(&tagged, &parts, &[], PartsAs::OneMesh), model_xml_parts(&tagged, &parts, &[]));
     }
 
     /// A see-through object writes its alpha; triangles of faces with colours of their own
