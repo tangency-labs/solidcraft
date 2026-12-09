@@ -779,6 +779,9 @@ pub struct Services {
     /// or the kinds of file a person picks one of (Insert PCB), and `&[]` for designs, CAD files and
     /// meshes (#1801). The host adds the kinds of file every Open offers after them.
     pub pick_open: Option<Box<dyn Fn(&[OpenFilter]) -> FilePickerFuture>>,
+    /// Ask for several files to open. Insert Mesh uses this so the dialog allows several meshes.
+    /// `None`: [`Self::pick_open`] (one file).
+    pub pick_open_many: Option<Box<dyn Fn(&[OpenFilter]) -> FilesPickerFuture>>,
     /// Open a dialog asking for a program (a slicer); `None` when the host has no such dialog.
     pub pick_program: Option<Box<dyn Fn() -> FilePickerFuture>>,
     pub pick_save: Option<Box<dyn Fn(&str, &[&str]) -> FilePickerFuture>>,
@@ -3847,12 +3850,8 @@ impl SolveApp {
             // Like Insert SVG it asks the host for its own kind of file (on the web a file dialog,
             // not the window that also opens and downloads designs), so the file comes straight
             // back here and nothing has to remember which command asked.
-            self.pick_open_for(&["3mf", "stl", "obj", "ply", "glb", "gltf", "usd", "usda", "usdc", "usdz"], |app, path| {
-                if let Some(path) = path
-                    && !mesh_units::ask_ply_as_mesh(app, &path)
-                {
-                    app.insert_path_async(&path);
-                }
+            self.pick_open_many_for(&["3mf", "stl", "obj", "ply", "glb", "gltf", "usd", "usda", "usdc", "usdz"], |app, paths| {
+                mesh_units::insert_chosen(app, paths);
             });
             return;
         }

@@ -1723,6 +1723,7 @@ mod web {
                         solidcraft_ui_egui::fonts::setup_fonts(&cc.egui_ctx);
                         let files = Rc::new(Files::default());
                         let (panel, opener, saver, shown) = (files.clone(), files.clone(), files.clone(), files.clone());
+                        let (many_panel, many_opener) = (files.clone(), files.clone());
                         let (restorable, restorer, writer) = (files.clone(), files.clone(), files.clone());
                         let mut services = if !launch.persists() { Services::default() } else { Services {
                             // Open shows the browser's open dialog for a design where it has one
@@ -1741,6 +1742,22 @@ mod web {
                                     disk::OpenRoute::Panel => {
                                         panel.panel.set(true);
                                         Box::pin(std::future::ready(None))
+                                    }
+                                }
+                            })),
+                            // Insert Mesh: the same kinds of file, and the dialog allows several.
+                            pick_open_many: Some(Box::new(move |filters: &[solidcraft_ui_egui::OpenFilter]| {
+                                let offered = solidcraft_ui_egui::OpenFilter::every(filters);
+                                let exts: Vec<&str> = offered.iter().map(String::as_str).collect();
+                                match disk::open_route(disk::supported(), &exts) {
+                                    disk::OpenRoute::Disk => {
+                                        let opener = many_opener.clone();
+                                        Box::pin(async move { disk::pick_open(&opener).await.into_iter().collect() })
+                                    }
+                                    disk::OpenRoute::Upload => Box::pin(files::pick_uploads(&many_opener, &exts)),
+                                    disk::OpenRoute::Panel => {
+                                        many_panel.panel.set(true);
+                                        Box::pin(std::future::ready(Vec::new()))
                                     }
                                 }
                             })),

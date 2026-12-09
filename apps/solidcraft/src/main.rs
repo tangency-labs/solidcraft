@@ -1120,6 +1120,36 @@ fn case_variants(exts: &[&str]) -> Vec<String> {
     all
 }
 
+/// The open dialog's filters: the command's groups first, then everything the app opens.
+fn with_open_filters(mut dialog: rfd::AsyncFileDialog, filters: &[solidcraft_ui_egui::OpenFilter]) -> rfd::AsyncFileDialog {
+    for filter in filters {
+        let extensions: Vec<&str> = filter.extensions.iter().map(String::as_str).collect();
+        let label = if filter.label.is_empty() {
+            filter.extensions.iter().map(|e| e.to_uppercase()).collect::<Vec<_>>().join(", ")
+        } else {
+            filter.label.clone()
+        };
+        dialog = dialog.add_filter(label, &case_variants(&extensions));
+    }
+    // The groups come from the format registry, so a new format joins this dialog by itself.
+    // Installed importer plugins read more kinds of file: they join "everything" and add
+    // a group of their own, named after the plugin.
+    let plugins = io::formats::plugin_open_filters();
+    let mut everything: Vec<&str> = io::formats::open_extensions(true);
+    for (_, exts) in &plugins {
+        everything.extend(exts.iter().map(String::as_str).filter(|e| !io::formats::open_extensions(true).contains(e)));
+    }
+    dialog = dialog.add_filter(solidcraft_ui_egui::tr!("file.open.drawing_filter"), &case_variants(&everything));
+    for (label, exts) in io::formats::import_filters(true) {
+        dialog = dialog.add_filter(label, &case_variants(&exts));
+    }
+    for (label, exts) in &plugins {
+        let exts: Vec<&str> = exts.iter().map(String::as_str).collect();
+        dialog = dialog.add_filter(label.as_str(), &case_variants(&exts));
+    }
+    dialog.add_filter("All files", &["*"])
+}
+
 /// egui's root Ui spans the whole viewport, including native safe areas. Lay out the app
 /// inside the unobscured rectangle so its application bar can receive native pointer input.
 fn content_ui(app: &mut SolveApp, ui: &mut egui::Ui) {
@@ -1168,7 +1198,10 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
     // not (#10159).
     #[cfg(target_os = "linux")]
     let chooser_ctx = cc.egui_ctx.clone();
+    #[cfg(target_os = "linux")]
+    let chooser_many = chooser_ctx.clone();
     let open_parent = parent.clone();
+    let many_parent = parent.clone();
     let program_parent = parent.clone();
     let file_parent = parent.clone();
     let files_parent = parent.clone();
@@ -1176,7 +1209,8 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
     let folder_parent = parent.clone();
     #[cfg(target_os = "macos")]
     let any_parent = parent.clone();
-    let (open_folder, file_folder, save_folder, browse_folder) = (folder.clone(), folder.clone(), folder.clone(), folder.clone());
+    let (open_folder, many_folder, file_folder, save_folder, browse_folder) =
+        (folder.clone(), folder.clone(), folder.clone(), folder.clone(), folder.clone());
     let (files_folder, folders_folder) = (folder.clone(), folder.clone());
     #[cfg(target_os = "macos")]
     let any_folder = folder.clone();
@@ -1185,38 +1219,20 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
             // The chooser that opens may not be the desktop's own (#10159).
             #[cfg(target_os = "linux")]
             desktop_chooser::note_opening(&chooser_ctx);
-            // The groups the command names come first, so the picker opens on the first of them:
-            // the file type it reads, named after its extensions, or the kinds of file a person
-            // picks one of (Insert PCB's boards) (#1801, #26309).
-            let mut dialog = open_folder.start(DialogKind::Open, open_parent.clone());
-            for filter in filters {
-                let extensions: Vec<&str> = filter.extensions.iter().map(String::as_str).collect();
-                let label = if filter.label.is_empty() {
-                    filter.extensions.iter().map(|e| e.to_uppercase()).collect::<Vec<_>>().join(", ")
-                } else {
-                    filter.label.clone()
-                };
-                dialog = dialog.add_filter(label, &case_variants(&extensions));
-            }
-            // The groups come from the format registry, so a new format joins this dialog by itself.
-            // Installed importer plugins read more kinds of file: they join "everything" and add
-            // a group of their own, named after the plugin.
-            let plugins = io::formats::plugin_open_filters();
-            let mut everything: Vec<&str> = io::formats::open_extensions(true);
-            for (_, exts) in &plugins {
-                everything.extend(exts.iter().map(String::as_str).filter(|e| !io::formats::open_extensions(true).contains(e)));
-            }
-            dialog = dialog.add_filter(solidcraft_ui_egui::tr!("file.open.drawing_filter"), &case_variants(&everything));
-            for (label, exts) in io::formats::import_filters(true) {
-                dialog = dialog.add_filter(label, &case_variants(&exts));
-            }
-            for (label, exts) in &plugins {
-                let exts: Vec<&str> = exts.iter().map(String::as_str).collect();
-                dialog = dialog.add_filter(label.as_str(), &case_variants(&exts));
-            }
-            let future = dialog.add_filter("All files", &["*"]).pick_file();
+            // The groups the command names come first, so the picker opens on the first of them (#1801, #26309).
+            let dialog = with_open_filters(open_folder.start(DialogKind::Open, open_parent.clone()), filters);
+            let future = dialog.pick_file();
             let folder = open_folder.clone();
             Box::pin(async move { folder.answer(DialogKind::Open, future.await) })
+        })),
+        // Insert Mesh: the same dialog, with several files allowed.
+        pick_open_many: Some(Box::new(move |filters: &[solidcraft_ui_egui::OpenFilter]| {
+            #[cfg(target_os = "linux")]
+            desktop_chooser::note_opening(&chooser_many);
+            let dialog = with_open_filters(many_folder.start(DialogKind::Open, many_parent.clone()), filters);
+            let future = dialog.pick_files();
+            let folder = many_folder.clone();
+            Box::pin(async move { folder.answer_all(future.await) })
         })),
         // One kind of file (the agent chat's attachments): only the types it names, as given and in
         // lower and upper case (Linux dialogs match case; macOS allows just the listed types).
