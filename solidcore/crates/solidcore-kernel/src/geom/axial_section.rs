@@ -380,6 +380,45 @@ pub fn line_plane_deviation(
     Some((d.dot(n).abs(), (line_point - plane_point).dot(n).abs()))
 }
 
+/// The spans between consecutive `points` along the line where a plane with normal `normal_a`
+/// meets one with normal `normal_b`: the points, all on that line, ordered along its direction
+/// `normal_a × normal_b`, points within `tol` of the first of a run merged into that one (so
+/// two crossings of one vertex become one point and the spans either side share it exactly),
+/// then each neighbouring pair: no span is `tol` long or shorter. A flat face's section by a
+/// plane is those of the spans whose middle lies on the face.
+/// Parallel planes meet in no line: no spans when there are no points, `None` when there are
+/// (the points lie in both planes, so one plane lies in the other: a region, not spans).
+/// `None` for a number that is not finite or a normal of no length.
+#[must_use]
+pub fn spans_where_planes_meet(
+    normal_a: Vec3,
+    normal_b: Vec3,
+    mut points: Vec<Point3>,
+    tol: f64,
+) -> Option<Vec<(Point3, Point3)>> {
+    let finite = |v: &Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    if !(tol.is_finite() && finite(&normal_a) && finite(&normal_b) && points.iter().all(finite)) {
+        return None;
+    }
+    let Ok(along) = normal_a
+        .unitize()
+        .ok()?
+        .cross(normal_b.unitize().ok()?)
+        .unitize()
+    else {
+        return points.is_empty().then(Vec::new);
+    };
+    points.sort_by(|p, q| p.dot(along).total_cmp(&q.dot(along)));
+    points.dedup_by(|p, q| p.distance(*q) <= tol);
+    Some(
+        points
+            .iter()
+            .zip(points.iter().skip(1))
+            .map(|(a, b)| (*a, *b))
+            .collect(),
+    )
+}
+
 /// The range `(lowest, highest)` of the speed across a plane of `points` on it, under the screw
 /// motion about the line through `axis_point` along `axis_dir` that rises `pitch` per turn: per
 /// radian of turn a point `r` from `axis_point` moves `k × r + (pitch / 2π) k` (`k` the unit

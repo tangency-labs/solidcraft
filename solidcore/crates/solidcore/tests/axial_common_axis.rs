@@ -297,3 +297,64 @@ fn points_round_an_axis_lie_at_its_radius_and_level() {
     let s = spread_about_axis(o, z, &pts, &[]).unwrap();
     assert!((s.gap - std::f64::consts::FRAC_PI_2).abs() < 1e-12, "{s:?}");
 }
+
+/// Two crossings of one vertex a few tolerances apart (found from each of its edges) become one
+/// point, so the spans either side of it share that end exactly and a sketch welds them.
+#[test]
+fn spans_where_two_planes_meet_share_a_vertex_crossed_twice() {
+    use solidcore::geom::axial_section::spans_where_planes_meet;
+    let merge = 16.0 * TOL;
+    let pts = vec![
+        v(5.0, -2.0, 0.0),
+        v(5.0, 3.0, 0.0),
+        v(5.0, 3.0 + 10.0 * TOL, 0.0),
+        v(5.0, 7.0, 0.0),
+    ];
+    let spans = spans_where_planes_meet(v(1.0, 0.0, 0.0), v(0.0, 0.0, 1.0), pts, merge).unwrap();
+    assert_eq!(spans.len(), 2, "{spans:?}");
+    assert_eq!(spans[0].1, spans[1].0, "{spans:?}");
+    assert!(
+        spans.iter().all(|(a, b)| a.distance(*b) > merge),
+        "{spans:?}"
+    );
+}
+
+#[test]
+fn spans_where_two_planes_meet_run_along_their_line() {
+    use solidcore::geom::axial_section::spans_where_planes_meet;
+    // x = 5 meets z = 0 along the line through (5, 0, 0) in the direction x × z = -y.
+    let pts = vec![
+        v(5.0, 3.0, 0.0),
+        v(5.0, -2.0, 0.0),
+        v(5.0, 3.0 + 1e-7, 0.0),
+        v(5.0, 7.0, 0.0),
+    ];
+    let spans = spans_where_planes_meet(v(1.0, 0.0, 0.0), v(0.0, 0.0, 2.0), pts, TOL).unwrap();
+    let ys: Vec<[f64; 2]> = spans.iter().map(|(a, b)| [a.y, b.y]).collect();
+    assert_eq!(ys.len(), 2, "{ys:?}");
+    assert_eq!(ys[0], [7.0, 3.0 + 1e-7]);
+    assert_eq!(ys[1], [3.0 + 1e-7, -2.0]);
+    // Parallel planes meet in no line: no spans when nothing crosses, none at all when the
+    // points lie in both (one plane in the other); a normal of no length or a number that is
+    // not finite gives none.
+    let none: Vec<(Vec3, Vec3)> = Vec::new();
+    assert_eq!(
+        spans_where_planes_meet(v(0.0, 0.0, 1.0), v(0.0, 0.0, -3.0), vec![], TOL),
+        Some(none)
+    );
+    assert!(spans_where_planes_meet(
+        v(0.0, 0.0, 1.0),
+        v(0.0, 0.0, -3.0),
+        vec![v(1.0, 2.0, 0.0)],
+        TOL
+    )
+    .is_none());
+    assert!(spans_where_planes_meet(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), vec![], TOL).is_none());
+    assert!(spans_where_planes_meet(
+        v(1.0, 0.0, 0.0),
+        v(0.0, 0.0, 1.0),
+        vec![v(f64::NAN, 0.0, 0.0)],
+        TOL
+    )
+    .is_none());
+}

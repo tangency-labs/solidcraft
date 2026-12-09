@@ -170,6 +170,33 @@ pub fn line_plane_deviation(
     )
 }
 
+/// The spans between consecutive `points` along the line where a plane with normal `normal_a`
+/// meets one with normal `normal_b`, ordered along `normal_a × normal_b`, points within `tol`
+/// of the first of a run merged into it, so neighbouring spans share exact ends (the kernel's
+/// [`k::spans_where_planes_meet`]). Parallel planes: no spans with no points, `None` with some
+/// (one plane lies in the other). `None` for a number that is not finite or a normal of no
+/// length.
+#[must_use]
+pub fn spans_where_planes_meet(
+    normal_a: [f64; 3],
+    normal_b: [f64; 3],
+    points: &[[f64; 3]],
+    tol: f64,
+) -> Option<Vec<([f64; 3], [f64; 3])>> {
+    let spans = k::spans_where_planes_meet(
+        vec(normal_a),
+        vec(normal_b),
+        points.iter().copied().map(vec).collect(),
+        tol,
+    )?;
+    Some(
+        spans
+            .into_iter()
+            .map(|(a, b)| ([a.x, a.y, a.z], [b.x, b.y, b.z]))
+            .collect(),
+    )
+}
+
 /// The range `(lowest, highest)` of the speed across the plane spanned by `plane_x` and
 /// `plane_y` of `points` on it, under the screw motion about the line through `axis_point` along
 /// `axis_dir` rising `pitch` per turn (the kernel's [`k::screw_speed_range`]): a section on the
