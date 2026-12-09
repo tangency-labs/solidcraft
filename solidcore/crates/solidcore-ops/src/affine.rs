@@ -633,37 +633,16 @@ pub fn ray_meets_box(
     )
 }
 
-/// The largest coordinate [`point_may_reach_box`] judges: squares and sums of three stay far
-/// from overflow.
-const REACH_LARGEST: f64 = 1e100;
-
-/// Whether `point` may lie within `reach` of a point the box from `min` to `max` holds up to
-/// the rounding of working it out: `false` only when, on some axis, it lies farther from the box
-/// than `reach` and a margin for that rounding, `1e-6` of the largest coordinate and `1e-9`
-/// against underflow, through [`Extent3d::contains_point`]. A distance measured from `point` to
-/// a segment between two such points is then above `reach` too, as each of its roundings is a
-/// few units in the last place of that coordinate. Conservative (`true`) on an empty box, a
-/// number that is not finite, a negative `reach`, or coordinates past [`REACH_LARGEST`].
+/// Whether `point` may lie within `reach` of a point the box from `min` to `max` holds up to the
+/// rounding of working it out, through [`Extent3d::may_reach_point`]: `false` only when it lies
+/// farther than that, with a margin for rounding, on some axis. Conservative (`true`) on an empty
+/// box, numbers that are not finite, a negative `reach` and huge coordinates.
 #[must_use]
 pub fn point_may_reach_box(min: [f64; 3], max: [f64; 3], point: [f64; 3], reach: f64) -> bool {
-    if !finite(&min) || !finite(&max) || !finite(&point) || !reach.is_finite() || reach < 0.0 {
-        return true;
-    }
-    if min.iter().zip(&max).any(|(lo, hi)| lo > hi) {
-        return true;
-    }
-    let scale = min
-        .iter()
-        .chain(&max)
-        .chain(&point)
-        .fold(0.0_f64, |m, x| m.max(x.abs()));
-    if scale > REACH_LARGEST {
-        return true;
-    }
     let [min_x, min_y, min_z] = min;
     let [max_x, max_y, max_z] = max;
     Extent3d::from_bounds(min_x, min_y, min_z, max_x, max_y, max_z)
-        .contains_point(vec3(point), reach + scale * 1e-6 + 1e-9)
+        .may_reach_point(vec3(point), reach)
 }
 
 /// Where the forward ray from `origin` along `direction` enters the box from `min` to `max`,
@@ -1473,38 +1452,14 @@ mod tests {
         );
     }
 
-    /// A point is ruled out only past `reach` and the rounding margin on some axis; an empty
-    /// box, numbers that are not finite and huge coordinates keep it (#29324).
+    /// The box test is the kernel's ([`Extent3d::may_reach_point`], tested there), on the box
+    /// and point as given (#29324).
     #[test]
-    fn point_may_reach_box_rules_out_only_points_past_reach() {
+    fn point_may_reach_box_forwards_to_the_kernel() {
         let (min, max) = ([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
-        assert!(point_may_reach_box(min, max, [5.0, 5.0, 5.0], 0.0));
         assert!(point_may_reach_box(min, max, [11.0, 5.0, 5.0], 1.0));
-        assert!(point_may_reach_box(min, max, [11.0 + 1e-6, 5.0, 5.0], 1.0));
         assert!(!point_may_reach_box(min, max, [11.1, 5.0, 5.0], 1.0));
-        assert!(!point_may_reach_box(min, max, [5.0, -1.1, 5.0], 1.0));
-        assert!(!point_may_reach_box(min, max, [5.0, 5.0, 12.0], 1.0));
-        // Diagonally off a corner by more than `reach` but within it on each axis: kept.
-        assert!(point_may_reach_box(min, max, [10.9, 10.9, 10.9], 1.0));
-        assert!(point_may_reach_box(
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 1.0],
-            [50.0, 0.0, 0.0],
-            1.0
-        ));
-        assert!(point_may_reach_box(min, max, [f64::NAN, 50.0, 0.0], 1.0));
-        assert!(point_may_reach_box(
-            min,
-            max,
-            [f64::INFINITY, 0.0, 0.0],
-            1.0
-        ));
-        assert!(point_may_reach_box(min, max, [50.0, 0.0, 0.0], f64::NAN));
-        assert!(point_may_reach_box(min, max, [50.0, 0.0, 0.0], -1.0));
-        assert!(point_may_reach_box(min, max, [1e101, 0.0, 0.0], 1.0));
-        // The margin grows with the coordinates: 1e-6 of 1e6 is 1.
-        let far = [1e6, 0.0, 0.0];
-        assert!(point_may_reach_box(far, far, [1e6 + 1.5, 0.0, 0.0], 0.5));
-        assert!(!point_may_reach_box(far, far, [1e6 + 1.6, 0.0, 0.0], 0.5));
+        assert!(!point_may_reach_box(min, max, [5.0, 5.0, -2.0], 1.0));
+        assert!(point_may_reach_box(min, max, [f64::NAN, 5.0, 5.0], 1.0));
     }
 }
