@@ -4094,6 +4094,28 @@ impl Body {
         }
     }
 
+    /// The area of face `face_index` and the centroid of that area, from its exact surface and
+    /// trim: solidcore's one integration of the area and its first moments
+    /// ([`solidcore_ops::Body::face_centroid`]) at [`FACE_AREA_ACCURACY`]; no mesh. `None` for a
+    /// mesh body, an index out of range or a face of no area. Where an Offset Plane from a face
+    /// has its origin.
+    ///
+    /// # Errors
+    ///
+    /// [`KernelError::Failed`] for the kernel's failure (a face it cannot integrate).
+    pub fn face_centroid(&self, face_index: usize) -> Result<Option<(f64, Vec3)>> {
+        let Some(form) = self.ops_body() else { return Ok(None) };
+        let (body, order) = &*form;
+        if face_index >= self.record.faces.len() {
+            return Ok(None);
+        }
+        guard("face centroid", || match body.face_centroid(order, face_index, FACE_AREA_ACCURACY) {
+            Ok(c) if c.area > 0.0 => Ok(Some((c.area, Vec3::new(c.centroid[0], c.centroid[1], c.centroid[2])))),
+            Ok(_) | Err(solidcore_ops::Error::Argument | solidcore_ops::Error::Refused { .. }) => Ok(None),
+            Err(e) => Err(KernelError::Failed(format!("face centroid: {e}"))),
+        })
+    }
+
     /// The area of face `face_index` from its exact surface and trim (#22556): solidcore's
     /// boundary integral ([`solidcore_ops::Body::face_area`]), the measure the whole body's area
     /// uses, at [`FACE_AREA_ACCURACY`]; no mesh. `None` for a mesh body or an index out of range.

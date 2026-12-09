@@ -1073,7 +1073,7 @@ fn a_sketch_on_a_face_still_sees_the_placed_bodies() {
     // A face pick reads the model as the sketch's component sees it: the other components'
     // bodies are moved into its frame, as before.
     let top = Plane::new(Vec3::new(0.0, 0.0, 10.0), Vec3::X, Vec3::Y).unwrap();
-    let face = PlaneRef::Face { plane: top, at: Vec3::new(5.0, 5.0, 10.0), name: None, anchor: None };
+    let face = PlaneRef::Face { plane: top, at: Vec3::new(5.0, 5.0, 10.0), name: None, anchor: None, centred: false };
     doc.add_feature(line_sketch(face, Vec2::new(3.0, 3.0)), None).unwrap();
     let work = counted(|| model.evaluate(&doc));
     assert!(work.moved >= parts * 2 - 2, "{work:?}");
@@ -1108,7 +1108,7 @@ fn sketch_on_a_turned_occurrence() -> (Document, Model, u64, u64, FaceAnchor, Pl
     let anchor = doc.capture_face_anchor(raw, index, &picked, &path, 0, &[]).unwrap();
     let source = LinkSource::Face { body: raw.name.clone(), at: apply_point(&doc.component_transform(comp), Vec3::new(30., 60., 8.)) };
     let resolved = crate::project::resolve(&doc, &BTreeMap::new(), &world, &picked, LinkKind::Project, &source).unwrap();
-    let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor.clone())) };
+    let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor.clone())), centred: false };
     let mut sketch = Sketch::new();
     let a = sketch.add_point(Vec2::ZERO, None).unwrap();
     let b = sketch.add_point(Vec2::new(3., 3.), None).unwrap();
@@ -8172,7 +8172,7 @@ fn captured_face_anchor_and_sketch_link_digests_stay_invariant_across_rigid_moti
     assert!(anchor.placement.is_some(), "cross-component anchor captures its placement");
 
     // 1. In-place sketch on Cap's face with an auto_face border link.
-    let face_plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor.clone())) };
+    let face_plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor.clone())), centred: false };
     let resolved = crate::project::resolve_anchored_face(&doc, &state, &picked, LinkKind::Project, &anchor).unwrap();
     let mut face_sk = Sketch::new();
     let p0 = face_sk.add_point(Vec2::new(-4.0, -4.0), None).unwrap();
@@ -13330,7 +13330,7 @@ fn sketch_on_face_and_edge_projection_do_not_scan_prior_states_or_move_unrelated
         l.face_name = Some(anchor.target.name.clone());
         l.auto_face = true;
     }
-    let plane = PlaneRef::Face { plane: picked, at: Vec3::new(105.0, 5.0, 10.0), name: None, anchor: Some(Box::new(anchor)) };
+    let plane = PlaneRef::Face { plane: picked, at: Vec3::new(105.0, 5.0, 10.0), name: None, anchor: Some(Box::new(anchor)), centred: false };
     let sk_id = doc.add_feature(FeatureKind::Sketch { plane, sketch }, Some("OnMotor")).unwrap();
     doc.feature_mut(sk_id).unwrap().component = 0;
 

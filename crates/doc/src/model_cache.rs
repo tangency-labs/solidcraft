@@ -2402,7 +2402,7 @@ mod tests {
     #[test]
     fn a_legacy_face_name_on_a_nested_plane_still_prevents_caching() {
         let mut doc = Document::new("legacy sketch plane");
-        let base = PlaneRef::Face { plane: cad_values::Plane::XY, at: Vec3::ZERO, name: Some("?F1:top".into()), anchor: None };
+        let base = PlaneRef::Face { plane: cad_values::Plane::XY, at: Vec3::ZERO, name: Some("?F1:top".into()), anchor: None, centred: false };
         let plane = PlaneRef::Offset { base: Box::new(base), distance: "2".into() };
         doc.add_feature(FeatureKind::Sketch { plane, sketch: Sketch::new() }, None).unwrap();
         assert!(has_legacy_names(&doc));

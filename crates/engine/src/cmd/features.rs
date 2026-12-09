@@ -481,8 +481,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&OFFSET_PLANE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "base: XY|XZ|YZ|construction plane name or id, or a planar face {face: [x,y,z], body?, index?, path?}; ",
+            "base: XY|XZ|YZ|construction plane name or id, a planar face {face: [x,y,z], body?, index?, path?} (the plane's origin at the face's middle), or a sketch {sketch: id or name} (its plane, the origin at the middle of its geometry); ",
             "offset: expr, or through: a point ref (vertex, sketch point, construction point) the plane goes through, parallel to base; ",
+            "centred?: bool (a face base: false keeps the origin where the world origin falls on the face, as older Offset Planes have it); ",
             "name?",
         )),
     CommandSpec::new("construct.plane.at_angle", "Plane at Angle", crate::checked!("construct.plane.at_angle", plane_angle)).begins_edit()
@@ -5955,9 +5956,25 @@ fn plane_offset(s: &mut Session, p: &Value) -> Result<Value> {
         Some(point) => PlaneRef::ThroughPoint { base: Box::new(base), point: Box::new(point) },
         None => PlaneRef::Offset { base: Box::new(base), distance },
     };
-    // A planar body face: attached exactly, as a sketch on that face is, so the plane follows it.
+    // A sketch: the plane it lies on, centred on its geometry, found again as the sketch changes.
+    if let Some(sketch) = p.get("base").and_then(|b| b.get("sketch")) {
+        if p.get("base").and_then(Value::as_object).is_some_and(|b| b.len() > 1) {
+            return Err(bad(cmd, "a sketch base is {\"sketch\": id or name} alone"));
+        }
+        let sketch = sketch_id(s, Some(sketch), cmd, "base.sketch")?;
+        let base = PlaneRef::Sketch { sketch: solidcraft_doc::SketchId(sketch) };
+        return add_feature(s, p, FeatureKind::ConstructionPlane { plane: offset(base) });
+    }
+    // A planar body face: attached exactly, as a sketch on that face is, so the plane follows it,
+    // with its origin at the face's middle. `centred: false` keeps it where the world origin
+    // falls on the face, as Offset Planes made before had it, so editing one leaves it there.
+    let centred = match p.get("centred") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(centred)) => *centred,
+        Some(_) => return Err(bad(cmd, "`centred` must be true or false")),
+    };
     if let Some(face) = p.get("base").filter(|b| b.get("face").is_some()) {
-        let base = super::sketch::face::capture(s, face, cmd)?;
+        let base = if centred { super::sketch::face::capture_centred(s, face, cmd)? } else { super::sketch::face::capture(s, face, cmd)? };
         super::sketch::face::capture_positions(s, &base)?;
         let mut plane = offset(base);
         if let PlaneRef::ThroughPoint { point, .. } = &mut plane {
