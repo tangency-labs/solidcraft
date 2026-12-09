@@ -1768,15 +1768,10 @@ fn chamfer_ends(mut input: Traced, t: &ThreadInfo, radius: f64, modelled: bool, 
     Ok(input)
 }
 
-/// `input` with each of `tips` cut by its [`TipEnd::legacy_ring`]: the ends of a thread kept as
+/// `input` with each of `tips` cut by its ring ([`tip_cones`]): the ends of a thread kept as
 /// drawn before its flanks were continuous.
 fn legacy_chamfer_ends(mut input: Traced, t: &ThreadInfo, groove: &ThreadGroove, radius: f64, tips: &[TipEnd]) -> Result<Traced> {
-    for end in tips {
-        // a countersink inside the hole's wall takes nothing
-        if t.internal && end.foot <= radius {
-            continue;
-        }
-        let cone = end.legacy_ring(t, groove, radius)?;
+    for cone in tip_cones(t, groove, radius, tips)? {
         let cut = kernel::boolean(&input.body, &cone, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("the chamfer removed everything".into()))?;
         let unnamed = crate::lineage::Lineage::unnamed(&cone);
         let lineage = input.lineage.and_then(|l| crate::lineage::Lineage::step(&cut, &[&l, &unnamed]));
@@ -1945,23 +1940,28 @@ impl TipEnd {
             wall: self.room,
         })
     }
+}
 
-    /// The ring a thread kept as drawn before its flanks were continuous (`continuous_flanks:
-    /// false`) cut its end with, after its groove: kept so those designs keep their faces and the
-    /// names saved on them. `radius` is the threaded face's, `groove` the thread's.
-    fn legacy_ring(&self, t: &ThreadInfo, groove: &ThreadGroove, radius: f64) -> Result<Body> {
-        let k = *t.axis;
-        let u = k.cross(if k.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) });
-        let u = u.normalized().ok_or_else(|| DocError::Invalid("thread axis".into()))?;
-        let slope = self.slope;
-        // Past the end only the radii the groove's overrun already reaches (r >= d_f / 2), so
-        // nothing past a free end beyond the thread is touched.
-        let e = 0.5 * t.pitch;
-        let reach = kernel::threads::groove_reach(groove);
-        let room = self.room;
+/// The rings a thread kept as drawn before its flanks were continuous (`continuous_flanks:
+/// false`) cut its ends with, after its groove: kept so those designs keep their faces and the
+/// names saved on them. `radius` is the threaded face's, `groove` the thread's. A countersink
+/// inside the hole's wall takes nothing and has none.
+fn tip_cones(t: &ThreadInfo, groove: &ThreadGroove, radius: f64, tips: &[TipEnd]) -> Result<Vec<Body>> {
+    let k = *t.axis;
+    let u = k.cross(if k.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) });
+    let u = u.normalized().ok_or_else(|| DocError::Invalid("thread axis".into()))?;
+    // Past the end only the radii the groove's overrun already reaches (r >= d_f / 2), so
+    // nothing past a free end beyond the thread is touched.
+    let e = 0.5 * t.pitch;
+    let reach = kernel::threads::groove_reach(groove);
+    let mut out = Vec::new();
+    for end in tips {
+        if t.internal && end.foot <= radius {
+            continue;
+        }
+        let (slope, room, r_f) = (end.slope, end.room, end.foot);
         // In the plane: x radial, y outward along the axis from the end.
-        let plane = Plane { origin: t.axis_point + k * self.at, x: u, y: self.out_dir };
-        let r_f = self.foot;
+        let plane = Plane { origin: t.axis_point + k * end.at, x: u, y: end.out_dir };
         let pts = if t.internal {
             // A hole's countersink, stepping only `reach` inside the bore wall (and less when
             // needed so the tool stays strictly clear of a shallow hole's bottom or far end,
@@ -1977,7 +1977,7 @@ impl TipEnd {
             let r_in = radius - dr;
             [Vec2::new(r_f, 0.0), Vec2::new(r_in, -(r_f - r_in) / slope), Vec2::new(r_in, e), Vec2::new(r_f, e)]
         } else {
-            let r_wall = radius.max(self.major / 2.0);
+            let r_wall = radius.max(end.major / 2.0);
             let h_chamfer = (r_wall - r_f).max(0.0) / slope;
             let mut dr = reach;
             if h_chamfer < room {
@@ -1991,8 +1991,9 @@ impl TipEnd {
         };
         let region = Region2 { outer: cad_values::Loop2::polygon(&pts), holes: Vec::new() };
         let mut ring = kernel::revolve(&plane, &[region], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), std::f64::consts::TAU)?;
-        ring.pop().ok_or_else(|| DocError::Invalid("chamfer".into()))
+        out.push(ring.pop().ok_or_else(|| DocError::Invalid("chamfer".into()))?);
     }
+    Ok(out)
 }
 
 /// Replace the existing shoulder-trim failure hook for document orchestration tests.
