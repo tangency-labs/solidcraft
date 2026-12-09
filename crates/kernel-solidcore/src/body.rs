@@ -1114,6 +1114,13 @@ impl Body {
         Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
     }
 
+    /// Leave the subtract's check for the feature, preserving its target identity.
+    pub(crate) fn left_cut_unchecked(self, what: &str, operands: &[&Body], target_id: usize) -> Body {
+        let mut unchecked = crate::validation::Unchecked::new(&self.record, what, operands);
+        unchecked.cut_target = Some(target_id);
+        Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
+    }
+
     /// The body of a schema 4 record (a solid, or a surface body of open shells): checked for
     /// structure (references, loops, regions, canonical order; a record from a file is checked
     /// against the file budgets where it is read). Its faces face as the

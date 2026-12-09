@@ -47,7 +47,7 @@ fn tee(web: f64, plate: f64) -> Vec<Value> {
 
 /// A face pick: face `index` of `part`, picked at `p`, not named.
 fn face(part: &ModelBody, index: usize, p: [f64; 3]) -> WeldPick {
-    WeldPick { point: None, edge: None, face: Some(p), body: Some(part.name.clone()), index: Some(index), name: None, from_edges: None }
+    WeldPick { point: None, edge: None, face: Some(p), body: Some(part.name.clone()), index: Some(index), name: None, from_edges: None, source: None }
 }
 
 /// `s` saved as a weld and read back.
@@ -287,6 +287,7 @@ fn an_edge_pick_follows_its_named_edge() {
         index: Some(edge_at(plate, 30.0)),
         name: None,
         from_edges: None,
+        source: None,
     };
     let s = WeldSettings { weld_type: "butt".into(), picks: [("groove".to_owned(), vec![pick])].into_iter().collect(), ..WeldSettings::default() };
     let named = follow_picks(&s, &parts(&before)).unwrap();
@@ -361,6 +362,7 @@ fn a_pick_saved_without_a_name_whose_index_names_another_edge_or_face_is_lost() 
         index: Some(right),
         name: None,
         from_edges: None,
+        source: None,
     };
     let s = WeldSettings { weld_type: "butt".into(), picks: [("groove".to_owned(), vec![edge])].into_iter().collect(), ..WeldSettings::default() };
     let f = follow_weld(&s, &parts(&st));
