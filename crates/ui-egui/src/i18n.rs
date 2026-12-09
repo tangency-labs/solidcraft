@@ -3062,11 +3062,19 @@ mod tests {
                 use_tree(&tree, &[], module, public, out);
                 i = j;
             }
-            if let TokenTree::Group(group) = &tokens[i] {
+            if let Some(TokenTree::Group(group)) = tokens.get(i) {
                 collect_imports(group.stream().into_iter().collect(), module, out);
             }
             i += 1;
         }
+    }
+
+    #[test]
+    fn import_scanner_handles_a_trailing_use_in_macro_tokens() {
+        let tokens: TokenStream = "quote! { use }".parse().unwrap();
+        let mut imports = Vec::new();
+        collect_imports(tokens.into_iter().collect(), &[], &mut imports);
+        assert!(imports.is_empty());
     }
 
     /// Solve one `use` tree: a path with nested `{…}` groups, `as` aliases and `*` globs.

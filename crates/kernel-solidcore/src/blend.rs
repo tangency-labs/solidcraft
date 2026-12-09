@@ -3176,6 +3176,9 @@ mod tests {
             assert!(matches!(crate::blend_smlib::fillet_g2(&body, &[BOSS_EDGE], r), Err(KernelError::TooLarge(_))), "SMLib refuses G2 {r}");
             let round = fillet_g2(&body, &[BOSS_EDGE], r).unwrap_or_else(|e| panic!("G2 {r}: {e}"));
             grown(&round, last, &format!("G2 {r}"));
+            // This case keeps the direct join's composed face history. Accepting the fallback
+            // would hide a contact-strip regression even if the resulting solid were valid.
+            assert!(round.history().is_some(), "G2 {r}: carried-on join lost its face history");
             let valid = crate::validity(&round);
             assert!(valid.ok(), "G2 {r}: {valid:?}");
             last = added(&round);

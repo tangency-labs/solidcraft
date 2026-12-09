@@ -386,6 +386,8 @@ fn step_export_keeps_its_bytes_and_reads_back() {
     };
     let out = step_export_products(&products, 0, &header).unwrap();
     table.push(("(assembly)".into(), digest(&out)));
+    // Report geometry failures even when a platform's byte pins differ, or when printing pins.
+    assert!(failures.is_empty(), "round trips: {failures:#?}");
     if print {
         for (name, d) in &table {
             println!("    (\"{name}\", \"{d}\"),");
@@ -394,7 +396,6 @@ fn step_export_keeps_its_bytes_and_reads_back() {
     }
     let expected = with_macos_digests(DIGESTS.iter().map(|(n, d)| ((*n).to_string(), (*d).to_string())).collect());
     assert_eq!(table, expected, "the export's bytes changed");
-    assert!(failures.is_empty(), "round trips: {failures:#?}");
 }
 
 /// Kernel case 3098 is a 30 × 20 × 10 block whose 12 straight edges are degree-1 B-splines on the

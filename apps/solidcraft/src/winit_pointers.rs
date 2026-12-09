@@ -2,21 +2,26 @@
 //! (`solidcraft_ui_egui::input_sources`, docs/input-sources.md). egui-winit still makes egui's own
 //! events from the same window events; this keeps what they drop: which device it was, each
 //! touch's force and the pen's angle where the platform gives one.
+//! On iPadOS, winit supplies an altitude only for `UITouchType::Pencil`. That explicit device
+//! distinction identifies the Pencil; pressure alone never identifies a pen.
 //!
 //! What winit 0.30 does not give (for a later native-pen change): it has no pen events. On
 //! Windows a pen's `WM_POINTER` messages arrive as touches (with its pressure as the force), on
 //! macOS and X11 a tablet pen moves the mouse, and Wayland's tablet protocol is not read. Tilt,
 //! twist, barrel buttons, the eraser and hover are therefore missing on the desktop, and on
 //! Windows a pen is reported as a touch.
+//! UIKit's separate Pencil hover/double-tap/squeeze stream retains its source and system action.
 
 use std::time::Instant;
 
 use egui::Pos2;
-use solidcraft_ui_egui::input_sources::{MAX_CONTACTS, Phase, PointerEvent, PointerFrame, Source, Tilt};
-use winit::event::{ElementState, Force, MouseButton, TouchPhase, WindowEvent};
+use solidcraft_ui_egui::input_sources::{MAX_CONTACTS, PenAction, Phase, PointerEvent, PointerFrame, Source, Tilt};
+use winit::event::{ElementState, Force, MouseButton, PencilAction, PencilEvent, TouchPhase, WindowEvent};
 
 /// The mouse's id in the stream; touches use winit's own ids.
 const MOUSE: i64 = -1;
+/// Hover is not a contact and cannot inherit any UITouch's state.
+const PENCIL_HOVER: i64 = i64::MIN;
 
 /// The window's pointer events since the last frame.
 pub struct WinitPointers {
@@ -26,8 +31,8 @@ pub struct WinitPointers {
     cursor: Option<Pos2>,
     /// The mouse buttons held, as a web `buttons` bitmask.
     buttons: u16,
-    /// The touches down now, first first: the first is the primary one.
-    touches: Vec<u64>,
+    /// Contacts in press order, retaining the device source through a lift without force data.
+    touches: Vec<(u64, Source)>,
 }
 
 impl Default for WinitPointers {
@@ -58,9 +63,41 @@ fn points(x: f64, y: f64, pixels_per_point: f32) -> Option<Pos2> {
 impl WinitPointers {
     /// Note one window event of the main window.
     pub fn note(&mut self, event: &WindowEvent, pixels_per_point: f32) {
+        self.note_platform(event, pixels_per_point, cfg!(target_os = "ios"));
+    }
+
+    fn note_platform(&mut self, event: &WindowEvent, pixels_per_point: f32, ios: bool) {
+        self.frame.native_touch_pointer = ios;
         let time = self.start.elapsed().as_secs_f64();
         let mouse = |phase, pos, buttons, button| PointerEvent { buttons, button, ..PointerEvent::new(Source::Mouse, MOUSE, phase, pos, time) };
         match event {
+            WindowEvent::Pencil(event) => match *event {
+                PencilEvent::Hover { phase, position, altitude_angle, azimuth_angle, roll_angle } => {
+                    let Some(pos) = points(position.x, position.y, pixels_per_point) else { return };
+                    let phase = match phase {
+                        TouchPhase::Started => Phase::Enter,
+                        TouchPhase::Moved => Phase::Move,
+                        TouchPhase::Ended | TouchPhase::Cancelled => Phase::Leave,
+                    };
+                    let mut e = PointerEvent::new(Source::Pen, PENCIL_HOVER, phase, pos, time);
+                    e.sample.tilt =
+                        Tilt { altitude: altitude_angle.map(|v| v as f32), azimuth: azimuth_angle.map(|v| v as f32), ..Default::default() };
+                    e.sample.twist = roll_angle.map(|v| v.to_degrees() as f32);
+                    self.frame.push(e);
+                }
+                PencilEvent::DoubleTap { action } | PencilEvent::Squeeze { phase: TouchPhase::Ended, action } => {
+                    let action = match action {
+                        PencilAction::SwitchEraser => PenAction::ToggleEraser,
+                        PencilAction::SwitchPrevious => PenAction::PreviousTool,
+                        PencilAction::ShowColorPalette | PencilAction::ShowInkAttributes | PencilAction::ShowContextualPalette => {
+                            PenAction::ToolPalette
+                        }
+                        PencilAction::Ignore | PencilAction::RunSystemShortcut | PencilAction::Unknown => return,
+                    };
+                    self.frame.push_pen_action(action);
+                }
+                PencilEvent::Squeeze { .. } => {}
+            },
             WindowEvent::CursorMoved { position, .. } => {
                 let Some(pos) = points(position.x, position.y, pixels_per_point) else { return };
                 self.cursor = Some(pos);
@@ -91,33 +128,51 @@ impl WinitPointers {
                 self.frame.push(mouse(phase, pos, self.buttons, bits.map(|(_, number)| number)));
             }
             WindowEvent::Touch(touch) => {
-                let Some(pos) = points(touch.location.x, touch.location.y, pixels_per_point) else { return };
                 let phase = match touch.phase {
                     TouchPhase::Started => Phase::Down,
                     TouchPhase::Moved => Phase::Move,
                     TouchPhase::Ended => Phase::Up,
                     TouchPhase::Cancelled => Phase::Cancel,
                 };
-                if phase == Phase::Down && !self.touches.contains(&touch.id) && self.touches.len() < MAX_CONTACTS {
-                    self.touches.push(touch.id);
+                let Some(pos) = points(touch.location.x, touch.location.y, pixels_per_point) else {
+                    if matches!(phase, Phase::Up | Phase::Cancel) {
+                        self.touches.clear();
+                        self.frame.lost = true;
+                    }
+                    return;
+                };
+                let known_source = self.touches.iter().find(|(id, _)| *id == touch.id).map(|(_, source)| *source);
+                if phase == Phase::Down && known_source.is_none() && self.touches.len() >= MAX_CONTACTS {
+                    // A source we cannot retain must not leave a pen held after a force-less lift.
+                    self.touches.clear();
+                    self.frame.lost = true;
+                    return;
                 }
-                let is_primary = self.touches.first() == Some(&touch.id);
+                let source = known_source.unwrap_or({
+                    if ios && matches!(touch.force, Some(Force::Calibrated { altitude_angle: Some(_), .. })) { Source::Pen } else { Source::Touch }
+                });
+                if phase == Phase::Down && known_source.is_none() {
+                    self.touches.push((touch.id, source));
+                }
+                let is_primary = self.touches.iter().find(|(_, kind)| *kind == source).is_some_and(|(id, _)| *id == touch.id);
                 if matches!(phase, Phase::Up | Phase::Cancel) {
-                    self.touches.retain(|t| *t != touch.id);
+                    self.touches.retain(|(id, _)| *id != touch.id);
                 }
+                self.frame.note_touch_source(egui::TouchId::from(touch.id), source);
                 // The same bits, so every winit id stays its own (ids past i64::MAX turn negative).
                 let id = i64::from_ne_bytes(touch.id.to_ne_bytes());
-                let mut e = PointerEvent::new(Source::Touch, id, phase, pos, time);
+                let mut e = PointerEvent::new(source, id, phase, pos, time);
                 e.is_primary = is_primary;
                 e.buttons = u16::from(matches!(phase, Phase::Down | Phase::Move));
                 e.button = matches!(phase, Phase::Down | Phase::Up).then_some(0);
-                e.sample.pressure = touch.force.map(|f| f.normalized() as f32);
+                // Pressure calibration belongs to winit, not the CAD geometry layer.
+                e.sample.pressure = touch.force.map(|force| Force::normalized(&force) as f32);
                 if let Some(Force::Calibrated { altitude_angle: Some(altitude), .. }) = touch.force {
                     e.sample.tilt = Tilt { altitude: Some(altitude as f32), ..Tilt::default() };
                 }
                 self.frame.push(e);
             }
-            WindowEvent::Focused(false) => {
+            WindowEvent::Focused(false) | WindowEvent::Occluded(true) => {
                 self.buttons = 0;
                 self.touches.clear();
                 self.frame.lost = true;
@@ -138,8 +193,105 @@ mod tests {
     use winit::dpi::PhysicalPosition;
     use winit::event::{DeviceId, Touch};
 
+    #[test]
+    fn ipad_pencil_hover_preserves_pose_without_creating_a_touch_or_press() {
+        let mut p = WinitPointers::default();
+        for phase in [TouchPhase::Started, TouchPhase::Moved, TouchPhase::Ended] {
+            p.note_platform(
+                &WindowEvent::Pencil(PencilEvent::Hover {
+                    phase,
+                    position: PhysicalPosition::new(80.0, 100.0),
+                    altitude_angle: Some(0.7),
+                    azimuth_angle: Some(1.2),
+                    roll_angle: Some(std::f64::consts::FRAC_PI_2),
+                }),
+                2.0,
+                true,
+            );
+        }
+        let frame = p.take();
+        assert_eq!(frame.events.iter().map(|e| e.phase).collect::<Vec<_>>(), [Phase::Enter, Phase::Move, Phase::Leave]);
+        for e in frame.events {
+            assert_eq!(e.source, Source::Pen);
+            assert_eq!(e.sample.pos, egui::pos2(40.0, 50.0));
+            assert_eq!(e.sample.tilt.altitude, Some(0.7));
+            assert_eq!(e.sample.tilt.azimuth, Some(1.2));
+            assert_eq!(e.sample.twist, Some(90.0));
+            assert_eq!(e.buttons, 0);
+            assert_eq!(e.button, None);
+        }
+        assert!(p.touches.is_empty());
+        assert!(frame.touch_sources.is_empty());
+    }
+
+    #[test]
+    fn ipad_pencil_squeeze_only_commits_once_and_respects_system_actions() {
+        let mut p = WinitPointers::default();
+        for phase in [TouchPhase::Started, TouchPhase::Moved, TouchPhase::Cancelled] {
+            p.note_platform(&WindowEvent::Pencil(PencilEvent::Squeeze { phase, action: PencilAction::SwitchEraser }), 1.0, true);
+        }
+        assert!(p.take().is_empty(), "a cancelled squeeze must not switch tools");
+        p.note_platform(&WindowEvent::Pencil(PencilEvent::Squeeze { phase: TouchPhase::Ended, action: PencilAction::SwitchEraser }), 1.0, true);
+        p.note_platform(&WindowEvent::Pencil(PencilEvent::DoubleTap { action: PencilAction::SwitchPrevious }), 1.0, true);
+        p.note_platform(&WindowEvent::Pencil(PencilEvent::DoubleTap { action: PencilAction::ShowContextualPalette }), 1.0, true);
+        for action in [PencilAction::Ignore, PencilAction::RunSystemShortcut, PencilAction::Unknown] {
+            p.note_platform(&WindowEvent::Pencil(PencilEvent::DoubleTap { action }), 1.0, true);
+        }
+        let frame = p.take();
+        assert_eq!(frame.pen_actions, [PenAction::ToggleEraser, PenAction::PreviousTool, PenAction::ToolPalette]);
+        assert!(frame.events.is_empty(), "barrel actions never become tip clicks");
+    }
+
     fn touch(id: u64, phase: TouchPhase, x: f64, force: Option<Force>) -> WindowEvent {
         WindowEvent::Touch(Touch { device_id: DeviceId::dummy(), phase, location: PhysicalPosition::new(x, 40.0), force, id })
+    }
+
+    #[test]
+    fn ipad_lost_or_untrackable_contacts_cannot_leave_a_pen_pressed() {
+        let pencil = Force::Calibrated { force: 2.0, max_possible_force: 4.0, altitude_angle: Some(std::f64::consts::FRAC_PI_2) };
+        let mut p = WinitPointers::default();
+        p.note_platform(&touch(0, TouchPhase::Started, 10.0, Some(pencil)), 1.0, true);
+        let mut pointers = solidcraft_ui_egui::input_sources::Pointers::default();
+        pointers.begin_frame(p.take(), &[]);
+        assert!(pointers.pen_down());
+        p.note_platform(&touch(0, TouchPhase::Ended, f64::NAN, None), 1.0, true);
+        let lost = p.take();
+        assert!(lost.lost);
+        pointers.begin_frame(lost, &[]);
+        assert!(!pointers.pen_down());
+
+        for id in 0..MAX_CONTACTS as u64 {
+            p.note_platform(&touch(id, TouchPhase::Started, 10.0, None), 1.0, true);
+        }
+        p.note_platform(&touch(MAX_CONTACTS as u64, TouchPhase::Started, 10.0, Some(pencil)), 1.0, true);
+        let lost = p.take();
+        assert!(lost.lost);
+        assert!(p.touches.is_empty());
+        pointers.begin_frame(lost, &[]);
+        assert!(!pointers.pen_down());
+    }
+
+    #[test]
+    fn ipad_background_discards_contacts_without_waiting_for_a_force_less_lift() {
+        for lost in [WindowEvent::Focused(false), WindowEvent::Occluded(true)] {
+            let mut adapter = WinitPointers::default();
+            let pencil = Force::Calibrated { force: 1.0, max_possible_force: 2.0, altitude_angle: Some(1.0) };
+            adapter.note_platform(&touch(3, TouchPhase::Started, 10.0, None), 1.0, true);
+            adapter.note_platform(&touch(4, TouchPhase::Started, 20.0, Some(pencil)), 1.0, true);
+            let frame = adapter.take();
+            assert!(frame.native_touch_pointer);
+            let mut pointers = solidcraft_ui_egui::input_sources::Pointers::default();
+            pointers.begin_frame(frame, &[]);
+            assert!(pointers.pen_down());
+            adapter.note_platform(&lost, 1.0, true);
+            let frame = adapter.take();
+            assert!(frame.native_touch_pointer && frame.lost);
+            pointers.begin_frame(frame, &[]);
+            assert!(!pointers.pen_down());
+            assert!(pointers.contacts().is_empty());
+            adapter.note_platform(&touch(4, TouchPhase::Started, 20.0, None), 1.0, true);
+            assert_eq!(adapter.take().events[0].source, Source::Touch, "reused ids after backgrounding cannot inherit the old Pencil");
+        }
     }
 
     /// Mouse motion and buttons come through as the mouse, in points, with the held buttons.
@@ -162,10 +314,10 @@ mod tests {
     #[test]
     fn touches_keep_force_and_order() {
         let mut p = WinitPointers::default();
-        p.note(&touch(5, TouchPhase::Started, 10.0, Some(Force::Normalized(0.25))), 1.0);
+        p.note_platform(&touch(5, TouchPhase::Started, 10.0, Some(Force::Normalized(0.25))), 1.0, false);
         let calibrated = Force::Calibrated { force: 2.0, max_possible_force: 4.0, altitude_angle: Some(std::f64::consts::FRAC_PI_2) };
-        p.note(&touch(6, TouchPhase::Started, 20.0, Some(calibrated)), 1.0);
-        p.note(&touch(5, TouchPhase::Ended, 10.0, None), 1.0);
+        p.note_platform(&touch(6, TouchPhase::Started, 20.0, Some(calibrated)), 1.0, false);
+        p.note_platform(&touch(5, TouchPhase::Ended, 10.0, None), 1.0, false);
         let f = p.take();
         assert_eq!(f.events.len(), 3);
         assert!(f.events.iter().all(|e| e.source == Source::Touch));
@@ -173,6 +325,41 @@ mod tests {
         assert_eq!((f.events[1].id, f.events[1].is_primary, f.events[1].sample.pressure), (6, false, Some(0.5)));
         assert_eq!(f.events[1].sample.tilt.altitude, Some(std::f32::consts::FRAC_PI_2));
         assert_eq!((f.events[2].phase, f.events[2].buttons), (Phase::Up, 0));
+    }
+
+    /// A Pencil is distinct from a pressure-sensitive finger, including releases in a later
+    /// frame without force. The egui touch carries that same source for Pencil-mode filtering.
+    #[test]
+    fn ipad_pencil_keeps_its_source_until_release() {
+        for end in [TouchPhase::Ended, TouchPhase::Cancelled] {
+            let mut p = WinitPointers::default();
+            let finger = Force::Calibrated { force: 2.0, max_possible_force: 4.0, altitude_angle: None };
+            let pencil = Force::Calibrated { force: 2.0, max_possible_force: 4.0, altitude_angle: Some(std::f64::consts::FRAC_PI_2) };
+            p.note_platform(&touch(5, TouchPhase::Started, 10.0, Some(finger)), 2.0, true);
+            p.note_platform(&touch(6, TouchPhase::Started, 20.0, Some(pencil)), 2.0, true);
+            let frame = p.take();
+            assert_eq!(frame.events[0].source, Source::Touch);
+            let pen = &frame.events[1];
+            assert_eq!(pen.source, Source::Pen);
+            assert!(pen.is_primary, "the first pen is primary even while a finger is down");
+            assert_eq!(pen.sample.pos, egui::pos2(10.0, 20.0));
+            assert_eq!(pen.sample.pressure, Some(0.5));
+            assert_eq!(frame.touch_sources, vec![(egui::TouchId(5), Source::Touch), (egui::TouchId(6), Source::Pen)]);
+            let mut pointers = solidcraft_ui_egui::input_sources::Pointers::default();
+            pointers.begin_frame(frame, &[]);
+            assert!(pointers.pen_down());
+
+            p.note_platform(&touch(6, TouchPhase::Moved, 24.0, None), 2.0, true);
+            p.note_platform(&touch(6, end, 24.0, None), 2.0, true);
+            let frame = p.take();
+            assert!(frame.events.iter().all(|e| e.source == Source::Pen));
+            assert_eq!(frame.touch_sources, vec![(egui::TouchId(6), Source::Pen)]);
+            pointers.begin_frame(frame, &[]);
+            assert!(!pointers.pen_down(), "the pen cannot remain pressed after release or cancel");
+
+            p.note_platform(&touch(6, TouchPhase::Started, 24.0, None), 2.0, true);
+            assert_eq!(p.take().events[0].source, Source::Touch, "reused contact ids do not retain the Pencil source");
+        }
     }
 
     /// Unusable scales and positions are dropped; losing the focus loses every contact.

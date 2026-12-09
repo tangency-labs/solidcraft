@@ -62,6 +62,31 @@ type DynError = Box<dyn core::error::Error + Send + Sync>;
 pub type AppCreator<'app> =
     Box<dyn 'app + FnOnce(&CreationContext<'_>) -> Result<Box<dyn 'app + App>, DynError>>;
 
+/// Creates a separate App and egui context for each persistent UIKit window session.
+/// The identifier remains stable across scene reconnection and application relaunch.
+#[cfg(target_os = "ios")]
+pub type IosSceneAppCreator = std::sync::Arc<
+    dyn Fn(&str, &CreationContext<'_>) -> Result<Box<dyn App>, DynError> + Send + Sync,
+>;
+
+/// The lifecycle of one UIKit scene, independently of other windows in the process.
+#[cfg(any(target_os = "ios", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IosSceneEvent {
+    /// A scene connected or reconnected to its persistent session.
+    Connected,
+    /// The scene can accept input.
+    Active,
+    /// The scene stopped accepting input.
+    Inactive,
+    /// Checkpoint work asynchronously before UIKit suspends the scene.
+    Background,
+    /// UIKit detached the scene; its App and recovery state are retained for reconnect.
+    Disconnected,
+    /// The user discarded this session. This is followed by `App::on_exit`.
+    Discarded,
+}
+
 /// Data that is passed to [`AppCreator`] that can be used to setup and initialize your app.
 pub struct CreationContext<'s> {
     /// The egui Context.
@@ -227,6 +252,11 @@ pub trait App {
     /// The path can be customized via [`NativeOptions::persistence_path`].
     fn save(&mut self, _storage: &mut dyn Storage) {}
 
+    /// Receive this window's UIKit lifecycle even when no egui frame can be rendered.
+    /// A background or disconnected scene must checkpoint asynchronously, not close documents.
+    #[cfg(target_os = "ios")]
+    fn on_scene_event(&mut self, _event: IosSceneEvent) {}
+
     /// Called once on shutdown, after [`Self::save`].
     ///
     /// If you need to abort an exit check `ctx.input(|i| i.viewport().close_requested())`
@@ -349,6 +379,13 @@ pub struct NativeOptions {
     /// If you don't set an icon, a default egui icon will be used.
     /// To avoid this, set the icon to [`egui::IconData::default`].
     pub viewport: egui::ViewportBuilder,
+
+    /// Opt into independent UIKit window sessions using a repeatable application factory.
+    /// Requires UIApplicationSupportsMultipleScenes in the bundle's scene manifest and the
+    /// wgpu renderer. The ordinary `AppCreator` is unused when this factory is provided.
+    /// Each scene gets its own context, inputs and storage under `scenes/<encoded-id>/app.ron`.
+    #[cfg(target_os = "ios")]
+    pub ios_scene_app_creator: Option<IosSceneAppCreator>,
 
     /// Set the level of the multisampling anti-aliasing (MSAA).
     ///
@@ -511,6 +548,9 @@ impl Clone for NativeOptions {
 
             persistence_path: self.persistence_path.clone(),
 
+            #[cfg(target_os = "ios")]
+            ios_scene_app_creator: self.ios_scene_app_creator.clone(),
+
             #[cfg(target_os = "android")]
             android_app: self.android_app.clone(),
 
@@ -524,6 +564,9 @@ impl Default for NativeOptions {
     fn default() -> Self {
         Self {
             viewport: Default::default(),
+
+            #[cfg(target_os = "ios")]
+            ios_scene_app_creator: None,
 
             multisampling: 0,
             depth_buffer: 0,

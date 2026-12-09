@@ -20,7 +20,7 @@ pub mod control_pending;
 pub mod cosmetic_threads;
 pub mod crash;
 pub mod crash_share;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
 mod crash_symbols;
 pub mod drawing_balloon_paper;
 pub mod drawing_dimension_paper;

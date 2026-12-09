@@ -1,0 +1,1 @@
+make: edge extents enforce their exact end face and unnamed saved wall picks keep the wall at their shared edge

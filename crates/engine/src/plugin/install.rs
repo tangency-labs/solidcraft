@@ -42,11 +42,15 @@ pub fn oversized(path: &str, len: u64) -> String {
 
 /// Whether this build installs plugins from an address (`plugin.install` with `url`): false in the
 /// Mac App Store build (the `mas` feature, issue #26091), where App Review guideline 2.5.2 bars
-/// downloading code that adds features. A `.zip` the user picks installs in every build.
-pub const NETWORK_INSTALLS: bool = !cfg!(feature = "mas");
+/// downloading code that adds features. Its local `.zip` installs remain available; the first
+/// iPad beta disables both sources through the app's plugin policy.
+pub const NETWORK_INSTALLS: bool = super::available() && !cfg!(feature = "mas");
 
 /// The typed refusal of an install from an address in a build without them ([`NETWORK_INSTALLS`]).
 pub fn network_install_refused() -> HostError {
+    if let Err(error) = super::require_available() {
+        return error;
+    }
     HostError::UnsupportedCapability {
         capability: "install_from_url".into(),
         reason: "this version installs plugins from a file only: download the plugin's .zip and pass its path".into(),
@@ -344,6 +348,7 @@ fn rename_when_free(from: &Path, to: &Path) -> std::io::Result<()> {
 /// `replace`; the old folder is kept until the new one is in place. The caller holds [`write_lock`].
 #[cfg(not(target_arch = "wasm32"))]
 pub fn install_locked(plugin: &Unpacked, plugins: &Path, replace: bool) -> Result<PathBuf, InstallError> {
+    super::require_available().map_err(InstallError::Manifest)?;
     let io = |e: std::io::Error| InstallError::Io(e.to_string());
     let id = &plugin.manifest.id;
     let target = plugins.join(id);

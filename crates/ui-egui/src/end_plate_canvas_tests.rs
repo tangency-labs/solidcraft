@@ -587,6 +587,46 @@ fn end_plate_mirror_holes_and_centre_plate() {
     assert_eq!(k.params["plate"]["x1"], "80 mm");
 }
 
+/// The tablet's local history is available to touch controls and keyboard shortcuts, before any
+/// committed document edit. A drag or an unrelated parameter edit must not be discarded.
+#[test]
+fn end_plate_local_history_is_available_to_toolbar_undo_and_redo() {
+    use crate::toolbar::FileAction;
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.tablet_layout = true;
+    h.app.home.open = false;
+    h.app.session.undo.clear();
+    h.app.session.redo.clear();
+    let mut k = EndPlate { params: params(), ..EndPlate::default() };
+    assert!(!available(&k, true) && !available(&k, false));
+    let before = k.params.clone();
+    act(&mut k, Key::R);
+    let after = k.params.clone();
+    assert_ne!(after, before);
+    assert!(available(&k, true) && !available(&k, false));
+    k.canvas.big.drag = Some(Drag { hit: Hit::Hole(0), work: k.params.clone(), grab: [0.0, 72.0] });
+    assert!(!available(&k, true) && !step(&mut k, true), "a pending drag keeps its parameters");
+    k.canvas.big.drag = None;
+    k.params["plate"]["x1"] = json!("80 mm");
+    assert!(!available(&k, true) && !step(&mut k, true), "a typed value is not discarded");
+    k.params = after.clone();
+    h.app.dialog = Some(crate::dialogs::Dialog::new(Kind::EndPlate(k), vec![]));
+    let parameters = |app: &crate::SolveApp| match &app.dialog.as_ref().unwrap().kind {
+        Kind::EndPlate(k) => k.params.clone(),
+        _ => panic!("the Endplate dialog stays open"),
+    };
+    let document = h.app.session.doc.to_json();
+    assert!(FileAction::Undo.enabled(&h.app) && !FileAction::Redo.enabled(&h.app));
+    FileAction::Undo.run(&mut h.app);
+    assert_eq!(parameters(&h.app), before);
+    assert!(!FileAction::Undo.enabled(&h.app) && FileAction::Redo.enabled(&h.app));
+    FileAction::Redo.run(&mut h.app);
+    assert_eq!(parameters(&h.app), after);
+    assert!(FileAction::Undo.enabled(&h.app) && !FileAction::Redo.enabled(&h.app));
+    assert_eq!(h.app.session.doc.to_json(), document);
+    assert!(h.app.session.undo.is_empty() && h.app.session.redo.is_empty());
+}
+
 #[test]
 fn end_plate_keys_turn_the_slots_switch_plate_and_delete_the_hole() {
     let mut k = EndPlate { params: params(), ..EndPlate::default() };

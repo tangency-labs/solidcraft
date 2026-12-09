@@ -17405,7 +17405,24 @@ fn hole_reach(
     // the tools' reach, and the tools must start clear of all of it, or a wedge or lip of it is
     // left over the mouth (#20045, #10696). A free start's tools begin at the start itself, with no
     // run-on above it.
-    let (column_top, rise, top, above) = if from_position.is_some() || starts_inside {
+    // A drill pointing out of the material starts at its entry disc, as a free start does.
+    // Extending it backwards would drill the side it leaves, then depend on masking that same
+    // material back out of the tool. A tilted entry disc may still cut its forward-side wedge.
+    // Only a proved exit suppresses run-on; an undecided material query keeps the usual reach.
+    let leaves_material = from_position.is_none()
+        && !starts_inside
+        && st
+            .bodies
+            .iter()
+            .filter(|b| (!b.body.is_mesh() || in_hole_scope(mesh_scope, b)) && may_hold(b, *position))
+            .try_fold(kernel::MaterialSides::default(), |mut all, b| {
+                let sides = b.body.material_sides_at(*position, dir)?;
+                all.negative |= sides.negative;
+                all.positive |= sides.positive;
+                Ok::<_, kernel::KernelError>(all)
+            })
+            .is_ok_and(|sides| sides.negative && !sides.positive);
+    let (column_top, rise, top, above) = if from_position.is_some() || starts_inside || leaves_material {
         (0.0, 0.0, 0.0, Vec::new())
     } else {
         let rise = if inside { 0.0 } else { entry_face_rise(st, position, &plane, wide) };
@@ -18675,6 +18692,20 @@ fn feature_tools_with_constructor(
             let (to_name, from_name) = if extent.named_picks()[0] { (name(0), name(1)) } else { (None, name(0)) };
             // To / From Object on a construction plane or point has no face (#8527).
             let to_face = extent.to.filter(|_| extent.to_ref.is_none()).and_then(|p| object_face_at_level(&tst, to_name, p.0, &ss.plane));
+            // Before face names, an extended edge pick kept the wall it snapped to. Recover
+            // that wall from the exact incident faces: display triangle order must not turn an
+            // old wall pick into the adjoining cone. A saved face name remains authoritative.
+            let to_face = to_face.map(|face| {
+                if extent.extend_to_face
+                    && extent.to_snapped_face
+                    && to_name.is_none_or(str::is_empty)
+                    && let Some(p) = extent.to
+                {
+                    snapped_edge_wall(&tst, face, p.0, n).unwrap_or(face)
+                } else {
+                    face
+                }
+            });
             // A vertex or an edge point where a plane the extrusion runs along meets another face:
             // its own level is the end (#12968), not the surface of one of the faces there.
             let to_end_face = to_face.filter(|face| !extent.to.is_some_and(|p| on_edge_without_cap(&tst, *face, p.0, n)));
@@ -18700,7 +18731,6 @@ fn feature_tools_with_constructor(
             if let (Some(face), Some(p)) = (to_end_face, extent.to)
                 && !extent.pick_clamped
                 && !extent.to_snapped_face
-                && runs_along(&tst, face, n)
                 && let kernel::points::EdgeEnd::Face(end) = edge_pick(&tst, face, p.0, n)
             {
                 to_end_face = Some((face.0, end));
@@ -26877,6 +26907,19 @@ fn edge_pick(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) -> kernel:
     let reach = pick_reach(st, face);
     let Ok(record) = b.body.try_record() else { return kernel::points::EdgeEnd::NotEdge };
     kernel::points::edge_end(record, [p.x, p.y, p.z], [n.x, n.y, n.z], reach).unwrap_or(kernel::points::EdgeEnd::NotEdge)
+}
+
+/// The unique wall at an old unnamed edge pick whose adjoining face can end the extrusion.
+/// Both surfaces contain an exact edge point, so their nearest-distance tie cannot recover
+/// which side a pre-face-name design snapped onto. The wall is the one the extrusion runs
+/// along; an ambiguous neighbourhood keeps the original pick.
+fn snapped_edge_wall(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) -> Option<(usize, usize)> {
+    let kernel::points::EdgeEnd::Face(_) = edge_pick(st, face, p, n) else { return None };
+    let b = st.bodies.get(face.0)?;
+    let faces = b.body.faces_within(p, pick_reach(st, face)).ok()?;
+    let mut walls = faces.into_iter().map(|(fi, _)| (face.0, fi)).filter(|&f| runs_along(st, f, n));
+    let wall = walls.next()?;
+    walls.next().is_none().then_some(wall)
 }
 
 /// The body of `face` when that face is not a plane (with `n`: not a plane square to `n`), so To

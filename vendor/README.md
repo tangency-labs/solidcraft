@@ -4,6 +4,27 @@ Copies of third-party crates that SolidCraft builds with local fixes, wired in w
 `[patch.crates-io]` in the workspace `Cargo.toml`. They keep their own licence; changed lines
 are marked `SolidCraft:` in the source.
 
+## accesskit_ios 0.2.2 (MIT OR Apache-2.0, with BSD-3-Clause derived portions)
+
+`vendor/accesskit-ios` contains the published 0.2.2 crate from
+https://github.com/AccessKit/accesskit, `adapters/ios` at commit
+`f3026222559c7f5f46d8f25cb7404de68eb149f0`. The upstream MIT and Apache licence texts
+accompany it. `src/adapter.rs` and `src/node.rs` also retain Flutter-derived copyright
+notices referring to `LICENSE.chromium`. That BSD-3-Clause text is copied unchanged from
+[the same upstream commit's repository root](https://github.com/AccessKit/accesskit/blob/f3026222559c7f5f46d8f25cb7404de68eb149f0/LICENSE.chromium)
+into `vendor/accesskit-ios/LICENSE.chromium`; it was absent from the published crate archive.
+SolidCraft changes `PlatformNode::resolve_container` to return the same filtered parent
+whose `accessibilityElements` exposes the node. Returning a skipped generic container
+produced inconsistent UIKit ancestry. The subclass also implements UIKit's public
+`accessibilityHitTest:withEvent:` entry point (iOS 18 and later), forwarding to the same
+screen-coordinate hit test as the legacy selector. Without it, UIKit hit an enclosing
+container and XCTest reported visible buttons as non-hittable. Native integration
+regressions check actual UIKit ancestry, an offset view's public hit test, and adapter
+removal; the iPad mini XCTest rotation case also passed with this forwarding applied.
+Windows, dialogs, panes and groups retain their exposed form controls when they accept
+Click/Focus to move to the front. A native regression verifies the children and their
+activation while preserving leaf-button labeling.
+
 ## egui 0.37.0 (MIT OR Apache-2.0, Emil Ernerfeldt and contributors)
 
 `vendor/egui` is egui's whole repository at tag 0.37.0 (commit `841a328ba2`, https://github.com/emilk/egui),
@@ -57,6 +78,12 @@ crates to this tree the same way, with
 `[patch.crates-io] egui-wgpu = { path = ".../vendor/egui/crates/egui-wgpu" }` and the same for the others.
 
 SolidCraft changes to egui and eframe:
+- `crates/egui/src/widgets/text_edit/{builder.rs,state.rs}`: on iOS, retain IME for a
+  focused, enabled, editable field when keyboard insets briefly clip it. Reveal the caret
+  when the clip bounds change, without snapping back after intentional scrolling. The
+  clip cache is transient and iOS-only; desktop clipping behaviour stays unchanged.
+  This prevents the iPad mini API dialog from repeatedly dismissing its own keyboard.
+  Regression and negative controls live in `crates/egui/tests/text_edit_centering.rs`.
 - `crates/egui/src/context.rs`, `crates/epaint/src/mutex.rs`: a `Context` read taken on a thread
   that already holds a read of the same context goes ahead of a waiting writer
   (`RwLock::read_recursive`). parking_lot holds new readers back behind a waiting writer, so a
@@ -171,6 +198,16 @@ tests stay in `src/platform_impl/linux/wayland/seat/pointer/pointer_gesture.rs`
 (`cargo test -p winit --lib -- pointer_gesture`).
 
 SolidCraft changes:
+- `src/platform_impl/ios/view.rs`: a system-localized `UIPasteControl` in the native
+  keyboard accessory makes text paste available without a hardware keyboard. Its
+  explicit action sends a complete `NamedKey::Paste` press/release to the focused
+  view's window, reusing egui-winit's bounded clipboard read without changing the
+  first responder or held modifiers. Showing the accessory does not read clipboard
+  contents. Touches forwarded by native accessory controls are excluded from canvas
+  input by their originating `UITouch.view`, preserving the focused editor. The
+  control is guarded for iOS 16 availability; other platforms are unchanged.
+  UIKit regression: `test17TouchPasteUsesTheSystemClipboardInTheFocusedDimensionField` in
+  `packaging/ios/uitests/SolidCraftUITests.swift`.
 - `src/platform_impl/linux/wayland/seat/pointer/pointer_gesture.rs` (new): bind
   `zwp_pointer_gestures_v1` (versions 1..=3) when the compositor has it, create one pinch
   gesture object per pointer and destroy it before the pointer is released, and turn

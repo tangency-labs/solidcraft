@@ -3091,6 +3091,52 @@ fn a_pen_held_on_a_row_opens_its_menu() {
     assert!(h.app.viewport.context_menu.is_none(), "no menu from a hold in the view");
 }
 
+/// UIKit's Pencil pointer keeps egui's long-touch timer disabled for palms, but a deliberate
+/// hold on a browser row still uses the original click deadline and opens exactly one menu.
+#[test]
+fn a_native_pen_hold_opens_a_row_menu_once_after_the_click_deadline() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    let mut h = Harness::new();
+    h.app.preferences.tablet_layout = true;
+    h.app.preferences.pencil_mode = true;
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"operation":"new_body","body_name":"One"})).unwrap();
+    h.settle();
+    let at = handle_at("row:One").unwrap();
+    let delay = 0.25;
+    h.ctx.options_mut(|o| o.input_options.max_click_duration = delay);
+    let frame = |phase: Option<Phase>| {
+        let mut frame = PointerFrame { native_touch_pointer: true, ..Default::default() };
+        if let Some(phase) = phase {
+            let mut event = PointerEvent::new(Source::Pen, 7, phase, at, 0.0);
+            (event.buttons, event.button) = (u16::from(phase == Phase::Down), Some(0));
+            frame.push(event);
+        }
+        frame
+    };
+    let touch = |phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(7), phase, pos: at, force: Some(0.5) };
+    h.frame_with_input(vec![touch(egui::TouchPhase::Start)], frame(Some(Phase::Down)));
+    let pressed_at = h.ctx.input(|i| i.time);
+    let mut menu_presses = 0;
+    for _ in 0..40 {
+        h.frame_with_input(Vec::new(), frame(None));
+        assert!(h.ctx.options(|o| o.input_options.max_click_duration.is_infinite()), "the palm protection remains active while the tip is down");
+        menu_presses += h
+            .last_raw_events
+            .iter()
+            .filter(|event| matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Secondary, pressed: true, .. }))
+            .count();
+        if h.ctx.input(|i| i.time) - pressed_at <= delay {
+            assert!(h.app.viewport.context_menu.is_none(), "a short pen press must not open the menu");
+        }
+    }
+    assert_eq!(menu_presses, 1, "holding past the deadline opens the row menu once");
+    assert_eq!(h.app.menu.target, Target::Body { name: "One".into() });
+    h.frame_with_input(vec![touch(egui::TouchPhase::End)], frame(Some(Phase::Up)));
+    h.frame_with_input(Vec::new(), frame(None));
+    assert!(h.app.viewport.context_menu.is_some(), "lifting the held tip leaves its menu open");
+    assert_eq!(h.ctx.options(|o| o.input_options.max_click_duration), delay, "the original click deadline is restored after the tip lifts");
+}
+
 /// The pen's hold ends its press with a right-click, not a click or a drag: the row stays where it
 /// was, the menu stays open when the tip lifts, and the next pen tap on a row is a plain click.
 #[test]

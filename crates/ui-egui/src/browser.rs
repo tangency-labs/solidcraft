@@ -4845,6 +4845,7 @@ const SAVE_AS: &str = "__save_as:";
 
 /// It stands for the browser build's Download design.
 pub const DOWNLOAD: &str = "__download";
+pub const SHARE: &str = "__share";
 
 /// The question standing for Save As under `name` with `extension`.
 pub fn save_as_question(name: &str, extension: &str) -> String {
@@ -4903,6 +4904,8 @@ pub fn answer_capture(app: &mut SolveApp, action: &str) -> Result<(), String> {
         crate::toolbar::save(app);
     } else if let Some((extension, name)) = what.strip_prefix(SAVE_AS).and_then(|rest| rest.split_once(':')) {
         crate::toolbar::save_as_named(app, name, extension);
+    } else if what == SHARE {
+        crate::save_job::share_design(app);
     } else if what == DOWNLOAD {
         crate::toolbar::download_design(app);
     } else {

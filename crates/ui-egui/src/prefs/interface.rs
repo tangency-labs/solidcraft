@@ -335,6 +335,8 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         });
                         let response = setting::construct_menu_groups(app, ui);
                         crate::scenario::publish_target("prefs:construct_menu_groups", response.rect);
+                        let response = setting::tablet_layout(app, ui);
+                        crate::scenario::publish_target("prefs:tablet_layout", response.rect);
                         ui_kit::row(ui, tr!(app, "prefs.toast_place"), |ui| {
                             let places = [crate::viewport::ToastPlace::Corner, crate::viewport::ToastPlace::Centre];
                             let mut selected = places.iter().position(|p| *p == app.preferences.toast_place).unwrap_or(0);

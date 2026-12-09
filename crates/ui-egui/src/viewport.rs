@@ -6317,6 +6317,12 @@ pub fn pick(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
     pick_with_sketch_points(app, proj, pos, false)
 }
 
+/// A deliberate finger tap uses the same visibility, selection filters and edge identities as
+/// ordinary picking, with more screen-space room around a model edge.
+fn pick_touch(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
+    pick_hits(app, proj, pos, PickOptions { edge_reach: Some(14.0), include_midpoints: true, ..PickOptions::default() }).unwrap_or_default()
+}
+
 /// Operand picking excludes idle MID selection, including while a tool is temporarily taken
 /// out of `app.tool` to handle its click.
 pub(crate) fn pick_for_tool(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
@@ -6522,6 +6528,7 @@ impl<'a> ShownSession<'a> {
 
 #[derive(Default)]
 struct PickOptions<'a> {
+    edge_reach: Option<f32>,
     other_sketch_points: bool,
     all: bool,
     include_midpoints: bool,
@@ -7061,15 +7068,19 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         }
     }
     // Vertices (edge end points) and edges, within 7 and 6 points of the cursor.
-    let reach = crate::pick_index::reach(proj, pos, 8.0);
     // A joint origin takes an edge only right under the pointer: inside a face the face is meant (#18255).
-    let edge_reach = if app.dialog.as_ref().is_some_and(crate::dialogs_assembly::takes_snaps) { JOINT_EDGE_REACH } else { 6.0 };
+    let edge_reach =
+        options.edge_reach.unwrap_or(if app.dialog.as_ref().is_some_and(crate::dialogs_assembly::takes_snaps) { JOINT_EDGE_REACH } else { 6.0 });
+    let broad_reach = edge_reach.max(8.0);
+    let reach = crate::pick_index::reach(proj, pos, broad_reach);
     let mut bestv = Near::new(all);
     let mut beste = Near::new(all);
-    // Conservative 8.01 px margin on the BVH screen-box query avoids f32 projection rounding
-    // misses on ancestor boxes; the exact 8.0 px check still runs per body below.
+    // The broad phase must include the same finger reach as the per-edge screen-space test.
+    // A conservative 0.01-point margin avoids f32 projection rounding misses on ancestor boxes.
     let edge_bodies = match &tree {
-        Some(t) => BodyIndices::Some(t.candidates(&bounds, |bb| screen_box(proj, bb, 8.01).is_none_or(|r| r.contains(pos))).into_iter()),
+        Some(t) => {
+            BodyIndices::Some(t.candidates(&bounds, |bb| screen_box(proj, bb, broad_reach + 0.01).is_none_or(|r| r.contains(pos))).into_iter())
+        }
         None => BodyIndices::All(0..st.bodies.len()),
     };
     for i in edge_bodies {
@@ -7084,7 +7095,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let mut body_slack = slack;
         if let Some(bb) = body_box(i, b) {
             // Only bodies whose outline on screen is near the cursor can have an edge under it.
-            if screen_box(proj, &bb, 8.0).is_some_and(|r| !r.contains(pos)) {
+            if screen_box(proj, &bb, broad_reach).is_some_and(|r| !r.contains(pos)) {
                 continue;
             }
             body_slack = pick_slack(bb.diagonal());
@@ -8446,6 +8457,31 @@ pub(crate) fn component_selection(app: &SolveApp, body: &str) -> Sel {
         }
     }
     Sel::Body { name: body.to_string() }
+}
+
+/// A dialog click with no accepted entity can still place a circular pattern's centre.
+fn dialog_empty_pick(app: &mut SolveApp, proj: &Proj, pos: Pos2, hits: &[Hit]) {
+    let Some(mut dialog) = app.dialog.take() else { return };
+    // A pick field clicked into says what it is for when the click is not one (#10428).
+    if dialog.awaiting_pick {
+        dialog.pick_refused = dialog.active_input().and_then(|i| i.tip);
+    }
+    // A sketch clicked for a pattern's or Mirror's objects: say why it is not taken (#10057).
+    let sketch = hits.iter().find_map(|h| match h {
+        Hit::SketchCurve { sketch, .. } | Hit::SketchPoint { sketch, .. } | Hit::Profile { sketch, .. } => Some(*sketch),
+        _ => None,
+    });
+    if let Some(sketch) = sketch {
+        dialog.refuse_sketch(&app.session, sketch);
+    }
+    let state = crate::open_meshing::shown_world(app);
+    if let Some(sketch) = crate::sketch_view::active_sketch(app).and_then(|id| state.sketch(id)) {
+        let (origin, direction) = proj.ray(pos);
+        if let Some(point) = sketch.plane.intersect_ray(origin, direction) {
+            crate::sketch_modify_ui::pick_position(&mut dialog, &app.session, point);
+        }
+    }
+    app.dialog = Some(dialog);
 }
 
 /// A pick for the open dialog's active input (a click, or a Select Other row).
@@ -11040,6 +11076,30 @@ impl ViewportState {
     }
 }
 
+fn edit_dimension_at(app: &mut SolveApp, at: Pos2) -> bool {
+    !crate::dim_view::editing()
+        && app.tool.is_none()
+        && app.dialog.is_none()
+        && (crate::sketch_modify_ui::double_click_pattern(app, at)
+            || crate::dim_view::double_click(app, at)
+            || crate::sketch_group_canvas::double_click(app, at)
+            || crate::dim_view::model_double_click(app, at))
+}
+
+fn open_viewport_menu(app: &mut SolveApp, proj: &Proj, at: Pos2, held: crate::tool_modifiers::Held) {
+    if picks_joint_glyphs(app)
+        && let plan = crate::dialogs_assembly::joint_glyph_plan(app, proj)
+        && let Some(id) = crate::dialogs_assembly::joint_glyph_at(&plan, at)
+    {
+        if !app.tree.picked_joints.contains(&id) {
+            pick_joint_glyph(app, id, false, false);
+        }
+        crate::context_menu::open_for(app, at, crate::context_menu::Target::Joint { id });
+    } else {
+        crate::context_menu::open(app, at, held);
+    }
+}
+
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A sketch tool belongs to its editing view, including when that view is a card or hidden.
     let sketch = app.session.active_sketch;
@@ -11505,9 +11565,76 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if brush_pointer {
         crate::brush_3d::input(app, ui, &proj, inside, navigating || held || primary_nav.is_some());
     }
+    // A solitary tablet finger tap can pick an edge even with Pencil mode on. Drawing tools
+    // retain their own lifecycle; selection and dialog operands use the shared candidate path.
+    // Canvas point picking lives outside app.tool and keeps the normal Finger-mode click path.
+    let canvas_finger_pick = !app.preferences.pencil_mode && app.tree.canvas_panel.as_ref().is_some_and(|panel| panel.picks_points() || panel.trace);
+    let touch_tap = app.viewport.fingers.tap.take().filter(|p| {
+        app.preferences.tablet_layout
+            && app.tool.is_none()
+            && !canvas_finger_pick
+            && !app.pointers.pen_down()
+            && !held
+            && !joint_handle_pointer
+            && !brush_pointer
+            && rect.contains(*p)
+            && !crate::shell::covered(app, *p)
+    });
+    if let Some(p) = touch_tap {
+        let hits = pick_touch(app, &proj, p);
+        let picked = candidate(app, &hits);
+        let glyph = picks_joint_glyphs(app)
+            .then(|| crate::dialogs_assembly::joint_glyph_at(&crate::dialogs_assembly::joint_glyph_plan(app, &proj), p))
+            .flatten();
+        if app.preferences.pencil_mode && glyph.is_none() && app.viewport.fingers.double_tap.is_some() && edit_dimension_at(app, p) {
+            // Pencil mode suppresses egui's finger clicks. Its typed double-tap must reach
+            // the same editor as a mouse/Pencil double-click, before annotation selection.
+            app.viewport.fingers.double_tap = None;
+        } else if let Some(id) = glyph {
+            app.viewport.fingers.double_tap = None;
+            pick_joint_glyph(app, id, true, true);
+        } else if app.dialog.is_none()
+            && let Some(annotation) = sketch_constraint_at(app, p, picked.as_ref().map(|(hit, _)| hit))
+        {
+            app.viewport.fingers.double_tap = None;
+            select(app, Some(annotation), true, true);
+        } else if let Some((hit, selected)) = picked {
+            if matches!(hit, Hit::Edge { .. }) {
+                // Repeated edge taps toggle multi-selection; they must not sketch on the
+                // adjacent face through the separate finger double-tap gesture.
+                app.viewport.fingers.double_tap = None;
+            }
+            if app.dialog.as_ref().is_some_and(|dialog| dialog.wants_picks()) {
+                dialog_pick(app, &hit, selected);
+            } else if app.dialog.is_none() {
+                select(app, Some(selected), true, true);
+                crate::brush_3d::remember_pick(app, &hit);
+            }
+        } else if app.dialog.as_ref().is_some_and(|dialog| dialog.wants_picks()) {
+            dialog_empty_pick(app, &proj, p, &hits);
+        } else if app.dialog.is_none() {
+            select(app, None, false, false);
+        }
+    }
+    if let Some(wait) = app.viewport.fingers.menu_after {
+        ui.ctx().request_repaint_after(wait);
+    }
+    if let Some(p) =
+        app.viewport.fingers.context_menu.take().filter(|p| {
+            app.tool.is_none() && app.dialog.is_none() && !crate::dim_view::editing() && rect.contains(*p) && !crate::shell::covered(app, *p)
+        })
+    {
+        // A held finger has no mouse hover. Resolve its target through the tablet picker,
+        // then use the same context-menu action and joint-glyph priority as a right-click.
+        app.viewport.hover = candidate(app, &pick_touch(app, &proj, p)).map(|(hit, _)| hit);
+        open_viewport_menu(app, &proj, p, crate::tool_modifiers::Held::from_modifiers(mods));
+    }
     // Pencil mode: a finger double-tap sketches on a planar face or zooms to a curved face.
     let finger_double_tap =
         app.viewport.fingers.double_tap.take().is_some_and(|p| app.preferences.pencil_mode && crate::pencil::finger_double_tap(app, &proj, p));
+    // Native touches end with PointerGone in the release frame. The interaction position
+    // still carries their endpoint even though the pointer no longer hovers over the view.
+    let tool_pointer = ui.input(|i| i.pointer.latest_pos().or_else(|| i.pointer.primary_released().then(|| i.pointer.interact_pos()).flatten()));
     // Pen strokes use the same snapped picks and inference as clicks. Keep the old tool for
     // a still tap, which must retain the ordinary tap-to-finish-chain behavior.
     let pen_press = app.viewport.pen_line_press.filter(|p| rect.contains(*p));
@@ -11543,7 +11670,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && let Some((view, previous, cancelled)) = app.viewport.pen_line_stroke.take()
         && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line")
     {
-        let at = app.pen_release.or_else(|| ui.input(|i| i.pointer.latest_pos())).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));
+        let at = app.pen_release.or(tool_pointer).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));
         if app.tool.as_ref().is_some_and(|t| t.pts.len() != 1) {
             // Esc cleared the draft while the tip was down: consume the rest of this contact.
             if primary_down {
@@ -11596,7 +11723,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if app.viewport.tool_click && resp.drag_stopped() {
         app.viewport.tool_click = false;
         if !crate::dim_view::consumed_outside_press()
-            && let Some(p) = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p))
+            && let Some(p) = tool_pointer.filter(|p| rect.contains(*p))
             && app.tool.is_some()
         {
             crate::tools::on_hover(app, &proj, p, mods.shift);
@@ -11614,7 +11741,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // release places it.
     let mut arc_dragged = false;
     if crate::sketch_line_arc::dragging(app) {
-        let at = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));
+        let at = tool_pointer.filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));
         if resp.drag_stopped() || !primary_down {
             crate::sketch_line_arc::end_drag(app, &proj, at, mods.shift);
             arc_dragged = true;
@@ -11626,7 +11753,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let draws_here = app.viewport.pen_sketch_stroke.as_ref().is_none_or(|stroke| stroke.view == stroke_view);
     if let Some(from) = app.viewport.draw_drag.filter(|_| draws_here) {
         let released = app.viewport.pen_sketch_stroke.as_ref().filter(|s| s.facing.is_some()).and(app.pen_release);
-        let at = released.or_else(|| ui.input(|i| i.pointer.latest_pos())).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));
+        let at = released.or(tool_pointer).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));
         if resp.drag_stopped() || !primary_down {
             app.viewport.draw_drag = None;
             if let Some(p) = at
@@ -11670,7 +11797,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A Trim drag's path follows the pointer; letting go trims what it crossed. A path that
     // crossed nothing was a click that moved on the way (#2448): the release clicks.
     if app.viewport.trim_drag {
-        let at = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p));
+        let at = tool_pointer.filter(|p| rect.contains(*p));
         if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
             app.viewport.trim_drag = false;
             if !crate::sketch_tools::trim_drag_end(app)
@@ -11880,6 +12007,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !held
             && !reference_pick
             && !dim_accept
+            && touch_tap.is_none()
             && !joint_handle_pointer
             && !app.viewport.draw_drag_handled
         {
@@ -11917,27 +12045,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     if !(held_mods.primary && crate::dialogs_frame::take_out(app, &sel)) {
                         dialog_pick(app, &hit, sel);
                     }
-                } else if let Some(mut dialog) = app.dialog.take() {
-                    // A pick field clicked into says what it is for when the click is not one (#10428).
-                    if dialog.awaiting_pick {
-                        dialog.pick_refused = dialog.active_input().and_then(|i| i.tip);
-                    }
-                    // A sketch clicked for a pattern's or Mirror's objects: say why it is not taken (#10057).
-                    let sketch = hits.iter().find_map(|h| match h {
-                        Hit::SketchCurve { sketch, .. } | Hit::SketchPoint { sketch, .. } | Hit::Profile { sketch, .. } => Some(*sketch),
-                        _ => None,
-                    });
-                    if let Some(sketch) = sketch {
-                        dialog.refuse_sketch(&app.session, sketch);
-                    }
-                    let state = crate::open_meshing::shown_world(app);
-                    if let Some(sketch) = crate::sketch_view::active_sketch(app).and_then(|id| state.sketch(id)) {
-                        let (origin, direction) = proj.ray(p);
-                        if let Some(point) = sketch.plane.intersect_ray(origin, direction) {
-                            crate::sketch_modify_ui::pick_position(&mut dialog, &app.session, point);
-                        }
-                    }
-                    app.dialog = Some(dialog);
+                } else {
+                    dialog_empty_pick(app, &proj, p, &hits);
                 }
             } else if picks_joint_glyphs(app)
                 && let Some(id) = crate::dialogs_assembly::joint_glyph_at(&glyphs, p)
@@ -12017,16 +12126,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         // Double-click a dimension: edit its value in place (a finished sketch's shown dimension
         // too, without editing the sketch).
-        let dim_edit = resp.double_clicked()
-            && hover_glyph.is_none()
-            && !held
-            && !crate::dim_view::editing()
-            && app.tool.is_none()
-            && app.dialog.is_none()
-            && (crate::sketch_modify_ui::double_click_pattern(app, p)
-                || crate::dim_view::double_click(app, p)
-                || crate::sketch_group_canvas::double_click(app, p)
-                || crate::dim_view::model_double_click(app, p));
+        let dim_edit = resp.double_clicked() && hover_glyph.is_none() && !held && edit_dimension_at(app, p);
         // Double-click a text (an outline or inside a letter; the first click selected it): edit it.
         if resp.double_clicked()
             && hover_glyph.is_none()
@@ -16156,18 +16256,29 @@ mod tests {
     /// A short finger tap selects a face with Pencil mode on or off.
     #[test]
     fn pencil_mode_finger_taps_in_the_view_select() {
-        let mut h = pencil_box();
-        let top = screen(&mut h, [5.0, 5.0, 10.0]);
-        finger_tap(&mut h, top, 1);
-        h.frames(30);
-        assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Face { .. }]), "{:?}", h.app.session.selection);
-        assert!(h.app.session.active_sketch.is_none());
-
-        h.app.session.selection.clear();
-        h.app.preferences.pencil_mode = false;
-        finger_tap(&mut h, top, 2);
-        h.frames(30);
-        assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Face { .. }]), "{:?}", h.app.session.selection);
+        for tablet in [false, true] {
+            for pencil_mode in [false, true] {
+                let mut h = pencil_box();
+                h.app.preferences.tablet_layout = tablet;
+                h.app.preferences.pencil_mode = pencil_mode;
+                h.frames(3);
+                let top = screen(&mut h, [5.0, 5.0, 10.0]);
+                finger_tap(&mut h, top, 1);
+                h.frames(30);
+                assert!(
+                    matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Face { .. }]),
+                    "one tap selects once: tablet {tablet}, pencil {pencil_mode}: {:?}",
+                    h.app.session.selection
+                );
+                assert!(h.app.session.active_sketch.is_none());
+                if tablet {
+                    finger_tap(&mut h, top, 2);
+                    h.frames(30);
+                    assert!(!h.app.session.has_selection(), "a later tablet tap toggles the face off once");
+                    assert!(h.app.session.active_sketch.is_none(), "the taps are too far apart to sketch");
+                }
+            }
+        }
     }
 
     /// A finger double-tap on a flat face starts a sketch. Empty space and slow taps start none.
@@ -16191,6 +16302,36 @@ mod tests {
         finger_tap(&mut h, top, 6);
         h.frames(30);
         assert!(h.app.session.active_sketch.is_some(), "a double-tap on the top face sketches on it");
+    }
+
+    #[test]
+    fn tablet_finger_double_tap_edits_a_sketch_dimension_in_both_input_modes() {
+        for pencil_mode in [true, false] {
+            crate::dim_view::cancel();
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.ui.show_browser = false;
+            h.app.ui.show_timeline = false;
+            h.app.preferences.tablet_layout = true;
+            h.app.preferences.pencil_mode = pencil_mode;
+            h.app.preferences.touchscreen_navigation = true;
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            h.app.run("sketch.line", json!({"points":[[0,0],[20,0]],"infer":false})).unwrap();
+            let dimension = h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+            h.call("ui.view", json!({"view":"top"}));
+            h.call("ui.camera", json!({"target":[10,4,0],"distance":80}));
+            h.frames(40);
+            let [x, y] = h.at(&json!({"dimension":dimension["param"]})).unwrap();
+            let at = egui::pos2(x as f32, y as f32);
+            let before = (h.app.session.doc.to_json(), h.app.cam);
+            finger_tap(&mut h, at, 1);
+            assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::SketchConstraint { .. }]));
+            assert!(!crate::dim_view::editing(), "a single tap only selects the dimension");
+            finger_tap(&mut h, at, 2);
+            assert!(crate::dim_view::editing(), "a finger double-tap opens the value editor, pencil mode {pencil_mode}");
+            assert_eq!((h.app.session.doc.to_json(), h.app.cam), before, "opening the editor changes neither geometry nor camera");
+            crate::dim_view::cancel();
+        }
     }
 
     /// Pencil mode: a finger double-tap on a curved face selects it and zooms to it; there is no

@@ -530,12 +530,23 @@ pub(crate) fn constrain_existing(points: &[[f64; 2]], triangles: &[[u32; 3]], pa
                     }
                     let edge = cdt.get_edge_from_neighbors(x, y)?;
                     let edge_id = edge.fix().as_undirected();
+                    let beside = |found| {
+                        edge.face().as_inner().is_some_and(|face| face.fix() == found)
+                            || edge.rev().face().as_inner().is_some_and(|face| face.fix() == found)
+                    };
                     let acceptable = match cdt.locate(point) {
-                        PositionInTriangulation::OnEdge(found) => found.as_undirected() == edge_id,
-                        PositionInTriangulation::OnFace(found) => {
-                            edge.face().as_inner().is_some_and(|face| face.fix() == found)
-                                || edge.rev().face().as_inner().is_some_and(|face| face.fix() == found)
+                        PositionInTriangulation::OnEdge(found) => {
+                            let found = cdt.directed_edge(found);
+                            found.fix().as_undirected() == edge_id
+                                // A rounded intersection may land on the boundary of an
+                                // adjacent triangle instead of its interior. Splitting an
+                                // unconstrained side there preserves the same cavity and
+                                // has no guide ownership to split. Other constraints stay
+                                // refused: their ownership must never be lost implicitly.
+                                || !found.is_constraint_edge()
+                                    && [found.face(), found.rev().face()].into_iter().any(|face| face.as_inner().is_some_and(|face| beside(face.fix())))
                         }
+                        PositionInTriangulation::OnFace(found) => beside(found),
                         PositionInTriangulation::OnVertex(found) => {
                             found == x
                                 || found == y
@@ -1978,6 +1989,59 @@ mod tests {
             }
         }
         assert!(separate.paths[0].iter().all(|id| !separate.paths[1].contains(id)), "nearby long constraints keep distinct identities");
+    }
+
+    /// Reduced from the four-by-four circular Form Surface's native guide arrangement:
+    /// the first two guides end two ulps apart. The third crosses the first, but the
+    /// rounded crossing lies on their unconstrained connecting edge. Its position is
+    /// retained exactly, just as a crossing inside either adjacent triangle would be.
+    #[test]
+    fn display_constraint_crossing_on_an_unconstrained_neighbor_keeps_every_guide() {
+        let points = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+        let guides = [
+            vec![[0.6061786406999816, 0.6281231823281549], [0.605416306345569, 0.659472563734743]],
+            vec![[0.5798874615709292, 0.6573708461586821], [0.605416306345569, 0.6594725637347427]],
+            vec![[0.6054163063455689, 0.6594725637347428], [1.0, 0.5556688558535268]],
+        ];
+        for reverse in [false, true] {
+            let paths = guides.clone().map(|mut path| {
+                if reverse {
+                    path.reverse();
+                }
+                path
+            });
+            for clockwise in [false, true] {
+                let mut triangles = [[0, 1, 3], [0, 3, 2]];
+                if clockwise {
+                    for triangle in &mut triangles {
+                        triangle.swap(1, 2);
+                    }
+                }
+                let mesh = constrain_existing(&points, &triangles, &paths).unwrap();
+                assert_eq!(&mesh.points[..points.len()], &points);
+                assert!(mesh.points.contains(&[0.605416306345569, 0.6594725637347428]));
+                let sides: std::collections::BTreeSet<_> =
+                    mesh.triangles.iter().flat_map(|&[a, b, c]| [[a.min(b), a.max(b)], [b.min(c), b.max(c)], [a.min(c), a.max(c)]]).collect();
+                let mut area = 0.0;
+                for &[a, b, c] in &mesh.triangles {
+                    let [a, b, c] = [a, b, c].map(|i| mesh.points[i as usize]);
+                    let signed = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                    assert!(if clockwise { signed < 0.0 } else { signed > 0.0 });
+                    area += signed.abs();
+                }
+                assert!((area - 2.0).abs() < 1e-12, "the full chart remains covered");
+                for (input, path) in paths.iter().zip(&mesh.paths) {
+                    assert_eq!(mesh.points[*path.first().unwrap() as usize], input[0]);
+                    assert_eq!(mesh.points[*path.last().unwrap() as usize], input[1]);
+                    for pair in path.windows(2) {
+                        assert!(sides.contains(&[pair[0].min(pair[1]), pair[0].max(pair[1])]));
+                    }
+                }
+                for endpoint in guides.iter().map(|guide| guide[1]) {
+                    assert!(mesh.points.contains(&endpoint), "nearby authored endpoints stay distinct");
+                }
+            }
+        }
     }
 
     #[test]

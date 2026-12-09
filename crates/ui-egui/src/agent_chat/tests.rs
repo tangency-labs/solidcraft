@@ -10938,6 +10938,7 @@ fn startup_probe_targets_skips_primary_and_already_cached_harnesses() {
         name: "OpenAI".into(),
         kind: agents::Kind::Api,
         base_url: "https://api.openai.com/v1".into(),
+        ios_data_sharing: agents::data_sharing_key(agents::Kind::Api, "https://api.openai.com/v1"),
         ..Default::default()
     });
     app.preferences.agents.push(agents::AgentConfig {
@@ -11639,4 +11640,71 @@ fn background_tab_releases_kernel_forms_only_after_assistant_turn_and_jobs_finis
         "background tab forms are released once the last background job completes"
     );
     assert!(app.session.model.state().bodies[0].body.holds_kernel_form(), "active tab forms must never be released");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn endpoint_consent_blocks_model_probes_before_secrets_or_http() {
+    struct Keys(Arc<std::sync::atomic::AtomicUsize>);
+    impl backend::Secrets for Keys {
+        fn get(&self, _: &str) -> Result<Option<String>, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Some("test-key".into()))
+        }
+        fn set(&self, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let mut app = app_with_endpoints();
+    let keys = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tx, rx) = channel();
+    app.services.secrets = Some(Arc::new(Keys(keys.clone())));
+    app.services.agent_http = Some(Arc::new(move |request| {
+        tx.send(request.url.clone()).unwrap();
+        Ok((200, br#"{"data":[{"id":"model"}]}"#.to_vec()))
+    }));
+    let mut entry = agents::entries(&app).into_iter().find(|entry| entry.id == "api-1").unwrap();
+    entry.key = true;
+    entry.data_sharing_allowed = false;
+    app.preferences.agent_connect_at_start = true;
+    assert!(startup_probe_targets(&[entry.clone()], "", &app.preferences).is_empty());
+    let ctx = egui::Context::default();
+    assert!(start_model_probe(&entry, &app.services, &ctx).is_none());
+    assert_eq!(keys.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(rx.try_recv().is_err());
+
+    entry.data_sharing_allowed = true;
+    assert_eq!(startup_probe_targets(&[entry.clone()], "", &app.preferences).len(), 1);
+    let mut probe = start_model_probe(&entry, &app.services, &ctx).unwrap();
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().ends_with("/models"));
+    probe.shutdown(true);
+    assert_eq!(keys.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn revoking_endpoint_consent_cancels_only_its_background_probes() {
+    let mut app = app_with_endpoints();
+    let entries = agents::entries(&app);
+    let script = Script::default();
+    app.agent_chat.pending_model_probes = entries;
+    app.agent_chat.active_model_probe = Some(ModelProbe {
+        agent_id: "api-1".into(),
+        is_acp: false,
+        backend: Box::new(script.clone()),
+        started: std::time::Instant::now(),
+        models_cached_at: None,
+        configs_cached: false,
+    });
+    app.agent_chat.running_id = "api-2".into();
+    app.agent_chat.state = Some(State::Ready);
+    disconnect_endpoint(&mut app, "api-1");
+    assert!(app.agent_chat.active_model_probe.is_none());
+    assert_eq!(script.calls(), vec!["cancel"]);
+    assert_eq!(app.agent_chat.pending_model_probes.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["api-2"]);
+    assert_eq!(app.agent_chat.running_id, "api-2");
+    assert_eq!(app.agent_chat.state(), State::Ready);
 }

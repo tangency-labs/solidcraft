@@ -9,6 +9,16 @@ use core::num::NonZeroU32;
 use egui::{Context, ViewportId, ViewportIdMap, ViewportIdSet};
 use std::sync::Arc;
 
+/// The drawable size, matching egui-winit's screen coordinates.
+pub fn surface_size_in_pixels(window: &winit::window::Window) -> winit::dpi::PhysicalSize<u32> {
+    if cfg!(target_os = "ios") {
+        // UIKit's drawable includes the safe area; only UI content excludes its insets.
+        window.outer_size()
+    } else {
+        window.inner_size()
+    }
+}
+
 struct SurfaceState {
     surface: wgpu::Surface<'static>,
     alpha_mode: wgpu::CompositeAlphaMode,
@@ -214,7 +224,7 @@ impl Painter {
         profiling::scope!("Painter::set_window"); // profile_function gives bad names for async functions
 
         if let Some(window) = window {
-            let size = window.inner_size();
+            let size = surface_size_in_pixels(&window);
             if !self.surfaces.contains_key(&viewport_id) {
                 let surface = self.instance.create_surface(window)?;
                 self.add_surface(surface, viewport_id, size).await?;
@@ -240,7 +250,7 @@ impl Painter {
         profiling::scope!("Painter::set_window_unsafe"); // profile_function gives bad names for async functions
 
         if let Some(window) = window {
-            let size = window.inner_size();
+            let size = surface_size_in_pixels(window);
             if !self.surfaces.contains_key(&viewport_id) {
                 let surface = unsafe {
                     self.instance
@@ -576,7 +586,7 @@ impl Painter {
         };
         // SolidCraft: a minimized native window may retain a clamped 1x1 surface.
         if let Some(effect) = &render_state.renderer.read().frame_compositor {
-            let extent = window.inner_size();
+            let extent = surface_size_in_pixels(window);
             if extent.width == 0 || extent.height == 0 {
                 effect.suspend();
                 return vsync_sec;

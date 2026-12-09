@@ -1181,7 +1181,8 @@ fn save_as_keeps_drawing_sources_through_undo_redo_and_checkpoints() {
     use crate::cmd::design_link::{absolute, resolve};
     for on_copy in [false, true] {
         let folder = Folder::new(&format!("drawing-source-save-as-{on_copy}"));
-        let dir = folder.0.clone();
+        // Expected source paths use the resolved directory, like the links reopened below.
+        let dir = crate::cmd::design_link::real_file(&folder.0).unwrap();
         std::fs::create_dir_all(dir.join("parts")).unwrap();
         std::fs::create_dir_all(dir.join("asm/sub/deeper")).unwrap();
         let part = dir.join("parts/plate.sc");
@@ -5441,7 +5442,9 @@ fn sheet_circumscribed_polygon_keeps_a_parameter_named_size_as_a_sheet_expressio
 /// drawing file, and the part's file still holds no drawing.
 #[test]
 fn a_drawing_file_opens_on_the_design_it_draws_and_saves_back_to_its_file() {
-    let folder = Folder::new("drawing-file");
+    let mut folder = Folder::new("drawing-file");
+    // A drawing resolves its source's parent directory, including macOS's /var alias.
+    folder.0 = crate::cmd::design_link::real_file(&folder.0).unwrap();
     let (part, file) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"));
     let mut s = design();
     run(&mut s, "file.save_as", json!({"path": part}));

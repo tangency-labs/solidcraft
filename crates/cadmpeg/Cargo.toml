@@ -46,4 +46,3 @@ cadmpeg-registry = { version = "=0.6.12", default-features = false, features = [
 [dev-dependencies]
 png = { workspace = true }
 cadmpeg-ir = { version = "=0.6.12", features = ["examples"] }
-

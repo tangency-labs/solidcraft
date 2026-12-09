@@ -137,6 +137,16 @@ pub(crate) fn track(app: &mut SolveApp, ctx: &egui::Context, pressed: bool, down
     }
     settle(d);
     if pressed {
+        // History controls do not edit the draft. Their own press must not block Undo or
+        // forget the local history when it lifts. Narrow tablets reach them via Documents.
+        let history_control = ctx.input(|input| input.pointer.interact_pos()).is_some_and(|at| {
+            ["appbar:undo", "appbar:redo", "appbar:overflow", "tablet:header:documents", "tablet:document:undo", "tablet:document:redo"]
+                .iter()
+                .any(|id| crate::scenario::rect_of(id).is_some_and(|rect| rect.contains(at)))
+        });
+        if history_control {
+            return;
+        }
         let before = Values::of(d);
         let track = &mut d.drag_undo;
         track.pressed = Some(before);
@@ -196,7 +206,8 @@ pub(crate) fn keys(app: &mut SolveApp, ctx: &egui::Context) -> bool {
         // is Ctrl+Alt on Windows (#23867).
         let mods = if focus.is_some() { press.raw } else { press.modifiers };
         let commands = crate::keymap::commands_for(app, &crate::keymap::key_name(press.key, mods));
-        let done = (commands.contains(&"edit.undo") && step(app, true)) || (commands.contains(&"edit.redo") && step(app, false));
+        let done = (commands.contains(&"edit.undo") && crate::toolbar::local_history(app, true))
+            || (commands.contains(&"edit.redo") && crate::toolbar::local_history(app, false));
         if done {
             ctx.input_mut(|i| i.consume_key(press.raw, press.key));
             return true;
@@ -205,10 +216,23 @@ pub(crate) fn keys(app: &mut SolveApp, ctx: &egui::Context) -> bool {
     false
 }
 
+/// Whether the open draft has a local Undo or Redo step for the history controls.
+pub(crate) fn available(app: &SolveApp, back: bool) -> bool {
+    app.dialog.as_ref().is_some_and(|dialog| {
+        if let Kind::EndPlate(k) = &dialog.kind
+            && crate::end_plate_canvas::available(k, back)
+        {
+            return true;
+        }
+        let track = &dialog.drag_undo;
+        if back { !track.undo.is_empty() } else { !track.redo.is_empty() }
+    })
+}
+
 /// Put the open dialog's values back to before its last handle drag or pick (`back`), or to after
 /// the last one taken back; the Endplate Connector's last sketch edit first. False when there is
 /// none, or while the primary button is held.
-fn step(app: &mut SolveApp, back: bool) -> bool {
+pub(crate) fn step(app: &mut SolveApp, back: bool) -> bool {
     let Some(d) = app.dialog.as_mut() else { return false };
     // The Endplate Connector's sketch keeps its own edits (`end_plate_canvas`), taken back first.
     if let Kind::EndPlate(k) = &mut d.kind
