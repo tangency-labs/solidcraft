@@ -148,7 +148,8 @@ pub struct MeetRead {
     /// [`MeetRead::ends`] and [`MeetRead::length`] give the first's.
     pub each: Vec<JointRead>,
     /// The least and the greatest angle between the faces over all the joints: round a tube on
-    /// a tube (a saddle) it changes all the way round.
+    /// a tube (a saddle) it changes all the way round. A joint whose angle is not read at every
+    /// station adds nothing; the first joint's middle angle is always within it.
     pub range: AngleRange,
 }
 
