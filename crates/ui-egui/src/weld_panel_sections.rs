@@ -602,9 +602,9 @@ pub(super) fn symbol_window(ctx: &egui::Context, state: &mut WeldPanelState) -> 
     let mut close = false;
     // the size the window was dragged to: x the width of its body, y its height (0: as tall as
     // what is in it)
-    let size_id = egui::Id::new("weld_symbol_editor_size");
+    let size_id = egui::Id::unique("weld_symbol_editor_size");
     let kept: Option<egui::Vec2> = ctx.data(|d| d.get_temp(size_id));
-    host.area(egui::Id::new("weld_symbol_editor")).order(egui::Order::Foreground).default_pos(at).movable(true).show(ctx, |ui| {
+    host.area(egui::Id::unique("weld_symbol_editor")).order(egui::Order::Foreground).default_pos(at).movable(true).show(ctx, |ui| {
         let frame = host.frame(ctx, t.panel, kit::frame::Side::Left);
         Container::show_backing(ui, frame, |ui| {
             // three columns of the panel's own width until the window is dragged larger or
@@ -656,7 +656,7 @@ pub(super) fn symbol_window(ctx: &egui::Context, state: &mut WeldPanelState) -> 
             let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), side), Sense::hover());
             let corner = row.right_bottom();
             let grip = egui::Rect::from_min_max(corner - vec2(side, side), corner);
-            let drag = ui.interact(grip, egui::Id::new("weld_symbol_editor_grip"), Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeNwSe);
+            let drag = ui.interact(grip, egui::Id::unique("weld_symbol_editor_grip"), Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeNwSe);
             for step in 1..=3 {
                 let d = step as f32 * side / 4.0;
                 ui.painter().line_segment([corner - vec2(d, 0.0), corner - vec2(0.0, d)], egui::Stroke::new(1.0, t.form_ink));

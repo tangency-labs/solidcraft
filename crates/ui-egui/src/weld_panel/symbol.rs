@@ -150,7 +150,8 @@ pub(crate) fn convention(state: &WeldPanelState) -> weld::Convention {
     }
 }
 
-/// The symbol with its lettering as high as the panel's text.
+/// The symbol with its lettering as high as the panel's text (the tests' check of its labels).
+#[cfg(test)]
 pub(super) fn drawing(ui: &Ui, record: &weld::Weld, state: &WeldPanelState, t: &Tokens) -> weld::Result<weld::Drawing> {
     drawing_at(ui, record, state, t, f64::from(t.font_body))
 }

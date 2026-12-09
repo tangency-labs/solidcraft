@@ -37,7 +37,6 @@ pub static COMMANDS: &[CommandSpec] = &[
 type Symbol = solidcraft_feature_weld::symbol_drawing::Weld;
 
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
-    const CMD: &str = "weld.create";
     let (settings, symbol, replace) = parse(s, p)?;
     create_parsed(s, settings, symbol, replace)
 }

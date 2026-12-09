@@ -980,6 +980,9 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
             face,
             other_side,
             spans: Vec::new(),
+            // (spans are refused above: the playground's fillet builds no intermittent rows yet)
+            row: None,
+            start: None,
             ends: [end; 2],
             family: Family::of_weld(&s.symbol_standard, s.quality.as_deref()),
             level,
@@ -1248,8 +1251,6 @@ fn faced_section(root: Vec2, toes: [Vec2; 2], walls: [Vec<Seg2>; 2], face: Fille
 /// A joint that runs closed: a round part standing square on a flat face (a stud, a rod or a
 /// tube on a plate, a pin in a hole's mouth), the two meeting all the way round its foot.
 struct Ring {
-    /// Which of the joint's two faces is the flat one (0 or 1); the other is the round one.
-    flat: usize,
     /// The flat face's normal.
     n: [f64; 3],
     /// Where the round part's axis meets the flat face's plane.
@@ -1295,7 +1296,7 @@ fn ring_joint(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], parts: &[(
             return None;
         }
     }
-    Some(Ring { flat, n, centre, radius, out, y, z })
+    Some(Ring { n, centre, radius, out, y, z })
 }
 
 /// A fillet made directly, where its joint is simple enough to need no blend: a prism along a

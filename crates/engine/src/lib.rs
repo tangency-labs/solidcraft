@@ -5726,6 +5726,7 @@ impl Session {
     pub fn scratch_for_links(&self) -> Session {
         Session {
             stop: self.stop.clone(),
+            weld_beads: Default::default(),
             is_copy: true,
             forms_prototype: None,
             background_checks: false,
