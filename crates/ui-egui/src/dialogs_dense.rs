@@ -22,6 +22,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::PartSize(_) => Some("parts.resize"),
         Kind::SaveMesh(k) => Some(crate::dialogs_save_mesh::command_id(k)),
         Kind::UrdfExport(_) => Some("file.export"),
+        Kind::SdfExport(_) => Some("file.export"),
         Kind::Package(_) => Some("file.package"),
         Kind::ViewDxf { .. } => Some("file.export_view_dxf"),
         Kind::ViewNavigator(_) => Some("view.navigator"),
@@ -896,11 +897,12 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     let hole_form = matches!(d.kind, Kind::Hole { .. }).then(|| (d.kind.clone(), to_object_on(&d.inputs)));
     let project_tool = matches!(d.kind, Kind::SketchProject { .. });
     match &mut d.kind {
-        Kind::Appearance(k) => enter |= crate::dialogs_appearance::rows(app, host, k, &mut d.inputs, &mut d.mode_drafts),
+        Kind::Appearance(k) => enter |= crate::dialogs_appearance::rows(app, host, k, &d.inputs),
         Kind::Motion(k) => enter |= crate::dialogs_motion::rows(app, host, k, &mut d.inputs),
         Kind::PartSize(k) => enter |= crate::dialogs_part_size::rows(app, host, k),
         Kind::SaveMesh(k) => enter |= crate::dialogs_save_mesh::rows(app, host, k, &mut d.inputs),
         Kind::UrdfExport(f) => enter |= crate::dialogs_urdf::rows(host, f),
+        Kind::SdfExport(f) => crate::dialogs_sdf::rows(host, f),
         Kind::Package(f) => crate::dialogs_package::rows(host, f),
         Kind::ViewDxf { dashed, tolerance, zero_origin } => crate::dialogs_view_dxf::rows(app, host, dashed, tolerance, zero_origin),
         Kind::ViewNavigator(form) => crate::view_gizmo::rows(app, host, form, &d.inputs),
@@ -1273,7 +1275,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         }
         Kind::PatternCirc { count, angle } => {
             enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);
-            enter |= render(host, [Field::expr("total_angle", "Total angle", angle, "")]);
+            enter |= render(
+                host,
+                [Field::step("total_angle", "Total angle", angle, "", "10 deg", &(|text, delta| angle_step(text, delta, 10.0, Some(360.0))))],
+            );
             solid_pattern_alignment_row(host, &mut d.extra, 0);
             pattern_join_option(host, d);
             pattern_skip_group(app, d, host);
@@ -2050,7 +2055,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if *cmd == "solid.coil" {
                 let picked_axis = d.inputs.get(1).is_some_and(|input| !input.items.is_empty());
                 let placed_axis = d.inputs.first().and_then(|input| input.items.first()).and_then(|sel| match sel {
-                    Sel::Plane { name } => crate::dialogs::plane_by_name(&app.session, name).map(|plane| plane.normal()),
+                    Sel::Plane { name, feature } => crate::dialogs::plane_of_pick(&app.session, name, *feature).map(|plane| plane.normal()),
                     _ => None,
                 });
                 enter |= coil_rows(host, &mut d.extra, placed_axis.or(at.and_then(|(_, normal)| normal)), picked_axis, unresolved_axis, from_sketch);
@@ -2181,7 +2186,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
         }
         Kind::Section { offset, flip, hatch, add, edit, rx, ry, slice, thickness } => {
-            if matches!(selection::items(&d.inputs, 0).first(), Some(Sel::Plane { name }) if !matches!(name.as_str(), "XY" | "XZ" | "YZ")) {
+            if matches!(selection::items(&d.inputs, 0).first(), Some(Sel::Plane { name, .. }) if !matches!(name.as_str(), "XY" | "XZ" | "YZ")) {
                 render(host, [Field::hint("section_plane_copy", tr!("section.plane_copy_hint"))]);
             }
             // A slice has its own thickness (0: the cut).
@@ -3689,6 +3694,25 @@ mod tests {
             crate::dialogs::fillet_plain_error(none, false),
             Some(crate::dialogs::FilletRefusal::Plain(solidcraft_ui_text::tr_by_id("ui.fillet_error_no_radius").to_string()))
         );
+        // #28674: a corner the kernel refuses at any size (a convex and a concave round meeting at a
+        // vertex, #10876) or a face that narrows to a point is not told to try another radius either.
+        for any_size in [
+            "invalid input: not supported yet: a convex and a concave round meeting at a vertex of four edges are not supported \
+             unless one continues the other across a tangent seam: they lie on opposite sides of their faces there and have no \
+             crossing to mitre on, at any size (#10876)",
+            "body `Body1`: the operation failed: SMLib fillet: a face beside its edge narrows to a point at (-33.000, -13.000, \
+             12.000), where the edge touches another edge of that face tangentially, so no blend of any size fits there",
+        ] {
+            assert_eq!(
+                crate::dialogs::fillet_plain_error(any_size, false),
+                Some(crate::dialogs::FilletRefusal::Plain(solidcraft_ui_text::tr_by_id("ui.fillet_error_no_radius").to_string())),
+                "{any_size}"
+            );
+        }
+        // The kernel's own words already name the point, so the dialog shows them as they are.
+        let narrows = "invalid input: the fillet cannot be built: a face beside its edge narrows to a point at (-33.000, -13.000, \
+                       12.000), where the edge touches another edge of that face tangentially, so no fillet of any size fits there";
+        assert_eq!(crate::dialogs::fillet_plain_error(narrows, false), None);
     }
 
     /// #10849: an oversized fillet refusal carrying SMLib's largest fitting size names that size

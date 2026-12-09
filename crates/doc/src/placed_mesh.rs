@@ -421,7 +421,7 @@ mod tests {
     use cad_values::{Plane, Vec2};
 
     use super::*;
-    use solidcraft_geom::tess::EvaluateMesh as _;
+    use solidcraft_kernel::services::tess::EvaluateMesh as _;
 
     #[test]
     fn fan_diagonals_stay_out_of_the_drawn_edges() {

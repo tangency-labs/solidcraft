@@ -18,8 +18,8 @@
 
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{
-    Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, HeldBody, HeldKernel, Helix, Modelling, OpKind, Primitive, RailFit,
-    RevolveSides, Taper, TrimKeep,
+    Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletTurn, HeldBody, HeldKernel, Helix, Modelling, OpKind, Primitive,
+    RailFit, RevolveSides, Taper, TrimKeep,
 };
 
 use crate::{Body, PathSeg, PointPath, Result, SplitTool, SweepControl, Which, which};
@@ -466,6 +466,27 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fl
     }
     match which(OpKind::Chamfer) {
         Which::Solidcore => crate::held_kernel::reran(OpKind::Chamfer.name(), || Solidcore.chamfer_sides(body, edges, d1, side, flip)),
+    }
+}
+
+/// A thread's end chamfered ([`EndChamfer`]): the cut by its cone, the construction a chamfer of
+/// a rim a modelled thread's groove crosses takes, so a thread's chamfered end and a chamfer of
+/// its rim after it are one result.
+///
+/// The end is laid out from the thread itself, so what lies within its cone is the thread's own
+/// and is not read for material the chamfer would run into.
+///
+/// # Errors
+/// The kernel's refusal of numbers that make no section (a radius, distance or depth not positive
+/// and finite, a centre or axis not finite, a section that reaches a shaft's axis), of a cut that
+/// leaves none of the part, and the kernel's own errors from the revolve, the boolean and the
+/// result's checks.
+pub fn chamfer_end(body: &Body, end: &EndChamfer) -> Result<Body> {
+    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer_end(h, end)) {
+        return made;
+    }
+    match which(OpKind::Chamfer) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Chamfer.name(), || Solidcore.chamfer_end(body, end)),
     }
 }
 
@@ -916,8 +937,9 @@ pub fn loft_to_point_tangent(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Bo
     }
 }
 
-/// [`loft_to_point`] following one or two guide `rails` (polylines from the loop to the apex),
-/// `fit` saying how they reshape the section on the way. Without rails, the plain loft to a point.
+/// [`loft_to_point`] following 1…`MAX_LOFT_RAILS` guide `rails` (polylines from the loop
+/// to the apex), `fit` saying how one or two reshape the section on the way. Without rails, the
+/// plain loft to a point.
 ///
 /// # Errors
 /// As [`loft_to_point`], and rails that miss the loop or the apex.

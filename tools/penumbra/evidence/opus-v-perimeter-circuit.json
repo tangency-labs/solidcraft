@@ -1,0 +1,87 @@
+{
+  "composition": {
+    "added_bodies": 190,
+    "base_bodies": 511,
+    "base_triangles": 729874,
+    "groups": [
+      "optical",
+      "materials",
+      "mechanical",
+      "vehicle",
+      "backdrop"
+    ],
+    "name": "Opus V",
+    "original_saved_setup_unchanged": true,
+    "original_unchanged": true,
+    "phase": 0.35,
+    "road_clearance": {
+      "car_intervals": 344,
+      "layout": "perimeter",
+      "normal_road_above_floor_mm": 21.0,
+      "sampled_car_aabb_gap_mm": 12.5,
+      "source_bodies": 511,
+      "static_aabb_gap_mm": 12.600000000000023,
+      "station_and_source_bounds": 588
+    },
+    "total_triangles": 799032,
+    "whole_scene_check": {
+      "admitted": true,
+      "error": "None",
+      "run_reference": "validation (private compatibility setup, not the checked-in tiled Final host)",
+      "status": "Completed",
+      "whole_render_started": true
+    }
+  },
+  "ground_perimeter_hd": {
+    "authored_lights": 11,
+    "body_count": 701,
+    "completed": true,
+    "decoded_png": true,
+    "dimensions": [
+      1280,
+      720
+    ],
+    "finite_linear_exr": true,
+    "renderer": "RX 9070 XT, private compatibility setup",
+    "samples": 16,
+    "seconds": 68.064,
+    "wider_camera": true
+  },
+  "telemetry": {
+    "deterministic_regeneration": true,
+    "frames": 344,
+    "laps": 1,
+    "legacy_overhead_telemetry_numerically_identical": true,
+    "optic_clearance": [
+      {
+        "car_mm": 16.83433870565908,
+        "kind": "prism",
+        "road_mm": 20.603260582757926
+      },
+      {
+        "car_mm": 18.58495064069588,
+        "kind": "lens",
+        "road_mm": 20.774114981469104
+      },
+      {
+        "car_mm": 21.00000000000003,
+        "kind": "filter",
+        "road_mm": 20.81879964287854
+      }
+    ],
+    "points": 456,
+    "schema": "opus-v-vehicle-v3"
+  },
+  "validation": {
+    "admission_configuration": "Separate private compatibility run allowed the 799032-triangle perimeter derivative; production tiled Final in this slice rejects more than 750000 geometry triangles.",
+    "authored_lights": 11,
+    "linear_exr_verified": true,
+    "png_verified": true,
+    "private_compatibility_only": true,
+    "radeon_native_dimensions": [
+      768,
+      432
+    ],
+    "samples": 8
+  }
+}
