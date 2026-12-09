@@ -676,6 +676,70 @@ fn a_cut_that_keeps_what_it_removes_and_splits_the_body_names_the_kept_body_firs
     assert!(note.contains("`Plate` was split into 2 bodies") && !note.contains("Slot"), "{r}");
 }
 
+/// #29393: every feature that cuts with a tool of its own can keep what the cut removes, not only
+/// Extrude: the solid primitives, Pipe, Coil and Thicken. Each kept body is the part of the target
+/// inside the tool, exactly the material the cut took. On a 40 × 20 × 10 plate: a 10 mm cube half
+/// over its end keeps 5 × 10 × 10 = 500; an r 2 cylinder standing 20 high through it keeps only
+/// the plate's 10, π × 4 × 10; a d 4 pipe along the bottom edge's line at y 10 keeps the half
+/// inside, π × 2² / 2 × 40; a sheet across it at x 20, thickened 2 with half each side, keeps 2 × 20 × 10.
+/// A coil cutting a 1 × 1 groove three turns round an r 20 shaft keeps 2π × 18.5 × 3.
+#[test]
+fn every_feature_that_cuts_with_its_own_tool_can_keep_what_it_removes() {
+    use std::f64::consts::PI;
+    let plate = |s: &mut Session| {
+        run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+    };
+    let volume_of = |s: &mut Session, names: &[String]| -> f64 {
+        names.iter().map(|n| run(s, "inspect.measure", json!({"bodies": [n]}))["total"]["volume_mm3"].as_f64().unwrap()).sum()
+    };
+    // Runs the cut, then checks that the bodies it kept hold `expect` and that the targets lost
+    // just that.
+    let check = |s: &mut Session, what: &str, cmd: &str, p: Value, expect: f64| {
+        let names = |s: &Session| s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+        let before = names(s);
+        let targets_before = volume_of(s, &before)
+            - volume_of(s, &before.iter().filter(|n| s.model.state().body(n).is_some_and(|b| b.is_surface())).cloned().collect::<Vec<_>>());
+        run(s, cmd, p);
+        let state = s.model.state();
+        let kept: Vec<String> = state.bodies.iter().filter(|b| !before.contains(&b.name) && b.split_from.is_none()).map(|b| b.name.clone()).collect();
+        let rest: Vec<String> = state.bodies.iter().filter(|b| !kept.contains(&b.name) && !b.is_surface()).map(|b| b.name.clone()).collect();
+        assert!(!kept.is_empty(), "{what}: {:?}", names(s));
+        let (kept, rest) = (volume_of(s, &kept), volume_of(s, &rest));
+        assert!((kept - expect).abs() < 1e-3 * expect, "{what}: kept {kept}, expected {expect}");
+        assert!((targets_before - rest - kept).abs() < 1e-3 * expect, "{what}: {targets_before} − {rest} ≠ {kept}");
+    };
+    let keep = |mut p: Value| {
+        p["operation"] = json!("cut");
+        p["keep_removed"] = json!(true);
+        p
+    };
+    let mut s = Session::default();
+    plate(&mut s);
+    check(&mut s, "box", "solid.box", keep(json!({"corner": [35, 5, 0], "length": 10, "width": 10, "height": 10, "targets": ["Plate"]})), 500.0);
+    let mut s = Session::default();
+    plate(&mut s);
+    check(&mut s, "cylinder", "solid.cylinder", keep(json!({"base": [10, 10, -5], "radius": 2, "height": 20, "targets": ["Plate"]})), PI * 40.0);
+    let mut s = Session::default();
+    plate(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[-5, 10], [45, 10]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    check(&mut s, "pipe", "solid.pipe", keep(json!({"path_sketch": "Path", "path": ["l1"], "diameter": 4, "targets": ["Plate"]})), PI * 2.0 * 40.0);
+    let mut s = Session::default();
+    plate(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[20, -5], [20, 25]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "Sheet"}));
+    check(&mut s, "thicken", "surface.thicken", keep(json!({"bodies": ["Sheet"], "thickness": 2, "symmetric": true, "targets": ["Plate"]})), 400.0);
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 40, "body_name": "Shaft"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Groove"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [18, 1], "p1": [19, 2]}));
+    run(&mut s, "sketch.finish", json!({}));
+    check(&mut s, "coil", "solid.coil", keep(json!({"sketch": "Groove", "revolutions": 3, "pitch": 8, "targets": ["Shaft"]})), 2.0 * PI * 3.0 * 18.5);
+}
+
 /// A join that bridges two bodies makes them one body, not an overlap of the first and the second.
 #[test]
 fn extrude_a_face_where_another_body_lies_flush_on_it() {

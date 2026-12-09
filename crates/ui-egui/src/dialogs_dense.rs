@@ -1099,6 +1099,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 *auto_op = false;
             }
             enter |= crate::dialogs_new_component::name_row(d, host);
+            let cuts = crate::dialogs::keep_removed_offered(&d.kind);
             // Reborrow the draft after the host has presented the pick role. The shared
             // Field renderer keys Options and Advanced independently of conditional picks.
             let Kind::Extrude {
@@ -1126,6 +1127,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let was_reversed = matches!(*direction, 1 | TWO_SIDES_REVERSED);
             let mut reverse = was_reversed;
             let second_wall = *wall_side == 3;
+            let kept = keep_removed_value(&d.extra);
+            let mut keep = kept;
             let mut options = vec![Field::toggle("thin", "Thin Extrude", thin)];
             if *direction != 2 {
                 options.push(Field::toggle("reverse", "Reverse Direction", &mut reverse));
@@ -1139,7 +1142,11 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     options.push(Field::positive("wall2", "Thickness Outside", wall2, ""));
                 }
             }
+            if cuts {
+                options.push(keep_removed_field(&mut keep));
+            }
             enter |= render(host, [Field::section("extrude_options", "Options", true, options)]);
+            put_keep_removed(&mut d.extra, kept, keep);
             if was_reversed != reverse {
                 *direction = if two_sided(*direction) { if reverse { TWO_SIDES_REVERSED } else { TWO_SIDES } } else { usize::from(reverse) };
                 smart.manual_dir = true;
@@ -1414,24 +1421,32 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     }
     enter |= edit_name_row(d, host);
     crate::hole_presets::options(app, host, d);
-    keep_removed_row(d, host);
     enter |= body_name_row(d, host);
     enter
 }
 
-/// Keep Removed Material (#29393), shown while the operation is Cut: the cut keeps the material it
-/// removes as a new body, which the Body Name row below names. Sent as `keep_removed` once changed,
-/// so an edit that leaves it alone sends what the feature has.
-fn keep_removed_row(d: &mut Dialog, host: &mut impl ToolBody) {
-    if !crate::dialogs::keep_removed_offered(&d.kind) {
-        return;
-    }
-    let before = d.extra.get("keep_removed").and_then(Value::as_bool).unwrap_or(false);
-    let mut keep = before;
-    render(host, [Field::toggle("keep_removed", "ui.cut_keep_removed", &mut keep).with_help(tr!("ui.cut_keep_removed_tip"))]);
+/// Keep Removed Material (#29393), offered while the operation is Cut: the cut keeps the material
+/// it removes as a new body, which the Body Name row names where the window has one.
+fn keep_removed_field(keep: &mut bool) -> Field<'_> {
+    Field::toggle("keep_removed", "ui.cut_keep_removed", keep).with_help(tr!("ui.cut_keep_removed_tip"))
+}
+
+/// Keep Removed Material read from `extra` and written back once changed (as `keep_removed`), so an
+/// edit that leaves it alone sends what the feature has.
+fn keep_removed_value(extra: &serde_json::Map<String, Value>) -> bool {
+    extra.get("keep_removed").and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn put_keep_removed(extra: &mut serde_json::Map<String, Value>, before: bool, keep: bool) {
     if keep != before {
-        d.extra.insert("keep_removed".into(), json!(keep));
+        extra.insert("keep_removed".into(), json!(keep));
     }
+}
+
+/// The Options section of a window whose only option is Keep Removed Material (#29393): shown while
+/// the operation (`operation`, an index into `OPS`) is Cut.
+fn cut_options(host: &mut impl ToolBody, extra: &mut serde_json::Map<String, Value>, operation: usize) {
+    options_section(host, "cut_options", extra, &[], OPS.get(operation) == Some(&"cut"));
 }
 
 // Endplate Connector shows the name under its Member Ends.
@@ -1518,15 +1533,30 @@ fn pattern_join_option(host: &mut impl ToolBody, d: &mut Dialog) {
 }
 
 fn extra_options(host: &mut impl ToolBody, id: &str, extra: &mut serde_json::Map<String, Value>, choices: &[(&str, &str)]) {
+    options_section(host, id, extra, choices, false);
+}
+
+/// The Options section of `choices` (check boxes kept in `extra` by key), with Keep Removed
+/// Material last when `keep_removed` (#29393). None at all when it would be empty.
+fn options_section(host: &mut impl ToolBody, id: &str, extra: &mut serde_json::Map<String, Value>, choices: &[(&str, &str)], keep_removed: bool) {
+    if choices.is_empty() && !keep_removed {
+        return;
+    }
     let mut values: Vec<bool> = choices.iter().map(|(_, key)| extra.get(*key).and_then(Value::as_bool).unwrap_or(false)).collect();
     let before = values.clone();
-    let fields = choices.iter().zip(values.iter_mut()).map(|((label, key), value)| Field::toggle(key, label, value)).collect();
+    let kept = keep_removed_value(extra);
+    let mut keep = kept;
+    let mut fields: Vec<Field<'_>> = choices.iter().zip(values.iter_mut()).map(|((label, key), value)| Field::toggle(key, label, value)).collect();
+    if keep_removed {
+        fields.push(keep_removed_field(&mut keep));
+    }
     render(host, [Field::section(id, "Options", true, fields)]);
     for (((_, key), value), before) in choices.iter().zip(values).zip(before) {
         if value != before {
             extra.insert((*key).into(), json!(value));
         }
     }
+    put_keep_removed(extra, kept, keep);
 }
 
 /// The message a primitive's size field is labelled with, by its parameter name: "Section size",
@@ -1631,7 +1661,8 @@ fn coil_height_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<String,
 
 /// The coil's axis, section, where the section sits on the diameter, the way it turns and where
 /// it starts. A default stays out of the parameters, so OK on an unchanged edit keeps the coil.
-/// A sketch profile is the section, so the section rows are hidden then.
+/// A sketch profile is the section, so the section rows are hidden then. A cut (`cuts`) offers
+/// Keep Removed Material among the coil's options (#29393).
 fn coil_rows(
     host: &mut impl ToolBody,
     extra: &mut serde_json::Map<String, Value>,
@@ -1639,6 +1670,7 @@ fn coil_rows(
     picked_axis: bool,
     unresolved_axis: bool,
     from_sketch: bool,
+    cuts: bool,
 ) -> bool {
     let placed_axis = placed_axis.map(pt);
     let mut axis = if unresolved_axis {
@@ -1657,7 +1689,7 @@ fn coil_rows(
         }
     }
     let enter = !from_sketch && coil_section_rows(host, extra);
-    extra_options(host, "coil_options", extra, &[("Clockwise", "clockwise"), ("Reverse Direction", "reversed")]);
+    options_section(host, "coil_options", extra, &[("Clockwise", "clockwise"), ("Reverse Direction", "reversed")], cuts);
     enter || axis_enter
 }
 
@@ -1724,8 +1756,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     let mut enter = false;
     if let Some(fields) = super::tool_definitions::fields(d) {
         let mut enter = render(host, fields);
-        if matches!(d.kind, Kind::Pipe { .. }) {
+        if let Kind::Pipe { operation, .. } = d.kind {
             enter |= crate::dialogs_new_component::name_row(d, host);
+            cut_options(host, &mut d.extra, operation);
         }
         // The faces a Delete Face pick takes with it where the healer refused it alone, said before OK.
         if matches!(d.kind, Kind::DeleteFaces { .. })
@@ -1795,7 +1828,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 }
             }
             crate::op_auto::component_op_row(host, "rv_op", operation, &mut d.op_auto);
+            let operation = *operation;
             enter |= crate::dialogs_new_component::name_row(d, host);
+            cut_options(host, &mut d.extra, operation);
         }
         Kind::Shell { thickness } => {
             // The direction below says which side the wall grows to; the label stays short enough
@@ -1994,7 +2029,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         Kind::Loft { operation, .. } => {
             crate::op_auto::component_op_row(host, "lf_op", operation, &mut d.op_auto);
+            let operation = *operation;
             enter |= crate::dialogs_new_component::name_row(d, host);
+            cut_options(host, &mut d.extra, operation);
             if let Kind::Loft { rail_fit, rail_type, tip, continuity, .. } = &mut d.kind {
                 // How the loft closes at a sketch point, once one is among the profiles (#12195).
                 if d.inputs.first().is_some_and(|inp| inp.items.iter().any(|x| matches!(x, Sel::SketchPoint { .. }))) {
@@ -2012,7 +2049,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Sweep { operation, opts } => {
             crate::dialogs_sweep::orientation_row(host, opts, "sw");
             crate::op_auto::component_op_row(host, "sw_op", operation, &mut d.op_auto);
+            let operation = *operation;
             enter |= crate::dialogs_new_component::name_row(d, host);
+            cut_options(host, &mut d.extra, operation);
             if let Kind::Sweep { opts, .. } = &mut d.kind {
                 enter |= crate::dialogs_sweep::advanced_rows(host, opts, "sw");
             }
@@ -2090,7 +2129,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                     Sel::Plane { name, feature } => crate::dialogs::plane_of_pick(&app.session, name, *feature).map(|plane| plane.normal()),
                     _ => None,
                 });
-                enter |= coil_rows(host, &mut d.extra, placed_axis.or(at.and_then(|(_, normal)| normal)), picked_axis, unresolved_axis, from_sketch);
+                let cuts = OPS.get(*operation) == Some(&"cut");
+                enter |=
+                    coil_rows(host, &mut d.extra, placed_axis.or(at.and_then(|(_, normal)| normal)), picked_axis, unresolved_axis, from_sketch, cuts);
             }
             if at.is_none() {
                 enter |= crate::primitive_placement::rows(host, &app.session, cmd, &mut d.extra, &mut d.other_primitive_position);
@@ -2119,11 +2160,20 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                     }
                 }
             }
+            // A coil's Options are its own, Keep Removed Material among them.
+            let keeps = crate::dialogs::KEEP_REMOVED_PRIMITIVES.contains(cmd) && *cmd != "solid.coil";
             if crate::dialogs_new_component::primitive_offers(cmd) {
                 crate::op_auto::component_op_row(host, "pr_op", operation, &mut d.op_auto);
+                let operation = *operation;
                 enter |= crate::dialogs_new_component::name_row(d, host);
+                if keeps {
+                    cut_options(host, &mut d.extra, operation);
+                }
             } else {
                 crate::op_auto::op_row(host, "pr_op", operation, &mut d.op_auto);
+                if keeps {
+                    cut_options(host, &mut d.extra, *operation);
+                }
             }
         }
         Kind::Combine { operation, keep_tools, offset, round_edges, picked_faces, radius, placement } => {
@@ -2188,8 +2238,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             {
                 d.extra.insert("up_to".into(), Value::Null);
             }
-            if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Thicken { .. })) {
+            if let Kind::Surface(crate::dialogs_surface::Surf::Thicken { operation, .. }) = d.kind {
                 enter |= crate::dialogs_new_component::name_row(d, host);
+                cut_options(host, &mut d.extra, operation);
             }
         }
         Kind::Sheet(k) => enter |= crate::dialogs_sheet::rows(app, host, k, &mut d.inputs, &d.extra),

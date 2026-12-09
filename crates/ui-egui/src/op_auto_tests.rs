@@ -160,6 +160,79 @@ fn a_cut_that_keeps_what_it_removes_is_checked_without_an_error() {
     assert!((volume - std::f64::consts::PI * 16.0).abs() < 1e-3, "{volume}");
 }
 
+/// #29393: every window whose feature cuts with a tool of its own offers Keep Removed Material in
+/// its Options while the operation is Cut, reopens with it ticked, and drops it once switched to
+/// Join. A Box, Revolve, Pipe, Coil and Thicken, each a cut named Tool into the cube.
+#[test]
+fn cut_windows_offer_keep_removed_material_in_their_options() {
+    use serde_json::Value;
+    let checkbox = |h: &Harness| {
+        let label = tr!("ui.cut_keep_removed");
+        h.output.accesskit_update.as_ref().unwrap().nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::CheckBox && n.label() == Some(label))
+    };
+    let keep = json!({"operation": "cut", "targets": ["Base"], "keep_removed": true, "name": "Tool"});
+    let with = |p: Value| {
+        let mut p = p;
+        p.as_object_mut().unwrap().extend(keep.as_object().unwrap().clone());
+        p
+    };
+    let cases: Vec<(&str, Vec<(&str, Value)>)> = vec![
+        ("box", vec![("solid.box", with(json!({"corner": [5, 5, 5], "length": 10, "width": 10, "height": 10})))]),
+        (
+            "revolve",
+            vec![
+                ("sketch.create", json!({"plane": "XZ", "name": "Ring"})),
+                ("sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [4, 4]})),
+                ("sketch.finish", json!({})),
+                ("solid.revolve", with(json!({"sketch": "Ring", "axis": "Z"}))),
+            ],
+        ),
+        (
+            "pipe",
+            vec![
+                ("sketch.create", json!({"plane": "XY", "name": "Path"})),
+                ("sketch.line", json!({"points": [[-5, 5], [15, 5]], "ids": ["l1"]})),
+                ("sketch.finish", json!({})),
+                ("solid.pipe", with(json!({"path_sketch": "Path", "path": ["l1"], "diameter": 4}))),
+            ],
+        ),
+        ("coil", vec![("solid.coil", with(json!({"diameter": 8, "revolutions": 1, "pitch": 4, "section_size": 1})))]),
+        (
+            "thicken",
+            vec![
+                ("sketch.create", json!({"plane": "XY", "name": "S"})),
+                ("sketch.line", json!({"points": [[5, -5], [5, 15]], "ids": ["l1"]})),
+                ("sketch.finish", json!({})),
+                ("surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "Sheet"})),
+                ("surface.thicken", with(json!({"bodies": ["Sheet"], "thickness": 1}))),
+            ],
+        ),
+    ];
+    for (what, commands) in cases {
+        let mut h = cube();
+        for (command, p) in commands {
+            h.app.run(command, p).unwrap_or_else(|e| panic!("{what}: {command}: {e}"));
+        }
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Tool"}})).unwrap();
+        h.frames(4);
+        assert!(checkbox(&h), "{what}: Keep Removed Material in its Options");
+        assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("keep_removed"), Some(&json!(true)), "{what}");
+        match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            Some(
+                Kind::Primitive { operation, .. }
+                | Kind::Revolve { operation, .. }
+                | Kind::Pipe { operation, .. }
+                | Kind::Surface(crate::dialogs_surface::Surf::Thicken { operation, .. }),
+            ) => *operation = JOIN,
+            other => panic!("{what}: {other:?}"),
+        }
+        h.frames(3);
+        assert!(!checkbox(&h), "{what}: only a cut offers it");
+        let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert!(cmds.iter().all(|(_, p)| p.get("keep_removed").is_none() && p["params"].get("keep_removed").is_none()), "{what}: {cmds:?}");
+    }
+}
+
 /// Pick Extrude's operation as its form does: by hand, so Extrude's own choice stops too.
 fn pick_extrude(h: &mut Harness, to: usize) {
     pick(h, to);

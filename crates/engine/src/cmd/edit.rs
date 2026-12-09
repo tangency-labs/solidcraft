@@ -4841,13 +4841,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         trial.doc_mut().reserved_body_names.extend(removed.iter().cloned());
     }
     let left_frame = new.profile_frame;
-    let new_cuts = matches!(
-        &new.kind,
-        FeatureKind::Extrude { operation: solidcraft_doc::Operation::Cut, .. }
-            | FeatureKind::Revolve { operation: solidcraft_doc::Operation::Cut, .. }
-            | FeatureKind::Sweep { operation: solidcraft_doc::Operation::Cut, .. }
-            | FeatureKind::Loft { operation: solidcraft_doc::Operation::Cut, .. }
-    );
+    let new_cuts = solidcraft_doc::keeps_removed_material(&new.kind);
     if let Some(slot) = trial.doc_mut().feature_mut(id) {
         slot.suppressed = old.suppressed;
         if params.get("body_name").is_some() || params.get("body_names").is_some() {

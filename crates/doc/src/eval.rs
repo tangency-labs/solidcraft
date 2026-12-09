@@ -12482,6 +12482,28 @@ fn voids(b: &Body) -> usize {
 }
 
 /// The operation of a feature that makes or changes bodies with one.
+/// Whether a feature of this kind can keep the material its cut removes (`Feature::keep_removed`,
+/// #29393): it cuts with a tool it makes itself. A Boundary Fill and a Surface Network, which cut
+/// with cells or surfaces they find among other bodies, don't.
+pub fn keeps_removed_material(kind: &FeatureKind) -> bool {
+    match kind {
+        FeatureKind::Extrude { operation, .. }
+        | FeatureKind::Revolve { operation, .. }
+        | FeatureKind::Box { operation, .. }
+        | FeatureKind::Cylinder { operation, .. }
+        | FeatureKind::Sphere { operation, .. }
+        | FeatureKind::Torus { operation, .. }
+        | FeatureKind::Cone { operation, .. }
+        | FeatureKind::Wedge { operation, .. }
+        | FeatureKind::Loft { operation, .. }
+        | FeatureKind::Sweep { operation, .. }
+        | FeatureKind::Pipe { operation, .. }
+        | FeatureKind::Coil { operation, .. }
+        | FeatureKind::Thicken { operation, .. } => *operation == Operation::Cut,
+        _ => false,
+    }
+}
+
 pub fn feature_operation(f: &Feature) -> Option<Operation> {
     Some(match &f.kind {
         FeatureKind::Extrude { operation, .. }
