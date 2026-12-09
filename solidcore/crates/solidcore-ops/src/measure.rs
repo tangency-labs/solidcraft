@@ -561,17 +561,6 @@ pub struct EdgeCurve {
 /// kernel gives none.
 pub type EdgeBox = Option<([f64; 3], [f64; 3])>;
 
-/// How far `p` is from the box `lo`..`hi`, less a margin of 1e-9 for the box's own rounding, so
-/// it never exceeds the distance to anything the box encloses; 0 inside.
-fn box_distance(lo: [f64; 3], hi: [f64; 3], p: [f64; 3]) -> f64 {
-    let mut sum = 0.0;
-    for ((lo, hi), p) in lo.iter().zip(&hi).zip(&p) {
-        let gap = (lo - p).max(p - hi).max(0.0);
-        sum += gap * gap;
-    }
-    (sum.sqrt() - 1e-9).max(0.0)
-}
-
 impl Answer for EdgeCurve {}
 impl Answer for MembersClosest {}
 
@@ -1574,7 +1563,14 @@ impl Body {
         let mut by_box: Vec<(f64, usize)> = boxes
             .iter()
             .enumerate()
-            .map(|(i, b)| (b.map_or(0.0, |(lo, hi)| box_distance(lo, hi, p)), i))
+            .map(|(i, b)| {
+                (
+                    b.map_or(0.0, |(lo, hi)| {
+                        cad_geom::vector::box_distance_lower_bound(lo, hi, p, 1e-9)
+                    }),
+                    i,
+                )
+            })
             .collect();
         by_box.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         let mut best: Option<(usize, f64)> = None;
@@ -1584,9 +1580,7 @@ impl Body {
             }
             *solves += 1;
             if let Some(hit) = self.closest_to_point(order, &[], &[edge], p)? {
-                if best.map_or(true, |(e, d)| {
-                    hit.distance < d || (hit.distance == d && edge < e)
-                }) {
+                if best.is_none_or(|(e, d)| hit.distance < d || (hit.distance == d && edge < e)) {
                     best = Some((edge, hit.distance));
                 }
             }

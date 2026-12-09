@@ -85,7 +85,42 @@ pub const EFF_ZERO_SQ: f64 = 1.0e-24;
 #[must_use]
 #[inline]
 pub fn non_negative_sqrt(x: f64) -> f64 {
-    if x <= 0.0 { 0.0 } else { crate::det::sqrt(x) }
+    if x <= 0.0 {
+        0.0
+    } else {
+        crate::det::sqrt(x)
+    }
+}
+
+/// How far `p` is from the axis-aligned box `lo`..`hi` (0 inside or on it), less `margin` for the
+/// box's own rounding and never below 0: a lower bound on the distance from `p` to anything the box
+/// encloses, for skipping what cannot be nearer than a candidate found so far.
+#[must_use]
+pub fn box_distance_lower_bound(lo: [f64; 3], hi: [f64; 3], p: [f64; 3], margin: f64) -> f64 {
+    let mut sum = 0.0;
+    for ((lo, hi), p) in lo.iter().zip(&hi).zip(&p) {
+        let gap = (lo - p).max(p - hi).max(0.0);
+        sum += gap * gap;
+    }
+    (non_negative_sqrt(sum) - margin).max(0.0)
+}
+
+#[cfg(test)]
+mod box_distance_tests {
+    use super::box_distance_lower_bound;
+
+    #[test]
+    fn a_box_distance_is_zero_inside_and_the_corner_gap_outside_less_the_margin() {
+        let (lo, hi) = ([0.0, 0.0, 0.0], [2.0, 2.0, 2.0]);
+        assert_eq!(box_distance_lower_bound(lo, hi, [1.0, 1.0, 1.0], 1e-9), 0.0);
+        assert_eq!(box_distance_lower_bound(lo, hi, [2.0, 1.0, 1.0], 1e-9), 0.0);
+        assert_eq!(box_distance_lower_bound(lo, hi, [5.0, 1.0, 1.0], 0.0), 3.0);
+        // Past a corner: the gaps on each axis, 3 and 4, make 5.
+        assert_eq!(box_distance_lower_bound(lo, hi, [5.0, 6.0, 1.0], 0.0), 5.0);
+        assert_eq!(box_distance_lower_bound(lo, hi, [5.0, 6.0, 1.0], 0.5), 4.5);
+        // A margin larger than the gap never makes a negative distance.
+        assert_eq!(box_distance_lower_bound(lo, hi, [2.1, 1.0, 1.0], 1.0), 0.0);
+    }
 }
 
 /// `v` divided by `sqrt(len_sq)`, its squared length; `v` itself when that is already 1 to within
