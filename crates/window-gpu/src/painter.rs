@@ -832,8 +832,11 @@ pub(crate) fn survive_lost_poll(poll: impl FnOnce()) -> bool {
 /// driver reset, #28986), and that ended the thread before it released the rest and said so: no
 /// new device was made and the app closed. The device is lost either way, so the panic is logged
 /// and the release goes on.
-fn release_lost_surfaces<T>(surfaces: T) {
-    survive_lost_release(move || drop(surfaces));
+/// Each surface is dropped by itself: a map that panics while dropping one entry stops there and
+/// leaks the rest, so one taken frame would keep the other windows' swap chains. Returns how many
+/// drops panicked.
+pub(crate) fn release_lost_surfaces<T: IntoIterator>(surfaces: T) -> usize {
+    surfaces.into_iter().map(|surface| survive_lost_release(move || drop(surface))).filter(|released| !released).count()
 }
 
 /// Runs `release`, dropping what was made on a lost device, and carries on whatever it meets
