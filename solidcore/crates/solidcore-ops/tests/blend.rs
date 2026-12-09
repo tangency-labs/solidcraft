@@ -112,6 +112,87 @@ fn top_front(b: &Body) -> usize {
     edge_at(b, [15.0, 0.0, 10.0])
 }
 
+/// A caller's judge of a blend's result ([`BlendOptions::judge`]) gets a copy of the result
+/// once, on a thread whose calls run as the blend's call: under its stop token and fuel, with
+/// its fixes. A result it passes is taken without the level-2 check; one it does not pass still
+/// goes to that check, which keeps a valid result; a judge stopping the blend's token stops the
+/// blend, the body as it was.
+#[test]
+fn a_finish_judge_runs_as_the_blend_runs_and_never_refuses_a_valid_result() {
+    use solidcore_ops::body::FinishJudge;
+    use solidcore_ops::cancel::{self, CancelToken};
+    use solidcore_ops::fuel::{self, Fuel};
+    use std::sync::Mutex;
+
+    /// Per judge call: the faces of the copy it got (counted by a call of its own), whether a
+    /// token was over it, and its fuel.
+    static SEEN: Mutex<Vec<(usize, bool, Fuel)>> = Mutex::new(Vec::new());
+    fn seen(copy: &Body) {
+        let faces = copy.counts().unwrap()[0];
+        SEEN.lock()
+            .unwrap()
+            .push((faces, cancel::current().is_some(), fuel::current()));
+    }
+    // (each has the judge's signature, `fn(Body) -> Option<bool>`)
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+    fn passes(copy: Body) -> Option<bool> {
+        seen(&copy);
+        Some(true)
+    }
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+    fn fails(copy: Body) -> Option<bool> {
+        seen(&copy);
+        Some(false)
+    }
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+    fn stops(copy: Body) -> Option<bool> {
+        seen(&copy);
+        cancel::current().unwrap().cancel();
+        Some(true)
+    }
+
+    all_fixes();
+    let round = |judge: fn(Body) -> Option<bool>, fuel: Fuel| {
+        let b = block();
+        let options = BlendOptions {
+            judge: Some(FinishJudge(judge)),
+            ..BlendOptions::default()
+        };
+        let edge = top_front(&b);
+        let token = CancelToken::new();
+        let made = cancel::within(&token, || {
+            fuel::within(fuel, || {
+                blend_with(
+                    &b,
+                    Blend::Round,
+                    &[edge],
+                    &[2.0],
+                    &[],
+                    Corners::Filled,
+                    options,
+                )
+            })
+        });
+        (b, made, std::mem::take(&mut *SEEN.lock().unwrap()))
+    };
+    // a quarter round of R2 along the 30-long edge: 2 * 2 * 30 * (1 - pi / 4)
+    let volume = 6000.0 - 120.0 * (1.0 - PI / 4.0);
+    let fuel = Fuel::Limit(1 << 40);
+    for judge in [passes as fn(Body) -> Option<bool>, fails] {
+        let (b, made, seen) = round(judge, fuel);
+        made.unwrap();
+        assert_eq!(seen, vec![(7, true, fuel)]);
+        assert_eq!(b.counts().unwrap()[0], 7);
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        assert!(rel(b.volume(1e-10).unwrap(), volume) < 1e-9);
+    }
+    // (no fuel tank: the token over the blend's call is the caller's own)
+    let (b, made, seen) = round(stops, Fuel::Default);
+    assert!(matches!(made, Err(Error::Cancelled)), "{made:?}");
+    assert_eq!(seen, vec![(7, true, Fuel::Default)]);
+    assert_eq!(b.counts().unwrap()[0], 6, "the body as it was");
+}
+
 #[test]
 fn unequal_upright_and_bottom_rounds_close_all_four_corners() {
     use solidcore_ops::continuity::ContinuityTolerances;
@@ -5792,9 +5873,19 @@ fn ledge() -> Body {
 
 /// The ledge's concave edge rounded first (r 0.5, alone: it ends flush on the bore's flat
 /// wall x = 12), then its convex edge's remainder with the concave round's end rib on that
-/// wall rounded as one chain: the second pass's trim leaks past its rails (the convex ball
-/// would have to end where the chain runs into the sharp edge it leaves unselected). The
-/// refusal keeps the kernel's class and statement, not a bare status 1001.
+/// wall rounded as one chain. At the rib's top, (12, 30, 33.5), the rib runs on tangentially
+/// (straight up) into the sharp edge between the wall and the arch's front face y = 30, which
+/// is not picked: the concave round runs on smoothly into that face there, so the convex ball
+/// rolls onto it and, touching the wall and that face, rounds that edge. The chain cannot end
+/// there, and the refusal says so ([`Error::ContinuesInto`]: the rib, and the edge it runs on
+/// into), not the step that failed past it.
+///
+/// Before, `Error::BlendFailed` with status 1001 and the trim's "the faces the rails enclose
+/// reach past the rails": the trim of a corner the old Join placed at the rib's foot, the same
+/// corner whose face comes to a point, by the first blend's search wherever it found its rail
+/// on the smooth edge. With that Join built on the rounds' one ball, the step that fails is the
+/// rollover's, a bare step failure (class `Failed`, "Unable to Process Rollover"); neither
+/// names the rib's top, where the chain cannot end.
 #[test]
 fn a_ledge_rounded_concave_first_refuses_its_convex_chain_with_its_reason() {
     rig_fixes();
@@ -5807,16 +5898,18 @@ fn a_ledge_rounded_concave_first_refuses_its_convex_chain_with_its_reason() {
         nearest_edge(&b, [12.0, 25.0, 33.0]),
     ];
     assert_ne!(chain[0], chain[1]);
+    // the sharp edge up the arch's corner, from the rib's top to the arch's top
+    let up_the_corner = nearest_edge(&b, [12.0, 30.0, 39.25]);
     let got = blend(&b, Blend::Round, &chain, &[0.5], &[], Corners::Filled);
     match got {
-        Err(Error::BlendFailed { status, phrase, .. }) => {
-            assert_eq!(status, 1001);
-            assert!(
-                phrase.contains("the faces the rails enclose reach past the rails"),
-                "{phrase}"
-            );
+        Err(Error::ContinuesInto {
+            edge,
+            continues_into,
+        }) => {
+            assert_eq!(edge, chain[0]);
+            assert_eq!(continues_into, up_the_corner);
         }
-        other => panic!("not the trim's typed refusal: {other:?}"),
+        other => panic!("not refused where the chain runs on into the corner's edge: {other:?}"),
     }
 }
 

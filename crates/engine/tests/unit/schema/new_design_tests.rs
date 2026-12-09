@@ -2,7 +2,6 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use super::{NewDesignParams, NewDesignResult};
-use crate::Session;
 use crate::schema::tests::{assert_keys, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
@@ -22,7 +21,7 @@ fn schemas_and_the_key_check_agree() {
 /// false, the reply is what it always was, with no `document_id`.
 #[test]
 fn new_tab_is_refused_where_there_are_no_tabs() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length": 2, "width": 2, "height": 2})).unwrap();
     let before = (s.document_id.clone(), s.doc.features.len());
     let refused = s.execute("file.new", &json!({"name": "Sheet 2", "new_tab": true})).unwrap_err().to_string();

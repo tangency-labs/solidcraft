@@ -52,7 +52,7 @@ fn generated_assembly(parts: usize) -> Document {
         }
     }
     // Every body moves into its part's component, keeping its place in the world.
-    let s = Session::new(doc.clone());
+    let s = crate::session_new(doc.clone());
     let state = s.model.state();
     for (part, feature) in made {
         let (to, m) = comps[part / 4 % groups];
@@ -76,7 +76,7 @@ fn measured(s: &mut Session) -> serde_json::Value {
 fn generated_assembly_opens_with_every_body_in_place() {
     let parts = 12;
     let doc = generated_assembly(parts);
-    let mut s = Session::new(doc.clone());
+    let mut s = crate::session_new(doc.clone());
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().find(|r| r.error.is_some()));
     let world = s.world_state().unwrap();
     assert_eq!(world.bodies.len(), parts * 4);
@@ -84,7 +84,7 @@ fn generated_assembly_opens_with_every_body_in_place() {
     world.warm_meshes(|| true);
     assert!(world.bodies.iter().all(|b| !b.mesh().triangles.is_empty()));
     // Moving bodies into components keeps them where they were.
-    let before = measured(&mut Session::new({
+    let before = measured(&mut crate::session_new({
         let mut d = doc.clone();
         d.features.retain(|f| !matches!(f.kind, FeatureKind::BodyTransfer { .. }));
         d
@@ -100,7 +100,7 @@ fn generated_assembly_opens_with_every_body_in_place() {
     }
     // A saved copy opens to the same model.
     let reopened = solidcraft_io::read_design(&solidcraft_io::write_design(&doc).unwrap()).unwrap();
-    assert_eq!(measured(&mut Session::new(reopened)), after);
+    assert_eq!(measured(&mut crate::session_new(reopened)), after);
 }
 
 /// Open-phase timings of a generated assembly (`SOLIDCRAFT_BENCH_PARTS` parts, default 200).
@@ -114,7 +114,7 @@ fn bench_generated_assembly() {
     let doc = solidcraft_io::read_design(&bytes).unwrap();
     let parse = ms(t);
     let t = std::time::Instant::now();
-    let s = Session::new(doc);
+    let s = crate::session_new(doc);
     let evaluate = ms(t);
     let features: f64 = s.model.results.iter().map(|r| r.ms).sum();
     let t = std::time::Instant::now();
@@ -135,7 +135,7 @@ fn bench_generated_assembly() {
 
 #[test]
 fn names_only_lists_every_world_body_without_measuring() {
-    let mut s = Session::new(generated_assembly(3));
+    let mut s = crate::session_new(generated_assembly(3));
     let full = s.execute("inspect.measure", &json!({})).unwrap();
     let names = s.execute("inspect.measure", &json!({"names_only": true})).unwrap();
     assert_eq!(names["body_count"], full["body_count"]);

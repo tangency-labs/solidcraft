@@ -26,7 +26,7 @@ fn sketch(s: &Session) -> solidcraft_sketch::Sketch {
 }
 
 fn new_sketch() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     s
 }
@@ -189,6 +189,6 @@ fn hostile_paths_fail_cleanly() {
         assert_eq!(sketch(&s), before, "{p}");
     }
     // Outside a sketch.
-    let mut none = Session::default();
+    let mut none = crate::session();
     assert!(none.execute("sketch.trim.path", &json!({"points": [[0, -1], [0, 1]]})).is_err());
 }
