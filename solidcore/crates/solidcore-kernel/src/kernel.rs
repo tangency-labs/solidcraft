@@ -1422,21 +1422,6 @@ impl WorkCounters {
         add(ball_sections, &other.ball_sections);
     }
 
-    /// Adds the mass-property evaluations `other` counted (a worker's, made beside the
-    /// caller's kernel) to this kernel's.
-    pub(crate) fn add_mass_evaluations_of(&self, other: &WorkCounters) {
-        self.mass_iso_evaluations.set(
-            self.mass_iso_evaluations
-                .get()
-                .saturating_add(other.mass_iso_evaluations.get()),
-        );
-        self.mass_closure_evaluations.set(
-            self.mass_closure_evaluations
-                .get()
-                .saturating_add(other.mass_closure_evaluations.get()),
-        );
-    }
-
     /// Counts `n` series coefficients a feet Taylor model computed.
     pub(crate) fn add_feet_tm_coefficients(&self, n: u64) {
         self.feet_tm_coefficients

@@ -1410,15 +1410,12 @@ pub fn boundary_properties(
     if lines.len() >= MIN_BANDS {
         floors.extend(lines.iter().copied());
     }
-    let banded = floors.len() > 1;
     // Every trim piece ends at each crossing, found by sign change between samples, of its
     // trim with a surface v knot line, banded or not:
     // across one the iso-u integrand's v derivatives jump, so the outer integrand along
     // the trim is not smooth there and a piece's error estimate, the leading term of an
     // expansion that holds only where it is smooth, may not bound the piece's error.
     let v_lines = lines.as_slice();
-    let band_of = |v: f64| floors.partition_point(|&f| f <= v).saturating_sub(1);
-    let floor = |band: usize| floors.get(band).copied().unwrap_or(base_v);
 
     let area_scale = estimated_area / 10.0;
     if let Some(s) = scale.first_mut() {
@@ -1469,12 +1466,182 @@ pub fn boundary_properties(
         polynomial: polynomial_iso_lines(surface, trims, base_v, thickness),
     };
 
-    let mut y = vec![0.0; layout.num_components];
-    let mut span_y = vec![0.0; layout.num_components];
-    let mut scratch = vec![0.0; layout.num_components + 1];
+    let bands = Bands {
+        floors: &floors,
+        v_lines,
+        base_v,
+    };
+    // Not upstream: the pieces' integrals worked out beside each other (`pieces_beside`),
+    // taken here in order; else each worked out here as it comes. Either way each piece's
+    // integral is the same, and they are added in the same order.
+    let y = match pieces_beside(k, &iso, trims, &bands) {
+        Some(ahead) => {
+            let mut ahead = ahead.into_iter();
+            sum_pieces(k, &iso, trims, &bands, &mut |_, out| {
+                let (integral, counted) = ahead
+                    .next()
+                    .ok_or_else(|| defect("a piece was not worked out ahead"))?;
+                out.copy_from_slice(&integral);
+                k.work_counters.add_all_of(&counted);
+                Ok(())
+            })?
+        }
+        None => sum_pieces(k, &iso, trims, &bands, &mut |piece, out| {
+            integrate_piece(k, &iso, trims, piece, out)
+        })?,
+    };
+    let value = |index: usize| y.get(index.wrapping_sub(1)).copied().unwrap_or(0.0);
+    let mut result = PreciseProperties::default();
+    if layout.area != 0 {
+        result.area += value(layout.area);
+    }
+    if layout.volume != 0 {
+        result.volume += value(layout.volume) * sign;
+    }
+    for (kk, (m, &index)) in result
+        .moments
+        .iter_mut()
+        .zip(layout.moments.iter())
+        .enumerate()
+    {
+        if index == 0 {
+            continue;
+        }
+        let moment_sign = if kk < 4 { 1.0 } else { sign };
+        m.x += value(index) * moment_sign;
+        m.y += value(index + 1) * moment_sign;
+        m.z += value(index + 2) * moment_sign;
+    }
+    Ok(result)
+}
+
+/// Where [`boundary_properties`]' trim pieces are integrated from: the floors of its bands
+/// (the trims' lowest v, then each surface v knot line inside them where the face is banded),
+/// the surface's v knot lines inside the trims, and the trims' lowest v.
+struct Bands<'a> {
+    floors: &'a [f64],
+    v_lines: &'a [f64],
+    base_v: f64,
+}
+
+/// One integral of [`boundary_properties`]: a trim piece's (the trim's index, its parameters'
+/// ends and the floor its iso-u integrals start from), or a band's full height under the
+/// pieces above it between two u (the band's floor and top, and the v knots inside it).
+#[derive(Clone, Debug)]
+enum Piece {
+    Trim {
+        index: usize,
+        a: f64,
+        b: f64,
+        base: f64,
+    },
+    Band {
+        a: f64,
+        b: f64,
+        lo: f64,
+        hi: f64,
+        v_knots: Vec<f64>,
+    },
+}
+
+/// [`boundary_properties`]' integral over `piece` into `out` (zeroed).
+///
+/// # Errors
+///
+/// Those of the integrations ([`kronrod_integrate`], [`gauss3_integrate`]).
+fn integrate_piece(
+    k: &Kernel,
+    iso: &IsoLine<'_>,
+    trims: &[Curve],
+    piece: &Piece,
+    out: &mut [f64],
+) -> Result<()> {
+    let mut scratch = vec![0.0; iso.layout.num_components + 1];
+    match piece {
+        &Piece::Trim { index, a, b, base } => {
+            let trim = trims
+                .get(index)
+                .ok_or_else(|| defect("a trim piece names no trim"))?;
+            // Gauss-Kronrod at both levels, as the bands are (#14460): a Runge-Kutta step
+            // pair a level cost at least 144 samples a piece, and an iso-u line long in v
+            // (a cylinder's quarter turns) hundreds a sample; the 7-point rule takes 49 a
+            // piece when no piece is halved. Neither level's nodes reach a piece's ends,
+            // so no sample is read at a knot of the trim, or at a piece's end on a surface
+            // knot line.
+            // Where the iso integral is a polynomial of degree 4 at most in `(u, v)`
+            // (`polynomial_iso_lines`) and the trim straight, `(u, v)` affine along the
+            // piece, the integrand (that integral times the constant `-du/dt`) is one of
+            // degree 4 at most in `t`: one 3-point Gauss piece, exact to degree 5
+            // (tangency-labs/solidcore#3325; 9 iso evaluations, not 7 x 15 at the least).
+            let mut integrand =
+                |t: f64, dy: &mut [f64]| trim_integrand(k, iso, trim, base, t, &mut scratch, dy);
+            if iso.polynomial && straight(trim) {
+                gauss3_integrate(k, (a, b), out, &mut integrand)
+            } else {
+                kronrod_integrate(k, a, b, iso.accuracy, iso.scale, out, &mut integrand)
+            }
+        }
+        Piece::Band {
+            a,
+            b,
+            lo,
+            hi,
+            v_knots,
+        } => {
+            // Gauss-Kronrod at both levels: a dense grid (a G2 corner patch) has a band cell
+            // per u span, and a Runge-Kutta step pair a level cost at least 144 samples a
+            // cell, the 7-point rule 49 (#14460). Its nodes are inside each piece, so neither
+            // level reads an integrand on the far side of a knot.
+            kronrod_integrate(k, *a, *b, iso.accuracy, iso.scale, out, |u, dy| {
+                let eval = OdeIsoCurveLength::new(
+                    k,
+                    iso.surface,
+                    u,
+                    iso.origin,
+                    iso.thickness,
+                    iso.layout,
+                );
+                // (the band's height, piece by piece between any v knots inside it)
+                let mut v0 = *lo;
+                for v1 in v_knots.iter().copied().chain(core::iter::once(*hi)) {
+                    kronrod_integrate(k, v0, v1, iso.accuracy, iso.scale, dy, |v, g| {
+                        eval.evaluate(v, &mut scratch)?;
+                        for (d, x) in g.iter_mut().zip(scratch.iter().skip(1)) {
+                            *d = *x;
+                        }
+                        Ok(())
+                    })?;
+                    v0 = v1;
+                }
+                Ok(())
+            })
+        }
+    }
+}
+
+/// [`boundary_properties`]' sum, before its signs: every piece of every trim in order (each
+/// trim's pieces summed, then added), then each band's full height under the pieces above it,
+/// each piece's integral taken from `integral`.
+///
+/// # Errors
+///
+/// Those of the trims' breaks and points, the surface's knots, and `integral`.
+fn sum_pieces(
+    k: &Kernel,
+    iso: &IsoLine<'_>,
+    trims: &[Curve],
+    bands: &Bands<'_>,
+    integral: &mut dyn FnMut(&Piece, &mut [f64]) -> Result<()>,
+) -> Result<Vec<f64>> {
+    let (floors, v_lines, base_v) = (bands.floors, bands.v_lines, bands.base_v);
+    let banded = floors.len() > 1;
+    let band_of = |v: f64| floors.partition_point(|&f| f <= v).saturating_sub(1);
+    let floor = |band: usize| floors.get(band).copied().unwrap_or(base_v);
+    let mut y = vec![0.0; iso.layout.num_components];
+    let mut span_y = vec![0.0; iso.layout.num_components];
     // every piece of every trim: its ends' u and its band
     let mut pieces: Vec<(f64, f64, usize)> = Vec::new();
-    for trim in trims {
+    for (index, trim) in trims.iter().enumerate() {
         // Integrate piece by piece between the trim curve's knots and its crossings of the
         // surface's knot lines u = k (WR-494; the SolidCraft fork's
         // tangency-labs/smlib@08d9a14): at either the integrand's derivatives jump, and
@@ -1482,14 +1649,14 @@ pub fn boundary_properties(
         // the integrand itself does. A step's error estimate is the leading term of an
         // expansion that holds only where the integrand is smooth across the step.
         // Also at its crossings of the bands' floors, where its iso-u base changes.
-        let knots = trim_curve_breaks(k, trim, surface, v_lines)?;
+        let knots = trim_curve_breaks(k, trim, iso.surface, v_lines)?;
         let mut u_at = Vec::new();
         if banded {
             for &t in &knots {
                 u_at.push(trim.evaluate_point(k, t)?.x);
             }
         }
-        let mut trim_y = vec![0.0; layout.num_components];
+        let mut trim_y = vec![0.0; iso.layout.num_components];
         for (i, pair) in knots.windows(2).enumerate() {
             let &[a, b] = pair else {
                 continue;
@@ -1505,34 +1672,16 @@ pub fn boundary_properties(
             if b.partial_cmp(&a) != Some(std::cmp::Ordering::Greater) {
                 continue; // a crossing at a knot
             }
-            // Gauss-Kronrod at both levels, as the bands are (#14460): a Runge-Kutta step
-            // pair a level cost at least 144 samples a piece, and an iso-u line long in v
-            // (a cylinder's quarter turns) hundreds a sample; the 7-point rule takes 49 a
-            // piece when no piece is halved. Neither level's nodes reach a piece's ends,
-            // so no sample is read at a knot of the trim, or at a piece's end on a surface
-            // knot line.
-            // Where the iso integral is a polynomial of degree 4 at most in `(u, v)`
-            // (`polynomial_iso_lines`) and the trim straight, `(u, v)` affine along the
-            // piece, the integrand (that integral times the constant `-du/dt`) is one of
-            // degree 4 at most in `t`: one 3-point Gauss piece, exact to degree 5
-            // (tangency-labs/solidcore#3325; 9 iso evaluations, not 7 x 15 at the least).
-            let base = floor(band);
             span_y.fill(0.0);
-            let mut integrand =
-                |t: f64, dy: &mut [f64]| trim_integrand(k, &iso, trim, base, t, &mut scratch, dy);
-            if iso.polynomial && straight(trim) {
-                gauss3_integrate(k, (a, b), &mut span_y, &mut integrand)?;
-            } else {
-                kronrod_integrate(
-                    k,
+            integral(
+                &Piece::Trim {
+                    index,
                     a,
                     b,
-                    accuracy / 10.0,
-                    &scale,
-                    &mut span_y,
-                    &mut integrand,
-                )?;
-            }
+                    base: floor(band),
+                },
+                &mut span_y,
+            )?;
             for (total, part) in trim_y.iter_mut().zip(span_y.iter()) {
                 *total += *part;
             }
@@ -1546,7 +1695,6 @@ pub fn boundary_properties(
     // (each piece's end +1, its start -1). Consecutive pieces' shared ends cancel, so `c`
     // changes only where the loops cross the band's top line, and a loop wholly above
     // it adds nothing.
-    let mut scratch_iso = vec![0.0; layout.num_components + 1];
     let mut ends: Vec<(f64, i32)> = Vec::new();
     let mut steps: Vec<(f64, i32)> = Vec::new();
     for (band, pair) in floors.windows(2).enumerate() {
@@ -1585,35 +1733,25 @@ pub fn boundary_properties(
             if count == 0 {
                 continue;
             }
-            // (`G_i` is smooth within the surface's u knot spans.) Gauss-Kronrod at both
-            // levels: a dense grid (a G2 corner patch) has a band cell per u span, and a
-            // Runge-Kutta step pair a level cost at least 144 samples a cell, the
-            // 7-point rule 49 (#14460). Its nodes are inside each piece, so neither
-            // level reads an integrand on the far side of a knot.
+            // (`G_i` is smooth within the surface's u knot spans.)
             let mut a = u0;
-            let v_knots = surface_knots_inside(k, surface, SurfParamType::V, lo, hi)?;
-            let u_knots = surface_knots_inside(k, surface, SurfParamType::U, u0, u1)?;
+            let v_knots = surface_knots_inside(k, iso.surface, SurfParamType::V, lo, hi)?;
+            let u_knots = surface_knots_inside(k, iso.surface, SurfParamType::U, u0, u1)?;
             for b in u_knots.into_iter().chain(core::iter::once(u1)) {
                 if unsteppable(a, b) {
                     continue;
                 }
                 span_y.fill(0.0);
-                kronrod_integrate(k, a, b, accuracy / 10.0, &scale, &mut span_y, |u, dy| {
-                    let eval = OdeIsoCurveLength::new(k, surface, u, origin, thickness, &layout);
-                    // (the band's height, piece by piece between any v knots inside it)
-                    let mut v0 = lo;
-                    for v1 in v_knots.iter().copied().chain(core::iter::once(hi)) {
-                        kronrod_integrate(k, v0, v1, iso.accuracy, &scale, dy, |v, g| {
-                            eval.evaluate(v, &mut scratch_iso)?;
-                            for (d, x) in g.iter_mut().zip(scratch_iso.iter().skip(1)) {
-                                *d = *x;
-                            }
-                            Ok(())
-                        })?;
-                        v0 = v1;
-                    }
-                    Ok(())
-                })?;
+                integral(
+                    &Piece::Band {
+                        a,
+                        b,
+                        lo,
+                        hi,
+                        v_knots: v_knots.clone(),
+                    },
+                    &mut span_y,
+                )?;
                 let c = f64::from(count);
                 for (total, part) in y.iter_mut().zip(span_y.iter()) {
                     *total += c * *part;
@@ -1622,29 +1760,50 @@ pub fn boundary_properties(
             }
         }
     }
-    let value = |index: usize| y.get(index.wrapping_sub(1)).copied().unwrap_or(0.0);
-    let mut result = PreciseProperties::default();
-    if layout.area != 0 {
-        result.area += value(layout.area);
+    Ok(y)
+}
+
+/// The fewest pieces [`pieces_beside`] integrates beside each other.
+const PIECES_BESIDE: usize = 4;
+
+/// Every piece of [`boundary_properties`]' sum (`sum_pieces`) integrated on worker threads
+/// beside each other ([`crate::beside::work_beside`]), with the work each counted, in the
+/// order the sum takes them: listed by the sum itself on a kernel of its own (its counts not
+/// kept), each integrated by [`integrate_piece`] as the sum would. A piece's integral reads
+/// the surface, the trims and the iso line's inputs only, so it is the same on any thread.
+/// `None` for a face integrated on a worker already (a body's faces beside each other), for
+/// fewer than [`PIECES_BESIDE`] pieces or a face whose trim pieces are all one 3-point Gauss
+/// piece each (a plane's: cheaper than a worker's start), where nothing is worked out beside
+/// each other, or where the listing or any piece fails: the caller then integrates every
+/// piece itself, one after another, and fails where it fails.
+fn pieces_beside(
+    k: &Kernel,
+    iso: &IsoLine<'_>,
+    trims: &[Curve],
+    bands: &Bands<'_>,
+) -> Option<Vec<(Vec<f64>, crate::kernel::WorkCounters)>> {
+    if iso.polynomial && trims.iter().all(straight) && bands.floors.len() <= 1 {
+        return None;
     }
-    if layout.volume != 0 {
-        result.volume += value(layout.volume) * sign;
+    let mut pieces = Vec::new();
+    let listing = k.metadata_view(&k.context);
+    sum_pieces(&listing, iso, trims, bands, &mut |piece, _| {
+        pieces.push(piece.clone());
+        Ok(())
+    })
+    .ok()?;
+    if pieces.len() < PIECES_BESIDE {
+        return None;
     }
-    for (kk, (m, &index)) in result
-        .moments
-        .iter_mut()
-        .zip(layout.moments.iter())
-        .enumerate()
-    {
-        if index == 0 {
-            continue;
-        }
-        let moment_sign = if kk < 4 { 1.0 } else { sign };
-        m.x += value(index) * moment_sign;
-        m.y += value(index + 1) * moment_sign;
-        m.z += value(index + 2) * moment_sign;
-    }
-    Ok(result)
+    let n = iso.layout.num_components;
+    crate::beside::work_beside(k, pieces.len(), |wk, i| {
+        let mut out = vec![0.0; n];
+        integrate_piece(wk, iso, trims, pieces.get(i)?, &mut out).ok()?;
+        Some(out)
+    })?
+    .into_iter()
+    .map(|(out, counted)| out.map(|out| (out, counted)))
+    .collect()
 }
 
 fn face_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Extent3d> {
@@ -2699,12 +2858,6 @@ fn make_trims_in_face_order(
 /// start costs about what a face's integration does.
 const FACES_BESIDE: usize = 4;
 
-/// The most worker threads [`summands_beside`] starts.
-const MOST_WORKERS: usize = 8;
-
-/// A worker's stack, as the kernel's other workers take (`blend_setback`'s).
-const WORKER_STACK: usize = 16 << 20;
-
 /// Every face's [`face_summands`], in `faces`' order, worked out on worker threads beside
 /// each other, where that is the same work as one face after another: on the body read only
 /// (taken mutably, its missing UV trims made first, as the face loop makes them:
@@ -2739,8 +2892,6 @@ fn summands_beside(
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::Mutex;
         if faces.len() < FACES_BESIDE
             || k.cancel
                 .as_ref()
@@ -2749,13 +2900,6 @@ fn summands_beside(
                 .iter()
                 .any(|&f| attributes.has_mass(EntityRef::Face(f)))
         {
-            return None;
-        }
-        let workers = std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(MOST_WORKERS)
-            .min(faces.len() / 2);
-        if workers < 2 {
             return None;
         }
         // (no face has a mass attribute: each face's is the behaviour's)
@@ -2774,70 +2918,33 @@ fn summands_beside(
             }
         }
         let read: &Brep = b;
-        let next = AtomicUsize::new(0);
-        let failed = AtomicBool::new(false);
-        let made: Vec<Mutex<Option<Vec<Summand>>>> =
-            faces.iter().map(|_| Mutex::new(None)).collect();
-        let counted: Mutex<Vec<crate::kernel::WorkCounters>> = Mutex::new(Vec::new());
-        let work = |wk: &Kernel| {
-            let mut view = QueryTopology::Prepared(read);
-            while !failed.load(Ordering::Relaxed) {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(&f) = faces.get(i) else { break };
-                let Ok(summands) = face_summands(
-                    wk, &mut view, f, mass, behavior, accuracy, origin, estimated,
-                ) else {
-                    failed.store(true, Ordering::Relaxed);
-                    break;
-                };
-                if let Some(slot) = made.get(i) {
-                    *slot
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(summands);
-                }
-            }
-        };
-        let started = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    let wk = k.metadata_view(&k.context);
-                    let (work, counted) = (&work, &counted);
-                    std::thread::Builder::new()
-                        .stack_size(WORKER_STACK)
-                        .spawn_scoped(scope, move || {
-                            work(&wk);
-                            counted
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .push(wk.work_counters);
-                        })
+        let made = crate::beside::work_beside(k, faces.len(), |wk, i| {
+            let &f = faces.get(i)?;
+            face_summands(
+                wk,
+                &mut QueryTopology::Prepared(read),
+                f,
+                mass,
+                behavior,
+                accuracy,
+                origin,
+                estimated,
+            )
+            .ok()
+        })?;
+        let made: Vec<_> = made
+            .into_iter()
+            .map(|(summands, counted)| summands.map(|s| (s, counted)))
+            .collect::<Option<_>>()?;
+        // (the workers' work is the integration's: counted where it was made)
+        Some(
+            made.into_iter()
+                .map(|(summands, counted)| {
+                    k.work_counters.add_all_of(&counted);
+                    summands
                 })
-                .collect();
-            let mut all = true;
-            for h in handles {
-                match h {
-                    Ok(h) => all &= h.join().is_ok(),
-                    Err(_) => all = false,
-                }
-            }
-            all
-        });
-        if !started || failed.load(Ordering::Relaxed) {
-            return None;
-        }
-        // (the workers' evaluations are the integration's: counted where it was made)
-        for c in counted
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-        {
-            k.work_counters.add_mass_evaluations_of(&c);
-        }
-        made.into_iter()
-            .map(|slot| {
-                slot.into_inner()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            })
-            .collect()
+                .collect(),
+        )
     }
 }
 
