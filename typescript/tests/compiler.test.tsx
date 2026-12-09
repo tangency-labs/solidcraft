@@ -1,8 +1,9 @@
 // The parts of the compiler that need no SolidCraft: following parameters through the tree,
 // and reading edges for selectors.
 import { expect, test } from "bun:test";
-import { defineParams, edges, link, resolveEdges, type ModelEdge } from "../src/index.ts";
+import { Compiler, defineParams, edges, link, resolveEdges, type ModelEdge } from "../src/index.ts";
 import { shape } from "../src/select.ts";
+import type { Session } from "../src/session.ts";
 
 test("numbers that move with a parameter become its expression; others are reported", () => {
   const params = defineParams({
@@ -56,6 +57,61 @@ const e = (index: number, start: number[] | null, end: number[] | null, mid: num
   end: end as never,
   mid: mid as never,
   length,
+});
+
+test("a hole's direction that follows a parameter is an expression", async () => {
+  const params = defineParams({ flip: { type: "number", default: 1, unit: "" } });
+  const mod = {
+    params,
+    default: ({ flip }: { flip: number }) => (
+      <part name="p">
+        <difference>
+          <box size={[10, 10, 10]} />
+          <hole at={[5, 5, 10]} d={3} depth={12} direction={[0, 0, -flip]} />
+        </difference>
+      </part>
+    ),
+  };
+  const linked = link(mod);
+  const sent: { command: string; params: Record<string, unknown> }[] = [];
+  const session = {
+    run: async (command: string, p: Record<string, unknown>) => {
+      sent.push({ command, params: p });
+      return {};
+    },
+  } as unknown as Session;
+  const compiler = new Compiler(session, params);
+  compiler.paramValues = linked.values;
+  await compiler.document(linked.nodes);
+  expect(sent.find((s) => s.command === "solid.hole")?.params.direction).toEqual([0, 0, "-flip"]);
+});
+
+test("a direction keeps its number when it follows a parameter with a unit", async () => {
+  const params = defineParams({ flip: { type: "number", default: 1, unit: "cm" } });
+  const mod = {
+    params,
+    default: ({ flip }: { flip: number }) => (
+      <part name="p">
+        <difference>
+          <box size={[10, 10, 10]} />
+          <hole at={[5, 5, 10]} d={3} depth={12} direction={[flip, 0, -1]} />
+        </difference>
+      </part>
+    ),
+  };
+  const linked = link(mod);
+  const sent: { command: string; params: Record<string, unknown> }[] = [];
+  const session = {
+    run: async (command: string, p: Record<string, unknown>) => {
+      sent.push({ command, params: p });
+      return {};
+    },
+  } as unknown as Session;
+  const compiler = new Compiler(session, params);
+  compiler.paramValues = linked.values;
+  await compiler.document(linked.nodes);
+  expect(sent.find((s) => s.command === "solid.hole")?.params.direction).toEqual([1, 0, -1]);
+  expect(compiler.report.fixed).toContain("hole.direction[0]: 1 (follows flip, a length, in a count field)");
 });
 
 test("edges are told apart by their ends, midpoint and length", () => {
