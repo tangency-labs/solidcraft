@@ -164,6 +164,17 @@ fn a_tack_turned_in_one_step_is_the_dome_cut_by_the_planes_and_parts() {
     }
 }
 
+/// A bevelled plate lies behind its bevel's plane though its box does not: read by its vertices.
+#[test]
+fn a_bevelled_plate_lies_behind_its_bevel_by_its_vertices() {
+    let n = [FRAC_1_SQRT_2, 0.0, FRAC_1_SQRT_2];
+    let bevel = Plane::from_normal([-4.0, 0.0, 0.0].into(), n).unwrap();
+    let plate = half_space(&bx([-50.0, -30.0, -8.0], [0.0, 30.0, 0.0]), &bevel, false).unwrap().0.unwrap();
+    let tol = profiles::zone_tolerance().unwrap();
+    assert!(vertices_behind(&plate, &[([-4.0, 0.0, 0.0], n)], tol));
+    assert!(!vertices_behind(&plate, &[([-6.0, 0.0, 0.0], n)], tol), "a plane through the plate");
+}
+
 #[test]
 fn a_thin_stem_does_not_let_the_tack_through_to_its_far_side() {
     let (plate, stem, path) = tee(2.0);

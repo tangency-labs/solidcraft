@@ -505,18 +505,21 @@ fn dome(joint: &TackJoint, path: &Path, i: usize, s: f64, length: f64, r: f64, t
         }
     };
     let (a, b) = (joint.faces[0].0, joint.faces[1].0);
-    // the dome lies on the outer side of each flat face's plane: a part whose box lies wholly
-    // behind the plane of one of its joint faces cannot reach into it, and is not cut (the cut
-    // across its face lying in the dome's side was the slow one)
+    // the dome lies on the outer side of each flat face's plane: a part lying wholly behind the
+    // plane of one of its joint faces cannot reach into it, and is not cut (the cut across its
+    // face lying in the dome's side was the slow one). Its box first; a box sticks out past a
+    // sloping face (a groove's bevel), so then a part of flat faces only by its vertices, where
+    // such a part reaches farthest along any direction
     let behind = |part: &Body| {
         let Ok(bounds) = part.exact_bounds() else { return false };
         let (lo, hi) = ([bounds.min.x, bounds.min.y, bounds.min.z], [bounds.max.x, bounds.max.y, bounds.max.z]);
-        (0..2).any(|k| {
-            let n = normals[k];
+        let planes: Vec<_> = (0..2).filter(|&k| flat[k] && std::ptr::eq(joint.faces[k].0, part)).map(|k| (feet[k], normals[k])).collect();
+        let by_box = planes.iter().any(|&(on, n)| {
             // the box's corner farthest along the normal
             let corner = [0, 1, 2].map(|c| if n[c] >= 0.0 { hi[c] } else { lo[c] });
-            flat[k] && std::ptr::eq(joint.faces[k].0, part) && affine::distance_along(feet[k], n, corner) <= tol
-        })
+            affine::distance_along(on, n, corner) <= tol
+        });
+        by_box || (!planes.is_empty() && vertices_behind(part, &planes, tol))
     };
     for part in if std::ptr::eq(a, b) { vec![a] } else { vec![a, b] } {
         if behind(part) {
@@ -538,6 +541,21 @@ fn dome(joint: &TackJoint, path: &Path, i: usize, s: f64, length: f64, r: f64, t
         body = kept.ok_or(TackRefusal::Buried { tack: i })?;
     }
     Ok((body, gap))
+}
+
+/// Whether `part`, all of whose faces are flat, lies within `tol` behind one of `planes` (a point
+/// on it and its outward normal): all its vertices do. A body of flat faces has straight edges
+/// only, so it reaches farthest along any direction at a vertex. False for a part with a face
+/// that is not flat, no vertices, or a face or vertex the kernel cannot read.
+fn vertices_behind(part: &Body, planes: &[([f64; 3], [f64; 3])], tol: f64) -> bool {
+    let n = part.vertex_count();
+    if n == 0 || !(0..part.face_count()).all(|f| matches!(part.face_plane_normal(f), Ok(Some(_)))) {
+        return false;
+    }
+    let Some(points) = (0..n).map(|v| part.vertex_point(v).map(|p| [p.x, p.y, p.z])).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    planes.iter().any(|&(on, normal)| points.iter().all(|&p| affine::distance_along(on, normal, p) <= tol))
 }
 
 /// How far from square to the joint (the cosine) a face's normal may be for [`wedge`].
