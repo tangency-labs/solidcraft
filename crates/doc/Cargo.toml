@@ -33,7 +33,6 @@ solidcraft-feature-mesh-fit = { workspace = true }
 solidcraft-feature-drawing = { workspace = true }
 solidcraft-feature-plastic = { workspace = true }
 solidcraft-viewport = { workspace = true }
-solidcore-record = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-feature-forms = { workspace = true }

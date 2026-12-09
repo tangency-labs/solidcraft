@@ -844,6 +844,86 @@ fn along_path_with_chain_runs_from_end_to_end_of_an_open_chain() {
 }
 
 #[test]
+fn along_path_with_chain_runs_around_a_projected_rim() {
+    // The rounded box's top rim (as in the rim test above) projected into a sketch at its height:
+    // eight sketch curves, each its own path, that Tangent chain walks as one loop (#26900).
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10], [40, 0, 10], [40, 30, 10], [0, 30, 10]], "radius": 5}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "Rim"}))["sketch"].as_u64().unwrap_or_default();
+    let h = 5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let picks = [[20.0, 0.0], [40.0 - h, h], [40.0, 15.0], [40.0 - h, 30.0 - h], [20.0, 30.0], [h, 30.0 - h], [0.0, 15.0], [h, h]];
+    let refs: Vec<Value> = picks.iter().map(|[x, y]| json!({"body": "Box", "edge": [x, y, 20]})).collect();
+    let projected = run(&mut s, "sketch.project", json!({ "refs": refs }));
+    let front = projected["links"][0]["curves"][0].as_str().unwrap_or_default().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let path = json!({"sketch": sketch, "curve": front});
+    for (name, t) in [("Start", 0.0), ("End", 1.0), ("Half", 0.5)] {
+        run(&mut s, "construct.point.along_path", json!({"path": path, "t": t, "chain": true, "name": name}));
+    }
+    run(&mut s, "construct.point.along_path", json!({"path": path, "t": 0.5, "name": "Alone"}));
+    let (start, end, half) = (point(&s, "Start"), point(&s, "End"), point(&s, "Half"));
+    // The closed chain starts at an end of the picked curve and comes back to it.
+    assert!(near(start, end), "{start:?} {end:?}");
+    assert!(near(start, Vec3::new(5.0, 0.0, 20.0)) || near(start, Vec3::new(35.0, 0.0, 20.0)), "{start:?}");
+    // Halfway round (by length), the rim is at the point opposite through the box's middle.
+    assert!(near(half, Vec3::new(40.0 - start.x, 30.0, 20.0)), "{start:?} {half:?}");
+    // Without the chain, the picked curve alone is the path.
+    assert!(near(point(&s, "Alone"), Vec3::new(20.0, 0.0, 20.0)), "{:?}", point(&s, "Alone"));
+    // A plane along the chain there is square to the back edge.
+    run(&mut s, "construct.plane.along_path", json!({"path": path, "t": 0.5, "chain": true, "name": "Across"}));
+    let p = plane(&s, "Across");
+    assert!(parallel(p.normal(), Vec3::X) && on_plane(&p, half), "{p:?}");
+    // The dialog lights up the whole loop.
+    let state = s.model.state();
+    assert_eq!(solidcraft_doc::construct::along_path_sketch_chain(&state, sketch, &front).len(), 8);
+}
+
+#[test]
+fn along_path_with_chain_runs_along_drawn_sketch_curves_either_way_round() {
+    // Two lines in a row, the second drawn back towards the first, then a corner: the chain is
+    // the two lines, 30 long, and stops at the corner.
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lines"}))["sketch"].as_u64().unwrap_or_default();
+    let first = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}))["curves"][0].as_str().unwrap_or_default().to_string();
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [10, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [30, 10]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let path = json!({"sketch": sketch, "curve": first});
+    for (name, t) in [("Start", 0.0), ("End", 1.0), ("Late", 0.75)] {
+        run(&mut s, "construct.point.along_path", json!({"path": path, "t": t, "chain": true, "name": name}));
+    }
+    assert!(near(point(&s, "Start"), Vec3::new(0.0, 0.0, 0.0)), "{:?}", point(&s, "Start"));
+    assert!(near(point(&s, "End"), Vec3::new(30.0, 0.0, 0.0)), "{:?}", point(&s, "End"));
+    assert!(near(point(&s, "Late"), Vec3::new(22.5, 0.0, 0.0)), "{:?}", point(&s, "Late"));
+    // On the line drawn back, a plane there is still square to the way the chain runs.
+    run(&mut s, "construct.plane.along_path", json!({"path": path, "t": 0.75, "chain": true, "name": "Square"}));
+    let p = plane(&s, "Square");
+    assert!(parallel(p.normal(), Vec3::X) && on_plane(&p, Vec3::new(22.5, 5.0, 0.0)), "{p:?}");
+    // The dialog lights up both lines, not the one round the corner.
+    let state = s.model.state();
+    assert_eq!(solidcraft_doc::construct::along_path_sketch_chain(&state, sketch, &first).len(), 2);
+}
+
+#[test]
+fn along_path_with_chain_refuses_sketch_curves_that_branch() {
+    // A third line leaves where the two meet, half a degree off straight on: the chain has two
+    // ways on there.
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Fork"}))["sketch"].as_u64().unwrap_or_default();
+    let first = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}))["curves"][0].as_str().unwrap_or_default().to_string();
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 0.09]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let err = s
+        .execute("construct.point.along_path", &json!({"path": {"sketch": sketch, "curve": first}, "t": 0.5, "chain": true}))
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(err.contains("branches"), "{err}");
+}
+
+#[test]
 fn plane_along_a_path_can_lie_along_it_and_touch_the_wall() {
     // The cylinder's top rim (radius 5 about (60, 0), at z = 10): a plane along it at any
     // position touches the cylinder, its normal pointing out from the axis (#26900).
