@@ -101,7 +101,9 @@ fn a_union_keeps_a_carried_edge_within_the_results_tolerance_limit() {
     // corners are interior and six vertices lie on the intersection, so V = 20.
     // The boundary has one shell of genus zero, so E = V + F - 2 = 30.
     one_valid_solid_of_volume(&joined, [12, 30, 20], 2.0 * 8.0 - 1.0, 1e-10);
-    assert_eq!(joined.to_record().unwrap().0.tolerance, fine_tolerance);
+    let (result, _) = joined.to_record().unwrap();
+    assert_eq!(result.shells.len(), 1);
+    assert_eq!(result.tolerance, fine_tolerance);
 }
 
 /// The public repro in solidcraft#20408 joins two swept parts along their matching collars.
