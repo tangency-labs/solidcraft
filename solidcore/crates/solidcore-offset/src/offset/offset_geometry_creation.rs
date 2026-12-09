@@ -5646,13 +5646,17 @@ impl OffsetGeometryCreation {
                     if crossing && crossing_ends.is_none() {
                         crossing_ends = Some(SolutionArray::with_capacity(2));
                     }
-                    let all_eus = brep.edge_edgeuses(tan_edge)?;
-                    for eu in all_eus {
-                        // skip
+                    for eu in brep.edge_edgeuses(tan_edge)? {
+                        // Only the image of the shared vertex can end this trim. The
+                        // other end can also lie on the curve, as when a planar lens
+                        // vanishes between two curved offset faces.
+                        if brep.edgeuse_vertex(eu)? != Some(base_vertex) {
+                            continue;
+                        }
                         let Some(off_eu) = executive.offset_edgeuse(eu) else {
                             continue;
                         };
-                        let mut v = brep
+                        let v = brep
                             .edgeuse_vertex(off_eu)?
                             .ok_or(dangling("edge use without vertex"))?;
 
@@ -5678,35 +5682,6 @@ impl OffsetGeometryCreation {
                                 ends.append(&sols2);
                             }
                         } // end found a solution check
-
-                        // not get point on 3DCurve closest to pOffEd0->EndVertex
-                        let off_edge = brep
-                            .edgeuse_edge(off_eu)?
-                            .ok_or(dangling("edge use without edge"))?;
-                        let Some(other_v) = brep.edge_other_vertex(off_edge, v)? else {
-                            continue; // Closed Curve Case
-                        };
-                        v = other_v;
-                        let point = brep.vertex_point(v)?;
-                        let sols2 = Self::point_solve(
-                            k,
-                            brep,
-                            curve_3d,
-                            SolverOperation::Minimize,
-                            point,
-                            tol_3d,
-                            Some(tol_3d),
-                            SolutionRequested::All,
-                        )?;
-
-                        // save solutions
-                        if !sols2.is_empty() {
-                            solutions.append(&sols2);
-                            found_3d_vertex = true;
-                            if let Some(ends) = crossing_ends.as_mut().filter(|_| crossing) {
-                                ends.append(&sols2);
-                            }
-                        }
                     }
                 } // end pTanEu and its mate are marked checks
 

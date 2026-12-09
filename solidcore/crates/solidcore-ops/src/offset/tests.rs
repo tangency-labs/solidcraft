@@ -10887,6 +10887,8 @@ fn a_slab_with_a_turned_pad_overhanging_its_edge_shells_split_or_not() {
 /// eight faces because the underside disappears and the top is the shared opening rim.
 #[test]
 fn a_shell_crosses_the_flat_underside_that_disappears_beneath_a_round() {
+    use solidcore::surface::procedural_blend::{exact::ExactClass, BlendRef};
+
     use crate::{boolean, BooleanOp, PointClass};
 
     all_fixes();
@@ -10917,21 +10919,22 @@ fn a_shell_crosses_the_flat_underside_that_disappears_beneath_a_round() {
         assert_eq!(part.classify_point(point).unwrap(), PointClass::Inside);
     }
     let result = part.lock();
-    let rounds = result
-        .face_list()
-        .iter()
-        .filter(|&&id| {
-            solidcore::topology::face::p2::surface(&result, id)
+    for radius in [4.5, 6.5] {
+        let kept = result.face_list().iter().any(|&id| {
+            let surface = solidcore::topology::face::p2::surface(&result, id)
                 .unwrap()
-                .unwrap()
-                .procedural_blend()
-                .is_some()
-        })
-        .count();
-    assert_eq!(
-        rounds, 2,
-        "the outer and inner rounds keep their definitions"
-    );
+                .unwrap();
+            matches!(
+                surface.procedural_blend(),
+                Some(BlendRef::Exact { round, .. })
+                    if round.class() == ExactClass::Line && (round.radius() - radius).abs() < 1e-9
+            )
+        });
+        assert!(
+            kept,
+            "missing the exact cylindrical round of radius {radius}"
+        );
+    }
 }
 
 /// A pipe r 20 along x from -120 to 120 with a branch r 8 up the z axis to z = 75, united,
