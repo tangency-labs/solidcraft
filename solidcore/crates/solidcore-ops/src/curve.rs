@@ -969,6 +969,20 @@ pub fn point_at_arc_length(
     })?
 }
 
+/// `curve`'s arc length over `interval` (or its natural range when `None`) and the point
+/// halfway along it: [`arc_length`], then [`point_at_arc_length`] at half that length. `None`
+/// where either refuses, the length is not finite and positive, or the point is not finite.
+pub fn length_and_midpoint(curve: &Curve, interval: Option<[f64; 2]>) -> Option<(f64, [f64; 3])> {
+    let length = arc_length(curve, interval).ok()?;
+    if !(length.is_finite() && length > 0.0) {
+        return None;
+    }
+    let mid = point_at_arc_length(curve, interval, false, length * 0.5)
+        .ok()?
+        .point;
+    mid.iter().all(|c| c.is_finite()).then_some((length, mid))
+}
+
 /// Measure `curve`'s total arc length over `interval` (or its natural range when `None`) and
 /// sample it at each fraction in `fractions` (clamped to `[0, 1]`), building the kernel curve once.
 ///
@@ -2657,6 +2671,48 @@ mod tests {
             extend_curve(&line, CurveEndAt::End, 1.0, CurveExtension::Linear),
             Err(Error::Argument)
         );
+    }
+
+    /// `length_and_midpoint` is `arc_length`, then `point_at_arc_length` at half that length, to
+    /// the bit, and `None` where either refuses or the length is not positive.
+    #[test]
+    fn length_and_midpoint_is_the_two_queries_in_turn() {
+        let arc = Curve::Circle {
+            frame: solidcore_record::brep::Frame {
+                origin: [5.0, 0.0, 2.0],
+                x_axis: [1.0, 0.0, 0.0],
+                y_axis: [0.0, 1.0, 0.0],
+            },
+            radius: 10.0,
+        };
+        let line = Curve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [40.0, 3.0, 1.0],
+        };
+        let bits =
+            |found: Option<(f64, [f64; 3])>| found.map(|(l, m)| (l.to_bits(), m.map(f64::to_bits)));
+        for (curve, interval) in [
+            (&arc, Some([0.3, std::f64::consts::PI])),
+            (&arc, None),
+            (&line, Some([0.0, 1.0])),
+        ] {
+            let length = arc_length(curve, interval);
+            assert!(length.is_ok(), "{length:?}");
+            let expected = length.ok().and_then(|l| {
+                Some((
+                    l,
+                    point_at_arc_length(curve, interval, false, l * 0.5)
+                        .ok()?
+                        .point,
+                ))
+            });
+            let found = length_and_midpoint(curve, interval);
+            assert!(found.is_some());
+            assert_eq!(bits(found), bits(expected));
+        }
+        assert_eq!(arc_length(&arc, Some([1.0, 0.5])), Err(Error::Argument));
+        assert_eq!(length_and_midpoint(&arc, Some([1.0, 0.5])), None);
+        assert_eq!(length_and_midpoint(&line, Some([0.5, 0.5])), None);
     }
 }
 

@@ -163,6 +163,11 @@ pub trait Curves: Backend {
     /// Sample `curve` over `interval` (or its natural range when `None`) at `distance` arc length
     /// from its start (or from its end when `from_end` is `true`).
     fn point_at_arc_length(&self, curve: &Curve, interval: Option<[f64; 2]>, from_end: bool, distance: f64) -> Result<CurveSample, CurveRefused>;
+    /// `curve`'s arc length over `interval` (or its natural range when `None`) and the point
+    /// halfway along it, as [`Curves::arc_length`] and [`Curves::point_at_arc_length`] give
+    /// them. `None` where either refuses, the length is not finite and positive, or the point
+    /// is not finite.
+    fn length_and_midpoint(&self, curve: &Curve, interval: Option<[f64; 2]>) -> Option<(f64, [f64; 3])>;
     /// `curve` at the parameter `t`, differentiated as far as `order` asks, exactly: closed form
     /// on a line or conic, the basis functions' own on a spline (weights divided out), the
     /// segment's on a polyline. `None` where it has no such value there: `t` not finite, a

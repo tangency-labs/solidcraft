@@ -230,6 +230,18 @@ pub fn point_at_arc_length(curve: &Curve, interval: Option<[f64; 2]>, from_end: 
     }
 }
 
+/// `curve`'s arc length over `interval` (or its natural range when `None`) and the point halfway
+/// along it, as [`arc_length`] and [`point_at_arc_length`] give them; `None` where either refuses,
+/// the length is not finite and positive, or the point is not finite.
+pub fn length_and_midpoint(curve: &Curve, interval: Option<[f64; 2]>) -> Option<(f64, [f64; 3])> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.length_and_midpoint(curve, interval),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
 /// `curve` at the parameter `t`, differentiated as far as `order` asks; `None` where it has no
 /// such value there (see [`solidcraft_kernel_api::Curves::curve_at`]).
 pub fn curve_at(curve: &Curve, t: f64, order: CurveOrder) -> Result<Option<CurveAt>, CurveRefused> {

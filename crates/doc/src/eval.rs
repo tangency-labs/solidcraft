@@ -29657,21 +29657,16 @@ fn eval_sketch(
     Ok(())
 }
 
-/// Edge `index`'s length and the point halfway along it, measured on its exact curve rather than
-/// on the polyline [`Body::edges`] samples ([`ModelBody::edge_measures`], #25739). `None` where
-/// the kernel gives no exact curve or no measure, and the caller keeps the polyline's.
+/// Edge `index`'s length and the point halfway along it, measured by the kernel on its exact curve
+/// ([`kernel::curves::length_and_midpoint`]) rather than on the polyline [`Body::edges`] samples
+/// ([`ModelBody::edge_measures`], #25739). `None` where the kernel gives no exact curve or no
+/// measure, and the caller keeps the polyline's.
 fn exact_mid_and_length(body: &Body, index: usize) -> Option<(Vec3, f64)> {
     let exact = body.edge_exact(index)?;
     // The interval is on the NURBS form when the edge has one, as every point of the edge is.
-    let interval = Some(exact.interval);
     let curve = exact.form.unwrap_or(exact.curve);
-    let length = kernel::curves::arc_length(&curve, interval).ok()?;
-    if !(length.is_finite() && length > 0.0) {
-        return None;
-    }
-    let mid = kernel::curves::point_at_arc_length(&curve, interval, false, length * 0.5).ok()?.point;
-    let mid = Vec3::from(mid);
-    mid.is_finite().then_some((mid, length))
+    let (length, mid) = kernel::curves::length_and_midpoint(&curve, Some(exact.interval))?;
+    Some((Vec3::from(mid), length))
 }
 
 /// `body` moved in place to `moved` by `motion`: a Form on it follows, its support frame carried
@@ -30575,6 +30570,7 @@ impl PlacedBodies {
             fresh.measured = placed.measured.clone();
             fresh.joint_faces = placed.joint_faces.clone();
             fresh.faces = placed.faces.clone();
+            fresh.edge_measures = placed.edge_measures.clone();
             fresh.mesh_placement = placed.mesh_placement.clone();
             fresh.measure_placement = placed.measure_placement.clone();
             fresh.plan = placed.plan.clone();

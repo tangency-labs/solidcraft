@@ -531,14 +531,26 @@ mod edge_measures {
     use super::*;
 
     /// What `model.edges` measured on every call before: [`kernel::Body::edges`], then each
-    /// edge's `mid` and `length` on its exact curve where the kernel gives one. `Debug` of an
-    /// `f64` round-trips, so equal text is equal bits.
+    /// edge's `mid` and `length` on its exact curve where the kernel gives one, from
+    /// `arc_length` and `point_at_arc_length` called one after the other. `Debug` of an `f64`
+    /// round-trips, so equal text is equal bits.
     fn measured_again(body: &kernel::Body, tol: f64) -> std::result::Result<String, String> {
+        let exact = |index: usize| -> Option<(Vec3, f64)> {
+            let exact = body.edge_exact(index)?;
+            let interval = Some(exact.interval);
+            let curve = exact.form.unwrap_or(exact.curve);
+            let length = kernel::curves::arc_length(&curve, interval).ok()?;
+            if !(length.is_finite() && length > 0.0) {
+                return None;
+            }
+            let mid = Vec3::from(kernel::curves::point_at_arc_length(&curve, interval, false, length * 0.5).ok()?.point);
+            mid.is_finite().then_some((mid, length))
+        };
         let edges = body.edges(tol).map_err(|e| e.to_string())?;
         let old: Vec<EdgeMeasure> = edges
             .iter()
             .map(|e| {
-                let (mid, length) = super::super::exact_mid_and_length(body, e.index).unwrap_or((e.mid, e.length));
+                let (mid, length) = exact(e.index).unwrap_or((e.mid, e.length));
                 EdgeMeasure { index: e.index, mid, length, start: e.points.first().copied(), end: e.points.last().copied() }
             })
             .collect();
