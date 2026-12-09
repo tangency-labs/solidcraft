@@ -109,6 +109,38 @@ fn a_click_that_moves_along_a_piece_still_trims_it() {
     assert!((0..sk.curves.len()).all(|ci| sk.shape(ci).is_some_and(|s| s.dist(Vec2::new(10.0, 5.0)) > 1e-3)));
 }
 
+/// A quick flick: the last move crosses the vertical line's middle piece and arrives in the same
+/// frame as the release. It trims that piece, as it does when the move comes a frame earlier.
+#[test]
+fn a_move_that_arrives_with_the_release_still_trims() {
+    let flick = |one_frame: bool| {
+        let (mut h, _) = ladder();
+        let undo = h.app.session.undo.len();
+        let a = screen(&mut h, 5.0, 3.0);
+        let b = screen(&mut h, 8.0, 3.0);
+        let c = screen(&mut h, 15.0, 3.0);
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.frame_with(vec![egui::Event::PointerMoved(a)]);
+        h.frame_with(vec![button(a, true)]);
+        h.frame_with(vec![egui::Event::PointerMoved(b)]);
+        h.frame_with(vec![egui::Event::PointerMoved(b)]);
+        assert!(h.app.viewport.trim_drag, "the drag is under way before the flick");
+        if one_frame {
+            h.frame_with(vec![egui::Event::PointerMoved(c), button(c, false)]);
+        } else {
+            h.frame_with(vec![egui::Event::PointerMoved(c)]);
+            h.frame_with(vec![button(c, false)]);
+        }
+        h.frames(3);
+        assert!(!h.app.viewport.trim_drag);
+        let sk = sketch(&h);
+        let middle_gone = (0..sk.curves.len()).all(|ci| sk.shape(ci).is_some_and(|s| s.dist(Vec2::new(10.0, 5.0)) > 1e-3));
+        (h.app.session.undo.len() - undo, sk.curves.len(), middle_gone)
+    };
+    assert_eq!(flick(false), (1, 4, true), "move and release apart");
+    assert_eq!(flick(true), (1, 4, true), "move and release in one frame");
+}
+
 fn run(h: &mut Harness, id: &str, p: Value) -> Value {
     match h.app.run(id, p.clone()) {
         Ok(v) => v,
