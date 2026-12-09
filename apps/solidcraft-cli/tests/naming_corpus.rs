@@ -19,6 +19,9 @@
 //! demo and typical designs in `tests/action_matrix/designs`, the reference recipes), the sample
 //! designs, the engine's design fixtures and the older designs kept by the hole matrix, taper
 //! and projection tests.
+// The checks shared by the sample and the whole corpus print what they report and skip;
+// clippy.toml `allow-print-in-tests` covers only #[test] functions.
+#![allow(clippy::print_stderr)]
 
 use solidcraft_engine::geom::prelude::*;
 use std::path::{Path, PathBuf};
