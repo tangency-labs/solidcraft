@@ -186,6 +186,18 @@ pub struct WeldTypeDraft {
     overlap: String,
 }
 
+/// A length of an intermittent row on its run (6d): `start` mm from the run's first end and
+/// `length` long, between `room` (the previous length's end, or the run's first end, and the next
+/// one's start, or the run's last end); `of` lengths on its side.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SectionSpan {
+    pub run: [[f64; 3]; 2],
+    pub start: f64,
+    pub length: f64,
+    pub room: [f64; 2],
+    pub of: usize,
+}
+
 /// The command adapter consumes the active draft.
 #[derive(Clone, Debug)]
 pub struct WeldPanelState {
@@ -220,17 +232,44 @@ pub struct WeldPanelState {
     pub surfacing_rows: bool,
     pub sheet_picked: bool,
     pub tangent_chain: bool,
+    /// Intermittent lengths (6b): how many (empty: as many as fit along the path), each
+    /// `span_length` long, `span_pitch` apart centre to centre or `span_gap` apart end to start
+    /// (`span_by_gap`).
     pub span_count: String,
     pub span_pitch: String,
     pub span_length: String,
+    pub span_gap: String,
+    pub span_by_gap: usize,
     pub spans: bool,
+    /// From/To (6a): the weld covers part of its path, `extent_length` long from `extent_start`
+    /// (mm, expressions) after the path's start.
+    pub extent: bool,
+    pub extent_start: String,
+    pub extent_length: String,
+    /// The length of the weld's path (mm), as its preview's builder tells it; none before a
+    /// preview, or where the builder does not tell it.
+    pub path_length: Option<f64>,
+    /// The straight run From/To is laid along, from the end its start is measured from, as the
+    /// preview's builder tells it: the drag arrows for the start and the length stand on it.
+    pub path_run: Option<[[f64; 3]; 2]>,
+    /// The lengths of an intermittent row in space, per side built, with the run they are laid
+    /// along from the end they are measured from, as the preview's builder tells them (6d).
+    pub section_runs: Vec<([[f64; 3]; 2], Vec<solidcraft_engine::doc::weld_fillet::PlacedSection>)>,
+    /// The lengths set on their own (6d), saved with the weld.
+    pub sections: Vec<solidcraft_engine::doc::weld::WeldSection>,
+    /// The length picked in the view, as (other side, number): its drag arrows are shown.
+    pub section_picked: Option<(bool, u32)>,
+    /// The Instances to skip field is active: each length has a checkbox in the view.
+    pub skipping: bool,
     pub both_sides: bool,
     /// With `both_sides`: the other side's own weld where it differs from the arrow side (set in
     /// the symbol editor: its type, groove, finish and sizes are read from here, the rest is this
     /// panel's). None: the same weld on both sides.
     pub other: Option<Box<WeldPanelState>>,
     pub staggered: bool,
+    /// The start end's shape and the last end's (6c): square, tapered, rounded.
     pub ends: usize,
+    pub last_end: usize,
     pub sharp_mitre: bool,
     /// An edge weld's cap wrapped round its path's corners instead of following the material.
     pub wrap_corners: bool,
@@ -307,14 +346,26 @@ impl Default for WeldPanelState {
             surfacing_rows: false,
             sheet_picked: false,
             tangent_chain: false,
-            span_count: "4".into(),
+            span_count: String::new(),
             span_pitch: "40".into(),
             span_length: "10".into(),
+            span_gap: "30".into(),
+            span_by_gap: 0,
             spans: false,
+            extent: false,
+            extent_start: "0".into(),
+            extent_length: "100".into(),
+            path_length: None,
+            path_run: None,
+            section_runs: Vec::new(),
+            sections: Vec::new(),
+            section_picked: None,
+            skipping: false,
             both_sides: false,
             other: None,
             staggered: false,
             ends: 0,
+            last_end: 0,
             sharp_mitre: false,
             wrap_corners: false,
             merge_crossing: true,
@@ -370,6 +421,90 @@ impl WeldPanelState {
 
     pub fn where_kind(&self) -> WhereKind {
         if self.weld_type == WeldType::Tack && self.tack_mode == 2 { WhereKind::Point } else { self.weld_type.info().kind }
+    }
+
+    /// The weld types whose bead From/To cuts (6a); a fillet closed round its joint has no ends to
+    /// measure from.
+    pub fn extent_built(&self) -> bool {
+        match self.weld_type {
+            WeldType::Fillet => !self.closed_run,
+            WeldType::Butt | WeldType::Edge | WeldType::Seam => true,
+            _ => false,
+        }
+    }
+
+    /// The length `number` of a side's row as set on its own (6d), added with nothing set when it
+    /// has no edit yet.
+    pub fn section_mut(&mut self, other_side: bool, number: u32) -> &mut solidcraft_engine::doc::weld::WeldSection {
+        let at = match self.sections.iter().position(|s| s.number == number && s.other_side == other_side) {
+            Some(at) => at,
+            None => {
+                self.sections.push(solidcraft_engine::doc::weld::WeldSection { number, other_side, ..Default::default() });
+                self.sections.len() - 1
+            }
+        };
+        &mut self.sections[at]
+    }
+
+    /// Where the length `number` of a side's row stands on its run (6d), its own start and length
+    /// where set: see [`SectionSpan`].
+    pub fn section_span(&self, other_side: bool, number: u32) -> Option<SectionSpan> {
+        let (run, row) = self.section_runs.iter().find(|(_, row)| row.first().is_some_and(|s| s.other_side == other_side))?;
+        let along = |q: [f64; 3]| (0..3).map(|k| (q[k] - run[0][k]).powi(2)).sum::<f64>().sqrt();
+        let mut spans: Vec<(u32, [f64; 2])> = row
+            .iter()
+            .map(|s| {
+                let edit = self.sections.iter().find(|e| e.number == s.number && e.other_side == other_side);
+                let start = edit.and_then(|e| e.start).unwrap_or_else(|| along(s.ends[0]));
+                let length = edit.and_then(|e| e.length).unwrap_or_else(|| along(s.ends[1]) - along(s.ends[0]));
+                (s.number, [start, length])
+            })
+            .collect();
+        spans.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+        let k = spans.iter().position(|(n, _)| *n == number)?;
+        let [start, length] = spans[k].1;
+        let low = k.checked_sub(1).map_or(0.0, |j| spans[j].1[0] + spans[j].1[1]);
+        let high = spans.get(k + 1).map_or_else(|| along(run[1]), |(_, s)| s[0]);
+        Some(SectionSpan { run: *run, start, length, room: [low, high], of: row.len() })
+    }
+
+    /// Staggered is offered: a fillet's intermittent lengths on both sides (6b).
+    pub fn staggered_shown(&self) -> bool {
+        self.spans && self.both_sides && self.weld_type == WeldType::Fillet && self.extent_built()
+    }
+
+    /// The intermittent lengths' pitch as saved (an expression): typed, or the length plus the
+    /// gap (6b).
+    pub fn span_pitch_text(&self) -> String {
+        if self.span_by_gap == 1 { format!("({}) + ({})", self.span_length.trim(), self.span_gap.trim()) } else { self.span_pitch.clone() }
+    }
+
+    /// The intermittent lengths' pitch as a number, where the boxes hold numbers.
+    pub fn span_pitch_value(&self) -> Option<f64> {
+        let number = crate::ui_kit::parse_number;
+        if self.span_by_gap == 1 { Some(number(&self.span_length)? + number(&self.span_gap)?) } else { number(&self.span_pitch) }
+    }
+
+    /// How many intermittent lengths: the count typed, else as many whole ones as fit along the
+    /// path (within From/To), as long as the preview has told the path's length (6b).
+    pub fn span_count_value(&self) -> Option<u32> {
+        if !self.span_count.trim().is_empty() {
+            return self.span_count.trim().parse().ok();
+        }
+        let number = crate::ui_kit::parse_number;
+        let (length, pitch, path) = (number(&self.span_length)?, self.span_pitch_value()?, self.path_length?);
+        let room = if self.extent {
+            let start = if self.extent_start.trim().is_empty() { 0.0 } else { number(&self.extent_start)? };
+            number(&self.extent_length)?.min(path - start)
+        } else {
+            path
+        };
+        if !(length > 0.0 && pitch > 0.0 && room.is_finite()) {
+            return None;
+        }
+        // a length ending within a hair of the path's end fits
+        let more = ((room - length) / pitch + 1e-9).floor().clamp(0.0, 9999.0);
+        Some(more as u32 + 1)
     }
 
     /// A fillet sized by two legs: chosen in the panel, or a leg has a value (a saved weld's).

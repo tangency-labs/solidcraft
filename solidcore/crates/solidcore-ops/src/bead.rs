@@ -610,8 +610,8 @@ pub struct MeetRead {
     pub joints: usize,
 }
 
-/// The angle of `meet` ([`meet_angle`]) and the joints of it cut short where a part ends, or
-/// `None` where the faces meet along no edge of either.
+/// The angle of `meet` ([`meet_angle`]), its first joint's ends and length, and the joints of it
+/// cut short where a part ends, or `None` where the faces meet along no edge of either.
 ///
 /// # Errors
 /// [`Error::Argument`] for an index past its list; the kernel's other errors.

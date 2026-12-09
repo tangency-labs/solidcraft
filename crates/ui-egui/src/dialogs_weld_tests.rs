@@ -68,6 +68,30 @@ fn weld_picks_in_the_view_are_saved_as_references_and_edit_brings_them_back() {
     assert_eq!(state.panel.root, 0);
 }
 
+/// 6c: the start end and the last end are saved apart, the last only where it differs, and Edit
+/// Weld brings both back (a weld saved before has one shape for both).
+#[test]
+fn weld_start_and_last_end_are_saved_apart_and_edit_brings_them_back() {
+    let mut app = app();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    (state.panel.ends, state.panel.last_end) = (1, 1);
+    let p = request(&d).unwrap();
+    assert_eq!((&p["ends"], &p["last_end"]), (&json!("tapered"), &Value::Null), "the same shape: no last_end");
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.last_end = 2;
+    assert_eq!(request(&d).unwrap()["last_end"], "rounded");
+    for (saved, want) in [(json!({"ends":"tapered","last_end":"rounded"}), (1, 2)), (json!({"ends":"rounded"}), (2, 2))] {
+        let mut params = json!({"weld_type":"fillet"});
+        params.as_object_mut().unwrap().extend(saved.as_object().unwrap().clone());
+        app.run("weld.create", params).unwrap();
+        let id = app.session.doc.welds.last().unwrap().id;
+        edit(&mut app, id);
+        let Kind::Weld(state) = &app.dialog.as_ref().expect("Edit Weld opens the Weld panel").kind else { panic!() };
+        assert_eq!((state.panel.ends, state.panel.last_end), want, "{saved}");
+    }
+}
+
 #[test]
 fn weld_picks_go_to_the_group_the_builder_reads_them_from() {
     use crate::weld_panel::WeldType;
@@ -459,6 +483,84 @@ fn an_edge_weld_from_the_panel_saves_a_width_only_when_typed() {
         dialog.panel.pick_type(kind);
         assert_eq!(params(&dialog).unwrap()["size"]["w"], "6.0", "{kind:?}");
     }
+}
+
+/// 6a: From/To is sent as [start, length] on the types that build it (an empty start is 0), and
+/// not on the others; Edit Weld opens with it, keeps the saved start apart from the picks shown,
+/// and sends it back with them.
+#[test]
+fn weld_from_to_is_saved_on_the_types_that_build_it_and_edit_keeps_its_start() {
+    use crate::weld_panel::WeldType;
+    let mut dialog = WeldDialog::default();
+    (dialog.panel.extent, dialog.panel.extent_start, dialog.panel.extent_length) = (true, String::new(), "25".into());
+    for (kind, sent) in [
+        (WeldType::Fillet, true),
+        (WeldType::Butt, true),
+        (WeldType::Edge, true),
+        (WeldType::Seam, true),
+        (WeldType::Spot, false),
+        (WeldType::Tack, false),
+    ] {
+        dialog.panel.pick_type(kind);
+        let p = params(&dialog).unwrap();
+        assert_eq!(p.get("extent").cloned(), sent.then(|| json!(["0", "25"])), "{kind:?}");
+    }
+    dialog.panel.pick_type(WeldType::Fillet);
+    dialog.panel.closed_run = true;
+    assert!(params(&dialog).unwrap().get("extent").is_none(), "a fillet round its joint has no ends");
+
+    let mut app = app();
+    let start = json!([{"face":[0.0,-20.0,8.0],"body":"Body 1","index":4}]);
+    app.run("weld.create", json!({"weld_type":"fillet","extent":["5 mm","20 mm"]})).unwrap();
+    // (a start saved as a placed weld saves it; no part here to place one on)
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc);
+    doc.welds[0].settings.picks.insert("start".into(), serde_json::from_value(start.clone()).unwrap());
+    let id = app.session.doc.welds[0].id;
+    edit(&mut app, id);
+    let d = app.dialog.as_mut().expect("Edit Weld opens the Weld panel");
+    assert!(d.inputs[0].items.is_empty(), "the saved start is no pick of the user's: {:?}", d.inputs[0].items);
+    d.inputs[0].items = vec![Sel::Face { body: "Body 1".into(), index: 2, point: solidcore_record::Vec3::new(1.0, 2.0, 3.0) }];
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert!(
+        state.panel.extent && state.panel.extent_start == "5" && state.panel.extent_length == "20",
+        "{:?}",
+        (&state.panel.extent_start, &state.panel.extent_length)
+    );
+    let p = request(d).unwrap();
+    assert_eq!(p["picks"]["start"], start);
+    assert_eq!(p["extent"], json!(["5", "20"]));
+}
+
+/// 6d: the row's lengths the preview tells reach the panel; a length's drag room ends at its
+/// neighbours (as edited), its edits are saved with the row only, and Edit Weld brings them back.
+#[test]
+fn weld_section_edits_stop_at_their_neighbours_and_are_saved_with_the_row() {
+    use solidcraft_engine::doc::weld_fillet::PlacedSection;
+    let at = |x: f64| [x, 0.0, 0.0];
+    let placed = |number, a, b| PlacedSection { number, ends: [at(a), at(b)], skip: false, other_side: false };
+    let row = vec![placed(1, 0.0, 10.0), placed(2, 40.0, 50.0), placed(3, 80.0, 90.0)];
+    let mut dialog = WeldDialog::default();
+    let preview = solidcraft_engine::weld_beads::WeldPreview { sections: vec![([at(0.0), at(100.0)], row)], ..Default::default() };
+    show_preview(&mut dialog, Ok(preview));
+    let p = &mut dialog.panel;
+    let span = p.section_span(false, 2).unwrap();
+    assert_eq!((span.start, span.length, span.room, span.of), (40.0, 10.0, [10.0, 80.0], 3));
+    assert!(p.section_span(true, 2).is_none(), "no other side's row was built");
+    p.section_mut(false, 2).length = Some(35.0);
+    p.section_mut(false, 3).skip = true;
+    assert_eq!(p.section_span(false, 3).unwrap().room, [75.0, 100.0], "the next one's room starts where the edited one ends");
+    assert_eq!(p.section_span(false, 1).unwrap().room, [0.0, 40.0]);
+    (p.spans, p.span_count) = (true, "3".into());
+    assert_eq!(params(&dialog).unwrap()["sections"], json!([{"number":2,"length":35.0},{"number":3,"skip":true}]));
+    dialog.panel.spans = false;
+    assert!(params(&dialog).unwrap().get("sections").is_none(), "no row, no lengths of it");
+    dialog.panel.spans = true;
+    let mut app = app();
+    app.run("weld.create", params(&dialog).unwrap()).unwrap();
+    let id = app.session.doc.welds[0].id;
+    edit(&mut app, id);
+    let Kind::Weld(state) = &app.dialog.as_ref().expect("Edit Weld opens the Weld panel").kind else { panic!() };
+    assert_eq!(state.panel.sections, dialog.panel.sections);
 }
 
 #[test]

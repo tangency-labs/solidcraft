@@ -299,9 +299,16 @@ pub fn joint_of(settings: &WeldSettings, parts: [&Body; 2], reach: f64) -> Resul
         return Ok(None);
     };
     if let Some(stretch) = settings.stretch {
-        (joint.path, joint.gap) = run::cut(joint.path, joint.gap, stretch);
+        joint = cut(&joint, stretch);
     }
     Ok(Some(joint))
+}
+
+/// `joint` cut to the stretch `[s, e]` of its path (fractions from its first end), the gap at the
+/// cut ends read along the run's.
+pub fn cut(joint: &FoundJoint, stretch: [f64; 2]) -> FoundJoint {
+    let (path, gap) = run::cut(joint.path, joint.gap, stretch);
+    FoundJoint { path, gap, ..joint.clone() }
 }
 
 /// A point of face `face` of `part` across from the middle of `joint`'s run, inside the face's

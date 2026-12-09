@@ -480,19 +480,75 @@ fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                 ],
             );
         }
-        // a fillet's and an edge weld's bead take end shapes (a fillet closed round its joint has
-        // no ends)
+        // a fillet's and an edge weld's bead take end shapes, its start's and its last end's
+        // each (6c; a fillet closed round its joint has no ends). English for now, as the Length
+        // section.
         let ring = state.weld_type == WeldType::Fillet && state.closed_run;
         if matches!(state.weld_type, WeldType::Fillet | WeldType::Edge) && !ring {
+            let shapes = [tr!("ui.weld.square"), tr!("ui.weld.tapered"), tr!("ui.weld.rounded")];
             render(
                 sink,
-                [Field::choice(
-                    "ends",
-                    tr!("ui.weld.ends"),
-                    &mut state.ends,
-                    &[tr!("ui.weld.square"), tr!("ui.weld.tapered"), tr!("ui.weld.rounded")],
-                )],
+                [Field::choice("ends", "Start end", &mut state.ends, &shapes), Field::choice("last_end", "Last end", &mut state.last_end, &shapes)],
             );
+            if state.spans && state.extent_built() {
+                render(
+                    sink,
+                    [Field::hint(
+                        "ends_hint",
+                        "Every intermittent length takes both: the start end's shape where it starts, the last end's where it ends.",
+                    )],
+                );
+            }
+        }
+    });
+}
+
+/// From/To (6a): the part of its path the weld covers, a start after the path's start and a
+/// length. Only the types whose bead it cuts have it (English for now, as the rest of the panel).
+fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+    if !state.extent_built() {
+        return;
+    }
+    let path = state.path_length.map(|l| format!("{l:.1} mm"));
+    group_titled(host, "length", "Length", |sink| {
+        if let Some(path) = &path {
+            render(sink, [Field::value("path_length", "Path length", path)]);
+        }
+        render(sink, [Field::toggle("extent", "Part of the path (From/To)", &mut state.extent)]);
+        if state.extent {
+            render(
+                sink,
+                [
+                    Field::text("extent_start", "Start, mm after the path's start", &mut state.extent_start, "0"),
+                    Field::text("extent_length", "Length, mm", &mut state.extent_length, "100"),
+                    Field::hint(
+                        "extent_hint",
+                        "The path starts at the joint's end the weld keeps as its start. A length past the path's end stops there.",
+                    ),
+                ],
+            );
+        }
+        // intermittent lengths (6b): weld length and gap or pitch, from the path's start (or the
+        // From/To start), as many as fit unless a count is typed
+        render(sink, [Field::toggle("spans", "Intermittent", &mut state.spans)]);
+        if state.spans {
+            render(sink, [Field::choice("span_by_gap", "Spacing", &mut state.span_by_gap, &["Pitch (centre to centre)", "Gap (end to start)"])]);
+            let (key, label, text) = if state.span_by_gap == 1 {
+                ("span_gap", "Gap, mm", &mut state.span_gap)
+            } else {
+                ("span_pitch", "Pitch, mm", &mut state.span_pitch)
+            };
+            render(
+                sink,
+                [
+                    Field::text("span_length", "Weld length, mm", &mut state.span_length, "10"),
+                    Field::text(key, label, text, "30"),
+                    Field::text("span_count", "Count (empty: as many as fit)", &mut state.span_count, ""),
+                ],
+            );
+            if state.staggered_shown() {
+                render(sink, [Field::toggle("staggered", "Staggered (other side in the gaps)", &mut state.staggered)]);
+            }
         }
     });
 }
@@ -739,12 +795,11 @@ fn made(host: &mut impl ToolBody, state: &WeldPanelState, event: &mut WeldPanelE
 /// finished and made, how it looks, then the rare things, its symbol, and what is wrong with it.
 pub(super) fn fields(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick: bool) -> WeldPanelEvent {
     let mut event = WeldPanelEvent::None;
-    // (welds in spans along the joint are not built yet: never kept)
-    state.spans = false;
     made(host, state, &mut event);
     types(host, state, &mut event);
     where_section(host, state, can_pick, &mut event);
     size::show(host, state, &mut event);
+    length(host, state);
     finish(host, state);
     advanced(host, state);
     notices(host, state, &mut event);

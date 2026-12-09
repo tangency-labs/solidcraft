@@ -53,6 +53,7 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 
+use solidcraft_kernel::bead::End;
 use solidcraft_kernel::curves as curve;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp, KernelError, affine};
@@ -1028,14 +1029,26 @@ pub fn edge_weld_on_as(
 
 /// The edge weld along a flush joint [`find_joints`](crate::weld_joints::find_joints) found between
 /// `parts` (given in the same order): the plates' ends are the joint's two flush faces, the path its
-/// straight run; as [`edge_weld_on`] otherwise.
+/// straight run, `ends` its start's and its last end's shapes; as [`edge_weld_on`] otherwise.
 ///
 /// # Errors
 /// [`EdgeRefusal::Invalid`] for an inside corner (a fillet's joint, not an edge weld's), a joint
 /// round a bend, or a joint naming a part other than the two given; those of [`edge_weld_on`]
 /// otherwise.
-pub fn edge_weld_found(parts: [&Body; 2], joint: &FoundJoint, face: Option<EdgeFace>, settings: &WeldSettings, level: Level) -> Result<Edge> {
-    let asked = EdgeAsked { face, ..EdgeAsked::default() };
+pub fn edge_weld_found(
+    parts: [&Body; 2],
+    joint: &FoundJoint,
+    face: Option<EdgeFace>,
+    ends: [End; 2],
+    settings: &WeldSettings,
+    level: Level,
+) -> Result<Edge> {
+    let shape = |e: End| match e {
+        End::Taper => EdgeEnd::Taper,
+        End::Round => EdgeEnd::Round,
+        _ => EdgeEnd::Square,
+    };
+    let asked = EdgeAsked { face, ends: ends.map(shape), ..EdgeAsked::default() };
     edge_weld_found_as(parts, joint, &asked, settings, level)?.pop().ok_or(EdgeRefusal::Invalid("an edge weld on no side"))
 }
 

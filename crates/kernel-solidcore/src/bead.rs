@@ -132,9 +132,9 @@ pub fn meet_angle(parts: &[&Body], meet: &Meet) -> Result<Option<f64>> {
     guard(WHAT, || solidcore_ops::bead::meet_angle(&pairs, meet).map_err(kernel_error))
 }
 
-/// [`meet_angle`]'s angle with the joints of `meet` cut short where a part ends (an edge longer
-/// than the face it lies on: the bead stops at the part's end), or `None` where the faces meet
-/// along no edge of either.
+/// [`meet_angle`], with the first joint's ends and length, how many joints the faces meet along
+/// and the joints cut short where a part ends ([`MeetRead`]), or `None` where they meet along no
+/// edge of either.
 ///
 /// # Errors
 /// As [`meet_angle`]'s.

@@ -76,6 +76,22 @@ mod tests {
         let other = s.doc.welds.last().unwrap().settings.other_side.clone().unwrap();
         assert_eq!((other.size.get("h"), other.face.as_str()), (Some(&1.), "flat"));
         assert!(s.execute("weld.create", &json!({"weld_type":"fillet","both_sides":true,"other_side":{"weld_type":"butt","groove":"w"}})).is_err());
+        s.execute("weld.create", &json!({"weld_type":"fillet","extent":["5 mm","2 cm"]})).unwrap();
+        assert_eq!(s.doc.welds.last().unwrap().settings.extent, Some([5., 20.]));
+        assert!(s.execute("weld.create", &json!({"weld_type":"fillet","extent":["0 mm","0 mm"]})).is_err());
+        let row = json!({"count":4,"length_mm":"30 mm","pitch_mm":"50 mm"});
+        s.execute("weld.create", &json!({"weld_type":"fillet","spans":row,"sections":[{"number":2,"start":"6.5 cm","length":"35 mm","ends":"tapered"},{"number":3,"skip":true}]}))
+            .unwrap();
+        let sections = &s.doc.welds.last().unwrap().settings.sections;
+        assert_eq!(
+            (sections[0].start, sections[0].length, sections[0].ends.as_deref(), sections[1].skip),
+            (Some(65.), Some(35.), Some("tapered"), true)
+        );
+        // a section belongs to a row, is named once, and has a usable shape
+        for sections in [json!([{"number":2,"skip":true},{"number":2}]), json!([{"number":0}]), json!([{"number":1,"ends":"pointy"}])] {
+            assert!(s.execute("weld.create", &json!({"weld_type":"fillet","spans":row,"sections":sections})).is_err(), "{sections}");
+        }
+        assert!(s.execute("weld.create", &json!({"weld_type":"fillet","sections":[{"number":1,"skip":true}]})).is_err());
     }
     #[test]
     fn weld_schemas_match_keys_and_replies() {
@@ -94,10 +110,12 @@ mod tests {
                 "density",
                 "different_halves",
                 "ends",
+                "extent",
                 "face",
                 "field_weld",
                 "filler",
                 "groove",
+                "last_end",
                 "merge_crossing",
                 "ndt",
                 "nugget_depth",
@@ -115,6 +133,7 @@ mod tests {
                 "replace",
                 "root",
                 "root_gap",
+                "sections",
                 "sharp_mitre",
                 "sheet_picked",
                 "side",
@@ -323,6 +342,14 @@ pub struct WeldCreateParams {
     /// Optional intermittent elements: count, length_mm and pitch_mm.
     #[serde(default)]
     pub spans: Option<WeldSpansParams>,
+    /// From/To: [start, length] (mm), the start from the path's start. Fillet, butt, edge and seam
+    /// welds along one run. Omitted: the whole path.
+    #[serde(default)]
+    pub extent: Option<[LengthExpr; 2]>,
+    /// Lengths of the intermittent row (spans) set on their own or left out, each by its number
+    /// in the row (1 the first from the weld's start). Omitted: the row as laid.
+    #[serde(default)]
+    pub sections: Option<Vec<WeldSectionParams>>,
     /// both sides. Default: false.
     #[serde(default)]
     pub both_sides: Option<bool>,
@@ -364,9 +391,13 @@ pub struct WeldCreateParams {
     /// Semantic side: arrow (default) or other.
     #[serde(default)]
     pub side: Option<String>,
-    /// End treatment: square (default), tapered or rounded.
+    /// End treatment: square (default), tapered or rounded; the start's, and the last end's too
+    /// unless last_end is given.
     #[serde(default)]
     pub ends: Option<String>,
+    /// The last end's treatment where it differs from the start's: square, tapered or rounded.
+    #[serde(default)]
+    pub last_end: Option<String>,
     /// Optional ISO 4063 process: 1-3 digits ("135", group "13"), an optional variant ("131-D"), several joined by + for a hybrid ("522+15").
     #[serde(default)]
     pub process: Option<String>,
@@ -453,6 +484,29 @@ pub struct WeldSpansParams {
     pub count: u32,
     pub length_mm: LengthExpr,
     pub pitch_mm: LengthExpr,
+}
+
+/// One length of an intermittent row set on its own; start and length accept length expressions
+/// in mm, the start from the path's start.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WeldSectionParams {
+    pub number: u32,
+    /// A length of the other side's row (a fillet on both sides). Default: false.
+    #[serde(default)]
+    pub other_side: Option<bool>,
+    #[serde(default)]
+    pub start: Option<LengthExpr>,
+    #[serde(default)]
+    pub length: Option<LengthExpr>,
+    /// Start end and last end: square, tapered or rounded. Omitted: the weld's.
+    #[serde(default)]
+    pub ends: Option<String>,
+    #[serde(default)]
+    pub last_end: Option<String>,
+    /// Left out. Default: false.
+    #[serde(default)]
+    pub skip: Option<bool>,
 }
 
 /// A fixed point, or an edge/face with a body name and exact topology index.

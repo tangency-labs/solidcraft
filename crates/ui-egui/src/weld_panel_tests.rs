@@ -736,6 +736,27 @@ fn weld_symbol_spans_use_length_count_and_centre_pitch_only_when_supported() {
     }
 }
 
+/// 6b: with no count typed, intermittent lengths are as many whole ones as fit along the path told
+/// by the preview (within From/To); spaced by a gap, the pitch saved is the length plus the gap.
+#[test]
+fn weld_intermittent_count_fits_the_path_and_a_gap_gives_the_pitch() {
+    let mut state = WeldPanelState { spans: true, span_length: "10".into(), span_pitch: "40".into(), ..Default::default() };
+    assert_eq!(state.span_count_value(), None, "no path length told yet");
+    state.path_length = Some(130.0);
+    assert_eq!(state.span_count_value(), Some(4), "10 at 40 along 130: 0, 40, 80, 120");
+    state.path_length = Some(129.0);
+    assert_eq!(state.span_count_value(), Some(3));
+    (state.extent, state.extent_start, state.extent_length) = (true, "20".into(), "200".into());
+    assert_eq!(state.span_count_value(), Some(3), "From/To past the path's end: 109 left");
+    state.span_count = "2".into();
+    assert_eq!(state.span_count_value(), Some(2), "typed");
+    (state.span_by_gap, state.span_gap) = (1, "5".into());
+    assert_eq!((state.span_pitch_text().as_str(), state.span_pitch_value()), ("(10) + (5)", Some(15.0)));
+    assert!(!state.staggered_shown(), "one side");
+    state.both_sides = true;
+    assert!(state.staggered_shown());
+}
+
 #[test]
 fn weld_symbol_settings_change_painted_geometry_or_labels() {
     let baseline = WeldPanelState::default();
@@ -765,7 +786,7 @@ fn weld_symbol_settings_change_painted_geometry_or_labels() {
     state.both_sides = true;
     variants.push(("both", state));
     let mut state = baseline.clone();
-    state.spans = true;
+    (state.spans, state.span_count) = (true, "4".into());
     variants.push(("spans", state));
     let mut state = baseline.clone();
     state.process = "141".into();
@@ -1100,12 +1121,23 @@ fn weld_fillet_all_around_is_offered_and_a_closed_run_has_no_side_or_ends() {
     let has = |ids: &[String], id: &str| ids.iter().any(|field| field == id);
     let mut state = WeldPanelState::default();
     let open = shown(&mut state);
-    assert!(has(&open, "side") && has(&open, "ends") && has(&open, "all_around") && !has(&open, "all_around_hint"), "{open:?}");
+    assert!(
+        has(&open, "side") && has(&open, "ends") && has(&open, "last_end") && has(&open, "all_around") && !has(&open, "all_around_hint"),
+        "{open:?}"
+    );
+    // 6c: intermittent, both shapes go to every length
+    assert!(!has(&open, "ends_hint"), "{open:?}");
+    state.spans = true;
+    assert!(has(&shown(&mut state), "ends_hint"));
+    state.spans = false;
     // a ring round a stud is all around by itself: no other side, no ends
     state.closed_run = true;
     state.side = 1;
     let closed = shown(&mut state);
-    assert!(has(&closed, "all_around") && has(&closed, "all_around_hint") && !has(&closed, "side") && !has(&closed, "ends"), "{closed:?}");
+    assert!(
+        has(&closed, "all_around") && has(&closed, "all_around_hint") && !has(&closed, "side") && !has(&closed, "ends") && !has(&closed, "last_end"),
+        "{closed:?}"
+    );
     // the side set in the symbol editor is kept; the editor says the ring has no other side
     assert_eq!((state.side, state.both_sides), (1, false));
     assert!(super::sections::symbol_form::not_built(&state).iter().any(|said| said.contains("no other side")));
@@ -1117,4 +1149,37 @@ fn weld_fillet_all_around_is_offered_and_a_closed_run_has_no_side_or_ends() {
     // another weld type has no such mark in the panel
     state.pick_type(WeldType::Butt);
     assert!(!has(&shown(&mut state), "all_around"));
+}
+
+/// 6a: the Length section shows the path's length its preview told, with or without From/To, and
+/// nothing before a preview has told one.
+#[test]
+fn weld_length_section_shows_the_path_length() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::{Element, Field};
+
+    #[derive(Default)]
+    struct Host(Vec<(String, String)>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            self.0.extend(fields.iter().filter_map(|field| match field.element {
+                Element::Value(_, text) => Some((field.id.to_string(), text.to_string())),
+                _ => None,
+            }));
+        }
+    }
+
+    crate::i18n::install();
+    let shown = |state: &mut WeldPanelState| {
+        let mut host = Host::default();
+        let _event = show_body(&mut host, state);
+        host.0.into_iter().find(|(id, _)| id == "path_length").map(|(_, text)| text)
+    };
+    let mut state = WeldPanelState { weld_type: WeldType::Butt, ..Default::default() };
+    assert_eq!(shown(&mut state), None);
+    state.path_length = Some(120.0);
+    assert_eq!(shown(&mut state).as_deref(), Some("120.0 mm"));
+    state.extent = true;
+    assert_eq!(shown(&mut state).as_deref(), Some("120.0 mm"));
 }

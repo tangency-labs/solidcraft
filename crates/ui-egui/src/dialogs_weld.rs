@@ -43,6 +43,9 @@ pub struct WeldDialog {
     /// Size up to's box is armed: how many picks there were when it was clicked. The pick after
     /// them is what the weld reaches.
     size_from: Option<usize>,
+    /// The edited weld's saved `start` picks (where its From/To and intermittent lengths start,
+    /// T345): sent back with the picks, never shown as one.
+    start: Option<Value>,
 }
 
 /// A result coming from another thread: empty until it is done.
@@ -58,8 +61,8 @@ struct Jobs {
 
 /// A preview worked out off the window thread.
 struct Built {
-    /// Its beads and what the user is told about them, or why there are none.
-    beads: Result<(Vec<Body>, Vec<String>), String>,
+    /// Its beads, what the user is told about them and its path's length, or why there are none.
+    beads: Result<solidcraft_engine::weld_beads::WeldPreview, String>,
     /// For a butt weld, the shape of the groove the plates are cut to.
     groove: Option<&'static str>,
     /// For a fillet, whether its run is closed round the joint (a ring round a stud or a tube).
@@ -210,16 +213,22 @@ fn start_telling(world: Arc<ModelState>, items: &[Sel]) -> Option<Slot<Option<&'
 
 /// Show `built` as the preview: its beads ghost white in the view, or why the weld cannot be
 /// placed in red under the panel.
-fn show_preview(state: &mut WeldDialog, built: Result<(Vec<Body>, Vec<String>), String>) {
+fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_beads::WeldPreview, String>) {
     let beads = match built {
-        Ok((beads, notes)) => {
+        Ok(built) => {
             state.why = None;
-            state.notes = notes;
-            beads
+            state.notes = built.notes;
+            state.panel.path_length = built.path_length;
+            state.panel.path_run = built.path_run;
+            state.panel.section_runs = built.sections;
+            built.beads
         }
         Err(why) => {
             state.why = Some(why);
             state.notes.clear();
+            state.panel.path_length = None;
+            state.panel.path_run = None;
+            state.panel.section_runs.clear();
             Vec::new()
         }
     };
@@ -324,19 +333,21 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
         state.previewed = key.clone();
         let plan = if shown.is_empty() { Ok(None) } else { app.session.weld_preview_plan(&p) };
         match plan {
-            Ok(Some((settings, world))) => {
+            Ok(Some((mut settings, world))) => {
                 state.jobs.build = Some((
                     key,
                     off_thread(move || Built {
                         groove: solidcraft_engine::weld_beads::weld_groove_shape(&settings, &world),
                         closed: solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world),
-                        beads: solidcraft_engine::weld_beads::build_weld_preview_noted(&settings, &world),
+                        // (the start its From/To or intermittent lengths chose afresh is saved in
+                        // the settings kept with the preview, for OK to place)
+                        beads: solidcraft_engine::weld_beads::build_weld_preview_saving(&mut settings, &world),
                         from: (settings, world),
                     }),
                 ));
             }
             Ok(None) => {
-                show_preview(state, Ok((Vec::new(), Vec::new())));
+                show_preview(state, Ok(Default::default()));
                 read_closed(state, false);
             }
             Err(why) => show_preview(state, Err(why)),
@@ -348,8 +359,8 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
         if key == state.previewed {
             // OK places these beads as they are: the weld is not built a second time, which
             // would hold the window for as long as the preview took
-            if let Ok((beads, _)) = &built.beads {
-                app.session.keep_weld_preview(built.from.0, &built.from.1, beads.clone());
+            if let Ok(preview) = &built.beads {
+                app.session.keep_weld_preview(built.from.0, &built.from.1, preview.beads.clone());
             }
             show_preview(state, built.beads);
             read_closed(state, built.closed);
@@ -483,6 +494,8 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         }
     }
     let ends = ["square", "tapered", "rounded"].get(p.ends).copied();
+    // the last end's shape saved only where it differs from the start's (6c)
+    let last_end = ["square", "tapered", "rounded"].get(p.last_end).copied().filter(|_| p.last_end != p.ends);
     let spot_look = ["marks", "ball", "marks_ball", "marks_pin", "pin", "dent"].get(p.spot_look).copied();
     let root = solidcraft_engine::doc::weld::ROOTS.get(p.root).copied().unwrap_or("as_welded");
     let tack_mode = ["pitch", "count", "points"].get(p.tack_mode).copied().unwrap_or("pitch");
@@ -522,12 +535,21 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         "blend_toes":blended && !no_overlap,
         "sheet_picked":p.sheet_picked,
         "tangent_chain":p.tangent_chain,
-        "spans":if p.spans {
-            let count = p.span_count.trim().parse::<u32>().map_err(|_| tr!("ui.weld.create.invalid_spans").to_string())?;
-            Some(json!({"count":count,"length_mm":p.span_length,"pitch_mm":p.span_pitch}))
+        // intermittent lengths on the types that lay them (6b), as many as fit when no count is typed
+        "spans":if p.spans && p.extent_built() {
+            let count = p.span_count_value().ok_or_else(|| tr!("ui.weld.create.invalid_spans").to_string())?;
+            Some(json!({"count":count,"length_mm":p.span_length,"pitch_mm":p.span_pitch_text()}))
         } else {None},
+        // From/To: on the types that build it, with a length typed (an empty start is 0)
+        "extent":(p.extent && p.extent_built() &&!p.extent_length.trim().is_empty()).then(|| {
+            let start = if p.extent_start.trim().is_empty() { "0" } else { p.extent_start.as_str() };
+            json!([start, p.extent_length])
+        }),
+        // the row's lengths set on their own (6d), with the row they belong to
+        "sections":(p.spans && p.extent_built() && !p.sections.is_empty()).then_some(&p.sections),
         "both_sides":both_sides,
-        "staggered":p.staggered,
+        // staggered: a fillet's intermittent lengths on both sides only (6b)
+        "staggered":p.staggered_shown() && p.staggered,
         "sharp_mitre":p.sharp_mitre,
         // the toggle shows for edge welds only: no other weld takes it from a hidden panel
         "wrap_corners":p.wrap_corners && p.weld_type == crate::weld_panel::WeldType::Edge,
@@ -540,6 +562,7 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         "penetration_shown":p.penetration_shown,
         "side":if p.side == 1 && !both_sides {"other"} else {"arrow"},
         "ends":ends,
+        "last_end":last_end,
         "process":p.process,
         "spot_look":spot_look,
         "reference_plane":"sketch",
@@ -722,7 +745,13 @@ pub(crate) fn request(d: &Dialog) -> Result<Value, String> {
             size.insert("a".into(), json!(3.0));
         }
     }
-    let picks = d.inputs.first().map(|i| grouped(state, &i.items)).unwrap_or_default();
+    let mut picks = d.inputs.first().map(|i| grouped(state, &i.items)).unwrap_or_default();
+    // an edited weld keeps its saved start; one no longer at the joint's end is chosen afresh
+    if let Some(start) = &state.start
+        && !picks.is_empty()
+    {
+        picks.insert("start".into(), start.clone());
+    }
     if !picks.is_empty() {
         p["picks"] = Value::Object(picks);
     }
@@ -803,6 +832,8 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
         Box::new(panel)
     });
     p.ends = ["square", "tapered", "rounded"].iter().position(|e| *e == s.ends).unwrap_or(p.ends);
+    p.last_end = ["square", "tapered", "rounded"].iter().position(|e| *e == s.last_end.as_deref().unwrap_or(&s.ends)).unwrap_or(p.ends);
+    p.sections = s.sections.clone();
     if let Some(process) = &s.process {
         p.process = process.clone();
     }
@@ -819,10 +850,23 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
         p.ndt_note = ndt.note.clone().unwrap_or_default();
         p.ndt_methods = ndt.methods.clone();
     }
+    p.extent = s.extent.is_some();
+    if let Some([from, length]) = s.extent {
+        (p.extent_start, p.extent_length) = (from.to_string(), length.to_string());
+    }
+    // intermittent lengths as saved: count, length and pitch (6b)
+    p.spans = s.spans.is_some();
+    if let Some(r) = &s.spans {
+        (p.span_count, p.span_length, p.span_pitch, p.span_by_gap) = (r.count.to_string(), r.length_mm.to_string(), r.pitch_mm.to_string(), 0);
+        p.span_gap = (r.pitch_mm - r.length_mm).to_string();
+    }
+    p.staggered = s.staggered;
     state.editing = Some(id);
+    // the saved start is kept apart: it is no pick of the user's
+    state.start = s.picks.get("start").and_then(|start| serde_json::to_value(start).ok());
     // the groups in the order the builder reads them, so a stud's stud and a butt's plates come first
     let order = ["ring", "groove", "line", "hole", "point", "area", "backing"];
-    let mut groups: Vec<_> = s.picks.iter().collect();
+    let mut groups: Vec<_> = s.picks.iter().filter(|(g, _)| g.as_str() != "start").collect();
     groups.sort_by_key(|(g, _)| order.iter().position(|o| *o == g.as_str()).unwrap_or(order.len()));
     let items: Vec<Sel> = groups
         .into_iter()

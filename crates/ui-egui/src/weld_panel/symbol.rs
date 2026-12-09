@@ -54,12 +54,9 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
     }
     let spans = if state.spans && sized {
         state
-            .span_count
-            .trim()
-            .parse::<u32>()
-            .ok()
+            .span_count_value()
             .zip(crate::ui_kit::parse_number(&state.span_length))
-            .zip(crate::ui_kit::parse_number(&state.span_pitch))
+            .zip(state.span_pitch_value())
             .map(|((count, length_mm), pitch_mm)| WeldSpans { count, length_mm, pitch_mm })
     } else {
         None
@@ -87,7 +84,7 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
         .into(),
         side: if on_other_side(state) { "other" } else { "arrow" }.into(),
         spans,
-        staggered: state.staggered,
+        staggered: state.staggered_shown() && state.staggered,
         both_sides: state.both_sides,
         all_around: state.all_around,
         field_weld: state.field_weld,

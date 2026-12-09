@@ -61,6 +61,30 @@ impl WeldSpans {
         Ok(())
     }
 }
+/// One length of a weld's intermittent row set on its own (6d), named by its number in the row
+/// (1: the first from the weld's start). What it leaves unset follows the row; an edit whose
+/// length the row no longer has is kept and told, not built.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WeldSection {
+    pub number: u32,
+    /// A length of the other side's row (a fillet on both sides).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub other_side: bool,
+    /// Where it starts, in millimetres from the path's start, as From/To's start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub length: Option<f64>,
+    /// Its start end's and last end's shapes, as the weld's `ends` and `last_end`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ends: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_end: Option<String>,
+    /// Left out (the Weld panel's Instances to skip).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skip: bool,
+}
 /// Fixed points or exact topology references in the body/index form used by other commands.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -241,7 +265,13 @@ pub struct WeldSettings {
     pub passes: Vec<u32>,
     pub penetration_shown: bool,
     pub side: String,
+    /// The shape of the weld's start end (square, tapered or rounded), and of its last end too
+    /// when `last_end` is none; each intermittent length's ends likewise.
     pub ends: String,
+    /// The shape of the weld's last end, where it differs from its start's (`ends`). Left out of
+    /// the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_end: Option<String>,
     pub process: Option<String>,
     pub spot_look: String,
     /// A resistance seam's nugget depth (T353): the fraction, over 0 and under 1, of each of its
@@ -298,6 +328,16 @@ pub struct WeldSettings {
     /// the same weld on both sides. Left out of the file when none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub other_side: Option<WeldOtherSide>,
+    /// The part of its path the weld covers (From/To): where it starts, in millimetres from the
+    /// path's start (the end the saved `start` pick touches), and how long it is. Fillet, butt,
+    /// edge and seam welds on one straight run or one edge. None: the whole path. Left out of the
+    /// file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extent: Option<[f64; 2]>,
+    /// Lengths of the intermittent row (`spans`) set on their own or left out (6d). Left out of
+    /// the file when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<WeldSection>,
 }
 impl Default for WeldSettings {
     fn default() -> Self {
@@ -332,6 +372,7 @@ impl Default for WeldSettings {
             penetration_shown: false,
             side: "arrow".into(),
             ends: "square".into(),
+            last_end: None,
             process: None,
             spot_look: "marks".into(),
             nugget_depth: None,
@@ -349,6 +390,8 @@ impl Default for WeldSettings {
             stretch: None,
             contact: None,
             other_side: None,
+            extent: None,
+            sections: Vec::new(),
         }
     }
 }
@@ -608,6 +651,7 @@ impl WeldSettings {
             ("tack_mode", self.tack_mode.as_str(), &["pitch", "count", "points"][..]),
             ("side", self.side.as_str(), &["arrow", "other"][..]),
             ("ends", self.ends.as_str(), &["square", "tapered", "rounded"][..]),
+            ("last_end", self.last_end.as_deref().unwrap_or("square"), &["square", "tapered", "rounded"][..]),
             ("spot_look", self.spot_look.as_str(), &["marks", "ball", "marks_ball", "marks_pin", "pin", "dent"][..]),
             ("reference_plane", self.reference_plane.as_str(), &["sketch"][..]),
         ] {
@@ -685,6 +729,23 @@ impl WeldSettings {
             && (self.weld_type != "seam" || !(f.is_finite() && f > 0. && f < 1.))
         {
             return Err("a nugget depth is a seam weld's, over 0 and under 1".into());
+        }
+        if self.extent.is_some_and(|[from, length]| !(from.is_finite() && (0.0..=MAX_DIMENSION_MM).contains(&from) && dimension(length))) {
+            return Err("a weld's From/To is a start of 0 or more and a positive length, finite".into());
+        }
+        if !self.sections.is_empty() && self.spans.is_none() {
+            return Err("sections are lengths of an intermittent weld: give it spans".into());
+        }
+        for (k, section) in self.sections.iter().enumerate() {
+            let shapes = [section.ends.as_deref(), section.last_end.as_deref()];
+            if !(1..=10000).contains(&section.number)
+                || section.start.is_some_and(|v| !(v.is_finite() && (0.0..=MAX_DIMENSION_MM).contains(&v)))
+                || section.length.is_some_and(|v| !dimension(v))
+                || shapes.into_iter().flatten().any(|v| !["square", "tapered", "rounded"].contains(&v))
+                || self.sections[..k].iter().any(|o| o.number == section.number && o.other_side == section.other_side)
+            {
+                return Err("a section needs a number 1..=10000 named once per side, a start of 0 or more and a positive length, finite, and ends square, tapered or rounded".into());
+            }
         }
         if let Some(other) = self.other_settings() {
             other.validate().map_err(|e| format!("other side: {e}"))?;

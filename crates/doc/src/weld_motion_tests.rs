@@ -392,7 +392,18 @@ fn an_edge_weld_follows_its_plates_read_back() {
             EdgePlate { body: &b, end: face_at(&b, dir(UP, there), at([4.5, 15.0, 0.0], there)) },
         ];
         let path = [SeamPiece::Line { to: at([3.0, 30.0, 0.0], there) }];
-        vec![edge_weld_on(&plates, at([3.0, 0.0, 0.0], there), &path, None, &WeldSettings::default(), Level::C).unwrap().body]
+        vec![
+            edge_weld_on(
+                &plates,
+                at([3.0, 0.0, 0.0], there),
+                &path,
+                None,
+                &WeldSettings::default(),
+                Level::C,
+            )
+            .unwrap()
+            .body,
+        ]
     };
     same_moved(&build(false), &build(true), "edge");
 }
