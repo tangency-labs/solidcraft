@@ -15,7 +15,7 @@ use crate::tool::{Tool, ToolKind};
 use crate::{CamError, Result, invalid};
 
 /// Most depth passes of one operation.
-const MAX_LEVELS: usize = 10_000;
+pub(crate) const MAX_LEVELS: usize = 10_000;
 /// Most offset rings of one pocket.
 const MAX_RINGS: usize = 2_000;
 /// Most passes across a faced area.
@@ -86,7 +86,7 @@ impl Cut {
     }
 
     /// Depth passes from the top down to the bottom, evenly spaced and at most a stepdown apart.
-    fn levels(&self) -> Result<Vec<f64>> {
+    pub(crate) fn levels(&self) -> Result<Vec<f64>> {
         let (top, bottom) = (self.heights.top, self.heights.bottom);
         let n = ((top - bottom) / self.stepdown - 1e-9).ceil().max(1.0);
         if !(n <= MAX_LEVELS as f64) {

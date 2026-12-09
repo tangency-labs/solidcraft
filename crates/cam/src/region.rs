@@ -56,7 +56,7 @@ const JOIN_TOL: f64 = 1e-6;
 /// A point this close to a piece counts as on it (mm).
 const ON_TOL: f64 = 1e-9;
 /// Loops enclosing less than this are dropped (mm²).
-const MIN_AREA: f64 = 1e-9;
+pub(crate) const MIN_AREA: f64 = 1e-9;
 /// A move ending within this of a depth is at that depth (mm), as in the engagement analysis.
 const LEVEL_TOL: f64 = 1e-6;
 /// A move whose path is shorter than this does not travel in XY (mm).

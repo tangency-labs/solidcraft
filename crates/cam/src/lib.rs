@@ -23,6 +23,7 @@ mod piece;
 mod post;
 mod region;
 mod sim;
+mod stock;
 mod tool;
 
 pub use check::verify;
