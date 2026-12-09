@@ -3839,6 +3839,31 @@ fn remove_history_keeps_references_to_the_body_faces() {
     assert!(names.contains(&painted), "{painted} is a face of the base: {names:?}");
 }
 
+/// A painted face on the body leaves a design that still saves. Moving the face's appearance to
+/// the base feature's face gave it that face's certificate too, and a design file keeps a
+/// certificate only on a strict appearance (a configuration's): the reader refused the design,
+/// so Save answered "this design would not open again, so it was not written: invalid certified
+/// face appearance", and the recovery copy, which is written without being read back, could not
+/// be opened either.
+#[test]
+fn remove_history_leaves_a_painted_face_in_a_design_that_saves() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"body_name": "Block", "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 5, 0]], "radius": 1, "name": "Round"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[5, 5, 10]], "color": "#ff0000"}));
+    let out = run(&mut s, "body.remove_history", json!({"body": "Block"}));
+    assert_eq!(out["broken"], json!([]), "{out}");
+    let file = s.design_container(solidcraft_io::DesignCompression::Fast, false, false).unwrap_or_else(|e| panic!("the design saves: {e}"));
+    let reopened = solidcraft_io::read_design(&file).unwrap();
+    let painted = s.doc.appearances.faces.iter().find(|f| f.body == "Block").cloned().expect("the face keeps its appearance");
+    assert_eq!(reopened.appearances.faces, std::slice::from_ref(&painted), "the file holds the appearance as the design has it");
+    let state = s.model.state();
+    let names = solidcraft_doc::naming::face_names(state.body("Block").unwrap());
+    assert!(painted.name.as_ref().is_some_and(|name| names.contains(name)), "{painted:?} is on a face of the base: {names:?}");
+    let copy = crate::recovery::capture_bytes(&s).unwrap();
+    assert!(crate::recovery::restore_bytes(&copy, None).is_ok(), "the recovery copy opens");
+}
+
 /// Remove History still rewrites an unsorted legacy multi-face edge name (`B|A`) when its faces
 /// move to the frozen base feature, rather than letting canonical re-sorting block the rename.
 #[test]
