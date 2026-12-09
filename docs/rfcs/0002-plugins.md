@@ -331,7 +331,7 @@ is the row's icon, as it is the entry's icon today.
 
 | | |
 |---|---|
-| What is stored | A `Plugin` feature row: the plugin id, entry name and version that last ran it, the `api_version`, the parameters, the label and icon, and the recorded script (below). One new file in `crates/doc/src/format/pending/`, as for any format change. |
+| What is stored | A `Plugin` feature row holds two versions side by side (below): the parameters, which are the smart version, and the plain version, the native commands its last run issued. With them, the label and icon, the entry name, the `api_version`, and the plugin it was made with: its id, exact version and the SHA-256 of its package. One new file in `crates/doc/src/format/pending/`, as for any format change. |
 | Parameters | Stored as the form left them, expressions included (`Tall - 100 mm`), and picks as persistent names, as a native feature stores them. The host works out the values and the current references before each run, so a change to a design parameter behind an expression reaches the plugin. |
 | Place | The row is added where the timeline's roll marker is, like any feature, and keeps its place. Later rows stay later. |
 | Look | Drawn by the timeline's one code path for rows: the plugin's icon and label, a plugin badge, and the usual failed, suppressed and rolled-back states. |
@@ -350,25 +350,49 @@ plugin builds its result with ordinary model commands through `run`, as a one-sh
 | What a run may do | Read the model and run model commands. Nothing else: no dialogs, forms, files, plugin storage writes or notices. A run is a pure function of its inputs, so rebuilding twice gives the same result. |
 | Limits | The same fuel, memory and host-call limits as an ordinary call. A run that traps, runs out, or issues a command that fails leaves the row failed with the plugin's message and none of its steps applied. Later rows rebuild as they do after any failed feature. Nothing crashes, and the design still saves and opens. |
 
-### Without the plugin
+### Two versions side by side
 
-Phase 1 of plugin features has one fallback, `recorded_script`. After every successful run the
-host stores the exact model commands the run issued, with their worked-out values, in the row.
-When the plugin is missing, turned off, or built for another `api_version`, the host replays
-that list instead of calling the plugin. The geometry comes back as it was last built. The row
-shows a notice naming the plugin, and its parameters can be read but not edited until the plugin
-is back. Opening a design never downloads or runs anything.
+Every plugin row always carries both versions, saved together every time the row runs:
 
-A recorded script only holds native commands, which section 4 already asks of a plugin's output.
-If the replay fails because something before the row changed while the plugin was away, the row
-fails with a message, as above.
+- **The smart version**: the parameters, as the form left them. Someone with the plugin sees and
+  edits the row as a thread with a size and a pitch.
+- **The plain version**: the exact model commands the last run issued, with their worked-out
+  values. These are ordinary SolidCraft steps, which section 4 already asks a plugin's output to
+  be.
+
+Opening a design replays the plain version, with or without the plugin. The plugin runs only when
+the row or something before it changes. So the same file gives the same model whoever opens it,
+by construction: the same commands on the same inputs. Saving without the plugin keeps the smart
+version untouched for the next person who has it.
+
+It is the same idea as live text and outlined text in design tools: the editable form travels with
+its plain result, and someone without the font still sees the right shapes.
+
+### Which version you get
+
+| On open | What happens |
+|---|---|
+| The same plugin, same version and package hash | The row is live: Edit opens its form, and changes re-run the plugin. |
+| The plugin is missing or turned off | The plain version is what the row is. Its parameters can be read but not edited, and a one-line notice names the plugin and version it was made with. |
+| The plugin is installed in another version or with another package hash | The stored result is kept: nothing is rebuilt silently. The row says "Made with <plugin> <version>, you have <version>". **Update to installed version** re-runs the row with the installed plugin as one undo step, and the notice lists what changed in its faces, edges and bodies. |
+| A change before the row while the plugin can't run | The plain version replays on the new inputs, as recorded steps do. If that fails, the row fails with a message. The row is marked as made from older inputs, so the next person with the plugin can re-run it. |
+
+Opening a design never downloads, installs or runs a plugin it doesn't have.
+
+### Bake
+
+**Bake to SolidCraft steps**, on the row's menu, replaces the row with its plain version as ordinary
+timeline rows, in its place, as one undo step. The new rows keep the ids the row's steps had
+(`P12.1`, `P12.2`, ...), so features after them keep their references. After a bake the design no
+longer mentions the plugin. To get the editable row back, Undo; no separate copy is kept.
 
 ### Not in this phase
 
-`recorded_mesh`, `suppress_with_warning` and `error_on_rebuild`; rows that insert components or
+`recorded_mesh`, `suppress_with_warning` and `error_on_rebuild` (the plain version is the only
+fallback); rows that insert components or
 library parts (the routing case); re-running when the plugin's own design data changes rather
-than the timeline (the PCB case); more host calls per run than an ordinary call; choosing which
-plugin version a row uses; skipping a run whose inputs have not changed; and the web build. Each
+than the timeline (the PCB case); more host calls per run than an ordinary call; installing the version a
+row was made with; skipping a run whose inputs have not changed; and the web build. Each
 is a later step on the same row.
 
 ### Tests
@@ -384,13 +408,21 @@ helical groove into a picked cylindrical face from a size and a pitch.
 3. **Expressions.** A pitch of `P / 4`: changing `P` in Parameters re-runs the row with the new
    value.
 4. **Upstream changes.** Changing the cylinder's diameter before the row re-runs it.
-5. **No plugin.** With the plugin removed, the design opens, the recorded script replays to the
-   same faces and edges, the row shows its notice, Edit is refused with a message, and a save and
-   reopen keeps the row unchanged. Put the plugin back and Edit works again.
-6. **Failures.** A run that traps, loops past its fuel, or issues a failing command leaves the row
+5. **The same model with or without the plugin.** The same file opened with the plugin and
+   without it gives byte-equal models and byte-equal STEP and STL exports. Without the plugin the
+   row shows its notice and Edit is refused with a message.
+6. **The smart version survives.** A design saved without the plugin, then opened with it, has
+   the row's parameters byte-equal to before, and Edit works.
+7. **Pinned versions.** The same plugin at another version, and the same version with a changed
+   package, each open with the stored result unchanged and the "Made with" notice. Update to
+   installed version re-runs the row; one Undo brings back the stored result exactly.
+8. **Bake.** Baking the grooved row gives ordinary rows with the same ids and a byte-equal model;
+   the chamfer and pattern after it still build; the saved file names no plugin. One Undo brings
+   back the row exactly.
+9. **Failures.** A run that traps, loops past its fuel, or issues a failing command leaves the row
    failed with its message and none of its steps applied, later rows rebuild, and nothing panics.
-7. **A run stays pure.** Opening a form, writing storage or reading a file during a run is refused.
-8. **Hostile parameters.** The row's stored parameters edited to nonsense in the file never panic
+10. **A run stays pure.** Opening a form, writing storage or reading a file during a run is refused.
+11. **Hostile parameters.** The row's stored parameters edited to nonsense in the file never panic
    on open or rebuild.
 
 The public plugins that offered to test this in #20885 (the joinery and woodwork plugins, whose
@@ -403,5 +435,12 @@ output is already native features) are the first real test beds once the host si
   order and later references break.
 - **A recorded macro as a core feature.** It would replay commands but couldn't change them, so
   thread A could never become thread B.
-- **All four fallbacks at once.** `recorded_script` covers every case in #20885 whose output is
-  native features, which section 4 asks for anyway. The others wait until a plugin needs them.
+- **All four fallbacks at once.** The plain version (section 4's `recorded_script`) covers every
+  case in #20885 whose output is native features, which section 4 asks for anyway. The others wait
+  until a plugin needs them.
+- **The plain version only as a fallback, written when the plugin goes missing.** Then a file
+  could give different models to people with and without the plugin. Storing both every time,
+  and opening from the plain one, makes them the same.
+- **Re-run on open when the plugin is there.** It would make the model depend on which plugin
+  version the reader has. Pinning the version and package hash, and updating only when asked,
+  keeps a design what its author saved.
