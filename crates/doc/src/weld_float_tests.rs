@@ -6,7 +6,8 @@
 //! round, closed at the start too), and an outside corner of a section far taller than wide wrapped
 //! whole; a 3D sketch's corner turning up (united) and down (wrapped), each with its notice; a
 //! U-turn split into two welds; along a sketch's conic that is a circle (Pappus) and an S-shaped
-//! cubic (its proved arcs' Pappus), a spline too tight refused as its own piece, and a 3D sketch's
+//! cubic (its proved arcs' Pappus), a long, wiggly spline of some 320 arcs as one body, a tangent
+//! run of lines and an arc swept as one, a spline too tight refused as its own piece, and a 3D sketch's
 //! spline refused as not built yet (W16); pieces that do not join and an up direction along the
 //! path refused; a concave face too deep refused with the depth that builds, which builds; the weld
 //! moved and turned with its path (T216); and a spot built from a sketch point and normal, the same
@@ -155,6 +156,20 @@ fn along_an_arc_the_weld_is_its_section_turned_either_way() {
         let (body, _) = one(&path, &fillet(), &flat());
         close(volume(&body), AREA * distance * FRAC_PI_2, "arc");
     }
+}
+
+/// Pieces that carry on one another tangent are swept along together as one body, as exact: a
+/// line 50 long, a quarter arc of radius 50 turning left, a line 50 long, `18 (50 + 48 π / 2 + 50)`.
+#[test]
+fn a_tangent_run_of_lines_and_an_arc_is_one_sweep_as_exact_as_its_pieces() {
+    let path = [
+        line(v(0.0, 0.0, 0.0), v(50.0, 0.0, 0.0)),
+        PathSeg::Arc { a: v(50.0, 0.0, 0.0), center: v(50.0, 50.0, 0.0), axis: v(0.0, 0.0, 1.0), angle: FRAC_PI_2 },
+        line(v(100.0, 50.0, 0.0), v(100.0, 100.0, 0.0)),
+    ];
+    let (body, notes) = one(&path, &fillet(), &flat());
+    assert!(notes.is_empty(), "{notes:?}");
+    close(volume(&body), AREA * (100.0 + 48.0 * FRAC_PI_2), "a tangent run");
 }
 
 #[test]
@@ -351,4 +366,32 @@ fn a_spot_from_a_sketch_point_and_normal_is_the_same_spot_wherever_it_is() {
     // a sketch point on a tilted sketch plane, no part anywhere
     let there = SpotWeld { at: [3.0, -4.0, 7.0], normal: [1.0, 2.0, 2.0], ..here.clone() };
     close(total(&there), total(&here), "spot");
+}
+
+/// W16 review: a long, wiggly sketch spline, `y = 10 sin(2πx / 80)` over 400 mm as 20 cubic spans,
+/// fitted as some 320 arcs, builds as one valid weld: the arcs are swept along together, not
+/// united one by one (the kernel did not unite them). Five whole waves arrive as they leave, so
+/// the turns add to nothing and the weld is the section's area times the arcs' length.
+#[test]
+fn along_a_long_wiggly_spline_the_weld_is_one_body() {
+    let f = |x: f64| Vec2::new(x, 10.0 * (2.0 * PI * x / 80.0).sin());
+    let d = |x: f64| Vec2::new(1.0, 10.0 * 2.0 * PI / 80.0 * (2.0 * PI * x / 80.0).cos());
+    let h = 20.0;
+    let path: Vec<PathSeg> = (0..20)
+        .map(|i| {
+            let (x0, x1) = (f64::from(i) * h, f64::from(i + 1) * h);
+            let (p0, p3) = (f(x0), f(x1));
+            PathSeg::Curve { plane: Plane::XY, seg: Seg2::Cubic { p0, p1: p0 + d(x0) * (h / 3.0), p2: p3 - d(x1) * (h / 3.0), p3 } }
+        })
+        .collect();
+    let mut length = 0.0;
+    for piece in &path {
+        let PathSeg::Curve { seg, .. } = piece else { panic!("a sketch curve") };
+        for s in seg.fit_arcs_within(FREE_CURVE_TOL, None, true).unwrap() {
+            length += PathSeg::of_sketch(&Plane::XY, &s).length().unwrap();
+        }
+    }
+    let (body, notes) = one(&path, &fillet(), &flat());
+    assert!(notes.is_empty(), "{notes:?}");
+    close(volume(&body), AREA * length, "along a long, wiggly spline");
 }

@@ -1,7 +1,9 @@
 //! Floating welds (T79): a fillet or groove weld along a sketched path, with no part at all: a
 //! sketch's lines and arcs, a 3D sketch's, or construction lines. The section is the kernel's
 //! fill of the channel ([`fill_channel`]), as on a part; it is carried along the path piece by
-//! piece, each line extruded and each arc turned about its axis, so every piece is exact.
+//! piece, a line extruded and an arc turned about its axis, so every piece is exact; pieces that
+//! carry on one another tangent are swept along together as one body (the kernel's sweep along
+//! lines and arcs, exact too).
 //!
 //! SolidCraft's own: solidcore and solidcore-ops hold no weld (bherbruck on #18409). Nothing here
 //! reads or writes a part. A spot weld needs nothing new to float: [`crate::weld_spot::spot_weld`]
@@ -33,7 +35,8 @@
 //! [`FREE_CURVE_TOL`] of it, both ways ([`Seg2ArcFit::fit_arcs_within`], certified, with no limit
 //! on their number): the joints between them are tangent, or turn too little to move the section
 //! by the zone tolerance (where the fit takes a chord for an arc of a vast radius), so the weld runs
-//! on round it with no corner, and every piece is exact as above. The kernel's sweep along the curve itself is fitted,
+//! on round it with no corner, swept along them as one body (a long, wiggly spline is hundreds of
+//! arcs, which the kernel would not unite piece by piece). The kernel's sweep along the curve itself is fitted,
 //! not proved, so it is not used.
 //!
 //! # Not covered
@@ -47,7 +50,7 @@ use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{
     Body, BoolOp, ChannelFill, FillFailure, FillOptions, KernelError, PathSeg, affine, extrude_planar_regions, fill_channel, planar_regions_boolean,
-    profiles, revolve_whole, union_all,
+    profiles, revolve_whole, sweep, union_all,
 };
 
 /// A floating weld's section, in the plane square to the path at its start (`x` left of the path,
@@ -149,6 +152,8 @@ pub fn float_weld(path: &[PathSeg], up: [f64; 3], section: &FloatSection, option
     let mut welds = Vec::new();
     let mut notes = Vec::new();
     let mut bodies: Vec<Body> = Vec::new();
+    // the pieces since the last corner, each with its section's plane: swept as one body
+    let mut run: Vec<(PathSeg, Plane)> = Vec::new();
     // the frame at the end of the piece before: where it ends, its direction, up
     let mut before: Option<(Vec3, Vec3, Vec3)> = None;
     // where the path starts and its direction there, to close a path that ends where it starts
@@ -175,11 +180,13 @@ pub fn float_weld(path: &[PathSeg], up: [f64; 3], section: &FloatSection, option
                     Corner::Straight => n_before,
                     Corner::UTurn => {
                         notes.push(FloatNote::UTurn { joint: from(i) });
+                        bodies.extend(run_bodies(&region, &std::mem::take(&mut run))?);
                         welds.push(united(&bodies)?);
                         bodies.clear();
                         n_before
                     }
                     Corner::Turned { up, fill, out_of_plane } => {
+                        bodies.extend(run_bodies(&region, &std::mem::take(&mut run))?);
                         bodies.extend(fill);
                         if let Some(angle) = out_of_plane {
                             notes.push(FloatNote::CornerOutOfPlane { joint: from(i), angle });
@@ -194,10 +201,7 @@ pub fn float_weld(path: &[PathSeg], up: [f64; 3], section: &FloatSection, option
         first.get_or_insert((start, t));
         let plane = Plane { origin: start, x: left_of(t, n)?, y: n };
         match *piece {
-            PathSeg::Line { a, b } => {
-                bodies.push(extrude_planar_regions(&plane, std::slice::from_ref(&region), 0.0, len(b - a))?);
-                before = Some((b, t, n));
-            }
+            PathSeg::Line { b, .. } => before = Some((b, t, n)),
             PathSeg::Arc { a, center, axis, angle } => {
                 let radius = len(a - center);
                 let centre = plane.to_local(center);
@@ -205,17 +209,15 @@ pub fn float_weld(path: &[PathSeg], up: [f64; 3], section: &FloatSection, option
                 if reach >= radius - zone {
                     return Err(FloatRefusal::ArcTighterThanSection { piece: from(i), radius, reach });
                 }
-                // the axis lies in the section's plane (square to the tangent); a positive turn
-                // moves the section toward the plane's normal, the path's direction
-                let along = plane.to_local(a + axis);
-                bodies.extend(revolve_whole(&plane, std::slice::from_ref(&region), centre, along, angle.abs())?);
                 let turn = affine::rotation([0.0; 3], axis.into(), angle)?;
                 let end = affine::apply_point(&affine::rotation(center.into(), axis.into(), angle)?, a.into());
                 before = Some((end.into(), affine::apply_point(&turn, t.into()).into(), affine::apply_point(&turn, n.into()).into()));
             }
             PathSeg::Curve { .. } | PathSeg::Bezier(_) => return Err(FloatRefusal::FreeCurve { piece: from(i) }),
         }
+        run.push((*piece, plane));
     }
+    bodies.extend(run_bodies(&region, &run)?);
     // a closed path (a sketched rectangle) turns at its start too
     if let (Some((end, t, n)), Some((start, first_t))) = (before, first)
         && path.len() > 1
@@ -250,6 +252,36 @@ fn lines_and_arcs(path: &[PathSeg]) -> Result<(Vec<PathSeg>, Vec<usize>)> {
         out.extend(pieces);
     }
     Ok((out, from))
+}
+
+/// The bodies of `run`, pieces that carry on one another tangent, each with its section's plane:
+/// one piece extruded (a line) or turned (an arc), as exact as it is; several swept as one body
+/// (the kernel's sweep along lines and arcs end to end, exact, with the section kept square to
+/// the path as each piece turns it), so a spline's many fitted arcs are one body, not hundreds to
+/// unite; piece by piece where the kernel does not sweep them.
+fn run_bodies(region: &Region2, run: &[(PathSeg, Plane)]) -> Result<Vec<Body>> {
+    if let [_, _, ..] = run
+        && let Some((_, plane)) = run.first()
+    {
+        let pieces: Vec<PathSeg> = run.iter().map(|(piece, _)| *piece).collect();
+        if let Ok(body) = sweep(plane, region, &pieces) {
+            return Ok(vec![body]);
+        }
+    }
+    let mut out = Vec::new();
+    for (piece, plane) in run {
+        match *piece {
+            PathSeg::Line { a, b } => out.push(extrude_planar_regions(plane, std::slice::from_ref(region), 0.0, len(b - a))?),
+            PathSeg::Arc { a, center, axis, angle } => {
+                // the axis lies in the section's plane (square to the tangent); a positive turn
+                // moves the section toward the plane's normal, the path's direction
+                let along = plane.to_local(a + axis);
+                out.extend(revolve_whole(plane, std::slice::from_ref(region), plane.to_local(center), along, angle.abs())?);
+            }
+            PathSeg::Curve { .. } | PathSeg::Bezier(_) => return Err(FloatRefusal::Invalid("a free curve left in a weld's run")),
+        }
+    }
+    Ok(out)
 }
 
 /// The section's region filled as `options` asks.
@@ -319,7 +351,7 @@ fn corner(region: &Region2, at: Vec3, t: Vec3, up: Vec3, next: Vec3, zone: f64) 
     // twice `most` of the root) needs no fill, and the kernel turns nothing that little: the pieces
     // of a spline's fit that are not quite tangent, or two sketch lines a hair off one line
     if 2.0 * most * angle.abs() <= zone {
-        return Ok(Corner::Turned { up: turned_up, fill: Vec::new(), out_of_plane: None });
+        return Ok(Corner::Straight);
     }
     let far = 10.0 * most + 10.0;
     let half = Region2 {
