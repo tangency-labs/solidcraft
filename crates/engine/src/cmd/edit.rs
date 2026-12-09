@@ -3591,9 +3591,9 @@ fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String
 /// Extrude and Hole dialogs reopen a reference as the point stored with it and send that point
 /// back unchanged: the same point keeps the reference, so the feature still follows it. Another
 /// point replaces it. An edit that gives a reference itself, or clears it, says what it is:
-/// `given` holds that for To and From. A hole's point that keeps its reference names no face, so
-/// the name made for it goes: `new`'s names must already follow `new`'s picks as they are before
-/// the reference comes back.
+/// `given` holds that for To and From. A new hole that arrives without its reference (a redefine)
+/// may have named a face for the point; when the reference comes back the point names none, so
+/// that name goes.
 fn keep_object_refs(old: &Feature, new: &mut Feature, given: [bool; 2]) {
     let same =
         |x: Option<solidcraft_doc::FacePick>, y: Option<solidcraft_doc::FacePick>| matches!((x, y), (Some(x), Some(y)) if x.0.dist(y.0) < 1e-6);
@@ -3941,10 +3941,23 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The Hole dialog reopens a To reference as the point stored with it and sends that point
     // back (#8527). The trial drills to the reference itself: a plane's stored point is its
-    // origin, which can lie behind the hole, so as a plain point it would be refused.
-    if let FeatureKind::Hole { to: Some(stored), to_ref: Some(r), .. } = &old.kind
+    // origin, which can lie behind the hole, so as a plain point it would be refused. A hole kept
+    // in its component's frame is shown where the component puts it; the point sent is read in
+    // that frame, as `hole_with` reads it.
+    let sent_to = |to: solidcore_record::Vec3, in_component: bool| {
+        if in_component && crate::frames::mapped() {
+            solidcraft_doc::mat_inverse(&s.active_component_frame()).map(|inverse| solidcraft_doc::apply_point(&inverse, to))
+        } else {
+            Some(to)
+        }
+    };
+    if let FeatureKind::Hole { to: Some(stored), to_ref: Some(r), position_in_component, .. } = &old.kind
         && cid == "solid.hole"
-        && params.get("to").and_then(crate::params::vec3).is_some_and(|to| to.dist(stored.0) < 1e-6)
+        && params
+            .get("to")
+            .and_then(crate::params::vec3)
+            .and_then(|to| sent_to(to, *position_in_component))
+            .is_some_and(|to| to.dist(stored.0) < 1e-6)
         && let Ok(reference) = serde_json::to_value(&r.0)
         && let Some(parameters) = params.as_object_mut()
     {
