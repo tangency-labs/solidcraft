@@ -31000,7 +31000,10 @@ fn unique_body_name(st: &ModelState, base: &str) -> String {
     if st.body(base).is_none() {
         return base.to_string();
     }
-    (2..).map(|i| disambiguated_body_name(base, i)).find(|n| st.body(n).is_none()).unwrap_or_else(|| base.to_string())
+    // Every number tried spells `base` first: the names that do are read once, and each number is
+    // then looked up there instead of searching the bodies again (#28619).
+    let taken: std::collections::HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).filter(|n| n.starts_with(base)).collect();
+    (2..).map(|i| disambiguated_body_name(base, i)).find(|n| !taken.contains(n.as_str())).unwrap_or_else(|| base.to_string())
 }
 
 /// The model as a component sees it: bodies and sketches of components placed differently from
@@ -33156,6 +33159,60 @@ mod body_name_tests {
         for p in &pieces {
             assert_eq!((p.component, &p.source_transform), (5, &base.source_transform), "{}", p.name);
         }
+    }
+
+    /// [`unique_body_name`] as it was, searching the bodies once per number tried: the reference.
+    fn unique_body_name_by_search(st: &ModelState, base: &str) -> String {
+        let base = if base.trim().is_empty() { "Body" } else { base.trim() };
+        if st.body(base).is_none() {
+            return base.to_string();
+        }
+        (2..).map(|i| disambiguated_body_name(base, i)).find(|n| st.body(n).is_none()).unwrap_or_else(|| base.to_string())
+    }
+
+    /// Looking the numbers up among the names read once gives the names the search gave, in the
+    /// same order, among near spellings and duplicates (#28619).
+    #[test]
+    fn unique_body_name_matches_searching_the_bodies() {
+        let body = cube_at(0.0);
+        let pool = ["R", "R (2)", "R (2)", "R (4)", "R (02)", "R(3)", " R (5)", "R (0)", "R (2) (2)", "Rx (2)", "Body", "Body (3)", ""];
+        let bases = ["R", " R ", "R (2)", "Rx", "", "  ", "Body", "R (02)", "Q"];
+        let mut seed = 28_619u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..40 {
+            let mut st = ModelState::default();
+            for _ in 0..next(12) {
+                st.bodies.push(ModelBody::new(pool[next(pool.len())].into(), body.clone(), 1));
+            }
+            for _ in 0..30 {
+                let base = bases[next(bases.len())];
+                let expected = unique_body_name_by_search(&st, base);
+                assert_eq!(unique_body_name(&st, base), expected, "{base:?}");
+                st.bodies.push(ModelBody::new(expected, body.clone(), 2));
+            }
+        }
+    }
+
+    /// Copies of one body named one at a time search the bodies once a copy, where they searched
+    /// them once per number tried: 300 copies, 300 searches instead of 45,150 (#28619).
+    #[test]
+    fn copies_named_one_at_a_time_search_the_bodies_once_each() {
+        let body = cube_at(0.0);
+        let mut st = ModelState::default();
+        let (mut searched, mut looked_up) = (0, 0);
+        for _ in 0..300 {
+            let mut expected = String::new();
+            searched += cost_tests::counted(|| expected = unique_body_name_by_search(&st, "Pin")).body_searches;
+            let mut name = String::new();
+            looked_up += cost_tests::counted(|| name = unique_body_name(&st, "Pin")).body_searches;
+            assert_eq!(name, expected);
+            st.bodies.push(ModelBody::new(name, body.clone(), 2));
+        }
+        assert_eq!(st.bodies.last().map(|b| b.name.as_str()), Some("Pin (300)"));
+        assert_eq!((searched, looked_up), (45_150, 300));
     }
 }
 
