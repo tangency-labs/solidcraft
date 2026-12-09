@@ -768,12 +768,12 @@ same worker and contract, as its own small step.
 | | |
 |---|---|
 | Status | Draft, open for comment |
-| Started | 2026-12-07 |
+| Started | 2026-12-07; edges added 2026-12-09 |
 | Implements | `shaders@0.3` |
 
-Grows the plugin API: one new shader kind (`overlay`), three new values in `sc` (`pointer`,
-`clicks`, `reduced_motion`) and one new preference (`overlay_shader`). It needs the owner's yes, as
-every addition does.
+Grows the plugin API: one new shader kind (`overlay`), four new values in `sc` (`pointer`,
+`clicks`, `reduced_motion`, `edge_count`), one host function (`sc_edge`) and one new preference
+(`overlay_shader`). It needs the owner's yes, as every addition does.
 
 A background (amendment 1) is drawn behind everything, so a plugin character there is covered by
 the model, the grid and the floating bars. It can't see where the pointer is, and it can't react
@@ -782,6 +782,15 @@ of the view, chases the pointer now and then, and walks off when it is clicked. 
 small pictures drawn over the model, the pointer's position, and one click target. Like amendments
 1 and 3, this is additive: nothing that loads today changes, and a host without `shaders@0.3`
 refuses it with the existing message.
+
+A user asked whether, with this proposal, the cat could climb up the sides of the menus. As first
+drafted it could not: the overlay was drawn under every panel, bar and menu, and it had no idea
+where they were, so a cat could only bump into them blindly and vanish behind them. Walking along
+the top of an open menu, clinging to its side and sitting on a floating bar is what makes a
+character feel like it lives in the window rather than in a picture behind it. That needs two
+small things: where the host's panels, bars and menus are (their outlines only), and leave to
+draw over their outer frame and in a thin band just outside it. The section [Edges](#edges)
+below adds both, and keeps every other limit.
 
 ### The contract
 
@@ -824,17 +833,76 @@ struct ScSpritePixel {
 | | |
 |---|---|
 | Sprites | Up to 4 per shader (`sprites`). `place(i)` returns a box (left, top, width, height in points, each side at most 256), whether it shows, and whether it takes clicks. The host runs `place` once per sprite per frame, as it runs a tint, and then `overlay` only for pixels inside the boxes that show. Nothing is drawn outside them. |
-| Where it draws | Over the model and the grid. Under everything the host draws above the view: gizmos, dimensions, selection highlights, panels, bars, menus, dialogs, tooltips and the pointer. Never in renders, exported pictures or prints. |
+| Where it draws | Over the model and the grid. Under everything the host draws above the view: gizmos, dimensions, selection highlights, panels, bars, menus, dialogs, tooltips and the pointer. The one exception is the edge band (see [Edges](#edges)): a sprite may also cover a listed panel's, bar's or menu's outer frame and its shadow, never its inside. Never in renders, exported pictures or prints. |
 | Pointer | `sc.pointer`: the pointer's position in the view in pixels, or (-1, -1) when it is outside the view or the window is not in front. Read-only. Only `overlay` and `background` shaders get it, and only while one of them is switched on. Nothing else about the pointer or the keys is passed. |
-| One click target | At most one sprite per shader takes clicks. A plain left click inside that box, while no tool or command is running, goes to the sprite instead of the model: the host adds 1 to `sc.clicks` and picks nothing. Drags, other buttons, modifier keys and clicks while a tool runs pass through to the view as before. The box is read back a frame late, as a tint's answers are. |
+| One click target | At most one sprite per shader takes clicks. A plain left click inside that box that would otherwise reach the view (not one on a panel, bar or menu, including its frame), while no tool or command is running, goes to the sprite instead of the model: the host adds 1 to `sc.clicks` and picks nothing. Drags, other buttons, modifier keys and clicks while a tool runs pass through to the view as before. The box is read back a frame late, as a tint's answers are. |
 | Memory | The `state` grid from `shaders@0.2` works the same way here, so a sprite can remember where it is, and `sc.clicks` lets the state step react to a click. |
 | Reduced motion | `sc.reduced_motion` is 1 when the operating system asks for reduced motion, else 0. Every shader kind gets it. The host does not freeze the shader for it: the shader reads the flag and stops moving, and a plugin can then drop its separate still version. |
 | Turning it on | One overlay at a time, with a switch under its plugin's card in Preferences › Plugins (`overlay_shader`, `"<plugin>/<shader>"`, empty by default). A plugin never turns itself on. Turning the plugin off or removing it stops the overlay at once. |
 | Fallback and limits | The same checks as amendment 1, except that an overlay must define `place` and `overlay` instead of `background`. The per-pixel budget, device-loss handling and status line are the same. `place` is budgeted the same way. |
-| Not in 0.3 | Text, sprites that take keys, more than one click target, the pointer outside the view, sound, and the web build (plugins are desktop only today). |
+| Edges | `sc.edge_count` and `sc_edge(i)`: the outlines of up to 16 visible panels, floating bars and open menus, read-only, see [Edges](#edges). Only `overlay` shaders get them. |
+| Not in 0.3 | Drawing inside a panel, bar or menu, or over a dialog, tooltip or popup; text, sprites that take keys, more than one click target, the pointer outside the view, sound, and the web build (plugins are desktop only today). |
 
 Why a shader again, and not data: a cat that walks, naps and turns is pixels by nature, as a
 background is. The guards are the same as amendment 1's, plus three of its own. It draws only
-inside four small boxes and under all host UI, so it can't pass as host UI or hide a dialog. It
-takes at most one plain click and gives everything else back. And it learns only where the
-pointer is in the view, never keys, text or design data.
+inside four small boxes and under all host UI except the outer frames of panels, bars and menus,
+so it can't pass as host UI, change what a control says or hide a dialog. It takes at most one
+plain click and gives everything else back. And it learns only where the pointer is in the view
+and where the host's panels, bars and menus are, never their contents, keys, text or design data.
+
+### Edges
+
+So that a character can walk along the top of a menu, cling to its side or sit on a floating bar,
+the host tells an overlay where its panels, bars and open menus are, and lets it draw on their
+outer frame and in a thin band just outside them.
+
+```wgsl
+struct ScEdge {
+    rect: vec4<f32>,  // left, top, width, height, in points from the view's top left
+    kind: u32,        // 0 a docked panel, 1 a floating bar, 2 an open menu
+}
+
+fn sc_edge(i: u32) -> ScEdge  // for i < sc.edge_count; any other i gives a zero rect and kind 0
+```
+
+| | |
+|---|---|
+| What is listed | Every panel, floating bar and open menu (menu-bar menus, submenus and right-click menus) that is visible and lies within 24 points of the view, at most 16, the topmost first. Dialogs, tooltips, notices, drop-down lists, colour pickers and other popups are never listed. |
+| What an edge says | Its outline and its `kind`, nothing else: no title, no contents, no item count, no name or id. The rectangle is cut to the view grown by 24 points on every side, so a panel's size beyond the view is not revealed. |
+| When | Updated every frame, like `sc.pointer`. `sc.edge_count` is 0 while no overlay is switched on (the host doesn't collect them), and in renders and exports. It does not depend on `reduced_motion`: a character sitting still on a menu is not motion, and the shader already reads the flag and stops moving. |
+| The band | For each listed edge, the overlay may also draw over its frame (the outermost 2 points inside the outline) and in the band up to 24 points outside it, where the host draws its shadow. These pixels are drawn just after that panel, bar or menu, so they sit over its frame and shadow and over the view's own marks there (gizmos, dimensions, highlights), as a sprite already sits over the model. |
+| Never | The inside of any panel, bar or menu (more than 2 points inside its outline): the band is cut as four strips around the inside, never a rectangle across it. Anything the host draws later still covers the band: a menu opened over a panel, dialogs, tooltips, popups and the pointer. Outside the view and its listed frames nothing is drawn. Renders, exported pictures and prints are unchanged. |
+| Limits | Unchanged: 4 sprites, boxes at most 256 points a side, the same pixel budget. The band does not add pixels to shade: the host shades each box once and then composites the same pixels under the host UI and, cut to the strips, again after each edge that the box touches. |
+| Clicks | Unchanged, and made explicit: a click on a panel, bar or menu, its frame included, always goes to it, even where a sprite is drawn over the frame. A click in the band outside the frame is a click on the view, so the one click target rule applies there as anywhere else in the view. |
+
+Tests the host side must pass, each on the desktop renderer with a test overlay that paints every
+pixel of a 256-point box solid magenta:
+
+1. **The inside is never touched.** With the box over an open menu, a floating bar and a docked
+   panel in turn, every pixel more than 2 points inside each outline is byte-equal with and without
+   the overlay.
+2. **Drawing is cut to the band.** In the same frames, magenta appears only in the view outside all
+   host UI, on the 2-point frames and in the 24-point bands of listed edges, and nowhere else.
+3. **Later UI covers the band.** A right-click menu opened over a panel's band, a tooltip and a
+   dialog over a menu's band: their pixels are byte-equal with and without the overlay.
+4. **Clicks.** A plain left click on a menu's frame under the click target sprite runs the menu
+   and leaves `sc.clicks` unchanged. A click in the band outside the frame, on the sprite, adds 1.
+5. **What an edge says.** A test shader writing `sc_edge` into its state sees at most 16 entries,
+   only outlines and kinds, rectangles cut to the view grown by 24 points; 0 entries with no
+   overlay switched on, and with a dialog open nothing for the dialog itself.
+6. **Renders and exports.** A render, an exported picture and a print preview are byte-equal with
+   the overlay on and off, as for every overlay.
+7. **Caps hold.** A `place` that returns a 1000-point box or a fifth sprite is clamped and refused
+   as before; the band adds no sprite and no box.
+
+#### Alternatives considered
+
+- **Draw over everything.** The simplest rule, and the wrong one: a sprite over a menu's items or
+  a panel's fields covers controls people need, and can pass as host UI. The band keeps the inside
+  of every panel, bar and menu the host's alone.
+- **A host-side "perch" animation.** The host could offer a few fixed moves ("sit on this menu",
+  "climb that side") that a plugin picks from. That makes the host own characters and their art
+  and timing, and every new move would need an API change. Outlines plus a band let the plugin
+  own its character, as a background owns its pixels.
+- **Full layout data** (titles, ids, which panel is which). Not needed to climb an edge, and it
+  would tell a plugin what the person is working on. `kind` is the most that's useful.
