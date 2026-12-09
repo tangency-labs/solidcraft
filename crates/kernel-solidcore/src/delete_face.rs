@@ -560,8 +560,10 @@ pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
         Err(e @ KernelError::Internal(_)) => return Err(e),
         Err(e) => e,
     };
-    // Only a refusal asks the heals below, so no selection healed above changes.
-    if let Ok(Some(healed)) = guard("delete face", || heal_by_cone(body, faces)) {
+    // Only a refusal asks the heals below, so no selection healed above changes. A refusal
+    // for the cone's overlap has had the cone run already.
+    let overlap = matches!(&refused, KernelError::Invalid(m) if m.ends_with(CONE_OVERLAP));
+    if !overlap && let Ok(Some(healed)) = guard("delete face", || heal_by_cone(body, faces)) {
         return Ok(healed);
     }
     Err(match &refused {
@@ -830,10 +832,13 @@ fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
         if del.iter().any(|&g| matches!(surf_of(&rec, g), Some(Surf::Plane { .. }))) {
             // Extending the neighbours does not look at the rest of the part: a cone run on
             // through other material (a pin's tip under an overhang) would overlap it.
-            match guard("delete face", || cone_run(body, faces))? {
-                ConeRun::Healed(healed) => return Ok(healed),
-                ConeRun::Blocked => return Err(refused),
-                ConeRun::Not => {}
+            // An error or a panic in the cone run leaves main's extension to heal, as before.
+            match guard("delete face", || cone_run(body, faces)) {
+                Ok(ConeRun::Healed(healed)) => return Ok(healed),
+                Ok(ConeRun::Blocked) => return Err(fail(CONE_OVERLAP)),
+                Ok(ConeRun::Not) => {}
+                Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
+                Err(e) => log::debug!("delete_faces: the cone run failed: {e}"),
             }
             return guard("delete face", || heal_extending_curved(body, &rec, &del))?.ok_or(refused);
         }
@@ -1060,12 +1065,15 @@ fn on_neighbours(body: &Body, result: Body, neighbour: impl Fn(usize) -> Option<
     Ok(Some(result.with_history(History { operands: 1, faces, edges }, &[body])?))
 }
 
+/// Why a cone run on is refused where it would overlap the rest of the part.
+const CONE_OVERLAP: &str = "the chamfer's cone would run on into other material of the part";
+
 /// What [`cone_run`] makes of a selection.
 enum ConeRun {
     /// Not a wall (and its floor) or a pin's top under a chamfer's cone, or the plug cannot be made.
     Not,
     /// That shape, but the plug is not all air or the union fails its check: the cone would run
-    /// on into other material of the part.
+    /// on into other material of the part. Main's extension of the neighbours would overlap it.
     Blocked,
     Healed(Body),
 }
@@ -1084,9 +1092,12 @@ fn heal_by_cone(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
 /// [`heal_by_wedge`] this is a boolean: the plug between the wall and the cone run on
 /// ([`solidcore_ops::cone_plug::plug`], which checks the shape and gives the profile) is turned
 /// about the cone's axis and added to the body, which trims it against every other face of the
-/// part. Asked once the plain heal has refused, and before the plain heal that extends the
-/// neighbours, which does not look at the rest of the part: a cone run on through other material
-/// is refused here. No selection the plain heal takes on its own changes. [`ConeRun::Not`] where the selection is not that shape, or the boolean fails.
+/// part. Asked where the plain heal refuses and, for a pick with a flat face, before the plain heal
+/// that extends the neighbours (main's 3e37d80c39c), which does not look at the rest of the part.
+/// So it takes some picks that heal plain too (a blind hole's wall with its floor gives the same
+/// shape; a post's top gives one cone face where the extension leaves two), and it refuses what
+/// the extension would heal wrongly, a pin's tip run on into an overhang. [`ConeRun::Not`] where
+/// the selection is not that shape, or the boolean fails.
 fn cone_run(body: &Body, faces: &[usize]) -> Result<ConeRun> {
     use solidcore_ops::cone_plug::{Cone, Cylinder, EndPlane, plug};
     use solidcore_record::{Loop2, Plane, Region2, Vec2};
@@ -1146,8 +1157,9 @@ fn cone_run(body: &Body, faces: &[usize]) -> Result<ConeRun> {
     if body.classify_point(Vec3::from(p.middle))? != crate::PointClass::OnBoundary {
         return Ok(ConeRun::Not);
     }
+    // The shape is known now: something in the plug's way is an overlap, not another shape.
     if body.classify_point(Vec3::from(p.inside))? != crate::PointClass::Outside {
-        return Ok(ConeRun::Not);
+        return Ok(ConeRun::Blocked);
     }
     let past = if p.beyond_air { crate::PointClass::Outside } else { crate::PointClass::Inside };
     for q in &p.beyond {
@@ -1167,7 +1179,7 @@ fn cone_run(body: &Body, faces: &[usize]) -> Result<ConeRun> {
     let (Some(before), Some(after), Some(plug_volume)) = (body.volume_at(0.0), result.volume_at(0.0), tool.volume_at(0.0)) else {
         return Ok(ConeRun::Not);
     };
-    if ((after - before) - plug_volume).abs() > 1e-6 * plug_volume + 1e-9 * before {
+    if ((after - before) - plug_volume).abs() > 1e-4 * plug_volume + 1e-8 * before {
         return Ok(ConeRun::Blocked);
     }
     if !matches!(checked_locally(body, &result), Ok(None)) {
@@ -1181,7 +1193,7 @@ fn cone_run(body: &Body, faces: &[usize]) -> Result<ConeRun> {
         Some(Surf::Plane { .. }) => end_face,
         _ => None,
     })?;
-    Ok(healed.map_or(ConeRun::Blocked, ConeRun::Healed))
+    Ok(healed.map_or(ConeRun::Not, ConeRun::Healed))
 }
 
 /// A selection of curved faces the planar healer refuses (`refused`) because a neighbour is
@@ -3039,20 +3051,22 @@ mod tests {
         sound(&pointed);
     }
 
-    /// The chamfered pin under an overhang of the same part 3 over its top: the tip would run
-    /// into it (its apex is 4 over the top), so the plain refusal stands: the neighbours extended
-    /// alone would leave the tip inside the overhang.
+    /// The chamfered pin under an overhang of the same part, 3 over its top or 1 (the tip's apex
+    /// is 4 over the top, its middle too in the roof for the second): the tip would run into it,
+    /// so the refusal stands. The neighbours extended alone would leave the tip inside the roof.
     #[test]
     fn a_chamfered_pins_top_under_an_overhang_keeps_the_plain_refusal() {
-        let wall = box_solid(Vec3::new(0.0, 0.0, 5.0), Vec3::new(5.0, 30.0, 20.0)).unwrap();
-        let roof = box_solid(Vec3::new(0.0, 0.0, 18.0), Vec3::new(40.0, 30.0, 20.0)).unwrap();
-        let walled = boolean(&chamfered_pin(), &wall, BoolOp::Union).unwrap().unwrap();
-        let bracket = boolean(&walled, &roof, BoolOp::Union).unwrap().unwrap();
-        let top = faces_where(&bracket, |p| (p.z - 15.0).abs() < 1e-6);
-        assert_eq!(top.len(), 1, "{top:?}");
-        let plain = super::heal_selection(&bracket, &top).map(|_| ()).map_err(|e| e.to_string());
-        assert!(plain.is_err());
-        assert_eq!(delete_faces(&bracket, &top).map(|_| ()).map_err(|e| e.to_string()), plain);
+        for roof_at in [18.0, 16.0] {
+            let wall = box_solid(Vec3::new(0.0, 0.0, 5.0), Vec3::new(5.0, 30.0, 20.0)).unwrap();
+            let roof = box_solid(Vec3::new(0.0, 0.0, roof_at), Vec3::new(40.0, 30.0, 20.0)).unwrap();
+            let walled = boolean(&chamfered_pin(), &wall, BoolOp::Union).unwrap().unwrap();
+            let bracket = boolean(&walled, &roof, BoolOp::Union).unwrap().unwrap();
+            let top = faces_where(&bracket, |p| (p.z - 15.0).abs() < 1e-6);
+            assert_eq!(top.len(), 1, "{roof_at}: {top:?}");
+            let plain = super::heal_selection(&bracket, &top).map(|_| ()).map_err(|e| e.to_string());
+            assert!(plain.is_err(), "{roof_at}");
+            assert_eq!(delete_faces(&bracket, &top).map(|_| ()).map_err(|e| e.to_string()), plain, "{roof_at}");
+        }
     }
 
     /// The control for the pin: a square boss with its top edges chamfered. Its chamfers are
