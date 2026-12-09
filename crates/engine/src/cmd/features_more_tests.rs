@@ -7689,3 +7689,61 @@ fn bench_edge_mid_sampled_bodies() {
         println!("{r}");
     }
 }
+
+/// A sketch whose name differs from a construction plane only by letter case (`Q` vs `q`) must not
+/// shadow the construction plane when referencing it by name in `construct.plane.offset`,
+/// `sketch.create`, `sketch.project`, or `timeline.edit` (#29446). Passing a sketch's numeric id
+/// or a sketch name with no matching construction plane still reports `is not a construction plane`.
+#[test]
+fn construction_plane_not_shadowed_by_case_folded_sketch() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sk_id = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.rename", json!({"feature": sk_id, "name": "Q"}));
+
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "10 mm"}));
+    let plane_id = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.rename", json!({"feature": plane_id, "name": "q"}));
+
+    // Exact repro from #29446: referencing plane `q` (or case-folded `Q`) finds construction plane `q`.
+    run(&mut s, "construct.plane.offset", json!({"base": "q", "offset": "20 mm", "name": "FromLower"}));
+    let from_lower = s.doc.find_construction_plane("FromLower").unwrap().id;
+    let z_of = |s: &Session, fid: u64| {
+        s.model
+            .state()
+            .construct
+            .iter()
+            .find_map(|c| match &c.geom {
+                solidcraft_doc::construct::ConstructGeom::Plane(p) if c.feature == fid => Some(p.origin.z),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!((z_of(&s, from_lower) - 30.0).abs() < 1e-6);
+
+    run(&mut s, "construct.plane.offset", json!({"base": "Q", "offset": "5 mm", "name": "FromUpper"}));
+    let from_upper = s.doc.find_construction_plane("FromUpper").unwrap().id;
+    assert!((z_of(&s, from_upper) - 15.0).abs() < 1e-6);
+
+    // Creating a sketch on plane `q` and projecting plane `q` also resolve to the plane, not sketch `Q`.
+    run(&mut s, "sketch.create", json!({"plane": "q", "name": "OnQ"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let on_q = s.doc.find_feature("OnQ").unwrap().id;
+    assert!((s.model.state().sketch(on_q).unwrap().plane.origin.z - 10.0).abs() < 1e-6);
+
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "ProjQ"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"plane": "q"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let proj_q = s.doc.find_feature("ProjQ").unwrap().id;
+    assert!(s.model.result(proj_q).is_some_and(|r| r.error.is_none()), "{:?}", s.model.result(proj_q));
+
+    // Passing the sketch's numeric id, or a sketch name with no matching construction plane, still refuses.
+    let err_id = s.execute("construct.plane.offset", &json!({"base": sk_id, "offset": "5 mm"})).unwrap_err().to_string();
+    assert!(err_id.contains("is not a construction plane"), "{err_id}");
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "OnlySketch"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let err_name = s.execute("construct.plane.offset", &json!({"base": "onlysketch", "offset": "5 mm"})).unwrap_err().to_string();
+    assert!(err_name.contains("is not a construction plane"), "{err_name}");
+}

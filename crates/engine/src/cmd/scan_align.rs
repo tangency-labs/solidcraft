@@ -139,7 +139,7 @@ fn resolve_direction(s: &Session, v: &Value, cmd: &str) -> Result<DirectionInput
         }
         // A construction axis as other commands find it: by its id (a dialog's pick, #28984) or its
         // name, kept by its own name.
-        let named = s.doc.find_feature(trimmed).filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionAxis { .. }));
+        let named = s.doc.find_construction_axis(trimmed);
         let trimmed = named.map_or(trimmed, |f| f.name.as_str());
         let world = s.world_state()?;
         let (_, dir) = solidcraft_doc::joints::resolve_axis_ref(&s.placed_document(), &world, 0, &AxisRef::construction(trimmed))

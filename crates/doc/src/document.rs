@@ -8076,6 +8076,37 @@ impl Document {
         self.features.iter().find(|f| same_feature_name(&f.name, r))
     }
 
+    /// Find a feature matching `predicate` by numeric id or name (exact name before ASCII
+    /// case-insensitive), so an earlier feature of another kind whose name differs only by letter
+    /// case (such as a sketch `Q` before a construction plane `q`, #29446) cannot shadow it.
+    pub fn find_feature_matching(&self, r: &str, mut predicate: impl FnMut(&Feature) -> bool) -> Option<&Feature> {
+        if let Ok(id) = r.parse::<u64>()
+            && let Some(f) = self.feature(id)
+            && predicate(f)
+        {
+            return Some(f);
+        }
+        self.features
+            .iter()
+            .find(|f| f.name == r && predicate(f))
+            .or_else(|| self.features.iter().find(|f| same_feature_name(&f.name, r) && predicate(f)))
+    }
+
+    /// Find a construction plane feature by id or name (exact match before case-insensitive).
+    pub fn find_construction_plane(&self, r: &str) -> Option<&Feature> {
+        self.find_feature_matching(r, |f| matches!(f.kind, FeatureKind::ConstructionPlane { .. }))
+    }
+
+    /// Find a construction axis feature by id or name (exact match before case-insensitive).
+    pub fn find_construction_axis(&self, r: &str) -> Option<&Feature> {
+        self.find_feature_matching(r, |f| matches!(f.kind, FeatureKind::ConstructionAxis { .. }))
+    }
+
+    /// Find a construction point feature by id or name (exact match before case-insensitive).
+    pub fn find_construction_point(&self, r: &str) -> Option<&Feature> {
+        self.find_feature_matching(r, |f| matches!(f.kind, FeatureKind::ConstructionPoint { .. }))
+    }
+
     /// Whether a new feature of `kind` called `name` would be ambiguous. Plane references share
     /// the feature namespace, and sketches are also referenced by name (`extrude` by sketch name
     /// takes the first match), so a duplicate would silently select the first feature. Other

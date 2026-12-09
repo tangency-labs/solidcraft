@@ -264,17 +264,17 @@ fn plane_source_name(s: &Session, p: &str) -> String {
     if cad_values::Plane::named(p).is_some() {
         return p.to_string();
     }
-    match s.doc.find_feature(p) {
-        Some(f) if matches!(f.kind, FeatureKind::ConstructionPlane { .. }) => f.name.clone(),
-        _ => p.to_string(),
+    match s.doc.find_construction_plane(p) {
+        Some(f) => f.name.clone(),
+        None => p.to_string(),
     }
 }
 
 /// A construction point by its name (#12075).
 fn point_source(s: &Session, name: &str, cmd: &str) -> Result<LinkSource> {
-    match s.doc.find_feature(name) {
-        Some(f) if matches!(f.kind, FeatureKind::ConstructionPoint { .. }) => Ok(LinkSource::ConstructionPoint { name: f.name.clone() }),
-        _ => Err(bad(cmd, format!("unknown point `{name}`: the name of a construction point"))),
+    match s.doc.find_construction_point(name) {
+        Some(f) => Ok(LinkSource::ConstructionPoint { name: f.name.clone() }),
+        None => Err(bad(cmd, format!("unknown point `{name}`: the name of a construction point"))),
     }
 }
 
@@ -287,9 +287,9 @@ fn axis_source(s: &Session, name: &str, cmd: &str) -> Result<LinkSource> {
     if s.origin_axis(name).is_some() {
         return Ok(LinkSource::Axis { name: name.to_string() });
     }
-    match s.doc.find_feature(name) {
-        Some(f) if matches!(f.kind, FeatureKind::ConstructionAxis { .. }) => Ok(LinkSource::Axis { name: f.name.clone() }),
-        _ => Err(bad(cmd, format!("unknown axis `{name}`: X, Y, Z or the name of a construction axis"))),
+    match s.doc.find_construction_axis(name) {
+        Some(f) => Ok(LinkSource::Axis { name: f.name.clone() }),
+        None => Err(bad(cmd, format!("unknown axis `{name}`: X, Y, Z or the name of a construction axis"))),
     }
 }
 

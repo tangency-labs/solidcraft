@@ -5490,13 +5490,13 @@ impl PlacementReads {
             // In the sketch's own frame: the component's origin, axes and planes, its own axes, text.
             // A construction point is kept in its own component's frame: the sketch reads where
             // that component is placed (#12075).
-            L::Plane { name } if Plane::named(name).is_none() => match doc.find_feature(name) {
+            L::Plane { name } if Plane::named(name).is_none() => match doc.find_construction_plane(name) {
                 Some(plane) => {
                     self.components.insert(plane.component);
                 }
                 None => self.all = true,
             },
-            L::ConstructionPoint { name } => match doc.find_feature(name) {
+            L::ConstructionPoint { name } => match doc.find_construction_point(name) {
                 Some(point) => {
                     self.components.insert(point.component);
                 }
@@ -5504,7 +5504,7 @@ impl PlacementReads {
             },
             L::Plane { name } => {
                 if Plane::named(name).is_none() {
-                    match doc.find_feature(name) {
+                    match doc.find_construction_plane(name) {
                         Some(plane) => {
                             self.components.insert(plane.component);
                         }
@@ -5517,7 +5517,7 @@ impl PlacementReads {
                     if let Some(datum) = crate::construct::DatumRef::parse_key(name) {
                         self.paths.push(datum.path);
                     } else {
-                        match doc.find_feature(name) {
+                        match doc.find_construction_axis(name) {
                             Some(axis) => {
                                 self.components.insert(axis.component);
                             }
@@ -5543,7 +5543,15 @@ impl PlacementReads {
         use crate::construct::GeoRef as G;
         match g {
             G::Point { .. } | G::Origin | G::World { .. } | G::Datum { .. } => {}
-            G::Axis { name } | G::ConstructPoint { name } => match doc.find_feature(name.as_ref()) {
+            G::Axis { name } => match doc.find_construction_axis(name.as_ref()) {
+                Some(feat) => {
+                    if feat.component != comp {
+                        self.components.insert(feat.component);
+                    }
+                }
+                None => self.all = true,
+            },
+            G::ConstructPoint { name } => match doc.find_construction_point(name.as_ref()) {
                 Some(feat) => {
                     if feat.component != comp {
                         self.components.insert(feat.component);

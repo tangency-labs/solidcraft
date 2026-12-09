@@ -329,7 +329,7 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
             let datum = plane
                 .as_str()
                 .map(str::trim)
-                .filter(|k| s.doc.find_feature(k).is_none())
+                .filter(|k| s.doc.find_construction_plane(k).is_none())
                 .and_then(crate::origins::datum)
                 .filter(|d| matches!(d.item, DatumItem::O | DatumItem::X | DatumItem::Y | DatumItem::Z));
             match datum {
@@ -343,8 +343,8 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
             } else {
                 // The feature's own name, not the text given: an id or another letter case finds
                 // the axis here, and the rebuild reads its exact name (#28984).
-                match s.doc.find_feature(a) {
-                    Some(f) if matches!(f.kind, FeatureKind::ConstructionAxis { .. }) => GeoRef::Axis { name: f.name.as_str().into() },
+                match s.doc.find_construction_axis(a) {
+                    Some(f) => GeoRef::Axis { name: f.name.as_str().into() },
                     // A component origin axis: saved as its datum, so it follows the placement.
                     _ => match crate::origins::datum(a).filter(|d| matches!(d.item, DatumItem::X | DatumItem::Y | DatumItem::Z)) {
                         Some(datum) => GeoRef::Datum { datum },
@@ -354,8 +354,8 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
             }
         }
         Ok(GeoForm::ConstructPoint(n)) => {
-            match s.doc.find_feature(n) {
-                Some(f) if matches!(f.kind, FeatureKind::ConstructionPoint { .. }) => GeoRef::ConstructPoint { name: f.name.as_str().into() },
+            match s.doc.find_construction_point(n) {
+                Some(f) => GeoRef::ConstructPoint { name: f.name.as_str().into() },
                 // A component origin's O point: its datum, so it follows the placement.
                 _ => match crate::origins::datum(n).filter(|d| d.item == DatumItem::O) {
                     Some(datum) => GeoRef::Datum { datum },

@@ -1006,7 +1006,7 @@ fn build_to(
                         }
                         pending.push(from);
                     }
-                    L::Plane { name } if source.find_feature(name).is_some() && !names.contains_key(name) => {
+                    L::Plane { name } if source.find_construction_plane(name).is_some() && !names.contains_key(name) => {
                         notices.push(format!("{} retains external linked plane {name}", feature.name));
                     }
                     _ => {}

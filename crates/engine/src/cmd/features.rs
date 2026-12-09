@@ -2646,7 +2646,7 @@ fn is_construction_axis(s: &Session, name: &str) -> bool {
 
 /// The construction axis `key` finds: a name (any letter case) or an id written as text.
 fn construction_axis<'a>(s: &'a Session, key: &str) -> Option<&'a solidcraft_doc::Feature> {
-    s.doc.find_feature(key).filter(|f| matches!(f.kind, FeatureKind::ConstructionAxis { .. }))
+    s.doc.find_construction_axis(key)
 }
 
 fn radius_expr(s: &Session, p: &Value, cmd: &str) -> Result<Expr> {
@@ -5956,16 +5956,18 @@ pub(super) fn plane_param(s: &Session, v: Option<&Value>, cmd: &str) -> Result<s
 pub(super) fn plane_param_named(s: &Session, v: Option<&Value>, cmd: &str, key: &str) -> Result<solidcraft_doc::PlaneRef> {
     use solidcraft_doc::PlaneRef;
     const WANT: &str = PLANE_FORMS;
-    let construction = |r: &str| match s.doc.find_feature(r) {
-        Some(f) if matches!(f.kind, FeatureKind::ConstructionPlane { .. }) => Ok(PlaneRef::Construction { feature: f.id.into(), placement: None }),
-        Some(f) => Err(bad(cmd, format!("`{key}`: `{}` is not a construction plane (a plane is {WANT})", f.name))),
-        None => Err(bad(cmd, format!("`{key}`: no plane `{r}` (a plane is {WANT})"))),
+    let construction = |r: &str| {
+        if let Some(f) = s.doc.find_construction_plane(r) {
+            return Ok(PlaneRef::Construction { feature: f.id.into(), placement: None });
+        }
+        match s.doc.find_feature(r) {
+            Some(f) => Err(bad(cmd, format!("`{key}`: `{}` is not a construction plane (a plane is {WANT})", f.name))),
+            None => Err(bad(cmd, format!("`{key}`: no plane `{r}` (a plane is {WANT})"))),
+        }
     };
     match v {
         Some(Value::String(n)) if cad_values::Plane::named(n.trim()).is_some() => {
-            if let Some(f) = s.doc.find_feature(n.trim())
-                && matches!(f.kind, FeatureKind::ConstructionPlane { .. })
-            {
+            if let Some(f) = s.doc.find_construction_plane(n.trim()) {
                 return Err(bad(
                     cmd,
                     format!(
@@ -5982,16 +5984,23 @@ pub(super) fn plane_param_named(s: &Session, v: Option<&Value>, cmd: &str, key: 
             // A construction plane feature by name first, so a name that looks like a datum key
             // still reaches it; a component origin plane is saved as its datum, so it follows
             // the placement instead of staying where it was picked.
-            if s.doc.find_feature(n.trim()).is_some() {
-                return construction(n.trim());
+            let trimmed = n.trim();
+            if let Some(f) = s.doc.find_construction_plane(trimmed) {
+                return Ok(PlaneRef::Construction { feature: f.id.into(), placement: None });
             }
             match crate::origins::datum(n).filter(|d| matches!(d.item, DatumItem::XY | DatumItem::XZ | DatumItem::YZ)) {
                 Some(datum) => Ok(PlaneRef::Datum { datum }),
-                None => construction(n.trim()),
+                None => construction(trimmed),
             }
         }
         Some(Value::Number(id)) => match id.as_u64() {
-            Some(id) => construction(&id.to_string()),
+            Some(id) => match s.doc.feature(id) {
+                Some(f) if matches!(f.kind, FeatureKind::ConstructionPlane { .. }) => {
+                    Ok(PlaneRef::Construction { feature: f.id.into(), placement: None })
+                }
+                Some(f) => Err(bad(cmd, format!("`{key}`: `{}` is not a construction plane (a plane is {WANT})", f.name))),
+                None => Err(bad(cmd, format!("`{key}`: no plane `{id}` (a plane is {WANT})"))),
+            },
             None => Err(bad(cmd, format!("`{key}` must be {WANT}"))),
         },
         Some(o @ Value::Object(_)) => {

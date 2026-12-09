@@ -7996,3 +7996,72 @@ fn pruning_model_params_keeps_those_the_words_of_a_sketch_text_use() {
     assert!(doc.param("in_label").is_some(), "a built text parameter's own words");
     assert!(doc.param("unused").is_none(), "a parameter nothing uses goes");
 }
+
+/// Construction plane, axis, and point lookups ignore earlier features of other kinds whose names
+/// differ only by letter case (#29446) and prefer an exact name match over a case-folded match.
+#[test]
+fn construction_lookups_ignore_case_folded_other_features_and_prefer_exact_name() {
+    let mut doc = Document::new("case-lookup");
+    let sk_q = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: Sketch::new() }, Some("Q")).unwrap();
+    let sk_a = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: Sketch::new() }, Some("A")).unwrap();
+    let sk_p = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: Sketch::new() }, Some("P")).unwrap();
+    let pl_q = doc
+        .add_feature(
+            FeatureKind::ConstructionPlane {
+                plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "10 mm".into() },
+            },
+            Some("q"),
+        )
+        .unwrap();
+    let ax_a = doc
+        .add_feature(
+            FeatureKind::ConstructionAxis {
+                def: crate::construct::AxisDef::TwoPoints {
+                    a: crate::construct::GeoRef::Point { p: Vec3::ZERO },
+                    b: crate::construct::GeoRef::Point { p: Vec3::Z },
+                },
+            },
+            Some("a"),
+        )
+        .unwrap();
+    let pt_p = doc
+        .add_feature(
+            FeatureKind::ConstructionPoint {
+                def: crate::construct::PointDef::At { point: crate::construct::GeoRef::Point { p: Vec3::new(1.0, 2.0, 3.0) } },
+            },
+            Some("p"),
+        )
+        .unwrap();
+
+    // Earlier sketches `Q`, `A`, `P` do not shadow construction plane `q`, axis `a`, or point `p`.
+    assert_eq!(doc.find_construction_plane("q").map(|f| f.id), Some(pl_q));
+    assert_eq!(doc.find_construction_plane("Q").map(|f| f.id), Some(pl_q));
+    assert_eq!(doc.find_construction_plane(&pl_q.to_string()).map(|f| f.id), Some(pl_q));
+    assert_eq!(doc.find_construction_plane(&sk_q.to_string()), None);
+    assert_eq!(doc.find_construction_axis("a").map(|f| f.id), Some(ax_a));
+    assert_eq!(doc.find_construction_axis("A").map(|f| f.id), Some(ax_a));
+    assert_eq!(doc.find_construction_axis(&sk_a.to_string()), None);
+    assert_eq!(doc.find_construction_point("p").map(|f| f.id), Some(pt_p));
+    assert_eq!(doc.find_construction_point("P").map(|f| f.id), Some(pt_p));
+    assert_eq!(doc.find_construction_point(&sk_p.to_string()), None);
+
+    // When two construction planes differ only by letter case, an exact name match wins.
+    let pl_upper = doc
+        .add_feature(
+            FeatureKind::ConstructionPlane {
+                plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "20 mm".into() },
+            },
+            Some("R"),
+        )
+        .unwrap();
+    let pl_lower = doc
+        .add_feature(
+            FeatureKind::ConstructionPlane {
+                plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "30 mm".into() },
+            },
+            Some("r"),
+        )
+        .unwrap();
+    assert_eq!(doc.find_construction_plane("R").map(|f| f.id), Some(pl_upper));
+    assert_eq!(doc.find_construction_plane("r").map(|f| f.id), Some(pl_lower));
+}
