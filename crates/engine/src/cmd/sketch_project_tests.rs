@@ -6002,6 +6002,86 @@ fn intersect_curve_that_is_gone_is_reported_not_renumbered() {
     // The hole (radius 6, centre x = 3) breaks through the left edge: no circle is left.
     let r = run(&mut s, "parameters.change", json!({"name":"hx","expression":"3"}));
     assert!(intersect_circles(&s, id).is_empty(), "no curve may take over the circle's id");
+    // The plate's other sides keep their ids; the hole's id is not reused by any curve.
+    let ids = intersect_curve_ids(&s, id);
+    assert!(!ids.iter().any(|i| i == "c1"), "{ids:?}");
+    assert!(["l2", "l3", "l4"].iter().all(|k| ids.iter().any(|i| i == k)), "{ids:?}");
     let errors = r["errors"].as_array().unwrap();
     assert!(errors.iter().any(|e| e["feature"] == "Extrude1"), "the extrude of the lost circle is reported: {r}");
+}
+
+/// The x extent of each curve of sketch `id` that is a line, by curve id.
+fn intersect_line_spans(s: &Session, id: u64) -> Vec<(String, f64, f64)> {
+    let state = s.model.state();
+    let sk = &state.sketch(id).unwrap().sketch;
+    sk.curves
+        .iter()
+        .filter_map(|c| match c.kind {
+            solidcraft_sketch::CurveKind::Line { a, b } => {
+                let (x, y) = (sk.points[a].pos.x, sk.points[b].pos.x);
+                Some((c.id.clone(), x.min(y), x.max(y)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn intersect_curves_follow_their_faces_when_other_faces_hold_two_pieces() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"bx","expression":"20"}));
+    run(&mut s, "parameters.add", json!({"name":"sx","expression":"60"}));
+    run(&mut s, "solid.box", json!({"length":100,"width":40,"height":10,"operation":"new","body_name":"Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius":5,"height":15,"base":["bx",20,10],"operation":"join","targets":["Plate"]}));
+    run(&mut s, "solid.box", json!({"corner":["sx",0,5],"length":6,"width":40,"height":5,"operation":"cut","targets":["Plate"]}));
+    let id = run(&mut s, "sketch.create", json!({"plane":"XZ","offset":"20"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.intersect", json!({"refs":[{"body":"Plate"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // The plate's top face holds two pieces (either side of the boss), so names alone cannot
+    // match it; the boss's side and top faces and the slot's three faces hold one piece each.
+    let inside = |spans: &[(String, f64, f64)], lo: f64, hi: f64| -> Vec<String> {
+        spans.iter().filter(|(_, a, b)| *a >= lo && *b <= hi).map(|(i, ..)| i.clone()).collect()
+    };
+    let spans = intersect_line_spans(&s, id);
+    let boss = inside(&spans, 14.9, 25.1);
+    let slot = inside(&spans, 59.9, 66.1);
+    assert_eq!((boss.len(), slot.len()), (3, 3), "{spans:?}");
+    // They trade places along the section: the boss goes past the slot and the slot before it.
+    run(&mut s, "parameters.change", json!({"name":"bx","expression":"80"}));
+    run(&mut s, "parameters.change", json!({"name":"sx","expression":"30"}));
+    let spans = intersect_line_spans(&s, id);
+    let mut now_boss = inside(&spans, 74.9, 85.1);
+    let mut now_slot = inside(&spans, 29.9, 36.1);
+    let (mut boss, mut slot) = (boss, slot);
+    boss.sort();
+    slot.sort();
+    now_boss.sort();
+    now_slot.sort();
+    assert_eq!(now_boss, boss, "the boss's curves keep their ids: {spans:?}");
+    assert_eq!(now_slot, slot, "the slot's curves keep their ids: {spans:?}");
+}
+
+#[test]
+fn intersect_curves_follow_a_face_that_holds_two_pieces() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"hx","expression":"10"}));
+    run(&mut s, "solid.box", json!({"length":60,"width":40,"height":10,"operation":"new","body_name":"Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius":4,"height":10,"base":["hx",20,0],"operation":"cut","targets":["Plate"]}));
+    run(&mut s, "solid.cylinder", json!({"radius":3,"height":10,"base":[40,20,0],"operation":"cut","targets":["Plate"]}));
+    let id = run(&mut s, "sketch.create", json!({"plane":"XZ","offset":"18"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.intersect", json!({"refs":[{"body":"Plate"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // Each hole's face gives two lines (one either side of it) that share the face's name.
+    let by_x = |s: &Session, lo: f64, hi: f64| -> Vec<String> {
+        let mut v: Vec<(f64, String)> =
+            intersect_line_spans(s, id).into_iter().filter(|(_, a, b)| *a >= lo && *b <= hi).map(|(i, a, _)| (a, i)).collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        v.into_iter().map(|(_, i)| i).collect()
+    };
+    let (first, second) = (by_x(&s, 6.4, 13.6), by_x(&s, 37.6, 42.4));
+    assert_eq!((first.len(), second.len()), (2, 2));
+    // The first hole moves past the second in the section's order.
+    run(&mut s, "parameters.change", json!({"name":"hx","expression":"55"}));
+    assert_eq!(by_x(&s, 51.4, 58.6), first, "the first hole's lines keep their ids, left to right");
+    assert_eq!(by_x(&s, 37.6, 42.4), second, "the second hole's lines keep their ids");
 }

@@ -317,6 +317,11 @@ pub struct Link {
     /// names, whatever order the face's edges come back in (#18711). Empty for a link saved
     /// before, or one whose curves do not stand one for one for named edges: such a link is
     /// matched by its geometry, as before.
+    ///
+    /// For an `Intersect` link the names are those of the model faces its section curves lie on
+    /// (empty where no one face holds a curve exactly): a curve keeps its id with its face when
+    /// the section comes back in another order. The pieces of one face share its name and keep
+    /// the order they had among themselves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub curve_edges: Vec<String>,
     /// Complete single-loop boundary saved before exact whole-body projection. Only the
@@ -1593,7 +1598,7 @@ impl Sketch {
 
     /// [`Sketch::update_link`], also reporting constraints removed by a rebuild.
     pub fn update_link_detail(&mut self, id: &str, geom: &[LinkGeom]) -> Result<LinkUpdate> {
-        self.update_link_read(id, geom, false, &[]).map(|(update, _)| update)
+        self.update_link_read(id, geom, false, &[], false).map(|(update, _)| update)
     }
 
     /// Record which model edge each curve of link `id` stands for: `names[i]` is the persistent
@@ -1653,6 +1658,43 @@ impl Sketch {
             && unique(names))
         .then(|| stored.iter().map(|n| names.iter().position(|m| m == n)).collect::<Option<Vec<usize>>>())
         .flatten();
+        // A section some of whose pieces share a face (a boss's two sides, a top face cut in two)
+        // cannot be matched by name alone, but the pieces of each face can still be paired with
+        // the held ones: where a face holds as many pieces as it did, the k-th of them, in the
+        // order the section is read, is the k-th held one, so a face that moved along the section
+        // takes its curves' ids with it. The pieces no such face pairs (a face gone or split, a
+        // piece no face names, a name that follows no exact history) take the places the paired
+        // ones leave, in the order they come, as they would without names. Only when some paired
+        // piece is not in its old place.
+        let by_face: Option<Vec<(usize, usize)>> = (by_name.is_none()
+            && self.link(id).is_some_and(|l| l.kind == LinkKind::Intersect)
+            && names.len() == geom.len()
+            && stored.len() == geom.len()
+            && self.link_curves(id).len() == stored.len())
+        .then(|| {
+            let group = |v: &[String]| {
+                let mut g: std::collections::BTreeMap<String, Vec<usize>> = std::collections::BTreeMap::new();
+                for (i, n) in v.iter().enumerate().filter(|(_, n)| !n.is_empty()) {
+                    g.entry(n.clone()).or_default().push(i);
+                }
+                g
+            };
+            let (held, fresh) = (group(&stored), group(names));
+            let mut pairs: Vec<(usize, usize)> = Vec::new();
+            for (n, h) in &held {
+                if let Some(f) = fresh.get(n).filter(|f| f.len() == h.len()) {
+                    pairs.extend(h.iter().copied().zip(f.iter().copied()));
+                }
+            }
+            let moved = pairs.iter().any(|(i, j)| i != j);
+            let (mut free_held, mut free_fresh): (Vec<usize>, Vec<usize>) = ((0..geom.len()).collect(), (0..geom.len()).collect());
+            free_held.retain(|i| !pairs.iter().any(|(h, _)| h == i));
+            free_fresh.retain(|j| !pairs.iter().any(|(_, f)| f == j));
+            pairs.extend(free_held.into_iter().zip(free_fresh));
+            pairs.sort_unstable();
+            moved.then_some(pairs)
+        })
+        .flatten();
         let (geom, names): (Vec<LinkGeom>, Vec<String>) = match &by_name {
             Some(order) => order.iter().filter_map(|j| Some((geom.get(*j)?.clone(), names.get(*j)?.clone()))).unzip(),
             None => (geom.to_vec(), names.to_vec()),
@@ -1682,7 +1724,11 @@ impl Sketch {
                 }
             }
         }
-        let (update, read) = self.update_link_read(id, &geom, by_name.is_some(), &identities)?;
+        let moved_by_face = by_face.is_some();
+        if let Some(pairs) = by_face {
+            identities = pairs;
+        }
+        let (update, read) = self.update_link_read(id, &geom, by_name.is_some(), &identities, moved_by_face)?;
         let edges: Vec<String> = match read {
             Some(read) if names.len() == geom.len() => read.iter().filter_map(|j| names.get(*j).cloned()).collect(),
             _ => Vec::new(),
@@ -1704,6 +1750,7 @@ impl Sketch {
         geom: &[LinkGeom],
         in_name_order: bool,
         identities: &[(usize, usize)],
+        by_face: bool,
     ) -> Result<(LinkUpdate, Option<Vec<usize>>)> {
         let Some(kind) = self.link(id).map(|l| l.kind) else {
             return Err(SketchError::Unknown(id.into()));
@@ -1853,6 +1900,9 @@ impl Sketch {
             }
             None => false,
         };
+        // Pieces that exact face names pair with others than the ones in the same place are not
+        // the same entities read again: they are taken to their faces' curves by the rebuild.
+        let same = same && !(by_face && one_for_one);
         if let Some(l) = self.links.iter_mut().find(|l| l.id == id) {
             l.lost = false;
         }
@@ -2214,7 +2264,7 @@ impl Sketch {
         // open is still made again, #20280), whatever their names say.
         let by_place: Vec<(usize, usize)> = geometric.iter().flat_map(|map| map.iter().copied().enumerate()).collect();
         let identities = if geometric.is_some() { by_place.as_slice() } else { identities };
-        self.rebuild_link(id, &lay, &points, &curves, cur.as_deref(), if one_for_one { identities } else { &[] })?;
+        self.rebuild_link(id, &lay, &points, &curves, cur.as_deref(), if one_for_one { identities } else { &[] }, by_face && geometric.is_none())?;
         // What the rebuild could not move to a matching new entity went: those constraints are
         // reported, so the sketch's warning can name them.
         let kept: std::collections::BTreeSet<&str> = self.constraints.iter().map(|c| c.id.as_str()).collect();

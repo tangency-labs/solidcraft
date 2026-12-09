@@ -2107,7 +2107,8 @@ fn names_kept(names: Vec<String>, before: usize, geom: &[LinkGeom]) -> Vec<Strin
 /// The persistent name of the model face each piece of an Intersect section `geom` lies on, in
 /// the order of `geom` (empty where a piece lies on no one face, or the body is a mesh, which has
 /// no named faces). The piece's midpoint is placed on the exact trimmed faces of `body`
-/// ([`solidcraft_kernel::Body::face_at`]), no mesh. A face holding two pieces gives both the same
+/// ([`solidcraft_kernel::Body::face_at`]), no mesh, and only a name that follows exact history
+/// is kept, as a projected edge's is. A face holding two pieces gives both the same
 /// name, which a link then does not match by (see `Sketch::update_link_named_pieces`). All empty
 /// when no piece is named, so a link with nothing to match by is read as before.
 fn intersect_face_names(body: &crate::ModelBody, plane: &Plane, geom: &[LinkGeom]) -> Vec<String> {
@@ -2123,7 +2124,7 @@ fn intersect_face_names(body: &crate::ModelBody, plane: &Plane, geom: &[LinkGeom
         }
     };
     let names: Vec<String> =
-        geom.iter().map(|g| middle(g).and_then(|p| crate::naming::face_name_at_body(body, plane.to_world(p))).unwrap_or_default()).collect();
+        geom.iter().map(|g| middle(g).and_then(|p| crate::naming::exact_face_name_at_body(body, plane.to_world(p))).unwrap_or_default()).collect();
     if names.iter().all(String::is_empty) { Vec::new() } else { names }
 }
 

@@ -382,7 +382,10 @@ fn spline_turn(c: &LCurve, pts: &[Vec2]) -> Option<f64> {
 /// A closed spline is the whole edge wherever its ends lie: the way its control polygon turns
 /// witnesses its direction ([`spline_turn`]). Changed extents without a unique witness keep the
 /// ordinary refusal.
-fn named_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(usize, usize)]) -> BTreeMap<usize, (usize, bool)> {
+fn named_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(usize, usize)], by_face: bool) -> BTreeMap<usize, (usize, bool)> {
+    if by_face {
+        return face_curve_identities(cur, old, lay, names);
+    }
     let old_all = old;
     let ends = |c: &LCurve| match *c {
         LCurve::Line(a, b) | LCurve::Arc(_, a, b) | LCurve::Conic(a, b, ..) | LCurve::Spline(a, b, ..) => Some([a, b]),
@@ -414,6 +417,27 @@ fn named_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(
         .collect()
 }
 
+/// The curves of a section that exact face names pair with held ones, wherever the faces moved to:
+/// a pair of the same kind of curve is the same curve, a line reversed when it now runs the other
+/// way. No geometry decides which curve is which, only that the pair is the same kind.
+fn face_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(usize, usize)]) -> BTreeMap<usize, (usize, bool)> {
+    names
+        .iter()
+        .filter_map(|&(i, j)| {
+            let (a, b) = (cur.get(i)?, lay.curves.get(j)?);
+            match (a, b) {
+                (LCurve::Line(a0, a1), LCurve::Line(b0, b1)) => {
+                    let (was, now) = (*old.get(*a1)? - *old.get(*a0)?, *lay.pts.get(*b1)? - *lay.pts.get(*b0)?);
+                    Some((i, (j, was.dot(now) < 0.0)))
+                }
+                (LCurve::Circle(..), LCurve::Circle(..)) | (LCurve::Ellipse(..), LCurve::Ellipse(..)) => Some((i, (j, false))),
+                (LCurve::Arc(..), LCurve::Arc(..)) | (LCurve::Conic(..), LCurve::Conic(..)) => Some((i, (j, false))),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 impl Sketch {
     /// Rebuild link `id`, whose entities are `points` and `curves` (laid out as `cur`, when they
     /// still are a layout), for its new shape `lay`. A curve of the sketch's own on an old point
@@ -430,9 +454,10 @@ impl Sketch {
         curves: &[usize],
         cur: Option<&[LCurve]>,
         named_edges: &[(usize, usize)],
+        by_face: bool,
     ) -> Result<()> {
         let saved = self.clone();
-        let rebuilt = self.rebuild_link_in_place(id, lay, points, curves, cur, named_edges);
+        let rebuilt = self.rebuild_link_in_place(id, lay, points, curves, cur, named_edges, by_face);
         if rebuilt.is_err() {
             *self = saved;
         }
@@ -447,13 +472,14 @@ impl Sketch {
         curves: &[usize],
         cur: Option<&[LCurve]>,
         named_edges: &[(usize, usize)],
+        by_face: bool,
     ) -> Result<()> {
         let keep = self.links.clone();
         let old_point: BTreeMap<usize, usize> = points.iter().enumerate().map(|(k, p)| (*p, k)).collect();
         let old_curve: BTreeMap<usize, usize> = curves.iter().enumerate().map(|(k, c)| (*c, k)).collect();
         let old_ids: BTreeSet<String> = points.iter().filter_map(|p| self.points.get(*p)).map(|p| p.id.clone()).collect();
         let old_pos: Vec<Vec2> = points.iter().map(|p| self.points.get(*p).map_or(Vec2::ZERO, |q| q.pos)).collect();
-        let identities = named_curve_identities(cur.unwrap_or_default(), &old_pos, lay, named_edges);
+        let identities = named_curve_identities(cur.unwrap_or_default(), &old_pos, lay, named_edges, by_face);
         // What refers to the old entities: the sketch's own curves and its constraints.
         let mut needed: BTreeSet<usize> = BTreeSet::new();
         let mut needed_curves: BTreeSet<usize> = BTreeSet::new();
