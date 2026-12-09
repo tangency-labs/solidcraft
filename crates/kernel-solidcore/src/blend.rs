@@ -10,9 +10,10 @@
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
+use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Curve, Loop, OrientedEdge, Shell, Surface};
-use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 
 use crate::body::Body;
 use crate::{KernelError, Result};
@@ -105,7 +106,7 @@ impl Faces {
 
     /// The outward unit normal of face `f` at `p` (a point within `accept` of its surface).
     pub(crate) fn normal_at(&self, f: usize, p: Vec3, accept: f64) -> Option<Vec3> {
-        let s = SurfaceEval::new(self.rec.faces.get(f)?.parameters()).ok()?;
+        let s = ExactSurface::new(self.rec.faces.get(f)?.parameters()).ok()?;
         let uv = s.project(p, None, accept)?;
         let (_, su, sv) = s.derivs(uv[0], uv[1])?;
         Some(su.cross(sv).normalized()? * self.side(f)?)
@@ -160,50 +161,11 @@ pub(crate) fn leaving_on(vertices: [u32; 2], curve: &Curve, interval: [f64; 2], 
     }
 }
 
-/// The unit tangent of a record curve at `t`, along increasing `t`.
+/// The unit tangent of a record curve at `t`, along increasing `t` (solidcore's derivative,
+/// [`solidcore_ops::eval_curve::ExactCurve::derivative`]).
 pub(crate) fn curve_tangent(c: &Curve, t: f64) -> Option<Vec3> {
-    curve_derivative(c, t)?.normalized().filter(|d| d.is_finite())
-}
-
-/// The first derivative of a record curve at `t` (of an intersection curve: its unit tangent).
-pub(crate) fn curve_derivative(c: &Curve, t: f64) -> Option<Vec3> {
-    if !t.is_finite() {
-        return None;
-    }
-    let d = match c {
-        Curve::Line { start, end } => v3(*end) - v3(*start),
-        Curve::Circle { frame, radius } => {
-            let (s, co) = t.sin_cos();
-            (v3(frame.y_axis) * co - v3(frame.x_axis) * s) * *radius
-        }
-        Curve::Ellipse { frame, radii } => {
-            let (s, co) = t.sin_cos();
-            v3(frame.y_axis) * (radii[1] * co) - v3(frame.x_axis) * (radii[0] * s)
-        }
-        Curve::Polyline { points } => {
-            let last = points.len().checked_sub(2)?;
-            let i = (t.max(0.0).floor() as usize).min(last);
-            v3(*points.get(i + 1)?) - v3(*points.get(i)?)
-        }
-        Curve::Spline { .. } | Curve::RationalSpline { .. } => match CurveEval::new(c).ok()? {
-            CurveEval::Spline(s) => solidcraft_geom::tess::from_kernel(s.eval(t)?.1),
-            _ => return None,
-        },
-        Curve::SurfaceIntersection { surfaces, leader, .. } => {
-            // Along both surfaces: square to both normals, on the leader's side.
-            let p = CurveEval::new(c).ok()?.point(t)?;
-            let normal = |s: &Surface| -> Option<Vec3> {
-                let e = SurfaceEval::new(s).ok()?;
-                let uv = e.project(p, None, f64::INFINITY)?;
-                let (_, su, sv) = e.derivs(uv[0], uv[1])?;
-                Some(su.cross(sv))
-            };
-            let along = normal(&surfaces[0])?.cross(normal(&surfaces[1])?);
-            let along = along.normalized()?;
-            if along.dot(curve_tangent(leader, t)?) < 0.0 { along * -1.0 } else { along }
-        }
-    };
-    d.is_finite().then_some(d)
+    let d = solidcore_ops::eval_curve::ExactCurve::new(c).ok()?.derivative(t)?;
+    v3(d).normalized().filter(|d| d.is_finite())
 }
 
 /// Curvature-continuous (G2) fillets: each section is SMLib's G2 blend curve between the contact
@@ -335,19 +297,6 @@ fn concave_overflow_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&B
     crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, reach, blend)).0
 }
 
-/// `rounded` (the blend of `body` with `slab` joined to it) less what lies outside `body`, `slab`
-/// and `keep` within a box `room` larger each way than `bounds` (the added material's box):
-/// `body` joined to the added material within `keep`, without taking that material on its own.
-/// `None` where a step fails.
-fn blended_within(body: &Body, slab: &Body, rounded: &Body, keep: &Body, bounds: solidcraft_geom::Aabb3, room: f64) -> Option<Body> {
-    let pad = Vec3::new(room, room, room);
-    let block = crate::box_solid(bounds.min - pad, bounds.max + pad).ok()?;
-    let outside = crate::boolean(&block, keep, crate::BoolOp::Cut).ok()??;
-    let waste = crate::boolean(&outside, slab, crate::BoolOp::Union).ok()??;
-    let waste = crate::boolean(&waste, body, crate::BoolOp::Cut).ok()??;
-    crate::boolean(rounded, &waste, crate::BoolOp::Cut).ok()?
-}
-
 /// A step of [`carried_on_round`] that failed, why, and the failed call of the solidcore wrapper
 /// it failed with where `why` is that call's words ([`KernelError::Wrapper`]).
 type FailedStep = (&'static str, String, Option<KernelError>);
@@ -421,9 +370,9 @@ fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carr
         .map_err(|err| crate::body::ops_failure("checking the rolled face", err))
 }
 
-/// [`concave_overflow_round`]'s steps.
+/// [`concave_overflow_round`]'s steps: where it applies, the kernel's recipe
+/// ([`solidcore_ops::carry_on`]) on this body's operations.
 fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
-    use solidcore_record::{Loop2, Plane, Region2, Vec2};
     // Where it applies: one edge picked, a body the kernel holds, and a face to carry on.
     let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, &[pick]) else { return Ok(None) };
     let [e] = picked.as_slice() else { return Ok(None) };
@@ -435,99 +384,98 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
         return Ok(None);
     }
     let rec = Faces::of(body)?;
-    let size = body.size();
-    let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
-    // The step `what` failed with `cause`; or gave nothing.
-    let failed = |what: &'static str| {
-        move |cause: KernelError| -> Option<FailedStep> {
-            let why = without_fit_note(&cause.failed_words().unwrap_or_else(|| cause.to_string()));
-            Some((what, why, Some(cause)))
-        }
-    };
-    let nothing = |what: &'static str| -> Option<FailedStep> { Some((what, "it gave no body".to_owned(), None)) };
-    let volume = |x: &Body| crate::measure(x).map(|m| m.volume);
-    // A face whose carried-on blend fails at a step gives way to the edge's other face. `None`:
-    // the blend itself fails with the face carried on, so carrying it on does not apply.
-    let carry = |c: &solidcore_ops::CarriedFace| -> std::result::Result<Body, Option<FailedStep>> {
-        let plane = Plane { origin: v(c.origin), x: v(c.along), y: v(c.across) };
-        let rect = Loop2::polygon(&c.outline.map(|p| Vec2::new(p[0], p[1])));
-        let what = "building the slab that carries the face on";
-        let slab = crate::build::extrude(&plane, &[Region2 { outer: rect, holes: vec![] }], c.depth[0], c.depth[1]).map_err(failed(what))?;
-        let slab = slab.into_iter().next().ok_or_else(|| nothing(what))?;
-        let what = "joining the slab to the body";
-        let carried = crate::boolean(body, &slab, crate::BoolOp::Union).map_err(failed(what))?.ok_or_else(|| nothing(what))?;
-        let rounded = blend(&carried).map_err(|_| None)?;
-        let rolled_onto_other =
-            rolled_off_other_face(body, &rec, e, c.face, &carried, &rounded, c.along).map_err(failed("checking the rolled face"))?;
-        let what = "cutting the carried-on body from the blended one";
-        let fill = crate::boolean(&rounded, &carried, crate::BoolOp::Cut).map_err(failed(what))?.ok_or_else(|| nothing(what))?;
-        // the face itself, by its index, for its sheet
-        let sheet = crate::surfaces::taken(body, &rec.rec, &[(c.face, false)]).map_err(failed("taking the flat face's sheet"))?;
-        // The fill touches the edge, so it stands no further off the face's plane or the edge's
-        // line than its own box is across.
-        let bounds = fill.exact_bounds().map_err(failed("measuring the added material's box"))?;
-        let room = bounds.min.dist(bounds.max) + size * 1e-3 + 1.0;
-        let prism = crate::thicken(&sheet, 2.0 * room, true).map_err(failed("thickening the flat face's sheet"))?;
-        // Past the edge's line the fill stands over the other face, not over the flat face's
-        // outline, and is kept whole: between the slab's two ends, as far as the slab reaches.
-        let what = "building the box past the edge's line";
-        let beyond = c.past_edge(room).map_err(|e| failed(what)(KernelError::Failed(e.to_string())))?;
-        let beyond = Loop2::polygon(&beyond.map(|p| Vec2::new(p[0], p[1])));
-        let beyond = crate::build::extrude(&plane, &[Region2 { outer: beyond, holes: vec![] }], -room, room).map_err(failed(what))?;
-        let beyond = beyond.into_iter().next().ok_or_else(|| nothing(what))?;
-        let what = "joining the face's prism and the box past the edge's line";
-        let keep = crate::boolean(&prism, &beyond, crate::BoolOp::Union).map_err(failed(what))?.ok_or_else(|| nothing(what))?;
-        let what = "keeping the added material within the face's outline";
-        let kept = crate::boolean(&fill, &keep, crate::BoolOp::Intersect).map_err(failed(what)).and_then(|k| k.ok_or_else(|| nothing(what)));
-        let (joined, history) = match kept {
-            Ok(kept) => {
-                let what = "joining the added material to the body";
-                (crate::boolean(body, &kept, crate::BoolOp::Union).map_err(failed(what))?.ok_or_else(|| nothing(what))?, true)
-            }
-            // Where the contact line runs only just past the face's outline, the added material
-            // is thinner there than the boolean's tolerance and cutting it at the outline fails.
-            // The blended body less what lies outside the body, the slab and the kept region is
-            // the same body and does not cut that sliver on its own. Deliberate: where that fails
-            // too, the first route's failure is the one reported. Its history would run through
-            // four more booleans and is not composed: the result has none.
-            Err(first) => (blended_within(body, &slab, &rounded, &keep, bounds, room).ok_or(first)?, false),
-        };
-        let joined = closed(body, joined).map_err(failed("checking that the result is closed"))?;
-        if rolled_onto_other {
-            let carried_survives = if history {
-                joined
-                    .history()
-                    .is_some_and(|h| h.faces.iter().any(|f| f.origins.contains(&crate::history::FaceOrigin::Face { operand: 0, face: c.face })))
-            } else {
-                let what = "checking the carried face";
-                let jform = joined.ops_body_result(what, || KernelError::Invalid("a mesh body has no faces".into())).map_err(failed(what))?;
-                solidcore_ops::plane_face_survives(&jform.0, c.origin, c.along, c.across)
-                    .map_err(|err| failed(what)(crate::body::ops_failure(what, err)))?
-            };
-            if !carried_survives {
-                return Err(None);
-            }
-        }
-        let what = "measuring the result";
-        if volume(&joined).map_err(failed(what))? > volume(body).map_err(failed(what))? {
-            Ok(if history { over_body_alone(joined, body, e) } else { joined.without_history() })
-        } else {
-            Err(Some(("checking that the result adds material", "it adds none".to_owned(), None)))
-        }
-    };
-    let mut first: Option<FailedStep> = None;
-    for c in &found {
-        match carry(c) {
-            Ok(b) => return Ok(Some(b)),
-            Err(None) => {}
-            Err(Some(f)) => {
-                first.get_or_insert(f);
-            }
-        }
+    let steps = CarryOn { body, faces: Some((&rec, e)) };
+    match solidcore_ops::carry_on(&steps, body, &found, body.size(), blend) {
+        Ok(Some(c)) => Ok(Some(if c.history { over_body_alone(c.body, body, e) } else { c.body.without_history() })),
+        Ok(None) => Ok(None),
+        Err(f) => Err(carried_on_failure(failed_step(f))),
     }
-    match first {
-        Some(step) => Err(carried_on_failure(step)),
-        None => Ok(None),
+}
+
+/// The operations [`solidcore_ops::carry_on`] and [`solidcore_ops::fill_past_rim`] run on
+/// `body`'s blend: this adapter's own, each recording its history. `faces`: `body`'s faces and
+/// the picked edge, for the steps that read them.
+struct CarryOn<'a> {
+    body: &'a Body,
+    faces: Option<(&'a Faces, usize)>,
+}
+
+impl solidcore_ops::CarryOnOps for CarryOn<'_> {
+    type Body = Body;
+    type Error = KernelError;
+
+    fn extrude(&self, plane: &solidcore_record::Plane, regions: &[solidcore_record::Region2], from: f64, to: f64) -> Result<Vec<Body>> {
+        crate::build::extrude(plane, regions, from, to)
+    }
+
+    fn cylinder(&self, base: Vec3, axis: Vec3, radius: f64, height: f64) -> Result<Body> {
+        crate::build::cylinder(base, axis, radius, height)
+    }
+
+    fn box_solid(&self, min: Vec3, max: Vec3) -> Result<Body> {
+        crate::box_solid(min, max)
+    }
+
+    fn boolean(&self, a: &Body, b: &Body, op: solidcore_ops::CarryOnBool) -> Result<Option<Body>> {
+        let op = match op {
+            solidcore_ops::CarryOnBool::Union => crate::BoolOp::Union,
+            solidcore_ops::CarryOnBool::Cut => crate::BoolOp::Cut,
+            solidcore_ops::CarryOnBool::Intersect => crate::BoolOp::Intersect,
+        };
+        crate::boolean(a, b, op)
+    }
+
+    fn face_sheet(&self, face: usize) -> Result<Body> {
+        let (rec, _) = self.faces.ok_or_else(|| KernelError::Invalid("no faces to take a sheet of".into()))?;
+        // the face itself, by its index, for its sheet
+        crate::surfaces::taken(self.body, &rec.rec, &[(face, false)])
+    }
+
+    fn thicken_both_sides(&self, sheet: &Body, thickness: f64) -> Result<Body> {
+        crate::thicken(sheet, thickness, true)
+    }
+
+    fn exact_bounds(&self, b: &Body) -> Result<solidcraft_geom::Aabb3> {
+        b.exact_bounds()
+    }
+
+    fn volume(&self, b: &Body) -> Result<f64> {
+        crate::measure(b).map(|m| m.volume)
+    }
+
+    fn closed(&self, b: Body) -> Result<Body> {
+        closed(self.body, b)
+    }
+
+    fn rolled_off_other_face(&self, c: &solidcore_ops::CarriedFace, carried: &Body, rounded: &Body) -> Result<bool> {
+        let Some((rec, e)) = self.faces else { return Ok(false) };
+        rolled_off_other_face(self.body, rec, e, c.face, carried, rounded, c.along)
+    }
+
+    fn carried_face_survives(&self, c: &solidcore_ops::CarriedFace, joined: &Body, history: bool) -> Result<bool> {
+        if history {
+            return Ok(joined
+                .history()
+                .is_some_and(|h| h.faces.iter().any(|f| f.origins.contains(&crate::history::FaceOrigin::Face { operand: 0, face: c.face }))));
+        }
+        let what = "checking the carried face";
+        let jform = joined.ops_body_result(what, || KernelError::Invalid("a mesh body has no faces".into()))?;
+        solidcore_ops::plane_face_survives(&jform.0, c.origin, c.along, c.across).map_err(|err| crate::body::ops_failure(what, err))
+    }
+}
+
+/// A failed step of the kernel's carried-on recipe as this adapter words it: what the step
+/// does, why (a failed call's own words without its fit note), and the failed call.
+fn failed_step(f: solidcore_ops::StepFailure<KernelError>) -> FailedStep {
+    let because = |cause: KernelError| -> FailedStep {
+        let why = without_fit_note(&cause.failed_words().unwrap_or_else(|| cause.to_string()));
+        (f.what, why, Some(cause))
+    };
+    match f.cause {
+        solidcore_ops::StepCause::Failed(cause) => because(cause),
+        solidcore_ops::StepCause::Kernel(err) => because(KernelError::Failed(err.to_string())),
+        solidcore_ops::StepCause::Nothing => (f.what, "it gave no body".to_owned(), None),
+        solidcore_ops::StepCause::AddsNone => (f.what, "it adds none".to_owned(), None),
     }
 }
 
@@ -563,9 +511,9 @@ fn filled_past_rim_failure((what, why, _): FailedStep) -> KernelError {
     ))
 }
 
-/// [`filled_past_rim`]'s steps.
+/// [`filled_past_rim`]'s steps: where it applies, the kernel's recipe
+/// ([`solidcore_ops::fill_past_rim`]) on this body's operations.
 fn filled_past_rim_steps(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
-    use solidcore_record::{Loop2, Plane, Region2, Vec2};
     let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, picks) else { return Ok(None) };
     if picked.is_empty() {
         return Ok(None);
@@ -574,71 +522,10 @@ fn filled_past_rim_steps(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn
     let (ops, order) = &*form;
     let plan = solidcore_ops::fill_past_rim_ordered(ops, order, &picked, reach);
     let Ok(Some(plan)) = plan else { return Ok(None) };
-    let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
-    let failed = |what: &'static str| {
-        move |cause: KernelError| -> FailedStep {
-            let why = without_fit_note(&cause.failed_words().unwrap_or_else(|| cause.to_string()));
-            (what, why, Some(cause))
-        }
-    };
-    let nothing = |what: &'static str| -> FailedStep { (what, "it gave no body".to_owned(), None) };
-    let bool_op = |what: &'static str, a: &Body, b: &Body, op: crate::BoolOp| -> std::result::Result<Body, FailedStep> {
-        crate::boolean(a, b, op).map_err(failed(what))?.ok_or_else(|| nothing(what))
-    };
-    let solid = |what: &'static str, bound: &solidcore_ops::RimBound| -> std::result::Result<Body, FailedStep> {
-        match *bound {
-            solidcore_ops::RimBound::Prism { origin, x, y, outline, from, to } => {
-                let plane = Plane { origin: v(origin), x: v(x), y: v(y) };
-                let square = Loop2::polygon(&outline.map(|p| Vec2::new(p[0], p[1])));
-                let made = crate::build::extrude(&plane, &[Region2 { outer: square, holes: vec![] }], from, to).map_err(failed(what))?;
-                made.into_iter().next().ok_or_else(|| nothing(what))
-            }
-            solidcore_ops::RimBound::Cylinder { base, axis, radius, height } => {
-                crate::build::cylinder(v(base), v(axis), radius, height).map_err(failed(what))
-            }
-        }
-    };
-    let steps = || -> std::result::Result<Option<Body>, FailedStep> {
-        let what = "building the box the walls are carried on within";
-        let mut block = crate::box_solid(v(plan.bounds[0]), v(plan.bounds[1])).map_err(failed(what))?;
-        for end in &plan.ends {
-            let behind = solid("building the solid behind a face the chain ends on", end)?;
-            block = bool_op("cutting the box back to a face the chain ends on", &block, &behind, crate::BoolOp::Intersect)?;
-        }
-        let inside = solid("building the solid inside the outside surface", &plan.inside)?;
-        let inside = bool_op("taking the solid inside the outside surface within the box", &inside, &block, crate::BoolOp::Intersect)?;
-        let outside = bool_op("taking what lies outside the outside surface within the box", &block, &inside, crate::BoolOp::Cut)?;
-        let what = "building the groove's column";
-        let column = crate::build::extrude(&plan.plane, std::slice::from_ref(&plan.profile), plan.levels[0], plan.levels[1]).map_err(failed(what))?;
-        let column = column.into_iter().next().ok_or_else(|| nothing(what))?;
-        // the groove filled and the box past the outside surface joined on, then the groove
-        // cut again in one piece: each wall is then one face from the floor up (a wall joined
-        // on at its rim need not merge with the wall it carries on, an edge of the part's own
-        // being looser than its faces)
-        let below = solid("building the solid below the floor", &plan.below)?;
-        let groove = bool_op("cutting what lies below the floor from the groove's column", &column, &below, crate::BoolOp::Cut)?;
-        let filling = bool_op("taking the groove's column inside the outside surface", &column, &inside, crate::BoolOp::Intersect)?;
-        let filled = bool_op("filling the groove", body, &filling, crate::BoolOp::Union)?;
-        let collared = bool_op("joining the box past the outside surface to the body", &filled, &outside, crate::BoolOp::Union)?;
-        let carried = bool_op("cutting the groove again, carried on past the rims", &collared, &groove, crate::BoolOp::Cut)?;
-        // the chamfer failing with the walls carried on: carrying them on does not apply
-        let chamfered = match blend(&carried) {
-            Ok(c) => c,
-            Err(_) => return Ok(None),
-        };
-        let fill = bool_op("cutting the carried-on body from the chamfered one", &chamfered, &carried, crate::BoolOp::Cut)?;
-        let kept = bool_op("keeping what the chamfer adds inside the outside surface", &fill, &inside, crate::BoolOp::Intersect)?;
-        let joined = bool_op("joining what the chamfer adds to the body", body, &kept, crate::BoolOp::Union)?;
-        let joined = closed(body, joined).map_err(failed("checking that the result is closed"))?;
-        let what = "measuring the result";
-        let volume = |x: &Body| crate::measure(x).map(|m| m.volume);
-        if volume(&joined).map_err(failed(what))? > volume(body).map_err(failed(what))? {
-            Ok(Some(joined.without_history()))
-        } else {
-            Err(("checking that the result adds material", "it adds none".to_owned(), None))
-        }
-    };
-    steps().map_err(filled_past_rim_failure)
+    let steps = CarryOn { body, faces: None };
+    solidcore_ops::fill_past_rim(&steps, body, &plan, blend)
+        .map(|joined| joined.map(Body::without_history))
+        .map_err(|f| filled_past_rim_failure(failed_step(f)))
 }
 
 /// What a refusal of a setback too short for its corner says before the least that builds (in
@@ -841,7 +728,9 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
     let mut parts: Vec<&Body> = vec![&open.sheet];
     parts.extend(patches.iter());
     let sewn = crate::stitch(&parts, 0.0)?;
-    let open_shells = sewn.validity();
+    // The volume's sign by which way the sewn shell faces, not by integrating it: half the
+    // time of the whole fillet ([`Body::validity_facing_out`], the same verdict).
+    let open_shells = sewn.validity_facing_out();
     if !open_shells.is_empty() {
         return Err(KernelError::Failed(format!("fillet: the G2 corners do not close the body: {}", open_shells.join("; "))));
     }
@@ -883,8 +772,9 @@ fn corner_history(sewn: &Body, body: &Body, sheet: &Body, patches: &[Body]) -> O
 }
 
 /// The step of the radius search: three significant digits of the requested radius.
+#[cfg(test)]
 fn radius_step(radius: f64) -> f64 {
-    10f64.powf(radius.log10().floor() - 3.0)
+    solidcore_ops::fit_step(radius)
 }
 
 /// The largest radius below `radius` (to three significant digits) at which the fillet of
@@ -936,176 +826,57 @@ pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: Chamfer
     })
 }
 
-/// What [`largest_that_fits`] found: the largest size it built, with its result, or (none built)
-/// the smallest size it tried and that candidate's own refusal, so a caller can describe what
-/// was tried instead of repeating the first refusal's estimate.
-pub struct FitSearch {
-    /// The largest size built, with its result.
-    pub found: Option<(f64, Body)>,
-    /// When nothing built: the smallest size tried and how it failed.
-    pub smallest_refused: Option<(f64, KernelError)>,
-    /// How many candidates were built or refused (the search's work).
-    pub tried: usize,
-}
+/// What [`largest_that_fits`] found ([`solidcore_ops::FitSearch`]): the largest size it built,
+/// with its result, or (none built) the smallest size it tried and that candidate's own refusal.
+pub type FitSearch = solidcore_ops::FitSearch<Body, KernelError>;
 
-/// The largest size n·q below `size` (q: three significant digits of it) at which `blend` works,
-/// over a bounded number of blends. A candidate refused as too large or failing as an operation
-/// (its check refusing the result, say) narrows the search: a size that does not build is not one
-/// that fits, so the size found is one that was built, and (unless the cap stops the search) the
-/// next size up, n·q + q, was refused. With none built, the smallest size tried and its failure are
-/// kept ([`FitSearch::smallest_refused`]). Bad input and the kernel's own faults are errors.
-///
-/// The usual first midpoint keeps the established fast path, but its refusal does not discard
-/// the upper half. Before anything builds, the search samples integer geometric midpoints between
-/// halving levels. Halving skipped the entire working band in the fuzzer's seed 242. These probes are
-/// capped by the number of grid intervals the remaining probes can bisect, so even the smallest
-/// grid size stays reachable. A failed estimate does not discard larger untested sizes, and
-/// suspends following estimates until a candidate builds.
-/// Once a candidate builds, the search brackets it with the nearest larger refusal and refines
-/// by bisection. This finds a validated local maximum, not every disconnected band. A
-/// refusal as too large names the largest size it estimates fits ([`named_fit`]; `hint` for the
-/// request's own refusal), usually within a step or two of it: that size is tried next (unless it
-/// is within 1% of the size refused, which says nothing of where the largest lies), and once
-/// it builds the sizes above it are tried 1, 2, 4, ... steps up until one is refused, so a
-/// close estimate settles the search in two or three blends where bisection takes eleven or
-/// more. Where building is monotone in the size (everything below the largest that fits builds),
-/// the size found is the one bisection finds; it never depends on how the bracket narrowed.
-///
-/// Building is not monotone in the size: a narrow band of sizes can build between sizes that fail,
-/// so a search that found nothing has not shown that nothing smaller builds.
-///
-/// The search's budget is [`FIT_CANDIDATES`] candidates and nothing else. It reads no clock: a
-/// time limit would make the size depend on how fast the computer is and how busy it is, and
-/// `fit: reduce` keeps that size in the model. A cancelled evaluation stops the search with an
-/// error, before its next candidate or as the candidate it stopped returns.
+/// The largest size below `size` (to three significant digits) at which `blend` works, over at
+/// most [`FIT_CANDIDATES`] blends: the kernel's search ([`solidcore_ops::largest_that_fits`]).
+/// A candidate refused as too large or failing as an operation (its check refusing the result,
+/// say) narrows the search, a refusal as too large leading it to the size it names
+/// ([`named_fit`]; `hint` for the request's own refusal); bad input and the kernel's own faults
+/// are errors. Each candidate is checked as it is built whatever the evaluation's validation
+/// mode, and its refusal is read only for where to look next: solidcore's estimate, not a size it
+/// builds again for each candidate. A cancelled evaluation stops the search with an error,
+/// before its next candidate or as the candidate it stopped returns.
 fn largest_that_fits(size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
-    // Each candidate's refusal is read only for where to look next: solidcore's estimate, not a
-    // size it builds again for each candidate.
     solidcore_ops::with_estimated_sizes(|| largest_that_fits_within(size, hint, blend, FIT_CANDIDATES))
 }
 
-/// The most candidates [`largest_that_fits`] builds: enough to bisect the grid of up to 10,000
-/// sizes (14), with room for the estimates and the exploration below a failed first midpoint.
-const FIT_CANDIDATES: usize = 22;
+/// The most candidates [`largest_that_fits`] builds ([`solidcore_ops::FIT_CANDIDATES`]).
+const FIT_CANDIDATES: usize = solidcore_ops::FIT_CANDIDATES;
 
 /// The same search with a budget of `budget` candidates (blends built or refused).
 fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>, budget: usize) -> Result<FitSearch> {
-    if !(size.is_finite() && size > 1e-6) {
-        return Ok(FitSearch { found: None, smallest_refused: None, tried: 0 });
-    }
-    let q = radius_step(size);
-    // Sizes n·q for n in [0, hi): hi is too large (it is the request, or above it), lo works.
-    let mut hi = (size / q).ceil() as u64;
-    let mut lo = 0u64;
-    let mut best: Option<Body> = None;
-    let mut smallest_refused: Option<(f64, KernelError)> = None;
-    let mut attempted = BTreeSet::new();
-    // The step on the grid at or below an estimate (a hair over, so 1.24 / 0.001 is 1240), for an
-    // estimate that says where the largest size lies: one at least 1% below the size refused. An
-    // estimate a margin below it (2.99 for 3: solidcore names the size less a margin where the
-    // ball is as wide as a face it rolls on) says only that the size was refused, and the blend
-    // just under such a limit can be the slowest to try: on the engine fuzzer's seed-2 design a
-    // 2.99 mm round ran 834 s before it failed, where bisection's 1.5 mm took 2 s.
-    let lead = |estimate: f64, refused: f64| (estimate < 0.99 * refused).then(|| (estimate / q * (1.0 + 1e-12)).floor() as u64);
-    let mut next_hint = hint.and_then(|e| lead(e, size));
-    // Steps up from `lo` while climbing from a built estimate.
-    let mut climb: Option<u64> = None;
-    // Share the budget between exploration and refinement. Reserve enough calls to bisect the
-    // remaining grid even when an estimate fails without narrowing it.
-    let (mut led, mut tried) = (0, 0);
-    let mut failed_hint = false;
-    let last = u32::try_from(budget.saturating_sub(1)).unwrap_or(u32::MAX);
-    while hi - lo > 1 && tried < budget {
-        let cap = 2u64.saturating_pow(last.saturating_sub(u32::try_from(tried).unwrap_or(u32::MAX)));
-        let guided = if led < 6 && hi - lo <= cap && (best.is_some() || !failed_hint) {
-            match next_hint.take().filter(|h| lo < *h && *h < hi && !attempted.contains(h)) {
-                Some(h) => Some((h, true)),
-                None => climb.map(|step| (lo.saturating_add(step).min(hi - 1), false)),
-            }
-        } else {
-            None
-        };
-        let (n, from_hint) = match guided {
-            Some(g) => {
-                led += 1;
-                g
-            }
-            None => {
-                let n = if best.is_some() || tried == 0 {
-                    lo + (hi - lo) / 2
-                } else {
-                    // floor(hi / sqrt(2)) places a probe between each pair of halving
-                    // levels using exact integer arithmetic. Either outcome leaves at
-                    // most `cap` grid intervals for the remaining calls to bisect.
-                    (hi.saturating_mul(hi) / 2).isqrt().min(cap)
-                };
-                (n, false)
-            }
-        };
-        let was_guided = guided.is_some();
-        if !attempted.insert(n) {
-            // A previously refused estimate can also be an ordinary probe. Its refusal
-            // already supplies this bound; rebuilding the same candidate adds no evidence.
-            hi = n;
-            climb = None;
-            continue;
-        }
+    // Set when a candidate returns the cancel: that stops the search, whatever its words.
+    let stopped = std::cell::Cell::new(false);
+    let cancelled = || {
+        stopped.set(true);
+        crate::watch::cancelled_error("the search for the largest size that fits")
+    };
+    let candidate = |at: f64| -> Result<Body> {
         // Stopped by its watch (the user or an agent cancelled the evaluation): no further
         // candidate, and no smaller size than the full search finds.
         if crate::watch::cancelled() {
-            return Err(crate::watch::cancelled_error("the search for the largest size that fits"));
+            return Err(cancelled());
         }
-        tried += 1;
         // A candidate fits only as a body SMLib's check accepts: each is checked as it is built,
         // whatever the evaluation's validation mode (`crate::validation`).
-        let outcome = crate::validation::validating(crate::Validation::EachStep, || blend(n as f64 * q)).0;
+        let outcome = crate::validation::validating(crate::Validation::EachStep, || blend(at)).0;
         // Cancelled while the candidate ran: its failure says nothing of its size.
         if crate::watch::cancelled() {
-            return Err(crate::watch::cancelled_error("the search for the largest size that fits"));
+            return Err(cancelled());
         }
-        match outcome {
-            Ok(b) => {
-                let step = n - lo;
-                lo = n;
-                best = Some(b);
-                // Estimates below the working band failed without narrowing exploration.
-                // Only refusals above this validated success bound its upward refinement.
-                hi = attempted.range(n.saturating_add(1)..).next().copied().unwrap_or(hi).min(hi);
-                // Climb from a built estimate, doubling the step each time one builds.
-                climb = if from_hint {
-                    Some(1)
-                } else if was_guided {
-                    Some(step.saturating_mul(2))
-                } else {
-                    None
-                };
-            }
-            Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => {
-                // The initial midpoint can fail below a working band. Keep the upper
-                // interval for exploration, as with an unvalidated estimate. Its width
-                // fits in 14 bits, within the remaining calls' initial cap of 2^21.
-                if best.is_some() || (!from_hint && tried > 1) {
-                    hi = n;
-                } else if from_hint {
-                    // A failed estimate is not evidence for another estimate chain.
-                    // Resume exploring the grid until there is a validated bracket.
-                    failed_hint = true;
-                }
-                climb = None;
-                if let KernelError::TooLarge(why) = &e {
-                    next_hint = named_fit(why).and_then(|est| lead(est, n as f64 * q));
-                }
-                if smallest_refused.as_ref().is_none_or(|(at, _)| n as f64 * q < *at) {
-                    smallest_refused = Some((n as f64 * q, e));
-                }
-            }
-            // Not a size the blend could not take: bad input, or the kernel's own fault.
-            Err(e) => return Err(e),
-        }
-    }
-    let found = best.map(|b| (lo as f64 * q, b));
-    let smallest_refused = if found.is_some() { None } else { smallest_refused };
-    Ok(FitSearch { found, smallest_refused, tried })
+        outcome
+    };
+    let refusal = |e: &KernelError| match e {
+        _ if stopped.get() => solidcore_ops::FitRefusal::Stop,
+        KernelError::TooLarge(why) => solidcore_ops::FitRefusal::TooLarge { named: named_fit(why) },
+        KernelError::Failed(_) | KernelError::Wrapper { .. } => solidcore_ops::FitRefusal::Failed,
+        // Not a size the blend could not take: bad input, or the kernel's own fault.
+        _ => solidcore_ops::FitRefusal::Stop,
+    };
+    solidcore_ops::largest_that_fits(size, hint, budget, candidate, refusal)
 }
 
 /// [`fillet_max`] for each group of the edges that may limit each other's radius (sharing a
@@ -1514,7 +1285,7 @@ const TANGENT: f64 = crate::smooth_edges::ANGLE;
 /// The point halfway along edge `e`.
 fn edge_middle(rec: &Faces, e: usize) -> Option<Vec3> {
     let edge = rec.rec.edges.get(e)?;
-    CurveEval::new(edge.parameters()).ok().and_then(|c| c.point(0.5 * (edge.interval[0] + edge.interval[1])))
+    ExactCurve::read(edge.parameters()).ok().and_then(|c| c.point(0.5 * (edge.interval[0] + edge.interval[1])))
 }
 
 /// The point halfway along record edge `e` of `body`, if it has one.
@@ -2069,6 +1840,33 @@ mod tests {
         let m = crate::measure(&out).unwrap();
         let added = m.volume - crate::measure(&body).unwrap().volume;
         assert!(m.shells == 1 && (added - want).abs() < 1e-9 * want, "by sides: added {added}, want {want}");
+    }
+
+    /// A round pocket r 20, 0.5 deep in the top of a 60 x 60 x 10 plate, its outline one circle
+    /// starting at 45°, its floor's edge chamfered 1: carried on past the rim and clipped at the
+    /// top, the section is the racetrack's, d h - h^2 / 2, turned all the way round the pocket's
+    /// axis, by Pappus 2 pi (20 x 0.375 - (d^3 - (d - h)^3) / 6). The edge's quarter points
+    /// are on the diagonals, 14.14 from the axis along x and y, where the edge itself reaches
+    /// 20: the fill must cover the whole edge, not only those points. One valid shell, below the top.
+    #[test]
+    fn a_concave_chamfer_of_a_round_pockets_floor_past_its_rim_fills_the_whole_circle() {
+        let (d, h, r) = (1.0, 0.5, 20.0);
+        let plate = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 60.0, 10.0)).unwrap();
+        let circle = Loop2 {
+            segs: vec![Seg2::Arc { center: Vec2::new(30.0, 30.0), radius: r, start: std::f64::consts::FRAC_PI_4, sweep: std::f64::consts::TAU }],
+        };
+        let pocket = crate::build::extrude(&Plane::XY, &[Region2 { outer: circle, holes: vec![] }], 10.0 - h, 11.0).unwrap().pop().unwrap();
+        let body = crate::boolean(&plate, &pocket, crate::BoolOp::Cut).unwrap().unwrap();
+        let picks = [Vec3::new(30.0 + r, 30.0, 10.0 - h)];
+        assert!(chamfer(&body, &picks, d).is_err());
+        let out = chamfer_carrying_face(&body, &picks, d).unwrap();
+        assert!(out.validity().is_empty(), "{:?}", out.validity());
+        let section = d * h - h * h / 2.0;
+        let want = std::f64::consts::TAU * (r * section - (d.powi(3) - (d - h).powi(3)) / 6.0);
+        let m = crate::measure(&out).unwrap();
+        let added = m.volume - crate::measure(&body).unwrap().volume;
+        assert!(m.shells == 1 && (added - want).abs() < 1e-9 * want, "added {added}, want {want}");
+        assert!(m.bbox.max.z <= 10.0 + 1e-9, "{:?}", m.bbox);
     }
 
     /// A slot 4 wide (|y| <= 2) cut along the whole length of a cylinder r 10, 20 long, its flat

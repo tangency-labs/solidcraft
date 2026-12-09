@@ -64,6 +64,9 @@ ARM64 and 32-bit builds, portable zip, .deb, .rpm, Flatpak and the other package
 Apple. The Windows files are unsigned for now ([code signing and privacy](https://docs.solidcraft.io/code-signing-policy.html)),
 so SmartScreen may warn: choose **More info**, then **Run anyway**. On SolidCraft 0.11 to 0.14, download once by hand; see
 [updating](https://docs.solidcraft.io/guide/updates.html#updating-from-011-to-014).
+On Windows with SolidCraft 0.53 or earlier, also download the MSI or the portable ZIP once by hand: from
+0.58.0 the standalone x64 EXE is no longer published, so the in-app update can't finish. 0.54 and later
+update in the app as usual.
 
 ## What works
 
@@ -104,6 +107,9 @@ Claude Code: `claude mcp add solidcraft -- solidcraft-cli mcp`. If a terminal do
 `solidcraft-cli` (older Windows installers don't put it on `PATH`), give its full path (by default
 `"C:\\Program Files\\SolidCraft\\solidcraft-cli.exe"`). Tools, access rules and an example session:
 [docs/mcp.md](docs/mcp.md).
+
+Agents and scripts that run Python can use the typed client on PyPI instead: `pip install solidcraft`
+([python/README.md](python/README.md), [docs/python-api.md](docs/python-api.md)).
 
 ## Scripts
 

@@ -48,14 +48,10 @@ const KERNEL_SIDE: &[&str] = &["crates/kernel-api", "crates/kernel-solidcore", "
 /// `crates/kernel-api` and takes it off this list, which only shrinks.
 pub const STAGE_A: &[&str] = &[
     "crates/feature-sheet-metal",
-    "crates/feature-cell-grid",
-    "crates/feature-drawing",
     "crates/feature-fabrication",
-    "crates/feature-frames",
     "crates/feature-holes",
     "crates/feature-plastic",
     "crates/feature-shaft-spline",
-    "crates/feature-weld",
     "crates/feature-mesh-fit",
 ];
 

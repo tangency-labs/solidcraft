@@ -1,5 +1,5 @@
 //! Drawing objects presented through the shared Browser.
-use egui::{Id, Rect};
+use egui::Id;
 use solidcraft_engine::doc::drawing::{
     Drawing, Sheet, table,
     view::{View, ViewKind},
@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use crate::SolveApp;
 use crate::browser::Actions;
 use crate::ui_kit::{
-    Mark, Row, Text,
+    Mark, MenuAnchor, Row, Text,
     browser::{Dragged, Drops, Event, Node, NodeMenu, Payload, RowOut, Rows, Source, Zone, order_before},
 };
 
@@ -44,7 +44,7 @@ pub(crate) fn show(app: &mut SolveApp, rows: &mut Rows<'_>, acts: &mut Actions) 
         let (open, events) = branch(app, rows, node, true);
         for event in events {
             match event {
-                Event::Menu { at, .. } => open_sheet_menu(app, drawing.id, MenuRow::Drawing, Rect::from_min_max(at, at)),
+                Event::Menu { at, .. } => open_sheet_menu(app, drawing.id, MenuRow::Drawing, MenuAnchor::Point(at)),
                 Event::Move { source, data, .. } => drop_sheet(acts, &drawing, source, data.as_ref(), None),
                 _ => {}
             }
@@ -226,7 +226,7 @@ fn show_sheet(app: &mut SolveApp, rows: &mut Rows<'_>, acts: &mut Actions, drawi
                     app.set_status(error, true);
                 }
             }
-            Event::Menu { at, .. } => open_sheet_menu(app, drawing.id, MenuRow::Sheet(sheet.id), Rect::from_min_max(at, at)),
+            Event::Menu { at, .. } => open_sheet_menu(app, drawing.id, MenuRow::Sheet(sheet.id), MenuAnchor::Point(at)),
             Event::Move { source, data, .. } => drop_sheet(acts, drawing, source, data.as_ref(), before),
             _ => {}
         }

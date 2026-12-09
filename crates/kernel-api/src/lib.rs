@@ -13,8 +13,9 @@
 //! [`Backend`], its inputs and its [`OpKind`]s, solidcore's adapter for it in
 //! `crates/kernel/src/backend/<family>.rs`, and the router's entry points in
 //! `crates/kernel/src/route/<family>.rs`.
-//! It computes nothing. Bodies cross it as the record (`solidcore_record::brep::Brep`), the body
-//! format, with the operation's history in the record's indices.
+//! It computes nothing but plain reads of the record every kernel and a stub build make the same
+//! way: its exact NURBS forms ([`forms`]) and the surface a face lies on ([`brep_values`]). Bodies cross it as the record (`solidcore_record::brep::Brep`),
+//! the body format, with the operation's history in the record's indices.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
@@ -25,6 +26,12 @@ use solidcore_record::brep::history::History;
 /// The display plan a GPU viewport evaluates, as a kernel hands it (`cad-mesh`, which belongs to no
 /// kernel; [`held::HeldBody::display_plan`]).
 pub use cad_mesh::DisplayPlan;
+/// A body's display plan as plain data: what a kernel's display plan hands the application, which
+/// it reads through [`DisplayPlan`] and gives back to the kernel to evaluate or move.
+pub use cad_mesh::TessPlan;
+/// The display mesh and the tolerance a mesher is asked for (`cad-mesh`), named here so a build
+/// with no kernel crate has them.
+pub use cad_mesh::{Mesh, MeshTolerance};
 /// The kernel-neutral values (points, planes, profiles): `cad-values`, which belongs to no kernel
 /// (`docs/design/kernel-layer.md` §3, "The neutral crate").
 pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -35,12 +42,15 @@ pub use solidcore_record as record;
 
 pub mod affine;
 pub mod asked;
+pub mod assembly;
 pub mod body_values;
+pub mod brep_values;
 pub mod continuity;
 pub mod curves;
 pub mod developables;
 pub mod dxf;
 pub mod error;
+pub mod eval;
 pub mod exact;
 pub mod exchange;
 pub mod face_sources;
@@ -48,9 +58,12 @@ pub mod face_surface;
 pub mod faces;
 pub mod fit;
 pub mod foot_blend;
+pub mod forms;
 pub mod hatch;
 pub mod held;
+pub mod history;
 pub mod lines;
+pub mod look;
 pub mod modelling;
 pub mod nets;
 pub mod planar;
@@ -69,6 +82,7 @@ pub mod tessellate;
 pub mod threads;
 pub mod topology;
 pub mod validation;
+pub mod watch;
 
 pub use affine::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea, SquareFaceLevel};
 pub use continuity::{Construction, Continuity, ContinuityLevels, NotBuilt, Shipped};
@@ -82,7 +96,7 @@ pub use foot_blend::FootBlends;
 pub use held::{Certainty, Rigor};
 pub use held::{
     EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh,
-    HeldMorph, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, RadiusLaw, StoredBody, Validity,
+    HeldMorph, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, Imported, RadiusLaw, StoredBody, Validity,
 };
 pub use lines::Lines;
 pub use modelling::{
@@ -100,7 +114,7 @@ pub use refusals::{CallError, CheckFailure, FailedTest, HealFailure, LipRefusal,
 pub use regions::{PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
 pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
-pub use sweep::{Helix, PathSpan, PointPath, PointPiece, RailFit, SpaceSpan, SweepOptions, SweepOrientation};
+pub use sweep::{Helix, PathSpan, PointPath, PointPiece, RailFit, SpaceBezier, SweepOptions, SweepOrientation};
 pub use tessellate::{PlanarFill, TessRefused, Tessellate};
 pub use threads::Threads;
 pub use topology::{FaceLoop, Topologies, TopologyCounts};
@@ -196,6 +210,8 @@ pub enum OpKind {
     Profiles,
     /// A face's control net read for a client to show ([`ControlNets`]).
     ControlNets,
+    /// A body built face by face from a record taken apart ([`assembly`]).
+    Assemble,
 }
 
 impl OpKind {
@@ -235,6 +251,7 @@ impl OpKind {
         OpKind::Runtime,
         OpKind::Profiles,
         OpKind::ControlNets,
+        OpKind::Assemble,
     ];
 
     /// The operation's stable name, as the support matrix and route files spell it.
@@ -274,6 +291,7 @@ impl OpKind {
             OpKind::Runtime => "runtime",
             OpKind::Profiles => "profiles",
             OpKind::ControlNets => "control_nets",
+            OpKind::Assemble => "assemble",
         }
     }
 

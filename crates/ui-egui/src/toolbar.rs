@@ -1215,28 +1215,12 @@ pub(crate) fn export(app: &mut SolveApp, ext: &str) {
     match ext {
         // MJCF is saved as the usual `.xml`, which alone does not name the format.
         "mjcf" => export_as(app, "xml", Some("mjcf")),
-        "sdf" => export_sdf_folder(app),
+        // SDF asks whether gravity pulls on the links first, then for the model's folder
+        // (`dialogs_sdf`). The model is the assembly as a simulator moves it: a link per placement
+        // and the joints between them (`kinematics`), every copy of a sub-assembly with its own.
+        "sdf" => crate::dialogs_sdf::open(app),
         _ => export_as(app, ext, None),
     }
-}
-
-/// SDF: a Gazebo model is a folder, so the dialog offers the model's name with no `.sdf` ending,
-/// and the name given is the folder made, with `model.sdf`, `model.config`, `meshes/` and
-/// `textures/` in it. The format is named, as the path has no extension to name it.
-fn export_sdf_folder(app: &mut SolveApp) {
-    let body = crate::export_name::first_body(app);
-    let name = crate::export_name::offered(app, body.as_deref(), &app.session.doc.name);
-    app.pick_save(&name, &[], move |app, path| {
-        let Some(path) = path else { return };
-        // A refused export says why on the status line (`run` reports nothing by itself).
-        match app.run("file.export", json!({"path": path, "format": "sdf"})) {
-            Ok(result) => {
-                let folder = result.get("path").and_then(Value::as_str).map_or_else(|| path.clone(), str::to_string);
-                exported(app, &folder, &result);
-            }
-            Err(e) => app.set_status(e, true),
-        }
-    });
 }
 
 /// Each format's own export command, started from its key, command search or the File menu,
@@ -3372,6 +3356,7 @@ pub(crate) fn unfinished(app: &SolveApp) -> bool {
         || app.viewport.joint_handles.is_some()
         || app.viewport.text_drag.is_some()
         || crate::occurrence_drag::active(app)
+        || crate::occurrence_rotate::active(app)
         || crate::joint_drag::cancellable(app)
 }
 
@@ -3382,6 +3367,7 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
     if crate::joint_handles::cancel(app)
         || crate::sketch_text_move::cancel_drag(app)
         || crate::occurrence_drag::cancel(app)
+        || crate::occurrence_rotate::cancel(app)
         || crate::joint_drag::cancel(app)
     {
         return true;
@@ -3467,6 +3453,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     // buttons' first letters when that preference is on. No shortcut reaches the design behind it,
     // and none takes a letter's text the card answers to (S was Search Commands, not Save).
     if ui_kit::Container::modal_input_blocked(ctx) {
+        // The click or Escape that answers the card still ends the Browser's folder target.
+        crate::browser::update_folder_pick(app, ctx);
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             app.escape_owner = Some(crate::EscapeOwner::Overlay);
         }
@@ -3553,7 +3541,14 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         app.escape_owner = Some(crate::EscapeOwner::Overlay);
         return;
     }
-    // Select Other is above the underlying editor and has first refusal.
+    // Select Other is above the underlying editor and has first refusal, and so is the pen wheel.
+    if crate::pen_wheel::is_open(app) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        crate::context_menu::close(app);
+        app.esc_handled = true;
+        app.escape_owner = Some(crate::EscapeOwner::Overlay);
+        app.last_escape = None;
+        return;
+    }
     if crate::select_other::is_open(app) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         crate::select_other::close(app);
         app.esc_handled = true;
@@ -3866,6 +3861,22 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 {
                     app.last_escape = None;
                     if let Err(why) = app.run("annotation.finish", json!({})) {
+                        app.set_status(why, true);
+                    }
+                    continue;
+                }
+                // And Assemble mode, as Annotate mode.
+                if again
+                    && !repeat
+                    && app.tool.is_none()
+                    && app.dialog.is_none()
+                    && crate::workspace::focused_sketch(app).is_none()
+                    && app.session.assembling()
+                    // A part still being dragged or turned is cancelled first.
+                    && !unfinished(app)
+                {
+                    app.last_escape = None;
+                    if let Err(why) = app.run("assemble.finish", json!({})) {
                         app.set_status(why, true);
                     }
                     continue;
@@ -4248,9 +4259,10 @@ mod header_report_tests {
         assert!(xml.contains("<mujoco"), "an MJCF model is written: {xml}");
     }
 
-    /// File › Export SDF Model… offers the model's name with no `.sdf` ending and no file type:
-    /// the name given is the model's folder, with `model.sdf` and `model.config` in it and the
-    /// meshes in its `meshes/` folder.
+    /// File › Export SDF Model… first asks whether gravity pulls on the links (on unless unticked),
+    /// then offers the model's name with no `.sdf` ending and no file type: the name given is the
+    /// model's folder, with `model.sdf` and `model.config` in it and the meshes in its `meshes/`
+    /// folder.
     #[test]
     fn file_menu_exports_sdf_as_a_model_folder_of_the_name_given() {
         let mut h = crate::scenario::Harness::new();
@@ -4262,23 +4274,38 @@ mod header_report_tests {
         }));
         h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
         h.app.session.doc_mut().name = "Bracket".into();
-        run_file_row(&mut h.app, "file.export_sdf");
-        h.frames(3);
-        h.settle();
+        // The menu item opens the dialog, gravity on; its Export button asks for the folder.
+        let export = |h: &mut crate::scenario::Harness, gravity: bool| {
+            run_file_row(&mut h.app, "file.export_sdf");
+            let Some(crate::dialogs::Kind::SdfExport(form)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("no SDF dialog") };
+            assert!(form.gravity, "gravity is on unless unticked");
+            h.app.dialog = None;
+            crate::dialogs_sdf::run(&mut h.app, &crate::dialogs_sdf::SdfExport { gravity }).unwrap();
+            h.frames(3);
+            h.settle();
+        };
+        export(&mut h, false);
         assert_eq!(offered.borrow().last().cloned(), Some(("Bracket".to_string(), Vec::new())));
         let folder = h.dir.join("Bracket");
         let sdf = std::fs::read_to_string(folder.join("model.sdf")).unwrap();
         assert!(sdf.contains("<model name=\"Bracket\">") && sdf.contains("<uri>meshes/"), "{sdf}");
+        // The assembly as a simulator moves it: its links (here the base, holding the box), not
+        // one static link, each link out of gravity's pull when unticked.
+        assert!(sdf.contains("<static>false</static>") && sdf.contains("<link name=\"base_link\">"), "{sdf}");
+        assert_eq!(sdf.matches("<gravity>false</gravity>").count(), sdf.matches("<link ").count(), "{sdf}");
         assert!(folder.join("model.config").is_file());
         assert!(std::fs::read_dir(folder.join("meshes")).unwrap().count() == 1, "the box's STL");
         assert!(!h.dir.join("Bracket.sdf").exists() && !folder.join("textures").exists(), "no images, no textures folder");
 
+        // Left on: gravity pulls on the links, as SDFormat has it with no `<gravity>`.
+        export(&mut h, true);
+        let sdf = std::fs::read_to_string(folder.join("model.sdf")).unwrap();
+        assert!(!sdf.contains("<gravity>"), "{sdf}");
+
         // A refused export says why on the status line: a regular file where the folder goes.
         std::fs::remove_dir_all(&folder).unwrap();
         std::fs::write(&folder, b"x").unwrap();
-        run_file_row(&mut h.app, "file.export_sdf");
-        h.frames(3);
-        h.settle();
+        export(&mut h, false);
         let (line, _, error) = h.app.status.clone().expect("a status line");
         assert!(error && line.contains("is a file"), "{line}");
         assert_eq!(std::fs::read(&folder).unwrap(), b"x", "nothing written over it");

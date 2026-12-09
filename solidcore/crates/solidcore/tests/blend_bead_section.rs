@@ -32,7 +32,7 @@ use solidcore::blend::weld_bead::{
 use solidcore::boolean::api_brep::boolean_union;
 use solidcore::curve::curve::Curve;
 use solidcore::error::blend::{BlendFailure, WeldGap};
-use solidcore::error::FitMeasure;
+use solidcore::error::{Bound, Failure, FitMeasure, Remedy};
 use solidcore::error::{ErrorKind, Reason, SolidError};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::axis2_placement::Axis2Placement;
@@ -1059,6 +1059,8 @@ fn a_bead_apart_past_its_sagitta_bound_is_refused_with_the_bound() {
     assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
     let fit = err.fit().unwrap();
     assert_eq!(fit.measure, FitMeasure::Sagitta, "{err}");
+    // a smaller sagitta builds, and so does the fit itself (the retry below)
+    assert_eq!((fit.bound, fit.inclusive), (Bound::AtMost, true), "{err}");
     let want = 50.0_f64.sqrt() / 2.0 * det::tan(3.0 * PI / 8.0);
     // the fit is the float below the planar bead's closed-form bound: never past the closed
     // form, and within rounding of it
@@ -2143,7 +2145,8 @@ fn a_toe_past_its_face_is_refused_with_the_leg_that_fits() {
 /// A sagitta past its bound is refused with the bound: between planes at 90 degrees with 5 mm
 /// legs the concave bound is (c / 2) tan(22.5 degrees) = 1.4645, the sagitta that fits a hair
 /// below it, which builds. Round the T-joint a concave bead too deep names a depth that fits,
-/// and a bead a tenth shallower than it builds. Neither part changes.
+/// and a bead a tenth shallower than it builds. Neither part changes. The fit is the refusal's
+/// remedy.
 #[test]
 fn a_sagitta_past_its_bound_is_refused_with_the_sagitta_that_fits() {
     let mut k = kernel();
@@ -2157,6 +2160,11 @@ fn a_sagitta_past_its_bound_is_refused_with_the_sagitta_that_fits() {
     assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
     let fit = err.fit().unwrap();
     assert_eq!(fit.measure, FitMeasure::Sagitta, "{err}");
+    assert_eq!(
+        err.failure().and_then(Failure::remedy),
+        Some(Remedy::Resize { fit: Some(fit) }),
+        "{err}"
+    );
     let bound = 5.0 * 2f64.sqrt() / 2.0 * det::tan(PI / 8.0);
     assert!((fit.size - bound).abs() <= 1e-6, "{err}: against {bound}");
     assert!(weld_bead_body(
@@ -3957,6 +3965,7 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
     let joint = pick(&k, &b, at);
     for leg in [1.0, 1e6] {
         let mut no_size = 0;
+        let mut none_builds = 0;
         for face in edge::faces(&b, joint, None).unwrap() {
             let size = ChamferSize::Distances([leg, 5.0]);
             let along = [Some(pair_first(&b, joint, face))];
@@ -3969,6 +3978,24 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
                 matches!(planar.blend_failure(), Some(BlendFailure::NoRoom(_))),
                 "{leg} along {face:?}, planar: {planar:?}"
             );
+            // where it finds that no leg builds (the narrow face) it names no fit, as no size
+            // is one; a fit it names is a size the body builds
+            match planar.fit() {
+                None => {
+                    assert_eq!(
+                        planar.none_builds(),
+                        Some(FitMeasure::Leg),
+                        "{leg} along {face:?}, planar: {planar:?}"
+                    );
+                    none_builds += 1;
+                }
+                Some(fit) => {
+                    assert!(
+                        fit.size >= smallest && planar.none_builds().is_none(),
+                        "{leg} along {face:?}, planar: {planar:?}"
+                    );
+                }
+            }
             // the whole edge named: the foot blend's
             let err = weld_bead_body(
                 &mut k,
@@ -3989,6 +4016,8 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
                 ),
                 "{leg} along {face:?}: {err:?}"
             );
+            // nor that no leg builds: the feet missed are samples, not a proof
+            assert_eq!(err.none_builds(), None, "{leg} along {face:?}: {err:?}");
             match err.fit() {
                 None => no_size += 1,
                 Some(fit) => assert!(fit.size >= smallest, "{leg} along {face:?}: {err:?}"),
@@ -3997,6 +4026,10 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
         assert!(
             no_size >= 1,
             "{leg}: the narrow face's refusal names a size"
+        );
+        assert!(
+            none_builds >= 1,
+            "{leg}: no planar refusal finds that no leg builds"
         );
     }
     let size = ChamferSize::Distances([1.0, 5.0]);
@@ -4013,6 +4046,7 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
         .unwrap();
     assert!(format!("{err:?}").contains("NoToeAtLeg"), "{err:?}");
     assert_eq!(err.fit().map(|f| f.size), None, "{err:?}");
+    assert_eq!(err.none_builds(), None, "{err:?}");
 }
 
 /// A leg below the body's resolution is refused for its size by the welds' one entry point
