@@ -7280,7 +7280,10 @@ impl Document {
         }
         for &(old, new) in pairs {
             for drawing in &mut self.drawings {
-                std::sync::Arc::make_mut(drawing).rename_body(old, new);
+                // An untouched drawing keeps its `Arc`: history tells changes by it.
+                if let Some(renamed) = crate::drawing::with_bodies_renamed(drawing, &[(old, new)]) {
+                    *drawing = std::sync::Arc::new(renamed);
+                }
             }
             if is_counted_body_name(old) {
                 self.reserved_body_names.insert(old.to_string());
@@ -7368,6 +7371,25 @@ impl Document {
         for (_, v) in self.browser_order.iter_mut().filter(|(k, _)| k.ends_with("/bodies")) {
             v.iter_mut().for_each(rename);
         }
+    }
+
+    /// `drawing`, saved with this design, as it reads in `other`: its references follow every
+    /// body that `other`'s features store under another name. `None` when none changes. For undo
+    /// and redo, which keep one part's history apart from the other's.
+    pub fn drawing_as_named_in(&self, drawing: &crate::drawing::Drawing, other: &Document) -> Option<crate::drawing::Drawing> {
+        let others: std::collections::HashMap<u64, &[String]> = other.features.iter().map(|f| (f.id, f.body_names.as_slice())).collect();
+        let renames: std::collections::BTreeMap<&str, &str> = self
+            .features
+            .iter()
+            .filter_map(|f| Some(f.body_names.iter().zip(*others.get(&f.id)?)))
+            .flatten()
+            .filter(|(old, new)| old != new && !old.is_empty() && !new.is_empty())
+            .map(|(old, new)| (old.as_str(), new.as_str()))
+            .collect();
+        if renames.is_empty() {
+            return None;
+        }
+        crate::drawing::with_bodies_renamed(drawing, &renames.into_iter().collect::<Vec<_>>())
     }
 
     /// The single body rename (old name, new name) that turns `previous` into this design,

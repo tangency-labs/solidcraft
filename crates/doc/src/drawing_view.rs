@@ -19,8 +19,8 @@ pub type OccurrencePaths = Arc<[Vec<u64>]>;
 
 /// One body of a part a view leaves out (#22107): the occurrences that place it, from the design's
 /// root (`[]` for the design's own bodies), and its definition's body name, the pair a view's shown
-/// body carries. Matched by name, so a body rebuilt by its feature stays left out; body renames
-/// update this name along with the other saved drawing references.
+/// body carries. Matched by name, so a body rebuilt by its feature stays left out; a body renamed
+/// since matches nothing and is drawn again.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HiddenBody {

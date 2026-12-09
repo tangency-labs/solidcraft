@@ -1401,12 +1401,10 @@ impl crate::Document {
     }
 }
 
-#[cfg(test)]
-#[path = "drawing_tests.rs"]
-mod tests;
-
 impl Drawing {
     /// Follow a body rename in every saved model reference, including closed drawings.
+    /// A view's hidden bodies (#22107) and a flat view's body stay as saved: neither follows a
+    /// rename.
     pub(crate) fn rename_body(&mut self, old: &str, new: &str) {
         use dimension::{DimensionKind as K, ModelLine, ModelPoint};
         use note::{Anchor, Branch};
@@ -1444,14 +1442,6 @@ impl Drawing {
         }
         for view in &mut self.views {
             let v = Arc::make_mut(view);
-            if let view::ViewKind::Flat { body, .. } = &mut v.kind {
-                name(body, old, new);
-            }
-            if let Some(hidden) = &mut v.settings.hide_bodies {
-                for b in Arc::make_mut(hidden) {
-                    name(&mut b.body, old, new);
-                }
-            }
             if let Some(marks) = &mut v.centre_marks {
                 for e in &mut marks.exclude {
                     name(&mut e.body, old, new);
@@ -1523,3 +1513,21 @@ impl Drawing {
         }
     }
 }
+
+/// `drawing` with the bodies of `renames` (name to new name) renamed in its model references, all
+/// at once, so names may chain or swap. `None` when it refers to none of them.
+pub(crate) fn with_bodies_renamed(drawing: &Drawing, renames: &[(&str, &str)]) -> Option<Drawing> {
+    let mut out = drawing.clone();
+    // A name no body can have holds each body while the others move.
+    for (i, (old, _)) in renames.iter().enumerate() {
+        out.rename_body(old, &format!("\0{i}"));
+    }
+    for (i, (_, new)) in renames.iter().enumerate() {
+        out.rename_body(&format!("\0{i}"), new);
+    }
+    (out != *drawing).then_some(out)
+}
+
+#[cfg(test)]
+#[path = "drawing_tests.rs"]
+mod tests;

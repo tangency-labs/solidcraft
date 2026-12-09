@@ -3522,29 +3522,25 @@ fn renaming_the_plate_keeps_its_five_dimensions() {
     read_as(&mut s, &five, PLATE);
 }
 
-/// Hidden-body lists in every drawing follow the same rename and history as dimensions.
+/// Redo and a drawing's own undo after a rename: the five dimensions still name the body as the
+/// model does.
 #[test]
-fn rename_keeps_drawing_view_body_lists_through_history() {
-    use solidcraft_doc::drawing_view::HiddenBody;
-    use std::sync::Arc;
-
-    let (mut s, _, _) = plate_with_five();
-    let doc = Arc::make_mut(&mut s.doc);
-    let drawing = Arc::make_mut(&mut doc.drawings[0]);
-    Arc::make_mut(&mut drawing.views[0]).settings.hide_bodies = Some(Arc::from([HiddenBody { path: Vec::new(), body: "Plate".into() }]));
-    let mut second = drawing.clone();
-    second.id += 1;
-    doc.drawings.push(Arc::new(second));
-    let before = s.doc.drawings.clone();
+fn a_renamed_plates_dimensions_survive_redo_and_drawing_undo() {
+    let (mut s, _, five) = plate_with_five();
     in_the_model(&mut s, "body.rename", json!({"body": "Plate", "name": "Base"}));
-    for drawing in &s.doc.drawings {
-        assert_eq!(drawing.views[0].settings.hide_bodies.as_ref().unwrap()[0].body, "Base");
-    }
-    let after = s.doc.drawings.clone();
     in_the_model(&mut s, "edit.undo", json!({}));
-    assert_eq!(s.doc.drawings, before);
     in_the_model(&mut s, "edit.redo", json!({}));
-    assert_eq!(s.doc.drawings, after);
+    let named_base = |s: &mut Session| {
+        for (added, value) in five.iter().zip(PLATE).take(4) {
+            let read = run(s, INSPECT, json!({"dimension": added["dimension"]}));
+            assert_eq!(read["status"], "ok", "{value}: {read}");
+            assert!(!read["record"]["kind"].to_string().contains("Plate"), "{read}");
+        }
+    };
+    named_base(&mut s);
+    // The drawing's last step, which added the fifth, was saved while the body was still the plate.
+    run(&mut s, "edit.undo", json!({}));
+    named_base(&mut s);
 }
 
 /// A point of a reply, `[x, y]`.
