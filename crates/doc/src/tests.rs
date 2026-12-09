@@ -71,6 +71,87 @@ mod weld_tests {
         assert_eq!(back.welds, doc.welds);
         assert!(back.welds[0].settings.density.is_none());
     }
+    /// A spot weld whose points carry source ids (#24180).
+    fn spots(sources: &[Option<(&str, Option<&str>)>]) -> crate::weld::WeldSettings {
+        use crate::weld::{PickSource, WeldPick, WeldSettings};
+        let mut settings = WeldSettings { weld_type: "spot".into(), process: Some("21".into()), ..WeldSettings::default() };
+        settings.size = [("d".into(), 5.)].into_iter().collect();
+        let picks = sources.iter().enumerate().map(|(i, source)| WeldPick {
+            point: Some([i as f64 * 20., 0., 2.]),
+            edge: None,
+            face: None,
+            body: None,
+            index: None,
+            name: None,
+            from_edges: None,
+            source: source.map(|(id, system)| PickSource { id: id.into(), system: system.map(Into::into) }),
+        });
+        settings.picks.insert("point".into(), picks.collect());
+        settings
+    }
+    /// A point's source id is saved on the point, apart from the weld's label, and read back; spots
+    /// in one weld keep their own; a design saved before has none and saves none.
+    #[test]
+    fn a_spot_s_source_id_round_trips_on_its_point() {
+        let mut weld = record();
+        weld.label = Some("Door".into());
+        weld.settings = spots(&[Some(("SP001", Some("BIW"))), Some(("SP002", Some("BIW"))), Some(("SP001", None)), None]);
+        weld.symbol = None;
+        weld.settings.validate().unwrap();
+        let mut doc = Document::new("Sourced");
+        doc.welds.push(weld);
+        let text = serde_json::to_string(&doc).unwrap();
+        let back = crate::format::read(&text).unwrap();
+        assert_eq!(back.welds, doc.welds);
+        let ids: Vec<_> = back.welds[0].settings.sources().map(ToString::to_string).collect();
+        assert_eq!(ids, ["`SP001` of `BIW`", "`SP002` of `BIW`", "`SP001`"]);
+        assert_eq!(back.welds[0].label.as_deref(), Some("Door"));
+        let mut plain = record();
+        plain.settings = spots(&[None]);
+        plain.symbol = None;
+        assert!(!serde_json::to_string(&plain).unwrap().contains("source"), "a point with no id saves no field");
+    }
+    /// A source id is text on a spot weld's fixed point, once in its system: anything else is refused,
+    /// in the settings and when a design is read.
+    #[test]
+    fn a_source_id_is_checked() {
+        use crate::weld::MAX_SOURCE_BYTES;
+        let long = "a".repeat(MAX_SOURCE_BYTES + 1);
+        for (id, system) in [("", None), (" SP1", None), ("SP\n1", None), (long.as_str(), None), ("SP1", Some("")), ("SP1", Some(long.as_str()))] {
+            assert!(spots(&[Some((id, system))]).validate().is_err(), "{id:?} {system:?}");
+        }
+        spots(&[Some((&"a".repeat(MAX_SOURCE_BYTES), Some("S")))]).validate().unwrap();
+        // the same id twice in one system, or twice with none; the same id in two systems is two spots
+        assert!(spots(&[Some(("SP1", Some("A"))), Some(("SP1", Some("A")))]).validate().unwrap_err().contains("on two points"));
+        assert!(spots(&[Some(("SP1", None)), Some(("SP1", None))]).validate().is_err());
+        spots(&[Some(("SP1", Some("A"))), Some(("SP1", Some("B"))), Some(("SP1", None))]).validate().unwrap();
+        // not on another weld type, another pick group or a pick that is no fixed point
+        let mut stud = spots(&[Some(("SP1", None))]);
+        stud.weld_type = "stud".into();
+        assert!(stud.validate().is_err());
+        let mut area = spots(&[Some(("SP1", None))]);
+        let picks = area.picks.remove("point").unwrap();
+        area.picks.insert("area".into(), picks);
+        assert!(area.validate().is_err());
+        let mut face = spots(&[Some(("SP1", None))]);
+        let pick = &mut face.picks.get_mut("point").unwrap()[0];
+        (pick.face, pick.point, pick.body, pick.index) = (pick.point, None, Some("Body1".into()), Some(0));
+        assert_eq!(face.validate().unwrap_err(), "a source id belongs to a fixed point");
+        // two welds of a saved design with one id: refused as a repeated identity
+        let mut doc = Document::new("Twice");
+        for (id, number) in [(42, 1), (43, 2)] {
+            let mut weld = record();
+            (weld.id, weld.number, weld.symbol) = (id, number, None);
+            weld.settings = spots(&[Some(("SP1", Some("A")))]);
+            doc.welds.push(weld);
+        }
+        assert!(crate::format::read(&serde_json::to_string(&doc).unwrap()).is_err());
+        assert_eq!(
+            crate::weld::source_taken(&doc.welds[..1], &doc.welds[1].settings).map(|(weld, source)| (weld.id, source.id.as_str())),
+            Some((42, "SP1"))
+        );
+        assert!(crate::weld::source_taken(&doc.welds[..1], &spots(&[Some(("SP1", Some("B"))), None])).is_none());
+    }
     #[test]
     fn weld_settings_validate_names_sizes_and_spans() {
         use crate::weld::{WeldSettings, WeldSpans};
@@ -108,6 +189,7 @@ mod weld_tests {
             index: Some(3),
             name: None,
             from_edges: None,
+            source: None,
         };
         for root in crate::weld::ROOTS {
             let mut butt = settings.clone();
@@ -160,9 +242,9 @@ mod weld_tests {
     }
     #[test]
     fn weld_data_fields_validate_round_trip_and_stay_out_of_older_saves() {
-        use crate::weld::{WeldNdt, WeldSettings};
+        use crate::weld::{WeldNdt, WeldSettings, WeldTreatment};
         let plain = serde_json::to_value(WeldSettings::default()).unwrap();
-        for key in ["position", "quality", "wps", "ndt", "tail_text", "filler"] {
+        for key in ["position", "quality", "wps", "ndt", "tail_text", "filler", "treatment"] {
             assert!(plain.get(key).is_none(), "{key} is not saved while empty");
         }
         let full = WeldSettings {
@@ -173,6 +255,7 @@ mod weld_tests {
             ndt: Some(WeldNdt { methods: [("VT".into(), 100.), ("UT".into(), 10.)].into_iter().collect(), note: Some("to ISO 17640".into()) }),
             tail_text: Some("see note 4".into()),
             filler: Some("ISO 14341-A G 42 4 M21 3Si1".into()),
+            treatment: Some(WeldTreatment { preheat: Some("min 100 °C".into()), pwht: Some("stress relief, see WPS".into()), low_hydrogen: true }),
             ..Default::default()
         };
         full.validate().unwrap();
@@ -208,6 +291,20 @@ mod weld_tests {
         assert!(bad(|s| s.ndt = Some(WeldNdt { methods: [("UT".into(), 0.)].into_iter().collect(), note: None })));
         assert!(bad(|s| s.ndt = Some(WeldNdt { methods: [("UT".into(), 100.5)].into_iter().collect(), note: None })));
         assert!(!bad(|s| s.ndt = Some(WeldNdt { methods: Default::default(), note: Some("visual only".into()) })));
+        // a treatment needs one of its fields; its texts are plain lines (W39)
+        assert!(bad(|s| s.treatment = Some(WeldTreatment::default())));
+        assert!(bad(|s| s.treatment = Some(WeldTreatment { preheat: Some("x".repeat(65)), ..Default::default() })));
+        assert!(bad(|s| s.treatment = Some(WeldTreatment {
+            pwht: Some(
+                "two
+lines"
+                    .into()
+            ),
+            ..Default::default()
+        })));
+        assert!(!bad(|s| s.treatment = Some(WeldTreatment { low_hydrogen: true, ..Default::default() })));
+        let only = serde_json::to_value(WeldTreatment { low_hydrogen: true, ..Default::default() }).unwrap();
+        assert_eq!(only, serde_json::json!({"low_hydrogen": true}), "unset fields are not saved");
     }
     #[test]
     fn weld_numbers_renumber_in_creation_order_and_labels_stay_unique() {
@@ -888,7 +985,7 @@ fn a_sketch_whose_face_point_is_on_no_face_warns() {
         let a = sk.add_point(Vec2::new(1.0, 1.0), None).unwrap();
         let b = sk.add_point(Vec2::new(3.0, 3.0), None).unwrap();
         sk.add_line_pts(a, b, None).unwrap();
-        let plane = PlaneRef::Face { plane: top, at, name: None, anchor: None };
+        let plane = PlaneRef::Face { plane: top, at, name: None, anchor: None, centred: false };
         let id = doc.add_feature(FeatureKind::Sketch { plane, sketch: sk }, None).unwrap();
         let mut m = Model::new();
         m.evaluate(&doc);
@@ -925,7 +1022,7 @@ fn a_sketch_on_a_face_saved_by_a_guessed_name_stays_on_the_same_plane() {
         let a = sk.add_point(Vec2::new(1.0, 1.0), None).unwrap();
         let b = sk.add_point(Vec2::new(3.0, 3.0), None).unwrap();
         sk.add_line_pts(a, b, None).unwrap();
-        let plane = PlaneRef::Face { plane: top, at, name: Some(name.into()), anchor: None };
+        let plane = PlaneRef::Face { plane: top, at, name: Some(name.into()), anchor: None, centred: false };
         let id = doc.add_feature(FeatureKind::Sketch { plane, sketch: sk }, Some("On top")).unwrap();
         let mut m = Model::new();
         m.evaluate(&doc);
@@ -3869,7 +3966,7 @@ fn frame_member_pairs_default_to_none_and_round_trip() {
     assert_eq!(*next_pair, 0);
     assert_eq!(serde_json::to_value(&kind).unwrap(), old);
     let with_pairs = serde_json::json!({"type": "frame_member", "profile": profile, "pairs": [
-        {"id": "pair1", "a": {"type": "vertex", "at": [0.0, 0.0, 0.0]}, "b": {"type": "construct_point", "name": "Top"}},
+        {"id": "pair1", "a": {"type": "vertex", "at": [0.0, 0.0, 0.0]}, "b": {"type": "construct_point", "feature": 7}},
         {"id": "pair3", "a": {"type": "sketch_point", "sketch": 3, "point": "p1"}, "b": {"type": "origin"}}
     ], "next_pair": 4});
     let kind: FeatureKind = serde_json::from_value(with_pairs.clone()).unwrap();
@@ -4452,6 +4549,39 @@ fn an_extrude_to_the_construction_plane_of_another_component_ends_on_it() {
     assert!(rel(measure(&body.body).unwrap().volume, 1200.0 * 15.0) < 1e-9, "{}", measure(&body.body).unwrap().volume);
 }
 
+/// An extrude To Object on the construction point of another component ends where that component
+/// puts the point, not where the point's numbers fall in the extrude's own, placed component.
+#[test]
+fn an_extrude_to_the_construction_point_of_another_component_ends_level_with_it() {
+    let (mut doc, sketch) = plate_doc();
+    let owner = doc.add_component(Some("Owner"), 0).unwrap();
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    doc.occurrences.iter_mut().find(|o| o.component == owner).unwrap().transform = rigid(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Z, 0.0);
+    doc.occurrences.iter_mut().find(|o| o.component == part).unwrap().transform = rigid(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, Vec3::Z, 0.0);
+    let at = crate::construct::PointDef::At { point: crate::construct::GeoRef::Point { p: Vec3::new(50.0, 50.0, 20.0) } };
+    let point = doc.add_feature(FeatureKind::ConstructionPoint { def: at }, Some("Stop")).unwrap();
+    doc.feature_mut(point).unwrap().component = owner;
+    // The point comes first in the timeline, then the sketch and the extrude of the part.
+    let at = doc.features.iter().position(|f| f.id == point).unwrap();
+    let moved = doc.features.remove(at);
+    doc.features.insert(0, moved);
+    let extrude = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Extrude { .. })).unwrap().id;
+    doc.feature_mut(sketch).unwrap().component = part;
+    let f = doc.feature_mut(extrude).unwrap();
+    f.component = part;
+    let FeatureKind::Extrude { extent, .. } = &mut f.kind else { panic!("an extrude") };
+    extent.to = Some(crate::FacePick(Vec3::new(50.0, 50.0, 25.0)));
+    extent.to_ref = Some(crate::ObjectRef(crate::construct::GeoRef::ConstructPoint { feature: point.into() }));
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    // The owner puts the point at z = 20 + 5 = 25 and the part sits 10 mm up, so the point is
+    // 15 mm above the part's sketch.
+    let body = &model.state().bodies[0];
+    assert!(rel(measure(&body.body).unwrap().volume, 1200.0 * 15.0) < 1e-9, "{}", measure(&body.body).unwrap().volume);
+}
+
 /// Freeze the persisted v6 face-role encoding independently of display-mesh fields and serde layout.
 #[test]
 fn reconstructed_mesh_roles_keep_the_versioned_binary_identity() {
@@ -4604,7 +4734,7 @@ fn saved_partial_arc_conversion_rebuilds_and_reports_obsolete_wall_references() 
     let sketch = doc
         .add_feature(
             FeatureKind::Sketch {
-                plane: PlaneRef::Face { plane, at: spot.point, name: Some(faces[face].clone()), anchor: None },
+                plane: PlaneRef::Face { plane, at: spot.point, name: Some(faces[face].clone()), anchor: None, centred: false },
                 sketch: Sketch::new(),
             },
             None,
@@ -5837,7 +5967,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
         .add_feature(
             FeatureKind::ConstructionAxis {
                 def: crate::construct::AxisDef::TwoPoints {
-                    a: crate::construct::GeoRef::ConstructPoint { name: "PointA".into() },
+                    a: crate::construct::GeoRef::ConstructPoint { feature: pt_a.into() },
                     b: crate::construct::GeoRef::Point { p: Vec3::new(0.0, 0.0, 20.0) },
                 },
             },
@@ -5866,7 +5996,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
     let pt_foreign = doc
         .add_feature(
             FeatureKind::ConstructionPoint {
-                def: crate::construct::PointDef::At { point: crate::construct::GeoRef::ConstructPoint { name: "PointA".into() } },
+                def: crate::construct::PointDef::At { point: crate::construct::GeoRef::ConstructPoint { feature: pt_a.into() } },
             },
             Some("PtForeign"),
         )
@@ -5894,20 +6024,20 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
         .unwrap();
     doc.feature_mut(move_about).unwrap().component = comp_b;
 
-    // 4) Sketch in CompB projecting LinkSource::Plane { name: "PlaneA" } and LinkSource::Axis { name: "AxisA" }.
+    // 4) Sketch in CompB projecting construction plane PlaneA and construction axis AxisA.
     let mut sk = Sketch::new();
     let p0 = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
     let p1 = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
     sk.add_line_pts(p0, p1, None).unwrap();
     sk.add_link(
         solidcraft_sketch::LinkKind::Project,
-        solidcraft_sketch::LinkSource::Plane { name: "PlaneA".into() },
+        solidcraft_sketch::LinkSource::ConstructionPlane { feature: plane_a },
         &[solidcraft_sketch::LinkGeom::Line(Vec2::new(13.0, -5.0), Vec2::new(13.0, 5.0))],
     )
     .unwrap();
     sk.add_link(
         solidcraft_sketch::LinkKind::Project,
-        solidcraft_sketch::LinkSource::Axis { name: "AxisA".into() },
+        solidcraft_sketch::LinkSource::ConstructionAxis { feature: axis_a },
         &[solidcraft_sketch::LinkGeom::Line(Vec2::new(10.0, -5.0), Vec2::new(10.0, 5.0))],
     )
     .unwrap();
@@ -6036,7 +6166,7 @@ fn capture_position_is_current_saved_adopt_and_adopt_solved_sketches() {
     sk.add_line_pts(p0, p1, None).unwrap();
     sk.add_link(
         solidcraft_sketch::LinkKind::Project,
-        solidcraft_sketch::LinkSource::Plane { name: "PlaneA".into() },
+        solidcraft_sketch::LinkSource::ConstructionPlane { feature: plane_a },
         &[solidcraft_sketch::LinkGeom::Line(Vec2::new(30.0, -5.0), Vec2::new(30.0, 5.0))],
     )
     .unwrap();
@@ -6246,7 +6376,7 @@ fn capture_position_moved_component_sketch_same_and_foreign_axis_links_match_col
         id
     };
 
-    let sk_same_axis = make_sketch(&mut doc, solidcraft_sketch::LinkSource::Axis { name: "AxB".into() }, "SkSameAxis");
+    let sk_same_axis = make_sketch(&mut doc, solidcraft_sketch::LinkSource::ConstructionAxis { feature: ax_b }, "SkSameAxis");
     let sk_same_datum = make_sketch(&mut doc, solidcraft_sketch::LinkSource::Axis { name: format!("o:{occ_b}/origin/Y") }, "SkSameDatum");
     let sk_foreign_datum = make_sketch(&mut doc, solidcraft_sketch::LinkSource::Axis { name: format!("o:{occ_a}/origin/Y") }, "SkForeignDatum");
 
@@ -6540,6 +6670,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                     at: Vec3::new(25.0, 5.0, 10.0),
                     name: None,
                     anchor: None,
+                    centred: false,
                 },
             },
             Some("PlanePre"),
@@ -6623,6 +6754,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                     at: Vec3::new(5.0, 45.0, 10.0),
                     name: None,
                     anchor: None,
+                    centred: false,
                 },
             },
             Some("PlaneJPre"),

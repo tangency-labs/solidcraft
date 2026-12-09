@@ -1,14 +1,13 @@
 use crate::test_support::run_all;
 use cad_values::Vec3;
 use serde_json::json;
-use solidcraft_engine::Session;
 
 use super::*;
 use crate::Services;
 use crate::dialogs::{Dialog, apply_commands, for_feature as edit_dialog};
 
 fn app_with(cmds: &[(&str, Value)]) -> SolveApp {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     for (id, p) in cmds {
         s.execute(id, p).unwrap();
     }
@@ -544,7 +543,7 @@ fn vertex_construction_point_sketch_point_and_midpoint_picks_all_make_pairs() {
         &mut d,
         &[
             corner(0., 0., 0.),
-            Sel::ConstructionPoint { name: "Apex".into() },
+            Sel::ConstructionPoint { name: "Apex".into(), feature: None },
             Sel::SketchPoint { id: format!("{marks}:m1") },
             Sel::Vertex { body: "Box".into(), point: middle },
         ],
@@ -602,6 +601,78 @@ fn edit_feature_refills_lines_and_pair_points_in_order_and_keeps_their_refs() {
     assert_eq!(c[0].1["params"]["pairs"], before, "each pair goes back with its id and its references verbatim");
     run_all(&mut app, c);
     assert_eq!(stored(&app), (before, next));
+}
+
+/// A pair's own turn (from a script: its row shows no box) goes back with the pair through Edit Feature, and the
+/// member stays turned.
+#[test]
+fn a_pairs_own_turn_survives_edit_feature() {
+    let mut app = box_app();
+    let base = sketch_id(&app, "Base");
+    let l0 = app.session.doc.sketch(base).unwrap().curves[0].id.clone();
+    let rail = json!({"a": vertex(0., 0., 400.), "b": vertex(600., 0., 400.)});
+    let tube = json!({"kind": "rect_tube", "width": 40, "height": 20, "wall": 3});
+    app.run("frame.member", json!({"sketch": "Base", "lines": [l0.clone()], "profile": tube, "pairs": [rail], "turns": {"pair1": 90}})).unwrap();
+    let f = app.session.doc.features.last().unwrap().id;
+    let turns = |app: &SolveApp| match &app.session.doc.feature(f).unwrap().kind {
+        FeatureKind::FrameMember { turns, .. } => turns.clone(),
+        _ => panic!(),
+    };
+    assert_eq!(turns(&app), [("pair1".to_string(), 90.0)].into());
+    let e = edit_dialog(&app, f, None).unwrap();
+    // The pair's rows show no turn; the line's row does.
+    let picks = &e.inputs[0].items;
+    assert_eq!(row_turn(&app.session, &e.kind, 0, &picks[0]), Some(0.0));
+    assert_eq!(row_turn(&app.session, &e.kind, 0, &picks[1]), None);
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["turns"], json!({"pair1": 90.0}), "{}", c[0].1);
+    run_all(&mut app, c);
+    assert_eq!(turns(&app), [("pair1".to_string(), 90.0)].into());
+}
+
+/// A continuous member's own turn (`$path`, from a script: its rows show no box) goes back through Edit Feature.
+#[test]
+fn a_continuous_members_own_turn_survives_edit_feature() {
+    let mut app = app_with(&[
+        ("sketch.create", json!({"plane": "XY", "name": "Run"})),
+        ("sketch.line", json!({"points": [[0, 0], [600, 0]], "ids": ["run"]})),
+        ("sketch.finish", json!({})),
+    ]);
+    let tube = json!({"kind": "rect_tube", "width": 40, "height": 20, "wall": 3});
+    app.run("frame.member", json!({"sketch": "Run", "lines": ["run"], "continuous": true, "profile": tube, "turns": {"$path": 90}})).unwrap();
+    let f = app.session.doc.features.last().unwrap().id;
+    let turns = |app: &SolveApp| match &app.session.doc.feature(f).unwrap().kind {
+        FeatureKind::FrameMember { turns, .. } => turns.clone(),
+        _ => panic!(),
+    };
+    assert_eq!(turns(&app), [("$path".to_string(), 90.0)].into());
+    let e = edit_dialog(&app, f, None).unwrap();
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["turns"], json!({"$path": 90.0}), "{}", c[0].1);
+    run_all(&mut app, c);
+    assert_eq!(turns(&app), [("$path".to_string(), 90.0)].into());
+}
+
+/// An arc's row of the Path list has no turn: `frame.member` turns only straight members.
+#[test]
+fn an_arcs_path_row_has_no_turn() {
+    let mut app = app_with(&[
+        ("sketch.create", json!({"plane": "XY", "name": "Bend"})),
+        ("sketch.line", json!({"points": [[0, -200], [0, 0]], "ids": ["straight"]})),
+        ("sketch.arc.three_point", json!({"start": [0, 0], "through": [29.29, 70.71], "end": [100, 100]})),
+        ("sketch.finish", json!({})),
+    ]);
+    let bend = sketch_id(&app, "Bend");
+    let arc = app.session.doc.sketch(bend).unwrap().curves.iter().find(|c| c.id != "straight").unwrap().id.clone();
+    let d = dialog_on(&mut app, &["straight".to_string(), arc.clone()]);
+    let row = |id: &str| row_turn(&app.session, &d.kind, 0, &Sel::ExternalSketchCurve { sketch: bend, id: id.into() });
+    assert_eq!(row("straight"), Some(0.0));
+    assert_eq!(row(&arc), None);
+    assert_eq!(row_turn(&app.session, &d.kind, 0, &Sel::SketchCurve { id: arc.clone(), sketch: None }), None);
+    // Nor a continuous member's rows.
+    let mut d = d;
+    member(&mut d).continuous = true;
+    assert_eq!(row_turn(&app.session, &d.kind, 0, &Sel::ExternalSketchCurve { sketch: bend, id: "straight".into() }), None);
 }
 
 /// Editing an end cap shows a face for each saved end. When one cannot be found, the faces start
@@ -701,6 +772,54 @@ fn sync(app: &SolveApp, d: &mut Dialog) {
     let mut inputs = d.inputs.clone();
     crate::dialogs_rotate_member::sync(app, rotate(d), &mut inputs);
     d.inputs = inputs;
+}
+
+/// Each line's row of the open Path list has the member's own turn: its ↻ button turns the member another 90°, its
+/// box takes a typed turn, and the command takes them as `turns`, by line (none for an unturned line). Edit Feature
+/// brings them back.
+#[test]
+fn a_path_rows_turn_button_and_box_set_the_members_own_turn() {
+    let mut h = crate::scenario::Harness::new();
+    for (id, p) in frame_commands() {
+        h.app.run(id, p).unwrap();
+    }
+    let lines = frame_lines(&h.app);
+    h.app.session.selection = lines[..2].iter().map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).collect();
+    h.step(&json!({"call": "ui.start", "params": {"command": "frame.member"}})).unwrap();
+    h.frames(3);
+    h.app.dialog.as_mut().unwrap().preview_enabled = false;
+    let click = |h: &mut crate::scenario::Harness, handle: &str| {
+        h.step(&json!({"click": {"handle": handle}})).unwrap_or_else(|e| panic!("{handle}: {e}"));
+        h.frames(2);
+    };
+    let turns = |h: &crate::scenario::Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.get("turns").cloned();
+    if crate::scenario::handle_at("dialog:list:Path:1:turn").is_none() {
+        click(&mut h, "dialog:list_toggle:Path");
+    }
+    assert_eq!(turns(&h), None, "no turn: none sent");
+    click(&mut h, "dialog:list:Path:1:turn");
+    assert_eq!(turns(&h), Some(json!({(lines[1].clone()): 90.0})));
+    click(&mut h, "dialog:list:Path:1:turn");
+    assert_eq!(turns(&h), Some(json!({(lines[1].clone()): 180.0})), "another 90°");
+    click(&mut h, "dialog:list:Path:0:turn_box");
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    h.step(&json!({"text": "405"})).unwrap();
+    // Tab leaves the box, which takes what was typed (Enter would be the dialog's OK), within one turn: 405 is 45.
+    h.step(&json!({"key": "Tab"})).unwrap();
+    h.frames(2);
+    assert_eq!(turns(&h), Some(json!({(lines[0].clone()): 45.0, (lines[1].clone()): 180.0})));
+    // Two more quarter turns of the second line make a whole turn: none.
+    for _ in 0..2 {
+        click(&mut h, "dialog:list:Path:1:turn");
+    }
+    assert_eq!(turns(&h), Some(json!({(lines[0].clone()): 45.0})));
+    click(&mut h, "dialog:list:Path:1:turn");
+    let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    run_all(&mut h.app, c);
+    let f = h.app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&h.app, f, None).unwrap();
+    assert_eq!(member(&mut e).turns, [(lines[0].clone(), 45.0), (lines[1].clone(), 90.0)].into());
+    assert_eq!(apply_commands(&h.app, &e).unwrap()[0].1["params"]["turns"], json!({(lines[0].clone()): 45.0, (lines[1].clone()): 90.0}));
 }
 
 /// The dial of an angle-section post: on the post's profile's box centre (off its line: the line
@@ -1344,7 +1463,7 @@ fn a_centreline_is_hovered_within_8_px_and_clicked_to_select() {
     assert_eq!(picked_tubes(&mut app), ["pair1"]);
     assert!(super::click_tube(&mut app, &centreline("pair1")));
     assert!(picked_tubes(&mut app).is_empty(), "a second click takes it out of the selection");
-    assert!(!super::click_tube(&mut app, &crate::viewport::Hit::Axis { name: "X".into() }), "only a centreline");
+    assert!(!super::click_tube(&mut app, &crate::viewport::Hit::Axis { name: "X".into(), feature: None }), "only a centreline");
     // A right-click on a centreline selects it and opens its menu: one item, Remove Tube.
     app.viewport.hover = Some(centreline("pair1"));
     assert!(super::open_menu(&mut app, middle));
@@ -3043,8 +3162,10 @@ fn trim_from_picked_members_and_targets() {
     let mut d = app.dialog.clone().unwrap();
     assert_eq!(d.inputs[0].items, [Sel::Body { name: "Rail".into() }], "the selected member is picked");
     assert!(apply_commands(&app, &d).is_err(), "nothing to trim to yet");
-    d.inputs[1].items =
-        vec![Sel::Face { body: "Post".into(), index: 0, point: cad_values::Vec3::new(22.5, 0.0, 0.0) }, Sel::Plane { name: "YZ".into() }];
+    d.inputs[1].items = vec![
+        Sel::Face { body: "Post".into(), index: 0, point: cad_values::Vec3::new(22.5, 0.0, 0.0) },
+        Sel::Plane { name: "YZ".into(), feature: None },
+    ];
     let t = trim(&mut d);
     t.end = 1;
     t.gap = "2 mm".into();
@@ -3114,7 +3235,7 @@ fn a_point_or_line_target_extends_the_member_to_it() {
     app.session.selection = vec![Sel::Body { name: "Rail".into() }];
     app.start("frame.trim");
     let mut d = app.dialog.clone().unwrap();
-    d.inputs[1].items = vec![Sel::ConstructionPoint { name: "Stop".into() }];
+    d.inputs[1].items = vec![Sel::ConstructionPoint { name: "Stop".into(), feature: None }];
     let c = apply_commands(&app, &d).unwrap();
     assert_eq!(c[0].1["to"], json!([{"point": {"construct_point": "Stop"}}]), "{}", c[0].1);
     d.inputs[1].items = vec![Sel::ExternalSketchCurve { sketch, id: "l1".into() }];
@@ -3137,14 +3258,15 @@ fn a_point_or_line_target_extends_the_member_to_it() {
     )
     .unwrap();
     let e = edit_dialog(&app, f, None).unwrap();
-    assert_eq!(e.inputs[1].items, [Sel::ConstructionPoint { name: "Stop".into() }]);
+    let stop = app.session.doc.find_feature("Stop").unwrap().id;
+    assert_eq!(e.inputs[1].items, [Sel::ConstructionPoint { name: "Stop".into(), feature: Some(stop) }]);
 
     // A saved point goes back as the feature saved it, not as the pick that shows it: the
     // origin of the design here, a fixed point a snap leaves behind.
     let snap = json!({"type": "snap", "of": {"type": "edge", "at": [0, 0, 0]}, "kind": "middle", "at": [400, 30, 0]});
     let mut e = edit_dialog(&app, f, None).unwrap();
     let Kind::FrameTrim(t) = &mut e.kind else { panic!("not a trim") };
-    t.point_refs = vec![(Sel::ConstructionPoint { name: "Stop".into() }, snap.clone())];
+    t.point_refs = vec![(Sel::ConstructionPoint { name: "Stop".into(), feature: Some(stop) }, snap.clone())];
     let c = apply_commands(&app, &e).unwrap();
     assert_eq!(c[0].1["params"]["to"], json!([{"point": snap}]), "{}", c[0].1);
 }
@@ -3345,11 +3467,11 @@ fn a_changed_member_face_target_follows_its_actual_face() {
 #[test]
 fn editing_a_trim_resolves_a_renamed_construction_plane_by_id() {
     let mut app = post_and_rail();
-    app.run("construct.plane.offset", json!({"base": "YZ", "offset": 150, "name": "Cut"})).unwrap();
+    let cut = app.run("construct.plane.offset", json!({"base": "YZ", "offset": 150, "name": "Cut"})).unwrap()["feature"].as_u64();
     let trim = app.run("frame.trim", json!({"members": ["Rail"], "to": {"plane": "Cut"}})).unwrap()["feature"].clone();
     app.run("timeline.rename", json!({"feature": "Cut", "name": "Renamed cut"})).unwrap();
     let d = edit_dialog(&app, trim.as_u64().unwrap(), None).unwrap();
-    assert_eq!(d.inputs[1].items, [Sel::Plane { name: "Renamed cut".into() }]);
+    assert_eq!(d.inputs[1].items, [Sel::Plane { name: "Renamed cut".into(), feature: cut }]);
     let c = apply_commands(&app, &d).unwrap();
     run_all(&mut app, c);
 
@@ -3510,7 +3632,7 @@ fn gusset_placement_icons_select_both_sides_and_center_with_exact_bounds() {
         let d = h.app.dialog.as_ref().unwrap();
         let commands = crate::dialogs::preview_commands(&h.app, d).unwrap();
         assert_eq!(commands[0].1["placement"], placement);
-        let mut preview = Session::new(solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap());
+        let mut preview = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap());
         let result = preview.execute(&commands[0].0, &commands[0].1).unwrap();
         let state = preview.model.state();
         let body = state.bodies.iter().find(|b| b.feature == result["feature"].as_u64().unwrap()).unwrap();

@@ -128,10 +128,19 @@ mod tests {
         assert!(whole_profile_selection_from_value(&json!({"type":"whole_boundaries","profiles":[{"outer":script,"holes":[]}]})).is_ok());
         let oversized = (0..=MAX_WHOLE_LOOP_CURVES).map(|index| format!("c{index}")).collect::<Vec<_>>();
         assert!(whole_profile_selection_from_value(&json!({"type":"whole_boundaries","profiles":[{"outer":oversized,"holes":[]}]})).is_err());
-        let too_many_holes = (0..129).map(|index| vec![format!("hole{index:03}")]).collect::<Vec<_>>();
-        assert!(
-            whole_profile_selection_from_value(&json!({"type":"whole_boundaries","profiles":[{"outer":["outer"],"holes":too_many_holes}]})).is_err()
-        );
+        // A profile is read with as many holes as a pick of it may name (#18759), in a pick given
+        // by itself and in a design. One hole more is refused.
+        use crate::profile_refs::MAX_MODEL_WHOLE_HOLES;
+        let holey = |count: usize| {
+            let holes = (0..count).map(|index| vec![format!("hole{index:04}")]).collect::<Vec<_>>();
+            json!({"type":"whole_boundaries","profiles":[{"outer":["outer"],"holes":holes}]})
+        };
+        for count in [129, MAX_MODEL_WHOLE_HOLES] {
+            assert!(whole_profile_selection_from_value(&holey(count)).is_ok(), "{count} holes");
+            assert!(validate_raw(&json!({"features":[{"type":"extrude","profiles":holey(count)}]})).is_ok(), "{count} holes in a design");
+        }
+        assert!(whole_profile_selection_from_value(&holey(MAX_MODEL_WHOLE_HOLES + 1)).is_err());
+        assert!(validate_raw(&json!({"features":[{"type":"extrude","profiles":holey(MAX_MODEL_WHOLE_HOLES + 1)}]})).is_err());
         let full = |profile: usize| {
             let outer = (0..MAX_WHOLE_LOOP_CURVES).map(|curve| format!("p{profile}c{curve}")).collect::<Vec<_>>();
             json!({"outer":outer,"holes":[]})
@@ -268,6 +277,34 @@ mod tests {
         legacy["features"][0]["sketch"]["offsets"][0].as_object_mut().unwrap().remove("topology");
         legacy["features"][0]["sketch"]["offsets"][0]["closed"] = json!(false);
         assert!(validate_raw(&legacy).is_ok());
+    }
+
+    #[test]
+    fn a_mixed_list_judges_each_pick_as_it_is_judged_alone() {
+        let mut good = fixture();
+        let offset = json!({"type":"offset_boundaries","associations":["o1"]});
+        good["features"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"extrude","profiles":{"type":"mixed","picks":[offset, {"type":"indices","indices":[0]}]}}));
+        assert!(validate_raw(&good).is_ok());
+        let damaged_picks = [
+            json!([]),
+            json!(vec![json!({"type":"indices","indices":[0]}); 129]),
+            json!([{"type":"offset_boundaries","associations":["o1", "o1"]}]),
+            json!([{"type":"mixed","picks":[{"type":"indices","indices":[0]}]}]),
+            json!([{"type":"sided_curves","loops":[]}]),
+            json!({"type":"indices","indices":[0]}),
+        ];
+        for picks in damaged_picks {
+            let mut damaged = good.clone();
+            damaged["features"][1]["profiles"]["picks"] = picks.clone();
+            assert!(validate_raw(&damaged).is_err(), "{picks}");
+        }
+        // `picks` beside another kind is a stray key, as before.
+        let mut stray = good.clone();
+        stray["features"][1]["profiles"] = json!({"type":"offset_boundaries","associations":["o1"],"picks":[]});
+        assert!(validate_raw(&stray).is_err());
     }
 
     #[test]
