@@ -850,9 +850,9 @@ mod tests {
 
     /// #28794: a canvas or decal on a face of a box, or on a cylinder's cap, stays there when the
     /// body changes beside it. Pulling a neighbouring face out, or joining a block flush with the
-    /// cap, merges the face with the new one beside it, and a draft of a neighbour rebuilds the
-    /// body: the face is then no longer marked as the primitive's own, and is found by its name,
-    /// where the image was put.
+    /// cap, merges the face with the new one beside it, and a draft or an offset of a neighbour
+    /// rebuilds the body: the face is then no longer marked as the primitive's own, and is found
+    /// by its name, where the image was put.
     #[test]
     fn canvases_on_a_primitive_face_stay_when_the_body_changes_beside_it() {
         let corners = |s: &Session, after: &str| -> Vec<[Vec3; 4]> {
@@ -869,6 +869,7 @@ mod tests {
         for (made, at, edit, params, faces) in [
             (&block, [20, 15, 10], "solid.press_pull", json!({"face": [20, 0, 5], "distance": 5}), 6),
             (&block, [20, 15, 10], "solid.draft", json!({"faces": [[20, 0, 5]], "neutral": "XY", "angle": 5}), 6),
+            (&block, [20, 15, 10], "solid.offset_face", json!({"faces": [[20, 0, 5]], "distance": 5}), 6),
             (&rod, [0, 0, 10], "solid.box", json!({"length": 15, "width": 10, "height": 10, "corner": [5, -5, 0], "operation": "join"}), 7),
         ] {
             let mut s = Session::default();
