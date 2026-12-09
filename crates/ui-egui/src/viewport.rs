@@ -4254,6 +4254,7 @@ fn body_scene(
                     let mut material = finish(color, pbr);
                     if brushed(&material) {
                         material.turn = turn_axis(&b.body, f);
+                        material.sphere = matches!(solidcraft_engine::kernel::face_surface(&b.body, f), Some(solidcraft_engine::kernel::FaceSurface::Sphere { .. }));
                     }
                     arena.set_material(slot, material);
                     face_colors.push(slot);
@@ -4454,6 +4455,7 @@ fn finish(color: Color32, pbr: Option<solidcraft_engine::doc::pbr_appearance::Pb
         pbr: true,
         two_sided: false,
         turn: None,
+        sphere: false,
     })
 }
 
@@ -4465,7 +4467,8 @@ fn brushed(m: &crate::gpu::Material) -> bool {
 
 /// The axis face `face` of `body` was turned about, as `Material::turn` takes it: its cylinder's,
 /// cone's or torus's, or for a flat face bounded only by circles about one centre (a lug's end, a
-/// boss's top) the normal through that centre. `None` for other faces.
+/// boss's top) the normal through that centre, or for a sphere its centre and world Z (rings of
+/// latitude, one groove direction all over). `None` for other faces.
 fn turn_axis(body: &solidcraft_engine::kernel::Body, face: usize) -> Option<[[f32; 3]; 2]> {
     use solidcraft_engine::geom::Vec3Geom;
     use solidcraft_engine::kernel::{FaceSurface, edge_circle, face_edge_indices, face_surface};
@@ -4489,7 +4492,7 @@ fn turn_axis(body: &solidcraft_engine::kernel::Body, face: usize) -> Option<[[f3
             }
             (centre?, normal)
         }
-        FaceSurface::Sphere { .. } => return None,
+        FaceSurface::Sphere { center, .. } => (center, Vec3::new(0.0, 0.0, 1.0)),
     };
     Some([at.to_f32(), along.to_f32()])
 }

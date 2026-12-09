@@ -1123,6 +1123,7 @@ fn a_satin_sphere_is_brushed_about_an_axis() {
     assert!(m.pbr, "the sphere has the satin finish: {m:?}");
     let [centre, _] = m.turn.expect("a brushed sphere has a turn axis");
     assert!(centre.iter().all(|c| c.abs() < 1e-3), "about the sphere's centre: {centre:?}");
+    assert!(m.sphere, "the shader runs its grooves as latitudes, not a cylinder's or a flat face's rule");
 }
 
 /// A part holding 40 x 20 x 10 blocks `Block` (from rectangle `Base`) and `Block2` (at x = 60),
