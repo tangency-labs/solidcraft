@@ -418,7 +418,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
         arrowhead(painter, h.at, h.toward, HANDLE_PX, colour);
         let value = if h.axis == Axis::Angle { degrees(h.value, app.preferences.angle_decimals) } else { crate::length_input::shown(doc, h.value) };
         // A small value on a light backing, so it hides as little of the model as it can.
-        let galley = painter.layout_no_wrap(format!("{} {value}", h.axis.letter()), FontId::proportional(10.5), colour);
+        let galley = painter.layout_no_wrap(format!("{} {value}", h.axis.letter()), FontId::proportional(tk.font_small), colour);
         let rect = Align2::LEFT_CENTER.anchor_size(h.label, galley.size()).expand(2.0);
         painter.rect_filled(rect, 2.0, tk.panel.gamma_multiply(if lit { 0.9 } else { 0.6 }));
         painter.galley(rect.min + vec2(2.0, 2.0), galley, Color32::PLACEHOLDER);
@@ -450,7 +450,8 @@ fn edit_box(app: &mut SolveApp, ui: &egui::Ui, joint: u64) {
         Container::popup_frame(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(edit.axis.letter());
-                let r = ui.add(egui::TextEdit::singleline(&mut edit.text).desired_width(110.0).id(egui::Id::unique("joint_offset_edit_text")));
+                let height = ui.spacing().interact_size.y;
+                let r = ui.allocate_ui(vec2(110.0, height), |ui| crate::ui_kit::text_field_reserving(ui, &mut edit.text, "", 0.0).1).inner;
                 crate::scenario::publish_handle("joint_offset_edit", r.rect.center());
                 if !edit.focused {
                     r.request_focus();
