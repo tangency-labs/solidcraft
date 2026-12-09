@@ -827,7 +827,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-recovery-after-crash-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         // Another run's entry, from long ago (its id names another process).
-        let mut other = Session::default();
+        let mut other = solidcraft_engine_app::session();
         other.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1})).unwrap();
         let mut theirs = Autosaver::new(&dir, Duration::ZERO).unwrap();
         theirs.save(&other).unwrap();

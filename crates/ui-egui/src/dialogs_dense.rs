@@ -1275,7 +1275,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         }
         Kind::PatternCirc { count, angle } => {
             enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);
-            enter |= render(host, [Field::expr("total_angle", "Total angle", angle, "")]);
+            enter |= render(
+                host,
+                [Field::step("total_angle", "Total angle", angle, "", "10 deg", &(|text, delta| angle_step(text, delta, 10.0, Some(360.0))))],
+            );
             solid_pattern_alignment_row(host, &mut d.extra, 0);
             pattern_join_option(host, d);
             pattern_skip_group(app, d, host);

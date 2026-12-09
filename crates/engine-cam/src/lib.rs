@@ -15,11 +15,12 @@ use solidcraft_feature_cam::{
 use solidcraft_kernel::api::Vec2;
 use solidcraft_sketch::CurveKind;
 
-use super::CommandSpec;
-use crate::params::{bad, num, str_};
-use crate::schema::cam::{CamLiftLaw, CamParams, CamPlane, CamResult, CamStageReport};
-use crate::schema::{TypedContract, output_schema_for};
-use crate::{EngineError, Result, Session};
+use solidcraft_engine::cmd::CommandSpec;
+use solidcraft_engine::cmd::family_support::{active_sketch, read_sketch, sketch_edit};
+use solidcraft_engine::params::{bad, num, str_};
+use solidcraft_engine::schema::cam::{CamLiftLaw, CamParams, CamPlane, CamResult, CamStageReport};
+use solidcraft_engine::schema::{TypedContract, output_schema_for};
+use solidcraft_engine::{EngineError, Result, Session};
 
 const CMD: &str = "solid.cam";
 const CONTRACT: TypedContract<CamParams> = TypedContract::new();
@@ -28,7 +29,7 @@ const MIN_BORE_WALL_MM: f64 = 0.5;
 /// Default spline fitting tolerance (mm).
 const DEFAULT_FIT_TOLERANCE_MM: f64 = 0.01;
 
-pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Lift Cam", crate::checked!("solid.cam", build_atomic))
+pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Lift Cam", solidcraft_engine::checked!("solid.cam", build_atomic))
     .icon("gear")
     .contract(&CONTRACT)
     .output(output_schema_for::<CamResult>)
@@ -204,7 +205,7 @@ fn run(s: &mut Session, id: &str, p: Value) -> Result<Value> {
 }
 
 fn fix_all(s: &mut Session) -> Result<()> {
-    let sketch = super::sketch_store::active(s).and_then(|id| super::sketch_store::read(&s.doc, id).ok());
+    let sketch = active_sketch(s).and_then(|id| read_sketch(&s.doc, id).ok());
     let entities: Vec<String> =
         sketch.map(|sk| sk.points.iter().map(|p| p.id.clone()).chain(sk.curves.iter().map(|c| c.id.clone())).collect()).unwrap_or_default();
     if !entities.is_empty() {
@@ -225,7 +226,7 @@ fn sketch_cam_profile(
 ) -> Result<(u64, usize, f64)> {
     let (plane_name, _) = plane_name_and_axis(plane);
     run(s, "sketch.create", json!({"plane": plane_name, "offset": format!("{offset} mm"), "name": sketch_name}))?;
-    let sketch_id = super::sketch_store::active(s).ok_or_else(|| EngineError::Internal(CMD.to_string(), "created sketch is not active".into()))?;
+    let sketch_id = active_sketch(s).ok_or_else(|| EngineError::Internal(CMD.to_string(), "created sketch is not active".into()))?;
 
     let (curve_count, max_dev) = if plan.c1_continuous {
         let mut pts: Vec<Vec2> = plan.profile_points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
@@ -234,7 +235,7 @@ fn sketch_cam_profile(
         }
         let fit = solidcraft_sketch::fit_within_tolerance(&pts, fit_tolerance, true)?;
         let dev = fit.deviation;
-        super::sketch::edit(s, &json!({}), CMD, false, |sk, _| {
+        sketch_edit(s, &json!({}), CMD, false, |sk, _| {
             let mut ids = Vec::with_capacity(fit.chosen.len() + 1);
             for q in &fit.chosen {
                 ids.push(sk.add_point(*q, None)?);
@@ -256,7 +257,7 @@ fn sketch_cam_profile(
             fits.push(fit.chosen);
         }
         let n_fits = fits.len();
-        super::sketch::edit(s, &json!({}), CMD, false, |sk, _| {
+        sketch_edit(s, &json!({}), CMD, false, |sk, _| {
             let mut first_loop_pt: Option<usize> = None;
             let mut prev_end_pt: Option<usize> = None;
             for (seg_idx, chosen) in fits.iter().enumerate() {

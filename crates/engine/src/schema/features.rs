@@ -19,8 +19,8 @@ use super::motion::require;
 use super::types::{
     AngleExpr, AxisDirExpr, CombineOperation, ConventionParam, Direction3, DirectionParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRefs,
     FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr,
-    NumberExpr, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3,
-    ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToPoint, ToolFacesParam, TouchingParam,
+    NumberExpr, OffsetBase, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3,
+    PointExpr3, ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToPoint, ToolFacesParam, TouchingParam,
     feature_common, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToParam};
@@ -1099,8 +1099,9 @@ pub struct CombineResult {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct OffsetPlaneParams {
-    /// The plane it is parallel to.
-    pub base: PlaneOrFace,
+    /// The plane it is parallel to: a plane, a planar face (the plane's origin at its middle) or
+    /// a sketch (its plane, the origin at the middle of its geometry).
+    pub base: OffsetBase,
     /// How far from `base`, along its normal (negative: the other way). Required unless
     /// `through` is given; not with `through` (`null` counts as not given).
     #[serde(default)]
@@ -1110,6 +1111,12 @@ pub struct OffsetPlaneParams {
     /// toroidal face. `null` counts as not given.
     #[serde(default)]
     pub through: Option<GeoRefParam>,
+    /// With a planar face as `base`: true (the default) puts the plane's origin at the face's
+    /// middle, which it follows as the face changes; false keeps it where the world origin falls
+    /// on the face, as Offset Planes made before had it, so an edit leaves such a plane where it
+    /// is. `null` counts as not given.
+    #[serde(default)]
+    pub centred: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: PlaneCommon,
 }

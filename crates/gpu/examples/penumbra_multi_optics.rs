@@ -61,6 +61,7 @@ fn scene() -> Result<Session, Box<dyn Error>> {
     Ok(scene)
 }
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let output = std::env::args_os().nth(1).ok_or("usage: penumbra_multi_optics NEW_OUTPUT_DIR")?;
     fs::create_dir(&output)?;
     let out = fs::canonicalize(output)?;
