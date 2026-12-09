@@ -684,6 +684,20 @@ mod tests {
         assert!(failure.text().starts_with("Dutchman konnte cube.f3d nicht öffnen: Es verlangt 2048 MiB Arbeitsspeicher, Plugins dürfen 128 MiB"));
     }
 
+    /// By default a drawn 3D point has no arrows (they come with "Older sketch move handles"), so the
+    /// 3D Sketch hint says how it really moves; and that preference is translated.
+    #[test]
+    fn the_3d_sketch_hint_names_the_default_drag_and_the_older_handles_are_translated() {
+        install();
+        let (en, de) = (Locale::for_language("en"), Locale::for_language("de"));
+        let (english, german) = (en.text("sketch.hint.create3d"), de.text("sketch.hint.create3d"));
+        assert!(english.contains("plane of the view") && !english.contains("arrows"), "{english}");
+        assert!(german.contains("Ansichtsebene") && !german.contains("Pfeil"), "{german}");
+        for id in ["prefs.sketch_move_classic", "prefs.sketch_move_classic_note"] {
+            assert_ne!(en.text(id), de.text(id), "{id} has a German translation");
+        }
+    }
+
     #[test]
     fn component_ambiguity_is_translated_without_truncating_names() {
         install();
