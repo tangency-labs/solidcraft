@@ -401,6 +401,21 @@ impl Body {
         self.same(other)
     }
 
+    /// Whether `other` has the same content: in the stub build, the same held body (its kernel
+    /// compares no geometry here).
+    #[must_use]
+    pub fn same_content(&self, other: &Body) -> bool {
+        self.same(other)
+    }
+
+    /// Whether an open edge of the body is a circle lying whole within `tol` of a plane.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no curve.
+    pub fn rim_on_plane(&self, _point: Vec3, _outward: Vec3, _tol: f64) -> Result<bool> {
+        refused("whether a rim lies on a plane")
+    }
+
     /// Identity of the solid: clones of a body share it, as they share the body its kernel holds.
     #[must_use]
     pub fn solid_id(&self) -> usize {
