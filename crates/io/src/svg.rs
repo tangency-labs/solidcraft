@@ -697,10 +697,11 @@ fn instance_box(a: &[(String, String)], px_mm: f64, r: Reference) -> Viewport {
     }
 }
 
-/// What the reading does with the element a reference points at: draw it in this transformation
-/// and in a box of this size, or draw nothing at all.
+/// What the reading does with the element a reference points at: draw it in this transformation,
+/// what it holds standing in a viewport of this size, or draw nothing at all.
 enum Ref {
-    /// Draw it with this transformation, in a box of this size.
+    /// Draw it with this transformation. The viewport is the one its contents stand in, in the
+    /// element's own user units: its `viewBox` when it has one, else the box it is drawn in.
     Draw(Tf, Viewport),
     /// Draw nothing: its box holds nothing.
     Nothing,
@@ -727,7 +728,9 @@ fn reference_tf(a: &[(String, String)], px_mm: f64, r: Reference) -> Ref {
     let k = (w / vb[2]).min(h / vb[3]);
     let tx = (w - vb[2] * k) / 2.0 - vb[0] * k;
     let ty = (h - vb[3] * k) / 2.0 - vb[1] * k;
-    Ref::Draw(Tf::translate(tx, ty).mul(Tf::scale(k, k)), box_)
+    // What the element holds is measured in the `viewBox`'s units, so a percentage in it is of
+    // the `viewBox`, not of the box that is given in the units outside (SVG 1.1, 7.10).
+    Ref::Draw(Tf::translate(tx, ty).mul(Tf::scale(k, k)), Viewport { width: Some(vb[2]), height: Some(vb[3]) })
 }
 
 /// The sheet of an SVG drawing in millimetres, in the coordinates its geometry comes out in: the
@@ -919,7 +922,7 @@ impl SvgReader<'_> {
             let mut nothing = false;
             if referenced {
                 match reference_tf(&a, self.px_mm, target.unwrap_or_default()) {
-                    Ref::Draw(t, box_) => pointed = Some((t, box_)),
+                    Ref::Draw(t, inside) => pointed = Some((t, inside)),
                     Ref::Nothing => nothing = true,
                 }
             }
@@ -947,11 +950,11 @@ impl SvgReader<'_> {
                 // The root establishes the viewport its contents stand in.
                 containing = root_viewport(&a, self.px_mm);
             }
-            if let Some((t, box_)) = pointed {
+            if let Some((t, inside)) = pointed {
                 // The element a reference points at is drawn in the box the reference gives it,
-                // and what it holds stands in that box.
+                // and what it holds stands in that box, measured in the element's own units.
                 tf = tf.mul(t);
-                containing = box_;
+                containing = inside;
             }
             if !tf.is_finite() {
                 return Err(IoError::Invalid(OUT_OF_RANGE.into()));
@@ -1722,6 +1725,11 @@ mod tests {
         // all of that.
         let g = sized(r#"<svg width="25%" height="50%"><svg><line x1="0" y1="0" x2="100%" y2="100%"/></svg></svg>"#);
         assert!(matches!(g[..], [Geom2::Line(_, b)] if near(b, 50.0, -50.0)), "{g:?}");
+        // What a referenced element holds stands in the element's own user units: in a symbol
+        // whose `viewBox` is 10 wide, drawn 20 wide, `100%` is 10 of its units, which is 20 here.
+        let wide = r##"<defs><symbol id="w" viewBox="0 0 10 10"><line x1="0" y1="0" x2="100%" y2="0"/></symbol></defs>"##;
+        let g = sized(&format!(r##"{wide}<use href="#w" width="20" height="20"/>"##));
+        assert!(matches!(g[..], [Geom2::Line(a, b)] if near(a, 0.0, 0.0) && near(b, 20.0, 0.0)), "{g:?}");
     }
 
     /// #15538: a reference that gives the element it points at a box of no size, or an element
