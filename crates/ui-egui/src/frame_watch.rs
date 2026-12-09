@@ -139,11 +139,8 @@ pub(crate) fn ui_begins(app: &mut SolveApp) {
     let _ = app;
 }
 
-/// What ran before [`request_begins`], put back by [`request_ends`].
-#[cfg(not(target_arch = "wasm32"))]
+/// What ran before [`request_begins`], put back by [`request_ends`] (`None`: no watcher).
 pub(crate) type Running = Option<Option<String>>;
-#[cfg(target_arch = "wasm32")]
-pub(crate) type Running = ();
 
 /// A control request starts on the window thread: a frame stuck in it names its method and
 /// command. Nothing is done without a watcher.
@@ -159,7 +156,10 @@ pub(crate) fn request_begins(app: &SolveApp, req: &crate::control::ControlReques
         Some(watcher.live.at().request.replace(label))
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = (app, req);
+    {
+        let _ = (app, req);
+        None
+    }
 }
 
 /// The request [`request_begins`] named is over.
