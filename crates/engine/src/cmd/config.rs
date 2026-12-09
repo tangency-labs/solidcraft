@@ -531,7 +531,7 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !s.doc.configs.rules.is_empty() {
         let mut trial = s.scratch();
-        activate(&mut trial, &json!({"row":validated_name})).map_err(|e| bad(cmd, e.to_string()))?;
+        activation(&mut trial, &json!({"row":validated_name}), Failures::Refuse).map_err(|e| bad(cmd, e.to_string()))?;
     }
     let index = s.doc.configs.rows.iter().position(|r| r.name == validated_name).ok_or_else(|| bad(cmd, "saved row missing"))?;
     let id = s.doc.configs.rows.get(index).ok_or_else(|| bad(cmd, "saved row missing"))?.id;
@@ -563,7 +563,7 @@ fn validate_rows(s: &Session, cmd: &str) -> Result<()> {
     }
     for row in &s.doc.configs.rows {
         let mut trial = s.scratch();
-        activate(&mut trial, &json!({"row": row.id})).map_err(|e| bad(cmd, format!("row `{}`: {e}", row.name)))?;
+        activation(&mut trial, &json!({"row": row.id}), Failures::Refuse).map_err(|e| bad(cmd, format!("row `{}`: {e}", row.name)))?;
     }
     Ok(())
 }
@@ -664,13 +664,26 @@ fn rule(s: &mut Session, p: &Value) -> Result<Value> {
     show(s, p)
 }
 
+/// Switches to a row even when some of its features fail to build (#28994): the row opens with
+/// those features marked, as any failing feature is, and the reply's `errors` names them, so the
+/// user can go to the failing feature and fix it in that configuration.
 fn activate(s: &mut Session, p: &Value) -> Result<Value> {
-    to_reply("config.activate", activation(s, p)?)
+    to_reply("config.activate", activation(s, p, Failures::Report)?)
+}
+
+/// What [`activation`] does with features the row makes fail that didn't fail before.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Failures {
+    /// Switch anyway; the reply's `errors` lists them. What the user's switch does.
+    Report,
+    /// Refuse the switch. For checking that a table change (a rule, a row with rules) leaves
+    /// every row building.
+    Refuse,
 }
 
 /// Switch to the row `p` names and say what that did, as `config.activate` and
 /// `config.preview` return it.
-fn activation(s: &mut Session, p: &Value) -> Result<ConfigActivation> {
+fn activation(s: &mut Session, p: &Value, failures: Failures) -> Result<ConfigActivation> {
     let cmd = "config.activate";
     let key = p.get("row").and_then(RowKey::read).ok_or_else(|| bad(cmd, "`row` is required"))?;
     let target = s.doc.configs.row(key).map(|r| r.id);
@@ -696,7 +709,7 @@ fn activation(s: &mut Session, p: &Value) -> Result<ConfigActivation> {
     let put = put?;
     // The row by its name in what follows, however it was given.
     let r = trial.doc.configs.active.clone().unwrap_or_default();
-    if !put.new_errors.is_empty() {
+    if failures == Failures::Refuse && !put.new_errors.is_empty() {
         return Err(bad(cmd, format!("configuration `{r}` would fail to rebuild: {}", put.new_errors.join("; "))));
     }
     let styles = trial.doc.configuration_style_status(&trial.model.state()).map_err(|error| bad(cmd, format!("configuration `{r}`: {error}")))?;
@@ -716,7 +729,9 @@ fn activation(s: &mut Session, p: &Value) -> Result<ConfigActivation> {
         s.row_models.insert(0, left);
         s.row_models.truncate(2);
     }
-    let errors: Vec<String> = s.model.results.iter().filter_map(crate::schema::parameters::FailedFeature::message).collect();
+    // Each named by its feature, so the user can go to it (#28994).
+    let errors: Vec<String> =
+        s.model.results.iter().filter_map(|r| Some(format!("{}: {}", r.name, crate::schema::parameters::FailedFeature::message(r)?))).collect();
     let trace = put.trace.iter().map(|t| serde_json::to_value(t).map_err(|e| bad(cmd, e.to_string()))).collect::<Result<Vec<_>>>()?;
     Ok(ConfigActivation { table: table(s, cmd)?, errors, trace, styles, preview: None, parameters: None, param_warnings: Vec::new() })
 }
@@ -732,8 +747,9 @@ pub(crate) struct PutRow {
 /// Puts row `key` of `s`'s configuration table on `s`, as activating it does (#13048): its values set
 /// all or nothing (refused as `cmd` says), its rules run, and the design evaluated with its sketch
 /// patterns' counts rewritten ([`Session::settle_value_edit`]). The one way a row goes on a session:
-/// `config.activate` and `config.preview` refuse a row whose features fail to build, and a drawing
-/// view draws what it builds, so the failures are returned, not refused.
+/// `config.activate` and `config.preview` switch to a row whose features fail to build and list
+/// them, a check of the table's rules refuses it, and a drawing view draws what it builds, so the
+/// failures are returned, not refused.
 pub(crate) fn put_row(s: &mut Session, key: RowKey<'_>, cmd: &str) -> Result<PutRow> {
     let failing: BTreeMap<u64, String> =
         s.model.results.iter().filter_map(|r| Some((r.id, crate::schema::parameters::FailedFeature::message(r)?))).collect();
@@ -941,7 +957,7 @@ fn not_captured(s: &Session) -> Vec<String> {
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "config.preview";
     let mut trial = s.scratch();
-    let mut out = activation(&mut trial, p)?;
+    let mut out = activation(&mut trial, p, Failures::Report)?;
     out.preview = Some(true);
     out.parameters =
         Some(trial.doc.param_rows().iter().map(|r| serde_json::to_value(r).map_err(|e| bad(cmd, e.to_string()))).collect::<Result<Vec<_>>>()?);
@@ -1589,21 +1605,37 @@ mod tests {
         assert_eq!(put.doc.configs, s.doc.configs);
     }
 
-    /// A row whose features fail to build is refused by `config.activate`, leaving the design as it
-    /// was, and put on a copy ([`super::put_row`]) with those features and why; a failure the design
-    /// already has is not the row's.
+    /// A row whose features fail to build is still switched to by `config.activate` and
+    /// `config.preview` (#28994), so the user can open it and fix the failing feature; the reply
+    /// names the failure and the feature is marked failing. Put on a copy ([`super::put_row`]) it
+    /// comes with those features and why; a failure the design already has is not the row's.
     #[test]
-    fn a_row_that_fails_to_build_is_refused_by_activate_and_put_with_its_errors() {
+    fn a_row_that_fails_to_build_is_activated_with_its_errors() {
         let mut s = Session::default();
         run(&mut s, "parameters.change", json!({"name": "radius", "expression": "10 mm"}));
         run(&mut s, "solid.sphere", json!({"radius": "radius"}));
         let sphere = s.doc.features[0].name.clone();
+        let sphere_id = s.doc.features[0].id;
         run(&mut s, "config.configure", json!({"params": ["radius"]}));
+        run(&mut s, "config.row", json!({"name": "Default", "values": {"radius": "10 mm"}}));
         run(&mut s, "config.row", json!({"name": "Inside out", "values": {"radius": "-1 mm"}}));
+        run(&mut s, "config.activate", json!({"row": "Default"}));
         let before = s.doc.clone();
-        let e = s.execute("config.activate", &json!({"row": "Inside out"})).unwrap_err().to_string();
-        assert!(e.contains("configuration `Inside out` would fail to rebuild") && e.contains(&sphere), "{e}");
-        assert_eq!(s.doc, before);
+        let preview = s.execute("config.preview", &json!({"row": "Inside out"})).unwrap();
+        assert!(preview["errors"].to_string().contains(&sphere), "{preview}");
+        assert_eq!(s.doc, before, "a preview leaves the design as it was");
+        let reply = s.execute("config.activate", &json!({"row": "Inside out"})).unwrap();
+        let errors = reply["errors"].as_array().cloned().unwrap_or_default();
+        assert_eq!(errors.len(), 1, "{reply}");
+        assert!(errors[0].as_str().is_some_and(|e| e.starts_with(&format!("{sphere}: "))), "{reply}");
+        assert_eq!(s.doc.configs.active.as_deref(), Some("Inside out"));
+        assert!(s.model.result(sphere_id).is_some_and(|r| r.error.is_some()), "the failing feature is marked where it is");
+        // Fixed while that configuration is open, the feature builds again.
+        run(&mut s, "parameters.change", json!({"name": "radius", "expression": "4 mm"}));
+        assert!(s.model.result(sphere_id).is_some_and(|r| r.error.is_none()));
+        // Back on a row that builds, the row's failure is its own when put on a copy.
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert!(s.model.result(sphere_id).is_some_and(|r| r.error.is_none()));
         let mut put = s.scratch();
         let row = super::put_row(&mut put, super::RowKey::Name("Inside out"), "test").unwrap();
         assert_eq!(row.new_errors.len(), 1, "{:?}", row.new_errors);
@@ -1721,7 +1753,7 @@ mod tests {
     }
 
     #[test]
-    fn configuration_activation_tolerates_identical_existing_errors_but_rejects_reenabled_failure() {
+    fn configuration_activation_reports_existing_errors_and_a_reenabled_failure() {
         let mut s = Session::default();
         run(&mut s, "parameters.change", json!({"name":"radius","expression":"10 mm"}));
         run(&mut s, "solid.sphere", json!({"radius":"radius"}));
@@ -1736,10 +1768,12 @@ mod tests {
         s.refresh();
         assert!(s.model.results[0].error.is_none());
         run(&mut s, "config.row", json!({"name":"Reenabled failure","values":{"radius":"-1 mm",format!("suppress:{feature}"):false}}));
-        let before = s.doc.clone();
-        assert!(s.execute("config.activate", &json!({"row":"Reenabled failure"})).is_err());
-        assert_eq!(s.doc, before);
-        assert!(s.model.results[0].error.is_none());
+        // The row switches the failing feature back on: it opens with the failure, to be fixed there (#28994).
+        let reenabled = run(&mut s, "config.activate", json!({"row":"Reenabled failure"}));
+        assert_eq!(reenabled["errors"].as_array().map(Vec::len), Some(1), "{reenabled}");
+        assert_eq!(s.doc.configs.active.as_deref(), Some("Reenabled failure"));
+        assert!(!s.doc.features[0].suppressed);
+        assert!(s.model.results[0].error.is_some());
     }
 
     #[test]
@@ -1876,11 +1910,15 @@ mod tests {
         assert_eq!(run(&mut s, "config.preview", json!({"row":"Large"}))["preview"], true);
         assert_eq!(s.doc, before);
         assert_eq!(s.revision, revision);
-        assert!(s.execute("config.preview", &json!({"row":"Degenerate"})).is_err());
+        let degenerate = run(&mut s, "config.preview", json!({"row":"Degenerate"}));
+        assert_eq!(degenerate["errors"].as_array().map(Vec::len), Some(1), "{degenerate}");
         assert_eq!(s.doc, before);
-        assert!(s.execute("config.activate", &json!({"row":"Degenerate"})).is_err());
-        assert_eq!(s.doc, before);
+        assert_eq!(s.revision, revision);
         assert!((volume(&mut s) - 1000.0).abs() < 1e-6);
+        // Activated, a row whose geometry fails opens with the failure (#28994).
+        let degenerate = run(&mut s, "config.activate", json!({"row":"Degenerate"}));
+        assert_eq!(degenerate["errors"].as_array().map(Vec::len), Some(1), "{degenerate}");
+        assert_eq!(s.doc.configs.active.as_deref(), Some("Degenerate"));
         run(&mut s, "config.activate", json!({"row":"Large"}));
         assert!((volume(&mut s) - 2000.0).abs() < 1e-6);
     }
