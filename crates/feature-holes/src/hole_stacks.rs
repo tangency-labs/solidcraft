@@ -33,7 +33,7 @@
 use std::collections::BTreeMap;
 
 use cad_values::Vec3;
-use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Face, Frame, Loop, Shell, Surface};
+use solidcraft_kernel::api::record::brep::{Brep, Curve, Curve2, Edge, Face, Frame, Loop, Shell, Surface};
 use solidcraft_math::prelude::*;
 
 pub use crate::hole_stacks_data::{Layer, Lone, Slot, Stack, Stacks};

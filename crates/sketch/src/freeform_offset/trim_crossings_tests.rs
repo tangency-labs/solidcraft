@@ -207,29 +207,95 @@ fn the_work_limit_fails_at_the_same_box_count() {
     }
 }
 
+/// The vertices of the star polygon `{n/k}` of radius 100, in drawing order. The closed spline
+/// through them stays within a few hundredths of the circle, which it winds round `k` times,
+/// each winding's nodes shifted from the others': every two windings cross twice per span,
+/// about `n (k - 1)` times in all, all along its length.
+fn star(n: usize, k: usize) -> Vec<(f64, f64)> {
+    (0..n)
+        .map(|i| {
+            let angle = std::f64::consts::TAU * (i * k % n) as f64 / n as f64;
+            (100.0 * angle.cos(), 100.0 * angle.sin())
+        })
+        .collect()
+}
+
+/// The fit points of a closed spline: a periodic fit spline ends on its closing point, a copy
+/// of the first, and is refused without it.
+fn closed(mut coords: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    if let Some(&first) = coords.first() {
+        coords.push(first);
+    }
+    coords
+}
+
 /// Which budget is hit first (the crossings' or the pairs') depends on where the crossing
-/// pairs lie in the scan order, and must not change. Dense offsets of wild splines run
-/// into both budgets at different sizes.
+/// pairs lie in the scan order, and must not change. Dense offsets of wild splines run into
+/// the pair budget; offsets of stars, which cross themselves hundreds of times, run into the
+/// crossing budget, also past the pair budget, where both would fail.
 #[test]
 fn the_crossing_and_work_budgets_keep_their_precedence() {
     let mut state = 0x0123_4567_89AB_CDEF_u64;
-    let mut outcomes = [0usize; 3];
-    for case in 0..30 {
-        let coords: Vec<(f64, f64)> = (0..30).map(|_| ((rng(&mut state) % 600) as f64 / 10.0, (rng(&mut state) % 600) as f64 / 10.0)).collect();
-        let distance = [6.0, -6.0, 15.0, -15.0][case % 4];
-        let Ok(raw) = spline_raw(&coords, case % 2 == 0, distance) else { continue };
+    // Fit points, closed, distance, and whether the source must make an offset (a star must).
+    let mut sources: Vec<(Vec<(f64, f64)>, bool, f64, bool)> = (0..30)
+        .map(|case| {
+            let coords: Vec<(f64, f64)> = (0..30).map(|_| ((rng(&mut state) % 600) as f64 / 10.0, (rng(&mut state) % 600) as f64 / 10.0)).collect();
+            let periodic = case % 2 == 0;
+            (if periodic { closed(coords) } else { coords }, periodic, [6.0, -6.0, 15.0, -15.0][case % 4], false)
+        })
+        .collect();
+    sources.extend([(closed(star(149, 9)), true, 1.0, true), (closed(star(211, 15)), true, -1.0, true)]);
+    // Ok, crossing budget, pair budget, and crossing budget where the pair budget is exceeded too.
+    let mut outcomes = [0usize; 4];
+    for (coords, periodic, distance, required) in &sources {
+        let raw = match spline_raw(coords, *periodic, *distance) {
+            Ok(raw) => raw,
+            Err(error) => {
+                assert!(!required, "{} fit points: {error:?}", coords.len());
+                continue;
+            }
+        };
         for boxes in [200, 1000, 2000, 2827, 2828, 3000, 4096] {
             let us = linspace(&raw, boxes * 8 + 1);
             let pts = samples_of(&raw, &us);
             let (outcome, ..) = parity(&raw, &us, &pts);
             match outcome {
                 Ok(_) => outcomes[0] += 1,
-                Err(message) if message.contains("too many times") => outcomes[1] += 1,
+                Err(message) if message.contains("too many times") => {
+                    outcomes[1] += 1;
+                    if boxes * (boxes + 1) / 2 > MAX_PAIR_WORK {
+                        outcomes[3] += 1;
+                    }
+                }
                 Err(_) => outcomes[2] += 1,
             }
         }
     }
-    eprintln!("ok / crossings budget / pairs budget: {outcomes:?}");
+    eprintln!("ok / crossings budget / pairs budget / crossings past the pair budget: {outcomes:?}");
+    assert!(outcomes.iter().all(|&count| count > 0), "{outcomes:?}");
+}
+
+/// Chunk boxes that all overlap (the worst case, a tightly wound offset): within the pair
+/// budget the sweep tests every pair, as the full scan did; past it (5120 boxes, about the
+/// most `samples` makes) the error is the old one, and no more pairs are tested than the
+/// budget allows, as before. The sweep only holds pairs it has tested, so it holds no more
+/// either. Before the sweep was bounded, it tested and held all 13 109 760 pairs of 5120 boxes
+/// before failing on the budget.
+#[test]
+fn boxes_that_all_overlap_past_the_budget_fail_as_before() {
+    let raw = spline_raw(&[(0.0, 0.0), (10.0, 5.0), (20.0, -5.0), (30.0, 0.0)], false, 1.0).unwrap();
+    for (boxes, fails) in [(2827, false), (5120, true)] {
+        let n = boxes * 8 + 1;
+        let us = linspace(&raw, n);
+        // A zigzag along one line: every box is [0, 10] x [0, 0], and collinear segments never cross.
+        let pts: Vec<Vec2> = (0..n).map(|i| Vec2::new((i % 2) as f64 * 10.0, 0.0)).collect();
+        let (outcome, old, new) = parity(&raw, &us, &pts);
+        assert_eq!(outcome.is_err(), fails, "{boxes} boxes");
+        if fails {
+            assert!(outcome.is_err_and(|message| message.contains("work limit")), "{boxes} boxes");
+        }
+        assert!(new <= MAX_PAIR_WORK && new <= old, "{boxes} boxes: {old} box pairs tested before, {new} after");
+    }
 }
 
 #[test]

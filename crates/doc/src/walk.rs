@@ -113,6 +113,7 @@ impl<T: Walk> Walk for Box<T> {
 }
 impl Walk for ProfileSel {}
 impl Walk for std::collections::BTreeMap<String, String> {}
+impl Walk for std::collections::BTreeMap<String, f64> {}
 impl Walk for crate::frame::Anchor {}
 impl Walk for crate::frame::UpAxis {}
 impl Walk for crate::frame::CornerType {}
@@ -247,6 +248,20 @@ macro_rules! point {
             }
             fn each_mut<'a>(&'a mut self, f: &mut dyn FnMut(&'a mut Vec3)) {
                 f(&mut self.0)
+            }
+        }
+
+        // An optional one, as a field that is a pick only sometimes (`pick_if`) holds it.
+        impl Each<Vec3> for Option<$t> {
+            fn each<'a>(&'a self, f: &mut dyn FnMut(&'a Vec3)) {
+                if let Some(t) = self {
+                    f(&t.0)
+                }
+            }
+            fn each_mut<'a>(&'a mut self, f: &mut dyn FnMut(&'a mut Vec3)) {
+                if let Some(t) = self {
+                    f(&mut t.0)
+                }
             }
         }
     };
@@ -583,6 +598,7 @@ impl PlaneRef {
                 }
             }
             Self::AlongPath { path, .. } => path.walk_feature_refs(f, depth + 1),
+            Self::Sketch { sketch } => f(Ref::Sketch(sketch)),
             Self::Origin { .. } | Self::Custom { .. } | Self::Datum { .. } | Self::Placed { .. } | Self::Face { .. } => {}
         }
     }
@@ -627,6 +643,7 @@ impl PlaneRef {
                 }
             }
             Self::AlongPath { path, .. } => path.walk_feature_refs_mut(f, depth + 1),
+            Self::Sketch { sketch } => f(Ref::Sketch(sketch)),
             Self::Origin { .. } | Self::Custom { .. } | Self::Datum { .. } | Self::Placed { .. } | Self::Face { .. } => {}
         }
     }

@@ -1,0 +1,58 @@
+{
+  "en": {
+    "cmd.component_mirror": "Mirror Components",
+    "ui.mirror_copy_as": "Copy As",
+    "ui.mirror_keep_mirrored": "Keep Mirrored",
+    "ui.mirror_opposite_hand": "Opposite Hand",
+    "ui.mirror_same_part": "Same Part"
+  },
+  "ar": {
+    "cmd.component_mirror": "مرآة المكوّنات",
+    "ui.mirror_copy_as": "النسخ كـ",
+    "ui.mirror_keep_mirrored": "إبقاء الانعكاس",
+    "ui.mirror_opposite_hand": "اليد المعاكسة",
+    "ui.mirror_same_part": "الجزء نفسه"
+  },
+  "de": {
+    "cmd.component_mirror": "Komponenten spiegeln",
+    "ui.mirror_copy_as": "Kopieren als",
+    "ui.mirror_keep_mirrored": "Gespiegelt halten",
+    "ui.mirror_opposite_hand": "Spiegelverkehrtes Teil",
+    "ui.mirror_same_part": "Gleiches Teil"
+  },
+  "he": {
+    "cmd.component_mirror": "שיקוף רכיבים",
+    "ui.mirror_copy_as": "העתקה בתור",
+    "ui.mirror_keep_mirrored": "לשמור משוקף",
+    "ui.mirror_opposite_hand": "יד נגדית",
+    "ui.mirror_same_part": "אותו חלק"
+  },
+  "ja": {
+    "cmd.component_mirror": "コンポーネントをミラー",
+    "ui.mirror_copy_as": "コピー方法",
+    "ui.mirror_keep_mirrored": "ミラーを維持",
+    "ui.mirror_opposite_hand": "反対勝手",
+    "ui.mirror_same_part": "同じパーツ"
+  },
+  "ko": {
+    "cmd.component_mirror": "구성 요소 대칭 복사",
+    "ui.mirror_copy_as": "복사 방식",
+    "ui.mirror_keep_mirrored": "대칭 유지",
+    "ui.mirror_opposite_hand": "반대 손잡이 부품",
+    "ui.mirror_same_part": "같은 부품"
+  },
+  "vi": {
+    "cmd.component_mirror": "Lấy đối xứng thành phần",
+    "ui.mirror_copy_as": "Sao chép dạng",
+    "ui.mirror_keep_mirrored": "Giữ đối xứng",
+    "ui.mirror_opposite_hand": "Chi tiết đối xứng ngược",
+    "ui.mirror_same_part": "Cùng chi tiết"
+  },
+  "zh": {
+    "cmd.component_mirror": "镜像组件",
+    "ui.mirror_copy_as": "复制为",
+    "ui.mirror_keep_mirrored": "保持镜像",
+    "ui.mirror_opposite_hand": "对称件",
+    "ui.mirror_same_part": "同一零件"
+  }
+}

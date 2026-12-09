@@ -75,6 +75,16 @@ const BOX_EDIT: &str = "solid.box (edit)";
 const PICKED_PLANES: [&str; 4] =
     ["construct.plane.axis_point", "construct.plane.two_edges", "construct.plane.three_points", "construct.plane.perpendicular"];
 
+/// The construction axes (`cmd::picked_axis`), every one of them made of picks alone: an Edit
+/// Feature of an axis maps its references as a whole, as the picked planes do (#28024).
+const PICKED_AXES: [&str; 5] = [
+    "construct.axis.through_cylinder",
+    "construct.axis.normal_to_face",
+    "construct.axis.two_planes",
+    "construct.axis.two_points",
+    "construct.axis.edge",
+];
+
 /// The parameters each command takes in world coordinates.
 fn table(id: &str) -> &'static [(&'static str, K)] {
     match id {
@@ -1536,6 +1546,21 @@ fn map_local_with_input(
         let solidcraft_doc::FeatureKind::ConstructionPlane { plane } = &kind else { return None };
         let mut out = params.clone();
         for (key, reference) in crate::cmd::picked_plane_refs(plane)?.1 {
+            out[key] = serde_json::to_value(reference).ok()?;
+        }
+        return Some(out);
+    }
+    if PICKED_AXES.contains(&id) && placed(s) {
+        // An Edit Feature (`timeline.redefine`) of an axis, as of a picked plane: its references
+        // include tagged saved forms as well as pick wrappers, so the parsed definition is mapped
+        // once here. `timeline.redefine` runs with its picks already mapped, so nothing else would
+        // put them into the feature's own frame.
+        let def = crate::cmd::picked_axis(s, id, params).ok()??;
+        let mut kind = solidcraft_doc::FeatureKind::ConstructionAxis { def };
+        kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
+        let solidcraft_doc::FeatureKind::ConstructionAxis { def } = &kind else { return None };
+        let mut out = params.clone();
+        for (key, reference) in crate::cmd::picked_axis_refs(def).1 {
             out[key] = serde_json::to_value(reference).ok()?;
         }
         return Some(out);

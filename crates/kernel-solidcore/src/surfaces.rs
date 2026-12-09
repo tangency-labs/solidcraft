@@ -18,10 +18,10 @@
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
+use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::brep::{self as b, Brep, Curve2};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::{HPoint, NurbsSurface};
-use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
@@ -482,7 +482,7 @@ pub(crate) fn edge_near(body: &Body, p: Vec3) -> Option<usize> {
     let r = body.record();
     let mut best: Option<(f64, usize)> = None;
     for (i, e) in r.edges.iter().enumerate() {
-        let Ok(c) = CurveEval::new(e.parameters()) else { continue };
+        let Ok(c) = ExactCurve::read(e.parameters()) else { continue };
         let [t0, t1] = e.interval;
         for k in 0..=32 {
             let Some(q) = c.point(t0 + (t1 - t0) * k as f64 / 32.0) else { continue };
@@ -623,7 +623,7 @@ fn supported_cap_chain(body: &Body, at: &[Vec3], tolerance: f64) -> Result<Chain
             .enumerate()
             .filter(|(_, edge)| edge.uses.len() == 1)
             .filter_map(|(i, edge)| {
-                let curve = CurveEval::new(edge.parameters()).ok()?;
+                let curve = ExactCurve::read(edge.parameters()).ok()?;
                 let distance =
                     [curve.point(edge.interval[0])?, curve.point(edge.interval[1])?].into_iter().map(|p| p.dist(point)).fold(f64::INFINITY, f64::min);
                 let distance = nearest_parameter(&curve, edge.interval, point).map_or(distance, |(_, d)| distance.min(d));
@@ -682,7 +682,7 @@ pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize
         let mut chain = supported_cap_chain(body, at, tolerance)?;
         let &(first, forward) = chain.first().ok_or_else(|| invalid("the cap rim is empty"))?;
         let edge = body.record().edges.get(first).ok_or_else(|| invalid("supported cap edge reference"))?;
-        let curve = CurveEval::new(edge.parameters()).map_err(|e| invalid(e.to_string()))?;
+        let curve = ExactCurve::read(edge.parameters()).map_err(|e| invalid(e.to_string()))?;
         let t = (edge.interval[0] + edge.interval[1]) * 0.5;
         let (point, tangent) =
             curve.jet(t).map(|jet| (jet.point, jet.tangent)).ok_or_else(|| invalid("the cap rim has no regular finite tangent"))?;
@@ -691,7 +691,7 @@ pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize
             .iter()
             .filter_map(|use_| {
                 let edge = support.record().edges.get(use_.edge as usize)?;
-                let curve = CurveEval::new(edge.parameters()).ok()?;
+                let curve = ExactCurve::read(edge.parameters()).ok()?;
                 let (parameter, gap) = nearest_parameter(&curve, edge.interval, point)?;
                 let direction = curve.jet(parameter)?.tangent * if use_.forward { 1.0 } else { -1.0 };
                 Some((gap, solidcore_ops::form_curves::component_along(direction, tangent)))
@@ -922,7 +922,7 @@ fn without_t_junctions(c: Canonical, offsets: &Offsets, tol: f64) -> Result<Cano
     let point = |v: u32| r.vertices.get(v as usize).map(|x| Vec3::new(x.point[0], x.point[1], x.point[2]));
     let mut splits: Vec<(u32, f64)> = Vec::new();
     for (e, (edge, ke)) in r.edges.iter().zip(&input_of_edge).enumerate() {
-        let Ok(curve) = CurveEval::new(edge.parameters()) else { continue };
+        let Ok(curve) = ExactCurve::read(edge.parameters()) else { continue };
         let ends: Vec<Vec3> = edge.vertices.iter().filter_map(|v| point(*v)).collect();
         // Only vertices within a chord's reach of the edge's samples can lie on it.
         let [a, z] = edge.interval;
@@ -963,13 +963,13 @@ const SAMPLES: usize = 64;
 
 /// The parameter of the curve's point nearest `p` inside `interval`, and the distance: the
 /// nearest of evenly spaced samples, then a golden-section search between its neighbours.
-pub(crate) fn nearest_parameter(c: &CurveEval, interval: [f64; 2], p: Vec3) -> Option<(f64, f64)> {
+pub(crate) fn nearest_parameter(c: &ExactCurve, interval: [f64; 2], p: Vec3) -> Option<(f64, f64)> {
     nearest_parameter_in(c, interval, p, SAMPLES)
 }
 
 /// [`nearest_parameter`] from `samples` evenly spaced samples: a curve of many spans needs
 /// several in each, or the search can settle beside the point on the wrong span.
-pub(crate) fn nearest_parameter_in(c: &CurveEval, [a, b]: [f64; 2], p: Vec3, samples: usize) -> Option<(f64, f64)> {
+pub(crate) fn nearest_parameter_in(c: &ExactCurve, [a, b]: [f64; 2], p: Vec3, samples: usize) -> Option<(f64, f64)> {
     let samples = samples.max(1);
     let dist = |t: f64| c.point(t).map_or(f64::INFINITY, |q| q.dist(p));
     let at = |k: usize| a + (b - a) * k as f64 / samples as f64;
@@ -1010,8 +1010,11 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
 /// [`stitch`] at `tol` exactly, taking a result whose SMLib check fails no more tests than the
 /// bodies' own records do, leaving out the tests `exempt` (by SMLib's test number): Repair Part
 /// sews parts SMLib's check already finds fault with (an import's edges off their faces), and
-/// an edge sewn across a gap carries that gap as its own tolerance.
-pub(crate) fn stitch_no_worse(bodies: &[&Body], tol: f64, exempt: &[u32]) -> Result<Body> {
+/// an edge sewn across a gap carries that gap as its own tolerance. If stitching introduces new
+/// `SmBrep::Test #0-#4 Bad Gap` failures curable within `repair_gap` by
+/// [`crate::tolerance_heal::repair_bad_gaps`], the post-stitch gap repair is applied before
+/// judging the result against the input.
+pub(crate) fn stitch_no_worse(bodies: &[&Body], tol: f64, repair_gap: f64, exempt: &[u32]) -> Result<(Body, Option<crate::GapRepair>)> {
     if bodies.is_empty() {
         return Err(invalid("nothing to stitch"));
     }
@@ -1021,12 +1024,15 @@ pub(crate) fn stitch_no_worse(bodies: &[&Body], tol: f64, exempt: &[u32]) -> Res
     if !(tol.is_finite() && tol > 0.0) {
         return Err(invalid("a stitch tolerance must be positive"));
     }
+    if !(repair_gap.is_finite() && repair_gap > 0.0) {
+        return Err(invalid("a repair gap must be positive"));
+    }
     let records: Vec<&Brep> = bodies.iter().map(|b| b.record()).collect();
     let (parts, offsets) = Parts::joined(&records)?;
     let c = without_t_junctions(parts.canonical()?, &offsets, tol)?;
-    let (body, h) = imp::stitched_no_worse(&c.brep, tol, exempt)?;
+    let (body, h, gap_repair) = imp::stitched_no_worse(&c.brep, tol, repair_gap, exempt)?;
     let h = h.and_then(|h| carried(&h, &c, &offsets, bodies.len(), |operand, face| FaceOrigin::Face { operand, face }));
-    Ok(body.with_checked_history(h, &record::counts(bodies)))
+    Ok((body.with_checked_history(h, &record::counts(bodies)), gap_repair))
 }
 
 /// A surface body thickened into a solid: offset along the faces' normals by `thickness`
@@ -1239,7 +1245,7 @@ fn numbered(chains: &[Vec<Seg2>]) -> Vec<Vec<Numbered>> {
 fn swept_from(r: &Brep, start: &Plane, pieces: &[Numbered], runs: &[BTreeSet<usize>]) -> Vec<FaceProv> {
     let mut from: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); r.faces.len()];
     for e in &r.edges {
-        let Some(mid) = CurveEval::new(e.parameters()).ok().and_then(|c| c.point(0.5 * (e.interval[0] + e.interval[1]))) else { continue };
+        let Some(mid) = ExactCurve::read(e.parameters()).ok().and_then(|c| c.point(0.5 * (e.interval[0] + e.interval[1]))) else { continue };
         let near = 4.0 * e.tolerance.max(r.tolerance);
         if start.height(mid).abs() > near {
             continue;
@@ -2552,26 +2558,90 @@ mod imp {
     }
 
     /// [`stitched`], taking a result whose check fails no more tests outside `exempt` than the
-    /// input's does. The body's tolerance is left as SMLib's stitch gives it (not raised over the
-    /// sewn edges), as Repair Part keeps the part's own.
-    pub(super) fn stitched_no_worse(r: &Brep, tol: f64, exempt: &[u32]) -> Result<(Body, Option<History>)> {
-        stitched_with(r, tol, false, |input, sewn| {
-            let counted = |b: &SmBrep| -> Result<usize> {
-                let report = b.check(CheckLevel::All).map_err(sm("stitch"))?;
-                Ok(report.failed_tests().into_iter().filter(|t| !exempt.contains(t)).count())
-            };
-            let (was, now) = (counted(input)?, counted(sewn)?);
-            if now > was {
-                let check = sewn.check(CheckLevel::All).map_err(sm("stitch"))?;
-                return Err(failed(format!("SMLib stitch: SMLib's check finds the sewn part worse ({now} failed tests, {was} before): {check}")));
-            }
+    /// input's does, running post-stitch bad-gap repair within `repair_gap` if stitching
+    /// introduced new bad gaps. The body's tolerance is left as SMLib's stitch gives it (not
+    /// raised over the sewn edges), as Repair Part keeps the part's own.
+    pub(super) fn stitched_no_worse(
+        r: &Brep,
+        tol: f64,
+        repair_gap: f64,
+        exempt: &[u32],
+    ) -> Result<(Body, Option<History>, Option<crate::GapRepair>)> {
+        let mut checks = None;
+        let (body, h) = stitched_with(r, tol, false, |before, after| {
+            let before_check = before.check(CheckLevel::All).map_err(sm("stitch"))?;
+            let before_failure = crate::validation::check_failure_of(&before_check);
+            let was = crate::tolerance_heal::non_exempt_failures(before_failure.as_ref(), exempt);
+            let after_check = after.check(CheckLevel::All).map_err(sm("stitch"))?;
+            let after_failure = crate::validation::check_failure_of(&after_check);
+            let now = crate::tolerance_heal::non_exempt_failures(after_failure.as_ref(), exempt);
+            checks = Some((was, now, after_check, after_failure));
             Ok(())
-        })
+        })?;
+        let (was, now, after_check, after_failure) = checks.ok_or_else(|| failed("SMLib stitch: check did not run"))?;
+        if now > was {
+            let mut repair_err = None;
+            match crate::tolerance_heal::repair_bad_gaps_exempt(&body, repair_gap, after_failure.as_ref(), exempt) {
+                Ok(crate::tolerance_heal::GapRepairOutcome::Healed(repaired, gap_report, face_source)) => {
+                    if crate::tolerance_heal::non_exempt_failures(gap_report.check.as_ref(), exempt) <= was {
+                        let h = h.and_then(|h| remap_history_for_gap_repair(h, body.record(), repaired.record(), &face_source));
+                        return Ok((*repaired, h, Some(gap_report)));
+                    }
+                }
+                Ok(crate::tolerance_heal::GapRepairOutcome::Unchanged { .. }) => {}
+                Err(e @ KernelError::Heal(crate::HealFailure::Stopped)) => return Err(e),
+                Err(e @ KernelError::Internal(_)) => return Err(e),
+                Err(e) => repair_err = Some(e),
+            }
+            let extra = repair_err.map(|e| format!("; post-stitch gap repair failed: {e}")).unwrap_or_default();
+            return Err(failed(format!(
+                "SMLib stitch: SMLib's check finds the sewn part worse ({now} failed tests, {was} before): {after_check}{extra}"
+            )));
+        }
+        Ok((body, h, None))
+    }
+
+    /// Remap a sewn body's `History` across post-stitch bad-gap repair using `face_source` and
+    /// matching loop edge slots; returns `None` if any edge cannot be mapped unambiguously.
+    pub(super) fn remap_history_for_gap_repair(h: History, before: &Brep, after: &Brep, face_source: &[usize]) -> Option<History> {
+        let faces = face_source.iter().map(|&src| h.faces.get(src).cloned()).collect::<Option<Vec<_>>>()?;
+        let mut edge_source: Vec<Option<usize>> = vec![None; after.edges.len()];
+        for (new_fi, &old_fi) in face_source.iter().enumerate() {
+            let (af, bf) = (after.faces.get(new_fi)?, before.faces.get(old_fi)?);
+            if af.loops.len() != bf.loops.len() {
+                return None;
+            }
+            for (al, bl) in af.loops.iter().zip(&bf.loops) {
+                match (al, bl) {
+                    (b::Loop::Edges { edges: ae }, b::Loop::Edges { edges: be }) if ae.len() == be.len() => {
+                        for (au, bu) in ae.iter().zip(be) {
+                            let (ne, oe) = (au.edge as usize, bu.edge as usize);
+                            let slot = edge_source.get_mut(ne)?;
+                            match *slot {
+                                Some(prev) if prev != oe => return None,
+                                _ => *slot = Some(oe),
+                            }
+                        }
+                    }
+                    (b::Loop::Vertex { .. }, b::Loop::Vertex { .. }) => {}
+                    _ => return None,
+                }
+            }
+        }
+        let edges = edge_source
+            .into_iter()
+            .enumerate()
+            .map(|(ne, oe)| {
+                let orig = h.edges.get(oe?)?;
+                Some(EdgeProv { faces: crate::history::faces_of(after.edges.get(ne)?), origins: orig.origins.clone() })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(History { operands: h.operands, faces, edges })
     }
 
     /// The record `r` sewn at `tol`, the result taken when `accept` (given SMLib's input and
     /// result) does; sewn with the body's tolerance raised over its widest item when `cover`.
-    fn stitched_with(r: &Brep, tol: f64, cover: bool, accept: impl Fn(&SmBrep, &SmBrep) -> Result<()>) -> Result<(Body, Option<History>)> {
+    fn stitched_with(r: &Brep, tol: f64, cover: bool, mut accept: impl FnMut(&SmBrep, &SmBrep) -> Result<()>) -> Result<(Body, Option<History>)> {
         // Import can rotate a loop's start, reverse a support's orientation, or
         // choose a different canonical traversal without changing its topology.
         // Use the same verified record/native correspondence as booleans.
@@ -2956,8 +3026,8 @@ mod imp {
 mod tests {
     use super::*;
     use crate::{box_solid, cylinder, measure, trim};
+    use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::Loop2;
-    use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
     fn rel(a: f64, b: f64) -> f64 {
         (a - b).abs() / b.abs().max(1e-9)
@@ -3297,7 +3367,7 @@ mod tests {
         let normal = |body: &Body, p: Vec3| {
             let faces = crate::blend::Faces::of(body).unwrap();
             let on = |f: usize| {
-                let surface = SurfaceEval::new(faces.rec.faces.get(f)?.parameters()).ok()?;
+                let surface = ExactSurface::new(faces.rec.faces.get(f)?.parameters()).ok()?;
                 surface.point(surface.project(p, None, 1e-6)?).filter(|q| q.dist(p) < 1e-6)
             };
             let found: Vec<Vec3> = (0..faces.rec.faces.len()).filter(|f| on(*f).is_some()).filter_map(|f| faces.normal_at(f, p, 1e-6)).collect();
@@ -3353,7 +3423,7 @@ mod tests {
         let normal = |body: &Body, p: Vec3| {
             let faces = crate::blend::Faces::of(body).unwrap();
             let on = |f: usize| {
-                let surface = SurfaceEval::new(faces.rec.faces.get(f)?.parameters()).ok()?;
+                let surface = ExactSurface::new(faces.rec.faces.get(f)?.parameters()).ok()?;
                 surface.point(surface.project(p, None, 1e-6)?).filter(|q| q.dist(p) < 1e-6)
             };
             let found: Vec<Vec3> = (0..faces.rec.faces.len()).filter(|f| on(*f).is_some()).filter_map(|f| faces.normal_at(f, p, 1e-6)).collect();
@@ -3510,7 +3580,7 @@ mod tests {
         let normal = |body: &Body, p: Vec3| {
             let faces = crate::blend::Faces::of(body).unwrap();
             let on = |f: usize| {
-                let surface = SurfaceEval::new(faces.rec.faces.get(f)?.parameters()).ok()?;
+                let surface = ExactSurface::new(faces.rec.faces.get(f)?.parameters()).ok()?;
                 surface.point(surface.project(p, None, 1e-6)?).filter(|q| q.dist(p) < 1e-6)
             };
             let found: Vec<Vec3> = (0..faces.rec.faces.len()).filter(|f| on(*f).is_some()).filter_map(|f| faces.normal_at(f, p, 1e-6)).collect();
@@ -4343,5 +4413,49 @@ mod tests {
         assert!(rel(measure(&t).unwrap().area, 30.0) < 1e-9);
         let t = trim(&s, &crate::SplitTool::Plane(pl), Vec3::new(8.0, 5.0, 0.0)).unwrap();
         assert!(rel(measure(&t).unwrap().area, 70.0) < 1e-9);
+    }
+
+    #[test]
+    fn remap_history_for_gap_repair_preserves_stitched_face_and_edge_history() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let pts = [
+            Vec3::new(5.0, 10.0, 0.0),
+            Vec3::new(5.0, 10.0, 30.0),
+            Vec3::new(0.0, 10.0, 15.0),
+            Vec3::new(10.0, 10.0, 15.0),
+            Vec3::new(5.0, 0.0, 15.0),
+            Vec3::new(5.0, 20.0, 15.0),
+        ];
+        let parts: Vec<Body> = pts.iter().map(|p| copy_faces(&b, &[*p]).unwrap()).collect();
+        let open = stitch(&[&parts[0], &parts[2], &parts[3], &parts[4], &parts[5]], 0.0).unwrap();
+        let lid = crate::transform(&parts[1], Vec3::new(0.0, 0.0, 0.03), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        let (sewn, _) = stitch_no_worse(&[&open, &lid], 0.04, 0.2, &[5, 6, 59, 82]).unwrap();
+        let sewn_h = sewn.history().expect("stitch history").clone();
+        let mut r = sewn.record().clone();
+        let mut moved = false;
+        for e in &mut r.edges {
+            if let b::Curve::Line { start, end } = &mut e.curve
+                && start[2].abs() < 1e-6
+                && end[2].abs() < 1e-6
+            {
+                start[2] += 3.0e-4;
+                end[2] += 3.0e-4;
+                moved = true;
+                break;
+            }
+        }
+        assert!(moved);
+        let bad = Body::from_record(r).unwrap();
+        match crate::tolerance_heal::repair_bad_gaps_exempt(&bad, 0.2, None, &[5, 6, 59, 82]).unwrap() {
+            crate::tolerance_heal::GapRepairOutcome::Healed(repaired, _, face_source) => {
+                let remapped = imp::remap_history_for_gap_repair(sewn_h, bad.record(), repaired.record(), &face_source);
+                let checked = repaired.with_checked_history(remapped, &record::counts(&[&open, &lid]));
+                let h = checked.history().expect("remapped history passes check");
+                assert_eq!(h.faces.len(), checked.face_count());
+                assert_eq!(h.edges.len(), checked.edge_count());
+                assert!(h.faces.iter().all(|f| !f.origins.is_empty()));
+            }
+            crate::tolerance_heal::GapRepairOutcome::Unchanged { refused } => panic!("expected Healed, got Unchanged({refused:?})"),
+        }
     }
 }
