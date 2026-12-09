@@ -482,14 +482,14 @@ fn a_reverse_proxy_may_serve_it_under_several_names() {
             format!("GET /api/v1/folder HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nAuthorization: {}\r\nContent-Length: 0\r\n\r\n", bearer());
         raw(addr, req.as_bytes()).status
     };
-    let names = ["https://solidcraft.prusausa", "https://cad.prusausa"];
+    let names = ["https://solidcraft.example.org", "https://cad.example.org"];
     let plain = start("proxy-host", &[]);
     for origin in names {
         let host = origin.trim_start_matches("https://");
         assert_eq!(get(&plain.addr, host, origin), 200, "Host passed on: {origin} is the server's own origin");
         assert_eq!(get(&plain.addr, &plain.addr, origin), 403, "Host rewritten: {origin} is another site without --allow-origin");
     }
-    let allowed = start("proxy-origin", &["--allow-origin", names[0], "--allow-origin", "https://cad.prusausa/"]);
+    let allowed = start("proxy-origin", &["--allow-origin", names[0], "--allow-origin", "https://cad.example.org/"]);
     for origin in names {
         assert_eq!(get(&allowed.addr, &allowed.addr, origin), 200, "{origin} allowed by --allow-origin");
     }
