@@ -23,7 +23,7 @@
 //! (`Custom 10x1.5x60`, `Custom Tr20x2.5`; [`custom`]), read and built as any other thread.
 //!
 //! ```
-//! # use solidcore_kernel as solidcore; // the crate these paths are read through
+//! # mod solidcore { pub use solidcore_kernel::SolidError; pub use solidcore_threads::threads; } // the facade's paths
 //! use solidcore::threads::catalogue::{self, Item, Pitch, Unit};
 //! use solidcore::threads::ThreadFailure;
 //! use solidcore::SolidError;
@@ -103,7 +103,7 @@
 //! # A family's own API
 //!
 //! ```
-//! # use solidcore_kernel as solidcore; // the crate these paths are read through
+//! # mod solidcore { pub use solidcore_kernel::SolidError; pub use solidcore_threads::threads; } // the facade's paths
 //! use solidcore::threads::unified::{self, Class, Options, Series};
 //!
 //! let t = unified::find(0.25, 20.0)?; // a thread of a series, by diameter (inches) and threads per inch
@@ -149,7 +149,7 @@
 //!
 //! # How it is tested
 //!
-//! `tests/data/threads` (in the solidcore crate) holds copies of the database's csv files. Each family's test
+//! `tests/data/threads` (in the solidcore-threads crate) holds copies of the database's csv files. Each family's test
 //! regenerates every row of its files and compares every numeric cell with the stored one exactly (the same
 //! `f64`), the text cells the rules give (designations, series, the length of engagement basis) exactly, and the
 //! provenance columns through [`Provenance`]. Free-text notes are compared only for being present. A test reports
