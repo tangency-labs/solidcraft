@@ -7,7 +7,7 @@ use solidcraft_sketch::Sketch;
 
 use crate::construct::{AxisDef, GeoRef, PointDef};
 use crate::expr::{self, Expr, Kind};
-use crate::names::{BodyName, FeatureId, FeatureName, SketchId, copy_name};
+use crate::names::{BodyName, FeatureId, SketchId, copy_name};
 use crate::points::{Dir, FacePick, Position};
 use crate::{DocError, Result};
 
@@ -1012,8 +1012,8 @@ pub enum AxisRef {
     /// An edge or round face of the model (a straight or circular edge, a cylinder, cone or
     /// torus face), found again on each evaluation: [`crate::construct::model_axis`].
     Model { geo: GeoRef },
-    /// A construction axis feature, by name, where it is when the revolve is evaluated.
-    Construction { name: FeatureName },
+    /// A construction axis feature, by id (#28953), where it is when the revolve is evaluated.
+    Construction { feature: FeatureId },
 }
 
 /// Persistent cylindrical Emboss selection, authored in the feature component frame.
@@ -5220,10 +5220,10 @@ pub enum PatternKind {
         /// when picked.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         axis_ref: Option<GeoRef>,
-        /// A construction axis the copies turn about, by name, followed when it moves;
+        /// A construction axis the copies turn about, by id (#28953), followed when it moves;
         /// `origin` and `axis` are where it was when the pattern was made.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        axis_feature: Option<FeatureName>,
+        axis_feature: Option<FeatureId>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skip: Vec<PatternAddress>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -6696,6 +6696,11 @@ pub struct Document {
     /// that names a body finds another one.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub reserved_body_names: std::collections::BTreeSet<String>,
+    /// The names of deleted features, by id, as they were when deleted (#28953). A reference
+    /// keeps a feature's id, and ids are never used again, so a reference to a deleted feature
+    /// finds nothing; its error names the feature from here rather than by a bare id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub deleted_feature_names: std::collections::BTreeMap<u64, String>,
     /// Components below the root, as a tree (by parent).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<Component>,
@@ -7203,6 +7208,7 @@ impl Document {
             marker: None,
             next_id: 1,
             reserved_body_names: Default::default(),
+            deleted_feature_names: Default::default(),
             components: Vec::new(),
             next_component_color_index: 0,
             occurrences: Vec::new(),
@@ -8067,6 +8073,32 @@ impl Document {
         self.features.iter().position(|f| f.id == id)
     }
     /// Find a feature by id (number) or name.
+    /// How an error names the feature `id` a reference keeps: its name, or the name it had when
+    /// it was deleted (#28953), or the bare id when neither is known.
+    pub fn feature_label(&self, id: u64) -> String {
+        match self.feature(id) {
+            Some(f) => f.name.clone(),
+            None => self.deleted_feature_names.get(&id).cloned().unwrap_or_else(|| format!("#{id}")),
+        }
+    }
+
+    /// The one feature `keep` accepts that `r` names: an id written as a number, else a name in
+    /// any letter case. A name that several such features share is ambiguous: `Err` lists their
+    /// ids, for the caller to refuse it and ask for one (#28953). `Ok(None)`: nothing found.
+    pub fn find_one_feature(&self, r: &str, keep: impl Fn(&Feature) -> bool) -> std::result::Result<Option<&Feature>, Vec<u64>> {
+        if let Ok(id) = r.parse::<u64>()
+            && let Some(f) = self.feature(id).filter(|f| keep(f))
+        {
+            return Ok(Some(f));
+        }
+        let named: Vec<&Feature> = self.features.iter().filter(|f| same_feature_name(&f.name, r) && keep(f)).collect();
+        match named[..] {
+            [] => Ok(None),
+            [f] => Ok(Some(f)),
+            _ => Err(named.iter().map(|f| f.id).collect()),
+        }
+    }
+
     pub fn find_feature(&self, r: &str) -> Option<&Feature> {
         if let Ok(id) = r.parse::<u64>()
             && let Some(f) = self.feature(id)
@@ -8400,6 +8432,10 @@ impl Document {
         self.configs
             .rules
             .retain(|rule| !rule.references_features(&gone) && !rule.parameter_references().iter().any(|name| gone_params.contains(name)));
+        // Their names, kept by id: a reference to one of them then fails naming it (#28953).
+        for f in self.features.iter().filter(|f| gone.contains(&f.id)) {
+            self.deleted_feature_names.insert(f.id, f.name.clone());
+        }
         self.features.retain(|f| !gone.contains(&f.id));
         for group in &mut self.timeline_groups {
             group.features.retain(|feature| !gone.contains(feature));

@@ -40,8 +40,8 @@ pub const MAX_JOINTS: usize = 10_000;
 #[serde(untagged)]
 pub enum AxisRef {
     Target(AxisTarget),
-    /// Name shorthand: "X", "Y", "Z" for the side's own origin axes, or a construction axis
-    /// feature name.
+    /// Name shorthand: "X", "Y", "Z" for the side's own origin axes. A design saved before
+    /// #28953 could name a construction axis here; it opens as a [`AxisTarget::Construction`].
     Name(String),
 }
 
@@ -51,8 +51,8 @@ pub enum AxisRef {
 pub enum AxisTarget {
     /// An origin axis: "X", "Y", or "Z" (the side's own component's).
     Origin { axis: String },
-    /// A construction axis feature, by name, bound to the component that owns it.
-    Construction { name: String },
+    /// A construction axis feature, by id (#28953), bound to the component that owns it.
+    Construction { feature: crate::FeatureId },
     /// An origin datum of an exact placement (`o:2/3/origin/X`), re-resolved at every solve.
     Datum { datum: DatumRef },
     /// An axis from model or sketch geometry.
@@ -64,8 +64,8 @@ impl AxisRef {
         AxisRef::Target(AxisTarget::Origin { axis: axis.into() })
     }
 
-    pub fn construction(name: impl Into<String>) -> Self {
-        AxisRef::Target(AxisTarget::Construction { name: name.into() })
+    pub fn construction(feature: impl Into<crate::FeatureId>) -> Self {
+        AxisRef::Target(AxisTarget::Construction { feature: feature.into() })
     }
 
     pub fn datum(datum: DatumRef) -> Self {
@@ -1732,23 +1732,20 @@ fn axis_ref(doc: &Document, st: &ModelState, occurrence: u64, side: (u64, &[u64]
         AxisRef::Name(axis) if axis.eq_ignore_ascii_case("X") => Ok((Vec3::ZERO, Vec3::X)),
         AxisRef::Name(axis) if axis.eq_ignore_ascii_case("Y") => Ok((Vec3::ZERO, Vec3::Y)),
         AxisRef::Name(axis) if axis.eq_ignore_ascii_case("Z") => Ok((Vec3::ZERO, Vec3::Z)),
-        AxisRef::Target(AxisTarget::Construction { name }) | AxisRef::Name(name) => {
-            let mut match_comp = None;
-            for c in &st.construct {
-                if c.name == *name {
-                    if let ConstructGeom::Axis { origin, dir } = &c.geom {
-                        let feat_comp = doc.feature(c.feature).map(|f| f.component).unwrap_or(0);
-                        if feat_comp == comp {
-                            match_comp = Some((*origin, *dir));
-                            break;
-                        }
-                    } else {
-                        return Err(DocError::Invalid(format!("construction `{name}` is not an axis")));
-                    }
-                }
+        AxisRef::Target(AxisTarget::Construction { feature }) => {
+            // Named as the design knows it (#28953): a deleted axis by the name it had.
+            let label = doc.feature_label(feature.0);
+            let c = st.construct.iter().find(|c| c.feature == feature.0).ok_or_else(|| DocError::Unknown(format!("construction axis `{label}`")))?;
+            let ConstructGeom::Axis { origin, dir } = &c.geom else {
+                return Err(DocError::Invalid(format!("construction `{label}` is not an axis")));
+            };
+            // Only in the component that owns it: no reach into another component.
+            if doc.feature(c.feature).map_or(0, |f| f.component) != comp {
+                return Err(DocError::Unknown(format!("construction axis `{label}` in this component")));
             }
-            match_comp.ok_or_else(|| DocError::Unknown(format!("construction axis `{name}`")))
+            Ok((*origin, *dir))
         }
+        AxisRef::Name(name) => Err(DocError::Unknown(format!("axis `{name}`"))),
         AxisRef::Target(AxisTarget::Datum { datum }) => {
             // Through the core: the datum in the world (its exact placement), then into the
             // side's frame. `resolve_datum_in`'s component mapping is not used here: it goes
@@ -5745,7 +5742,7 @@ mod tests {
         assert_eq!(apply_vector(&m_z, Vec3::Z), Vec3::Z);
 
         // 5. Construction axis
-        let o_spine = JointOrigin::new(0, Snap::Axis { axis: Box::new(AxisRef::Name("Spine".into())), pick: None, x: None });
+        let o_spine = JointOrigin::new(0, Snap::Axis { axis: Box::new(AxisRef::construction(spine_feature)), pick: None, x: None });
         let m_spine = resolve_origin(&doc, &st, &o_spine).unwrap();
         assert_eq!(apply_point(&m_spine, Vec3::ZERO), Vec3::new(10.0, 5.0, 0.0));
         assert_eq!(apply_vector(&m_spine, Vec3::Z), Vec3::Z);
