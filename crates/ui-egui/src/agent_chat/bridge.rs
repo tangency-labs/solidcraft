@@ -154,9 +154,12 @@ fn tab_owns_chat(tab: &Tab, shared_owner: Option<u64>) -> bool {
 /// With the shared conversation (Preferences → Keep one chat across design tabs) only the tab
 /// holding the shared Assistant (`shared_owner_tab`) may be read or driven: another tab's own
 /// conversation is empty and not theirs to read or start.
-fn own_chat(tab: &Tab, shared_owner: Option<u64>, method: &str) -> Result<(), String> {
-    if shared_owner.is_some_and(|owner| tab.tab_id != owner) {
-        if tab.active {
+fn own_chat(tabs: &[Tab], tab: &Tab, shared_owner: Option<u64>, method: &str) -> Result<(), String> {
+    if let Some(owner) = shared_owner
+        && tab.tab_id != owner
+    {
+        let owner_is_shown = tabs.iter().any(|t| t.tab_id == owner && t.active);
+        if !owner_is_shown {
             return Err(format!(
                 "{method}: Keep one chat across design tabs is on, and the running Assistant turn belongs to another tab (see `assistant.list`); name that tab with `document` or wait for it to finish"
             ));
@@ -470,7 +473,7 @@ pub(crate) fn read(app: &mut SolveApp, q: AssistantRead) -> Result<Value, String
     let tabs = tabs(app);
     let shared_owner = shared_owner_tab(app, &tabs);
     let tab = resolve(&tabs, q.document.as_ref())?;
-    own_chat(tab, shared_owner, "assistant.read")?;
+    own_chat(&tabs, tab, shared_owner, "assistant.read")?;
     let limit = q.limit.unwrap_or(DEFAULT_READ_LIMIT).clamp(1, MAX_READ_LIMIT);
     let since = q.since;
     let summary_only = q.summary_only;
@@ -605,7 +608,7 @@ pub(crate) fn send(app: &mut SolveApp, ctx: &egui::Context, q: AssistantSend) ->
     let tabs = tabs(app);
     let shared_owner = shared_owner_tab(app, &tabs);
     let tab = resolve(&tabs, q.document.as_ref())?;
-    own_chat(tab, shared_owner, "assistant.send")?;
+    own_chat(&tabs, tab, shared_owner, "assistant.send")?;
     let planned = with_chat(app, tab, shared, |chat, _| plan(chat)).ok_or_else(gone)??;
     let status = match planned {
         Plan::Start => "started",
@@ -638,7 +641,7 @@ pub(crate) fn stop(app: &mut SolveApp, q: AssistantStop) -> Result<Value, String
     let tabs = tabs(app);
     let shared_owner = shared_owner_tab(app, &tabs);
     let tab = resolve(&tabs, q.document.as_ref())?;
-    own_chat(tab, shared_owner, "assistant.stop")?;
+    own_chat(&tabs, tab, shared_owner, "assistant.stop")?;
     let (stopping, dropped) = with_chat(app, tab, shared, |chat, _| match chat.state() {
         State::Busy => (true, false),
         State::Starting if chat.queued.is_some() => {
@@ -765,7 +768,7 @@ pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, Stri
     let open = tabs(app);
     let shared_owner = shared_owner_tab(app, &open);
     let tab = resolve(&open, q.document.as_ref())?;
-    own_chat(tab, shared_owner, "assistant.reset")?;
+    own_chat(&open, tab, shared_owner, "assistant.reset")?;
     let entries = agents::entries(app);
     let switch_agent = match q.agent.as_deref() {
         Some(wanted) => Some(resolve_agent(&entries, wanted)?.id.clone()),
@@ -826,7 +829,7 @@ fn is_running(chat: &AgentChat) -> bool {
 
 /// What a deferred `assistant.wait` watches.
 enum WaitTarget {
-    Single { document_id: String, since: Option<u64>, limit: usize, summary_only: bool, include_model_summary: bool },
+    Single { document_id: String, since: Option<u64>, limit: usize, summary_only: bool, include_model_summary: bool, shared_conversation: bool },
     Many { document_ids: Vec<String>, include_model_summary: bool },
 }
 
@@ -848,7 +851,7 @@ fn eval_wait(app: &mut SolveApp, target: &WaitTarget, timed_out: bool) -> Option
     let open = tabs(app);
     let shared_owner = shared_owner_tab(app, &open);
     match target {
-        WaitTarget::Single { document_id, since, limit, summary_only, include_model_summary } => {
+        WaitTarget::Single { document_id, since, limit, summary_only, include_model_summary, shared_conversation } => {
             let Some(tab) = open.iter().find(|t| t.document_id == *document_id) else {
                 return Some(json!({
                     "timed_out": false,
@@ -858,25 +861,27 @@ fn eval_wait(app: &mut SolveApp, target: &WaitTarget, timed_out: bool) -> Option
                 }));
             };
             let own = tab_owns_chat(tab, shared_owner);
-            if shared && !own {
+            if shared && !own && !*shared_conversation {
                 let mut out = with_chat(app, tab, false, |chat, session| info(chat, session, tab, shared, false))?;
                 put(&mut out, "timed_out", json!(false));
                 put(&mut out, "closed", json!(false));
                 put(&mut out, "awaiting_approval", json!(false));
                 return Some(out);
             }
-            with_chat(app, tab, shared, |chat, session| {
-                let running = is_running(chat);
+            let use_shared = shared && (own || *shared_conversation);
+            with_chat(app, tab, use_shared, |chat, session| {
+                let running = own && is_running(chat);
                 let has_new = since.is_some_and(|s| chat_total(chat) > s);
                 let ready = !running || has_new;
                 if !ready && !timed_out {
                     return None;
                 }
+                let snapshot_own = own || !is_running(chat);
                 let with_model = *include_model_summary || !running;
-                let mut out = read_snapshot(chat, session, tab, shared, own, *since, *limit, *summary_only, with_model);
+                let mut out = read_snapshot(chat, session, tab, shared, snapshot_own, *since, *limit, *summary_only, with_model);
                 put(&mut out, "timed_out", json!(timed_out && !ready));
                 put(&mut out, "closed", json!(false));
-                put(&mut out, "awaiting_approval", json!(chat.waiting() > 0));
+                put(&mut out, "awaiting_approval", json!(snapshot_own && chat.waiting() > 0));
                 Some(out)
             })
             .flatten()
@@ -953,7 +958,7 @@ pub(crate) fn wait(
         let mut document_ids = Vec::with_capacity(docs.len());
         for item in &docs {
             let tab = resolve(&open, Some(item))?;
-            own_chat(tab, shared_owner, "assistant.wait")?;
+            own_chat(&open, tab, shared_owner, "assistant.wait")?;
             if !document_ids.contains(&tab.document_id) {
                 document_ids.push(tab.document_id.clone());
             }
@@ -963,7 +968,7 @@ pub(crate) fn wait(
         let open = tabs(app);
         let shared_owner = shared_owner_tab(app, &open);
         let tab = resolve(&open, q.document.as_ref())?;
-        own_chat(tab, shared_owner, "assistant.wait")?;
+        own_chat(&open, tab, shared_owner, "assistant.wait")?;
         let limit = q.limit.unwrap_or(DEFAULT_READ_LIMIT).clamp(1, MAX_READ_LIMIT);
         WaitTarget::Single {
             document_id: tab.document_id.clone(),
@@ -971,6 +976,7 @@ pub(crate) fn wait(
             limit,
             summary_only: q.summary_only,
             include_model_summary: q.include_model_summary,
+            shared_conversation: app.preferences.agent_shared_session,
         }
     };
     if let Some(reply) = eval_wait(app, &target, timeout_ms == 0) {
@@ -1402,6 +1408,7 @@ mod tests {
         let (mut app, probe, ctx) = fixture();
         app.preferences.agent_shared_session = true;
         app.session.doc_mut().name = "WorkTab".into();
+        let _third = tab_behind(&mut app, "ThirdTab", None);
         let _other = tab_behind(&mut app, "OtherTab", None);
         app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).expect("work box");
         let work_doc_id = app.session.document_id.clone();
@@ -1416,9 +1423,10 @@ mod tests {
 
         let listed = list(&mut app).expect("lists after switch");
         let tabs = listed["tabs"].as_array().expect("tabs");
-        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs.len(), 3);
         let work_row = &tabs[0];
         let other_row = &tabs[1];
+        let third_row = &tabs[2];
         assert_eq!(work_row["title"], "WorkTab", "{work_row}");
         assert_eq!(work_row["active"], false, "{work_row}");
         assert_eq!(work_row["running"], true, "{work_row}");
@@ -1430,6 +1438,11 @@ mod tests {
         assert_eq!(other_row["running"], false, "{other_row}");
         assert_eq!(other_row["state"], "off", "{other_row}");
         assert_eq!(other_row["connected"], false, "{other_row}");
+        assert_eq!(third_row["title"], "ThirdTab", "{third_row}");
+        assert_eq!(third_row["active"], false, "{third_row}");
+        assert_eq!(third_row["running"], false, "{third_row}");
+        assert_eq!(third_row["state"], "off", "{third_row}");
+        assert_eq!(third_row["connected"], false, "{third_row}");
 
         let snapshot = read_of(&mut app, doc("WorkTab"));
         assert_eq!(snapshot["document_id"], work_doc_id);
@@ -1437,9 +1450,17 @@ mod tests {
         assert_eq!(snapshot["revision"], work_rev);
         assert!(snapshot["items"].as_array().is_some_and(|items| items.iter().any(|i| i["text"] == "work")));
 
-        for target in [None, doc("OtherTab")] {
+        for target in [None, doc("OtherTab"), doc("ThirdTab")] {
             let err = read(&mut app, AssistantRead { document: target, ..Default::default() }).expect_err("wrong tab refused");
-            assert!(err.contains("belongs to another tab"), "{err}");
+            assert!(err.contains("belongs to another tab") && err.contains("assistant.list") && !err.contains("leave `document` out"), "{err}");
+        }
+        for err in [
+            send_to(&mut app, &ctx, doc("ThirdTab"), "hi").expect_err("third tab send refused"),
+            stop(&mut app, AssistantStop { document: doc("ThirdTab") }).expect_err("third tab stop refused"),
+            reset(&mut app, AssistantReset { document: doc("ThirdTab"), agent: None }).expect_err("third tab reset refused"),
+            wait_req(&mut app, &ctx, AssistantWait { document: doc("ThirdTab"), ..empty_wait() }).0.expect_err("third tab wait refused"),
+        ] {
+            assert!(err.contains("belongs to another tab") && err.contains("assistant.list") && !err.contains("leave `document` out"), "{err}");
         }
 
         assert!(
@@ -1451,6 +1472,7 @@ mod tests {
                     limit: DEFAULT_READ_LIMIT,
                     summary_only: false,
                     include_model_summary: false,
+                    shared_conversation: true,
                 },
                 false,
             )
@@ -1458,16 +1480,50 @@ mod tests {
             "single wait on running target tab must keep waiting"
         );
         assert!(
-            eval_wait(&mut app, &WaitTarget::Many { document_ids: vec![work_doc_id], include_model_summary: false }, false).is_none(),
+            eval_wait(&mut app, &WaitTarget::Many { document_ids: vec![work_doc_id.clone()], include_model_summary: false }, false).is_none(),
             "multi-tab wait including running target tab must keep waiting"
         );
+
+        let (wait_res, wait_rx) = wait_req(&mut app, &ctx, AssistantWait { document: doc("WorkTab"), ..empty_wait() });
+        assert!(wait_res.expect("wait on running owner accepted").is_none());
 
         let stopped = stop(&mut app, AssistantStop { document: doc("WorkTab") }).expect("stop targets WorkTab");
         assert_eq!(stopped["stopped"], true, "{stopped}");
         assert_eq!(probe.calls(), ["prompt: work", "cancel"]);
 
+        app.agent_chat.push(Item::Agent { thought: false, text: "Final reply on WorkTab".into() });
+        app.agent_chat.push(Item::Changes {
+            steps: 1,
+            summary: vec!["+ Box1".into()],
+            features: vec![1],
+            revision: Revision::of(&Arc::new(1u8)),
+            history: Revision::of(&Arc::new(2u8)),
+            undone: false,
+        });
         end_turn(&mut app);
         app.agent_chat.state = Some(State::Ready);
+
+        poll_waits(&mut app, &ctx);
+        let msg = wait_rx.try_recv().expect("accepted wait completes with snapshot");
+        assert_eq!(msg["ok"], true, "{msg}");
+        let waited = &msg["result"];
+        assert_eq!(waited["document_id"], work_doc_id, "{waited}");
+        assert_eq!(waited["state"], "ready", "{waited}");
+        assert_eq!(waited["running"], false, "{waited}");
+        assert_eq!(waited["timed_out"], false, "{waited}");
+        assert_eq!(waited["closed"], false, "{waited}");
+        assert!(waited["items"].as_array().is_some_and(|items| items.iter().any(|i| i["text"] == "Final reply on WorkTab")), "{waited}");
+        assert!(waited["total"].as_u64() >= Some(3), "{waited}");
+        assert_eq!(waited["next"], waited["total"], "{waited}");
+        assert!(waited["changes"].as_array().is_some_and(|c| !c.is_empty()), "{waited}");
+        assert_eq!(waited["model"]["bodies_count"], 1, "{waited}");
+        assert_eq!(waited["model"]["document_revision"], work_rev, "{waited}");
+
+        let fresh_err = wait_req(&mut app, &ctx, AssistantWait { document: doc("WorkTab"), ..empty_wait() })
+            .0
+            .expect_err("fresh non-owner wait rejected after turn ends");
+        assert!(fresh_err.contains("belongs to the shown tab only"), "{fresh_err}");
+
         let after = list(&mut app).expect("lists after turn ends");
         assert_eq!(after["tabs"][0]["state"], "off", "{after}");
         assert_eq!(after["tabs"][1]["state"], "ready", "{after}");
