@@ -7327,14 +7327,14 @@ impl TrimPair {
     /// copies' points land on the same grid points (unless one lies within that rounding of a
     /// grid line), and the moved pair's key ([`trim_bound_key`]) finds the bound an earlier
     /// copy proved. The moved pair depends only on this pair's data, so the bound is the same
-    /// whether it was kept or not.
+    /// whether it was kept or not, and the move is made whether or not the kernel keeps a memo:
+    /// the memo changes the work, never the bound.
     ///
     /// `None` for a moved pair, an offset's net or a cone apex's, a trim not within the net's
-    /// knots, a kernel that keeps no memo, an `enough` that sets no step, and data whose move
-    /// is not finite or rounds by more than `2 g` with the slack.
-    fn on_grid(&self, k: &Kernel, enough: f64, residual: f64) -> Option<Self> {
+    /// knots, an `enough` that sets no step, and data whose move is not finite or rounds by
+    /// more than `2 g` with the slack.
+    fn on_grid(&self, enough: f64, residual: f64) -> Option<Self> {
         if self.grid_residual.is_some()
-            || !k.memoize_curve_caches
             || self.net.offset.is_some()
             || self.net.ends.apex.is_some()
             || !trim_within_knots(&self.wn, &self.net.net)
@@ -8189,7 +8189,7 @@ fn bound_trim_pair(
     // is within `enough` and `over`; elsewhere this pair is bisected as before. Both depend
     // only on this pair's data.)
     if !fitted && enough.is_finite() {
-        if let Some(moved) = pair.on_grid(k, enough, to_surface) {
+        if let Some(moved) = pair.on_grid(enough, to_surface) {
             let outcome = bound_trim_pair(
                 k,
                 surface,
@@ -13054,7 +13054,8 @@ mod tests {
     /// bound bisects. Its copies moved by `(0.1, 46.3, -7.7)` and by `(0, 46, 0)` (each control
     /// point rounded, as a move rounds it) are bounded without bisecting, at the first bound
     /// bit for bit, which is at least the gap sampled at equal parameters on each copy. The
-    /// copy's bound is the same on a fresh kernel, with nothing kept. A rail a hundredth off
+    /// copy's bound is the same on a fresh kernel, with nothing kept, and on one that keeps no
+    /// memo. A rail a hundredth off
     /// the row, moved the same way, is still turned away.
     #[test]
     fn a_translated_copy_of_a_trim_reads_back_its_proof_without_bisecting() {
@@ -13129,6 +13130,14 @@ mod tests {
             assert_eq!(
                 gate(&Kernel::default(), &s, &rail).to_bits(),
                 copy.to_bits()
+            );
+            // (and on a kernel that keeps no memo: the memo changes the work, not the bound)
+            let mut unkept = Kernel::default();
+            unkept.memoize_curve_caches = false;
+            assert_eq!(
+                gate(&unkept, &s, &rail).to_bits(),
+                copy.to_bits(),
+                "{t:?} with no memo"
             );
         }
         // (a rail a hundredth above the row: as far at equal parameters on every copy)
