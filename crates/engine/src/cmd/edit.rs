@@ -1675,23 +1675,39 @@ fn numbers_as_expressions(mut set: Value, before: &Value) -> Value {
 }
 
 /// `profiles` (also a loft section's) given as the feature commands take it (`"all"`,
-/// `[index]`, `[{curves}]`, `[{point}]`...) becomes the stored form; the stored form passes.
-fn command_profiles(set: &Value, cmd: &str) -> Result<Value> {
-    let conv = |v: &mut Value| -> Result<()> {
-        if let Some(pv) = v.get("profiles").filter(|x| x.get("type").is_none()) {
-            let sel = super::features::profiles(&json!({"profiles": pv}), cmd)?;
-            let sv = serde_json::to_value(sel).map_err(|e| EngineError::Other(e.to_string()))?;
-            if let Some(o) = v.as_object_mut() {
-                o.insert("profiles".into(), sv);
+/// `[index]`, `[{curves}]`, `[{point}]`...) becomes the stored form; the stored form passes. A
+/// list that mixes forms is read with its sketch (the one `set` gives, else the feature's), as the
+/// feature commands read it, and becomes a mixed selection of its entries ([`solidcraft_doc::ProfileSel::Mixed`]).
+fn command_profiles(s: &mut Session, set: &Value, before: &Value, cmd: &str) -> Result<Value> {
+    fn conv(s: &mut Session, v: &mut Value, before: Option<&Value>, cmd: &str) -> Result<()> {
+        let Some(pv) = v.get("profiles").filter(|x| x.get("type").is_none()) else { return Ok(()) };
+        let given = json!({"profiles": pv});
+        let sel = match super::features::profiles(&given, cmd) {
+            Ok(sel) => sel,
+            Err(e) => {
+                if super::features::mixed_picks(pv, cmd)?.is_none() {
+                    return Err(e);
+                }
+                let sketch = match v.get("sketch").or_else(|| before.and_then(|b| b.get("sketch"))) {
+                    Some(sk) => super::features::sketch_id(s, Some(sk), cmd, "sketch")?,
+                    None => return Err(bad(cmd, "a `profiles` list that mixes index, point and curve picks needs the feature's sketch")),
+                };
+                // The regions are read from the model as it is, with every edit before this one.
+                s.flush_deferred_edits();
+                super::features::sketch_profiles(s, &given, sketch, cmd)?
             }
+        };
+        let sv = serde_json::to_value(sel).map_err(|e| EngineError::Other(e.to_string()))?;
+        if let Some(o) = v.as_object_mut() {
+            o.insert("profiles".into(), sv);
         }
         Ok(())
-    };
+    }
     let mut set = set.clone();
-    conv(&mut set)?;
+    conv(s, &mut set, Some(before), cmd)?;
     if let Some(secs) = set.get_mut("sections").and_then(Value::as_array_mut) {
-        for sec in secs.iter_mut().take(10_000) {
-            conv(sec)?;
+        for (k, sec) in secs.iter_mut().take(10_000).enumerate() {
+            conv(s, sec, before.get("sections").and_then(|b| b.get(k)), cmd)?;
         }
     }
     Ok(set)
@@ -1924,7 +1940,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let set = expand_dotted(set, Some(&before), cmd, 0)?;
     let (set, clear_direction) = take_cleared_hole_direction(set, &f.kind, cmd)?;
     let set = hole_position_expressions(set, &f.kind);
-    let mut set = numbers_as_expressions(command_profiles(&set, cmd)?, &before);
+    let mut set = numbers_as_expressions(command_profiles(s, &set, &before, cmd)?, &before);
     // A Frame Member's corner entry may give a Flip, input only: saved as an order below, as `frame.member` saves it.
     let mut flips = Vec::new();
     if matches!(f.kind, FeatureKind::FrameMember { .. }) {
