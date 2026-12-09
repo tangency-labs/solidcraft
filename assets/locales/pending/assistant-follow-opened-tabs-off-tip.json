@@ -1,0 +1,29 @@
+{
+  "en": {
+    "ui.agent_follow_opened_tabs_off_tip": "Open Assistant tabs in background (click to follow opened tabs)"
+  },
+  "fr": {
+    "ui.agent_follow_opened_tabs_off_tip": "Ouvrir les onglets de l’Assistant en arrière-plan (cliquer pour suivre les onglets ouverts)"
+  },
+  "de": {
+    "ui.agent_follow_opened_tabs_off_tip": "Vom Assistenten geöffnete Tabs im Hintergrund öffnen (klicken zum Folgen)"
+  },
+  "ko": {
+    "ui.agent_follow_opened_tabs_off_tip": "어시스턴트가 연 탭을 백그라운드에서 열기 (클릭하여 따라가기)"
+  },
+  "ar": {
+    "ui.agent_follow_opened_tabs_off_tip": "فتح علامات تبويب المساعد في الخلفية (انقر لمتابعة علامات التبويب المفتوحة)"
+  },
+  "he": {
+    "ui.agent_follow_opened_tabs_off_tip": "פתיחת כרטיסיות העוזר ברקע (לחץ למעקב אחר כרטיסיות שנפתחות)"
+  },
+  "ja": {
+    "ui.agent_follow_opened_tabs_off_tip": "アシスタントが開いたタブをバックグラウンドで開く（クリックで追従）"
+  },
+  "vi": {
+    "ui.agent_follow_opened_tabs_off_tip": "Mở các tab do Trợ lý mở trong nền (nhấp để theo dõi tab đã mở)"
+  },
+  "zh": {
+    "ui.agent_follow_opened_tabs_off_tip": "在后台打开助手打开的标签页（点击切换为跟随打开的标签页）"
+  }
+}
