@@ -761,7 +761,7 @@ fn card<R>(
                 crate::icons::paint_icon(ui.painter(), area, icon, f32::from(tokens.icon.a()) / 255.0);
             }
             if let Some(action) = delete {
-                let button = super::icon_button_colored(ui, action_rect, "delete", action.tooltip, Some(tokens.form_error));
+                let button = super::actions::colored_icon_button_with_id(ui, id.with("delete"), action_rect, "delete", action.tooltip, Some(tokens.form_error));
                 *action.clicked = button.clicked();
                 let visible = button.rect.intersect(ui.clip_rect());
                 solidcraft_ui_registry::publish_rect(action.target, button.rect);

@@ -725,3 +725,24 @@ fn elided_list_row_shows_full_text_on_hover() {
         "hovering an elided list row must show its full untruncated label"
     );
 }
+
+#[test]
+fn each_card_bin_is_its_own_button() {
+    let ctx = crate::test_support::context();
+    let mut removed = [false; 3];
+    let mut draw = |ui: &mut Ui| {
+        for (i, removed) in removed.iter_mut().enumerate() {
+            let target = format!("test:card_bin:{i}");
+            let mut clicked = false;
+            list_card(ui, ("bin_card", i), &format!("Item {i}"), false, Some(CardDelete { tooltip: "Remove", target: &target, clicked: &mut clicked }), |_| ());
+            *removed |= clicked;
+        }
+    };
+    for _ in 0..2 {
+        frame(&ctx, vec![], &mut draw);
+    }
+    let first = registry::handle_at("test:card_bin:0").unwrap();
+    frame(&ctx, pointer(first, true), &mut draw);
+    frame(&ctx, pointer(first, false), &mut draw);
+    assert_eq!(removed, [true, false, false], "the first bin removes the first item, not the last");
+}
