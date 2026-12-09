@@ -140,18 +140,15 @@ fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option
         return Ok(None);
     }
     let full_area = square.and_then(|_| body.face_area(face).ok().flatten());
-    let measurement = body.with_trimmed_face(face, |surface| -> Measured {
+    let measurement = body.with_trimmed_face(face, |surface| {
         let mut samples = Samples::default();
         let area = if let Some(area) = full_area {
             let [[u0, u1], _] = surface.uv_bounds();
             for i in 0..PANELS {
                 let fraction = (i as f64 + 0.5) / PANELS as f64;
                 let u = u0 + (u1 - u0) * fraction;
-                let Some(spans) = surface.v_spans(u) else { return Measured::Failed };
-                for [v0, v1] in spans {
-                    if samples.eval(surface, cut, [u, v0.midpoint(v1)]).is_none() {
-                        return Measured::Failed;
-                    }
+                for [v0, v1] in surface.v_spans(u)? {
+                    samples.eval(surface, cut, [u, v0.midpoint(v1)])?;
                 }
                 if samples.lowest.is_some() {
                     break;
@@ -160,23 +157,20 @@ fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option
             area
         } else {
             let [[u0, u1], _] = surface.uv_bounds();
-            let Some(area) = integrate_u(u0, u1, &mut samples, |samples, u| {
+            integrate_u(u0, u1, &mut samples, |samples, u| {
                 let u = inside(u, u0, u1);
                 let mut line_area = 0.0;
-                let mut line_max_margin = f64::NEG_INFINITY;
                 for [v0, v1] in surface.v_spans(u)? {
-                    let (span_area, span_max_margin) = integrate_v_span(surface, cut, samples, u, v0, v1)?;
-                    line_area += span_area;
-                    line_max_margin = line_max_margin.max(span_max_margin);
+                    line_area += integrate_v_span(surface, cut, samples, u, v0, v1)?;
                 }
-                Some((line_area, line_max_margin))
-            }) else {
-                return Measured::Failed;
-            };
-            area
+                Some(line_area)
+            })?
         };
-        if !area.is_finite() || area < 0.0 {
-            return Measured::Failed;
+        // A face reaches here only when `face_normal_angle_interval` did not prove it
+        // overhang-free. Keep a zero quadrature estimate in `unchecked_faces` rather than
+        // classifying an unproved face as clean.
+        if !(area.is_finite() && area > 0.0) {
+            return None;
         }
         if full_area.is_none()
             && let Some(boundary) = surface.boundary_samples(PANELS as u16)
@@ -185,20 +179,13 @@ fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option
                 let _ = samples.eval(surface, cut, uv);
             }
         }
-        if area == 0.0 {
-            // Every sample and span succeeded with zero overhang area; accept as clean only
-            // when no boundary point qualified and no zero region stayed unresolved near the
-            // overhang or plate cutoff.
-            return if samples.steepest.is_none() && !samples.unresolved_zero { Measured::None } else { Measured::Failed };
-        }
-        let (Some(mut steepest), Some(mut lowest)) = (samples.steepest, samples.lowest) else {
-            return Measured::Failed;
-        };
+        let mut steepest = samples.steepest?;
+        let mut lowest = samples.lowest?;
         if full_area.is_none() {
             steepest = refine(surface, cut, steepest, |s| s.angle);
             lowest = refine(surface, cut, lowest, |s| -s.height);
         }
-        Measured::Overhang(FaceReport {
+        Some(FaceReport {
             face,
             area_mm2: area,
             steepest_angle_deg: steepest.angle.to_degrees(),
@@ -207,16 +194,9 @@ fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option
         })
     });
     match measurement {
-        Ok(Some(Measured::Overhang(row))) => Ok(Some(row)),
-        Ok(Some(Measured::None)) => Ok(None),
+        Ok(Some(Some(row))) => Ok(Some(row)),
         _ => Err(()),
     }
-}
-
-enum Measured {
-    Overhang(FaceReport),
-    None,
-    Failed,
 }
 
 // Evaluate just inside the trim at a line endpoint so UV seams and singular poles are
@@ -265,7 +245,6 @@ struct Samples {
     steepest: Option<Sample>,
     lowest: Option<Sample>,
     area_samples: usize,
-    unresolved_zero: bool,
 }
 
 impl Samples {
@@ -317,7 +296,6 @@ struct UPanel {
     right: (f64, f64),
     ml: f64,
     mr: f64,
-    margins: [f64; 5],
     al: f64,
     ar: f64,
     err: f64,
@@ -346,41 +324,29 @@ impl Ord for UPanel {
 
 fn eval_u_panel(
     samples: &mut Samples,
-    f: &mut impl FnMut(&mut Samples, f64) -> Option<(f64, f64)>,
-    left: (f64, f64, f64),
-    middle: (f64, f64),
-    right: (f64, f64, f64),
+    f: &mut impl FnMut(&mut Samples, f64) -> Option<f64>,
+    left: (f64, f64),
+    middle: f64,
+    right: (f64, f64),
     estimate: f64,
     depth: u8,
 ) -> Option<UPanel> {
-    let center_u = left.0.midpoint(right.0);
-    let center = (center_u, middle.0);
-    let (ml, ml_m) = f(samples, left.0.midpoint(center_u))?;
-    let (mr, mr_m) = f(samples, center_u.midpoint(right.0))?;
-    let al = simpson((left.0, left.1), ml, center);
-    let ar = simpson(center, mr, (right.0, right.1));
+    let center = (left.0.midpoint(right.0), middle);
+    let ml = f(samples, left.0.midpoint(center.0))?;
+    let mr = f(samples, center.0.midpoint(right.0))?;
+    let al = simpson(left, ml, center);
+    let ar = simpson(center, mr, right);
     let err = ((al + ar) - estimate).abs();
     if !(al.is_finite() && ar.is_finite() && err.is_finite()) {
         return None;
     }
-    Some(UPanel {
-        left: (left.0, left.1),
-        center,
-        right: (right.0, right.1),
-        ml,
-        mr,
-        margins: [left.2, ml_m, middle.1, mr_m, right.2],
-        al,
-        ar,
-        err,
-        depth,
-    })
+    Some(UPanel { left, center, right, ml, mr, al, ar, err, depth })
 }
 
 /// Best-first adaptive Simpson integration along `u`: always splits the panel with the
 /// largest error estimate first so every region of a multi-ripple trimmed face converges
 /// together instead of exhausting the sample budget on the first discontinuity.
-fn integrate_u(lo: f64, hi: f64, samples: &mut Samples, mut f: impl FnMut(&mut Samples, f64) -> Option<(f64, f64)>) -> Option<f64> {
+fn integrate_u(lo: f64, hi: f64, samples: &mut Samples, mut f: impl FnMut(&mut Samples, f64) -> Option<f64>) -> Option<f64> {
     if !(lo.is_finite() && hi.is_finite()) {
         return None;
     }
@@ -388,71 +354,21 @@ fn integrate_u(lo: f64, hi: f64, samples: &mut Samples, mut f: impl FnMut(&mut S
         return Some(0.0);
     }
     let mut heap = BinaryHeap::with_capacity(U_PANELS * 2);
-    let mut suspicious_zero = Vec::new();
-    let (l0, m0) = f(samples, lo)?;
-    let mut left = (lo, l0, m0);
+    let mut left = (lo, f(samples, lo)?);
     let mut total_area = 0.0;
     let mut total_err = 0.0;
     for n in 1..=U_PANELS {
         let x = lo + (hi - lo) * (n as f64 / U_PANELS as f64);
-        let (rx, rm) = f(samples, x)?;
-        let right = (x, rx, rm);
+        let right = (x, f(samples, x)?);
         let middle = f(samples, left.0.midpoint(right.0))?;
-        let estimate = simpson((left.0, left.1), middle.0, (right.0, right.1));
+        let estimate = simpson(left, middle, right);
         let panel = eval_u_panel(samples, &mut f, left, middle, right, estimate, OUTER_MAX_REFINEMENTS)?;
         total_area += panel.al + panel.ar;
         total_err += panel.err;
         if panel.err > 0.0 && panel.depth > 0 {
             heap.push(panel);
-        } else if panel.al + panel.ar == 0.0 && non_qualifying_may_cross(&panel.margins) {
-            suspicious_zero.push(panel);
         }
         left = right;
-    }
-    // If the initial coarse `u` sweep measured zero area while some `u` panel's margins
-    // approached the cutoff, refine those suspicious panels (up to 3 levels) so a narrow
-    // interior qualifying island is either discovered or left marked unresolved.
-    let mut zero_refine_depth = 0_u8;
-    while total_area == 0.0 && !suspicious_zero.is_empty() && zero_refine_depth < 3 {
-        let batch = std::mem::take(&mut suspicious_zero);
-        for panel in batch {
-            if samples.area_samples >= SOFT_AREA_SAMPLES {
-                samples.unresolved_zero = true;
-                break;
-            }
-            let next_depth = panel.depth.saturating_sub(1);
-            let left_child = eval_u_panel(
-                samples,
-                &mut f,
-                (panel.left.0, panel.left.1, panel.margins[0]),
-                (panel.ml, panel.margins[1]),
-                (panel.center.0, panel.center.1, panel.margins[2]),
-                panel.al,
-                next_depth,
-            )?;
-            let right_child = eval_u_panel(
-                samples,
-                &mut f,
-                (panel.center.0, panel.center.1, panel.margins[2]),
-                (panel.mr, panel.margins[3]),
-                (panel.right.0, panel.right.1, panel.margins[4]),
-                panel.ar,
-                next_depth,
-            )?;
-            for child in [left_child, right_child] {
-                total_area += child.al + child.ar;
-                total_err += child.err;
-                if child.err > 0.0 && child.depth > 0 {
-                    heap.push(child);
-                } else if child.al + child.ar == 0.0 && non_qualifying_may_cross(&child.margins) {
-                    suspicious_zero.push(child);
-                }
-            }
-        }
-        zero_refine_depth += 1;
-    }
-    if total_area == 0.0 && !suspicious_zero.is_empty() {
-        samples.unresolved_zero = true;
     }
     while total_err > 1e-10 + 1e-6 * total_area.abs() {
         if samples.area_samples >= SOFT_AREA_SAMPLES {
@@ -465,24 +381,8 @@ fn integrate_u(lo: f64, hi: f64, samples: &mut Samples, mut f: impl FnMut(&mut S
         total_area -= panel.al + panel.ar;
         total_err = (total_err - panel.err).max(0.0);
         let next_depth = panel.depth - 1;
-        let left_child = eval_u_panel(
-            samples,
-            &mut f,
-            (panel.left.0, panel.left.1, panel.margins[0]),
-            (panel.ml, panel.margins[1]),
-            (panel.center.0, panel.center.1, panel.margins[2]),
-            panel.al,
-            next_depth,
-        )?;
-        let right_child = eval_u_panel(
-            samples,
-            &mut f,
-            (panel.center.0, panel.center.1, panel.margins[2]),
-            (panel.mr, panel.margins[3]),
-            (panel.right.0, panel.right.1, panel.margins[4]),
-            panel.ar,
-            next_depth,
-        )?;
+        let left_child = eval_u_panel(samples, &mut f, panel.left, panel.ml, panel.center, panel.al, next_depth)?;
+        let right_child = eval_u_panel(samples, &mut f, panel.center, panel.mr, panel.right, panel.ar, next_depth)?;
         for child in [left_child, right_child] {
             total_area += child.al + child.ar;
             total_err += child.err;
@@ -499,8 +399,8 @@ fn simpson(left: (f64, f64), mid: f64, right: (f64, f64)) -> f64 {
 }
 
 /// Whether a sequence of non-qualifying (`<= 0`) margin samples shows a concave-down
-/// interior quadratic peak reaching (or within tolerance of) zero, indicating that an
-/// interior qualifying region cannot be ruled out without further subdivision.
+/// interior quadratic peak reaching (or within tolerance of) zero, indicating an interior
+/// qualifying peak worth probing further.
 fn non_qualifying_may_cross(margins: &[f64]) -> bool {
     if margins.iter().any(|m| m.is_nan() || *m == f64::INFINITY) {
         return true;
@@ -524,26 +424,19 @@ fn non_qualifying_may_cross(margins: &[f64]) -> bool {
     false
 }
 
-/// Integrate the qualifying surface Jacobian along one trimmed iso-`u` span `[v0, v1]`,
-/// returning `(line_area, max_margin_seen)`.
+/// Integrate the qualifying surface Jacobian along one trimmed iso-`u` span `[v0, v1]`.
 ///
 /// Panels that straddle the overhang or plate cutoff split at the root of `Eval::margin`
 /// via bracketed secant/bisection so adaptive Simpson only integrates smooth pieces.
-fn integrate_v_span(surface: &dyn TrimmedFace, cut: Cut, samples: &mut Samples, u: f64, v0: f64, v1: f64) -> Option<(f64, f64)> {
+fn integrate_v_span(surface: &dyn TrimmedFace, cut: Cut, samples: &mut Samples, u: f64, v0: f64, v1: f64) -> Option<f64> {
     if !(v0.is_finite() && v1.is_finite()) {
         return None;
     }
     if v1 <= v0 {
-        return Some((0.0, f64::NEG_INFINITY));
+        return Some(0.0);
     }
     let span = v1 - v0;
-    let mut max_margin = f64::NEG_INFINITY;
-    let mut unresolved = false;
-    let mut eval_at = |v: f64| -> Option<Eval> {
-        let eval = samples.eval(surface, cut, [u, inside(v, v0, v1)])?;
-        max_margin = max_margin.max(eval.margin);
-        Some(eval)
-    };
+    let mut eval_at = |v: f64| samples.eval(surface, cut, [u, inside(v, v0, v1)]);
     let mut left = (v0, eval_at(v0)?);
     let mut area = 0.0;
     for n in 1..=V_PANELS {
@@ -551,11 +444,10 @@ fn integrate_v_span(surface: &dyn TrimmedFace, cut: Cut, samples: &mut Samples, 
         let right = (v, eval_at(v)?);
         let mid_v = left.0.midpoint(right.0);
         let middle = (mid_v, eval_at(mid_v)?);
-        area += integrate_v_panel(&mut eval_at, left, middle, right, span, INNER_MAX_REFINEMENTS, &mut unresolved)?;
+        area += integrate_v_panel(&mut eval_at, left, middle, right, span, INNER_MAX_REFINEMENTS)?;
         left = right;
     }
-    samples.unresolved_zero |= unresolved;
-    Some((area, max_margin))
+    Some(area)
 }
 
 fn integrate_v_panel(
@@ -565,57 +457,36 @@ fn integrate_v_panel(
     right: (f64, Eval),
     span: f64,
     depth: u8,
-    unresolved_zero: &mut bool,
 ) -> Option<f64> {
     match (left.1.passes, middle.1.passes, right.1.passes) {
         (false, false, false) => {
-            if depth < INNER_MAX_REFINEMENTS && !non_qualifying_may_cross(&[left.1.margin, middle.1.margin, right.1.margin]) {
+            if depth == 0 || (depth < INNER_MAX_REFINEMENTS && !non_qualifying_may_cross(&[left.1.margin, middle.1.margin, right.1.margin])) {
                 return Some(0.0);
             }
             let ml_v = left.0.midpoint(middle.0);
             let mr_v = middle.0.midpoint(right.0);
             let ml = (ml_v, eval_at(ml_v)?);
             let mr = (mr_v, eval_at(mr_v)?);
-            if ml.1.passes || mr.1.passes {
-                if depth == 0 {
-                    *unresolved_zero = true;
-                    return Some(0.0);
-                }
-                let a = integrate_v_panel(eval_at, left, ml, middle, span, depth - 1, unresolved_zero)?;
-                let b = integrate_v_panel(eval_at, middle, mr, right, span, depth - 1, unresolved_zero)?;
-                return Some(a + b);
-            }
-            if non_qualifying_may_cross(&[left.1.margin, ml.1.margin, middle.1.margin, mr.1.margin, right.1.margin]) {
-                if depth == 0 {
-                    *unresolved_zero = true;
-                    return Some(0.0);
-                }
-                let a = integrate_v_panel(eval_at, left, ml, middle, span, depth - 1, unresolved_zero)?;
-                let b = integrate_v_panel(eval_at, middle, mr, right, span, depth - 1, unresolved_zero)?;
+            if ml.1.passes || mr.1.passes || non_qualifying_may_cross(&[left.1.margin, ml.1.margin, middle.1.margin, mr.1.margin, right.1.margin]) {
+                let a = integrate_v_panel(eval_at, left, ml, middle, span, depth - 1)?;
+                let b = integrate_v_panel(eval_at, middle, mr, right, span, depth - 1)?;
                 return Some(a + b);
             }
             Some(0.0)
         }
         (true, true, true) => {
             let estimate = simpson((left.0, left.1.jacobian), middle.1.jacobian, (right.0, right.1.jacobian));
-            refine_v_smooth(eval_at, left, middle, right, estimate, span, depth, unresolved_zero)
+            refine_v_smooth(eval_at, left, middle, right, estimate, span, depth)
         }
         _ => {
-            let a = integrate_v_half(eval_at, left, middle, span, depth, unresolved_zero)?;
-            let b = integrate_v_half(eval_at, middle, right, span, depth, unresolved_zero)?;
+            let a = integrate_v_half(eval_at, left, middle, span, depth)?;
+            let b = integrate_v_half(eval_at, middle, right, span, depth)?;
             Some(a + b)
         }
     }
 }
 
-fn integrate_v_half(
-    eval_at: &mut impl FnMut(f64) -> Option<Eval>,
-    left: (f64, Eval),
-    right: (f64, Eval),
-    span: f64,
-    depth: u8,
-    unresolved_zero: &mut bool,
-) -> Option<f64> {
+fn integrate_v_half(eval_at: &mut impl FnMut(f64) -> Option<Eval>, left: (f64, Eval), right: (f64, Eval), span: f64, depth: u8) -> Option<f64> {
     match (left.1.passes, right.1.passes) {
         (false, false) => Some(0.0),
         (true, true) => {
@@ -623,26 +494,23 @@ fn integrate_v_half(
             let mid = (mid_v, eval_at(mid_v)?);
             if mid.1.passes {
                 let estimate = simpson((left.0, left.1.jacobian), mid.1.jacobian, (right.0, right.1.jacobian));
-                if depth == 0 { Some(estimate) } else { refine_v_smooth(eval_at, left, mid, right, estimate, span, depth - 1, unresolved_zero) }
+                if depth == 0 { Some(estimate) } else { refine_v_smooth(eval_at, left, mid, right, estimate, span, depth - 1) }
             } else if depth == 0 {
                 Some(0.0)
             } else {
-                Some(
-                    integrate_v_half(eval_at, left, mid, span, depth - 1, unresolved_zero)?
-                        + integrate_v_half(eval_at, mid, right, span, depth - 1, unresolved_zero)?,
-                )
+                Some(integrate_v_half(eval_at, left, mid, span, depth - 1)? + integrate_v_half(eval_at, mid, right, span, depth - 1)?)
             }
         }
         (true, false) => {
             let cut_pt = find_v_crossing(eval_at, left, right, span)?;
             let cut_qual = (cut_pt.0, Eval { passes: true, ..cut_pt.1 });
-            let mut area = integrate_v_piece(eval_at, left, cut_qual, span, depth, unresolved_zero)?;
+            let mut area = integrate_v_piece(eval_at, left, cut_qual, span, depth)?;
             if depth > 0 && right.0 - cut_pt.0 > span * 1e-9 {
                 let tail_mid_v = cut_pt.0.midpoint(right.0);
                 let tail_mid = (tail_mid_v, eval_at(tail_mid_v)?);
                 if tail_mid.1.passes {
                     let cut_fail = (cut_pt.0, Eval { passes: false, ..cut_pt.1 });
-                    area += integrate_v_panel(eval_at, cut_fail, tail_mid, right, span, depth - 1, unresolved_zero)?;
+                    area += integrate_v_panel(eval_at, cut_fail, tail_mid, right, span, depth - 1)?;
                 }
             }
             Some(area)
@@ -650,13 +518,13 @@ fn integrate_v_half(
         (false, true) => {
             let cut_pt = find_v_crossing(eval_at, left, right, span)?;
             let cut_qual = (cut_pt.0, Eval { passes: true, ..cut_pt.1 });
-            let mut area = integrate_v_piece(eval_at, cut_qual, right, span, depth, unresolved_zero)?;
+            let mut area = integrate_v_piece(eval_at, cut_qual, right, span, depth)?;
             if depth > 0 && cut_pt.0 - left.0 > span * 1e-9 {
                 let lead_mid_v = left.0.midpoint(cut_pt.0);
                 let lead_mid = (lead_mid_v, eval_at(lead_mid_v)?);
                 if lead_mid.1.passes {
                     let cut_fail = (cut_pt.0, Eval { passes: false, ..cut_pt.1 });
-                    area += integrate_v_panel(eval_at, left, lead_mid, cut_fail, span, depth - 1, unresolved_zero)?;
+                    area += integrate_v_panel(eval_at, left, lead_mid, cut_fail, span, depth - 1)?;
                 }
             }
             Some(area)
@@ -667,14 +535,7 @@ fn integrate_v_half(
 /// Integrate a nominally qualifying sub-segment `[left, right]` bounded on one side by a
 /// cutoff root (passed with `passes = true` so its Jacobian is preserved). If any interior
 /// sample fails, subdivide so only qualifying sub-intervals contribute.
-fn integrate_v_piece(
-    eval_at: &mut impl FnMut(f64) -> Option<Eval>,
-    left: (f64, Eval),
-    right: (f64, Eval),
-    span: f64,
-    depth: u8,
-    unresolved_zero: &mut bool,
-) -> Option<f64> {
+fn integrate_v_piece(eval_at: &mut impl FnMut(f64) -> Option<Eval>, left: (f64, Eval), right: (f64, Eval), span: f64, depth: u8) -> Option<f64> {
     if right.0 <= left.0 {
         return Some(0.0);
     }
@@ -684,10 +545,7 @@ fn integrate_v_piece(
         if depth == 0 {
             return Some(0.0);
         }
-        return Some(
-            integrate_v_half(eval_at, left, mid, span, depth - 1, unresolved_zero)?
-                + integrate_v_half(eval_at, mid, right, span, depth - 1, unresolved_zero)?,
-        );
+        return Some(integrate_v_half(eval_at, left, mid, span, depth - 1)? + integrate_v_half(eval_at, mid, right, span, depth - 1)?);
     }
     if depth == 0 {
         return Some(simpson((left.0, left.1.jacobian), mid.1.jacobian, (right.0, right.1.jacobian)));
@@ -701,12 +559,11 @@ fn integrate_v_piece(
         let ar = simpson((mid.0, mid.1.jacobian), mr.1.jacobian, (right.0, right.1.jacobian));
         return Some(al + ar);
     }
-    let a = integrate_v_panel(eval_at, left, ml, mid, span, depth - 1, unresolved_zero)?;
-    let b = integrate_v_panel(eval_at, mid, mr, right, span, depth - 1, unresolved_zero)?;
+    let a = integrate_v_panel(eval_at, left, ml, mid, span, depth - 1)?;
+    let b = integrate_v_panel(eval_at, mid, mr, right, span, depth - 1)?;
     Some(a + b)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn refine_v_smooth(
     eval_at: &mut impl FnMut(f64) -> Option<Eval>,
     left: (f64, Eval),
@@ -715,7 +572,6 @@ fn refine_v_smooth(
     estimate: f64,
     span: f64,
     depth: u8,
-    unresolved_zero: &mut bool,
 ) -> Option<f64> {
     let ml_v = left.0.midpoint(middle.0);
     let mr_v = middle.0.midpoint(right.0);
@@ -727,8 +583,8 @@ fn refine_v_smooth(
             let ar = if mr.1.passes { simpson((middle.0, middle.1.jacobian), mr.1.jacobian, (right.0, right.1.jacobian)) } else { 0.0 };
             return Some(al + ar);
         }
-        let a = integrate_v_panel(eval_at, left, ml, middle, span, depth - 1, unresolved_zero)?;
-        let b = integrate_v_panel(eval_at, middle, mr, right, span, depth - 1, unresolved_zero)?;
+        let a = integrate_v_panel(eval_at, left, ml, middle, span, depth - 1)?;
+        let b = integrate_v_panel(eval_at, middle, mr, right, span, depth - 1)?;
         return Some(a + b);
     }
     let al = simpson((left.0, left.1.jacobian), ml.1.jacobian, (middle.0, middle.1.jacobian));
@@ -737,10 +593,7 @@ fn refine_v_smooth(
     if depth == 0 || (refined - estimate).abs() <= 1e-10 + 1e-5 * refined.abs() {
         return Some(refined);
     }
-    Some(
-        refine_v_smooth(eval_at, left, ml, middle, al, span, depth - 1, unresolved_zero)?
-            + refine_v_smooth(eval_at, middle, mr, right, ar, span, depth - 1, unresolved_zero)?,
-    )
+    Some(refine_v_smooth(eval_at, left, ml, middle, al, span, depth - 1)? + refine_v_smooth(eval_at, middle, mr, right, ar, span, depth - 1)?)
 }
 
 /// Locate the root where `Eval::passes` flips between `left` and `right` using safeguarded
@@ -1020,27 +873,25 @@ mod tests {
     }
 
     #[test]
-    fn trimmed_bspline_face_without_overhang_is_not_marked_unchecked() -> Result<()> {
-        // A trimmed wavy B-spline face whose control-net normal cone can exceed a limit just
-        // above its true steepest slope (about 34.7° in +X), so the face reaches trimmed-face
-        // integration and measures zero overhang rather than failing as unchecked.
+    fn trimmed_bspline_face_with_unproved_zero_overhang_stays_unchecked() -> Result<()> {
+        // When `face_normal_angle_interval` does not rule a trimmed B-spline face out and
+        // numerical quadrature measures zero area, keep the face in `unchecked_faces` rather
+        // than silently classifying an unproved face as clean. Once the limit exceeds the
+        // proved normal bound, the face is cleanly excluded.
         let body = wavy_trimmed_solid(3.0, 3.0, 6, false)?;
         let bounds = body.exact_bounds()?;
         let spline_face = (0..body.face_count()).find(|&f| face_surface(&body, f).is_none()).expect("trimmed B-spline face");
         let iv = body.face_normal_angle_interval(spline_face, Vec3::X)?;
-        // Pick a limit strictly above the true maximum (~34.7°) yet below the proved upper
-        // bound (if one exists) so `report_face` actually enters `with_trimmed_face`.
-        let limit_deg = match iv {
-            Some([_, high]) => {
-                let bound_overhang_deg = (high - std::f64::consts::FRAC_PI_2).to_degrees();
-                assert!(bound_overhang_deg > 35.5, "expected loose B-spline normal bound, got {bound_overhang_deg}");
-                35.5
-            }
-            None => 45.0,
-        };
-        let report = report_body(&body, Settings { direction: Vec3::X, angle_deg: limit_deg, angle_tolerance_deg: 0.0 }, bounds.min.x)?;
-        assert!(report.unchecked_faces.is_empty(), "clean trimmed B-spline must not be unchecked: {report:?}");
-        assert!(report.faces.iter().all(|r| r.face != spline_face), "clean trimmed B-spline must report no overhang: {report:?}");
+        if let Some([_, high]) = iv {
+            let bound_overhang_deg = (high - std::f64::consts::FRAC_PI_2).to_degrees();
+            assert!(bound_overhang_deg > 35.5, "expected loose B-spline normal bound, got {bound_overhang_deg}");
+            let unproved = report_body(&body, Settings { direction: Vec3::X, angle_deg: 35.5, angle_tolerance_deg: 0.0 }, bounds.min.x)?;
+            assert!(unproved.unchecked_faces.contains(&spline_face), "unproved zero-area trimmed B-spline must stay unchecked: {unproved:?}");
+            let proved_clean =
+                report_body(&body, Settings { direction: Vec3::X, angle_deg: bound_overhang_deg + 1.0, angle_tolerance_deg: 0.0 }, bounds.min.x)?;
+            assert!(proved_clean.unchecked_faces.is_empty(), "proved clean B-spline must not be unchecked: {proved_clean:?}");
+            assert!(proved_clean.faces.iter().all(|r| r.face != spline_face));
+        }
         Ok(())
     }
 
@@ -1059,40 +910,26 @@ mod tests {
         };
         let left = (0.0, eval(0.0).unwrap());
         let right = (1.0, eval(1.0).unwrap());
-        let mut unresolved = false;
-        let area = integrate_v_half(&mut eval, left, right, 1.0, INNER_MAX_REFINEMENTS, &mut unresolved).unwrap();
+        let area = integrate_v_half(&mut eval, left, right, 1.0, INNER_MAX_REFINEMENTS).unwrap();
         assert!((area - 0.7).abs() < 1e-4, "expected qualifying measure 0.7 (excluding (0.2, 0.4)), got {area}");
 
         // Direct call to `integrate_v_piece` when the root finder returned 0.9 on [0.0, 0.9].
         let cut = (0.9, Eval { passes: true, jacobian: 1.0, margin: 0.0 });
-        let piece = integrate_v_piece(&mut eval, left, cut, 1.0, INNER_MAX_REFINEMENTS, &mut unresolved).unwrap();
+        let piece = integrate_v_piece(&mut eval, left, cut, 1.0, INNER_MAX_REFINEMENTS).unwrap();
         assert!((piece - 0.7).abs() < 1e-4, "expected piece measure 0.7 (excluding (0.2, 0.4)), got {piece}");
     }
 
     #[test]
-    fn integrate_v_panel_refines_narrow_interior_overhang_and_flags_unresolved() {
+    fn integrate_v_panel_refines_narrow_interior_overhang() {
         // Narrow interior qualifying peak centered at v = 0.3125 (between 0, 0.5, 1.0):
-        // all three initial panel points fail, yet subdivision discovers and integrates it.
+        // all three initial panel points fail, yet quarter-point probing discovers and integrates it.
         let mut bump = |v: f64| -> Option<Eval> {
             let d = (v - 0.3125).abs();
             let margin = 0.06 - d;
             Some(Eval { passes: margin > 0.0, jacobian: 1.0, margin })
         };
-        let mut unresolved = false;
         let (b0, b1, b2) = (bump(0.0).unwrap(), bump(0.5).unwrap(), bump(1.0).unwrap());
-        let area = integrate_v_panel(&mut bump, (0.0, b0), (0.5, b1), (1.0, b2), 1.0, INNER_MAX_REFINEMENTS, &mut unresolved).unwrap();
+        let area = integrate_v_panel(&mut bump, (0.0, b0), (0.5, b1), (1.0, b2), 1.0, INNER_MAX_REFINEMENTS).unwrap();
         assert!((area - 0.12).abs() < 1e-3, "expected interior bump measure 0.12, got {area}");
-
-        // Margin that grazes zero without crossing at depth 0 stays flagged unresolved so a
-        // zero area cannot be silently classified as clean.
-        let mut grazing = |v: f64| -> Option<Eval> {
-            let margin = -1e-6 - (v - 0.5).powi(2);
-            Some(Eval { passes: false, jacobian: 1.0, margin })
-        };
-        let mut unresolved_graze = false;
-        let (g0, g1, g2) = (grazing(0.0).unwrap(), grazing(0.5).unwrap(), grazing(1.0).unwrap());
-        let zero = integrate_v_panel(&mut grazing, (0.0, g0), (0.5, g1), (1.0, g2), 1.0, 0, &mut unresolved_graze).unwrap();
-        assert_eq!(zero, 0.0);
-        assert!(unresolved_graze, "grazing zero-area panel at depth 0 must be marked unresolved");
     }
 }
