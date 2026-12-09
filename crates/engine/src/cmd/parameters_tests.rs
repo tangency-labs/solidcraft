@@ -1977,3 +1977,27 @@ fn driven_dimension_parameter_rejects_cycles_forward_refs_and_mutations() {
     let fwd_err = err(&mut s, "parameters.change", json!({"name": "w", "expression": "late_dim"}));
     assert!(fwd_err.contains("forward reference"), "{fwd_err}");
 }
+
+/// #23248: a 10 x `E` rectangle with its two top corners rounded r 1. `E` from 3 to 2 would turn
+/// the rounds' corners over, and from 2 to 2.2 the sketch conflicts. Either change, one value or
+/// in `changes`, is refused with the values as they were, so the solid still matches `E`: the
+/// parameter is never left at the new value beside the old solid.
+#[test]
+fn a_change_its_sketch_cannot_take_keeps_the_values_and_the_solid() {
+    for (from, to, many) in [("3 mm", "2 mm", false), ("3 mm", "2 mm", true), ("2 mm", "2.2 mm", false), ("2 mm", "2.2 mm", true)] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "E", "expression": from, "unit": "mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, "E"]}));
+        run(&mut s, "sketch.fillet", json!({"points": ["p2", "p3"], "radius": 1}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5, "name": "Plate", "body_name": "Plate"}));
+        let built = volume(&mut s);
+        let change = if many { json!({"changes": {"E": to}}) } else { json!({"name": "E", "expression": to}) };
+        let e = err(&mut s, "parameters.change", change);
+        assert!(e.contains("the values were not changed"), "{from} -> {to}: {e}");
+        let list = run(&mut s, "parameters.list", json!({}));
+        assert_eq!(row(&list, "E")["expression"], from, "{from} -> {to}: {list}");
+        assert!(rel(volume(&mut s), built) < 1e-9, "{from} -> {to}");
+    }
+}
