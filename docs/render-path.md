@@ -80,7 +80,7 @@ reservation afterward. Start validates the same conversions and certificates bef
 assigning its session/serial/generation identity. Each path device retains at most
 one immutable prepared geometry/BVH upload in a single-entry cache keyed by the
 exact SHA-256 content fingerprint of the captured meshes, appearances and optical
-properties, the camera-target rebase origin, and `nested_media`. Re-rendering the
+properties (after `see_through` has been applied), the camera-target rebase origin, and `nested_media`. Re-rendering the
 same geometry around the same camera target (orbit/zoom, exposure, tone-mapping,
 lighting, environment, denoiser, resolution or sample changes) reuses the uploaded
 geometry and BVH storage buffers directly and skips CPU BVH construction; any
@@ -125,9 +125,13 @@ Explicit optical appearances can now select smooth dielectric reflection,
 refraction, Beer–Lambert absorption and ideal thin sheets; see
 [the transmission contract](render-transmission.md). Preview opacity remains a
 separate scalar-alpha approximation. Opacity below one without an explicit
-transmission record is rejected by the path executor: the refusal names the first
+transmission record renders as the job's `see_through` says: by default as a thin
+sheet of glass derived from the look's colour and opacity (opaque above opacity
+0.5), or always opaque, per body and per face; see [see-through looks without glass settings](render-transmission.md#see-through-looks-without-glass-settings).
+With `see_through: refuse` the path executor rejects it: the refusal names the first
 such body (and says when the look is on one of its faces), counts the others and
-gives the two ways out, glass settings for the body or an opaque look. Runtime
+gives the ways out, glass settings for the body, an opaque look or another
+`see_through`. CPU ray tracing has no such fallback and refuses these looks. Runtime
 [area lights](render-studio-lighting.md), [sun/HDR environment lighting](render-environment.md)
 and [opaque planar color/normal maps](render-runtime-textures.md) are available
 through explicit job inputs. They do not add saved document fields. An optional bounded edge-aware a-trous

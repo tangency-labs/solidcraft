@@ -79,9 +79,79 @@ Raster previews retain independently saved scalar opacity. CPU ray tracing has
 its own conditional optical contract and [physical lens](render-thin-lens.md);
 these controls are not inferred from the GPU runtime adapter.
 CPU raytrace still requires surface opacity one, including for dielectric bodies.
-Scalar alpha is never inferred to mean physical glass. Old opaque PBR appearances
-still require opacity one. Unknown keys, nonfinite inputs, invalid ordinals and
-out-of-range values are errors.
+Scalar alpha is never inferred to mean physical glass, with one stated exception:
+the GPU path tracer's default for [see-through looks](#see-through-looks-without-glass-settings)
+below. Old opaque PBR appearances still require opacity one. Unknown keys, nonfinite
+inputs, invalid ordinals and out-of-range values are errors.
+
+## See-through looks without glass settings
+
+A look with opacity below one on a body or face that has no glass settings (an
+imported STEP file's transparent colours, a library look such as Glass - Clear) has
+no optical meaning by itself. The GPU path tracer renders it according to the job's
+`see_through` (`render.start`, `render.preflight`, and saved in a `gpu_path` setup's
+`options`; in the Render workspace: Sampling, Glass transport, See-through looks):
+
+| `see_through` | What such a look renders as |
+|---|---|
+| `thin_glass` (default) | A thin sheet of glass tinted by the look, per the rule below; a look with opacity above 0.5 keeps its colour, opaque |
+| `opaque` | The look's colour with opacity one |
+| `refuse` | Nothing: the request is refused, and the error names the first such body, counts the others and gives the ways out |
+
+The rule for `thin_glass`, per linear RGB channel, with the look's sRGB colour
+converted to linear `c` first and its opacity `a`:
+
+```text
+T     = 1 - a * (1 - c)          transmittance at normal incidence
+sigma = -ln(T) / d,  d = 1 mm    clamped to the admitted [0, 100] per mm
+```
+
+The surface becomes a smooth `thin_sheet` of thickness `d` and IOR 1.5 with
+`absorption_per_mm = sigma`, straight shadow transmission on as for any thin
+sheet, and no optional model. `T` is what a layer of the look's colour and
+coverage lets through of white light: everything at opacity 0, the colour itself
+at opacity 1. A channel with `T = 0` is held at sigma 100, which passes `e^-100`.
+A metallic, clear-coated or flaked finish under such a look is not kept: glass is
+a plain dielectric.
+
+**Opaque above one half.** A look of opacity `a` shows `a` of its own colour and
+`1 - a` of what is behind it. Thin glass has no colour of its own, only the tinted
+view through it; an opaque surface shows only its own colour. `thin_glass` traces
+each look as the one that keeps its larger share: glass up to `a = 0.5`, the look's
+colour with opacity one above it. A tinted cover at 0.25 is glass; a solder mask at
+0.83 stays the colour it has in the viewport. As glass, a blue 0.83 look on the top
+face of a board renders as near-black glass over the inside of the board.
+
+It applies per body and per face, so a body with one see-through face keeps its
+other faces opaque, and it never touches a body or face that has glass settings:
+explicit optics always win. Opacity outside 0..1 is an error in every mode.
+
+**Not certified as a glass boundary.** Authored glass is held to exact boundary
+rules (no contact with other glass, no triangle that collapses at upload
+precision, at most 128 dielectric bodies). Nobody made the surface of a
+see-through look to be glass, so its sheet is traced as the mesh gives it, as an
+opaque surface is: touching, crossing or sliver triangles do not refuse the job,
+and such bodies do not count toward the 128. Photon caustics are not aimed at
+these sheets.
+
+This is an approximation with known limits:
+
+- The glass has no diffuse colour of its own. A coloured look near the cut-off
+  shows what is behind it multiplied by `T`, so it is darker and less saturated
+  than the raster preview's alpha blend, which adds the look's own colour. Choose
+  `opaque` for such a design, or give the body glass settings.
+- The sheet has no real thickness: a solid block with a see-through look does not
+  refract as a solid. Light crosses its front and back faces, 1 mm of glass each,
+  whatever the block's size. A see-through look on only some faces of a body shows
+  the inside of that body. Glass settings with `closed_mesh` are the way to a real
+  solid.
+- CPU ray tracing does not have this fallback: it still refuses any look with
+  opacity below one. The experimental Wavefront executor refuses them too.
+
+`render.preflight` and `render.start` report the fallback when it is used, as
+`see_through_looks: {rendered_as, body, others}`: `thin_glass`, `opaque` or
+`thin_glass_and_opaque`, the first such body and how many more there are. The
+Render workspace shows it in the status line.
 
 ## Transport and validation
 

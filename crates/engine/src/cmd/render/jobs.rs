@@ -2,7 +2,7 @@ use crate::schema::render_jobs::{
     ExportFormat, ImageCopied, ImageExported, Job, JobProgressReply, JobState, PreparationCancelled, QueueReply, RenderCancelled, RenderProgress,
     ResultPinned,
 };
-use crate::schema::render_start::{Checked, Denoising, GpuChecked, IndirectClamp, RenderChecked, RenderStarted, RuntimeChecked};
+use crate::schema::render_start::{Checked, Denoising, GpuChecked, IndirectClamp, RenderChecked, RenderStarted, RuntimeChecked, SeeThroughLooks};
 use crate::{Result, Session, params::bad, render_jobs::job_error};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -427,6 +427,7 @@ struct ProgressiveStart {
     aging: solidcraft_doc::render_aging::SavedAgingStack,
     #[serde(default)]
     nested_media: bool,
+    see_through: solidcraft_render::see_through::SeeThrough,
     texture_filtering: bool,
     metal_energy_compensation: bool,
     volume: Option<solidcraft_render::job::volume::HomogeneousVolume>,
@@ -636,7 +637,7 @@ fn normalize_saved_job(s: &Session, params: &Value, command: &str) -> Result<Opt
             "denoise":options.denoise,"clamp_indirect":options.clamp_indirect,"environment":options.environment,
             "supersampling":options.supersampling,"denoise_settings":options.denoise_settings,"denoise_diagnostics":options.denoise_diagnostics,
             "finishing":options.finishing,"backdrop":options.backdrop,"linear_exr":options.linear_exr,
-            "texture_filtering":options.texture_filtering,"metal_energy_compensation":options.metal_energy_compensation,"caustics":options.caustics,"adaptive":options.adaptive,"transmission_samples":options.transmission_samples,"volume":options.volume,"nested_media":options.nested_media,"aging":options.aging
+            "texture_filtering":options.texture_filtering,"metal_energy_compensation":options.metal_energy_compensation,"caustics":options.caustics,"adaptive":options.adaptive,"transmission_samples":options.transmission_samples,"volume":options.volume,"nested_media":options.nested_media,"see_through":options.see_through,"aging":options.aging
             })
         }
     };
@@ -1341,6 +1342,7 @@ fn prepare_progressive(
     options.linear_exr = input.linear_exr;
     options.aging = aging;
     options.nested_media = input.nested_media;
+    options.see_through = input.see_through;
     options.texture_filtering = input.texture_filtering;
     options.metal_energy_compensation = input.metal_energy_compensation;
     options.volume = input.volume;
@@ -1463,7 +1465,21 @@ fn prepare_progressive(
         transparent_background: input.transparent_background,
         textures,
     };
-    let refraction = input.progressive && scene.has_transmission();
+    // The GPU path tracer decides what a see-through look without glass settings renders as; say so.
+    let (look_glass, look_opaque) = if resolved.executor.as_str() == "gpu-path" {
+        solidcraft_render::see_through::renderings(&scene, options.see_through)
+    } else {
+        (false, false)
+    };
+    let see_through_looks = match (look_glass, look_opaque) {
+        (true, false) => Some("thin_glass"),
+        (false, true) => Some("opaque"),
+        (true, true) => Some("thin_glass_and_opaque"),
+        (false, false) => None,
+    }
+    .zip(solidcraft_render::see_through::without_glass(&scene))
+    .map(|(rendered_as, found)| SeeThroughLooks { rendered_as, body: found.first.to_owned(), others: found.others });
+    let refraction = input.progressive && (scene.has_transmission() || look_glass);
     let mut submission = host.prepare_submission_with_metadata(scene, request, options, None, cancel.clone(), retained).map_err(job_error)?;
     submission.select_image_mode(settings.mode).map_err(job_error)?;
     let request = submission.request();
@@ -1508,7 +1524,8 @@ fn prepare_progressive(
         biased: true,
         limitation: "dims real caustics and glints; the raw linear EXR master is clamped too; optical glass light connections resolved after the path are not clamped",
     });
-    let reply = RenderChecked::Gpu(GpuChecked { checked, options: retyped(command, &options)?, retained_options_bytes, indirect_clamp });
+    let reply =
+        RenderChecked::Gpu(GpuChecked { checked, options: retyped(command, &options)?, retained_options_bytes, indirect_clamp, see_through_looks });
     Ok(Prepared { replace: input.replace, submission: Some(submission), reply })
 }
 
@@ -1584,16 +1601,21 @@ pub(super) fn start(s: &mut Session, params: &Value) -> Result<Value> {
 /// request the ignored controls of its preflight reply `checked`. The window's own preparation
 /// (`render_preparation`) returns it too.
 pub(crate) fn started(command: &str, status: &solidcraft_render::job::JobStatus, checked: &RenderChecked, replaced: &[JobId]) -> Value {
-    let ignored_controls = match checked {
-        RenderChecked::Runtime(runtime) => Some(runtime.ignored_controls.clone()),
-        RenderChecked::Gpu(_) => None,
+    let (ignored_controls, see_through_looks) = match checked {
+        RenderChecked::Runtime(runtime) => (Some(runtime.ignored_controls.clone()), None),
+        RenderChecked::Gpu(gpu) => (None, gpu.see_through_looks.clone()),
     };
     // The job is queued already, so this never fails: should the status ever not read as a
     // `JobState`, the reply is the status as the render crate gives it, as before the reply type.
     let typed = retyped(command, status).and_then(|state| {
         super::typed_reply(
             command,
-            RenderStarted { state, replaced: replaced.iter().copied().map(Job).collect(), ignored_controls: ignored_controls.clone() },
+            RenderStarted {
+                state,
+                replaced: replaced.iter().copied().map(Job).collect(),
+                ignored_controls: ignored_controls.clone(),
+                see_through_looks: see_through_looks.clone(),
+            },
         )
     });
     typed.unwrap_or_else(|_| {
@@ -1604,6 +1626,9 @@ pub(crate) fn started(command: &str, status: &solidcraft_render::job::JobStatus,
             }
             if !replaced.is_empty() {
                 out.insert("replaced".into(), json!(replaced));
+            }
+            if let Some(looks) = see_through_looks {
+                out.insert("see_through_looks".into(), json!(looks));
             }
         }
         reply
@@ -1843,6 +1868,8 @@ mod capture_cache_tests {
         mesh_ptrs: Vec<usize>,
         filtering: bool,
         has_transmission: bool,
+        see_through: solidcraft_render::see_through::SeeThrough,
+        opacities: Vec<f64>,
     }
 
     #[derive(Default)]
@@ -1882,6 +1909,8 @@ mod capture_cache_tests {
                 mesh_ptrs: scene.meshes.iter().map(|m| Arc::as_ptr(&m.mesh) as usize).collect(),
                 filtering: options.texture_filtering,
                 has_transmission: scene.has_transmission(),
+                see_through: options.see_through,
+                opacities: scene.meshes.iter().map(|m| m.opacity).collect(),
             };
             *self.last.lock().unwrap() = Some(obs);
             solidcraft_render::job::admit(scene, &ImageRequest { environment: None, textures: None, ..request.clone() })
@@ -2058,6 +2087,86 @@ mod capture_cache_tests {
             .unwrap();
         let dielectric = recorder.last.lock().unwrap().clone().unwrap();
         assert!(dielectric.has_transmission);
+    }
+
+    /// A see-through look without glass settings reaches the GPU path tracer as it is, with the
+    /// request's or the saved setup's `see_through`; the reply says what it renders as and names
+    /// the first body. Glass settings on the body end the report.
+    #[test]
+    fn gpu_requests_carry_see_through_and_say_what_a_look_without_glass_settings_renders_as() {
+        use solidcraft_render::see_through::SeeThrough;
+        let recorder = Arc::new(RecordingGpu::default());
+        let mut s = Session::default();
+        s.register_render_job_host(ImageHost::with_executor(recorder.clone()).unwrap()).unwrap();
+        s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Plate"})).unwrap();
+        s.execute("solid.box", &json!({"length":4,"width":4,"height":4,"corner":[20,0,0],"body_name":"Cover","operation":"new"})).unwrap();
+        s.execute("solid.box", &json!({"length":4,"width":4,"height":4,"corner":[30,0,0],"body_name":"Lid","operation":"new"})).unwrap();
+        let request = |see_through: Option<&str>| {
+            let mut request = json!({"progressive": true, "settings": {"width": 16, "height": 16}});
+            if let Some(mode) = see_through {
+                request["see_through"] = json!(mode);
+            }
+            request
+        };
+        let check = |s: &mut Session, params: &Value| {
+            let reply = s.scratch().execute("render.preflight", params).unwrap();
+            (reply, recorder.last.lock().unwrap().take().unwrap())
+        };
+
+        // Nothing see-through: nothing to report, and thin glass is the default the executor is given.
+        let (reply, seen) = check(&mut s, &request(None));
+        assert!(reply.get("see_through_looks").is_none(), "{reply}");
+        assert_eq!((seen.see_through, reply["refraction"].as_bool()), (SeeThrough::ThinGlass, Some(false)));
+        assert!(reply["options"].get("see_through").is_none(), "the default is not written: {}", reply["options"]);
+
+        s.execute("appearance.assign", &json!({"bodies":["Cover"],"color":"#ff00ff","opacity":0.5})).unwrap();
+        s.execute("appearance.assign", &json!({"faces":[[32,2,4]],"color":"#00ff00","opacity":0.25})).unwrap();
+        let (reply, seen) = check(&mut s, &request(None));
+        assert_eq!(reply["see_through_looks"], json!({"rendered_as": "thin_glass", "body": "Cover", "others": 1}));
+        assert_eq!(reply["refraction"], true);
+        assert_eq!(reply["transparency"], "physical_transmission");
+        // The executor decides: the captured scene still has the look as authored, and no glass.
+        assert_eq!((seen.opacities, seen.has_transmission), (vec![1.0, 0.5, 1.0], false));
+
+        // A look that hides more than half is opaque in the default mode too; the reply says both.
+        s.execute("appearance.assign", &json!({"faces":[[5,5,10]],"color":"#1c4fa8","opacity":0.83})).unwrap();
+        let (reply, _) = check(&mut s, &request(None));
+        assert_eq!(reply["see_through_looks"], json!({"rendered_as": "thin_glass_and_opaque", "body": "Plate", "others": 2}));
+        assert_eq!(reply["refraction"], true);
+        s.execute("appearance.assign", &json!({"faces":[[5,5,10]],"color":"#1c4fa8","opacity":1.0})).unwrap();
+
+        let (reply, seen) = check(&mut s, &request(Some("opaque")));
+        assert_eq!(reply["see_through_looks"], json!({"rendered_as": "opaque", "body": "Cover", "others": 1}));
+        assert_eq!((reply["refraction"].as_bool(), reply["options"]["see_through"].as_str()), (Some(false), Some("opaque")));
+        assert_eq!(seen.see_through, SeeThrough::Opaque);
+
+        // Refuse reports nothing: the executor refuses the request (this recording one admits anything).
+        let (reply, seen) = check(&mut s, &request(Some("refuse")));
+        assert!(reply.get("see_through_looks").is_none(), "{reply}");
+        assert_eq!(seen.see_through, SeeThrough::Refuse);
+        let error = s.scratch().execute("render.preflight", &request(Some("glass"))).unwrap_err().to_string();
+        assert!(error.contains("unknown variant `glass`, expected one of `thin_glass`, `opaque`, `refuse`"), "{error}");
+        let error = s.scratch().execute("render.preflight", &json!({"see_through": "opaque", "settings": {"width": 16, "height": 16}})).unwrap_err();
+        assert!(error.to_string().contains("see_through"), "a raster request has no such choice: {error}");
+
+        // A saved setup keeps the choice, and a start from it carries it.
+        s.execute(
+            "render.settings.set",
+            &json!({"name":"Shot","set":{"width":16,"height":16,"job":{"method":"gpu_path","options":{"see_through":"opaque"}}}}),
+        )
+        .unwrap();
+        let (reply, seen) = check(&mut s, &json!({"setup": "Shot"}));
+        assert_eq!(seen.see_through, SeeThrough::Opaque);
+        assert_eq!(reply["see_through_looks"]["rendered_as"], "opaque");
+
+        // Glass settings on the cover: only the lid's face is left to report.
+        let (reply, seen) = check(
+            &mut s,
+            &json!({"progressive": true, "settings": {"width": 16, "height": 16}, "raytrace": {"dielectrics": [{
+                "body_index": 1, "body_name": "Cover", "ior": 1.5, "absorption_per_mm": [0, 0, 0], "boundary": "closed_box", "thickness_mm": 0}]}}),
+        );
+        assert_eq!(reply["see_through_looks"], json!({"rendered_as": "thin_glass", "body": "Lid", "others": 0}));
+        assert!(seen.has_transmission);
     }
 
     #[test]

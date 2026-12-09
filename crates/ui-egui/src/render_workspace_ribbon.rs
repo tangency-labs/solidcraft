@@ -316,6 +316,10 @@ pub(super) fn follow_started(app: &mut SolveApp, reply: &serde_json::Value) -> R
     let job = serde_json::from_value(reply["job"].clone()).map_err(|e| tr!("render.error_job_identity", error = &e.to_string()))?;
     app.render_workspace.view.job = Some(job);
     app.render_workspace.view.job_shot = Some(app.render_workspace.view.name.clone());
+    // The image is being made; this only says what a see-through look without glass settings became.
+    if let Some(note) = super::transport::see_through_note(reply) {
+        app.set_localized_status(note, false);
+    }
     // An explicit UI Render action must show the image being computed. Otherwise
     // complete passes remain hidden behind the unchanged integrated model preview.
     // Keep an intentional comparison open and retain the compatibility workflow.

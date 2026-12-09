@@ -277,6 +277,9 @@ pub struct GpuJob {
     #[serde(skip_serializing_if = "crate::render_aging::SavedAgingStack::is_empty")]
     pub aging: crate::render_aging::SavedAgingStack,
     pub nested_media: bool,
+    /// What a see-through look without glass settings renders as; left out for thin glass from the look.
+    #[serde(skip_serializing_if = "solidcraft_render::see_through::SeeThrough::is_default")]
+    pub see_through: solidcraft_render::see_through::SeeThrough,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub volume: Option<solidcraft_render::job::volume::HomogeneousVolume>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -323,6 +326,7 @@ impl Default for GpuJob {
             caustics: None,
             aging: Default::default(),
             nested_media: options.nested_media,
+            see_through: options.see_through,
             volume: options.volume,
             adaptive: options.adaptive,
             transmission_samples: options.transmission_samples,
@@ -377,6 +381,7 @@ impl GpuJob {
             caustics: self.caustics,
             aging: self.aging.parameters_only()?,
             nested_media: self.nested_media,
+            see_through: self.see_through,
             volume: self.volume,
             adaptive: self.adaptive,
             transmission_samples: self.transmission_samples,
@@ -542,6 +547,30 @@ mod cpu_volume_portable_tests {
         job.progressive = None;
         assert_eq!(serde_json::to_value(job).unwrap(), old);
     }
+}
+
+/// A GPU job keeps what a see-through look without glass settings renders as. Thin glass, the
+/// default, is not written, and is what a design saved without the field gets.
+#[cfg(test)]
+#[test]
+fn gpu_see_through_choice_survives_save_and_reopen_and_defaults_to_thin_glass() {
+    use solidcraft_render::see_through::SeeThrough;
+    let old: GpuJob = serde_json::from_str("{}").unwrap();
+    assert_eq!(old.see_through, SeeThrough::ThinGlass);
+    assert_eq!(old.to_runtime(0.0).unwrap().see_through, SeeThrough::ThinGlass);
+    assert!(serde_json::to_value(&old).unwrap().get("see_through").is_none());
+    for (choice, wire) in [(SeeThrough::Opaque, "opaque"), (SeeThrough::Refuse, "refuse")] {
+        let job = RenderJob::GpuPath { transparent_background: false, options: Box::new(GpuJob { see_through: choice, ..Default::default() }) };
+        let saved = serde_json::to_value(&job).unwrap();
+        assert_eq!(saved["options"]["see_through"], wire);
+        let reopened: RenderJob = serde_json::from_value(saved).unwrap();
+        assert_eq!(reopened, job);
+        assert!(matches!(&reopened, RenderJob::GpuPath { options, .. } if options.to_runtime(0.0).unwrap().see_through == choice));
+    }
+    assert_eq!(serde_json::from_str::<GpuJob>(r#"{"see_through":"thin_glass"}"#).unwrap(), old);
+    assert!(serde_json::from_str::<GpuJob>(r#"{"see_through":"glass"}"#).is_err());
+    // CPU ray tracing has no such choice.
+    assert!(serde_json::from_str::<CpuJob>(r#"{"see_through":"opaque"}"#).is_err());
 }
 
 #[cfg(test)]
