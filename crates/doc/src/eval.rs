@@ -18823,9 +18823,11 @@ fn feature_tools_with_constructor(
             ..
         } => {
             let (ss, regions, o, d) = revolve_profile(doc, vals, st, f, *sketch, profiles, axis)?;
-            // To Object is in this feature's component frame: the model as seen from there.
-            let tst = if to.is_some() { state_in_frame(doc, st, f.component)? } else { std::borrow::Cow::Borrowed(st) };
-            let angles = if to.is_some() {
+            // To Object, on a point or a reference, is in this feature's component frame: the
+            // model as seen from there.
+            let to_object = to.is_some() || to_ref.is_some();
+            let tst = if to_object { state_in_frame(doc, st, f.component)? } else { std::borrow::Cow::Borrowed(st) };
+            let angles = if to_object {
                 (0.0, None)
             } else {
                 (val(vals, angle, Kind::Angle)?, angle2.as_ref().map(|a| val(vals, a, Kind::Angle)).transpose()?)
@@ -18852,16 +18854,17 @@ fn feature_tools_with_constructor(
             };
             let extent = extent_of(&regions)?;
             let (start, ang) = (extent.start, extent.sweep);
-            let region_extents = regions
-                .iter()
-                .map(|r| {
-                    if *convention == crate::RevolveConvention::SketchNormal && to.is_some() {
-                        extent_of(std::slice::from_ref(r))
-                    } else {
-                        Ok(extent)
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let region_extents =
+                regions
+                    .iter()
+                    .map(|r| {
+                        if *convention == crate::RevolveConvention::SketchNormal && to_object {
+                            extent_of(std::slice::from_ref(r))
+                        } else {
+                            Ok(extent)
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
             let (operation, _) = feature_op(f);
             // A side along one ellipse or spline is one face, whatever pieces the profile holds it
             // in, as Extrude makes it one wall (#11687): a fit spline through 96 points turned into
