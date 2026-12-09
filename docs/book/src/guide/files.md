@@ -91,6 +91,8 @@ To export a [sketch](sketching.md) with real circles, arcs, and lines, right-cli
 in the **Browser** and choose **Export DXF…** (`sketch.export_dxf`). These become DXF
 `CIRCLE`, `ARC`, and `LINE` entities; a rectangle is four `LINE` entities. Other curves, such as
 splines, are written as short straight `LINE` segments, and construction curves are left out.
+A sketch with nothing else to write is not saved: the export says so instead of making an
+empty file.
 **File → Export Current View as DXF…** instead writes a projected drawing made of straight
 segments, so circles and arcs become segmented curves. See
 [view DXF export](https://github.com/tangency-labs/solidcraft/blob/main/docs/view-dxf.md)

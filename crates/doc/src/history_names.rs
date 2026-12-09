@@ -177,6 +177,55 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
     (!needed_centres.get()).then_some(names)
 }
 
+/// Rebuild retired skin names only while upgrading a saved design.
+pub(crate) fn retired_skin_names(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Option<Names> {
+    let operands = lineage.operands.iter().map(|op| OperandNames::new(op, o)).collect::<Option<Vec<_>>>()?;
+    // Do not enter derive's geometric fallback when exact history is incomplete.
+    for face in &lineage.history.faces {
+        from_origins(face, &operands, o.feature.id)?;
+    }
+    let names = derive(b, o, lineage)?;
+    let centres = || crate::naming::face_centres(b).unwrap_or_default();
+    Some(symmetric_thicken_former_names(names, o, &lineage.history, &operands, &centres))
+}
+
+/// Before side-aware symmetric Thicken history, both skins were offsets, numbered
+/// together by the ordinary piece rule. Reconstruct that rule on the same exact
+/// face indices for the reopen migration. These temporary synonyms never enter
+/// the ordinary naming cache.
+fn symmetric_thicken_former_names(
+    mut names: Names,
+    o: &NamingOrigin,
+    history: &History,
+    operands: &[OperandNames<'_>],
+    centres: &dyn Fn() -> Vec<Vec3>,
+) -> Names {
+    if !matches!(o.feature.kind, crate::FeatureKind::Thicken { symmetric: true, .. }) {
+        return names;
+    }
+    let former: Option<Vec<Named>> = history
+        .faces
+        .iter()
+        .map(|face| {
+            let mut face = face.clone();
+            for origin in &mut face.origins {
+                if let FaceOrigin::Face { operand, face } = *origin {
+                    *origin = FaceOrigin::Offset { operand, face };
+                }
+            }
+            from_origins(&face, operands, o.feature.id)
+        })
+        .collect();
+    let Some(former) = former else { return names };
+    let former = qualify_at(former, &adjacency(history), by_place(&o.feature, centres));
+    for ((current, info), old) in names.faces.iter().zip(&mut names.info).zip(former.faces.iter()) {
+        if old != current && !info.synonyms.contains(old) {
+            info.synonyms.push(old.clone());
+        }
+    }
+    names
+}
+
 /// What starts the role of a piece of a Split Face (`F7:split:in`): no face has it.
 const SPLIT_ROLE: &str = "split:";
 

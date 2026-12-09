@@ -126,6 +126,15 @@ impl VertexNameIndex {
     }
 }
 
+/// Retired symmetric-Thicken skin spellings, rebuilt only by the reopen migration.
+pub(crate) fn retired_thicken_skins(b: &ModelBody) -> Option<Names> {
+    let origin = b.names.origin.as_ref()?;
+    if !matches!(origin.feature.kind, FeatureKind::Thicken { symmetric: true, .. }) {
+        return None;
+    }
+    crate::history_names::retired_skin_names(b, origin, b.names.lineage.as_deref()?)
+}
+
 /// The lazily computed names of a body, shared by its clones.
 #[derive(Clone, Debug, Default)]
 pub struct NameCell {
@@ -960,6 +969,7 @@ pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec
             | FeatureKind::Sphere { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Torus { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Wedge { operation: crate::Operation::NewBody, .. }
+            | FeatureKind::CableBody { .. }
             | FeatureKind::Cone { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Extrude { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Revolve { operation: crate::Operation::NewBody, .. }
@@ -1640,7 +1650,7 @@ pub fn carried_face_names(part: &ModelState, imported: &[solidcraft_kernel::Impo
     let carry = |read: &solidcraft_kernel::ImportedBody| -> Vec<String> {
         // Exact B-rep match: when records were preserved directly without a STEP round-trip,
         // face indices agree 1:1 with no tessellation or spatial lookup needed.
-        if let Some(exact) = solids.iter().filter(|b| b.body.record() == read.body.record()).max_by_key(|b| b.name == read.name) {
+        if let Some(exact) = solids.iter().filter(|b| b.body.same_content(&read.body)).max_by_key(|b| b.name == read.name) {
             if exact.names.cached_names().is_none() && exact.names.origin.is_none() && exact.names.copy_of.is_none() {
                 return (0..exact.body.face_count()).map(|k| format!("{}:face:{k}", exact.name)).collect();
             }
