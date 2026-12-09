@@ -848,6 +848,55 @@ mod tests {
         check(&s, 14.0);
     }
 
+    /// #28794: a canvas or decal on a face of a box, or on a cylinder's cap, stays there when the
+    /// body changes beside it. Pulling a neighbouring face out, or joining a block flush with the
+    /// cap, merges the face with the new one beside it, and a draft of a neighbour rebuilds the
+    /// body: the face is then no longer marked as the primitive's own, and is found by its name,
+    /// where the image was put.
+    #[test]
+    fn canvases_on_a_primitive_face_stay_when_the_body_changes_beside_it() {
+        let corners = |s: &Session, after: &str| -> Vec<[Vec3; 4]> {
+            let (vals, _) = s.doc.param_values();
+            let state = s.model.state();
+            let of = |canvas: &solidcraft_doc::canvas::Canvas| {
+                let plane = s.doc.canvas_plane(&vals, canvas, &state).unwrap_or_else(|e| panic!("after {after}: {}: {e}", canvas.name));
+                canvas.world_corners(&plane)
+            };
+            s.doc.canvases.iter().map(of).collect()
+        };
+        let block = ("solid.box", json!({"length": 40, "width": 30, "height": 10}));
+        let rod = ("solid.cylinder", json!({"radius": 10, "height": 10}));
+        for (made, at, edit, params, faces) in [
+            (&block, [20, 15, 10], "solid.press_pull", json!({"face": [20, 0, 5], "distance": 5}), 6),
+            (&block, [20, 15, 10], "solid.draft", json!({"faces": [[20, 0, 5]], "neutral": "XY", "angle": 5}), 6),
+            (&rod, [0, 0, 10], "solid.box", json!({"length": 15, "width": 10, "height": 10, "corner": [5, -5, 0], "operation": "join"}), 7),
+        ] {
+            let mut s = Session::default();
+            for (command, with) in [
+                (made.0, made.1.clone()),
+                ("canvas.insert", json!({"path": png(40, 20), "plane": {"face": at}, "name": "Face", "width": 8})),
+                ("canvas.decal", json!({"path": png(40, 20), "face": at, "name": "Decal", "width": 8})),
+            ] {
+                s.execute(command, &with).unwrap_or_else(|e| panic!("{command}: {e}"));
+            }
+            let before = corners(&s, made.0);
+            assert_eq!(before.len(), 2);
+            s.execute(edit, &params).unwrap_or_else(|e| panic!("{edit}: {e}"));
+            // One body, its face under the images one face still.
+            assert_eq!(s.model.state().bodies.iter().map(|b| b.body.face_count()).collect::<Vec<_>>(), [faces], "{edit}");
+            let check = |s: &Session| {
+                for (was, now) in before.iter().zip(corners(s, edit)) {
+                    for (a, b) in was.iter().zip(now) {
+                        let moved = [a.x - b.x, a.y - b.y, a.z - b.z];
+                        assert!(moved.iter().all(|d| d.abs() < 1e-9), "{edit}: the image moved from {a:?} to {b:?}");
+                    }
+                }
+            };
+            check(&s);
+            check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+        }
+    }
+
     /// Renaming a body keeps the canvases and decals on its faces, through undo, redo and
     /// reopening; they go on following the face under the new name.
     #[test]
