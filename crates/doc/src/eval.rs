@@ -20076,6 +20076,15 @@ fn path_points(curves: &[PathCurve], start: Vec3) -> Result<Option<kernel::Point
     let mut pieces: Vec<kernel::PathPiece> = Vec::with_capacity(curves.len());
     for c in curves {
         if let Some(wi) = c.ss.sketch.wire_index(&c.id) {
+            if c.ss.sketch.wires.get(wi).is_some_and(|w| w.link.is_none())
+                && let Some(w) = c.ss.report.wires.as_ref().filter(|w| !w.ok)
+            {
+                return Err(DocError::Invalid(format!(
+                    "sketch `{}` has unsolved 3D curves: {}",
+                    c.ss.name,
+                    w.failure(|f| format!("the 3D sketch constraints conflict ({f})"))
+                )));
+            }
             pieces.push(match c.ss.sketch.wires.get(wi) {
                 // A drawn 3D arc is its circle, from its start counter-clockwise about its normal
                 // (its three fit points define it; a spline through them is not the arc).

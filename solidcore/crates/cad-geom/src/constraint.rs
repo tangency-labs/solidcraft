@@ -279,6 +279,15 @@ pub fn point_on_circle<T: Num>(p: V<T>, a: V<T>, b: V<T>, c: V<T>) -> [T; 2] {
     [h, (d - n.scale(h)).len() - (a - center).len()]
 }
 
+/// Signed distance of `m` from the perpendicular bisector plane of `s` and `e`:
+/// `(m - (s + e) / 2) · unit(e - s)`. Zero holds a 3-point arc's through-point centered
+/// between its ends, removing its slide along the circle without changing the circle.
+pub fn arc_midpoint<T: Num>(s: V<T>, m: V<T>, e: V<T>) -> T {
+    let chord = e - s;
+    let mid = (s + e).scale(T::num(0.5));
+    (m - mid).dot(unit(chord))
+}
+
 /// Signed point-to-plane distance for a unit `normal`.
 pub fn plane_distance<T: Num>(p: V<T>, origin: V<T>, normal: V<T>) -> T {
     (p - origin).dot(normal)
@@ -499,5 +508,68 @@ pub mod values {
             [point.x, point.y],
         );
         Vec3::new(x, y, z)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arc_midpoint_vanishes_on_chord_bisector_and_gives_signed_offset() {
+        let s = V::<f64>::of([0.0, 0.0, 0.0]);
+        let e = V::<f64>::of([6.0, 8.0, 0.0]);
+        let m_mid = V::<f64>::of([3.0 - 4.0, 4.0 + 3.0, 2.5]);
+        assert!(arc_midpoint(s, m_mid, e).abs() < 1e-12);
+
+        let dir = unit(e - s);
+        let m_plus = m_mid + dir.scale(1.75);
+        assert!((arc_midpoint(s, m_plus, e) - 1.75).abs() < 1e-12);
+        let m_minus = m_mid - dir.scale(2.25);
+        assert!((arc_midpoint(s, m_minus, e) + 2.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn arc_midpoint_dual_derivatives_match_central_differences() {
+        let pts = [[1.2, -0.7, 3.4], [2.8, 1.9, -0.5], [5.1, 2.3, 4.6]];
+        let v_dual = |k: usize| {
+            let p = pts[k];
+            V {
+                x: Dual::var(p[0], 3 * k),
+                y: Dual::var(p[1], 3 * k + 1),
+                z: Dual::var(p[2], 3 * k + 2),
+            }
+        };
+        let dual = arc_midpoint(v_dual(0), v_dual(1), v_dual(2));
+        let plain = arc_midpoint(
+            V::<f64>::of(pts[0]),
+            V::<f64>::of(pts[1]),
+            V::<f64>::of(pts[2]),
+        );
+        assert!((dual.v - plain).abs() < 1e-12);
+
+        let h = 1e-7;
+        for k in 0..3 {
+            for axis in 0..3 {
+                let mut plus = pts;
+                let mut minus = pts;
+                plus[k][axis] += h;
+                minus[k][axis] -= h;
+                let fd = (arc_midpoint(
+                    V::<f64>::of(plus[0]),
+                    V::<f64>::of(plus[1]),
+                    V::<f64>::of(plus[2]),
+                ) - arc_midpoint(
+                    V::<f64>::of(minus[0]),
+                    V::<f64>::of(minus[1]),
+                    V::<f64>::of(minus[2]),
+                )) / (2.0 * h);
+                assert!(
+                    (dual.d[3 * k + axis] - fd).abs() < 1e-8,
+                    "k={k} axis={axis}: {} vs {fd}",
+                    dual.d[3 * k + axis]
+                );
+            }
+        }
     }
 }
