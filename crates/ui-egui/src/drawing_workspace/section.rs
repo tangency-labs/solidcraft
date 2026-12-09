@@ -8,6 +8,7 @@
 
 use egui::Stroke;
 use serde_json::json;
+use solidcraft_engine::doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::drawing_scene::SheetObject;
 use solidcraft_engine::geom::cell::Projection;
@@ -91,9 +92,12 @@ pub(crate) fn params(parent: u64, a: Vec2, b: Vec2, arrows: &str) -> serde_json:
 fn preview(painter: &egui::Painter, at: OnScreen, a: Vec2, b: Vec2, arrows: Option<&str>) {
     let stroke = Stroke::new(1.5, Tokens::get().accent);
     painter.line_segment([at.screen(a), at.screen(b)], stroke);
-    let (Some(arrows), Some(across)) = (arrows, (b - a).perp().normalized()) else { return };
-    let left = across * ARROW_MM;
-    let towards = if arrows == "left" { left } else { -left };
+    let Some(arrows) = arrows else { return };
+    // The arrows' way as the command reads `line_mm`: the cutting line's own rule, so the preview
+    // points where the section will look. A line too short to be one has no arrows yet.
+    let side = if arrows == "left" { ArrowSide::Left } else { ArrowSide::Right };
+    let Ok(line) = CuttingLine::new(SectionKind::Full, vec![a, b], side) else { return };
+    let towards = line.first_way().1 * ARROW_MM;
     for end in [a, b] {
         let from = at.screen(end);
         painter.arrow(from, at.screen(end + towards) - from, stroke);
@@ -265,7 +269,11 @@ mod tests {
         assert!(said.starts_with("Section View: ") && said.contains("cross"), "the status names the tool and says why: {said}");
         assert!(!said.contains("invalid parameters"), "without the engine's prefix: {said}");
         let draft = h.app.drawing_workspace.section.unwrap_or_default();
-        assert_eq!((draft.start, draft.end, draft.parent, draft.sheet), (None, None, Some(front), Some(sheet)), "back to the first click, for the same view");
+        assert_eq!(
+            (draft.start, draft.end, draft.parent, draft.sheet),
+            (None, None, Some(front), Some(sheet)),
+            "back to the first click, for the same view"
+        );
         on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(110.0, 150.0), true);
         on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(190.0, 150.0), true);
         on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(150.0, 190.0), true);
