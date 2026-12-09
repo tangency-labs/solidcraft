@@ -7,7 +7,7 @@ use solidcraft_doc::{
     AxisRef, Direction, Expr, Extent, FeatureKind, LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftTip, OffsetEdges, Operation, PointExpr,
     ProfileSel, RailFit, SweepOrientation, SweepRail, ThinSide, ThinWall, Touching, expr::Kind, point_expr,
 };
-use solidcraft_doc::{BodyName, FeatureName, ObjectRef, SketchId, SplitSheet};
+use solidcraft_doc::{BodyName, ObjectRef, SketchId, SplitSheet};
 use solidcraft_doc::{Dir, FacePick, Position};
 use solidcraft_geom::prelude::*;
 
@@ -1495,6 +1495,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         .filter_map(|b| b.split_from.clone().map(|from| (b.name.clone(), from)))
         .collect();
     carry_looks(s, &pieces);
+    let split = split_note(&s.model.state(), &pieces);
     let fname = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     // A warning (a reference found again elsewhere, a reduced radius) is part of
     // the reply: a script or an agent sees it without asking the timeline (#616).
@@ -1521,11 +1522,68 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         warning,
         component: None,
         notice,
-        note: r.as_ref().and_then(solidcraft_doc::FeatureResult::hole_start_note),
+        note: [r.as_ref().and_then(solidcraft_doc::FeatureResult::hole_start_note), split].into_iter().flatten().reduce(|a, b| format!("{a} {b}")),
         ms: r.map(|r| r.ms),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// What a cut or intersect that split bodies into pieces (`(piece, body)`, the pieces new to this
+/// feature) tells the user (#29302): each body's pieces with their volumes, the one that keeps the
+/// body's name first, so a person or a script notices that later features naming the body reach
+/// only that piece. None when nothing was split.
+fn split_note(st: &solidcraft_doc::ModelState, pieces: &[(String, String)]) -> Option<String> {
+    let mut split: Vec<&str> = pieces.iter().map(|(_, from)| from.as_str()).collect();
+    split.dedup();
+    split.sort_unstable();
+    split.dedup();
+    let sentences: Vec<String> = split
+        .into_iter()
+        .map(|from| {
+            let names: Vec<&str> = std::iter::once(from)
+                .filter(|from| st.body(from).is_some())
+                .chain(pieces.iter().filter(|(_, f)| f == from).map(|(piece, _)| piece.as_str()))
+                .collect();
+            let shown: Vec<String> = names
+                .iter()
+                .map(|name| {
+                    let volume = st.body(name).filter(|b| b.is_closed()).and_then(|b| b.measure().ok()).map(|m| m.volume);
+                    match volume {
+                        Some(v) => format!("`{name}` ({} mm³)", show_volume(v)),
+                        None => format!("`{name}`"),
+                    }
+                })
+                .collect();
+            let listed = match shown.split_last() {
+                Some((last, [])) => last.clone(),
+                Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+                None => String::new(),
+            };
+            format!("`{from}` was split into {} bodies: {listed}.", names.len())
+        })
+        .collect();
+    (!sentences.is_empty()).then(|| sentences.join(" "))
+}
+
+/// A volume in mm³ for a message: whole cubic millimetres with thousands grouped (19,000), or three
+/// decimals below one.
+fn show_volume(v: f64) -> String {
+    if !v.is_finite() {
+        return "?".into();
+    }
+    if v.abs() < 1.0 {
+        return format!("{v:.3}");
+    }
+    let digits = format!("{:.0}", v.abs());
+    let mut grouped = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(c);
+    }
+    if v < 0.0 { format!("-{grouped}") } else { grouped }
 }
 
 type FaceProfile = (u64, Option<ProfileSel>, Option<String>);
@@ -2556,12 +2614,18 @@ pub(crate) fn axis_param(s: &Session, sketch: u64, p: &Value, cmd: &str) -> Resu
         };
         return Ok(AxisRef::Line { origin, dir: Dir(dir) });
     }
+    // A construction axis, kept by its id (#28953); the world and sketch axes and the sketch's
+    // own lines come first, as they always did.
+    let construction = match str_(p, "axis") {
+        Some(name) if !matches!(name, "X" | "Y" | "Z" | "x" | "y") && !is_sketch_line(s, sketch, name) => construction_axis(s, name, cmd)?,
+        _ => None,
+    };
+    if let Some(axis) = construction {
+        return Ok(AxisRef::Construction { feature: axis.id.into() });
+    }
     match str_(p, "axis") {
         Some(a @ ("X" | "Y" | "Z")) => Ok(AxisRef::World { axis: a.into() }),
         Some(a @ ("x" | "y")) => Ok(AxisRef::SketchAxis { axis: a.into() }),
-        Some(name) if !is_sketch_line(s, sketch, name) && is_construction_axis(s, name) => {
-            Ok(AxisRef::Construction { name: construction_axis(s, name).map_or(name, |f| f.name.as_str()).into() })
-        }
         // A component origin axis: saved as its datum, so the revolve follows the placement.
         Some(name) if !is_sketch_line(s, sketch, name) => {
             match crate::origins::datum(name).filter(|d| matches!(d.item, DatumItem::X | DatumItem::Y | DatumItem::Z)) {
@@ -2581,14 +2645,10 @@ fn is_sketch_line(s: &Session, sketch: u64, curve: &str) -> bool {
     matches!(s.doc.feature(sketch).map(|f| &f.kind), Some(FeatureKind::Sketch { sketch, .. }) if sketch.curve_index(curve).is_some())
 }
 
-/// Whether `name` is a construction axis feature of the design.
-fn is_construction_axis(s: &Session, name: &str) -> bool {
-    construction_axis(s, name).is_some()
-}
-
-/// The construction axis `key` finds: a name (any letter case) or an id written as text.
-fn construction_axis<'a>(s: &'a Session, key: &str) -> Option<&'a solidcraft_doc::Feature> {
-    s.doc.find_feature(key).filter(|f| matches!(f.kind, FeatureKind::ConstructionAxis { .. }))
+/// The construction axis `key` finds: its id, or its name in any letter case. A name that several
+/// construction features share is refused with their ids (#28953).
+fn construction_axis<'a>(s: &'a Session, key: &str, cmd: &str) -> Result<Option<&'a solidcraft_doc::Feature>> {
+    Ok(super::construct::construction_feature(s, key, "construction axis", cmd)?.filter(|f| matches!(f.kind, FeatureKind::ConstructionAxis { .. })))
 }
 
 fn radius_expr(s: &Session, p: &Value, cmd: &str) -> Result<Expr> {
@@ -4401,7 +4461,11 @@ fn source_features(s: &Session, p: &Value, cmd: &str) -> Result<Vec<solidcraft_d
 
 /// An axis line from its parameter, with what it follows: an edge or round face of the model
 /// ({edge|face: [x,y,z]}) or a construction axis by name ([`named_axis_line`]).
-fn axis_line(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<solidcraft_doc::construct::GeoRef>, Option<FeatureName>)> {
+fn axis_line(
+    s: &Session,
+    p: &Value,
+    cmd: &str,
+) -> Result<(Vec3, Vec3, Option<solidcraft_doc::construct::GeoRef>, Option<solidcraft_doc::FeatureId>)> {
     if let Some((geo, o, d)) = super::construct::model_axis_param(s, p.get("axis"), cmd)? {
         return Ok((o, d, Some(geo), None));
     }
@@ -4411,7 +4475,11 @@ fn axis_line(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<so
 /// An axis line from `axis`: X, Y, Z, a construction axis by name, a component origin axis (its
 /// datum, followed) or {origin, dir}. A construction axis comes back where it is now, with its
 /// name; a component origin axis with the datum that finds it again on each evaluation.
-fn named_axis_line(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<solidcraft_doc::construct::GeoRef>, Option<FeatureName>)> {
+fn named_axis_line(
+    s: &Session,
+    p: &Value,
+    cmd: &str,
+) -> Result<(Vec3, Vec3, Option<solidcraft_doc::construct::GeoRef>, Option<solidcraft_doc::FeatureId>)> {
     if let Some(o @ Value::Object(_)) = p.get("axis") {
         let (origin, dir) = axis_line_object(o).map_err(|why| bad(cmd, why))?;
         return Ok((origin, dir, None, None));
@@ -4426,14 +4494,13 @@ fn named_axis_line(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Opt
         "Z" => return Ok((Vec3::ZERO, Vec3::Z, None, None)),
         _ => {}
     }
-    // Found by its id, and kept by its own name: an id or another letter case finds the axis
-    // here, and the rebuild reads its exact name (#28984).
-    if let Some(axis) = construction_axis(s, a) {
+    // Found once by its id or name, and kept by its id (#28953).
+    if let Some(axis) = construction_axis(s, a, cmd)? {
         let (_, _, origin, dir) = crate::view::construction_axes(s)
             .into_iter()
             .find(|(id, ..)| *id == axis.id)
             .ok_or_else(|| bad(cmd, format!("construction axis `{a}` has no geometry: fix its definition first")))?;
-        return Ok((origin, dir, None, Some(axis.name.as_str().into())));
+        return Ok((origin, dir, None, Some(axis.id.into())));
     }
     if let Some(datum) = crate::origins::datum(a).filter(|d| matches!(d.item, DatumItem::X | DatumItem::Y | DatumItem::Z)) {
         let (origin, dir) = s.origin_axis(a).ok_or_else(|| bad(cmd, format!("no axis `{a}`")))?;
@@ -5220,7 +5287,11 @@ fn pattern_end(s: &Session, p: &Value, cmd: &str, k: &str) -> Result<Option<Box<
 /// The line a circular pattern or a plane at an angle turns about, as [`axis_line`] reads it,
 /// except that the origin of `{origin, dir}` may be length expressions, kept so the feature
 /// follows them (#10852).
-fn axis_line_exprs(s: &Session, p: &Value, cmd: &str) -> Result<(PointExpr, Vec3, Option<solidcraft_doc::construct::GeoRef>, Option<FeatureName>)> {
+fn axis_line_exprs(
+    s: &Session,
+    p: &Value,
+    cmd: &str,
+) -> Result<(PointExpr, Vec3, Option<solidcraft_doc::construct::GeoRef>, Option<solidcraft_doc::FeatureId>)> {
     if let Some(a @ Value::Object(o)) = p.get("axis")
         && o.contains_key("origin")
         && !super::is_model_axis(a)
@@ -6036,7 +6107,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         axis_line_exprs(s, p, cmd)?
     };
-    let line = line.or_else(|| axis_feature.map(|name| solidcraft_doc::construct::GeoRef::Axis { name }));
+    let line = line.or_else(|| axis_feature.map(|feature| solidcraft_doc::construct::GeoRef::Axis { feature }));
     let angle = req_expr(cmd, p, "angle")?;
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
     let line = line.map(Box::new);

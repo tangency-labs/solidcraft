@@ -470,6 +470,9 @@ fn make_unless(key: &str, stopped: &dyn Fn() -> bool) -> Made {
             s.mark_saved();
             ok
         }),
+        // A recent STEP file that may need more memory than the machine can spare is not imported
+        // for its picture: Home's card shows its placeholder, and opening it stays the person's choice (#28021).
+        None if too_big_for_a_picture(key) => false,
         None => s.execute("doc.open", &serde_json::json!({ "path": key })).is_ok(),
     };
     if !built || stopped() {
@@ -484,6 +487,12 @@ fn make_unless(key: &str, stopped: &dyn Fn() -> bool) -> Made {
         None => remember_file(&s, key),
     };
     (key.to_string(), img, sample.map(|_| s))
+}
+
+/// A file Home must not import just to draw its card: a STEP file the machine may not have the
+/// memory to read ([`solidcraft_engine::io::limits::memory_short`]). The same file still opens when asked for.
+fn too_big_for_a_picture(key: &str) -> bool {
+    solidcraft_engine::io::vfs::len(key).ok().and_then(|size| solidcraft_engine::io::limits::memory_short(key, size)).is_some()
 }
 
 /// Send every readable picture before starting any cold model work. A portable picture in a
@@ -1767,6 +1776,26 @@ mod tests {
         assert!(cached(&key).is_none());
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(png).unwrap();
+    }
+
+    /// #28021: a recent STEP file that may need more memory than there is for it is not imported
+    /// at startup to draw its card; its card settles on the placeholder.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_recent_step_file_too_big_for_the_memory_is_not_imported_for_its_picture() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("solidcraft-too-big-{}-{nonce}.step", std::process::id()));
+        let key = path.to_string_lossy().into_owned();
+        let mut part = Session::default();
+        part.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
+        part.execute("file.export", &serde_json::json!({"path":key})).unwrap();
+        let stop = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+        // As if the machine could spare 1 MB: the file is over it.
+        let (made, _, rebuilt) = solidcraft_kernel::step_with_memory_to_spare(1, || make_watched(&key, &stop));
+        assert_eq!(made, key);
+        assert!(rebuilt.is_none());
+        assert_eq!(stop.features().1, 0, "the file was imported for its picture");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(not(target_arch = "wasm32"))]

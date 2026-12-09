@@ -72,6 +72,7 @@ mod drawing_sheet;
 mod drawing_sketch;
 mod drawing_symbol;
 mod drawing_table;
+mod drawing_template_import;
 mod drawing_ui;
 mod drawing_view;
 mod edit;
@@ -437,6 +438,7 @@ mod view_dxf;
 mod view_navigation;
 mod view_pick;
 mod weld;
+mod weld_export;
 mod where_used;
 
 use serde::Serialize;
@@ -884,6 +886,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(frame_gusset::COMMANDS.iter());
     v.extend(frame_rotate_member::COMMANDS.iter());
     v.extend(weld::COMMANDS.iter());
+    v.extend(weld_export::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());
     v.extend(component_link::COMMANDS.iter());
     v.extend(where_used::COMMANDS.iter());
@@ -973,6 +976,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_fill::COMMANDS.iter());
     v.extend(drawing_revision::COMMANDS.iter());
     v.extend(drawing_table::COMMANDS.iter());
+    v.extend(drawing_template_import::COMMANDS.iter());
     v.extend(drawing_scene::COMMANDS.iter());
     v.extend(drawing_sheet::COMMANDS.iter());
     v.extend(drawing_sketch::COMMANDS.iter());

@@ -60,7 +60,12 @@ fn source_label(app: &SolveApp, src: &LinkSource) -> String {
         LinkSource::SketchCurve { curve, .. } => tr!(app, "ui.sketch_link_source.sketch_curve", curve = curve),
         LinkSource::SketchPoint { point, .. } => tr!(app, "ui.sketch_link_source.sketch_point", point = point),
         LinkSource::Origin => tr!(app, "ui.sketch_link_source.origin").to_string(),
-        LinkSource::ConstructionPoint { name } => tr!(app, "ui.sketch_link_source.construction_point", name = name),
+        // A construction feature, by the name it has now (#28953).
+        LinkSource::ConstructionPoint { feature } => {
+            tr!(app, "ui.sketch_link_source.construction_point", name = &app.session.doc.feature_label(*feature))
+        }
+        LinkSource::ConstructionAxis { feature } => tr!(app, "ui.sketch_link_source.axis", name = &app.session.doc.feature_label(*feature)),
+        LinkSource::ConstructionPlane { feature } => tr!(app, "ui.sketch_link_source.plane", name = &app.session.doc.feature_label(*feature)),
         LinkSource::Axis { name } => tr!(app, "ui.sketch_link_source.axis", name = name),
         LinkSource::SketchAxis { name } => tr!(app, "ui.sketch_link_source.sketch_axis", name = name),
         LinkSource::Plane { name } => tr!(app, "ui.sketch_link_source.plane", name = name),
