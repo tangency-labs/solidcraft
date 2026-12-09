@@ -140,6 +140,46 @@ mod tests {
         let schema = serde_json::to_value(output_schema_for::<WeldDeleted>()).unwrap();
         assert!(conforms(&schema, &schema, &reply));
     }
+    /// W55 (#24180): the design's weld sequence is set, read in order, kept when set again (no
+    /// undo step), undone, left by a deleted weld, cleared and saved only when set; an unknown or
+    /// repeated weld is refused.
+    #[test]
+    fn weld_sequence_is_set_read_undone_and_left_by_a_deleted_weld() {
+        let mut s = Session::default();
+        let saved = |s: &Session| serde_json::from_str::<serde_json::Value>(&s.doc.to_json()).unwrap();
+        let schema = serde_json::to_value(output_schema_for::<WeldSequence>()).unwrap();
+        assert_keys(input_schema_for::<WeldSequenceParams>(), &["clear", "order"]);
+        let ids: Vec<u64> = (0..3).map(|_| s.execute("weld.create", &json!({"weld_type":"fillet"})).unwrap()["id"].as_u64().unwrap()).collect();
+        let r = s.execute("weld.sequence", &json!({})).unwrap();
+        assert_eq!(r["sequence"], json!([]), "{r}");
+        assert!(saved(&s).get("weld_sequence").is_none(), "not saved while unset");
+        let r = s.execute("weld.sequence", &json!({"order":[ids[2], ids[0]]})).unwrap();
+        assert!(conforms(&schema, &schema, &r), "{r}");
+        assert_eq!(r["sequence"], json!([{"step":1,"id":ids[2],"weld":"W3"},{"step":2,"id":ids[0],"weld":"W1"}]), "{r}");
+        assert_eq!(saved(&s)["weld_sequence"], json!([ids[2], ids[0]]));
+        let back = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+        assert_eq!(back.weld_sequence, [ids[2], ids[0]], "read back");
+        let undo = s.undo.len();
+        s.execute("weld.sequence", &json!({"order":[ids[2], ids[0]]})).unwrap();
+        s.execute("weld.sequence", &json!({})).unwrap();
+        assert_eq!(s.undo.len(), undo, "setting the order it has, or reading it, adds no undo step");
+        s.execute("weld.sequence", &json!({"order":[ids[1]]})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.weld_sequence, [ids[2], ids[0]], "undone");
+        for wrong in
+            [json!({"order":[ids[0], ids[0]]}), json!({"order":[999_999]}), json!({"order":[ids[0]],"clear":true}), json!({"welds":[ids[0]]})]
+        {
+            assert!(s.execute("weld.sequence", &wrong).is_err(), "{wrong}");
+        }
+        assert_eq!(s.doc.weld_sequence, [ids[2], ids[0]], "a refused order changes nothing");
+        // a deleted weld leaves the sequence; the next moves up
+        s.execute("weld.delete", &json!({"id":ids[2]})).unwrap();
+        let r = s.execute("weld.sequence", &json!({})).unwrap();
+        assert_eq!(r["sequence"], json!([{"step":1,"id":ids[0],"weld":"W1"}]), "{r}");
+        let r = s.execute("weld.sequence", &json!({"clear":true})).unwrap();
+        assert_eq!(r["sequence"], json!([]), "{r}");
+        assert!(saved(&s).get("weld_sequence").is_none());
+    }
     /// T355: a fillet's leg up to a plate's edge is measured once, as a number; nothing is saved,
     /// and a pick off the joint's faces is refused in words.
     #[test]
@@ -517,6 +557,37 @@ pub struct WeldDeleted {
     pub deleted: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+/// Set, clear or read the design's weld sequence (#24180 W55).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldSequenceParams {
+    /// Weld identities (from weld.create), each once, first made first. Welds left out have no
+    /// place in the sequence; an empty list removes it.
+    #[serde(default)]
+    #[schemars(length(max = 1000))]
+    pub order: Option<Vec<u64>>,
+    /// True: remove the sequence. Without order or clear it is only read.
+    #[serde(default)]
+    pub clear: Option<bool>,
+}
+/// The design's weld sequence after the command, in order.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldSequence {
+    pub sequence: Vec<WeldSequenceStep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+/// One weld's place in the sequence.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldSequenceStep {
+    /// 1 for the weld made first.
+    pub step: u32,
+    /// Weld identity.
+    pub id: u64,
+    /// What the weld is shown as: its label, else W<number>.
+    pub weld: String,
 }
 /// Measure a fillet weld's size up to a picked edge, face or vertex, once: nothing is saved.
 #[derive(Debug, Deserialize, JsonSchema)]

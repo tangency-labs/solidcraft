@@ -143,6 +143,11 @@ main position `PA`–`PK`), `quality` (`ISO 5817`, `ISO 10042`, `ISO 13919-1` or
 most 100, plus a `note`), `tail_text` and `filler` (designation). Texts are one
 plain line (WPS 64, filler 128, tail text and NDT note 256 bytes).
 
+A design can save the order its welds are made in: `weld.sequence` with `order`
+(weld identities, first made first) sets it, `[]` or `clear: true` removes it,
+and without either it is read as `[{step, id, weld}]`. Welds left out have no
+place in it, and a deleted weld leaves it.
+
 Welds are numbered W1, W2, … in creation order. A weld may carry a `label`
 (at most 16 bytes, unique, never `W<number>`) shown in place of its number;
 renumbering gives W1…Wn in creation order and keeps labels.

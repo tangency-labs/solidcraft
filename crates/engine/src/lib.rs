@@ -7351,6 +7351,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         welds,
         bend_notes,
         visibility,
+        weld_sequence,
         drawings,
         next_component_color_index,
         plane_extents,
@@ -7414,6 +7415,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *welds == b.welds
         && *bend_notes == b.bend_notes
         && *visibility == b.visibility
+        && *weld_sequence == b.weld_sequence
         && *drawings == b.drawings
         && *next_component_color_index == b.next_component_color_index
         && *plane_extents == b.plane_extents

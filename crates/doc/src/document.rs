@@ -6839,6 +6839,10 @@ pub struct Document {
     /// it saves.
     #[serde(default, skip_serializing_if = "Visibility::is_empty")]
     pub visibility: Visibility,
+    /// The order its welds are made in, set by the user (#24180 W55): weld ids, first made first.
+    /// Welds not in it have no place in the sequence. Empty: none set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weld_sequence: Vec<u64>,
     /// The design's drawings (#3890), by name, then id ([`crate::drawing::in_design`]), each behind
     /// its own `Arc`, so an undo step shares every drawing it didn't change. Each is read by its own
     /// family's rules ([`crate::format::read`]), never as a field of the design; a container keeps
@@ -7243,6 +7247,7 @@ impl Document {
             welds: Vec::new(),
             bend_notes: Vec::new(),
             visibility: Visibility::default(),
+            weld_sequence: Vec::new(),
             drawings: Vec::new(),
             plugin_data: Default::default(),
             markup_images: Default::default(),
