@@ -141,7 +141,7 @@ fn resolve_direction(s: &Session, v: &Value, cmd: &str) -> Result<DirectionInput
         // #28984), read by its id (#28953). A name several axes hold is refused.
         let feature = s
             .doc
-            .find_one_feature(trimmed, |f| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionAxis { .. }))
+            .find_one_feature_in(trimmed, Some(s.active_component), |f| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionAxis { .. }))
             .map_err(|ids| {
                 let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
                 bad(cmd, format!("several construction axes are called `{trimmed}` (ids {ids}): give its id"))

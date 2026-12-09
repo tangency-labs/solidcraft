@@ -2485,6 +2485,51 @@ fn completed_image_decoder_preserves_alpha_and_rejects_invalid_sizes_and_pngs() 
 }
 
 #[test]
+fn only_penumbra_accepts_proportional_tiled_checkpoint_dimensions() {
+    let penumbra = solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID;
+    for (sensor, checkpoint) in [([1920, 1080], [240, 135]), ([1921, 1081], [480, 270]), ([1, 8192], [1, 256])] {
+        assert!(checkpoint_size_matches(penumbra, sensor, checkpoint));
+        assert!(!checkpoint_size_matches("gpu-path", sensor, checkpoint));
+        assert!(!checkpoint_size_matches("cpu-raytrace", sensor, checkpoint));
+    }
+    assert!(checkpoint_size_matches("gpu-path", [1920, 1080], [1920, 1080]));
+    for bad in [[0, 135], [240, 136], [240, 1080], [3840, 2160]] {
+        assert!(!checkpoint_size_matches(penumbra, [1920, 1080], bad));
+    }
+}
+
+#[test]
+fn reduced_penumbra_checkpoint_disables_actual_size_until_exact_final() {
+    let mut h = Harness::new();
+    let job = completed_preview(&mut h, [20, 40, 60]);
+    enter(&mut h.app, true).unwrap();
+    let final_frame = h.app.session.render_job_handle(job).unwrap().frame().unwrap().unwrap();
+    let mut info = final_frame.info.clone();
+    info.executor = solidcraft_engine::render::ExecutorId::new(solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID).unwrap();
+    (info.width, info.height) = (258, 131);
+    let load = |name, size| h.ctx.load_texture(name, egui::ColorImage::filled(size, Color32::BLACK), egui::TextureOptions::LINEAR);
+    h.app.render_workspace.view.job = Some(job);
+    h.app.render_workspace.preview_image = Some(PreviewImage {
+        info: PreviewInfo { frame_sequence: 1, samples_per_pixel: 3, adaptive: None, frame: info.clone() },
+        sensor_size: [517, 263],
+        image: Ok(load("provisional", [258, 131])),
+    });
+    let display = displayed_image(&h.app).unwrap();
+    assert_eq!(display.sensor_size, [517, 263]);
+    assert!(reduced_display(&h.app));
+    assert!(h.app.run("render.result.view", json!({"view":"actual"})).is_err());
+
+    // A native-sized final replaces the checkpoint and makes Actual available.
+    h.app.render_workspace.preview_image = None;
+    (info.width, info.height) = (517, 263);
+    h.app.render_workspace.image_info = Some(info);
+    h.app.render_workspace.image = Some((job, Ok(load("final", [517, 263]))));
+    assert!(!reduced_display(&h.app));
+    h.app.run("render.result.view", json!({"view":"actual"})).unwrap();
+    assert_eq!(h.app.render_workspace.view.result_scale, ResultScale::Actual);
+}
+
+#[test]
 fn cpu_checkpoints_replace_only_the_provisional_texture_and_keep_final_export_and_framing() {
     let mut h = Harness::new();
     let ctx = egui::Context::default();

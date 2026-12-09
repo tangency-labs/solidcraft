@@ -184,6 +184,8 @@ pub use solidcraft_feature_weld::{
     weld_groove_revolved, weld_joints, weld_passes, weld_plug, weld_process, weld_projection, weld_seam, weld_spot, weld_stake, weld_stud,
     weld_surfacing, weld_symbol_place, weld_tab_slot, weld_tack, weld_tolerance,
 };
+pub mod weld_import;
+pub mod weld_import_place;
 
 pub use assembly::BomType;
 pub use assembly::ExpressedAt;
