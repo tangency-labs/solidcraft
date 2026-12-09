@@ -89,8 +89,16 @@ pub enum SolveStatus {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SolveReport {
     pub status: SolveStatus,
-    /// Remaining degrees of freedom (0 = fully constrained).
+    /// Remaining degrees of freedom as the rank of the constraints counts them: with each
+    /// infinite line's defining points free to slide along it ([`SolveReport::shown_dof`] and
+    /// [`SolveReport::fully_constrained`] leave those out).
     pub dof: usize,
+    /// Of `dof`, the defining points of infinite lines that slide along their line moving nothing
+    /// (#28843): an infinite line has no ends, so where they sit is no freedom of the drawing.
+    /// [`SolveReport::shown_dof`] leaves them out; `dof` keeps them, so a constraint that ties
+    /// such a point still counts as removing a freedom.
+    #[serde(default)]
+    pub sliding: usize,
     pub iterations: usize,
     pub max_residual: f64,
     /// Constraints still violated after a failed solve, and the ones in `folded`.
@@ -133,12 +141,15 @@ impl SolveReport {
     pub fn ok(&self) -> bool {
         self.status == SolveStatus::Solved
     }
+    /// No freedom left in the planar sketch, its infinite lines' points sliding along them aside
+    /// (#28843).
     pub fn fully_constrained(&self) -> bool {
-        self.dof == 0
+        self.dof.saturating_sub(self.sliding) == 0
     }
-    /// The freedoms left to show: the planar sketch's and its 3D curves'.
+    /// The freedoms left to show: the planar sketch's, less its infinite lines' points sliding
+    /// along them, and its 3D curves'.
     pub fn shown_dof(&self) -> usize {
-        self.dof.saturating_add(self.wires.as_ref().map_or(0, |w| w.dof))
+        self.dof.saturating_sub(self.sliding).saturating_add(self.wires.as_ref().map_or(0, |w| w.dof))
     }
     /// The 3D constraints hold (or there are none).
     pub fn wires_ok(&self) -> bool {
@@ -4835,6 +4846,62 @@ fn keep_symmetry_lengths(
     (its, None)
 }
 
+/// The points that may slide along an infinite line moving nothing (#28843), each with its line:
+/// a defining point of an infinite line that is a variable, used by no other curve, and not
+/// carried with a group. Whether its slide really moves nothing is up to the rows that read it.
+fn slide_candidates(sk: &Sketch, lay: &Layout, left_out: &[bool]) -> Vec<(usize, usize)> {
+    // How many curves use each point, in one pass over the curves.
+    let mut uses = vec![0_usize; sk.points.len()];
+    for c in &sk.curves {
+        for p in c.kind.point_ids() {
+            if let Some(n) = uses.get_mut(p) {
+                *n = n.saturating_add(1);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (l, curve) in sk.curves.iter().enumerate() {
+        let CurveKind::Line { a, b } = curve.kind else { continue };
+        if !curve.infinite || a == b {
+            continue;
+        }
+        for p in [a, b] {
+            let variable = lay.pvar.get(p).copied().flatten().is_some();
+            let carried = left_out.get(p).copied().unwrap_or(false);
+            if variable && !carried && uses.get(p).copied() == Some(1) {
+                out.push((p, l));
+            }
+        }
+    }
+    out
+}
+
+/// Whether sliding the points on the column pairs `points` together along the unit direction
+/// `d` moves none of the rows of `j` (to first order, as the rank analysis reads them, and to
+/// its pivot tolerance: the rows are central differences).
+fn slide_moves_no_row(j: &Mat, points: &[(usize, usize)], d: Vec2) -> bool {
+    (0..j.rows).all(|r| {
+        let (mut value, mut size) = (0.0_f64, 0.0_f64);
+        for &(cx, cy) in points {
+            let (x, y) = (j.get(r, cx), j.get(r, cy));
+            value += cad_geom::sketch::along(Vec2::new(x, y), d);
+            size += x.abs() + y.abs();
+        }
+        value.abs() <= 1e-7 * (1.0 + size)
+    })
+}
+
+/// Whether the rows behind `reduced` fix the functional `Σ coefficient · δ(column)`: it is zero
+/// on every null vector. With no columns (all pinned) it is fixed.
+fn functional_fixed(reduced: &Reduced, terms: &[(usize, f64)]) -> bool {
+    let cols: Vec<usize> = terms.iter().map(|(c, _)| *c).collect();
+    reduced.null_on(&cols).iter().all(|v| {
+        let value: f64 = v.iter().zip(terms).map(|(x, (_, k))| x * k).sum();
+        let size: f64 = v.iter().map(|x| x.abs()).sum();
+        value.abs() <= 1e-7 * (1.0 + size)
+    })
+}
+
 fn solve_inner(
     sk: &mut Sketch,
     hold: &Hold,
@@ -4854,6 +4921,7 @@ fn solve_inner(
         return SolveReport {
             status: SolveStatus::Failed,
             dof: 0,
+            sliding: 0,
             iterations: 0,
             max_residual: f64::MAX,
             failing: Vec::new(),
@@ -4893,6 +4961,42 @@ fn solve_inner(
     // reads follow their group's axis: left out of the solve (and of the seed), placed after it.
     let (blocks, reads_constant) = build_blocks(sk, &lay, &on_curve);
     let (blocks, reads_constant, left_out) = carried::carry(sk, &lay, blocks, reads_constant);
+    // Infinite lines' points that may slide along them moving nothing (#28843). One no row reads
+    // slides freely; the others are decided with their component's rows below.
+    let candidates = if analysis == Analysis::StatusOnly { Vec::new() } else { slide_candidates(sk, &lay, &left_out.point_mask(sk.points.len())) };
+    let mut slides = vec![false; sk.points.len()];
+    let mut offset_fixed = vec![false; sk.points.len()];
+    // Per variable: some block reads it (in one pass over the blocks); the candidate whose point
+    // it is the first variable of, so each component finds its own among its variables; and
+    // whether it is a point's first variable.
+    let mut read_var = vec![false; if candidates.is_empty() { 0 } else { lay.n }];
+    let mut candidate_at: Vec<Option<(usize, usize)>> = vec![None; read_var.len()];
+    let mut point_start = vec![false; read_var.len()];
+    if !candidates.is_empty() {
+        for v in blocks.iter().flat_map(|(_, bv)| bv) {
+            if let Some(slot) = read_var.get_mut(*v) {
+                *slot = true;
+            }
+        }
+        for v in lay.pvar.iter().flatten() {
+            if let Some(slot) = point_start.get_mut(*v) {
+                *slot = true;
+            }
+        }
+    }
+    let is_read = |v: usize| read_var.get(v).copied().unwrap_or(false);
+    for &(p, l) in &candidates {
+        let Some(v) = lay.pvar.get(p).copied().flatten() else { continue };
+        if let Some(slot) = candidate_at.get_mut(v) {
+            *slot = Some((p, l));
+        }
+        if !is_read(v)
+            && !is_read(v + 1)
+            && let Some(slot) = slides.get_mut(p)
+        {
+            *slot = true;
+        }
+    }
     // Start from the constructed positions of the points the constraints pin down (see
     // `construct`); LM still verifies every constraint from there. A touching placement does
     // not pin a point down well and is left where it is (`Placement::anchors`). `unseeded`
@@ -5306,6 +5410,101 @@ fn solve_inner(
                 left_out.unsettle(&lay, &frames, &carried::Pose { sk, reduced: &n.reduced, x: &n.x }, &col, rest.len(), &mut det);
             }
         }
+        // This component's infinite-line points (#28843): one slides moving nothing when no row
+        // reads its slide, here and a short way off this pose (along every freedom, so a row that
+        // reads it only to second order is caught), and its line's offset there is fixed when
+        // every freedom, here and there, leaves it. A floating component has no columns for its
+        // anchor, whose slide is the translation along the line (no row reads that) less the
+        // other points' slides: it slides moving nothing when theirs together move no row. Its
+        // translation moves the line, so no offset of it is fixed.
+        let here: Vec<(usize, usize, usize)> = vars.iter().filter_map(|&v| candidate_at.get(v).copied().flatten().map(|(p, l)| (p, l, v))).collect();
+        if !here.is_empty() {
+            let floating = matches!(pin, Pin::Floating(_));
+            let base: &[f64] = lifted.as_deref().unwrap_or(&x);
+            let in_rest = |var: usize| col.get(var).copied().filter(|c| *c < rest.len());
+            // A pose a short way off this one, whether or not the rank analysis took one: a row
+            // that reads a slide only to second order holds it there.
+            let near_slide = if nearby.is_none() { near.determined(sk, &lay, base, &j, &rest_det, rest_rank, true) } else { None };
+            let near_pose = nearby.as_ref().or(near_slide.as_ref());
+            let near_rows = near_pose.map(|n| {
+                let mut y = n.x.clone();
+                let rows = local_system(sk, &lay, &reading, &mut y, &col, rest.len()).1;
+                (rows, n.x.clone())
+            });
+            let mut poses: Vec<(&Mat, &[f64])> = vec![(&j, base)];
+            if let Some((rows, at)) = &near_rows {
+                poses.push((rows, at.as_slice()));
+            }
+            // The point's slide, and the line's direction at each pose. A slide some row reads is
+            // only judged with a pose a short way off to hold it to second order; without one
+            // (a component too large to step, say) it stays a freedom.
+            // The residuals here, for a read slide's step below.
+            let scale = vars.iter().filter_map(|v| base.get(*v)).fold(0.0_f64, |m, x| m.max(x.abs()));
+            let mut at_base = base.to_vec();
+            let here_residuals = system(sk, &lay, &reading, &mut at_base, false).0;
+            let slides_at = |moved: &[usize], l: usize| {
+                let cols: Vec<(usize, usize)> = moved.iter().filter_map(|&w| in_rest(w).zip(in_rest(w + 1))).collect();
+                if cols.len() != moved.len() {
+                    return false;
+                }
+                let read = cols.iter().any(|&(cx, cy)| (0..j.rows).any(|r| j.get(r, cx) != 0.0 || j.get(r, cy) != 0.0));
+                if read && near_rows.is_none() {
+                    return false;
+                }
+                let first_order = poses.iter().all(|(m, at)| {
+                    let (a, b) = State { sk, lay: &lay, x: at }.line(l);
+                    cad_geom::sketch::line_direction(a, b).is_some_and(|d| slide_moves_no_row(m, &cols, d))
+                });
+                // A row may read the slide at second order so weakly that the pose a short way
+                // off barely sees it (a distance to a point far off, square across the line). The
+                // points slid a real step along the line, half the gap between its own points,
+                // leave every row's residual where it was only when no row reads the slide.
+                first_order
+                    && (!read || {
+                        let (a, b) = State { sk, lay: &lay, x: base }.line(l);
+                        let mut y = base.to_vec();
+                        let slid = moved.iter().all(|&w| {
+                            let p = Vec2::new(base.get(w).copied().unwrap_or(f64::NAN), base.get(w + 1).copied().unwrap_or(f64::NAN));
+                            let Some(to) = cad_geom::sketch::slid_along(a, b, p) else { return false };
+                            for (k, value) in [(w, to.x), (w + 1, to.y)] {
+                                match y.get_mut(k) {
+                                    Some(slot) => *slot = value,
+                                    None => return false,
+                                }
+                            }
+                            true
+                        });
+                        slid && {
+                            let there = system(sk, &lay, &reading, &mut y, false).0;
+                            there.len() == here_residuals.len()
+                                && there.iter().zip(&here_residuals).all(|(r1, r0)| (r1 - r0).abs() <= 1e-9 * (1.0 + scale))
+                        }
+                    })
+            };
+            for &(p, l, v) in &here {
+                let slide = if pin.anchor() == Some(v) {
+                    // The other points of the component, each slid along the line.
+                    let others: Vec<usize> = vars.iter().copied().filter(|w| *w != v && point_start.get(*w).copied().unwrap_or(false)).collect();
+                    let points = vars.iter().filter(|w| lay.is_point(**w)).count();
+                    (others.len() + 1) * 2 == points && slides_at(&others, l)
+                } else {
+                    slides_at(&[v], l)
+                };
+                if let Some(slot) = slides.get_mut(p) {
+                    *slot = slide;
+                }
+                if !floating {
+                    let (a, b) = State { sk, lay: &lay, x: base }.line(l);
+                    let Some(d) = cad_geom::sketch::line_direction(a, b) else { continue };
+                    let terms: Vec<(usize, f64)> =
+                        [(in_rest(v), -d.y), (in_rest(v + 1), d.x)].into_iter().filter_map(|(c, k)| c.map(|c| (c, k))).collect();
+                    let fixed = functional_fixed(&reduced, &terms) && near_pose.is_none_or(|n| functional_fixed(&n.reduced, &terms));
+                    if let Some(slot) = offset_fixed.get_mut(p) {
+                        *slot = fixed;
+                    }
+                }
+            }
+        }
         #[cfg(test)]
         {
             columns(&mut col, vars, vars);
@@ -5431,17 +5630,32 @@ fn solve_inner(
         None => true,
     };
     refresh_driven_dimensions(sk);
+    // An infinite line is determined when, at each of its points, the point is or its line's
+    // offset there is (#28843): where a point sliding moving nothing sits is no freedom.
+    let line_point_det = |p: usize| pdet(p) || (slides.get(p).copied().unwrap_or(false) && offset_fixed.get(p).copied().unwrap_or(false));
     let (dof, point_determined, curve_determined) = match analysis {
         Analysis::Full | Analysis::Freedom => (
             lay.n.saturating_sub(rank),
             (0..sk.points.len()).map(pdet).collect(),
-            sk.curves.iter().enumerate().map(|(i, c)| c.kind.point_ids().into_iter().all(pdet) && vdet(lay.rvar.get(i).copied().flatten())).collect(),
+            sk.curves
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let infinite_line = c.infinite && matches!(c.kind, CurveKind::Line { .. });
+                    let point = |p: usize| if infinite_line { line_point_det(p) } else { pdet(p) };
+                    c.kind.point_ids().into_iter().all(point) && vdet(lay.rvar.get(i).copied().flatten())
+                })
+                .collect(),
         ),
         Analysis::StatusOnly => (0, Vec::new(), Vec::new()),
     };
+    // Only a solved pose's rows hold the slides still (an angle, for one, does so at its value).
+    let slid = slides.iter().filter(|s| **s).count();
+    let sliding = if status == SolveStatus::Solved { slid.min(dof) } else { 0 };
     SolveReport {
         status,
         dof,
+        sliding,
         iterations,
         max_residual: if max_residual.is_finite() { max_residual } else { f64::MAX },
         failing,

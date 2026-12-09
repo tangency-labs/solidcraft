@@ -9032,6 +9032,32 @@ Shape { geometry Box { size 2 2 2 } }",
         std::fs::remove_file(path).unwrap();
     }
 
+    /// A sheet with a perforation field keeps its saved model. The field's `from_right` is left
+    /// out of the file while the grid runs from the left, as it does in every field a mirror did
+    /// not make, and the reader then took the field for an incomplete one: the whole saved model
+    /// was refused, and the design was evaluated again every time it opened.
+    #[test]
+    fn a_perforated_sheet_keeps_its_saved_model() {
+        let mut s = Session::new(Document::new("Perforated"));
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap();
+        run(&mut s, "sheet.manage_rules", json!({"name":"AL2","thickness":"2 mm","k_factor":0.5,"bend_radius":"1 mm","gap":"0.5 mm","active":true}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[100,60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch":"Base"}));
+        run(&mut s, "sheet.perforate", json!({"diameter":"1","pitch":"1.5","margin":"1"}));
+        let sheets = s.model.state().surface_sheets.clone();
+        assert_eq!(sheets.iter().map(|sheet| sheet.perforations.len()).sum::<usize>(), 1, "one perforation field");
+        let path = std::env::temp_dir().join(format!("solidcraft-perforated-cache-{}.solidcraft", std::process::id()));
+        std::fs::write(&path, s.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap()).unwrap();
+        let mut reopened = Session::default();
+        reopened.execute("doc.open", &json!({"path":path})).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(reopened.model.results.len(), s.model.results.len());
+        assert!(reopened.model.results.iter().zip(&s.model.results).all(|(a, b)| a.ms == b.ms), "taken from the file, not evaluated");
+        assert_eq!(serde_json::to_value(&reopened.model.state().surface_sheets).unwrap(), serde_json::to_value(&sheets).unwrap());
+    }
+
     /// A design's saved model keeps each set of sketch keys once, not again with every state:
     /// every state wrote the key of each sketch before it, so a design of many sketches and many
     /// features after them (5,484 features) passed the cache's size limit and kept only some of

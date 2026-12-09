@@ -115,7 +115,11 @@ Endpoints and multi-client serialization:
 
 - `POST /mcp` accepts JSON-RPC requests and notifications (up to 16 MiB). `initialize` creates a
   new per-client `Mcp-Session-Id` returned in the response header; subsequent requests must send
-  that `Mcp-Session-Id`. Requests return `200 OK` (`application/json`, or `text/event-stream` when
+  that `Mcp-Session-Id`. The server keeps at most 256 sessions. A session ends on `DELETE`, or
+  when the 256 seats are taken and a new client initializes: sessions unused for a day end then,
+  and when there are none, the session unused the longest gives its seat. A request that still
+  carries an ended session's id gets `404 Not Found`, on which the client initializes again.
+  Requests return `200 OK` (`application/json`, or `text/event-stream` when
   `Accept` requests SSE only); notifications return `202 Accepted`.
 - `DELETE /mcp` with `Mcp-Session-Id` closes that client's MCP session (`204 No Content`) without
   shutting down the shared SolidCraft server or disrupting other connected clients.
