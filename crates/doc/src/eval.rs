@@ -18859,38 +18859,45 @@ fn feature_tools_with_constructor(
                 cut_stops_short(*operation, at_body, &tb.name, warning);
             }
             if let Some((s_lo, s_hi)) = side_two {
+                // Each side-two tool with the profile it stands on.
                 let mut second = Vec::new();
                 for r in &regions {
-                    second.extend(
-                        centered_extrude(&ss.plane, r, s_lo + off, s_hi + off, Some(&ss), thin_roles.as_ref(), CapRoles::TwoSided, None).map_err(|e| match e {
+                    let side = centered_extrude(&ss.plane, r, s_lo + off, s_hi + off, Some(&ss), thin_roles.as_ref(), CapRoles::TwoSided, None)
+                        .map_err(|e| match e {
                             // An internal error keeps its class, so the evaluator retries it.
                             e @ DocError::Kernel(solidcraft_kernel::KernelError::Internal(_)) => e,
                             e => DocError::Invalid(format!(
                                 "the second side of the extrude, {} mm thick, cannot be built (a distance this thin is too thin for the kernel): {e}",
                                 s_hi - s_lo
                             )),
-                        })?,
-                    );
+                        })?;
+                    second.extend(side.into_iter().map(|t| (t, r)));
                 }
-                // A new body is one body: side two is fused with the side-one pieces it shares the
-                // sketch plane's face; a join or a cut fuses them in its target.
+                // A new body is one body for each profile: a profile's side two is fused with the
+                // side-one pieces it shares the sketch plane's face with, never with those of a
+                // profile beside it, which lie apart from it though their boxes meet (profiles that
+                // touch are one region by now, see `merge_regions`); a join or a cut fuses them in
+                // its target.
                 if *operation == Operation::NewBody {
-                    for t2 in second {
+                    let start_plane = ss.plane.offset(off);
+                    let mut fused = Vec::new();
+                    for (t2, r) in second {
                         let mut group = vec![t2];
                         let mut rest = Vec::new();
                         for t in std::mem::take(&mut tools) {
                             let first = group.first().map(|g| g.body.clone());
                             match first {
-                                Some(g) if !kernel::apart(&t.body, &g)? => group.push(t),
+                                Some(g) if !kernel::apart(&t.body, &g)? && !starts_on_another_profile(&t.body, &start_plane, r) => group.push(t),
                                 _ => rest.push(t),
                             }
                         }
-                        let fused = if group.len() > 1 { union_all(&group.iter().collect::<Vec<_>>())? } else { group.remove(0) };
-                        rest.push(fused);
+                        fused.push(if group.len() > 1 { union_all(&group.iter().collect::<Vec<_>>())? } else { group.remove(0) });
                         tools = rest;
                     }
+                    // A fused body is no side-one piece: the next profile's side two leaves it be.
+                    tools.extend(fused);
                 } else {
-                    tools.extend(second);
+                    tools.extend(second.into_iter().map(|(t, _)| t));
                 }
             }
             // A join's profile grows into the material it joins; its sketch plane and depth as drawn
@@ -26365,6 +26372,21 @@ fn trim_to_extended_face(tools: Vec<Traced>, target: &ModelBody, face: usize, pl
         return Err(DocError::Invalid("nothing lies between the profile and the To object".into()));
     }
     Ok(out)
+}
+
+/// Whether `piece`, a side-one piece of a two-sided extrude, is known to start on another profile
+/// than `region`: it has faces in `start` (the sketch plane at the level both sides start from),
+/// read from the B-rep, and the kernel decides that none of them shares area with `region`. The
+/// piece of a profile beside `region` is such a one: it lies apart from `region`'s second side,
+/// though their boxes meet (#12211). Not known, so `false`, where the piece has no face there, the
+/// kernel cannot read its faces or leaves the shared area undecided.
+fn starts_on_another_profile(piece: &Body, start: &Plane, region: &Region2) -> bool {
+    let tol = piece.tolerance().max(1e-9);
+    let Ok(faces) = kernel::planar_faces_on(piece, start, tol) else {
+        return false;
+    };
+    let mut on_start = faces.iter().flat_map(|f| &f.regions).peekable();
+    on_start.peek().is_some() && on_start.all(|r| kernel::regions_overlap(r, region, tol) == Some(false))
 }
 
 /// Points over `regions` in `plane`'s frame, in the plane: the outlines and a grid across their box.
