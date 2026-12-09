@@ -245,6 +245,7 @@ mod cache_test_hooks {
         static HITS: Cell<usize> = const { Cell::new(0) };
         static MISSES: Cell<usize> = const { Cell::new(0) };
         static BYPASS: Cell<bool> = const { Cell::new(false) };
+        static STRETCHES: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(super) fn bypassed() -> bool {
@@ -257,6 +258,18 @@ mod cache_test_hooks {
 
     pub(super) fn note_miss() {
         MISSES.with(|c| c.set(c.get() + 1));
+    }
+
+    /// A whole body's outline traced the stretches of its edges ([`super::exact_silhouette_traced`]).
+    pub(super) fn note_stretches() {
+        STRETCHES.with(|c| c.set(c.get() + 1));
+    }
+
+    /// `f`'s result, and how many times it traced the stretches of a body's edges.
+    pub(super) fn stretches_traced<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        STRETCHES.with(|c| c.set(0));
+        let out = f();
+        (out, STRETCHES.with(Cell::get))
     }
 
     pub(super) fn counted<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
@@ -4538,7 +4551,37 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
     let rec = q.record();
     let n = plane.normal();
     let size = body.body.size().max(1e-9);
+    // The silhouettes of the curved faces, traced where they lie inside them.
+    // Prepared once per body: every sketch that projects it, on any plane, shares it.
+    let def = body.body.outline_prepared()?;
+    let opts = hlr::Options { trim_samples: solidcraft_kernel::OUTLINE_TRIM_SAMPLES, threads: OUTLINE_HLR_THREADS, ..hlr::Options::default() };
+    // A free-form face hidden lines leave out is no matter when it is a straight extrusion along
+    // the sketch normal (the walls of an extruded letter or spline profile): seen edge-on all
+    // over, its outline is its edges, which the stretches below hold. Falling back to the
+    // mesh for it fitted arcs that missed each other by thousandths of a millimetre, so a
+    // letter's outline made no profile and could not be offset (#14987).
+    // Any other free-form face has its silhouette contoured by the kernel, and where that is an
+    // exact spline (a revolved spline's turned profile) it is read exactly. The mesh's outline
+    // was lines between its vertices: a revolved spline's outline came out as hundreds of short
+    // lines (#27331).
+    let freeform_matters = def.report.freeform_faces.iter().any(|f| !extruded_along(rec, *f, n));
+    if !def.report.unsupported_trims.is_empty() {
+        return None;
+    }
+    let opts = hlr::Options { freeform: freeform_matters, ..opts };
+    let view = hlr::View { x: plane.x, y: plane.y, d: n };
+    let placed = hlr::Placement { body: 0, rotation: [Vec3::X, Vec3::Y, Vec3::Z], translation: Vec3::ZERO - plane.origin };
+    // Asked before the edges' stretches are traced: a free-form face's silhouette the kernel could
+    // only trace leaves the outline to the mesh whatever the stretches find, and tracing them
+    // first took seconds to be thrown away (#27809).
+    let found = hlr::silhouettes(def, &placed, &view, &opts).ok()?;
+    let traced = |s: &hlr::Silhouette| s.exact.is_none() && !matches!(s.accuracy, solidcraft_geom::section::CurveAccuracy::Analytic);
+    if freeform_matters && found.iter().any(|s| traced(s) && def.report.freeform_faces.contains(&s.face)) {
+        return None;
+    }
     let mut edges = Vec::new();
+    #[cfg(test)]
+    cache_test_hooks::note_stretches();
     let stretches = q.outline_stretches(n, size).ok()?;
     // One budget for the big spline nets of the whole edges and of the partial stretches together,
     // however many of them share one curve; a stretch past it is not read exactly (the mesh's
@@ -4586,29 +4629,9 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
         // Tidied by the kernel: an edge seen end on is a point of the outline, not a curve of it.
         edges.extend(solidcraft_kernel::projection::tidy_stretch(geom.into_iter().map(outline_piece).collect()));
     }
-    // The silhouettes of the curved faces, traced where they lie inside them.
-    // Prepared once per body: every sketch that projects it, on any plane, shares it.
-    let def = body.body.outline_prepared()?;
-    let opts = hlr::Options { trim_samples: solidcraft_kernel::OUTLINE_TRIM_SAMPLES, threads: OUTLINE_HLR_THREADS, ..hlr::Options::default() };
-    // A free-form face hidden lines leave out is no matter when it is a straight extrusion along
-    // the sketch normal (the walls of an extruded letter or spline profile): seen edge-on all
-    // over, its outline is its edges, which the stretches above already hold. Falling back to the
-    // mesh for it fitted arcs that missed each other by thousandths of a millimetre, so a
-    // letter's outline made no profile and could not be offset (#14987).
-    // Any other free-form face has its silhouette contoured by the kernel, and where that is an
-    // exact spline (a revolved spline's turned profile) it is read exactly. The mesh's outline
-    // was lines between its vertices: a revolved spline's outline came out as hundreds of short
-    // lines (#27331).
-    let freeform_matters = def.report.freeform_faces.iter().any(|f| !extruded_along(rec, *f, n));
-    if !def.report.unsupported_trims.is_empty() {
-        return None;
-    }
-    let opts = hlr::Options { freeform: freeform_matters, ..opts };
-    let view = hlr::View { x: plane.x, y: plane.y, d: n };
-    let placed = hlr::Placement { body: 0, rotation: [Vec3::X, Vec3::Y, Vec3::Z], translation: Vec3::ZERO - plane.origin };
     let mut sils = Vec::new();
     let mut exact = Vec::new();
-    for s in hlr::silhouettes(def, &placed, &view, &opts).ok()? {
+    for s in found {
         if let Some(e) = s.exact {
             exact.push(e);
             continue;
@@ -6466,7 +6489,7 @@ mod projection_cache_tests {
         let auto_sketch_id = doc
             .add_feature(
                 crate::FeatureKind::Sketch {
-                    plane: PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor.clone())) },
+                    plane: PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor.clone())), centred: false },
                     sketch: auto_sketch,
                 },
                 Some("AutoFaceSketch"),
@@ -6606,6 +6629,52 @@ mod projection_cache_tests {
         assert_resolved_bit_identical(&first.0, &second.0);
         assert_resolved_bit_identical(&first.1, &second.1);
         assert!(body.body.outline_prepared().is_some());
+    }
+
+    /// A body whose outline is left to the mesh for a free-form silhouette the kernel can only
+    /// trace is found out before the stretches of its edges are traced: they took seconds on an
+    /// imported part and were thrown away (#27809). A body that gets the exact outline has them
+    /// traced once, as before.
+    #[test]
+    fn a_body_left_to_the_mesh_for_a_traced_freeform_silhouette_has_no_edge_stretches_traced() {
+        use solidcraft_sketch::CurveKind;
+        // A parabolic arch over the X axis (a conic of rho 0.5 from (-5, 0) over (0, 10) to (5, 0),
+        // closed by a line), extruded 20 along Z: its curved wall is no cylinder.
+        let mut doc = Document::new("arch");
+        let mut sketch = solidcraft_sketch::Sketch::new();
+        let a = sketch.add_point(Vec2::new(-5.0, 0.0), None).unwrap();
+        let b = sketch.add_point(Vec2::new(5.0, 0.0), None).unwrap();
+        let apex = sketch.add_point(Vec2::new(0.0, 10.0), None).unwrap();
+        sketch.add_curve(CurveKind::Conic { a, b, apex, rho: 0.5 }, None).unwrap();
+        sketch.add_line_pts(b, a, None).unwrap();
+        let sk = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+        doc.add_feature(
+            crate::FeatureKind::Extrude {
+                thin: None,
+                sketch: crate::SketchId(sk),
+                profiles: crate::ProfileSel::All,
+                extent: serde_json::from_value(serde_json::json!({"distance": "20"})).unwrap(),
+                operation: crate::Operation::NewBody,
+                targets: vec![],
+            },
+            Some("Arch"),
+        )
+        .unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        let body = state.body("Body1").unwrap();
+
+        // Seen along X the wall turns away at the arch's top, inside the face: a silhouette the
+        // kernel traces, so the outline is the mesh's, and no edge was traced for it.
+        let (side, traced) = cache_test_hooks::stretches_traced(|| exact_silhouette_traced(body, &Plane::YZ));
+        assert!(side.is_none(), "the arch seen from the side takes the mesh's outline");
+        assert_eq!(traced, 0, "stretches traced for an outline the body does not get");
+
+        // Seen along Z, its extrusion, the wall is edge-on all over: the exact outline.
+        let (along, traced) = cache_test_hooks::stretches_traced(|| exact_silhouette_traced(body, &Plane::XY));
+        assert!(along.is_some_and(|g| !g.is_empty()), "the arch seen along its extrusion has an exact outline");
+        assert_eq!(traced, 1);
     }
 
     #[test]
