@@ -1142,16 +1142,19 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // Two sides: the second distance gets its own arrow, the other way from the first side.
     // A second side through all or to an object has no distance to drag.
     let second_is_distance = !crate::dialogs::object_on(&d.inputs, crate::dialogs::TO_OBJECT2) && !matches!(d.kind, Kind::Extrude { all2: true, .. });
+    // An extrude whose base dot offsets it (#25590): the first arrow leaves the dot its presses.
+    let base_dot = second_is_distance && matches!(d.kind, Kind::Extrude { direction, .. } if direction < 2 || crate::dialogs::two_sided(direction));
     // Where Distance 2's arrow is on screen, which the first arrow gives way to along it.
     let mut second_line = None;
-    if let (Kind::Extrude { direction: crate::dialogs::TWO_SIDES | crate::dialogs::TWO_SIDES_REVERSED, distance2, .. }, Some(n)) = (&mut d.kind, dir)
+    // Distance 2 stays on the side Direction gives it, whatever the sign of Distance 1. With
+    // All the first side is the through-all reach, and the model sends the second side the
+    // other way from it. (To Object's side is already in `sign`, and All is off with it.)
+    let second_dir =
+        dir.map(|n| n * solidcraft_engine::doc::second_side(all_span.map_or(sign, |reach| sign * reach), sign < 0.0, all_span.is_some()));
+    if let (Kind::Extrude { direction: crate::dialogs::TWO_SIDES | crate::dialogs::TWO_SIDES_REVERSED, distance2, .. }, Some(n2)) =
+        (&mut d.kind, second_dir)
         && second_is_distance
     {
-        // Distance 2 stays on the side Direction gives it, whatever the sign of Distance 1. With
-        // All the first side is the through-all reach, and the model sends the second side the
-        // other way from it. (To Object's side is already in `sign`, and All is off with it.)
-        let first = all_span.map_or(sign, |reach| sign * reach);
-        let n2 = n * solidcraft_engine::doc::second_side(first, sign < 0.0, all_span.is_some());
         let before = distance2.clone();
         // While its text does not evaluate (cleared, or a `-` typed first) there is no arrow,
         // but the box stays below the base so the typing can be finished there.
@@ -1601,6 +1604,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // when the arrow does not point up, and clearing that overlap flung the box across the view
     // to the command window (#25902). Other tools keep that step: their box was not reported wrong.
     let mut past_tip = None;
+    let mut dot_drawn = false;
     if let (Some(n), Some(l)) = (dir, len.filter(|_| kind == ValueKind::Length)) {
         let n = n * sign;
         let baseline = to_span.map(f64::abs).unwrap_or(0.0);
@@ -1614,7 +1618,19 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             ui,
             painter,
             proj,
-            ArrowLine { base, bs, n, l: half + baseline, signed, clear_px: clear, look: look1, max: blend_cap, head_on_value, give_way: second_line },
+            ArrowLine {
+                base,
+                bs,
+                n,
+                l: half + baseline,
+                signed,
+                clear_px: clear,
+                look: look1,
+                max: blend_cap,
+                head_on_value,
+                give_way: second_line,
+                base_dot: base_dot && clear == 0.0 && !dot_under,
+            },
             arrow_id,
             half_height,
             &stops,
@@ -1642,6 +1658,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             }
             if clear == 0.0 && !dot_under {
                 measure_end(painter, bs);
+                dot_drawn = true;
             }
             handles.push(arrow_grab(bs, ts));
             if along_arrow {
@@ -1755,6 +1772,13 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         *direction = reversed;
         smart.manual_dir = true;
         *auto_op = false;
+    }
+    // A double-click that just reversed the direction leaves Distance 2's side to the next frame.
+    if dot_drawn
+        && !reverse
+        && let Some(n2) = second_dir.filter(|_| second_is_distance)
+    {
+        drag_base_dot(&app.session.doc, ui, proj, &mut d.kind, (base, bs, n2), half_height, decimals);
     }
     draw_secondary_boxes(ui, d, secondary_boxes, place);
 }
@@ -2230,6 +2254,67 @@ pub(crate) fn box_size(ui: &egui::Ui, area: egui::Id, label: &str, note: Option<
 /// How far (logical points) from an arrow's stem a press still takes the arrow.
 const ARROW_STEM_REACH: f32 = 6.0;
 
+/// Where a press takes an extrude's base dot at `bs`.
+fn base_dot_area(bs: Pos2) -> egui::Rect {
+    egui::Rect::from_center_size(bs, vec2(2.0 * ARROW_STEM_REACH, 2.0 * ARROW_STEM_REACH))
+}
+
+/// An extrude's base dot offsets it along `n2` (#25590): One Side becomes Two Sides with the
+/// drag as Distance 2, and back on the sketch it is One Side again. The dot itself stays put.
+fn drag_base_dot(
+    doc: &solidcraft_engine::doc::Document,
+    ui: &mut egui::Ui,
+    proj: &Proj,
+    kind: &mut Kind,
+    (base, bs, n2): (Vec3, Pos2, Vec3),
+    half_height: f64,
+    decimals: u8,
+) {
+    use crate::dialogs::{TWO_SIDES, TWO_SIDES_REVERSED};
+    let Kind::Extrude { direction, distance2, smart, .. } = kind else { return };
+    let one_side = matches!(*direction, 0 | 1);
+    if !one_side && !crate::dialogs::two_sided(*direction) {
+        return;
+    }
+    // Like the arrows: hovered or pressed on (a finger or pen has no hover before its press), and
+    // only the primary button, so a pan or orbit that starts on the dot moves the view.
+    let hit = base_dot_area(bs);
+    let pressed_on = ui.input(|i| i.pointer.press_origin()).is_some_and(|p| hit.contains(p));
+    let area = if pressed_on || ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| hit.contains(p)) { hit } else { egui::Rect::NOTHING };
+    let r =
+        crate::motion::primary_only(take_press(ui, crate::motion::handle(ui, area, egui::Id::unique("sc_base_dot"), egui::Sense::DRAG), pressed_on));
+    crate::scenario::publish_handle("base_dot", bs);
+    if r.hovered() || r.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+    // A press alone changes nothing; the drag counts from where the press was.
+    let (origin, moved) = ui.input(|i| (i.pointer.press_origin(), i.pointer.is_decidedly_dragging()));
+    let Some(v) = r
+        .interact_pointer_pos()
+        .filter(|_| r.dragged() && moved)
+        .zip(origin)
+        .and_then(|(p, o)| Some(along(proj, p, base, n2)? - along(proj, o, base, n2)?))
+    else {
+        return;
+    };
+    crate::tool_modifiers::set_manipulator_dragging(true);
+    let free = crate::tool_modifiers::manipulator_free();
+    let step = snap_step(half_height);
+    let snapped = (v / step).round() * step;
+    if snapped.abs() < step * 0.5 {
+        if !one_side {
+            *direction = if *direction == TWO_SIDES { 0 } else { 1 };
+            smart.manual_dir = true;
+        }
+        return;
+    }
+    if one_side {
+        *direction = if *direction == 0 { TWO_SIDES } else { TWO_SIDES_REVERSED };
+        smart.manual_dir = true;
+    }
+    *distance2 = if free { format_len(doc, v) } else { format_len_drag(doc, snapped, step, decimals) };
+}
+
 /// An extrude direction turned the other way: One Side and Two Sides swap with their reversed
 /// forms; Symmetric has none.
 fn reversed_direction(direction: usize) -> Option<usize> {
@@ -2442,6 +2527,7 @@ fn extent_arrow(
         max: None,
         head_on_value: false,
         give_way: None,
+        base_dot: false,
     };
     let ts = if scale != 1.0 || behind > 0.0 {
         let mut shown = format_len(doc, l * scale);
@@ -2479,7 +2565,7 @@ fn drag_arrow_looked(
     look: ArrowLook,
     value: &mut String,
 ) -> Option<Pos2> {
-    let line = ArrowLine { base, bs, n, l, signed, clear_px, look, max: None, head_on_value, give_way: None };
+    let line = ArrowLine { base, bs, n, l, signed, clear_px, look, max: None, head_on_value, give_way: None, base_dot: false };
     let t = Tokens::get();
     drag_arrow_to(doc, ui, painter, proj, line, id, half_height, &[], decimals, value, [t.manipulator, t.accent]).map(|(ts, _, _)| ts)
 }
@@ -2503,6 +2589,8 @@ struct ArrowLine {
     head_on_value: bool,
     /// A shorter arrow along this one (base, tip on screen) keeps its line and head (#25589).
     give_way: Option<(Pos2, Pos2)>,
+    /// The base dot takes presses at the base ([`drag_base_dot`]).
+    base_dot: bool,
 }
 
 /// Where a drag arrow from `base` along `n` showing `l` stands, as (tail, head) in model space,
@@ -2581,7 +2669,7 @@ fn drag_arrow_to(
     value: &mut String,
     ink: [Color32; 2],
 ) -> Option<(Pos2, Option<crate::extrude_face_snap::Stop>, bool)> {
-    let ArrowLine { base, bs, n, l, signed, clear_px, look, max, head_on_value, give_way } = line;
+    let ArrowLine { base, bs, n, l, signed, clear_px, look, max, head_on_value, give_way, base_dot } = line;
     let mut stopped = None;
     let min = f64::from(40.0 + clear_px) * 2.0 * half_height / f64::from(proj.rect.height().max(1.0));
     // The arrow's tail and head on screen for a value.
@@ -2609,16 +2697,17 @@ fn drag_arrow_to(
             egui::Rect::from_center_size(to, vec2(ARROW_TIP, ARROW_TIP)).contains(p) || to_segment(p, from, to) <= ARROW_STEM_REACH
         })
     };
-    let on_handle = hover.is_some_and(|p| crate::place_gizmo::drawn_at(p) || on_other(p));
+    let on_dot = |p: Pos2| base_dot && base_dot_area(bs).contains(p);
+    let on_handle = hover.is_some_and(|p| crate::place_gizmo::drawn_at(p) || on_other(p) || on_dot(p));
     let on_stem = hover.filter(|p| !on_handle && !at_tip.contains(*p) && to_segment(*p, start(tail, ts), ts) <= ARROW_STEM_REACH);
     let area = if on_handle {
         egui::Rect::NOTHING
     } else {
         on_stem.map_or(at_tip, |p| egui::Rect::from_center_size(p, vec2(2.0 * ARROW_STEM_REACH, 2.0 * ARROW_STEM_REACH)))
     };
-    let press_on_stem = ui
-        .input(|i| i.pointer.press_origin())
-        .is_some_and(|p| !crate::place_gizmo::drawn_at(p) && !at_tip.contains(p) && to_segment(p, start(tail, ts), ts) <= ARROW_STEM_REACH);
+    let press_on_stem = ui.input(|i| i.pointer.press_origin()).is_some_and(|p| {
+        !crate::place_gizmo::drawn_at(p) && !on_dot(p) && !at_tip.contains(p) && to_segment(p, start(tail, ts), ts) <= ARROW_STEM_REACH
+    });
     // Taken presses are the primary button's; what egui reads back for them is filtered again.
     let r = crate::motion::primary_only(take_press(ui, crate::motion::handle(ui, area, id, egui::Sense::DRAG), on_stem.is_some() && press_on_stem));
     let double = r.contains_pointer() && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
