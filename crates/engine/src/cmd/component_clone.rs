@@ -1009,6 +1009,14 @@ fn build_to(
                     L::ConstructionPlane { feature: plane } if source.feature(*plane).is_some() && !features.contains_key(plane) => {
                         notices.push(format!("{} retains external linked plane {}", feature.name, source.feature_label(*plane)));
                     }
+                    // An axis or point the copy does not take keeps its id, which the destination
+                    // may give to another feature (#28953).
+                    L::ConstructionAxis { feature: axis } if !features.contains_key(axis) => {
+                        notices.push(format!("{} retains external linked axis {}", feature.name, source.feature_label(*axis)));
+                    }
+                    L::ConstructionPoint { feature: point } if !features.contains_key(point) => {
+                        notices.push(format!("{} retains external linked point {}", feature.name, source.feature_label(*point)));
+                    }
                     _ => {}
                 }
             }
