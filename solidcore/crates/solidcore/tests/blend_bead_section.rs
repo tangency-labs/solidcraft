@@ -8266,3 +8266,56 @@ fn a_foot_just_past_its_tube_s_seam_is_found() {
         );
     }
 }
+
+/// The angle (degrees) about `t`'s axis of `p`, from where the tube's seam lies when it is
+/// turned `spin` (radians) as [`spun_tubes`] turns it.
+fn angle_from_seam(t: Tube, spin: f64, p: Point3) -> f64 {
+    let helper = if t.d.z.abs() < 0.9 {
+        Vec3::new(0.0, 0.0, 1.0)
+    } else {
+        Vec3::new(1.0, 0.0, 0.0)
+    };
+    let x0 = helper.cross(t.d).unitize().unwrap();
+    let (sin, cos) = det::sin_cos(spin);
+    let x = x0 * cos + t.d.cross(x0) * sin;
+    let w = p - t.o;
+    det::atan2(w.dot(t.d.cross(x)), w.dot(x)).to_degrees()
+}
+
+/// #24180 W80: round a 20 mm branch on a 40 mm main the bead is sound however the branch is
+/// turned about its own axis (the same tubes, its seam elsewhere), in steps of 15 degrees, at
+/// legs of 3, with the volume of the branch not turned. The closed joint starts on the
+/// branch's seam, so its first segment cut lies on it at every turn (checked); only at the
+/// joint's symmetric points (turns of 0, 90, 180 and 270) does the strip's end run along the
+/// seam. At any other turn the strip on the branch crosses the seam where it ends, and its
+/// face was built over the support's natural domain with its edges a period apart: unsound,
+/// with no error. The strip's support is now turned so its seam lies in the strip's gap.
+#[test]
+fn a_bead_round_a_tube_joint_is_sound_however_the_branch_is_turned() {
+    let [main, branch] = branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0));
+    let size = ChamferSize::Distances([3.0; 2]);
+    let mut first = None;
+    for step in 0..24 {
+        let spin = (15.0 * f64::from(step)).to_radians();
+        let what = format!("branch turned {}", 15 * step);
+        let mut k = kernel();
+        let (mut part, joints) = spun_tubes(&mut k, &[(main, 0.0), (branch, spin)]);
+        assert_eq!(joints.len(), 1, "{what}");
+        let lo = edge::interval(&part, joints[0]).unwrap().min();
+        let curve = edge::curve(&part, joints[0]).unwrap().unwrap();
+        let start = curve.evaluate(&k, lo, 0, true, false).unwrap()[0];
+        let off = angle_from_seam(branch, spin, start);
+        assert!(
+            off.abs() <= 1e-6,
+            "{what}: the first cut {off} degrees off the seam"
+        );
+        let before = smb(&k, &part);
+        let mut body = weld_bead_body(&mut k, &mut part, &joints, &[size], 0.0, &[], &[], SQUARE)
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(smb(&k, &part) == before, "{what}: the tubes changed");
+        assert_sound(&mut k, &mut body, &what);
+        let v = volume_to(&k, &mut body, 1e-5);
+        let v0 = *first.get_or_insert(v);
+        assert!((v - v0).abs() <= 1e-3 * v0, "{what}: {v} against {v0}");
+    }
+}
