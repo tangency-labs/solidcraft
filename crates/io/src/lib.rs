@@ -3525,7 +3525,7 @@ mod tests {
         let spec = solidcraft_kernel::MeshSpec::chord(part.size() * 2e-4);
         let (original, stats) = part.export_mesh(&spec).unwrap();
         for _ in 0..2 {
-            let (m, notes) = share.placed(&spec, &t).unwrap().unwrap();
+            let (m, notes) = share.placed(&spec, solidcraft_kernel::PlanarFaces::Shaped, &t).unwrap().unwrap();
             assert_eq!(m.triangles, original.triangles);
             assert_eq!(m.tri_face, original.tri_face);
             assert_eq!(notes, mesh_notes(&stats, &spec));
@@ -3543,11 +3543,11 @@ mod tests {
         let kept = PartMesh::new(solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 10.0)).unwrap());
         let (a, b) =
             (solidcraft_kernel::MeshSpec::chord(0.01), solidcraft_kernel::MeshSpec { min_angle: 20.0, ..solidcraft_kernel::MeshSpec::chord(0.01) });
-        let first = kept.mesh(&a).unwrap();
-        let again = kept.mesh(&a).unwrap();
+        let first = kept.mesh(&a, solidcraft_kernel::PlanarFaces::Shaped).unwrap();
+        let again = kept.mesh(&a, solidcraft_kernel::PlanarFaces::Shaped).unwrap();
         assert!(std::sync::Arc::ptr_eq(&first, &again));
         assert_eq!(kept.made.lock().unwrap().len(), 1, "one spec, one meshing");
-        let _ = kept.mesh(&b).unwrap();
+        let _ = kept.mesh(&b, solidcraft_kernel::PlanarFaces::Shaped).unwrap();
         assert_eq!(kept.made.lock().unwrap().len(), 2);
     }
 
