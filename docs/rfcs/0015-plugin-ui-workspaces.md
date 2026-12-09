@@ -775,9 +775,10 @@ same worker and contract, as its own small step.
 Amendment 5 lets a plugin character live over the view: it walks, naps, climbs the edges of panels
 and menus, and can be clicked. Three more kinds of play come up as soon as it does: riding the
 pointer and falling off when it is shaken, hiding behind the part or in a hole in it, and
-getting bored when nobody has touched the app for a while and spinning the view. The first needs
-nothing new. The other two each add one small, generic thing with its own switch, so each can be
-agreed or turned down on its own. Like amendment 5, this is additive and needs the owner's yes before any code.
+getting bored when nobody has touched the app for a while and spinning the view. And the person
+wants to play back: give it a treat, fill its bowl, call it or shoo it from a button. The first
+needs nothing new. The others each add one small, generic thing, so each can be agreed or turned
+down on its own. Like amendment 5, this is additive and needs the owner's yes before any code.
 
 ### Riding the pointer
 
@@ -839,6 +840,36 @@ fn idle_turn() -> f32  // optional: degrees per second about the view's vertical
 | Putting it back | On the first input of any kind, the host first restores the exact view it saved when the turn began (position, target, up direction, projection and zoom), then handles that input as usual. The turn never enters undo, never marks the design changed, and never changes a saved or named view. |
 | Who gets it | Only an `overlay` shader whose manifest entry asks with `"idle_turn": true`, while the person has turned on "Let it turn the view when I'm away" under it in Preferences › Plugins (`overlay_idle_turn`, off by default). Renders, exports and prints never see a turned view, since nothing renders while it is idle and the view is restored before any command runs. |
 
+### Values a plugin's commands set
+
+Today nothing a plugin's commands do can reach its shaders: a shader reads only the host's values,
+its pictures, its own state grid and the settings sliders, which only the person moves. So a button
+can't tell a character that a treat was given. This adds the smallest generic way.
+
+```json
+"values": [{"id": "treats"}, {"id": "bowl"}],
+"entries": [
+  {"name": "treat", "kind": "value", "label": "Give a treat", "value": "treats", "op": "add", "by": 1,
+   "input_schema": {"type": "object", "x-solidcraft-icon": "icons/treat.svg"}},
+  {"name": "fill", "kind": "value", "label": "Fill the food bowl", "value": "bowl", "op": "time",
+   "input_schema": {"type": "object", "x-solidcraft-icon": "icons/bowl.svg"}}
+]
+```
+
+```wgsl
+fn sc_value(i: u32) -> f32  // the plugin's i-th declared value; 0 for any other i
+```
+
+| | |
+|---|---|
+| Values | Up to 8 named numbers per plugin, declared in its manifest, all starting at 0. Only that plugin's own shaders read them, in declared order. |
+| Setting one | An entry of `"kind": "value"` needs no runtime: `"set"` puts `by` in the value, `"add"` adds `by`, and `"time"` puts the current `sc.time` in it (so a shader can tell how long ago it happened). A plugin with a runtime may also call `shaders.set-value(id, x)` from any entry. Only finite numbers are kept, clamped to plus or minus a million. |
+| As commands | These are ordinary plugin entries: placed in slots like any other, with their icon, a ribbon button and a Plugins menu item, and callable over MCP. |
+| What they never touch | The design and undo: setting a value is not an edit, never marks the design changed and is never saved in it. Values last for the session and go back to 0 when the app restarts or the plugin is turned off or removed. |
+
+Where a treat lands needs nothing new: the shader sees the count change and reads `sc.pointer`
+that frame, or uses the middle of the view when the button was pressed away from it.
+
 ### Tests
 
 Each on the desktop renderer, with test overlays:
@@ -862,6 +893,11 @@ Each on the desktop renderer, with test overlays:
    design's changed state are as before, and every saved view is unchanged.
 8. **The idle turn is capped.** `idle_turn()` returning 1000 turns at 30 degrees per second, and
    the turn stops after 720 degrees.
+9. **Values.** `set`, `add` and `time` entries change `sc_value` as described, with no runtime; a
+   non-finite value from `shaders.set-value` is refused; another plugin's shader reads 0.
+10. **Values stay out of the design.** After setting values, the undo history, the design's
+    changed state and a saved file are byte-equal to before; values read 0 after a restart and
+    after the plugin is turned off and on.
 
 ### Alternatives considered
 
@@ -877,3 +913,7 @@ Each on the desktop renderer, with test overlays:
   meaning attached serves all of them.
 - **The full-resolution depth buffer or model data.** More than any character needs; the
   quarter-size, 8-bit, scale-free picture is enough to hide and climb convincingly.
+- **Commands that write into the shader's state grid.** The grid belongs to the shader's own
+  step; letting outside code write texels into it would make every shader guard against changes
+  mid-step. Named values the shader reads are simpler to check and to explain.
+- **Saving values in the design.** A treat given in one session is not part of anyone's part.
