@@ -4572,7 +4572,9 @@ fn a_coil_follows_its_named_axis_after_redefinition_and_save() {
     let loaded: solidcraft_doc::Document = serde_json::from_value(value).unwrap();
     match &loaded.find_feature("Spring").unwrap().kind {
         FeatureKind::Coil { axis_ref, reversed, .. } => {
-            assert!(matches!(axis_ref, Some(solidcraft_doc::AxisRef::Construction { name }) if name.as_ref() == "RenamedSpin"));
+            assert!(
+                matches!(axis_ref, Some(solidcraft_doc::AxisRef::Construction { feature }) if *feature == loaded.find_feature("RenamedSpin").unwrap().id)
+            );
             assert!(*reversed);
         }
         other => panic!("expected coil: {other:?}"),
@@ -7747,14 +7749,22 @@ fn construction_plane_not_shadowed_by_case_folded_sketch() {
     let err_name = s.execute("construct.plane.offset", &json!({"base": "onlysketch", "offset": "5 mm"})).unwrap_err().to_string();
     assert!(err_name.contains("is not a construction plane"), "{err_name}");
 
-    // `timeline.edit` keeps a revolve's construction axis `R` as a name even when a plane `r` exists.
+    // `timeline.edit` resolves a revolve's construction axis `R` to the axis even when a plane `r` exists.
     run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 0, 0]}, "b": {"point": [0, 0, 10]}, "name": "R"}));
-    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "4 mm", "name": "r"}));
+    let axis_id = s.doc.features.last().unwrap().id;
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "RevSk"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 0], "p1": [10, 5]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.revolve", json!({"sketch": "RevSk", "axis": "R", "angle": "180 deg", "operation": "new", "body_name": "RevBody"}));
     let rev_id = s.doc.features.last().unwrap().id;
-    run(&mut s, "timeline.edit", json!({"feature": rev_id, "set": {"angle": "90 deg"}}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "4 mm", "name": "r"}));
+    run(&mut s, "timeline.edit", json!({"feature": rev_id, "set": {"axis": {"type": "construction", "name": "R"}, "angle": "90 deg"}}));
     assert!(s.model.result(rev_id).is_some_and(|r| r.error.is_none()), "{:?}", s.model.result(rev_id));
+    assert!(
+        matches!(
+            s.doc.feature(rev_id).map(|f| &f.kind),
+            Some(solidcraft_doc::FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::Construction { feature }, .. }) if feature.0 == axis_id
+        ),
+        "revolve axis should resolve to construction axis `R` (id {axis_id})"
+    );
 }

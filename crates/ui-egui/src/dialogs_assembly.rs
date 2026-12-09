@@ -855,8 +855,8 @@ pub(crate) fn side_pick(app: &SolveApp, o: &JointOrigin) -> Option<Sel> {
             let name = match axis.as_ref() {
                 solidcraft_engine::doc::joints::AxisRef::Name(name) => Some(name.clone()),
                 solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Origin { axis }) => Some(axis.clone()),
-                solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Construction { name }) => {
-                    Some(name.clone())
+                solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Construction { feature }) => {
+                    s.doc.feature(feature.0).map(|f| f.name.clone())
                 }
                 solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Datum { datum }) => Some(datum.key()),
                 _ => None,
@@ -3311,8 +3311,15 @@ fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Value, String>
             Ok(value)
         }
         Sel::ExternalSketchCurve { sketch, id } => feature_ref(*sketch, json!({"type":"sketch_line","sketch":sketch,"curve":id})),
-        Sel::Axis { name, .. } | Sel::Plane { name, .. } => {
+        Sel::Axis { name, feature } | Sel::Plane { name, feature } => {
             let axis = matches!(sel, Sel::Axis { .. });
+            let construction_ref = |id: u64| feature_ref(id, json!({"type":if axis { "construction" } else { "construction_plane" },"feature":id}));
+            // A pick with an id is the construction it names (#28984), whatever its name: an older
+            // design may hold a construction plane called `XY`.
+            if let Some(id) = feature {
+                let construction = model.construct.iter().find(|c| c.feature == *id).ok_or("alignment construction no longer exists")?;
+                return construction_ref(construction.feature);
+            }
             if let Some(datum) = solidcraft_engine::doc::construct::DatumRef::parse_key(name) {
                 let [occurrence] = datum.path.as_slice() else {
                     return Err("secondary alignment on nested occurrence paths is not supported yet".into());
@@ -3334,12 +3341,13 @@ fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Value, String>
                 let reference = if axis { json!({"type":"origin_axis","axis":name}) } else { json!({"type":"origin_plane","plane":name}) };
                 return Ok(json!({"reference":reference,"occurrence":0}));
             }
+            // A pick without an id: the construction of that name, when it is the only one.
             let mut found = model.construct.iter().filter(|c| c.name == *name);
             let construction = found.next().ok_or("alignment construction no longer exists")?;
             if found.next().is_some() {
                 return Err("alignment construction name is ambiguous".into());
             }
-            feature_ref(construction.feature, json!({"type":if axis { "construction" } else { "construction_plane" },"feature":construction.feature}))
+            construction_ref(construction.feature)
         }
         _ => Err("select a planar face, cylindrical axis, exact edge, sketch line, axis or plane".into()),
     }
