@@ -734,9 +734,33 @@ impl<'keys> ManifoldKernelAdapter<'keys> {
             });
         }
         let options = self.merge.options;
-        manifold_boolean(
+        let assigned = manifold_boolean(
             kernels, primary, other, self, state, attributes, options, manifold, operation, lock,
-        )
+        )?;
+        if assigned
+            && options.boolean_post_process
+            && !options.imprinting
+            && !options.imprint_and_classify_faces
+            && matches!(
+                operation,
+                BooleanOperation::Union
+                    | BooleanOperation::Difference
+                    | BooleanOperation::Intersection
+                    | BooleanOperation::ExclusiveOr
+                    | BooleanOperation::Slice
+            )
+        {
+            if let Some(body) = primary.as_mut() {
+                // The merge has restored the result to world coordinates. Certify the
+                // copied boundaries at the coordinates and tolerances the result keeps.
+                crate::heal::bad_gaps::tighten_copied_edge_tolerances(
+                    kernels.primary,
+                    body,
+                    &self.merge.intersector.copied_edges,
+                )?;
+            }
+        }
+        Ok(assigned)
     }
 
     /// The geometry identity used by the canonical B-rep cache, including shared
@@ -1687,16 +1711,7 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         })
         .and_then(|r| r);
         self.merge.intersector = cleanup.mates;
-        result?;
-        // A copy from a coarser operand can keep a tolerance wider than the result allows.
-        // Re-enclose the gaps only on copies. Intersection edges keep their construction bounds.
-        crate::heal::bad_gaps::tighten_wide_tolerances(
-            kernels.primary,
-            primary,
-            self.merge.intersector.copied_edges.iter().copied(),
-            crate::heal::bad_gaps::TrimAvailability::Lazy,
-        )?;
-        Ok(())
+        result
     }
 
     fn object_key(&self, other: bool, entity: MergeEntity) -> ObjectKey {
