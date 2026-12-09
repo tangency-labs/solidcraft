@@ -6913,6 +6913,12 @@ const CHAIN_FIRST: f64 = 0.125;
 /// the first, where Krawczyk's test fails (by the quarter, 10 steps up the leg).
 const CHAIN_GROWTH: f64 = 1.25;
 
+/// The most times [`FootBlend::prove_chain`] halves one of its steps up the leg where its
+/// test fails (the first step toward the root, or a box of the climb, each its own count):
+/// as many as [`PROOF_HALVINGS`] halves a piece along the joint. Near the root a step's box
+/// spans a fair part of a small tube's turn, which a test over the whole step can fail on.
+const CHAIN_HALVINGS: usize = PROOF_HALVINGS;
+
 /// How far from the root [`FootBlend::prove_chain`] starts, in bounds on the gap between the
 /// support's point on the root's path and the root: there the gap moves the branch's direction
 /// by at most one part in this many (the root itself is known no closer than that gap).
@@ -8518,7 +8524,10 @@ impl FootBlend {
     /// The leg is climbed in steps from [`CHAIN_FIRST`] of it, each [`CHAIN_GROWTH`] times as
     /// far from the root as the one before, each a box ([`FootBlend::prove_box`]:
     /// Krawczyk's test with `t` over the piece and `ρ` over the step), the last about the
-    /// foot's own path. Below the first step, where the equations' two rows meet at the root
+    /// foot's own path. A step whose test fails is halved in `ρ`, at most
+    /// [`CHAIN_HALVINGS`] times, its middle a point proved as the steps' are (the first step
+    /// toward the root, never to `start` or below); a chain proved without one takes the same
+    /// steps as before. Below the first step, where the equations' two rows meet at the root
     /// (`|S − e|² = ρ²` loses its rank), the points are taken as `x = r(t) + ρ y` about the
     /// root's path `r(t)` on the form (the stations' roots on it, joined), and the test runs on
     /// `y` with the equations divided by `ρ` and `ρ²` (`W = (S(x) − e)/ρ`: `W·e′ = 0`,
@@ -8632,27 +8641,18 @@ impl FootBlend {
         if !start.is_finite() || start >= first {
             return Ok(None);
         }
-        // the branch's points at t̃ at each step's leg (the station's foot there), on the form;
-        // the boxes are anchored at them, the last at the foot's path's middle
+        // the branch's point at (t̃, ρ) (the station's foot there), on the form near `near`,
+        // proved at its own (t̃, ρ) to rounding: where two boxes meet, this point in the regions
+        // of both (each the only root there) makes their roots one; and the root on the support
         let (root, tangent) = self.root_at(k, tm)?;
-        let mut x: Vec<[f64; 2]> = Vec::new();
-        let mut root_uv = None;
-        let mut at = Point2::new(mr0, mr1);
-        for &rho in &steps {
+        let point = |rho: f64, near: Point2| -> Result<Option<(Point2, [Ivl; 2], Point2)>> {
             let Ok((p, _, r)) = self.foot(k, i, root, tangent, rho, None)? else {
                 return Ok(None);
             };
-            root_uv = Some(r);
-            let Some(u) = support.place(k, p, Some(at))? else {
+            let Some(u) = support.place(k, p, Some(near))? else {
                 return Ok(None);
             };
-            at = support.unwrapped(u, at);
-            x.push([at.x, at.y]);
-        }
-        // each of them proved at its own (t̃, ρ), to rounding: where two boxes meet, this point
-        // in the regions of both (each the only root there) makes their roots one
-        let mut held: Vec<[Ivl; 2]> = Vec::new();
-        for (&rho, &[u, v]) in steps.iter().zip(&x) {
+            let at = support.unwrapped(u, near);
             let Some((kp, _)) = Self::prove_box(
                 support,
                 leader,
@@ -8660,7 +8660,7 @@ impl FootBlend {
                 tm,
                 [rho, rho],
                 rho,
-                [u, v],
+                [at.x, at.y],
                 [0.0; 2],
                 [0.0; 2],
             )?
@@ -8668,10 +8668,23 @@ impl FootBlend {
                 return Ok(None);
             };
             let [k0, k1] = kp;
-            held.push([Ivl::from(u) + k0, Ivl::from(v) + k1]);
+            Ok(Some((at, [Ivl::from(at.x) + k0, Ivl::from(at.y) + k1], r)))
+        };
+        // each step's leg, the point its box is anchored at (the last at the foot's path's
+        // middle) and its proved point
+        let mut nodes: Vec<(f64, [f64; 2], [Ivl; 2])> = Vec::with_capacity(steps.len());
+        let mut root_uv = None;
+        let mut at = Point2::new(mr0, mr1);
+        for &rho in &steps {
+            let Some((p, held, r)) = point(rho, at)? else {
+                return Ok(None);
+            };
+            root_uv = Some(r);
+            at = p;
+            nodes.push((rho, [p.x, p.y], held));
         }
-        if let Some(last) = x.last_mut() {
-            *last = foot.mid;
+        if let Some(last) = nodes.last_mut() {
+            last.1 = foot.mid;
         }
         // the form's sense against the support's own normal, which the side was read against
         let Some(r) = root_uv else {
@@ -8687,16 +8700,12 @@ impl FootBlend {
         }
         let sense = side.side * agree.signum();
         let normal = icross(pr.at(1, 0), pr.at(0, 1));
-        // below the first step: y = (x − r(t))/ρ about the first point, W = gap/ρ + S̄_x y
-        // (S̄_x the form's partials over the segment from r(t) to x, in r(T) + [0, ρ₁] Y)
-        let Some(&[x1u, x1v]) = x.first() else {
-            return Ok(None);
-        };
-        let y_mid = [(x1u - mr0) / first, (x1v - mr1) / first];
-        let lifted_gap = v_scale(gap, Ivl::from(1.0) / Ivl::new(start, first));
-        let reach = Ivl::new(0.0, first);
+        // below the first step, at `first`: y = (x − r(t))/ρ about the first point, W = gap/ρ +
+        // S̄_x y (S̄_x the form's partials over the segment from r(t) to x, in r(T) + [0, ρ₁] Y)
         let [p0, p1] = path;
-        let lift = |y: [Ivl; 2]| -> Result<Option<[V3<Ivl>; 3]>> {
+        let lift = |first: f64, y: [Ivl; 2]| -> Result<Option<[V3<Ivl>; 3]>> {
+            let lifted_gap = v_scale(gap, Ivl::from(1.0) / Ivl::new(start, first));
+            let reach = Ivl::new(0.0, first);
             let [y0, y1] = y;
             Ok(support
                 .partials([p0 + reach * y0, p1 + reach * y1], 1)?
@@ -8706,22 +8715,40 @@ impl FootBlend {
                     [w, su, sv]
                 }))
         };
-        let value = |y: [Ivl; 2]| -> Result<Option<[Ivl; 2]>> {
-            Ok(lift(y)?.map(|[w, ..]| [idot(w, d), idot(w, w) - Ivl::from(1.0)]))
-        };
-        let jacobian = |y: [Ivl; 2]| -> Result<Option<[[Ivl; 2]; 2]>> {
-            Ok(lift(y)?.map(|[w, su, sv]| {
-                [
-                    [idot(su, d), two * idot(w, su)],
-                    [idot(sv, d), two * idot(w, sv)],
-                ]
-            }))
-        };
-        let Some((ky, region)) = krawczyk_about(y_mid, &value, &jacobian)? else {
-            return Ok(None);
+        // a first step not proved is halved toward the root, at most CHAIN_HALVINGS times and
+        // never to `start` or below; its upper half becomes a box of the climb
+        let mut halvings = 0;
+        let (ky, region, first) = loop {
+            let Some(&(first, [x1u, x1v], _)) = nodes.first() else {
+                return Ok(None);
+            };
+            let y_mid = [(x1u - mr0) / first, (x1v - mr1) / first];
+            let value = |y: [Ivl; 2]| -> Result<Option<[Ivl; 2]>> {
+                Ok(lift(first, y)?.map(|[w, ..]| [idot(w, d), idot(w, w) - Ivl::from(1.0)]))
+            };
+            let jacobian = |y: [Ivl; 2]| -> Result<Option<[[Ivl; 2]; 2]>> {
+                Ok(lift(first, y)?.map(|[w, su, sv]| {
+                    [
+                        [idot(su, d), two * idot(w, su)],
+                        [idot(sv, d), two * idot(w, sv)],
+                    ]
+                }))
+            };
+            if let Some((ky, region)) = krawczyk_about(y_mid, &value, &jacobian)? {
+                break (ky, region, first);
+            }
+            let half = 0.5 * first;
+            if halvings >= CHAIN_HALVINGS || start >= half {
+                return Ok(None);
+            }
+            halvings += 1;
+            let Some((p, held, _)) = point(half, Point2::new(mr0, mr1))? else {
+                return Ok(None);
+            };
+            nodes.insert(0, (half, [p.x, p.y], held));
         };
         // it leaves along the face
-        let Some([w, ..]) = lift(ky)? else {
+        let Some([w, ..]) = lift(first, ky)? else {
             return Ok(None);
         };
         let into = idot(w, icross(normal, d)) * Ivl::from(sense);
@@ -8732,6 +8759,7 @@ impl FootBlend {
         // the first step and `y` in Krawczyk's box: their enclosure; and those nearer the root
         // than `start`, in the ball of that radius about the joint's piece
         if let Some(c) = cover.as_deref_mut() {
+            let reach = Ivl::new(0.0, first);
             let [ky0, ky1] = ky;
             let Some(q) = support.partials([p0 + reach * ky0, p1 + reach * ky1], 0)? else {
                 return Ok(None);
@@ -8753,7 +8781,7 @@ impl FootBlend {
         }
         // the point at (t̃, ρ₁) in its region: y = (x − r(t̃))/ρ₁
         let inside = |e: Ivl, r: Ivl| e.lo > r.lo && e.hi < r.hi;
-        let Some(&[p0u, p0v]) = held.first() else {
+        let Some(&(_, _, [p0u, p0v])) = nodes.first() else {
             return Ok(None);
         };
         let [g0r, g1r] = region;
@@ -8761,17 +8789,17 @@ impl FootBlend {
         if !inside((p0u - m0) * lift1, g0r) || !inside((p0v - m1) * lift1, g1r) {
             return Ok(None);
         }
-        let tops = steps.len().saturating_sub(1);
-        for (q, ((r, p), h)) in steps
-            .windows(2)
-            .zip(x.windows(2))
-            .zip(held.windows(2))
-            .enumerate()
-        {
-            let (&[r0, r1], &[[u0, v0], [u1, v1]], &[[a0, a1], [b0, b1]]) = (r, p, h) else {
+        // the climb, box by box: a box not proved is halved in ρ, at most CHAIN_HALVINGS times
+        // (its own count), the middle a point proved as the steps' are
+        let mut depth = vec![0_usize; nodes.len().saturating_sub(1)];
+        let mut q = 0;
+        while q + 1 < nodes.len() {
+            let (Some(&(r0, [u0, v0], [a0, a1])), Some(&(r1, [u1, v1], [b0, b1])), Some(&halved)) =
+                (nodes.get(q), nodes.get(q + 1), depth.get(q))
+            else {
                 return Ok(None);
             };
-            let top = q + 1 == tops;
+            let top = q + 2 == nodes.len();
             // along the joint, the root's slope moved toward the foot's with the leg; the last
             // step the foot's own
             let along = if top {
@@ -8794,7 +8822,19 @@ impl FootBlend {
                 out,
             )?
             else {
-                return Ok(None);
+                if halved >= CHAIN_HALVINGS {
+                    return Ok(None);
+                }
+                let rm = 0.5 * (r0 + r1);
+                let Some((p, held, _)) = point(rm, Point2::new(u0, v0))? else {
+                    return Ok(None);
+                };
+                nodes.insert(q + 1, (rm, [p.x, p.y], held));
+                if let Some(h) = depth.get_mut(q) {
+                    *h = halved + 1;
+                }
+                depth.insert(q + 1, halved + 1);
+                continue;
             };
             // the strip's points over the step: `x = mid + along (t − t̃) + out (ρ − r1) + δ`,
             // `δ` in Krawczyk's box, and their enclosure
@@ -8830,6 +8870,7 @@ impl FootBlend {
                     return Ok(None);
                 }
             }
+            q += 1;
         }
         Ok(Some(normal))
     }

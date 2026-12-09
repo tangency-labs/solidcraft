@@ -3849,6 +3849,82 @@ fn a_leg_far_past_a_narrow_face_is_refused_with_the_leg_that_fits() {
     }
 }
 
+/// A step of the chain from the root to the foot whose test fails over the whole step is
+/// halved in `ρ` (#24180 W80): near the root a step's box spans a fair part of a small
+/// tube's turn. A bead of legs 2 round a branch of diameter 10 leaning 50 degrees on a main
+/// tube of 40 failed its first step; one of legs 6 round a branch of diameter 20 turned 45
+/// degrees about its axis failed a step near the toe. Neither is refused as not certified
+/// now, and the tubes are unchanged. (What the build meets after the proof on these joints,
+/// a foot's solve past the branch's seam and a strip across it, is #29389's and #29434's;
+/// with both, each bead builds and is sound.)
+#[test]
+fn a_chain_step_not_proved_whole_is_halved_up_the_leg() {
+    let (sin, cos) = det::sin_cos(50.0_f64.to_radians());
+    let cases = [
+        (
+            "a branch of 10 leaning 50",
+            5.0,
+            Vec3::new(sin, 0.0, cos),
+            0.0_f64,
+            2.0,
+        ),
+        (
+            "a branch of 20 turned 45",
+            10.0,
+            Vec3::new(1.0, 0.0, 0.0),
+            45.0,
+            6.0,
+        ),
+    ];
+    for (what, r, d, turn, legs) in cases {
+        let [main, branch] = branch_on_main(r, d);
+        let mut k = kernel();
+        let (mut part, joints) = spun_tubes(&mut k, &[(main, 0.0), (branch, turn.to_radians())]);
+        assert_eq!(joints.len(), 1, "{what}");
+        let before = smb(&k, &part);
+        let size = ChamferSize::Distances([legs; 2]);
+        let got = weld_bead_body(&mut k, &mut part, &joints, &[size], 0.0, &[], &[], SQUARE);
+        if let Err(e) = &got {
+            assert!(
+                !matches!(e.blend_failure(), Some(BlendFailure::NotCertified { .. })),
+                "{what}, legs {legs}: {e}"
+            );
+        }
+        assert!(smb(&k, &part) == before, "{what}: the tubes changed");
+    }
+}
+
+/// The chain from the root to the foot is proved where the joint starts exactly on the
+/// support's seam (#24180 W80): round the tee (a branch of diameter 20 on a main tube of 40)
+/// the joint's closed edge starts on the branch's seam, so its first piece's root path ends
+/// on the seam of the branch's form. The bead of legs 3 is certified and sound.
+#[test]
+fn a_chain_that_starts_on_the_support_s_seam_is_proved() {
+    let [main, branch] = branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0));
+    let mut k = kernel();
+    let (mut part, joints) = spun_tubes(&mut k, &[(main, 0.0), (branch, 0.0)]);
+    assert_eq!(joints.len(), 1);
+    // the joint's start, at its angle about the branch's axis from where the branch's seam
+    // lies (`spun_tubes`' X axis for a tube not turned)
+    let lo = edge::interval(&part, joints[0]).unwrap().min();
+    let curve = edge::curve(&part, joints[0]).unwrap().unwrap();
+    let start = curve.evaluate(&k, lo, 0, true, false).unwrap()[0];
+    let seam = Vec3::new(0.0, 0.0, 1.0).cross(branch.d).unitize().unwrap();
+    let w = start - branch.o;
+    let w = w - branch.d * w.dot(branch.d);
+    let off = det::atan2(w.dot(branch.d.cross(seam)), w.dot(seam)).to_degrees();
+    assert!(
+        off.abs() <= 1e-6,
+        "the joint starts {off} degrees off the seam"
+    );
+    let before = smb(&k, &part);
+    let size = ChamferSize::Distances([3.0; 2]);
+    let mut body = weld_bead_body(&mut k, &mut part, &joints, &[size], 0.0, &[], &[], SQUARE)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(smb(&k, &part) == before, "the tubes changed");
+    assert_sound(&mut k, &mut body, "legs 3 round the tee");
+}
+
 /// A leg is named only where that side's feet are proved at it, by the proof the build runs
 /// on the same segments, and "no toe at the leg" only where the face's section is proved not
 /// to reach the leg (#23874). Round the tee (a branch of diameter 20 on a main tube of 40) no
