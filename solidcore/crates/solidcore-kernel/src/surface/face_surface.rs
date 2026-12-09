@@ -1274,7 +1274,14 @@ fn canonical_revolution(
         Vec3::new(0.0, 1.0, 0.0)
     };
     let x_ref = (seed - axis * seed.dot(axis)).unitize().ok()?;
+    // Not upstream (#27204): the meridian is made square to the axis once more. It is the radial
+    // part of a profile point's offset from `origin`, the foot of the world origin on the axis,
+    // which for a part placed far out lies far along the axis from the profile (206 000 mm for a
+    // ball moved to (1e5, -2e5, 5e4)); there it carries the rounding of the whole offset and
+    // leans along the axis by about 1e-12, and `rot_vec` turns that lean times the distance along
+    // the axis into the radius of every turned point.
     let meridian = meridian_direction(origin, axis, profile)?;
+    let meridian = (meridian - axis * meridian.dot(axis)).unitize().ok()?;
     let y_m = axis.cross(meridian);
     let y_ref = axis.cross(x_ref);
     let rot_vec = |v: Vec3| x_ref * v.dot(meridian) + y_ref * v.dot(y_m) + axis * v.dot(axis);
