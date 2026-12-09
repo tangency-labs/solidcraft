@@ -5257,10 +5257,18 @@ fn freeze_offset_profiles(doc: &mut solidcraft_doc::Document, sketch: u64, bound
     let mut reserved_sorted = reserved.clone();
     reserved_sorted.sort();
     for feature in &mut doc.features {
+        let mut selections = Vec::new();
         for (source, selection) in feature.kind.profile_sels_mut() {
             if source != sketch {
                 continue;
             }
+            match selection {
+                // Each pick of a mixed list is frozen as it would be alone in a list.
+                ProfileSel::Mixed { picks } => selections.extend(picks.iter_mut()),
+                selection => selections.push(selection),
+            }
+        }
+        for selection in selections {
             match selection {
                 ProfileSel::OffsetBoundaries { associations } if associations.iter().any(|id| id == association) => {
                     let mut loops = Vec::with_capacity(associations.len());
