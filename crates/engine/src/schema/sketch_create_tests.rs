@@ -268,6 +268,7 @@ fn creation_schemas_and_the_key_check_agree() {
             "sketch",
             "text",
             "text_expression",
+            "vertical_align",
         ],
     );
     assert_keys(
@@ -291,6 +292,7 @@ fn creation_schemas_and_the_key_check_agree() {
             "sketch",
             "text",
             "text_expression",
+            "vertical_align",
         ],
     );
     // Every command has a contract and an output schema, and the edit's items too.
@@ -441,6 +443,8 @@ fn strict_keeps_todays_errors_before_the_sketch() {
         ("sketch.text", json!({"at": at, "text": "x", "reverse": []})),
         ("sketch.text", json!({"at": at, "text": "x", "align": "up"})),
         ("sketch.text", json!({"at": at, "text": "x", "align": 5})),
+        ("sketch.text", json!({"at": at, "text": "x", "vertical_align": "left"})),
+        ("sketch.text", json!({"at": at, "text": "x", "vertical_align": 5})),
         ("sketch.text", json!({"at": at, "text": "x", "letter_spacing": "wide"})),
         ("sketch.text", json!({"at": at, "text": "x", "line_spacing": 0})),
         ("sketch.text", json!({"at": at, "text": "x", "line_spacing": "1 - 1"})),
@@ -554,6 +558,7 @@ fn strict_keeps_todays_errors_in_a_sketch() {
         ("sketch.edit_text", json!({"link": t, "font": false})),
         ("sketch.edit_text", json!({"link": t, "bold": "no"})),
         ("sketch.edit_text", json!({"link": t, "align": "middle"})),
+        ("sketch.edit_text", json!({"link": t, "vertical_align": "left"})),
         ("sketch.edit_text", json!({"link": t, "letter_spacing": true})),
         ("sketch.edit_text", json!({"link": t, "line_spacing": -1})),
         ("sketch.edit_text", json!({"link": t, "path": 3})),
@@ -757,6 +762,9 @@ fn creation_replies_match_the_output_schema() {
     let expr = text(&mut s, json!({"text": "Param", "at": ["1 + 1", 230], "height": "tall", "angle": "30 deg"}));
     // An expression that names no parameter is the number it comes to.
     assert_eq!(expr["exprs"], json!({"height": "tall"}), "{expr}");
+    for word in ["baseline", "top", "middle", "center", "centre", "bottom", " TOP "] {
+        text(&mut s, json!({"text": "Up", "at": [0, 240], "vertical_align": word}));
+    }
     let on_path = text(&mut s, json!({"text": "Curve", "at": [0, 0], "path": "l1", "align": " RIGHT ", "reverse": true}));
     assert_eq!(on_path["guide"], json!("l1"), "{on_path}");
     let other = text(&mut s, json!({"text": "Other", "at": [0, 260]}));
@@ -949,6 +957,9 @@ fn the_creation_schemas_take_what_the_handlers_read() {
             (json!({"text": "x", "at": [0, 0]}), true),
             (json!({"text_expression": "'x'", "at": ["w / 2", "5"]}), true),
             (json!({"text": "x", "at": {"x": 1, "y": 2}, "height": "h", "angle": "30 deg", "align": "CENTRE", "path": ""}), true),
+            (json!({"text": "x", "at": [0, 0], "vertical_align": "middle"}), true),
+            (json!({"text": "x", "at": [0, 0], "vertical_align": " Centre "}), true),
+            (json!({"text": "x", "at": [0, 0], "vertical_align": 5}), false),
             (json!({"text": "x"}), false),
             (json!({"at": [0, 0]}), false),
             (json!({"text": "x", "at": [0, 0], "height": 0}), false),
@@ -959,6 +970,7 @@ fn the_creation_schemas_take_what_the_handlers_read() {
         &[
             (json!({"link": "j1", "text": "y"}), true),
             (json!({"entity": "n1", "at": [1, 2]}), true),
+            (json!({"link": "j1", "vertical_align": "bottom"}), true),
             (json!({"edits": [{"link": "j1"}, {"entity": "n1", "height": 4}], "live": false}), true),
             (json!({"edits": []}), false),
             (json!({"edits": [{"text": "y"}]}), false),

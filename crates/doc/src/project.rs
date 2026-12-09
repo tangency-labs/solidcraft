@@ -4436,8 +4436,11 @@ fn exact_silhouette(body: &crate::ModelBody, plane: &Plane) -> Option<Vec<LinkGe
     let plane_text = format!("{plane:?}|{}", body.body.is_mesh());
     let size = body.body.size().to_bits();
     let mut record: Option<Option<String>> = None;
-    let mut written =
-        || record.get_or_insert_with(|| serde_json::to_string(body.body.record()).ok().filter(|r| r.len() <= OUTLINE_RECORD_MAX)).clone();
+    let mut written = || {
+        record
+            .get_or_insert_with(|| body.body.try_record().ok().and_then(|r| serde_json::to_string(r).ok()).filter(|r| r.len() <= OUTLINE_RECORD_MAX))
+            .clone()
+    };
     if let Ok(kept) = OUTLINES.lock() {
         let mut hit = kept.iter().filter(|k| k.plane == plane_text && k.size == size).find(|k| k.body.same_shape(&body.body));
         if hit.is_none() && kept.iter().any(|k| k.plane == plane_text && k.size == size) {
@@ -6463,7 +6466,7 @@ mod projection_cache_tests {
         let auto_sketch_id = doc
             .add_feature(
                 crate::FeatureKind::Sketch {
-                    plane: PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor.clone())) },
+                    plane: PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor.clone())), centred: false },
                     sketch: auto_sketch,
                 },
                 Some("AutoFaceSketch"),

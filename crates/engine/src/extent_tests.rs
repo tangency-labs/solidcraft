@@ -1534,6 +1534,31 @@ fn extrude_to_a_renamed_construction_plane_still_follows_it() {
     assert_block(&mut s, "Post", (20.0 * 10.0 * 40.0, 0.0, 40.0));
 }
 
+/// The point stored with a To construction point is only a point on it, so it names no face, even
+/// where it lies on a body's face: a From face picked with it keeps its own name, and the extrude
+/// still ends at the point after that body is gone (#8527).
+#[test]
+fn a_reference_point_on_a_body_face_names_no_face() {
+    let mut s = base_rectangle();
+    let plate =
+        run(&mut s, "solid.box", json!({"corner": [60, 60, 0], "length": 10, "width": 10, "height": 5, "body_name": "Plate"}))["feature"].clone();
+    let block =
+        run(&mut s, "solid.box", json!({"corner": [50, 40, 20], "length": 10, "width": 20, "height": 10, "body_name": "Block"}))["feature"].clone();
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 50, "name": "PX"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 50, "name": "PY"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "H", "name": "PZ"}));
+    // The point (50, 50, 25) lies inside the Block's face at x = 50.
+    run(&mut s, "construct.point.three_planes", json!({"a": "PX", "b": "PY", "c": "PZ", "name": "End"}));
+    let p = json!({"sketch": "Base", "from": [65, 65, 5], "to": {"construct_point": "End"}, "body_name": "Post"});
+    let id = run(&mut s, "solid.extrude", p)["feature"].clone();
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 20.0, 5.0, 25.0));
+    let names = &s.doc.feature(id.as_u64().unwrap()).unwrap().face_names;
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert!(names[0].starts_with(&format!("F{plate}:")), "only the Plate's top is named: {names:?}");
+    run(&mut s, "timeline.suppress", json!({"feature": block, "suppressed": true}));
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 20.0, 5.0, 25.0));
+}
+
 /// `operation: auto` reads where a To plane ends the extrude: from the top of a block down to a
 /// plane inside it, the extrude cuts (#8527).
 #[test]
