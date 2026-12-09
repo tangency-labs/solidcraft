@@ -1652,7 +1652,8 @@ fn thread_dialog_sends_the_original_expression_and_leaves_validation_to_the_comm
 /// where a taper thread was refused, asking for `from`), a shaft standing on a block, and a hole
 /// through a plate. Each face is 14 mm and the size the one of the series nearest a 10 mm shaft or
 /// an 18 mm hole, so most faces are set to a size off their own. Modelled, except the knuckle
-/// thread, whose round form is cosmetic only; Custom has no sizes to pick.
+/// thread, whose round form is cosmetic only (it takes the size nearest the face); Custom has no
+/// sizes to pick.
 #[test]
 fn every_series_builds_from_the_window_on_a_free_shaft_a_shaft_on_a_block_and_a_hole() {
     let open = |shape: usize| {
@@ -1686,7 +1687,13 @@ fn every_series_builds_from_the_window_on_a_free_shaft_a_shaft_on_a_block_and_a_
             if !(if internal { c.sides.internal } else { c.sides.external }) {
                 continue;
             }
-            let want = if internal { 18.0 } else { 10.0 };
+            // A cosmetic thread changes no face, so it keeps the size check: the size nearest the face.
+            let modeled = c.profile != ThreadProfile::Round;
+            let want = match (modeled, internal) {
+                (false, _) => 14.0,
+                (true, true) => 18.0,
+                (true, false) => 10.0,
+            };
             let Some(size) = sizes(c.item, internal)
                 .iter()
                 .filter_map(|d| threads::read_thread(d).ok().map(|t| (d.clone(), (t.major_diameter - want).abs())))
@@ -1698,7 +1705,6 @@ fn every_series_builds_from_the_window_on_a_free_shaft_a_shaft_on_a_block_and_a_
             };
             let mut h = open(shape);
             choose_listed(&mut h, "thread.series", &format!("thread.series.{key}"));
-            let modeled = c.profile != ThreadProfile::Round;
             if modeled {
                 click(&mut h, &["dialog:Modeled"]);
             }
