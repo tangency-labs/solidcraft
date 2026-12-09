@@ -3975,7 +3975,22 @@ mod native {
             .as_deref(),
             Some("Sample: missing row")
         );
-        for internal in ["component", "stack_bytes", "approval", "ui.panel", "ui.event", "ui_event"] {
+        for internal in [
+            "component",
+            "stack_bytes",
+            "approval",
+            "result",
+            "ui",
+            "ui.panel",
+            "ui.path",
+            "ui.data",
+            "ui.event",
+            "ui.event.value",
+            "ui_event",
+            "user-storage.value",
+            "form",
+            "progress",
+        ] {
             assert_eq!(
                 panel_refusal_reason(
                     &json!({"ok": false, "error": "bad", "plugin_error": {"kind": "invalid_input", "field": internal, "reason": "broken"}})

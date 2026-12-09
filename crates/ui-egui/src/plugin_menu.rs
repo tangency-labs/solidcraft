@@ -2942,10 +2942,7 @@ fn panel_refusal_reason(reply: &Value) -> Option<String> {
     let kind = plugin_error.get("kind").and_then(Value::as_str)?;
     match kind {
         "invalid_input" => {
-            if matches!(
-                plugin_error.get("field").and_then(Value::as_str),
-                Some("component" | "stack_bytes" | "approval" | "ui.panel" | "ui.event" | "ui_event")
-            ) {
+            if plugin_error.get("field").and_then(Value::as_str).is_some_and(is_host_wire_field) {
                 return None;
             }
         }
@@ -2960,6 +2957,14 @@ fn panel_refusal_reason(reply: &Value) -> Option<String> {
         .or_else(|| reply.get("error").and_then(Value::as_str).map(str::trim).filter(|reason| !reason.is_empty()))
         .unwrap_or_else(|| tr!("ui.plugin_no_result"));
     Some(reason.to_owned())
+}
+
+/// Host-detected package and wire fields whose `invalid-input` errors indicate a broken plugin
+/// protocol exchange rather than a normal user-facing refusal.
+fn is_host_wire_field(field: &str) -> bool {
+    matches!(field, "component" | "stack_bytes" | "approval" | "result" | "ui" | "ui_event" | "form" | "progress")
+        || field.starts_with("ui.")
+        || field.starts_with("user-storage")
 }
 
 fn poll_dialog(app: &mut SolveApp, id: u64) {
