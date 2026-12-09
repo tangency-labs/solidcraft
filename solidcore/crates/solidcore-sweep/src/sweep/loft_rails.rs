@@ -1030,10 +1030,10 @@ impl<'a> Loft<'a> {
         // Admit planar crossings on the original curves before exact covering or warp
         // refinement. Keep the crossings; wire parameters are resolved below on the
         // compatible representation, whose parametrisation can differ.
-        let mut planar_hits = Vec::with_capacity(rails.len());
+        let mut planar_hits = Vec::new();
         let admission = (|| {
             for rail in rails {
-                let mut hits = Vec::with_capacity(sources.len());
+                let mut hits = Vec::new();
                 for source in sources {
                     let hit = if let Some((origin, normal)) = source.plane {
                         let (t, hit) = rail_crossing(k, rail, origin, normal)?;
