@@ -282,13 +282,8 @@ pub(crate) fn start_control(app: &mut SolveApp, command: &'static str, req: &cra
 /// as `SolveApp::run` takes up a save it ran: the same `design.saved`, echo, status line, recent
 /// file and reply. A tab left or closed meanwhile takes it up as it takes up the window's own
 /// Save, and so does a save stopped from its row in the operations panel.
-fn finish_control(
-    app: &mut SolveApp,
-    command: &'static str,
-    outcome: Option<(Session, solidcraft_engine::Result<Value>)>,
-    request: Box<ControlSave>,
-) {
-    let ControlSave { reply, params, check, scope, chat_turn } = *request;
+fn finish_control(app: &mut SolveApp, command: &'static str, outcome: Option<(Session, solidcraft_engine::Result<Value>)>, request: ControlSave) {
+    let ControlSave { reply, params, check, scope, chat_turn } = request;
     let cancelled = matches!(&outcome, Some((_, Err(solidcraft_engine::EngineError::Cancelled(_)))));
     let r = solidcraft_engine::io::vfs::scoped(scope, || {
         crate::agent_chat::with_tool_request(app, chat_turn.as_ref(), |app| take_up_control(app, command, &params, outcome, cancelled))
@@ -506,7 +501,7 @@ pub fn tick(app: &mut SolveApp, wait: bool) {
     let Some(saving) = app.saving.take() else { return };
     let command = saving.command;
     let finished = match saving.take_outcome(wait) {
-        Ok((SaveFinished::Single(outcome), Some(request))) => return finish_control(app, command, *outcome, request),
+        Ok((SaveFinished::Single(outcome), Some(request))) => return finish_control(app, command, *outcome, *request),
         Ok((finished, _)) => finished,
         Err(pending) => {
             app.saving = Some(pending);
