@@ -817,9 +817,10 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
     };
     let Some(layout) = layout else { return };
     let Some(at) = proj.to_screen(plane.to_world(local)) else { return };
-    let rect = model_annotations::box_rect(kind, at, layout.size_mm);
+    let scale = model_annotations::view_pixels_per_mm(app, proj);
+    let rect = model_annotations::box_rect(kind, at, layout.size_mm, scale);
     let end = leader_end(app, k, &d.inputs).and_then(|e| proj.to_screen(e));
-    model_annotations::paint_box(painter, rect, end, kind, &layout, Tokens::get().accent, 1.0);
+    model_annotations::paint_box(painter, rect, end, kind, &layout, Tokens::get().accent, 1.0, scale);
     crate::scenario::publish_rect("viewport:model_gdt_preview", rect);
 }
 
