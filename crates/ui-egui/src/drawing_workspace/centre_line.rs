@@ -194,7 +194,7 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui.separator();
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let ok = ui_kit::button(ui, tr("ui.heading_ok"), if ready { Button::Primary } else { Button::Enabled(false) }).clicked();
+                let ok = ui_kit::button(ui, tr("ui.heading_ok"), if ready { Button::Primary } else { ui_kit::Button::Enabled(false) }).clicked();
                 let cancel = ui_kit::button(ui, tr("ui.cancel"), Button::Normal).clicked();
                 (ok || (enter && ready), cancel)
             })
