@@ -1731,6 +1731,45 @@ struct Miss {
     /// The largest misfit past the tolerance at the span's quarter points; 0 where only the
     /// midpoint misses.
     quarter: f64,
+    /// Every quarter point that misses does so by no more than the target's leans leave there
+    /// ([`lean_responses`]).
+    leaned: bool,
+}
+
+/// For each end of `tg` where it leans out of a face and takes a derivative, the spline of
+/// the error that the lean leaves in its fit, in `fit`'s space.
+///
+/// The fit is linear in its data. The end derivative it takes, `D`, is the curve's own, `c′`,
+/// without its part along the face's normal: `D = c′ − δ`, `|δ| = |d1| sin θ`
+/// ([`Lean::slope`]). So the fit is the fit with `c′` as end derivative minus the spline `e`
+/// with the same conditions, `δ` as that end derivative and 0 for all other data. `e = δ φ`,
+/// `φ` the response to a unit slope, so `|e(t)| = |δ| |φ(t)|`: exact at every `t`, for the
+/// mesh at hand. `e` is 0 at every break, and `φ` falls from each span to the next away from
+/// the end (by `2 − √3` on even spans), but not to nothing: the spans beside the end span miss
+/// by the lean too. By the triangle inequality a miss is at most the misfit of the fit with
+/// `c′` plus `Σ |e(t)|` over the ends, so one past its tolerance by more than that sum is not
+/// the leans' doing: a kink there is judged as anywhere else.
+fn lean_responses(fit: &EndFit, tg: &Target) -> Step<Vec<Vec<Vec3>>> {
+    let mut responses = Vec::new();
+    for (e, lean) in tg.lean.iter().enumerate() {
+        let (Some(l), Some(given)) = (lean, fit.given.get(e)) else {
+            continue;
+        };
+        if *given == 0 {
+            continue;
+        }
+        // any direction: only the length of `e` is read
+        let data: Vec<Vec3> = fit
+            .kinds
+            .iter()
+            .map(|&(end, order)| {
+                let slope = if end == e && order == 1 { l.slope } else { 0.0 };
+                Vec3::new(slope, 0.0, 0.0)
+            })
+            .collect();
+        responses.push(fit.interp.fit(&data)?);
+    }
+    Ok(responses)
 }
 
 /// The common cubic space of a direction and each target's control points in it, refined
@@ -1779,9 +1818,10 @@ struct Miss {
 /// it instead, and the miss is judged in a later round. A miss that is judged refuses the
 /// network instead of splitting under the conditions below.
 ///
-/// A leaning end whose slope error accounts for the miss is split instead, down to the
-/// numerical floors below: its error is at most `LEAN_PEAK h |d1| sin θ`, so narrowing
-/// the span compensates for an increased tangent strength without widening the tolerance.
+/// A span whose quarter-point misses the target's leaning ends account for is split instead,
+/// down to the numerical floors below: the end span, and the spans beside it that the end
+/// slope's error carries into ([`lean_responses`]). The error falls with the end span's width,
+/// so narrowing compensates for an increased tangent strength without widening the tolerance.
 ///
 /// - half the target's polyline through the span's ends and its quarter points is shorter than
 ///   `L* = tol / (2 · 0.0766 sin(TANGENT_TOL / 2))` (about 746 tol). A kink of angle `θ` at a
@@ -1912,6 +1952,7 @@ fn fit_direction(
                 })
                 .collect::<Step<_>>()?;
             let ctrl = fit.interp.fit(&data)?;
+            let responses = lean_responses(fit, tg)?;
             for s in 0..spans {
                 let h = br(s + 1) - br(s);
                 // A lean at the crossing this span ends at, if it accounts for a misfit here:
@@ -1925,6 +1966,8 @@ fn fit_direction(
                 };
                 let lean = end.and_then(|e| tg.lean.get(e).copied().flatten());
                 let (mut miss, mut quarter) = (0.0f64, 0.0f64);
+                // only a target with a leaning end can have a miss the lean accounts for
+                let mut leaned = !responses.is_empty();
                 for q in SAMPLES {
                     let t = br(s) + h * q;
                     let off = space.eval(&ctrl, t, 0)?.distance((tg.value)(t)?);
@@ -1933,6 +1976,11 @@ fn fit_direction(
                         // the late-miss rules judge the quarter points only
                         if q != 0.5 {
                             quarter = quarter.max(off);
+                            let mut carried = 0.0;
+                            for e in &responses {
+                                carried += space.eval(e, t, 0)?.length();
+                            }
+                            leaned &= off - tg.tol <= carried;
                         }
                         if worst.as_ref().is_none_or(|(w, ..)| off / tg.tol > *w) {
                             let lean = lean.filter(|l| LEAN_PEAK * h * l.slope >= off - tg.tol);
@@ -1947,6 +1995,7 @@ fn fit_direction(
                         off: miss,
                         ratio: miss / tg.tol,
                         quarter,
+                        leaned,
                     });
                 }
             }
@@ -1976,6 +2025,7 @@ fn fit_direction(
             target: ti,
             off,
             quarter,
+            leaned,
             ..
         } in late
         {
@@ -2034,15 +2084,11 @@ fn fit_direction(
             let tg = targets
                 .get_mut(ti)
                 .ok_or_else(|| internal("a target index"))?;
-            if let Some(l) = end.and_then(|e| tg.lean.get(e).copied().flatten()) {
-                // The end derivative differs from the curve by l.slope. Its cubic error
-                // is bounded by LEAN_PEAK * h * l.slope, so halving h reduces the error
-                // even when strength increases the slope. Grade this boundary layer rather
-                // than applying the interior kink's length floor to it. Keep the numerical
-                // floors, and let the sampled fit decide when it is close enough.
-                if !floor && LEAN_PEAK * h * l.slope >= off - tg.tol {
-                    continue;
-                }
+            // Grade a lean's boundary layer rather than applying the interior kink's length
+            // floor to it, within the numerical floors; the sampled fit decides when it is
+            // close enough.
+            if leaned && !floor {
+                continue;
             }
             let refusal = NetworkSurfaceRefusal::NotFitted {
                 what: tg.what,
@@ -8247,7 +8293,9 @@ mod tests {
             )
         };
         for continuity in [Continuity::G1, Continuity::G2] {
-            for theta in [0.1, 0.15] {
+            // 0.5° with G2 at high strength also misses in the span beside the end
+            // span, by the lean's error carried into it
+            for theta in [0.1, 0.15, 0.5] {
                 for step in 1..=30 {
                     let sigma = f64::from(step) / 10.0;
                     let (us, vs) = net(sigma, theta, continuity);
@@ -8922,8 +8970,10 @@ mod tests {
     /// A lean is named as the cause of a late miss only where it accounts for it (#24605
     /// review). A line rising at 0.5° from a G1 face, fitted with the face's tangent as its
     /// end derivative: grading fits the slope mismatch within tolerance. The same line
-    /// with an undeclared 5° kink 0.01 mm from the face still refuses: the kink's
-    /// error exceeds the lean allowance, so it is subject to the interior length floor.
+    /// with an undeclared 5° kink 0.01 or 0.015 mm from the face, in the span beside the
+    /// final end span or the one that holds the same point on coarser meshes, still
+    /// refuses: the kink's error exceeds what the lean carries there, so it is subject to
+    /// the interior length floor.
     #[test]
     fn a_lean_is_named_only_where_it_accounts_for_the_misfit() {
         let lean = Lean {
@@ -8934,14 +8984,14 @@ mod tests {
         };
         let rise = det::tan(0.5_f64.to_radians());
         let kink = det::tan(5.0_f64.to_radians());
-        let fitted = |bend: f64| {
+        let fitted = |bend: f64, at: f64| {
             let mut targets = [Target {
                 what: Fitted::Curve(v_id(0)),
                 value: Box::new(move |x: f64| {
                     Ok(v(
                         0.0,
                         10.0 * x,
-                        10.0 * (rise * x + bend * (x - 1e-3).max(0.0)),
+                        10.0 * (rise * x + bend * (x - at).max(0.0)),
                     ))
                 }),
                 ders: [vec![v(0.0, 10.0, 0.0)], Vec::new()],
@@ -8952,19 +9002,21 @@ mod tests {
             }];
             fit_direction(&Kernel::default(), &[0.0, 1.0], [1, 0], &mut targets).map(|_| "fitted")
         };
-        let r = fitted(0.0);
+        let r = fitted(0.0, 1e-3);
         assert!(r.is_ok(), "{r:?}");
-        let r = fitted(kink);
-        assert!(
-            matches!(
-                r,
-                Err(Stop::Refused(NetworkSurfaceRefusal::NotFitted {
-                    what: Fitted::Curve(id),
-                    joint: None,
-                    ..
-                })) if id == v_id(0)
-            ),
-            "{r:?}"
-        );
+        for at in [1e-3, 1.5e-3] {
+            let r = fitted(kink, at);
+            assert!(
+                matches!(
+                    r,
+                    Err(Stop::Refused(NetworkSurfaceRefusal::NotFitted {
+                        what: Fitted::Curve(id),
+                        joint: None,
+                        ..
+                    })) if id == v_id(0)
+                ),
+                "{at}: {r:?}"
+            );
+        }
     }
 }
