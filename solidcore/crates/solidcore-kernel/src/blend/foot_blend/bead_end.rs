@@ -107,12 +107,12 @@ pub fn face_holds_except(
 /// convex, the material falling away from the face (`is_convex_radial_sector`): a hole through
 /// the part, a blind hole or a pocket. A loop with a concave rim edge (a boss or stud standing
 /// on the face) is not one, nor is a loop whose orientation or convexity is not read (tangent,
-/// or a reading refused). The orientation and convexity are read on an exact copy of `b`, which
-/// is left as it came in.
+/// or a reading refused or not ported: as before holes were told). The orientation and convexity
+/// are read on an exact copy of `b`, which is left as it came in.
 ///
 /// # Errors
 ///
-/// Those of the topology and of the copy; an unported or cancelled reading.
+/// Those of the topology and of the copy; a cancelled reading.
 pub fn hole_loops(k: &Kernel, b: &mut Brep, face: FaceId) -> Result<Vec<LoopId>> {
     use crate::topology::edgeuse::p2::is_convex_radial_sector;
     use crate::topology::face::p3::compute_loop_orientation;
@@ -135,14 +135,14 @@ pub fn hole_loops(k: &Kernel, b: &mut Brep, face: FaceId) -> Result<Vec<LoopId>>
             'loops: for (l, rim) in inner {
                 match compute_loop_orientation(k, copy, face, l, None, false) {
                     Ok(OrientType::Opposite) => {}
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(e) if e.is_cancelled() => return Err(e),
                     // another orientation, or one not read: not a hole
                     Ok(_) | Err(_) => continue,
                 }
                 for eu in rim {
                     match is_convex_radial_sector(k, copy, eu, HOLE_RIM_SAMPLES, true, 0.0) {
                         Ok(true) => {}
-                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        Err(e) if e.is_cancelled() => return Err(e),
                         // a concave rim edge (a boss), or one not read: not a hole
                         Ok(false) | Err(_) => continue 'loops,
                     }
