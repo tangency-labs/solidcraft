@@ -9427,7 +9427,8 @@ Shape { geometry Box { size 2 2 2 } }",
 
     #[test]
     fn save_as_create_folders_is_opt_in_and_scoped() {
-        let base = name_dir("create-folders");
+        let base_dir = tempfile::tempdir().unwrap();
+        let base = base_dir.path();
         let (allowed, outside) = (base.join("allowed"), base.join("outside"));
         std::fs::create_dir_all(&allowed).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
@@ -9449,8 +9450,20 @@ Shape { geometry Box { size 2 2 2 } }",
             let saved = s.execute("file.save_as", &json!({"path": target_str, "create_folders": true})).unwrap();
             assert_eq!(saved["path"], target_str);
             assert!(target.is_file());
+
+            // Deleting a linked folder and saving to the same path with `create_folders: true`
+            // must still catch the self-referencing cycle before creating directories on disk.
+            let linked_missing = allowed.join("Deleted").join("Nested").join("cycle.sc");
+            let linked_dir = linked_missing.parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&linked_dir).unwrap();
+            std::fs::write(&linked_missing, solidcraft_io::write_design(&Document::new("CyclePart")).unwrap()).unwrap();
+            let mut asm = Session::default();
+            asm.execute("component.insert_design", &json!({"path": linked_missing})).unwrap();
+            std::fs::remove_dir_all(allowed.join("Deleted")).unwrap();
+            let err = asm.execute("file.save_as", &json!({"path": linked_missing, "create_folders": true})).unwrap_err().to_string();
+            assert!(err.contains("circular") || err.contains("cycle") || err.contains("itself"), "{err}");
+            assert!(!allowed.join("Deleted").exists(), "cycle refusal must not create folders");
         });
-        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

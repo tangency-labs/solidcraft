@@ -27,6 +27,16 @@ fn design_path<'de, D: Deserializer<'de>>(d: D, message: &str) -> Result<Option<
     }
 }
 
+fn folder_path_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "A folder path: text with something in it, under 4096 bytes (the schema's maxLength counts characters), and no NUL character.",
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4095,
+        "pattern": not_blank_pattern()
+    })
+}
+
 fn path_required<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     design_path(d, "A valid path is required")
 }
@@ -72,7 +82,7 @@ pub struct FileTransferParams {
     // "A valid path is required" is what a call without one hears.
     /// The saved design file to copy or move.
     #[serde(default, deserialize_with = "path_required")]
-    #[schemars(schema_with = "path_schema", transform = drop_default)]
+    #[schemars(schema_with = "folder_path_schema", transform = drop_default)]
     pub path: Option<String>,
     /// Where to put it, which also renames the file when the folder stays the same. Nothing is
     /// replaced: a call whose destination already exists is refused. Both ends must keep a
@@ -97,7 +107,7 @@ fn pattern_optional<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D
 
 fn pattern_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Optional case-insensitive wildcard filter on entry names supporting `*` and `?`.",
+        "description": "Optional case-insensitive wildcard filter on entry names supporting `*` and `?`, up to 256 UTF-8 bytes (the schema's maxLength counts characters).",
         "type": "string",
         "minLength": 1,
         "maxLength": 256,
@@ -124,7 +134,7 @@ pub struct FileListParams {
     // Optional in the type and required in the schema (`path_only_required`).
     /// The folder to list inside the allowed paths.
     #[serde(default, deserialize_with = "path_required")]
-    #[schemars(schema_with = "path_schema", transform = drop_default)]
+    #[schemars(schema_with = "folder_path_schema", transform = drop_default)]
     pub path: Option<String>,
     /// Optional case-insensitive wildcard filter (`*` and `?`) applied to entry names.
     #[serde(default, deserialize_with = "pattern_optional", skip_serializing_if = "Option::is_none")]
@@ -175,7 +185,7 @@ pub struct FileTrashParams {
     // Optional in the type and required in the schema (`path_only_required`).
     /// The saved design file to move to the system Trash.
     #[serde(default, deserialize_with = "path_required")]
-    #[schemars(schema_with = "path_schema", transform = drop_default)]
+    #[schemars(schema_with = "folder_path_schema", transform = drop_default)]
     pub path: Option<String>,
 }
 

@@ -169,9 +169,15 @@ mod imp {
         }
         let canonical = std::fs::canonicalize(dir)?;
         let mut out = Vec::new();
+        let mut examined = 0usize;
         let mut truncated = false;
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
+            if examined >= max_scan {
+                truncated = true;
+                break;
+            }
+            examined += 1;
             let ft = entry.file_type()?;
             let kind = if ft.is_dir() {
                 DirEntryKind::Folder
@@ -183,10 +189,6 @@ mod imp {
             let file_name = entry.file_name();
             if SCOPE.with(|s| s.borrow().as_ref().is_some_and(|scope| scope.hides_name(&canonical, &file_name))) {
                 continue;
-            }
-            if out.len() >= max_scan {
-                truncated = true;
-                break;
             }
             let meta = entry.metadata().ok();
             let size = (kind == DirEntryKind::File).then(|| meta.as_ref().map(|m| m.len())).flatten();
@@ -1557,12 +1559,28 @@ mod tests {
                 ]
             );
             let (capped, cap_trunc) = list_dir(&s(root.clone()), 2).unwrap();
-            assert_eq!(capped.len(), 2);
+            assert!(capped.len() <= 2);
             assert!(cap_trunc);
             let out_err = list_dir(&s(out.clone()), 100).unwrap_err();
             assert_eq!(out_err.kind(), std::io::ErrorKind::PermissionDenied);
             let file_err = list_dir(&s(root.join("Beta.sc")), 100).unwrap_err();
             assert_eq!(file_err.kind(), std::io::ErrorKind::InvalidInput);
+
+            let cap_dir = root.join("alpha");
+            for i in 0..4 {
+                std::fs::write(cap_dir.join(format!("vis_{i}.sc")), b"v").unwrap();
+            }
+            let (vis_capped, vis_trunc) = list_dir(&s(cap_dir), 2).unwrap();
+            assert_eq!(vis_capped.len(), 2);
+            assert!(vis_trunc);
+
+            let hidden_only = root.join("Zeta");
+            for i in 0..4 {
+                std::fs::write(hidden_only.join(format!(".hidden_{i}")), b"h").unwrap();
+            }
+            let (hid_capped, hid_trunc) = list_dir(&s(hidden_only), 2).unwrap();
+            assert!(hid_capped.is_empty());
+            assert!(hid_trunc);
         });
         let _ = std::fs::remove_dir_all(&base);
     }

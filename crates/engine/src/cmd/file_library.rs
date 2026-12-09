@@ -19,6 +19,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .any_part()
         .icon("open")
         .noundo()
+        .read_only()
         .doc_only()
         .contract(&LIST_CONTRACT)
         .output(output_schema_for::<FileListResult>)
