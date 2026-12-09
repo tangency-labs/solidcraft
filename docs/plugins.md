@@ -396,8 +396,8 @@ ordinary `<plugin>.<entry>` command for panels, scripts and MCP. The group's lab
 **Plugins** menu. Manage plugins in **Preferences › Plugins** (File › Plugins… opens it): install, turn on or off, and remove. Disabled entries remain listed but cannot be selected. Discovery examines at most 1,024
 package folders and 8,192 host slot items. Only enabled plugins contribute host menu and ribbon
 items. The host draws each slot item with the plugin's name,
-a plugin badge and the entry name. Plugins declare placement in their manifests and supply no
-widget, menu or ribbon code.
+a plugin badge and the entry's label (see [Button and menu labels](#button-and-menu-labels)).
+Plugins declare placement in their manifests and supply no widget, menu or ribbon code.
 
 | Declared slot | Placement (names ignore case) |
 |---|---|
@@ -410,6 +410,35 @@ The Design tab names are Model, Surface, Assemble, Insert, Inspect, Manage, View
 Sheet Metal and Weldments. Existing tab visibility and workspace rules still apply.
 For example, `{"kind":"menu","name":"File"}` places an entry in File;
 `{"kind":"ribbon","name":"Model"}` places it in Model.
+
+### Button and menu labels
+
+A slot can carry its own `label`, the text its button or menu item shows, so an entry named
+`quick-save` can read **Quick save**:
+
+```json
+"slots": [{"kind": "ribbon", "name": "Model", "label": "Quick save"}]
+```
+
+A button in the Model tab's **Plugins** group shows the first of these that is set:
+
+1. the `label` of the entry's `ribbon` slot;
+2. the entry's own `label`;
+3. the `ribbon` slot's `name`, when it is not a tab's name;
+4. the `menu` slot's `name`;
+5. the plugin's name, for a plugin with one entry;
+6. the entry's name.
+
+An item in another tab, or in the File or Help menu, shows that slot's `label`, else the entry's
+`label`, else the entry's name.
+
+Rows in the Plugins menu and the entry's dialog use the entry's schema `title` first, then the
+slot labels, the entry's `label` and the names above.
+Labels are trimmed; an empty one counts as not set. The command id stays `<plugin-id>.<entry>`
+whatever the label. To keep an entry out of the Model tab's Plugins group, for example because it
+has a button in another tab, set `"model_group": false` on the entry or on its `ribbon` slot.
+Pair a label with an [icon](#icons-and-pictures), and put several entries behind one button with
+[`ribbon_groups`](#grouping-ribbon-buttons).
 
 ### Grouping ribbon buttons
 
