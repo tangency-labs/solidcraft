@@ -1017,7 +1017,9 @@ impl Drawing {
                     | DimensionKind::Cylinder { .. }
             )
         });
-        require(linear, || "not supported yet: a non-linear dimension (an angle, radial, chain, baseline or ordinate one) on a broken view".into())?;
+        require(linear, || {
+            "not supported yet: a non-linear dimension (an angle, radial, sphere, cone, chain, baseline or ordinate one) on a broken view".into()
+        })?;
         let mut contents = self.with_contents(broken);
         contents.views.clear();
         contents.dimensions.clear();
