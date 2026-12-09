@@ -2,12 +2,14 @@
 //! toolpaths worked out from them, and G-code programs. Operations cut where a sketch's
 //! profiles are; toolpaths are never stored, so they follow the design.
 
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_cam::{self as cam, ContourParams, Cut, DrillParams, Feeds, Heights, PocketParams, Post, Side, Tool, ToolKind, Toolpath};
+use solidcraft_doc::Expr;
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::manufacture::{Anchor, BoxOf, CamGeometry, CamOperation, CamOperationKind, FaceRef, Setup, SetupOrigin, StockDef};
 use solidcraft_doc::sketch::{LinkGeom, LinkKind};
-use solidcraft_geom::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, expr, num, req_expr, str_, vec3};
@@ -42,50 +44,50 @@ const SETUP_DOC: &str = "name?; axis?: +x|-x|+y|-y|+z|-z or [x, y, z], the direc
      rs274) → setup: id, name";
 
 pub static COMMANDS: &[CommandSpec] = &[
-    CommandSpec::new("cam.tool.define", "Define Tool", tool_define)
+    CommandSpec::new("cam.tool.define", "Define Tool", tool_define).icon("cam_tool")
         .params(
             "number: 1–9999; kind: flat|ball|drill; diameter: expr; flute_length?: expr (default 3 × diameter); description?; flutes?: 1–100 \
              (default 2); spindle_rpm?, feed?, plunge_feed?: mm/min, stepdown?, stepover?: mm — the cutting data operations with this tool start \
              from (null clears one); chip_load?: mm per tooth, instead of feed: feed = spindle_rpm × flutes × chip_load (listings report it) — adds the tool to this design or replaces its tool of that number (cam.library.define: the machine's library)",
         ),
-    CommandSpec::new("cam.tool.update", "Update Design Tools", tool_update)
+    CommandSpec::new("cam.tool.update", "Update Design Tools", tool_update).icon("cam_tool")
         .params("number?: one tool (default: every tool) — replaces this design's copy with the machine library's tool of that number where they differ; library? → updated: tool numbers"),
     CommandSpec::new("cam.library.list", "Tool Library", library_list)
         .at("MANUFACTURE", "SETUP")
         .icon("cam_tool")
         .noundo()
         .params("library?: file (default: the machine's library) → path, tools (each with design: absent|same|differs, this design's copy against it), only_in_design"),
-    CommandSpec::new("cam.library.define", "Define Library Tool", library_define)
+    CommandSpec::new("cam.library.define", "Define Library Tool", library_define).icon("cam_tool")
         .noundo()
         .params("as cam.tool.define, into the machine's library: tools every design on this machine can use; library?: file"),
-    CommandSpec::new("cam.library.remove", "Remove Library Tool", library_remove).noundo().params("number; library? (designs keep their copies)"),
-    CommandSpec::new("cam.library.add", "Add To Library", library_add).noundo().params("number: a tool of this design to put in the machine's library — or all: true; library?"),
-    CommandSpec::new("cam.library.export", "Export Library", library_export).noundo().params("path: a file to write the machine's library to; library?"),
-    CommandSpec::new("cam.library.import", "Import Library", library_import)
+    CommandSpec::new("cam.library.remove", "Remove Library Tool", library_remove).noundo().params("number; library? (designs keep their copies)").icon("delete"),
+    CommandSpec::new("cam.library.add", "Add To Library", library_add).noundo().params("number: a tool of this design to put in the machine's library — or all: true; library?").icon("library"),
+    CommandSpec::new("cam.library.export", "Export Library", library_export).noundo().params("path: a file to write the machine's library to; library?").icon("export"),
+    CommandSpec::new("cam.library.import", "Import Library", library_import).icon("import")
         .noundo()
         .params("path: a tool library file; replace?: bool (default false: tools whose number is taken are skipped); library? → added, replaced, skipped"),
-    CommandSpec::new("cam.tool.export", "Export Tools", tool_export).noundo().params("path: a JSON file to write the tool library to"),
-    CommandSpec::new("cam.tool.import", "Import Tools", tool_import)
+    CommandSpec::new("cam.tool.export", "Export Tools", tool_export).noundo().params("path: a JSON file to write the tool library to").icon("export"),
+    CommandSpec::new("cam.tool.import", "Import Tools", tool_import).icon("import")
         .params("path: a tool library written by cam.tool.export; replace?: bool (default false: tools whose number is taken are skipped) → added, replaced, skipped: tool numbers"),
-    CommandSpec::new("cam.tool.remove", "Remove Tool", tool_remove).params("number (refused while an operation uses it)"),
+    CommandSpec::new("cam.tool.remove", "Remove Tool", tool_remove).params("number (refused while an operation uses it)").icon("delete"),
     CommandSpec::new("cam.setup.create", "New Setup", setup_create)
         .at("MANUFACTURE", "SETUP")
         .icon("cam_setup")
         .params(SETUP_DOC),
-    CommandSpec::new("cam.setup.edit", "Edit Setup", setup_edit).params("setup: id or name; then any of name, axis, origin, stock, post as in cam.setup.create (stock offsets left out stay as they are)"),
-    CommandSpec::new("cam.setup.remove", "Remove Setup", setup_remove).params("setup: id or name"),
+    CommandSpec::new("cam.setup.edit", "Edit Setup", setup_edit).params("setup: id or name; then any of name, axis, origin, stock, post as in cam.setup.create (stock offsets left out stay as they are)").icon("edit"),
+    CommandSpec::new("cam.setup.remove", "Remove Setup", setup_remove).params("setup: id or name").icon("delete"),
     CommandSpec::new("cam.op.face", "Face", op_face).at("MANUFACTURE", "MILLING").icon("cam_face").params(op_doc!("stepover?: expr (default: the tool's own, else half its diameter; at most the diameter); faces the box around the profiles or faces — or, without them, boundary?: stock|part (default stock), from the stock's top down to the part's; limit?: over|inside the boundary (default over); margin?: expr, how far over or inside (default: over by the tool's radius, inside by 0)")),
     CommandSpec::new("cam.op.contour", "2D Contour", op_contour).at("MANUFACTURE", "MILLING").icon("cam_contour").params(op_doc!("side?: outside|inside|on (default outside: the profiles are the part); climb?: bool (default true); stock_to_leave?: expr; ramp_angle?: angle expr (default 3 deg; 0 plunges straight down)")),
     CommandSpec::new("cam.op.pocket", "2D Pocket", op_pocket).at("MANUFACTURE", "MILLING").icon("cam_pocket").params(op_doc!("stepover?: expr (default: the tool's own, else 40% of its diameter; at most the diameter); climb?: bool (default true); stock_to_leave?: expr; ramp_angle?: angle expr (default 3 deg; 0 plunges straight down); inner profiles are islands")),
     CommandSpec::new("cam.op.drill", "Drill", op_drill).at("MANUFACTURE", "DRILLING").icon("cam_drill").params(op_doc!("peck?: expr (depth per peck; default one pass); dwell?: seconds at the bottom; drills at the centre of each profile at the plunge feed")),
-    CommandSpec::new("cam.op.edit", "Edit Operation", op_edit).params(
+    CommandSpec::new("cam.op.edit", "Edit Operation", op_edit).icon("edit").params(
         "op: id or name; setup?: id or name; then any input of the operation's own command to change it (name, tool, spindle_rpm, feed, \
          plunge_feed, coolant, stepdown, sketch with profiles?, faces, boundary, limit, margin, stepover, side, climb, stock_to_leave, ramp_angle, peck, dwell); a height \
          (top, bottom, retract, clearance) or peck given as null goes back to automatic → the operation's toolpath lengths and time",
     ),
-    CommandSpec::new("cam.op.move", "Move Operation", op_move)
+    CommandSpec::new("cam.op.move", "Move Operation", op_move).icon("move")
         .params("op: id or name; to: position in the setup's order (0 is cut first) — or by: places later (negative: earlier); setup?: id or name → order: the setup's operation names"),
-    CommandSpec::new("cam.op.remove", "Remove Operation", op_remove).params("op: id or name; setup?: id or name"),
+    CommandSpec::new("cam.op.remove", "Remove Operation", op_remove).params("op: id or name; setup?: id or name").icon("delete"),
     CommandSpec::new("cam.list", "Manufacture", list)
         .at("MANUFACTURE", "ACTIONS")
         .icon("cam_setup")
@@ -562,7 +564,7 @@ fn stock_param(s: &Session, v: &Value, was: &StockDef, cmd: &str) -> Result<Stoc
             Some(_) => {
                 let e = req_expr(cmd, v, k)?;
                 let d = length(s, cmd, k, &e)?;
-                if (0.0..=1.0e6).contains(&d) { Ok(e) } else { Err(bad(cmd, format!("the stock's `{k}` offset must be 0 or more"))) }
+                if (0.0..=1.0e6).contains(&d) { Ok(e.into_string()) } else { Err(bad(cmd, format!("the stock's `{k}` offset must be 0 or more"))) }
             }
         }
     };
@@ -617,13 +619,29 @@ pub(crate) struct Resolved {
     stock: Option<Box3>,
 }
 
+/// The eight corners of a body's exact box.
+fn corners(b: &solidcraft_geom::Aabb3) -> [Vec3; 8] {
+    let (lo, hi) = (b.min, b.max);
+    [
+        Vec3::new(lo.x, lo.y, lo.z),
+        Vec3::new(hi.x, lo.y, lo.z),
+        Vec3::new(lo.x, hi.y, lo.z),
+        Vec3::new(hi.x, hi.y, lo.z),
+        Vec3::new(lo.x, lo.y, hi.z),
+        Vec3::new(hi.x, lo.y, hi.z),
+        Vec3::new(lo.x, hi.y, hi.z),
+        Vec3::new(hi.x, hi.y, hi.z),
+    ]
+}
+
 fn resolve(s: &Session, setup: &Setup) -> std::result::Result<Resolved, String> {
     let (x, y, z) = axes(setup.axis).ok_or("the setup's tool axis is not a direction")?;
     // The bodies' extent along the setup's axes, measured from the world origin.
     let state = s.model.state();
     let mut part: Option<Box3> = None;
     for body in &state.bodies {
-        for p in &body.mesh().positions {
+        let Ok(measured) = body.measure() else { continue };
+        for p in corners(&measured.bbox) {
             let q = Vec3::new(p.dot(x), p.dot(y), p.dot(z));
             part = Some(part.map_or((q, q), |(lo, hi)| (lo.min(q), hi.max(q))));
         }
@@ -806,8 +824,17 @@ fn geometry(s: &Session, at: &Resolved, source: &CamGeometry) -> std::result::Re
                 let (index, ..) =
                     solidcraft_doc::naming::face_on_body(body, &face.name, face.at).ok_or_else(|| format!("its face on `{}` is gone", face.body))?;
                 let plane = body.body.planar_face(index).ok_or("a picked face is not planar")?;
-                let resolved = solidcraft_doc::project::resolve_face_indices(&state, &plane, LinkKind::Project, &face.body, &[index])
-                    .map_err(|e| e.to_string())?;
+                let resolved = solidcraft_doc::project::resolve_face_indices(
+                    &state,
+                    &plane,
+                    LinkKind::Project,
+                    &face.body,
+                    &[index],
+                    &Default::default(),
+                    None,
+                    false,
+                )
+                .map_err(|e| e.to_string())?;
                 let region = outline(&resolved.geom)?;
                 regions.extend(to_setup(&plane, frame, &[region]).map_err(|e| e.to_string())?);
                 facing_away |= plane.normal().dot(frame.z) < 0.0;
@@ -816,8 +843,11 @@ fn geometry(s: &Session, at: &Resolved, source: &CamGeometry) -> std::result::Re
                     return Err("the picked faces are at different heights; use one operation per height".into());
                 }
                 z = Some(height);
-                let (lo, hi) =
-                    body.mesh().positions.iter().map(|p| frame.local(*p).z).fold((f64::INFINITY, f64::NEG_INFINITY), |m, z| (m.0.min(z), m.1.max(z)));
+                let measured = body.measure().map_err(|e| e.to_string())?;
+                let (lo, hi) = corners(&measured.bbox)
+                    .into_iter()
+                    .map(|p| frame.local(p).z)
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |m, z| (m.0.min(z), m.1.max(z)));
                 body_z = Some(body_z.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
             }
             Ok(Geometry { regions, z: z.ok_or("no face is picked")?, body_z, facing_away })
@@ -998,12 +1028,12 @@ fn add_op(s: &mut Session, p: &Value, cmd: &str, label: &str, kind: impl FnOnce(
     let plunge_feed = given("plunge_feed", " (mm/min)", Some(tool.plunge_feed.unwrap_or(cut_feed / 3.0)))?;
     // A height left out follows the geometry (see `build`).
     let heights = ["clearance", "retract", "top", "bottom"].map(|k| match p.get(k) {
-        Some(_) => req_expr(cmd, p, k).and_then(|e| length(s, cmd, k, &e).map(|_| Some(e))),
+        Some(_) => req_expr(cmd, p, k).and_then(|e| length(s, cmd, k, &e).map(|_| Some(e.into_string()))),
         None => Ok(None),
     });
     let [clearance, retract, top, bottom] = heights;
     let (clearance, retract, top, bottom) = (clearance?, retract?, top?, bottom?);
-    let stepdown = expr(p, "stepdown").unwrap_or_else(|| mm(tool.stepdown.unwrap_or(tool.diameter * 0.5)));
+    let stepdown = expr(p, "stepdown").map(Expr::into_string).unwrap_or_else(|| mm(tool.stepdown.unwrap_or(tool.diameter * 0.5)));
     let name = match name_param(p, cmd)? {
         Some(n) if setup.operations.iter().any(|o| o.name.eq_ignore_ascii_case(&n)) => {
             return Err(bad(cmd, format!("the setup already has an operation `{n}`")));
@@ -1056,11 +1086,11 @@ fn add_op(s: &mut Session, p: &Value, cmd: &str, label: &str, kind: impl FnOnce(
 }
 
 fn ramp_angle(p: &Value) -> String {
-    expr(p, "ramp_angle").unwrap_or_else(|| "3 deg".into())
+    expr(p, "ramp_angle").map(Expr::into_string).unwrap_or_else(|| "3 deg".into())
 }
 
 fn stock_to_leave(p: &Value) -> String {
-    expr(p, "stock_to_leave").unwrap_or_else(|| mm(0.0))
+    expr(p, "stock_to_leave").map(Expr::into_string).unwrap_or_else(|| mm(0.0))
 }
 
 fn op_face(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1072,7 +1102,7 @@ fn op_face(s: &mut Session, p: &Value) -> Result<Value> {
         _ => None,
     };
     add_op(s, p, cmd, "Face", |tool| CamOperationKind::Face {
-        stepover: stepover.unwrap_or_else(|| mm(tool.stepover.unwrap_or(tool.diameter * 0.5))),
+        stepover: stepover.map(Expr::into_string).unwrap_or_else(|| mm(tool.stepover.unwrap_or(tool.diameter * 0.5))),
         inside,
         margin,
     })
@@ -1090,7 +1120,7 @@ fn limit_param(p: &Value, cmd: &str) -> Result<bool> {
 /// How far inside or over its boundary a facing operation cuts: a length of 0 or more.
 fn margin_param(s: &Session, p: &Value, cmd: &str) -> Result<String> {
     let e = req_expr(cmd, p, "margin")?;
-    if length(s, cmd, "margin", &e)? >= 0.0 { Ok(e) } else { Err(bad(cmd, "`margin` must be 0 or more")) }
+    if length(s, cmd, "margin", &e)? >= 0.0 { Ok(e.into_string()) } else { Err(bad(cmd, "`margin` must be 0 or more")) }
 }
 
 /// The box a facing operation covers when no sketch or faces are given (`boundary`: stock|part; default stock).
@@ -1123,7 +1153,7 @@ fn op_pocket(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "cam.op.pocket";
     let (stepover, climb, leave, ramp) = (expr(p, "stepover"), bool_(p, "climb").unwrap_or(true), stock_to_leave(p), ramp_angle(p));
     add_op(s, p, cmd, "Pocket", |tool| CamOperationKind::Pocket {
-        stepover: stepover.unwrap_or_else(|| mm(tool.stepover.unwrap_or(tool.diameter * 0.4))),
+        stepover: stepover.map(Expr::into_string).unwrap_or_else(|| mm(tool.stepover.unwrap_or(tool.diameter * 0.4))),
         climb,
         stock_to_leave: leave,
         ramp_angle: ramp,
@@ -1136,7 +1166,7 @@ fn op_drill(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => num(p, "dwell").filter(|d| (0.0..=3600.0).contains(d)).ok_or_else(|| bad(cmd, "`dwell` must be 0 to 3600 seconds"))?,
         None => 0.0,
     };
-    let peck = expr(p, "peck");
+    let peck = expr(p, "peck").map(Expr::into_string);
     add_op(s, p, cmd, "Drill", |_| CamOperationKind::Drill { peck, dwell })
 }
 
@@ -1158,7 +1188,7 @@ fn op_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let checked = |k: &str, kind: Kind| -> Result<String> {
         let e = req_expr(cmd, p, k)?;
         s.doc.eval(&e, kind).map_err(|err| bad(cmd, format!("{k}: {err}")))?;
-        Ok(e)
+        Ok(e.into_string())
     };
     // `null` puts an optional expression back to automatic.
     let optional =
@@ -1369,8 +1399,9 @@ fn toolpath(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "setup": setup.id, "operations": out }))
 }
 
-/// Most ray tests when the bodies are sampled for the comparison.
-const MAX_PART_WORK: u64 = 400_000_000;
+/// Most exact ray casts when the bodies are sampled for the comparison: a stock column against
+/// a body is one, and each is a B-rep query.
+const MAX_PART_WORK: u64 = 500_000;
 
 fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "cam.simulate";
@@ -1380,7 +1411,7 @@ fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let at = resolve(s, setup).map_err(|e| bad(cmd, e))?;
     let state = s.model.state();
-    let meshes: Vec<_> = state.bodies.iter().map(|b| b.mesh()).collect();
+    let bodies: Vec<_> = state.bodies.iter().collect();
     let (min, max) = match p.get("stock") {
         Some(v) => {
             let corner = |k: &str| v.get(k).and_then(vec3).ok_or_else(|| bad(cmd, "`stock` must be {min: [x, y, z], max: [x, y, z]}"));
@@ -1414,11 +1445,10 @@ fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut out = json!({"setup": setup.id, "cell": cell, "columns": [stock.nx, stock.ny], "operations": ops, "removed_volume": removed});
     // The bodies seen from above, on the stock's columns.
-    let triangles: u64 = meshes.iter().map(|m| m.triangles.len() as u64).sum();
     let mut deviation: Option<Vec<f64>> = None;
-    if triangles == 0 {
+    if bodies.is_empty() {
         warnings.push("there is no body to compare the result with".into());
-    } else if triangles.saturating_mul((stock.nx * stock.ny) as u64) > MAX_PART_WORK {
+    } else if (bodies.len() as u64).saturating_mul((stock.nx * stock.ny) as u64) > MAX_PART_WORK {
         warnings.push("the bodies are too detailed to compare at this cell size; use a larger `cell`".into());
     } else {
         let mut part = stock.clone();
@@ -1427,7 +1457,7 @@ fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
             for i in 0..part.nx {
                 let c = part.centre(i, j);
                 let from = at.frame.world(Vec3::new(c.x, c.y, above));
-                let top = meshes.iter().filter_map(|m| m.raycast(from, -at.frame.z)).map(|(t, _)| above - t).fold(part.floor, f64::max);
+                let top = bodies.iter().filter_map(|b| b.body.raycast_face(from, -at.frame.z)).map(|(t, _)| above - t).fold(part.floor, f64::max);
                 if let Some(z) = part.z.get_mut(j * part.nx + i) {
                     *z = top;
                 }

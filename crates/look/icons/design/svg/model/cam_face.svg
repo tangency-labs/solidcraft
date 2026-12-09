@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Face milling</title>
+  <path d="M5.56 29.26L32 44.53L32 52.53L5.56 37.26Z" fill="#b8c3cf"/>
+  <path d="M32 44.53L58.44 29.26L58.44 37.26L32 52.53Z" fill="#8e9faf"/>
+  <path d="M32 14L58.44 29.26L32 44.53L5.56 29.26Z" fill="#e2e8ef"/>
+  <path d="M32 14L58.44 29.26L58.44 37.26L32 52.53L5.56 37.26L5.56 29.26Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M5.56 29.26L32 44.53L58.44 29.26" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 44.53L32 52.53" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M12.96 31.7L36.23 18.27" fill="none" stroke="#328bd3" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M20.37 35.98L43.63 22.54" fill="none" stroke="#328bd3" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M27.77 40.25L51.04 26.82" fill="none" stroke="#328bd3" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Manufacture tool</title>
+  <path d="M5.56 29.26L32 44.53L32 52.53L5.56 37.26Z" fill="#b8c3cf"/>
+  <path d="M32 44.53L58.44 29.26L58.44 37.26L32 52.53Z" fill="#8e9faf"/>
+  <path d="M32 14L58.44 29.26L32 44.53L5.56 29.26Z" fill="#e2e8ef"/>
+  <path d="M32 14L58.44 29.26L58.44 37.26L32 52.53L5.56 37.26L5.56 29.26Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M5.56 29.26L32 44.53L58.44 29.26" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 44.53L32 52.53" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M27.5 4L36.5 4L36.5 25L27.5 25Z" fill="#328bd3"/>
+  <path d="M27.5 4L32 4L32 25L27.5 25Z" fill="#236ead"/>
+  <path d="M27.5 4L36.5 4L36.5 25L27.5 25Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M27.5 9.5L36.5 12.5" fill="none" stroke="#b9ddf8" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M27.5 15L36.5 18" fill="none" stroke="#b9ddf8" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M27.5 20.5L36.5 23.5" fill="none" stroke="#b9ddf8" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

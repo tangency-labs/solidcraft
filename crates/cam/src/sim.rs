@@ -6,8 +6,9 @@
 //! A height field only knows the top of each column, so undercuts do not exist in it. Along a
 //! sloped move a column takes the tool's height at the nearest point of the move.
 
+use cad_values::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::{Vec2, Vec3};
+use solidcraft_geom::prelude::*;
 
 use crate::path::Toolpath;
 use crate::tool::{Tool, ToolKind};

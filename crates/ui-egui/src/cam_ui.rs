@@ -5,12 +5,14 @@
 //! command the toolbar started, and Post Process. Toolpaths come from `cam.toolpath` and are
 //! redrawn when the design changes.
 
+use cad_values::Vec3;
 use egui::{RichText, Stroke};
 use serde_json::{Value, json};
-use solidcraft_engine::geom::Vec3;
+use solidcraft_engine::geom::prelude::*;
+use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
-use crate::theme::Tokens;
+use crate::ui_kit;
 use crate::viewport::Proj;
 
 const TOOL_KINDS: [&str; 3] = ["flat", "ball", "drill"];
@@ -274,11 +276,11 @@ pub fn stock_scene(app: &SolveApp, sc: &mut crate::gpu::GpuScene) {
     for (tri, mark) in stock_triangles(field) {
         let [a, b, c] = tri;
         let n = (b - a).cross(c - a).normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0)).to_f32();
-        let colour = rgba(match mark {
+        let colour = sc.color(rgba(match mark {
             StockMark::Fine => t.body,
             StockMark::Gouge => t.error,
             StockMark::Leftover => t.warning,
-        });
+        }));
         for p in tri {
             sc.tri(p.to_f32(), n, colour);
         }
@@ -391,7 +393,7 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
             .map(|f| f.name.clone())
             .unwrap_or_default();
         let faces = selected_faces(app);
-        let has_bodies = !app.session.world_state().bodies.is_empty();
+        let has_bodies = app.session.world_state().is_ok_and(|w| !w.bodies.is_empty());
         Form::Op(Box::new(OpForm {
             kind,
             filled_for: String::new(),
@@ -449,7 +451,7 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
             name: String::new(),
             axis: 0,
             // With a body to put a box round: the stock's top at its lowest X and Y.
-            origin: if app.session.world_state().bodies.is_empty() { 2 } else { 0 },
+            origin: if app.session.world_state().is_ok_and(|w| w.bodies.is_empty()) { 2 } else { 0 },
             anchors: [0, 0, 2],
             point: ["0".into(), "0".into(), "0".into()],
             side: String::new(),
@@ -968,7 +970,7 @@ pub fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             for ((a, b), (label, colour)) in arms.into_iter().zip([("X", t.error), ("Y", t.sketch_accent), ("Z", t.accent)]) {
                 if let (Some(a), Some(b)) = (proj.to_screen(a), proj.to_screen(b)) {
                     painter.line_segment([a, b], Stroke::new(2.0, colour));
-                    painter.text(b, egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(12.0), colour);
+                    painter.text(b, egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(t.font_micro), colour);
                 }
             }
         }
@@ -979,13 +981,10 @@ pub fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     }
 }
 
-/// A labelled text box in a form's grid; `true` when its text changed this frame.
+/// A labelled text box in a form; `true` when its text changed this frame.
 fn field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) -> bool {
-    ui.label(label);
-    let r = ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(140.0));
-    let changed = r.changed() | crate::params_dialog::complete(ui, &r, value);
-    ui.end_row();
-    changed
+    let (_, r) = ui_kit::row(ui, label, |ui| ui_kit::text_field_reserving(ui, value, hint, 0.0));
+    r.changed() | crate::params_dialog::complete(ui, &r, value)
 }
 
 /// A number as forms show it: at most `decimals` decimals, none wasted.
@@ -1014,25 +1013,29 @@ fn link_chip_load(rpm: &str, flutes: Option<f64>, feed: &mut String, chip: &mut 
 }
 
 fn choice(ui: &mut egui::Ui, id: &str, label: &str, index: &mut usize, options: &[&str]) {
-    ui.label(label);
-    egui::ComboBox::from_id_salt(id).selected_text(options.get(*index).copied().unwrap_or_default()).show_ui(ui, |ui| {
-        for (i, o) in options.iter().enumerate() {
-            ui.selectable_value(index, i, *o);
-        }
+    ui_kit::row(ui, label, |ui| {
+        ui_kit::dropdown(ui, id, index, options);
     });
-    ui.end_row();
 }
 
 /// A text value chosen from a list (`(value, label)`); a value not in the list is shown as it is.
 fn pick(ui: &mut egui::Ui, id: &str, label: &str, value: &mut String, options: &[(String, String)]) {
-    ui.label(label);
-    let shown = options.iter().find(|(v, _)| v == value).map_or(value.clone(), |(_, l)| l.clone());
-    egui::ComboBox::from_id_salt(id).selected_text(shown).width(140.0).show_ui(ui, |ui| {
-        for (v, l) in options {
-            ui.selectable_value(value, v.clone(), l);
-        }
+    let mut labels: Vec<String> = options.iter().map(|(_, l)| l.clone()).collect();
+    let mut at = options.iter().position(|(v, _)| v == value);
+    if at.is_none() && !value.is_empty() {
+        labels.push(value.clone());
+        at = Some(labels.len() - 1);
+    }
+    let mut chosen = at.unwrap_or(0);
+    let listed: Vec<&str> = labels.iter().map(String::as_str).collect();
+    ui_kit::row(ui, label, |ui| {
+        ui_kit::dropdown(ui, id, &mut chosen, &listed);
     });
-    ui.end_row();
+    if let Some((v, _)) = options.get(chosen) {
+        *value = v.clone();
+    } else if let Some(l) = labels.get(chosen) {
+        *value = l.clone();
+    }
 }
 
 /// A tool's cutting data, as forms fill it in.
@@ -1099,12 +1102,12 @@ fn choices(app: &SolveApp, listed: &Value, library: &Value) -> Choices {
 fn form_ui(ui: &mut egui::Ui, form: &mut Form, selected: &[(String, Vec3)], choices: &Choices) {
     // A form's labels stay on one line each.
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-    egui::Grid::new("sc_cam_form").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| match form {
+    match form {
         Form::Tool(f) => {
             if f.editing {
-                ui.label("Number");
-                ui.label(format!("T{}", f.number));
-                ui.end_row();
+                ui_kit::row(ui, "Number", |ui| {
+                    ui.label(format!("T{}", f.number));
+                });
             } else {
                 field(ui, "Number", &mut f.number, "1");
             }
@@ -1155,21 +1158,21 @@ fn form_ui(ui: &mut egui::Ui, form: &mut Form, selected: &[(String, Vec3)], choi
                     pick(ui, "sc_cam_sketch", "Sketch", &mut f.sketch, &choices.sketches);
                 }
             } else {
-                ui.label("Faces");
-                ui.horizontal(|ui| {
-                    ui.label(format!("{} picked", f.faces.len()));
-                    if ui.small_button("Use a sketch").clicked() {
-                        f.faces.clear();
-                    }
+                ui_kit::row(ui, "Faces", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{} picked", f.faces.len()));
+                        if ui_kit::button(ui, "Use a sketch", ui_kit::Button::Small).clicked() {
+                            f.faces.clear();
+                        }
+                    });
                 });
-                ui.end_row();
             }
             if !selected.is_empty() && selected != f.faces.as_slice() {
-                ui.label("");
-                if ui.small_button(format!("Cut the {} selected face(s)", selected.len())).clicked() {
-                    f.faces = selected.to_vec();
-                }
-                ui.end_row();
+                ui_kit::row(ui, "", |ui| {
+                    if ui_kit::button(ui, format!("Cut the {} selected face(s)", selected.len()), ui_kit::Button::Small).clicked() {
+                        f.faces = selected.to_vec();
+                    }
+                });
             }
             let from_faces = !f.faces.is_empty();
             pick(ui, "sc_cam_tool", "Tool", &mut f.tool, &choices.tools);
@@ -1218,15 +1221,15 @@ fn form_ui(ui: &mut egui::Ui, form: &mut Form, selected: &[(String, Vec3)], choi
             }
             if matches!(f.kind, OpKind::Contour | OpKind::Pocket) {
                 field(ui, "Ramp angle", &mut f.ramp_angle, "3 deg (0: plunge)");
-                ui.label("Direction");
-                ui.checkbox(&mut f.climb, "Climb");
-                ui.end_row();
+                ui_kit::row(ui, "Direction", |ui| {
+                    ui_kit::checkbox(ui, "Climb", &mut f.climb);
+                });
             }
-            ui.label("Coolant");
-            ui.checkbox(&mut f.coolant, "On");
-            ui.end_row();
+            ui_kit::row(ui, "Coolant", |ui| {
+                ui_kit::checkbox(ui, "On", &mut f.coolant);
+            });
         }
-    });
+    }
 }
 
 /// The form's title, grid and OK / Cancel; `true` when OK was pressed.
@@ -1249,8 +1252,8 @@ fn form_block(ui: &mut egui::Ui, cam: &mut CamUi, selected: &[(String, Vec3)], l
         form_ui(ui, form, selected, lists);
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ok = ui.button("OK").clicked();
-            cancel = ui.button("Cancel").clicked();
+            ok = ui_kit::button(ui, "OK", ui_kit::Button::Primary).clicked();
+            cancel = ui_kit::button(ui, "Cancel", ui_kit::Button::Normal).clicked();
         });
     });
     if cancel {
@@ -1260,9 +1263,15 @@ fn form_block(ui: &mut egui::Ui, cam: &mut CamUi, selected: &[(String, Vec3)], l
     ok
 }
 
-/// Where a panel docks, and how tall it may get.
+/// The Manufacture and Tool Library panels' widest width: a command dialog's wide card.
+fn wide_max_w() -> f32 {
+    Tokens::get().form_card_width * 3.0
+}
+
+/// Where a panel docks: the viewport it sits in, its top right corner and how tall it may get.
 #[derive(Clone, Copy)]
 struct Dock {
+    viewport: egui::Rect,
     /// The panel's top right corner.
     anchor: egui::Pos2,
     max_height: f32,
@@ -1279,50 +1288,44 @@ fn docked_panel(
     folded: &mut bool,
     body: impl FnOnce(&mut egui::Ui),
 ) -> (bool, Option<egui::Rect>) {
-    use crate::frame::{DIALOG_WIDE_MAX_W, Width};
     let t = Tokens::get();
-    let frame = egui::Frame::window(&ctx.global_style())
-        .fill(t.dialog_bg)
-        .stroke(Stroke::new(1.0, t.dialog_border))
-        .corner_radius(egui::CornerRadius { nw: 4, sw: 4, ne: 0, se: 0 })
-        .shadow(egui::Shadow { offset: [-2, 2], blur: 8, spread: 0, color: egui::Color32::from_black_alpha(40) });
-    let margin = frame.inner_margin.leftf() + frame.inner_margin.rightf() + 2.0 * frame.stroke.width;
+    let side = crate::frame::Side::Right;
+    let layout = crate::ui_kit::LayoutMode::current(ctx);
+    let panel = crate::ui_kit::Panel::new(
+        title,
+        egui::Id::unique(id),
+        dock.anchor,
+        dock.viewport,
+        side,
+        crate::ui_kit::Panel::feature_frame(ctx, layout, side),
+    )
+    .width(wide_max_w());
     let mut keep = true;
-    let response = crate::frame::docked(RichText::new(title).strong().size(13.0), egui::Id::new(id), dock.anchor, dock.max_height, Width::Wide)
-        .frame(frame)
-        .show(ctx, |ui| {
-            // Long texts (errors, notes) wrap instead of widening the panel.
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-            let min_w = 480.0 - margin;
-            ui.set_min_width(min_w);
-            ui.set_max_width(DIALOG_WIDE_MAX_W - margin);
-            let total = crate::frame::content_width(ui, egui::Id::new((id, "w")), min_w);
-            ui.horizontal(|ui| {
-                if ui
-                    .add(egui::Button::new(RichText::new(if *folded { "+" } else { "−" }).size(14.0)).frame(false))
-                    .on_hover_text(if *folded { "Expand" } else { "Collapse" })
-                    .clicked()
-                {
-                    *folded = !*folded;
-                }
-                ui.label(RichText::new(title).strong().size(12.5));
-                let width = ui.spacing().interact_size.x;
-                crate::frame::right_aligned(ui, total, width, |ui| {
-                    let close = egui::Button::new(RichText::new("×").size(14.0).color(t.text_dim)).frame(false).min_size(egui::vec2(width, 0.0));
-                    if ui.add(close).on_hover_text("Close").clicked() {
-                        keep = false;
-                    }
-                });
-            });
-            if *folded {
-                return;
+    let response = panel.window(ctx).show(ctx, |ui| {
+        // Long texts (errors, notes) wrap instead of widening the panel.
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        ui.horizontal(|ui| {
+            if ui_kit::button(ui, RichText::new(if *folded { "+" } else { "−" }).size(t.font_small), ui_kit::Button::Ghost)
+                .on_hover_text(if *folded { "Expand" } else { "Collapse" })
+                .clicked()
+            {
+                *folded = !*folded;
             }
-            ui.add_space(2.0);
-            let height = (dock.max_height - ui.min_rect().height() - 28.0).max(80.0);
-            // A sizing pass offers almost no height to an auto-sized window: give the body the viewport's.
-            egui::ScrollArea::vertical().id_salt((id, "body")).min_scrolled_height(height).max_height(height).show(ui, body);
-            crate::frame::remember_width(ui, egui::Id::new((id, "w")));
+            ui.label(RichText::new(title).strong().size(t.font_panel));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let close = RichText::new("×").size(t.font_small).color(t.text_dim);
+                if ui_kit::button(ui, close, ui_kit::Button::Ghost).on_hover_text("Close").clicked() {
+                    keep = false;
+                }
+            });
         });
+        if *folded {
+            return;
+        }
+        ui.add_space(2.0);
+        let height = (dock.max_height - ui.min_rect().height() - 28.0).max(80.0);
+        egui::ScrollArea::vertical().id_salt((id, "body")).min_scrolled_height(height).max_height(height).show(ui, body);
+    });
     (keep, response.map(|r| r.response.rect))
 }
 
@@ -1361,7 +1364,8 @@ fn tool_table(ui: &mut egui::Ui, id: &str, tools: &[Value], library: bool, picke
                 let data = |k: &str, decimals: usize| tool[k].as_f64().map_or("—".to_string(), |v| shown(v, decimals));
                 let name = text(tool, "description");
                 let label = if name.is_empty() { format!("T{number}") } else { format!("T{number}  {name}") };
-                if ui.selectable_label(*picked == Some((library, number)), label).clicked() {
+                let style = if *picked == Some((library, number)) { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small };
+                if ui_kit::button(ui, label, style).clicked() {
                     *picked = if *picked == Some((library, number)) { None } else { Some((library, number)) };
                 }
                 ui.label(text(tool, "kind").replace('_', " "));
@@ -1432,7 +1436,7 @@ fn tools_window(ctx: &egui::Context, cam: &mut CamUi, library: &Value, lists: &C
             ui.add_space(6.0);
             // What can be done: always New Tool and the library file; with a tool picked, to that tool.
             ui.horizontal_wrapped(|ui| {
-                if ui.button("New Tool").clicked() {
+                if ui_kit::button(ui, "New Tool", ui_kit::Button::Normal).clicked() {
                     asked.new_tool = true;
                 }
                 if let Some((in_library, number)) = cam.selected_tool
@@ -1440,18 +1444,20 @@ fn tools_window(ctx: &egui::Context, cam: &mut CamUi, library: &Value, lists: &C
                 {
                     ui.separator();
                     ui.label(RichText::new(format!("T{number}")).strong());
-                    if ui.button("Edit").clicked() {
+                    if ui_kit::button(ui, "Edit", ui_kit::Button::Small).clicked() {
                         asked.form = tool_form(tool, in_library);
                     }
-                    if ui.button("Remove").clicked() {
+                    if ui_kit::button(ui, "Remove", ui_kit::Button::Small).clicked() {
                         let id = if in_library { "cam.library.remove" } else { "cam.tool.remove" };
                         asked.run.push((id, json!({ "number": number })));
                     }
-                    if !in_library && ui.button("Add to library").clicked() {
+                    if !in_library && ui_kit::button(ui, "Add to library", ui_kit::Button::Small).clicked() {
                         asked.run.push(("cam.library.add", json!({ "number": number })));
                     }
                     if tool["design"].as_str() == Some("differs")
-                        && ui.button("Update this design").on_hover_text("Replace this design's older copy of the tool with the library's").clicked()
+                        && ui_kit::button(ui, "Update this design", ui_kit::Button::Small)
+                            .on_hover_text("Replace this design's older copy of the tool with the library's")
+                            .clicked()
                     {
                         asked.run.push(("cam.tool.update", json!({ "number": number })));
                     }
@@ -1459,8 +1465,11 @@ fn tools_window(ctx: &egui::Context, cam: &mut CamUi, library: &Value, lists: &C
                     ui.label(RichText::new("Pick a tool to change or remove it").color(t.text_dim));
                 }
                 ui.separator();
-                asked.import = ui.button("Import…").on_hover_text("Add the tools of a library file to this machine's library").clicked();
-                asked.export = ui.button("Export…").on_hover_text("Write this machine's library to a file").clicked();
+                asked.import = ui_kit::button(ui, "Import…", ui_kit::Button::Normal)
+                    .on_hover_text("Add the tools of a library file to this machine's library")
+                    .clicked();
+                asked.export =
+                    ui_kit::button(ui, "Export…", ui_kit::Button::Normal).on_hover_text("Write this machine's library to a file").clicked();
             });
             if matches!(cam.form, Some(Form::Tool(_))) {
                 asked.apply |= form_block(ui, cam, &[], lists);
@@ -1489,13 +1498,13 @@ fn manufacture_window(
                 ui.label(RichText::new(e).color(t.error));
             }
             ui.horizontal(|ui| {
-                if ui.button("Tool Library…").clicked() {
+                if ui_kit::button(ui, "Tool Library…", ui_kit::Button::Normal).clicked() {
                     cam.tools_open = true;
                 }
-                ui.checkbox(&mut cam.show_paths, "Toolpaths");
-                ui.checkbox(&mut cam.show_setups, "Stock and origin");
+                ui_kit::checkbox(ui, "Toolpaths", &mut cam.show_paths);
+                ui_kit::checkbox(ui, "Stock and origin", &mut cam.show_setups);
                 if cam.stock.is_some() {
-                    ui.checkbox(&mut cam.show_stock, "Simulated stock");
+                    ui_kit::checkbox(ui, "Simulated stock", &mut cam.show_stock);
                 }
             });
             ui.add_space(4.0);
@@ -1510,14 +1519,14 @@ fn manufacture_window(
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(text(setup, "name")).strong());
                         ui.label(RichText::new(format!("post: {}", text(setup, "post"))).color(t.text_dim));
-                        if ui.small_button("Edit").clicked() {
+                        if ui_kit::button(ui, "Edit", ui_kit::Button::Small).clicked() {
                             asked.form = setup_form(setup);
                         }
                         let has_ops = setup["operations"].as_array().is_some_and(|o| !o.is_empty());
-                        if ui.add_enabled(has_ops, egui::Button::new("Simulate").small()).clicked() {
+                        if ui_kit::button(ui, "Simulate", ui_kit::Button::Enabled(has_ops)).clicked() {
                             asked.simulate = Some(id);
                         }
-                        if ui.small_button("Remove").clicked() {
+                        if ui_kit::button(ui, "Remove", ui_kit::Button::Small).clicked() {
                             asked.run.push(("cam.setup.remove", json!({ "setup": id })));
                         }
                     });
@@ -1539,22 +1548,21 @@ fn manufacture_window(
                                 }
                             }
                             for (label, by) in [("Up", -1), ("Down", 1)] {
-                                if ui.small_button(label).clicked() {
+                                if ui_kit::button(ui, label, ui_kit::Button::Small).clicked() {
                                     asked.run.push(("cam.op.move", json!({ "setup": id, "op": op["id"], "by": by })));
                                 }
                             }
-                            if ui.small_button("Edit").clicked() {
+                            if ui_kit::button(ui, "Edit", ui_kit::Button::Small).clicked() {
                                 asked.edit_op = Some((setup.clone(), op.clone()));
                             }
-                            if ui
-                                .add_enabled(op.get("error").is_none(), egui::Button::new("Post").small())
+                            if ui_kit::button(ui, "Post", ui_kit::Button::Enabled(op.get("error").is_none()))
                                 .on_hover_text("Write this operation alone as G-code")
                                 .clicked()
                                 && let Some(op_id) = op["id"].as_u64()
                             {
                                 asked.post = Some((id, Some((op_id, text(op, "name"))), text(setup, "post")));
                             }
-                            if ui.small_button("Remove").clicked() {
+                            if ui_kit::button(ui, "Remove", ui_kit::Button::Small).clicked() {
                                 asked.run.push(("cam.op.remove", json!({ "setup": id, "op": op["id"] })));
                             }
                         });
@@ -1562,9 +1570,12 @@ fn manufacture_window(
                     // The setup's whole program: the one thing everything here leads to.
                     ui.add_space(6.0);
                     let has_ops = setup["operations"].as_array().is_some_and(|o| !o.is_empty());
-                    let label = RichText::new(format!("Post Process  ({})", text(setup, "post"))).strong().size(14.0).color(t.text);
-                    let button = egui::Button::new(label).fill(t.accent_soft).min_size(egui::vec2(ui.available_width(), 32.0));
-                    if ui.add_enabled(has_ops, button).on_hover_text("Write every operation of this setup, in order, as one G-code program").clicked()
+                    let label = RichText::new(format!("Post Process  ({})", text(setup, "post"))).strong().size(t.font_label).color(t.text);
+                    let at = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 32.0));
+                    let style = if has_ops { ui_kit::Button::Primary } else { ui_kit::Button::Enabled(false) };
+                    if ui_kit::button_at(ui, "cam_post_setup", at, label, style)
+                        .on_hover_text("Write every operation of this setup, in order, as one G-code program")
+                        .clicked()
                     {
                         asked.post = Some((id, None, text(setup, "post")));
                     }
@@ -1611,11 +1622,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let mut asked = Asked::default();
     let mut cam = std::mem::take(&mut app.manufacture);
     if cam.open {
-        manufacture_window(ctx, &mut cam, &listed, &lists, &selected, Dock { anchor: egui::pos2(right, top), max_height }, &mut asked);
+        manufacture_window(ctx, &mut cam, &listed, &lists, &selected, Dock { viewport: vp, anchor: egui::pos2(right, top), max_height }, &mut asked);
     }
     if cam.tools_open {
-        let beside = if cam.open { cam.panel.map_or(right - crate::frame::DIALOG_WIDE_MAX_W, |r| r.left()) - 6.0 } else { right };
-        tools_window(ctx, &mut cam, &library, &lists, Dock { anchor: egui::pos2(beside, top), max_height }, &mut asked);
+        let beside = if cam.open { cam.panel.map_or(right - wide_max_w(), |r| r.left()) - 6.0 } else { right };
+        tools_window(ctx, &mut cam, &library, &lists, Dock { viewport: vp, anchor: egui::pos2(beside, top), max_height }, &mut asked);
     }
     app.manufacture = cam;
     for (id, p) in std::mem::take(&mut asked.run) {
@@ -1637,15 +1648,19 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(setup) = asked.simulate {
         simulate_setup(app, setup);
     }
-    if asked.import
-        && let Some(path) = app.services.pick_open.as_ref().and_then(|f| f())
-    {
-        app.manufacture.error = run(app, "cam.library.import", json!({ "path": path })).err();
+    if asked.import {
+        app.pick_open_for(&["json"], |app, path| {
+            if let Some(path) = path {
+                app.manufacture.error = run(app, "cam.library.import", json!({ "path": path })).err();
+            }
+        });
     }
-    if asked.export
-        && let Some(path) = app.services.pick_save.as_ref().and_then(|f| f("tools.json", &["json"]))
-    {
-        app.manufacture.error = run(app, "cam.library.export", json!({ "path": path })).err();
+    if asked.export {
+        app.pick_save("tools.json", &["json"], |app, path| {
+            if let Some(path) = path {
+                app.manufacture.error = run(app, "cam.library.export", json!({ "path": path })).err();
+            }
+        });
     }
     if let Some((setup, op, post)) = asked.post {
         let extension = solidcraft_engine::cam::Post::builtin(&post).map(|p| p.extension).unwrap_or_else(|| "nc".into());
@@ -1653,9 +1668,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         let stem: String =
             op.as_ref().map_or("program", |(_, name)| name.as_str()).chars().filter(|c| c.is_ascii_alphanumeric() || "-_ ".contains(*c)).collect();
         let stem = if stem.trim().is_empty() { "program".to_string() } else { stem };
-        if let Some(path) = app.services.pick_save.as_ref().and_then(|f| f(&format!("{stem}.{extension}"), &[extension.as_str()])) {
-            post_to(app, setup, op.map(|(id, _)| id), &path);
-        }
+        let name = format!("{stem}.{extension}");
+        app.pick_save(&name, &[extension.as_str()], move |app, path| {
+            if let Some(path) = path {
+                post_to(app, setup, op.map(|(id, _)| id), &path);
+            }
+        });
     }
 }
 

@@ -113,7 +113,7 @@ fn selected_faces_become_the_operation_s_geometry() {
     h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10})).unwrap();
     define_tool(&mut h);
     fill(&mut h, "cam.setup.create", |_| {});
-    let top = solidcraft_engine::geom::Vec3::new(30.0, 20.0, 10.0);
+    let top = cad_values::Vec3::new(30.0, 20.0, 10.0);
     h.app.session.selection = crate::dialogs::face_sel(&h.app.session, top).into_iter().collect();
     assert_eq!(h.app.session.selection.len(), 1);
     // Nothing is typed: the outline and both heights come from the face and its body.
@@ -181,7 +181,7 @@ fn simulate_reports_in_the_window_until_the_design_changes() {
     h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10})).unwrap();
     define_tool(&mut h);
     fill(&mut h, "cam.setup.create", |_| {});
-    let top = solidcraft_engine::geom::Vec3::new(30.0, 20.0, 10.0);
+    let top = cad_values::Vec3::new(30.0, 20.0, 10.0);
     h.app.session.selection = crate::dialogs::face_sel(&h.app.session, top).into_iter().collect();
     fill(&mut h, "cam.op.contour", |_| {});
     h.frames(2);
@@ -210,8 +210,8 @@ fn simulate_reports_in_the_window_until_the_design_changes() {
     assert!(marks.contains(&StockMark::Gouge) && marks.contains(&StockMark::Fine), "{}", marks.len());
     let mut scene = crate::gpu::GpuScene::default();
     stock_scene(&h.app, &mut scene);
-    // 28 bytes a vertex, three a triangle.
-    assert_eq!(scene.tris.len(), marks.len() * 3 * 28);
+    // The scene's own vertex record, three a triangle.
+    assert_eq!(scene.tris.len(), marks.len() * 3 * crate::gpu::TRI_SIZE);
     let (shown, stamp) = stock_key(&h.app);
     h.app.manufacture.show_stock = false;
     assert_eq!((shown, stock_key(&h.app)), (true, (false, stamp)));
