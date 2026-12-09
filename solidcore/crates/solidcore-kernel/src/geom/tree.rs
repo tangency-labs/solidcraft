@@ -567,7 +567,9 @@ impl<O> Tree<O> {
         if self.owner_surface.is_some() || self.lists.iter().any(|l| l.object.is_some()) {
             return None;
         }
-        let mut nodes = Vec::new();
+        // sized up front: a memo hit copies every node, and growing the vector by
+        // doubling cost more than the copy itself (T-5008)
+        let mut nodes = Vec::with_capacity(self.nodes.len());
         for n in &self.nodes {
             let data = match &n.data {
                 NodeData::None => NodeData::None,
