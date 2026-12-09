@@ -346,7 +346,7 @@ const fn kernel_level(level: CheckLevel) -> KernelCheckLevel {
 /// which takes it as before (and meets the same failure).
 fn take_blend_gaps_side_by_side(
     k: &mut solidcore::Kernel,
-    b: &solidcore::topology::Brep,
+    b: &Brep,
     level: KernelCheckLevel,
     scope: ValidityScope,
 ) {
