@@ -3073,6 +3073,14 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
         })
         .collect();
     let mut feature = solidcraft_io::native_records_import_feature(&name, &inputs, shown).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
+    // The import names a placeholder body (`Body1`) after the design, its product. That fits the
+    // design's own bodies only: a body of a component placed in it keeps the name the design
+    // shows it under, as its other placements do (#29450).
+    for (body_name, source) in feature.body_names.iter_mut().zip(&sources) {
+        if part.doc.model_body_component(source) != 0 {
+            body_name.clone_from(&source.name);
+        }
+    }
     // Placed bodies already carry indexed triangles in world coordinates. Their display meshes
     // duplicate shared vertices and have generated normals even when the source has none.
     let (mesh_sources, meshes): (Vec<_>, Vec<_>) = world
@@ -13187,6 +13195,42 @@ mod tests {
 
         let mut cold = Session::new(solidcraft_doc::Document::from_json(&asm.doc.to_json()).unwrap());
         check(&mut cold, "after cold reload");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #29450: a linked design's body in a component placed in it keeps the name the design
+    /// shows it under, as its other placements do. Only a placeholder body of the design's own
+    /// root still takes the design's name.
+    #[test]
+    fn a_link_keeps_the_names_of_the_bodies_of_placed_components() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-placed-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = |s: &mut Session| -> Vec<String> {
+            let measured = run(s, "inspect.measure", json!({"names_only": true}));
+            measured["bodies"].as_array().unwrap().iter().map(|b| b["name"].as_str().unwrap().to_string()).collect()
+        };
+        let (sub, part) = (dir.join("sub.sc"), dir.join("part.sc"));
+        let mut source = Session::default();
+        run(&mut source, "solid.box", json!({"length": 40, "width": 4, "height": 4, "body_name": "Tube"}));
+        run(&mut source, "component.create", json!({"name": "Pin"}));
+        run(&mut source, "solid.box", json!({"length": 2, "width": 2, "height": 6, "corner": [0, 0, 4], "body_name": "Body1"}));
+        run(&mut source, "component.activate", json!({"component": "root"}));
+        run(&mut source, "solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10}));
+        let shown = names(&mut source);
+        assert_eq!(shown[..2], ["Tube", "Body1"]);
+        run(&mut source, "file.save", json!({"path": &sub}));
+        let mut single = Session::default();
+        run(&mut single, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Body1"}));
+        run(&mut single, "file.save", json!({"path": &part}));
+
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": &sub}));
+        assert_eq!(names(&mut s), shown, "the pin's first placement is not named after the design");
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": &part}));
+        assert_eq!(names(&mut s), ["part"], "a part's own placeholder body still takes the part's name");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
