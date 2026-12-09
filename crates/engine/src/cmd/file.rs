@@ -4371,6 +4371,8 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`as_mesh` needs `keep_history: false`: a package with history keeps every body as its features build it"));
     }
     let quality = mesh_quality(p, cmd)?;
+    // A package's meshes (for `as_mesh` bodies) are shaped: a compact one is refused, not ignored (#24520).
+    refuse_compact(p, cmd)?;
     // The package is a new file: never the design it is made from, nor a file that design links.
     let target = std::path::Path::new(&path);
     if s.path.as_deref().is_some_and(|own| super::design_link::same_file(std::path::Path::new(own), target)) {
@@ -7248,6 +7250,23 @@ Shape { geometry Box { size 2 2 2 } }",
         }
         s.execute("file.export_urdf", &json!({"path": path("robot.urdf"), "flat_faces": "shaped"})).unwrap();
         assert!(std::fs::read_to_string(path("robot.urdf")).unwrap().contains("<robot"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #24520: a package writes no compact mesh (its meshes, for `as_mesh` bodies, are shaped),
+    /// so `flat_faces: compact` is refused rather than ignored; the same package without it is
+    /// written as before.
+    #[test]
+    fn a_package_refuses_a_compact_mesh() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-package-flat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "operation": "new_body"})).unwrap();
+        let path = dir.join("flat.sc").to_string_lossy().to_string();
+        let e = s.execute("file.package", &json!({"path": path, "keep_history": false, "flat_faces": "compact"})).unwrap_err().to_string();
+        assert!(e.contains("`flat_faces: compact` is for STL, 3MF and OBJ"), "{e}");
+        s.execute("file.package", &json!({"path": path, "keep_history": false})).unwrap();
+        assert!(std::path::Path::new(&path).is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
