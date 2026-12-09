@@ -5,7 +5,8 @@
 //! with a notch the path passes, an arc tighter than the seam and a joint off the face. The nugget
 //! (T353) along a line, an arc, a corner and as spots, against its closed form. On sheets as found
 //! (W24): apart, pressed in and tilted across or along the path, with their notices and the marks
-//! on the real faces. On curved sheets (T343): a seam along a tube's axis against its closed form,
+//! on the real faces, the nugget centred in the gap, an arc's gap read at its middle, and on curved
+//! shells as found, touching (built) and apart (refused with the gap and the fix). On curved sheets (T343): a seam along a tube's axis against its closed form,
 //! near the tube's end, and round most of it.
 
 use std::f64::consts::{FRAC_PI_2, PI};
@@ -422,7 +423,9 @@ fn as_found(lower: &Body, upper: &Body) -> Result<SeamFound> {
 
 /// As found, a seam under a sheet 0.5 above the picked one builds with a notice naming the gap:
 /// the far marks lie on the far sheet's real face (z = 3), the picked ones under the picked face
-/// (z = 0); its nugget is not built there yet. Under a sheet pressed 0.5 into it, the overlap is
+/// (z = 0); its nugget is the lens centred in the middle of the gap (z = 1.75), reaching half of
+/// each sheet's thickness from there (to z = 1 and 2.25), as #23629 centres a spot's ball. Under a
+/// sheet pressed 0.5 into it, the overlap is
 /// named and the far marks lie on that sheet's real face (z = 2); under one 100 above it, the far
 /// marks reach it (z = 101.5). On flush sheets nothing is told and the site and the bodies are the
 /// strict site's, along a face's edge too (the edge zone held to the room measured there).
@@ -448,8 +451,18 @@ fn a_seam_on_sheets_apart_or_pressed_in_builds_as_found_with_the_marks_on_the_re
     };
     assert!((gap - 0.5).abs() < 1e-9, "gap {gap}");
     sides(&seam_weld_fitted(&[&lower, &apart], &found, W, SeamShows::Marks).unwrap(), 3.0);
-    let nugget = SeamShows::MarksAndNugget { depth: 0.5 };
-    assert!(matches!(seam_weld_fitted(&[&lower, &apart], &found, W, nugget), Err(SeamRefusal::NotBuiltAsFound(_))));
+    let with_nugget = seam_weld_fitted(&[&lower, &apart], &found, W, SeamShows::MarksAndNugget { depth: 0.5 }).unwrap();
+    let (marks, lens): (Vec<&SpotPiece>, Vec<&SpotPiece>) = with_nugget.pieces.iter().partition(|p| p.side != SpotSide::Through);
+    assert_eq!(marks.len(), 6);
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for piece in &lens {
+        check(&piece.body, "the nugget across a gap");
+        let bb = piece.body.exact_bounds().unwrap();
+        (lo, hi) = (lo.min(bb.min.z), hi.max(bb.max.z));
+    }
+    assert!(!lens.is_empty() && (lo - 1.0).abs() < 1e-6 && (hi - 2.25).abs() < 1e-6, "the nugget from {lo} to {hi}");
+    let alone = seam_weld_fitted(&[&lower, &apart], &found, W, SeamShows::Nugget { depth: 0.5 }).unwrap();
+    assert!(alone.pieces.len() == lens.len() && alone.pieces.iter().all(|p| p.side == SpotSide::Through));
 
     let sunk = sheet(1.0, 1.0);
     let found = as_found(&lower, &sunk).unwrap();
@@ -530,6 +543,25 @@ fn a_seam_on_a_tilted_sheet_names_the_gap_the_overlap_and_the_tilt() {
     assert_eq!(found.notices.len(), 2, "{:?}", found.notices);
     assert!(found.notices.iter().all(|n| matches!(n, SpotNotice::Tilted { sheet: 1, .. })), "{:?}", found.notices);
     assert_eq!(seam_weld_fitted(&[&lower, &along], &found, W, SeamShows::Marks).unwrap().pieces.len(), 6);
+}
+
+/// As found, a semicircle of radius 10 from (0, -10) round through (10, 0) to (0, 10), under the
+/// sheet tilted 5° about y: the sheets touch at both its ends (x = 0) and are pressed 10 tan 5°
+/// together at its middle, read there (#24180 review); each tilted face is named too.
+#[test]
+fn a_seam_arc_reads_the_gap_at_its_middle() {
+    let lower = sheet(0.0, 1.5);
+    let across = tilted([0.0, 1.0, 0.0], 5.0);
+    let path = [SeamPiece::Arc { center: [0.0; 3], to: [0.0, 10.0, 0.0], turn: Turn::Left }];
+    let found = seam_site_as_found(&[&lower, &across], 0, face_at(&lower, [0.0; 3]), [0.0, -10.0, 0.0], &path, W).unwrap();
+    let overlap = found.notices.iter().find_map(|n| match *n {
+        SpotNotice::Overlap { sheet: 1, overlap } => Some(overlap),
+        _ => None,
+    });
+    let want = 10.0 * 5f64.to_radians().tan();
+    assert!(overlap.is_some_and(|o| (o - want).abs() < 1e-9), "{:?}", found.notices);
+    assert_eq!(found.notices.iter().filter(|n| matches!(n, SpotNotice::Tilted { sheet: 1, .. })).count(), 2, "{:?}", found.notices);
+    assert_eq!(seam_weld_fitted(&[&lower, &across], &found, W, SeamShows::Marks).unwrap().pieces.len(), 6);
 }
 
 // ---- on curved sheets (T343) ----
@@ -666,4 +698,28 @@ fn a_seam_whose_sheets_part_along_it_is_refused() {
 fn a_seam_round_most_of_a_tube_is_refused() {
     let (_, _, got) = on_shells(2.5, 0.2, 0.0, &[SeamPiece::Line { to: at(52.5, 2.2, 0.0) }], W);
     assert!(matches!(got, Err(SeamRefusal::FaceNotSingleValued { .. })), "{got:?}");
+}
+
+/// W24 on curved sheets: lapped shells touching take a seam as found as [`seam_site_curved`]
+/// takes it, with nothing to tell; shells 0.5 apart (the upper from 52 to 53) are refused with the
+/// gap measured and the fix, as curved sheets as found come later (#24180 review).
+#[test]
+fn a_seam_as_found_on_curved_sheets_builds_where_they_touch_and_names_the_gap_where_not() {
+    let path = [SeamPiece::Line { to: at(52.5, 0.5, 5.0) }];
+    let (lower, upper, strict) = on_shells(1.0, 0.5, -5.0, &path, W);
+    let out = at(1.0, 0.5, 0.0);
+    let face = |b: &Body, r: f64| b.face_hits_by_ray(add(at(r, 0.5, 0.0), scale(out, 5.0)), scale(out, -1.0)).unwrap()[0].face;
+    let found = seam_site_as_found(&[&lower, &upper], 1, face(&upper, 52.5), at(52.5, 0.5, -5.0), &path, W).unwrap();
+    assert!(found.notices.is_empty(), "{:?}", found.notices);
+    assert_eq!(found.site, strict.unwrap());
+    assert!(!seam_weld_fitted(&[&lower, &upper], &found, W, SeamShows::Marks).unwrap().pieces.is_empty());
+
+    let apart = shell(52.0, 53.0, 1.0);
+    let path = [SeamPiece::Line { to: at(53.0, 0.5, 5.0) }];
+    let got = seam_site_as_found(&[&lower, &apart], 1, face(&apart, 53.0), at(53.0, 0.5, -5.0), &path, W);
+    let Err(SeamRefusal::AtJoint { joint: 0, why: SpotRefusal::CurvedApart { sheet: 0, gap } }) = got else {
+        panic!("{got:?}");
+    };
+    assert!((gap - 0.5).abs() < 1e-6, "gap {gap}");
+    assert!(SpotRefusal::CurvedApart { sheet: 0, gap }.to_string().contains("close the gap"));
 }

@@ -9,7 +9,8 @@
 //! (also following the shells turned, moved and read back), with a dimple refused as not built yet,
 //! and an edge zone held to a hair past the band left out. On sheets as found (W24): a round
 //! projection across a gap, with and without its dimple, and a ring and an oval on a tilted sheet,
-//! with their notices and the marks on the real faces.
+//! with their notices and the marks on the real faces; a round projection on curved shells as
+//! found, touching (built) and apart (refused with the gap and the fix).
 
 use std::f64::consts::PI;
 
@@ -660,4 +661,26 @@ fn round_projections_on_curved_sheets_follow_them_turned_and_read_back() {
             assert!((p.x - q.x).abs() < 1e-5 && (p.y - q.y).abs() < 1e-5 && (p.z - q.z).abs() < 1e-5, "{a:?} against {b:?}");
         }
     }
+}
+
+/// W24 on curved sheets: a round projection as found on lapped shells touching is
+/// [`projection_weld_on`]'s, with nothing to tell; on shells 0.5 apart (the outer from 52 to 53) it
+/// is refused with the gap measured and the fix, as curved sheets as found come later.
+#[test]
+fn a_projection_as_found_on_curved_sheets_builds_where_they_touch_and_names_the_gap_where_not() {
+    let inner = shell(50.0, 51.5);
+    let round = |r: f64| [Projection { at: on_shell(r, 0.0), shape: ProjectionShape::Round { d1: 4.0 } }];
+    let touching = shell(51.5, 52.5);
+    let face = outer_face(&touching);
+    let got = projection_weld_as_found(&[&inner, &touching], 1, face, &round(52.5), None).unwrap();
+    assert!(got.notices.is_empty(), "{:?}", got.notices);
+    let want = projection_weld_on(&[&inner, &touching], 1, face, &round(52.5), None).unwrap();
+    assert_eq!(got.pieces.iter().map(Vec::len).collect::<Vec<_>>(), want.iter().map(Vec::len).collect::<Vec<_>>());
+
+    let apart = shell(52.0, 53.0);
+    let got = projection_weld_as_found(&[&inner, &apart], 1, outer_face(&apart), &round(53.0), None);
+    let Err(ProjectionRefusal::AtProjection { projection: 0, why: SpotRefusal::CurvedApart { sheet: 0, gap } }) = got else {
+        panic!("{got:?}");
+    };
+    assert!((gap - 0.5).abs() < 1e-6, "gap {gap}");
 }

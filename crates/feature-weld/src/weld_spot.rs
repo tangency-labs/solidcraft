@@ -130,6 +130,14 @@ pub enum SpotRefusal {
     /// more than the zone tolerance.
     #[error("sheet {sheet} lies {gap} from the sheet before it along the spot's line")]
     SheetsApart { sheet: usize, gap: f64 },
+    /// On curved sheets, sheet `sheet` lies `gap` past the sheet before it along the weld's line:
+    /// a weld on sheets as found is built on flat sheets only (W24; [`apart_on_curved`]).
+    #[error("on curved sheets, sheet {sheet} lies {gap} from the sheet before it: close the gap, or flatten the face")]
+    CurvedApart { sheet: usize, gap: f64 },
+    /// On curved sheets, sheet `sheet` is pressed `overlap` into the sheet before it along the
+    /// weld's line: a weld on sheets as found is built on flat sheets only ([`apart_on_curved`]).
+    #[error("on curved sheets, sheet {sheet} is pressed {overlap} into the sheet before it: close the gap, or flatten the face")]
+    CurvedOverlap { sheet: usize, overlap: f64 },
     /// Record face `face` of sheet `sheet`, under the spot, is not flat. The fix: a curved spot
     /// (#21144).
     #[error("face {face} of sheet {sheet} under the spot is not flat: place a curved spot there")]
@@ -869,6 +877,29 @@ fn flat_site(sheets: &[&Body], picked: usize, face: usize, point: [f64; 3], diam
     }
     let site = site_of(point, normal, crossed, tightest.map_or(f64::INFINITY, |(room, ..)| room));
     Ok(SpotFound { site, fit: SpotFit { gaps, upper }, notices })
+}
+
+/// What a weld as found on curved sheets is refused with, where the sheets do not touch along the
+/// picked face's inward normal at `point` (on record face `face` of sheet `picked`):
+/// [`SpotRefusal::CurvedApart`] or [`SpotRefusal::CurvedOverlap`] with the first gap or overlap
+/// measured there past the zone tolerance; `None` where they touch.
+///
+/// # Errors
+/// [`spot_site`]'s input checks for a weld of `diameter`, [`SpotRefusal::PointOffFace`], and the
+/// refusals of a stack not crossed once by each sheet.
+pub fn apart_on_curved(sheets: &[&Body], picked: usize, face: usize, point: [f64; 3], diameter: f64) -> Result<Option<SpotRefusal>> {
+    let body = picked_body(sheets, picked, face, point, diameter)?;
+    let tol = profiles::zone_tolerance()?;
+    let Some(n) = body.face_normal_at(face, v3(point))? else {
+        return Err(SpotRefusal::PointOffFace);
+    };
+    let out = [n.x, n.y, n.z];
+    let (_, _, notices) = crossed_sheets(sheets, body, face, point, out.map(|v| -v), out, tol, false)?;
+    Ok(notices.into_iter().find_map(|notice| match notice {
+        SpotNotice::Gap { sheet, gap } => Some(SpotRefusal::CurvedApart { sheet, gap }),
+        SpotNotice::Overlap { sheet, overlap } => Some(SpotRefusal::CurvedOverlap { sheet, overlap }),
+        SpotNotice::Tilted { .. } => None,
+    }))
 }
 
 /// The picked sheet, after the input checks [`spot_site`], [`spot_site_as_found`] and
