@@ -432,6 +432,15 @@ pub fn fit_profile(half: &dyn Fn(f64) -> f64, grade: &dyn Fn(f64) -> f64, tol: f
                 let d = pairs(&pts).skip(lo).take(hi.saturating_sub(lo)).map(|(a, b)| to_segment(*c, a, b)).fold(f64::INFINITY, f64::min);
                 worst = worst.max(d);
             }
+            // And the side from the curve: a side that runs out and back between two points the
+            // curve passes near stays far from it (the curve's pieces either side of this one
+            // count, a side point by a knot being nearest one of them).
+            let near = curve.iter().skip(j.saturating_sub(1) * 8).take(if j == 0 { 17 } else { 25 }).copied().collect::<Vec<V2>>();
+            let (from, to) = (((s0 * LAST).ceil() as usize).min(DENSE), ((s1 * LAST).floor() as usize).min(DENSE));
+            for p in pts.iter().take(to + 1).skip(from) {
+                let d = pairs(&near).map(|(a, b)| to_segment(*p, a, b)).fold(f64::INFINITY, f64::min);
+                worst = worst.max(d);
+            }
         }
         let done = worst <= tol && sharpest <= 30f64.to_radians();
         if done || n >= highest {

@@ -475,8 +475,12 @@ pub fn external_outline(g: &Involute, phase: f64) -> (Outline, ToothFlank) {
     (teeth_outline(&f, g.teeth, phase), f)
 }
 
-/// The closed outline of `n` teeth with flank `f`, counter-clockwise.
+/// The closed outline of `n` teeth with flank `f`, counter-clockwise; empty for a tooth the
+/// tooth module refused (its root arcs alone would make a plain circle).
 pub fn teeth_outline(f: &ToothFlank, n: u32, phase: f64) -> Outline {
+    if f.refusal.is_some() {
+        return Outline::default();
+    }
     let pitch = TAU / f64::from(n);
     let mut segs = Vec::new();
     // One tooth centred on +x: up its clockwise side (negative angles), across the tip, down the

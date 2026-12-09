@@ -54,21 +54,44 @@ fn near_points(got: &[V2], want: &[[f64; 2]], what: &str) {
 fn near_segs(got: &[Seg], want: &[F], what: &str) {
     assert!(got.len() >= want.len(), "{what}: {} segments", got.len());
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        let what = format!("{what} segment {i}");
-        match (g, w) {
-            (Seg::Line(a, b), F::Line(wa, wb)) => {
-                near_point(*a, *wa, &what);
-                near_point(*b, *wb, &what);
-            }
-            (Seg::Arc { c, a, b, ccw }, F::Arc(wc, wa, wb, wccw)) => {
-                near_point(*c, *wc, &what);
-                near_point(*a, *wa, &what);
-                near_point(*b, *wb, &what);
-                assert_eq!(ccw, wccw, "{what}: direction");
-            }
-            (Seg::Spline(p), F::Spline(wp)) => near_points(p, wp, &what),
-            _ => panic!("{what}: another kind of segment"),
+        near_seg(g, w, 0.0, &format!("{what} segment {i}"));
+    }
+}
+
+/// `got` the same as `want` turned `turn` radians about the origin.
+fn near_seg(got: &Seg, want: &F, turn: f64, what: &str) {
+    let r = |p: &[f64; 2]| {
+        let q = V2::new(p[0], p[1]).rot(turn);
+        [q.x, q.y]
+    };
+    match (got, want) {
+        (Seg::Line(a, b), F::Line(wa, wb)) => {
+            near_point(*a, r(wa), what);
+            near_point(*b, r(wb), what);
         }
+        (Seg::Arc { c, a, b, ccw }, F::Arc(wc, wa, wb, wccw)) => {
+            near_point(*c, r(wc), what);
+            near_point(*a, r(wa), what);
+            near_point(*b, r(wb), what);
+            assert_eq!(ccw, wccw, "{what}: direction");
+        }
+        (Seg::Spline(p), F::Spline(wp)) => {
+            assert_eq!(p.len(), wp.len(), "{what}: count");
+            for (i, (g, w)) in p.iter().zip(wp.iter()).enumerate() {
+                near_point(*g, r(w), &format!("{what} point {i}"));
+            }
+        }
+        _ => panic!("{what}: another kind of segment"),
+    }
+}
+
+/// The whole outline of `teeth` repeats, segment by segment (arc directions and fit points
+/// too): each repeat is the first one, `first`, turned by its share of the turn.
+fn near_repeats(got: &[Seg], first: &[F], teeth: u32, what: &str) {
+    assert_eq!(got.len(), first.len() * teeth as usize, "{what}: segments");
+    for (i, g) in got.iter().enumerate() {
+        let k = i / first.len();
+        near_seg(g, &first[i % first.len()], std::f64::consts::TAU * k as f64 / f64::from(teeth), &format!("{what} segment {i}"));
     }
 }
 
@@ -160,7 +183,7 @@ fn pulleys_from_numbers_match_the_belt_table() -> crate::Result<()> {
         assert_eq!(n, c.points, "{what}: points");
         near(sum[0], c.sum[0], &what);
         near(sum[1], c.sum[1], &what);
-        near_segs(&o.segs, c.first, &what);
+        near_repeats(&o.segs, c.first, c.teeth, &what);
     }
     Ok(())
 }
@@ -197,7 +220,7 @@ fn sprockets_from_numbers_match_the_chain_table() -> crate::Result<()> {
         assert_eq!(n, c.points, "{what}: points");
         near(sum[0], c.sum[0], &what);
         near(sum[1], c.sum[1], &what);
-        near_segs(&t.outline.segs, c.first, &what);
+        near_repeats(&t.outline.segs, c.first, c.teeth, &what);
         let w1 = tooth_width(chain.pitch, chain.inner_width, 1);
         let w2 = tooth_width(chain.pitch, chain.inner_width, 2);
         near(w1, c.widths[0], &what);
@@ -212,7 +235,9 @@ fn sprockets_from_numbers_match_the_chain_table() -> crate::Result<()> {
 fn key_seats_from_numbers_match_the_key_table() -> crate::Result<()> {
     for c in KEYS {
         let what = format!("key seat in a bore of {}", c.diameter);
-        near_segs(&key_seat(c.diameter, c.width, c.depth)?.segs, c.segs, &what);
+        let seat = key_seat(c.diameter, c.width, c.depth)?;
+        assert_eq!(seat.segs.len(), c.segs.len(), "{what}");
+        near_segs(&seat.segs, c.segs, &what);
         // A bore with no key size still takes the table's (kept for the app PR).
         let bore = Bore { kind: BoreKind::Keyway, diameter: c.diameter, ..Bore::default() };
         let Some(outline) = bore.outline() else { panic!("{what}: no keyway") };
@@ -290,9 +315,32 @@ fn numbers_that_make_no_gear_are_refused_up_front() {
     assert_eq!(refused(&Belt::new(2.0, 0.254, shallow_flank)), Some("groove flank radius"));
     let rounds = Groove::Trapezoid { bottom_width: 1.0, depth: 0.5, half_angle: 20.0, root_r: 0.3, tip_r: 0.3 };
     assert_eq!(refused(&rounds.checked()), Some("groove tip radius"));
+    // Root fillets that would cross the groove's middle (a 0.2 mm bottom, vertical flanks),
+    // and the same groove with fillets that stay on their own side.
+    let crossing = Groove::Trapezoid { bottom_width: 0.2, depth: 1.0, half_angle: 0.0, root_r: 0.5, tip_r: 0.0 };
+    assert_eq!(refused(&crossing.checked()), Some("groove root radius"));
+    assert!(Groove::Trapezoid { bottom_width: 0.2, depth: 1.0, half_angle: 0.0, root_r: 0.1, tip_r: 0.0 }.checked().is_ok());
+    // Grooves 12 mm wide at a 10 mm pitch overlap; 8 mm wide leave a land.
+    let wide =
+        |w: f64| Belt { pitch: 10.0, pld: 0.0, groove: Groove::Trapezoid { bottom_width: w, depth: 2.0, half_angle: 0.0, root_r: 0.0, tip_r: 0.0 } };
+    assert_eq!(refused(&Pulley::new(wide(12.0), 20)), Some("groove width at the outside circle"));
+    assert!(Pulley::new(wide(8.0), 20).is_ok_and(|p| p.land() > 0.0));
     let belt = Belt { pitch: 2.0, pld: 0.254, groove };
     assert_eq!(refused(&Pulley::new(belt, 2)), Some("teeth"));
     assert_eq!(refused(&Sprocket::new(17, 12.7, 12.7)), Some("roller diameter"));
+    // Six teeth at 12.7 mm: a 12.5 mm roller's seats reach past the half pitch, no tooth left
+    // between them; an 8.51 mm roller's leave one (its tip is lowered where it would point).
+    let thin = Sprocket::new(6, 12.7, 12.5);
+    assert!(
+        matches!(
+            thin.as_ref().err().and_then(crate::Error::teeth_failure),
+            Some(TeethFailure::Invalid(solidcraft_feature_shaft_spline::Why::ToothThickness))
+        ),
+        "{thin:?}"
+    );
+    let six = Sprocket::new(6, 12.7, 8.51).unwrap_or_else(|e| panic!("{e}"));
+    let t = six.outline(0.0, six.tip_diameter() / 2.0);
+    assert!(t.ra > t.r_min && t.ra.is_finite());
     assert_eq!(refused(&Chain::new(12.7, 8.51, 7.75, 7.0)), Some("strand pitch"));
     assert_eq!(refused(&key_seat(20.0, 20.0, 2.8)), Some("key width"));
     assert_eq!(refused(&key_seat(20.0, 6.0, 0.0)), Some("key depth"));

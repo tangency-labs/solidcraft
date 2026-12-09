@@ -139,12 +139,28 @@ impl Bore {
             BoreKind::Round => Outline::circle(V2::ZERO, r),
             BoreKind::Keyway => {
                 let (b0, t0) = din6885(self.diameter).unwrap_or((self.diameter / 4.0, self.diameter / 8.0));
-                let w = if self.key_width > 0.0 { self.key_width } else { b0 }.min(self.diameter * 0.9);
+                // A width given is kept while the bore can take it (under its diameter); the
+                // table's always fits.
+                let w = if self.key_width <= 0.0 {
+                    b0.min(self.diameter * 0.9)
+                } else if self.key_width < self.diameter {
+                    self.key_width
+                } else {
+                    self.diameter * 0.9
+                };
                 let t = if self.key_depth > 0.0 { self.key_depth } else { t0 };
                 key_seat_outline(r, w, t)
             }
             BoreKind::DFlat => {
-                let across = if self.flat > 0.0 { self.flat } else { 0.9 * self.diameter }.max(0.05 * self.diameter).min(self.diameter * 0.999);
+                // A distance given is kept while it leaves a flat (under the diameter).
+                let across = if self.flat <= 0.0 {
+                    0.9 * self.diameter
+                } else if self.flat < self.diameter {
+                    self.flat
+                } else {
+                    0.999 * self.diameter
+                }
+                .max(0.05 * self.diameter);
                 let yf = across - r;
                 let x = (r * r - yf * yf).max(0.0).sqrt();
                 let (a, b) = (V2::new(x, yf), V2::new(-x, yf));

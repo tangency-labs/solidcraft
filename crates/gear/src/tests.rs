@@ -167,6 +167,7 @@ fn tooth_sides_with_an_empty_fit_piece_still_make_an_outline() {
     let side = |s: f64| vec![vec![], vec![(10.0, 0.1 * s), (12.0, 0.05 * s)], vec![]];
     let t = ToothSides { rf: 10.0, ra: 12.0, lower: side(-1.0), upper: side(1.0) };
     let o = sided_outline(&t, 12, 0.0);
+    assert!(!o.segs.is_empty());
     assert!(o.segs.iter().all(|s| !matches!(s, Seg::Spline(p) if p.is_empty())));
     let n = o.segs.len();
     for i in 0..n {
@@ -217,11 +218,30 @@ fn a_worm_wheel_tooth_with_no_flank_spans_is_drawn_with_one() {
         screw: PI / TAU,
     };
     // 0 flank spans used to make every flank point 0 / 0 = NaN.
-    let none = hob.tooth_with(0.0, 16.0, 30, 1.0, 6, 0);
-    assert_eq!(none, hob.tooth_with(0.0, 16.0, 30, 1.0, 6, 1));
-    if let Some(t) = none {
-        assert!(t.lower.iter().chain(&t.upper).flatten().all(|p| p.0.is_finite() && p.1.is_finite()));
-    }
+    let none = hob.tooth_with(0.0, 16.0, 30, 1.0, 6, 0).expect("a tooth with no flank spans asked for");
+    let one = hob.tooth_with(0.0, 16.0, 30, 1.0, 6, 1).expect("a tooth with one flank span");
+    assert_eq!(none, one);
+    assert!(none.lower.iter().chain(&none.upper).flatten().all(|p| p.0.is_finite() && p.1.is_finite()));
+}
+
+/// An explicit key width or D-flat distance the bore can take is cut as given (a key seat
+/// 9.5 mm wide in a Ø10 bore used to come out 9 mm; a flat 9.995 mm across, 9.99 mm).
+#[test]
+fn an_explicit_key_width_and_flat_are_kept() {
+    use crate::hub::{Bore, BoreKind};
+    let key = Bore { kind: BoreKind::Keyway, diameter: 10.0, key_width: 9.5, key_depth: 1.0, ..Bore::default() };
+    let o = key.outline().unwrap();
+    let xs = o.segs.iter().flat_map(|s| [s.start().x, s.end().x]);
+    let width = xs.clone().fold(f64::MIN, f64::max) - xs.fold(f64::MAX, f64::min);
+    assert!(close(width, 9.5, 1e-9), "{width}");
+    let flat = Bore { kind: BoreKind::DFlat, diameter: 10.0, flat: 9.995, ..Bore::default() };
+    let o = flat.outline().unwrap();
+    let top = o.segs.iter().map(|s| s.start().y).fold(f64::MIN, f64::max);
+    assert!(close(top + 5.0, 9.995, 1e-9), "{top}");
+    // The defaults: 90 % of the diameter across the flat.
+    let o = Bore { flat: 0.0, ..flat }.outline().unwrap();
+    let top = o.segs.iter().map(|s| s.start().y).fold(f64::MIN, f64::max);
+    assert!(close(top + 5.0, 9.0, 1e-9), "{top}");
 }
 
 #[test]
@@ -268,4 +288,40 @@ fn sampled_arcs_and_circles_end_exactly_where_they_end() {
     let mut big = Vec::new();
     Seg::Circle(V2::ZERO, 1e4).sample(1e-6, &mut big);
     assert_eq!(big.len(), crate::geom::MOST_ARC_STEPS + 1);
+}
+
+/// A side fitted is near the curve both ways: a side that runs out and back (half way round a
+/// circle and back again while the radius barely grows) is not one span between its ends, which
+/// are near each other; a straight side is.
+#[test]
+fn a_fitted_side_that_runs_out_and_back_gets_more_than_its_ends() {
+    use crate::geom::fit_profile;
+    let grade = |s: f64| 1.0 + 1e-4 * s;
+    let out_and_back = |r: f64| PI * det::sin(PI * (r - 1.0) / 1e-4);
+    assert!(fit_profile(&out_and_back, &grade, 1e-3, 1, 24).len() > 2);
+    let straight = |_: f64| 0.0;
+    let grade = |s: f64| 1.0 + s;
+    assert_eq!(fit_profile(&straight, &grade, 1e-3, 1, 24).len(), 2);
+}
+
+/// A tooth the tooth module refuses (more teeth than it draws) gives no outline, not a plain
+/// circle of root arcs; a tooth it draws gives the teeth.
+#[test]
+fn a_refused_tooth_has_an_empty_outline() {
+    let (o, f) = external_outline(&Involute { teeth: 2001, module: 1.0, ..Involute::default() }, 0.0);
+    assert!(f.refusal.is_some(), "{f:?}");
+    assert!(o.segs.is_empty(), "{} segments", o.segs.len());
+    let (o, f) = external_outline(&Involute { teeth: 20, module: 1.0, ..Involute::default() }, 0.0);
+    assert!(f.refusal.is_none() && o.segs.len() > 20);
+}
+
+/// A curve that runs round at the radius asked for reaches its largest angle there (a span with
+/// no change of radius used to be passed over as no crossing).
+#[test]
+fn an_envelope_of_a_curve_on_the_radius_finds_its_largest_angle() {
+    use crate::worm::Envelope;
+    assert_eq!(Envelope::new(|_, t| (2.0, t), &[1]).extreme(2.0), Some((1.0, 0)));
+    assert_eq!(Envelope::new(|_, t| (2.0, t), &[4]).extreme(2.0), Some((1.0, 0)));
+    // Round at another radius: nothing at this one.
+    assert_eq!(Envelope::new(|_, t| (3.0, t), &[4]).extreme(2.0), None);
 }
