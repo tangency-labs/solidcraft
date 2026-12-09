@@ -396,7 +396,7 @@ pub fn rectangle_plane_separates_box(
 
     let v = |[x, y, z]: [f32; 3]| Vec3::new(f64::from(x), f64::from(y), f64::from(z));
     let (p, u, w) = (v(position), v(half_u), v(half_v));
-    let Some(n) = UnitVec3::new(u.cross(w)).map(|n| n.vec()) else {
+    let Some(n) = UnitVec3::new(u.cross(w)).map(UnitVec3::vec) else {
         return false;
     };
     let (lo, hi) = (v(lo), v(hi));
