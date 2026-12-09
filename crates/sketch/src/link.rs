@@ -429,6 +429,46 @@ impl Link {
     }
 }
 
+/// For the pieces of one face read twice, the fresh piece each held one is (as indices into
+/// `fresh`): the pairing whose spots lie closest once each reading is taken about its own middle,
+/// so a face that moved keeps its pieces' places on it. The order read wins a tie, and stands
+/// for more pieces than are worth trying every way.
+fn pair_by_place(held: &[Vec2], fresh: &[Vec2]) -> Vec<usize> {
+    let given: Vec<usize> = (0..fresh.len()).collect();
+    if held.len() != fresh.len() || held.len() < 2 || held.len() > 6 {
+        return given;
+    }
+    let middle = |v: &[Vec2]| v.iter().fold(Vec2::default(), |m, p| m + *p) * (1.0 / v.len() as f64);
+    let (hm, fm) = (middle(held), middle(fresh));
+    let cost =
+        |order: &[usize]| -> f64 { held.iter().zip(order).map(|(h, k)| fresh.get(*k).map_or(f64::INFINITY, |f| (*h - hm).dist(*f - fm))).sum() };
+    let mut best = (cost(&given), given.clone());
+    let mut order = given;
+    // Heap's algorithm: every other order, one swap at a time.
+    let mut c = vec![0usize; order.len()];
+    let mut i = 1;
+    while i < order.len() {
+        let ci = c.get(i).copied().unwrap_or(i);
+        if ci < i {
+            order.swap(if i % 2 == 0 { 0 } else { ci }, i);
+            let here = cost(&order);
+            if here < best.0 - 1e-9 {
+                best = (here, order.clone());
+            }
+            if let Some(slot) = c.get_mut(i) {
+                *slot += 1;
+            }
+            i = 1;
+        } else {
+            if let Some(slot) = c.get_mut(i) {
+                *slot = 0;
+            }
+            i += 1;
+        }
+    }
+    best.1
+}
+
 impl LinkGeom {
     /// A point that stands for the curve when it is matched by place: a line's midpoint, a
     /// circle's point at angle 0, an arc's middle, a conic's middle, an ellipse's major end, a
@@ -1972,7 +2012,8 @@ impl Sketch {
         // takes its curves' ids with it. The pieces no such face pairs (a face gone or split, a
         // piece no face names, a name that follows no exact history) take the places the paired
         // ones leave, in the order they come, as they would without names. Only when some paired
-        // piece is not in its old place.
+        // piece is not in its old place. A face's pieces pair by their places about the face's
+        // middle, not by the order read, which may start the section elsewhere after an edit.
         let by_face: Option<Vec<(usize, usize)>> = (by_name.is_none()
             && self.link(id).is_some_and(|l| l.kind == LinkKind::Intersect)
             && names.len() == geom.len()
@@ -1987,10 +2028,17 @@ impl Sketch {
                 g
             };
             let (held, fresh) = (group(&stored), group(names));
+            let curves = self.link_curves(id);
             let mut pairs: Vec<(usize, usize)> = Vec::new();
             for (n, h) in &held {
                 if let Some(f) = fresh.get(n).filter(|f| f.len() == h.len()) {
-                    pairs.extend(h.iter().copied().zip(f.iter().copied()));
+                    let held_spots: Option<Vec<Vec2>> = h.iter().map(|i| Some(self.curve_link_geom(*curves.get(*i)?)?.spot())).collect();
+                    let fresh_spots: Option<Vec<Vec2>> = f.iter().map(|j| Some(geom.get(*j)?.spot())).collect();
+                    let order = match (held_spots, fresh_spots) {
+                        (Some(a), Some(b)) => pair_by_place(&a, &b),
+                        _ => (0..f.len()).collect(),
+                    };
+                    pairs.extend(h.iter().copied().zip(order.iter().filter_map(|k| f.get(*k).copied())));
                 }
             }
             let moved = pairs.iter().any(|(i, j)| i != j);

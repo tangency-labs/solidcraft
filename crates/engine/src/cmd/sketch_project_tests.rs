@@ -6620,3 +6620,47 @@ fn intersect_line_ends_follow_their_faces_when_two_holes_swap_and_their_walls_tu
     let e = sk.points.iter().find(|p| p.id == "e").unwrap().pos;
     assert!((e.x - 40.0).abs() < 0.01 && (e.y.abs() - 7.0).abs() < 0.01, "the point stays on the wider hole's tip, now at x 40: {e:?}");
 }
+
+#[test]
+fn intersect_lines_of_one_face_keep_their_places_when_the_section_starts_elsewhere() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"r","expression":"14 mm"}));
+    run(&mut s, "sketch.create", json!({"plane":"XZ","name":"Wall"}));
+    run(&mut s, "sketch.line", json!({"points":[[4,0],[4,20],["r",20],["r",0]],"closed":true,"construction":false,"connect":false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch":"Wall","axis":"Z","angle":"360 deg","operation":"new","name":"Tube"}));
+    run(&mut s, "sketch.create", json!({"plane":"XZ","name":"Groove"}));
+    run(&mut s, "sketch.line", json!({"points":[[-22,10],[-12,10],[-12,15],[-22,20]],"closed":true,"construction":false,"connect":false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch":"Groove","axis":"Z","angle":"144 deg","operation":"cut","name":"Cut1"}));
+    run(&mut s, "solid.revolve", json!({"sketch":"Groove","axis":"Z","angle":"-72 deg","operation":"cut","name":"Cut2"}));
+    run(&mut s, "construct.plane.at_angle", json!({"base":"XZ","axis":"Z","angle":"-18 deg","name":"Across"}));
+    let id = run(&mut s, "sketch.create", json!({"plane":"Across","name":"Section"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.intersect", json!({"refs":[{"body":"Body1"}],"construction":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    // The groove cuts the outer wall in two on one side: a line above it and a line below it,
+    // both on the wall's one face.
+    let wall = |s: &Session, x: f64| -> Vec<(String, f64)> {
+        let state = s.model.state();
+        let sk = &state.sketch(id).unwrap().sketch;
+        let mut v: Vec<(String, f64)> = sk
+            .curves
+            .iter()
+            .filter_map(|c| match c.kind {
+                solidcraft_sketch::CurveKind::Line { a, b } => {
+                    let (p, q) = (sk.points[a].pos, sk.points[b].pos);
+                    ((p.x - x).abs() < 1e-3 && (q.x - x).abs() < 1e-3).then(|| (c.id.clone(), p.y.min(q.y)))
+                }
+                _ => None,
+            })
+            .collect();
+        v.sort_by(|a, b| a.1.total_cmp(&b.1));
+        v
+    };
+    let before = wall(&s, -14.0);
+    assert_eq!(before.len(), 2, "{before:?}");
+    run(&mut s, "parameters.change", json!({"name":"r","expression":"15 mm"}));
+    let after = wall(&s, -15.0);
+    let ids = |v: &[(String, f64)]| v.iter().map(|(i, _)| i.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&after), ids(&before), "the lower and upper wall lines keep their ids: {before:?} -> {after:?}");
+}
