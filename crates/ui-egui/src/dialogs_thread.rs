@@ -1610,7 +1610,7 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         return;
     };
     d.extra.insert("continuous_flanks".into(), json!(continuous_flanks));
-    if !*fit_face && *modeled {
+    if !*fit_face {
         // An older design's thread keeps refusing a face off its size when it is edited.
         d.extra.insert("fit_face".into(), json!(false));
     }

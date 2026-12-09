@@ -991,7 +991,7 @@ fn fit_face_sets_a_shaft_far_off_the_chosen_thread_to_its_size() {
     assert_eq!(value["features"].as_array().unwrap().last().unwrap()["fit_face"], json!(true));
     let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
     assert!((over_crests(&reopened, "Shaft") - 8.0).abs() < 1e-6, "{}", over_crests(&reopened, "Shaft"));
-    // A cosmetic thread changes no face: it keeps the refusal and saves no flag.
+    // A cosmetic thread changes no face: it keeps the size refusal.
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "body_name": "Shaft"}));
     let e = s.execute("solid.thread", &json!({"face": [5, 0, 10], "designation": "M8"})).unwrap_err().to_string();
@@ -1848,13 +1848,25 @@ fn a_thread_of_some_length_starts_at_the_only_free_end() {
 }
 
 /// Ladder 06/003: a pick in the middle of a face whose two ends are both free was a coin toss
-/// (it fell to whichever end rounding favoured). It is refused, naming `from`; with `from` it runs
-/// from that end, and a square stop inside the face takes exactly length / P turns.
+/// (it fell to whichever end rounding favoured). A thread saved without `fit_face` refuses it,
+/// naming `from`; with `from` it runs from that end, and a square stop inside the face takes
+/// exactly length / P turns. A thread made now starts from the nearer end, on a tie the one its
+/// axis points to, every time.
 #[test]
 fn a_mid_face_pick_between_two_free_ends_needs_from() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 30, "body_name": "Part"}));
-    let e = s.execute("solid.thread", &json!({"face": [5, 0, 15], "designation": "M10", "length": 15, "modeled": true}));
+    for at in [15.0, 16.0] {
+        let made = run(&mut s, "solid.thread", json!({"face": [5, 0, at], "designation": "M10", "length": 15}));
+        let t = &made["thread"];
+        let z = |u: f64| t["axis_point"][2].as_f64().unwrap() + t["axis"][2].as_f64().unwrap() * u;
+        let (a, b) = (z(t["start"].as_f64().unwrap()), z(t["end"].as_f64().unwrap()));
+        let top = (a.max(b) - 30.0).abs() < 1e-6 && (a.min(b) - 15.0).abs() < 1e-6;
+        let bottom = (a.min(b)).abs() < 1e-6 && (a.max(b) - 15.0).abs() < 1e-6;
+        assert!(if at > 15.0 { top } else { top || bottom }, "picked at {at}: {made}");
+        run(&mut s, "edit.undo", json!({}));
+    }
+    let e = s.execute("solid.thread", &json!({"face": [5, 0, 15], "designation": "M10", "length": 15, "modeled": true, "fit_face": false}));
     let e = e.err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("both ends of the face are free") && e.contains("`from`"), "{e}");
     run(&mut s, "solid.thread", json!({"face": [5, 0, 15], "designation": "M10", "length": 15, "from": [0, 0, 30], "modeled": true}));

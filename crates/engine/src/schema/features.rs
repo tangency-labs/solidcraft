@@ -2552,8 +2552,9 @@ pub struct ThreadParams {
     /// True, on a modelled thread with a designation: the face is set to the thread's size however
     /// far off it is (a shaft's to its major diameter, a hole's to its minor, a taper thread's shaft
     /// to its pipe and its hole to its tap drill, either way), instead of being refused as a face
-    /// its series gives another size. False refuses such a face, as designs saved before this
-    /// option do. A cosmetic thread ignores it. Default: true.
+    /// its series gives another size; and a thread picked between two alike ends of its face starts
+    /// from the nearer one instead of being refused. False keeps both refusals, as designs saved
+    /// before this option do. Default: true.
     #[serde(default, deserialize_with = "fit_face", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub fit_face: Option<bool>,

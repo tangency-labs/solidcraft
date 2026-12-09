@@ -326,7 +326,8 @@ whose corners reach past the root, a blind hole's bottom are not.
 
 A thread of some length starts at the end nearest `from`; without it, at the face's only free end;
 without one, at the end the `face` point lies within a third of the face of. A pick in the middle
-of a face whose ends are alike is refused, naming `from`. A length as long as the face runs the
+of a face whose ends are alike starts from the nearer end (the end the face's axis points to on a
+tie) for a Thread made now (`fit_face`); one saved without it refuses it, naming `from`. A length as long as the face runs the
 whole face.
 
 **Offset** (`offset`, a length, default 0) starts the thread that far in from the end it starts at,

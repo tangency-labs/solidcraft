@@ -173,7 +173,8 @@ pub(super) struct ThreadAsk<'a> {
     /// A modelled thread with a designation sets its face to the thread's size however far off it
     /// the face is (its feature's `fit_face`), instead of refusing a face its series gives another
     /// size: a taper thread's shaft to its pipe and its hole to its tap drill, either way, where the
-    /// face is one the thread would otherwise refuse.
+    /// face is one the thread would otherwise refuse. A thread with it, cosmetic too, picked between
+    /// two alike ends of its face starts from the nearer one instead of being refused.
     pub fit_face: bool,
 }
 
@@ -566,7 +567,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         }
         Ok((a, b))
     };
-    let from_side = |ends: &mut FaceEnds| start_side(ends, ask.from.map(along), along(p));
+    let from_side = |ends: &mut FaceEnds| start_side(ends, ask.from.map(along), along(p), ask.fit_face);
     // An external taper thread runs its standard length (ISO 7-1's useful thread, NPT's
     // effective thread L2) unless told otherwise; an internal one the face, as a tapped hole.
     let extent = match (ask.extent, taper && !cyl.internal) {
@@ -754,7 +755,7 @@ fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, 
 /// nearest `from` (an axial position) when given, else the face's only free end, else the end the
 /// pick `at` lies near (within a third of the face). A pick in the middle of a face whose ends are
 /// alike is refused rather than guessed.
-fn start_side(ends: &mut FaceEnds, from: Option<f64>, at: f64) -> Result<usize> {
+fn start_side(ends: &mut FaceEnds, from: Option<f64>, at: f64, nearest: bool) -> Result<usize> {
     let (lo, hi) = (ends.cyl.start, ends.cyl.end);
     if let Some(s) = from {
         return match (s - lo).abs().total_cmp(&(hi - s).abs()) {
@@ -773,6 +774,10 @@ fn start_side(ends: &mut FaceEnds, from: Option<f64>, at: f64) -> Result<usize> 
         Ok(0)
     } else if hi - at < third {
         Ok(1)
+    } else if nearest {
+        // A Thread made now (`fit_face`) is never refused for a pick between two alike ends: it
+        // starts from the nearer one, the end the axis points to on a tie.
+        Ok(usize::from(hi - at <= at - lo))
     } else {
         let alike = if ends.free(0)? { "both ends of the face are free" } else { "material goes on past both ends of the face" };
         Err(DocError::Invalid(format!("{alike}: say which end the thread starts from (`from`, a point near that end)")))

@@ -1646,3 +1646,77 @@ fn thread_dialog_sends_the_original_expression_and_leaves_validation_to_the_comm
         }
     }
 }
+
+/// The Thread window builds every series of the thread service's catalogue on each kind of face it
+/// takes, with nothing but the window's own parameters (no `from`): a free shaft (both ends free,
+/// where a taper thread was refused, asking for `from`), a shaft standing on a block, and a hole
+/// through a plate. Each face is 14 mm and the size the one of the series nearest a 10 mm shaft or
+/// an 18 mm hole, so most faces are set to a size off their own. Modelled, except the knuckle
+/// thread, whose round form is cosmetic only; Custom has no sizes to pick.
+#[test]
+fn every_series_builds_from_the_window_on_a_free_shaft_a_shaft_on_a_block_and_a_hole() {
+    let open = |shape: usize| {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1600,"height":1400}));
+        h.app.home.open = false;
+        let run = |h: &mut Harness, cmd: &str, p: serde_json::Value| h.app.run(cmd, p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        match shape {
+            0 => run(&mut h, "solid.cylinder", json!({"radius":7,"height":20,"body_name":"Body1"})),
+            1 => {
+                run(&mut h, "solid.box", json!({"corner":[-20,-20,0],"length":40,"width":40,"height":10,"body_name":"Body1"}));
+                run(&mut h, "solid.cylinder", json!({"base":[0,0,10],"radius":7,"height":20,"operation":"join","targets":["Body1"]}))
+            }
+            _ => {
+                run(&mut h, "solid.box", json!({"corner":[-20,-20,0],"length":40,"width":40,"height":20,"body_name":"Body1"}));
+                run(&mut h, "solid.cylinder", json!({"base":[0,0,-1],"radius":7,"height":22,"body_name":"Bore"}));
+                run(&mut h, "solid.combine", json!({"target":"Body1","tools":["Bore"],"operation":"cut"}))
+            }
+        };
+        h.app.session.selection = vec![thread_face(&h.app, "Body1")];
+        h.step(&json!({"start":"solid.thread"})).unwrap();
+        h.frames(2);
+        h
+    };
+    let mut failed = Vec::new();
+    let mut built = 0;
+    for c in catalogue().iter().filter(|c| c.item != ThreadItem::Custom) {
+        let key = serde_json::to_value(c.item).unwrap().as_str().unwrap().to_string();
+        for (shape, place) in ["a free shaft", "a shaft on a block", "a hole"].into_iter().enumerate() {
+            let internal = shape == 2;
+            if !(if internal { c.sides.internal } else { c.sides.external }) {
+                continue;
+            }
+            let want = if internal { 18.0 } else { 10.0 };
+            let Some(size) = sizes(c.item, internal)
+                .iter()
+                .filter_map(|d| threads::read_thread(d).ok().map(|t| (d.clone(), (t.major_diameter - want).abs())))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(d, _)| d)
+            else {
+                failed.push(format!("{key} on {place}: the window lists no size"));
+                continue;
+            };
+            let mut h = open(shape);
+            choose_listed(&mut h, "thread.series", &format!("thread.series.{key}"));
+            let modeled = c.profile != ThreadProfile::Round;
+            if modeled {
+                click(&mut h, &["dialog:Modeled"]);
+            }
+            let d = h.app.dialog.as_mut().unwrap();
+            if let Kind::Thread { designation, .. } = &mut d.kind {
+                *designation = size.clone();
+            }
+            let made = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).map_err(|e| format!("{e:?}")).and_then(|mut commands| {
+                let (cmd, p) = commands.remove(0);
+                assert_eq!(p.get("modeled").and_then(serde_json::Value::as_bool).unwrap_or(false), modeled, "{key} {size}: {p}");
+                h.app.session.execute(&cmd, &p).map_err(|e| format!("{e} ({p})"))
+            });
+            match made {
+                Ok(_) => built += 1,
+                Err(e) => failed.push(format!("{key} {size} on {place}: {e}")),
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{} built, {} failed:\n{}", built, failed.len(), failed.join("\n"));
+    assert!(built >= 40, "{built}");
+}
