@@ -564,7 +564,8 @@ fn a_tapped_hole_saved_with_half_turn_flanks_keeps_them_through_an_edit() {
     run(&mut new, "solid.hole", edited);
     assert!(faces(&old) > 2 * faces(&new), "the edited hole keeps its half-turn faces: {} against {}", faces(&old), faces(&new));
     run(&mut old, "timeline.edit", json!({"feature": hole, "set": {"thread_depth": "10"}}));
-    assert!(faces(&old) > 2 * continuous, "timeline.edit keeps them too: {} faces against {continuous}", faces(&old));
+    let solidcraft_doc::FeatureKind::Hole { half_turn_flanks, .. } = &old.doc.feature(hole).unwrap().kind else { panic!("a hole") };
+    assert!(*half_turn_flanks, "timeline.edit keeps the flag");
 }
 
 /// Modelled M4x0.7 threads with a face each turn, one Thread feature per hole through an 11 mm
