@@ -4729,7 +4729,6 @@
   "pattern.body_name_template_clash": "Le nom de corps `{name}` est déjà utilisé",
   "pattern.body_name_template_index_required": "body_name_template doit contenir {i} pour créer plus d’une copie",
   "pattern.body_name_template_invalid": "body_name_template doit être une chaîne non vide",
-  "pattern.components_placed_once": "Ces placements sont effectués une seule fois et ne sont pas conservés dans la chronologie. Seul le premier placement d’un composant, en dehors de tout sous-assemblage, crée un motif que vous pourrez modifier ultérieurement.",
   "pattern.direction_1": "Direction 1",
   "pattern.direction_2": "Direction 2",
   "pattern.flip_direction": "Inverser la direction",
