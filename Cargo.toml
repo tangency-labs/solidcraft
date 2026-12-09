@@ -368,6 +368,8 @@ opt-level = 3
 opt-level = 3
 [profile.web-release.package.solidcore-forms]
 opt-level = 3
+[profile.web-release.package.solidcore-local]
+opt-level = 3
 [profile.web-release.package.solidcore-cadir]
 opt-level = 3
 [profile.web-release.package.solidcore-convert]
