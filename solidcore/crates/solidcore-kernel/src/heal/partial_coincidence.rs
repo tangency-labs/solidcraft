@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::line::Line;
 use crate::error::{EntityRef, Result, SolidError};
+use crate::geom::context::Context;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::object::NotifyOperation;
 use crate::geom::vector2d::Point2;
@@ -23,7 +24,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::crv_basic::Curve as Nurbs;
-use crate::nurbs::math::{CPoint, NOW};
+use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::query::curve_surface_gap::{
     curve_face_gap_bound_within, curve_surface_gap_bound_within,
 };
@@ -329,6 +330,9 @@ where
 {
     let saved_records = env.records.clone();
     let saved_attributes = env.attributes.clone();
+    // Observers hear of the candidate only once it is kept: a refused one is rolled back, and
+    // a destruction already sent would name an edge the rollback restores.
+    let scope = env.context.as_deref_mut().map(Context::open_candidate);
     let out = try_with_rollback(
         k,
         b,
@@ -337,7 +341,11 @@ where
         watch_faces,
         |k, b| op(k, b, &mut *env),
     );
-    if !matches!(out, Ok(true)) {
+    let keep = matches!(out, Ok(true));
+    if let (Some(scope), Some(context)) = (scope, env.context.as_deref_mut()) {
+        context.close_candidate(scope, keep);
+    }
+    if !keep {
         *env.records = saved_records;
         *env.attributes = saved_attributes;
     }
@@ -2737,6 +2745,9 @@ fn trim_image(
     }
 }
 
+/// The most span enclosures one [`cut_one_trim_pole_piece`] call proves.
+const MAX_POLE_SPAN_PROOFS: usize = 32;
+
 /// Cuts one degenerate Bézier pole span (first, last, or interior) whose image on `surface`
 /// is certified within `pole_tol` of the retained join point, returning the updated 2D trim
 /// curve and its certified 3D move bound. An interior cut also moves the start of the span
@@ -2774,8 +2785,12 @@ fn cut_one_trim_pole_piece(
     let mult_at = |idx: usize| table.get(idx).copied().unwrap_or((0, idx));
     let rational = nurb.is_rational();
     let original = Curve::from(bs.clone());
+    // Each enclosure reads one span (or, for an interior cut whose join moves, the trim
+    // once): a fixed number of them bounds the work of a trim with many collapsed spans.
+    let mut proofs_left = MAX_POLE_SPAN_PROOFS;
     let mut i = p;
     while i < end {
+        k.check_cancelled(OP)?;
         let (mult_a, last_a) = mult_at(i);
         let Some(next) = last_a.checked_add(1) else {
             break;
@@ -2808,9 +2823,30 @@ fn cut_one_trim_pole_piece(
             let (Some(&a_val), Some(&b_val)) = (u.get(last_a), u.get(next)) else {
                 break;
             };
-            // The certificate: the whole span's image against the retained join point.
+            // The certificate: the whole span's image against the retained join point. Both
+            // knots bounding the span have at least `p` copies, so its own control points and
+            // a clamped Bézier knot vector are the span exactly.
             let span_d = if max_d <= pole_tol {
-                trim_image_distance_to_point(k, surface, &original, [a_val, b_val], anchor_pt)?
+                if proofs_left == 0 {
+                    return Ok(None);
+                }
+                proofs_left -= 1;
+                let Some(span_pts) = pw.get(first..=last_a) else {
+                    break;
+                };
+                let span_knots: Vec<f64> = std::iter::repeat_n(a_val, p + 1)
+                    .chain(std::iter::repeat_n(b_val, p + 1))
+                    .collect();
+                match Nurbs::new(span_pts.to_vec(), p, span_knots) {
+                    Ok(span) => trim_image_distance_to_point(
+                        k,
+                        surface,
+                        &Curve::from(BSplineCurve::from_nurb(span, 2, rational)),
+                        [a_val, b_val],
+                        anchor_pt,
+                    )?,
+                    Err(_) => None,
+                }
             } else {
                 None
             };
@@ -2874,7 +2910,8 @@ fn cut_one_trim_pole_piece(
                                 CPoint {
                                     x: q.x * scale,
                                     y: q.y * scale,
-                                    z: q.z * scale,
+                                    // (a 2D trim's `NOZ` marks its storage, not a coordinate)
+                                    z: if q.z == NOZ { NOZ } else { q.z * scale },
                                     w: q.w * scale,
                                 }
                             } else {
@@ -2902,6 +2939,10 @@ fn cut_one_trim_pole_piece(
                     if same_join {
                         (c_vec, k_vec)
                     } else {
+                        if proofs_left == 0 {
+                            return Ok(None);
+                        }
+                        proofs_left -= 1;
                         let unmapped = Nurbs::new(c_vec.clone(), p, k_vec.clone())?;
                         let cut_curve = Curve::from(BSplineCurve::from_nurb(unmapped, 2, rational));
                         let (Some(before), Some(after)) = (
@@ -2962,6 +3003,68 @@ fn cut_one_trim_pole_piece(
     Ok(None)
 }
 
+/// The budgets of [`plan_trim_pole_cuts`].
+#[derive(Clone, Copy)]
+struct PoleCutLimits {
+    /// How far a cut span's image may lie from its join.
+    pole_tol: f64,
+    /// How far the cuts together may move the trim's image.
+    max_move: f64,
+    /// How far the final trim's image may lie from the edge's curve at the same parameter.
+    edge_gap: f64,
+}
+
+/// Cuts degenerate pole spans out of the UV trim `bs` on `surface` (at most eight), returning
+/// the final trim when the cuts' certified moves stay within `limits.max_move` and the final
+/// trim's image is certified within `limits.edge_gap` of `edge_curve` at the same parameters
+/// over the edge's `interval` (a cut shifts the parameters after it, and the trim must keep
+/// its pairing with the edge, not only its image). `None` where nothing is cut or a bound is
+/// not proved.
+fn plan_trim_pole_cuts(
+    k: &Kernel,
+    surface: &crate::surface::surface::Surface,
+    bs: &BSplineCurve,
+    edge_curve: &Curve,
+    interval: [f64; 2],
+    limits: PoleCutLimits,
+) -> Result<Option<Curve>> {
+    let mut cur_bs = bs.clone();
+    let mut cur_curve: Option<Curve> = None;
+    let mut total_move = 0.0_f64;
+    for _ in 0..8 {
+        let Some((next_c, step_move)) =
+            cut_one_trim_pole_piece(k, surface, &cur_bs, limits.pole_tol)?
+        else {
+            break;
+        };
+        total_move = crate::geom::certified::next_up(total_move + step_move);
+        if !within(total_move, limits.max_move) {
+            return Ok(None);
+        }
+        let Some(next_bs) = b_spline_of(&next_c) else {
+            return Ok(None);
+        };
+        cur_bs = next_bs.clone();
+        cur_curve = Some(next_c);
+    }
+    let Some(cur_curve) = cur_curve else {
+        return Ok(None);
+    };
+    let gap = crate::blend::blend_corner::proved_trim::proved_trim_gap(
+        k,
+        surface,
+        &cur_curve,
+        edge_curve,
+        Extent1d::from_min_max(interval[0], interval[1]),
+        limits.edge_gap,
+    );
+    match gap {
+        Ok(Some(d)) if d.is_finite() && within(d, limits.edge_gap) => Ok(Some(cur_curve)),
+        Err(e) if e.is_cancelled() => Err(e),
+        _ => Ok(None),
+    }
+}
+
 /// Repairs 2D UV trims that fail `SmBSplineCurve::Test #15` (degenerate Bézier pole spans
 /// produced by trimming just before/after an internal knot) without growing tolerances.
 fn repair_trim_pole_spans_on_valid_edges(
@@ -3000,32 +3103,25 @@ fn repair_trim_pole_spans_on_valid_edges(
             let Some(surf) = b.face(f)?.surface.clone() else {
                 continue;
             };
-            let mut cur_bs = bs.clone();
-            let mut cur_curve = trim.clone();
-            let mut total_move = 0.0_f64;
-            let mut changed = false;
-            for _ in 0..8 {
-                let Some((next_c, step_move)) =
-                    cut_one_trim_pole_piece(k, &surf, &cur_bs, pole_tol)?
-                else {
-                    break;
-                };
-                total_move = crate::geom::certified::next_up(total_move + step_move);
-                if !within(total_move, max_move_cap) {
-                    changed = false;
-                    break;
-                }
-                let Some(next_bs) = b_spline_of(&next_c) else {
-                    changed = false;
-                    break;
-                };
-                cur_bs = next_bs.clone();
-                cur_curve = next_c;
-                changed = true;
-            }
-            if !changed {
+            let Some(edge_curve) = b.edge(e)?.curve.clone() else {
                 continue;
-            }
+            };
+            let e_ivl = edge::interval(b, e)?;
+            let Some(cur_curve) = plan_trim_pole_cuts(
+                k,
+                &surf,
+                bs,
+                &edge_curve,
+                [e_ivl.min(), e_ivl.max()],
+                PoleCutLimits {
+                    pole_tol,
+                    max_move: max_move_cap,
+                    edge_gap: GAP_SHARE * e_tol,
+                },
+            )?
+            else {
+                continue;
+            };
             let use_local_check = b.naming() != NamingScheme::Unknown;
             let before_local = if use_local_check {
                 let rep = check_brep_local(k, b, CheckLevel::Level2, &[f], &[e])?;
@@ -4033,6 +4129,184 @@ mod tests {
             let new = cut_curve.evaluate_point(&k, map(t)).expect("new");
             assert!(old.distance(new) <= 1e-9, "t={t}: {old:?} -> {new:?}");
         }
+    }
+
+    /// The rational interior cut on a planar trim stored as 2D (`z = NOZ`, as planar trims
+    /// are): the rescaled points keep the `NOZ` marker, so the trim's storage stays uniform.
+    #[test]
+    fn cut_one_trim_pole_piece_keeps_2d_storage_when_rescaling() {
+        use crate::nurbs::math::NOZ;
+        let k = Kernel::default();
+        let eps = 1e-3;
+        let uv = |x: f64, y: f64, w: f64| CPoint {
+            x: x * w,
+            y: y * w,
+            z: NOZ,
+            w,
+        };
+        let cpts = vec![
+            uv(-1.0, 0.0, 1.0),
+            uv(-1.0, 1.0, 1.0),
+            uv(0.0, 0.0, 1.0),
+            uv(0.0, 0.0, 1.0),
+            uv(0.0, 0.0, 100.0),
+            uv(0.0, 1.0, 1.0),
+            uv(1.0, 0.0, 1.0),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0 + eps, 1.0 + eps, 2.0, 2.0, 2.0];
+        let bs = BSplineCurve::from_nurb(Nurbs::new(cpts, 2, knots).expect("nurb"), 2, true);
+        let before = Curve::from(bs.clone());
+        let (cut_curve, _) = cut_one_trim_pole_piece(&k, &xy_plane(), &bs, 2e-6)
+            .expect("ok")
+            .expect("cut interior pole span");
+        let cut_bs = super::b_spline_of(&cut_curve).expect("bspline");
+        let cut_nurb = cut_bs.nurb_ref().expect("nurb");
+        assert!(
+            cut_nurb.cpts().iter().all(|q| q.z == NOZ),
+            "mixed storage: {:?}",
+            cut_nurb.cpts()
+        );
+        let map = |t: f64| (t - eps) / (2.0 - eps) * 2.0;
+        for i in 0..=10 {
+            let t = 1.0 + eps + (1.0 - eps) * f64::from(i) / 10.0;
+            let old = before.evaluate_point(&k, t).expect("old");
+            let new = cut_curve.evaluate_point(&k, map(t)).expect("new");
+            assert!(old.distance(new) <= 1e-9, "t={t}: {old:?} -> {new:?}");
+        }
+    }
+
+    /// A cut keeps the trim's image but shifts the parameters after it. A trim that holds
+    /// still for the first tenth of its edge's parameter, then runs to `x = 1`, paired with an
+    /// edge of the same parameterization: cutting the still span would put `x = 0.1` where the
+    /// edge is at `x = 0`, so it is refused. A span of `1e-9` shifts the pairing by no more
+    /// than that, so that cut is installed.
+    #[test]
+    fn plan_trim_pole_cuts_keeps_the_trim_paired_with_its_edge() {
+        use crate::nurbs::math::NOZ;
+        let k = Kernel::default();
+        // (u, v) -> (u, v, 0), so a trim and its edge share coordinates
+        let plane = Surface::from(
+            Plane::create_canonical(&crate::geom::axis2_placement::Axis2Placement::IDENTITY)
+                .expect("plane"),
+        );
+        let limits = super::PoleCutLimits {
+            pole_tol: 2e-6,
+            max_move: 1e-5,
+            edge_gap: 1e-5,
+        };
+        for (still, expect_cut) in [(0.1, false), (1e-9, true)] {
+            let knots = vec![0.0, 0.0, still, 1.0, 1.0];
+            let trim = BSplineCurve::from_nurb(
+                Nurbs::new(
+                    [(0.0, 0.0), (0.0, 0.0), (1.0, 0.0)]
+                        .iter()
+                        .map(|&(x, y)| CPoint {
+                            x,
+                            y,
+                            z: NOZ,
+                            w: NOW,
+                        })
+                        .collect(),
+                    1,
+                    knots.clone(),
+                )
+                .expect("trim"),
+                2,
+                false,
+            );
+            let edge = Curve::from(BSplineCurve::from_nurb(
+                Nurbs::new(
+                    [0.0, 0.0, 1.0]
+                        .iter()
+                        .map(|&x| CPoint {
+                            x,
+                            y: 0.0,
+                            z: 0.0,
+                            w: NOW,
+                        })
+                        .collect(),
+                    1,
+                    knots,
+                )
+                .expect("edge"),
+                3,
+                false,
+            ));
+            let planned = super::plan_trim_pole_cuts(&k, &plane, &trim, &edge, [0.0, 1.0], limits)
+                .expect("ok");
+            assert_eq!(planned.is_some(), expect_cut, "still span {still}");
+        }
+    }
+
+    /// A refused candidate's observer calls are dropped, a kept one's are delivered, and the
+    /// notification records come back as they were.
+    #[test]
+    fn a_refused_candidate_notifies_no_observer() {
+        use crate::geom::attribute::AttributeStore;
+        use crate::geom::attribute::ObjectKey;
+        use crate::geom::context::Context;
+        use crate::geom::object::{notify, NotifyOperation, ObjectRef};
+        use crate::topology::edge::notification_test_support as callbacks;
+        use crate::topology::edge::NotifyEnv;
+        use crate::topology::topology::NotifyRecords;
+        use crate::topology::Brep;
+
+        let mut k = Kernel::default();
+        let mut b = Brep::new();
+        let mut context = Context::default();
+        let events = callbacks::install(&mut context);
+        let mut records = NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let key_of = |_: crate::error::EntityRef| ObjectRef {
+            type_code: crate::topology::edge::TYPE,
+            key: ObjectKey(7),
+        };
+        let mut env = NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: Some(&mut context),
+            key_of: &key_of,
+        };
+        let edge_ref = key_of(crate::error::EntityRef::Edge(crate::EdgeId::from_index(0)));
+        let refused =
+            super::try_with_rollback_env(&mut k, &mut b, &mut env, 0.0, 0.0, &[], |_, _, env| {
+                notify(
+                    env.context.as_deref_mut(),
+                    NotifyOperation::Destruction,
+                    edge_ref,
+                    None,
+                    None,
+                    None,
+                );
+                Ok(false)
+            })
+            .expect("ok");
+        assert!(!refused);
+        assert_eq!(
+            events.lock().unwrap().len(),
+            0,
+            "a refused candidate reached observers"
+        );
+        // A kept candidate's calls are delivered when its scope closes.
+        let scope = context.open_candidate();
+        notify(
+            Some(&mut context),
+            NotifyOperation::Destruction,
+            edge_ref,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            events.lock().unwrap().len(),
+            0,
+            "delivered before the candidate was kept"
+        );
+        context.close_candidate(scope, true);
+        assert!(
+            !events.lock().unwrap().is_empty(),
+            "a kept candidate's calls were dropped"
+        );
     }
 
     /// A degree-1 span from one side of a closed surface's seam to the other has coincident
