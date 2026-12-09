@@ -673,6 +673,8 @@ along a slab's edge at 5° and a rod/round curve across it at 40° end 9.3e-5 ap
 point (1e-5 / sin 5° = 1.1e-4). The two crossings of the sphere's circles by the box edge, 1.5e-4
 apart, are crossed at sines of 0.26 and more: 3.9e-5 each, two points.
 
+![The disc's rim through the seam point S and the rim crossing P1. Around S a small disc, vd0's tolerance of 1e-5; around S a dashed circle through P1, the proto vertex's ball of 2.748e-5, which took P1 in. The arc from S to P1, a proto edge from the proto vertex back to itself, leaves vd0's tolerance but stays in the ball. Before, the arc was split at P1 and the disc got a second vertex there; now it is a piece of the proto vertex and vd0 grows over it.](booleans/self-loop-in-ball.svg)
+
 For a chart vertex on a smooth closed material edge, overlapping crossing regions can
 reach the old rim even when the new intersection lies on a different face. During lookup
 and coalescence the Boolean checks the fixed vertex and its whole material rim against

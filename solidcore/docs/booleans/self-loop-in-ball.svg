@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="900" height="640" viewBox="0 0 900 640">
+  <title>Self-loop in a proto vertex&apos;s ball</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <text transform="matrix(1 0 0 1 24 32)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="20" font-weight="bold" fill="#000000"><tspan x="0" y="0">A self-loop inside its proto vertex&apos;s ball (not to scale)</tspan></text>
+    <path d="M90 320 C90 187.452 197.452 80 330 80 C462.548 80 570 187.452 570 320 C570 452.548 462.548 560 330 560 C197.452 560 90 452.548 90 320 Z" fill="none" stroke="#999999" stroke-width="1.5" stroke-linecap="round" stroke-miterlimit="10" stroke-dasharray="6 5"/>
+    <circle cx="330" cy="320" r="87.336" fill="#dce9f5"/>
+    <line x1="40" y1="320" x2="860" y2="320" fill="none" stroke="#555555" stroke-width="1.5" stroke-linecap="round" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 740 310)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">Disc rim</tspan></text>
+    <polyline points="330,320 336,317.96 342,315.933 348,313.93 354,311.966 360,310.05 366,308.196 372,306.415 378,304.718 384,303.114 390,301.615 396,300.229 402,298.966 408,297.831 414,296.834 420,295.979 426,295.273 432,294.718 438,294.32 444,294.08 450,294 456,294.08 462,294.32 468,294.718 474,295.273 480,295.979 486,296.834 492,297.831 498,298.966 504,300.229 510,301.615 516,303.114 522,304.718 528,306.415 534,308.196 540,310.05 546,311.966 552,313.93 558,315.933 564,317.96 570,320" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-linecap="round" stroke-miterlimit="10"/>
+    <circle cx="330" cy="320" r="4" fill="#555555"/>
+    <circle cx="570" cy="320" r="4" fill="#555555"/>
+    <text transform="matrix(1 0 0 1 316 346)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">S</tspan></text>
+    <text transform="matrix(1 0 0 1 580 346)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">P1</tspan></text>
+    <line x1="484.269" y1="136.149" x2="600" y2="92" fill="none" stroke="#555555" stroke-linecap="round" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 606 90)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">Proto vertex ball: reaches P1,</tspan></text>
+    <text transform="matrix(1 0 0 1 606 108)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">which it combined away (2.748e-5)</tspan></text>
+    <line x1="268.865" y1="381.135" x2="190" y2="520" fill="none" stroke="#555555" stroke-linecap="round" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 40 538)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">vd0&apos;s tolerance at S (1e-5)</tspan></text>
+    <line x1="460" y1="295" x2="516" y2="206" fill="none" stroke="#555555" stroke-linecap="round" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 534 198)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">Arc S to P1: a proto edge from the</tspan></text>
+    <text transform="matrix(1 0 0 1 534 216)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">proto vertex back to itself (2.75e-5)</tspan></text>
+    <text transform="matrix(1 0 0 1 24 590)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">Before: the arc leaves vd0&apos;s tolerance, so it was split at P1, and the disc got a second vertex there.</tspan></text>
+    <text transform="matrix(1 0 0 1 24 610)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">After: the arc is not proved outside the ball, so it is a piece of the proto vertex, and vd0 grows over it.</tspan></text>
+  </g>
+</svg>
