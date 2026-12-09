@@ -21,10 +21,6 @@ pub use controls::CONTROLS;
 
 /// The vocabulary's version: the plugin UI version the newest control or prop arrived in.
 pub const VERSION: u32 = 2;
-pub const MAX_NODES: usize = 512;
-pub const MAX_DEPTH: usize = 16;
-pub const MAX_PROPS: usize = 32;
-pub const MAX_TEXT: usize = 4096;
 
 /// What a prop holds.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -169,8 +165,6 @@ pub enum Refusal {
         id: String,
         entry: String,
     },
-    TooMany,
-    TooDeep,
 }
 
 impl std::fmt::Display for Refusal {
@@ -185,34 +179,19 @@ impl std::fmt::Display for Refusal {
             Self::NoChildren { control } => write!(f, "ui.no-children: `{control}` holds no other controls"),
             Self::DuplicateId { id } => write!(f, "ui.duplicate-id: `{id}`"),
             Self::UnknownEntry { id, entry } => write!(f, "ui.unknown-entry: `{id}` names `{entry}`, which the plugin doesn't declare"),
-            Self::TooMany => write!(f, "limit-exceeded: at most {MAX_NODES} nodes"),
-            Self::TooDeep => write!(f, "limit-exceeded: at most {MAX_DEPTH} levels"),
         }
     }
 }
 
 /// Check a whole tree against the vocabulary, before it is drawn. `entry` says whether the plugin
-/// declares a command entry of that name.
+/// declares a command entry of that name. A tree has any number of nodes, props and text; it is as
+/// deep as the JSON parser read it.
 pub fn check(root: &Value, entry: &dyn Fn(&str) -> bool) -> Result<(), Refusal> {
     let mut ids = std::collections::BTreeSet::new();
-    let mut count = 0;
-    check_node(root, 0, &mut ids, &mut count, entry)
+    check_node(root, &mut ids, entry)
 }
 
-fn check_node<'a>(
-    node: &'a Value,
-    depth: usize,
-    ids: &mut std::collections::BTreeSet<&'a str>,
-    count: &mut usize,
-    entry: &dyn Fn(&str) -> bool,
-) -> Result<(), Refusal> {
-    if depth >= MAX_DEPTH {
-        return Err(Refusal::TooDeep);
-    }
-    *count += 1;
-    if *count > MAX_NODES {
-        return Err(Refusal::TooMany);
-    }
+fn check_node<'a>(node: &'a Value, ids: &mut std::collections::BTreeSet<&'a str>, entry: &dyn Fn(&str) -> bool) -> Result<(), Refusal> {
     let object = node.as_object().ok_or(Refusal::NotANode)?;
     let name = object.get("control").and_then(Value::as_str).ok_or(Refusal::NotANode)?;
     let id = object.get("id").and_then(Value::as_str).ok_or(Refusal::NotANode)?;
@@ -220,15 +199,12 @@ fn check_node<'a>(
     if !ids.insert(id) {
         return Err(Refusal::DuplicateId { id: id.into() });
     }
-    if object.len() > MAX_PROPS + 3 {
-        return Err(Refusal::TooMany);
-    }
     for (key, value) in object {
         match key.as_str() {
             "control" | "id" => {}
             "children" if control.children => {
                 for child in value.as_array().ok_or(Refusal::BadValue { id: id.into(), prop: key.clone(), expected: "a list of nodes" })? {
-                    check_node(child, depth + 1, ids, count, entry)?;
+                    check_node(child, ids, entry)?;
                 }
             }
             "children" => return Err(Refusal::NoChildren { control: name.into() }),
@@ -258,12 +234,12 @@ fn bind_path(value: &Value) -> Option<&str> {
     if object.len() != 1 {
         return None;
     }
-    object.get("bind")?.as_str().filter(|path| path.starts_with('/') && path.len() <= 1024)
+    object.get("bind")?.as_str().filter(|path| path.starts_with('/'))
 }
 
-/// Text a prop may show: at most [`MAX_TEXT`] characters, none of them control characters.
+/// Text a prop may show: any length, no control characters.
 pub fn printable(text: &str) -> bool {
-    text.chars().count() <= MAX_TEXT && !text.chars().any(char::is_control)
+    !text.chars().any(char::is_control)
 }
 
 fn check_value(control: &Control, prop: &Prop, id: &str, value: &Value) -> Result<(), Refusal> {
@@ -440,9 +416,7 @@ fn draw_node(ui: &mut egui::Ui, value: &Value, depth: usize, out: &mut Out<'_>) 
     let Some(object) = value.as_object() else { return };
     let (Some(name), Some(id)) = (object.get("control").and_then(Value::as_str), object.get("id").and_then(Value::as_str)) else { return };
     let Some(control) = control(name) else { return };
-    if depth >= MAX_DEPTH {
-        return;
-    }
+    // No depth limit of its own: the tree is as deep as the JSON parser read it.
     let node = Node { control, object, id, depth };
     ui.push_id(id, |ui| (control.draw)(ui, &node, out));
 }

@@ -1753,9 +1753,6 @@ fn plugin_part(name: &str) -> Option<&str> {
 fn hydrate_plugin_data<R: Read + Seek>(doc: &mut Document, reader: &mut PackageReader<R>) {
     for name in reader.part_names() {
         let Some(key) = plugin_part(&name) else { continue };
-        if doc.plugin_data.len() >= solidcraft_doc::plugin_data::MAX_FILES && !doc.plugin_data.contains_key(key) {
-            break;
-        }
         if let Ok(bytes) = reader.limited_part(&name, part_limit(&name)) {
             doc.plugin_data.insert(key.to_string(), bytes.into());
         }

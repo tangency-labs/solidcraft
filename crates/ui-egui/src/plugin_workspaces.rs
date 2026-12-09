@@ -45,6 +45,14 @@ struct RunningHook {
     workspace: String,
     document: HookDocument,
     receiver: Receiver<HookReply>,
+    /// The hook's Cancel. A hook has no time limit: one a newer switch supersedes, or whose design
+    /// is gone, is cancelled, which stops its plugin code; its cancellation is not reported.
+    progress: std::sync::Arc<solidcraft_engine::doc::progress::Progress>,
+}
+impl Drop for RunningHook {
+    fn drop(&mut self) {
+        self.progress.cancel();
+    }
 }
 
 #[derive(Default)]
@@ -314,10 +322,12 @@ fn report_hook_error(app: &mut SolveApp, document: &HookDocument, id: String, er
 pub(crate) fn poll_hook(app: &mut SolveApp) {
     let Some(running) = &app.plugin_workspaces.running else { return };
     let completion = running.receiver.try_recv().map(|result| (running.document.clone(), running.workspace.clone(), result));
+    let superseded = running.progress.is_cancelled();
     match completion {
         Ok((document, id, result)) => {
             app.plugin_workspaces.running = None;
             match result {
+                Err(_) if superseded => {}
                 // The hook ran against a snapshot; only its panel updates reach this design, and
                 // only if it is still the design the hook started in.
                 Ok(updates) if document.is_current(app) => solidcraft_engine::plugin::adopt_panel_updates(&mut app.session, updates),
@@ -333,7 +343,8 @@ pub(crate) fn poll_hook(app: &mut SolveApp) {
 #[cfg(test)]
 pub(crate) fn hook_reply_channel(app: &mut SolveApp, workspace: &str) -> std::sync::mpsc::Sender<HookReply> {
     let (sender, receiver) = std::sync::mpsc::channel();
-    app.plugin_workspaces.running = Some(RunningHook { workspace: workspace.to_owned(), document: HookDocument::current(app), receiver });
+    app.plugin_workspaces.running =
+        Some(RunningHook { workspace: workspace.to_owned(), document: HookDocument::current(app), receiver, progress: Default::default() });
     sender
 }
 
@@ -353,6 +364,11 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let current_document = HookDocument::current(app);
     app.plugin_workspaces.hooks.retain(|hook| hook.document == current_document);
+    if let Some(running) = &app.plugin_workspaces.running
+        && (!app.plugin_workspaces.hooks.is_empty() || running.document != current_document)
+    {
+        running.progress.cancel();
+    }
     if app.plugin_workspaces.running.is_none()
         && let Some(QueuedHook { workspace, entering, document }) = app.plugin_workspaces.hooks.pop_front()
     {
@@ -361,6 +377,9 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         session.disabled_plugins = app.session.disabled_plugins.clone();
         let (sender, receiver) = std::sync::mpsc::channel::<HookReply>();
         let id = workspace.id.clone();
+        let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+        #[cfg(not(target_arch = "wasm32"))]
+        let watched = progress.clone();
         #[cfg(not(target_arch = "wasm32"))]
         let package_changed = app_error("ui.plugin_workspace.updated");
         #[cfg(not(target_arch = "wasm32"))]
@@ -372,7 +391,9 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
                         if package.approval != workspace.plugin.approval {
                             return Err(solidcraft_engine::EngineError::Other(package_changed));
                         }
-                        solidcraft_engine::plugin::run_workspace_hook(&mut session, package, &workspace.spec.id, entering)
+                        solidcraft_engine::doc::progress::watch(watched, || {
+                            solidcraft_engine::plugin::run_workspace_hook(&mut session, package, &workspace.spec.id, entering)
+                        })
                     })
                     .map(|(_, updates)| updates)
                     .map_err(|error| error.to_string());
@@ -385,7 +406,7 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             Err(app_error("ui.plugins_desktop"))
         };
         match started {
-            Ok(()) => app.plugin_workspaces.running = Some(RunningHook { workspace: id, document, receiver }),
+            Ok(()) => app.plugin_workspaces.running = Some(RunningHook { workspace: id, document, receiver, progress }),
             Err(error) => report_hook_error(app, &document, id, error.to_string()),
         }
     }

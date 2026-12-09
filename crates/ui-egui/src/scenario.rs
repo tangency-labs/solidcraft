@@ -209,11 +209,6 @@ impl Harness {
             cam_mark: None,
             started_ms: crate::now_ms(),
         };
-        // In this crate's tests a plugin call's time limit reads a stopped clock, also on the worker
-        // that runs a listener: a busy machine must not stop a test's plugin. Fuel and memory still
-        // do. No test here is about the time limit; the engine's and the runtime's tests are.
-        #[cfg(test)]
-        h.app.session.plugin_state.set_time_limit_clock_stopped(true);
         WIDTHS.with(|m| m.borrow_mut().clear());
         h.install();
         h.ctx.enable_accesskit();

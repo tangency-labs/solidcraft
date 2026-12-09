@@ -3,11 +3,11 @@
 This guide goes from an empty folder to two working plugins: a command that adds a plate to the
 open design, and an importer that opens a file of another format as a new design. A third
 example adds a docked panel to a command plugin. It covers the
-manifest, the WIT interface, building the component, permissions, limits, checking, testing and
+manifest, the WIT interface, building the component, permissions, checking, testing and
 installing.
 
-The reference for everything here is [Plugins](https://github.com/tangency-labs/solidcraft/blob/main/docs/plugins.md) (placement, dialogs, package
-limits, importers, exporters) and [the runtime reference](../../../plugin-runtime.md) (execution and file
+The reference for everything here is [Plugins](https://github.com/tangency-labs/solidcraft/blob/main/docs/plugins.md) (placement, dialogs,
+importers, exporters) and [the runtime reference](../../../plugin-runtime.md) (execution and file
 scope). The design behind them is [RFC 0002](../../../rfcs/0002-plugins.md).
 
 ## What a plugin is
@@ -25,7 +25,7 @@ component. SolidCraft runs the component in a sandbox:
   the user chose. See [Exporters](https://github.com/tangency-labs/solidcraft/blob/main/docs/plugins.md#exporters).
 
 A plugin has no network access, ever. It reads and writes files only in folders the user approved,
-and it runs within fuel, memory and time limits. It ships no UI code: SolidCraft draws its dialog
+and it runs until it finishes or the user cancels it, with no fuel, memory or time budget. It ships no UI code: SolidCraft draws its dialog
 from the input schema in the manifest.
 
 Plugins can be written in any language that compiles to a WebAssembly component. This guide uses
@@ -97,13 +97,13 @@ Create `plate-maker/plugin.json`:
 
 | Field | What it says |
 |---|---|
-| `id` | 1 to 64 lowercase letters, digits and dashes. The package folder has this name. |
-| `name`, `version`, `description` | What the user sees: at most 80, 32 and 240 characters. |
+| `id` | Lowercase letters, digits and dashes. The package folder has this name. |
+| `name`, `version`, `description` | What the user sees. |
 | `capabilities` | The host interfaces the plugin uses: `commands@0.2` for a command plugin, `formats@0.2` for an importer or exporter, plus `evaluate@0.2` for an importer that checks its result. Plugins built for 0.1 still run. |
 | `runtime.module` | The component's file name, beside `plugin.json`. |
 | `runtime.commands` | Every SolidCraft command the plugin calls, by exact id. Anything else is refused. |
 | `runtime.entries` | What the plugin offers. Each entry has a `name`, an `effect` (`edit`, or `read` for one that only reads), an `input_schema` (a JSON schema of an object) and optional `slots`. |
-| `runtime.limits` | The fuel, memory, command host calls and guest compute time one run may use (see [Limits](#limits)). |
+| `runtime.limits` | Optional. Only `stack_kib` is used; `fuel`, `memory_mib` and `deadline_ms` are ignored, kept so older manifests load (see [Limits](#limits)). |
 | `runtime.permissions` | What else it needs (see [Permissions](#permissions)). Leave it out to ask for nothing. |
 
 The input schema is the entry's dialog: SolidCraft draws a field per property, with the `title`,
@@ -230,7 +230,7 @@ entry   plate-maker.plate (command; fields: size, thickness)
 ```
 
 `plugin check` runs the checks SolidCraft runs when it installs and runs a plugin, without running
-the plugin: the manifest and its size, the permissions, the limits against the app's ceilings, and
+the plugin: the manifest, the permissions, and
 that the component is one SolidCraft can link (its world, and the version of the WIT it was built
 from). Each problem comes with how to fix it, and the command exits with an error when there is one:
 
@@ -273,7 +273,7 @@ plate-maker 0.1.0: 1 passed, 0 failed, 0 skipped
 
 `plugin test` checks the package first, as `plugin check` does, and installs it into a scratch
 folder with SolidCraft's own installer. Each case then runs on a new session, through the same
-`plugin.run` (or, for an importer, `file.import`) the app uses, with its real limits. Nothing is
+`plugin.run` (or, for an importer, `file.import`) the app uses. Nothing is
 installed for you, and your files are not touched. A case is:
 
 | Field | What it says |
@@ -282,8 +282,8 @@ installed for you, and your files are not touched. A case is:
 | `params` | A command's parameters, or an importer's options. Default `{}`. |
 | `design` | A command runs on this design, in the `tests` folder. Default: an empty design. A design saved there as `.json` is not read as a case. |
 | `file` | An importer opens this file, in the `tests` folder. |
-| `grants` | What the user approved: `command_groups`, `folders` (`[{"name", "read", "write", "from"}]`, each a fresh folder, or a copy of `from` in `tests`), `input_folder` and `memory_mib`. Default: everything the manifest asks for, as Install approves it. |
-| `expect.error` | The run fails with this kind of error: `permission_denied`, `command_failed`, `limit_exceeded` (or, more exactly, `exhausted` when a budget ran out and `over_ceiling` when the app refused it before it ran), `invalid_input`, `unsupported`, `trap`, `cancelled`, or `any`. Default: it succeeds. |
+| `grants` | What the user approved: `command_groups`, `folders` (`[{"name", "read", "write", "from"}]`, each a fresh folder, or a copy of `from` in `tests`), and `input_folder` (an old `memory_mib` is ignored). Default: everything the manifest asks for, as Install approves it. |
+| `expect.error` | The run fails with this kind of error: `permission_denied`, `command_failed`, `limit_exceeded` (or, more exactly, `exhausted` when the run ran out of memory or stack), `invalid_input`, `unsupported`, `trap`, `cancelled`, or `any`. Default: it succeeds. |
 | `expect.message` | Text the error contains. |
 | `expect.reply` | Values the reply holds: `plugin.run`'s is `{"result": <what the entry returned>}`; `file.import`'s has `bodies`, `features`, `errors` and the `loss_report`. |
 | `expect.model` | Values `inspect.measure` gives for the resulting design, as `solidcraft-cli eval` prints them: `body_count`, `total.volume_mm3`, each body. |
@@ -374,35 +374,19 @@ folder fails with `permission_denied`.
 
 ## Limits
 
-| Limit | Command | Importer |
-|---|---|---|
-| `fuel` (WebAssembly instructions, roughly) | up to the user's ceiling, 100,000,000,000 by default | the same |
-| `memory_mib` | 1 to 4096; above the user's ceiling (128 by default) the user approves it at install | the same |
-| `deadline_ms` | default 5,000; up to `max_deadline_ms` (30,000 by default) | up to the greater of `max_deadline_ms` and 600,000 |
-| `host_calls` | default 256; up to `max_host_calls` (256 by default) | not used; importer host calls keep their separate fixed limit |
-| `stack_kib` | 64 to 1024 | 64 to 65,536 |
-| Component size | 16 MiB | 64 MiB |
-| `plugin.json` | 16 KiB | 16 KiB |
-| Parameters and replies | 1 MiB of JSON each | 1 MiB per read or write, 1 GiB read, a 256 MiB design |
+A plugin has no fuel, memory, time or host-call budget, and no size limit on its component,
+`plugin.json`, parameters or replies. A run goes on until it finishes or the user cancels it.
+Every run may use up to 4096 MiB of memory, all a 32-bit plugin can address, when the computer has
+it free.
 
-A run that goes past its fuel, memory, host calls, stack or deadline stops with `exhausted`, which names the
-budget and its size ("it used all 100000 fuel it asks for and was stopped"), and nothing it did is
-kept. `plugin check` says when a request is over the app's ceilings, and `plugin test` runs
-under them.
+`runtime.limits` is optional. Only `stack_kib` is used: a command runs on its caller's thread, so
+it may ask for at most 1024 KiB; an importer or exporter may ask for any stack. `fuel`,
+`memory_mib`, `deadline_ms` and `host_calls` are ignored, so older manifests still load.
 
-The deadline counts guest compute, including instantiation, and pauses during native host work.
-A command taking a minute therefore does not use a minute of guest deadline. Native commands
-keep their own limits and cancellation behavior. The whole command plugin run remains one undo
-step; any refusal discards it, even when guest code catches the error.
-
-A plugin that runs 300 commands must request at least `"host_calls": 300` in `runtime.limits`.
-The user must raise **Max plugin host calls** in **Preferences › Plugins**, or set
-`"max_host_calls": 300` in the file passed to `solidcraft-cli --plugin-limits`.
-The deadline uses **Max plugin guest time (ms)** and `max_deadline_ms` in the same way.
-Changing either manifest budget requires a fresh inspected content hash and approval.
-Raising a host ceiling does not increase the package's request or run it automatically.
-See [host ceiling configuration](../../../plugin-runtime.md#change-the-host-ceilings-without-rebuilding)
-for the startup file format.
+A run that cannot get the memory it needs, or a command that asks for more than 1024 KiB of stack,
+stops with `exhausted`, and nothing it did is kept. Native commands keep their own limits and
+cancellation behaviour. The whole command plugin run remains one undo step; any refusal discards
+it, even when guest code catches the error.
 
 ## An importer
 
@@ -430,7 +414,7 @@ An importer's entries have `"kind": "importer"` and the extensions they open, lo
 the dot. It calls no commands; its `input_schema`, if any, is its options.
 
 The component implements the `importer-plugin` world. It reads the file through `source`, in
-chunks of at most 1 MiB, and writes a SolidCraft design through `design`. A design file is what
+chunks of any size, and writes a SolidCraft design through `design`. A design file is what
 SolidCraft saves: a `.sc` file, or the same design as plain JSON. To see the JSON for a design,
 build it with a script and save it as `.json`: `solidcraft-cli run box.json --save design.json`,
 where `box.json` is `{"commands": [{"command": "solid.box", "params": {"length": 20, "width": 10,
@@ -509,9 +493,8 @@ valid file the importer does not convert answers `unsupported`, which SolidCraft
 "Box Importer does not support part.box: ...".
 
 Once installed, **File › Open** offers `.box` files, and `doc.open` and `file.import` open them.
-An importer that converts a large file can ask for more guest compute time (`deadline_ms` up to
-600,000 under the default host policy, or more with a raised `max_deadline_ms`), stack
-(`stack_kib`) and memory; see [Importers](https://github.com/tangency-labs/solidcraft/blob/main/docs/plugins.md#importers), which also covers reading
+An importer that converts a large file runs as long as it needs and can ask for a larger stack
+(`stack_kib`); see [Importers](https://github.com/tangency-labs/solidcraft/blob/main/docs/plugins.md#importers), which also covers reading
 an assembly's other files and checking the result with `evaluate`.
 
 ## A plugin with a panel
@@ -775,8 +758,7 @@ default values, which `edit` and `update` refuse, so they need tests of their ow
 ```
 
 The panel docks on the right the first time a job is added, with its title, the plugin's name and
-a plugin badge. The other widgets, the events each one sends and the limits (eight panels per
-plugin, 512 widgets per layout) are in [Docked panels](https://github.com/tangency-labs/solidcraft/blob/main/docs/plugins.md#docked-panels).
+a plugin badge. The other widgets and the events each one sends are in [Docked panels](https://github.com/tangency-labs/solidcraft/blob/main/docs/plugins.md#docked-panels).
 
 ## When something goes wrong
 
@@ -786,5 +768,5 @@ plugin, 512 widgets per layout) are in [Docked panels](https://github.com/tangen
 | `plugin check`: "component imports instance `wasi:...`" | The crate was built for a WASI target, or uses something in `std` that needs it. Build for `wasm32-unknown-unknown`. |
 | `plugin check`: "built against craft:plugin@..." | The WIT came from another SolidCraft version. Copy this version's `plugin.wit` and rebuild. |
 | A run fails with `permission_denied: command ... is not granted` | The command is not in `runtime.commands`. |
-| A run fails with `exhausted`: "it used all ... fuel" or "ran longer than its time limit" | The run did more work than its `limits` allow: raise them, or do less per run. |
+| A run fails with `exhausted`: "it ran out of memory" | The computer could not give the run more memory, or the plugin used all 4096 MiB a 32-bit plugin can address: use less per run. |
 | A run fails with `trap` | The plugin panicked or reached `unreachable`; the message says where. Nothing the run did is kept. |

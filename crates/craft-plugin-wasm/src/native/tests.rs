@@ -29,10 +29,6 @@ struct App {
     interactive: bool,
     forms: Vec<(String, Value)>,
     messages: Vec<(craft_plugin::LogLevel, String)>,
-    /// Run the call's time limit on the wall clock, as the app does. Off: the clock stands still,
-    /// so how busy the machine is cannot change a test's result; fuel, memory and call counts
-    /// still stop a plugin. Only the tests of the time limit itself turn it on.
-    real_clock: bool,
     /// Cancel pressed at this moment, as the progress card's Cancel does while a call runs.
     cancel_at: Option<Instant>,
     /// Design token JSON of exactly this many bytes; 0 keeps the small token every other test uses.
@@ -40,14 +36,10 @@ struct App {
     /// host that does, and its refusal has to name the size it refused (#25891).
     design_token_json_bytes: usize,
     /// A command reply of this many bytes (more than the 11 bytes of JSON around it); 0 keeps the
-    /// small default every other test uses. A reply over the host's JSON limit is refused, and the
-    /// refusal has to say which call it refused and how large the reply was (#25866).
+    /// small default every other test uses.
     reply_bytes: usize,
 }
 impl PluginHost for App {
-    fn time_limit_clock_stopped(&self) -> bool {
-        !self.real_clock
-    }
     fn open_form(&mut self, entry: &str, params: &Value) -> Result<()> {
         if !self.interactive {
             return Err(HostError::InteractiveRequired { entry: entry.into() });
@@ -477,7 +469,7 @@ fn panel_provider_declarations_must_match_approved_manifest() {
     assert_eq!((app.value, app.begins, app.commits, app.rollbacks), (0, 1, 0, 1));
 }
 #[test]
-fn reading_panel_declarations_has_no_command_authority_and_obeys_fuel() {
+fn reading_panel_declarations_has_no_command_authority_and_stops_on_cancel() {
     let (package, version) = API.split_once('@').unwrap();
     let source = include_str!("../ui_fixture.wat")
         .replace("__PACKAGE__", package)
@@ -491,8 +483,8 @@ fn reading_panel_declarations_has_no_command_authority_and_obeys_fuel() {
     assert!(matches!(result, Err(HostError::PermissionDenied { .. })));
     assert_eq!((app.value, app.begins), (0, 0));
     let looping = wat::parse_str(source.replace("(result i32) i32.const 3000)", "(result i32) (loop $forever br $forever) i32.const 3000)")).unwrap();
-    let (app, result) = crate::describe_ui(App::default(), &panel_manifest(), &looping);
-    assert!(matches!(result, Err(HostError::Exhausted { limit, .. }) if limit == "fuel"));
+    let (app, result) = crate::describe_ui(cancel_soon(), &panel_manifest(), &looping);
+    assert_eq!(result.unwrap_err(), HostError::Cancelled);
     assert_eq!((app.value, app.begins), (0, 0));
 }
 
@@ -546,7 +538,7 @@ fn panel_plugin_supports_dialog_hooks() {
     manifest.runtime.as_mut().unwrap().commands.insert("document.inspect".into());
     manifest.runtime.as_mut().unwrap().entries[0].dialog_hook = true;
     check_component(&manifest, &component, RuntimeOptions::default()).unwrap();
-    let (mut app, result) = crate::dialog_fields(App::default(), &manifest, &component, "make", &json!({}), craft_plugin::HostLimits::default());
+    let (mut app, result) = crate::dialog_fields(App::default(), &manifest, &component, "make", &json!({}));
     assert_eq!(result.unwrap(), "{\"bodies\":1,\"name\":\"Bracket\"}");
     assert_eq!((app.begins, app.commits, app.rollbacks), (1, 1, 0));
     app.panel_data.merge_frame();
@@ -633,7 +625,7 @@ fn optional_forms_match_the_capability_query_and_remain_unavailable_to_hooks() {
             assert!(matches!(result, Err(HostError::PermissionDenied { .. })));
             assert!(app.forms.is_empty());
         }
-        let (app, result) = crate::dialog_fields(app, &manifest, &bytes, "make", &json!({}), craft_plugin::HostLimits::default());
+        let (app, result) = crate::dialog_fields(app, &manifest, &bytes, "make", &json!({}));
         assert!(matches!(result, Err(HostError::PermissionDenied { .. })));
         assert!(app.forms.is_empty(), "a read-only hook cannot enqueue forms");
     }
@@ -649,7 +641,7 @@ fn dialog_hook_cannot_open_forms_even_when_the_command_can() {
     let mut app = App { interactive: true, ..Default::default() };
     assert_eq!(run(&mut app, &m, &bytes, "make", &json!({})).unwrap(), json!({}));
     assert_eq!(app.forms.len(), 1, "ordinary interactive execution retains form requests");
-    let (app, result) = crate::dialog_fields(app, &m, &bytes, "make", &json!({}), craft_plugin::HostLimits::default());
+    let (app, result) = crate::dialog_fields(app, &m, &bytes, "make", &json!({}));
     assert!(matches!(result, Err(HostError::PermissionDenied { .. })), "a hook is read-only");
     assert!(app.forms.is_empty(), "the hook cannot enqueue forms");
 }
@@ -763,7 +755,7 @@ fn command_and_importer_dialog_hooks_read_user_settings_but_cannot_set_or_remove
             crate::check_component(&manifest, &bytes).unwrap();
             let saved = BTreeMap::from([("hinge".into(), json!(42))]);
             let app = App { user_data: saved.clone(), ..Default::default() };
-            let (app, result) = crate::dialog_fields(app, &manifest, &bytes, entry, &json!({}), craft_plugin::HostLimits::default());
+            let (app, result) = crate::dialog_fields(app, &manifest, &bytes, entry, &json!({}));
             if let Some(import) = writing {
                 assert_eq!(result.unwrap_err(), craft_plugin::read_entry_refusal(import));
                 assert_eq!((app.begins, app.commits, app.rollbacks), (1, 0, 1));
@@ -791,7 +783,7 @@ fn dialog_hooks_query_capabilities_at_both_api_versions_without_gaining_edit_acc
             let source = if version == "0.1.0" { source.replace(r#" (case "unsupported" string)"#, "") } else { source };
             let bytes = with_capability_query(&source, &["commands@0.1", "dialog@0.1", "host@0.1"]);
             crate::check_component(&manifest, &bytes).unwrap();
-            let (host, result) = crate::dialog_fields(App::default(), &manifest, &bytes, "make", &json!({}), craft_plugin::HostLimits::default());
+            let (host, result) = crate::dialog_fields(App::default(), &manifest, &bytes, "make", &json!({}));
             if code.is_empty() {
                 assert_eq!(result.unwrap(), "{}");
                 assert_eq!((host.value, host.commits, host.rollbacks), (0, 1, 0));
@@ -820,14 +812,12 @@ fn dialog_hook_computes_defaults_looks_up_choices_and_old_worlds_still_link() {
     for version in ["0.1.0", "0.2.0"] {
         let bytes = dialog_component(version, &code, reply);
         crate::check_component(&hook_manifest(), &bytes).unwrap();
-        let (host, result) =
-            crate::dialog_fields(App::default(), &hook_manifest(), &bytes, "make", &json!({"count":3}), craft_plugin::HostLimits::default());
+        let (host, result) = crate::dialog_fields(App::default(), &hook_manifest(), &bytes, "make", &json!({"count":3}));
         let patch: Value = serde_json::from_str(&result.unwrap()).unwrap();
         assert_eq!(patch["width"]["default"], 6);
         assert_eq!(patch["size"]["choices"], json!(["large"]));
         assert_eq!(host.value, 0);
-        let (_, result) =
-            crate::dialog_fields(App::default(), &hook_manifest(), &bytes, "make", &json!({"count":2}), craft_plugin::HostLimits::default());
+        let (_, result) = crate::dialog_fields(App::default(), &hook_manifest(), &bytes, "make", &json!({"count":2}));
         let patch: Value = serde_json::from_str(&result.unwrap()).unwrap();
         assert_eq!(patch["width"]["default"], 4);
         assert_eq!(patch["size"]["choices"], json!(["small"]));
@@ -859,13 +849,12 @@ fn importer_guests_query_optional_capabilities_without_gaining_file_grants() {
 }
 
 #[test]
-fn capability_query_obeys_cancellation_and_host_call_limits() {
+fn capability_query_obeys_cancellation_and_has_no_call_count() {
     let mut state = state(App::default());
     state.granted_capabilities = vec!["commands@0.1".into()];
     assert_eq!(capabilities::Host::granted(&mut state), ["commands@0.1"]);
-    state.calls = state.max_calls;
-    assert!(capabilities::Host::granted(&mut state).is_empty());
-    assert_eq!(state.failed, Some(HostError::Exhausted { limit: "host_calls".into(), allowed: state.max_calls }));
+    state.calls = u64::MAX - 1;
+    assert_eq!(capabilities::Host::granted(&mut state), ["commands@0.1"], "no host-call budget");
     let mut state = self::state(App { cancelled: true, ..App::default() });
     assert!(capabilities::Host::granted(&mut state).is_empty());
     assert_eq!(state.failed, Some(HostError::Cancelled));
@@ -873,9 +862,9 @@ fn capability_query_obeys_cancellation_and_host_call_limits() {
 
 #[test]
 fn dialog_hook_loops_traps_and_edit_attempts_stop_without_changing_the_host() {
-    for (code, expected) in [("(loop $forever br $forever)", "exhausted"), ("unreachable", "trap"), ("call $box", "permission_denied")] {
+    for (code, expected) in [("(loop $forever br $forever)", "cancelled"), ("unreachable", "trap"), ("call $box", "permission_denied")] {
         let bytes = dialog_component("0.2.0", code, "{}");
-        let (host, result) = crate::dialog_fields(App::default(), &hook_manifest(), &bytes, "make", &json!({}), craft_plugin::HostLimits::default());
+        let (host, result) = crate::dialog_fields(cancel_soon(), &hook_manifest(), &bytes, "make", &json!({}));
         let error = result.unwrap_err();
         assert_eq!(serde_json::to_value(&error).unwrap()["kind"], expected, "{error}");
         assert_eq!(host.value, 0);
@@ -883,20 +872,19 @@ fn dialog_hook_loops_traps_and_edit_attempts_stop_without_changing_the_host() {
 }
 
 #[test]
-fn dialog_hook_uses_its_own_fuel_ceiling_and_stops_memory_growth() {
+fn a_dialog_hook_has_no_budget_but_stops_when_cancelled_or_out_of_memory() {
+    // A runaway hook goes on until the dialog cancels it: a newer edit, or the dialog closing.
     let bytes = dialog_component("0.2.0", "(loop $forever br $forever)", "{}");
-    let (_, result) = crate::dialog_fields(
-        App::default(),
-        &hook_manifest(),
-        &bytes,
-        "make",
-        &json!({}),
-        craft_plugin::HostLimits { max_fuel: 77, max_memory_mib: 1, ..craft_plugin::HostLimits::default() },
-    );
-    assert_eq!(result.unwrap_err(), HostError::Exhausted { limit: "fuel".into(), allowed: 77 });
-    let bytes = dialog_component("0.2.0", "i32.const 10000 memory.grow drop", "{}");
-    let (_, result) = crate::dialog_fields(App::default(), &hook_manifest(), &bytes, "make", &json!({}), craft_plugin::HostLimits::default());
-    assert!(matches!(result, Err(HostError::Exhausted { limit, allowed:1 }) if limit == "memory_mib"));
+    let (_, result) = crate::dialog_fields(cancel_soon(), &hook_manifest(), &bytes, "make", &json!({}));
+    assert_eq!(result.unwrap_err(), HostError::Cancelled);
+    // Memory may grow to all a 32-bit plugin can address: past the old 16 MiB hook budget.
+    let bytes = dialog_component("0.2.0", "i32.const 1000 memory.grow drop", "{}");
+    let (_, result) = crate::dialog_fields(App::default(), &hook_manifest(), &bytes, "make", &json!({}));
+    assert!(result.is_ok(), "{result:?}");
+    // Growing past what it can address fails that hook alone, as a typed error.
+    let bytes = dialog_component("0.2.0", "i32.const 70000 memory.grow i32.const -1 i32.eq if unreachable end", "{}");
+    let (_, result) = crate::dialog_fields(App::default(), &hook_manifest(), &bytes, "make", &json!({}));
+    assert!(result.is_err());
 }
 
 #[test]
@@ -917,123 +905,92 @@ fn edit_commands_commit_as_one_transaction_and_instances_are_fresh() {
     assert_eq!((app.value, app.begins, app.commits, app.rollbacks), (3, 3, 2, 1));
 }
 #[test]
-fn raised_host_call_budget_commits_three_hundred_calls_and_exhaustion_rolls_back() {
-    let bytes = component(&"call $box ".repeat(300));
+fn a_command_makes_any_number_of_host_calls() {
+    // Past the old 256 calls, with no manifest request and no ceiling to raise.
+    let calls = "call $box ".repeat(2000);
     for version in ["0.1.0", "0.2.0"] {
-        let bytes = if version == "0.1.0" { component_for(version, &"call $box ".repeat(300)) } else { bytes.clone() };
-        let mut request = manifest();
+        let bytes = component_for(version, &calls);
         let mut app = App { value: 7, ..Default::default() };
-        assert_eq!(
-            run(&mut app, &request, &bytes, "make", &json!({})).unwrap_err(),
-            HostError::Exhausted { limit: "host_calls".into(), allowed: 256 }
-        );
-        assert_eq!((app.value, app.commits, app.rollbacks), (7, 0, 1));
-        request.runtime.as_mut().unwrap().limits.host_calls = 300;
-        run(&mut app, &request, &bytes, "make", &json!({})).unwrap();
-        assert_eq!((app.value, app.commits, app.rollbacks), (307, 1, 1));
+        run(&mut app, &manifest(), &bytes, "make", &json!({})).unwrap();
+        assert_eq!((app.value, app.commits, app.rollbacks), (2007, 1, 0));
     }
 }
 
+/// The owner: plugin messages and results are as big as they need to be. A command's reply past
+/// the old 1 MiB JSON limit reaches the plugin whole.
 #[test]
-fn an_over_large_command_reply_names_the_command_and_both_sizes() {
-    // #25866: a plugin's run ended with "plugin limit exceeded: command result size", which named no
-    // command and no size, so its author could not tell which call to make smaller.
-    let reply = MAX_JSON_BYTES + 1;
+fn a_command_reply_larger_than_any_old_cap_reaches_the_plugin() {
+    let reply = 8 * 1024 * 1024;
     let mut app = App { reply_bytes: reply, ..App::default() };
-    let failure = run(&mut app, &manifest(), &component("call $box"), "make", &json!({})).unwrap_err();
-    let HostError::LimitExceeded { limit } = failure else { panic!("not the size refusal: {failure:?}") };
-    assert!(limit.contains("command result size") && limit.contains("app.write"), "{limit}");
-    // Both numbers exactly: the limit the host holds, and the reply's own serialized size above it.
-    let sizes: Vec<u64> = limit.split(|c: char| !c.is_ascii_digit()).filter_map(|part| part.parse().ok()).collect();
-    assert_eq!(sizes, vec![MAX_JSON_BYTES as u64, reply as u64], "the two sizes are not in it: {limit}");
+    // The fixture keeps every reply in its own memory: give it room for this one (200 pages).
+    let (package, version) = API.split_once('@').unwrap();
+    let template = include_str!("../fixture.wat").replace("__PACKAGE__", package).replace("__VERSION__", version).replace("\r\n", "\n");
+    let roomy = template.replacen("(memory (;0;) 1)", "(memory (;0;) 200)", 1).replacen("      call $box\n      call $box\n", "      call $box\n", 1);
+    run(&mut app, &manifest(), &wat::parse_str(roomy).unwrap(), "make", &json!({})).unwrap();
+    assert_eq!((app.commits, app.rollbacks), (1, 0));
 }
 
 #[test]
-fn native_host_time_does_not_consume_guest_deadline() {
+fn the_usage_clock_counts_guest_time_only() {
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
-    let mut deadline = GuestDeadline::new(5000);
-    deadline.transition(CallHook::CallingWasm, at(0));
-    deadline.transition(CallHook::CallingHost, at(1000));
-    assert!(!deadline.expired(at(81000)), "80 seconds of native work must not consume guest time");
-    // A native host can invoke a guest callback; count that guest interval too.
-    deadline.transition(CallHook::CallingWasm, at(81000));
-    deadline.transition(CallHook::ReturningFromWasm, at(82000));
-    assert!(!deadline.expired(at(162000)));
-    deadline.transition(CallHook::ReturningFromHost, at(162000));
-    assert!(!deadline.expired(at(164999)));
-    assert!(deadline.expired(at(165000)));
-    deadline.transition(CallHook::ReturningFromWasm, at(165000));
-    assert!(deadline.expired(at(165000)), "completion and post-return are charged");
-    let mut maximum = GuestDeadline::new(u64::MAX);
-    maximum.transition(CallHook::CallingWasm, start);
-    assert!(!maximum.expired(at(165000)));
+    let mut clock = GuestClock::default();
+    clock.transition(CallHook::CallingWasm, at(0));
+    clock.transition(CallHook::CallingHost, at(1000));
+    assert_eq!(clock.ran(at(81000)), Duration::from_millis(1000), "80 seconds of native work is not guest time");
+    clock.transition(CallHook::ReturningFromHost, at(81000));
+    assert_eq!(clock.ran(at(82000)), Duration::from_millis(2000));
 }
 
+/// No plugin run has a time limit. One that never ends, without ever calling the host, stops when
+/// the user cancels it, and changes nothing.
 #[test]
-fn guest_deadline_stops_a_loop_without_host_calls() {
-    let mut request = manifest();
-    let limits = &mut request.runtime.as_mut().unwrap().limits;
-    limits.fuel = u64::MAX;
-    limits.deadline_ms = 1;
-    let mut app = App { real_clock: true, ..Default::default() };
-    assert_eq!(
-        run(&mut app, &request, &component("(loop br 0)"), "make", &json!({})).unwrap_err(),
-        HostError::Exhausted { limit: "deadline_ms".into(), allowed: 1 }
+fn cancelling_a_runaway_plugin_stops_it_and_changes_nothing() {
+    let started = Instant::now();
+    let mut app = App { value: 7, ..cancel_soon() };
+    assert_eq!(run(&mut app, &manifest(), &component("call $box (loop br 0)"), "make", &json!({})).unwrap_err(), HostError::Cancelled);
+    assert_eq!((app.value, app.commits, app.rollbacks), (7, 0, 1));
+    assert!(started.elapsed() < Duration::from_secs(30), "Cancel stops it at once");
+}
+
+/// A plugin that runs far longer than any old time limit (5 s default, 30 s ceiling) and uses
+/// far more fuel than any old budget finishes.
+#[test]
+fn a_long_busy_run_is_not_stopped() {
+    // 200 million counted steps: billions of fuel, far past the old 100 billion fuel ceiling's
+    // default request of 10 million.
+    let busy = component(
+        "call $box (loop $w i32.const 4004 i32.const 4004 i32.load i32.const 1 i32.add i32.store \
+         i32.const 4004 i32.load i32.const 200000000 i32.lt_u br_if $w)",
     );
-    assert_eq!((app.commits, app.rollbacks), (0, 1));
+    let mut app = App::default();
+    run(&mut app, &manifest(), &busy, "make", &json!({})).unwrap();
+    assert_eq!((app.value, app.commits, app.rollbacks), (1, 1, 0));
+}
+
+/// The test host's Cancel, pressed a moment after the run starts.
+fn cancel_soon() -> App {
+    App { cancel_at: Some(Instant::now() + Duration::from_millis(200)), ..App::default() }
 }
 
 /// The time limit is the wall clock the guest holds the thread for, so a machine that gives the
 /// guest too little of a processor can stop a plugin that did little work. A test that is not
 /// about the time limit stops the clock and passes however busy the machine is.
-#[test]
-fn a_stopped_clock_gives_the_time_limit_no_say_but_a_running_one_stops_the_same_plugin() {
-    let mut request = manifest();
-    let limits = &mut request.runtime.as_mut().unwrap().limits;
-    limits.fuel = 1 << 40;
-    limits.deadline_ms = 1;
-    // 20 million counted steps are far more than 1 ms of guest time at either compiler tier.
-    let busy = component(
-        "call $box (loop $w i32.const 4004 i32.const 4004 i32.load i32.const 1 i32.add i32.store \
-         i32.const 4004 i32.load i32.const 20000000 i32.lt_u br_if $w)",
-    );
-    let mut app = App::default();
-    run(&mut app, &request, &busy, "make", &json!({})).unwrap();
-    assert_eq!((app.value, app.commits, app.rollbacks), (1, 1, 0));
-    let mut app = App { real_clock: true, ..Default::default() };
-    assert_eq!(run(&mut app, &request, &busy, "make", &json!({})).unwrap_err(), HostError::Exhausted { limit: "deadline_ms".into(), allowed: 1 });
-    assert_eq!((app.value, app.commits, app.rollbacks), (0, 0, 1));
-}
 
 #[test]
-fn host_call_counter_exhausts_at_u64_max_without_wrapping() {
+fn the_host_call_counter_saturates_without_wrapping() {
     let mut state = state(App::default());
     state.calls = u64::MAX - 1;
-    state.max_calls = u64::MAX;
+    state.check().unwrap();
     state.check().unwrap();
     assert_eq!(state.calls, u64::MAX);
-    assert!(state.check().is_err());
-    assert_eq!(state.failed, Some(HostError::Exhausted { limit: "host_calls".into(), allowed: u64::MAX }));
-}
-
-#[test]
-fn exporter_host_call_count_keeps_its_separate_fixed_budget() {
-    let mut state = state(App::default());
-    state.effect = Effect::Read;
-    state.max_calls = MAX_EXPORT_CALLS;
-    state.calls = MAX_EXPORT_CALLS - 1;
-    state.check().unwrap();
-    assert!(state.check().is_err());
-    assert_eq!(state.failed, Some(HostError::Exhausted { limit: "host_calls".into(), allowed: MAX_EXPORT_CALLS }));
+    assert_eq!(state.failed, None);
 }
 
 #[test]
 fn traps_runaway_loops_memory_and_swallowed_failures_rollback() {
     for (code, diagnostic) in [
         ("call $box unreachable", "trap=UnreachableCodeReached"),
-        ("call $box (loop $forever br $forever)", "used all 100000 fuel it asks for and was stopped"),
-        ("call $box i32.const 10000 memory.grow drop", "needed more than the 1 MiB of memory it asks for and was stopped"),
         ("call $box i32.const 8 i32.const 1 i32.store", "entry result is not JSON"),
         (
             "call $box i32.const 2048 i32.const 11 i32.const 1024 i32.const 33 i32.const 0 call $run i32.const 0 i32.const 0 i32.store i32.const 4 i32.const 1024 i32.store i32.const 8 i32.const 33 i32.store",
@@ -1155,14 +1112,7 @@ fn dialog_hooks_and_commands_share_the_design_token_import_without_changing_old_
         }
         crate::check_component(&manifest, &component).unwrap();
         for no_design in [false, true] {
-            let (host, hook) = crate::dialog_fields(
-                App { no_design, ..Default::default() },
-                &manifest,
-                &component,
-                "make",
-                &json!({}),
-                craft_plugin::HostLimits::default(),
-            );
+            let (host, hook) = crate::dialog_fields(App { no_design, ..Default::default() }, &manifest, &component, "make", &json!({}));
             let (_, command) = crate::run(App { no_design, ..Default::default() }, &manifest, &component, "make", &json!({}));
             if declared {
                 let expected =
@@ -1234,12 +1184,8 @@ fn a_component_for_another_api_version_is_refused_in_plain_words() {
         matches!(&failure, HostError::UnsupportedCapability { reason, .. } if reason.contains(&format!("built against {package}@0.9.0"))),
         "{failure}"
     );
-    // Past 4096 exports the scan stops with an error rather than leave the rest unread.
-    let exports: String = (0..4097).map(|i| format!("(export \"e{i}\" (instance $inner))\n")).collect();
-    let source = format!("{prefix}\n(instance $inner)\n{exports})");
-    let failure = crate::check_component(&manifest(), &wat::parse_str(source).unwrap()).unwrap_err();
-    assert_eq!(failure, HostError::LimitExceeded { limit: "plugin export interface count or depth".into() });
-    // Below our scan budget, Wasmtime's own instance-index limit still becomes a host limit.
+    // The host has no export count of its own; WebAssembly's validator's instance-index limit
+    // becomes a typed refusal.
     let exports: String = (0..1001).map(|i| format!("(export \"e{i}\" (instance $inner))\n")).collect();
     let source = format!("{prefix}\n(instance $inner)\n{exports})");
     let failure = crate::check_component(&manifest(), &wat::parse_str(source).unwrap()).unwrap_err();
@@ -1257,8 +1203,9 @@ fn a_command_plugin_built_against_wit_0_1_still_runs() {
     let mut app = App::default();
     run(&mut app, &manifest(), &component_for("0.1.0", "call $box call $box"), "make", &json!({})).unwrap();
     assert_eq!((app.value, app.commits), (2, 1));
+    let mut app = App { value: 2, ..cancel_soon() };
     let failure = run(&mut app, &manifest(), &component_for("0.1.0", "call $box (loop $forever br $forever)"), "make", &json!({})).unwrap_err();
-    assert_eq!(failure, HostError::Exhausted { limit: "fuel".into(), allowed: 100_000 });
+    assert_eq!(failure, HostError::Cancelled);
     assert_eq!((app.value, app.rollbacks), (2, 1));
 }
 #[test]
@@ -1315,14 +1262,10 @@ fn state<H: PluginHost>(app: H) -> State<H> {
         created_dirs: Vec::new(),
         clock: false,
         forms: false,
-        execution_limits: Limits::default(),
         limits: MemoryLimits { inner: StoreLimitsBuilder::new().build(), peak_bytes: 0 },
         failed: None,
         calls: 0,
-        max_calls: Limits::default().host_calls,
-        log_bytes: 0,
-        deadline: GuestDeadline::new(5000),
-        stopped_at: None,
+        clock_ran: GuestClock::default(),
         import: None,
         panels: None,
     }
@@ -1414,74 +1357,52 @@ fn files_inside_grant_work_and_escape_is_refused() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// A size refusal names the limit, its value and the size at hand. The bare limit name told a plugin
-/// author nothing about which call to make smaller (#25891, after #25866 did the command replies).
+/// No host call has a size limit: storage, files, logs and the design token pass sizes past every
+/// old limit (1 MiB of JSON, 1 KiB a log message, 64 KiB of logs a call).
 #[test]
-fn a_size_refusal_names_the_limit_and_the_size_at_hand() {
+fn host_calls_take_sizes_past_every_old_limit() {
     use crate::native::{design_state, files, log, storage};
-    let over = MAX_JSON_BYTES + 1;
+    let big = 4 * 1024 * 1024;
 
+    // This test host keeps no plugin data: the refusal is that, not a size.
     let mut st = state(App::default());
-    assert!(storage::Host::put_blob(&mut st, "big".into(), vec![0; over], false, false).is_err());
-    assert_eq!(refused_limit(&mut st), "storage write size (1048576 bytes): 1048577 bytes");
+    assert!(storage::Host::put_blob(&mut st, "big".into(), vec![0; big], false, false).is_err());
+    assert!(matches!(st.failed.take(), Some(HostError::PermissionDenied { .. })));
     let mut st = state(App::default());
-    assert!(storage::Host::get_blob(&mut st, None, "big".into(), 0, over as u32).is_err());
-    assert_eq!(refused_limit(&mut st), "storage read size (1048576 bytes): 1048577 bytes");
-    let mut st = state(App::default());
-    assert!(storage::Host::get_document(&mut st, None, 0, over as u32).is_err());
-    assert_eq!(refused_limit(&mut st), "storage read size (1048576 bytes): 1048577 bytes");
+    let _ = storage::Host::get_blob(&mut st, None, "big".into(), 0, u32::MAX);
+    assert!(matches!(st.failed.take(), Some(HostError::PermissionDenied { .. })));
 
-    // A file over the limit, in both directions. The read stops one byte past the limit, so its
-    // number says the file is over it rather than its full size. Each state is closed before the
-    // folder is removed: Windows keeps an open folder handle in the way.
-    let root = std::env::temp_dir().join(format!("craft-plugin-size-limits-{}-{}", std::process::id(), NEXT_FILE.fetch_add(1, Ordering::Relaxed)));
+    // A file of any size, in both directions. Each state is closed before the folder is removed:
+    // Windows keeps an open folder handle in the way.
+    let root = std::env::temp_dir().join(format!("craft-plugin-sizes-{}-{}", std::process::id(), NEXT_FILE.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join("big.bin"), vec![0; over]).unwrap();
+    std::fs::write(root.join("big.bin"), vec![7; big]).unwrap();
     {
         let mut st = state(App::default());
         st.folders.insert(
             "data".into(),
             Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: true },
         );
-        assert!(files::Host::read_file(&mut st, "data".into(), "big.bin".into()).is_err());
-        assert_eq!(refused_limit(&mut st), "file read size (1048576 bytes): 1048577 bytes");
-    }
-    {
-        let mut st = state(App::default());
-        st.folders.insert(
-            "data".into(),
-            Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: true },
-        );
-        assert!(files::Host::write_file(&mut st, "data".into(), "copy.bin".into(), vec![0; over]).is_err());
-        assert_eq!(refused_limit(&mut st), "file write size (1048576 bytes): 1048577 bytes");
+        assert_eq!(files::Host::read_file(&mut st, "data".into(), "big.bin".into()).unwrap().len(), big);
+        files::Host::write_file(&mut st, "data".into(), "copy.bin".into(), vec![0; big]).unwrap();
+        assert_eq!(st.failed, None);
+        st.discard_writes();
     }
     std::fs::remove_dir_all(root).unwrap();
 
-    // The two log limits are different, and only the one that was hit can be acted on.
+    // Long log messages, and as many as the plugin likes.
     let mut st = state(App::default());
-    log::Host::log(&mut st, log::Level::Warn, "x".repeat(MAX_LOG_MESSAGE_BYTES + 1));
-    assert_eq!(refused_limit(&mut st), "log message length (1024 bytes): 1025 bytes");
-    let mut st = state(App::default());
-    for _ in 0..MAX_LOG_BYTES / MAX_LOG_MESSAGE_BYTES {
-        log::Host::log(&mut st, log::Level::Info, "y".repeat(MAX_LOG_MESSAGE_BYTES));
+    log::Host::log(&mut st, log::Level::Warn, "x".repeat(1024 * 1024));
+    for _ in 0..200 {
+        log::Host::log(&mut st, log::Level::Info, "y".repeat(1024));
     }
-    log::Host::log(&mut st, log::Level::Info, "one over".into());
-    assert_eq!(refused_limit(&mut st), "log total bytes (65536 bytes): 65544 bytes");
+    assert_eq!(st.failed, None);
+    assert_eq!(st.host.messages.len(), 201);
 
-    // The design token is the host's own value, so no plugin can make it too big. The refusal is for
-    // a host that hands over one that is, and it still has to name both sizes.
-    let mut st = state(App { design_token_json_bytes: over, ..App::default() });
+    // A design token of any size.
+    let mut st = state(App { design_token_json_bytes: big, ..App::default() });
     st.design_tokens = true;
-    assert!(design_state::Host::get_token(&mut st).is_err());
-    assert_eq!(refused_limit(&mut st), "design token JSON size (1048576 bytes): 1048577 bytes");
-}
-
-/// The size limit a failed run reports, as the plugin's author reads it.
-fn refused_limit(st: &mut State<App>) -> String {
-    match st.failed.take() {
-        Some(HostError::LimitExceeded { limit }) => limit,
-        other => panic!("expected a size limit, got {other:?}"),
-    }
+    assert_eq!(design_state::Host::get_token(&mut st).unwrap().len(), big);
 }
 
 #[test]
@@ -1543,25 +1464,22 @@ fn staged_writes_publish_in_guest_order_across_grant_aliases_and_normalize_separ
     std::fs::remove_dir_all(root).unwrap();
 }
 #[test]
-fn epoch_interrupt_is_distinct_from_fuel_exhaustion_in_diagnostics() {
+fn an_epoch_interrupt_is_reported_as_a_trap_with_the_fuel_used() {
     let mut config = wasmtime::Config::new();
     config.consume_fuel(true).epoch_interruption(true);
     let engine = wasmtime::Engine::new(&config).unwrap();
     let module = wasmtime::Module::from_binary(&engine, &wat::parse_str(r#"(module (func (export "run") (loop br 0)))"#).unwrap()).unwrap();
     let mut store = wasmtime::Store::new(&engine, ());
-    let limits = Limits { fuel: 100_000, memory_mib: 1, deadline_ms: 5000, ..Limits::default() };
-    store.set_fuel(limits.fuel).unwrap();
+    store.set_fuel(FUEL).unwrap();
     store.set_epoch_deadline(1);
     let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
     let run = instance.get_typed_func::<(), ()>(&mut store, "run").unwrap();
     engine.increment_epoch();
     let failure = run.call(&mut store, ()).unwrap_err();
     let remaining = store.get_fuel().unwrap();
-    assert!(remaining > 0);
-    let message = execution_error(&failure, Some(remaining), &limits, 512 * 1024).to_string();
+    let message = execution_error(&failure, Some(remaining), 512 * 1024).to_string();
     assert!(message.contains("trap=Interrupt"), "{message}");
-    assert!(!message.contains("OutOfFuel"), "{message}");
-    assert!(message.contains(&format!("fuel_remaining={remaining}")), "{message}");
+    assert!(message.contains(&format!("fuel_consumed={}", FUEL - remaining)), "{message}");
 }
 
 fn files_component(write: bool, swallow_error: bool) -> Vec<u8> {
@@ -1699,10 +1617,10 @@ fn dialog_hooks_link_folder_imports_and_only_read_host_approved_roots() {
     let mut manifest = hook_manifest();
     manifest.capabilities.push("folders@0.1".into());
     crate::check_component(&manifest, &component).unwrap();
-    let (_, denied) = crate::dialog_fields(App::default(), &manifest, &component, "make", &json!({}), craft_plugin::HostLimits::default());
+    let (_, denied) = crate::dialog_fields(App::default(), &manifest, &component, "make", &json!({}));
     assert!(matches!(denied, Err(HostError::PermissionDenied { .. })));
     let app = App { input_grants: vec![FileGrant { name: "project".into(), folder: root.clone(), read: true, write: false }], ..Default::default() };
-    let (host, result) = crate::dialog_fields(app, &manifest, &component, "make", &json!({}), craft_plugin::HostLimits::default());
+    let (host, result) = crate::dialog_fields(app, &manifest, &component, "make", &json!({}));
     assert_eq!(result.unwrap(), "{}");
     assert_eq!(host.value, 0);
     assert_eq!(std::fs::read(root.join("secret.txt")).unwrap(), b"{}");
@@ -1724,7 +1642,7 @@ fn dialog_hook_cannot_write_files_even_with_the_command_entries_approved_grants(
     let mut manifest = hook_manifest();
     manifest.runtime.as_mut().unwrap().permissions.files.push(FilePermission { name: "project".into(), read: true, write: true });
     let app = App { grants: vec![FileGrant { name: "project".into(), folder: root.clone(), read: true, write: true }], ..Default::default() };
-    let (_, result) = crate::dialog_fields(app, &manifest, &wat::parse_str(source).unwrap(), "make", &json!({}), craft_plugin::HostLimits::default());
+    let (_, result) = crate::dialog_fields(app, &manifest, &wat::parse_str(source).unwrap(), "make", &json!({}));
     assert_eq!(result.unwrap_err(), craft_plugin::read_entry_refusal("write-file"));
     assert_eq!(std::fs::read(root.join("secret.txt")).unwrap(), b"original");
     std::fs::remove_dir_all(root).unwrap();
@@ -1909,7 +1827,7 @@ fn a_link_in_the_middle_of_a_new_folder_path_is_refused_before_anything_is_made(
 }
 
 #[test]
-fn a_path_of_more_than_64_components_is_refused_before_any_folder_is_made() {
+fn a_path_of_any_depth_is_written_inside_its_granted_folder() {
     use files::Host;
     let root = std::env::temp_dir().join(format!("craft-plugin-deep-{}-{}", std::process::id(), NEXT_FILE.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&root).unwrap();
@@ -1918,16 +1836,9 @@ fn a_path_of_more_than_64_components_is_refused_before_any_folder_is_made() {
         "data".into(),
         Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: true },
     );
-    let deep = |folders: usize| format!("{}x.json", "d/".repeat(folders));
-    // 63 folders and the file are 64 components: allowed.
-    state.write_file("data".into(), deep(63), b"{}".to_vec()).unwrap();
-    // 64 folders and the file are 65: refused as a wrong path, naming the limit.
-    let refused = state.write_file("data".into(), deep(64).replacen("d/", "e/", 1), b"{}".to_vec()).unwrap_err();
-    assert!(
-        matches!(&refused, PluginError::InvalidInput(types::FieldFailure { field, reason }) if field == "path" && reason.contains("at most 64")),
-        "{refused:?}"
-    );
-    assert!(!root.join("e").exists(), "no folder made for a refused path");
+    // Past the old 64 components.
+    let deep = format!("{}x.json", "d/".repeat(100));
+    state.write_file("data".into(), deep, b"{}".to_vec()).unwrap();
     state.discard_writes();
     drop(state);
     std::fs::remove_dir_all(root).unwrap();
@@ -2108,10 +2019,10 @@ fn import_cancelled_after(manifest: &Manifest, path: PathBuf, ms: u64) -> HostEr
     let app = App { cancel_at: Some(Instant::now() + Duration::from_millis(ms)), ..Default::default() };
     crate::run_import(app, manifest, &importer_component(), "convert", &json!({}), &request).1.unwrap_err()
 }
-/// [`import`] with the time limit on the wall clock, for the tests of the time limit itself.
+/// [`import`], for the tests that show an import has no time limit.
 fn import_on_the_wall_clock(manifest: &Manifest, path: PathBuf, input_folder: bool) -> Result<crate::Imported> {
     let request = crate::ImportRequest { path, input_folder };
-    crate::run_import(App { real_clock: true, ..Default::default() }, manifest, &importer_component(), "convert", &json!({}), &request).1
+    crate::run_import(App::default(), manifest, &importer_component(), "convert", &json!({}), &request).1
 }
 fn import_folder(files: &[(&str, &[u8])]) -> PathBuf {
     let root = std::env::temp_dir().join(format!("craft-plugin-import-{}-{}", std::process::id(), NEXT_FILE.fetch_add(1, Ordering::Relaxed)));
@@ -2150,7 +2061,7 @@ fn dialog_hook_on_an_importer_links_but_cannot_write_a_design() {
     );
     let component = wat::parse_str(source).unwrap();
     crate::check_component(&manifest, &component).unwrap();
-    let (_, result) = crate::dialog_fields(App::default(), &manifest, &component, "convert", &json!({}), craft_plugin::HostLimits::default());
+    let (_, result) = crate::dialog_fields(App::default(), &manifest, &component, "convert", &json!({}));
     assert!(matches!(result, Err(HostError::PermissionDenied { permission }) if permission.contains("design")));
 }
 
@@ -2176,7 +2087,7 @@ fn an_importer_streams_its_file_into_a_design_and_returns_its_loss_report() {
 #[test]
 fn a_file_the_user_opens_is_not_capped_by_size_fuel_time_or_the_manifests_memory() {
     let mut manifest = importer_manifest(false);
-    manifest.runtime.as_mut().unwrap().limits.deadline_ms = 1;
+    manifest.runtime.as_mut().unwrap().limits.deadline_ms = Some(1);
     let chunk = |first: u8| std::iter::once(first).chain(std::iter::repeat_n(7u8, 65535)).collect::<Vec<u8>>();
     let root = import_folder(&[("design.smp", &chunk(b'D')), ("grow.smp", b"G"), ("huge.smp", b"M"), ("work.smp", b"W")]);
     // A design just over the old 256 MiB: 4097 copies of the file's first 64 KiB.
@@ -2281,13 +2192,12 @@ fn storage_importers_require_capability_for_every_storage_call() {
 }
 
 #[test]
-fn storage_importers_share_key_json_and_total_storage_limits() {
+fn storage_importers_check_keys_and_json_and_have_no_size_limit() {
     let root = import_folder(&[("bracket.smp", b"design bytes")]);
     let request = crate::ImportRequest { path: root.join("bracket.smp"), input_folder: false };
     let manifest = storage_importer_manifest();
     for (code, field) in [
         ("i32.const 512 i32.const 0 i32.const 128 call $get", "user-storage.key"),
-        ("i32.const 512 i32.const 129 i32.const 128 call $get", "user-storage.key"),
         ("i32.const 512 i32.const 5 i32.const 512 i32.const 5 i32.const 128 call $set", "user-storage.value"),
     ] {
         let (app, outcome) = crate::run_import(App::default(), &manifest, &storage_importer_component(code), "convert", &json!({}), &request);
@@ -2295,24 +2205,18 @@ fn storage_importers_share_key_json_and_total_storage_limits() {
         assert!(app.user_data.is_empty());
         assert_eq!((app.begins, app.commits, app.rollbacks), (1, 0, 1));
     }
-    let oversized_input = "i32.const 20 memory.grow i32.const -1 i32.eq if unreachable end
-        i32.const 2050 i32.const 32 i32.const 1048575 memory.fill
-        i32.const 512 i32.const 5 i32.const 2048 i32.const 1048577 i32.const 128 call $set";
-    let (app, outcome) = crate::run_import(App::default(), &manifest, &storage_importer_component(oversized_input), "convert", &json!({}), &request);
-    assert_eq!(outcome.unwrap_err(), HostError::LimitExceeded { limit: "user-storage JSON input bytes (1048576)".into() });
-    assert!(app.user_data.is_empty());
-    assert_eq!((app.begins, app.commits, app.rollbacks), (1, 0, 1));
-    for (data, limit) in [
-        ((0..craft_plugin::MAX_USER_STORAGE_KEYS).map(|i| (format!("k{i}"), json!(null))).collect(), "user-storage keys (128)"),
-        (BTreeMap::from([("large".into(), json!("x".repeat(craft_plugin::MAX_USER_STORAGE_BYTES - 14)))]), "user-storage total bytes (65536)"),
-    ] {
-        let app = App { user_data: data, ..Default::default() };
-        let original = app.user_data.clone();
-        let (app, outcome) = crate::run_import(app, &manifest, &storage_importer_component(USER_SET), "convert", &json!({}), &request);
-        assert_eq!(outcome.unwrap_err(), HostError::LimitExceeded { limit: limit.into() });
-        assert_eq!(app.user_data, original);
-        assert_eq!((app.begins, app.commits, app.rollbacks), (1, 0, 1));
-    }
+    // Past the old 128 keys and 64 KiB of settings.
+    let mut data: BTreeMap<String, Value> = (0..1000).map(|i| (format!("k{i}"), json!(null))).collect();
+    data.insert("large".into(), json!("x".repeat(1024 * 1024)));
+    let (_, outcome) = crate::run_import(
+        App { user_data: data, ..Default::default() },
+        &manifest,
+        &storage_importer_component(USER_SET),
+        "convert",
+        &json!({}),
+        &request,
+    );
+    assert!(outcome.is_ok(), "{outcome:?}");
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -2367,21 +2271,20 @@ fn on_tier(tier: Tier, check: impl FnOnce()) {
     check();
 }
 #[test]
-fn fuel_memory_the_deadline_and_cancel_stop_plugins_under_both_compilers() {
+fn cancel_stops_plugins_and_nothing_else_does_under_both_compilers() {
     for tier in [Tier::Baseline, Tier::Optimized] {
         on_tier(tier, || {
-            for (code, diagnostic) in [
-                ("call $box (loop $forever br $forever)", "used all 100000 fuel it asks for and was stopped"),
-                ("call $box i32.const 10000 memory.grow drop", "needed more than the 1 MiB of memory it asks for and was stopped"),
-            ] {
-                let failure = run(&mut App::default(), &manifest(), &component(code), "make", &json!({})).unwrap_err();
-                assert!(failure.to_string().contains(diagnostic), "{tier:?} {code}: {failure}");
-            }
+            // A command that never ends stops on Cancel; one that grows its memory past the old
+            // 1 MiB budget runs.
+            let mut app = cancel_soon();
+            let failure = run(&mut app, &manifest(), &component("call $box (loop $forever br $forever)"), "make", &json!({})).unwrap_err();
+            assert_eq!(failure, HostError::Cancelled, "{tier:?}");
+            run(&mut App::default(), &manifest(), &component("call $box i32.const 10000 memory.grow drop"), "make", &json!({})).unwrap();
             // An import the user started runs past its manifest's fuel and time limits, and Cancel
             // stops one that never ends.
             let root = import_folder(&[("loop.smp", b"L"), ("work.smp", b"W"), ("fine.smp", b"fine")]);
             let mut manifest = importer_manifest(false);
-            manifest.runtime.as_mut().unwrap().limits.deadline_ms = 1;
+            manifest.runtime.as_mut().unwrap().limits.deadline_ms = Some(1);
             assert_eq!(import_on_the_wall_clock(&manifest, root.join("work.smp"), false).unwrap().design, b"W", "{tier:?}");
             assert_eq!(import_cancelled_after(&manifest, root.join("loop.smp"), 100), HostError::Cancelled, "{tier:?}");
             assert_eq!(import(&manifest, root.join("fine.smp"), false).unwrap().design, b"fine", "{tier:?}");
@@ -2466,59 +2369,12 @@ fn a_component_winch_refuses_is_compiled_with_cranelift_and_runs() {
     assert_eq!(cached_tier(&bytes), Some(Tier::Optimized));
     crate::check_component(&manifest(), &bytes).unwrap();
 }
-/// The hold reproduces a late interrupt thread. 50_000_000 fuel is more than 1 ms of work, so a
-/// running clock must report the deadline even when no epoch tick happened.
+/// An export has no fuel or time limit either: the user's Cancel stops one that never ends.
 #[test]
-fn fuel_exhausted_before_the_epoch_tick_reports_the_time_limit_not_fuel() {
-    struct ResetHold;
-    impl Drop for ResetHold {
-        fn drop(&mut self) {
-            super::set_epoch_hold_for_test(Duration::ZERO);
-        }
-    }
-    let _reset = ResetHold;
-    super::set_epoch_hold_for_test(Duration::from_secs(30));
-    // An import the user starts has no limits, so the endless guest runs in an exporter, which keeps them.
-    let mut manifest = exporter_manifest();
-    let limits = &mut manifest.runtime.as_mut().unwrap().limits;
-    limits.fuel = 50_000_000;
-    limits.deadline_ms = 1;
-    let component = exporter_component();
-    let running = App { real_clock: true, ..Default::default() };
-    let failure = crate::run_export(running, &manifest, &component, "loop", &json!({})).1.unwrap_err();
-    assert_eq!(failure, HostError::Exhausted { limit: "deadline_ms".into(), allowed: 1 });
-    let failure = crate::run_export(App::default(), &manifest, &component, "loop", &json!({})).1.unwrap_err();
-    assert_eq!(failure, HostError::Exhausted { limit: "fuel".into(), allowed: 50_000_000 });
-}
-/// The same late interrupt thread as above, for the panel declarations a plugin makes on load.
-#[test]
-fn panel_declarations_out_of_fuel_after_the_deadline_report_the_time_limit_not_fuel() {
-    struct ResetHold;
-    impl Drop for ResetHold {
-        fn drop(&mut self) {
-            super::set_epoch_hold_for_test(Duration::ZERO);
-        }
-    }
-    let _reset = ResetHold;
-    super::set_epoch_hold_for_test(Duration::from_secs(30));
-    let (package, version) = API.split_once('@').unwrap();
-    let source = include_str!("../ui_fixture.wat")
-        .replace("__PACKAGE__", package)
-        .replace("__VERSION__", version)
-        .replace("__COMMAND__", "app.write")
-        .replace("__COMMAND_LEN__", "9")
-        .replace("__ARGS__", "{}")
-        .replace("__ARGS_LEN__", "2");
-    let looping = wat::parse_str(source.replace("(result i32) i32.const 3000)", "(result i32) (loop $forever br $forever) i32.const 3000)")).unwrap();
-    let mut manifest = panel_manifest();
-    let limits = &mut manifest.runtime.as_mut().unwrap().limits;
-    limits.fuel = 50_000_000;
-    limits.deadline_ms = 1;
-    let running = App { real_clock: true, ..Default::default() };
-    let failure = crate::describe_ui(running, &manifest, &looping).1.unwrap_err();
-    assert_eq!(failure, HostError::Exhausted { limit: "deadline_ms".into(), allowed: 1 });
-    let failure = crate::describe_ui(App::default(), &manifest, &looping).1.unwrap_err();
-    assert_eq!(failure, HostError::Exhausted { limit: "fuel".into(), allowed: 50_000_000 });
+fn cancel_stops_an_export_that_never_ends() {
+    let (app, result) = crate::run_export(cancel_soon(), &exporter_manifest(), &exporter_component(), "loop", &json!({}));
+    assert_eq!(result.unwrap_err(), HostError::Cancelled);
+    assert_eq!(app.value, 0);
 }
 #[test]
 fn an_importer_says_a_valid_file_is_not_supported() {
@@ -2592,7 +2448,7 @@ fn dialog_manifest() -> Manifest {
 }
 
 #[test]
-fn dialog_hooks_read_only_a_bounded_prefix_and_never_start_an_import_transaction() {
+fn dialog_hooks_read_the_file_and_never_start_an_import_transaction() {
     let header = br#"{"fields":{"part":{"enum":["plate","cover"],"default":"plate"}}}"#;
     let root = import_folder(&[("header.smp", header), ("part.bin", b"private")]);
     let request = ImportRequest { path: root.join("header.smp"), input_folder: true };
@@ -2607,17 +2463,23 @@ fn dialog_hooks_read_only_a_bounded_prefix_and_never_start_an_import_transaction
     let (host, fields) = crate::update_fields(App::default(), &dialog_manifest(), &component, "convert", &json!({}), &request);
     assert_eq!(fields.unwrap(), serde_json::from_slice::<Value>(header).unwrap());
     assert_eq!((host.begins, host.commits, host.rollbacks, host.value), (0, 0, 0, 0));
+    // A hook reads the file as far as it likes: past the old 64 KiB prefix, and more than once.
     for action in [
-        // A read past the prefix, repeated reads over the total budget, a sibling despite the
-        // install grant, a design write, a trap, and an infinite guest loop.
         "i32.const 0 i32.const 0 i64.const 65536 i32.const 1 i32.const 16 call $read",
         "i32.const 0 i32.const 0 i64.const 0 i32.const 65536 i32.const 16 call $read i32.const 0 i32.const 0 i64.const 0 i32.const 1 i32.const 16 call $read",
+    ] {
+        let result = crate::update_fields(App::default(), &dialog_manifest(), &importer_dialog_component(action), "convert", &json!({}), &request).1;
+        assert!(result.is_ok(), "{action}: {result:?}");
+    }
+    // A sibling despite the install grant, a design write and a trap are refused; an infinite guest
+    // loop stops when the dialog cancels it.
+    for action in [
         "i32.const 1024 i32.const 8 i64.const 0 i32.const 1 i32.const 16 call $read",
         "i32.const 0 i32.const 0 i32.const 16 call $write",
         "unreachable",
         "(loop $forever br $forever)",
     ] {
-        let result = crate::update_fields(App::default(), &dialog_manifest(), &importer_dialog_component(action), "convert", &json!({}), &request).1;
+        let result = crate::update_fields(cancel_soon(), &dialog_manifest(), &importer_dialog_component(action), "convert", &json!({}), &request).1;
         assert!(result.is_err(), "{action}: {result:?}");
     }
     assert!(crate::update_fields(App::default(), &importer_manifest(false), &component, "convert", &json!({}), &request).1.is_err());
@@ -2707,25 +2569,16 @@ fn folder_reads_confine_paths_resolve_case_and_share_the_import_budgets() {
     assert_eq!(allowed.resolve("library".into(), "absent".into()).unwrap(), None);
     assert_eq!(allowed.resolve("library".into(), "Part.BIN".into()).unwrap(), Some("Part.BIN".into()));
     assert_eq!(allowed.resolve("library".into(), "PARTS".into()).unwrap(), None);
-    // One free place in the file budget: the typed spelling takes it. Where the disk opens the file
-    // under that spelling it stays the answer and the run goes on; elsewhere the folder's spelling
-    // does not fit.
-    let mut edge = make();
-    edge.folder_files = (1..MAX_IMPORT_FILES).map(|i| ("library".into(), PathBuf::from(format!("file{i}")))).collect();
-    let answer = edge.resolve("library".into(), "part.bin".into());
-    if root.join("part.bin").is_file() {
-        assert_eq!(answer.unwrap(), Some("part.bin".into()));
-        assert_eq!(edge.size("library".into(), "part.bin".into()).unwrap(), Some(6));
-    } else {
-        assert!(answer.is_err());
-    }
+    // No file count: past the old 4096 files the folder still reads.
+    let mut many = make();
+    many.folder_files = (0..10_000).map(|i| ("library".into(), PathBuf::from(format!("file{i}")))).collect();
+    assert_eq!(many.size("library".into(), "Part.BIN".into()).unwrap(), Some(6));
     let mut importing = make();
     importing.import = Some(ImportState {
         dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(),
-        dialog: None,
+        dialog: false,
         name: "Part.BIN".into(),
         input_folder: true,
-        read_bytes: 0,
         files: Default::default(),
         design: Vec::new(),
         evaluate: false,
@@ -2742,10 +2595,8 @@ fn folder_reads_confine_paths_resolve_case_and_share_the_import_budgets() {
     assert!(files::Host::write_file(&mut make(), "library".into(), "Part.BIN".into(), b"changed".to_vec()).is_err());
     assert_eq!(std::fs::read(root.join("Part.BIN")).unwrap(), b"abcdef");
     assert!(make().read("library".into(), "Part.BIN".into(), 0, 0).is_err());
-    assert!(make().read("library".into(), "Part.BIN".into(), 0, MAX_IMPORT_CHUNK_BYTES as u32 + 1).is_err());
-    let mut exhausted = make();
-    exhausted.folder_files = (0..MAX_IMPORT_FILES).map(|i| ("library".into(), PathBuf::from(format!("file{i}")))).collect();
-    assert!(exhausted.size("library".into(), "Part.BIN".into()).is_err());
+    // A read of any length: past the old 1 MiB chunk, it gives what the file holds.
+    assert_eq!(make().read("library".into(), "Part.BIN".into(), 0, u32::MAX).unwrap(), b"abcdef");
     let mut cancelled = make();
     cancelled.host.cancelled = true;
     assert!(matches!(cancelled.size("library".into(), "Part.BIN".into()), Err(PluginError::Cancelled)));
@@ -2755,7 +2606,7 @@ fn folder_reads_confine_paths_resolve_case_and_share_the_import_budgets() {
         assert!(make().read("library".into(), "linked".into(), 0, 1).is_err());
     }
     // Each state keeps the folder open, and Windows refuses to delete an open folder (os error 32).
-    drop((allowed, edge, importing, exhausted, cancelled));
+    drop((allowed, many, importing, cancelled));
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -2849,7 +2700,7 @@ fn user_storage_wit_set_get_across_runs_list_and_remove() {
 }
 
 #[test]
-fn user_storage_wit_refuses_missing_capability_read_writes_invalid_json_and_limits() {
+fn user_storage_wit_refuses_missing_capability_read_writes_and_invalid_json() {
     let mut app = App::default();
     assert!(matches!(run(&mut app, &manifest(), &user_storage_component(USER_SET), "make", &json!({})), Err(HostError::PermissionDenied { .. })));
     let mut m = user_storage_manifest();
@@ -2861,32 +2712,12 @@ fn user_storage_wit_refuses_missing_capability_read_writes_invalid_json_and_limi
     m.runtime.as_mut().unwrap().entries[0].effect = Effect::Edit;
     let invalid = "i32.const 512 i32.const 5 i32.const 512 i32.const 5 i32.const 128 call $set";
     assert!(matches!(run(&mut app, &m, &user_storage_component(invalid), "make", &json!({})), Err(HostError::InvalidInput { .. })));
-    // The fixture sees limit-exceeded (variant 2), even if it swallows the error.
-    for i in 0..craft_plugin::MAX_USER_STORAGE_KEYS {
+    // No key count or size limit: past the old 128 keys and 64 KiB.
+    for i in 0..1000 {
         app.user_data.insert(format!("k{i}"), json!(null));
     }
-    let code = format!(
-        "{USER_SET} i32.const 128 i32.load i32.const 1 i32.ne if unreachable end i32.const 132 i32.load i32.const 2 i32.ne if unreachable end"
-    );
-    assert_eq!(
-        run(&mut app, &m, &user_storage_component(&code), "make", &json!({})).unwrap_err(),
-        HostError::LimitExceeded { limit: "user-storage keys (128)".into() }
-    );
-    app.user_data.clear();
-    app.user_data.insert("large".into(), json!("x".repeat(craft_plugin::MAX_USER_STORAGE_BYTES - 14)));
-    assert_eq!(
-        run(&mut app, &m, &user_storage_component(USER_SET), "make", &json!({})).unwrap_err(),
-        HostError::LimitExceeded { limit: "user-storage total bytes (65536)".into() }
-    );
-    m.runtime.as_mut().unwrap().limits.memory_mib = 2;
-    m.runtime.as_mut().unwrap().limits.fuel = 10_000_000;
-    let oversized_input = "i32.const 20 memory.grow i32.const -1 i32.eq if unreachable end
-        i32.const 2050 i32.const 32 i32.const 1048575 memory.fill
-        i32.const 512 i32.const 5 i32.const 2048 i32.const 1048577 i32.const 128 call $set";
-    assert_eq!(
-        run(&mut app, &m, &user_storage_component(oversized_input), "make", &json!({})).unwrap_err(),
-        HostError::LimitExceeded { limit: "user-storage JSON input bytes (1048576)".into() }
-    );
+    app.user_data.insert("large".into(), json!("x".repeat(1024 * 1024)));
+    run(&mut app, &m, &user_storage_component(USER_SET), "make", &json!({})).unwrap();
 }
 
 /// The storage importer also exports a read-only, file-aware field hook.
@@ -2940,83 +2771,14 @@ fn file_aware_hooks_read_optional_user_settings_without_publishing_or_writing() 
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A long job, like every run, has no host-call or time limit: past the old 256 calls a command
+/// had, and it runs until it finishes or is cancelled, changing nothing then.
 #[test]
-fn parallel_dialog_tests_do_not_share_prefix_read_slots() {
-    let reads = prefix_reads();
-    let mut releases = Vec::new();
-    let mut replies = Vec::new();
-    for _ in 0..MAX_PREFIX_READS {
-        let (release, blocked) = mpsc::channel();
-        let reply = start_prefix_read(prefix_reads(), move || {
-            blocked.recv().unwrap();
-            Ok(())
-        })
-        .unwrap();
-        releases.push(release);
-        replies.push(reply);
-    }
-    // Repeated calls on this thread still share the limit.
-    assert_eq!(reads.load(Ordering::Acquire), MAX_PREFIX_READS);
-    let refused = start_prefix_read(prefix_reads(), || Ok(()));
-    assert!(matches!(refused, Err(HostError::LimitExceeded { .. })));
-
-    // Another test can read while every permit on this thread is occupied.
-    let other = std::thread::spawn(|| {
-        start_prefix_read(prefix_reads(), || Ok(7_u8)).and_then(|reply| wait_prefix(&reply, Instant::now() + Duration::from_secs(5)))
-    })
-    .join();
-    for (release, reply) in releases.into_iter().zip(replies) {
-        release.send(()).unwrap();
-        reply.recv().unwrap().unwrap();
-    }
-    assert_eq!(reads.load(Ordering::Acquire), 0);
-    assert_eq!(other.unwrap().unwrap(), 7);
-}
-
-#[test]
-fn a_blocked_prefix_read_expires_and_late_reads_keep_the_global_slots_until_finished() {
-    let reads = Arc::new(AtomicUsize::new(0));
-    let mut releases = Vec::new();
-    let mut replies = Vec::new();
-    for _ in 0..MAX_PREFIX_READS {
-        let (release, blocked) = mpsc::channel();
-        let (entered, started) = mpsc::channel();
-        let reply = start_prefix_read(reads.clone(), move || {
-            entered.send(()).unwrap();
-            blocked.recv().unwrap();
-            Ok(vec![42_u8])
-        })
-        .unwrap();
-        started.recv().unwrap();
-        // An already elapsed deadline makes this deterministic: the reader is still blocked.
-        assert_eq!(wait_prefix(&reply, Instant::now()).unwrap_err(), deadline());
-        releases.push(release);
-        replies.push(reply);
-    }
-    assert_eq!(reads.load(Ordering::Acquire), MAX_PREFIX_READS);
-    assert!(matches!(start_prefix_read(reads.clone(), || Ok(())), Err(HostError::LimitExceeded { .. })));
-    for (release, reply) in releases.into_iter().zip(replies) {
-        release.send(()).unwrap();
-        assert_eq!(reply.recv().unwrap().unwrap(), vec![42]);
-    }
-    let (send, buffered) = mpsc::channel();
-    send.send(Ok(vec![9_u8])).unwrap();
-    // Even an already buffered late result cannot be returned as a successful hook update.
-    assert_eq!(wait_prefix(&buffered, Instant::now()).unwrap_err(), deadline());
-    assert_eq!(reads.load(Ordering::Acquire), 0);
-    let reply = start_prefix_read(reads, || Ok(vec![7_u8])).unwrap();
-    reply.recv().unwrap().unwrap();
-}
-
-/// A long job runs past the command limits: it may make more than 256 host calls (progress
-/// reports among them), and its deadline is the fixed job deadline, not the runtime's.
-#[test]
-fn a_long_job_runs_under_the_job_deadline_instead_of_the_command_limits() {
+fn a_long_job_runs_until_it_finishes_or_is_cancelled() {
     let job = |job: bool| {
         craft_plugin::parse_manifest(
             json!({"id":"sample","name":"Sample","version":"1","capabilities":["commands@0.1"],"runtime":{
-                "module":"plugin.wasm","entries":[{"name":"make","job":job}],
-                "commands":["app.write"],"limits":{"fuel":u64::MAX / 2,"memory_mib":1,"deadline_ms":5000}
+                "module":"plugin.wasm","entries":[{"name":"make","job":job}],"commands":["app.write"]
             }})
             .to_string()
             .as_bytes(),
@@ -3029,18 +2791,13 @@ fn a_long_job_runs_under_the_job_deadline_instead_of_the_command_limits() {
         "(loop $more call $box i32.const 4000 i32.const 4000 i32.load i32.const 1 i32.add i32.store \
          i32.const 4000 i32.load i32.const 300 i32.lt_u br_if $more)",
     );
-    let mut app = App { real_clock: true, ..Default::default() };
-    assert_eq!(run(&mut app, &job(false), &many, "make", &json!({})).unwrap_err(), HostError::Exhausted { limit: "host_calls".into(), allowed: 256 });
-    assert_eq!(app.value, 0, "the command's calls are rolled back");
+    let mut app = App::default();
+    run(&mut app, &job(false), &many, "make", &json!({})).unwrap();
     run(&mut app, &job(true), &many, "make", &json!({})).unwrap();
-    assert_eq!(app.value, 300);
-    // A job that never ends stops at the job deadline and changes nothing.
-    let options = RuntimeOptions { job_deadline_ms: 200, ..Default::default() };
-    let (returned, result) =
-        crate::run_with_options(std::mem::take(&mut app), &job(true), &component("call $box (loop br 0)"), "make", &json!({}), options);
-    app = returned;
-    assert_eq!(result.unwrap_err(), HostError::Exhausted { limit: "deadline_ms".into(), allowed: 200 });
-    assert_eq!(app.value, 300);
+    assert_eq!(app.value, 600);
+    let mut app = App { value: 600, ..cancel_soon() };
+    assert_eq!(run(&mut app, &job(true), &component("call $box (loop br 0)"), "make", &json!({})).unwrap_err(), HostError::Cancelled);
+    assert_eq!(app.value, 600);
 }
 
 fn exporter_manifest() -> Manifest {
@@ -3099,8 +2856,8 @@ fn an_exporter_that_fails_traps_or_runs_away_returns_no_file_and_the_next_export
     assert!(matches!(&failure, Err(HostError::Trap { reason }) if reason.contains("refused this design")), "{failure:?}");
     let (_, failure) = export(App::default(), "trap");
     assert!(matches!(&failure, Err(HostError::Trap { reason }) if reason.contains("UnreachableCodeReached")), "{failure:?}");
-    let (app, failure) = export(App::default(), "loop");
-    assert!(matches!(&failure, Err(HostError::Exhausted { limit, .. }) if limit == "fuel"), "{failure:?}");
+    let (app, failure) = export(cancel_soon(), "loop");
+    assert_eq!(failure.unwrap_err(), HostError::Cancelled);
     assert_eq!(app.rollbacks, 1);
     assert!(export(App::default(), "copy").1.is_ok());
 }
@@ -3325,10 +3082,11 @@ fn guests_read_effective_limits_at_both_api_versions_and_old_guests_still_run() 
     for version in ["0.1.0", "0.2.0"] {
         let mut manifest = manifest();
         manifest.capabilities.push("host@0.1".into());
-        // These are the budgets approved by the host, not the manifest's original request.
+        // A run has no budgets: the query says all the fuel there is, all a 32-bit plugin can
+        // address and no deadline, whatever the manifest asks for.
         let limits = &mut manifest.runtime.as_mut().unwrap().limits;
-        limits.fuel = 234_567;
-        limits.memory_mib = 2;
+        limits.fuel = Some(234_567);
+        limits.memory_mib = Some(2);
         let original = include_str!("../fixture.wat").replace("__PACKAGE__", API.split_once('@').unwrap().0).replace("__VERSION__", version);
         let original = if version == "0.1.0" { original.replace(r#" (case "unsupported" string)"#, "") } else { original };
         // Imported records must be exported by name before a function uses them, as in WIT.
@@ -3346,12 +3104,10 @@ fn guests_read_effective_limits_at_both_api_versions_and_old_guests_still_run() 
     (import "q" "memory" (memory 1))
     (func $check
       i32.const 128 call $get
-      i32.const 128 i64.load i64.const 234567 i64.ne if unreachable end
-      i32.const 136 i64.load i64.const 2097152 i64.ne if unreachable end
+      i32.const 128 i64.load i64.const -1 i64.ne if unreachable end
+      i32.const 136 i64.load i64.const 4294967296 i64.ne if unreachable end
       i32.const 144 i64.load i64.eqz if unreachable end
-      i32.const 144 i64.load i64.const 234567 i64.gt_u if unreachable end
-      i32.const 152 i64.load i64.eqz if unreachable end
-      i32.const 152 i64.load i64.const 5000 i64.gt_u if unreachable end)
+      i32.const 152 i64.load i64.const -1 i64.ne if unreachable end)
     (start $check))
   (core instance $limits-imports
     (export "get" (func $get-limits-lowered)) (export "memory" (memory $memory)))
@@ -3441,7 +3197,7 @@ fn a_screen_keeps_its_instance_between_ticks_and_gets_its_input_in_order() {
     let manifest = screen_manifest(1_000_000);
     let component = screen_component("");
     check_component(&manifest, &component, RuntimeOptions::default()).unwrap();
-    let mut screen = crate::ScreenSession::start(&manifest, &component, None, RuntimeOptions::default()).unwrap();
+    let mut screen = crate::ScreenSession::start(&manifest, &component, None, RuntimeOptions::default(), Default::default()).unwrap();
     let input = [Input::KeyDown("KeyW".into()), Input::Focus(true), Input::KeyUp("KeyW".into())];
     let first = screen.tick(40, &input).unwrap().unwrap();
     assert_eq!((first.width, first.height), (2, 2));
@@ -3451,14 +3207,19 @@ fn a_screen_keeps_its_instance_between_ticks_and_gets_its_input_in_order() {
 }
 
 #[test]
-fn a_screen_tick_that_never_returns_is_stopped_at_its_deadline_and_not_called_again() {
+fn a_screen_tick_that_never_returns_stops_when_the_screen_is_closed_and_is_not_called_again() {
     let manifest = screen_manifest(u64::MAX / 2);
     let component = screen_component("(loop $spin br $spin)");
-    let mut screen = crate::ScreenSession::start(&manifest, &component, None, RuntimeOptions::default()).unwrap();
-    let started = std::time::Instant::now();
-    let error = screen.tick(0, &[]).unwrap_err();
-    assert!(matches!(&error, HostError::Exhausted { limit, .. } if limit == "deadline_ms"), "{error}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(3), "a tick ends at its own short deadline");
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut screen = crate::ScreenSession::start(&manifest, &component, None, RuntimeOptions::default(), stop.clone()).unwrap();
+    let closer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        stop.store(true, Ordering::Release);
+    });
+    let started = Instant::now();
+    assert_eq!(screen.tick(0, &[]).unwrap_err(), HostError::Cancelled);
+    assert!(started.elapsed() >= Duration::from_millis(300), "a tick has no time limit of its own");
+    closer.join().unwrap();
     assert!(matches!(screen.tick(0, &[]), Err(HostError::Trap { .. })), "a stopped instance stays stopped");
 }
 
@@ -3468,5 +3229,5 @@ fn a_screen_component_imports_nothing_but_log_and_source() {
     // The command fixture imports app commands: as a screen it is refused before it runs.
     let error = check_component(&manifest, &component("call $box"), RuntimeOptions::default()).unwrap_err();
     assert!(matches!(error, HostError::InvalidInput { .. }), "{error}");
-    assert!(crate::ScreenSession::start(&manifest, &component("call $box"), None, RuntimeOptions::default()).is_err());
+    assert!(crate::ScreenSession::start(&manifest, &component("call $box"), None, RuntimeOptions::default(), Default::default()).is_err());
 }

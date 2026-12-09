@@ -12,36 +12,44 @@ use serde_json::{Map, Value};
 // The WIT package declaration is the sole source of the API identifier.
 include!(concat!(env!("OUT_DIR"), "/api.rs"));
 pub const WIT: &str = include_str!("../wit/plugin.wit");
-pub const MAX_MANIFEST_BYTES: usize = 128 * 1024;
-pub const MAX_COMPONENT_BYTES: usize = 16 * 1024 * 1024;
-pub const MAX_JSON_BYTES: usize = 1024 * 1024;
-/// An importer's component may be larger: a real converter measured 28 to 42 MB (RFC 0002).
-pub const MAX_IMPORTER_COMPONENT_BYTES: usize = 64 * 1024 * 1024;
-/// The most one `source.read` or `design.write` call moves. An import as a whole has no byte
-/// limit: the file the user chose is read, and the design written, whatever their size.
-pub const MAX_IMPORT_CHUNK_BYTES: usize = 1024 * 1024;
-/// The largest file an exporter may return (RFC 0015 §4: 256 MiB output).
-pub const MAX_EXPORT_FILE_BYTES: usize = 256 * 1024 * 1024;
-/// Default host deadline ceilings; users may approve larger guest compute budgets.
-pub const MAX_COMMAND_DEADLINE_MS: u64 = 30_000;
-pub const MAX_IMPORTER_DEADLINE_MS: u64 = 600_000;
-/// A long job (an entry with `"job": true`) runs for at most ten minutes. The limit is fixed: a
-/// plugin that needs longer asks for it through its own limits, not an app-wide setting.
-pub const JOB_DEADLINE_SECONDS: u64 = 600;
-/// The most host calls a long job makes (its progress reports among them); an ordinary command
-/// makes at most 256.
-pub const MAX_JOB_CALLS: usize = 1 << 20;
-/// The most extensions one import or export slot claims.
-pub const MAX_EXTENSIONS: usize = 32;
-/// Memory32 has at most 65536 pages of 64 KiB.
+// Plugins have no size, count, length, fuel, time or memory limits: a manifest, a message, a
+// result or a file is as big as it needs to be, and a run goes on until it finishes or the user
+// cancels it. What keeps the app alive is Cancel, and a run whose memory cannot grow failing as
+// [`HostError::Exhausted`] for that plugin alone.
+/// All a 32-bit WebAssembly plugin can address: Memory32 has 65536 pages of 64 KiB. This is the
+/// address space itself, not a budget: every run may use all of it.
 pub const MAX_MEMORY_MIB: usize = 4096;
-/// Hard ceiling for fuel approved at install: ten trillion fuel units (10^13).
-/// The user's Max plugin fuel remains the default for packages without an approval.
-pub const MAX_APPROVED_FUEL: u64 = 10_000_000_000_000;
 
 pub mod screen;
 pub mod shader;
 pub mod theme;
+
+/// Reads all of `reader`, whatever its size; `size_hint` (a file's length) is reserved up front.
+/// Memory is reserved fallibly, so a file larger than the computer can hold comes back as an
+/// [`std::io::ErrorKind::OutOfMemory`] error instead of aborting the app.
+pub fn read_all(mut reader: impl std::io::Read, size_hint: u64) -> std::io::Result<Vec<u8>> {
+    let oom = || std::io::Error::new(std::io::ErrorKind::OutOfMemory, "not enough memory to read the file");
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(usize::try_from(size_hint).map_err(|_| oom())?).map_err(|_| oom())?;
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let read = match reader.read(&mut chunk) {
+            Ok(0) => return Ok(bytes),
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        bytes.try_reserve(read).map_err(|_| oom())?;
+        bytes.extend_from_slice(chunk.get(..read).unwrap_or_default());
+    }
+}
+
+/// [`read_all`] of the file at `path`.
+pub fn read_file_all(path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    read_all(file, size)
+}
 
 pub type Result<T> = std::result::Result<T, HostError>;
 
@@ -53,18 +61,18 @@ pub type Result<T> = std::result::Result<T, HostError>;
 #[serde(deny_unknown_fields)]
 pub struct DesignToken {
     #[serde(deserialize_with = "deserialize_design_token_part")]
-    #[schemars(length(min = 1, max = 128))]
+    #[schemars(length(min = 1))]
     pub document_id: String,
     #[serde(deserialize_with = "deserialize_design_token_part")]
-    #[schemars(length(min = 1, max = 128))]
+    #[schemars(length(min = 1))]
     pub revision: String,
 }
 fn deserialize_design_token_part<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<String, D::Error> {
     use serde::de::Error;
 
     let value = String::deserialize(deserializer)?;
-    if value.is_empty() || value.len() > 128 || !value.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
-        return Err(D::Error::custom("a design token field must contain 1 to 128 printable ASCII characters"));
+    if value.is_empty() || !value.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+        return Err(D::Error::custom("a design token field must contain printable ASCII characters"));
     }
     Ok(value)
 }
@@ -102,28 +110,18 @@ pub fn read_entry_refusal(import: &str) -> HostError {
 /// How [`read_entry_refusal`]'s permission starts; the import's name follows it.
 pub const READ_ENTRY_IMPORT: &str = "read entry may not use the host import ";
 
-/// Per-plugin settings budgets: the entire compact JSON object, including keys and punctuation.
-pub const MAX_USER_STORAGE_BYTES: usize = 64 * 1024;
-pub const MAX_USER_STORAGE_KEYS: usize = 128;
-pub const MAX_USER_STORAGE_KEY_BYTES: usize = 128;
-
+/// A plugin's user settings key: not empty, without control characters. Settings have no size or
+/// key-count limit.
 pub fn check_user_storage_key(key: &str) -> Result<()> {
-    if key.is_empty() || key.len() > MAX_USER_STORAGE_KEY_BYTES || key.chars().any(char::is_control) {
-        return Err(HostError::InvalidInput { field: "user-storage.key".into(), reason: "requires 1..128 bytes without control characters".into() });
+    if key.is_empty() || key.chars().any(char::is_control) {
+        return Err(HostError::InvalidInput { field: "user-storage.key".into(), reason: "requires a key without control characters".into() });
     }
     Ok(())
 }
 
 pub fn check_user_storage(data: &BTreeMap<String, Value>) -> Result<()> {
-    if data.len() > MAX_USER_STORAGE_KEYS {
-        return Err(HostError::LimitExceeded { limit: "user-storage keys (128)".into() });
-    }
     for key in data.keys() {
         check_user_storage_key(key)?;
-    }
-    let bytes = serde_json::to_vec(data).map_err(|e| HostError::InvalidInput { field: "user-storage".into(), reason: e.to_string() })?;
-    if bytes.len() > MAX_USER_STORAGE_BYTES {
-        return Err(HostError::LimitExceeded { limit: "user-storage total bytes (65536)".into() });
     }
     Ok(())
 }
@@ -162,55 +160,22 @@ pub enum HostError {
     /// from API 0.2): a file it can't convert, an option value it doesn't offer.
     #[error("not supported: {reason}")]
     Unsupported { reason: String },
-    /// The plugin asks for more of a budget than the app lets plugins have, so it was not run.
-    /// `limit` is the manifest field (`fuel`, `memory_mib`, `host_calls`, `deadline_ms`); `requested` and `allowed` are in its
-    /// unit.
-    #[error("{}", over_ceiling(limit, *requested, *allowed))]
-    OverCeiling { limit: String, requested: u64, allowed: u64 },
-    /// The plugin ran into one of its budgets and was stopped. `limit` is `fuel`, `memory_mib`,
-    /// `host_calls`, `deadline_ms` or `stack_kib` (the manifest's own budgets); `allowed` is that budget,
-    /// in its unit. An import the user started has only the memory budget, at the Wasm32 maximum.
+    /// The plugin ran out of a resource the machine or WebAssembly itself sets and was stopped:
+    /// `memory_mib` (its memory could not grow: all a 32-bit plugin can address, or what the
+    /// machine could give) or `stack_kib` (its stack). `allowed` is that size, in its unit. The
+    /// app goes on; only this run failed.
     #[error("{}", exhausted(limit, *allowed))]
     Exhausted { limit: String, allowed: u64 },
 }
 
-fn over_ceiling(limit: &str, requested: u64, allowed: u64) -> String {
-    match limit {
-        "memory_mib" => format!(
-            "asks for {requested} MiB of memory, more than the {allowed} MiB plugins may use; allow its memory request when you install it, or raise the memory ceiling for plugins"
-        ),
-        "fuel" if requested > MAX_APPROVED_FUEL && allowed == MAX_APPROVED_FUEL => {
-            format!("asks for {requested} fuel, more than the hard host ceiling of {allowed} that may be approved at install")
-        }
-        "fuel" => format!(
-            "asks for {requested} fuel, more than the {allowed} plugins may use; allow its fuel request when you install it, or raise the fuel ceiling for plugins"
-        ),
-        "host_calls" => format!(
-            "asks for {requested} host calls, more than the {allowed} plugins may use; raise Max plugin host calls in Preferences > Plugins (max_host_calls in --plugin-limits)"
-        ),
-        "deadline_ms" => format!(
-            "asks for {requested} ms of guest time, more than the {allowed} ms plugins may use; raise Max plugin guest time (ms) in Preferences > Plugins (max_deadline_ms in --plugin-limits)"
-        ),
-        _ => format!("asks for {requested} {limit}, more than the {allowed} plugins may use"),
-    }
-}
-
 fn exhausted(limit: &str, allowed: u64) -> String {
     match limit {
-        "fuel" => format!("used all {allowed} fuel it asks for and was stopped"),
         "memory_mib" if allowed >= MAX_MEMORY_MIB as u64 => {
             format!("needed more than {} GiB of memory, the most a 32-bit WebAssembly plugin can address, and was stopped", allowed / 1024)
         }
-        "memory_mib" => format!("needed more than the {allowed} MiB of memory it asks for and was stopped"),
-        "deadline_ms" if allowed == 0 => "ran longer than its time limit and was stopped".into(),
-        "deadline_ms" => format!(
-            "ran longer than its time limit of {allowed} ms and was stopped; raise runtime.limits.deadline_ms and, if needed, Max plugin guest time (ms) in Preferences > Plugins (max_deadline_ms in --plugin-limits)"
-        ),
-        "host_calls" => format!(
-            "used all {allowed} host calls it asks for and was stopped; raise runtime.limits.host_calls and, if needed, Max plugin host calls in Preferences > Plugins (max_host_calls in --plugin-limits)"
-        ),
-        "stack_kib" => format!("ran out of its {allowed} KiB stack and was stopped"),
-        _ => format!("went over its {limit} limit of {allowed} and was stopped"),
+        "memory_mib" => "needed more memory than the computer could give it and was stopped".into(),
+        "stack_kib" => format!("ran out of its {allowed} KiB stack and was stopped; raise runtime.limits.stack_kib"),
+        _ => format!("ran out of {limit} and was stopped"),
     }
 }
 
@@ -240,9 +205,6 @@ pub const OLDER_CAPABILITIES: &[(&str, (u32, u32))] = &[("commands", (0, 1)), ("
 pub const WIT_VERSIONS: &[&str] = &["0.2.0", "0.1.0"];
 /// `craft:plugin@0.1.0`, unchanged, for plugins built before 0.2.
 pub const WIT_0_1: &str = include_str!("../wit-0.1/plugin.wit");
-
-/// The highest data format number a plugin may declare (`runtime.data_format`).
-pub const MAX_DATA_FORMAT: u32 = 1_000_000;
 
 /// Parse a capability version as major/minor, accepting an optional numeric patch.
 pub fn capability_version(text: &str) -> Option<(u32, u32)> {
@@ -293,9 +255,6 @@ fn parse_capability<'a>(capability: &'a str, field: &str) -> Result<(&'a str, (u
 fn check_capability_declarations(required: &[String], optional: &[String]) -> Result<()> {
     let mut names = BTreeSet::new();
     for (field, capabilities) in [("capabilities", required), ("optional_capabilities", optional)] {
-        if capabilities.len() > 16 {
-            return Err(invalid(field, "at most 16 capabilities"));
-        }
         for capability in capabilities {
             let (name, _) = parse_capability(capability, field)?;
             if !names.insert(name) {
@@ -510,13 +469,6 @@ pub trait PluginHost {
     fn is_cancelled(&self) -> bool {
         false
     }
-    /// Tests only (feature `test-support`): `true` stops the clock this call's time limit
-    /// (`deadline_ms`) reads, so how busy the machine is cannot change a test's result. Fuel,
-    /// memory and call counts still stop the plugin. The app's hosts never stop it.
-    #[cfg(feature = "test-support")]
-    fn time_limit_clock_stopped(&self) -> bool {
-        false
-    }
     /// Opens `design`, a design file an importer made, in a private session apart from every open
     /// design and every file, for [`PluginHost::evaluate_run`] (capability `evaluate@0.1`). An app
     /// that doesn't check designs refuses, as here.
@@ -545,117 +497,47 @@ pub trait PluginHost {
     }
 }
 
-/// User-owned ceilings, separate from the package's exact content-approved request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(default, deny_unknown_fields)]
-pub struct HostLimits {
-    pub max_fuel: u64,
-    pub max_memory_mib: usize,
-    pub max_host_calls: u64,
-    pub max_deadline_ms: u64,
-}
-impl Default for HostLimits {
-    fn default() -> Self {
-        Self { max_fuel: 100_000_000_000, max_memory_mib: 128, max_host_calls: 256, max_deadline_ms: MAX_COMMAND_DEADLINE_MS }
-    }
-}
-impl HostLimits {
-    pub fn validate(&self) -> Result<()> {
-        if self.max_fuel == 0 || self.max_host_calls == 0 || self.max_deadline_ms == 0 || !(1..=MAX_MEMORY_MIB).contains(&self.max_memory_mib) {
-            return Err(invalid("host_limits", "requires positive max_fuel, max_host_calls, max_deadline_ms and max_memory_mib 1..4096 (Wasm32)"));
-        }
-        Ok(())
-    }
-    pub fn check(&self, requested: &Limits) -> Result<()> {
-        self.check_kind(requested, false)
-    }
-    /// Importers retain their existing ten-minute ceiling and separate host-import budget.
-    pub fn check_importer(&self, requested: &Limits) -> Result<()> {
-        self.check_kind(requested, true)
-    }
-    fn check_kind(&self, requested: &Limits, importer: bool) -> Result<()> {
-        self.validate()?;
-        requested.validate()?;
-        if requested.fuel > self.max_fuel {
-            return Err(HostError::OverCeiling { limit: "fuel".into(), requested: requested.fuel, allowed: self.max_fuel });
-        }
-        if requested.memory_mib > self.max_memory_mib {
-            return Err(HostError::OverCeiling {
-                limit: "memory_mib".into(),
-                requested: requested.memory_mib as u64,
-                allowed: self.max_memory_mib as u64,
-            });
-        }
-        if !importer && requested.host_calls > self.max_host_calls {
-            return Err(HostError::OverCeiling { limit: "host_calls".into(), requested: requested.host_calls, allowed: self.max_host_calls });
-        }
-        let max_deadline_ms = if importer { self.max_deadline_ms.max(MAX_IMPORTER_DEADLINE_MS) } else { self.max_deadline_ms };
-        if requested.deadline_ms > max_deadline_ms {
-            return Err(HostError::OverCeiling { limit: "deadline_ms".into(), requested: requested.deadline_ms, allowed: max_deadline_ms });
-        }
-        Ok(())
-    }
-}
-
-/// What one finished run used of its budgets, each beside the limit the run had.
-/// Every budget of `runtime.limits` has its pair of figures here.
+/// What one finished run used. A run has no budgets to compare these with: they are what it took.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct RunUsage {
-    /// Fuel the guest's code used.
+    /// Fuel the guest's code used (WebAssembly instructions, roughly).
     pub fuel_consumed: u64,
-    /// The run's fuel budget (`runtime.limits.fuel`, under the user's ceiling).
-    pub fuel_limit: u64,
     /// Host calls the guest made.
     pub host_calls: u64,
-    /// The run's host-call budget.
-    pub host_calls_limit: u64,
     /// The largest size the guest's memory reached, in bytes.
     pub memory_peak_bytes: u64,
-    /// The run's memory budget (`runtime.limits.memory_mib`), in bytes.
-    pub memory_limit_bytes: u64,
     /// The time the guest's own code ran, in whole milliseconds. Time inside host calls does
-    /// not count, as for the deadline.
+    /// not count.
     pub running_ms: u64,
-    /// The run's deadline for that time, in milliseconds.
-    pub deadline_ms: u64,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+/// `runtime.limits`. A plugin has no fuel, memory, time or host-call budget: a run goes on until
+/// it finishes or the user cancels it, and may use all the memory a 32-bit plugin can address.
+/// Manifests written before that still name `fuel`, `memory_mib`, `deadline_ms` and `host_calls`;
+/// they load and those values are ignored. Only `stack_kib` is used.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
 pub struct Limits {
-    pub fuel: u64,
-    pub memory_mib: usize,
-    pub deadline_ms: u64,
-    #[serde(default = "default_host_calls")]
-    pub host_calls: u64,
+    /// Ignored: kept so older manifests load.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fuel: Option<u64>,
+    /// Ignored: kept so older manifests load.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u64>,
+    /// Ignored: kept so older manifests load.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
+    /// Ignored: kept so older manifests load.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_calls: Option<u64>,
     /// The guest stack in KiB, when the default is too small (a real decoder needed about 16 MiB).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stack_kib: Option<u32>,
-}
-fn default_host_calls() -> u64 {
-    256
-}
-impl Default for Limits {
-    fn default() -> Self {
-        Self { fuel: 10_000_000, memory_mib: 64, deadline_ms: 5000, host_calls: default_host_calls(), stack_kib: None }
-    }
 }
 impl Limits {
     pub fn validate(&self) -> Result<()> {
-        if self.fuel == 0 {
-            return Err(invalid("runtime.limits.fuel", "must be positive"));
-        }
-        if !(1..=MAX_MEMORY_MIB).contains(&self.memory_mib) {
-            return Err(invalid("runtime.limits.memory_mib", "must be 1..4096 (Wasm32)"));
-        }
-        if self.deadline_ms == 0 {
-            return Err(invalid("runtime.limits.deadline_ms", "must be positive"));
-        }
-        if self.host_calls == 0 {
-            return Err(invalid("runtime.limits.host_calls", "must be positive"));
-        }
-        if self.stack_kib.is_some_and(|kib| !(64..=65_536).contains(&kib)) {
-            return Err(invalid("runtime.limits.stack_kib", "must be 64..65536 (64 KiB to 64 MiB)"));
+        if self.stack_kib == Some(0) {
+            return Err(invalid("runtime.limits.stack_kib", "must be positive"));
         }
         Ok(())
     }
@@ -680,11 +562,8 @@ impl Permissions {
         if self.net {
             return Err(HostError::PermissionDenied { permission: "net".into() });
         }
-        if self.command_groups.len() > 16 || self.command_groups.iter().any(|group| !valid_id(group)) {
-            return Err(invalid("runtime.permissions.command_groups", "at most 16 lowercase group names"));
-        }
-        if self.files.len() > 32 {
-            return Err(invalid("runtime.permissions.files", "at most 32 folder grants"));
+        if self.command_groups.iter().any(|group| !valid_id(group)) {
+            return Err(invalid("runtime.permissions.command_groups", "lowercase group names"));
         }
         let mut names = BTreeSet::new();
         for grant in &self.files {
@@ -789,8 +668,7 @@ pub struct Entry {
     /// Opt in to the read-only dialog-provider export (dialog@0.1).
     pub dialog_hook: bool,
     pub slots: Vec<UiSlot>,
-    /// A long job: it runs for up to [`JOB_DEADLINE_SECONDS`] instead of the runtime's `deadline_ms`,
-    /// and shows its progress in the app's operations.
+    /// A long job: it shows its progress in the app's operations, where the user can cancel it.
     pub job: bool,
     /// Whether this entry appears in the Model tab's default Plugins group. None follows slot placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1052,16 +930,6 @@ impl RuntimeManifest {
     pub fn is_exporter(&self) -> bool {
         self.entries.first().is_some_and(|e| e.kind == EntryKind::Exporter)
     }
-    /// The largest component this runtime may ship: a format converter may be larger.
-    pub fn max_component_bytes(&self) -> usize {
-        if self.is_importer() || self.is_exporter() {
-            MAX_IMPORTER_COMPONENT_BYTES
-        } else if self.screen.is_some() {
-            screen::MAX_COMPONENT_BYTES
-        } else {
-            MAX_COMPONENT_BYTES
-        }
-    }
     /// The importer entry that claims `path`'s extension, if any.
     pub fn importer_for(&self, path: &Path) -> Option<&Entry> {
         self.entries.iter().find(|e| e.claims(path))
@@ -1085,8 +953,8 @@ impl RuntimeManifest {
             self.limits.validate()?;
             return Ok(());
         }
-        if self.entries.is_empty() || self.entries.len() > 32 {
-            return Err(invalid("runtime.entries", format!("declares {} entries; a plugin has 1 to 32", self.entries.len())));
+        if self.entries.is_empty() {
+            return Err(invalid("runtime.entries", "declares no entries; a plugin has at least one"));
         }
         let mut names = BTreeSet::new();
         for entry in &self.entries {
@@ -1101,7 +969,7 @@ impl RuntimeManifest {
                 return Err(invalid(
                     "runtime.entries",
                     format!(
-                        "entry {shown} is not a valid name: use 1 to 64 lowercase letters, digits and dashes, not starting or ending with a dash (no underscores or capitals)"
+                        "entry {shown} is not a valid name: use lowercase letters, digits and dashes, not starting or ending with a dash (no underscores or capitals)"
                     ),
                 ));
             }
@@ -1125,20 +993,13 @@ impl RuntimeManifest {
             validate_list_inputs(&entry.input_schema, &field)?;
             directory_read_fields(&entry.input_schema)?;
             conditions::validate_conditions(&entry.input_schema)?;
-            if entry.slots.len() > 16
-                || entry.slots.iter().any(|slot| match slot {
-                    UiSlot::Menu { name, label } | UiSlot::Ribbon { name, label, .. } => {
-                        !plain(name, 80) || label.as_ref().is_some_and(|l| !plain(l, 80))
-                    }
-                })
-            {
-                return Err(invalid("runtime.entries.slots", "requires at most 16 named menu or ribbon slots"));
+            if entry.slots.iter().any(|slot| match slot {
+                UiSlot::Menu { name, label } | UiSlot::Ribbon { name, label, .. } => !plain(name) || label.as_ref().is_some_and(|l| !plain(l)),
+            }) {
+                return Err(invalid("runtime.entries.slots", "requires named menu or ribbon slots with printable names and labels"));
             }
         }
         self.validate_ribbon_groups()?;
-        if self.listeners.len() > 16 {
-            return Err(invalid("runtime.listeners", "at most 16 distinct listeners"));
-        }
         let mut listeners = BTreeSet::new();
         for listener in &self.listeners {
             let entry = self.entries.iter().find(|entry| entry.name == listener.entry);
@@ -1155,8 +1016,8 @@ impl RuntimeManifest {
                 ));
             }
         }
-        if self.commands.len() > 128 || self.commands.iter().any(|id| !valid_command_name(id)) {
-            return Err(invalid("runtime.commands", "requires at most 128 exact command names"));
+        if self.commands.iter().any(|id| !valid_command_name(id)) {
+            return Err(invalid("runtime.commands", "requires exact command names"));
         }
         if let Some(ui) = &self.ui {
             if self.is_importer() {
@@ -1191,24 +1052,21 @@ impl RuntimeManifest {
     }
 
     fn validate_ribbon_groups(&self) -> Result<()> {
-        if self.ribbon_groups.len() > 32 {
-            return Err(invalid("runtime.ribbon_groups", "requires at most 32 ribbon groups"));
-        }
         let mut labels = BTreeSet::new();
         let mut grouped = BTreeSet::new();
         for (index, group) in self.ribbon_groups.iter().enumerate() {
             let field = format!("runtime.ribbon_groups.{index}");
-            if !plain(&group.label, 80) {
-                return Err(invalid(format!("{field}.label"), "requires 1..80 printable characters"));
+            if !plain(&group.label) {
+                return Err(invalid(format!("{field}.label"), "requires printable characters"));
             }
             if !labels.insert(group.label.trim()) {
                 return Err(invalid(format!("{field}.label"), format!("ribbon group `{}` is listed twice", group.label.trim())));
             }
             if group.icon.as_deref().is_some_and(|icon| !valid_icon_path(icon)) {
-                return Err(invalid(format!("{field}.icon"), "must be a relative .svg path inside the package, at most 128 characters"));
+                return Err(invalid(format!("{field}.icon"), "must be a relative .svg path inside the package"));
             }
-            if group.entries.is_empty() || group.entries.len() > 32 {
-                return Err(invalid(format!("{field}.entries"), "requires 1..32 distinct entry names"));
+            if group.entries.is_empty() {
+                return Err(invalid(format!("{field}.entries"), "requires distinct entry names"));
             }
             for name in &group.entries {
                 if !self.entries.iter().any(|entry| entry.name == *name) {
@@ -1226,7 +1084,7 @@ impl RuntimeManifest {
     }
 }
 
-/// A format slot (importer or exporter) claims 1..32 distinct lowercase extensions; an importer
+/// A format slot (importer or exporter) claims distinct lowercase extensions; an importer
 /// edits (it makes a design) and an exporter reads. A command claims none. One runtime does not
 /// mix kinds: they are different worlds.
 fn validate_kind(runtime: &RuntimeManifest, entry: &Entry) -> Result<()> {
@@ -1237,8 +1095,8 @@ fn validate_kind(runtime: &RuntimeManifest, entry: &Entry) -> Result<()> {
             "entries are all commands, all importers or all exporters; ship an importer or exporter as a plugin of its own",
         ));
     }
-    if !entry.label.is_empty() && !plain(&entry.label, 80) {
-        return Err(invalid(format!("{field}.label"), "a slot's label is 1..80 printable characters"));
+    if !entry.label.is_empty() && !plain(&entry.label) {
+        return Err(invalid(format!("{field}.label"), "a slot's label is printable characters"));
     }
     if entry.output == ExportOutput::Files && entry.kind != EntryKind::Exporter {
         return Err(invalid(format!("{field}.output"), "only an export slot returns files"));
@@ -1265,16 +1123,14 @@ fn validate_kind(runtime: &RuntimeManifest, entry: &Entry) -> Result<()> {
             let is_alnum = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
             let valid = |e: &String| {
                 let bytes = e.as_bytes();
-                (1..=16).contains(&bytes.len())
-                    && bytes.first().copied().is_some_and(is_alnum)
+                bytes.first().copied().is_some_and(is_alnum)
                     && bytes.last().copied().is_some_and(is_alnum)
                     && bytes.iter().all(|&c| is_alnum(c) || matches!(c, b'_' | b'-'))
             };
-            if entry.extensions.is_empty() || entry.extensions.len() > MAX_EXTENSIONS || !entry.extensions.iter().all(|e| valid(e) && seen.insert(e))
-            {
+            if entry.extensions.is_empty() || !entry.extensions.iter().all(|e| valid(e) && seen.insert(e)) {
                 return Err(invalid(
                     format!("{field}.extensions"),
-                    "an import or export slot claims 1..32 distinct lowercase extensions without the dot, such as \"f3d\"",
+                    "an import or export slot claims one or more distinct lowercase extensions without the dot, such as \"f3d\"",
                 ));
             }
             if entry.kind == EntryKind::Importer && entry.effect != Effect::Open {
@@ -1328,19 +1184,16 @@ pub struct LossReport {
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub details: Value,
 }
-pub const MAX_LOSS_ITEMS: usize = 4096;
 impl LossReport {
     pub fn validate(&self) -> Result<()> {
-        let text = |value: &str, max: usize| value.chars().count() <= max && !value.chars().any(char::is_control);
-        if !text(&self.summary, 240) {
-            return Err(HostError::InvalidInput { field: "loss_report.summary".into(), reason: "at most 240 printable characters".into() });
+        let text = |value: &str| !value.chars().any(char::is_control);
+        if !text(&self.summary) {
+            return Err(HostError::InvalidInput { field: "loss_report.summary".into(), reason: "printable characters only".into() });
         }
-        if self.items.len() > MAX_LOSS_ITEMS
-            || !self.items.iter().all(|i| text(&i.subject, 256) && plain(&i.message, 1024) && text(&i.title, 120) && text(&i.code, 128))
-        {
+        if !self.items.iter().all(|i| text(&i.subject) && plain(&i.message) && text(&i.title) && text(&i.code)) {
             return Err(HostError::InvalidInput {
                 field: "loss_report.items".into(),
-                reason: "at most 4096 items, each a printable message of at most 1024 characters, a subject of at most 256, a title of at most 120 and a code of at most 128".into(),
+                reason: "each item has a printable message, and a printable subject, title and code".into(),
             });
         }
         Ok(())
@@ -1396,11 +1249,8 @@ pub fn directory_read_fields(schema: &Value) -> Result<BTreeSet<String>> {
     if !annotated {
         return Ok(BTreeSet::new());
     }
-    fn visit(schema: &Value, field: &str, allowed: bool, depth: usize, steps: &mut usize) -> Result<()> {
-        *steps += 1;
-        if depth > 32 || *steps > 16384 {
-            return Err(invalid(field, "folder annotations are nested too deeply or too numerous"));
-        }
+    // A walk over the parsed schema, once per node: as deep as the JSON parser let it be.
+    fn visit(schema: &Value, field: &str, allowed: bool, depth: usize) -> Result<()> {
         if let Some(grant) = schema.get("x-solidcraft-grant")
             && (!allowed
                 || grant.as_str() != Some("read")
@@ -1412,7 +1262,7 @@ pub fn directory_read_fields(schema: &Value) -> Result<BTreeSet<String>> {
         for &key in SCHEMA_MAPS {
             if let Some(properties) = schema.get(key).and_then(Value::as_object) {
                 for (name, property) in properties {
-                    visit(property, &format!("{field}.{key}.{name}"), depth == 0 && key == "properties", depth + 1, steps)?;
+                    visit(property, &format!("{field}.{key}.{name}"), depth == 0 && key == "properties", depth + 1)?;
                 }
             }
         }
@@ -1420,16 +1270,16 @@ pub fn directory_read_fields(schema: &Value) -> Result<BTreeSet<String>> {
             if let Some(child) = schema.get(key) {
                 if let Some(children) = child.as_array() {
                     for child in children {
-                        visit(child, &format!("{field}.{key}"), false, depth + 1, steps)?;
+                        visit(child, &format!("{field}.{key}"), false, depth + 1)?;
                     }
                 } else {
-                    visit(child, &format!("{field}.{key}"), false, depth + 1, steps)?;
+                    visit(child, &format!("{field}.{key}"), false, depth + 1)?;
                 }
             }
         }
         Ok(())
     }
-    visit(schema, "input_schema", false, 0, &mut 0)?;
+    visit(schema, "input_schema", false, 0)?;
     let fields: BTreeSet<_> = schema
         .get("properties")
         .and_then(Value::as_object)
@@ -1438,8 +1288,8 @@ pub fn directory_read_fields(schema: &Value) -> Result<BTreeSet<String>> {
         .filter(|(_, property)| property.get("x-solidcraft-grant").is_some())
         .map(|(key, _)| key.clone())
         .collect();
-    if fields.len() > 32 || fields.iter().any(|key| !plain(key, 128)) {
-        return Err(invalid("input_schema", "at most 32 folder grants, with printable property names of at most 128 characters"));
+    if fields.iter().any(|key| !plain(key)) {
+        return Err(invalid("input_schema", "folder grants need printable property names"));
     }
     Ok(fields)
 }
@@ -1463,16 +1313,17 @@ fn validate_list_inputs(schema: &Value, field: &str) -> Result<()> {
 
 pub fn valid_id(id: &str) -> bool {
     let bytes = id.as_bytes();
-    (1..=64).contains(&bytes.len())
+    !bytes.is_empty()
         && bytes.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
         && bytes.first() != Some(&b'-')
         && bytes.last() != Some(&b'-')
 }
 fn valid_command_name(id: &str) -> bool {
-    (1..=128).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
+    !id.is_empty() && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
 }
-fn plain(value: &str, max: usize) -> bool {
-    !value.trim().is_empty() && value.chars().count() <= max && !value.chars().any(char::is_control)
+/// Text a person reads: not blank, no control characters. Any length.
+fn plain(value: &str) -> bool {
+    !value.trim().is_empty() && !value.chars().any(char::is_control)
 }
 
 /// A plugin that keeps data in designs asks for `storage@0.1` and says its data's format number;
@@ -1500,8 +1351,8 @@ fn check_storage(manifest: &Manifest) -> Result<()> {
             "storage keeps a command plugin's data in the open design; an importer, exporter or a plugin without a runtime has none",
         ));
     }
-    if !format.is_some_and(|format| (1..=MAX_DATA_FORMAT).contains(&format)) {
-        return Err(invalid("runtime.data_format", "a plugin with storage says its data's format number, 1 to 1000000, e.g. \"data_format\": 1"));
+    if !format.is_some_and(|format| format >= 1) {
+        return Err(invalid("runtime.data_format", "a plugin with storage says its data's format number, 1 or more, e.g. \"data_format\": 1"));
     }
     Ok(())
 }
@@ -1522,7 +1373,7 @@ pub fn parse_manifest_for_version(text: &[u8], folder: &str, app: &str, host_ver
 }
 
 /// Parse a package manifest, resolving panel layout files before validation. The reader must
-/// refuse links and paths outside the package and bound its read to `ui::MAX_LAYOUT_FILE_BYTES`.
+/// refuse links and paths outside the package. A manifest and its layout files have no size limit.
 pub fn parse_manifest_with_layouts(
     text: &[u8],
     folder: &str,
@@ -1530,9 +1381,6 @@ pub fn parse_manifest_with_layouts(
     host_version: &str,
     mut read: impl FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<Manifest> {
-    if text.len() > MAX_MANIFEST_BYTES {
-        return Err(HostError::LimitExceeded { limit: "manifest size exceeds 128 KiB".into() });
-    }
     // A plugin from before capabilities names its API in `runtime.api`: say so plainly.
     // Read with each schema's declared property order stored beside it: expansion below works on
     // a sorted JSON value, and a schema's order would be alphabetical by then.
@@ -1594,14 +1442,14 @@ pub fn parse_manifest_with_layouts(
             ),
         ));
     }
-    if !plain(&manifest.name, 80) {
-        return Err(invalid("name", "requires 1..80 printable characters"));
+    if !plain(&manifest.name) {
+        return Err(invalid("name", "requires printable characters"));
     }
-    if !plain(&manifest.version, 32) || !manifest.version.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+')) {
-        return Err(invalid("version", "requires 1..32 alphanumeric, dot, dash or plus characters"));
+    if !plain(&manifest.version) || !manifest.version.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+')) {
+        return Err(invalid("version", "requires alphanumeric, dot, dash or plus characters"));
     }
-    if manifest.description.chars().count() > 240 || manifest.description.chars().any(char::is_control) {
-        return Err(invalid("description", "requires at most 240 printable characters"));
+    if manifest.description.chars().any(char::is_control) {
+        return Err(invalid("description", "requires printable characters"));
     }
     check_capability_declarations(&manifest.capabilities, &manifest.optional_capabilities)?;
     check_capabilities(&manifest.capabilities, app)?;

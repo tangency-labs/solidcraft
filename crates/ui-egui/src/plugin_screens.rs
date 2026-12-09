@@ -8,7 +8,7 @@
 //! them back and pauses it, and so does a click on empty space.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use solidcraft_engine::Sel;
@@ -34,12 +34,13 @@ struct Shared {
     /// When the view last drew the screen, in ms on [`clock_ms`]: the worker pauses when it hasn't
     /// been drawn for [`HIDDEN_MS`] (another workspace, the window minimised).
     shown_at: AtomicU64,
+    /// Set when the window drops the screen: the worker's running call stops at once, however
+    /// long it has run (a tick has no time limit).
+    stop: Arc<AtomicBool>,
 }
 
 /// A screen not drawn for this long is paused.
 const HIDDEN_MS: u64 = 300;
-/// The most input a paused screen keeps for its next tick.
-const MAX_QUEUED_INPUT: usize = 512;
 
 enum Msg {
     Input(Input),
@@ -105,6 +106,13 @@ pub(crate) struct Run {
     said_lost: bool,
     /// The last frame cut into a curved screen's tiles: its version and each tile's pixels.
     tiles: Option<(u64, Vec<([u32; 2], Arc<Vec<u8>>)>)>,
+}
+
+impl Drop for Run {
+    /// The worker ends with the run, even in the middle of a tick that never returns.
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+    }
 }
 
 /// Where a screen goes on its face: tiles of the picture, each with its corners (bottom left,
@@ -258,6 +266,16 @@ fn start(
     spec: &ScreenSpec,
     file: Option<std::path::PathBuf>,
 ) -> Result<(), String> {
+    // A screen may be any size, but no larger than what this graphics card can hold as one
+    // picture: refused here with a message, rather than failing on the card.
+    let picture = spec.picture_size();
+    let card = app.plugin_shaders.render_state().map_or(u32::MAX, |rs| rs.device.limits().max_texture_dimension_2d);
+    let window = u32::try_from(ctx.input(|i| i.max_texture_side)).unwrap_or(u32::MAX);
+    let largest = card.min(window);
+    if [spec.width, spec.height, picture[0], picture[1]].into_iter().any(|side| side > largest) {
+        let size = format!("{}×{}", picture[0].max(spec.width), picture[1].max(spec.height));
+        return Err(solidcraft_ui_text::format("ui.screen_too_large", &[("title", &spec.title), ("size", &size), ("max", &largest.to_string())]));
+    }
     let shared = Arc::new(Shared::default());
     shared.shown_at.store(clock_ms(), Ordering::Relaxed);
     let (tx, rx) = mpsc::channel();
@@ -335,11 +353,18 @@ fn run_worker(
         }
         repaint.request_repaint();
     };
-    let mut session =
-        match solidcraft_engine::plugin::ScreenSession::start(&package.manifest, &package.component, file.as_deref(), Default::default()) {
-            Ok(session) => session,
-            Err(error) => return fail(error.to_string()),
-        };
+    let started = solidcraft_engine::plugin::ScreenSession::start(
+        &package.manifest,
+        &package.component,
+        file.as_deref(),
+        Default::default(),
+        shared.stop.clone(),
+    );
+    let mut session = match started {
+        Ok(session) => session,
+        Err(_) if shared.stop.load(Ordering::Acquire) => return,
+        Err(error) => return fail(error.to_string()),
+    };
     drop(package);
     let period = Duration::from_secs_f64(1.0 / f64::from(rate));
     let mut next = Instant::now();
@@ -350,9 +375,6 @@ fn run_worker(
     loop {
         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
             Ok(Msg::Input(event)) => {
-                if input.len() >= MAX_QUEUED_INPUT {
-                    input.remove(0);
-                }
                 input.push(event);
                 continue;
             }
@@ -382,6 +404,7 @@ fn run_worker(
                 repaint.request_repaint();
             }
             Ok(None) => {}
+            Err(_) if shared.stop.load(Ordering::Acquire) => return,
             Err(error) => return fail(error.to_string()),
         }
         input.clear();

@@ -6,7 +6,8 @@ Phase 1 splits the host into two app-agnostic crates:
 - `crates/craft-plugin` owns the generic WIT contract, manifest, permissions,
   entry input schemas and typed host errors. It has no wasmtime dependency.
 - `crates/craft-plugin-wasm` runs WebAssembly components against that contract
-  with fuel, memory and stack limits. Its linker exposes no network imports.
+  with no fuel, time or host-call budget; a run stops when it finishes or is cancelled.
+  Its linker exposes no network imports.
 
 An app implements `PluginHost`: it supplies command schemas, each command's
 `read` or `edit` effect, command execution, transaction begin/commit/rollback,
@@ -43,7 +44,7 @@ Different open documents have different identities. Display-only changes do not
 invalidate calculations. These observations add no metadata to saved designs and
 do not alter the authored bytes restored by cancellation or undo.
 
-Both fields are bounded opaque strings. Compare the complete token for equality
+Both fields are opaque strings. Compare the complete token for equality
 and pass it back unchanged. A token is valid only for its open document session;
 discard cached tokens after closing or reopening a design. Revisions do not order
 edits across sessions.
@@ -131,14 +132,13 @@ declaring only `design.links_changed` receives no design-only invalidations, and
 listener declaring only `design.changed` never receives `links` or disk-only
 notifications.
 
-Handlers run on the command worker, away from the window thread, with their own
-budget: at most 1,000,000 fuel, 16 MiB memory, 512 KiB stack and 100 ms execution time, further
-limited by their requested budgets. They may refresh caches.
+Handlers run on the command worker, away from the window thread. A handler has no fuel or
+time budget: it runs until it finishes, or until a newer design change supersedes it and
+cancels it. They may refresh caches.
 Editing, file writes and starting jobs are refused with existing typed permission
 errors. A failure is shown in Preferences › Plugins and never fails the action
 that triggered the notification. Each invocation uses a fresh guest instance.
-Handler results use the existing 1 MiB JSON reply limit; retained panel data is
-limited to 16 MiB in total. Exceeding either limit reports a typed limit error.
+Handler results and retained panel data have no size limit.
 
 A listener can refresh its own plugin's docked panel with `ui.set-data`. The host
 adopts successful panel updates from the handler's scratch session and merges them
@@ -148,8 +148,7 @@ while their plugin's panel or workspace is open. Closing both stops delivery.
 
 If changes finish during a handler call, the host folds them into one more call
 for the latest design; it never queues one call per edit. A failed handler leaves
-the triggering edit successful and shows its error in its own panel. Retained panel
-data stays within the 16 MiB total limit above.
+the triggering edit successful and shows its error in its own panel.
 
 ## Classifying points and reading surface normals
 
@@ -200,16 +199,11 @@ folder; read-to-write updates start empty so you choose the folder again. You ca
 folder before approving it with **Install**. If a kept folder no longer exists, **Install** reports
 the folder error; choose a folder again. The plugin gets only the folders displayed and approved with
 **Install**; choosing or editing a folder grants nothing on its own.
-When the plugin asks for more memory than the ceiling in **Preferences > Plugins** (128 MiB unless
-changed), or more fuel than **Max plugin fuel** (100,000,000,000 unless changed), the screen says
-how much it asks for and what the default limit is.
-**Install** approves the displayed command groups, folders, fuel and memory, publishes the package and stores the
-approvals; **Cancel** changes nothing. Installation never runs plugin code. Approved fuel and memory apply to
-that exact package only: a replaced or changed request asks again, since the approval hash covers the
-manifest and component. Other plugins keep the user's default limits.
-Fuel approval has a hard host ceiling of **10,000,000,000,000** (`craft_plugin::MAX_APPROVED_FUEL`).
-A request above it is refused at install with `OverCeiling`, naming the request and the hard ceiling,
-even when Max plugin fuel is higher.
+**Install** approves the displayed command groups and folders, publishes the package and stores the
+approvals; **Cancel** changes nothing. Installation never runs plugin code. The approval covers that
+exact package only: a replaced or changed package asks again, since the approval hash covers the
+manifest and component. Install never asks about fuel or memory: plugins have no fuel budget, and
+every run may use all the memory a 32-bit plugin can address.
 
 Programs use the same `plugin.install` command without opening dialogs:
 
@@ -219,19 +213,15 @@ Programs use the same `plugin.install` command without opening dialogs:
   "approval": "COPY_THE_APPROVAL_FROM_THE_REVIEWED_DRY_RUN",
   "approve": {
     "command_groups": ["file"],
-    "folders": [{"name": "exports", "path": "/home/user/exports", "read": false, "write": true}],
-    "fuel": 10000000000000,
-    "memory_mib": 1024
+    "folders": [{"name": "exports", "path": "/home/user/exports", "read": false, "write": true}]
   }
 }
 ```
 
 Approvals may only narrow the manifest's requests. An unrequested group, folder name or access mode
-returns a typed refusal. `memory_mib` is either omitted (the plugin runs under the app's ceiling) or
-exactly the manifest's `runtime.limits.memory_mib`. Likewise, `fuel` is omitted (Max plugin fuel
-applies) or exactly `runtime.limits.fuel`, up to the hard host ceiling. Headless callers submit the
-same `approve` object to `plugin.install`; stored grants include the approved fuel.
-Omitting `approve` grants no groups, folders, fuel or memory, including when replacing a plugin.
+returns a typed refusal. `fuel` and `memory_mib`, which older callers may still send, are accepted
+and ignored. Headless callers submit the same `approve` object to `plugin.install`.
+Omitting `approve` grants no groups or folders, including when replacing a plugin.
 Providing `approve` replaces that plugin id's stored approvals; grants the new manifest no longer requests
 cannot survive replacement. `plugin.run` checks stored grants against the current manifest on every call.
 A package copied into the plugin directory by hand also starts with no grants.
@@ -245,15 +235,14 @@ sends both hashes; programmatic callers installing a local `path` may omit them 
 without a prior review.
 Replacing an installed plugin with the same id requires `"replace": true`.
 The response includes name, version, description, required `capabilities`, `min_host_version`,
-`optional_capabilities`, `granted_capabilities`, `extensions`, permissions, requested `limits`, the app's
-`host_limits`, app commands,
+`optional_capabilities`, `granted_capabilities`, `extensions`, permissions, requested `limits`, app commands,
 namespaced `entries`, declared `entry_points` with input schemas and slots, replacement information,
 the target `folder` and whether it was `installed`. A dry run reports `installed: false`.
 Dry-run description is the package review path; there is no separate review command or folder installer.
 Review `min_host_version` for the oldest supported SolidCraft and compare `optional_capabilities`
 with `granted_capabilities` to see which optional features this host supports. Capability grants
-describe host API availability; the separate `approve` object still controls command groups,
-folders and memory. `extensions` contains inert plugin metadata.
+describe host API availability; the separate `approve` object still controls command groups
+and folders. `extensions` contains inert plugin metadata.
 
 For a URL install, give exactly one of `path` or `url`. First call `plugin.install` with the URL and
 `"dry_run": true`, review the returned package and permissions, then install with the same URL,
@@ -273,7 +262,7 @@ both returned hashes and the selected approvals:
 ```
 
 URL installation requires both hashes. The reply's `source` names the repository (`github.com/owner/repo`). It fetches the package again and refuses to install if either
-hash has changed since review. The same zip checks, limits and permission review apply. The host
+hash has changed since review. The same zip checks and permission review apply. The host
 stores the selected `owner/repo` for later updates even if the manifest has no `updates.github`.
 Later updates retain that repository; a package naming a different repository is refused.
 For a downloaded update installed from a local `path`, `repository` can name the reviewed
@@ -282,9 +271,8 @@ These calls never open a dialog, and neither review nor installation runs plugin
 
 A zip holds one plugin, with `plugin.json` and its component at the top or inside one top-level folder.
 The existing `solidcraft_io::safe_zip` reader refuses absolute paths, `..`, symlinks and device entries.
-The installer limits the archive to 256 entries, each file to 16 MiB (an importer component may be up to 64 MiB), and input and unpacked content to
-64 MiB. The manifest has a separate 128 KiB cap. Panel layout files have their own limits:
-256 KiB per file and 1 MiB across distinct layout files in one plugin. Before publication, the host checks
+Each path is at most 4,096 bytes and 64 parts. The archive, its files, the component, the manifest
+and panel layout files have no size or count limit. Before publication, the host checks
 `min_host_version`, then parses and validates the manifest. It refuses unknown or incompatible
 required capabilities; unsupported optional capabilities are left ungranted. It unpacks into a
 hidden `.install-…` folder beside the installed plugins, then renames it to `plugins/<id>/`.
@@ -320,7 +308,7 @@ Each installed plugin card in **Preferences > Plugins** has an enable switch and
 Remove asks for confirmation, then deletes the package folder, its stored grants and remembered importer options. Cancelling
 Preferences does not restore a removed package. Removing a plugin preserves its data in saved designs.
 Approved grants and removal survive closing or resetting Preferences. Grants are host preferences,
-never design data; preferences retain at most 256 plugin ids, four command groups and 32 folders per id.
+never design data.
 The desktop app keeps them in the plugins folder's grant store too, which the command line and headless
 MCP share when they run with `--keep-plugin-approvals` (see [Headless use](#headless-use)). The browser Plugins page remains desktop-only.
 
@@ -329,10 +317,10 @@ The command surface exposes management without opening dialogs:
 | Command | Parameters | Result |
 |---|---|---|
 | `plugin.check` | `{path}`: a package folder or `.zip` | `{ok, id, name, version, kind, approval, entries, problems: [{severity, field, problem, fix}]}`; installs nothing |
-| `plugin.install` | `{path?, url?, approval?, archive?, replace?, dry_run?, approve?: {command_groups, folders: [{name, path, read, write}], fuel?, memory_mib?, input_folder?}}`; exactly one of `path` or `url`; URL installation requires both reviewed hashes | Package description and installation status, including declared `entry_points` |
+| `plugin.install` | `{path?, url?, approval?, archive?, replace?, dry_run?, approve?: {command_groups, folders: [{name, path, read, write}], input_folder?}}` (old `fuel?` and `memory_mib?` are ignored); exactly one of `path` or `url`; URL installation requires both reviewed hashes | Package description and installation status, including declared `entry_points` |
 | `plugin.list` | `{}` | `{plugins: [{manifest, commands, disabled}]}` |
 | `plugin.remove` | `{id, remove_user_data?: bool}` (default: false) | `{id, removed: true}` |
-| `plugin.grants` | `{}` | `{grants: [{id, status, package_hash, command_groups, folders, fuel?, memory_mib?, input_folder?}]}` |
+| `plugin.grants` | `{}` | `{grants: [{id, status, package_hash, command_groups, folders, input_folder?}]}` |
 | `plugin.revoke` | `{id}` | `{id, revoked}` |
 | `plugin.tools` | `{name?}` | `{tools: [{name, kind, plugin, entry, plugin_name, plugin_version, description, effect, extensions, input_schema, approval?}]}`: every installed, enabled plugin's entries as tools for agents (below); `approval` only for the one tool `name` asks for |
 
@@ -351,8 +339,8 @@ plugin installed and approved in one such run, or in the desktop app, is used by
 installing it again:
 
 ```sh
-solidcraft-cli exec plugin.install '{"path":"importer.zip","dry_run":true}'      # review: permissions, limits, approval
-solidcraft-cli --keep-plugin-approvals exec plugin.install '{"path":"importer.zip","approval":"…","archive":"…","approve":{"memory_mib":2048,"input_folder":true}}'
+solidcraft-cli exec plugin.install '{"path":"importer.zip","dry_run":true}'      # review: permissions, approval
+solidcraft-cli --keep-plugin-approvals exec plugin.install '{"path":"importer.zip","approval":"…","archive":"…","approve":{"input_folder":true}}'
 solidcraft-cli --keep-plugin-approvals run import.json                           # a later run: file.import uses those approvals
 ```
 
@@ -364,12 +352,13 @@ solidcraft-cli --keep-plugin-approvals run import.json                          
   plugins, and with `--keep-plugin-approvals` its own approvals, there, apart from the user's. With
   `mcp`, both need `--headless`; a connected desktop app uses its own plugins.
 - **What a record allows.** A record holds what was approved at install: command groups, folders,
-  fuel, memory and `input_folder`, bound to the exact manifest and component reviewed (`package_hash`).
+  and `input_folder`, bound to the exact manifest and component reviewed (`package_hash`).
   A changed package, even one whose files were edited in place, runs only after it is installed and
   approved again (`plugin.install` with `replace: true` and `approve`); until then its import or run is
   refused. Nothing is granted implicitly: an install without `approve` stores a record that grants
   nothing, and a plugin with no record (copied in by hand, or revoked) runs with nothing granted. A
-  record that does not read, or holds more than an installation could approve, is ignored.
+  record that does not read, or holds what an installation could not approve, is ignored. Old
+  records' `fuel` and `memory_mib` approvals are ignored.
 - **Listing and revoking.** `plugin.grants` lists every record with its `status`: `current`, `changed`
   (install and approve again), `not_installed` or `unreadable`. `plugin.revoke {id}` deletes a plugin's
   record and keeps the plugin installed; `plugin.remove {id}` deletes both. Both are commands, so the
@@ -451,15 +440,15 @@ other ribbon-tab slots and programmatic command ids remain available as before.
 Several groups are allowed and appear in declaration order, followed by individual entries.
 Each group has:
 
-- `label`: 1 to 80 printable characters on one line, with a non-blank label. Surrounding spaces
+- `label`: printable characters on one line, any length, with a non-blank label. Surrounding spaces
   are ignored when displaying the label and checking for duplicate labels.
-- `icon` (optional): a package-relative `.svg` path, following the same path rules, size limit,
+- `icon` (optional): a package-relative `.svg` path, following the same path rules,
   SVG subset and theme palette as [entry icons](#icons-and-pictures). A missing or
   invalid SVG falls back to the generic plugin icon; an unsafe or malformed path is refused.
-- `entries`: 1 to 32 names from this plugin's `runtime.entries`, in menu order. Use the local
+- `entries`: one or more names from this plugin's `runtime.entries`, in menu order. Use the local
   entry name (`spur`), without the plugin id.
 
-At most 32 groups are accepted. Unknown entry names, empty groups, duplicate labels, repeated
+A plugin may declare any number of groups. Unknown entry names, empty groups, duplicate labels, repeated
 entry names within a group and entries included in more than one group are refused with an
 `invalid_manifest` error naming the field and the problem. Unknown fields in a group are also
 refused. Group icons are optional and do not need a new capability.
@@ -476,7 +465,7 @@ and drag-and-drop already have a path and go straight to the same form. Open fil
 new design with `file.import`; Cancel at either step opens nothing. Absent or `false` keeps the
 options-first dialog, and only an importer entry may set it. Releases before this field existed
 refuse a manifest that sets it, like any unknown entry field; set `min_host_version` to match.
-An importer may opt into the bounded dialog hook below; choosing a file then runs that hook,
+An importer may opt into the file-aware dialog hook below; choosing a file then runs that hook,
 never the importer. The field changes no saved designs, and scripts and MCP calls ignore it.
 
 ### File-aware importer forms
@@ -525,9 +514,9 @@ fields, for example after reading the part names listed by a header:
 {"fields":{"parts":{"oneOf":[{"const":"plate","title":"Plate"},{"const":"cover","title":"Cover"}],"default":"plate"}}}
 ```
 
-A reply contains only `fields`, at most 256 updates and 64 KiB of JSON in total. Each update may
-change `title`, `description`, `default`, and either `enum` or `oneOf`. Text is at most 2,048
-bytes. Choice lists contain 1–256 strings; `oneOf` options contain `const` and optional `title`
+A reply contains only `fields`, with any number of updates. Each update may
+change `title`, `description`, `default`, and either `enum` or `oneOf`. Text is printable and
+may be any length. Choice lists contain one or more strings; `oneOf` options contain `const` and optional `title`
 and `description`. Values must satisfy the original field constraints, and defaults must fit
 the updated choices. A hook cannot add fields, change types, constraints or directory semantics,
 or replace declarative conditions. Conditional choice lists cannot be replaced. Folder values
@@ -540,30 +529,28 @@ String choices retain their length constraints, and every offered value must sat
 If applying an update changes the visible values, the host calls the hook again with those
 values before enabling Open. Unchanged visible values do not trigger another call.
 
-Each update runs in a fresh sandbox on a worker, with at most 5,000,000 fuel, 500 ms shared by
-prefix acquisition and guest execution, and 256 host calls (or the manifest's smaller budgets).
-A prefix read that finishes after the deadline is discarded. The manifest's approved memory
-and stack ceilings still apply. Compilation and bounded prefix acquisition also run off the UI
-thread. Through the existing `source` interface, only path `""` is available: `size("")` reports
-the full file size, `resolve("")` returns `""`, and `read("", offset, len)` reads a snapshot of the
-first 64 KiB. Each requested range must lie in that prefix; the sum of requested lengths per
-update is at most 64 KiB, including repeat reads. Reads ending past EOF return fewer bytes.
+Each update runs in a fresh sandbox on a worker, with no fuel, time or host-call budget. It runs
+until it finishes; a newer edit or file supersedes it and cancels it, and so does closing the
+dialog. Compilation also runs off the UI thread. Through the existing `source` interface, only
+path `""` is available: `size("")` reports the full file size, `resolve("")` returns `""`, and
+`read("", offset, len)` reads the chosen file as an import does, any range and any length.
+Reads ending past EOF return fewer bytes.
 Sibling files remain inaccessible even with `input_folder` approved. `design.write` and design
 evaluation are refused during a hook; there are no app commands, folder grants or writes.
-The host bounds context JSON to 128 KiB. A failed or invalid update leaves Open off with the
+A failed or invalid update leaves Open off with the
 error; selecting a file again retries. No partial update is applied.
 
 **Change file…** keeps the form open, updates its host path and advances `file.generation`,
 even when the same path is picked again. Old header choices are cleared immediately. At most
-one worker runs per dialog; a result for an earlier generation is discarded before the next
-update starts. Closing the form disconnects its results. Editing inputs reruns an opted-in hook,
+one worker runs per dialog; a run for an earlier generation is cancelled, and its result
+discarded, before the next update starts. Closing the form disconnects its results. Editing inputs reruns an opted-in hook,
 with fields and Open disabled while it is pending. File conditions themselves never run Wasm.
 Scripts, CLI and MCP continue to pass `path` and `options` directly and never call this file-aware
 schema hook. An explicit `dialog_hook` entry still runs its general field hook before importing.
 
 ## Plugin workspaces
 
-An enabled plugin that declares [docked panels](#docked-panels) can also add up to two workspaces
+An enabled plugin that declares [docked panels](#docked-panels) can also add workspaces
 beside Design and Render by listing them in `runtime.ui.workspaces`. There is no separate
 capability: a workspace is a placement of the plugin's own panels, so it needs `ui@0.1` and
 nothing more. Plugins without `workspaces` keep their existing command, menu, ribbon and panel
@@ -616,8 +603,8 @@ Names in ribbon groups refer to the plugin's declared command entries. The host 
 namespaced commands and input-schema forms as the Plugins menu. Icons name the host's icon
 registry. The host supplies all drawing, theme colours, plugin badges and panel headers, and
 draws the panels with the same widgets as any docked panel. Workspace panel placements must
-respect each panel's allowed zones and place each panel only once. Each workspace has at most six
-ribbon tabs and 60 ribbon entries. `builtin_panels` names existing host panels to retain, such as
+respect each panel's allowed zones and place each panel only once. A workspace may have any
+number of ribbon tabs and entries. `builtin_panels` names existing host panels to retain, such as
 `browser`; one the layout the user came from does not have is left out, and entering never fails for it.
 
 While a plugin workspace is shown it holds exactly the panels it places; the plugin's other
@@ -634,10 +621,9 @@ a hook whose schema refuses it fails. Hooks are read-only: no folder is writable
 that reaches files runs, whatever the grants. The only thing a hook may change is its own
 plugin's panels (`ui.set-data`, `show-panel`); the host adopts those updates when the hook
 finishes, if the design is still the one it started in. They run on a worker against a snapshot; the switch
-continues and failures appear in the status line and in Messages. Each hook receives at most one second, 1,000,000
-fuel and 32 MiB of memory, respecting lower package and user limits; an explicit stack request is
-capped at 256 KiB. Narrowing these budgets preserves the approval for the original manifest and
-component. Read hooks cannot call edit commands. The host adopts
+continues and failures appear in the status line and in Messages. A hook has no fuel, time or
+memory budget: it runs until it finishes, and a newer workspace switch supersedes it and cancels
+it, without reporting the cancellation. Read hooks cannot call edit commands. The host adopts
 no computed design, camera, selection or undo history from a hook, on success or failure.
 A queued hook is dropped if its design is no longer active when it would start. Hook failures
 remain in Messages after leaving the workspace. A result from an earlier design does not replace
@@ -727,7 +713,7 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
   in the browser. It must be an https URL with a domain name (not an IP address), and nothing opens
   until the link is clicked.
 
-The manifest is refused when a heading is not text or is longer than 80 characters, when
+The manifest is refused when a heading is not printable text, when
 `x-solidcraft-sections` is anything but `"collapsible"`, when `x-solidcraft-unit-from` is not on a
 number field naming another field that is a string choice, or when a help link is not an https URL with a domain name.
 
@@ -761,7 +747,7 @@ entry calls without adding the capability. A plugin that needs populated forms d
 `craft:plugin/forms@0.2.0.open(entry, params) -> result<_, plugin-error>`.
 `params` is JSON with the target entry's normal input schema, including the selection objects
 returned by selection fields. The target must be a command entry of the same plugin.
-At most eight forms may be requested in one run; parameters are limited to 1 MiB.
+A run may request any number of forms, with parameters of any size.
 The host opens requested forms only after a successful interactive run, on the design tab that
 ran the entry. If another tab is active when the reply arrives, the reply waits until the original
 tab is active again. Preview discards form requests.
@@ -859,7 +845,7 @@ read-only `folders` interface. `command-with-folders` keeps its original imports
 also uses forms, design tokens or a dialog hook can compose an additional world with those
 interfaces. Existing worlds and the 0.1 API are unchanged; existing components still load.
 
-- `folders.read(grant, path, offset, len)` reads 1 byte to 1 MiB per call, returning fewer bytes at EOF.
+- `folders.read(grant, path, offset, len)` reads 1 byte or more per call, any length, returning fewer bytes at EOF.
 - `folders.size(grant, path)` returns a regular file's size, or none if absent or not a regular file.
 - `folders.resolve(grant, path)` returns the relative spelling of an existing file, or the unique
   case-insensitive match of its final name, or none. An empty path resolves to the selected root (`""`).
@@ -868,14 +854,12 @@ interfaces. Existing worlds and the 0.1 API are unchanged; existing components s
 root, such as `"parts/bracket.bin"`, never the absolute path from the options. No operation writes.
 These grants do not widen `source`, `files`, host commands, other entries or another invocation.
 Absolute paths, parent traversal, hidden descendants, symbolic links and Windows device paths are
-refused. The approved root itself may have hidden ancestors. There are at most 32 annotated fields;
-reads share the import's 4,096-file budget with `source`, as well as its cancellation and runtime
-limits; like `source`, they have no byte limit. Command entries use the same folder file limit and
-retain their command call limits.
+refused. The approved root itself may have hidden ancestors. A schema may annotate any number of
+fields. Reads have no file count or byte limit, like `source`, and stop when the run is cancelled.
 
 The annotation is supported only on top-level string properties with `"format": "directory"`.
 Other placements (including nested schemas and composition branches), modes other than `"read"`,
-malformed values, more than 32 grants, and non-printable or over-128-character property names are
+malformed values and non-printable property names are
 rejected at manifest load and by `plugin check`. Conditions on these properties use the rules below.
 
 ### Shared field definitions
@@ -896,8 +880,7 @@ with its own `default` or `description`:
 
 The app inlines every `$ref` once, when it loads the manifest, so dialogs, tools, conditions and
 input checks see the full field. Only these local names are followed. An unknown name, a definition
-that refers back to itself, or nesting too deep to expand refuses the manifest. The 128 KiB cap
-applies to `plugin.json` as written.
+that refers back to itself, or nesting too deep to expand refuses the manifest.
 
 ### Conditional fields, choices and defaults
 
@@ -1039,28 +1022,28 @@ an ordered subset of that property's own `oneOf` constants, satisfying declarati
 conditions. The hook cannot add properties, change types, enable or reveal a declaratively
 unavailable field, or bypass the input schema. A malformed reply is ignored **whole** with a
 warning. Defaults and values must satisfy the field schema and the narrowed choices. Hints are
-at most 1024 bytes of printable text; input and reply are at most 1 MiB each. A hint is drawn as
+printable text; hints, input and reply may be any size. A hint is drawn as
 a muted line under its field while the reply stands, and goes with a reply that leaves it out;
 the property's `description` stays the field's tooltip.
 
 Declarative conditions run first, then the validated patch, then the same input check used by
 programmatic calls. The hook never edits: it runs as a read entry, with no edit command or file
 write grants, in a fresh sandbox. It reads the design with the read commands (`component.list`
-maps bodies to components) and the plugin's own data with `storage.get {}`. Its independent
-budgets are at most 10,000,000 fuel, 16 MiB memory and 250 ms, further capped by the entry's approved runtime limits and host ceilings.
+maps bodies to components) and the plugin's own data with `storage.get {}`. It has no fuel or
+time budget: it runs until it finishes, and a newer edit or closing the dialog cancels it.
 Compilation and execution happen on the command worker, outside the window thread.
 
 The dialog debounces changes for 120 ms. It remains interactive while waiting and drops replies
 from older generations. Run uses the current fields: valid inputs remain runnable while the hook
 is pending, and an invalid or missing value keeps Run off. A user's edited field is
-never overwritten by the hook's `value` or `default`. A timeout, trap or error leaves the
+never overwritten by the hook's `value` or `default`. A trap or error leaves the
 declarative fields in place with a quiet note.
 
 Scripts, `plugin.run` and namespaced MCP plugin tools call the same hook once before executing
 the entry. Tool schemas accept omitted keys for hook defaults; the original required fields are
 checked after the hook. Defaults fill omitted keys; supplied values are preserved. A value outside narrowed
-choices fails with `invalid_input` naming `params.<field>`. An exhausted time/fuel budget returns
-a typed `exhausted` error, and the entry does not run. Programmatic calls never open a dialog.
+choices fails with `invalid_input` naming `params.<field>`. A hook that runs out of memory or
+stack returns a typed `exhausted` error, and the entry does not run. Programmatic calls never open a dialog.
 
 ### Selection fields
 
@@ -1144,8 +1127,8 @@ relative path to an `.svg` file inside the package:
   follows the light and dark themes, the accent and the colour-vision setting as the app's icons do.
   Text, raster images, `<use>`, links, scripts, styles and any other element or colour are refused.
 - The path uses forward slashes and plain names (letters, digits, `.`, `_`, `-`), ends in `.svg`
-  and stays inside the package: no `..`, no absolute path, no link. A file is at most 64 KiB and a
-  package names at most 64 images. Images are read from the installed package when the plugins are
+  and stays inside the package: no `..`, no absolute path, no link. A file may be any size and a
+  package may name any number of images. Images are read from the installed package when the plugins are
   listed; nothing is fetched from the network. A refused or missing image is logged and left out,
   and the entry works as before. `plugin.check` reports missing or invalid images for both commands
   and importers.
@@ -1161,11 +1144,11 @@ the icon palette rules do not apply. For example:
 
 Ship the image inside the plugin package. Paths follow the icon rules: plain relative paths,
 no `.` or `..`, no absolute paths or links, and nothing fetched from the network. Use `.png`,
-`.jpg` or `.jpeg`, at most 64 KiB and at most 256 × 256 decoded pixels. **128 × 128 pixels is
-recommended.** A package may name at most 256 distinct swatches. The host draws fixed-size
-tiles and loads and decodes each distinct image once
-when it loads the package, then caches its texture. A missing, corrupt, wrongly typed or oversized
-swatch is omitted with a warning in `plugin check` and the install review; the plugin still works.
+`.jpg` or `.jpeg`, any file size and any number of pixels; the host keeps each swatch at most
+256 pixels on a side for drawing. **128 × 128 pixels is recommended.** A package may name any
+number of swatches. The host draws fixed-size tiles and loads and decodes each distinct image once
+when it loads the package, then caches its texture. A missing, corrupt or wrongly typed swatch, or
+one too big for the computer's memory, is omitted with a warning in `plugin check` and the install review; the plugin still works.
 
 An option may instead name a picture of the thing it stands for, such as a manufacturer's part,
 with `x-solidcraft-image`:
@@ -1176,13 +1159,12 @@ with `x-solidcraft-image`:
 
 It follows the swatch rules (a plain relative path inside the package, no `.`, `..`, absolute path
 or link, nothing fetched from the network, `.png`, `.jpg` or `.jpeg`, colours kept as they are)
-with bigger limits: at most **512 KiB** and **1024 × 1024** decoded pixels. The host keeps each
-picture at most 512 pixels on a side, decodes each distinct file once when it loads the package,
+of any file size and any number of pixels. The host keeps each
+picture at most 512 pixels on a side for drawing, decodes each distinct file once when it loads the package,
 and caches its texture. The choice list shows the picture as a thumbnail beside the option, and a
 larger one of the highlighted option (the chosen one when none is highlighted). While a search is typed in the grid the larger picture steps aside, so the matching tiles show right under the search box, and the search box says just "Search" (for swatches alone it reads "Search finishes"). A grid tile shows up to two lines of the option's title; a longer title keeps its start and its end ("Vanne à bille FIP VEEIV … d32"). If an option names
-both, the picture is used, and if that picture is missing or refused, the swatch. A package may name at most 256 distinct swatches and pictures together.
-Decoded swatches and pictures share a budget of 128 MiB per package. When the total would exceed it, the host omits that entry, every later swatch and picture, and records a warning.
-A missing, corrupt, wrongly typed or oversized picture is omitted with a warning in `plugin check`
+both, the picture is used, and if that picture is missing or refused, the swatch. A package may name any number of swatches and pictures.
+A missing, corrupt or wrongly typed picture, or one too big for the computer's memory, is omitted with a warning in `plugin check`
 and the install review; the plugin still works, and the value sent is still the option's `const`.
 
 A partially illustrated choice shows tiles beside the option titles in its dropdown. When every
@@ -1220,8 +1202,7 @@ for field validation. Nothing runs until Apply or an explicit Preview request.
   hardware models, and preview in a fraction of the time. A script tries that path with
   `plugin.run`'s `preview: true`.
 - It runs again only when the parameters or the design change, once they have stood unchanged
-  for about 300 ms, under the plugin's own fuel, memory and deadline limits, off the window's
-  thread. A run left behind by newer inputs is cancelled at the plugin's next host call (as a
+  for about 300 ms, off the window's thread, with no fuel or time budget. A run left behind by newer inputs is cancelled at the plugin's next host call (as a
   long job's Cancel stops it): the current inputs do not wait for it.
 - When the first successful preview is drawn, the app applies that run's last view command once
   if it is `view.fit` or `view.home`. Fit includes previewed sketch geometry when there are no
@@ -1246,12 +1227,8 @@ A command entry that takes a while, such as computing a toolpath, declares `"job
 "entries": [{"name": "pocket", "job": true, "input_schema": {"type": "object", "properties": {}}}]
 ```
 
-- **Time.** A job runs for up to ten minutes, a fixed limit. Like every entry's deadline, the ten
-  minutes count only the time the plugin's own code runs, not the time the app spends answering
-  its host calls. The runtime's `deadline_ms` (at most 30 seconds unless a user raises it in
-  Preferences > Plugins) still applies to the plugin's other entries. Fuel and memory limits are
-  the same as for any entry. Each job has at least 1,048,576 host calls, including progress
-  reports; a `host_calls` the plugin asks for above that, within the user's ceiling, is honoured.
+- **Time.** A job runs until it finishes or is cancelled. Like every plugin run, it has no time,
+  fuel or host-call budget, and may use all the memory a 32-bit plugin can address.
 - **Where it shows.** Every plugin run started from its dialog or by an agent runs on a worker and
   is a row in the operations panel at the bottom right of the view, named for the plugin and the
   entry ("Gears: Pocket"). The step the plugin reports with `control.progress(fraction, message)`
@@ -1264,8 +1241,7 @@ A command entry that takes a while, such as computing a toolpath, declares `"job
   history as they were. A run whose design changed while it computed is not kept either.
   Cancelling does not undo files the run already wrote, such as an export.
 - A job's dialog has no **Preview** box: a preview would run the whole job on every change.
-- An importer already runs this way (with no time limit at all: see Importers), so only a command
-  is declared a job.
+- An importer already runs this way (see Importers), so only a command is declared a job.
 
 ## Versions
 
@@ -1275,7 +1251,7 @@ reports progress and cancellation, reads named files and a clock, and exports th
 the host refuses an unknown or incompatible required capability when it reads the manifest, with
 a plain message such as "needs commands 0.3; update SolidCraft or the plugin". `formats@0.2`
 adds file-format slots: importers and exporters; `evaluate@0.2` lets an importer check its result,
-`dialog@0.1` supplies bounded field patches and file-aware form updates, `storage@0.1` keeps data
+`dialog@0.1` supplies field patches and file-aware form updates, `storage@0.1` keeps data
 in a design, `user-storage@0.1` keeps per-user settings for command plugins and importers
 (below), and `ui@0.1` adds host-drawn docked panels. `viewport` arrives later as its own
 versioned interface. While a version is 0.x, a minor version may break the one before it.
@@ -1290,8 +1266,8 @@ Starting with SolidCraft 0.45.0, manifests may also declare:
 - `optional_capabilities`: capabilities the plugin can do without. The host grants each requested
   capability whose version it supports and ignores unknown or incompatible optional capabilities.
   Malformed requests still fail validation. Both capability lists accept `name@major.minor` or
-  `name@major.minor.patch`; patch numbers do not change capability compatibility. Each list has
-  at most 16 entries, and a capability name may appear only once across both lists. Major versions
+  `name@major.minor.patch`; patch numbers do not change capability compatibility. Each list may
+  have any number of entries, and a capability name may appear only once across both lists. Major versions
   must match; for major zero, the minor must match a version the host serves. For later majors,
   the host may serve a requested older minor. An entry's essential `commands` or `formats`
   capability must stay in the required list.
@@ -1345,21 +1321,17 @@ world host-query {
 A command or importer component may import `craft:host/capabilities@0.1.0` alongside its existing
 world, with either the 0.1 or 0.2 plugin WIT. Declare required `host@0.1` when the component
 imports this query. The host links the query only when `host@0.1` is granted. A manifest may ask
-for `host@0.1` optionally when its component does not import the query. The bounded result has
-at most 32 strings and reports API availability only; it does not approve file access, command
-groups, input folders or increased memory, run commands, or open dialogs.
+for `host@0.1` optionally when its component does not import the query. The result reports API
+availability only; it does not approve file access, command groups or input folders, run
+commands, or open dialogs.
 
-Plugins can read their effective sandbox budgets through the separate additive import
-`craft:host/limits@0.1.0`, declared in `crates/craft-plugin/wit-host/plugin.wit`.
+The separate additive import `craft:host/limits@0.1.0`, declared in
+`crates/craft-plugin/wit-host/plugin.wit`, still exists for plugins built against it.
 Declare required `host@0.1` when importing this interface. Its read-only `get()` returns
-`execution-limits`: `fuel` (total allowed fuel), `memory-bytes` (allowed linear memory),
-`fuel-left` (remaining fuel), and `deadline-ms` (remaining guest execution time in milliseconds).
-The values reflect the effective manifest budgets after host ceilings and installation approval,
-including smaller hook budgets and the fixed deadline for long jobs. An import the user started
-has no fuel or time limit, so it reads `fuel` and `deadline-ms` as the largest `u64` (and
-`fuel-left` as nearly that) and `memory-bytes` as 4 GiB: an importer that checks a file's size against its budget
-should read it here rather than assume its manifest's. Host calls do not consume guest execution
-time. The query uses one host call and does not raise any limit.
+`execution-limits`: `fuel`, `memory-bytes`, `fuel-left` and `deadline-ms`. Plugins have no fuel,
+time or host-call budget, so every run reads `fuel` and `deadline-ms` as the largest `u64`,
+`fuel-left` as nearly that, and `memory-bytes` as 4 GiB, all a 32-bit plugin can address.
+The query uses one host call.
 
 This interface is linked alongside both plugin WIT versions; existing imports and worlds stay
 unchanged. Older guests need no rebuild. A guest importing limits requires a host release that
@@ -1475,18 +1447,16 @@ A panel can keep its layout in a separate JSON file in the package:
 `{"root": 0, "nodes": [...]}` object as an inline layout. Inline layouts keep working.
 Workspace panels use these same declarations, so they can use layout files too.
 Paths follow the icon package rules: relative paths with forward slashes, plain names,
-no `.` or `..` components, no links, at most 128 characters, ending in `.json`.
+no `.` or `..` components, no links, ending in `.json`.
 The host reads and validates files when it loads the manifest, before install review,
-dialogs or the runtime `describe` comparison. Missing, unreadable, oversized or invalid
-files refuse the manifest with a message naming the file. Each file is at most 256 KiB;
-all distinct layout files together are at most 1 MiB, separate from plugin.json's 128 KiB cap.
+dialogs or the runtime `describe` comparison. Missing, unreadable or invalid
+files refuse the manifest with a message naming the file. Layout files may be any size.
 
 Panels are transient view state, cleared when a design closes or the plugin is disabled.
 The host remembers placement by plugin id, panel id and dock zones. Code and data updates keep
 that placement. Changing the allowed zones or initial zone opens a new section in a legal dock.
-Limits are eight panels per plugin, 512 widgets per layout, 1 MiB of data per panel and 100,000
-rows. The widget count includes every layout node, toolbar button, form field and table column.
-Lists and tables scroll virtually. A list or table leaves room for the controls laid out after it
+A plugin may have any number of panels, widgets, rows and chart points, and any amount of panel
+data. Lists and tables scroll virtually. A list or table leaves room for the controls laid out after it
 in its group or vertical split and scrolls in the height that is left, so a button below a long
 table stays in the panel. It keeps at least four rows, so a panel too short for four rows and the
 controls after it can still hide them.
@@ -1514,8 +1484,8 @@ text or `{"bind": "/path"}` into the panel's data. `on_press` and `on_change` na
 `runtime.entries` (entry names use dashes, like `set-coolant`); the event's `path` is the node's id, and a change carries the new value. A tree
 naming a control or prop the app doesn't have draws the "needs a newer SolidCraft" placeholder.
 Rust plugins can build the tree with the generated `panel!` macro in
-[crates/ui-kit/plugin-ui/solidcraft_ui.rs](../crates/ui-kit/plugin-ui/solidcraft_ui.rs). Up to 512 nodes and
-16 levels.
+[crates/ui-kit/plugin-ui/solidcraft_ui.rs](../crates/ui-kit/plugin-ui/solidcraft_ui.rs). A tree may
+have any number of nodes and levels.
 
 ## Live screens on a face
 
@@ -1536,8 +1506,7 @@ component targets the WIT world `screen-plugin`. It exports `screen-provider` (`
     "entries": [],
     "commands": [],
     "screen": {"title": "Play Arcade", "width": 320, "height": 200, "aspect": [4, 3], "rate_hz": 35,
-               "file": {"label": "Level file", "extensions": ["lvl"]}},
-    "limits": {"fuel": 4000000000, "memory_mib": 256, "deadline_ms": 30000}
+               "file": {"label": "Level file", "extensions": ["lvl"]}}
   }
 }
 ```
@@ -1545,9 +1514,9 @@ component targets the WIT world `screen-plugin`. It exports `screen-provider` (`
 | Field | Meaning |
 |---|---|
 | `title` | The menu text, in the plugin's words: Plugins › *name* › *title* on Face. |
-| `width`, `height` | The largest frame, 1 to 1024 pixels a side. A frame is RGBA, 4 bytes a pixel, rows top to bottom, passed as bytes. |
+| `width`, `height` | The largest frame, at least 1 pixel a side. A frame is RGBA, 4 bytes a pixel, rows top to bottom, passed as bytes. |
 | `aspect` | The shape it is shown at, when its pixels are not square. Default: the frame's shape. |
-| `rate_hz` | Ticks a second, 1 to 60. |
+| `rate_hz` | Ticks a second, at least 1. |
 | `file` | Optional: a file the user may pick (*title* on Face with *label*…). The plugin reads it with `source.read("", offset, len)`; without one, `start` gets none and the plugin uses its own data. |
 
 - **Where it shows.** Select one face and choose *title* on Face (the plugin's button in the Model
@@ -1566,10 +1535,13 @@ component targets the WIT world `screen-plugin`. It exports `screen-provider` (`
 - **Never in the way.** The plugin runs on a worker thread of its own, never on the window's; the
   view shows the last frame it finished. It is paused while its face isn't drawn (another
   workspace, the window minimised) and while it doesn't have the keys.
-- **Budgets.** Each `start` and `tick` gets the manifest's fuel. `start` has the manifest's
-  deadline; a tick has at most 250 ms. Memory is the manifest's for the whole run. A screen that
-  traps or runs out stops, and the status bar says why. Its component may be up to 64 MiB, so it
-  can carry its own data.
+- **No budgets.** `start` and each `tick` run until they return, with no fuel or time limit; a
+  slow tick only drops frames, and closing the screen stops even a tick that never returns. Memory
+  is all a 32-bit plugin can address, for the whole run. A tick gets all the input since the last
+  one. A screen that traps or runs out of memory stops, and the status bar says why. Its component
+  may be any size, so it can carry its own data.
+- **Size.** A screen, or its shader's picture, bigger than the graphics card can show is refused
+  when it is started, with a message naming the size and the card's largest.
 
 ### A screen's shader
 
@@ -1585,8 +1557,8 @@ tube's scanlines, a gauge's glow, a colour grade. Add a shader with `"kind": "sc
                              "shader": "crt", "scale": 3} }
 ```
 
-`scale` (1 to 8, default 1) makes the shader's picture that many times the frame's size, at most
-1024 pixels a side, so the effect can be finer than the frame's pixels: a 320 x 200 frame at 3 is a
+`scale` (at least 1, default 1) makes the shader's picture that many times the frame's size, so
+the effect can be finer than the frame's pixels: a 320 x 200 frame at 3 is a
 960 x 600 picture. The shader draws each new frame on the graphics card, and once a step at the
 screen's rate while it is animated. Its settings are sliders on the plugin's card in Preferences ›
 Plugins. A shader the graphics card refuses leaves the frames as they are, and the status bar says
@@ -1655,7 +1627,7 @@ beside the built-in tools, so an agent can find and use what a plugin offers wit
   edit commands and the file-writing host import `write-file`, whatever folders the plugin was
   granted. The refusal names the import (or command).
 - **A missing grant is an error, never a prompt.** A call that needs a grant the plugin lacks
-  (a folder, a command group, more fuel or memory than the default limit, or approval of a changed package)
+  (a folder, a command group, or approval of a changed package)
   fails with an error that names the plugin, the grant and how to approve it: in Preferences ›
   Plugins by installing the plugin again and allowing it, or headlessly with `plugin.install` and
   its `approve` object. Over MCP the result also carries it as data,
@@ -1687,8 +1659,8 @@ refusal names it. The files a plugin reads or writes stay within its grants and 
 plugin and importer.
 
 - `plugin.check` (`solidcraft-cli plugin check <folder|plugin.zip>`) checks a package without
-  running it, through the code Install and a call use: the installer's reader and limits, the
-  manifest, the permissions (`net` is refused), the limits against the app's ceilings, and the
+  running it, through the code Install and a call use: the installer's reader, the
+  manifest, the permissions (`net` is refused), and the
   component against its world (`command-plugin`, `importer-plugin`,
   `importer-plugin-with-storage` or `exporter-plugin`) and this app's WIT version,
   with no WASI or network import. Each problem has a severity, the field, what is wrong and how to
@@ -1696,8 +1668,8 @@ plugin and importer.
   nothing and never opens a dialog.
 - `solidcraft-cli plugin test <folder|plugin.zip> [--json] [--out DIR] [--require-cases]` checks
   the package, installs it into a scratch plugins folder with the app's installer, and runs its
-  test cases, `tests/*.json`, through `plugin.run`, `file.import` and `file.export` with the
-  app's limits. An exporter writes into the scratch folder. A
+  test cases, `tests/*.json`, through `plugin.run`, `file.import` and `file.export` as the app
+  runs them. An exporter writes into the scratch folder. A
   case uses its own temporary user-settings folder, removed after the run. Cases never read or
   write the native settings folder or the folder named by `SOLIDCRAFT_SETTINGS_DIR`. A
   folder's cases are in its `tests/` folder; a `.zip`'s are the `tests/` folder it holds, so a
@@ -1725,7 +1697,7 @@ Only an importer may say `open`.
  "runtime": {"module": "sample.wasm", "commands": [],
    "entries": [{"name": "convert", "kind": "importer", "extensions": ["smp"],
                 "input_schema": {"type": "object", "properties": {"units": {"type": "string", "enum": ["mm", "in"], "default": "mm"}}}}],
-   "limits": {"fuel": 100000000000, "memory_mib": 1024, "deadline_ms": 300000, "stack_kib": 16384},
+   "limits": {"stack_kib": 16384},
    "permissions": {"input_folder": true}}}
 ```
 
@@ -1761,8 +1733,8 @@ values always take precedence. Automated imports therefore do not depend on earl
   preference enabled, it chooses the file, then shows its options (see
   [File-aware importer forms](#file-aware-importer-forms)).
 - **The world.** The component implements `importer-plugin`: it exports
-  `importer.import-file(entry, file, options)` and imports `source` (the file, read in chunks of at
-  most 1 MiB), `design` (where it writes a SolidCraft design file), `log`, `control` and `clock`.
+  `importer.import-file(entry, file, options)` and imports `source` (the file, read in chunks of
+  any size), `design` (where it writes a SolidCraft design file), `log`, `control` and `clock`.
   It has no `commands` import: an importer makes a design, it does not edit the open one.
   To keep per-user preferences, add `"user-storage@0.1"` beside `"formats@0.2"` in the manifest
   and build against the additive `importer-plugin-with-storage` world in `craft:plugin@0.2.0`.
@@ -1789,7 +1761,7 @@ values always take precedence. Automated imports therefore do not depend on earl
   Settings are saved only after the imported design is valid and the host accepts the successful
   import. A failed or cancelled import, including an invalid output design, saves no settings.
   The [per-user settings rules](#per-user-settings-user-storage01) below apply unchanged, including
-  key and byte limits and the scope checks for deleting settings when the plugin is uninstalled.
+  the key rules and the scope checks for deleting settings when the plugin is uninstalled.
 - **Assemblies.** `source.read`, `source.size` and `source.resolve` with path `""` reach the file
   being imported. Any other path is relative to that file's folder (an assembly's parts) and needs
   the `input_folder` permission. The install review shows it and Install approves it, stored with
@@ -1799,15 +1771,14 @@ values always take precedence. Automated imports therefore do not depend on earl
   as the file the user chose needs.
 - **Checking the result** (capability `evaluate@0.2`, beside `formats@0.2`). A converter that
   rebuilds a design's history can check it the way it would with the app's command line: it stages
-  a design file it made with `evaluate.stage` (1 MiB per call, no limit in all), and `evaluate.run`
+  a design file it made with `evaluate.stage` (any size per call and in all), and `evaluate.run`
   opens that design in a private session, apart from every open design and every file, and runs one
   of `document.inspect`, `inspect.measure`, `model.edges`, `model.faces` or `timeline.roll_to` on
   it, returning the command's JSON reply (or `{"error": "..."}` when the command fails). Staging
   again starts a new design; `evaluate.reset` discards it, and nothing outlives the import. The
-  session reads no files, not even fonts or linked designs, and runs no command that writes; its
-  native evaluation time does not count against the guest compute deadline. Cancel stops the
-  import between commands. A
-  design the app can't open, a command outside the list or a reply over 1 MiB is an error for that
+  session reads no files, not even fonts or linked designs, and runs no command that writes.
+  Cancel stops the import between commands. A
+  design the app can't open or a command outside the list is an error for that
   call only, so the importer can report its history as unchecked instead of failing.
 - **Failures.** A failure fails that one import, named with the plugin and the file ("Sample
   could not open bracket.smp: ...", or "Sample does not support bracket.smp: ..." for
@@ -1833,17 +1804,15 @@ values always take precedence. Automated imports therefore do not depend on earl
   component with Wasmtime's quick baseline compiler (Winch), so a large importer starts in a second
   or two rather than half a minute. Once that call is done, the optimising compiler (Cranelift)
   compiles it again on one background thread; later files use its faster code, and it is what goes
-  into the cache, so the next session loads it at once. Nothing waits for it. Fuel, memory, the
-  deadline and Cancel hold the same under both compilers.
-- **Limits.** Opening a file the user chose is never stopped by an arbitrary limit. The import
-  runs with no fuel, time or host-call limit (Cancel on its progress card stops it) and with all
-  the memory a 32-bit plugin can address, 4 GiB, whatever `runtime.limits` asks for; a design that
-  needs more than that fails with an error that says so. It reads the file, and writes the design,
-  without a byte limit. `runtime.limits` still applies to the importer's dialog hook and must fit
-  the user's limits in Preferences › Plugins unless the user approved more for this exact package
-  at install, with a deadline of up to 10 minutes under default host policy (or more with a raised
-  `max_deadline_ms`). The component may be up to 64 MiB and `stack_kib` up to 64 MiB (a command
-  may ask for at most 1 MiB). Build it for `wasm32-unknown-unknown` and wrap it with
+  into the cache, so the next session loads it at once. Nothing waits for it. Memory and Cancel
+  hold the same under both compilers.
+- **Limits.** Opening a file the user chose is never stopped by an arbitrary limit. The import,
+  and the importer's dialog hook, run with no fuel, time or host-call limit (Cancel on its progress
+  card stops it) and with all the memory a 32-bit plugin can address, 4 GiB; a design that needs
+  more than that fails with an error that says so. It reads the file, and writes the design,
+  without a byte limit. The component may be any size. Of `runtime.limits` only `stack_kib` is
+  used: an importer may ask for any stack (a command shares its caller's thread, so it may ask for
+  at most 1024 KiB). Build it for `wasm32-unknown-unknown` and wrap it with
   `wasm-tools component new`: the host links no WASI, so a component that imports any is refused.
 
 ## Exporters
@@ -1859,7 +1828,7 @@ are listed in `runtime.commands`:
  "runtime": {"module": "sample.wasm", "commands": ["document.inspect", "model.mesh"],
    "entries": [{"name": "write", "kind": "exporter", "extensions": ["smp"], "label": "Sample mesh",
                 "input_schema": {"type": "object", "properties": {"units": {"type": "string", "enum": ["mm", "in"], "default": "mm"}}}}],
-   "limits": {"fuel": 100000000000, "memory_mib": 512, "deadline_ms": 120000}}}
+   "limits": {"stack_kib": 16384}}}
 ```
 
 - **Exporting.** `file.export` writes a file whose extension SolidCraft does not write itself with
@@ -1869,7 +1838,7 @@ are listed in `runtime.commands`:
   "Export <label> (.ext)…", and the Plugins menu has it too: its dialog shows the options, then
   chooses where to save. Neither the command nor a script ever opens a dialog.
 - **The world.** The component implements `exporter-plugin`: it exports
-  `formats-provider.export-file(slot, options)`, which returns the file's bytes (at most 256 MiB),
+  `formats-provider.export-file(slot, options)`, which returns the file's bytes (any size),
   and imports `commands`, `log`, `control` and `clock`. `commands.run` runs only the commands the
   manifest lists, only those that read the design (`effect: read`) and reach no file or other design;
   a manifest that lists another is refused when it is read. The commands run on a copy of the open
@@ -1877,7 +1846,7 @@ are listed in `runtime.commands`:
 - **Files.** The plugin reaches no file at all: it has no `files` import and may ask for no folder,
   command group or `input_folder`. The app writes the bytes it returns to the path the user chose
   (subject to the caller's file scope), in one step through a temporary file beside it, and only
-  when the whole export succeeded. An export that fails, traps, runs out of fuel or is cancelled
+  when the whole export succeeded. An export that fails, traps, runs out of memory or is cancelled
   leaves the folder as it was.
 - **Several files.** An export slot may declare `"output": "files"`; the default is `"file"`,
   which keeps the single-file behaviour above. With `files`, `export-file` returns the bytes of a
@@ -1886,8 +1855,8 @@ are listed in `runtime.commands`:
   For a programmatic call, name the slot with `format`: a `path` ending in `.zip` (ignoring case)
   receives the original zip; any other path is the destination folder. For example,
   `{"path":"/exports/sheets","format":"cabinet.sheets","options":{}}` writes into that folder.
-  Before writing either target, the app checks the entire archive: at most 10,000 entries,
-  at most 256 MiB uncompressed in total and per entry, no absolute paths, `..`, drive letters,
+  Before writing either target, the app checks the entire archive, which may hold any number of
+  entries of any size: no absolute paths, `..`, drive letters,
   backslashes, links, devices, duplicate paths or case-colliding names. Malformed archives and
   file/folder name conflicts are refused too. Folder output uses temporary files in a staging
   folder beside the destination, then moves the completed folder into place. Existing files
@@ -1899,8 +1868,8 @@ are listed in `runtime.commands`:
   data of its plugin (RFC 0015 §5). The flag is accepted, but exporters do not yet receive plugin
   data. The export runs without it and its reply carries a warning saying so. The `storage@0.1`
   capability is available to command plugins (below).
-- **Limits.** As an importer: a component of up to 64 MiB, a deadline of up to 10 minutes and a
-  `stack_kib` of up to 64 MiB, with fuel and memory within the user's ceilings.
+- **Limits.** As an importer: a component of any size, no fuel, time or host-call limit (Cancel
+  stops it), all the memory a 32-bit plugin can address, and any `stack_kib`.
 - **One kind per plugin.** A runtime's entries are all commands, all importers or all exporters, so
   a format that is both read and written ships as two plugins for now.
 
@@ -1915,18 +1884,12 @@ message catalog (`plugin_error.*`) in the window's language; the command line an
 |---|---|
 | `unsupported` from the plugin | Sample does not support sketch.smp: the model has no solids |
 | `invalid-input` from the plugin | Sample could not open broken.smp: (its reason) |
-| More memory than plugins may use | Sample could not open big.smp: it asks for 2048 MiB of memory, and plugins may use 128 MiB. Install the plugin again and allow its memory request, or raise Max plugin memory (MiB) in Preferences › Plugins (in solidcraft-cli, max_memory_mib in the --plugin-limits file). |
-| More fuel than plugins may use | ... it asks for N fuel, and plugins may use M. Install the plugin again and allow its fuel request, or raise Max plugin fuel in Preferences › Plugins (in solidcraft-cli, max_fuel in the --plugin-limits file). |
-| More command host calls than plugins may use | ... it asks for N host calls, and plugins may use M. Raise Max plugin host calls in Preferences › Plugins (in solidcraft-cli, max_host_calls in the --plugin-limits file). |
-| More guest compute time than plugins may use | ... it asks for N ms of guest time, and plugins may use M ms. Raise Max plugin guest time (ms) in Preferences › Plugins (in solidcraft-cli, max_deadline_ms in the --plugin-limits file). |
-| It ran out of fuel, memory, host calls, stack or guest compute time | ... it used all N fuel it asks for and was stopped. Ask its author to raise its fuel limit. (memory in MiB, host calls as a count, stack in KiB, time in seconds) |
-| Its design is over 256 MiB | ... the design it made is larger than 256 MiB, the most a plugin can hand over. |
+| It ran out of memory | Sample could not open big.smp: it ran out of memory and was stopped. A plugin may use up to 4096 MiB, all a 32-bit plugin can address, when the computer has it free. |
+| It ran out of stack | ... it ran out of its N KiB stack and was stopped. Ask its author to raise its stack size. |
 | A trap | ... it stopped on an error inside the plugin (details). Report this to its author. |
 
-`plugin.inspect` words `limits_error` the same way. The structured kinds are `unsupported`
-(`reason`), `over_ceiling` (`limit` is `fuel`, `memory_mib`, `host_calls` or `deadline_ms`, with `requested` and `allowed`) and
-`exhausted` (`limit` is `fuel`, `memory_mib`, `host_calls`, `stack_kib`, `deadline_ms` or `design_mib`, with
-`allowed`). The engine's own numbers for a stopped run (fuel used and left) go to the debug log.
+The structured kinds are `unsupported` (`reason`) and `exhausted` (`limit` is `memory_mib` or
+`stack_kib`, with `allowed`). The engine's own numbers for a stopped run (fuel used) go to the debug log.
 
 ## Plugin data in a design
 
@@ -1954,17 +1917,13 @@ or a file path. The manifest capability is required for every call; importing th
 alone grants no access. Deleting settings when uninstalling obeys the caller's file scope as
 described below. Existing command plugins and importers continue linking without the new import.
 
-Each plugin can keep at most **128 keys** and **65,536 bytes (64 KiB)** for the entire compact
-JSON object, including keys, values, quotes, braces and separators. Keys contain 1–128 UTF-8
-bytes without control characters. Invalid keys or JSON return `invalid-input`. Exceeding a
-budget returns typed `limit-exceeded` naming `user-storage keys (128)` or
-`user-storage total bytes (65536)`. Each `set` argument accepts at most 1 MiB of JSON text
-before parsing (`limit-exceeded: user-storage JSON input bytes (1048576)`); whitespace does not
-consume the compact map's budget. A refused write leaves the previous data intact.
+A plugin may keep any number of keys, with values of any size. Keys are non-empty UTF-8 without
+control characters. Invalid keys or JSON return `invalid-input`. A refused write leaves the
+previous data intact.
 
 `set` and `remove` are refused from `read` entries and dialog hooks, like design-storage writes.
 A file-aware hook may read its own settings with `get` and `list`; its read transaction is discarded
-when the hook finishes, and it still has only the bounded file prefix and no folder grants. Changes are
+when the hook finishes, and it still has only the chosen file and no folder grants. Changes are
 staged while the entry runs and published when the host commits it. Guest failures discard
 staged settings. Importers may read throughout the import; their writes are published only after
 the host validates and accepts the successful import. Failed or cancelled imports publish no
@@ -2015,20 +1974,21 @@ reads and writes its files' bytes through the `storage` interface (`plugin.wit`)
    "commands": ["solid.box", "storage.get", "storage.patch"]}}
 ```
 
-- **What it keeps.** One main JSON document (`data.json`, at most 16 MiB) and files of its own
-  (`blobs/<name>`; with `cache: true`, `cache/<name>`, files it can make again). Files are at most
-  256 MiB per plugin per design, and all plugin data in a design at most 256 MiB.
+- **What it keeps.** One main JSON document (`data.json`) and files of its own
+  (`blobs/<name>`; with `cache: true`, `cache/<name>`, files it can make again), any number and
+  any size. A design whose plugin data takes it over the design file limit still saves in full;
+  the app says it is over the limit, as for any design.
   SolidCraft writes `meta.json` beside them: the plugin's id, name and version and the data's format.
 - **Reading.** `storage.get` returns the main document, the data's `format`, the running plugin's
-  `plugin_format`, `read_only` and the list of files with their sizes. A main document larger
-  than the 1 MiB a command result may be is read in parts as its saved JSON bytes:
-  `storage.get-document(plugin?, offset, len)`, up to 1 MiB each; join them and parse. A file is
+  `plugin_format`, `read_only` and the list of files with their sizes. A large main document can
+  also be read in parts as its saved JSON bytes: `storage.get-document(plugin?, offset, len)`,
+  any length each; join them and parse. A file is
   read the same way, `storage.get-blob(plugin?, name, offset, len)`, its bytes as they are; past
   its end the bytes are empty. Inside a plugin's run these reach only that plugin's own data.
   Agents and scripts read any plugin's data by naming it: `storage.get {"plugin": "gears"}`.
 - **Writing.** `storage.set {document}`, `storage.patch {patch}` (an RFC 7396 merge patch),
-  `storage.put-blob(name, data, cache, append)` (the file's bytes, up to 1 MiB a call; `append`
-  writes a large file in parts) and `storage.delete_blob {name}` change only the running plugin's
+  `storage.put-blob(name, data, cache, append)` (the file's bytes, any size; `append`
+  writes a file in parts) and `storage.delete_blob {name}` change only the running plugin's
   own data, and only from its run: the whole run is one undo step, and a failed run changes
   nothing. Called from anywhere else they are refused. A `read` entry can't call them.
 - **Formats.** Every write saves the data in the plugin's `data_format`. When `storage.get` says

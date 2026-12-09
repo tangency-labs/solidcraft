@@ -13,9 +13,6 @@ pub const UNIT_FROM: &str = "x-solidcraft-unit-from";
 /// On a property: an `https` page the field's help button opens.
 pub const HELP: &str = "x-solidcraft-help";
 
-const MAX_TITLE: usize = 80;
-const MAX_URL: usize = 2048;
-
 /// Refuse malformed layout annotations on `schema` (an entry's root input schema) at load.
 pub(crate) fn validate(schema: &Value, field: &str) -> Result<()> {
     if let Some(style) = schema.get(SECTIONS)
@@ -27,9 +24,9 @@ pub(crate) fn validate(schema: &Value, field: &str) -> Result<()> {
     for (key, property) in properties {
         let at = |name: &str| format!("{field}.properties.{key}.{name}");
         if let Some(title) = property.get(SECTION)
-            && !title.as_str().is_some_and(|t| t.chars().count() <= MAX_TITLE && !t.chars().any(char::is_control))
+            && !title.as_str().is_some_and(|t| !t.chars().any(char::is_control))
         {
-            return Err(invalid(at(SECTION), format!("must be a heading of at most {MAX_TITLE} characters, or \"\" for a divider")));
+            return Err(invalid(at(SECTION), "must be a printable heading, or \"\" for a divider"));
         }
         if let Some(source) = property.get(UNIT_FROM) {
             let choice = source
@@ -44,7 +41,7 @@ pub(crate) fn validate(schema: &Value, field: &str) -> Result<()> {
         if let Some(url) = property.get(HELP)
             && !url.as_str().is_some_and(help_url)
         {
-            return Err(invalid(at(HELP), format!("must be an https:// link of at most {MAX_URL} characters")));
+            return Err(invalid(at(HELP), "must be an https:// link"));
         }
     }
     Ok(())
@@ -53,8 +50,7 @@ pub(crate) fn validate(schema: &Value, field: &str) -> Result<()> {
 /// A help link the dialog may open: an `https` URL whose host is a domain name (never an IP
 /// address), with no spaces or control characters.
 pub fn help_url(text: &str) -> bool {
-    text.len() <= MAX_URL
-        && !text.chars().any(|c| c.is_whitespace() || c.is_control())
+    !text.chars().any(|c| c.is_whitespace() || c.is_control())
         && url::Url::parse(text)
             .is_ok_and(|url| url.scheme() == "https" && matches!(url.host(), Some(url::Host::Domain(domain)) if !domain.is_empty()))
 }

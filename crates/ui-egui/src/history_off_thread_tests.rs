@@ -1966,12 +1966,6 @@ fn a_busy_machine_cannot_stop_a_test_listener_on_the_command_worker() {
     h.app.now = 1.0;
     crate::plugin_events::observe(&mut h.app);
     h.app.now = 1.11;
-    let mut worker_clock_stopped = None;
-    crate::plugin_events::tick_with_spawner_for_test(&mut h.app, &h.ctx, |scratch, _| {
-        worker_clock_stopped = Some(scratch.plugin_state.time_limit_clock_stopped());
-        None
-    });
-    assert_eq!(worker_clock_stopped, Some(true), "the listener's worker reads the harness's stopped clock");
     h.app.now = 1.22;
     crate::plugin_events::tick(&mut h.app, &h.ctx);
     crate::plugin_events::drain(&mut h.app).unwrap();
@@ -2022,7 +2016,7 @@ fn plugin_execution_is_off_thread_even_with_agent_off_thread_disabled() {
 #[test]
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn a_plugin_result_is_discarded_after_design_or_selection_changes() {
-    for context in ["document", "expected_design", "selection", "plugin_limits", "plugin_grants"] {
+    for context in ["document", "expected_design", "selection", "plugin_grants"] {
         let (mut h, tx) = agent_harness();
         h.app.preferences.language = if context == "selection" { "ja" } else { "en" }.into();
         h.app.run("solid.box", json!({"length":1,"width":1,"height":1,"corner":[200,200,200]})).unwrap();
@@ -2060,8 +2054,6 @@ fn a_plugin_result_is_discarded_after_design_or_selection_changes() {
         assert!(h.app.agent_computing().is_some());
         if matches!(context, "document" | "expected_design") {
             h.app.run("solid.box", json!({"length":2,"width":2,"height":2,"corner":[100,100,100]})).unwrap();
-        } else if context == "plugin_limits" {
-            crate::prefs::set(&mut h.app, &json!({"plugin_max_memory_mib":512})).unwrap();
         } else if context == "plugin_grants" {
             crate::prefs::set(&mut h.app, &json!({"plugin_grants":{}})).unwrap();
             assert!(!h.app.session.plugin_state.grants.contains_key("sample"));

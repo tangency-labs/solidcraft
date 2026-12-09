@@ -36,13 +36,13 @@ file pickers or permission dialogs. The commands expose input and output schemas
 
 | Command | Input | Output |
 |---|---|---|
-| `plugin.install` | `{path, replace?, dry_run?, approve?: {command_groups, folders: [{name, path, read, write}], memory_mib?}}` | `{id, name, version, description, capabilities, permissions, limits?, host_limits, commands, entries, entry_points, themes?, replaces?, installed, folder}` |
+| `plugin.install` | `{path, replace?, dry_run?, approve?: {command_groups, folders: [{name, path, read, write}]}}` | `{id, name, version, description, capabilities, permissions, limits?, commands, entries, entry_points, themes?, replaces?, installed, folder}` |
 | `plugin.list` | `{}` | `{plugins: [{manifest, commands, disabled}]}` |
 | `plugin.remove` | `{id, remove_user_data: false}` | `{id, removed: true}` |
-| `plugin.grants` | `{}` | `{grants: [{id, status, package_hash, command_groups, folders, memory_mib?, input_folder?}]}` |
+| `plugin.grants` | `{}` | `{grants: [{id, status, package_hash, command_groups, folders, input_folder?}]}` |
 | `plugin.revoke` | `{id}` | `{id, revoked}` |
 
-`plugin.install` reads one bounded zip through `solidcraft_io::safe_zip` and publishes it through
+`plugin.install` reads one zip through `solidcraft_io::safe_zip` and publishes it through
 the existing hidden-folder-and-rename pipeline. `dry_run: true` checks and describes the package,
 including supplied approvals, without changing files or grants. `entry_points` contains the declared
 `craft_plugin::Entry` objects with names, effects, input schemas and slots; `entries` contains
@@ -50,7 +50,7 @@ namespaced command ids. Replacing an installed plugin requires `replace: true`.
 
 Approval grants may only narrow manifest requests. An unrequested group, folder name or access mode
 returns a typed error. Each folder approval contains `name`, an absolute local `path`, `read` and `write`.
-`memory_mib` approves exactly the manifest's requested memory above the user's ceiling, for that package hash.
+`approve.fuel` and `approve.memory_mib` are accepted and ignored: plugins have no fuel or memory limit.
 Omitting `approve` grants nothing, including on replacement. Providing `approve` replaces that plugin's
 stored set; stale grants cannot survive replacement. The engine stores grants after publication and
 `plugin.run` checks them against the manifest. Desktop preferences persist the grants per plugin id,
@@ -74,7 +74,7 @@ worker path. Unknown menu names draw no host rows; every entry remains in the Pl
 Unknown ribbon names use the Plugins ribbon tab. Opening a dialog never executes an entry.
 Execution still requires explicit approval and the package identity checked by `plugin.run`.
 
-See [Plugins](../../../plugins.md) for placement, package limits and integration contracts, and
+See [Plugins](../../../plugins.md) for placement and integration contracts, and
 [the runtime reference](../../../plugin-runtime.md) for execution and file scope.
 
 ## Adding a command

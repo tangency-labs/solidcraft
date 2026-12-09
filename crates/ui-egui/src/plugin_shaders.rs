@@ -179,12 +179,7 @@ pub(crate) fn folder_of(app: &SolveApp, key: &str) -> Option<String> {
 pub(crate) fn manifest(folder: &str) -> Result<solidcraft_engine::plugin::Manifest, String> {
     let dir = std::path::Path::new(folder);
     let name = dir.file_name().and_then(|n| n.to_str()).ok_or("a plugin folder needs a name")?;
-    let path = dir.join("plugin.json");
-    let size = std::fs::metadata(&path).map_err(|e| format!("plugin.json: {e}"))?.len();
-    if size > solidcraft_engine::plugin::MAX_MANIFEST_BYTES as u64 {
-        return Err("plugin.json: too large".into());
-    }
-    let bytes = std::fs::read(&path).map_err(|e| format!("plugin.json: {e}"))?;
+    let bytes = solidcraft_engine::plugin::read_file_all(&dir.join("plugin.json")).map_err(|e| format!("plugin.json: {e}"))?;
     solidcraft_engine::plugin::parse_package_manifest(&bytes, name, dir).map_err(|e| e.to_string())
 }
 
@@ -212,14 +207,10 @@ fn shown(key: &str) -> &str {
     key.split('\n').next().unwrap_or(key)
 }
 
-/// Reads one file of at most `max` bytes.
-fn read_file(path: &std::path::Path, max: usize) -> Result<Vec<u8>, String> {
+/// Reads one file, any size; one the computer has no memory for is an error, not an abort.
+fn read_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
     let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-    let size = std::fs::metadata(path).map_err(|e| format!("{name}: {e}"))?.len();
-    if size > max as u64 {
-        return Err(format!("{name}: larger than {} KiB", max / 1024));
-    }
-    std::fs::read(path).map_err(|e| format!("{name}: {e}"))
+    solidcraft_engine::plugin::read_file_all(path).map_err(|e| format!("{name}: {e}"))
 }
 
 /// Reads and checks the chosen background off the window thread.
@@ -228,12 +219,22 @@ pub(crate) fn load(folder: String, key: String, pictures: BTreeMap<String, Strin
     let shader_id = key.split_once('/').map(|(_, s)| s).unwrap_or_default();
     let shader = manifest.shaders.iter().find(|s| s.id == shader_id).ok_or_else(|| format!("{key} is not in the plugin any more"))?;
     let dir = std::path::Path::new(&folder);
-    let read = |file: &str, max: usize| read_file(&dir.join(file), max);
-    let source = read(&shader.source, solidcraft_engine::plugin::shader::MAX_SOURCE_BYTES)?;
+    let read = |file: &str| read_file(&dir.join(file));
+    let source = read(&shader.source)?;
     let source = String::from_utf8(source).map_err(|_| format!("{} is not UTF-8 text", shader.source))?;
     let compiled = solidcraft_engine::plugin::shader::compile(shader, &source).map_err(|e| e.to_string())?;
-    let side = limit.min(solidcraft_engine::plugin::shader::MAX_TEXTURE_SIDE);
-    let max = solidcraft_engine::plugin::shader::MAX_TEXTURE_BYTES;
+    // The graphics card's own largest texture is the only bound: a bigger picture is scaled to
+    // it, and a state grid bigger than it cannot be made, so it is refused here rather than
+    // failing on the card.
+    let side = limit;
+    if let Some(state) = shader.state
+        && (state.width > limit || state.height > limit)
+    {
+        return Err(format!(
+            "{key}: its {}×{} state grid is larger than this graphics card's largest texture, {limit} texels a side",
+            state.width, state.height
+        ));
+    }
     let mut notes = Vec::new();
     let textures = shader
         .textures
@@ -242,11 +243,11 @@ pub(crate) fn load(folder: String, key: String, pictures: BTreeMap<String, Strin
             // The chosen picture, else the shipped one; a chosen picture that won't read or decode
             // falls back to the shipped one, and a texture with neither is an error.
             let shipped = || match &t.file {
-                Some(file) => read(file, max).and_then(|bytes| mips(&bytes, side).map_err(|e| format!("{file}: {e}"))),
+                Some(file) => read(file).and_then(|bytes| mips(&bytes, side).map_err(|e| format!("{file}: {e}"))),
                 None => Err(format!("{}: no picture chosen", t.name)),
             };
             match pictures.get(&format!("{key}/{}", t.name)) {
-                Some(path) => read_file(std::path::Path::new(path), max)
+                Some(path) => read_file(std::path::Path::new(path))
                     .and_then(|bytes| {
                         let name = std::path::Path::new(path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
                         mips(&bytes, side).map_err(|e| format!("{name}: {e}"))
@@ -274,9 +275,21 @@ pub(crate) fn load(folder: String, key: String, pictures: BTreeMap<String, Strin
     })
 }
 
-/// A picture's mip levels, at most `limit` on a side, down to 1×1.
+/// A picture's mip levels, at most `limit` (the graphics card's largest texture) on a side, down to
+/// 1×1. A picture of any file size and any number of pixels is read; one whose pixels the
+/// computer cannot hold is refused with a message, never an abort.
 fn mips(bytes: &[u8], limit: u32) -> Result<Vec<([u32; 2], Vec<u8>)>, String> {
-    let mut image = image::load_from_memory(bytes).map_err(|e| e.to_string())?.into_rgba8();
+    let reader = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string());
+    let mut probe = reader()?;
+    probe.no_limits();
+    let (w, h) = probe.into_dimensions().map_err(|e| e.to_string())?;
+    let needed = usize::try_from(u64::from(w) * u64::from(h)).ok().and_then(|pixels| pixels.checked_mul(8));
+    if needed.is_none_or(|bytes| Vec::<u8>::new().try_reserve_exact(bytes).is_err()) {
+        return Err(format!("not enough memory to decode a {w} × {h} picture"));
+    }
+    let mut decoder = reader()?;
+    decoder.no_limits();
+    let mut image = decoder.decode().map_err(|e| e.to_string())?.into_rgba8();
     if image.width().max(image.height()) > limit {
         let (w, h) = (image.width(), image.height());
         let scale = f64::from(limit) / f64::from(w.max(h));
@@ -468,10 +481,10 @@ pub(crate) fn choose_picture(app: &mut SolveApp, picture: &str, path: String) ->
     Ok(())
 }
 
-/// Whether `pictures` may be stored: at most `MAX_PICTURES` entries, each keyed
-/// `plugin/shader/<texture name>` with an absolute path of at most `MAX_PICTURE_PATH` characters.
+/// Whether `pictures` may be stored: any number of entries, each keyed `plugin/shader/<texture
+/// name>` with an absolute path.
 pub(crate) fn valid_pictures(pictures: &BTreeMap<String, String>) -> bool {
-    pictures.len() <= crate::plugins::MAX_PICTURES && pictures.iter().all(|(key, path)| valid_picture(key, path))
+    pictures.iter().all(|(key, path)| valid_picture(key, path))
 }
 
 /// One entry of `valid_pictures`.
@@ -481,7 +494,7 @@ pub(crate) fn valid_picture(key: &str, path: &str) -> bool {
     crate::plugins::valid_id(plugin)
         && crate::plugins::valid_id(shader)
         && solidcraft_engine::plugin::shader::texture_name(texture)
-        && (1..=crate::plugins::MAX_PICTURE_PATH).contains(&path.chars().count())
+        && !path.is_empty()
         && std::path::Path::new(path).is_absolute()
         && !path.chars().any(char::is_control)
 }
@@ -1109,18 +1122,17 @@ mod tests {
         ] {
             assert!(!super::valid_picture(key, path), "{key} {path}");
         }
-        assert!(!super::valid_picture("own/own/picture", &format!("{}{}", path, "x".repeat(1024))));
+        assert!(super::valid_picture("own/own/picture", &format!("{}{}", path, "x".repeat(1024))), "a path of any length");
     }
 
-    /// The cap is `MAX_PICTURES` entries: that many valid keys are kept and one more is refused.
+    /// Any number of chosen pictures may be stored: past the old 64.
     #[test]
-    fn at_most_the_cap_of_valid_pictures_may_be_stored() {
+    fn any_number_of_valid_pictures_may_be_stored() {
         let h = crate::scenario::Harness::new();
         let path = h.dir.join("pick.png").to_string_lossy().into_owned();
         let keys = |n: usize| -> std::collections::BTreeMap<String, String> { (0..n).map(|i| (format!("p{i}/own/picture"), path.clone())).collect() };
         assert!(keys(1).keys().all(|key| super::valid_picture(key, &path)), "the keys are valid");
-        assert!(super::valid_pictures(&keys(crate::plugins::MAX_PICTURES)));
-        assert!(!super::valid_pictures(&keys(crate::plugins::MAX_PICTURES + 1)));
+        assert!(super::valid_pictures(&keys(500)));
     }
 
     /// A background drawn with a chosen picture still reads its sliders, stored under the shader's key.

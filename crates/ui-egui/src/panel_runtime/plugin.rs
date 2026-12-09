@@ -12,6 +12,10 @@ use super::*;
 
 pub(super) const PREFIX: &str = "plugin.";
 const MAX_ACTIONS: usize = 16;
+/// How deep nested groups, tabs and splits are drawn: each level is a nested egui scope on the
+/// window thread's stack. Not a limit on the layout, which may be any size: past this depth the
+/// panel shows a note in place of the deeper nodes rather than overflowing the stack.
+const MAX_DRAW_DEPTH: usize = 512;
 /// The height a plugin panel opens at when its manifest names none.
 const DEFAULT_HEIGHT: f32 = 320.0;
 /// The tallest opening height a manifest may ask for; a taller request opens at this height.
@@ -480,7 +484,10 @@ fn draw_above(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions: &mu
         ui.label(tr!("ui.plugin_panel_newer"));
         return;
     }
-    if depth >= model::MAX_WIDGETS {
+    // Nodes form a tree of any size. Its nesting is drawn as deep as the window's stack safely
+    // allows; deeper nodes show a note instead of overflowing the stack.
+    if depth >= MAX_DRAW_DEPTH {
+        ui.label(tr!("ui.plugin_panel_too_deep"));
         return;
     }
     let Some(node) = usize::try_from(index).ok().and_then(|index| panel.panel.layout.nodes.get(index)) else { return };

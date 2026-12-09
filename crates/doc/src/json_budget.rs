@@ -31,8 +31,9 @@ pub const MAX_VALUE_MEMORY_BYTES: usize = 256 << 20;
 pub const MAX_SMALL_VALUE_BYTES: usize = 4 << 20;
 
 /// Estimated heap memory budget for opaque importer options carried by a design link.
-/// Sized so any valid options payload up to the 1 MiB plugin JSON write limit (`MAX_JSON_BYTES`)
-/// always reopens even under worst-case `BTreeMap` `LeafNode` expansion (~100× for 1-entry objects).
+/// A guard on reading an untrusted design file, not a plugin limit: plugins pass options of any
+/// size, and options up to about 1 MiB always reopen even under worst-case `BTreeMap` `LeafNode`
+/// expansion (~100× for 1-entry objects).
 pub const MAX_OPTIONS_VALUE_BYTES: usize = 128 << 20;
 
 const VALUE_SIZE: usize = std::mem::size_of::<Value>();

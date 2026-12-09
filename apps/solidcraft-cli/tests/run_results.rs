@@ -1068,9 +1068,12 @@ fn render_setup_overrides_obey_shared_validation_before_host_initialization() {
     }
 }
 
+/// Plugins have no fuel, memory, host-call or time limit and the CLI no host settings for them: a
+/// plugin asking for budgets past every old ceiling runs as it is, and `--plugin-limits` is
+/// accepted and ignored so scripts that pass it keep working.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
-fn explicit_plugin_host_settings_allow_reviewed_larger_requests_and_reject_bad_policy() {
+fn plugins_run_without_host_ceilings_and_plugin_limits_is_ignored() {
     let scratch = Scratch::new();
     let package = scratch.0.join("sample");
     std::fs::create_dir(&package).unwrap();
@@ -1083,78 +1086,35 @@ fn explicit_plugin_host_settings_allow_reviewed_larger_requests_and_reject_bad_p
             "      call $box\n      call $box\n",
             "      call $box\n      call $box i32.const 2048 memory.grow i32.const -1 i32.eq if unreachable end\n",
         );
-    assert!(wat.contains("memory.grow"), "the fixture must actually request more than 128 MiB");
+    assert!(wat.contains("memory.grow"), "the fixture must actually grow past the old 128 MiB ceiling");
     std::fs::write(package.join("plugin.wasm"), wat::parse_str(wat).unwrap()).unwrap();
     let manifest = json!({"id":"sample","name":"Sample","version":"1","capabilities":["commands@0.1"],"runtime":{"module":"plugin.wasm","entries":["make"],"commands":["solid.box"],"limits":{"fuel":200_000_000_000_u64,"memory_mib":256,"host_calls":300,"deadline_ms":80000}}});
     std::fs::write(package.join("plugin.json"), manifest.to_string()).unwrap();
     let args = json!({"path":package}).to_string();
     let inspected = json_output(cli().args(["exec", "plugin.inspect", &args]).output().unwrap());
-    assert_eq!(inspected["within_host_limits"], false);
+    assert!(inspected.get("host_limits").is_none() && inspected.get("within_host_limits").is_none(), "{inspected}");
     let run = json!({"path":package,"approval":inspected["approval"],"entry":"make"}).to_string();
-    let refused = cli().args(["exec", "plugin.run", &run]).output().unwrap();
-    assert!(!refused.status.success());
-    // The refusal names the plugin, gives both numbers and the CLI setting that raises the ceiling.
-    let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(stderr.contains("Sample: it asks for 200000000000 fuel, and plugins may use 100000000000."), "{stderr}");
-    assert!(stderr.contains("max_fuel in the --plugin-limits file"), "{stderr}");
-    let policy = scratch.0.join("limits.json");
-    let allowed = json!({"max_fuel":u64::MAX,"max_memory_mib":512,"max_host_calls":300,"max_deadline_ms":80000});
-    std::fs::write(&policy, allowed.to_string()).unwrap();
-    let high = json_output(cli().arg("--plugin-limits").arg(&policy).args(["exec", "plugin.inspect", &args]).output().unwrap());
-    assert_eq!(high["within_host_limits"], true);
-    assert_eq!(high["host_limits"]["max_fuel"].as_u64(), Some(u64::MAX));
-    assert_eq!(high["host_limits"]["max_host_calls"], 300);
-    assert_eq!(high["host_limits"]["max_deadline_ms"], 80000);
-    let output = cli().env_remove("RUST_LOG").arg("--plugin-limits").arg(&policy).args(["exec", "plugin.run", &run]).output().unwrap();
+    let output = cli().env_remove("RUST_LOG").args(["exec", "plugin.run", &run]).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("fuel_consumed="), "fuel diagnostics are opt-in");
-    let debug = cli().env_remove("RUST_LOG").arg("--debug").arg("--plugin-limits").arg(&policy).args(["exec", "plugin.run", &run]).output().unwrap();
+    let debug = cli().env_remove("RUST_LOG").arg("--debug").args(["exec", "plugin.run", &run]).output().unwrap();
     assert!(debug.status.success(), "{}", String::from_utf8_lossy(&debug.stderr));
     let stderr = String::from_utf8_lossy(&debug.stderr);
-    let fuel = stderr.lines().find(|line| line.contains("craft_plugin_wasm") && line.contains("fuel_consumed="));
-    assert!(fuel.is_some(), "--debug must include shared plugin runtime diagnostics: {stderr}");
-    let fuel = fuel.unwrap();
-    let counter = |name: &str| fuel.split_once(&format!("{name}=")).unwrap().1.split([',', ' ']).next().unwrap().parse::<u64>().unwrap();
-    let (consumed, remaining, limit) = (counter("fuel_consumed"), counter("fuel_remaining"), counter("fuel_limit"));
-    assert!(consumed > 0 && remaining < limit);
-    assert_eq!(limit, 200_000_000_000);
-    assert_eq!(consumed + remaining, limit);
-    // The reply carries the same figures without `--debug`, beside the run's limits (#26189).
+    assert!(stderr.lines().any(|line| line.contains("craft_plugin_wasm") && line.contains("fuel_consumed=")), "{stderr}");
+    // The reply says what the run used (#26189); there are no limits beside it.
     let usage = serde_json::from_slice::<Value>(&output.stdout).unwrap()["usage"].clone();
-    assert_eq!((&usage["fuel_consumed"], &usage["fuel_limit"]), (&json!(consumed), &json!(limit)), "{usage}");
-    assert_eq!((&usage["host_calls"], &usage["host_calls_limit"]), (&json!(2), &json!(300)), "{usage}");
-    // The fixture grows its memory by 2048 pages, past the 128 MiB default ceiling, of the 256 MiB it asks for.
-    let (peak, memory_limit) = (usage["memory_peak_bytes"].as_u64().unwrap(), usage["memory_limit_bytes"].as_u64().unwrap());
-    assert!(peak > 128 << 20 && peak <= memory_limit && memory_limit == 256 << 20, "{usage}");
-    assert!(usage["running_ms"].as_u64().unwrap() <= 80000 && usage["deadline_ms"] == 80000, "{usage}");
-    let mut bom = vec![0xef, 0xbb, 0xbf];
-    bom.extend(json!({"max_memory_mib":512}).to_string().as_bytes());
-    std::fs::write(&policy, bom).unwrap();
-    let high = json_output(cli().arg("--plugin-limits").arg(&policy).args(["exec", "plugin.inspect", &args]).output().unwrap());
-    assert_eq!(high["host_limits"]["max_fuel"].as_u64(), Some(100_000_000_000));
-    assert_eq!(high["host_limits"]["max_memory_mib"], 512);
-    assert_eq!(high["within_host_limits"], false, "omitted fields keep the original ceiling");
-    for extra in [vec!["exec", "plugin.inspect", "{}", "--connect", "127.0.0.1:1"], vec!["mcp"]] {
-        let output = cli().arg(format!("--plugin-limits={}", policy.display())).args(extra).output().unwrap();
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("controls local sessions"), "refuse before any connection attempt");
-    }
-    // Change only the ceiling under test from the policy that successfully ran this package.
-    // Require the startup diagnostic: failures during plugin.run instead name Sample.
-    for field in ["max_host_calls", "max_deadline_ms"] {
-        let mut bad = allowed.clone();
-        bad[field] = json!(0);
-        std::fs::write(&policy, bad.to_string()).unwrap();
-        let output = cli().arg("--plugin-limits").arg(&policy).args(["exec", "plugin.run", &run]).output().unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(1), "{field}: {stderr}");
-        assert!(stderr.contains("error: plugin: invalid manifest field host_limits: requires positive"), "{field}: {stderr}");
-    }
-    for bad in [json!({"max_fuel":0}), json!({"max_memory_mib":4097}), json!({"max_fuel":1.25}), json!({"unknown":true})] {
-        std::fs::write(&policy, bad.to_string()).unwrap();
-        let o = cli().arg("--plugin-limits").arg(&policy).args(["exec", "plugin.run", &run]).output().unwrap();
-        assert!(!o.status.success());
-    }
+    assert_eq!(usage["host_calls"], json!(2), "{usage}");
+    assert!(usage["fuel_consumed"].as_u64().unwrap() > 0, "{usage}");
+    assert!(usage["memory_peak_bytes"].as_u64().unwrap() > 128 << 20, "{usage}");
+    assert!(usage.get("fuel_limit").is_none() && usage.get("memory_limit_bytes").is_none(), "{usage}");
+    // `--plugin-limits` is taken off the arguments and ignored, whatever the file holds, and with
+    // the commands that once refused it.
+    let policy = scratch.0.join("limits.json");
+    std::fs::write(&policy, json!({"max_fuel":0}).to_string()).unwrap();
+    let ignored = cli().arg("--plugin-limits").arg(&policy).args(["exec", "plugin.run", &run]).output().unwrap();
+    assert!(ignored.status.success(), "{}", String::from_utf8_lossy(&ignored.stderr));
+    let ignored = cli().arg(format!("--plugin-limits={}", policy.display())).args(["exec", "plugin.inspect", &args]).output().unwrap();
+    assert!(ignored.status.success(), "{}", String::from_utf8_lossy(&ignored.stderr));
 }
 
 /// `--keep-plugin-approvals`: a plugin installed and approved in one run keeps its approvals in the
@@ -1177,20 +1137,18 @@ fn plugin_approvals_are_kept_between_runs_only_when_asked() {
         cli.args(["exec", command, &params.to_string()]).output().unwrap()
     };
     let exec = |command: &str, params: Value| run(true, command, params);
-    let inspect = json!({"path": plugins.join("sample")});
-    // The default: approved for that run only, nothing stored.
+    // The default: approved for that run only, nothing stored. Old fuel and memory approvals are
+    // accepted and grant nothing: plugins have no fuel or memory limit.
     json_output(run(false, "plugin.install", json!({"path": zip, "approve": {"fuel":10_000_000_000_000_u64,"memory_mib": 256}})));
     assert!(plugins.join("sample").is_dir() && !plugins.join(".grants").exists());
-    assert_eq!(json_output(run(false, "plugin.inspect", inspect.clone()))["within_host_limits"], false);
+    assert_eq!(json_output(run(false, "plugin.grants", json!({})))["grants"], json!([]));
     json_output(exec("plugin.install", json!({"path": zip, "replace": true, "approve": {"fuel":10_000_000_000_000_u64,"memory_mib": 256}})));
     assert!(plugins.join(".grants/sample.json").is_file());
-    assert_eq!(json_output(run(false, "plugin.inspect", inspect.clone()))["within_host_limits"], false, "not read without the flag");
-    assert_eq!(json_output(exec("plugin.inspect", inspect.clone()))["within_host_limits"], true, "the approved fuel and memory, in a later run");
+    assert_eq!(json_output(run(false, "plugin.grants", json!({})))["grants"], json!([]), "not read without the flag");
     let listed = json_output(exec("plugin.grants", json!({})));
-    assert_eq!((listed["grants"][0]["status"].as_str(), listed["grants"][0]["memory_mib"].as_u64()), (Some("current"), Some(256)));
-    assert_eq!(listed["grants"][0]["fuel"], 10_000_000_000_000_u64);
+    assert_eq!(listed["grants"][0]["status"].as_str(), Some("current"), "in a later run");
+    assert!(listed["grants"][0].get("fuel").is_none() && listed["grants"][0].get("memory_mib").is_none(), "{listed}");
     assert_eq!(json_output(exec("plugin.revoke", json!({"id": "sample"})))["revoked"], true);
-    assert_eq!(json_output(exec("plugin.inspect", inspect))["within_host_limits"], false, "revoked: the app's ceiling again");
     assert_eq!(json_output(exec("plugin.grants", json!({})))["grants"], json!([]));
     for bad in [vec!["--plugins-dir"], vec!["--plugins-dir=", "commands"], vec!["--plugins-dir", "a", "--plugins-dir", "b", "commands"]] {
         let output = cli().args(bad).output().unwrap();

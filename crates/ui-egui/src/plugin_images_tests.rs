@@ -44,7 +44,7 @@ fn only_plain_relative_svg_paths_inside_the_package_are_read() {
     ] {
         assert!(!valid_path(bad), "{bad}");
     }
-    assert!(!valid_path(&format!("{}.svg", "a".repeat(130))));
+    assert!(valid_path(&format!("{}.svg", "a".repeat(130))), "a path of any length");
 }
 
 #[test]

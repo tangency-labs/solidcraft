@@ -5,7 +5,7 @@
 //! not running from one that went away during a call ([`CallError`]). What a request means, and
 //! anything an app adds to its parameters, is the caller's.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,9 +15,6 @@ use serde_json::{Value, json};
 
 use crate::Effect;
 use crate::auth::App;
-
-/// Longest reply line accepted from the app.
-pub const MAX_REPLY: u64 = 64 << 20;
 
 /// How long a reply may take: kernel operations (booleans, fillets) on big parts can take a while.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(300);
@@ -396,8 +393,8 @@ impl Connection {
         msg.to_string()
     }
 
-    /// One request line out and one reply line back, at most [`MAX_REPLY`] long, connecting
-    /// first when not connected. Any failure closes the connection (a timed-out read leaves a
+    /// One request line out and one reply line back, any length (a plugin's result is as large as
+    /// it needs), connecting first when not connected. Any failure closes the connection (a timed-out read leaves a
     /// late reply on the stream).
     fn roundtrip(&mut self, line: &str) -> std::io::Result<String> {
         if self.conn.is_none() {
@@ -411,7 +408,7 @@ impl Connection {
             return Err(e);
         }
         let mut reply = String::new();
-        let n = match reader.by_ref().take(MAX_REPLY).read_line(&mut reply) {
+        let n = match read_reply(reader, &mut reply) {
             Ok(n) => n,
             Err(e) => {
                 self.disconnect();
@@ -763,3 +760,29 @@ impl Connection {
 #[cfg(test)]
 #[path = "client_tests.rs"]
 mod tests;
+
+/// One reply line, whatever its length. Its memory is reserved fallibly, so a reply larger than
+/// this computer can hold is an error for this request rather than an abort.
+pub fn read_reply(reader: &mut impl BufRead, reply: &mut String) -> std::io::Result<usize> {
+    let mut bytes = Vec::new();
+    loop {
+        let (done, used) = {
+            let available = reader.fill_buf()?;
+            if available.is_empty() {
+                break;
+            }
+            let newline = available.iter().position(|b| *b == b'\n');
+            let len = newline.map_or(available.len(), |at| at + 1);
+            bytes.try_reserve(len).map_err(|_| std::io::Error::new(std::io::ErrorKind::OutOfMemory, "not enough memory for the app's reply"))?;
+            bytes.extend_from_slice(available.get(..len).unwrap_or_default());
+            (newline.is_some(), len)
+        };
+        reader.consume(used);
+        if done {
+            break;
+        }
+    }
+    let n = bytes.len();
+    *reply = String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(n)
+}

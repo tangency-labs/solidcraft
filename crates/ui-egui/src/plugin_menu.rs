@@ -1447,13 +1447,10 @@ fn remember_options(app: &mut SolveApp, plugin: &str, entry: &str, options: &Val
         }
         return;
     }
-    if !valid_saved_options(entry, options) || (!saved.contains_key(plugin) && saved.len() >= crate::plugins::MAX_DISABLED) {
+    if !valid_saved_options(entry, options) {
         return;
     }
-    let entries = saved.entry(plugin.to_owned()).or_default();
-    if entries.contains_key(entry) || entries.len() < crate::plugins::MAX_DISABLED {
-        entries.insert(entry.to_owned(), ImporterMemory::new(options.clone(), true));
-    }
+    saved.entry(plugin.to_owned()).or_default().insert(entry.to_owned(), ImporterMemory::new(options.clone(), true));
 }
 
 /// Removal is irreversible bookkeeping even while Preferences has an older snapshot.
@@ -1532,11 +1529,31 @@ pub(crate) struct EntryDialog {
 struct FileJob {
     generation: u64,
     reply: std::sync::mpsc::Receiver<Result<solidcraft_engine::plugin::ImportDialog, String>>,
+    /// The job's Cancel. A dialog hook has no time limit: a job the dialog no longer wants (a
+    /// newer file, or the dialog closed) is cancelled, which stops its plugin code.
+    progress: Arc<solidcraft_engine::doc::progress::Progress>,
+}
+impl Drop for FileJob {
+    fn drop(&mut self) {
+        self.progress.cancel();
+    }
 }
 
-/// One bounded worker per dialog; generations invalidate replies before any field is touched.
+/// One worker per dialog; generations invalidate replies before any field is touched.
 type HookReply = Result<solidcraft_engine::plugin::dialog::Update, String>;
-type PendingHook = (u64, std::sync::mpsc::Receiver<HookReply>);
+
+/// A dialog hook's run, and its Cancel: a hook has no time limit, so one a newer edit supersedes,
+/// or whose dialog closed, is cancelled, which stops its plugin code at once.
+struct PendingHook {
+    generation: u64,
+    reply: std::sync::mpsc::Receiver<HookReply>,
+    progress: Arc<solidcraft_engine::doc::progress::Progress>,
+}
+impl Drop for PendingHook {
+    fn drop(&mut self) {
+        self.progress.cancel();
+    }
+}
 
 struct HookState {
     schema: Value,
@@ -1644,10 +1661,16 @@ fn poll_hooks(app: &mut SolveApp, ctx: &egui::Context) {
             refresh_conditions(fields);
             hook.observed = fields.iter().map(|(_, i)| i.clone()).collect();
         }
-        let completed = hook.pending.as_ref().and_then(|(generation, reply)| match reply.try_recv() {
-            Ok(reply) => Some((*generation, reply)),
+        // A newer edit supersedes a running hook: cancel it, so the next one can start.
+        if let Some(pending) = &hook.pending
+            && pending.generation != hook.generation
+        {
+            pending.progress.cancel();
+        }
+        let completed = hook.pending.as_ref().and_then(|pending| match pending.reply.try_recv() {
+            Ok(reply) => Some((pending.generation, reply)),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((*generation, Err(String::new()))),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((pending.generation, Err(String::new()))),
         });
         if let Some((generation, reply)) = completed {
             hook.pending = None;
@@ -1697,7 +1720,8 @@ fn poll_hooks(app: &mut SolveApp, ctx: &egui::Context) {
         let generation = hook.generation;
         let schema = hook.schema.clone();
         hook.submitted = Some(generation);
-        hook.pending = crate::control_job::spawn(None, Default::default(), move || {
+        let progress = Arc::new(solidcraft_engine::doc::progress::Progress::default());
+        hook.pending = crate::control_job::spawn(None, progress.clone(), move || {
             let result = (|| {
                 let mut package =
                     solidcraft_engine::plugin::with_installed(&session, &plugin.path, || solidcraft_engine::plugin::read_package(&plugin.path))?;
@@ -1713,7 +1737,7 @@ fn poll_hooks(app: &mut SolveApp, ctx: &egui::Context) {
             })();
             result.map_err(|e| e.to_string())
         })
-        .map(|reply| (generation, reply));
+        .map(|reply| PendingHook { generation, reply, progress });
         if hook.pending.is_none() {
             hook.note = true;
         }
@@ -1947,9 +1971,6 @@ fn open_form_with_guard(
                 .flatten()
         })
         .ok_or_else(|| tr!(app, "ui.plugin_edit_unknown").to_owned())?;
-    if serde_json::to_vec(values).map_err(|e| e.to_string())?.len() > solidcraft_engine::plugin::MAX_JSON_BYTES {
-        return Err(tr!(app, "ui.plugin_edit_unknown").into());
-    }
     // An explicit edit request must never overwrite somebody's unsubmitted form.
     if app.plugin_menu.dialogs.iter().any(|d| d.plugin.id == plugin_id && d.entry == entry_name && d.session == app.session.uid) {
         return Err(tr!(app, "ui.plugin_edit_already_open").into());
@@ -2271,19 +2292,22 @@ fn start_file_job(app: &mut SolveApp, id: u64) {
     let mut session = solidcraft_engine::Session::default();
     session.plugin_state = app.session.plugin_state.clone();
     session.disabled_plugins = app.session.disabled_plugins.clone();
-    session.plugin_limits = app.session.plugin_limits;
     let scope = dialog.source_scope.clone();
     let (tx, rx) = std::sync::mpsc::channel();
+    let progress = Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    let watched = progress.clone();
     let started = std::thread::Builder::new().name("import-dialog".into()).spawn(move || {
         let result = solidcraft_engine::io::vfs::scoped(scope, || {
-            session.plugin_state.refresh_stored();
-            solidcraft_engine::plugin::import_dialog(&session, &folder, &approval, &entry, &source, generation, &values)
+            solidcraft_engine::doc::progress::watch(watched, || {
+                session.plugin_state.refresh_stored();
+                solidcraft_engine::plugin::import_dialog(&session, &folder, &approval, &entry, &source, generation, &values)
+            })
         })
         .map_err(|e| e.to_string());
         let _ = tx.send(result);
     });
     match started {
-        Ok(_) => dialog.file_job = Some(FileJob { generation, reply: rx }),
+        Ok(_) => dialog.file_job = Some(FileJob { generation, reply: rx, progress }),
         Err(error) => {
             dialog.file_failed = true;
             dialog.error = Some(error.to_string());
@@ -2318,6 +2342,9 @@ fn retain_edits(fields: &mut [(Field, Input)], previous: &[(Field, Input)]) {
 fn poll_file(dialog: &mut EntryDialog) {
     let Some(job) = &dialog.file_job else { return };
     let generation = job.generation;
+    if generation != dialog.file_generation {
+        job.progress.cancel();
+    }
     let reply = match job.reply.try_recv() {
         Ok(reply) => reply,
         Err(std::sync::mpsc::TryRecvError::Empty) => return,

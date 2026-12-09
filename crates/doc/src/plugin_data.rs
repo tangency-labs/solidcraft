@@ -19,20 +19,14 @@ use crate::blob::Blob;
 
 /// The container folder plugin data lives in.
 pub const PREFIX: &str = "plugins/";
-/// At most this many files of plugin data in one design; past it the rest is left out.
-pub const MAX_FILES: usize = 1024;
-
-/// A plugin data key, `<plugin-id>/<path>`: a plugin id (1–64 lowercase letters, digits and
-/// inner hyphens), then a relative path of plain names (letters, digits, `.`, `_`, `-`; none
-/// starting with `.`), 255 bytes at most. Keys are never paths on disk.
+/// A plugin data key, `<plugin-id>/<path>`: a plugin id (lowercase letters, digits and inner
+/// hyphens), then a relative path of plain names (letters, digits, `.`, `_`, `-`; none starting
+/// with `.`). A design holds any number of them, of any length. Keys are never paths on disk.
 pub fn valid_key(key: &str) -> bool {
     let Some((id, path)) = key.split_once('/') else { return false };
-    let id_ok = (1..=64).contains(&id.len())
-        && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-        && !id.starts_with('-')
-        && !id.ends_with('-');
+    let id_ok =
+        !id.is_empty() && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') && !id.starts_with('-') && !id.ends_with('-');
     id_ok
-        && key.len() <= 255
         && path.split('/').all(|name| {
             !name.is_empty() && !name.starts_with('.') && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
         })
@@ -99,8 +93,8 @@ pub fn meta(data: &BTreeMap<String, Blob>, id: &str) -> Meta {
 }
 
 /// Reads the `plugin_data` an older plain JSON design kept, base64 by key, decoding each file once.
-/// Keys that are not [`valid_key`], text that is not base64 and anything past [`MAX_FILES`] are left
-/// out, so a hand-edited design still opens. Nothing writes this field any more: a container keeps
+/// Keys that are not [`valid_key`] and text that is not base64 are left out, so a hand-edited
+/// design still opens. Nothing writes this field any more: a container keeps
 /// the files as parts of their own.
 pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, Blob>, D::Error> {
     let all = BTreeMap::<String, String>::deserialize(deserializer)?;
@@ -108,6 +102,5 @@ pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMa
         .into_iter()
         .filter(|(key, _)| valid_key(key))
         .filter_map(|(key, text)| crate::blob::from_legacy_text(&text).map(|blob| (key, blob)))
-        .take(MAX_FILES)
         .collect())
 }

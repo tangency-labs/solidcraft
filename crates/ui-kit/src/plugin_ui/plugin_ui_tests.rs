@@ -72,13 +72,14 @@ fn a_tree_outside_the_vocabulary_is_refused_by_name() {
     );
     assert_eq!(refused(json!({"control": "button", "id": "a", "label": "Go", "children": []})), Refusal::NoChildren { control: "button".into() });
     assert_eq!(refused(json!({"control": "line", "id": "a", "children": [{"control": "line", "id": "a"}]})), Refusal::DuplicateId { id: "a".into() });
+    // No depth, node or text limit: past the old 16 levels, 512 nodes and 4096 characters.
     let mut deep = json!({"control": "label", "id": "leaf", "text": "x"});
-    for level in 0..MAX_DEPTH {
+    for level in 0..40 {
         deep = json!({"control": "column", "id": format!("c{level}"), "children": [deep]});
     }
-    assert_eq!(refused(deep), Refusal::TooDeep);
-    let many: Vec<Value> = (0..MAX_NODES).map(|index| json!({"control": "label", "id": format!("l{index}"), "text": "x"})).collect();
-    assert_eq!(refused(json!({"control": "column", "id": "all", "children": many})), Refusal::TooMany);
+    assert_eq!(check(&deep, &|_| true), Ok(()));
+    let many: Vec<Value> = (0..2000).map(|index| json!({"control": "label", "id": format!("l{index}"), "text": "x".repeat(5000)})).collect();
+    assert_eq!(check(&json!({"control": "column", "id": "all", "children": many}), &|_| true), Ok(()));
 }
 
 #[test]

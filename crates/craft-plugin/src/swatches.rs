@@ -1,36 +1,20 @@
 //! Optional package artwork. Bad swatches produce warnings, never manifest errors.
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read as _;
 use std::path::Path;
 
 use serde_json::Value;
 
 pub const KEY: &str = "x-solidcraft-swatch";
-pub const MAX_BYTES: usize = 64 * 1024;
-const MAX_IMAGES: usize = 256;
 
 /// The annotation for a larger picture of an option (a part, say) that the choice list shows as a
-/// thumbnail and bigger for the highlighted option. Same package rules as a swatch, bigger limits.
+/// thumbnail and bigger for the highlighted option. Same package rules as a swatch.
 pub const IMAGE_KEY: &str = "x-solidcraft-image";
-/// The largest picture file, in bytes.
-pub const IMAGE_MAX_BYTES: usize = 512 * 1024;
-/// The largest picture, in pixels on each side, as decoded.
-pub const IMAGE_MAX_SIDE: u32 = 1024;
-/// Pictures are kept at most this many pixels on a side once decoded, to bound memory.
+
+/// The size, in pixels on its longer side, a decoded swatch is kept at for drawing. Artwork of
+/// any file size and any number of pixels is read; this only says how big the app keeps it.
+const SWATCH_KEPT_SIDE: u32 = 256;
+/// The same for an `x-solidcraft-image` picture.
 const IMAGE_KEPT_SIDE: u32 = 512;
-/// The most decoded picture bytes one package keeps in total.
-const IMAGE_TOTAL_BYTES: usize = 128 * 1024 * 1024;
-
-/// What a kind of artwork may be.
-struct Limits {
-    bytes: usize,
-    side: u32,
-    kept_side: u32,
-    alloc: u64,
-}
-
-const SWATCH_LIMITS: Limits = Limits { bytes: MAX_BYTES, side: 256, kept_side: 256, alloc: 4 * 1024 * 1024 };
-const IMAGE_LIMITS: Limits = Limits { bytes: IMAGE_MAX_BYTES, side: IMAGE_MAX_SIDE, kept_side: IMAGE_KEPT_SIDE, alloc: 32 * 1024 * 1024 };
 
 /// Decoded once at package load, independent of any UI or theme.
 #[derive(Clone, Debug)]
@@ -54,11 +38,10 @@ pub struct Report {
 pub fn check(entries: &[crate::Entry], mut read: impl FnMut(&str) -> Result<Vec<u8>, String>) -> Report {
     let mut report = Report::default();
     let mut seen = BTreeSet::new();
-    let mut spent = 0usize;
     for entry in entries {
         for property in entry.input_schema.get("properties").and_then(Value::as_object).into_iter().flat_map(|p| p.values()) {
             for option in property.get("oneOf").and_then(Value::as_array).into_iter().flatten() {
-                for (key, limits, what) in [(KEY, &SWATCH_LIMITS, "swatch"), (IMAGE_KEY, &IMAGE_LIMITS, "image")] {
+                for (key, kept_side, what) in [(KEY, SWATCH_KEPT_SIDE, "swatch"), (IMAGE_KEY, IMAGE_KEPT_SIDE, "image")] {
                     let Some(annotation) = option.get(key) else { continue };
                     let Some(path) = annotation.as_str() else {
                         report.warnings.push(format!("{key}: expected a package PNG or JPEG path; {what} omitted"));
@@ -67,18 +50,9 @@ pub fn check(entries: &[crate::Entry], mut read: impl FnMut(&str) -> Result<Vec<
                     if !seen.insert((key, path)) {
                         continue;
                     }
-                    if seen.len() > MAX_IMAGES {
-                        report.warnings.push(format!("{key}: at most {MAX_IMAGES} distinct {what}s; remaining {what}s omitted"));
-                        return report;
-                    }
-                    let image = format_for(path).and_then(|_| read(path)).and_then(|bytes| decode_limited(path, &bytes, limits));
+                    let image = format_for(path).and_then(|_| read(path)).and_then(|bytes| decode_kept(path, &bytes, kept_side));
                     match image {
                         Ok(image) => {
-                            spent = spent.saturating_add(image.rgba.len());
-                            if spent > IMAGE_TOTAL_BYTES {
-                                report.warnings.push(format!("{key}: the {what}s are too large together; remaining {what}s omitted"));
-                                return report;
-                            }
                             let accepted = if key == IMAGE_KEY { &mut report.pictures } else { &mut report.images };
                             accepted.entry(path.to_owned()).or_insert(image);
                         }
@@ -92,11 +66,9 @@ pub fn check(entries: &[crate::Entry], mut read: impl FnMut(&str) -> Result<Vec<
 }
 
 fn format_for(path: &str) -> Result<image::ImageFormat, String> {
-    if !(5..=128).contains(&path.len())
-        || !path.split('/').all(|part| {
-            !part.is_empty() && part != "." && part != ".." && part.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
-        })
-    {
+    if !path.split('/').all(|part| {
+        !part.is_empty() && part != "." && part != ".." && part.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+    }) {
         return Err("not a relative PNG or JPEG path inside the package".into());
     }
     match Path::new(path).extension().and_then(|e| e.to_str()) {
@@ -106,59 +78,59 @@ fn format_for(path: &str) -> Result<image::ImageFormat, String> {
     }
 }
 
-/// Bounded decoding of a swatch: neither a misleading suffix nor dimensions from hostile image
-/// headers can enable another decoder or an unbounded allocation.
+/// Decodes a swatch, any size, kept at most 256 pixels on a side. A misleading suffix cannot
+/// enable another decoder.
 pub fn decode(path: &str, bytes: &[u8]) -> Result<Swatch, String> {
-    decode_limited(path, bytes, &SWATCH_LIMITS)
+    decode_kept(path, bytes, SWATCH_KEPT_SIDE)
 }
 
-/// The same bounded decoding for an `x-solidcraft-image` picture: up to 512 KiB and
-/// 1024 × 1024 pixels, kept at most 512 pixels on a side.
+/// The same decoding for an `x-solidcraft-image` picture, kept at most 512 pixels on a side.
 pub fn decode_image(path: &str, bytes: &[u8]) -> Result<Swatch, String> {
-    decode_limited(path, bytes, &IMAGE_LIMITS)
+    decode_kept(path, bytes, IMAGE_KEPT_SIDE)
 }
 
-fn decode_limited(path: &str, bytes: &[u8], limits: &Limits) -> Result<Swatch, String> {
+/// Decodes `bytes` whatever their size and the picture's. A picture whose pixels the computer
+/// cannot hold is refused with a message, never an abort: the memory for the pixels the header
+/// claims is reserved, fallibly, before the decoder allocates it.
+fn decode_kept(path: &str, bytes: &[u8], kept_side: u32) -> Result<Swatch, String> {
     let format = format_for(path)?;
-    if bytes.len() > limits.bytes {
-        return Err(format!("file is larger than {} KiB", limits.bytes / 1024));
-    }
     if image::guess_format(bytes).map_err(|e| e.to_string())? != format {
         return Err("contents do not match the PNG or JPEG file type".into());
     }
-    let side = limits.side;
     let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
-    let mut config = image::Limits::default();
-    config.max_image_width = Some(side);
-    config.max_image_height = Some(side);
-    config.max_alloc = Some(limits.alloc);
-    reader.limits(config);
-    let mut pixels = reader.decode().map_err(|e| format!("invalid image (maximum {side} × {side}): {e}"))?.into_rgba8();
-    let (width, height) = (pixels.width(), pixels.height());
-    if width == 0 || height == 0 || width > side || height > side {
-        return Err(format!("dimensions must be 1 to {side} pixels on each side"));
+    reader.no_limits();
+    let (width, height) = reader.into_dimensions().map_err(|e| format!("invalid image: {e}"))?;
+    if width == 0 || height == 0 {
+        return Err("an image needs at least one pixel on each side".into());
     }
+    // Decoding may hold the file's own colour type and the RGBA copy at once.
+    let needed = usize::try_from(u64::from(width) * u64::from(height))
+        .ok()
+        .and_then(|pixels| pixels.checked_mul(8))
+        .ok_or_else(|| format!("a {width} × {height} picture is more than this computer can address"))?;
+    let mut probe: Vec<u8> = Vec::new();
+    probe.try_reserve_exact(needed).map_err(|_| format!("not enough memory to decode a {width} × {height} picture"))?;
+    drop(probe);
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    reader.no_limits();
+    let mut pixels = reader.decode().map_err(|e| format!("invalid image: {e}"))?.into_rgba8();
+    let (width, height) = (pixels.width(), pixels.height());
     let longest = width.max(height);
-    if longest > limits.kept_side {
-        let scaled = |n: u32| ((u64::from(n) * u64::from(limits.kept_side)) / u64::from(longest)).max(1) as u32;
+    if longest > kept_side {
+        let scaled = |n: u32| ((u64::from(n) * u64::from(kept_side)) / u64::from(longest)).max(1) as u32;
         pixels = image::imageops::resize(&pixels, scaled(width), scaled(height), image::imageops::FilterType::Triangle);
     }
     Ok(Swatch { size: [pixels.width() as usize, pixels.height() as usize], rgba: pixels.into_raw() })
 }
 
-/// No links or traversal, resolved inside the package, and a bounded read even if a file grows.
-/// At most the swatch size.
+/// No links or traversal, resolved inside the package. Any size: a file the computer cannot hold
+/// in memory is refused with a message, never an abort.
 pub fn read_file(dir: &Path, relative: &str) -> Result<Vec<u8>, String> {
-    read_file_up_to(dir, relative, MAX_BYTES)
+    read_artwork(dir, relative)
 }
 
-/// The same read for any package artwork: at most the picture size. [`check`] then applies the
-/// limit of the annotation that named the file.
+/// The same read for any package artwork.
 pub fn read_artwork(dir: &Path, relative: &str) -> Result<Vec<u8>, String> {
-    read_file_up_to(dir, relative, IMAGE_MAX_BYTES)
-}
-
-fn read_file_up_to(dir: &Path, relative: &str, max: usize) -> Result<Vec<u8>, String> {
     format_for(relative)?;
     let root = dir.canonicalize().map_err(|e| e.to_string())?;
     let mut path = root.clone();
@@ -173,14 +145,9 @@ fn read_file_up_to(dir: &Path, relative: &str, max: usize) -> Result<Vec<u8>, St
         return Err("path leaves the package".into());
     }
     let meta = std::fs::metadata(&resolved).map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.len() > max as u64 {
-        return Err(format!("not a file of at most {} KiB", max / 1024));
+    if !meta.is_file() {
+        return Err("not a file".into());
     }
     let file = std::fs::File::open(resolved).map_err(|e| e.to_string())?;
-    let mut bytes = Vec::new();
-    file.take(max as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    if bytes.len() > max {
-        return Err(format!("file is larger than {} KiB", max / 1024));
-    }
-    Ok(bytes)
+    crate::read_all(file, meta.len()).map_err(|e| e.to_string())
 }

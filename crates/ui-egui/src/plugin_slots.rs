@@ -176,7 +176,7 @@ fn discovered(app: &mut SolveApp, inventory: Inventory) {
             let present = |id: &str| inventory.plugins.iter().any(|p| p.id == id) || inventory.skipped.iter().any(|s| s.folder == id);
             crate::plugin_shaders::drop_pictures_not_in(app, &present);
         }
-        app.plugin_slots.items = inventory.plugins.iter().flat_map(declared).take(8192).collect();
+        app.plugin_slots.items = inventory.plugins.iter().flat_map(declared).collect();
     }
     crate::plugin_workspaces::discovered(app, &inventory.plugins);
     let root = inventory.root.clone();
