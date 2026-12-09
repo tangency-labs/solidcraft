@@ -4457,6 +4457,47 @@ fn a_pipe_round_a_closed_edge_is_a_torus() {
     assert_eq!(deps["would_fail"].as_array().map(Vec::len), Some(1), "{deps}");
 }
 
+/// #14418: a pipe of diameter 6 (A) and a sweep of a circle of radius 3 (B) along one 90 degree
+/// arc of radius 20 are one body, pi 3^2 (20 pi / 2) = 90 pi^2 = 888.2644 mm^3 of three faces,
+/// three edges and two vertices. So their intersection and their join are that body, and A cut
+/// by B (B kept) leaves nothing of A: only B is left, the same body. With the path on XZ (the
+/// issue's script) the intersection was refused ("Face Loop has bad orientation", later "Edge
+/// endpoints within face domain"); on XY (its control) it worked and still does.
+#[test]
+fn a_pipe_intersected_with_a_sweep_of_the_same_arc_on_xz_or_xy_is_the_body_itself() {
+    let script = |path_y: [i32; 3], prof_x: [i32; 3], prof_y: [i32; 3], operation: &str| {
+        json!({"commands": [
+            {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": path_y}, "name": "Path"}},
+            {"command": "sketch.arc.center_point", "params": {"center": [0, 20], "start": [0, 0], "sweep": 90}},
+            {"command": "sketch.finish", "params": {}},
+            {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 0], "x_dir": prof_x, "y_dir": prof_y}, "name": "Prof"}},
+            {"command": "sketch.circle.center", "params": {"center": [0, 0], "radius": 3}},
+            {"command": "sketch.finish", "params": {}},
+            {"command": "solid.pipe", "params": {"path_sketch": "Path", "path": ["a1"], "diameter": 6, "body_name": "A"}},
+            {"command": "solid.sweep", "params": {"sketch": "Prof", "path_sketch": "Path", "path": ["a1"], "body_name": "B"}},
+            {"command": "solid.combine", "params": {"target": "A", "tools": ["B"], "operation": operation, "keep_tools": operation == "cut"}}
+        ]})
+    };
+    let want = 90.0 * PI * PI;
+    for (what, path_y, prof_x, prof_y) in
+        [("XZ (the issue)", [0, 0, 1], [0, 0, 1], [0, -1, 0]), ("XY (its control)", [0, 1, 0], [0, 1, 0], [0, 0, 1])]
+    {
+        for (operation, left) in [("intersect", "A"), ("join", "A"), ("cut", "B")] {
+            let what = format!("{what}, {operation}");
+            let mut s = Session::default();
+            s.run_script(&script(path_y, prof_x, prof_y, operation)).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", s.model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+            let m = run(&mut s, "inspect.measure", json!({}));
+            assert_eq!(m["bodies"].as_array().map(Vec::len), Some(1), "{what}: {m}");
+            assert_eq!(m["bodies"][0]["name"], left, "{what}: {m}");
+            let v = m["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+            assert!(rel(v, want) < 1e-6, "{what}: {v} vs {want}");
+            let counts = (m["total"]["faces"].as_u64(), m["total"]["edges"].as_u64(), m["total"]["vertices"].as_u64());
+            assert_eq!(counts, (Some(3), Some(3), Some(2)), "{what}: {m}");
+        }
+    }
+}
+
 /// Regression: batches were rolled back by undoing as many steps as the undo history grew,
 /// which is none once the history is full, leaving their sketches behind.
 #[test]

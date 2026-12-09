@@ -99,7 +99,7 @@ pub fn render_linear_scanlines(
                 run.pass().map_err(device_error)?;
             }
             cancel.check()?;
-            let raw = run.snapshot().map_err(device_error)?;
+            let raw = run.snapshot_in_tile(x, y, w, scale).map_err(device_error)?;
             merge_tile(plan, x, w, h, &raw, &mut band);
         }
         for j in 0..h {
@@ -526,7 +526,7 @@ impl ImageWork for TiledWork {
             return Ok(self.trace_progress(s));
         }
         let w = tw.min(width - self.x);
-        let raw = run.snapshot().map_err(device_error)?;
+        let raw = run.snapshot_in_tile(self.x, self.y, w, self.plan.scale).map_err(device_error)?;
         merge_tile(self.plan, self.x, w, h, &raw, &mut self.band);
         self.finished_tiles += 1;
         self.x += w;
