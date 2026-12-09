@@ -1272,18 +1272,27 @@ fn dimension_tool_refuses_a_curve_it_cannot_dimension_with_a_reason() {
 /// its two outline lines (silhouettes, not edges) run from x = 115 to 165 at y = 177 and 183, and its
 /// ends, circles seen edge on, are the edges x = 115 and x = 165. The Dimension tool is on.
 fn rod_dimensioning() -> Harness {
+    side_on_dimensioning(&[("solid.cylinder", json!({"radius": 6, "height": 100, "base": [0, 0, 0], "axis": "X", "body_name": "Rod"}))], &[(140.0, 177.0), (140.0, 183.0)])
+}
+
+/// The part `make` builds, seen in a 1:2 front view centred at (140, 180) on A3, with the
+/// Dimension tool on; `outlines` are points in paper mm where an outline line (a silhouette, not an
+/// edge) must be drawn.
+fn side_on_dimensioning(make: &[(&str, Value)], outlines: &[(f64, f64)]) -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.call("ui.resize", json!({"width": 1400, "height": 900}));
-    h.app.run("solid.cylinder", json!({"radius": 6, "height": 100, "base": [0, 0, 0], "axis": "X", "body_name": "Rod"})).unwrap();
+    for (command, params) in make {
+        h.app.run(command, params.clone()).unwrap();
+    }
     h.app.run("drawing.create", json!({})).unwrap();
     h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]})).unwrap();
     crate::drawing_workspace::enter(&mut h.app, true).unwrap();
     settle(&mut h);
     let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
-    for y in [177.0, 183.0] {
-        let line = h.app.run("drawing.scene.line", json!({"sheet": sheet, "point_mm": [140.0, y], "band_mm": 0.5})).unwrap();
-        assert_eq!(line["line"]["source"]["kind"], "silhouette", "an outline line at y = {y}: {line}");
+    for &(x, y) in outlines {
+        let line = h.app.run("drawing.scene.line", json!({"sheet": sheet, "point_mm": [x, y], "band_mm": 0.5})).unwrap();
+        assert_eq!(line["line"]["source"]["kind"], "silhouette", "an outline line at ({x}, {y}): {line}");
     }
     assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
     h.frames(4);
@@ -1308,6 +1317,46 @@ fn dimension_tool_dimensions_a_cylinders_diameter_from_one_outline() {
     let read = added_dimension(&mut h, &before);
     assert!(read["record"]["kind"]["cylinder"].is_object(), "{read}");
     assert_eq!(read["text"], "Ø12.00", "{read}");
+}
+
+/// A cone seen side on is dimensioned by its outline too: one of its outline lines, or both, gives
+/// its included angle, never "isn't a cylinder" (#24658). A tapered cone r6 to r3 over 100 is
+/// 2·atan(3/100) = 3.44°, a pointed one r10 over 60 is 2·atan(10/60) = 18.92°.
+#[test]
+fn dimension_tool_dimensions_a_cones_angle_from_its_outlines() {
+    use crate::drawing_workspace::dimension::refusal;
+    let tapered = json!({"radius": 6, "top_radius": 3, "height": 100, "base": [0, 0, 0], "axis": "X", "body_name": "Cone", "operation": "new"});
+    let pointed = json!({"radius": 10, "top_radius": 0, "height": 60, "base": [0, 0, 0], "axis": "X", "body_name": "Cone", "operation": "new"});
+    for (cone, outlines, text) in [(tapered, [(140.0, 182.25), (140.0, 177.75)], "3.44°"), (pointed, [(140.0, 182.5), (140.0, 177.5)], "18.92°")] {
+        for picks in [&outlines[..1], &outlines[..]] {
+            let mut h = side_on_dimensioning(&[("solid.cone", cone.clone())], &outlines);
+            let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+            for &(x, y) in picks {
+                click_paper(&mut h, x as f32, y as f32);
+            }
+            assert_eq!(refusal(&h.app), None, "{} outline(s) of {cone}", picks.len());
+            click_paper(&mut h, 100.0, 180.0);
+            let read = added_dimension(&mut h, &before);
+            assert!(read["record"]["kind"]["cone"].is_object(), "{read}");
+            assert_eq!(read["text"], text, "{read}");
+        }
+    }
+}
+
+/// One outline of a torus has no size a drawing dimension reads off it: the tool waits for a second
+/// line, as for a fillet's quarter round (#27328), rather than refuse it as no cylinder (#24658).
+#[test]
+fn dimension_tool_waits_for_a_second_line_after_a_torus_outline() {
+    use crate::drawing_workspace::dimension::{picked_shapes, refusal};
+    let ring = json!({"major": 30, "minor": 8, "operation": "new", "body_name": "Ring"});
+    let mut h = side_on_dimensioning(&[("solid.torus", ring)], &[(140.0, 184.0), (121.0, 180.0)]);
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, 140.0, 184.0);
+    assert_eq!(picked_shapes(&h.app).len(), 1, "the outline is picked");
+    assert_eq!(refusal(&h.app), None);
+    click_paper(&mut h, 140.0, 215.0);
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before.len(), "nothing is placed");
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(tr!("ui.drawing_dimension_tool.second")));
 }
 
 /// Both outline lines of one cylinder, picked one after the other, are its diameter: one Ø12, not a

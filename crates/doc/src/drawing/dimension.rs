@@ -841,6 +841,22 @@ impl Document {
         picker.edge(pick).and_then(|(body, edge)| picker.round(body, edge)).is_ok()
     }
 
+    /// The curved surface the face `pick` names lies on, found as [`Document::face_reference`]
+    /// finds it and read exactly off the body's face (never its mesh), when it is one a `cylinder`,
+    /// `cone` or `sphere` dimension measures; none for any other face (a torus, a spline, a flat
+    /// face) or a pick that finds none.
+    pub fn face_round(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Option<RoundFace> {
+        let mut picker = Picker::new(self, model, path);
+        let (body, face) = picker.face(pick).ok()?;
+        let b = picker.state.bodies.get(body)?;
+        match face_surface(&b.body, face)? {
+            FaceSurface::Cylinder { .. } => Some(RoundFace::Cylinder),
+            FaceSurface::Cone { .. } => Some(RoundFace::Cone),
+            FaceSurface::Sphere { .. } => Some(RoundFace::Sphere),
+            _ => None,
+        }
+    }
+
     /// The flat face `pick` names, found as [`Document::face_reference`] finds it: a point of its
     /// plane and its normal, in the design's frame, exactly (the body's planar face, never its mesh).
     /// A face that isn't flat is refused.
@@ -1341,6 +1357,15 @@ struct OnSurface {
     /// The kernel's tolerance for faces on one surface of the body.
     tol: f64,
     exact: bool,
+}
+
+/// The curved surface a face lies on, of those a dimension measures off its outline in a view:
+/// a cylinder's Ø, a cone's included angle, a sphere's SØ or SR ([`Document::face_round`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoundFace {
+    Cylinder,
+    Cone,
+    Sphere,
 }
 
 /// A cylinder as a view shows it ([`Document::seen_cylinder`]), in the design's frame.

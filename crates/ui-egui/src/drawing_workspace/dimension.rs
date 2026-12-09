@@ -19,7 +19,10 @@ use serde_json::{Value, json};
 use solidcraft_engine::cmd::DrawingOutline;
 use solidcraft_engine::sketch::{LinearAxis, in_sector, linear_axis};
 use solidcraft_engine::{
-    doc::{drawing::dimension::EdgePick, ids},
+    doc::{
+        drawing::dimension::{EdgePick, RoundFace},
+        ids,
+    },
     drawing_dimension_paper::Turn,
     drawing_scene,
     geom::{Seg2Geom, Vec2Geom},
@@ -87,10 +90,10 @@ impl Draft {
         matches!(self.picks.as_slice(), [one] if matches!(one.on_view(), Shape::Straight([a, b]) if overall_direction(a, b).is_some()))
     }
 
-    /// Whether the picks are one outline of part of a cylinder (a fillet's quarter round), which
-    /// measures nothing alone: it waits for a second line to measure to (#27328).
+    /// Whether the picks are one outline that measures nothing alone, such as one of part of a
+    /// cylinder (a fillet's quarter round, #27328) or of a torus: it waits for a second line.
     fn waits_for_second(&self) -> bool {
-        !self.overall && matches!(self.picks.as_slice(), [one] if one.is_part_of_cylinder())
+        !self.overall && matches!(self.picks.as_slice(), [one] if one.is_outline() && outline_kind(std::slice::from_ref(one)).is_none())
     }
 
     /// Asks for the body's overall size (or the edge's own length) when [`Draft::offers_overall`].
@@ -139,6 +142,10 @@ pub(crate) struct Picked {
     /// silhouettes the stroke is, read once at the click ([`with_outline`]); none for an edge, a
     /// hover, or a face on no cylinder.
     outline: Option<DrawingOutline>,
+    /// For an outline, the curved surface its face lies on, read off the model's face once at the
+    /// click ([`with_outline`]): what one outline measures ([`outline_kind`]). None for an edge, a
+    /// hover, or a face on a surface no dimension reads off its outline (a torus).
+    round: Option<RoundFace>,
 }
 
 /// What drew a picked line: an edge of the body, or the outline (silhouette) of its curved face, by
@@ -388,16 +395,25 @@ pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Val
     })
 }
 
-/// The `kind` outline picks make. A cylinder seen side on is measured by its outline: one of its
-/// outline lines, or both, is its Ø. One outline of only part of a cylinder (a fillet's quarter
-/// round) has no Ø and measures nothing until a second line is picked (#27328). Two outlines of
-/// different cylinders, parallel on paper, are the distance across them, each by the silhouette it
-/// is ([`DrawingOutline::sides`]). An outline with an edge measures nothing.
+/// The `kind` outline picks make. A curved face seen side on is measured by its outline, by the
+/// surface the face lies on ([`Picked::round`]): one of its outline lines, or both, is a
+/// cylinder's Ø or a cone's included angle (#24658). One outline of only part of a cylinder (a
+/// fillet's quarter round) has no Ø, and one of any other surface (a sphere, a torus) no size
+/// read here: either measures nothing until a second line is picked (#27328). Two
+/// outlines of different cylinders, parallel on paper, are the distance across them, each by the
+/// silhouette it is ([`DrawingOutline::sides`]). An outline with an edge measures nothing.
 fn outline_kind(picks: &[Picked]) -> Option<Value> {
-    let cylinder = |p: &Picked| json!({"cylinder": {"face": p.edge()}});
+    let of_face = |p: &Picked| {
+        let face = json!({"face": p.edge()});
+        match p.round? {
+            RoundFace::Cylinder => (!p.is_part_of_cylinder()).then(|| json!({"cylinder": face})),
+            RoundFace::Cone => Some(json!({"cone": face})),
+            RoundFace::Sphere => None,
+        }
+    };
     match picks {
-        [one] => (!one.is_part_of_cylinder()).then(|| cylinder(one)),
-        [a, b] if a.body == b.body && a.of == b.of && a.path == b.path => Some(cylinder(a)),
+        [one] => of_face(one),
+        [a, b] if a.body == b.body && a.of == b.of && a.path == b.path => of_face(a),
         [a, b] => {
             let (Shape::Straight(on_a), Shape::Straight(on_b)) = (a.shape, b.shape) else { return None };
             // Lines that meet at an angle ([`smaller_angle`]) aren't parallel: no distance across.
@@ -479,7 +495,16 @@ fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool) -> R
     };
     Ok(Some((
         hit.view,
-        Picked { body: hit.body.body, of, path: hit.body.path, shape: shape_of(&hit.path), stroke: hit.path, turn: hit.turn, outline: None },
+        Picked {
+            body: hit.body.body,
+            of,
+            path: hit.body.path,
+            shape: shape_of(&hit.path),
+            stroke: hit.path,
+            turn: hit.turn,
+            outline: None,
+            round: None,
+        },
     )))
 }
 
@@ -490,7 +515,9 @@ fn with_outline(app: &SolveApp, view: u64, picked: Picked) -> Picked {
     let Of::Outline(face) = picked.of else { return picked };
     let at = picked.stroke.first().map(|seg| seg.point_at(0.5));
     let outline = at.and_then(|at| solidcraft_engine::cmd::drawing_outline(&app.session, view, &picked.body, face, &picked.path, at));
-    Picked { outline, ..picked }
+    let pick = EdgePick::Index { body: picked.body.clone(), index: face };
+    let round = app.session.doc.face_round(&app.session.model, &pick, &picked.path);
+    Picked { outline, round, ..picked }
 }
 
 /// The overall size of the body of a lone straight edge, when the draft asks for it: along the edge,
@@ -759,6 +786,7 @@ mod tests {
             stroke: Vec::new(),
             turn: Turn::default(),
             outline: None,
+            round: None,
         };
         add(&mut app, &view, json!({"length": {"edge": picked.edge()}})).unwrap();
     }
@@ -779,6 +807,7 @@ mod tests {
             stroke: Vec::new(),
             turn: Turn::default(),
             outline: None,
+            round: None,
         };
         let line = |z: f64| Shape::Straight([Vec2::new(0.0, z), Vec2::new(20.0, z)]);
         for picks in [[pick(bottom, line(0.0)), pick(top, line(10.0))], [pick(rim, Shape::Round(Vec2::new(10.0, 10.0))), pick(bottom, line(0.0))]] {
@@ -820,6 +849,7 @@ mod tests {
             stroke: Vec::new(),
             turn: Turn::default(),
             outline: None,
+            round: None,
         };
         let line = |z: f64| Shape::Straight([Vec2::new(0.0, z), Vec2::new(20.0, z)]);
 
@@ -870,6 +900,7 @@ mod tests {
                 stroke: Vec::new(),
                 turn: Turn::default(),
                 outline: None,
+                round: None,
             },
             Picked {
                 body: "Board".into(),
@@ -879,6 +910,7 @@ mod tests {
                 stroke: Vec::new(),
                 turn: Turn::default(),
                 outline: None,
+                round: None,
             },
         ];
         let _ = occ1;
@@ -920,6 +952,7 @@ mod tests {
             stroke: Vec::new(),
             turn: Turn::default(),
             outline: None,
+            round: None,
         };
 
         let plate_bottom = edge_on(&app, &|p| p.y.abs() < 1e-6 && p.z.abs() < 1e-6);
