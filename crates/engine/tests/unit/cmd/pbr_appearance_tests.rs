@@ -929,7 +929,7 @@ fn appearance_gestures_copy_paste_preserve_full_resolved_look_and_history() {
 fn appearance_gestures_favorite_is_a_validated_transient_request() {
     let mut s = fixture();
     let before = s.doc.clone();
-    let state = (s.undo.len(), s.redo.len(), s.revision, s.evaluations, s.is_dirty());
+    let state = (s.undo.len(), s.redo.len(), s.revision, s.evaluations(), s.is_dirty());
     for favorite in [true, false] {
         let reply = s.execute("appearance.favorite", &json!({"look":{"appearance":"Copper"},"favorite":favorite})).unwrap();
         assert_eq!(reply["look"]["name"], "Copper");
@@ -946,7 +946,7 @@ fn appearance_gestures_favorite_is_a_validated_transient_request() {
         assert!(s.execute("appearance.favorite", &params).is_err());
     }
     assert!(Arc::ptr_eq(&before, &s.doc));
-    assert_eq!((s.undo.len(), s.redo.len(), s.revision, s.evaluations, s.is_dirty()), state);
+    assert_eq!((s.undo.len(), s.redo.len(), s.revision, s.evaluations(), s.is_dirty()), state);
 }
 
 /// A placed copy's name (`KB (K:2)`, the name inspect.measure lists) and a placement's (`K:2`)

@@ -118,7 +118,7 @@ fn a_key_left_out_is_refused_by_the_check() {
     for (id, p, key) in [("render.result.regrade", json!({}), "presentation"), ("render.export", json!({"format": "png"}), "path")] {
         let messages: Vec<String> = crate::schema::issues(id, &p).into_iter().map(|i| i.message).collect();
         assert_eq!(messages, [format!("`{key}` is required")], "{id} {p}");
-        let error = |level: ParamCheck| Session { param_check: level, ..Session::default() }.execute(id, &p).err().map(|e| e.to_string());
+        let error = |level: ParamCheck| crate::schema::tests::session_at(level).execute(id, &p).err().map(|e| e.to_string());
         assert!(error(ParamCheck::Off).is_some_and(|e| e.ends_with(&format!("missing field `{key}`"))), "{id}: {:?}", error(ParamCheck::Off));
         assert!(error(ParamCheck::Strict).is_some_and(|e| e.ends_with(&format!("`{key}` is required"))), "{id}: {:?}", error(ParamCheck::Strict));
     }
@@ -130,7 +130,7 @@ fn a_key_left_out_is_refused_by_the_check() {
 fn an_unknown_key_is_refused_in_every_mode() {
     for id in ["render.status", "render.cancel", "render.result.pin", "render.result.copy", "render.result.regrade", "render.export"] {
         let p = json!({"jobs": null});
-        let error = |level: ParamCheck| Session { param_check: level, ..Session::default() }.execute(id, &p).err().map(|e| e.to_string());
+        let error = |level: ParamCheck| crate::schema::tests::session_at(level).execute(id, &p).err().map(|e| e.to_string());
         assert!(error(ParamCheck::Off).is_some_and(|e| e.contains("unknown field `jobs`")), "{id}: {:?}", error(ParamCheck::Off));
         assert!(error(ParamCheck::Strict).is_some_and(|e| e.contains("did you mean `job`?")), "{id}: {:?}", error(ParamCheck::Strict));
     }
@@ -201,7 +201,7 @@ fn render_job_commands_reply_with_their_schemas() {
 
     let progress = output_schema_for::<RenderProgress>();
     let state = reply(&mut s, "render.status", json!({"job": job}), &progress);
-    let mut before = json!(s.render_jobs.status(job).unwrap_or_else(|e| panic!("{e}")));
+    let mut before = json!(s.render_jobs_mut().status(job).unwrap_or_else(|e| panic!("{e}")));
     before["queue"] = json!(s.render_queue_state());
     assert_eq!(state, before);
     assert_eq!((&state["progress"]["phase"], &state["frame"]["width"]), (&json!("completed"), &json!(16)), "{state}");
@@ -225,7 +225,7 @@ fn render_job_commands_reply_with_their_schemas() {
 
     let cancelled = output_schema_for::<RenderCancelled>();
     let finished = reply(&mut s, "render.cancel", json!({"job": job}), &cancelled);
-    assert_eq!(finished, json!(s.render_jobs.status(job).unwrap_or_else(|e| panic!("{e}"))));
+    assert_eq!(finished, json!(s.render_jobs_mut().status(job).unwrap_or_else(|e| panic!("{e}"))));
     assert_eq!(finished["progress"]["phase"], "completed", "a finished job is left as it is");
     let running = start(&mut s);
     let stopping = reply(&mut s, "render.cancel", json!({"job": running}), &cancelled);
@@ -265,7 +265,7 @@ fn regrade_and_export_of_a_linear_master_reply_with_their_schemas() {
     for (job, format, extension) in
         [(master, "exr", "exr"), (regraded, "png", "png"), (master, "denoise_mask", "png"), (regraded, "denoise_mask", "png")]
     {
-        let frame = s.render_jobs.frame(job).unwrap_or_else(|e| panic!("{e}"));
+        let frame = s.render_jobs_mut().frame(job).unwrap_or_else(|e| panic!("{e}"));
         let mask_info = json!(frame.denoise_mask_info().unwrap_or_else(|| panic!("missing retained guide mask")));
         let expected = match format {
             "exr" => frame.linear_exr().unwrap_or_else(|| panic!("missing retained linear master")),

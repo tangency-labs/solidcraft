@@ -2455,7 +2455,7 @@ fn session_only_panel_commands_report_capability_without_touching_document_or_mo
     let revision = session.revision;
     let dirty = session.is_dirty();
     let undo = session.undo.len();
-    let evaluations = session.evaluations;
+    let evaluations = session.evaluations();
     for level in crate::schema::ParamCheck::ALL {
         session.param_check = level;
         for (id, input) in command_inputs() {
@@ -2469,7 +2469,7 @@ fn session_only_panel_commands_report_capability_without_touching_document_or_mo
     assert_eq!(session.revision, revision);
     assert_eq!(session.undo.len(), undo);
     assert_eq!(session.is_dirty(), dirty);
-    assert_eq!(session.evaluations, evaluations);
+    assert_eq!(session.evaluations(), evaluations);
 }
 
 #[test]

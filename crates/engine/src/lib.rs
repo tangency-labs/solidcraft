@@ -7067,8 +7067,6 @@ mod extent_tests;
 #[cfg(test)]
 mod format_test_util;
 #[cfg(test)]
-mod hole_reference_tests;
-#[cfg(test)]
 mod measure_centre_tests;
 #[cfg(test)]
 mod refresh_pattern_tests;

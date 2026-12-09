@@ -167,7 +167,8 @@ pub use features::shown_scope_for;
 pub use features::sketch_join_target;
 pub(crate) use features::sketch_key;
 pub(crate) use features::sketch_profiles as feature_sketch_profiles;
-pub(crate) use features::sweep_orientation;
+#[doc(hidden)]
+pub use features::sweep_orientation;
 pub(crate) use features::transform_face_motion;
 pub(crate) use features::{rail_curves_form, rail_fit_form};
 pub(crate) use features_more::MAX_SKETCH_ID;
@@ -195,7 +196,8 @@ pub use file::{use_step_import_store, wait_for_kept_designs};
 pub use frame::member_section_view;
 pub use frame_end_plate::{MemberEndFace, end_plate_refusal, end_plate_refusals, member_end_faces};
 pub use gears::gear_diameters;
-pub(crate) use inspect::color_param;
+#[doc(hidden)]
+pub use inspect::color_param;
 pub use join_pieces::Addition;
 pub use join_pieces::addition;
 pub use joints::MAX_REACH_JOINTS;
@@ -238,7 +240,8 @@ pub use sketch_modify::offset_leaves_out;
 pub use sketch_modify::trim_hover;
 pub use sketch_modify::trim_piece;
 pub use view_dxf::sketch::exportable as view_dxf_exportable;
-pub(crate) use view_navigation::camera_form;
+#[doc(hidden)]
+pub use view_navigation::camera_form;
 pub use view_navigation::standard_view;
 mod component_link;
 pub(crate) use component_link::kept_changed;
@@ -386,7 +389,8 @@ mod sketch_construction;
 mod sketch_corner_freeform;
 mod sketch_create;
 mod sketch_group;
-pub(crate) use sketch_create::AT_MUST;
+#[doc(hidden)]
+pub use sketch_create::AT_MUST;
 pub(crate) use sketch_create::MAX_TEXT_EDITS;
 mod sketch_divide;
 mod sketch_ends;
