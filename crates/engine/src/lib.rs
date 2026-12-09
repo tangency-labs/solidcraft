@@ -3183,6 +3183,12 @@ impl Session {
         Ok(self.world_state()?.bodies.iter().filter(|b| self.body_visible(&b.name)).map(|b| b.name.clone()).collect())
     }
 
+    /// The welds' beads, display only for the Welds folder: not bodies of the model, so they are
+    /// not in [`Session::world_state`], mass properties or exports.
+    pub fn weld_beads(&self) -> Arc<[solidcraft_doc::ModelBody]> {
+        self.model.weld_beads()
+    }
+
     /// The model placed in the world through component occurrences (and uncaptured moves): what
     /// to display, measure, pick and export. The same as `model.state()` without components.
     /// An error when the model cannot be placed (see [`solidcraft_doc::world_state`]).
