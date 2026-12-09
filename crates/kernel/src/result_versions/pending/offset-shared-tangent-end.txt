@@ -1,0 +1,1 @@
+offset: inward shell keeps the shared tangent ends when the underside of an overhang disappears (solidcore#3411)
