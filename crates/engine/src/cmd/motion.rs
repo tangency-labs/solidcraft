@@ -246,6 +246,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TypedContract::<crate::schema::routes::RouteDeleteParams>::new())
         .output(output_schema_for::<crate::schema::routes::RouteDeleted>)
         .params(routes::DELETE_DOC),
+    CommandSpec::new("route.body", "Cable Body", crate::checked!("route.body", routes::body))
+        .icon("trace")
+        .begins_edit()
+        .contract(&TypedContract::<crate::schema::routes::RouteBodyParams>::new())
+        .output(output_schema_for::<crate::schema::features::FeatureResult>)
+        .params(routes::BODY_DOC),
     CommandSpec::new("motion.list", "List Motion Studies", crate::checked!("motion.list", list_studies))
         .icon("list")
         .noundo()
