@@ -323,8 +323,11 @@ plugin, and nobody ever has to convert anything before sharing it.
 "entries": [
   {"name": "thread", "kind": "feature", "label": "Thread",
    "input_schema": {"type": "object", "x-solidcraft-icon": "icons/thread.svg",
-                    "properties": {"face": {"type": "string", "format": "face"},
-                                   "size": {"type": "string"}, "pitch": {"type": "number"}}}}
+                    "properties": {
+                      "face":  {"type": "array", "title": "Face", "minItems": 1, "maxItems": 1,
+                                "x-solidcraft-selection": {"version": 1, "accept": ["face"]}},
+                      "size":  {"type": "string", "title": "Size"},
+                      "pitch": {"type": "number", "title": "Pitch"}}}}
 ]
 ```
 
@@ -337,8 +340,9 @@ is the row's icon, as it is the entry's icon today.
 
 | | |
 |---|---|
-| What is stored | A `Plugin` feature row holds two versions side by side (below): the parameters, which are the smart version, and the plain version, the native commands its last run issued. With them, the label and icon, the entry name, the `api_version`, and the plugin it was made with: its id, exact version and the SHA-256 of its package. One new file in `crates/doc/src/format/pending/`, as for any format change. |
-| Parameters | Stored as the form left them, expressions included (`Tall - 100 mm`), and picks as persistent names, as a native feature stores them. The host works out the values and the current references before each run, so a change to a design parameter behind an expression reaches the plugin. |
+| What is stored | A `Plugin` feature row holds two versions side by side (below): the parameters, which are the smart version, and the plain version, the native commands its last successful run issued. With them, the label and icon, the entry name, the `api_version`, and the plugin it was made with: its id, exact version and the SHA-256 of its package. One new file in `crates/doc/src/format/pending/`, as for any format change. |
+| Parameters | Stored as the form left them, expressions included (`Tall - 100 mm`), and picks (fields marked `x-solidcraft-selection`) as persistent names, as a native feature stores them. The host works out the values and the current references before each run, so a change to a design parameter behind an expression reaches the plugin. |
+| Expressions | Today's plugin form turns a number field into a number. In a feature entry's form, every `"type": "number"` field also takes an expression, as a native dimension field does: the row stores the text, the host works it out against the design's parameters, and the schema's checks (type, minimum, maximum) run on the worked-out number, both when the form is confirmed and before each run. The plugin only ever receives numbers. An expression that can't be worked out leaves the row failed with a message naming the field. |
 | Place | The row is added where the timeline's roll marker is, like any feature, and keeps its place. Later rows stay later. |
 | Look | Drawn by the timeline's one code path for rows: the plugin's icon and label, a plugin badge, and the usual failed, suppressed and rolled-back states. |
 | Editing | Edit on the row opens the entry's form, filled with the stored parameters, through the same mechanism that reopens a native command's form. OK changes the stored parameters as one undo step, and the timeline rebuilds from that row through its normal path: everything after it is rebuilt, nothing is removed. |
@@ -352,19 +356,25 @@ plugin builds its result with ordinary model commands through `run`, as a one-sh
 | | |
 |---|---|
 | Output | The commands a run issues become the row's own steps, kept inside the row. Each run replaces the row's previous steps and nothing else, so edits the row makes to existing bodies (a cut, a lengthened board) are replayed in place, as a native cut's are. |
-| Names | The row's steps are named after the row and their order (`P12.1`, `P12.2`, ...), so a run that issues the same kinds of command in the same order gives its faces and edges the same names. A chamfer or pattern after the row that points at them keeps working when the parameters change, under the existing naming rules. |
+| Names | Each of the row's steps gets an ordinary numeric feature id from the design, stored with the plain version. A later run gives its first step the id the previous run's first step had, its second step the second id, and so on; only steps beyond the previous count get new ids, and ids of steps a run no longer issues are retired, never reused. So a run that issues the same kinds of command in the same order gives its faces and edges the same names, and a chamfer or pattern after the row that points at them keeps working when the parameters change, under the existing naming rules. |
 | What a run may do | Read the model and run model commands. Nothing else: no dialogs, forms, files, plugin storage writes or notices. A run is a pure function of its inputs, so rebuilding twice gives the same result. |
 | Limits | The same fuel, memory and host-call limits as an ordinary call. A run that traps, runs out, or issues a command that fails leaves the row failed with the plugin's message and none of its steps applied. Later rows rebuild as they do after any failed feature. Nothing crashes, and the design still saves and opens. |
 
 ### Two versions side by side
 
-Every plugin row always carries both versions, saved together every time the row runs:
+Every plugin row always carries both versions, saved together every time a run succeeds:
 
 - **The smart version**: the parameters, as the form left them. Someone with the plugin sees and
   edits the row as a thread with a size and a pitch.
-- **The plain version**: the exact model commands the last run issued, with their worked-out
-  values. These are ordinary SolidCraft steps, which section 4 already asks a plugin's output to
-  be.
+- **The plain version**: the exact model commands the last successful run issued, with their
+  worked-out values and their feature ids. These are ordinary SolidCraft steps, which section 4
+  already asks a plugin's output to be.
+
+A run that fails never touches the plain version: none of its commands are kept, not even the
+ones that worked before it failed. The row is saved as failed, with the parameters that failed and
+the plugin's message, and a failed row replays nothing on open, with or without the plugin, so
+everyone sees the same failed row. The plain version from the last successful run stays in the
+row, so Undo, or putting the parameters back, restores it exactly.
 
 Opening a design replays the plain version, with or without the plugin. The plugin runs only when
 the row or something before it changes. So the same file gives the same model whoever opens it,
@@ -395,7 +405,7 @@ designer who would rather not share the plugin's parameters can remove them:
 - **Save a Copy** offers "Without plugin data", which does the same in the copy only and leaves
   the open design as it is.
 
-The new rows keep the ids the row's steps had (`P12.1`, `P12.2`, ...), so features after them keep
+The new rows keep the numeric feature ids the row's steps had, so features after them keep
 their references, and the model is unchanged. Afterwards the design no longer mentions the plugin.
 Undo brings the rows back.
 
