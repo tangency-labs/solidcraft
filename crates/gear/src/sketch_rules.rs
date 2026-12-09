@@ -2675,7 +2675,7 @@ mod tests {
     #[test]
     fn bevel_planetary_side_view_places_sun_and_first_planet() {
         use crate::plan::BevelPlanetMode;
-        for (deg, mode, planets) in [(90.0, BevelPlanetMode::Differential, 4), (60.0, BevelPlanetMode::Single, 3), (45.0, BevelPlanetMode::Ring, 3)] {
+        for (deg, mode, planets) in [(90.0, BevelPlanetMode::Differential, 4), (60.0, BevelPlanetMode::Single, 3)] {
             let d = side_view(deg);
             let base = Spec { bevel_planet_mode: mode, planets, teeth: 20, teeth2: 10, ..Spec::defaults_for(Kind::BevelPlanetary) };
             let (m, s) = solved(Kind::BevelPlanetary, &d, base);
@@ -2696,6 +2696,14 @@ mod tests {
             assert!(u[2].abs() < 1e-9 && u[0] > 0.0, "{deg}: {u:?}");
             assert!((u[1] + det::cos(built)).abs() < 1e-9, "{deg}: {u:?} at {}", s.spec.shaft_angle);
         }
+        // A ring set whose whole teeth put the planets at 45.573°, not the drawn 45°: refused, naming both angles.
+        let d = side_view(45.0);
+        let base = Spec { bevel_planet_mode: BevelPlanetMode::Ring, planets: 3, teeth: 20, teeth2: 10, ..Spec::defaults_for(Kind::BevelPlanetary) };
+        let m = measured(Kind::BevelPlanetary, &d).unwrap();
+        let (spec, _) = spec_for(&m, &base).unwrap();
+        let (a1, a2) = axes_for(&m, &spec, &Frame::at([0.0; 3]), [0.0; 3]);
+        let e = axes::solve(&a1, a2.as_ref(), Some(Kind::BevelPlanetary), &spec, &Drive::default()).err().unwrap_or_default();
+        assert!(e.contains("45.573°") && e.contains("not the axes' 45°"), "{e}");
         let mut off = side_view(90.0);
         off.points[0] = V2::new(5.0, 0.0);
         assert!(measured(Kind::BevelPlanetary, &off).unwrap_err().contains("the sun's"));
