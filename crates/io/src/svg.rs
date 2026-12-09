@@ -95,6 +95,14 @@ fn geom_is_finite(g: &Geom2) -> bool {
 const OUT_OF_RANGE: &str = "SVG geometry is out of range: a transform or size scales a shape past the largest number SolidCraft can store";
 
 fn numbers(s: &str) -> Vec<f64> {
+    numbers_of(s, false)
+}
+
+/// The numbers in `s`. With `arc` they are the arguments of a path's arc command, where the
+/// fourth and fifth of every seven are flags. The SVG path grammar makes a flag one character,
+/// `0` or `1`, so nothing need separate it from what follows: `a9 9 0 11-18 0` is the radii 9
+/// and 9, the rotation 0, the flags 1 and 1, then -18 and 0. Icon minifiers write arcs that way.
+fn numbers_of(s: &str, arc: bool) -> Vec<f64> {
     // Numbers separated by commas/space, also "1-2" and "1.5.5" forms.
     let mut out = Vec::new();
     let b = s.as_bytes();
@@ -102,6 +110,14 @@ fn numbers(s: &str) -> Vec<f64> {
     while i < b.len() && out.len() < 1_000_000 {
         while i < b.len() && !(b[i] == b'-' || b[i] == b'+' || b[i] == b'.' || b[i].is_ascii_digit()) {
             i += 1;
+        }
+        if arc
+            && matches!(out.len() % 7, 3 | 4)
+            && let Some(flag @ (b'0' | b'1')) = b.get(i).copied()
+        {
+            out.push(f64::from(flag - b'0'));
+            i += 1;
+            continue;
         }
         let st = i;
         let mut seen_dot = false;
@@ -387,7 +403,7 @@ fn path(out: &mut Out, t: Tf, d: &str) -> Result<()> {
     for ch in d.chars() {
         if ch.is_ascii_alphabetic() && ch != 'e' && ch != 'E' {
             if let Some((c, s)) = cur.take() {
-                cmds.push((c, numbers(&s)));
+                cmds.push((c, numbers_of(&s, c.eq_ignore_ascii_case(&'a'))));
             }
             cur = Some((ch, String::new()));
         } else if let Some((_, s)) = cur.as_mut() {
@@ -395,7 +411,7 @@ fn path(out: &mut Out, t: Tf, d: &str) -> Result<()> {
         }
     }
     if let Some((c, s)) = cur.take() {
-        cmds.push((c, numbers(&s)));
+        cmds.push((c, numbers_of(&s, c.eq_ignore_ascii_case(&'a'))));
     }
     let (mut p, mut start) = (Vec2::ZERO, Vec2::ZERO);
     let mut last_c: Option<Vec2> = None; // last cubic control (for S)
@@ -1135,6 +1151,27 @@ mod tests {
         // Plain pixels.
         let g = read_svg(r#"<svg><line x1="0" y1="0" x2="96" y2="0"/></svg>"#).unwrap();
         assert!(matches!(g[0], Geom2::Line(a, b) if (a.dist(b) - 25.4).abs() < 1e-9));
+    }
+
+    /// An arc flag is one character, `0` or `1` (the SVG path grammar), so a writer may leave out
+    /// the separators around it. Each compact path here must read as its spaced form does.
+    #[test]
+    fn arc_flags_without_separators_read_as_flags() {
+        let read = |d: &str| read_svg(&format!(r#"<svg width="24mm" height="24mm" viewBox="0 0 24 24"><path d="{d}"/></svg>"#)).unwrap();
+        // Half a circle of radius 5 from (0, 0) to (10, 0): `0110` is the flags 0 and 1, then 10.
+        let half = read("M0 0 a5 5 0 0 1 10 0");
+        assert!(matches!(half.as_slice(), [Geom2::Arc { c, .. }] if c.dist(Vec2::new(5.0, 0.0)) < 1e-9), "{half:?}");
+        for compact in ["M0 0a5 5 0 0110 0", "M0 0a5 5 0 01 10 0", "M0 0a5 5 0 0 110 0", "M0 0a5,5,0,0,1,10,0"] {
+            assert_eq!(read(compact), half, "{compact}");
+        }
+        // `01.5` is the flags 0 and 1, then .5.
+        assert_eq!(read("M0 0a5 5 0 01.5 9"), read("M0 0 a5 5 0 0 1 0.5 9"));
+        // A circle as two half arcs, the way minified icons write it: `11-18` is the flags 1 and
+        // 1, then -18, and the second arc has no command letter of its own.
+        let circle = read("M21 12a9 9 0 11-18 0 9 9 0 0118 0z");
+        assert_eq!(circle, read("M21 12 a9 9 0 1 1 -18 0 a9 9 0 0 1 18 0 z"));
+        let centres: Vec<Vec2> = circle.iter().filter_map(|g| if let Geom2::Arc { c, .. } = g { Some(*c) } else { None }).collect();
+        assert!(matches!(centres.as_slice(), [a, b] if a.dist(Vec2::new(12.0, -12.0)) < 1e-9 && b.dist(Vec2::new(12.0, -12.0)) < 1e-9), "{circle:?}");
     }
 
     #[test]
