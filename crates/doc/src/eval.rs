@@ -26287,7 +26287,7 @@ mod cable_body;
 mod model_cache;
 #[path = "eval_more.rs"]
 mod more;
-pub use cable_body::swept_cable_body;
+pub use cable_body::{installation_now, solved_shape, swept_cable_body};
 pub use model_cache::{PendingChecks, SavedModel};
 #[path = "eval_ancestry.rs"]
 mod ancestry;

@@ -74,6 +74,14 @@ pub struct SpanShape {
 }
 
 impl SpanShape {
+    /// A span of `length_mm` along `points`, one a segment end, its tangents the segments' unit
+    /// directions: the shape a saved centreline stands up as, to seed a solve from. `None`
+    /// where two points a segment apart coincide, or fewer than two points are given.
+    pub fn from_points(length_mm: f64, points: Vec<Vec3>) -> Option<SpanShape> {
+        let tangents = points.windows(2).map(|pair| unit_direction(pair[1] - pair[0])).collect::<Option<Vec<_>>>()?;
+        (points.len() >= 2 && points.len() == tangents.len() + 1).then_some(SpanShape { length_mm, points, tangents })
+    }
+
     /// Whether the span lies straight between its anchors: its length their distance.
     fn pulled_straight(&self) -> bool {
         match (self.points.first(), self.points.last()) {

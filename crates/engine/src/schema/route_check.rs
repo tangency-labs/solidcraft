@@ -380,6 +380,12 @@ pub struct RouteShape {
     /// than the diameter, or `null`: nowhere on the poses solved (`samples` lists the others).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub self_contact: Option<Option<RouteSelfContact>>,
+    /// With a saved route: whether the chain followed the installation the user accepted
+    /// (`route.accept`). `true`: the first pose was seeded from it; `false`: the route holds an
+    /// acceptance but it could not seed (its saved centreline does not read back — re-accept
+    /// it), so the solve started cold; `null`: the route holds no acceptance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub followed_accepted: Option<bool>,
 }
 
 /// One pose's shape.
