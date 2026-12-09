@@ -810,7 +810,7 @@ var sc_depth: texture_2d<f32>;  // 1 texel per 4 points of the view; 0 where the
 
 | | |
 |---|---|
-| What it holds | One value per 4 by 4 points of the view: how far the visible model is there, stored in 8 bits. 0 means no model (background, grid, sketches and every other overlay). Other values run from 1/255 for the nearest visible point to 1 for the farthest, for this frame, so the picture has no size or scale: a part 10 mm or 10 m across gives the same picture at the same zoom. |
+| What it holds | One value per 4 by 4 points of the view: how far the visible model is there, stored in 8 bits. 0 means no model (background, grid, sketches and every other overlay). Other values run from 1/255 for the nearest visible point to 1 for the farthest, for this frame, so the picture has no size or scale: a part 10 mm or 10 m across gives the same picture at the same zoom. When every visible model point is equally far (a flat face seen straight on), every model texel is 1, so the model still differs from the background. |
 | What it never holds | Colours, materials, names, ids, edges, sketch geometry, hidden bodies or anything behind the nearest face. Nothing about the model that the person can't see on screen. |
 | When | Updated when the view or the model changes, at most every frame. Every texel is 0 whenever the switch below is off. Never in renders, exported pictures or prints. |
 | Who gets it | Only an `overlay` shader whose manifest entry asks with `"depth": true`, and only while the person has turned on a second switch under it in Preferences › Plugins, "Let it see the shape of the model" (`overlay_depth`, off by default). The plugin's own code never gets it: the host binds it to the shader only, and a shader's output is pixels and its `state` grid, which stays on the graphics card and is never handed to the plugin. |
@@ -837,8 +837,8 @@ fn idle_turn() -> f32  // optional: degrees per second about the view's vertical
 | Finding the gizmo | Amendment 5's edges gain `kind` 3: the view gizmo (the orientation axes and the button above them), listed like a floating bar. |
 | When it turns | Only when all of these hold: the switch below is on; nothing has been pressed, moved, scrolled or touched in the app for 5 minutes; the window is in front; no tool, command, dialog or menu is open; reduced motion is off; and `idle_turn()` returned a value other than 0 (read back a frame late, as the click box is). The speed is clamped to 30 degrees per second, and the turn stops by itself after two full turns. |
 | How | The host turns the camera about the view's vertical axis through its orbit centre, through the one camera path (`navigation::handle`), as an orbit with the pointer would. The plugin never moves the camera itself. |
-| Putting it back | On the first input of any kind, the host first restores the exact view it saved when the turn began (position, target, up direction, projection and zoom), then handles that input as usual. The turn never enters undo, never marks the design changed, and never changes a saved or named view. |
-| Who gets it | Only an `overlay` shader whose manifest entry asks with `"idle_turn": true`, while the person has turned on "Let it turn the view when I'm away" under it in Preferences › Plugins (`overlay_idle_turn`, off by default). Renders, exports and prints never see a turned view, since nothing renders while it is idle and the view is restored before any command runs. |
+| Putting it back | On the first input of any kind, and before any command runs (from a menu, a key, a plugin, MCP or the control channel, for example a render), the host first restores the exact view it saved when the turn began (position, target, up direction, projection and zoom), then handles that input as usual. The turn never enters undo, never marks the design changed, and never changes a saved or named view. |
+| Who gets it | Only an `overlay` shader whose manifest entry asks with `"idle_turn": true`, while the person has turned on "Let it turn the view when I'm away" under it in Preferences › Plugins (`overlay_idle_turn`, off by default). Renders, exports and prints never see a turned view, since a render is a command and the view is restored before any command runs. |
 
 ### Values a plugin's commands set
 
@@ -890,7 +890,8 @@ Each on the desktop renderer, with test overlays:
    with the switch off.
 7. **The idle turn undoes itself.** After a turn of any length, one pointer move restores the
    camera exactly (bit-equal position, target, up, projection, zoom), the undo history and the
-   design's changed state are as before, and every saved view is unchanged.
+   design's changed state are as before, and every saved view is unchanged. A render started over
+   the control channel during a turn renders the saved view, and the view is restored first.
 8. **The idle turn is capped.** `idle_turn()` returning 1000 turns at 30 degrees per second, and
    the turn stops after 720 degrees.
 9. **Values.** `set`, `add` and `time` entries change `sc_value` as described, with no runtime; a
