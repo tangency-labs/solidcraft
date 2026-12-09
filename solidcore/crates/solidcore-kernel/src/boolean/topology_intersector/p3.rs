@@ -721,8 +721,8 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                                         OP_CLASSES,
                                         "curve store is full",
                                     ))?;
-                            crv_class1.set_curve(Some(snapshot), false);
-                            crv_class2.set_curve(Some(snapshot), false);
+                            crv_class1.replace_curve_snapshot(snapshot);
+                            crv_class2.replace_curve_snapshot(snapshot);
                         }
                     }
                 }

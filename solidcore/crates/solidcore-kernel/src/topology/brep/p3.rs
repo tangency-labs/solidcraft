@@ -4898,10 +4898,12 @@ pub(crate) fn collapse_certified_two_edge_faces_among(
 /// Collapses any two-edge sliver face that fails `SmFace` test 33 ("Face has Coincident
 /// Edges") and whose two edges share the same two distinct vertices and are certified
 /// coincident within the larger of their tolerances ([`Curve::proved_together`]). The
-/// larger-tolerance edge is kept; the other edge's face uses move onto it and receive
-/// fresh UV trim curves on their surviving face. Each collapse runs inside a B-rep
-/// snapshot and is kept only if solid closure (`p2::is_manifold_solid`) and full Level-2
-/// validation (`check_brep`, including pointers) do not regress.
+/// tighter-tolerance edge is kept so the more accurate boundary curve and its UV trim
+/// curves stay undisturbed; the looser edge's face uses move onto it, receive fresh UV
+/// trim curves on their surviving face, and let [`update_tolerances_after_boolean`] grow
+/// the kept edge's tolerance only if that surviving face requires it. Each collapse runs
+/// inside a B-rep snapshot and is kept only if solid closure (`p2::is_manifold_solid`)
+/// and full Level-2 validation (`check_brep`, including pointers) do not regress.
 ///
 /// # Errors
 ///
@@ -4945,7 +4947,7 @@ pub fn collapse_proved_coincident_two_edge_faces(k: &mut Kernel, b: &mut Brep) -
         if !(t1.is_finite() && t2.is_finite()) {
             continue;
         }
-        let (keep, gone, tol) = if t2 > t1 { (e2, e1, t2) } else { (e1, e2, t1) };
+        let (keep, gone, tol) = if t1 <= t2 { (e1, e2, t2) } else { (e2, e1, t1) };
         if tol <= 0.0 {
             continue;
         }
@@ -4991,7 +4993,8 @@ pub fn collapse_proved_coincident_two_edge_faces(k: &mut Kernel, b: &mut Brep) -
                 if reversed {
                     edge::reverse_orientation(k, b, gone)?;
                 }
-                let Some(drop_pair) = collapse_two_edge_face_edges(k, b, scope.env, f, keep, gone)?
+                let Some(drop_pair) =
+                    collapse_two_edge_face_edges(k, b, scope.env, f, keep, gone, false)?
                 else {
                     return Ok(false);
                 };
@@ -5102,7 +5105,7 @@ fn collapse_two_edge_faces_among_inner(
         if require_zero_area && !matches!(area, Ok(OrientType::Unknown)) {
             continue;
         }
-        if collapse_two_edge_face_edges(k, b, env, f, keep, gone)?.is_some() {
+        if collapse_two_edge_face_edges(k, b, env, f, keep, gone, true)?.is_some() {
             collapsed = true;
         }
     }
@@ -5119,6 +5122,7 @@ fn collapse_two_edge_face_edges(
     f: FaceId,
     keep: EdgeId,
     gone: EdgeId,
+    grow_tolerance: bool,
 ) -> Result<Option<[EdgeuseId; 2]>> {
     // each edge is used by this face and by one other, as a solid edge is
     let (Some(rest_keep), Some(rest_drop)) = (
@@ -5171,7 +5175,11 @@ fn collapse_two_edge_face_edges(
     for eu in drop_pair {
         b.edgeuse_mut(eu)?.edge = Some(keep);
     }
-    let tolerance = b.edge(keep)?.tolerance.max(b.edge(gone)?.tolerance);
+    let tolerance = if grow_tolerance {
+        b.edge(keep)?.tolerance.max(b.edge(gone)?.tolerance)
+    } else {
+        b.edge(keep)?.tolerance
+    };
     {
         let kept = b.edge_mut(keep)?;
         kept.edgeuses = rest_keep.into_iter().chain(drop_pair).collect();
