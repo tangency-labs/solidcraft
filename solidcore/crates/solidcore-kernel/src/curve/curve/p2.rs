@@ -204,7 +204,7 @@ use crate::geom::attribute::{AttributeStore, ObjectKey};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::context::{Context, IdentitySlot};
 use crate::geom::extent1d::Extent1d;
-use crate::geom::extent2d::Extent2d;
+use crate::geom::extent2d::{Extent2d, SS_NONE};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::{
     line_line_closest_point, point_project_to_plane, segment_point_angle_deg_to_perp,
@@ -2758,7 +2758,7 @@ impl Curve {
                 // and a guess on the wrong side of the face keeps the next drops at the pole
                 // when it is a local minimum (a blunt nose turned about its axis), measuring
                 // a gap where the curve lies on the surface.
-                guess_uv = if on_pole(k, surface, domain, uv)? {
+                guess_uv = if on_pole(k, surface, uv)? {
                     None
                 } else {
                     Some(uv)
@@ -3234,65 +3234,24 @@ fn surface_knot_count<S: SurfaceEvaluate>(k: &Kernel, surface: &S, v: bool) -> R
     Ok(surface.knots(k, param, None)?.0.len())
 }
 
-/// `SmSurface::DropPoint`: the surface parameters and distance of the drop, `None`
-/// when it failed.
-/// Not upstream (#28764): whether `uv` is on a pole of `surface` over `domain`: on an edge
-/// of the domain whose row collapses to one point (its ends and middle within
-/// `EFF_ZERO_SQRT` of `uv`'s point, scaled by its size), so that the parameter along that
-/// edge says nothing about where on the surface a drop landed. A point that cannot be
-/// evaluated is not on a pole.
-fn on_pole<S: SurfaceEvaluate>(
-    k: &Kernel,
-    surface: &S,
-    domain: &Extent2d,
-    uv: Point2,
-) -> Result<bool> {
-    let on_edge = |x: f64, lo: f64, hi: f64| {
-        let slack = EFF_ZERO * (1.0 + lo.abs().max(hi.abs()));
-        (x - lo).abs() <= slack || (x - hi).abs() <= slack
-    };
-    let at_v_edge = on_edge(uv.y, domain.min.y, domain.max.y);
-    let at_u_edge = on_edge(uv.x, domain.min.x, domain.max.x);
-    if !at_u_edge && !at_v_edge {
+/// Not upstream (#28764): whether `uv` is on a pole of `surface`: on a side of its natural
+/// domain (to `SM_EFF_ZERO`, `GetPoint2dBoundaries`' default) that the surface's own singularity
+/// test finds collapsed, singular or approximately ([`SurfaceEvaluate::pole_sides`]), so that the
+/// parameter along that side says nothing about where on the surface a drop landed. The test
+/// measures the side's row against the surface's derivatives, never against its distance from
+/// the origin, so a part far from it is judged as it is at the origin.
+fn on_pole<S: SurfaceEvaluate>(k: &Kernel, surface: &S, uv: Point2) -> Result<bool> {
+    let sides = surface
+        .natural_uv_domain_with_nurb(k)?
+        .point_boundaries(uv, EFF_ZERO);
+    if sides == SS_NONE {
         return Ok(false);
     }
-    let Some(p) = surface.evaluate_point_written(k, uv)? else {
-        return Ok(false);
-    };
-    let tol = EFF_ZERO_SQRT * (1.0 + p.max_dimension());
-    let collapses = |k: &Kernel, row: [Point2; 3]| -> Result<bool> {
-        for q in row {
-            match surface.evaluate_point_written(k, q)? {
-                Some(r) if r.distance(p) <= tol => {}
-                _ => return Ok(false),
-            }
-        }
-        Ok(true)
-    };
-    let (u0, u1, v0, v1) = (domain.min.x, domain.max.x, domain.min.y, domain.max.y);
-    if at_v_edge {
-        let row = [
-            Point2::new(u0, uv.y),
-            Point2::new(0.5 * (u0 + u1), uv.y),
-            Point2::new(u1, uv.y),
-        ];
-        if collapses(k, row)? {
-            return Ok(true);
-        }
-    }
-    if at_u_edge {
-        let row = [
-            Point2::new(uv.x, v0),
-            Point2::new(uv.x, 0.5 * (v0 + v1)),
-            Point2::new(uv.x, v1),
-        ];
-        if collapses(k, row)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok((sides & surface.pole_sides(k)?) != SS_NONE)
 }
 
+/// `SmSurface::DropPoint`: the surface parameters and distance of the drop, `None`
+/// when it failed.
 fn surface_drop_point<S: SurfaceEvaluate>(
     k: &Kernel,
     surface: &S,
@@ -5542,6 +5501,27 @@ mod tests {
             .unwrap(),
             BIG_DOUBLE
         );
+    }
+
+    /// #28764 (review): a drop's side is a pole only where the surface's own singularity test finds
+    /// its row collapsed, wherever the part lies. A unit square moved 1e9 from the origin has no
+    /// pole (a tolerance growing with the distance from the origin, 15 there, called its unit
+    /// sides collapsed), and a patch whose `v = 0` row is one point has its pole there as well.
+    #[test]
+    fn a_pole_is_judged_by_the_surface_not_by_its_distance_from_the_origin() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        let k = Kernel::default();
+        for o in [Vec3::ZERO, Vec3::new(1e9, 1e9, 1e9)] {
+            let square = BSplineSurface::create_bilinear_surface(o, o + Vec3::X, o + Vec3::Y, o + Vec3::new(1.0, 1.0, 0.0))
+                .unwrap();
+            for uv in [Point2::new(0.5, 0.0), Point2::new(0.0, 0.5), Point2::new(1.0, 1.0)] {
+                assert!(!on_pole(&k, &square, uv).unwrap(), "square at {o:?}: {uv:?} called a pole");
+            }
+            let pole = BSplineSurface::create_bilinear_surface(o, o, o + Vec3::Y, o + Vec3::new(1.0, 1.0, 0.0)).unwrap();
+            assert!(on_pole(&k, &pole, Point2::new(0.3, 0.0)).unwrap(), "pole at {o:?} missed");
+            assert!(!on_pole(&k, &pole, Point2::new(0.3, 0.5)).unwrap(), "inside at {o:?} called a pole");
+            assert!(!on_pole(&k, &pole, Point2::new(0.3, 1.0)).unwrap(), "far side at {o:?} called a pole");
+        }
     }
 
     #[test]
