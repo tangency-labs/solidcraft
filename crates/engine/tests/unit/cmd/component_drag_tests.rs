@@ -91,10 +91,11 @@ fn ungrounded_designs_stay_ungrounded_through_new_parts_and_reopening() {
 }
 
 /// Assemble mode (#28099): `assemble.begin` enters it and changes nothing in the design; a move and
-/// a spin in it are one undo step each, with the part's position captured; `assemble.finish`
-/// leaves it and keeps the parts where they went. Create Sketch and a sheet sketch leave it too.
+/// a spin in it are one undo step each while it is open, with the part's position captured;
+/// `assemble.finish` leaves it, keeps the parts where they went, and folds the steps into one
+/// "Assemble" step that one Undo takes back. Create Sketch and a sheet sketch leave it too.
 #[test]
-fn assemble_mode_captures_each_drag_and_spin_as_its_own_step() {
+fn assemble_mode_captures_each_drag_and_spin_and_finish_keeps_them_as_one_step() {
     let mut s = crate::session();
     part(&mut s, "A", [0.0, 0.0, 0.0]);
     let (_, b) = part(&mut s, "B", [20.0, 0.0, 0.0]);
@@ -110,13 +111,15 @@ fn assemble_mode_captures_each_drag_and_spin_as_its_own_step() {
     let turn = json!({"origin": [25, 35, 5], "axis": [0, 0, 1], "angle": std::f64::consts::PI});
     run(&mut s, "occurrence.drag", json!({"occurrence": b, "rotate": turn, "continuous": true}));
     near(origin(&s, &[b]), [50.0, 40.0, 0.0]);
-    assert_eq!(s.undo.len(), undo + 2, "one step per drag");
+    assert_eq!(s.undo.len(), undo + 2, "one step per drag while the mode is open");
     assert!(s.pending_moves.is_empty(), "each position is captured");
-    assert_eq!(run(&mut s, "assemble.finish", json!({}))["assembling"], json!(false));
+    let finished = run(&mut s, "assemble.finish", json!({}));
+    assert_eq!((finished["assembling"].clone(), finished["steps"].clone()), (json!(false), json!(2)));
     near(origin(&s, &[b]), [50.0, 40.0, 0.0]);
-    assert_eq!(s.undo.len(), undo + 2, "Finish adds no step");
+    assert_eq!(s.undo.len(), undo + 1, "Finish folds the drag and the spin into one step");
+    assert_eq!(s.undo.last().map(|step| step.label.as_str()), Some("Assemble"));
     run(&mut s, "edit.undo", json!({}));
-    near(origin(&s, &[b]), [0.0, 30.0, 0.0]);
+    near(origin(&s, &[b]), [0.0, 0.0, 0.0]);
     run(&mut s, "assemble.begin", json!({}));
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     assert!(!s.assembling(), "Create Sketch leaves Assemble mode");

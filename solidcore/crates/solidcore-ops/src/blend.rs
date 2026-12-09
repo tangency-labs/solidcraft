@@ -53,7 +53,8 @@ use solidcore::blend::blend_corner::separate_ends::{
 };
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{
-    chain_continuation, chains_among, BlendRefusal, NotBlendable, SetbackTooShortWhy,
+    chain_continuation, chains_among, law_corner_where_it_closes, BlendRefusal, NotBlendable,
+    SetbackTooShortWhy,
 };
 use solidcore::blend::chain_seams::{
     seam_turns_for_open_round, seam_turns_off_chain, seams_back, sphere_seam_turns_off_chain,
@@ -7223,6 +7224,10 @@ fn law_pinches(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
 /// zero inside the edge, and for a law that ends at another radius than it starts at on a
 /// closed edge, by more than the body's intersection tolerance (its two ends one vertex,
 /// where the round would need both radii; the kernel's `law_ends_apart`);
+/// [`Error::LawCornerWhereItCloses`], the failure kept as its cause, in place of a generic
+/// failure to build, [`Error::BlendFailed`] or a result that is not a solid, on a closed edge
+/// whose law has a corner where the edge closes (the kernel's `law_corner_where_it_closes`,
+/// #24765);
 /// [`Error::NoRoom`] for a law whose balls fold over one another; the refusals of [`blend`];
 /// those of the result contract ([`Contract::Closed`]).
 pub fn fillet_variable(
@@ -7509,6 +7514,27 @@ fn fillet_variable_impl(
         // across the cliff there (docs/generic-blend.md §3.4), and the construction's own
         // checks refuse what does not build (§3.3 to §3.5)
         let law = FilletLaw::of_radii(degree, knots, radii, reversed)?;
+        // (#24765) a closed edge whose law has a corner where the edge closes: the round's two
+        // ends there are two circles of one ball, which the closed round joins only where they
+        // nearly coincide. Where the round then fails with no reason of its own (a generic
+        // failure, or a result that is not a solid), the failure is given as that corner, the
+        // failure kept as its cause; a typed refusal is passed on as it is
+        let corner = law_corner_where_it_closes(k, b, e, &law)?.and_then(|_| Names::of(b).edge(e));
+        let named = |error: Error| match corner {
+            Some(edge)
+                if error.is_generic_kernel_failure()
+                    || matches!(
+                        error,
+                        Error::BlendFailed { .. } | Error::NotSolid | Error::NotSolidBecause(_)
+                    ) =>
+            {
+                Error::LawCornerWhereItCloses {
+                    edge,
+                    cause: Box::new(error),
+                }
+            }
+            _ => error,
+        };
         let expect = blend_expect(k, b, contract)?;
         let (r0, r1) = (
             radii.first().copied().unwrap_or(0.0),
@@ -7532,9 +7558,9 @@ fn fillet_variable_impl(
             trim: &ConcaveTrim::on(),
         };
         if let Err(e) = pass_or_refuse(k, b, p)? {
-            return Ok(Err(e));
+            return Ok(Err(named(e)));
         }
-        done(k, b, expect, contract)
+        Ok(done(k, b, expect, contract)?.map_err(named))
     })?
 }
 

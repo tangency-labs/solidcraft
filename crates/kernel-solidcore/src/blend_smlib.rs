@@ -742,6 +742,14 @@ mod imp {
                     edge_at(body, order.as_ref(), edge),
                     edge_at(body, order.as_ref(), continues_into)
                 )),
+                // #24765: a round that failed on a closed edge whose law has a corner where the edge
+                // closes, named by a point on the edge, the round's own failure after it
+                SmError::Refused(solidcore_ops::Error::LawCornerWhereItCloses { edge, cause }) => KernelError::Invalid(format!(
+                    "the {what} on the closed edge at {} did not build; its radius law changes slope where the closed edge \
+                     meets itself, which this blend cannot build except when the two ends nearly coincide; give the law the same \
+                     slope at both ends (the {what}'s failure: {cause})",
+                    edge_at(body, order.as_ref(), edge)
+                )),
                 SmError::Refused(solidcore_ops::Error::RoundTooSmall { edge, turn, tolerance, smallest }) => KernelError::Invalid(format!(
                     "the round on the edge at {} is too small: its faces turn only {:.2}° across the edge, so the round stays within the \
                      model's tolerance ({tolerance} mm) of it and changes nothing; the smallest radius that rounds this edge is {:.3} mm",

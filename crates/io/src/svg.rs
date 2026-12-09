@@ -247,6 +247,8 @@ fn length_mm(s: &str, px_mm: f64) -> Option<f64> {
 struct Out {
     g: Vec<Geom2>,
     warnings: Vec<CurveWarning>,
+    /// The texts marked as fields: each one's place in `g` and its field's name.
+    fields: Vec<(usize, String)>,
 }
 
 /// A cubic of an imported drawing that is kept as drawn although SolidCraft's curve check
@@ -344,14 +346,18 @@ impl Out {
         if (b - a).cross(c - a).abs() < 1e-12 { self.push(Geom2::Line(a, b)) } else { self.push(Geom2::Conic { a, apex: c, b, rho: 0.5 }) }
     }
     /// The characters of a `text` element, drawn at `at` in its font size `h`: nothing when it
-    /// has none.
-    fn text(&mut self, characters: &str, (t, at, h): (Tf, Vec2, f64)) -> Result<()> {
+    /// has none. A text marked as a field is recorded under the field's name.
+    fn text(&mut self, characters: &str, (t, at, h, field): (Tf, Vec2, f64, Option<String>)) -> Result<()> {
         let text = characters.trim();
         if text.is_empty() {
             return Ok(());
         }
         let k = t.uniform().unwrap_or(1.0);
-        self.push(Geom2::Text { text: text.to_string(), at: t.apply(at), height: h * 0.7 * k, angle: t.vec(Vec2::X).angle() })
+        self.push(Geom2::Text { text: text.to_string(), at: t.apply(at), height: h * 0.7 * k, angle: t.vec(Vec2::X).angle() })?;
+        if let Some(field) = field {
+            self.fields.push((self.g.len() - 1, field));
+        }
+        Ok(())
     }
     /// Ellipse `c + rx·cos t·u + ry·sin t·v` (u at angle `phi`) from `t0` sweeping `dt`.
     fn elliptic(&mut self, t: Tf, c: Vec2, rx: f64, ry: f64, phi: f64, t0: f64, dt: f64) -> Result<()> {
@@ -590,6 +596,21 @@ fn not_drawn(name: &str, a: &[(String, String)], referenced: bool) -> bool {
     (defined_only(name) || hidden(a)) && !referenced
 }
 
+/// The radii of a `rect`'s corners (SVG 1.1, 9.2): `rx` along its width and `ry` along its
+/// height, each standing in for the other where only one is given, and neither more than half the
+/// side it runs along. Both zero where the corners are square.
+fn corner_radii(a: &[(String, String)], w: f64, h: f64) -> (f64, f64) {
+    // A negative radius is an error there: it is read as not given.
+    let given = |k: &str| attr(a, k).map(numbers).and_then(|v| v.first().copied()).filter(|r| *r >= 0.0);
+    let (rx, ry) = match (given("rx"), given("ry")) {
+        (Some(rx), Some(ry)) => (rx, ry),
+        (Some(r), None) | (None, Some(r)) => (r, r),
+        (None, None) => (0.0, 0.0),
+    };
+    let (rx, ry) = (rx.min(w / 2.0), ry.min(h / 2.0));
+    if rx > 0.0 && ry > 0.0 { (rx, ry) } else { (0.0, 0.0) }
+}
+
 /// The root element's transformation (user units to millimetres, y flipped) and its sheet in
 /// user units (`viewBox`, else `width` and `height` as a box at the origin), when it has one.
 fn root_transform(a: &[(String, String)], px_mm: f64) -> (Tf, Option<[f64; 4]>) {
@@ -762,7 +783,7 @@ impl SvgReader<'_> {
         // The viewport the elements of this range stand in, in user units: the one the reference
         // that points at them stands in, else the one the root element establishes.
         let mut containing = target.map(|r| r.containing).unwrap_or_default();
-        let mut pending_text: Option<(Tf, Vec2, f64)> = None;
+        let mut pending_text: Option<(Tf, Vec2, f64, Option<String>)> = None;
         // The characters read so far for that `text` element, and how deep the element stands: it
         // has ended when the reading is back at that depth.
         let mut text_run = TextRun::default();
@@ -893,9 +914,23 @@ impl SvgReader<'_> {
                 "rect" => {
                     let (x, y, w, h) = (num_attr(&a, "x"), num_attr(&a, "y"), num_attr(&a, "width"), num_attr(&a, "height"));
                     if w > 0.0 && h > 0.0 {
-                        let c = [Vec2::new(x, y), Vec2::new(x + w, y), Vec2::new(x + w, y + h), Vec2::new(x, y + h)];
-                        for i in 0..4 {
-                            self.out.line(tf, c[i], c[(i + 1) % 4])?;
+                        // The four sides in turn, each ending where its corner starts.
+                        let (rx, ry) = corner_radii(&a, w, h);
+                        let sides = [
+                            (Vec2::new(x + rx, y), Vec2::new(x + w - rx, y)),
+                            (Vec2::new(x + w, y + ry), Vec2::new(x + w, y + h - ry)),
+                            (Vec2::new(x + w - rx, y + h), Vec2::new(x + rx, y + h)),
+                            (Vec2::new(x, y + h - ry), Vec2::new(x, y + ry)),
+                        ];
+                        for (i, (from, to)) in sides.into_iter().enumerate() {
+                            self.out.line(tf, from, to)?;
+                            if rx > 0.0 {
+                                // A rounded corner is a quarter of the ellipse whose centre is
+                                // `rx` and `ry` in from the corner's two sides.
+                                let centre = Vec2::new(if i < 2 { x + w - rx } else { x + rx }, if i == 1 || i == 2 { y + h - ry } else { y + ry });
+                                let quarter = std::f64::consts::FRAC_PI_2;
+                                self.out.elliptic(tf, centre, rx, ry, 0.0, (i as f64 - 1.0) * quarter, quarter)?;
+                            }
                         }
                     }
                 }
@@ -924,7 +959,12 @@ impl SvgReader<'_> {
                 }
                 "text" => {
                     let size = attr(&a, "font-size").map(numbers).and_then(|v| v.first().copied()).unwrap_or(16.0);
-                    pending_text = Some((tf, Vec2::new(num_attr(&a, "x"), num_attr(&a, "y")), size));
+                    let field = ["data-field", "editable", "EditableText"]
+                        .iter()
+                        .find_map(|key| attr(&a, key))
+                        .map(|name| name.trim().chars().take(MAX_FIELD_CHARS).collect::<String>())
+                        .filter(|name| !name.is_empty());
+                    pending_text = Some((tf, Vec2::new(num_attr(&a, "x"), num_attr(&a, "y")), size, field));
                 }
                 "use" => {
                     // A reference draws the element it points at, where the reference stands
@@ -1012,6 +1052,23 @@ pub fn read_svg_drawing(text: &str) -> Result<SvgDrawing> {
 /// `dpi` dots per inch instead of the 96 of CSS: a file drawn at 72 dpi then comes in at the size
 /// it was drawn at (#20240). Lengths with their own unit (`mm`, `in`, `pt`…) keep it.
 pub fn read_svg_drawing_at(text: &str, dpi: f64) -> Result<SvgDrawing> {
+    let out = read_svg_out(text, dpi)?;
+    Ok(SvgDrawing { geometry: out.g, warnings: out.warnings })
+}
+
+/// [`read_svg`], with the texts a template marks as fields that fill in: each one's place in the
+/// geometry and its field's name, from a `data-field` attribute or FreeCAD's documented
+/// `freecad:editable` (`freecad:EditableText` in older files) on the `text` element.
+pub fn read_svg_with_fields(text: &str) -> Result<(Vec<Geom2>, Vec<(usize, String)>)> {
+    let out = read_svg_out(text, SVG_DEFAULT_DPI)?;
+    Ok((out.g, out.fields))
+}
+
+/// The most characters of a field's name a template's text keeps.
+const MAX_FIELD_CHARS: usize = 64;
+
+/// Read an SVG document at `dpi`: its geometry, the warnings about its curves and the texts marked as fields.
+fn read_svg_out(text: &str, dpi: f64) -> Result<Out> {
     if text.len() > MAX_DRAWING_BYTES {
         return Err(IoError::Invalid("the SVG file is too large".into()));
     }
@@ -1020,13 +1077,13 @@ pub fn read_svg_drawing_at(text: &str, dpi: f64) -> Result<SvgDrawing> {
         px_mm: px_mm_at(dpi),
         ids: HashMap::new(),
         indexed: false,
-        out: Out { g: Vec::new(), warnings: Vec::new() },
+        out: Out { g: Vec::new(), warnings: Vec::new(), fields: Vec::new() },
         chain: Vec::new(),
         work: 0,
         use_bytes: 0,
     };
     reader.read_span(0..text.len(), Tf::ID, 0, None)?;
-    Ok(SvgDrawing { geometry: reader.out.g, warnings: reader.out.warnings })
+    Ok(reader.out)
 }
 
 /// The elements a file names with `id`, and where each one is in the file, so that a reference
@@ -1380,6 +1437,64 @@ mod tests {
         }
     }
 
+    /// SVG 1.1, 9.2: `rx` and `ry` round a rectangle's corners. Each stands in for the other where
+    /// only one is given, and neither is more than half the side it runs along.
+    #[test]
+    fn a_rect_with_corner_radii_has_rounded_corners() {
+        let read = |rect: &str| read_svg(&format!(r#"<svg width="100mm" height="50mm" viewBox="0 0 100 50">{rect}</svg>"#)).unwrap();
+        let p = Vec2::new;
+        let near = |a: Vec2, b: Vec2| a.dist(b) < 1e-9;
+        // The four sides in turn, each followed by the corner it ends at; y is flipped.
+        let sides =
+            [(p(15.0, -10.0), p(45.0, -10.0)), (p(50.0, -15.0), p(50.0, -25.0)), (p(45.0, -30.0), p(15.0, -30.0)), (p(10.0, -25.0), p(10.0, -15.0))];
+        let centres = [p(45.0, -15.0), p(45.0, -25.0), p(15.0, -25.0), p(15.0, -15.0)];
+        for radii in [r#"rx="5""#, r#"ry="5""#, r#"rx="5" ry="5""#] {
+            let g = read(&format!(r#"<rect x="10" y="10" width="40" height="20" {radii}/>"#));
+            assert_eq!(g.len(), 8, "{radii}: {g:?}");
+            for i in 0..4 {
+                let (from, to) = sides[i];
+                assert!(matches!(g[2 * i], Geom2::Line(a, b) if near(a, from) && near(b, to)), "{radii}: side {i} of {g:?}");
+                // An arc runs anticlockwise from `a` to `b`: here from the next side back to this one.
+                let next = sides[(i + 1) % 4].0;
+                assert!(
+                    matches!(g[2 * i + 1], Geom2::Arc { c, a, b } if near(c, centres[i]) && near(a, next) && near(b, to)),
+                    "{radii}: corner {i} of {g:?}"
+                );
+            }
+        }
+        // Radii of half the sides leave no straight side: a square becomes a circle in four arcs.
+        let g = read(r#"<rect x="10" y="10" width="20" height="20" rx="10"/>"#);
+        assert_eq!(g.len(), 4, "{g:?}");
+        assert!(g.iter().all(|x| matches!(x, Geom2::Arc { c, a, .. } if near(*c, p(20.0, -20.0)) && (a.dist(*c) - 10.0).abs() < 1e-9)), "{g:?}");
+        // A radius of more than half its side is half its side: `rx` of 30 on a width of 40 is 20,
+        // so the top and bottom have no straight part and the outline starts at the top's middle.
+        let g = read(r#"<rect x="10" y="10" width="40" height="20" rx="30" ry="4"/>"#);
+        let lines: Vec<&Geom2> = g.iter().filter(|x| matches!(x, Geom2::Line(..))).collect();
+        assert!(
+            matches!(lines[..], [Geom2::Line(a, b), Geom2::Line(c, d)] if near(*a, p(50.0, -14.0)) && near(*b, p(50.0, -26.0)) && near(*c, p(10.0, -26.0)) && near(*d, p(10.0, -14.0))),
+            "{g:?}"
+        );
+        assert!(
+            matches!(g.first(), Some(Geom2::Spline { pts, control: true, degree: 3 }) if pts.first().is_some_and(|q| near(*q, p(30.0, -10.0)))),
+            "{g:?}"
+        );
+        assert!(
+            matches!(g.last(), Some(Geom2::Spline { pts, control: true, degree: 3 }) if pts.last().is_some_and(|q| near(*q, p(30.0, -10.0)))),
+            "{g:?}"
+        );
+        // No radius, a radius of nothing along one side, and a negative one (an error in SVG)
+        // leave the corners square.
+        let square = vec![
+            Geom2::Line(p(10.0, -10.0), p(50.0, -10.0)),
+            Geom2::Line(p(50.0, -10.0), p(50.0, -30.0)),
+            Geom2::Line(p(50.0, -30.0), p(10.0, -30.0)),
+            Geom2::Line(p(10.0, -30.0), p(10.0, -10.0)),
+        ];
+        for radii in ["", r#"rx="0" ry="5""#, r#"rx="5" ry="0""#, r#"rx="-5""#] {
+            assert_eq!(read(&format!(r#"<rect x="10" y="10" width="40" height="20" {radii}/>"#)), square, "{radii}");
+        }
+    }
+
     /// #11039: shapes a file only defines (`defs`, `clipPath`, `mask`, `symbol`, `marker`,
     /// `pattern`) or hides (`display: none`) are not drawn by a browser, so they are not imported.
     #[test]
@@ -1647,7 +1762,7 @@ mod tests {
                 px_mm: PX_MM,
                 ids: ids.clone(),
                 indexed: true,
-                out: Out { g: Vec::new(), warnings: Vec::new() },
+                out: Out { g: Vec::new(), warnings: Vec::new(), fields: Vec::new() },
                 chain: Vec::new(),
                 work: 0,
                 use_bytes: initial,

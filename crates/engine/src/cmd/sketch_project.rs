@@ -252,28 +252,27 @@ fn source_into(s: &Session, v: &Value, cmd: &str, target: Option<u64>) -> Result
         RefForm::Body(b) => Ok(LinkSource::Body { body: b.to_string() }),
         RefForm::Point(p) => point_source(s, p, cmd),
         RefForm::Axis(a) => axis_source(s, a, cmd),
-        RefForm::Plane(p) => Ok(LinkSource::Plane { name: plane_source_name(s, p) }),
+        RefForm::Plane(p) => plane_source(s, p, cmd),
         RefForm::Origin => Ok(LinkSource::Origin),
     }
 }
 
-/// The name a projected plane is kept by: an origin plane or a component's origin plane as given,
-/// a construction plane by its own name, which an id or another letter case finds here and the
-/// rebuild reads exactly (#28984). Anything else as given, for the projection to refuse.
-fn plane_source_name(s: &Session, p: &str) -> String {
+/// A projected plane: an origin plane by its name, a construction plane by its id, which its id
+/// or its name finds here once (#28953). Anything else as given, for the projection to refuse.
+fn plane_source(s: &Session, p: &str, cmd: &str) -> Result<LinkSource> {
     if cad_values::Plane::named(p).is_some() {
-        return p.to_string();
+        return Ok(LinkSource::Plane { name: p.to_string() });
     }
-    match s.doc.find_feature(p) {
-        Some(f) if matches!(f.kind, FeatureKind::ConstructionPlane { .. }) => f.name.clone(),
-        _ => p.to_string(),
+    match super::construct::construction_feature(s, p, "construction plane", cmd)? {
+        Some(f) if matches!(f.kind, FeatureKind::ConstructionPlane { .. }) => Ok(LinkSource::ConstructionPlane { feature: f.id }),
+        _ => Ok(LinkSource::Plane { name: p.to_string() }),
     }
 }
 
-/// A construction point by its name (#12075).
+/// A construction point by its id or name (#12075), kept by its id (#28953).
 fn point_source(s: &Session, name: &str, cmd: &str) -> Result<LinkSource> {
-    match s.doc.find_feature(name) {
-        Some(f) if matches!(f.kind, FeatureKind::ConstructionPoint { .. }) => Ok(LinkSource::ConstructionPoint { name: f.name.clone() }),
+    match super::construct::construction_feature(s, name, "construction point", cmd)? {
+        Some(f) if matches!(f.kind, FeatureKind::ConstructionPoint { .. }) => Ok(LinkSource::ConstructionPoint { feature: f.id }),
         _ => Err(bad(cmd, format!("unknown point `{name}`: the name of a construction point"))),
     }
 }
@@ -287,8 +286,8 @@ fn axis_source(s: &Session, name: &str, cmd: &str) -> Result<LinkSource> {
     if s.origin_axis(name).is_some() {
         return Ok(LinkSource::Axis { name: name.to_string() });
     }
-    match s.doc.find_feature(name) {
-        Some(f) if matches!(f.kind, FeatureKind::ConstructionAxis { .. }) => Ok(LinkSource::Axis { name: f.name.clone() }),
+    match super::construct::construction_feature(s, name, "construction axis", cmd)? {
+        Some(f) if matches!(f.kind, FeatureKind::ConstructionAxis { .. }) => Ok(LinkSource::ConstructionAxis { feature: f.id }),
         _ => Err(bad(cmd, format!("unknown axis `{name}`: X, Y, Z or the name of a construction axis"))),
     }
 }
@@ -885,7 +884,7 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
     let Ok(plane) = sketch_plane_with(&doc, &vals, id, &st) else { return Vec::new() };
     let frame = sketch_frame(s, &doc, id);
     let placed = solidcraft_doc::project::Placed { raw: &raw, component: doc.sketch_component(id) };
-    let refreshed = solidcraft_doc::project::refresh_sketch_links(captured, &vals, placed, &st, &plane, sk, attachment, frame.as_ref());
+    let refreshed = solidcraft_doc::project::refresh_sketch_links(captured, &vals, placed, &st, &plane, sk, attachment, frame.as_ref(), Some(id));
     // A link whose named face or edge is gone fails the sketch when it is evaluated; while it is
     // edited, that is what the refresh says.
     let warnings = match refreshed {

@@ -255,8 +255,8 @@ fn the_deadline_ends_a_run_on_the_hosts_clock() {
     let rt = Runtime::new(Profile::new(limits)).unwrap();
     let now = Arc::new(AtomicU64::new(0));
     let n = now.clone();
-    let r = rt.run("loop { }", &quiet().clock_ms(move || n.fetch_add(5, Ordering::Relaxed)));
-    assert_eq!(r, Err(ScriptError::Cancelled { reason: CancelReason::Deadline { ms: 100 } }));
+    let r = rt.run("loop { }", &quiet().clock_ms(move || n.fetch_add(50, Ordering::Relaxed)));
+    assert_eq!(r, Err(ScriptError::Cancelled { reason: CancelReason::Deadline { ms: 5_000 } }));
 }
 
 #[test]
@@ -264,13 +264,30 @@ fn time_inside_a_host_call_counts_toward_the_deadline() {
     let now = Arc::new(AtomicU64::new(0));
     let n = now.clone();
     let rt = Runtime::new(Profile::new(Limits::generator()).function("slow", 0, move |_, _| {
-        n.fetch_add(1000, Ordering::Relaxed);
+        n.fetch_add(10_000, Ordering::Relaxed);
         Ok(Json::Null)
     }))
     .unwrap();
     let n = now.clone();
     let r = rt.run("slow(); 1", &quiet().clock_ms(move || n.load(Ordering::Relaxed)));
-    assert_eq!(r, Err(ScriptError::Cancelled { reason: CancelReason::Deadline { ms: 100 } }));
+    assert_eq!(r, Err(ScriptError::Cancelled { reason: CancelReason::Deadline { ms: 5_000 } }));
+}
+
+#[test]
+fn a_generator_within_its_operations_finishes_on_a_busy_machine() {
+    // A loaded machine (load ~110) made each of a code's ~24 table lookups slow: 10 ms each here,
+    // 240 ms in all, which a 100 ms wall time refused. The operation limit decides, not the clock.
+    let now = Arc::new(AtomicU64::new(0));
+    let n = now.clone();
+    let rt = Runtime::new(Profile::new(Limits::generator()).function("table", 1, move |_, _| {
+        n.fetch_add(10, Ordering::Relaxed);
+        Ok(json!(1))
+    }))
+    .unwrap();
+    let n = now.clone();
+    let r = rt.run("let t = 0; for i in 0..24 { t += table(i); } t", &quiet().clock_ms(move || n.load(Ordering::Relaxed)));
+    assert_eq!(r.unwrap().value, json!(24));
+    assert_eq!(now.load(Ordering::Relaxed), 240);
 }
 
 /// Maths that answer with markers, to prove which implementation a script reaches.

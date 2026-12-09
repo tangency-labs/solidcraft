@@ -99,6 +99,7 @@ fn schemas_and_the_key_check_agree() {
             "to",
             "to2",
             "to_body_apart",
+            "to_next",
             "to_offset",
             "to_offset2",
             "touching",

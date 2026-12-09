@@ -948,6 +948,12 @@ pub fn inner_undoable() -> bool {
 /// A command running inside another (its parameters are already in component frames).
 pub struct Nested;
 
+/// How many commands are running on this thread: 0 outside any, 1 inside a command asked for
+/// directly, more inside a command that command runs for itself.
+pub(crate) fn depth() -> u32 {
+    DEPTH.with(std::cell::Cell::get)
+}
+
 impl Nested {
     /// Enter command `id`; true when it is the outermost one.
     pub fn enter(id: &str) -> (Nested, bool) {
@@ -1237,7 +1243,7 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
         // Use the same name/id precedence as timeline.redefine, not the final model:
         // the existing transform or a later feature can have moved or removed this face.
         let feature = match params.get("feature") {
-            Some(Value::String(name)) => s.doc.resolve_feature_name(name).ok(),
+            Some(Value::String(name)) => s.doc.resolve_feature_name_in(name, s.active_component).ok(),
             Some(value) => value.as_u64().and_then(|id| s.doc.feature(id)),
             None => None,
         };
