@@ -3337,6 +3337,56 @@ fn menu_labels(h: &Harness) -> Vec<String> {
         .collect()
 }
 
+/// A right-click on a parts list opens the list's menu, with Renumber first (#22861): it numbers
+/// that list's view again, closing a gap in the order shown, in one undo step of the drawing. A
+/// table is not one of the selection's objects, so the row goes by the list under the pointer, and
+/// a second list on the sheet leaves the ribbon's Renumber no single list to take.
+#[test]
+fn right_click_on_a_parts_list_renumbers_it() {
+    let mut h = Harness::new();
+    h.app.preferences.workspace_follows_view = false;
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    for (name, x) in [("Alpha", 0), ("Beta", 20), ("Gamma", 40)] {
+        h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    }
+    crate::workspace::enter(&mut h.app, "drawing").unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    // The list right-clicked sits in the middle of the sheet, clear of the panels over its edges.
+    let table = h.app.run("drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list", "set": {"place": {"at": [200.0, 150.0]}}})).unwrap();
+    let table = solidcraft_engine::doc::ids::decode(table["table"].as_str().unwrap()).unwrap();
+    h.app.run("drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list"})).unwrap();
+    h.app.session.model_focus = true;
+    h.app.run("assembly.bom.item.set", json!({"levels": "flat", "row": "2", "item": 7})).unwrap();
+    h.app.session.model_focus = false;
+    let items = |h: &mut Harness| -> Vec<Value> {
+        let bom = h.app.run("assembly.bom", json!({"levels": "flat"})).unwrap();
+        bom["rows"].as_array().unwrap().iter().map(|row| row["item"].clone()).collect()
+    };
+    assert_eq!(items(&mut h), [json!(1), json!(3), json!(7)], "a gap to close");
+    settle(&mut h);
+    let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+    let objects = drawing_scene::extract(&mut h.app.session, sheet).unwrap().objects;
+    let list = objects.iter().find(|one| one.object == table && one.kind == ObjectKind::PartsList).expect("the list is drawn");
+    // An assembly's drawing starts on A2, so the list's centre goes to the screen through the page's
+    // own camera, not `on_screen`'s A3 sheet.
+    let at = (list.bounds_mm.min + list.bounds_mm.max) * 0.5;
+    let point = OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap()).screen(at);
+    assert!(!crate::shell::covered(&h.app, point), "the list is in view at {point:?}");
+    h.step(&json!({"click": [point.x, point.y], "button": "right"})).unwrap();
+    h.frames(3);
+    assert_eq!(crate::context_menu::describe(&h.app)["open"], true, "a menu opens on the list");
+    let rows = menu_labels(&h);
+    assert_eq!(rows.first().map(String::as_str), Some("Renumber"), "the list's menu: {rows:?}");
+    assert!(!rows.iter().any(|row| row == "Delete"), "a table is not selected, so nothing to delete: {rows:?}");
+    let steps = h.app.session.undo.len();
+    crate::context_menu::pick(&mut h.app, "Renumber").unwrap();
+    assert_eq!(items(&mut h), [json!(1), json!(2), json!(3)], "closed in the order shown");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "in one undo step");
+}
+
 /// A right-click on a model line of a view offers Hide in This View (#22107): it leaves the line's
 /// body out of that view in one undo step, and Undo draws it again. Inside a face, or off the view,
 /// there is no line, and no such row.

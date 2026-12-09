@@ -323,6 +323,9 @@ pub struct MenuState {
     /// The model line under the cursor when the sheet's menu opened: its view and the body that
     /// drew it, which Hide in This View leaves out of that view (#22107).
     pub drawing_line: Option<(u64, solidcraft_engine::drawing_view::Shown)>,
+    /// The parts list under the cursor when the sheet's menu opened. A table is not one of the
+    /// selection's objects, so the menu is the list's, and Renumber numbers that list (#22861).
+    pub(crate) parts_list: Option<u64>,
     /// The sketch of the 3D Brush stroke under the right-click.
     ink_sketch: Option<u64>,
     /// The exact point of the model under the right-click: Add Note Here anchors a note there.
@@ -1155,10 +1158,17 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
     use solidcraft_engine::doc::ids::encode;
     let mut v = Vec::new();
     let drawing = app.session.drawing("drawing.inspect").ok();
+    // On a parts list the menu is the list's: Renumber numbers it, and the selection's rows stay out.
+    let list = app.menu.parts_list.filter(|_| drawing.is_some());
+    if let Some(table) = list {
+        v.push(cmd(app, "drawing.parts_list.renumber", "Renumber").with(json!({"table": encode(table)})));
+        v.push(Item::sep());
+    }
     let chosen: Vec<u64> = app
         .session
         .selection
         .iter()
+        .filter(|_| list.is_none())
         .filter_map(|s| match s {
             Sel::Drawing { drawing: d, object } if drawing.is_some_and(|open| open.id == *d) => Some(*object),
             _ => None,
@@ -2889,6 +2899,12 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 crate::drawing_workspace::edit(app, object, at);
             }
         }
+        // The list right-clicked, not the sheet's only one, as the ribbon's Renumber takes.
+        "drawing.parts_list.renumber" if item.params.is_some() => {
+            if let Err(error) = app.run("drawing.parts_list.renumber", p) {
+                app.set_status(error, true);
+            }
+        }
         "ui.drawingHideBody" => {
             if let Some(view) = p.get("view").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode)
                 && let Ok(body) =
@@ -3337,8 +3353,10 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
             _ => false,
         };
         let line = if over_view { crate::drawing_sheet_page::line_under(app, at) } else { None };
+        let list = crate::drawing_sheet_page::parts_list_under(app);
         open_on_sheet(app, at, held, under);
         app.menu.drawing_line = line;
+        app.menu.parts_list = list;
         return;
     }
     if crate::viewport::view_gizmo_at(app, at) {
@@ -3451,6 +3469,7 @@ pub(crate) fn open_on_sheet(app: &mut SolveApp, at: Pos2, held: crate::tool_modi
     app.menu.profile_sketch = None;
     app.menu.plane = None;
     app.menu.drawing_line = None;
+    app.menu.parts_list = None;
     crate::select_other::close(app);
     if let Some(sel) = under {
         let before = app.session.selection.clone();
