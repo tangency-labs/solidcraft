@@ -11,6 +11,7 @@ use solidcraft_render::{
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const MAX_FACES: usize = 128;
+pub(super) const TILED_PLACEMENT_EXTENT_MM: f32 = 2048.0;
 pub(super) const LARGE_FACES: usize = 5120;
 pub(super) const AUDIT_MAX_FACES: usize = 100_000;
 
@@ -355,10 +356,24 @@ pub fn audit_optical_shell(input: &[[[f32; 3]; 3]], eye: [f32; 3], lo: [f32; 3],
 /// Bounded placement fixture. Keeps real GPU coordinates and the original
 /// topology, contact, eye and plane requirements.
 pub(super) fn certify_extended_placement(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, cancel: &CancelToken) -> Result<Vec<f32>> {
+    certify_placement(input, eye, lo, hi, 512.0, cancel)
+}
+
+pub(super) fn certify_tiled_placement(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, cancel: &CancelToken) -> Result<Vec<f32>> {
+    // Change placement, not shape size: keep the previous 1024 mm maximum
+    // span. Retained f32 positions are not moved, rescaled or welded before
+    // certification. 2048 × 2^24 stays below the index's 1e12 domain.
+    if (0..3).any(|axis| hi[axis] - lo[axis] > 1024.0) {
+        return Err(invalid("Penumbra tiled optical shell exceeds its 1024 mm local span"));
+    }
+    certify_placement(input, eye, lo, hi, TILED_PLACEMENT_EXTENT_MM, cancel)
+}
+
+fn certify_placement(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, extent: f32, cancel: &CancelToken) -> Result<Vec<f32>> {
     if !(13..=AUDIT_MAX_FACES).contains(&input.len()) {
         return Err(invalid("placed mesh requires 13..100000 retained triangles"));
     }
-    certify_topology_in_extent(input, eye, lo, hi, true, 512.0, cancel)?;
+    certify_topology_in_extent(input, eye, lo, hi, true, extent, cancel)?;
     if input.len() <= MAX_FACES {
         return plane_ids(input, cancel);
     }
@@ -518,6 +533,26 @@ mod tests {
     fn rejects(tris: &[[V3; 3]], detail: &str) {
         let msg = check(tris).unwrap_err().to_string();
         assert!(msg.contains(detail), "{msg}");
+    }
+    #[test]
+    fn tiled_placement_preserves_plane_ids_but_not_unbounded_shells() {
+        let c = CancelToken::default();
+        let base = tetra();
+        let placed = base.iter().map(|t| t.map(|[x, y, z]| [x - 1300., y + 500., z])).collect::<Vec<_>>();
+        let lo = [-1300., 500., 0.];
+        let hi = [-1292., 508., 8.];
+        let eye = [-1280., 510., 20.];
+        assert!(certify_extended_placement(&placed, eye, lo, hi, &c).is_err());
+        let ids = certify_tiled_placement(&placed, eye, lo, hi, &c).unwrap();
+        assert_eq!(ids, plane_ids(&base, &c).unwrap());
+        assert!(certify_tiled_placement(&placed, [-1299., 501., 1.], lo, hi, &c).is_err());
+        let mut far = placed.clone();
+        for p in far.iter_mut().flatten() {
+            p[0] -= 900.;
+        }
+        assert!(certify_tiled_placement(&far, eye, [-2200., 500., 0.], [-2192., 508., 8.], &c).is_err());
+        let wide = base.iter().map(|t| t.map(|[x, y, z]| [x * 140., y, z])).collect::<Vec<_>>();
+        assert!(certify_tiled_placement(&wide, eye, [0.; 3], [1120., 8., 8.], &c).is_err());
     }
     #[test]
     fn axis_lattice_handles_large_model_and_tiny_coordinates_exactly() {
