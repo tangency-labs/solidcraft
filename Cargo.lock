@@ -6134,6 +6134,7 @@ version = "1.0.1"
 dependencies = [
  "solidcore-blend",
  "solidcore-deform",
+ "solidcore-develop",
  "solidcore-forms",
  "solidcore-kernel",
  "solidcore-local",
@@ -6179,6 +6180,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-develop"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
+]
+
+[[package]]
 name = "solidcore-failure"
 version = "0.1.0"
 
@@ -6196,6 +6204,7 @@ version = "1.0.1"
 dependencies = [
  "cad-geom",
  "cad-refusals",
+ "rayon",
  "serde",
  "solidcore-failure",
  "solidcore-nurbs",

@@ -471,8 +471,10 @@ pub(crate) struct Tracking {
 }
 
 impl Tracking {
-    fn reference(sk: &Sketch, index: usize) -> Option<Vec2> {
-        if !solidcraft_engine::view::sketch_curve_visible(sk, index) {
+    /// `shown` is [`solidcraft_engine::view::sketch_curves_visible`] of `sk`, found once by the
+    /// caller, so a loop over the curves does not scan the sketch for each.
+    fn reference(sk: &Sketch, index: usize, shown: &[bool]) -> Option<Vec2> {
+        if !shown.get(index).copied().unwrap_or(false) {
             return None;
         }
         match sk.curves.get(index)?.kind {
@@ -488,8 +490,9 @@ impl Tracking {
         let visible = solidcraft_engine::view::SketchPointVisibility::new(sk);
         let mut used = vec![false; sk.points.len()];
         let mut shown = vec![false; sk.points.len()];
+        let shown_curves = solidcraft_engine::view::sketch_curves_visible(sk);
         for (index, curve) in sk.curves.iter().enumerate() {
-            let on = solidcraft_engine::view::sketch_curve_visible(sk, index);
+            let on = shown_curves.get(index).copied().unwrap_or(false);
             for p in curve.kind.point_ids() {
                 if let Some(u) = used.get_mut(p) {
                     *u = true;
@@ -508,7 +511,7 @@ impl Tracking {
 
     fn point_of(sk: &Sketch, reference: &TrackRef) -> Option<Vec2> {
         match reference {
-            TrackRef::Curve(id) => Self::reference(sk, sk.curve_index(id)?),
+            TrackRef::Curve(id) => Self::reference(sk, sk.curve_index(id)?, &solidcraft_engine::view::sketch_curves_visible(sk)),
             TrackRef::Point(id) => {
                 let index = sk.point_index(id)?;
                 Self::point_references(sk).get(index).copied().unwrap_or(false).then(|| sk.point(index)).flatten()
@@ -519,6 +522,7 @@ impl Tracking {
     /// The straight edges whose midpoint guides are live, with those midpoints, so a point placed
     /// on such a guide can stay lined up with it (#13413).
     pub(crate) fn line_midpoints(&self, sk: &Sketch) -> Vec<(String, Vec2)> {
+        let shown = solidcraft_engine::view::sketch_curves_visible(sk);
         [&self.anchor, &self.previous]
             .into_iter()
             .flatten()
@@ -526,7 +530,7 @@ impl Tracking {
                 let TrackRef::Curve(id) = reference else { return None };
                 let index = sk.curve_index(id)?;
                 matches!(sk.curves.get(index)?.kind, CurveKind::Line { .. }).then_some(())?;
-                Some((id.clone(), Self::reference(sk, index)?))
+                Some((id.clone(), Self::reference(sk, index, &shown)?))
             })
             .collect()
     }
@@ -654,8 +658,9 @@ impl Tracking {
         // Centres and midpoints come first, so a point on one of them names the curve.
         let mut nearest = 8.0;
         let mut nearest_ref = None;
+        let shown = solidcraft_engine::view::sketch_curves_visible(sk);
         for (index, curve) in sk.curves.iter().enumerate() {
-            let Some(p) = Self::reference(sk, index).and_then(to).filter(|p| proj.rect.contains(*p)) else { continue };
+            let Some(p) = Self::reference(sk, index, &shown).and_then(to).filter(|p| proj.rect.contains(*p)) else { continue };
             let distance = cursor.distance(p);
             if distance < nearest {
                 nearest = distance;

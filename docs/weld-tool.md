@@ -147,6 +147,34 @@ Welds are numbered W1, W2, … in creation order. A weld may carry a `label`
 (at most 16 bytes, unique, never `W<number>`) shown in place of its number;
 renumbering gives W1…Wn in creation order and keeps labels.
 
+`weld.export` writes the saved welds as a QA list, as `{"format":"json"}` (the default) or
+`{"format":"csv"}`. With a `path` it writes the file and takes the format from the ending
+(`.csv`, `.json`) when `format` is left out; without one the text comes back in the reply. It
+reads the records only: nothing is built, measured or changed, and a weld that does not build is
+listed like any other. Welds come in number order. `ids`, `numbers`, `process` and `weld_type`
+narrow the list (a weld must pass every filter given). `"bom": true` puts a UTF-8 byte order
+mark before a CSV for Excel; the default is none.
+
+The JSON is `{"format":"solidcraft.weld_qa","version":1,"units":…,"welds":[…]}`, one object a
+weld with its `sides` nested. Every key is always there; a value the record does not hold is
+`null`, never `0`. The CSV has one row per side under fixed English column names (units in the
+name, `.` as the decimal mark), every field quoted, a missing value an empty field, and text a
+spreadsheet would run as a formula written with a leading `'`. Both rows of a two-sided weld
+carry the same `id`, and `side_count` says how many rows the weld has.
+
+- `joint_length_mm` is a value of the weld, repeated on each of its CSV rows: count it once per
+  `id`. No record holds it yet, so it is `null` / empty in this version.
+- `deposited_length_mm` is the specified deposited length. For an intermittent weld it comes
+  from the saved spans, count × element length, for each side; it is not the travel summed over
+  passes. In the CSV it is that row's side. In the JSON the weld's value is the sum of its
+  sides when every side's length is known. It is `null` / empty where the saved settings do
+  not give the length, and for a continuous weld, which may cover only part of its joint.
+- `passes` is the saved passes per layer (JSON list, CSV `1;2;3`), with `layer_count` and
+  `pass_total`; all three are `null` / empty for a weld with no pass layout.
+- `execution_class`, `status` and `status_reason` are reserved and always `null` / empty: no
+  record holds an execution class, and status needs each weld's geometry followed.
+- Both sides of a two-sided weld share one set of settings today, so its two sides are equal.
+
 Joint finding (`weld_joints::find_joints`) is part of picking: for two placed parts it
 returns where a weld can run between them, from planar faces and straight edges:
 inside corners (an edge of one part on a face of the other: T, corner and lap joints)

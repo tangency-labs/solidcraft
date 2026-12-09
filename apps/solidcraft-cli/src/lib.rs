@@ -859,14 +859,37 @@ fn run_script_warning(s: &mut Session, path: &str, script: &Value) -> Result<Vec
     run_script_noting(s, path, script, &mut Vec::new())
 }
 
+/// Whether a command id might read or restore undo/redo step evaluations.
+fn command_may_undo(id: &str) -> bool {
+    matches!(id, "edit.undo" | "edit.redo" | "edit.checkpoint" | "edit.restore_checkpoint" | "engine.batch") || id.starts_with("plugin.")
+}
+
+/// Whether a CLI script contains any command that might undo, redo, or restore a checkpoint.
+/// Scripts without one never consume kept step evaluations, so disabling them avoids pinning
+/// superseded model states across an edit's evaluation (#29271).
+fn script_may_undo(script: &Value) -> bool {
+    let steps = script.as_array().or_else(|| script.get("commands").and_then(Value::as_array));
+    let Some(list) = steps else {
+        return true;
+    };
+    list.iter().any(|step| step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).is_none_or(command_may_undo))
+}
+
 /// [`run_script_warning`], also keeping in `lost` what each `component.update_links` step
 /// warned about (a feature that newly fails after the update, as `<feature>: <error>`).
 fn run_script_noting(s: &mut Session, path: &str, script: &Value, lost: &mut Vec<String>) -> Result<Vec<Value>, String> {
-    s.run_script_each(script, &mut |step, r| {
-        print_param_warnings(path, step, r);
-        note_lost_references(r, lost);
-    })
-    .map_err(|e| e.to_string())
+    let prev = s.keep_step_evaluations();
+    if !script_may_undo(script) {
+        s.set_keep_step_evaluations(false);
+    }
+    let result = s
+        .run_script_each(script, &mut |step, r| {
+            print_param_warnings(path, step, r);
+            note_lost_references(r, lost);
+        })
+        .map_err(|e| e.to_string());
+    s.set_keep_step_evaluations(prev);
+    result
 }
 
 /// The warnings of a `component.update_links` result that updated something, added to `lost`.
@@ -1080,12 +1103,18 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         let script = path.ok_or(needs)?;
         let mut v = script_of(read_script_json(script)?)?;
         override_script("run", &mut v, &for_script, base.is_some())?;
+        let prev_keep = s.keep_step_evaluations();
+        if !script_may_undo(&v) {
+            s.set_keep_step_evaluations(false);
+        }
         let run = s
             .run_script_kept(&v, timings.then_some(profile), &mut |step, r| {
                 print_param_warnings(script, step, r);
                 note_lost_references(r, &mut lost);
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string());
+        s.set_keep_step_evaluations(prev_keep);
+        let run = run?;
         let mut out = match run.timings {
             Some(mut t) => {
                 if want_results && let Some(o) = t.as_object_mut() {
@@ -2033,6 +2062,9 @@ fn cmd_exec(args: &[String]) -> Result<(), String> {
         Some(path) => load(path)?,
         None => Session::default(),
     };
+    if !command_may_undo(id) {
+        s.set_keep_step_evaluations(false);
+    }
     let v = s.execute(id, &p).map_err(|e| e.to_string())?;
     if let Some(path) = save {
         settle_import_checks(&mut s);
@@ -2875,5 +2907,29 @@ mod dispatch_tests {
         assert!(!is_cli_name(OsStr::new("solidcraft")));
         assert!(!is_cli_name(OsStr::new("SolidCraft")));
         assert!(!is_cli_name(OsStr::new("")));
+    }
+
+    #[test]
+    fn script_may_undo_inspects_array_and_commands_wrapper() {
+        use super::script_may_undo;
+        use serde_json::json;
+
+        let renames = json!([
+            {"command": "body.rename", "params": {"body": "Box1", "name": "A"}},
+            {"command": "body.rename", "params": {"body": "Box2", "name": "B"}},
+        ]);
+        assert!(!script_may_undo(&renames));
+        assert!(!script_may_undo(&json!({"commands": renames})));
+
+        let with_undo = json!([
+            {"command": "body.rename", "params": {"body": "Box1", "name": "A"}},
+            {"command": "edit.undo", "params": {}},
+        ]);
+        assert!(script_may_undo(&with_undo));
+        assert!(script_may_undo(&json!({"commands": with_undo})));
+
+        // Unsupported script forms fall back conservatively to keeping step evaluations.
+        assert!(script_may_undo(&json!({"other": []})));
+        assert!(script_may_undo(&json!("not-a-script")));
     }
 }

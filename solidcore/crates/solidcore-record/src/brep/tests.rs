@@ -1181,6 +1181,7 @@ fn a_sweep() -> sweep::SweepDefinition {
         half_angles: vec![quarter; 8],
         map: sweep::SweepMap::default(),
         bound: 1e-7,
+        normal_offset: None,
     }
 }
 
