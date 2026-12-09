@@ -977,12 +977,16 @@ fn check_font_path(path: &str, dirs: Vec<std::path::PathBuf>) -> Result<()> {
 
 /// The installed-font folders an agent may read fonts in. Only whole local paths count: a folder
 /// built from an empty `HOME` would name a folder under the current one, and a redirected
-/// `%LOCALAPPDATA%` can name a network share. The folders named by environment variables and the
-/// font files fontconfig or the registry list one by one are not granted, so the grant never
-/// names a settings file.
+/// `%LOCALAPPDATA%` can name a network share. The folders named by `SOLIDCRAFT_FONT_DIRS` or
+/// `CRAFT_FONTS_DIR` and the font files fontconfig or the registry list one by one are not
+/// granted, so the grant never names a settings file.
 fn font_folders() -> Vec<std::path::PathBuf> {
-    let local = |dir: &std::path::PathBuf| dir.is_absolute() && remote(&dir.to_string_lossy()).is_none();
-    solidcraft_doc::sketch::installed_font_folders().into_iter().filter(local).collect()
+    local_folders(solidcraft_doc::sketch::installed_font_folders())
+}
+
+/// The folders of `dirs` that are whole paths on this computer.
+fn local_folders(dirs: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    dirs.into_iter().filter(|dir| dir.is_absolute() && remote(&dir.to_string_lossy()).is_none()).collect()
 }
 
 /// The checks the layers below ask before reading a file a design names (sketch text's font
@@ -1890,6 +1894,24 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Only whole local folders are granted: a relative folder (from an empty `HOME`) and a
+    /// network share (a redirected `%LOCALAPPDATA%`) are dropped.
+    #[test]
+    fn only_whole_local_font_folders_are_granted() {
+        use std::path::PathBuf;
+        let local = if cfg!(windows) { r"C:\Windows\Fonts" } else { "/usr/share/fonts" };
+        let dirs = [
+            local,
+            "Library/Fonts",
+            "fonts",
+            r"\\server\share\Microsoft\Windows\Fonts",
+            "//server/share/fonts",
+            r"\\?\UNC\server\share\Fonts",
+            r"\\.\pipe\Fonts",
+        ];
+        assert_eq!(super::local_folders(dirs.iter().map(PathBuf::from).collect()), vec![PathBuf::from(local)]);
+    }
+
     /// The font folders an agent may read are whole paths and never a font settings file, a
     /// network share or a folder named by an environment variable.
     #[test]
@@ -1908,8 +1930,9 @@ mod tests {
     }
 
     /// An agent finds installed fonts by family name, as the app does, and can read one: on
-    /// macOS that was refused before (the grant held only the Windows font folders).
-    #[cfg(any(target_os = "macos", windows))]
+    /// macOS and Linux that was refused before (the grant held only the Windows font folders).
+    /// A Linux machine with no fonts in its font folders has nothing to find.
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn an_agent_finds_and_reads_installed_font_families() {
         super::install_checks();
@@ -1919,6 +1942,9 @@ mod tests {
             let read = families.first().map(|family| solidcraft_doc::sketch::font_data(Some(family)).map(|_| ()).map_err(|e| e.to_string()));
             (families, read)
         });
+        if cfg!(target_os = "linux") && in_scope.0.is_empty() {
+            return;
+        }
         assert!(!in_scope.0.is_empty(), "an agent finds installed fonts");
         // A font linked in from outside the font folders stays out of an agent's reach.
         assert!(in_scope.0.iter().all(|family| installed.contains(family)));
