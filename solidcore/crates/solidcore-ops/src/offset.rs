@@ -726,14 +726,19 @@ pub fn offset_faces_with(
         // (#27064) a whole cylinder wall between two planes square to its axis (a drilled hole,
         // a turned boss) moves by one Boolean with the ring between its radii, not by the
         // general move's intersections over the whole body; anything else, or a ring that
-        // fails, moves the general way (the body is as it was then)
+        // fails, moves the general way (the body is as it was then). A stop (the work budget
+        // spent, a cancel) or an unported step ends the call with the ring's own error, as the
+        // general move's would: it is not run again on a kernel that has stopped.
         let ring = match picked.as_slice() {
-            [f] => matches!(
-                solidcore::topology::brep::local_operation::offset_complete_cylinder(
-                    k, b, *f, distance
-                ),
-                Ok(Some(()))
-            ),
+            [f] => match solidcore::topology::brep::local_operation::offset_complete_cylinder(
+                k, b, *f, distance,
+            ) {
+                Ok(found) => found.is_some(),
+                Err(e) if e.is_unported_or_cancelled() => {
+                    return Ok(Err(status(e, &in_order(order))));
+                }
+                Err(_) => false,
+            },
             _ => false,
         };
         if !ring {

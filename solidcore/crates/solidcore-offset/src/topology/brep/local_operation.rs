@@ -397,6 +397,7 @@ pub fn offset_complete_cylinder(
         },
         Result::is_ok,
     )?;
+    k.work_counters.add_cylinder_ring();
     Ok(Some(()))
 }
 
