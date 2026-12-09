@@ -119,6 +119,10 @@ boolean's result is checked with `is_outward_touching_solids` instead, which all
 along an edge or at a vertex, and the boolean returns `None` for an empty result
 ([booleans.md](booleans.md) §3).
 `finish` runs level 0, so the tolerance tests of level 2 are not part of the result contract.
+A blend is the one exception: where the body it is given is a solid that passes the check at
+level 2, its result must pass it too, else it is `Error::NotSolidBecause` naming the failed check
+(`Expect::with_valid`, `solidcore-ops/src/body.rs`). A blend that opens corners into holes
+returns a sheet and is not held to it.
 
 The tests that decide each property, by the test numbers the check reports:
 
@@ -242,7 +246,11 @@ sphere or cone has poles where a whole parameter line is one point. The B-rep ma
   Vertexuse 5 a vertex sector that contains an unmarked seam. These run through
   `has_seam_problem_in_brep_mut`, reported at level 2;
 - **a pole is a vertex.** A pole inside a face must be marked by a vertex (Face 24), and a trim must
-  not turn along the collapsed boundary near it (Edgeuse 20, `has_dog_leg_near_pole`);
+  not turn along the collapsed boundary near it (Edgeuse 20, `has_dog_leg_near_pole`). Every point
+  of the collapsed boundary is the pole, so a vertex there is on the face where its trims meet it:
+  the face check (Face 12) classifies such a vertex at its edge use's trim end, not at its foot on
+  the surface, which a vertex a hair off the pole puts at the parameter of the direction it is off
+  and so outside the face's range (`topology::vertexuse::uv_on_singular_side`);
 - **a trim never jumps** across a periodic boundary (Edgeuse 7, `assert_no_periodic_jump_of`).
 
 A vertex at a shared classification boundary ends a coincident seam interval when that
@@ -303,7 +311,12 @@ make the UV trim curves (and adjust edge and vertex tolerances to the gaps they 
 4. Every edge whose tolerance differs from the one its gaps call for (`bad_small_zone_tol_3d` or
    `bad_large_zone_tol_3d`, either direction past `EFF_ZERO`) is re-measured with the formula of
    §5.2, its faces' largest tolerance as the floor, and set without the only-grow guard: a stored
-   tolerance larger than its gaps need shrinks. Where the formula's gain on the sampled gap would
+   tolerance larger than its gaps need shrinks. Its `g_ee` is the larger of the gap between the
+   edges' 3D curves and the gap the loop test measures (Loop 0, invariant 6): between the face's
+   images of the two UV trims that meet at the corner, on the loop use the test walks, where both
+   uses have a trim and both images meet the corner's vertex within their edge's and the vertex's
+   tolerances. So a trim that ends short of its edge's end inside the read tolerance keeps a
+   tolerance that covers the corner. The recorded gaps stay the 3D curves'. Where the formula's gain on the sampled gap would
    take the edge to the size class's limit (1000 times the size class's tolerance, §5.1, which a
    raise in step 2 does not move), the edge takes the certified bound of its edge/face gap
    instead (`curve_face_gap_bound`) when that bound is under the pointer check's limit (1000

@@ -113,9 +113,11 @@ fn changing_package_refreshes_the_resolution_in_the_selection_frame() {
         g.code = "TN-40".into();
         let ctx = egui::Context::default();
         let mut frame = |events| {
-            let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                 rows(&app, ui, g);
-            });
+            })
+            .textures_delta
+            .clear();
         };
         frame(Vec::new());
         frame(Vec::new());

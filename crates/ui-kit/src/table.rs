@@ -11,6 +11,31 @@ const MAX_COLUMNS: usize = 1024;
 /// Plain cell labels yield clicks to the opt-in selection layer. Explicit controls keep them.
 pub(super) const CELL_SELECTION: &str = "sc_table_cell_selection";
 
+/// Tag placed on compact table cells so inline cell controls match the tighter row height and inset.
+pub(super) const COMPACT_TABLE: &str = "sc_table_compact";
+
+pub(super) fn is_compact_cell(ui: &Ui) -> bool {
+    ui.stack().iter().any(|node| node.tags().contains(COMPACT_TABLE))
+}
+
+/// Control height inside a compact table row: `control_height - space_4`, leaving `space_2` above
+/// and below so editors and dropdowns stay unclipped and clear of adjacent row rules.
+pub(super) fn compact_cell_control_height() -> f32 {
+    let t = Tokens::get();
+    (t.control_height - t.space_4).max(t.font_label + t.space_8).min(t.control_height)
+}
+
+/// Control height inside a table cell: `row_height` in regular tables, [`compact_cell_control_height`] in compact ones.
+pub(super) fn cell_control_height(ui: &Ui) -> f32 {
+    if is_compact_cell(ui) { compact_cell_control_height() } else { row_height() }
+}
+
+/// Horizontal text inset inside a table cell: `form_inset` in regular tables, `space_6` in compact ones.
+pub(super) fn cell_inset(ui: &Ui) -> f32 {
+    let t = Tokens::get();
+    if is_compact_cell(ui) { t.space_6.min(t.form_inset) } else { t.form_inset }
+}
+
 /// Caller-owned cell coordinates. Row indices count data rows, excluding section bands.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CellSelection {
@@ -103,11 +128,13 @@ pub struct Column<'a> {
     manual: Option<f32>,
     /// Held at the left edge while the table scrolls sideways.
     frozen: bool,
+    /// Held at the right edge behind a vertical divider while the table scrolls sideways.
+    frozen_right: bool,
 }
 
 impl<'a> Column<'a> {
     pub fn new(label: &'a str, width: f32) -> Self {
-        Self { label, width, min_content_width: 0.0, icon_only: false, flexible: false, manual: None, frozen: false }
+        Self { label, width, min_content_width: 0.0, icon_only: false, flexible: false, manual: None, frozen: false, frozen_right: false }
     }
 
     /// Hold the column at a width the user chose by dragging its header divider.
@@ -142,6 +169,13 @@ impl<'a> Column<'a> {
         self
     }
 
+    /// Hold the column at the table's right edge behind a vertical hairline while the other
+    /// columns scroll sideways beneath it. Only trailing columns freeze.
+    pub fn frozen_right(mut self) -> Self {
+        self.frozen_right = true;
+        self
+    }
+
     /// Keep enough room for the measured cell controls, even in a narrow scrolling card.
     pub fn min_content_width(mut self, width: f32) -> Self {
         self.min_content_width = dimension(width);
@@ -171,6 +205,7 @@ pub struct Table<'a> {
     cell_paint: Option<CellPaint>,
     cell_rules: Vec<(egui::Painter, egui::layers::ShapeIdx, egui::Rect)>,
     cell_background: CellBackground,
+    density: TableDensity,
 }
 
 /// One reserved background slot for an entire contiguous selection, below all its cells.
@@ -244,6 +279,7 @@ fn table_sized<'a, R>(
                             slot: ui.painter().add(egui::Shape::Noop),
                             shapes: Vec::new(),
                         },
+                        density: TableDensity::Regular,
                     };
                     ui.spacing_mut().item_spacing.y = 0.0;
                     if fitted {
@@ -253,7 +289,7 @@ fn table_sized<'a, R>(
                     table.finish_selection();
                     table.finish_cells(ui);
                     if table.is_empty() && !table.empty_shown {
-                        super::text(ui, empty, super::Text::Note(id));
+                        table.show_empty(ui);
                     }
                     reveal = table.reveal;
                     result
@@ -377,6 +413,27 @@ impl<'a> Table<'a> {
         }
     }
 
+    /// Enable before adding rows for denser long lists: drops the extra `space_8` from row height
+    /// and matches cell padding. Regular tables keep [`TableDensity::Regular`] unless opted in.
+    pub fn compact(&mut self) {
+        self.density = TableDensity::Compact;
+    }
+
+    /// Set the table's row density (`Regular` or `Compact`). Call before adding rows.
+    pub fn density(&mut self, density: TableDensity) {
+        self.density = density;
+    }
+
+    /// Height of one data row in this table ([`table_row_height`] or [`compact_table_row_height`]).
+    pub fn row_height(&self) -> f32 {
+        self.density.row_height()
+    }
+
+    /// Whether this table uses compact rows.
+    pub fn is_compact(&self) -> bool {
+        self.density == TableDensity::Compact
+    }
+
     /// Enable before adding rows. Background cell targets are registered before their content,
     /// so buttons, editors and dropdowns win clicks. Opt in to editable tables only where this
     /// interaction is appropriate; selecting a cell does not start its editor. Plain cell text
@@ -457,9 +514,10 @@ impl<'a> Table<'a> {
         solidcraft_ui_registry::publish_count(&format!("dialog:table:{}:selection:cells", self.id), count as f64);
         let t = Tokens::get();
         if block.is_positive() {
-            // The visual cell box includes four points around the content. The stroke stays
+            // The visual cell box includes padding around the content. The stroke stays
             // inside that box, leaving the text in place and clear of the focus ring.
-            block = block.expand(t.space_4);
+            let pad = if self.is_compact() { vec2(t.space_4, t.space_2) } else { vec2(t.space_4, t.space_4) };
+            block = block.expand2(pad);
             let ppp = ui.ctx().pixels_per_point().max(0.5);
             block.min = (block.min.to_vec2() * ppp).round().to_pos2() / ppp;
             block.max = (block.max.to_vec2() * ppp).round().to_pos2() / ppp;
@@ -485,20 +543,76 @@ impl<'a> Table<'a> {
         if width > self.view_width * 0.5 { 0 } else { frozen }
     }
 
-    /// The cell of column `index` that starts at `left` in the scrolled content: a frozen one
-    /// held at the visible left edge, the others where they are, clipped to the right of the
-    /// frozen columns so they pass beneath them.
-    fn place(&self, index: usize, cell: egui::Rect, first_left: f32) -> (egui::Rect, Option<f32>) {
-        let frozen = self.frozen_count();
-        if frozen == 0 || self.scroll_x <= 0.0 {
-            return (cell, None);
+    /// How many trailing columns are frozen at the right edge. Only active while leading and
+    /// trailing frozen columns still leave room for scrollable columns between them.
+    fn frozen_right_count(&self) -> usize {
+        let leading = self.frozen_count();
+        let available = self.columns.len().saturating_sub(leading);
+        let trailing = self.columns.iter().rev().take(available).take_while(|c| c.frozen_right).count();
+        if trailing == 0 {
+            return 0;
         }
-        if index < frozen {
-            return (cell.translate(vec2(self.scroll_x, 0.0)), None);
+        let t = Tokens::get();
+        let leading_w = if leading > 0 { self.widths[..leading].iter().sum::<f32>() + t.space_8 * leading as f32 } else { 0.0 };
+        let trailing_w = self.widths[self.columns.len() - trailing..].iter().sum::<f32>() + t.space_8 * (trailing + 1) as f32;
+        if leading_w + trailing_w > self.view_width * 0.75 { 0 } else { trailing }
+    }
+
+    /// Shift and vertical divider X for trailing frozen columns, when active.
+    /// Returns `(first_trailing_index, shift_x, divider_x)`.
+    fn frozen_right_rail(&self, first_left: f32) -> Option<(usize, f32, f32)> {
+        let trailing = self.frozen_right_count();
+        if trailing == 0 {
+            return None;
         }
-        let gap = Tokens::get().space_8;
-        let frozen_right = first_left + self.widths.iter().take(frozen).sum::<f32>() + gap * frozen.saturating_sub(1) as f32 + self.scroll_x;
-        (cell, Some(frozen_right + gap * 0.5))
+        let t = Tokens::get();
+        let n = self.columns.len();
+        let first_trailing = n - trailing;
+        let content_left = first_left - t.space_12;
+        let content_right = content_left + self.width();
+        let visible_right = (content_left + self.scroll_x + self.view_width).min(content_right);
+        let trailing_w = self.widths[first_trailing..].iter().sum::<f32>() + t.space_8 * trailing.saturating_sub(1) as f32;
+        let natural_left = first_left + self.widths[..first_trailing].iter().sum::<f32>() + t.space_8 * first_trailing as f32;
+        let pinned_left = visible_right - t.space_8 - trailing_w;
+        let shift_x = pinned_left - natural_left;
+        let divider_x = pinned_left - t.space_8;
+        Some((first_trailing, shift_x, divider_x))
+    }
+
+    /// The cell of column `index` that starts at `left` in the scrolled content: leading frozen
+    /// columns stick to the left edge, trailing frozen columns stick to the right edge behind a
+    /// vertical divider, and middle columns clip cleanly between them.
+    fn place(&self, index: usize, cell: egui::Rect, first_left: f32) -> PlacedCell {
+        let leading = self.frozen_count();
+        let right_rail = self.frozen_right_rail(first_left);
+        if let Some((first_trailing, shift_x, _)) = right_rail
+            && index >= first_trailing
+        {
+            return PlacedCell { rect: cell.translate(vec2(shift_x, 0.0)), clip_left: None, clip_right: None };
+        }
+        let clip_right = right_rail.map(|(_, _, divider_x)| divider_x);
+        if leading > 0 && self.scroll_x > 0.0 {
+            if index < leading {
+                return PlacedCell { rect: cell.translate(vec2(self.scroll_x, 0.0)), clip_left: None, clip_right };
+            }
+            let gap = Tokens::get().space_8;
+            let frozen_right = first_left + self.widths.iter().take(leading).sum::<f32>() + gap * leading.saturating_sub(1) as f32 + self.scroll_x;
+            return PlacedCell { rect: cell, clip_left: Some(frozen_right + gap * 0.5), clip_right };
+        }
+        PlacedCell { rect: cell, clip_left: None, clip_right }
+    }
+
+    fn paint_frozen_right_divider(&self, ui: &Ui, first_left: f32, y_range: egui::Rangef) {
+        if let Some((_, _, divider_x)) = self.frozen_right_rail(first_left) {
+            let t = Tokens::get();
+            let ppp = ui.ctx().pixels_per_point().max(0.5);
+            let x = (divider_x * ppp).round() / ppp;
+            ui.painter().vline(x, y_range, super::CardSurface(t).rule_stroke());
+            solidcraft_ui_registry::publish_rect(
+                &format!("dialog:table:{}:frozen_right_divider", self.id),
+                egui::Rect::from_x_y_ranges(x..=x, y_range),
+            );
+        }
     }
 
     /// Reveal a newly inserted row through the enclosing card's vertical scroller.
@@ -527,29 +641,37 @@ impl<'a> Table<'a> {
         ui.painter().add(super::CardSurface(t).band(rect, true));
         let mut left = rect.left() + t.space_12;
         let first_left = left;
+        let trailing = self.frozen_right_count();
         let mut dividers = Vec::new();
         for (index, (column, width)) in self.columns.iter().zip(&self.widths).enumerate() {
             let at = egui::Rect::from_min_size(egui::pos2(left, rect.top()), vec2(*width, rect.height()));
-            let (cell, clip_left) = self.place(index, at, first_left);
+            let placed = self.place(index, at, first_left);
             ui.scope_builder(
-                egui::UiBuilder::new().id_salt((&self.id, "header", index)).max_rect(cell).layout(egui::Layout::left_to_right(egui::Align::Center)),
+                egui::UiBuilder::new()
+                    .id_salt((&self.id, "header", index))
+                    .max_rect(placed.rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 |ui| {
-                    let mut clip = ui.clip_rect().intersect(cell);
-                    if let Some(x) = clip_left {
-                        clip.min.x = clip.min.x.max(x);
-                    }
+                    let clip = placed.clip(ui.clip_rect());
                     ui.set_clip_rect(clip);
                     if !header(ui, index) && !column.icon_only {
                         header_label(ui, column.label);
                     }
                 },
             );
-            solidcraft_ui_registry::publish_rect(&format!("dialog:column:{}:{}", self.id, column.label), cell);
-            if index + 1 < self.columns.len() && clip_left.is_none_or(|x| cell.right() > x) {
-                dividers.push((index, cell.right() + t.space_8 * 0.5));
+            solidcraft_ui_registry::publish_rect(&format!("dialog:column:{}:{}", self.id, column.label), placed.rect);
+            let is_frozen_right = index >= self.columns.len().saturating_sub(trailing);
+            if !is_frozen_right
+                && index + 1 < self.columns.len()
+                && placed.clip_left.is_none_or(|x| placed.rect.right() > x)
+                && placed.clip_right.is_none_or(|x| placed.rect.right() <= x + 0.5)
+            {
+                let x = placed.rect.right() + t.space_8 * 0.5;
+                dividers.push((index, placed.clip_right.map_or(x, |right| x.min(right))));
             }
             left = at.right() + t.space_8;
         }
+        self.paint_frozen_right_divider(ui, first_left, rect.y_range());
         ui.painter().hline(rect.x_range(), rect.bottom(), super::CardSurface(t).rule_stroke());
         if let Some(key) = resize {
             for (index, x) in dividers {
@@ -610,7 +732,8 @@ impl<'a> Table<'a> {
         self.previous_row = None;
         self.group_has_rows |= count > 0;
         let t = Tokens::get();
-        let (rect, _) = ui.allocate_exact_size(vec2(self.width(), row_height() - t.space_2), egui::Sense::hover());
+        let group_height = if self.is_compact() { (row_height() - t.space_6).max(t.space_16 + t.space_4) } else { row_height() - t.space_2 };
+        let (rect, _) = ui.allocate_exact_size(vec2(self.width(), group_height), egui::Sense::hover());
         let mut response = ui.interact(rect, ui.scope_id().with((&self.id, "group", key)), egui::Sense::click());
         if response.clicked() {
             *open = !*open;
@@ -703,9 +826,17 @@ impl<'a> Table<'a> {
         if count > 0 {
             self.finish_selection();
             self.previous_row = None;
-            ui.allocate_space(vec2(0.0, super::table_row_height() * count as f32));
+            ui.allocate_space(vec2(0.0, self.row_height() * count as f32));
             self.rows = self.rows.saturating_add(count);
         }
+    }
+
+    fn show_empty(&mut self, ui: &mut Ui) {
+        let t = Tokens::get();
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_4 as i8))
+            .show(ui, |ui| super::text(ui, &self.empty, super::Text::Note(&self.id)));
+        self.empty_shown = true;
     }
 
     /// The last, slim button line. Clicking asks the owner to insert a regular draft row. It is
@@ -715,10 +846,10 @@ impl<'a> Table<'a> {
         self.previous_row = None;
         let t = Tokens::get();
         if self.is_empty() && !self.empty_shown {
-            super::text(ui, &self.empty, super::Text::Note(&self.id));
-            self.empty_shown = true;
+            self.show_empty(ui);
         }
-        let size = vec2(self.width(), row_height() - t.space_4);
+        let prompt_height = if self.is_compact() { (row_height() - t.space_6).max(t.font_label + t.space_8) } else { row_height() - t.space_4 };
+        let size = vec2(self.width(), prompt_height);
         let (rect, response) = if self.frozen_count() == 0 {
             ui.allocate_exact_size(size, egui::Sense::click())
         } else {
@@ -737,7 +868,7 @@ impl<'a> Table<'a> {
 
     fn row_content(&mut self, ui: &mut Ui, key: &str, selected: bool, force: bool, add: impl FnOnce(&mut TableRow<'_>)) -> Response {
         let t = Tokens::get();
-        let (allocation, _) = ui.allocate_exact_size(vec2(self.width(), super::table_row_height()), egui::Sense::hover());
+        let (allocation, _) = ui.allocate_exact_size(vec2(self.width(), self.row_height()), egui::Sense::hover());
         let rect = allocation.shrink2(vec2(t.space_4, 0.0));
         let response = ui.interact(rect, ui.scope_id().with((&self.id, key)), egui::Sense::click());
         let hovered = ui.is_enabled() && ui.rect_contains_pointer(rect);
@@ -791,11 +922,8 @@ impl<'a> Table<'a> {
                     outline: ui.painter().add(egui::Shape::Noop),
                 });
             }
-            for (column, (cell, clip_left)) in placed.iter().enumerate() {
-                let mut shown = *cell;
-                if let Some(x) = clip_left {
-                    shown.min.x = shown.min.x.max(*x);
-                }
+            for (column, placed) in placed.iter().enumerate() {
+                let shown = placed.clip(placed.rect);
                 let target = shown.intersect(ui.clip_rect());
                 let response = ui.interact(target, ui.scope_id().with((&self.id, "cell", self.rows, column)), egui::Sense::click_and_drag());
                 ui.memory_mut(|memory| {
@@ -815,6 +943,7 @@ impl<'a> Table<'a> {
         }
         response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, key));
         solidcraft_ui_registry::publish_rect(&format!("dialog:table:{}:{key}", self.id), rect);
+        let compact = self.is_compact();
         ui.push_id((&self.id, key), |ui| {
             add(&mut TableRow {
                 ui,
@@ -826,8 +955,10 @@ impl<'a> Table<'a> {
                 left,
                 id: format!("dialog:table:{}:{key}", self.id),
                 selectable: self.cell_selection.is_some(),
+                compact,
             });
         });
+        self.paint_frozen_right_divider(ui, left, allocation.y_range());
         ui.advance_cursor_after_rect(allocation);
         if response.has_focus() {
             ui.painter().add(super::CardSurface(t).focus(rect, t.radius_md));
@@ -836,9 +967,29 @@ impl<'a> Table<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PlacedCell {
+    rect: egui::Rect,
+    clip_left: Option<f32>,
+    clip_right: Option<f32>,
+}
+
+impl PlacedCell {
+    fn clip(&self, base: egui::Rect) -> egui::Rect {
+        let mut clip = base.intersect(self.rect);
+        if let Some(x) = self.clip_left {
+            clip.min.x = clip.min.x.max(x);
+        }
+        if let Some(x) = self.clip_right {
+            clip.max.x = clip.max.x.min(x);
+        }
+        clip
+    }
+}
+
 pub struct TableRow<'a> {
     ui: &'a mut Ui,
-    placed: &'a [(egui::Rect, Option<f32>)],
+    placed: &'a [PlacedCell],
     widths: &'a [f32],
     columns: &'a [Column<'a>],
     rect: egui::Rect,
@@ -846,35 +997,40 @@ pub struct TableRow<'a> {
     left: f32,
     id: String,
     selectable: bool,
+    compact: bool,
 }
 
 impl TableRow<'_> {
     /// Place an inline field, text, choice or row actions in the next clipped cell.
     pub fn cell<R>(&mut self, add: impl FnOnce(&mut Ui) -> R) -> R {
+        self.cell_with_info(egui::UiStackInfo::default(), add)
+    }
+
+    pub(super) fn cell_with_info<R>(&mut self, info: egui::UiStackInfo, add: impl FnOnce(&mut Ui) -> R) -> R {
         let width = self.widths.get(self.column).copied().unwrap_or(0.0);
         let label = self.columns.get(self.column).map_or("", |c| c.label);
         let at = egui::Rect::from_min_size(egui::pos2(self.left, self.rect.top()), vec2(width, self.rect.height()));
-        let (rect, clip_left) = self.placed.get(self.column).copied().unwrap_or((at, None));
-        solidcraft_ui_registry::publish_rect(&format!("{}:cell:{label}", self.id), rect);
+        let placed = self.placed.get(self.column).copied().unwrap_or(PlacedCell { rect: at, clip_left: None, clip_right: None });
+        solidcraft_ui_registry::publish_rect(&format!("{}:cell:{label}", self.id), placed.rect);
         self.column += 1;
         self.left += width + Tokens::get().space_8;
-        let mut stack = egui::UiStackInfo::default().with_tag_value(super::layout::LABEL, label.to_owned());
+        let mut stack = info.with_tag_value(super::layout::LABEL, label.to_owned());
         if self.selectable {
             stack = stack.with_tag(CELL_SELECTION);
         }
+        if self.compact {
+            stack = stack.with_tag(COMPACT_TABLE);
+        }
+        let compact = self.compact;
         self.ui
             .scope_builder(
                 egui::UiBuilder::new()
                     .id_salt(self.column)
-                    .max_rect(rect)
+                    .max_rect(placed.rect)
                     .layout(egui::Layout::left_to_right(egui::Align::Center))
                     .ui_stack_info(stack),
                 |ui| {
-                    let mut clip = ui.clip_rect().intersect(rect);
-                    if let Some(x) = clip_left {
-                        clip.min.x = clip.min.x.max(x);
-                    }
-                    ui.set_clip_rect(clip);
+                    ui.set_clip_rect(placed.clip(ui.clip_rect()));
                     // Native dropdowns use the same inside focus border as cell editors.
                     // Keep this local to table cells; regular forms retain their styling.
                     let focus = solidcraft_theme::TabAccent::number_focus_color(ui);
@@ -889,6 +1045,10 @@ impl TableRow<'_> {
                         state.expansion = 0.0;
                     }
                     ui.spacing_mut().text_edit_width = width;
+                    if compact {
+                        ui.spacing_mut().interact_size.y = compact_cell_control_height();
+                        ui.spacing_mut().button_padding = vec2(t.space_6, t.space_2);
+                    }
                     add(ui)
                 },
             )
@@ -899,7 +1059,7 @@ impl TableRow<'_> {
 /// Clipped row name beside compact actions. Tokens: control_height and scope font/spacing.
 pub fn label_actions(ui: &mut Ui, text: &str, add: impl FnOnce(&mut Ui)) {
     let width = dimension(ui.available_width());
-    ui.allocate_ui_with_layout(vec2(width * LABEL_ACTIONS_SHARE, row_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+    ui.allocate_ui_with_layout(vec2(width * LABEL_ACTIONS_SHARE, cell_control_height(ui)), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         super::text(ui, text, super::Text::Cell);
     });
     add(ui);
@@ -1034,7 +1194,8 @@ pub fn removable_header(ui: &mut Ui, label: &str) -> bool {
 /// Icon-only row delete. The old Actions handles remain aliases for the bin target.
 pub fn bin_button(ui: &mut Ui, tooltip: &str) -> Response {
     let t = Tokens::get();
-    let (rect, _) = ui.allocate_exact_size(vec2(t.control_height, t.control_height), egui::Sense::hover());
+    let size = cell_control_height(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
     let response = super::actions::icon_button_colored(ui, rect, "delete", tooltip, Some(t.form_error));
     for (row, label) in
         [("Actions", "Delete"), ("Actions", "×"), (super::layout::label(ui), solidcraft_ui_text::tr_label("Delete")), (super::layout::label(ui), "×")]
@@ -1062,19 +1223,37 @@ fn paint_icon_button(ui: &Ui, rect: egui::Rect, response: &Response, label: &str
     super::text::paint_text(ui, egui::Rect::from_min_max(egui::pos2(icon.right() + t.space_6, rect.top()), rect.max), label, font, ink, false);
 }
 
-/// The Configuration Table's "+ Add column" button, above the table. It opens the column menu
-/// (a filter field and the choices), which stays open for a click inside it; entries close it.
-pub fn add_column_button<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+/// Icon-only "+" button for a table header cell (for example adding a configuration column in the
+/// frozen top-right corner of the swapped configuration table), matching [`bin_button`] below it.
+pub fn plus_button(ui: &mut Ui, label: &str) -> Response {
+    let size = cell_control_height(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
+    let response = super::actions::icon_button_at(ui, rect, "plus", label);
+    let key = format!("dialog:button:{}:{label}", super::layout::label(ui));
+    solidcraft_ui_registry::publish_handle(&key, rect.center());
+    solidcraft_ui_registry::publish_rect(&key, rect);
+    response
+}
+
+fn add_menu_button<R>(ui: &mut Ui, label: &str, sibling_label: &str, tooltip: &str, handle: &str, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     let t = Tokens::get();
-    let label = solidcraft_ui_text::tr_label("Add column");
+    let shown = solidcraft_ui_text::tr_label(label);
+    let sibling = solidcraft_ui_text::tr_label(sibling_label);
     let font = egui::FontId::proportional(t.font_label);
-    let width = ui.painter().layout_no_wrap(label.to_owned(), font, t.form_ink).size().x.ceil() + t.space_16 * 2.0 + t.space_14 + t.space_6;
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(shown.to_owned(), font.clone(), t.form_ink)
+        .size()
+        .x
+        .max(ui.painter().layout_no_wrap(sibling.to_owned(), font, t.form_ink).size().x)
+        .ceil();
+    let width = text_w + t.space_16 * 2.0 + t.space_14 + t.space_6;
     let (rect, response) = ui.allocate_exact_size(vec2(width, t.control_height), egui::Sense::click());
-    paint_icon_button(ui, rect, &response, label, true);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(solidcraft_ui_text::tr_label("Add Column"));
-    solidcraft_ui_registry::publish_handle("dialog:menu:Add Column", rect.center());
-    solidcraft_ui_registry::publish_rect("dialog:menu:Add Column", rect);
+    paint_icon_button(ui, rect, &response, shown, true);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), shown));
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(solidcraft_ui_text::tr_label(tooltip));
+    solidcraft_ui_registry::publish_handle(handle, rect.center());
+    solidcraft_ui_registry::publish_rect(handle, rect);
     let popup = Container::new(ui.ctx(), Surface::Popup).menu(&response).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     let open = popup.is_open();
     let result = popup.show(|ui| super::scope(ui, add)).map(|r| r.inner);
@@ -1082,6 +1261,18 @@ pub fn add_column_button<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> Opti
         ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     }
     result
+}
+
+/// The Configuration Table's "+ Add column" button, above the table. It opens the column menu
+/// (a filter field and the choices), which stays open for a click inside it; entries close it.
+pub fn add_column_button<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    add_menu_button(ui, "Add column", "Add row", "Add Column", "dialog:menu:Add Column", add)
+}
+
+/// The Configuration Table's "+ Add row" button, shown in place of [`add_column_button`] while
+/// configurations are displayed as columns so each added parameter, feature or look becomes a row.
+pub fn add_row_button<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    add_menu_button(ui, "Add row", "Add column", "Add Row", "dialog:menu:Add Row", add)
 }
 
 /// Active configuration status, on the same line as the name and optional Apply action.

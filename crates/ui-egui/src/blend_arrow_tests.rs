@@ -5,8 +5,8 @@
 use crate::canvas::{anchor, blend_grow_dir};
 use crate::dialogs::Kind;
 use crate::scenario::Harness;
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 
@@ -164,6 +164,82 @@ fn dragging_out_along_the_arrow_grows_fillet_and_chamfer_on_both_kinds_of_edge()
     }
 }
 
+/// Only the primary button drags a fillet's or a chamfer's arrow (owner, 12-04: a right click on
+/// a handle must never move it). A right drag and a middle drag along the arrow leave the value
+/// as it was; the middle one pans the view instead. A left drag after them still sets it.
+#[test]
+fn only_the_primary_button_drags_a_blend_arrow() {
+    for id in ["solid.fillet", "solid.chamfer"] {
+        let mut h = l_step();
+        h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+        h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+        h.app.session.selection = vec![edge(&h, INSIDE), edge(&h, OUTSIDE)];
+        h.app.start(id);
+        h.frames(3);
+        let before = value(&h);
+        for button in ["right", "middle"] {
+            let cam = h.app.cam;
+            let (at, dir) = anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            let to = at + dir.unwrap() * 6.0;
+            h.step(&json!({"drag": [{"handle": "arrow"}, {"world": [to.x, to.y, to.z]}], "button": button})).unwrap();
+            h.frames(2);
+            h.app.viewport.context_menu = None;
+            assert_eq!(value(&h), before, "{id}: a {button} drag moved the arrow");
+            if button == "middle" {
+                assert_ne!(h.app.cam, cam, "{id}: the middle drag pans the view");
+            }
+        }
+        let (at, dir) = anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let to = at + dir.unwrap() * 6.0;
+        h.step(&json!({"drag": [{"handle": "arrow"}, {"world": [to.x, to.y, to.z]}], "ctrl": true})).unwrap();
+        let after = value(&h);
+        assert!((after - 6.0).abs() < 0.3, "{id}: a left drag still sets it: {before} -> {after}");
+    }
+}
+
+/// Whether `p` is outside the 40 x 30 x 20 box at the origin.
+fn outside_box(p: Vec3) -> bool {
+    p.x < 0.0 || p.x > 40.0 || p.y < 0.0 || p.y > 30.0 || p.z < 0.0 || p.z > 20.0
+}
+
+/// A fillet's or chamfer's default size draws shorter than an arrow's shortest length. The arrow
+/// then ends on the size's point, the edge plus the size along the arrow, where a press takes it,
+/// as an extrude's head sits on its end face; its stub stands behind that point, out of the part.
+/// It used to start on the edge, so the stub ran into the part and the head stood a stub's length
+/// past the size it sets.
+#[test]
+fn a_short_fillet_or_chamfer_arrow_ends_on_its_size_with_the_stub_out_of_the_part() {
+    for id in ["solid.fillet", "solid.chamfer"] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.call("ui.view", json!({"view": "iso"}));
+        h.call("ui.view", json!({"view": "fit"}));
+        h.app.session.selection = vec![edge(&h, Vec3::new(20.0, 0.0, 20.0))];
+        h.step(&json!({"start": id})).unwrap();
+        h.frames(4);
+        let (at, dir) = anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let dir = dir.expect("the arrow");
+        let size = value(&h);
+        let on_size = at + dir * size;
+        let [x, y] = h.at(&json!({"world": [on_size.x, on_size.y, on_size.z]})).unwrap();
+        let [bx, by] = h.at(&json!({"world": [at.x, at.y, at.z]})).unwrap();
+        let head = crate::scenario::handle_at("arrow").expect("the drawn arrow");
+        let (x, y, bx, by) = (x as f32, y as f32, bx as f32, by as f32);
+        assert!(head.distance(egui::pos2(bx, by)) < 39.0, "{id}: the default size must draw shorter than the stub here");
+        assert!(head.distance(egui::pos2(x, y)) < 1.0, "{id}: the head {head:?} is on the size's point ({x}, {y})");
+        // The head is on the size's point, on the part's face or round; the stub behind it is
+        // out of the part, the way an extrude's arrow stands out of its face.
+        let (tail, head) = crate::canvas::arrow_ends(at, dir, size, 10.0, true);
+        assert!(close(head, on_size), "{id}: {head:?} vs {on_size:?}");
+        assert!(outside_box(tail), "{id}: the stub's tail {tail:?} is out of the part");
+        assert!((head.dist(tail) - 10.0).abs() < 1e-9, "{id}: the stub keeps its length");
+        // Other arrows, and sizes longer than the stub, still run from the edge.
+        assert!(close(crate::canvas::arrow_ends(at, dir, size, 10.0, false).0, at), "{id}");
+        assert!(close(crate::canvas::arrow_ends(at, dir, 12.0, 10.0, true).0, at), "{id}");
+    }
+}
+
 /// Chamfer Type "Two Distances" (#2711): Distance 1 runs along the face that faces up most (the
 /// other one with Flip) and Distance 2 along the remaining face, so the window shows an arrow
 /// for each, from the edge into its face.
@@ -251,6 +327,147 @@ fn two_distances_chamfer_box_shows_the_distance_being_edited() {
         assert_eq!((radius.as_str(), distance2.as_str()), ("3 mm", "7 mm"), "flip {flip}");
         h.app.dialog = None;
     }
+}
+
+/// A box's top front edge: its faces are the top (+z) and the front (-y), so out of the material
+/// is (0, -1, 1) / sqrt 2. The view is turned a little from iso: in the exact iso view that way
+/// out shows along the edge itself, and the drag stays a box selection (see
+/// `in_the_exact_iso_view_a_drag_that_runs_along_the_edge_stays_a_box_selection`).
+fn creative_box(creative: bool) -> Harness {
+    let mut h = iso_box(creative);
+    h.step(&json!({"call": "ui.camera", "params": {"yaw": -0.45, "pitch": 0.45, "fit": true}})).unwrap();
+    h.settle();
+    h
+}
+
+/// The same box in the exact iso view.
+fn iso_box(creative: bool) -> Harness {
+    let mut h = Harness::new();
+    h.app.preferences.creative_mode = creative;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+    h.settle();
+    h
+}
+
+/// Drag from `from` 4 mm out of the material (or into it with `push`) and release; the name of
+/// the feature it added, if any.
+fn drag_across(h: &mut Harness, from: [f64; 3], push: bool) -> Option<String> {
+    let features = h.app.session.doc.features.len();
+    let s = std::f64::consts::FRAC_1_SQRT_2 * 4.0 * if push { -1.0 } else { 1.0 };
+    h.step(&json!({"drag": [{"world": from}, {"world": [20, -s, 20.0 + s]}]})).unwrap();
+    h.frames(6);
+    h.settle();
+    assert!(h.app.dialog.is_none(), "the release applied it");
+    (h.app.session.doc.features.len() > features).then(|| h.app.session.doc.features.last().unwrap().name.clone())
+}
+
+/// In Creative Mode, pulling an edge out of the material rounds it, and the release applies the
+/// fillet: no window is left waiting for OK.
+#[test]
+fn in_creative_mode_pulling_an_edge_out_fillets_it() {
+    let mut h = creative_box(true);
+    let name = drag_across(&mut h, [20.0, 0.0, 20.0], false);
+    assert!(name.as_deref().is_some_and(|n| n.starts_with("Fillet")), "{name:?}");
+    let measured = h.app.session.execute("inspect.measure", &json!({})).unwrap();
+    assert!(measured["bodies"][0]["faces"].as_u64().unwrap_or(0) > 6, "the edge is rounded: {measured}");
+}
+
+/// In the exact iso view the top front edge's way out of the material shows along the edge, so a
+/// drag there cannot say in from out: it stays a box selection and adds nothing.
+#[test]
+fn in_the_exact_iso_view_a_drag_that_runs_along_the_edge_stays_a_box_selection() {
+    let mut h = iso_box(true);
+    assert_eq!(drag_across(&mut h, [20.0, 0.0, 20.0], false), None);
+}
+
+/// Pushing the same edge into the material cuts it flat: a chamfer.
+#[test]
+fn in_creative_mode_pushing_an_edge_in_chamfers_it() {
+    let mut h = creative_box(true);
+    let name = drag_across(&mut h, [20.0, 0.0, 20.0], true);
+    assert!(name.as_deref().is_some_and(|n| n.starts_with("Chamfer")), "{name:?}");
+}
+
+/// A press just beside the edge, on its top face, still grabs the edge rather than pulling the
+/// face.
+#[test]
+fn a_press_just_beside_an_edge_still_grabs_it() {
+    let mut h = creative_box(true);
+    let name = drag_across(&mut h, [20.0, 0.6, 20.0], false);
+    assert!(name.as_deref().is_some_and(|n| n.starts_with("Fillet")), "{name:?}");
+}
+
+/// Without Creative Mode the same pull is a box selection: nothing is filleted.
+#[test]
+fn pulling_an_edge_does_nothing_without_creative_mode() {
+    let mut h = creative_box(false);
+    let features = h.app.session.doc.features.len();
+    let s = std::f64::consts::FRAC_1_SQRT_2 * 4.0;
+    h.step(&json!({"drag": [{"world": [20, 0, 20]}, {"world": [20, -s, 20.0 + s]}]})).unwrap();
+    h.frames(6);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.doc.features.len(), features);
+}
+
+/// The edges the last fillet or chamfer took.
+fn last_blend_edges(h: &Harness) -> usize {
+    match &h.app.session.doc.features.last().unwrap().kind {
+        solidcraft_engine::doc::FeatureKind::Fillet { edges, .. } | solidcraft_engine::doc::FeatureKind::Chamfer { edges, .. } => edges.len(),
+        other => panic!("not a blend: {other:?}"),
+    }
+}
+
+/// With the top face selected, pulling one of its edges rounds all four: the selected face stands
+/// for its edges.
+#[test]
+fn with_a_face_selected_pulling_one_of_its_edges_fillets_them_all() {
+    let mut h = creative_box(true);
+    h.step(&json!({"click": {"world": [20, 15, 20]}})).unwrap();
+    h.settle();
+    assert!(matches!(h.app.session.selection.as_slice(), [Sel::Face { .. }]), "{:?}", h.app.session.selection);
+    let name = drag_across(&mut h, [20.0, 0.0, 20.0], false);
+    assert!(name.as_deref().is_some_and(|n| n.starts_with("Fillet")), "{name:?}");
+    // The fillet keeps the selected face itself (its boundary edges are rounded on every replay),
+    // not four edge points; the measured faces below show all four edges rounded.
+    match &h.app.session.doc.features.last().unwrap().kind {
+        solidcraft_engine::doc::FeatureKind::Fillet { faces, edges, .. } => {
+            assert_eq!((faces.len(), edges.len()), (1, 0), "faces {faces:?}, edges {edges:?}");
+        }
+        other => panic!("not a fillet: {other:?}"),
+    }
+    let measured = h.app.session.execute("inspect.measure", &json!({})).unwrap();
+    assert_eq!(measured["bodies"][0]["faces"].as_u64(), Some(10), "four rounds round the top: {measured}");
+}
+
+/// Pushing an edge of the selected face in chamfers every edge of it.
+#[test]
+fn with_a_face_selected_pushing_one_of_its_edges_chamfers_them_all() {
+    let mut h = creative_box(true);
+    h.step(&json!({"click": {"world": [20, 15, 20]}})).unwrap();
+    h.settle();
+    let name = drag_across(&mut h, [20.0, 0.0, 20.0], true);
+    assert!(name.as_deref().is_some_and(|n| n.starts_with("Chamfer")), "{name:?}");
+    assert_eq!(last_blend_edges(&h), 4);
+}
+
+/// An edge that is not on the selected face is taken alone: the selection gives way to it.
+#[test]
+fn an_edge_off_the_selected_face_is_taken_alone() {
+    let mut h = creative_box(true);
+    // The front face (-y) is selected; the top front edge is on it, so drag a top edge that is
+    // not: the right one (x = 40), across to +x.
+    h.step(&json!({"click": {"world": [20, 0, 10]}})).unwrap();
+    h.settle();
+    assert!(matches!(h.app.session.selection.as_slice(), [Sel::Face { .. }]), "{:?}", h.app.session.selection);
+    let features = h.app.session.doc.features.len();
+    let s = std::f64::consts::FRAC_1_SQRT_2 * 4.0;
+    h.step(&json!({"drag": [{"world": [40, 15, 20]}, {"world": [40.0 + s, 15, 20.0 + s]}]})).unwrap();
+    h.frames(6);
+    h.settle();
+    assert_eq!(h.app.session.doc.features.len(), features + 1);
+    assert_eq!(last_blend_edges(&h), 1);
 }
 
 /// Open the real blend form and move its window just to the right of a drawn arrow.

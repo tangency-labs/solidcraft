@@ -57,6 +57,10 @@
 //! - Interior V samples for non-B-spline surfaces are normalized by
 //!   `(jj - cu) / (cv - 1)`, keeping them in `[0.0, 1.0]` (WR-88).
 //! - `GapArray::append` maintains the longest-gap index, unlike upstream (WR-90).
+//! - A drop onto a procedural blend that its net does not answer (the B-rep check's
+//!   edge/face gaps, [`GapFunction::evaluate`]) is searched on the blend's net, then solved
+//!   locally on the definition from the net's foot ([`blend_drop`]): the drop's answer is
+//!   the definition's closest point, and the net only finds where to start it.
 
 use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::p2::BSPLINE_CURVE_TYPE;
@@ -75,7 +79,10 @@ use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::NOZ;
+use crate::surface::procedural_blend::NetScope;
 use crate::surface::surface::p2::B_SPLINE_SURFACE_TYPE;
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p7::{drop_result_verdict, DropVerdict};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::vertexuse as vu1;
@@ -1837,13 +1844,74 @@ fn surface_drop(
     // Upstream ignores the DropPoint status (no `SER`) and reads `bSuccess`/`dDist`
     // either way; on failure they keep their initial values (`FALSE`, the guess, `BIG_DOUBLE`).
     Ok(
-        match ignored(
-            surface.drop_point::<crate::surface::surface::p4::NoObject>(k, point, domain, &opts),
-        )? {
+        match ignored(surface.drop_point::<NoObject>(k, point, domain, &opts))? {
             Some(d) => (d.success, d.result_uv, d.gap),
             None => (false, guess.unwrap_or(Point2::UNDEF), BIG_DOUBLE),
         },
     )
+}
+
+/// Not upstream: the drop of `point` onto `surface` where it is a procedural blend whose net
+/// does not answer the [`NetScope`] around the call ([`ProceduralBlend::net_answers`]), as
+/// [`surface_drop`] answers it; `None` for any other surface, and where this finds no foot
+/// (the caller then drops as upstream does).
+///
+/// Every point a drop evaluates on the definition is a station solve of its own. Upstream's
+/// drop solves locally from `guess` (the previous sample's foot), and its global solve runs
+/// after any local answer that moved from its guess without converging tightly, which is
+/// every foot on the boundary of the blend's domain: a rail of the blend lies on that
+/// boundary, so the edge/face gaps of its rails took a global solve on the definition per
+/// sample. Here the drop is made on the net first, with the same guess and the same local
+/// and global solves ([`surface_drop`] inside [`NetScope::with_net`]); its foot is within the
+/// net's bound of the definition's. The definition's foot is then the local solve on the
+/// definition from there, kept as [`drop_result_verdict`] keeps a local foot, and also where
+/// it moved from the net's foot (upstream's global solve would look for a nearer foot: the
+/// net's drop already did, and the two feet are within its bound). The answer is the
+/// definition's own closest point, as before; only the search for where to start it runs
+/// on the net.
+///
+/// [`ProceduralBlend::net_answers`]: crate::surface::procedural_blend::ProceduralBlend::net_answers
+///
+/// # Errors
+///
+/// The unported and cancelled errors of the drops and of the definition's evaluation.
+fn blend_drop(
+    k: &Kernel,
+    surface: &Surface,
+    point: Point3,
+    domain: &Extent2d,
+    guess: Option<Point2>,
+) -> Result<Option<(bool, Point2, f64)>> {
+    let SurfaceKind::ProceduralBlend(pb) = surface.kind() else {
+        return Ok(None);
+    };
+    if pb.net_answers(k) {
+        return Ok(None);
+    }
+    let (found, start, _) =
+        NetScope::with_net(k, || surface_drop(k, surface, point, domain, guess))?;
+    if !found || start == Point2::UNDEF || !start.x.is_finite() || !start.y.is_finite() {
+        return Ok(None);
+    }
+    let Some(solve) = ignored(surface.local_point_solve::<NoObject>(
+        k,
+        domain,
+        SolverOperation::Minimize,
+        point,
+        start,
+    ))?
+    else {
+        return Ok(None);
+    };
+    if !solve.found {
+        return Ok(None);
+    }
+    let end = &solve.solution.start;
+    if drop_result_verdict(k, surface, domain, point, start, end)? == DropVerdict::Refused {
+        return Ok(None);
+    }
+    let uv = Point2::new(end.param(0)?, end.param(1)?);
+    Ok(Some((true, uv, end.solution_value)))
 }
 
 /// `Evaluate(dOtherU, 1, TRUE, sOtherPD, TRUE)` of a curve, status ignored: the point
@@ -2707,7 +2775,12 @@ impl<'a> GapFunction<'a> {
             _ => None,
         };
         let domain = other.natural_uv_domain_with_nurb(k)?;
-        let (mut success, mut uv, mut dist) = surface_drop(k, other, this_pos, &domain, guess)?;
+        // (not upstream: a procedural blend's drop is searched on its net, [`blend_drop`])
+        let (mut success, mut uv, mut dist) = match blend_drop(k, other, this_pos, &domain, guess)?
+        {
+            Some(found) => found,
+            None => surface_drop(k, other, this_pos, &domain, guess)?,
+        };
 
         // If we don't like the result of the drop with a guess, try without a guess
         let try_global = guess.is_some()
@@ -2810,6 +2883,57 @@ mod tests {
         assert_eq!(first_big.this_param.x, 14.5);
         assert_eq!(first_big.length(), 5.0);
         assert_eq!(stop.samples_state(), SamplesState::UntilBigGap);
+    }
+
+    /// Not upstream: a curve/surface gap to a procedural blend is its definition's, each drop
+    /// searched on the blend's net and solved on the definition from there ([`blend_drop`]). The round is the cylinder of
+    /// radius 2 about (x, 2, 2) between y = 0 and z = 0, so a point 2 + g from that axis
+    /// along (0, -1, -1) is g from it, its foot the middle of the arc.
+    #[test]
+    fn a_gap_to_a_procedural_blend_is_its_definitions_from_the_nets_foot() {
+        use crate::surface::procedural_blend::BlendCounts;
+        let (k, pb) = crate::surface::extend::test_support::round_blend(1, true);
+        let round = Surface::from(pb);
+        let at = |x: f64, g: f64| {
+            let d = (2.0 + g) / det::sqrt(2.0);
+            Point3::new(x, 2.0 - d, 2.0 - d)
+        };
+        // 1e-4 from the round at x = 1, 3e-4 at x = 9, in between linear in x
+        let curve = Curve::from(
+            BSplineCurve::create_line_segment(3, at(1.0, 1e-4), at(9.0, 3e-4)).unwrap(),
+        );
+        let ivl = curve.natural_interval();
+        k.blend_counts.set(BlendCounts::default());
+        let mut f = GapFunction::crv_srf(1e-3, &curve, &ivl, &round, 20);
+        let max = *f.max_gap_sample(&k, false).unwrap();
+        assert!((max.length() - 3e-4).abs() < 1e-10, "{max:?}");
+        assert_eq!(max.this_param.x, ivl.max());
+        assert_eq!(max.drop_type(), GapDropType::Normal);
+        for sample in f.samples() {
+            let x = curve.evaluate_point(&k, sample.this_param.x).unwrap().x;
+            let g = 1e-4 + 2e-4 * (x - 1.0) / 8.0;
+            assert!((sample.length() - g).abs() < 1e-10, "{sample:?}: {g}");
+        }
+        // the net placed the drops' starts; the definition answered them
+        let counts = k.blend_counts.get();
+        assert!(counts.net_evaluations > 0, "{counts:?}");
+        assert!(counts.solves > 0, "{counts:?}");
+        // a single drop takes the net's path, not upstream's: its foot is the middle of the
+        // arc at x = 5, (5, 2 - sqrt 2, 2 - sqrt 2), 2e-4 from the point 2.0002 from the axis
+        let domain = round.natural_uv_domain_with_nurb(&k).unwrap();
+        let (found, uv, dist) = blend_drop(&k, &round, at(5.0, 2e-4), &domain, None)
+            .unwrap()
+            .unwrap();
+        assert!(found);
+        assert!((dist - 2e-4).abs() < 1e-10, "{dist}");
+        let foot = round.evaluate_point(&k, uv).unwrap();
+        let mid = Point3::new(5.0, 2.0 - det::sqrt(2.0), 2.0 - det::sqrt(2.0));
+        assert!(foot.distance(mid) < 1e-9, "{foot:?}");
+        // inside a scope its net answers, the drop is upstream's
+        let _net = NetScope::new(&k);
+        assert!(blend_drop(&k, &round, at(5.0, 2e-4), &domain, None)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

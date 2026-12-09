@@ -52,7 +52,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::case::{repo_root, CaseContext};
-use crate::golden::{diff, encode};
+use crate::golden_format1::{diff, encode};
 use crate::output::Output;
 use crate::rng::fnv1a64;
 use crate::UnitDiff;
@@ -920,18 +920,4 @@ fn main_lines() -> BTreeMap<String, (String, Value)> {
             (name, (raw.to_string(), line))
         })
         .collect()
-}
-
-/// Prints the hash of each [`ROWS`] row's committed line: run on main's golden file.
-#[test]
-#[ignore = "makes ROWS' hashes from main's golden file"]
-fn record() {
-    let golden = crate::golden::read(&crate::golden::default_dir(), UNIT).unwrap();
-    for &(name, _, _) in ROWS {
-        let line = golden.get(name).unwrap_or_else(|| panic!("no line {name}"));
-        println!(
-            "{name} {:#x}",
-            fnv1a64(&serde_json::to_string(line).unwrap())
-        );
-    }
 }

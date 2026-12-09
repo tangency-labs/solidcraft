@@ -1,11 +1,11 @@
 use std::cell::RefCell;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::paper::text::{Cluster, Embed, Font, FontFlags, FontGlyph, FontMetrics, PlacedGlyph, TextRun};
 use solidcraft_geom::paper::{Dashes, Group, Item, NoPictures, ObjectKind, Scene};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::{Loop2, Region2, Seg2, Vec2};
 
 use super::*;
 

@@ -1,5 +1,5 @@
+use cad_values::Vec2;
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::ConstraintKind;
@@ -206,7 +206,7 @@ fn curvature_polygon_arc_length_linear_diameter() {
     let sk = sketch(&s);
     let ai = sk.curve_index(&a).unwrap();
     let len = match sk.segs(ai)[0] {
-        solidcore_record::Seg2::Arc { radius, sweep, .. } => radius * sweep,
+        cad_values::Seg2::Arc { radius, sweep, .. } => radius * sweep,
         _ => 0.0,
     };
     assert!((len - 20.0).abs() < 1e-6, "{len}");
@@ -341,6 +341,31 @@ fn auto_constrain_fully_constrains_a_rough_sketch() {
     let r = run(&mut s, "sketch.finish_auto_constrain", json!({"datum": "d"}));
     assert!(s.active_sketch.is_none());
     assert!(r["added"].as_array().unwrap().len() >= 3, "{r}");
+}
+
+#[test]
+fn auto_constrain_dimensions_keep_the_measured_values() {
+    for units in ["mm", "in", "m", "km"] {
+        let mut s = new_sketch();
+        s.doc_mut().units = units.into();
+        let id = s.active_sketch.unwrap();
+        let points = json!([[0, 0], [40.123456789, 0.000004321], [40.2, 25.987654321], [0.000007, 26], [0, 0]]);
+        run(&mut s, "sketch.line", json!({"points": points, "infer": false}));
+        let drawn = sketch(&s);
+        let r = run(&mut s, "sketch.auto_constrain", json!({"tolerance": 1e-6, "angle_tolerance": 0.0001}));
+        assert_eq!(r["dof"], 0, "{units}: {r}");
+        let state = s.model.state();
+        let after = &state.sketch(id).unwrap().sketch;
+        // Horizontal and Vertical level the bottom and left lines (4.3 and 7 µm), as the angle
+        // tolerance asks; the dimensions move nothing else.
+        for i in 0..drawn.points.len() {
+            let (a, b) = (drawn.point(i).unwrap(), after.point(i).unwrap());
+            let x = if a.x < 1e-5 { 0.0 } else { a.x };
+            assert!((x - b.x).abs() < 1e-8, "{units}, point {i}: {a:?} -> {b:?}");
+        }
+        let top = |sk: &solidcraft_sketch::Sketch| sk.point(sk.points.len() - 1).unwrap().y;
+        assert!((top(&drawn) - top(after)).abs() < 1e-8, "{units}");
+    }
 }
 
 #[test]
@@ -570,6 +595,33 @@ fn drawing_from_a_line_midpoint_keeps_it_there() {
     let a = sk.resolve_point(&format!("{l}.start")).and_then(|i| sk.point(i)).unwrap();
     let b = sk.resolve_point(&format!("{l}.end")).and_then(|i| sk.point(i)).unwrap();
     assert!(st.dist((a + b) * 0.5) < 1e-7, "{st:?}");
+}
+
+/// #26218: a slot whose length is dimensioned still has its position and turn free, so its
+/// centre (or centre line) goes to a fixed line's middle as a rigid move, keeping its shape.
+#[test]
+fn a_dimensioned_slot_moves_whole_onto_a_fixed_lines_midpoint() {
+    for a in ["p5", "l4"] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 12]]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1"]}));
+        run(&mut s, "sketch.slot.overall", json!({"p0": [20, 8], "p1": [20, 1], "width": 2.54}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l4"], "value": "3.81"}));
+        run(&mut s, "sketch.constraint.midpoint", json!({"a": a, "b": "l1"}));
+        let sk = sketch(&s);
+        let at = |id: &str| sk.resolve_point(id).and_then(|i| sk.point(i)).unwrap();
+        assert!(at("p5").dist(Vec2::new(0.0, 6.0)) < 1e-6, "{a}: {:?}", at("p5"));
+        assert!(line_midpoint(&sk, "l4").dist(Vec2::new(0.0, 6.0)) < 1e-6, "{a}");
+        assert!((at("l4.start").dist(at("l4.end")) - 3.81).abs() < 1e-6, "{a}: the length holds");
+        // The fixed line stays, and the slot keeps its width (its sides 2.54 apart, as long as
+        // its centre line).
+        assert!(at("l1.start").dist(Vec2::new(0.0, 0.0)) < 1e-9 && at("l1.end").dist(Vec2::new(0.0, 12.0)) < 1e-9, "{a}");
+        for side in ["l2", "l3"] {
+            assert!((at(&format!("{side}.start")).dist(at(&format!("{side}.end"))) - 3.81).abs() < 1e-6, "{a}: {side}");
+        }
+        let width = at("l2.start").dist(at("l3.end")).min(at("l2.start").dist(at("l3.start")));
+        assert!((width - 2.54).abs() < 1e-6, "{a}: width {width}");
+    }
 }
 
 #[test]
@@ -2008,7 +2060,11 @@ fn a_constraint_that_squeezes_a_side_to_a_hair_is_refused() {
     }
     let before = sketch(&s);
     let e = s.execute("sketch.constraint.coincident", &json!({"a": "p6", "b": "p3"})).unwrap_err().to_string();
-    assert!(e.contains("conflicts with k2, k5"), "{e}");
+    // Each is named by its type and the entities it holds now (#18474): "k2 (Horizontal on `l3`)".
+    // The list still opens with k2 and still holds k5, in that order.
+    assert!(e.contains("conflicts with k2 ("), "{e}");
+    assert!(e.contains("k5 ("), "{e}");
+    assert!(e.find("k2 (") < e.find("k5 ("), "{e}");
     assert_eq!(sketch(&s), before);
 }
 
@@ -2313,6 +2369,9 @@ fn a_saved_equal_between_two_splines_still_evaluates() {
             driven: false,
             driven_param: None,
             text: None,
+            tolerance: None,
+            role: Default::default(),
+            count: None,
         });
     }
     let spline_points = |s: &Session| {
@@ -2369,7 +2428,7 @@ fn an_arc_and_its_end_point_dimension_the_arc_length() {
     let arc_length = |s: &Session, a: &str| {
         let sk = sketch(s);
         match sk.segs(sk.curve_index(a).unwrap())[0] {
-            solidcore_record::Seg2::Arc { radius, sweep, .. } => radius * sweep.abs(),
+            cad_values::Seg2::Arc { radius, sweep, .. } => radius * sweep.abs(),
             _ => f64::NAN,
         }
     };
@@ -2463,8 +2522,10 @@ fn conflict_lists_the_constraints_instead_of_claiming_the_entities_are_fixed() {
     let before = serde_json::to_value(sketch(&s)).unwrap();
     let e = s.execute("sketch.constraint.parallel", &json!({"a": "l1", "b": "l2"})).unwrap_err().to_string();
     assert!(!e.contains("fixed or fully constrained"), "{e}");
-    // The horizontal on l1 (k1) and the vertical on l2 (k3) are what the parallel conflicts with.
-    assert!(e.contains("conflicts with k1, k3"), "{e}");
+    // The horizontal on l1 (k1) and the vertical on l2 (k3) are what the parallel conflicts with,
+    // each named by its type and the entities it holds (#18474).
+    assert!(e.contains("k1 (Horizontal on `l1`)"), "{e}");
+    assert!(e.contains("k3 (Vertical on `l2`)"), "{e}");
     assert!(!e.contains("k5"), "{e}: the refused constraint's own id must not be listed");
     assert_eq!(serde_json::to_value(sketch(&s)).unwrap(), before, "the sketch does not change");
     // A rectangle drawn from the origin (2 degrees of freedom): the same refusals name the
@@ -2479,6 +2540,48 @@ fn conflict_lists_the_constraints_instead_of_claiming_the_entities_are_fixed() {
         let e = s.execute(cmd, &params).unwrap_err().to_string();
         assert!(!e.contains("fixed or fully constrained"), "{cmd} {params}: {e}");
         assert!(e.contains("conflicts with"), "{cmd} {params}: {e}");
+    }
+}
+
+/// #18474: a point held on a curve is named as the rest of the product names it — the glyph, the
+/// sketch report and `sketch.glyphs` all call it Coincident, so a refusal calling it anything else
+/// would send the person looking for a constraint that is not on screen under that name.
+#[test]
+fn a_point_held_on_a_curve_is_named_coincident_as_the_rest_of_the_product_names_it() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20, "id": "c1"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 20], [40, 20]], "ids": ["l1"]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "c1"}));
+    let sk = sketch(&s);
+    let Some(held) = sk.constraints.iter().find(|c| matches!(c.kind, ConstraintKind::PointOnCurve { .. })) else {
+        panic!("{:?}", sk.constraints.iter().map(|c| &c.kind).collect::<Vec<_>>())
+    };
+    assert_eq!(crate::cmd::sketch::named(&sk, held), "k2 (Coincident on `l1.start` and `c1`)");
+}
+
+/// #18474: every constraint a refusal names leads back to something on screen — the type name the
+/// glyphs and the sketch report use, and the id of every point and curve it holds. Checked over a
+/// spread of kinds, so a kind that grows a naming rule of its own, or one whose entities go
+/// missing, is caught here rather than in a refusal the person is left to puzzle over.
+#[test]
+fn a_named_constraint_leads_back_to_its_type_and_every_entity_it_holds() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [60, 10], "radius": 8, "id": "c1"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [80, 0], "through": [90, 10], "end": [80, 20], "id": "a1"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "value": 16}));
+    let sk = sketch(&s);
+    assert!(sk.constraints.len() > 4, "{:?}", sk.constraints.iter().map(|c| &c.id).collect::<Vec<_>>());
+    for c in &sk.constraints {
+        let text = crate::cmd::sketch::named(&sk, c);
+        assert!(text.starts_with(&format!("{} ({}", c.id, c.kind.name())), "{text}");
+        let (points, curves) = c.kind.indices();
+        for id in points.iter().filter_map(|i| sk.points.get(*i)).map(|p| &p.id) {
+            assert!(text.contains(&format!("`{id}`")), "{text}: leaves out the point {id}");
+        }
+        for id in curves.iter().filter_map(|i| sk.curves.get(*i)).map(|c| &c.id) {
+            assert!(text.contains(&format!("`{id}`")), "{text}: leaves out the curve {id}");
+        }
     }
 }
 
@@ -3697,6 +3800,9 @@ fn saved_sketch_with_coincident_constraints_replays_unchanged() {
                 driven: false,
                 driven_param: None,
                 text: None,
+                tolerance: None,
+                role: Default::default(),
+                count: None,
             });
         }
     }

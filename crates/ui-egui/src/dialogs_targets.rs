@@ -326,13 +326,6 @@ pub(crate) fn stop_choosing(d: &mut Dialog) {
     d.op_auto.manual = true;
 }
 
-/// Whether the window draws Target Bodies apart from its picks, under its Operation
-/// ([`super::target_bodies_row`]): every window with one but Extrude, which shows it among its
-/// picks. A Hole's Target Bodies, which it always cuts, stay among its picks too.
-pub(crate) fn row_apart(kind: &Kind) -> bool {
-    operation(kind).is_some() && !matches!(kind, Kind::Extrude { .. })
-}
-
 /// Where a window's own pick inputs end: at Target Bodies, which stays last, or at the end.
 pub(crate) fn own_inputs_end(inputs: &[SelInput]) -> usize {
     inputs.iter().position(|i| i.label == TARGETS).unwrap_or(inputs.len())
@@ -362,7 +355,9 @@ pub(crate) fn clear(d: &mut Dialog) {
 }
 
 /// Show Target Bodies for Join, Cut and Intersect, and remove it (with its picks) otherwise.
-/// Showing it leaves the active input where it is, so the profiles stay the next pick.
+/// Showing it leaves the active input where it is, so the profiles stay the next pick. The
+/// Operation row reveals it, so it stands right under that row ([`crate::op_auto::op_row`]); a
+/// Hole's Target Bodies, which it always cuts, stay among its picks.
 pub(crate) fn set_input(inputs: &mut Vec<SelInput>, active: &mut usize, extra: &mut serde_json::Map<String, Value>, operation: usize) {
     let tip = match operation {
         1 => Some("dialog.targets_join_tip"),
@@ -373,7 +368,7 @@ pub(crate) fn set_input(inputs: &mut Vec<SelInput>, active: &mut usize, extra: &
     let at = inputs.iter().position(|i| i.label == TARGETS);
     match (at, tip) {
         (None, Some(tip)) => {
-            let mut input = SelInput::new(TARGETS, BODIES, true).tip(tip);
+            let mut input = SelInput::new(TARGETS, BODIES, true).tip(tip).follows_control();
             // Stored targets kept aside while the operation had no Target Bodies move into the
             // input, which now owns the selection.
             if let Some(Value::Array(targets)) = extra.remove("targets") {
