@@ -167,7 +167,6 @@ fn axes(f: &Frame) -> Option<(Vec3, Vec3, Vec3, Vec3)> {
 /// starts inside a quarter and ends past the fourth quarter line on from it), the first and the
 /// last are cut to the arc's ends, so the form does not run past one turn.
 pub fn curve(c: &Curve, interval: [f64; 2]) -> Option<(Curve, [f64; 2])> {
-    let axes = |f: &Frame| [f.origin, f.x_axis, f.y_axis];
     let rational = |(c, on): (forms::RationalCurve, [f64; 2])| {
         (
             Curve::RationalSpline {
@@ -185,9 +184,7 @@ pub fn curve(c: &Curve, interval: [f64; 2]) -> Option<(Curve, [f64; 2])> {
         Curve::Circle { frame, radius } => {
             conic_on(frame, [*radius; 2], interval, 0.0).map(rational)
         }
-        Curve::Ellipse { frame, radii } => {
-            conic_on(frame, *radii, interval, 0.0).map(rational)
-        }
+        Curve::Ellipse { frame, radii } => conic_on(frame, *radii, interval, 0.0).map(rational),
         _ => None,
     }
 }
@@ -202,7 +199,6 @@ pub fn curve_within_tolerance(
     interval: [f64; 2],
     tolerance: f64,
 ) -> Option<(Curve, [f64; 2])> {
-    let axes = |f: &Frame| [f.origin, f.x_axis, f.y_axis];
     let rational = |(c, on): (forms::RationalCurve, [f64; 2])| {
         (
             Curve::RationalSpline {
