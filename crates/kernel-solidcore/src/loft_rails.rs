@@ -7,8 +7,9 @@
 //! moves with the first rail, turns with the line between the rails and sizes with their distance
 //! (stretches along that line), leaning to follow the second. A side whose edge lies in one plane
 //! in every section (a half body's face on its symmetry plane) stays in it when a rail lies in
-//! that plane: the station is sized along and across the plane instead of turned, where that
-//! move keeps the plane and lands the guided points (solidcore's `loft_side_planes`, #7746).
+//! that plane: the station is sized along and across the plane instead of turned, where the
+//! sizes the rails ask keep every such plane (decided from the geometry; else it turns:
+//! solidcore's `loft_side_planes` and `move_rail_station`, #7746).
 //! At the sections the move is none,
 //! so the sections and the loft's caps stay exactly as drawn; the loft's smooth surfaces then run
 //! through the sections and the stations together. The stations are evenly spaced, twice as

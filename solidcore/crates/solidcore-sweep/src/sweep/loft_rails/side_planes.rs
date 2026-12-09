@@ -38,13 +38,26 @@
 //!   points in that way's plane) takes the other way's size with [`RailFit::Scale`] and is kept
 //!   with [`RailFit::Stretch`], as the turn's third way.
 //!
-//! A station the kept move cannot make well is turned as before, so the kept planes are a gain
-//! where they hold and never a refusal or a miss: when a way the plain chord runs less than
-//! [`SPAN`] of its length is asked to change by the rails, when a size is not positive (the
-//! rails cross a kept plane between sections), or when the move would leave a guided point off
-//! its rail or a kept plane off itself by more than its points' own tolerance allows. What the
-//! turn refuses (a rail through the station's middle, rails coming together) is refused first,
-//! by the turn, in its words.
+//! **When the station turns instead.** Which move a station gets is decided from the geometry
+//! before either is built: the sizes the rails ask (above) and the kept planes. The guided
+//! points land by construction, so the kept move is made exactly when those sizes keep every
+//! kept plane, and the station is turned as before otherwise, so the kept planes are a gain
+//! where they hold and never a refusal or a miss. The sizes cannot keep the planes:
+//! - when a size is not positive (a rail crosses a kept plane between sections);
+//! - when a way the plain chord runs less than [`SPAN`] of its length is asked to change by the
+//!   rails (no size it can trust);
+//! - when a kept plane's tilt or height is sized otherwise than the plane (`keeps_plane`). The
+//!   move sizes a plane's heights by the size across its direction, so a plane is kept when
+//!   its height above the carried rail point is that size times its height above the guided
+//!   point, and when its normal has no part along the loft or across the other way that the
+//!   move sizes otherwise, within its points' own tolerance over the loft's size. Planes
+//!   exactly of the two directions never tilt; two kept planes almost parallel (within
+//!   [`ANGLE`]) but not one plane, through one line or apart, are tilted from each other, so
+//!   rails that size the station differently across and along them (a stretch toward a rail
+//!   along them) turn it.
+//!
+//! What the turn refuses (a rail through the station's middle, rails coming together) is
+//! refused first, by the turn, in its words.
 //!
 //! Upstream: none (SMLib has no loft along rails; SolidCraft's station map turned the station).
 
@@ -186,10 +199,11 @@ pub fn side_planes(
     }
 }
 
-/// The station move that keeps `planes` (module docs), or `None` where the station is to be
-/// turned instead: `pairs` each guided point with its rail's point, `middle` the station's
-/// middle, `dir` the loft's unit direction there, `size` the loft's size. The caller has made
-/// the turn first, so the turn's refusals come before this.
+/// The station move that keeps `planes` (module docs), or `None` where the geometry has the
+/// station turned instead (decided from the sizes the rails ask and the planes, before the move
+/// is built: module docs, "When the station turns instead"): `pairs` each guided point with its
+/// rail's point, `middle` the station's middle, `dir` the loft's unit direction there, `size`
+/// the loft's size. The caller has made the turn first, so the turn's refusals come before this.
 pub(super) fn kept_map(
     pairs: &[(Point3, Point3)],
     planes: &[SidePlane],
@@ -292,28 +306,94 @@ pub(super) fn kept_map(
     if !(k1 > 0.0 && k2 > 0.0 && k1.is_finite() && k2.is_finite()) {
         return None;
     }
+    // Decided from the geometry, before a move is built ([`keeps_plane`]): the sizes keep every
+    // plane or the station turns. The guided points land by construction (`from` goes to `to`,
+    // the other point's chord to its rail's chord; a way neither chord runs is within `2 tol`
+    // either side), so only the planes decide.
+    let sizing = Sizing {
+        d,
+        f1: f1 * (1.0 / n1),
+        f2: f2 * (1.0 / n2),
+        e1,
+        e2,
+        k1,
+        k2,
+        lean,
+    };
+    // a point within `tol` of a plane (the guided point, its rail's point) moves within
+    // (1 + k) tol of it: anything past that is a point that was not in the plane
+    let slack = 2.0 * tol * (1.0 + k1.max(k2));
+    let first = p.normal;
+    if !planes
+        .iter()
+        .all(|pl| keeps_plane(pl, first, &sizing, from, to, size, slack))
+    {
+        return None;
+    }
     let map = |v: Vec3| {
         d * (v.dot(d) + v.dot(lean)) + e1 * (k1 * v.dot(f1) / n1) + e2 * (k2 * v.dot(f2) / n2)
     };
     let m: Map = [map(Vec3::X), map(Vec3::Y), map(Vec3::Z)];
-    let affine = Affine { from, to, m };
-    // a point within `tol` of a plane (the guided point, its rail's point) moves within
-    // (1 + k) tol of it: anything past that is a point that was not in the plane
-    let slack = 2.0 * tol * (1.0 + k1.max(k2));
-    let lands = pairs
+    Some(Affine { from, to, m })
+}
+
+/// The sizes a kept move gives a station, in its ways: `d` the line the planes run along (kept
+/// as it is, leaning by `lean`), `e1` and `e2` the ways across it sized `k1` and `k2`, `f1` and
+/// `f2` their dual ways (`v`'s part along `e1` is `v . f1`).
+struct Sizing {
+    d: Vec3,
+    e1: Vec3,
+    e2: Vec3,
+    f1: Vec3,
+    f2: Vec3,
+    k1: f64,
+    k2: f64,
+    lean: Vec3,
+}
+
+/// Whether the sizes keep the plane `pl`, carried from `from` to `to` (`first` is the first kept
+/// plane's normal), decided from the plane and the sizes before any move is built. The move
+/// sizes a plane's heights by the size of the way across its direction (`k2` across the first
+/// plane's direction, `k1` across the other), so it keeps the plane when two things hold, each
+/// within `slack` over `size`:
+/// - its tilt is sized alike: the part of its normal `m` along the loft (`m . d`, kept and
+///   leaning) and across the other way (`m . e`, sized by the other size) is sized as its
+///   height is. A plane square to `d` and to the other way (every plane exactly of the two
+///   directions) has none; two kept planes almost parallel (within [`ANGLE`]) but tilted
+///   from each other are kept only when the rails size both ways alike;
+/// - its height above `to` is its height above `from` times its size (a plane through the
+///   carried point and its rail's point is).
+fn keeps_plane(
+    pl: &SidePlane,
+    first: Vec3,
+    s: &Sizing,
+    from: Point3,
+    to: Point3,
+    size: f64,
+    slack: f64,
+) -> bool {
+    let m = pl.normal;
+    let k = if parallel(m, first) { s.k2 } else { s.k1 };
+    // the moved plane's height over a point `x` is `k` times the plane's height there plus
+    // `tilt . (x - from)`: `tilt` is the part of the normal the move sizes otherwise than `k`
+    let tilt = (s.d * (1.0 - k) + s.lean) * m.dot(s.d)
+        + s.f1 * ((s.k1 - k) * m.dot(s.e1))
+        + s.f2 * ((s.k2 - k) * m.dot(s.e2));
+    // two ways in the plane: `d` taken into it, and square to that
+    let along = s.d - m * s.d.dot(m);
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
+    if !(along.length() > ANGLE) {
+        return false;
+    }
+    let Ok(u) = along.unitize() else {
+        return false;
+    };
+    let v = m.cross(u);
+    // at the plane's point, and a size away from it two ways in it
+    let at = pl.height(to) - k * pl.height(from) + tilt.dot(pl.origin - from);
+    [at, at + tilt.dot(u) * size, at + tilt.dot(v) * size]
         .iter()
-        .all(|(p, q)| affine.apply(*p).distance(*q) <= slack);
-    // each plane at its point and a size away from it two ways in it
-    let keeps = planes.iter().all(|pl| {
-        let Some(u) = unit(d - pl.normal * d.dot(pl.normal)) else {
-            return false;
-        };
-        let v = pl.normal.cross(u);
-        [pl.origin, pl.origin + u * size, pl.origin + v * size]
-            .iter()
-            .all(|x| pl.height(affine.apply(*x)).abs() <= slack)
-    });
-    (lands && keeps).then_some(affine)
+        .all(|h| h.abs() <= slack)
 }
 
 /// The size of a way the plain chord does not span: the other way's with [`RailFit::Scale`],
@@ -614,10 +694,12 @@ mod tests {
     /// The planes x = 0 and x = 2e-7 y meet on the loft's z axis but part by 2e-6 at y = -10,
     /// 200 times the tolerance: both are kept, not one for their angle and a shared point. A
     /// rail on the z axis (in both) and one in x = 0 going from y = 10 to y = 20, so the
-    /// station at z = 5 has its guided point (0, 10, 5) go to (0, 15, 5). Stretched, the move
-    /// sizes y by 1.5 and keeps x, which would carry the second side's point (-2e-6, -10, 5)
-    /// to (-2e-6, -15, 5), 1e-6 off its plane: with both planes found that move is refused and
-    /// the station turns as before. Scaled, x is sized 1.5 too and both planes are kept.
+    /// station at z = 5 has its guided point (0, 10, 5) go to (0, 15, 5). Stretched, the rails
+    /// size y by 1.5 and keep x, and the second plane's normal leans 2e-7 along y: its tilt is
+    /// sized 1.5 against its heights' 1, 1e-7 over each unit, 1e-6 over the loft (the second
+    /// side's point (-2e-6, -10, 5) would go to (-2e-6, -15, 5), 1e-6 off its plane). With
+    /// both planes found that decides the turn before any move is built: this is the two-plane
+    /// case where the sections turn. Scaled, x is sized 1.5 too and both planes are kept.
     #[test]
     fn two_planes_through_one_line_a_hair_apart_are_both_kept_and_moved() {
         let col = |x: f64, y: f64| {
@@ -658,7 +740,7 @@ mod tests {
         );
         assert!(
             super::kept_map(&pairs, &planes, middle, Vec3::Z, RailFit::Stretch, SIZE).is_none(),
-            "a move leaving the second side 1e-6 off its plane was taken"
+            "sizes tilting the second side 1e-6 off its plane over the loft kept it"
         );
         let m = station_map(&pairs, &planes, middle, Vec3::Z, RailFit::Stretch, SIZE).unwrap();
         let turn = turn_map(&pairs, middle, Vec3::Z, RailFit::Stretch, SIZE).unwrap();

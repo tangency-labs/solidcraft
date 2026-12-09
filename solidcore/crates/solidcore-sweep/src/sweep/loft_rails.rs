@@ -39,8 +39,11 @@
 //! of the loft parameter, SolidCraft's convention. A side of the loft whose edge lies in one
 //! plane in every section, a plane one of its one or two rails lies in, keeps it: the station is
 //! sized along and across the plane instead of turned ([`mod@side_planes`]), so a half
-//! body's face on its symmetry plane stays flat there; a station that move cannot make well
-//! (the rails crossing the plane, a way the chord does not run) is turned as before. With three or more rails ([`MAX_RAILS`] at
+//! body's face on its symmetry plane stays flat there. Which move a station gets is decided
+//! from the geometry before either is built: it is turned as before where the sizes the rails
+//! ask cannot keep every kept plane (a rail crossing a plane, a way the chord does not run, two
+//! almost parallel kept planes the rails size apart; [`mod@side_planes`], "When the station
+//! turns instead"). With three or more rails ([`MAX_RAILS`] at
 //! most) each station is warped instead ([`warp`]): the curves are refined to
 //! [`warp::WARP_SPANS`] spans or one per rail, whichever is more, one affine move fits the guided points, and an
 //! inverse-multiquadric field takes up the rest, solved through the curves.
@@ -724,8 +727,9 @@ pub fn loft_side_planes(
 /// rail's point, `middle` is the station's middle (its curves' centroid by length), `dir` the
 /// loft's unit direction there, `size` the loft's size and `planes` the planes the loft keeps
 /// ([`loft_side_planes`]): turned about `dir` and sized, or with them sized along and across them
-/// where that keeps them and lands the guided points (else turned). The curves keep their
-/// degree, knots and weights.
+/// where the sizes the rails ask keep every plane, decided from the geometry before the move is
+/// built (else turned; [`mod@side_planes`], "When the station turns instead"). The curves keep
+/// their degree, knots and weights.
 ///
 /// # Errors
 ///
@@ -963,9 +967,9 @@ impl Affine {
 /// The move putting a station's guided points on the rails (`pairs`: each guided point with
 /// its rail's point), the station's middle `middle`, the loft's unit direction there `dir`,
 /// `size` the loft's size (module docs). With `planes` (the planes the loft keeps,
-/// [`side_planes()`]) the station is sized along and across them instead of turned where that
-/// keeps them and lands the guided points ([`kept_map`]); else, and always first for its
-/// refusals, it is turned ([`turn_map`]).
+/// [`side_planes()`]) the station is sized along and across them instead of turned where the
+/// geometry lets the sizes keep them ([`kept_map`], decided before it builds a move); else, and
+/// always first for its refusals, it is turned ([`turn_map`]).
 fn station_map(
     pairs: &[(Point3, Point3)],
     planes: &[SidePlane],

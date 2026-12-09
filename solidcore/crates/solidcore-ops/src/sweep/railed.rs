@@ -313,8 +313,9 @@ pub fn loft_side_planes(
 /// # Errors
 /// [`Error::Refused`] in the kernel's words: a value not finite, a direction or a plane's normal
 /// not of unit length, planes in more than two directions, rails through the station's middle
-/// or meeting. A station the planes cannot be kept in (the rails crossing one, a way the chord
-/// does not run) is turned, as without them.
+/// or meeting. A station whose rails ask sizes that cannot keep every plane (the rails crossing
+/// one, a way the chord does not run, two almost parallel planes sized apart), decided from the
+/// geometry before the move is built, is turned, as without them.
 pub fn move_rail_station(
     station: &[super::LoftCurve],
     pairs: &[([f64; 3], [f64; 3])],

@@ -941,6 +941,10 @@ pub struct SurfaceLoftParams {
     /// plane instead of turned. With one rail `rail_fit` still decides both ways (scale: the
     /// rail's size both ways; stretch: each way its share of the stretch toward the rail); with
     /// two rails each way is sized by the rails and `rail_fit` only decides a way they do not set.
+    /// Where that sizing cannot keep every such plane and follow the rails, the sections turn
+    /// as without the plane: a rail crossing a kept plane, two rails almost level (under 1/1000
+    /// of their distance) along a way they move apart, or two kept planes almost parallel
+    /// (within 1e-6 rad) that the rails size differently across and along (stretch).
     #[serde(default)]
     pub rail_fit: Option<RailFitParam>,
     /// Through planar sketch sections, the walls face out of the region closed sections bound,
