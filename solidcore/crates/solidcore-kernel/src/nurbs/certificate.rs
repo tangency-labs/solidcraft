@@ -590,7 +590,8 @@ fn cut(seg: Segment, lines: &[Vec<f64>; 2], rail_knots: &[f64]) -> Option<Vec<Se
 ///
 /// # Errors
 ///
-/// `Unsupported` for a surface or rail whose weights are not proved positive, or a node
+/// `Unsupported` for a rail whose weights are not proved positive, a patch the span's pieces
+/// lie in whose weights are not (a patch the span does not meet is not read), or a node
 /// outside the surface's patches; those of the pieces and evaluations.
 #[allow(clippy::too_many_arguments)]
 pub fn span_bound(
@@ -2347,12 +2348,12 @@ mod halving_tests {
     /// The bound on `surf` of the rail's span from `t = 0.1` to `0.2`, x from 5.5 to 12, its
     /// nodes the rail's points there on [`plane`].
     fn short_span_on(surf: &Surface) -> f64 {
-        short_span_reaching(surf, false).0
+        short_span_reaching(surf).0
     }
 
-    /// [`short_span_on`], by [`span_bound`] or (`counted`) by [`bound_reaching`] with the count
-    /// of patches it translated.
-    fn short_span_reaching(surf: &Surface, counted: bool) -> (f64, usize) {
+    /// [`short_span_on`]'s bound by [`bound_reaching`] ([`span_bound`]'s own), with the count of
+    /// patches it translated.
+    fn short_span_reaching(surf: &Surface) -> (f64, usize) {
         let k = Kernel::default();
         let nurb = rail();
         let rail_curve = crate::curve::curve::Curve::from(BSplineCurve::from_gw_nurb(3, &nurb));
@@ -2367,13 +2368,7 @@ mod halving_tests {
             uv: Point2::new(0.12, 0.5),
         };
         let patches = BezierPatches::of(&k, surf).unwrap();
-        if counted {
-            bound_reaching(&k, surf, &patches, &rail_curve, &spans, start, a, b, 0.01).unwrap()
-        } else {
-            let bound =
-                span_bound(&k, surf, &patches, &rail_curve, &spans, start, a, b, 0.01).unwrap();
-            (bound, 0)
-        }
+        bound_reaching(&k, surf, &patches, &rail_curve, &spans, start, a, b, 0.01).unwrap()
     }
 
     /// A span's correspondence runs between its nodes, here x from 5.5 to 12 on the plane in 64
@@ -2422,15 +2417,13 @@ mod halving_tests {
     }
 
     /// The same span translates only the patches it meets, the 5 from x = 4.6875 to 12.5 of the
-    /// plane's 64, and bounds them to the same bits as [`span_bound`] does (#25084: each span
-    /// of a railed loft's one wall translated every patch of the wall about its point).
+    /// plane's 64 (#25084: each span of a railed loft's one wall translated every patch of the
+    /// wall about its point).
     #[test]
     fn a_span_translates_only_the_patches_it_meets() {
-        let surf = plane(64);
-        let (bound, reached) = short_span_reaching(&surf, true);
+        let (bound, reached) = short_span_reaching(&plane(64));
+        assert!(bound.is_finite(), "not bounded: {bound}");
         assert_eq!(reached, 5, "patches translated");
-        let once = short_span_on(&surf);
-        assert_eq!(bound.to_bits(), once.to_bits(), "{bound} against {once}");
     }
 
     /// Between two nodes on the rail, its ends, the line in (u, v) runs at an even speed and

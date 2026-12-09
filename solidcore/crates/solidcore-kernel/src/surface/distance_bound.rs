@@ -787,7 +787,7 @@ impl BezierPatches {
                     (b1 + 8.0 * f64::EPSILON).min(1.0),
                 ];
             }
-            pieces.push(self.piece(patch, part, p)?);
+            pieces.push(self.piece(patch, [u0, u1, v0, v1], part, p)?);
         }
         Ok((pieces, slack))
     }
@@ -799,7 +799,7 @@ impl BezierPatches {
     /// # Errors
     ///
     /// A defect for a patch without its knots.
-    pub fn rectangles(&self) -> Result<Vec<[f64; 4]>> {
+    pub(crate) fn rectangles(&self) -> Result<Vec<[f64; 4]>> {
         self.patches
             .iter()
             .flatten()
@@ -814,7 +814,7 @@ impl BezierPatches {
     /// # Errors
     ///
     /// As [`Self::pieces_about`]'s for the point and the patch; an index past the patches.
-    pub fn piece_about(&self, index: usize, p: Point3) -> Result<Piece> {
+    pub(crate) fn piece_about(&self, index: usize, p: Point3) -> Result<Piece> {
         if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
             return Err(SolidError::invalid_input(OP, "point not finite"));
         }
@@ -824,27 +824,27 @@ impl BezierPatches {
             .flatten()
             .nth(index)
             .ok_or_else(|| SolidError::invalid_input(OP, "a patch index past the patches"))?;
-        self.piece(patch, WHOLE, p)
+        self.piece(patch, knots_of(patch)?, WHOLE, p)
     }
 
     /// The slack every distance from the pieces is to lose (as [`Self::pieces_about`] returns
     /// it).
     #[must_use]
-    pub fn slack(&self) -> f64 {
+    pub(crate) fn slack(&self) -> f64 {
         self.slack
     }
 
     /// `patch`'s piece about `p`, restricted to `part` of its `[0, 1]^2` (`[a0, a1, b0, b1]`;
-    /// [`WHOLE`] for all of it).
+    /// [`WHOLE`] for all of it); `knots` its knot ranges ([`knots_of`]).
     fn piece(
         &self,
         patch: &crate::nurbs::srf_basic::Surface,
+        knots: [f64; 4],
         part: [f64; 4],
         p: Point3,
     ) -> Result<Piece> {
         let [a0, a1, b0, b1] = part;
         let (pu, pv) = patch.degrees();
-        let knots = knots_of(patch)?;
         let mut c = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         let count = patch.rows().map(<[_]>::len).sum();
         for v in &mut c {
