@@ -91,7 +91,7 @@ use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use solidcore::{Brep, EntityRef, Kernel, SolidError, Vec3};
 
-use crate::body::{finish, finish_under, Body, Contract, Expect, Proof};
+use crate::body::{finish, finish_under, Body, Contract, Expect, FinishJudge, Proof};
 use crate::error::status;
 use crate::session::{answer, measure_body, read_body, with_body};
 use crate::tangent::Chain;
@@ -104,6 +104,7 @@ mod room;
 pub use carry_on::{
     carry_on, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause, StepFailure,
 };
+pub use rim_cone::chamfer_end_by_cone;
 pub use room::{band_room, BandRoom, EndRoom, Room};
 pub use solidcore::blend::fit_search::{
     fit_step, largest_that_fits, FitRefusal, FitSearch, FIT_CANDIDATES,
@@ -374,6 +375,11 @@ pub struct BlendOptions {
     /// What is tested of the body and required of the result ([`Contract::Closed`] unless
     /// asked).
     pub contract: Contract,
+    /// Who judges that the result of a blend of a solid that passes the validity check at
+    /// level 2 passes it too: the caller's [`FinishJudge`], on the body it keeps of the result,
+    /// in place of the level-2 check of the result (which still decides where the judge does
+    /// not pass it). `None` (the default): the level-2 check alone.
+    pub judge: Option<FinishJudge>,
 }
 
 /// A corner set back: its vertex and the setback along each of its edges.
@@ -1241,11 +1247,16 @@ struct Pass<'a> {
 /// by the planar walls beyond them ([`FilletSession::set_concave_overflow_trim`]), and whether
 /// a session took that trim ([`FilletSession::took_concave_overflow_trim`]), as each session
 /// reports it. [`blend_session`] builds a blend that took it and failed again with it off.
+/// Its sessions also report here whether an Auto turn was built other than as the Mitre
+/// ([`FilletSession::auto_turn_asked`]).
 struct ConcaveTrim {
     /// The trim is on.
     on: bool,
     /// A session of the blend took the trim (what its sessions reported).
     taken: std::cell::Cell<bool>,
+    /// A session of the blend built a Turn corner whose choice was Auto other than as the
+    /// Mitre (T-5606).
+    auto_turn_asked: std::cell::Cell<bool>,
 }
 
 impl ConcaveTrim {
@@ -1259,6 +1270,7 @@ impl ConcaveTrim {
         Self {
             on,
             taken: std::cell::Cell::new(false),
+            auto_turn_asked: std::cell::Cell::new(false),
         }
     }
 }
@@ -1613,6 +1625,9 @@ fn pass_on(
         // [`blend_session`]'s retry
         if s.took_concave_overflow_trim() {
             p.trim.taken.set(true);
+        }
+        if s.auto_turn_asked() {
+            p.trim.auto_turn_asked.set(true);
         }
         ran
     };
@@ -3156,6 +3171,9 @@ fn blend_impl_in(
         }
     }
     let mut crossing = Vec::new();
+    // whether a session built an Auto turn other than as the Mitre: where none did, the blend
+    // with Auto's turns mitred is the one already refused, and is not built again (T-5606)
+    let auto_turn_asked = std::cell::Cell::new(false);
     let first = blend_session(
         body,
         order,
@@ -3167,6 +3185,7 @@ fn blend_impl_in(
         corners,
         options,
         &mut crossing,
+        &auto_turn_asked,
     );
     // MitreFirst: the blend with every turn mitred ([`pass_on`] reads it as the mitre); where
     // that does not build, for any reason but a cancel (a size too large included: a swept turn
@@ -3195,6 +3214,7 @@ fn blend_impl_in(
                     ..options
                 },
                 &mut crossing,
+                &auto_turn_asked,
             ) {
                 Ok(made) => Ok(made),
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
@@ -3216,6 +3236,7 @@ fn blend_impl_in(
         // refusal is the answer where that does not build either.
         Err(e)
             if any_auto(turn, edge_turns)
+                && auto_turn_asked.get()
                 && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
         {
             // Step down Auto -> Mitre from newest chronological group to oldest so a failing
@@ -3271,6 +3292,7 @@ fn blend_impl_in(
                     corners,
                     mitred,
                     &mut crossing,
+                    &std::cell::Cell::new(false),
                 ) {
                     ok @ Ok(_) => {
                         last = ok;
@@ -3305,7 +3327,15 @@ fn blend_impl_in(
         {
             // a run-out that cannot be built (`body` untouched) leaves the kernel's refusal,
             // which says what to change, the answer
-            match blend_running_out(body, order, kind, edges, &each, options.contract) {
+            match blend_running_out(
+                body,
+                order,
+                kind,
+                edges,
+                &each,
+                options.contract,
+                options.judge,
+            ) {
                 Ok(Some(made)) => {
                     return Ok(Blended {
                         dropped: vec![false; edges.len()],
@@ -4408,14 +4438,19 @@ fn blend_session(
     corners: Corners,
     options: BlendOptions,
     crossing: &mut Vec<[usize; 2]>,
+    auto_turn_asked: &std::cell::Cell<bool>,
 ) -> Result<Blended> {
     let run = |crossing: &mut Vec<[usize; 2]>, trim: &ConcaveTrim| {
-        with_body("blend", body, |k, b| {
+        let ran = with_body("blend", body, |k, b| {
             blend_session_on(
                 k, b, order, kind, edges, each, edge_turns, setbacks, corners, options, crossing,
                 trim,
             )
-        })?
+        });
+        if trim.auto_turn_asked.get() {
+            auto_turn_asked.set(true);
+        }
+        ran?
     };
     let trim = ConcaveTrim::on();
     match run(crossing, &trim) {
@@ -4545,7 +4580,8 @@ fn blend_on_body_inner(
     let expect = match expect_override {
         Some(e) => e,
         None => blend_expect(k, b, contract)?,
-    };
+    }
+    .judged_by(options.judge);
     let mut dropped = vec![false; edges.len()];
     if picked.len() > 1
         && back.is_empty()
@@ -6104,6 +6140,7 @@ fn blend_running_out(
     edges: &[usize],
     each: &[f64],
     contract: Contract,
+    judge: Option<FinishJudge>,
 ) -> Result<Option<Vec<usize>>> {
     use solidcore::blend::run_out::{plan, RunOutKind};
     let kind = match kind {
@@ -6135,7 +6172,7 @@ fn blend_running_out(
         let Some(plans) = plan(k, b, &picked, kind, each)? else {
             return Ok(Ok(None));
         };
-        let expect = blend_expect(k, b, contract)?;
+        let expect = blend_expect(k, b, contract)?.judged_by(judge);
         Ok(Ok::<_, Error>(Some((plans, expect))))
     })??;
     let Some((plans, expect)) = planned else {

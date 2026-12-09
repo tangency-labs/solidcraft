@@ -54,7 +54,7 @@ fn counts(s: &Session, name: &str) -> [usize; 3] {
 /// A 40 x 30 x 10 plate (`Plate`) with a 20 x 14 pocket 6 deep from its top: floor at z = 4,
 /// corners at x 10 and 30, y 8 and 22.
 fn pocketed() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
     run(&mut s, "solid.box", json!({"length": 20, "width": 14, "height": 7, "corner": [10, 8, 4], "operation": "cut"}));
     s
@@ -166,7 +166,7 @@ fn a_blind_pocket_is_never_cut_below_its_floor() {
 
 #[test]
 fn a_slot_through_the_plate_is_relieved_through_and_its_outside_corners_skipped() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
     // 6 wide: the bites of the reliefs at each end of a short wall (√2 r each) don't meet.
     run(&mut s, "solid.box", json!({"length": 20, "width": 6, "height": 12, "corner": [10, 12, -1], "operation": "cut"}));
@@ -184,7 +184,7 @@ fn a_slot_through_the_plate_is_relieved_through_and_its_outside_corners_skipped(
 
 #[test]
 fn an_l_shaped_pocket_has_five_inside_corners_and_one_outside() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
     // An L 5 deep: 20 x 6 along x from (10, 6), and 6 x 16 along y.
     run(&mut s, "solid.box", json!({"length": 20, "width": 6, "height": 6, "corner": [10, 6, 5], "operation": "cut"}));
@@ -258,7 +258,7 @@ fn the_reliefs_follow_a_diameter_parameter() {
 
 #[test]
 fn the_reliefs_follow_the_pocket_when_it_moves() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
     run(&mut s, "solid.box", json!({"length": "w", "width": 14, "height": 7, "corner": [10, 8, 4], "operation": "cut"}));
@@ -272,7 +272,7 @@ fn the_reliefs_follow_the_pocket_when_it_moves() {
 fn the_reliefs_of_picked_edges_follow_the_pocket_when_it_moves() {
     // As above with the four corner edges picked: the pocket widens from 20 to 24, and the two
     // corner edges at x = 30 move to x = 34.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
     run(&mut s, "solid.box", json!({"length": "w", "width": 14, "height": 7, "corner": [10, 8, 4], "operation": "cut"}));
@@ -304,7 +304,7 @@ fn undo_takes_the_reliefs_away_and_a_saved_design_keeps_them() {
     let dir = TempFolder::new("solidcraft-dogbone");
     let path = dir.0.join("bones.sc");
     run(&mut s, "file.save_as", json!({"path": path}));
-    let mut back = Session::default();
+    let mut back = crate::session();
     run(&mut back, "doc.open", json!({"path": path}));
     assert!(rel(volume(&mut back), relieved) < 1e-9);
     let kinds = |s: &Session| s.doc.features.iter().map(|f| f.kind.clone()).collect::<Vec<_>>();
@@ -322,7 +322,7 @@ fn a_step_export_carries_the_reliefs() {
     let path = dir.0.join("bones.step");
     run(&mut s, "file.export", json!({"path": path, "bodies": ["Plate"]}));
     let step = std::fs::read_to_string(&path).unwrap();
-    let mut back = Session::default();
+    let mut back = crate::session();
     let r = run(&mut back, "file.insert_step", json!({"path": path}));
     // One cylindrical surface per relief wall.
     assert_eq!(step.matches("CYLINDRICAL_SURFACE").count(), 4, "four relief walls");
@@ -417,7 +417,7 @@ fn hostile_parameters_are_refused_and_change_nothing() {
     }
     assert!(rel(volume(&mut s), POCKETED) < 1e-9);
     // No body at all.
-    let mut empty = Session::default();
+    let mut empty = crate::session();
     assert!(empty.execute("solid.dogbone", &json!({"edges": [[0, 0, 0]], "diameter": 3})).is_err());
     assert!(empty.doc.features.is_empty());
 }
@@ -425,7 +425,7 @@ fn hostile_parameters_are_refused_and_change_nothing() {
 #[test]
 fn a_bit_too_big_for_its_pocket_still_cuts_what_it_reaches() {
     // A 4 mm slot and an 8 mm bit: the reliefs overlap across the slot; the cut is still a solid.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
     run(&mut s, "solid.box", json!({"length": 20, "width": 4, "height": 12, "corner": [10, 13, -1], "operation": "cut"}));
     let out = run(&mut s, "solid.dogbone", json!({"faces": [[2, 2, 10]], "diameter": 8}));
@@ -438,7 +438,7 @@ fn a_bit_too_big_for_its_pocket_still_cuts_what_it_reaches() {
 /// A plate with a polygon pocket `depth` deep from its top: the polygon's `n` corners on a circle
 /// of `radius` about (20, 15).
 fn polygon_pocket(n: usize, radius: f64, depth: f64) -> (Session, f64) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10}));
     let pts: Vec<[f64; 2]> = (0..n)

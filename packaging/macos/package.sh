@@ -140,6 +140,19 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Keep in sync with LSMinimumSystemVersion in Info.plist.in.
 export MACOSX_DEPLOYMENT_TARGET=11.0
+
+# Link with Xcode's clang itself, not the /usr/bin/cc shim. With thin LTO the app's link line names
+# every crate's codegen units (over 5,000 object files), close to macOS's 1 MiB limit on arguments
+# plus environment. rustc writes the arguments to an @file when its own exec of the linker is too
+# long, and clang does the same for ld, but the shim re-execs clang with the full list and a larger
+# environment and cannot fall back: the 2026-12-09 nightly's x86_64 link failed there with
+# "can't exec clang (errno=Argument list too long)". Same clang, SDK and arguments as through the
+# shim (SDKROOT is what the shim would set), so the binary is the same.
+SDKROOT="${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}"
+export SDKROOT
+MACOS_CLANG="$(xcrun --sdk macosx --find clang)"
+export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="${CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER:-$MACOS_CLANG}"
+export CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER="${CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER:-$MACOS_CLANG}"
 SHORT_VERSION="${VERSION%%-*}"
 WORK="$CARGO_TARGET_DIR/macos-package"
 APP="$WORK/SolidCraft.app"

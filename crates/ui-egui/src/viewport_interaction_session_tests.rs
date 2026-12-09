@@ -3,7 +3,6 @@
 
 use super::*;
 use serde_json::json;
-use solidcraft_engine::Session;
 
 // ---- The readers as they were before #28121: each made its own copy of the session. ----
 
@@ -96,6 +95,15 @@ fn readout(points: Vec<(String, Vec3)>, axes: Vec<(String, Vec3, Vec3)>, quads: 
     }
 }
 
+/// The readers of one shown session, without the feature ids they carry for picks.
+fn shown_readout(shown: &ShownSession<'_>) -> Readout {
+    readout(
+        construction_points_in(shown).into_iter().map(|(n, _, p)| (n, p)).collect(),
+        construction_axis_segments_in(shown).into_iter().map(|(n, _, a, b)| (n, a, b)).collect(),
+        construction_quads_in(shown).into_iter().map(|(n, _, normal, q)| (n, normal, q)).collect(),
+    )
+}
+
 /// Each reader with its own copy, as before.
 fn old_readout(app: &SolveApp) -> Readout {
     readout(old_construction_points(app), old_construction_axis_segments(app), old_construction_quads(app))
@@ -104,7 +112,7 @@ fn old_readout(app: &SolveApp) -> Readout {
 /// The readers sharing one copy, as a pick or a highlight now reads them.
 fn shared_readout(app: &SolveApp) -> Readout {
     let shown = ShownSession::new(app);
-    readout(construction_points_in(&shown), construction_axis_segments_in(&shown), construction_quads_in(&shown))
+    shown_readout(&shown)
 }
 
 /// The session copies `f` makes through [`interaction_session`] on this thread.
@@ -131,7 +139,7 @@ fn settle(app: &mut SolveApp) {
 /// a plane and a point, the root a point of its own. A joint preview between A's top and B's
 /// bottom moves B, and its construction with it.
 fn joint_preview() -> SolveApp {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     crate::test_support::grounded_boxes(&[("A", 0), ("B", 30)], |id, p| s.execute(id, &p).unwrap());
     let mut app = SolveApp::new(s, crate::Services::default());
     app.run("component.activate", json!({"component":"B"})).unwrap();
@@ -238,8 +246,8 @@ fn shared_readers_match_on_degenerate_cameras() {
 fn a_shared_session_answers_every_reader_and_repeat_alike() {
     let app = joint_preview();
     let shown = ShownSession::new(&app);
-    let first = readout(construction_points_in(&shown), construction_axis_segments_in(&shown), construction_quads_in(&shown));
-    let again = readout(construction_points_in(&shown), construction_axis_segments_in(&shown), construction_quads_in(&shown));
+    let first = shown_readout(&shown);
+    let again = shown_readout(&shown);
     assert_eq!(again, first);
     assert_eq!(first, old_readout(&app));
     // The public readers keep a copy each, as before.
