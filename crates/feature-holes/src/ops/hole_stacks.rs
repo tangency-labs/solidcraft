@@ -6,7 +6,7 @@
 use crate::Refused;
 use crate::hole_stacks as k;
 use crate::hole_stacks_api::HoleStacksRefused;
-use solidcore_record::brep::Brep;
+use solidcraft_kernel::api::record::brep::Brep;
 
 /// What [`hole_stacks`] names in its refusals.
 const OP: &str = "hole_stacks";

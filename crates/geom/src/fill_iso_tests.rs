@@ -1,7 +1,43 @@
 use super::*;
 use crate::linkage::surface_jet;
-use solidcore_record::brep::{Curve, Frame, Surface};
-use solidcraft_kernel_services::brep::eval::SurfaceEval;
+use solidcraft_kernel_api::record::brep::{Curve, Frame, Surface};
+use solidcraft_kernel_services::eval_surface::ExactSurface;
+
+/// solidcore's surface evaluator behind kernel-api's trait, which [`surface_jet`] takes.
+struct Exact<'a>(&'a ExactSurface);
+
+impl solidcraft_kernel_api::eval::SurfaceEval for Exact<'_> {
+    fn point(&self, uv: [f64; 2]) -> Option<Vec3> {
+        self.0.point(uv)
+    }
+    fn derivs(&self, u: f64, v: f64) -> Option<(Vec3, Vec3, Vec3)> {
+        self.0.derivs(u, v)
+    }
+    fn partials(&self, u: f64, v: f64) -> Option<solidcraft_kernel_api::eval::Partials> {
+        self.0.partials(u, v)
+    }
+    fn domain(&self) -> solidcraft_kernel_api::eval::ParamDomain {
+        let solidcraft_kernel_services::eval_surface::Domain { range, period } = self.0.domain();
+        solidcraft_kernel_api::eval::ParamDomain { range, period }
+    }
+    fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
+        self.0.project(p, near, accept)
+    }
+    fn form(&self) -> solidcraft_kernel_api::eval::SurfaceForm<'_> {
+        use solidcraft_kernel_api::eval::{FormFrame as F, SurfaceForm as S};
+        use solidcraft_kernel_services::eval_surface::{Form, FormFrame};
+        let frame = |f: FormFrame| F { origin: f.origin, x: f.x, y: f.y, z: f.z };
+        match self.0.form() {
+            Form::Plane { origin, du, dv } => S::Plane { origin, du, dv },
+            Form::Cylinder { frame: f, radius } => S::Cylinder { frame: frame(f), radius },
+            Form::Cone { frame: f, radius_at_origin, slope } => S::Cone { frame: frame(f), radius_at_origin, slope },
+            Form::Sphere { frame: f, radius } => S::Sphere { frame: frame(f), radius },
+            Form::Torus { frame: f, major, minor, tube } => S::Torus { frame: frame(f), major, minor, tube },
+            Form::Nurbs { degree, knots, count, ctrl } => S::Nurbs { degree, knots, count, ctrl },
+            Form::Other => S::Other,
+        }
+    }
+}
 
 /// A homogeneous point of an edge.
 fn eval_edge_h(e: &IsoEdge, t: f64) -> SplineResult<HPoint> {
@@ -20,7 +56,7 @@ fn spec() -> IsoSpec<'static> {
 /// The arc of the circle about `frame`'s z of radius `r` from angle `a0` to `a1`, on its NURBS
 /// form (rational quadratic quarter arcs, as SMLib holds circles); run backwards when `reverse`.
 fn arc(frame: Frame, r: f64, [a0, a1]: [f64; 2], reverse: bool) -> IsoEdge {
-    let (form, [t0, t1]) = solidcraft_kernel_services::brep::form::curve(&Curve::Circle { frame, radius: r }, [a0, a1]).unwrap();
+    let (form, [t0, t1]) = solidcraft_kernel_api::forms::curve(&Curve::Circle { frame, radius: r }, [a0, a1]).unwrap();
     let Curve::RationalSpline { knots, homogeneous } = form else { panic!("a circle's form is rational") };
     let h: Vec<HPoint> = homogeneous.iter().map(|h| HPoint { x: h[0], y: h[1], z: h[2], w: h[3] }).collect();
     let p = knots.len() - h.len() - 1;
@@ -53,7 +89,7 @@ fn window() -> Vec<IsoEdge> {
 /// The sphere round the window, met with continuity `order` (1 … 4): its outward normal, the way
 /// it leaves into the window, and its jet.
 fn sphere_beside(edges: &[IsoEdge], order: usize) -> impl FnMut(usize, &[f64]) -> Result<Vec<Option<Across>>, String> + '_ {
-    let sphere = SurfaceEval::new(&Surface::Sphere { frame: frame(Vec3::ZERO, Vec3::X, Vec3::Y), radius: R }).unwrap();
+    let sphere = ExactSurface::new(&Surface::Sphere { frame: frame(Vec3::ZERO, Vec3::X, Vec3::Y), radius: R }).unwrap();
     move |k, ts| {
         let e = &edges[k];
         ts.iter()
@@ -68,7 +104,7 @@ fn sphere_beside(edges: &[IsoEdge], order: usize) -> impl FnMut(usize, &[f64]) -
                     2 => sv.normalized().unwrap() * -1.0,
                     _ => su.normalized().unwrap(),
                 };
-                let jet = (order >= 2).then(|| surface_jet(&sphere, uv, normal, leave, order).unwrap());
+                let jet = (order >= 2).then(|| surface_jet(&Exact(&sphere), uv, normal, leave, order).unwrap());
                 Ok(Some(Across { leave, normal, bend: None, jet }))
             })
             .collect()
@@ -90,12 +126,12 @@ fn off_sphere(fill: &IsoFill) -> f64 {
 }
 
 /// The fill's one patch as a surface record, to be evaluated independently of the fill.
-fn record(fill: &IsoFill) -> SurfaceEval {
+fn record(fill: &IsoFill) -> ExactSurface {
     let s = &fill.patches[0].surface;
     let [nu, nv] = s.count();
     let homogeneous = (0..nu).map(|i| (0..nv).map(|j| s.point(i, j)).map(|h| [h.x, h.y, h.z, h.w]).collect()).collect();
     let [u_knots, v_knots] = s.knots().clone();
-    SurfaceEval::new(&Surface::RationalSpline { u_knots, v_knots, homogeneous }).unwrap()
+    ExactSurface::new(&Surface::RationalSpline { u_knots, v_knots, homogeneous }).unwrap()
 }
 
 /// The largest jump of order `k` (2 … 4) across the window's edges, clear of the corners: the
@@ -249,7 +285,7 @@ fn beside_by<'a>(
 /// Whether any patch of the fill folds (its normal reverses between neighbouring samples).
 fn any_fold(fill: &IsoFill) -> bool {
     fill.patches.iter().any(|p| {
-        let s = SurfaceEval::new(&Surface::RationalSpline {
+        let s = ExactSurface::new(&Surface::RationalSpline {
             u_knots: p.surface.knots()[0].clone(),
             v_knots: p.surface.knots()[1].clone(),
             homogeneous: (0..p.surface.count()[0])
@@ -301,7 +337,7 @@ fn a_tube_end_capped_g1_holds_the_wall_and_does_not_fold() {
 /// The angle (degrees) between a patch's two derivatives at a corner of its square, and their
 /// lengths.
 fn corner_angle(p: &IsoPatch, uv: [f64; 2]) -> (f64, f64, f64) {
-    let s = SurfaceEval::new(&Surface::RationalSpline {
+    let s = ExactSurface::new(&Surface::RationalSpline {
         u_knots: p.surface.knots()[0].clone(),
         v_knots: p.surface.knots()[1].clone(),
         homogeneous: (0..p.surface.count()[0])

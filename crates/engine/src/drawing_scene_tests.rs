@@ -97,6 +97,7 @@ fn front_and_top_of(mut s: Session) -> (Session, u64, [u64; 2]) {
             centre_marks: None,
             label: None,
             rotation: 0.0,
+            breaks: None,
         })]);
         id
     };
@@ -1016,10 +1017,14 @@ fn a_view_the_sheet_refuses_names_the_line() {
         status: Status::Drawn,
         stats: None,
         boundary: None,
+        plane_box: None,
+        unbroken: None,
         frame: None,
+        exact_break_strokes: false,
         owners: Some(Arc::new(owners)),
         why: None,
         chord_mm: None,
+        fonts: Vec::new(),
     };
     let (_, states, ..) =
         assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], [(7, Vec2::new(150.0, 150.0), &drawn)].into_iter())
@@ -1552,6 +1557,7 @@ fn two_assembled_one_apart() -> (Session, u64, [u64; 3], u64) {
             centre_marks: None,
             label: None,
             rotation: 0.0,
+            breaks: None,
         })]);
         id
     };
@@ -2305,6 +2311,7 @@ fn each_dimension_on_a_sheet_takes_its_own_views_answer() {
             centre_marks: None,
             label: None,
             rotation: 0.0,
+            breaks: None,
         })]);
     }
     d.validate().unwrap();
@@ -2430,6 +2437,7 @@ fn a_held_deferred_drawing_exports_the_same_from_a_scratch_copy() {
         centre_marks: None,
         label: None,
         rotation: 0.0,
+        breaks: None,
     };
     d.add_views([Arc::new(view)]);
     d.validate().unwrap();
@@ -2669,10 +2677,14 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
             status: Status::Drawn,
             stats: None,
             boundary: None,
+            plane_box: None,
+            unbroken: None,
             frame: None,
+            exact_break_strokes: false,
             owners: None,
             why: None,
             chord_mm: None,
+            fonts: Vec::new(),
         }
     };
     for title_block in [None, Some(solidcraft_geom::title_block::default_block())] {
@@ -2692,9 +2704,14 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
         let (scene, states, ..) = assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], views).unwrap().finish().unwrap();
         let statuses: Vec<&'static str> = states.iter().map(|v| v.status.name()).collect();
         assert_eq!(statuses, ["drawn", "failed", "drawn"]);
+        // Each view's own count, the refused one's too.
+        assert_eq!(states.iter().map(|v| v.records).collect::<Vec<_>>(), [Some(left - 20), Some(32), Some(20)]);
         let records = scene.groups.iter().map(Group::records).sum::<usize>() + fonts(&scene);
         assert_eq!((scene.groups.len(), records), (empty.groups.len() + 2, MAX_RECORDS));
         assert!(matches!(&states[1].status, Status::Failed(why) if why.contains("put it on another sheet")), "{:?}", states[1]);
+        // It says what the view needs and what the sheet holds, so it reads as the sheet being full.
+        let said = format!("its lines need 32 records and the sheet already holds {} of a paper scene's {MAX_RECORDS}:", MAX_RECORDS - 20);
+        assert!(matches!(&states[1].status, Status::Failed(why) if why.starts_with(&said)), "{:?}", states[1]);
     }
 }
 
@@ -3058,10 +3075,14 @@ fn a_views_box_is_what_it_draws() {
             status: Status::Drawn,
             stats: None,
             boundary: Some(boundary),
+            plane_box: None,
+            unbroken: None,
             frame: None,
+            exact_break_strokes: false,
             owners: None,
             why: None,
             chord_mm: None,
+            fonts: Vec::new(),
         };
         let (_, _, objects, _, _, _) =
             assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], [(7, centre, &drawn)].into_iter()).unwrap().finish().unwrap();
@@ -3308,11 +3329,15 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
             status: Status::Drawn,
             stats: None,
             boundary: None,
+            plane_box: None,
+            unbroken: None,
             frame: None,
+            exact_break_strokes: false,
             owners: None,
             why: None,
             hatches: Vec::new(),
             chord_mm: None,
+            fonts: Vec::new(),
         },
     )
 }
@@ -3649,10 +3674,14 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
         status: Status::Drawn,
         stats: None,
         boundary: None,
+        plane_box: None,
+        unbroken: None,
         frame: Some(ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap()),
+        exact_break_strokes: false,
         owners: None,
         why: None,
         chord_mm: None,
+        fonts: Vec::new(),
     };
     let mut assembly =
         assemble_for_test(record, Projection::Third, &labels(record), &[], &[], std::iter::once((front, Vec2::new(100.0, 100.0), view))).unwrap();
@@ -3699,11 +3728,15 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
         status: Status::Drawn,
         stats: None,
         boundary: None,
+        plane_box: None,
+        unbroken: None,
+        exact_break_strokes: false,
         frame: Some(frame),
         owners: None,
         why: None,
         hatches: Vec::new(),
         chord_mm: None,
+        fonts: Vec::new(),
     };
     let stroke = |path| Item::Stroke { path, closed: true, width_mm: 0.5, pattern: None };
     let circles = (0..HOLES).map(|i| stroke(vec![Seg2::Arc { center: centre(i), radius: 0.5, start: 0.0, sweep: std::f64::consts::TAU }])).collect();
@@ -3757,6 +3790,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 &resolved,
                 &frame,
                 0.0,
+                None,
                 LineGroup::DEFAULT,
                 crate::drawing_dimension_paper::TextDirection::of(drawing),
                 &lettering,
@@ -3810,10 +3844,14 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
         status: Status::Drawn,
         stats: None,
         boundary: None,
+        plane_box: None,
+        unbroken: None,
         frame: Some(frame),
+        exact_break_strokes: false,
         owners: None,
         why: None,
         chord_mm: None,
+        fonts: Vec::new(),
     };
     let text = |id, text: &str, more: usize| {
         let style = solidcraft_sketch::TextStyle::default();
@@ -7472,11 +7510,15 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
         status: Status::Drawn,
         stats: None,
         boundary: None,
+        plane_box: None,
+        unbroken: None,
         frame: Some(frame),
+        exact_break_strokes: false,
         owners: None,
         why: None,
         hatches: Vec::new(),
         chord_mm: None,
+        fonts: Vec::new(),
     };
     let stroke = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::X }], closed: false, width_mm: 0.5, pattern: None };
     let style = solidcraft_sketch::TextStyle::default();
@@ -7647,10 +7689,14 @@ fn sheet_sketch_assembly_budget_names_only_the_excluded_sketch_and_can_recover()
         status: Status::Drawn,
         stats: None,
         boundary: None,
+        plane_box: None,
+        unbroken: None,
         frame: None,
+        exact_break_strokes: false,
         owners: None,
         why: None,
         chord_mm: None,
+        fonts: Vec::new(),
     };
     let sketches = [
         DrawnSketch { group: Some(group(101, ObjectKind::Sketch, 10)), status: SketchStatus::Drawn, view: None },
@@ -9015,6 +9061,7 @@ fn an_uncut_section_view_draws_no_picture() {
         label: None,
         centre_marks: None,
         rotation: 0.0,
+        breaks: None,
     };
     d.add_views([Arc::new(view)]);
     d.validate().unwrap();
@@ -9250,6 +9297,7 @@ fn next_kind(s: &mut Session) -> Option<&'static str> {
         Next::Dimensions(_) => "dimensions",
         Next::Fills => "fills",
         Next::Sketches => "sketches",
+        Next::Images => "images",
         Next::PictureSetup(_) => "picture setup",
         Next::Bands => "bands",
     })
@@ -9263,12 +9311,16 @@ fn taken(s: &mut Session) -> Vec<&'static str> {
         let Some(kind) = next_kind(s) else { return kinds };
         match begin(s) {
             Some(job) => {
-                let handed = if matches!(job.0, Work::View(_)) { "view" } else { "picture setup" };
+                let handed = match job.0 {
+                    Work::View(_) => "view",
+                    Work::Picture(_) => "picture setup",
+                    Work::Image(_) => "images",
+                };
                 assert_eq!(handed, kind, "begin hands out the next work");
                 assert!(finish(s, job.run()));
             }
             None => {
-                assert!(matches!(kind, "dimensions" | "fills" | "sketches" | "bands"), "begin hands out no {kind} work");
+                assert!(matches!(kind, "dimensions" | "fills" | "sketches" | "images" | "bands"), "begin hands out no {kind} work");
                 step(s);
             }
         }
@@ -9304,6 +9356,20 @@ fn begin_and_step_take_the_work_in_one_order() {
     assert!(answer.stale.is_empty() && !answer.stale_dimensions.is_empty() && answer.drawing_pictures, "a dimension and the picture wait");
     assert!(!answer.stale_fills.is_empty() && !answer.stale_sketches.is_empty(), "a fill and a sketch wait");
     assert_eq!(taken(&mut s), ["dimensions", "fills", "sketches", "picture setup", "bands"]);
+}
+
+/// An image placed beside a shaded view takes its turn before the view's picture ([`Next::Images`],
+/// #18413): its decode is [`begin`]'s job and its rows are [`step`]'s, then the picture is set up.
+#[test]
+fn an_image_takes_its_turn_before_the_pictures() {
+    let folder = crate::tests::Folder::new("page-image-order");
+    let (mut s, sheet, _) = shaded_front([200.0, 150.0]);
+    extract(&mut s, sheet).unwrap();
+    assert_eq!(taken(&mut s), ["view", "picture setup", "bands"]);
+    place_image(&mut s, &folder, &crate::drawing_pictures::tests::red_blue(), sheet, [10.0, 20.0, 60.0, 45.0]);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "dpi": DEFAULT_DPI / 2.0}));
+    extract(&mut s, sheet).unwrap();
+    assert_eq!(taken(&mut s), ["images", "picture setup", "bands"]);
 }
 
 /// A view of lines hands no picture, nothing waits for one, and no bodies are read for pictures.
@@ -9370,6 +9436,252 @@ fn only_the_drawing_closed_last_keeps_its_pictures_pixels() {
     extract(&mut s, second).unwrap();
     run(&mut s, "drawing.close", json!({}));
     assert_eq!(pixels(&s), Some(0), "its lines are kept, its pixels aren't");
+}
+
+/// Places `bytes` on sheet `sheet` over `rect_mm` through `drawing.image.add`: the placement's id.
+fn place_image(s: &mut Session, folder: &crate::tests::Folder, bytes: &[u8], sheet: u64, rect_mm: [f64; 4]) -> u64 {
+    let file = folder.path("image.png");
+    std::fs::write(&file, bytes).unwrap();
+    let reply = run(s, "drawing.image.add", json!({"sheet": ids::encode(sheet), "file": file, "rect_mm": rect_mm}));
+    ids::decode(reply["image"].as_str().unwrap()).unwrap()
+}
+
+/// Shows `bytes` in the legal owner's cell of every sheet's title block, the built-in block set on
+/// sheet `sheet` first.
+fn show_logo(s: &mut Session, folder: &crate::tests::Folder, bytes: &[u8], sheet: u64) {
+    let block = serde_json::to_value(solidcraft_geom::title_block::default_block()).unwrap();
+    run(s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "title_block": block}));
+    let file = folder.path("logo.png");
+    std::fs::write(&file, bytes).unwrap();
+    run(s, "drawing.title_block.logo", json!({"cell": "legal_owner", "file": file}));
+}
+
+/// The page's picture `source` of a sheet's answer.
+fn picture_of(answer: &SheetView, source: u64) -> &SheetPicture {
+    answer.pictures.iter().find(|p| p.source == source).unwrap_or_else(|| panic!("no picture {source}: {:?}", brief(&answer.pictures)))
+}
+
+/// What each picture is, without its rows.
+fn brief(pictures: &[SheetPicture]) -> Vec<String> {
+    let one = |p: &SheetPicture| format!("{} {:?} rows {:?} stale {} why {:?}", p.source, p.grid, p.rows.as_ref().map(|r| r.len()), p.stale, p.why);
+    pictures.iter().map(one).collect()
+}
+
+/// A whole PNG of two by two green pixels.
+fn green_png() -> Vec<u8> {
+    let pixels = image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 160, 0, 255]));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    pixels.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    bytes.into_inner()
+}
+
+/// A placed image and a title block's logo are handed to the page as pixels, as a shaded view's
+/// pictures are (#18413): waiting at first, then whole, on the grid the sheet's dpi gives each, and
+/// the export's own rows on that grid, byte for byte. No bodies are read for them.
+#[test]
+fn a_placed_image_and_a_logo_hand_the_page_their_pixels() {
+    use crate::drawing_pictures::tests::red_blue;
+    let folder = crate::tests::Folder::new("page-image-pixels");
+    let (mut s, sheet, _) = front_and_top();
+    show_logo(&mut s, &folder, &red_blue(), sheet);
+    let placed = place_image(&mut s, &folder, &red_blue(), sheet, [10.0, 20.0, 35.4, 32.7]);
+    let first = extract(&mut s, sheet).unwrap();
+    assert!(first.drawing_pictures && first.pictures.len() == 2, "{:?}", brief(&first.pictures));
+    assert!(first.pictures.iter().all(|p| p.rows.is_none() && p.stale && p.why.is_none()), "{:?}", brief(&first.pictures));
+    let done = settled(&mut s, sheet);
+    assert!(!done.drawing_pictures && done.pictures.len() == 2, "{:?}", brief(&done.pictures));
+    let d = s.drawing("test").unwrap().clone();
+    let provider = crate::drawing_pictures::Provider::new(&d, sheet).unwrap();
+    for picture in done.pictures.iter() {
+        assert!(!picture.stale && picture.why.is_none() && picture.grid.pitch == 25.4 / DEFAULT_DPI, "{:?}", brief(std::slice::from_ref(picture)));
+        let grid = picture.grid;
+        let whole = GridWindow { x0: 0, y0: 0, x1: grid.width, y1: grid.height };
+        let export = solidcraft_geom::paper::Pictures::rows(&provider, picture.source, &grid, whole).unwrap();
+        assert!(**picture.rows.as_ref().unwrap() == export[..], "the page's pixels are the export's");
+    }
+    assert!(picture_of(&done, placed).grid.width >= 300, "{:?}", picture_of(&done, placed).grid);
+    assert!(s.drawing_scenes.bodies.is_none(), "no bodies read for an image");
+}
+
+/// An image's pixels are made once: settled again, after a view moves and a sheet is added, they are
+/// the same rows. A new dpi, rectangle or file makes them again, the last ones shown stale until then.
+#[test]
+fn a_sheet_images_pixels_are_made_once_until_its_file_rect_or_dpi_changes() {
+    let folder = crate::tests::Folder::new("page-image-once");
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let placed = place_image(&mut s, &folder, &crate::drawing_pictures::tests::red_blue(), sheet, [10.0, 20.0, 60.0, 45.0]);
+    let rows_of = |answer: &SheetView| picture_of(answer, placed).rows.clone().unwrap();
+    let first = rows_of(&settled(&mut s, sheet));
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"place": {"at": [160.0, 150.0]}}}));
+    run(&mut s, "drawing.sheet.add", json!({}));
+    let same = settled(&mut s, sheet);
+    assert!(Arc::ptr_eq(&rows_of(&same), &first) && !picture_of(&same, placed).stale, "made once");
+
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "dpi": DEFAULT_DPI / 2.0}));
+    let answer = extract(&mut s, sheet).unwrap();
+    let picture = picture_of(&answer, placed);
+    assert!(answer.drawing_pictures && picture.stale && Arc::ptr_eq(picture.rows.as_ref().unwrap(), &first), "the last pixels, stale");
+    let half = settled(&mut s, sheet);
+    let at_half = rows_of(&half);
+    assert!(!Arc::ptr_eq(&at_half, &first) && picture_of(&half, placed).grid.pitch == 25.4 / (DEFAULT_DPI / 2.0));
+
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let at = d.sheet_images.index_of(placed).unwrap();
+    Arc::make_mut(&mut d.sheet_images[at]).rect_mm = [10.0, 20.0, 110.0, 70.0];
+    s.doc_mut().put_drawing(Arc::new(d));
+    let wider = settled(&mut s, sheet);
+    assert!(!Arc::ptr_eq(&rows_of(&wider), &at_half) && picture_of(&wider, placed).grid.width > picture_of(&half, placed).grid.width);
+
+    let other = place_image(&mut s, &folder, &green_png(), sheet, [200.0, 20.0, 220.0, 40.0]);
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let green = d.sheet_images.by_id(other).unwrap().image;
+    let at = d.sheet_images.index_of(placed).unwrap();
+    Arc::make_mut(&mut d.sheet_images[at]).image = green;
+    d.drop_unused_images();
+    s.doc_mut().put_drawing(Arc::new(d));
+    let swapped = settled(&mut s, sheet);
+    assert_eq!(rows_of(&swapped)[..4], [0, 160, 0, 255], "the new file's pixels");
+}
+
+/// The page's pixels of a sheet's images are capped together, before any file decodes: five 300 mm
+/// squares at 300 dpi are 62.8 million pixels, each tried, so each says its file won't decode; the
+/// sixth would make 75.4 million, over 67,108,864, so it says that instead.
+#[test]
+fn a_sheets_image_pixels_are_capped_together() {
+    let folder = crate::tests::Folder::new("page-image-cap");
+    let (mut s, sheet, _) = front_and_top();
+    let header = crate::drawing_pictures::tests::png(2, 1);
+    let mut placed: Vec<u64> =
+        (0..6).map(|i| place_image(&mut s, &folder, &header, sheet, [f64::from(i), 0.0, 300.0 + f64::from(i), 300.0])).collect();
+    placed.sort_unstable();
+    let answer = settled(&mut s, sheet);
+    let why = |id: u64| picture_of(&answer, id).why.clone().unwrap_or_default();
+    for id in &placed[..5] {
+        assert!(why(*id).contains("not a whole PNG or JPEG"), "{}", why(*id));
+    }
+    let capped = why(placed[5]);
+    assert!(capped.contains("67108864") && capped.contains(&ids::encode(placed[5])), "{capped}");
+    assert!(answer.pictures.iter().all(|p| p.rows.is_none()) && !answer.drawing_pictures);
+}
+
+/// An image refused its pixels keeps none from before either: once the sheet's files are over the
+/// export's limit together, the pixels made for an image while they were under it are let go, so
+/// what the page keeps never stands outside its limits.
+#[test]
+fn an_image_refused_its_pixels_keeps_none_from_before() {
+    let folder = crate::tests::Folder::new("page-image-refused");
+    let (mut s, sheet, _) = front_and_top();
+    let first = place_image(&mut s, &folder, &crate::drawing_pictures::tests::red_blue(), sheet, [10.0, 20.0, 60.0, 45.0]);
+    assert!(picture_of(&settled(&mut s, sheet), first).rows.is_some() && !s.drawing_scenes.images.is_empty());
+    // Two more files whose headers take the sheet's files past the limit together.
+    let more = [6000, 6001].map(|width| {
+        let header = crate::drawing_pictures::tests::png(width, 6000);
+        place_image(&mut s, &folder, &header, sheet, [100.0, 20.0, 150.0, 45.0])
+    });
+    let answer = settled(&mut s, sheet);
+    for id in [first, more[0], more[1]] {
+        let picture = picture_of(&answer, id);
+        assert!(picture.rows.is_none() && picture.why.as_deref().is_some_and(|why| why.contains("pixels between them")), "{:?}", picture.why);
+    }
+    assert!(s.drawing_scenes.images.is_empty(), "the first image's pixels are let go");
+}
+
+/// A file that won't decode hands the page why, naming the placement, and isn't tried again.
+#[test]
+fn an_image_that_wont_decode_hands_the_page_why() {
+    let folder = crate::tests::Folder::new("page-image-why");
+    let (mut s, sheet, _) = front_and_top();
+    let id = place_image(&mut s, &folder, &crate::drawing_pictures::tests::png(2, 1), sheet, [10.0, 20.0, 60.0, 45.0]);
+    let answer = settled(&mut s, sheet);
+    let picture = picture_of(&answer, id);
+    let why = picture.why.clone().unwrap_or_default();
+    assert!(
+        picture.rows.is_none() && !picture.stale && why.contains(&ids::encode(id)) && why.contains("not a whole PNG or JPEG"),
+        "{:?}",
+        brief(std::slice::from_ref(picture))
+    );
+    assert!(!answer.drawing_pictures && !step(&mut s), "not tried again");
+}
+
+/// A logo's source is never a view picture's, even when the view's id is the small number a logo
+/// would take: the page has both, each with its own pixels.
+#[test]
+fn a_logo_never_takes_a_views_picture_source() {
+    let folder = crate::tests::Folder::new("page-logo-source");
+    let (mut s, sheet, _) = shaded_front([200.0, 150.0]);
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    d.views[0] = Arc::new(View { id: 1, ..(*d.views[0]).clone() });
+    d.validate().unwrap();
+    s.doc_mut().put_drawing(Arc::new(d));
+    show_logo(&mut s, &folder, &crate::drawing_pictures::tests::red_blue(), sheet);
+    let answer = settled(&mut s, sheet);
+    assert_eq!(answer.pictures.len(), 2, "{:?}", brief(&answer.pictures));
+    assert!(answer.pictures.iter().all(|p| p.rows.is_some() && !p.stale), "{:?}", brief(&answer.pictures));
+    let view = picture_of(&answer, 1);
+    let logo = answer.pictures.iter().find(|p| p.source != 1).unwrap();
+    assert!(view.grid != logo.grid, "{:?}", brief(&answer.pictures));
+}
+
+/// Drives the provider as the window does, with each job [`begin`] hands out run on another thread
+/// and taken, and a [`step`] when it has none, until nothing waits: how many jobs had no view.
+fn jobs_without_a_view(s: &mut Session) -> usize {
+    let started = std::time::Instant::now();
+    let mut count = 0;
+    loop {
+        if let Some(job) = begin(s) {
+            count += usize::from(job.view().is_none());
+            let done = std::thread::spawn(move || job.run()).join().unwrap();
+            assert!(finish(s, done), "the job asked for last is taken");
+        } else if !step(s) {
+            return count;
+        }
+        assert!(started.elapsed().as_secs() < 120, "the sheet never settled");
+    }
+}
+
+/// An image's decode is a job beside the window in its turn of the provider's work, after the views'
+/// lines: [`begin`] hands it out once, a job of no view, and [`finish`] takes it; its rows are then
+/// [`step`]'s. Once they are made, nothing is asked for.
+#[test]
+fn an_images_decode_is_a_job_beside_the_window() {
+    let folder = crate::tests::Folder::new("page-image-job");
+    let (mut s, sheet, _) = front_and_top();
+    let placed = place_image(&mut s, &folder, &crate::drawing_pictures::tests::red_blue(), sheet, [10.0, 20.0, 60.0, 45.0]);
+    extract(&mut s, sheet).unwrap();
+    // The views are lines only, so the one job of no view is the image's decode.
+    assert_eq!(jobs_without_a_view(&mut s), 1);
+    let answer = extract(&mut s, sheet).unwrap();
+    let picture = picture_of(&answer, placed);
+    assert!(picture.rows.is_some() && !picture.stale && picture.why.is_none(), "{:?}", brief(std::slice::from_ref(picture)));
+    assert!(!answer.drawing_pictures && begin(&mut s).is_none() && !step(&mut s), "nothing waits");
+}
+
+/// An image's decode asked for on one live drawing is taken into that drawing's pixels after another
+/// drawing's page has been shown, as its views' jobs are, and the drawing open stays the other one.
+#[test]
+fn an_images_decode_finishes_in_its_own_drawings_cache() {
+    let folder = crate::tests::Folder::new("page-image-two-drawings");
+    let (mut s, [(first, first_sheet), (second, second_sheet)]) = two_live_drawing_pages();
+    s.open_drawing = Some(first);
+    let placed = place_image(&mut s, &folder, &crate::drawing_pictures::tests::red_blue(), first_sheet, [10.0, 20.0, 60.0, 45.0]);
+    extract(&mut s, first_sheet).unwrap();
+    let started = std::time::Instant::now();
+    let decode = loop {
+        match begin(&mut s) {
+            Some(job) if job.view().is_none() => break job,
+            Some(job) => assert!(finish(&mut s, job.run())),
+            None => assert!(step(&mut s), "the image's decode is asked for before the sheet settles"),
+        }
+        assert!(started.elapsed().as_secs() < 120, "the sheet never settled");
+    };
+    let done = decode.run();
+    s.open_drawing = Some(second);
+    extract(&mut s, second_sheet).unwrap();
+    assert!(finish(&mut s, done), "the other drawing's page keeps this request");
+    assert_eq!(s.open_drawing, Some(second), "taking it leaves the drawing open as it was");
+    s.open_drawing = Some(first);
+    let answer = settled(&mut s, first_sheet);
+    assert!(picture_of(&answer, placed).rows.is_some(), "{:?}", brief(&answer.pictures));
 }
 
 /// Shaded with its edges, a view draws its picture and over it the exact lines its line style
@@ -10348,11 +10660,15 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
             status: Status::Drawn,
             stats: None,
             boundary: None,
+            plane_box: None,
+            unbroken: None,
             frame: None,
+            exact_break_strokes: false,
             owners: None,
             why: None,
             hatches: Vec::new(),
             chord_mm: Some(CHORD_MM),
+            fonts: Vec::new(),
         }
     };
     let centre = Vec2::new(150.0, 150.0);
@@ -10395,6 +10711,240 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
         })
         .sum();
     assert_eq!(view_segs_big, 2);
+}
+
+fn set_scene_break(s: &mut Session, view: u64, definition: Option<solidcraft_doc::drawing::view::ViewBreaks>) {
+    s.edit_drawing("test", |d| {
+        let record = d.views.iter_mut().find(|record| record.id == view).unwrap();
+        Arc::make_mut(record).breaks = definition;
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn scene_break(start: f64, end: f64) -> solidcraft_doc::drawing::view::ViewBreaks {
+    solidcraft_doc::drawing::view::ViewBreaks {
+        line_angle: -std::f64::consts::FRAC_PI_2,
+        shortening_axis: [1.0, 0.0],
+        bands: vec![solidcraft_geom::drawing_break::Band { start, end, gap_mm: 5.0 }],
+    }
+}
+
+/// A 100 mm front view at 1:2 loses 40 model mm and retains a 5 paper mm gap:
+/// 50 - 20 + 5 = 35 mm on the sheet. The independently projected top view stays 50 mm wide.
+#[test]
+fn a_saved_break_shortens_the_real_scene_and_svg_without_changing_other_views() {
+    let (mut s, sheet, [front, top]) = front_and_top();
+    let before = built(&s, sheet);
+    let top_before = before.scene.groups.iter().find(|group| group.object == top && group.kind == ObjectKind::View).unwrap().clone();
+    set_scene_break(&mut s, front, Some(scene_break(30.0, 70.0)));
+    let drawing = s.drawing("test").unwrap().clone();
+    validate_broken_view(&s, &drawing, front).unwrap();
+    let drawn = built(&s, sheet);
+    assert!(drawn.views.iter().all(|view| view.status == Status::Drawn));
+    let group = drawn.scene.groups.iter().find(|group| group.object == front && group.kind == ObjectKind::View).unwrap();
+    let (low, high, _) = reach(group);
+    assert!((low - Vec2::new(125.0, 145.0)).len() < 1e-8, "{low:?}");
+    assert!((high - Vec2::new(160.0, 155.0)).len() < 1e-8, "{high:?}");
+    assert_eq!(drawn.scene.groups.iter().find(|group| group.object == top && group.kind == ObjectKind::View).unwrap(), &top_before);
+    let (written, _) = solidcraft_io::paper::paper_svg(&drawn.scene.prepare().unwrap(), &NoPictures, DEFAULT_DPI).unwrap();
+    let answer = run(&mut s, "drawing.export", json!({"sheet": "Sheet 1", "format": "svg"}));
+    assert_eq!(answer["svg"].as_str().unwrap(), String::from_utf8(written).unwrap());
+    let shown = settled(&mut s, sheet);
+    assert_eq!(bytes(&shown.scene), bytes(&drawn.scene));
+    let left = line_at(&mut s, sheet, Vec2::new(135.0, 145.0), 0.1).unwrap().unwrap();
+    let right = line_at(&mut s, sheet, Vec2::new(155.0, 145.0), 0.1).unwrap().unwrap();
+    assert_eq!(left.source, right.source, "retained fragments keep their model edge identity");
+    assert_eq!(left.body, right.body);
+    // The gap ends are x = 125 + 30/2 and x = 140 + 5. At these endpoints the last
+    // stroke painted is a decorative zigzag, but the rail's bottom model edge is present too.
+    for x in [140.0, 145.0] {
+        let endpoint = line_at(&mut s, sheet, Vec2::new(x, 145.0), 0.1).unwrap().unwrap();
+        assert_eq!((endpoint.body, endpoint.source), (left.body.clone(), left.source));
+    }
+    assert!(line_at(&mut s, sheet, Vec2::new(142.5, 145.0), 0.1).unwrap().is_none());
+}
+
+#[test]
+fn a_failed_saved_break_keeps_the_rebuilt_view_selectable_to_clear_it() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let view = ids::encode(front);
+    let angle = -std::f64::consts::FRAC_PI_2;
+    run(&mut s, "drawing.view.break", json!({"view":view,"angle_rad":angle,"breaks":[{"start":30,"end":70,"gap_mm":5}]}));
+    assert_eq!(settled(&mut s, sheet).views.iter().find(|state| state.view == front).unwrap().status, Status::Drawn);
+
+    // The rebuilt block spans x=40..60, wholly inside the saved band. At 1:2 its
+    // unbroken 20 x 20 front projection spans 10 x 10 mm around (150, 150) on paper.
+    let block = s.doc.features[0].id;
+    in_the_model(&mut s, "timeline.edit", json!({"feature":block.to_string(),"set":{"corner":[40,0,0],"length":20}}));
+    let failed = settled(&mut s, sheet);
+    let state = failed.views.iter().find(|state| state.view == front).unwrap();
+    assert!(matches!(&state.status, Status::Failed(why) if why.contains("remove the whole view")), "{:?}", state.status);
+    assert!(!failed.scene.groups.iter().any(|g| g.object == front && g.kind == ObjectKind::View));
+    let object = failed.objects.iter().find(|o| o.object == front).unwrap();
+    let bounds = object.boundary_mm.unwrap();
+    assert!((bounds.min - Vec2::new(145.0, 145.0)).len() < 1e-8 && (bounds.max - Vec2::new(155.0, 155.0)).len() < 1e-8, "{bounds:?}");
+    let pick = run(&mut s, "drawing.scene.hit", json!({"sheet":ids::encode(sheet),"point_mm":[150,150],"band_mm":0}));
+    assert_eq!(pick["hit"]["object"], view);
+    run(&mut s, "drawing.view.break", json!({"view":pick["hit"]["object"],"angle_rad":angle,"breaks":[]}));
+    let restored = settled(&mut s, sheet);
+    assert_eq!(restored.views.iter().find(|state| state.view == front).unwrap().status, Status::Drawn);
+    assert!(restored.scene.groups.iter().any(|g| g.object == front && g.kind == ObjectKind::View && !g.items.is_empty()));
+}
+
+#[test]
+fn changing_and_clearing_breaks_invalidates_only_the_affected_view_cache() {
+    let (mut s, sheet, [front, top]) = front_and_top();
+    let before = settled(&mut s, sheet);
+    let projections = s.drawing_scenes.projections;
+    set_scene_break(&mut s, front, Some(scene_break(30.0, 70.0)));
+    let waiting = extract(&mut s, sheet).unwrap();
+    assert!(waiting.stale.contains(&front) && !waiting.stale.contains(&top));
+    let broken = settled(&mut s, sheet);
+    assert_eq!(s.drawing_scenes.projections, projections + 1);
+    assert_eq!(bytes(&broken.scene), bytes(&built(&s, sheet).scene));
+    set_scene_break(&mut s, front, Some(scene_break(35.0, 65.0)));
+    let changed = settled(&mut s, sheet);
+    assert_eq!(s.drawing_scenes.projections, projections + 2);
+    assert_ne!(bytes(&changed.scene), bytes(&broken.scene));
+    set_scene_break(&mut s, front, None);
+    let restored = settled(&mut s, sheet);
+    assert_eq!(s.drawing_scenes.projections, projections + 3);
+    assert_eq!(bytes(&restored.scene), bytes(&before.scene));
+}
+
+#[test]
+fn a_retained_circle_is_accepted_but_a_crossing_curve_and_outside_band_are_refused() {
+    let (mut s, _, [front, _]) = front_and_top();
+    let mut candidate = (**s.drawing("test").unwrap()).clone();
+    Arc::make_mut(candidate.views.iter_mut().find(|view| view.id == front).unwrap()).breaks = Some(scene_break(130.0, 170.0));
+    let why = validate_broken_view(&s, &candidate, front).unwrap_err().to_string();
+    assert!(why.contains("each break line must cross"), "{why}");
+    with_the_model(&mut s, |s| {
+        run(s, "solid.cylinder", json!({"diameter": 20, "height": 20, "base": [140, 0, 0], "operation": "new", "body_name": "Round"}));
+    });
+    let made = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [250, 150]}));
+    let top = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let mut candidate = (**s.drawing("test").unwrap()).clone();
+    Arc::make_mut(candidate.views.iter_mut().find(|view| view.id == top).unwrap()).breaks = Some(scene_break(30.0, 70.0));
+    // The existing circle at x=140, radius 10 is wholly beyond the band [30,70].
+    validate_broken_view(&s, &candidate, top).unwrap();
+    Arc::make_mut(candidate.views.iter_mut().find(|view| view.id == top).unwrap()).breaks = Some(scene_break(130.0, 145.0));
+    let why = validate_broken_view(&s, &candidate, top).unwrap_err().to_string();
+    assert!(why.contains("break boundary"), "{why}");
+    assert!(s.drawing("test").unwrap().view(top).unwrap().breaks.is_none());
+}
+
+/// A circular rim seen obliquely is an ellipse. Its ordinary paper strokes are chords with a
+/// bounded deviation, so two vertical cuts through its middle must never use them as straight edges.
+#[test]
+fn ellipse_chords_cannot_be_used_as_break_geometry_with_or_without_a_cached_view() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter":40, "height":20, "body_name":"Pin"}));
+    run(&mut s, "drawing.create", json!({}));
+    let made = run(&mut s, "drawing.view.base", json!({"sheet":"Sheet 1", "view":"iso", "scale":"1:1"}));
+    let view = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let sheet = s.drawing("test").unwrap().view(view).unwrap().sheet;
+    let params = json!({"view":made["view"], "angle_rad":-std::f64::consts::FRAC_PI_2, "breaks":[{"start":-8,"end":8,"gap_mm":3}]});
+    for cached in [false, true] {
+        if cached {
+            let _ = settled(&mut s, sheet);
+            let drawn = &s.drawing_scenes.views[&view].drawn;
+            assert_eq!(drawn.status, Status::Drawn);
+            assert!(!drawn.exact_break_strokes);
+            let items = &drawn.group.as_ref().unwrap().items;
+            assert!(items.iter().any(|item| matches!(item, Item::Stroke { path, .. } if path.len() > 2)));
+            assert!(
+                items.iter().all(|item| matches!(item, Item::Stroke { path, .. } if path.iter().all(|segment| matches!(segment, Seg2::Line { .. }))))
+            );
+        }
+        let why = s.execute("drawing.view.break", &params).unwrap_err().to_string();
+        assert!(why.contains(BREAK_REQUIRES_EXACT_LINES), "{why}");
+        assert!(s.drawing("test").unwrap().view(view).unwrap().breaks.is_none());
+    }
+}
+
+#[test]
+fn a_break_preserves_exact_round_holes_on_a_rail_and_removes_the_middle_hole() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    with_the_model(&mut s, |s| {
+        for x in [15.0, 50.0, 85.0] {
+            run(s, "solid.cylinder", json!({"radius": 3, "height": 52, "base": [x, -1, 10], "axis": "Y", "operation": "cut", "targets": ["Block"]}));
+        }
+    });
+    settled(&mut s, sheet);
+    let left = line_at(&mut s, sheet, Vec2::new(134.0, 150.0), 0.1).unwrap().unwrap();
+    let right = line_at(&mut s, sheet, Vec2::new(169.0, 150.0), 0.1).unwrap().unwrap();
+    assert!(matches!(left.path.as_slice(), [Seg2::Arc { .. }]));
+    assert!(matches!(right.path.as_slice(), [Seg2::Arc { .. }]));
+    let mut candidate = (**s.drawing("test").unwrap()).clone();
+    Arc::make_mut(candidate.views.iter_mut().find(|view| view.id == front).unwrap()).breaks = Some(scene_break(30.0, 70.0));
+    // The warmed source projection must pass the same provenance check as a fresh build.
+    validate_broken_view(&s, &candidate, front).unwrap();
+    set_scene_break(&mut s, front, Some(scene_break(30.0, 70.0)));
+    let drawn = settled(&mut s, sheet);
+    assert!(drawn.views.iter().all(|view| view.status == Status::Drawn));
+    assert_eq!(bytes(&drawn.scene), bytes(&built(&s, sheet).scene));
+    let group = drawn.scene.groups.iter().find(|group| group.object == front && group.kind == ObjectKind::View).unwrap();
+    let arcs: Vec<_> = group
+        .items
+        .iter()
+        .flat_map(|item| match item {
+            Item::Stroke { path, .. } => path.as_slice(),
+            _ => &[],
+        })
+        .filter_map(|seg| match seg {
+            Seg2::Arc { center, radius, .. } => Some((*center, *radius)),
+            _ => None,
+        })
+        .collect();
+    assert!(arcs.iter().any(|(center, _)| center.distance(Vec2::new(132.5, 150.0)) < 1e-8));
+    assert!(arcs.iter().any(|(center, _)| center.distance(Vec2::new(152.5, 150.0)) < 1e-8));
+    assert!(
+        arcs.iter().all(|(center, radius)| { (*radius - 1.5).abs() < 1e-8 && (center.x - 132.5).abs().min((center.x - 152.5).abs()) < 1e-8 }),
+        "the middle hole is removed and the remaining holes stay exact circles: {arcs:?}"
+    );
+    let moved_left = line_at(&mut s, sheet, Vec2::new(134.0, 150.0), 0.1).unwrap().unwrap();
+    let moved_right = line_at(&mut s, sheet, Vec2::new(154.0, 150.0), 0.1).unwrap().unwrap();
+    assert_eq!((moved_left.source, moved_left.body), (left.source, left.body));
+    assert_eq!((moved_right.source, moved_right.body), (right.source, right.body));
+    let (svg, _) = solidcraft_io::paper::paper_svg(&drawn.scene.prepare().unwrap(), &NoPictures, DEFAULT_DPI).unwrap();
+    assert!(String::from_utf8(svg).unwrap().contains("A1.5 1.5"));
+}
+
+#[test]
+fn broken_rail_arc_strokes_keep_their_closed_flag_width_and_source_index() {
+    let frame = ViewFrame::new(NamedView::Front.basis(), "1:2".parse().unwrap(), Vec2::new(50.0, 10.0), Vec2::ZERO).unwrap();
+    let map = scene_break(30.0, 70.0).map(frame.scale()).unwrap();
+    let corners = [Vec2::ZERO, Vec2::new(100.0, 0.0), Vec2::new(100.0, 20.0), Vec2::new(0.0, 20.0)];
+    let mut items: Vec<_> = corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .map(|(&a, &b)| Item::Stroke { path: vec![frame.seg_to_paper(&Seg2::Line { a, b })], closed: false, width_mm: 0.5, pattern: None })
+        .collect();
+    for x in [15.0, 50.0, 85.0] {
+        items.push(Item::Stroke {
+            path: vec![frame.seg_to_paper(&Seg2::Arc { center: Vec2::new(x, 10.0), radius: 3.0, start: 0.0, sweep: std::f64::consts::TAU })],
+            closed: true,
+            width_mm: 0.35,
+            pattern: None,
+        });
+    }
+    let group = Group { object: 1, kind: ObjectKind::View, items };
+    let owners: Vec<_> = (0..7).map(Some).collect();
+    let (shortened, sources) = cut_to_breaks(&group, &owners, &frame, &map, LineGroup::DEFAULT).unwrap();
+    let arcs: Vec<_> = shortened
+        .items
+        .iter()
+        .zip(&sources)
+        .filter_map(|(item, owner)| match item {
+            Item::Stroke { path, closed, width_mm, pattern: None } if matches!(path.as_slice(), [Seg2::Arc { .. }]) => {
+                Some((*closed, *width_mm, *owner))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(arcs, [(true, 0.35, Some(4)), (true, 0.35, Some(6))]);
 }
 
 // Count materialized candidate leaders by compiling the same layout module with a scoped vec!.
@@ -10466,9 +11016,37 @@ fn ordinate_search_builds_one_leader_per_member() {
 
         LEADERS.with(|count| count.set(0));
         let laid =
-            paper::paper_group(dimension, &resolved[0], &on.frame, on.rotation, on.line_group, paper::TextDirection::of(d), &fonts, local).unwrap();
+            paper::paper_group(dimension, &resolved[0], &on.frame, on.rotation, None, on.line_group, paper::TextDirection::of(d), &fonts, local)
+                .unwrap();
         let built = LEADERS.with(std::cell::Cell::get);
         assert_eq!(laid.layout.lines.len(), target_count + 1);
         assert_eq!(built, target_count + 1, "the paper-edge search rebuilt leaders for {target_count} targets");
     }
+}
+
+/// The original solid strokes are an optional edit cache, counted with the sheet's other stores.
+/// Releasing that cache changes neither the rendered sheet nor the validity of the next edit.
+#[test]
+fn a_sheet_counts_and_releases_original_break_strokes_without_changing_its_scene() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    set_scene_break(&mut s, front, Some(scene_break(30.0, 70.0)));
+    let before = bytes(&settled(&mut s, sheet).scene);
+    let cache = &s.drawing_scenes;
+    let source = cache.views[&front].drawn.break_source_bytes();
+    assert!(source > std::mem::size_of::<Group>());
+    let prepared = |s: &Session| KeptKind::ALL.map(|kind| s.drawing_scenes.prepared.as_ref().map_or(0, |p| p.kept_bytes(kind)));
+    let held = prepared(&s);
+    s.drawing_scenes.keep_within(held.iter().sum::<usize>() + source - 1);
+    assert!(s.drawing_scenes.views[&front].drawn.unbroken.is_none());
+    assert_eq!(prepared(&s), held, "optional break-edit strokes go before prepared work");
+    let drawing = s.drawing("test").unwrap().clone();
+    validate_broken_view(&s, &drawing, front).unwrap();
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), before);
+    s.drawing_scenes.keep_within(0);
+    assert_eq!(prepared(&s), [0; 4]);
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), before);
+    set_scene_break(&mut s, front, Some(scene_break(35.0, 65.0)));
+    let drawing = s.drawing("test").unwrap().clone();
+    validate_broken_view(&s, &drawing, front).unwrap();
+    assert_ne!(bytes(&settled(&mut s, sheet).scene), before);
 }

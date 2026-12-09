@@ -477,6 +477,8 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::Remove { .. } => "delete",
         FeatureKind::BoundingSolid { .. } => "bounding_solid",
         FeatureKind::Pipe { .. } => "pipe",
+        // No artwork of its own yet: the pipe it sweeps like.
+        FeatureKind::CableBody { .. } => "pipe",
         FeatureKind::FrameEndCap { .. } => "end_cap",
         FeatureKind::FrameEndPlate { .. } => "end_plate",
         FeatureKind::FrameGusset { .. } => "gusset",
@@ -1214,6 +1216,11 @@ pub(crate) fn pick_feature_into_dialog(app: &mut SolveApp, id: u64, modifiers: e
             return true;
         }
         return app.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.accept & crate::selection::FEATURES != 0);
+    }
+    // A pattern or Mirror opened at Bodies (or Components) switches to Features when a feature is
+    // picked in History or Browser Features, instead of silently ignoring the pick (#28549).
+    if let Some(d) = app.dialog.as_mut() {
+        d.switch_pattern_to_features(&app.session, id);
     }
     let Some(d) = app.dialog.as_mut().filter(|d| d.active_input().is_some_and(|i| i.accept & crate::selection::FEATURES != 0)) else {
         return false;
@@ -2343,7 +2350,7 @@ mod tests {
             cases.push((format!("construct.plane.{id}"), FeatureKind::ConstructionPlane { plane }));
         }
         for (id, feature) in cases {
-            let command = solidcraft_engine::find_command(&id).unwrap();
+            let command = solidcraft_engine_app::find_command(&id).unwrap();
             let icon = super::icon_of(&feature);
             assert_eq!(icon, command.icon, "{id}: history and toolbar disagree");
             assert!(!crate::icon_svg::resolve(icon).placeholder, "{id}");
@@ -2368,7 +2375,7 @@ mod tests {
         ];
         for (id, definition) in cases {
             let feature: solidcraft_engine::doc::FeatureKind = serde_json::from_value(definition).unwrap();
-            let command = solidcraft_engine::find_command(id).unwrap();
+            let command = solidcraft_engine_app::find_command(id).unwrap();
             assert_eq!(super::icon_of(&feature), command.icon, "{id}: history and toolbar disagree");
         }
     }
@@ -2403,7 +2410,7 @@ mod tests {
                 skip_members: Vec::new(),
             },
         };
-        assert_eq!(super::icon_of(&feature), solidcraft_engine::find_command("solid.pattern.path").unwrap().icon);
+        assert_eq!(super::icon_of(&feature), solidcraft_engine_app::find_command("solid.pattern.path").unwrap().icon);
     }
 
     /// #16273: a cut Extrude has its own History icon, so it no longer reads as a join; a new
@@ -2418,7 +2425,7 @@ mod tests {
             h.app.run("solid.extrude", json!({"sketch": "Base", "distance": distance, "operation": operation, "name": name})).unwrap();
         }
         let feature = |name: &str| h.app.session.doc.find_feature(name).unwrap();
-        let extrude = solidcraft_engine::find_command("solid.extrude").unwrap().icon;
+        let extrude = solidcraft_engine_app::find_command("solid.extrude").unwrap().icon;
         assert_eq!(["Pad", "Boss", "Keep"].map(|name| super::icon_of(&feature(name).kind)), [extrude; 3]);
         // The History bar reads the same icon for the row it draws.
         assert_eq!(super::bar_feature(feature("Pocket")).2, "extrude_cut");
@@ -2430,7 +2437,7 @@ mod tests {
         crate::i18n::install();
         use solidcraft_engine::doc::FeatureKind;
         let feature = FeatureKind::CapturePosition { moves: Vec::new(), joints: Vec::new() };
-        let cmd = solidcraft_engine::find_command("component.capture_position").unwrap();
+        let cmd = solidcraft_engine_app::find_command("component.capture_position").unwrap();
         let icon = super::icon_of(&feature);
         assert_eq!(icon, "capture");
         assert_eq!(icon, cmd.icon);
@@ -2515,7 +2522,7 @@ mod tests {
         h.app.ui.tab = "INSPECT".into();
         h.frames(3);
         assert!(crate::scenario::handle_at("history:play").is_some(), "Play sits in the History controls by default");
-        let command = solidcraft_engine::find_command("timeline.play").unwrap();
+        let command = solidcraft_engine_app::find_command("timeline.play").unwrap();
         let info = crate::render_workspace::interactive_command_info(&h.app, command);
         assert!(info.enabled);
         assert_eq!((info.label, info.icon), ("Play History", "timeline_play"));
@@ -4361,6 +4368,46 @@ mod tests {
             let names: Vec<_> = h.app.session.doc.features.iter().map(|feature| feature.name.as_str()).collect();
             assert_eq!(names, ["First", "Second"], "left={left}: crossing the marker keeps the order");
         }
+    }
+
+    /// #28536: a feature dragged to an end of a long history and held there scrolls it, so it can
+    /// be dropped where it was out of view.
+    #[test]
+    fn a_drag_held_at_an_end_of_the_history_scrolls_it() {
+        use crate::scenario::{handle_at, rect_of};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for i in 0..80 {
+            h.app.run("construct.plane.offset", json!({"base": "XY", "offset": i + 1, "name": format!("P{i}")})).unwrap();
+        }
+        h.settle();
+        // The bar starts at its end: the wheel brings it back to the start.
+        let marker = rect_of("history:marker").unwrap();
+        for _ in 0..4 {
+            h.frame_with(vec![
+                egui::Event::PointerMoved(egui::pos2(600.0, marker.center().y)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, 10000.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Default::default(),
+                },
+            ]);
+            h.frames(8);
+        }
+        let first = handle_at("timeline:P0").unwrap();
+        let start = egui::pos2(first.x, first.y);
+        let end = egui::pos2(h.ctx.content_rect().right() - 2.0, first.y);
+        let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.frame_with(vec![egui::Event::PointerMoved(start), button(true, start)]);
+        h.frame_with(vec![egui::Event::PointerMoved(start + egui::vec2(20.0, 0.0))]);
+        h.frame_with(vec![egui::Event::PointerMoved(end)]);
+        h.frames(240);
+        h.frame_with(vec![button(false, end)]);
+        h.settle();
+        let at = h.app.session.doc.features.iter().position(|f| f.name == "P0").unwrap();
+        assert_eq!(at, 79, "held at the end, the bar scrolls to its end and the drop lands there");
     }
 
     #[test]

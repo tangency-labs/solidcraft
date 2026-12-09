@@ -428,6 +428,21 @@ pub struct WeldPickParams {
     /// Zero-based exact edge/face index.
     #[serde(default)]
     pub index: Option<usize>,
+    /// On a spot weld's fixed point: the id it has in the system it came from, kept with the point.
+    #[serde(default)]
+    pub source: Option<WeldPickSource>,
+}
+
+/// Where a spot weld's point came from. The id is used once in its system, and once among the
+/// points with no system; a weld that repeats one is refused.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldPickSource {
+    /// The point's id there: 1 to 256 bytes of text.
+    pub id: String,
+    /// The originating program or data set, as the user names it; never a file's path.
+    #[serde(default)]
+    pub system: Option<String>,
 }
 
 /// Optional manufacturing symbol, independent of bead geometry.

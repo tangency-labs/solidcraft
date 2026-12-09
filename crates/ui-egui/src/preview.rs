@@ -1349,15 +1349,19 @@ fn flange_faces(after: &ModelState, sources: &[[solidcraft_engine::doc::SheetEdg
         .collect()
 }
 
-/// Whether a pattern places components again: its copies are placements, which only the placed
-/// world shows (#22942).
+/// Whether a pattern or a mirror places components again: its copies are placements, which only
+/// the placed world shows (#22942, #8400).
 fn places_components(command: &str, params: &Value) -> bool {
     let (command, params) = match command {
         "timeline.redefine" => (params.get("command").and_then(Value::as_str).unwrap_or_default(), params.get("params").unwrap_or(&Value::Null)),
         _ => (command, params),
     };
-    matches!(command, "solid.pattern.rectangular" | "solid.pattern.circular" | "solid.pattern.path")
-        && ["components", "occurrences"].iter().any(|key| params.get(*key).and_then(Value::as_array).is_some_and(|list| !list.is_empty()))
+    matches!(command, "solid.pattern.rectangular" | "solid.pattern.circular" | "solid.pattern.path" | "solid.mirror")
+        && ["components", "occurrences"].iter().any(|key| match params.get(*key) {
+            Some(Value::Array(list)) => !list.is_empty(),
+            Some(Value::String(name)) => !name.is_empty(),
+            _ => false,
+        })
 }
 
 /// Evaluate the commands on the scratch session and build the preview scene.
@@ -3176,7 +3180,7 @@ mod tests {
                 vec![(json!({"count":20}), 19), (json!({"count":2}), 1)],
             ),
         ] {
-            let mut s = Session::default();
+            let mut s = solidcraft_engine_app::session();
             s.execute("sketch.create", &json!({"plane":"XY"}))?;
             s.execute("sketch.circle.center", &json!({"center":[-50,0],"radius":2,"id":"seed"}))?;
             let pattern = s.execute(command, &initial)?;
@@ -3199,7 +3203,7 @@ mod tests {
 
     #[test]
     fn sketch_preview_includes_changed_curve_shapes() -> Result<(), Box<dyn std::error::Error>> {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("sketch.create", &json!({"plane":"XY"}))?;
         s.execute("sketch.circle.center", &json!({"center":[0,0],"radius":2,"id":"circle"}))?;
         s.execute("sketch.line", &json!({"points":[[10,0],[20,0]],"ids":["line"]}))?;
@@ -3230,7 +3234,7 @@ mod tests {
     /// intersect".
     #[test]
     fn combine_previews_its_result_without_an_error() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "body_name": "Cube"})).unwrap();
         s.execute("solid.cylinder", &json!({"base": [10, 10, -5], "diameter": 6, "height": 30, "body_name": "Pin"})).unwrap();
         for op in ["cut", "join", "intersect"] {
@@ -3244,7 +3248,7 @@ mod tests {
     /// it replaced the hidden body with a drilled one while the dialog was open.
     #[test]
     fn a_hole_preview_leaves_hidden_bodies_out() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 5, "body_name": "Plate"})).unwrap();
         s.execute("solid.box", &json!({"corner": [0, 0, 5], "length": 40, "width": 40, "height": 20, "operation": "new", "body_name": "Block"}))
             .unwrap();
@@ -3263,7 +3267,7 @@ mod tests {
     /// not drawn as a new body.
     #[test]
     fn combine_fills_only_what_it_takes_away() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "center": [10, 10, 10], "body_name": "Cube"})).unwrap();
         s.execute("solid.cylinder", &json!({"base": [10, 10, -5], "diameter": 6, "height": 30, "body_name": "Pin"})).unwrap();
         s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 4, "center": [10, 10, 10], "body_name": "Slab"})).unwrap();
@@ -3337,7 +3341,7 @@ mod tests {
     /// body, and nothing is ghosted in the body colour. Edit Feature's redefinition does the same.
     #[test]
     fn a_kept_conversion_body_is_ghosted_so_its_sheet_shows() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 30, "body_name": "Block"})).unwrap();
         let c = colors();
         let ghost = [c.body[0], c.body[1], c.body[2], c.removed[3]];
@@ -3370,7 +3374,7 @@ mod tests {
     /// shown, on its top face, not at right angles to it in the component's own frame.
     #[test]
     fn a_tool_on_a_turned_component_previews_where_it_is_shown() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         let made = s.execute("component.create", &json!({"name": "Plate", "grounded": false})).unwrap();
         s.execute("solid.box", &json!({"length": 20, "width": 8, "height": 30, "corner": [0, 0, -30], "body_name": "Plate"})).unwrap();
         s.execute("occurrence.move", &json!({"occurrence": made["occurrence"], "axis": [1, 0, 0], "angle": "90 deg"})).unwrap();
@@ -3402,7 +3406,7 @@ mod tests {
     /// and plane apart from the operation.
     #[test]
     fn a_mirror_previews_its_copy_as_a_ghost_and_says_whether_it_meets() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
         let c = colors();
         let mirror = |x: f64, combine: bool| {
@@ -3518,7 +3522,7 @@ mod tests {
     /// lands in the view, not where it lies in the component's own frame.
     #[test]
     fn a_point_along_a_path_in_a_moved_component_previews_where_it_lands() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
         s.execute("occurrence.move", &json!({"occurrence": "Part:1", "translate": [50, 0, 0]})).unwrap();
@@ -3530,7 +3534,7 @@ mod tests {
 
     #[test]
     fn a_hole_shows_its_cut_faces_red() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
         let p = s.preview(&[("solid.hole".to_string(), json!({"position": [20, 15, 20], "diameter": 5, "depth": 10}))]).unwrap();
         let c = colors();
@@ -3552,7 +3556,7 @@ mod tests {
     /// feature replaces are left out, and the body itself is still drawn.
     #[test]
     fn removed_material_can_be_left_fully_transparent() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
         let cmds = [("solid.hole".to_string(), json!({"position": [20, 15, 20], "diameter": 5, "depth": 10}))];
         let p = s.preview(&cmds).unwrap();
@@ -3577,8 +3581,8 @@ mod tests {
 
     #[test]
     fn assembly_motion_keeps_the_real_part_solid_and_only_the_original_pose_red() {
-        let mut a = Session::default();
-        let mut b = Session::default();
+        let mut a = solidcraft_engine_app::session();
+        let mut b = solidcraft_engine_app::session();
         a.execute("solid.box", &json!({"length":100,"width":80,"height":10})).unwrap();
         // Stand in for the small volume drift of a moved display mesh. The caller knows
         // these are two placements, not a material-removing feature.
@@ -3596,7 +3600,7 @@ mod tests {
     }
 
     fn plate() -> Session {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         for (id, p) in [
             ("sketch.create", json!({"plane": "XY"})),
             ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]})),
@@ -3793,7 +3797,7 @@ mod tests {
     /// the fillet generated can tell.
     #[test]
     fn a_small_round_on_a_large_part_is_tinted_as_new() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         for (id, p) in [
             ("sketch.create", json!({"plane": "XY"})),
             ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [200, 150]})),
@@ -3828,7 +3832,7 @@ mod tests {
     /// A new body is all new surface and replaces nothing; a bad value is an error.
     #[test]
     fn extrude_preview_scene() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
         s.execute("sketch.circle.center", &json!({"center": [0, 0], "radius": 5})).unwrap();
         s.execute("sketch.finish", &json!({})).unwrap();
@@ -3848,7 +3852,7 @@ mod tests {
     /// commands' new bodies keep it whatever their look.
     #[test]
     fn new_bodies_are_drawn_in_the_colour_they_are_given() {
-        let s = Session::default();
+        let s = solidcraft_engine_app::session();
         let cmds = [
             ("solid.box".to_owned(), json!({"length": 10, "width": 10, "height": 2, "body_name": "Plate"})),
             ("solid.box".to_owned(), json!({"length": 4, "width": 4, "height": 4, "corner": [20, 0, 0], "body_name": "Text"})),
@@ -3867,7 +3871,7 @@ mod tests {
     }
 
     fn session_of(cmds: &[(&str, Value)]) -> Session {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         for (id, p) in cmds {
             s.execute(id, p).unwrap();
         }
