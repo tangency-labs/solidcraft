@@ -10439,6 +10439,38 @@ fn tapered_extrude_of_a_profile_mixing_lines_and_an_arc() {
     assert!(rel(volume(&mut s), expect) < 1e-3, "{} vs {expect}", volume(&mut s));
 }
 
+/// #18978: a knob, a disc of radius 15 and 8 thick, with a decagon inscribed in its top's circle
+/// (a corner at 90 deg) sketched on its top, and the ten slivers between the circle and the
+/// decagon cut 10.2 mm into it with a taper of -1 deg, was refused ("tapered profiles where an
+/// arc meets another edge at a corner"). Inward, each sliver at depth `h` is the segment of the
+/// circle of radius `15 - h tan 1°` cut off by the chord moved in to `15 cos 18° + h tan 1°`
+/// from the centre: the cut takes ten of them through the knob's 8 mm.
+#[test]
+fn a_tapered_cut_of_slivers_between_an_arc_and_a_chord_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 15, "height": 8, "body_name": "Knob"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 8]}, "name": "Flats"}));
+    run(&mut s, "sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 15, "sides": 10, "angle": 90}));
+    run(&mut s, "sketch.finish", json!({}));
+    let slivers: Vec<Value> = (0..10).map(|k| (36.0 * k as f64).to_radians()).map(|a| json!({"point": [14.5 * a.cos(), 14.5 * a.sin()]})).collect();
+    let before = volume(&mut s);
+    let p = json!({"sketch": "Flats", "profiles": slivers, "distance": "-10.2 mm", "direction": "positive", "taper": "-1 deg", "exact_regions": true, "operation": "cut"});
+    if let Err(e) = s.execute("solid.extrude", &p) {
+        panic!("{e}");
+    }
+    let (t, d0) = (1f64.to_radians().tan(), 15.0 * 18f64.to_radians().cos());
+    let segment = |h: f64| {
+        let (r, d) = (15.0 - h * t, d0 + h * t);
+        r * r * (d / r).acos() - d * (r * r - d * d).sqrt()
+    };
+    let want = 10.0 * simpson(segment, 0.0, 8.0, 2000);
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+    let removed = before - volume(&mut s);
+    assert!(rel(removed, want) < 1e-6, "{removed} vs {want}");
+}
+
 /// #15679: a circle extruded 3 mm with an inward taper of 45° narrows by 3 mm over the 3 mm.
 /// Radius 2 reaches its axis 2 mm up and radius 3 at the far end: they were refused (the body
 /// was not closed, or the taper failed outright). Each is now its cone, π r² · r / 3, ending at
