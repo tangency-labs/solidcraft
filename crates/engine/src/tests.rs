@@ -1842,6 +1842,9 @@ fn hostile_params_never_panic() {
                                 {
                                     continue; // parameter, script, export and package files: covered by their own tests (no stray files)
                                 }
+                                if k == "trace" && id == "diagnostics.profile" {
+                                    continue; // the profile's trace file: covered by its own test (no stray files)
+                                }
                                 let mut s = copy_with_history(&start);
                                 let p = json!({ k: v.clone() });
                                 if let Err(EngineError::Internal(id, msg)) = s.execute(id, &p) {
