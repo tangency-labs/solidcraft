@@ -281,6 +281,20 @@ fn weld_all_found_joints_makes_one_weld_per_joint_its_type_goes_in() {
         assert_eq!(*why, NotApplied::ShorterThanALeg);
         close(length(&joints[*i].joint), 8.0);
     }
+    // a plate modelled 0.3 mm into the base still gets its fillets and tacks; sunk a wall deep
+    // (3 mm, as Test_Frame's mitred tube walls lie in each other) its corners' weld space is inside
+    // the base: no weld there
+    for (z, made) in [(-0.3, 4), (-3.0, 0)] {
+        let plate = standing(z);
+        let parts = [&base, &plate];
+        let joints = find_joints_among(&parts, DEFAULT_REACH_MM).unwrap();
+        assert_eq!(joints.len(), 4, "foot at {z}: {joints:?}");
+        for weld_type in ["fillet", "tack"] {
+            let w = welds_of(weld_type, &joints, &parts, &["Base", "Plate"]);
+            assert_eq!(w.welds.len(), made, "{weld_type} at {z}: {w:?}");
+            assert!(w.not_applied.iter().all(|(_, why)| *why == NotApplied::InsideAPart), "{weld_type} at {z}: {w:?}");
+        }
+    }
 }
 
 #[test]

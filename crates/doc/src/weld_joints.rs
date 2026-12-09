@@ -106,6 +106,10 @@ pub enum NotApplied {
     /// beside a mitre, a 0.4 mm end of a cut run), where the bead would be a lump no longer than
     /// it is wide, and whose faces are too narrow for the leg.
     ShorterThanALeg,
+    /// An inside corner whose weld space is already inside one of the parts: an edge buried in
+    /// the other part, like a mitred tube wall's end lying against the next tube's wall in its
+    /// own plane (Test_Frame), where no bead can be laid.
+    InsideAPart,
 }
 
 /// The welds the current settings make on the picked joints (T265: weld all found joints).
@@ -162,6 +166,10 @@ pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &
             continue;
         }
         let middle = [0, 1, 2].map(|k| 0.5 * (a[k] + b[k]));
+        if picked.joint.kind == JointKind::InsideCorner && in_a_part(picked, parts, middle, leg) {
+            out.not_applied.push((i, NotApplied::InsideAPart));
+            continue;
+        }
         let mut faces = picked.joint.faces;
         faces.sort_by_key(|f| f.part);
         let mut picks = Vec::with_capacity(2);
@@ -270,6 +278,22 @@ fn into_face(part: &Body, face: usize, p: [f64; 3], joint: &FoundJoint) -> [f64;
         return p;
     };
     [0, 1, 2].map(|k| p[k] + PICK_INSET * d[k])
+}
+
+/// Whether the middle of the bead `picked`'s corner would hold lies inside either part: a
+/// right-angled fillet's centroid, `leg`·√2/3 from the corner's line along its air. A small
+/// overlap (a plate modelled 0.3 mm into its base) leaves that point in the open; an edge buried
+/// a wall deep does not. A point the kernel cannot classify counts as open: the build decides.
+fn in_a_part(picked: &PickedJoint, parts: &[&Body], middle: [f64; 3], leg: Option<f64>) -> bool {
+    // shortcut: a weld with no leg (a tack) looks 1 mm in; use the tack's own size if tacks on
+    // buried edges between 1 mm and a wall deep turn up
+    let depth = leg.map_or(1.0, |leg| leg * std::f64::consts::SQRT_2 / 3.0);
+    let at = [0, 1, 2].map(|k| middle[k] + depth * picked.joint.air[k]);
+    picked
+        .parts
+        .iter()
+        .filter_map(|&p| parts.get(p))
+        .any(|part| matches!(part.classify_point(at.into()), Ok(solidcraft_kernel::PointClass::Inside)))
 }
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
