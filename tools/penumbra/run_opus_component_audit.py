@@ -4,10 +4,10 @@ import argparse
 import json
 from pathlib import Path
 import subprocess
-from run_opus_optical_pair_audit import digest, require, valid_pair
+from run_opus_optical_pair_audit import checker_command, digest, require, valid_pair
 
 def classify(binary, world, prior, invalid_shells):
-    binary = binary.resolve(strict=True)
+    binary = checker_command(binary)
     cases=json.loads(prior.read_text())
     require(len(cases) <= 4096, "component audit exceeds 4096 candidates")
     witnesses=[]
@@ -77,7 +77,8 @@ def classify(binary, world, prior, invalid_shells):
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
-    for n in ("binary","private_directory","private_contact_receipt","private_output"):
+    p.add_argument("binary")
+    for n in ("private_directory","private_contact_receipt","private_output"):
         p.add_argument(n,type=Path)
     p.add_argument("--exclude-uncertified-shell",action="append",default=[])
     a=p.parse_args()
