@@ -27,7 +27,7 @@ impl Lcg {
 }
 
 thread_local! {
-    static ID_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static ID_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A linear search of a sketch's points, curves or pattern relations on this thread (a call of
