@@ -3001,6 +3001,17 @@ fn uv_hull(uv: &Curve) -> Result<Option<Vec<(Point3, f64)>>> {
 /// # Errors
 /// Those of the copy.
 pub(crate) fn uv_hull_over(uv: &Curve, interval: &Extent1d) -> Result<Option<Vec<(Point3, f64)>>> {
+    Ok(uv_copy_3d(uv)?.and_then(|copy| copy.piece_hull_points(interval)))
+}
+
+/// Not upstream: a 3D copy of the UV curve `uv`, made for its hulls alone ([`uv_hull_over`]):
+/// its `x` and `y` the curve's `u` and `v` at the same parameters, `z` 0 (a 2D curve has no
+/// hull points, [`Curve::piece_hull_points`]). A B-spline curve, a line or an ellipse; `None`
+/// for the other kinds and where the copy is not made 3D.
+///
+/// # Errors
+/// Those of the copy.
+pub(crate) fn uv_copy_3d(uv: &Curve) -> Result<Option<Curve>> {
     let mut copy = uv.clone_for_evaluation()?;
     let made_3d = match copy.kind_mut() {
         CurveKind::BSpline(b) => b.convert_to_3d().is_ok(),
@@ -3011,7 +3022,7 @@ pub(crate) fn uv_hull_over(uv: &Curve, interval: &Extent1d) -> Result<Option<Vec
         }
         _ => false,
     };
-    Ok(made_3d.then(|| copy.piece_hull_points(interval)).flatten())
+    Ok(made_3d.then_some(copy))
 }
 
 // ---- B-rep intersection (SmBrep::BrepIntersect) -----------------------------------------

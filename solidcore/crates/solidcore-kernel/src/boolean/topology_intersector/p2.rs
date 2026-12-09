@@ -989,8 +989,25 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             .ok_or(invalid(OP_IIR_EDGE, "edge handle is unknown"))?;
         let tolerance = tol_of(brep, edge)?;
 
+        // Not upstream (#15417): both classifications read a copy of the edge's curve, not
+        // the edge's own. Upstream classifies `pEdge->GetCurve()` itself (not owned), and the
+        // merge of the first classification into its B-rep splits `pEdge` where the two meet:
+        // `MakeVertexSplitEdge` trims the edge's curve in place to the piece the edge keeps,
+        // so the classification's curve shrinks under its own intervals. The intervals on the
+        // other piece then lie outside their curve's domain (an evaluation clamps them to the
+        // split point): their midpoints, taken to re-point them at the new edges, all drop
+        // onto the split vertex and pick the kept piece, and the coincident-edge merge then
+        // measures that piece against a curve clamped to one point. The edge's curve is solved
+        // against `target` as upstream does (the solver knows it as the edge's), and the copy
+        // is the same curve with the same domain, so every parameter and classification is the
+        // same until the split.
+        let classified = curve_of(&*brep, Some(curve))?.clone();
+        let classified = brep
+            .insert_curve(classified)
+            .ok_or(invalid(OP_IIR_EDGE, "curve store is full"))?;
+
         // construct 1st CurveClassification to map curve to pEdge
-        let mut crv_class1 = new_curve_classification(k, curve, &interval, None, tolerance)?;
+        let mut crv_class1 = new_curve_classification(k, classified, &interval, None, tolerance)?;
 
         // init CurveClassification to classify to pEdge
         // 1st Interval = [m_vStart = SM_PC_VERTEX, m_vMid = SM_PC_EDGE, m_vEnd = SM_PC_VERTEX]
@@ -1004,7 +1021,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         };
 
         // construct 2nd CurveClassification object to map curve to Brep
-        let mut crv_class2 = new_curve_classification(k, curve, &interval, None, tolerance)?;
+        let mut crv_class2 = new_curve_classification(k, classified, &interval, None, tolerance)?;
 
         // (upstream iterates once: InsertTopologyIntersections no longer reshapes the
         // curve)
