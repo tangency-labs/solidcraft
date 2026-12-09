@@ -3275,13 +3275,9 @@ fn missing_save_cache(
     } else if !s.pending_moves.is_empty() {
         "temporary component placements are active (for example an exploded view)".into()
     } else if s.model.state().bodies.is_empty() {
-        if let Some(reason) = first_error() {
-            reason
-        } else {
-            // No bodies and no failing feature (sketches only, or ink): no geometry to lose, and
-            // reopening rebuilds nothing slow, so there is nothing to tell the user (T-4784).
-            return None;
-        }
+        // No bodies and no failing feature (sketches only, or ink): no geometry to lose, and
+        // reopening rebuilds nothing slow, so there is nothing to tell the user (T-4784).
+        first_error()?
     } else if let Some(refusal) = solidcraft_io::take_last_cache_refusal() {
         refusal
     } else if let Some(reason) = skip_reason.or_else(|| s.model.cache_skip_reason(&s.doc)) {
