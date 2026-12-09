@@ -62,7 +62,17 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
                         }
                         row
                     }
-                    None => kit::list_row_inked(ui, &key, &(list.label)(index), ink),
+                    None => match list.flip.and_then(|flip| flip(index)) {
+                        Some(flipped) => {
+                            let tip = tr!("ui.chamfer_flip_edge_tip");
+                            let (row, clicked) = kit::list_row_flipped(ui, &key, &(list.label)(index), ink, flipped, tip);
+                            if clicked {
+                                out.flipped = Some(index);
+                            }
+                            row
+                        }
+                        None => kit::list_row_inked(ui, &key, &(list.label)(index), ink),
+                    },
                 };
                 if row.hovered() {
                     out.hovered = Some(index);

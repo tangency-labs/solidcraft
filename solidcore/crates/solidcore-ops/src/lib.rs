@@ -167,6 +167,8 @@ pub use blend::carried_faces_ordered;
 pub use blend::carry_on;
 pub use blend::chamfer_sides;
 pub use blend::chamfer_sides_facing;
+pub use blend::chamfer_sides_facing_flips;
+pub use blend::chamfer_sides_facing_flips_with;
 pub use blend::chamfer_sides_facing_with;
 pub use blend::chamfer_sides_ordered;
 pub use blend::chamfer_sides_ordered_with;

@@ -512,20 +512,47 @@ fn blend_call(
 /// whose outward normal leans most along `first`, and by `second` on the other, with bevelled
 /// corners ([`solidcore_ops::chamfer_sides_facing`], on a copy of the body).
 pub(crate) fn chamfer_sides(body: &Body, points: &[[f64; 3]], tolerance: f64, distance: f64, second: ChamferSecond, first: [f64; 3]) -> Result<Body> {
-    chamfer_sides_with(body, Edges::Nearest { points, tolerance }, distance, second, first)
+    chamfer_sides_with(body, Edges::Nearest { points, tolerance }, distance, second, first, None)
 }
 
 /// [`chamfer_sides`] taking SMLib edge indices directly instead of picking by 3D points.
 pub(crate) fn chamfer_sides_edges(body: &Body, edges: &[usize], distance: f64, second: ChamferSecond, first: [f64; 3]) -> Result<Body> {
-    chamfer_sides_with(body, Edges::Native(edges), distance, second, first)
+    chamfer_sides_with(body, Edges::Native(edges), distance, second, first, None)
 }
 
-fn chamfer_sides_with(body: &Body, edges: Edges<'_>, distance: f64, second: ChamferSecond, first: [f64; 3]) -> Result<Body> {
+/// [`chamfer_sides`] with a per-edge flip flag (relative to `first`): `true` swaps that edge's
+/// first distance to its other adjacent face.
+pub(crate) fn chamfer_sides_flips(
+    body: &Body,
+    points: &[[f64; 3]],
+    tolerance: f64,
+    distance: f64,
+    second: ChamferSecond,
+    first: [f64; 3],
+    flips: &[bool],
+) -> Result<Body> {
+    chamfer_sides_with(body, Edges::Nearest { points, tolerance }, distance, second, first, Some(flips))
+}
+
+/// [`chamfer_sides_flips`] taking SMLib edge indices directly instead of picking by 3D points.
+pub(crate) fn chamfer_sides_flips_edges(
+    body: &Body,
+    edges: &[usize],
+    distance: f64,
+    second: ChamferSecond,
+    first: [f64; 3],
+    flips: &[bool],
+) -> Result<Body> {
+    chamfer_sides_with(body, Edges::Native(edges), distance, second, first, Some(flips))
+}
+
+fn chamfer_sides_with(body: &Body, edges: Edges<'_>, distance: f64, second: ChamferSecond, first: [f64; 3], flips: Option<&[bool]>) -> Result<Body> {
     let second_ok = match second {
         ChamferSecond::Angle(a) => a.is_finite() && a > 1e-6 && a < std::f64::consts::PI - 1e-6,
         ChamferSecond::Distance(d) => size_ok(d),
     };
-    if !edges.is_ok() || !size_ok(distance) || !second_ok || !first.iter().all(|x| x.is_finite()) {
+    let flips_ok = flips.is_none_or(|f| f.len() == edges.len());
+    if !edges.is_ok() || !flips_ok || !size_ok(distance) || !second_ok || !first.iter().all(|x| x.is_finite()) {
         return Err(Error::Argument);
     }
     if first.iter().all(|&x| x == 0.0) {
@@ -538,7 +565,15 @@ fn chamfer_sides_with(body: &Body, edges: Edges<'_>, distance: f64, second: Cham
         ChamferSecond::Distance(d) => solidcore_ops::ChamferSecond::Distance(d),
         ChamferSecond::Angle(a) => solidcore_ops::ChamferSecond::Angle(a),
     };
-    ops(CALL, &w, || solidcore_ops::chamfer_sides_facing(&w, &picked.entities, distance, second, first))?;
+    match flips {
+        Some(flips) => {
+            let edge_flips: Vec<bool> = picked.first.iter().filter_map(|&i| flips.get(i).copied()).collect();
+            ops(CALL, &w, || solidcore_ops::chamfer_sides_facing_flips(&w, &picked.entities, distance, second, first, &edge_flips))?;
+        }
+        None => {
+            ops(CALL, &w, || solidcore_ops::chamfer_sides_facing(&w, &picked.entities, distance, second, first))?;
+        }
+    }
     Ok(w)
 }
 

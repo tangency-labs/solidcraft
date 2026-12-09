@@ -97,6 +97,12 @@ pub(crate) fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: crate::C
     imp::sides(body, edges, d1, side, flip)
 }
 
+/// [`chamfer_sides`] with a per-edge flip flag (`flips.len() == edges.len()`): `true` swaps that
+/// edge's first distance to its other adjacent face.
+pub(crate) fn chamfer_sides_flips(body: &Body, edges: &[Vec3], d1: f64, side: crate::ChamferSide, flips: &[bool]) -> Result<Body> {
+    imp::sides_flips(body, edges, d1, side, flips)
+}
+
 /// [`chamfer_sides`] with `d1` back along the face whose outward normal at the middle of its edge
 /// leans most along `first` (the first of the edge's two faces where they lean alike).
 pub(crate) fn chamfer_sides_along(body: &Body, edges: &[Vec3], d1: f64, side: crate::ChamferSide, first: Vec3) -> Result<Body> {
@@ -567,6 +573,32 @@ mod imp {
         run(body, "chamfer", &picked.edges, |b, edge_ids| match edge_ids {
             Some(edge_ids) => b.chamfer_sides_edges(edge_ids, d1, second, [first.x, first.y, first.z]),
             None => b.chamfer_sides(&picked.points, tol, d1, second, [first.x, first.y, first.z]),
+        })
+        .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
+    }
+
+    pub(super) fn sides_flips(body: &Body, edges: &[Vec3], d1: f64, side: crate::ChamferSide, flips: &[bool]) -> Result<Body> {
+        body.require_brep("chamfer")?;
+        if flips.len() != edges.len() {
+            return Err(KernelError::Invalid("one flip per edge".into()));
+        }
+        sizes_ok("chamfer", &vec![d1; edges.len()])?;
+        let picked = resolve(body, edges)?;
+        if let Some((done, _)) = in_turns(body, &picked, |b, group, at| {
+            let sub: Vec<bool> = group.iter().filter_map(|&i| flips.get(i).copied()).collect();
+            sides_flips(b, at, d1, side, &sub).map(|b| (b, Vec::new()))
+        })? {
+            return Ok(done);
+        }
+        let second = match side {
+            crate::ChamferSide::Distance(d) => ChamferSecond::Distance(d),
+            crate::ChamferSide::Angle(a) => ChamferSecond::Angle(a),
+        };
+        let tol = pick_tolerance(body);
+        let up = [0.0, 0.0, 1.0];
+        run(body, "chamfer", &picked.edges, |b, edge_ids| match edge_ids {
+            Some(edge_ids) => b.chamfer_sides_flips_edges(edge_ids, d1, second, up, flips),
+            None => b.chamfer_sides_flips(&picked.points, tol, d1, second, up, flips),
         })
         .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
     }

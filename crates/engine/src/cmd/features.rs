@@ -246,6 +246,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "tangent_chain?: bool (default true: each picked edge's tangent chain is cut with it; false: exactly the picked edges); ",
             "distance2?: expr (along the second face) | angle?: expr (from the first face); ",
             "flip?: bool (which face is first: by default the one facing up most); ",
+            "flip_edges?: [[x,y,z] | {body, index}] (subset of edges whose first face is swapped individually; not with flip: true); ",
             "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them)",
         )),
     CommandSpec::new("solid.combine", "Combine", crate::checked!("solid.combine", combine)).begins_edit()
@@ -2892,10 +2893,12 @@ fn standing_references(
     Ok((point_expr(referenced_centre(s, cmd, &references, at, -axis)?), references))
 }
 
-/// What [`edge_points`] found: a point on each edge, in its body's frame, and the body the
-/// feature keeps (`None`: each edge is looked up on its own).
+/// What [`edge_points`] found: a point on each edge, in its body's frame, the resolved
+/// `(body_index, edge_index)` when matched to a solid body, and the body the feature keeps
+/// (`None`: each edge is looked up on its own).
 pub(super) struct EdgePicks {
     pub(super) points: Vec<Vec3>,
+    pub(super) resolved: Vec<Option<(usize, Option<usize>)>>,
     pub(super) body: Option<String>,
 }
 
@@ -3031,6 +3034,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         }
     };
     let mut out = Vec::new();
+    let mut resolved = Vec::new();
     // Per pick: the body it was found on, where it was picked, and how far from that body's edge.
     let mut found: Vec<(usize, String, Vec3, Vec3, f64)> = Vec::new();
     let mut seen: Vec<Vec3> = Vec::new();
@@ -3043,10 +3047,14 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
                 let tol = (b.body.size() * 2e-3).max(1e-3);
                 let edges = b.body.edges(tol)?;
                 let mid = edges.get(idx).ok_or_else(|| bad(cmd, format!("{body} has no edge {idx}")))?.mid;
+                let mut body_idx = None;
                 if let Some(i) = st.bodies.iter().position(|m| m.name == b.name) {
-                    found.push((agrees(i)?, b.name.clone(), mid, mid, 0.0));
+                    let i = agrees(i)?;
+                    found.push((i, b.name.clone(), mid, mid, 0.0));
+                    body_idx = Some(i);
                 }
                 out.push(mid);
+                resolved.push(body_idx.map(|i| (i, Some(idx))));
                 continue;
             }
         };
@@ -3137,6 +3145,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         if hits.is_empty() {
             if rows.is_empty() {
                 out.push(pt);
+                resolved.push(None);
                 continue;
             }
             // How far the nearest edge is, on every body the pick was looked up on.
@@ -3228,9 +3237,10 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         }
         found.push((row.body, row.name.clone(), hit.q, shown, hit.d));
         out.push(hit.q);
+        resolved.push(Some((row.body, hit.edge)));
     }
     if given.is_some() {
-        return Ok(EdgePicks { points: out, body: given.map(str::to_string) });
+        return Ok(EdgePicks { points: out, resolved, body: given.map(str::to_string) });
     }
     let mut bodies: Vec<(usize, String)> = Vec::new();
     for (i, name, ..) in &found {
@@ -3282,7 +3292,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
             None
         }
     };
-    Ok(EdgePicks { points: out, body })
+    Ok(EdgePicks { points: out, resolved, body })
 }
 
 /// Whether edges `meeting` of `b`, which meet at `at`, all lie on one tangent chain, the one a
@@ -3455,7 +3465,11 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.fillet";
     let faces = if p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
     let face_picked = (p.get("edges").is_none() && !faces.is_empty()).then(|| faces_body(s, p, &faces));
-    let picks = if let Some(picked) = &face_picked { EdgePicks { points: Vec::new(), body: picked.body.clone() } } else { edge_points(s, p, cmd)? };
+    let picks = if let Some(picked) = &face_picked {
+        EdgePicks { points: Vec::new(), resolved: Vec::new(), body: picked.body.clone() }
+    } else {
+        edge_points(s, p, cmd)?
+    };
     // Each picked edge's own radius, in the order of `edges` (all rounded in one blend).
     let mut edge_radii = Vec::new();
     if let Some(list) = p.get("edge_radii") {
@@ -3640,6 +3654,54 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "give `distance2` or `angle`, not both"));
     }
     let flip = bool_(p, "flip").unwrap_or(false);
+    let edge_flips = match p.get("flip_edges").filter(|v| !v.is_null()) {
+        Some(Value::Array(arr)) if arr.is_empty() => Vec::new(),
+        Some(list @ Value::Array(_)) => {
+            if flip {
+                return Err(bad(cmd, "give either `flip: true` or `flip_edges`, not both"));
+            }
+            let mut sub = serde_json::Map::new();
+            sub.insert("edges".into(), list.clone());
+            if let Some(body) = p.get("body") {
+                sub.insert("body".into(), body.clone());
+            }
+            if let Some(tc) = p.get("tangent_chain") {
+                sub.insert("tangent_chain".into(), tc.clone());
+            }
+            let flipped = edge_points(s, &Value::Object(sub), cmd)?;
+            let st = s.model.state();
+            let mut flags = vec![false; picks.points.len()];
+            for (fi, (f_pt, f_res)) in flipped.points.iter().zip(&flipped.resolved).enumerate() {
+                let mut matched = false;
+                for (pi, (p_pt, p_res)) in picks.points.iter().zip(&picks.resolved).enumerate() {
+                    let same = match (f_res, p_res) {
+                        (Some((fb, Some(fe))), Some((pb, Some(pe)))) if fb == pb => {
+                            *fe == *pe || st.bodies.get(*pb).is_some_and(|b| b.whole_edge(*pe).contains(fe))
+                        }
+                        (Some((fb, _)), Some((pb, _))) if fb == pb => st.bodies.get(*pb).is_some_and(|b| {
+                            solidcraft_kernel::blend_edges(&b.body, &[*f_pt, *p_pt]).is_ok_and(|ids| ids.len() == 2 && ids[0] == ids[1])
+                        }),
+                        (None, None) => *f_pt == *p_pt,
+                        _ => false,
+                    };
+                    if same {
+                        if let Some(slot) = flags.get_mut(pi) {
+                            *slot = true;
+                        }
+                        matched = true;
+                    }
+                }
+                if !matched {
+                    let which =
+                        if flipped.points.len() > 1 { format!("flip_edges entry {} of {}: ", fi + 1, flipped.points.len()) } else { String::new() };
+                    return Err(bad(cmd, format!("{which}[{}, {}, {}] is not one of `edges`", f_pt.x, f_pt.y, f_pt.z)));
+                }
+            }
+            flags
+        }
+        Some(_) => return Err(bad(cmd, "`flip_edges` must be a list")),
+        None => Vec::new(),
+    };
     add_feature(
         s,
         p,
@@ -3649,6 +3711,7 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
             distance2,
             angle,
             flip,
+            edge_flips,
             body: picks.body.map(BodyName::from),
             tangent_chain: bool_(p, "tangent_chain").unwrap_or(true),
         },

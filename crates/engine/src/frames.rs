@@ -116,7 +116,8 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // Coil's axis may also be a reference (a named axis, an edge, `{origin, dir}`); `Axis`
         // turns a bare direction (including X, Y or Z by name, #21098) as `PrimitiveAxis` does.
         "solid.coil" => &[("base", Make), ("center", Make), ("axis", Axis)],
-        "solid.fillet" | "solid.chamfer" => &[("edges", Picks), ("body", Body)],
+        "solid.fillet" => &[("edges", Picks), ("body", Body)],
+        "solid.chamfer" => &[("edges", Picks), ("flip_edges", Picks), ("body", Body)],
         "solid.vertex_chamfer" => &[("vertices", Picks), ("body", Body)],
         "solid.hole" => {
             &[("position", Pick), ("references", Picks), ("direction", PrimitiveAxis), ("body", Body), ("targets", Body), ("participants", Body)]

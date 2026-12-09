@@ -24,6 +24,7 @@ struct Values {
     inputs: Vec<SelInput>,
     active: usize,
     picked_edges: Vec<Sel>,
+    flipped_edges: Vec<Sel>,
     chain_applied: bool,
     /// Profiles picked by hand: an edited Extrude on all of a sketch's profiles keeps "all" until
     /// they are, so taking that pick back takes this back too.
@@ -40,6 +41,7 @@ impl Values {
             inputs: d.inputs.clone(),
             active: d.active,
             picked_edges: d.picked_edges.clone(),
+            flipped_edges: d.flipped_edges.clone(),
             chain_applied: d.chain_applied,
             profile_selection_changed: d.profile_selection_changed,
             auto: d.auto.clone(),
@@ -54,6 +56,7 @@ impl Values {
             inputs: std::mem::replace(&mut d.inputs, self.inputs),
             active: std::mem::replace(&mut d.active, self.active),
             picked_edges: std::mem::replace(&mut d.picked_edges, self.picked_edges),
+            flipped_edges: std::mem::replace(&mut d.flipped_edges, self.flipped_edges),
             chain_applied: std::mem::replace(&mut d.chain_applied, self.chain_applied),
             profile_selection_changed: std::mem::replace(&mut d.profile_selection_changed, self.profile_selection_changed),
             auto: std::mem::replace(&mut d.auto, self.auto),

@@ -2937,7 +2937,7 @@ fn picked_geometry_list_resolves_only_visible_labels() {
                 clearable: true,
                 expanded: Some(expanded),
                 chain: None,
-                listed: expanded.then_some(PickList { count, label: &label, missing: 0, turn: None }),
+                listed: expanded.then_some(PickList { count, label: &label, missing: 0, turn: None, flip: None }),
             };
             crate::tool_form::render(ui, [Field::accessory("test_pick", Accessory::GeometryPick(&pick, &mut outcome))]);
         });
@@ -5668,4 +5668,92 @@ fn a_box_that_takes_nothing_keeps_drafts_faces() {
     h.step(&json!({"click": {"world": [10, 10, 20]}, "shift": true})).unwrap();
     h.frames(2);
     assert_eq!(faces(&h), 3, "Shift+click adds one more face");
+}
+
+#[test]
+fn chamfer_dialog_flips_individual_edges_undoes_and_reopens_with_flips() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "B"})).unwrap();
+    let pick_edge = |h: &Harness, at: Vec3| {
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let mesh = st.body("B").unwrap().mesh();
+        let index = mesh.edges.iter().position(|e| e.windows(2).any(|w| at.dist_to_segment(w[0], w[1]) < 1e-6)).expect("an edge there");
+        Sel::Edge { body: "B".into(), index, point: at }
+    };
+    let front = pick_edge(&h, Vec3::new(15.0, 0.0, 10.0));
+    let back = pick_edge(&h, Vec3::new(15.0, 20.0, 10.0));
+    h.app.session.selection = vec![front.clone(), back.clone()];
+    h.app.start("solid.chamfer");
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        let Kind::Fillet { chamfer: true, ctype, radius, distance2, chain, .. } = &mut d.kind else {
+            panic!("Chamfer dialog");
+        };
+        *ctype = 1;
+        *radius = "1 mm".into();
+        *distance2 = "3 mm".into();
+        *chain = false;
+    }
+    h.frames(3);
+    // Expand the Edges list and click the flip button on row 1 (back edge).
+    h.step(&json!({"click": {"handle": "dialog:list_toggle:Edges"}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dialog:list:Edges:1:flip"}})).unwrap();
+    h.frames(3);
+    {
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(!crate::dialogs::chamfer_edge_flipped(d, &front), "front edge stays unflipped");
+        assert!(crate::dialogs::chamfer_edge_flipped(d, &back), "back edge is flipped");
+        let cmds = apply_commands(&h.app, d).unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].0, "solid.chamfer");
+        assert!(cmds[0].1.get("flip").is_none(), "per-edge flip omits global flip: {}", cmds[0].1);
+        assert_eq!(cmds[0].1["flip_edges"].as_array().map(Vec::len), Some(1), "{}", cmds[0].1);
+    }
+
+    // Clicking the flip button again un-flips edge 1 (omitting both flip and flip_edges), and a
+    // third click re-flips it.
+    h.step(&json!({"click": {"handle": "dialog:list:Edges:1:flip"}})).unwrap();
+    h.frames(2);
+    {
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(!crate::dialogs::chamfer_edge_flipped(d, &back), "second click un-flips back edge");
+        let cmds = apply_commands(&h.app, d).unwrap();
+        assert!(cmds[0].1.get("flip").is_none() && cmds[0].1.get("flip_edges").is_none(), "{}", cmds[0].1);
+    }
+    h.step(&json!({"click": {"handle": "dialog:list:Edges:1:flip"}})).unwrap();
+    h.frames(2);
+    assert!(crate::dialogs::chamfer_edge_flipped(h.app.dialog.as_ref().unwrap(), &back), "third click re-flips back edge");
+
+    // Apply via OK, verify geometry, then reopen the feature for editing.
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none(), "dialog closed after OK");
+    let chamfer_feature = h.app.session.doc.features.last().unwrap();
+    assert!(matches!(chamfer_feature.kind, solidcraft_engine::doc::FeatureKind::Chamfer { .. }), "{:?}", chamfer_feature.kind);
+    let chamfer_id = chamfer_feature.id;
+    assert_eq!(h.app.session.model.result(chamfer_id).and_then(|r| r.error.as_deref()), None);
+    let st = h.app.session.model.state();
+    let mesh = st.body("B").unwrap().mesh();
+    let (mut ymin, mut ymax) = (f64::INFINITY, f64::NEG_INFINITY);
+    for tri in &mesh.triangles {
+        let Some(pts) = mesh.tri(tri) else { continue };
+        if pts.iter().all(|p| (p.z - 10.0).abs() < 1e-4) {
+            for p in pts {
+                ymin = ymin.min(p.y);
+                ymax = ymax.max(p.y);
+            }
+        }
+    }
+    assert!((ymin - 1.0).abs() < 1e-3 && (ymax - 17.0).abs() < 1e-3, "applied chamfer top y: ({ymin}, {ymax})");
+
+    // Reopening the Chamfer feature restores flipped_edges and auto-expands the Edges list.
+    h.app.edit_feature(chamfer_id);
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.listed, Some(0), "Edges list auto-expands when saved feature has per-edge flips");
+    assert_eq!(d.flipped_edges.len(), 1, "one flipped edge restored: {:?}", d.flipped_edges);
+    assert!(!crate::dialogs::chamfer_edge_flipped(d, &front));
+    assert!(crate::dialogs::chamfer_edge_flipped(d, &back));
 }

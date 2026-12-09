@@ -1045,6 +1045,80 @@ pub fn list_row_turned(ui: &mut Ui, key: &str, text: &str, ink: egui::Color32, t
     (response.union(row), turned)
 }
 
+/// [`list_row_inked`] for an item with a per-row flip toggle (an unequal Chamfer's picked edge):
+/// before the remove action, a toggle button showing opposing arrows (highlighted in `accent` when
+/// `flipped` is true). Returns the remove action's Response (unioned with the row hover) and
+/// whether the flip toggle was clicked. Scripts reach the flip toggle by `dialog:list:{key}:flip`.
+/// Tokens: `control_height, space_2, space_8, font_label, hover, accent, accent_soft, control_radius,
+/// form_icon_inset, form_ink, form_dim; icon-button tokens`.
+pub fn list_row_flipped(ui: &mut Ui, key: &str, text: &str, ink: egui::Color32, flipped: bool, tip: &str) -> (Response, bool) {
+    let t = Tokens::get();
+    let h = row_height();
+    let (rect, row) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), h), egui::Sense::hover());
+    let remove = egui::Rect::from_min_max(egui::pos2((rect.right() - h).max(rect.left()), rect.top()), rect.max);
+    let flip = egui::Rect::from_min_max(egui::pos2((remove.left() - h).max(rect.left()), rect.top()), egui::pos2(remove.left(), rect.bottom()));
+    let label = egui::Rect::from_min_max(rect.min, egui::pos2((flip.left() - t.space_8).max(rect.left()), rect.bottom()));
+    let elided = crate::text::paint_text_elided(ui, label, text, egui::FontId::proportional(t.font_label), ink, false);
+    let row = if elided { row.backing_on_hover_text(text) } else { row };
+    let toggle = ui.push_id((key, "flip"), |ui| flip_side_button_at(ui, flip, flipped, tip)).inner;
+    let response = ui.push_id(key, |ui| super::icon_button_at(ui, remove, "close", "Remove")).inner;
+    solidcraft_ui_registry::publish_rect(&format!("dialog:list:{key}"), rect);
+    solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:remove"), remove.center());
+    solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:flip"), flip.center());
+    // Hovering over the flip toggle still counts as hovering the row (so the edge stays lit in the view),
+    // while clicking the flip toggle does not trigger the remove action's `clicked()`.
+    let row_hover = if toggle.hovered() {
+        let mut combined = response.union(row);
+        combined.flags |= egui::response::Flags::HOVERED;
+        combined
+    } else {
+        response.union(row)
+    };
+    (row_hover, toggle.clicked())
+}
+
+/// A toggle button showing opposing horizontal swap arrows (⇄), painted in `accent` when active.
+/// Tokens: `hover, accent, accent_soft, control_radius, form_icon_inset, space_2, form_ink, form_dim`.
+fn flip_side_button_at(ui: &mut Ui, rect: egui::Rect, flipped: bool, label: &str) -> Response {
+    let t = Tokens::get();
+    let response = ui.interact(rect, ui.scope_id().with("flip_side"), egui::Sense::click());
+    if flipped {
+        ui.painter().rect_filled(rect.shrink(1.0), t.control_radius, t.accent_soft);
+    } else if response.hovered() {
+        ui.painter().rect_filled(rect, t.control_radius, t.hover);
+    }
+    let ink = if flipped {
+        t.accent
+    } else if response.hovered() || response.has_focus() {
+        t.form_ink
+    } else {
+        t.form_dim
+    };
+    let glyph = rect.shrink(t.form_icon_inset);
+    let c = glyph.center();
+    let rx = glyph.width() * 0.40;
+    let ry = glyph.height() * 0.22;
+    let head = (rx * 0.48).max(2.5);
+    let stroke = egui::Stroke::new((t.space_2 * 0.85).max(1.25), ink);
+    // Upper arrow pointing right.
+    let (y_top, y_bot) = (c.y - ry, c.y + ry);
+    ui.painter().line_segment([egui::pos2(c.x - rx, y_top), egui::pos2(c.x + rx - head * 0.5, y_top)], stroke);
+    ui.painter().add(egui::Shape::convex_polygon(
+        vec![egui::pos2(c.x + rx, y_top), egui::pos2(c.x + rx - head, y_top - head * 0.58), egui::pos2(c.x + rx - head, y_top + head * 0.58)],
+        ink,
+        egui::Stroke::NONE,
+    ));
+    // Lower arrow pointing left.
+    ui.painter().line_segment([egui::pos2(c.x + rx, y_bot), egui::pos2(c.x - rx + head * 0.5, y_bot)], stroke);
+    ui.painter().add(egui::Shape::convex_polygon(
+        vec![egui::pos2(c.x - rx, y_bot), egui::pos2(c.x - rx + head, y_bot - head * 0.58), egui::pos2(c.x - rx + head, y_bot + head * 0.58)],
+        ink,
+        egui::Stroke::NONE,
+    ));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), flipped, label));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(label)
+}
+
 /// A button showing a clockwise quarter-turn arrow (↻), painted: no icon master stands for turning an item a quarter
 /// turn (the `spin` master is View's Continuous Orbit). Tokens: `hover, control_radius, form_icon_inset, space_2,
 /// form_ink, form_dim`.

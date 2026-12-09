@@ -512,15 +512,16 @@ fn chamfer_look(d: &Dialog, distance: usize) -> ArrowLook {
 /// face that faces up most, or the other one with Flip, and along the remaining face (the
 /// kernel's `chamfer_tool_sides` picks them the same way). None for any other dialog.
 pub(crate) fn chamfer_face_dirs(app: &SolveApp, d: &Dialog, at: Vec3) -> Option<(Vec3, Vec3)> {
-    let Kind::Fillet { chamfer: true, ctype, flip, .. } = &d.kind else { return None };
-    let Some(Sel::Edge { body, index, .. }) = &anchor_item(app, d) else { return None };
+    let Kind::Fillet { chamfer: true, ctype, .. } = &d.kind else { return None };
+    let anchor = anchor_item(app, d)?;
+    let Sel::Edge { body, index, .. } = &anchor else { return None };
     let st = crate::open_meshing::session_world(&app.session);
     let mesh = st.body(body)?.mesh();
     let sides = edge_sides(&mesh, *index, at)?;
     let [(n1, _), (n2, _)] = sides.as_slice() else { return None };
     let (t1, t2) = edge_face_dirs(&sides, at)?;
     // A chamfer with one distance measures it along both faces, so Flip does not move its arrow.
-    let flip = if *ctype == 0 { false } else { *flip };
+    let flip = if *ctype == 0 { false } else { crate::dialogs::chamfer_edge_flipped(d, &anchor) };
     let up = Vec3::new(1e-6, 1e-3, 1.0);
     Some(if (n2.dot(up) > n1.dot(up)) != flip { (t2, t1) } else { (t1, t2) })
 }

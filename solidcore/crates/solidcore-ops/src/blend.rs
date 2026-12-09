@@ -6716,6 +6716,61 @@ pub fn chamfer_sides_facing_with(
     )
 }
 
+/// [`chamfer_sides_facing`] with a per-edge `flips` slice (one flag per edge in `edges`): each
+/// edge first resolves its canonical first face along `facing` (kept on one side along each
+/// tangent chain), and every edge whose flag in `flips` is `true` swaps to its other adjacent
+/// face.
+///
+/// # Errors
+/// As [`chamfer_sides_facing`]; [`Error::Argument`] when `flips.len() != edges.len()`.
+pub fn chamfer_sides_facing_flips(
+    body: &Body,
+    edges: &[usize],
+    distance: f64,
+    second: ChamferSecond,
+    facing: [f64; 3],
+    flips: &[bool],
+) -> Result<()> {
+    chamfer_sides_facing_flips_with(
+        body,
+        edges,
+        distance,
+        second,
+        facing,
+        flips,
+        Contract::Closed,
+    )
+}
+
+/// [`chamfer_sides_facing_flips`] under `contract`: [`Contract::Proved`] proves the body before
+/// and the result after, and refuses a result it cannot prove ([`Error::NotSolidBecause`]).
+///
+/// # Errors
+/// As [`chamfer_sides_facing_flips`].
+pub fn chamfer_sides_facing_flips_with(
+    body: &Body,
+    edges: &[usize],
+    distance: f64,
+    second: ChamferSecond,
+    facing: [f64; 3],
+    flips: &[bool],
+    contract: Contract,
+) -> Result<()> {
+    if !facing.iter().all(|x| x.is_finite()) || facing.iter().all(|&x| x == 0.0) {
+        return Err(Error::Argument);
+    }
+    chamfer_sides_impl(
+        body,
+        None,
+        edges,
+        Along::FacingFlips { facing, flips },
+        distance,
+        second,
+        contract,
+        InTurn::No,
+    )
+}
+
 /// Round the selected edges with a tangent conic between two face setbacks.
 /// Each edge's first face is the most upward-facing one, kept on one side
 /// through a tangent chain. `flip` swaps the setbacks across those same faces.
@@ -6791,6 +6846,24 @@ fn first_faces(
             // one side along each tangent chain (#24995)
             faces = sides_kept_along_chains(k, b, picked, &leans)?;
         }
+        Along::FacingFlips {
+            facing: [x, y, z],
+            flips,
+        } => {
+            if flips.len() != picked.len() {
+                return Ok(None);
+            }
+            let mut leans = Vec::new();
+            for &e in picked {
+                leans.push(faces_along(k, b, e, Vec3::new(x, y, z))?);
+            }
+            faces = sides_kept_along_chains(k, b, picked, &leans)?;
+            for ((face, &[(f0, _), (f1, _)]), &flip) in faces.iter_mut().zip(&leans).zip(flips) {
+                if flip {
+                    *face = if *face == f0 { f1 } else { f0 };
+                }
+            }
+        }
     }
     Ok(Some(faces))
 }
@@ -6802,6 +6875,8 @@ enum Along<'a> {
     Faces(&'a [usize]),
     /// The one of each edge's faces that faces the direction most.
     Facing([f64; 3]),
+    /// As [`Along::Facing`], with a per-edge flag that swaps to the edge's other face.
+    FacingFlips { facing: [f64; 3], flips: &'a [bool] },
 }
 
 /// [`chamfer_sides`]' work, `in_turn` saying whether it builds a turn of
@@ -6824,6 +6899,7 @@ fn chamfer_sides_impl(
     let along_ok = match along {
         Along::Faces(faces) => faces.len() == edges.len(),
         Along::Facing(_) => true,
+        Along::FacingFlips { flips, .. } => flips.len() == edges.len(),
     };
     if edges.is_empty() || !along_ok || !size_ok(distance) || !second_ok {
         return Err(Error::Argument);

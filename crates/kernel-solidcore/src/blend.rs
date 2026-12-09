@@ -826,6 +826,18 @@ pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: Chamfer
     })
 }
 
+/// [`chamfer_sides_max_why`] for a chamfer with per-edge flip flags.
+pub fn chamfer_sides_flips_max_why(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flips: &[bool]) -> Result<FitSearch> {
+    let _span = solidcraft_profile::span("kernel", "chamfer_sides_max");
+    largest_that_fits(1.0, None, |scale| {
+        let side = match side {
+            ChamferSide::Distance(d2) => ChamferSide::Distance(d2 * scale),
+            angle => angle,
+        };
+        chamfer_sides_flips_carrying_face(body, edges, d1 * scale, side, flips)
+    })
+}
+
 /// What [`largest_that_fits`] found ([`solidcore_ops::FitSearch`]): the largest size it built,
 /// with its result, or (none built) the smallest size it tried and that candidate's own refusal.
 pub type FitSearch = solidcore_ops::FitSearch<Body, KernelError>;
@@ -1018,6 +1030,29 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fl
     crate::blend_smlib::chamfer_sides(body, edges, d1, side, flip)
 }
 
+/// [`chamfer_sides`] with a per-edge flip flag (`flips.len() == edges.len()`): `true` swaps that
+/// edge's first distance to its other adjacent face.
+pub fn chamfer_sides_flips(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flips: &[bool]) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "chamfer_sides_flips");
+    body.require_brep("chamfer")?;
+    let ok = |x: f64| x.is_finite() && x > 1e-6 && x < 1e6;
+    let valid = ok(d1)
+        && match side {
+            ChamferSide::Distance(d) => ok(d),
+            ChamferSide::Angle(a) => a.is_finite() && a > 1e-3 && a < std::f64::consts::PI - 1e-3,
+        };
+    if !valid {
+        return Err(KernelError::Invalid("chamfer sizes must be positive (the angle within 0°…180°)".into()));
+    }
+    if edges.is_empty() || edges.len() > 1000 {
+        return Err(KernelError::Invalid("select 1…1000 edges".into()));
+    }
+    if flips.len() != edges.len() {
+        return Err(KernelError::Invalid("one flip per edge".into()));
+    }
+    crate::blend_smlib::chamfer_sides_flips(body, edges, d1, side, flips)
+}
+
 /// [`chamfer`], and where SMLib refuses the equal chamfer of a single edge as too large or fails
 /// it as an operation, the concave chamfer whose contact line runs off the flat face it rolls on,
 /// built by carrying that face on ([`concave_overflow_round`]) as [`fillet_removing`] builds such
@@ -1084,6 +1119,31 @@ pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: C
                 return Err(e);
             }
             filled_past_rim(body, edges, reach, |carried| chamfer_sides(carried, edges, d1, side, flip))?.ok_or(e)
+        }
+        plain => plain,
+    }
+}
+
+/// [`chamfer_sides_flips`], carrying a flat face on as [`chamfer_sides_carrying_face`].
+pub fn chamfer_sides_flips_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flips: &[bool]) -> Result<Body> {
+    match chamfer_sides_flips(body, edges, d1, side, flips) {
+        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => {
+            let reach = match side {
+                ChamferSide::Distance(d2) => d1.max(d2),
+                ChamferSide::Angle(_) => d1,
+            };
+            if let ([pick], [flip]) = (edges, flips) {
+                let Some(first) = first_face_normal(body, *pick, *flip) else { return Err(e) };
+                if let Some(b) =
+                    concave_overflow_round(body, *pick, reach, |carried| crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, first))?
+                {
+                    return Ok(b);
+                }
+            }
+            if edges.iter().zip(flips).any(|(pick, &flip)| first_face_normal(body, *pick, flip).is_none()) {
+                return Err(e);
+            }
+            filled_past_rim(body, edges, reach, |carried| chamfer_sides_flips(carried, edges, d1, side, flips))?.ok_or(e)
         }
         plain => plain,
     }

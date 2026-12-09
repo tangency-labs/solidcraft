@@ -5582,6 +5582,154 @@ fn chamfer_picked_at_a_box_corner_is_still_refused() {
     assert!(err.contains("edges meet"), "{err}");
 }
 
+#[test]
+fn chamfer_flip_edges_flips_picked_edges_individually() {
+    let top_y_bounds = |s: &Session, body_name: &str| {
+        let st = s.model.state();
+        let mesh = st.body(body_name).expect("body").mesh();
+        let mut ymin = f64::INFINITY;
+        let mut ymax = f64::NEG_INFINITY;
+        for tri in &mesh.triangles {
+            let Some(pts) = mesh.tri(tri) else { continue };
+            if pts.iter().all(|p| (p.z - 10.0).abs() < 1e-5) {
+                for p in pts {
+                    ymin = ymin.min(p.y);
+                    ymax = ymax.max(p.y);
+                }
+            }
+        }
+        (ymin, ymax)
+    };
+
+    // 1. Two-distance chamfer flipping only the back edge by point coordinates.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "B"}));
+    run(
+        &mut s,
+        "solid.chamfer",
+        json!({
+            "edges": [[15.0, 0.0, 10.0], [15.0, 20.0, 10.0]],
+            "distance": 1.0,
+            "distance2": 3.0,
+            "flip_edges": [[15.0, 20.0, 10.0]],
+            "tangent_chain": false
+        }),
+    );
+    let (ymin, ymax) = top_y_bounds(&s, "B");
+    assert!((ymin - 1.0).abs() < 1e-4 && (ymax - 17.0).abs() < 1e-4, "point flip_edges: ({ymin}, {ymax})");
+
+    // 2. Two-distance chamfer using {body, index} references in both edges and flip_edges.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "B"}));
+    let (front_idx, back_idx) = {
+        let st = s.model.state();
+        let body = st.body("B").unwrap();
+        let edges = body.body.edges(0.05).unwrap();
+        let find = |target: Vec3| edges.iter().position(|e| e.mid.dist(target) < 1e-3).unwrap();
+        (find(Vec3::new(15.0, 0.0, 10.0)), find(Vec3::new(15.0, 20.0, 10.0)))
+    };
+    run(
+        &mut s,
+        "solid.chamfer",
+        json!({
+            "edges": [{"body": "B", "index": front_idx}, {"body": "B", "index": back_idx}],
+            "distance": 1.0,
+            "distance2": 3.0,
+            "flip_edges": [{"body": "B", "index": front_idx}],
+            "tangent_chain": false
+        }),
+    );
+    let (ymin, ymax) = top_y_bounds(&s, "B");
+    assert!((ymin - 3.0).abs() < 1e-4 && (ymax - 19.0).abs() < 1e-4, "index flip_edges: ({ymin}, {ymax})");
+
+    // 3. Distance-and-angle chamfer flipping only the back edge.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "B"}));
+    run(
+        &mut s,
+        "solid.chamfer",
+        json!({
+            "edges": [[15.0, 0.0, 10.0], [15.0, 20.0, 10.0]],
+            "distance": 2.0,
+            "angle": "30 deg",
+            "flip_edges": [[15.0, 20.0, 10.0]],
+            "tangent_chain": false
+        }),
+    );
+    let d2 = 2.0 * std::f64::consts::FRAC_PI_6.tan();
+    let (ymin, ymax) = top_y_bounds(&s, "B");
+    assert!((ymin - 2.0).abs() < 1e-4 && (ymax - (20.0 - d2)).abs() < 1e-4, "angle flip_edges: ({ymin}, {ymax})");
+
+    // 4. Combining flip: true with non-empty flip_edges is refused; empty flip_edges is allowed.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "B"}));
+    let err = s
+        .execute(
+            "solid.chamfer",
+            &json!({
+                "edges": [[15.0, 0.0, 10.0], [15.0, 20.0, 10.0]],
+                "distance": 1.0,
+                "distance2": 3.0,
+                "flip": true,
+                "flip_edges": [[15.0, 20.0, 10.0]]
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not both"), "{err}");
+
+    // 5. flip_edges referencing an edge not in edges is refused.
+    let err = s
+        .execute(
+            "solid.chamfer",
+            &json!({
+                "edges": [[15.0, 0.0, 10.0]],
+                "distance": 1.0,
+                "distance2": 3.0,
+                "flip_edges": [[15.0, 20.0, 10.0]]
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not one of `edges`"), "{err}");
+
+    // Empty flip_edges with flip: true behaves like plain flip: true.
+    run(
+        &mut s,
+        "solid.chamfer",
+        json!({
+            "edges": [[15.0, 0.0, 10.0], [15.0, 20.0, 10.0]],
+            "distance": 1.0,
+            "distance2": 3.0,
+            "flip": true,
+            "flip_edges": [],
+            "tangent_chain": false
+        }),
+    );
+    let (ymin, ymax) = top_y_bounds(&s, "B");
+    assert!((ymin - 3.0).abs() < 1e-4 && (ymax - 17.0).abs() < 1e-4, "empty flip_edges + flip: true: ({ymin}, {ymax})");
+
+    // 6. flip_edges maps into a moved component's frame alongside edges.
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "B"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100.0, 50.0, 0.0]}));
+    run(&mut s, "component.activate", json!({"component": "Part"}));
+    run(
+        &mut s,
+        "solid.chamfer",
+        json!({
+            "edges": [[115.0, 50.0, 10.0], [115.0, 70.0, 10.0]],
+            "distance": 1.0,
+            "distance2": 3.0,
+            "flip_edges": [[115.0, 70.0, 10.0]],
+            "tangent_chain": false
+        }),
+    );
+    let (ymin, ymax) = top_y_bounds(&s, "B");
+    assert!((ymin - 1.0).abs() < 1e-4 && (ymax - 17.0).abs() < 1e-4, "moved component flip_edges: ({ymin}, {ymax})");
+}
+
 /// #24659: a pick where a seam splits a rim in two is on one edge (the pieces are one edge to
 /// the user), however coarsely the body's size lets its edges be drawn. A ball (radius 12.5,
 /// revolved, its seam in the +X half of the XZ plane) with a 10 mm slot down from z = 15: the
