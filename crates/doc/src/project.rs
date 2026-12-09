@@ -1271,7 +1271,10 @@ fn resolve_uncached(
                 "Z" => (Vec3::ZERO, Vec3::Z),
                 _ => {
                     let (author, frame_mat) = frame.copied().unwrap_or((0, crate::IDENTITY));
-                    match crate::construct::DatumRef::parse_key(name) {
+                    // A construction axis of that name comes first, as at every other site that
+                    // takes a name or a Browser key (#29270).
+                    let feature = doc.features.iter().any(|f| f.name == *name && matches!(f.kind, crate::FeatureKind::ConstructionAxis { .. }));
+                    match crate::construct::DatumRef::parse_key(name).filter(|_| !feature) {
                         // The origin axis of a component (#15086), where that component now stands,
                         // in the sketch's frame.
                         Some(datum) => {

@@ -2291,3 +2291,32 @@ fn offset_field_stays_by_its_base_when_the_tip_leaves_the_view() {
     assert!(view.contains_rect(field), "the field must stay inside the viewport: {field:?} in {view:?}");
     assert!(field.expand(150.0).contains(base), "the field must stay by the arrow's base, not at a clamped viewport edge: {field:?}, base {base:?}");
 }
+
+/// #29270: Mirror sends a construction axis by its name, and the command and the sketch's link
+/// find the first axis of that name. With two axes named Guide, the second one picked is refused,
+/// saying why, instead of the copy going across the first; the first one picked mirrors.
+#[test]
+fn mirror_refuses_a_construction_axis_whose_name_leads_to_another() {
+    let mut h = Harness::new();
+    h.app.run("construct.axis.two_points", json!({"a": {"point": [0, 0, 0]}, "b": {"point": [0, 10, 0]}, "name": "Guide"})).unwrap();
+    h.app.run("construct.axis.two_points", json!({"a": {"point": [30, 0, 0]}, "b": {"point": [30, 10, 0]}, "name": "Guide"})).unwrap();
+    let ids: Vec<u64> = h.app.session.doc.features.iter().filter(|f| f.name == "Guide").map(|f| f.id).collect();
+    assert_eq!(ids.len(), 2, "two axes share the name");
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[10, 3], [15, 8]], "ids": ["source"]})).unwrap();
+    let source = Sel::SketchCurve { id: "source".into(), sketch: None };
+    let mirror = |h: &mut Harness, feature: u64| {
+        h.app.start("sketch.mirror");
+        h.frames(1);
+        let d = h.app.dialog.as_mut().expect("the dialog");
+        d.inputs[0].items = vec![source.clone()];
+        d.inputs[1].items = vec![Sel::Axis { name: "Guide".into(), feature: Some(feature) }];
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap());
+        h.app.dialog = None;
+        commands
+    };
+    let err = mirror(&mut h, ids[1]).unwrap_err();
+    assert!(err.contains("also named Guide"), "{err}");
+    let (command, params) = mirror(&mut h, ids[0]).unwrap().remove(0);
+    assert_eq!((command.as_str(), &params["line"]), ("sketch.mirror", &json!({"axis": "Guide"})));
+}

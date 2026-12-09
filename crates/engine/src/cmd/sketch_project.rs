@@ -284,11 +284,10 @@ fn axis_source(s: &Session, name: &str, cmd: &str) -> Result<LinkSource> {
     if ["X", "Y", "Z"].iter().any(|axis| name.eq_ignore_ascii_case(axis)) {
         return Ok(LinkSource::Axis { name: name.to_ascii_uppercase() });
     }
-    if s.origin_axis(name).is_some() {
-        return Ok(LinkSource::Axis { name: name.to_string() });
-    }
+    // A construction axis of that name comes before a component's origin axis of the same key.
     match s.doc.find_feature(name) {
         Some(f) if matches!(f.kind, FeatureKind::ConstructionAxis { .. }) => Ok(LinkSource::Axis { name: f.name.clone() }),
+        _ if s.origin_axis(name).is_some() => Ok(LinkSource::Axis { name: name.to_string() }),
         _ => Err(bad(cmd, format!("unknown axis `{name}`: X, Y, Z or the name of a construction axis"))),
     }
 }
