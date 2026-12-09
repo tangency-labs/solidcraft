@@ -17079,6 +17079,7 @@ fn assistant_header_follow_opened_tabs_toggles_pref_and_pressed_state() {
     let pres = production::Product::Assistant.presentation(&h.app);
     let binding = pres.actions.iter().find(|a| a.id == action_id).expect("follow-opened-tabs in Assistant header");
     assert_eq!(binding.pressed, Some(true));
+    assert_eq!(binding.label, solidcraft_ui_text::tr_by_id("ui.agent_follow_opened_tabs_tip"));
 
     let control = h
         .app
@@ -17096,8 +17097,12 @@ fn assistant_header_follow_opened_tabs_toggles_pref_and_pressed_state() {
     let pres = production::Product::Assistant.presentation(&h.app);
     let binding = pres.actions.iter().find(|a| a.id == action_id).unwrap();
     assert_eq!(binding.pressed, Some(false));
+    assert_eq!(binding.label, solidcraft_ui_text::tr_by_id("ui.agent_follow_opened_tabs_off_tip"));
 
     h.step(&serde_json::json!({"click": [at.x, at.y]})).unwrap();
     h.frames(3);
     assert!(h.app.preferences.agent_follow_opened_tabs, "clicking header icon again toggles follow-opened-tabs back on");
+    let pres = production::Product::Assistant.presentation(&h.app);
+    let binding = pres.actions.iter().find(|a| a.id == action_id).unwrap();
+    assert_eq!(binding.label, solidcraft_ui_text::tr_by_id("ui.agent_follow_opened_tabs_tip"));
 }

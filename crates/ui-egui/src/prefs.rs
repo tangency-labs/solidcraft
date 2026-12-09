@@ -6576,6 +6576,23 @@ mod tests {
         }
     }
 
+    /// A long checkbox label on the General page wraps inside the page: it takes more than one
+    /// line and stays within the page's width (#29066).
+    #[test]
+    fn a_long_label_on_the_general_page_wraps_inside_the_page() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1000,"height":720}));
+        open_at(&mut h.app, PAGE_GENERAL);
+        h.frames(6);
+        reveal_preference(&mut h, "prefs:cadmpeg_import");
+        let rect = |handle: &str| crate::scenario::rect_of(handle).unwrap();
+        // "Export STEP and IGES with cadmpeg" below it has a label short enough for one line.
+        let (long, short, page) = (rect("prefs:cadmpeg_import"), rect("prefs:cadmpeg_export"), rect("dialog:page_body"));
+        assert!(long.left() >= page.left() && long.right() <= page.right() + 0.5, "the label stays inside the page: {long:?} in {page:?}");
+        assert!(long.height() > short.height() + 1.0, "the label takes a second line: {long:?}, one line is {short:?}");
+    }
+
     #[test]
     fn the_3d_mouse_section_stays_inside_720p_preferences_when_hovered() {
         for width in [1280, 1000, 900] {

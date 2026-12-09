@@ -446,7 +446,7 @@ enum Work {
     FormValidation { replied: bool },
     /// External code executes once on its worker. Stale/cancelled results are discarded.
     Plugin {
-        prepared: Receiver<Result<solidcraft_engine::ComputedCommands, String>>,
+        prepared: Receiver<Result<solidcraft_engine::ComputedCommands, PluginRunError>>,
         disabled: std::collections::BTreeSet<String>,
         grants: std::collections::BTreeMap<String, solidcraft_engine::plugin::Grants>,
         limits: solidcraft_engine::plugin::HostLimits,
@@ -456,6 +456,32 @@ enum Work {
         /// The plugin's name and the entry's, for the operations panel.
         names: (String, String),
     },
+}
+
+/// Error returned by a plugin worker: carries the formatted message alongside any structured
+/// refusal (`invalid-input` or `unsupported`) so callers can distinguish a normal refusal from a
+/// plugin crash or unexpected failure (#29069).
+struct PluginRunError {
+    text: String,
+    refusal: Option<Value>,
+}
+
+fn plugin_run_error(error: solidcraft_engine::EngineError) -> PluginRunError {
+    let refusal = plugin_error_value(&error);
+    PluginRunError { text: error.to_string(), refusal }
+}
+
+fn plugin_error_value(error: &solidcraft_engine::EngineError) -> Option<Value> {
+    let solidcraft_engine::EngineError::PluginFailed(failure) = error else { return None };
+    match &failure.error {
+        solidcraft_engine::plugin::HostError::InvalidInput { field, reason } => {
+            Some(json!({"kind": "invalid_input", "plugin": failure.plugin, "field": field, "reason": reason}))
+        }
+        solidcraft_engine::plugin::HostError::Unsupported { reason } => {
+            Some(json!({"kind": "unsupported", "plugin": failure.plugin, "reason": reason}))
+        }
+        _ => None,
+    }
 }
 
 /// A control request computing off the window thread.
@@ -1236,7 +1262,7 @@ impl SolveApp {
                         warm_plugin_display(&prepared, quality, &warm_progress)?;
                         Ok(prepared)
                     })
-                    .map_err(|e| e.to_string());
+                    .map_err(plugin_run_error);
                 let _ = tx.send(result);
                 None
             }) else {
@@ -1494,6 +1520,7 @@ impl SolveApp {
                 return;
             }
             let mut stale_revision = None;
+            let mut plugin_refusal = None;
             let result = if self.file_load_holds()
                 || self.file_picker.is_some()
                 || disabled != &self.preferences.disabled_plugins
@@ -1505,7 +1532,12 @@ impl SolveApp {
                 prepared
                     .try_recv()
                     .map_err(|_| tr!(self, "ui.plugin_no_result").to_string())
-                    .and_then(|r| r)
+                    .and_then(|r| {
+                        r.map_err(|error| {
+                            plugin_refusal = error.refusal;
+                            error.text
+                        })
+                    })
                     .and_then(|prepared| {
                         let before = self.session.doc.clone();
                         // Move the redo stack instead of cloning the whole history on the window thread.
@@ -1522,6 +1554,7 @@ impl SolveApp {
                             self.session.redo = redo;
                         }
                         replies.map_err(|error| {
+                            plugin_refusal = plugin_error_value(&error);
                             if let Some(solidcraft_engine::plugin::HostError::StaleRevision { expected, actual }) = error.host_error() {
                                 stale_revision = Some((expected.clone(), actual.clone()));
                                 error.to_string()
@@ -1572,6 +1605,8 @@ impl SolveApp {
             };
             if let Some(reason) = reply.get("error").and_then(Value::as_str).and_then(solidcraft_engine::plugin::structured_tool_error) {
                 reply["plugin_error"] = reason;
+            } else if let Some(refusal) = plugin_refusal {
+                reply["plugin_error"] = refusal;
             }
             if let Some(level) = level {
                 reply["param_check"] = json!(level.name());
@@ -1773,6 +1808,7 @@ impl SolveApp {
                     }
                     let locale = solidcraft_ui_text::Locale::for_language(&bg.preferences.language);
                     let mut stale_revision = None;
+                    let mut plugin_refusal = None;
                     let result = if disabled != &bg.preferences.disabled_plugins
                         || grants != &bg.preferences.plugin_grants
                         || *limits != crate::plugins::host_limits(bg.preferences)
@@ -1782,7 +1818,12 @@ impl SolveApp {
                         prepared
                             .try_recv()
                             .map_err(|_| locale.text("ui.plugin_no_result").to_string())
-                            .and_then(|r| r)
+                            .and_then(|r| {
+                                r.map_err(|error| {
+                                    plugin_refusal = error.refusal;
+                                    error.text
+                                })
+                            })
                             .and_then(|prepared| {
                                 let before = slot.session.doc.clone();
                                 let redo = std::mem::take(&mut slot.session.redo);
@@ -1795,6 +1836,7 @@ impl SolveApp {
                                     slot.session.redo = redo;
                                 }
                                 replies.map_err(|error| {
+                                    plugin_refusal = plugin_error_value(&error);
                                     if let Some(solidcraft_engine::plugin::HostError::StaleRevision { expected, actual }) = error.host_error() {
                                         stale_revision = Some((expected.clone(), actual.clone()));
                                         error.to_string()
@@ -1831,6 +1873,8 @@ impl SolveApp {
                     };
                     if let Some(reason) = reply.get("error").and_then(Value::as_str).and_then(solidcraft_engine::plugin::structured_tool_error) {
                         reply["plugin_error"] = reason;
+                    } else if let Some(refusal) = plugin_refusal {
+                        reply["plugin_error"] = refusal;
                     }
                     if let Some(level) = level {
                         reply["param_check"] = json!(level.name());
@@ -2363,7 +2407,7 @@ fn offload_background_chat_control(
                     warm_plugin_display(&prepared, quality, &warm_progress)?;
                     Ok(prepared)
                 })
-                .map_err(|e| e.to_string());
+                .map_err(plugin_run_error);
             let _ = tx.send(result);
             None
         }) else {
