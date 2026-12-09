@@ -14,7 +14,7 @@
 //! placeholder (`......`), a third column or a point off the chord is an error naming the line.
 //! The points come back in Selig order, so the sketch gets one loop whatever the file's layout.
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
 use crate::{IoError, Result};

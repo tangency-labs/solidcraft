@@ -22,6 +22,63 @@ fn near(a: f64, b: f64, tol: f64) -> bool {
     (a - b).abs() <= tol * b.abs().max(1.0)
 }
 
+/// #25627 (stress corpus S3569): the cylinder r 20 x 60, its top rim rounded 2, a notch r 2.4
+/// cut down through the round, and an unequal chamfer (4 by 2) on the notch's edge, as
+/// SolidCraft 0.54.0 builds it (its exact B-rep, exported with `export-snapshot --record`).
+/// A translation changes no volume, area or inertia about the centroid, and moves the
+/// centroid by itself, so the body measures the same wherever it is moved: at 0, 1000, 5000
+/// and 10000 along x, to the integration's accuracy. Moved 10000, the mass properties
+/// failed with a bare status 1001. By hand, the volume lies between 74428.2 and 75292.8: the
+/// cylinder pi 20^2 60 = 75398.224, less the rim round's ring r^2 (1 - pi/4) 2 pi (20 -
+/// r (10 - 3 pi) / (3 (4 - pi))) = 105.461 (Pappus), less at most the notch pi 2.4^2 20 =
+/// 361.911 and the chamfer's 2 x 4 triangle all round, 4 2 pi 20 = 502.655.
+#[test]
+fn a_notched_rim_chamfered_body_measures_the_same_moved_far_from_the_origin() {
+    use std::io::Read as _;
+    all_fixes();
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/issue_25627_notched_rim_chamfer.record.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let record: Brep = serde_json::from_str(&text).unwrap();
+    let (at_origin, _) = Body::from_record(&record, true).unwrap();
+    let here = at_origin.mass_properties(1e-8).unwrap();
+    assert!(
+        here.volume > 74428.2 && here.volume < 75292.8,
+        "volume {}",
+        here.volume
+    );
+    for x in [1000.0, 5000.0, 10000.0] {
+        let (b, _) = Body::from_record(&record, true).unwrap();
+        b.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [x, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        let m = b
+            .mass_properties(1e-8)
+            .unwrap_or_else(|e| panic!("moved {x}: {e:?} ({:?})", session::take_failure_detail()));
+        assert!(
+            near(m.volume, here.volume, 1e-8),
+            "moved {x}: volume {} at the origin {}",
+            m.volume,
+            here.volume
+        );
+        assert!(near(m.area, here.area, 1e-8), "moved {x}: area {}", m.area);
+        assert!(
+            near(m.centroid[0], here.centroid[0] + x, 1e-8),
+            "moved {x}: centroid {:?}",
+            m.centroid
+        );
+    }
+}
+
 #[test]
 fn a_box_mass_properties_are_its_closed_form() {
     all_fixes();
@@ -1275,6 +1332,83 @@ fn a_fired_ray_meets_the_exact_face_edge_or_nothing() {
         near(20.0 - hit.distance, 3.0 + 1.732_050_807_568_877_2, 1e-9),
         "{hit:?}"
     );
+}
+
+/// Rays fired together, over the search structure the body keeps, answer each as `fire_ray`
+/// answers it alone, in order: a face, an edge, misses, a ray that is no ray (its own error,
+/// the others still answered), on a box and on a sphere; no rays, no answers.
+#[test]
+fn rays_fired_together_answer_each_as_fired_alone() {
+    all_fixes();
+    let rays = [
+        ([3.0, 4.0, 20.0], [0.0, 0.0, -2.0]),
+        ([10.0, 5.0, 20.0], [0.0, 0.0, -1.0]),
+        ([30.0, 5.0, 20.0], [0.0, 0.0, -1.0]),
+        ([f64::NAN, 4.0, 20.0], [0.0, 0.0, -1.0]),
+        ([3.0, 4.0, 20.0], [0.0, 0.0, 1.0]),
+        ([3.0, 4.0, 20.0], [0.0; 3]),
+        ([1.0, 3.0, 20.0], [0.0, 0.0, -1.0]),
+        ([5.0, -20.0, 5.0], [0.0, 1.0, 0.0]),
+        ([1.0, 2.0, -20.0], [0.0, 0.0, 1.0]),
+    ];
+    for b in [
+        make_box([0.0; 3], [10.0; 3]).unwrap(),
+        make_sphere([1.0, 2.0, 3.0], 2.0).unwrap(),
+    ] {
+        let (_, order) = b.to_record().unwrap();
+        let together = b.fire_rays(&order, &rays).unwrap();
+        let alone: Vec<_> = rays
+            .iter()
+            .map(|&(o, d)| b.fire_ray(&order, o, d))
+            .collect();
+        assert_eq!(together, alone);
+        assert_eq!(together[3], Err(Error::Argument));
+        assert_eq!(together[5], Err(Error::Argument));
+        assert!(together.iter().any(|r| matches!(r, Ok(Some(_)))));
+        assert_eq!(b.fire_rays(&order, &[]).unwrap(), Vec::new());
+    }
+}
+
+/// #24499: a body built from a record has no UV trims yet (each ray's solve prepares the ones
+/// it reaches) and its first ray makes the search structure the body then keeps. Rays fired at
+/// it one after another, over that kept structure, answer as each ray fired at a body of its
+/// own, fresh from the record (no trims, no kept structure): also after a ray that fails part
+/// way (one starting on the box's top face, whose call puts the body back), and again on a
+/// second pass over the same body.
+#[test]
+fn rays_over_a_kept_structure_answer_as_on_a_fresh_body() {
+    all_fixes();
+    let rays = [
+        ([3.0, 4.0, 20.0], [0.0, 0.0, -1.0]),
+        ([3.0, 4.0, 10.0], [0.0, 0.0, -1.0]),
+        ([10.0, 5.0, 20.0], [0.0, 0.0, -1.0]),
+        ([5.0, -20.0, 5.0], [0.0, 1.0, 0.0]),
+        ([1.0, 3.0, 20.0], [0.0, 0.0, -1.0]),
+        ([1.0, 2.0, -20.0], [0.0, 0.0, 1.0]),
+        ([30.0, 5.0, 20.0], [0.0, 0.0, -1.0]),
+    ];
+    for made in [
+        make_box([0.0; 3], [10.0; 3]).unwrap(),
+        make_sphere([1.0, 2.0, 3.0], 2.0).unwrap(),
+    ] {
+        let (record, _) = made.to_record().unwrap();
+        let (b, order) = Body::from_record(&record, true).unwrap();
+        let kept = b.fire_rays(&order, &rays).unwrap();
+        let fresh: Vec<_> = rays
+            .iter()
+            .map(|&(o, d)| {
+                let (f, f_order) = Body::from_record(&record, true).unwrap();
+                f.fire_ray(&f_order, o, d)
+            })
+            .collect();
+        assert_eq!(kept, fresh);
+        assert!(kept.iter().any(|r| matches!(r, Ok(Some(_)))));
+        let again: Vec<_> = rays
+            .iter()
+            .map(|&(o, d)| b.fire_ray(&order, o, d))
+            .collect();
+        assert_eq!(again, kept);
+    }
 }
 
 /// Along each straight edge of a 1 x 2 x 3 box, `edge_points` gives `n` points evenly inside

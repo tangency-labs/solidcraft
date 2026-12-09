@@ -27,7 +27,7 @@ pub(super) struct Pending {
 impl Pending {
     pub(super) fn submit(job: FormTransformJob, host: &dyn BrowserTransformHost, ctx: &egui::Context) -> Result<Self, String> {
         if host.transform_busy() {
-            return Err(solidcraft_ui_text::tr("forms.prototype.command_worker_busy").to_owned());
+            return Err(tr!("forms.prototype.command_worker_busy").to_owned());
         }
         let request = job.browser_request().map_err(|error| error.to_string())?;
         let (finished, done) = std::sync::mpsc::channel();
@@ -40,7 +40,7 @@ impl Pending {
         let result = match self.done.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err(solidcraft_ui_text::tr("forms.prototype.preview_stopped").to_owned()),
+            Err(TryRecvError::Disconnected) => Err(tr!("forms.prototype.preview_stopped").to_owned()),
         };
         // An obsolete sample only drains its slot. It never decodes or adopts
         // old authored points while the latest absolute target is waiting.

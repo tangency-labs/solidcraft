@@ -43,7 +43,7 @@ mod jobs {
 mod jobs {
     use super::*;
     use face_pick::{Answer, CaptureError, Owner, Query};
-    use solidcraft_engine::geom::brep::ray::{ClipDepth, FrontError, ProofError};
+    use solidcraft_kernel::services::ray::{ClipDepth, FrontError, ProofError};
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -526,7 +526,7 @@ mod jobs {
     }
 
     fn status(app: &mut SolveApp, key: &'static str) {
-        app.set_status(app.tr(key).to_owned(), true);
+        app.set_status(app.tr_by_id(key).to_owned(), true);
     }
 
     fn clear_pick_error(app: &mut SolveApp) {
@@ -539,7 +539,7 @@ mod jobs {
             "forms.face_pick.unresolved",
             "forms.face_pick.worker_stopped",
         ];
-        if pick_errors.iter().any(|key| app.tr(key) == text) {
+        if pick_errors.iter().any(|key| app.tr_by_id(key) == text) {
             app.status = None;
         }
     }

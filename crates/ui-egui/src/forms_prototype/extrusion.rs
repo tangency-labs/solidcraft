@@ -232,7 +232,7 @@ fn stale(app: &mut SolveApp) {
     app.forms_prototype.extrusion.gesture = None;
     app.forms_prototype.drag = None;
     app.forms_prototype.gizmo_drag = None;
-    app.set_status(app.tr("forms.prototype.changed_during_fit").to_owned(), true);
+    app.set_status(tr!(app, "forms.prototype.changed_during_fit").to_owned(), true);
 }
 fn displacement(parameters: &serde_json::Value) -> Result<Vec3, String> {
     let args: solidcraft_engine::schema::forms_prototype::ExtrudeDrag = serde_json::from_value(parameters.clone()).map_err(|e| e.to_string())?;

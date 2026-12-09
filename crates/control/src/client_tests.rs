@@ -238,3 +238,132 @@ fn progress_sink_and_cancel_flag_govern_pending_wait() {
     let err = c.call(Request::new("solid.slow", json!({"n": 2}))).unwrap_err();
     assert!(matches!(err, CallError::Refused(ref m) if m.starts_with("cancelled:")), "{err:?}");
 }
+
+/// Exercise the client's cancellation path with the control protocol's actual reply shapes.
+fn cancellation_replies(cancel_reply: Value, follow_up: Option<Value>) -> (Connection, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut answer = |method: &str, response: Value| {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], method);
+            writeln!(stream, "{response}").unwrap();
+        };
+        answer("solid.slow", json!({"ok": false, "running": true}));
+        answer("control.cancel", cancel_reply);
+        if let Some(reply) = follow_up {
+            answer("control.pending", reply);
+        }
+    });
+    let mut connection = Connection::new(APP, &addr(port), Some(TOKEN));
+    let flag = Arc::new(AtomicBool::new(false));
+    connection.set_cancel_flag(Some(Arc::clone(&flag)));
+    connection.set_progress_sink(Some(Arc::new(move |_| {
+        flag.store(true, Ordering::SeqCst);
+    })));
+    (connection, worker)
+}
+
+#[test]
+fn a_refused_cancellation_leaves_the_request_pending() {
+    let (mut connection, worker) = cancellation_replies(
+        json!({"ok": false, "cancellable": false, "error": "cannot be cancelled: request already runs in the app"}),
+        Some(json!({"ok": true, "result": {"pending": 1, "done": true, "reply": {"ok": true, "result": "finished"}}})),
+    );
+    let error = connection.call(Request::new("solid.slow", json!({}))).unwrap_err();
+    assert!(matches!(error, CallError::StillRunning(_)), "{error:?}");
+    assert!(connection.has_outstanding());
+    connection.set_cancel_flag(None);
+    connection.set_progress_sink(None);
+    assert_eq!(connection.pending()["reply"]["result"], "finished");
+    assert!(!connection.has_outstanding());
+    worker.join().unwrap();
+}
+
+#[test]
+fn a_request_that_finishes_during_cancellation_returns_its_result() {
+    let (mut connection, worker) = cancellation_replies(
+        json!({"ok": true, "result": {"cancelled": null, "pending": 1, "done": true, "reply": {"ok": true, "result": "finished"}}}),
+        None,
+    );
+    assert_eq!(connection.call(Request::new("solid.slow", json!({}))).unwrap(), "finished");
+    assert!(!connection.has_outstanding());
+    worker.join().unwrap();
+}
+
+#[test]
+fn read_only_request_skips_settle_earlier_when_outstanding() {
+    struct ReadProbe;
+    impl Protocol for ReadProbe {
+        fn summary(&self, method: &str, p: &Value) -> Summary {
+            Probe.summary(method, p)
+        }
+        fn document(&self) -> &'static str {
+            "design"
+        }
+        fn change_event(&self) -> &'static str {
+            "design.changed"
+        }
+        fn revision_method(&self) -> &'static str {
+            "document.revision"
+        }
+        fn docs(&self) -> &'static str {
+            "docs/control-protocol.md"
+        }
+        fn capabilities(&self) -> Value {
+            json!({})
+        }
+        fn is_read_only(&self, method: &str, params: &Value) -> bool {
+            method == "engine.execute" && params.get("command").and_then(Value::as_str) == Some("document.list")
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = channel::<ControlRequest>();
+    let (gate_tx, gate_rx) = channel::<()>();
+    let mut gate = Some(gate_rx);
+    std::thread::spawn(move || {
+        for req in rx {
+            if req.method == "slow"
+                && let Some(gate_rx) = gate.take()
+            {
+                std::thread::spawn(move || {
+                    let _ = gate_rx.recv();
+                    let _ = req.reply.send(json!({"ok": true, "result": {"method": req.method}}));
+                });
+            } else {
+                let _ = req.reply.send(json!({"ok": true, "result": {"method": req.method}}));
+            }
+        }
+    });
+    let waits = ServerWaits { short: Duration::from_millis(60), long: Duration::from_millis(60), token: Duration::from_secs(5) };
+    let hub = Arc::new(Hub::new(ReadProbe, || {}, 1 << 20).with_waits(waits));
+    let _stop = hub.listen_stoppable(listener, TOKEN.into(), tx, false).unwrap();
+
+    let mut c = Connection::new(APP, &addr(port), Some(TOKEN));
+    c.set_waits(Waits { pending: Duration::from_millis(80), settle: Duration::from_secs(5), poll: Duration::from_millis(20) });
+
+    let err = c.call(Request::new("slow", json!({}))).unwrap_err();
+    assert!(matches!(err, CallError::StillRunning(_)), "{err:?}");
+    assert!(c.has_outstanding());
+
+    // A read_only request executes immediately without blocking for `settle` (5s) or failing StillRunning.
+    let started = Instant::now();
+    let mut read_req = Request::new("engine.execute", json!({"command": "document.list"}));
+    read_req.read_only = true;
+    let listed = c.call(read_req).unwrap();
+    assert_eq!(listed["method"], "engine.execute", "{listed}");
+    assert!(started.elapsed() < Duration::from_secs(2), "read_only bypassed settle_earlier: {:?}", started.elapsed());
+    assert!(c.has_outstanding(), "outstanding request stays tracked");
+
+    gate_tx.send(()).unwrap();
+    let settled = c.pending();
+    assert_eq!((&settled["done"], &settled["reply"]["result"]["method"]), (&json!(true), &json!("slow")), "{settled}");
+    assert!(!c.has_outstanding());
+}

@@ -1,0 +1,394 @@
+{
+  "area": "shell",
+  "bodies": {
+    "b10": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b13": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b4": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b5": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b9": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 50.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                50.0,
+                -50.0,
+                0.0
+              ],
+              "start": [
+                -50.0,
+                -50.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                50.0,
+                50.0,
+                0.0
+              ],
+              "start": [
+                50.0,
+                -50.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -50.0,
+                50.0,
+                0.0
+              ],
+              "start": [
+                50.0,
+                50.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -50.0,
+                -50.0,
+                0.0
+              ],
+              "start": [
+                -50.0,
+                50.0,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b3"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 20.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                20.0,
+                -9.0,
+                50.0
+              ],
+              "end": 6.896285307179586,
+              "radius": 10.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.6131
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b4",
+        "b5"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b6"
+      ],
+      "params": {
+        "op": "union"
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b8"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 20.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                20.0,
+                9.0,
+                50.0
+              ],
+              "end": 6.896285307179586,
+              "radius": 10.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.6131
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b9",
+        "b10"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b11"
+      ],
+      "params": {
+        "op": "union"
+      }
+    },
+    {
+      "inputs": [
+        "b13"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b14"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b14"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b15"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "code": {
+        "call": "SmApiShellBrepFull",
+        "kind": 5,
+        "operation": "offset::offset_executive::p2::shell_brep"
+      },
+      "continued": true,
+      "error": "the offset is refused: the body built is not a manifold solid, as its input was: ",
+      "inputs": [
+        "b15"
+      ],
+      "op": "shell",
+      "params": {
+        "open_faces": {
+          "kind": "face",
+          "picked": [],
+          "points": [],
+          "tolerance": 0.157798338380595
+        },
+        "thickness": -5.0
+      }
+    },
+    {
+      "inputs": [
+        "b13"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b16"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b16"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b17"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "code": {
+        "call": "SmApiShellBrepFull",
+        "kind": 5,
+        "operation": "offset::offset_executive::p2::shell_brep"
+      },
+      "continued": true,
+      "error": "the offset is refused: the body built is not a manifold solid, as its input was: ",
+      "inputs": [
+        "b17"
+      ],
+      "op": "shell",
+      "params": {
+        "open_faces": {
+          "kind": "face",
+          "picked": [],
+          "points": [],
+          "tolerance": 0.157798338380595
+        },
+        "thickness": -2.5
+      }
+    },
+    {
+      "inputs": [
+        "b13"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b18"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b18"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b19"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "code": {
+        "call": "SmApiShellBrepFull",
+        "kind": 5,
+        "operation": "offset::offset_executive::p2::shell_brep"
+      },
+      "error": "the offset is refused: the body built is not a manifold solid, as its input was: ",
+      "inputs": [
+        "b19"
+      ],
+      "op": "shell",
+      "params": {
+        "open_faces": {
+          "kind": "face",
+          "picked": [],
+          "points": [],
+          "tolerance": 0.157798338380595
+        },
+        "thickness": -1.25
+      }
+    }
+  ],
+  "case": "18284-closed-shell-two-overlapping-bosses",
+  "expected": {
+    "body_count": 1,
+    "method": "mitred convention (the insets of the faces at every edge, extended to meet). L(r, d) = 2 r^2 acos(d / 2r) - (d / 2) sqrt(4 r^2 - d^2), the lens two circles r with centres d apart share (0 when d >= 2r). Outer: block 100*100*50 = 500000 plus the bosses' union, 20 (2 pi 10^2 - L(10, 18)) = 20 (628.318530718 - 11.745180149): 512331.466986849. Void: the block inset 90*90*40 = 324000 (z 5 to 45) plus the bosses' insets r 5 from z 45 to 65, 20 (2 pi 5^2 - L(5, 18)) with L(5, 18) = 0 (18 > 10, the insets are apart): 1000 pi, so 327141.592653590. V = 512331.466986849 - 327141.592653590 = 185189.874333259 (30 digits: 185189.874333258972). One body, one outer shell and the void's",
+    "shells": 2,
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#18284"
+    ],
+    "volume_mm3": 185189.874333259,
+    "what": "a closed shell (no face removed, 5 mm wall) of a 100x100x50 block with two r 10 h 20 bosses on top whose centres stand 18 mm apart, so their sides cross: refused as not a manifold solid, because the extended insets of the reflex edges where the boss sides cross (cylinders r 5 with axes 18 apart) do not meet"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "engine_error": "step 4 (solid.shell): SMLib shell: operation: the offset is refused: the body built is not a manifold solid, as its input was: ",
+    "kernel_error": "the offset is refused: the body built is not a manifold solid, as its input was: ",
+    "ran": false
+  },
+  "records": "18284-closed-shell-two-overlapping-bosses.bodies.json.gz",
+  "result": [],
+  "rig": {
+    "error": "step 4 (solid.shell): SMLib shell: operation: the offset is refused: the body built is not a manifold solid, as its input was: ",
+    "known_failing": null,
+    "measured": null,
+    "refused_with": null,
+    "status": "fail"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#18284"
+  ],
+  "traced_ops": [
+    "extrude",
+    "extrude",
+    "boolean_tagged",
+    "extrude",
+    "boolean_tagged",
+    "copy",
+    "tagged",
+    "shell",
+    "copy",
+    "tagged",
+    "shell",
+    "copy",
+    "tagged",
+    "shell"
+  ],
+  "ungraded": [],
+  "what": "a closed shell (no face removed, 5 mm wall) of a 100x100x50 block with two r 10 h 20 bosses on top whose centres stand 18 mm apart, so their sides cross: refused as not a manifold solid, because the extended insets of the reflex edges where the boss sides cross (cylinders r 5 with axes 18 apart) do not meet",
+  "why_not": []
+}

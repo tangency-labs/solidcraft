@@ -29,8 +29,6 @@ pub(crate) use jobs::{
 };
 mod library;
 mod library_data;
-#[cfg(test)]
-mod light_union_tests;
 mod lights;
 mod optical_bindings;
 mod physical_library;
@@ -173,7 +171,7 @@ CommandSpec::new("render.shot.remove", "Remove Render Shot", crate::checked!("re
     .contract(&shots::CONTRACT)
     .output(crate::schema::output_schema_for::<crate::schema::render_shots::ShotChange>)
     .params("name, expected_revision:u64. Removes only that saved setup in one undo; retains resources, geometry and captured results."),
-CommandSpec::new("render.library.preview", "Inspect Original Surface Map", crate::checked!("render.library.preview", library::preview)).icon("appearance").noundo().doc_only()
+CommandSpec::new("render.library.preview", "Inspect Render Library Source", crate::checked!("render.library.preview", library::preview)).icon("appearance").noundo().doc_only()
     .contract(&library::PREVIEW_CONTRACT)
     .output(crate::schema::output_schema_for::<crate::schema::render_library::LibraryPreview>)
     .params("id: SURF-*. Returns bounded hash-verified original base-color PNG bytes and source-map fidelity label, not a rendered material thumbnail. No external paths, rendering or document edits."),
@@ -460,6 +458,9 @@ fn patched_settings(s: &Session, name: &str, set: &Value, cmd: &str) -> Result<R
     // schemas list the same fields. Bound the patch by them; decoding below still rejects any
     // unknown field instead of silently dropping saved intent.
     let patch = set.as_object().filter(|p| p.len() <= SETUP_FIELDS.len()).ok_or_else(|| bad(cmd, set_message()))?;
+    if patch.get("job").and_then(Value::as_object).is_some_and(|job| !job.contains_key("method")) {
+        return Err(bad(cmd, "job needs method: raster, cpu_raytrace or gpu_path (not integrator)"));
+    }
     let current = s.doc.render.setups.get(name).cloned().unwrap_or_default();
     let mut value = serde_json::to_value(&current).map_err(|e| bad(cmd, e.to_string()))?;
     let object = value.as_object_mut().ok_or_else(|| bad(cmd, "invalid render setup"))?;

@@ -166,7 +166,7 @@ pub(super) fn submit(
 #[cfg(target_arch = "wasm32")]
 pub(super) fn one_shot(app: &mut SolveApp, ctx: &egui::Context, space: FormTargetSpace, mut parameters: serde_json::Value) {
     if active(app) {
-        app.set_status(app.tr("forms.prototype.command_worker_busy").to_owned(), true);
+        app.set_status(tr!(app, "forms.prototype.command_worker_busy").to_owned(), true);
         return;
     }
     let Some(source) = FormTransformStamp::capture(&app.session) else { return };
@@ -235,7 +235,7 @@ fn stale(app: &mut SolveApp) {
     app.forms_prototype.transform_job.reset_gizmo = true;
     selection::cancel_press(app);
     transform_feedback::clear(app);
-    app.set_status(app.tr("forms.prototype.changed_during_fit").to_owned(), true);
+    app.set_status(tr!(app, "forms.prototype.changed_during_fit").to_owned(), true);
 }
 pub(super) fn discard_stale(app: &mut SolveApp) {
     if app.forms_prototype.transform_job.gesture.as_ref().is_some_and(|gesture| !gesture.source.is_current(&app.session)) {
@@ -319,7 +319,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context) {
     let launched = app
         .browser_form_check
         .as_ref()
-        .ok_or_else(|| app.tr("forms.prototype.browser_transform_unavailable").to_owned())
+        .ok_or_else(|| tr!(app, "forms.prototype.browser_transform_unavailable").to_owned())
         .and_then(|host| browser_transform::Pending::submit(prepare(app, gesture)?, host.as_ref(), ctx));
     if let Some(gesture) = &mut app.forms_prototype.transform_job.gesture {
         match launched {

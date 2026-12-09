@@ -4,17 +4,17 @@
 //! chosen target frame.
 //!
 //! All fitting, residual, projection, orthonormal frame, and rigid matrix math lives in
-//! `solidcore::geom::scan_frame` and is invoked through `solidcraft_kernel::services::scan_align`.
+//! `solidcraft_feature_mesh_fit::scan_frame` and is invoked through `solidcraft_feature_mesh_fit::ops::scan_align`.
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::joints::AxisRef;
 use solidcraft_doc::{IDENTITY, Mat, mat_inverse, mat_mul};
+use solidcraft_feature_mesh_fit::ops::scan_align::{DEFAULT_TOL, DirectionInput, Frame3D, PlaneInput, compose_column_major, solve_alignment};
 use solidcraft_geom::PlaneGeom;
-use solidcraft_kernel::services::scan_align::{DEFAULT_TOL, DirectionInput, Frame3D, PlaneInput, compose_column_major, solve_alignment};
 
 use super::CommandSpec;
-use crate::params::{bad, vec3};
+use crate::params::{bad, direction3, vec3};
 use crate::schema::scan_align::{ScanAlignParams, ScanAlignResult, ScanFrameInfo, ScanOriginInfo, ScanPlaneFitInfo};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -36,7 +36,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .params(
     "cloud?: point cloud id or name | occurrence?/occurrences?/path?/paths?: mesh occurrence(s) to align (give cloud or occurrences, not both); \
      plane: {points: [[x,y,z], ...]} (>= 3 noncollinear samples) | XY|XZ|YZ | construction plane name | {origin, normal} | {face: [x,y,z]}; \
-     direction: {from: [x,y,z], to: [x,y,z]} | {vector: [x,y,z]} | X|Y|Z|-X|-Y|-Z | construction axis name (projected into primary plane); \
+     direction: {from: [x,y,z], to: [x,y,z]} | {vector: [x,y,z]} | X|Y|Z|-X|-Y|-Z | construction axis name or id (projected into primary plane); \
      origin: [x,y,z] | \"origin\" (projected onto primary plane); \
      target?: \"world\" (default) | XY|XZ|YZ | construction plane name | {origin, x_axis, z_axis}; \
      flip_normal?: bool; flip_direction?: bool; tolerance?: mm (default 1e-6); \
@@ -108,7 +108,7 @@ fn resolve_plane(s: &Session, v: &Value, cmd: &str) -> Result<ResolvedPlane> {
                 .ok_or_else(|| bad(cmd, "`plane.origin` must be finite [x, y, z]"))?;
             let normal = obj
                 .get("normal")
-                .and_then(vec3)
+                .and_then(direction3)
                 .filter(|q| q.x.is_finite() && q.y.is_finite() && q.z.is_finite())
                 .ok_or_else(|| bad(cmd, "`plane.normal` must be finite [x, y, z]"))?;
             return Ok(ResolvedPlane::Explicit { origin: to_arr(origin), normal: to_arr(normal) });
@@ -137,6 +137,10 @@ fn resolve_direction(s: &Session, v: &Value, cmd: &str) -> Result<DirectionInput
         if let Some(vec) = axis {
             return Ok(DirectionInput::Vector(vec));
         }
+        // A construction axis as other commands find it: by its id (a dialog's pick, #28984) or its
+        // name, kept by its own name.
+        let named = s.doc.find_feature(trimmed).filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionAxis { .. }));
+        let trimmed = named.map_or(trimmed, |f| f.name.as_str());
         let world = s.world_state()?;
         let (_, dir) = solidcraft_doc::joints::resolve_axis_ref(&s.placed_document(), &world, 0, &AxisRef::construction(trimmed))
             .map_err(|e| bad(cmd, format!("unknown direction axis `{trimmed}`: {e}")))?;
@@ -149,7 +153,7 @@ fn resolve_direction(s: &Session, v: &Value, cmd: &str) -> Result<DirectionInput
             return Ok(DirectionInput::Points { from: parse_point(from, "direction.from", cmd)?, to: parse_point(to, "direction.to", cmd)? });
         }
         if let Some(vec_val) = obj.get("vector") {
-            let d = vec3(vec_val)
+            let d = direction3(vec_val)
                 .filter(|q| q.x.is_finite() && q.y.is_finite() && q.z.is_finite())
                 .ok_or_else(|| bad(cmd, "`direction.vector` must be finite [x, y, z]"))?;
             return Ok(DirectionInput::Vector(to_arr(d)));
@@ -186,7 +190,7 @@ fn resolve_target_frame(s: &Session, v: Option<&Value>, tol: f64, cmd: &str) -> 
         let (vals, _) = s.doc.param_values();
         let world = s.world_state()?;
         let pl = s.placed_document().resolve_plane_in(&vals, &pl_ref, 0, 0, Some(&*world)).map_err(|e| bad(cmd, e.to_string()))?;
-        let (frame, _) = solidcraft_kernel::services::scan_align::build_frame(
+        let (frame, _) = solidcraft_feature_mesh_fit::ops::scan_align::build_frame(
             to_arr(pl.origin),
             to_arr(pl.normal()),
             to_arr(pl.x),
@@ -202,15 +206,15 @@ fn resolve_target_frame(s: &Session, v: Option<&Value>, tol: f64, cmd: &str) -> 
         let origin = obj.get("origin").map(|x| parse_point(x, "target.origin", cmd)).transpose()?.unwrap_or([0.0, 0.0, 0.0]);
         let x_axis = obj
             .get("x_axis")
-            .and_then(vec3)
+            .and_then(direction3)
             .filter(|q| q.x.is_finite() && q.y.is_finite() && q.z.is_finite())
             .ok_or_else(|| bad(cmd, "`target.x_axis` must be finite [x, y, z]"))?;
         let z_axis = obj
             .get("z_axis")
-            .and_then(vec3)
+            .and_then(direction3)
             .filter(|q| q.x.is_finite() && q.y.is_finite() && q.z.is_finite())
             .ok_or_else(|| bad(cmd, "`target.z_axis` must be finite [x, y, z]"))?;
-        let (frame, _) = solidcraft_kernel::services::scan_align::build_frame(origin, to_arr(z_axis), to_arr(x_axis), origin, false, false, tol)
+        let (frame, _) = solidcraft_feature_mesh_fit::ops::scan_align::build_frame(origin, to_arr(z_axis), to_arr(x_axis), origin, false, false, tol)
             .map_err(|e| bad(cmd, format!("invalid target frame: {e}")))?;
         return Ok(frame);
     }
@@ -239,31 +243,51 @@ fn matrix_rows_4x4(m: &Mat) -> Vec<f64> {
 /// occurrence id of another target path (for example `[A]` and `[B, c]` where `A` and `B` share a
 /// component defining child `c`). Updating both `A` and `c` would double-transform `A`'s copy of `c`.
 fn reject_shared_definition_overlap(doc: &solidcraft_doc::Document, paths: &[Vec<u64>], cmd: &str) -> Result<()> {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     let terminals: Vec<u64> = paths.iter().filter_map(|p| p.last().copied()).collect();
-    for (i, &root_occ_id) in terminals.iter().enumerate() {
-        let Some(root_occ) = doc.occurrences.iter().find(|o| o.id == root_occ_id) else { continue };
-        let mut stack = vec![root_occ.component];
-        let mut visited_comps = HashSet::new();
-        let mut descendant_occs = HashSet::new();
-        while let Some(comp_id) = stack.pop() {
-            if !visited_comps.insert(comp_id) {
-                continue;
-            }
-            for o in &doc.occurrences {
-                if o.parent == comp_id {
-                    descendant_occs.insert(o.id);
-                    stack.push(o.component);
+    // An overlap needs two terminals; skip the index for a single target.
+    if terminals.len() < 2 {
+        return Ok(());
+    }
+    // First occurrence per id (as a linear `find` would pick), children per parent component, terminal multiplicities.
+    let mut occ_comp: HashMap<u64, u64> = HashMap::new();
+    let mut comp_children: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
+    for o in &doc.occurrences {
+        occ_comp.entry(o.id).or_insert(o.component);
+        comp_children.entry(o.parent).or_default().push((o.id, o.component));
+    }
+    let mut counts: HashMap<u64, usize> = HashMap::new();
+    for &t in &terminals {
+        *counts.entry(t).or_insert(0) += 1;
+    }
+    // Per root component: (terminals inside its descendant set, with multiplicity, and the set itself).
+    let mut memo: HashMap<u64, (usize, HashSet<u64>)> = HashMap::new();
+    for &root_occ_id in &terminals {
+        let Some(&root_comp) = occ_comp.get(&root_occ_id) else { continue };
+        let (hits, descendant_occs) = memo.entry(root_comp).or_insert_with(|| {
+            let mut stack = vec![root_comp];
+            let mut visited_comps = HashSet::new();
+            let mut descendant_occs = HashSet::new();
+            while let Some(comp_id) = stack.pop() {
+                if !visited_comps.insert(comp_id) {
+                    continue;
+                }
+                for &(id, component) in comp_children.get(&comp_id).into_iter().flatten() {
+                    #[cfg(test)]
+                    OVERLAP_VISITS.with(|c| c.set(c.get() + 1));
+                    descendant_occs.insert(id);
+                    stack.push(component);
                 }
             }
-        }
-        for (j, &other_occ_id) in terminals.iter().enumerate() {
-            if i != j && descendant_occs.contains(&other_occ_id) {
-                return Err(bad(
-                    cmd,
-                    "cannot align an occurrence together with a nested occurrence inside a shared component definition; align the parent occurrences instead",
-                ));
-            }
+            let hits: usize = descendant_occs.iter().map(|id| counts.get(id).copied().unwrap_or(0)).sum();
+            (hits, descendant_occs)
+        });
+        // Any other terminal (different index) inside the descendants; the terminal itself counts once if it is inside.
+        if *hits > usize::from(descendant_occs.contains(&root_occ_id)) {
+            return Err(bad(
+                cmd,
+                "cannot align an occurrence together with a nested occurrence inside a shared component definition; align the parent occurrences instead",
+            ));
         }
     }
     Ok(())
@@ -473,10 +497,20 @@ fn align(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(result).map_err(|e| EngineError::Other(e.to_string()))
 }
 
+// Test counter: occurrence records examined by the overlap check (the index pass is counted by the tests).
+#[cfg(test)]
+thread_local! {
+    static OVERLAP_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "scan_align_overlap_tests.rs"]
+mod overlap_tests;
+
 #[cfg(test)]
 mod tests {
+    use cad_values::Vec3;
     use serde_json::{Value, json};
-    use solidcore_record::Vec3;
     use solidcraft_doc::point_cloud::{ColorBy, Colors, Complex, PointCloud, Points};
     use solidcraft_geom::prelude::*;
 

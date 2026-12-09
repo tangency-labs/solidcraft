@@ -509,7 +509,7 @@ impl<T: Tools> Server<T> {
             "resources/templates/list" => Ok(json!({"resourceTemplates": self.tools.resource_templates()})),
             "prompts/list" => Ok(json!({"prompts": self.tools.prompts()})),
             "resources/read" => {
-                let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+                let uri = require_uri(params)?;
                 let contents = self
                     .tools
                     .read_resource(uri)

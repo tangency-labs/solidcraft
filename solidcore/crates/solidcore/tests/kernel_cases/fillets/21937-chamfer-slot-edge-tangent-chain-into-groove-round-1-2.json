@@ -1,0 +1,147 @@
+{
+ "case": "21937-chamfer-slot-edge-tangent-chain-into-groove-round-1-2",
+ "area": "fillets",
+ "sources": [
+  "tangency-labs/solidcraft#21937",
+  "tangency-labs/solidcraft#18823"
+ ],
+ "what": "a 1.2 mm chamfer of the slot edge of the #18823 test part with its tangent chain (the slope's edge, the round's edge and the groove's edge along the slot wall): refused as larger than its faces allow, as 0.95 to 1.1 and 1.35 are, instead of failing inside the blend (Unable to Trim Rail Curve)",
+ "calls": [
+  {
+   "inputs": [
+    "b148"
+   ],
+   "op": "copy",
+   "outputs": [
+    "b150"
+   ],
+   "params": {}
+  },
+  {
+   "inputs": [
+    "b150"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b151"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "code": {
+    "call": "blend",
+    "kind": 6,
+    "operation": "blend::fillet_executive::session::finish"
+   },
+   "continued": true,
+   "error": "the blend is larger than its faces allow at the edge at (1.686, -8.085, 6.870): the blend would cut the part in pieces; the largest distance that fits is 0.9597791082270226",
+   "inputs": [
+    "b151"
+   ],
+   "op": "blend_dropping",
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [
+        [
+         1.9364755781971623,
+         -8.62135680834962,
+         6.378643191650378
+        ],
+        [
+         2.579351122989406,
+         -10.0,
+         5.0
+        ]
+       ],
+       "index": 29
+      },
+      {
+       "at": [
+        [
+         1.9364755781971623,
+         -8.62135680834962,
+         6.378643191650378
+        ],
+        [
+         1.4523532015809815,
+         -7.583158942753121,
+         7.240064785777433
+        ]
+       ],
+       "index": 25
+      },
+      {
+       "at": [
+        [
+         1.3115,
+         -7.2811,
+         7.438696885238559
+        ],
+        [
+         1.4523532015809815,
+         -7.583158942753121,
+         7.240064785777433
+        ]
+       ],
+       "index": 35
+      }
+     ],
+     "points": [
+      [
+       2.2579133505932845,
+       -9.31067840417481,
+       5.689321595825189
+      ],
+      [
+       1.6944143898890718,
+       -8.10225787555137,
+       6.809353988713905
+      ],
+      [
+       1.3819266007904907,
+       -7.432129471376561,
+       7.3393808355079955
+      ]
+     ],
+     "tolerance": 1.601781059358212
+    },
+    "kind": "chamfer",
+    "sizes": [
+     1.2,
+     1.2,
+     1.2
+    ],
+    "turn": "mitre"
+   },
+   "refused_as": "too large"
+  }
+ ],
+ "bodies": {
+  "b148": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "records": "21937-chamfer-slot-edge-tangent-chain-into-groove-round-1-2.bodies.json.gz",
+ "result": [],
+ "expected": {
+  "method": "The #18823 test part: a 20 mm block (x -10..10) whose YZ profile (-10,0),(10,0),(10,15),(0,15),(-10,5) gives a 45 deg slope z = y + 15 for y < 0; a groove revolved about the sketch line from (y,z) (-18.8388,-0.3033) to (2.3744,20.9099), a cylinder of radius r = 2.99997 (the distance of the rectangle's far side) whose axis lies 2.49998 above the slope, so it cuts 0.5 deep and its edges on the slope lie at x = +-1.6583; those edges rounded R1 (the round's centre at x = +-1.93643, 1 under the slope: it touches the slope at |x| = 1.93643 and the cylinder at |x| = 1.45232); a slot cut up from z = 2 through the parallelogram (x,y) (3.2133,-11.3595), (5.0236,-11.3595), (3.1218,-7.2811), (1.3115,-7.2811). The chamfered edge E is the slot's inner wall (the vertical plane through (1.3115,-7.2811) and (3.2133,-11.3595), x = 1.3115 - 0.46632 (y + 7.2811)) meeting the slope: a line from (2.57935,-10,5) to V = (1.93643,-8.62136,6.37864), where the slope ends on the round's contact line. At V it runs on tangentially into the wall's edge with the round (both lie in the wall's plane, and the round is tangent to the slope there), then the wall's edge with the groove's cylinder, to the slot's corner C, where the wall meets the slot's end wall y = -7.2811 in a concave vertical edge. C is the lower crossing of the line x = 1.3115, y = -7.2811 with the cylinder: z = 7.438697. In the wall's plane C lies 0.2076210 from E's line (point-to-line distance, both in that plane). With its tangent chain the chamfer runs along E, the wall's edge with the round (V to (1.45235,-7.58316,7.24006)) and the wall's edge with the cylinder (to C). E and the round's edge are tangent at V (both lie in the wall's plane; the round is tangent to the slope along its contact line, which crosses the wall at V), and so are the round's and the cylinder's edges (the round is tangent to the cylinder). The blend's check that it would cut the part judges sections along each edge; a run of sections taking all of the part between the rails counts only with material kept on both sides of it. On the round's edge the run reaches V, where the chamfer goes on along E, whose sections keep material: the chain goes on there, so the run is not a tip of the part. The same check already refuses 0.95 to 1.1, where the run lies inside the round's edge, and the offsets do not fit at 1.35 and above; 1.2 failed inside the blend (Unable to Trim Rail Curve) and built nothing. The right answer is a refusal as larger than the faces allow. This case grades the refusal only, not the check's own judgement of each section.",
+  "outcome": "refused",
+  "refusal": "too large",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#21937",
+   "tangency-labs/solidcraft#18823"
+  ],
+  "what": "a 1.2 mm chamfer of the slot edge of the #18823 test part with its tangent chain (the slope's edge, the round's edge and the groove's edge along the slot wall): refused as larger than its faces allow, as 0.95 to 1.1 and 1.35 are, instead of failing inside the blend (Unable to Trim Rail Curve)"
+ },
+ "operation_expressible": true,
+ "expressible": true,
+ "why_not": [],
+ "ungraded": []
+}

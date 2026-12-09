@@ -35,12 +35,17 @@ pub struct DocumentListResult {
     pub documents: Vec<OpenDocument>,
     /// The `document_id` of the design every other command acts on now.
     pub active_document_id: String,
+    /// Whether the window's File / Start page covers the designs, so the active design is not on
+    /// screen whatever the view commands do; `document.activate` with its id shows it (#24254).
+    /// Always false on the command line and headless servers, which have no window.
+    pub start_page: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
 
-/// Show an open design in its tab and make it the one every other command acts on.
+/// Show an open design in its tab and make it the one every other command acts on. In the
+/// window this also closes the File / Start page when it covers the designs (#24254).
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentActivateParams {
@@ -70,6 +75,11 @@ pub struct DocumentCloseParams {
     /// `document.revision`). Refused if another design is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document_id: Option<String>,
+    /// Optional `document_id` of another open design to make active after closing. When omitted,
+    /// closing the active tab returns to the most recently active remaining tab (falling back to
+    /// a neighbour).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub then_activate: Option<String>,
 }
 
 /// What `document.close` returns: the closed design's id, the design now active, and how many tabs remain.
@@ -79,6 +89,8 @@ pub struct DocumentCloseResult {
     pub closed_document_id: String,
     /// The `document_id` of the design now active.
     pub document_id: String,
+    /// The `document_id` of the design now active (matching `document.list`).
+    pub active_document_id: String,
     /// How many design tabs remain open.
     pub documents: usize,
     /// In the warn parameter-check mode: what the call's parameters got wrong.

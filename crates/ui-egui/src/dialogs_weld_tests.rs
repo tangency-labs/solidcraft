@@ -11,7 +11,12 @@ fn weld_dialog_done_creates_one_graphic_and_undo_removes_it() {
     let mut h = crate::scenario::Harness::new();
     h.app.start("weld.create");
     h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:action:pick_geometry"}})).unwrap();
+    h.frames(2);
     let d = h.app.dialog.as_mut().expect("Weld starts as a real dialog");
+    assert!(d.inputs.is_empty());
+    assert!(d.error.is_none(), "clicking an unavailable picker must not generate a validation error");
+
     assert!(matches!(d.kind, Kind::Weld(_)));
     d.confirm = true;
     h.frames(2);
@@ -102,11 +107,14 @@ fn weld_dialog_host_fills_available_tool_height_with_pinned_actions() {
     let ok = crate::scenario::rect_of("dialog:ok").expect("OK");
     let cancel = crate::scenario::rect_of("dialog:cancel").expect("Cancel");
     let apply = crate::scenario::rect_of("dialog:apply").expect("New weld bead");
-    let t = Tokens::get();
+    let t = solidcraft_theme::Tokens::get();
     let vp = crate::agent_chat::tool_space(&h.app, crate::shell::content_rect(&h.app, h.app.viewport.rect.unwrap()));
     let drag_bounds = crate::shell::tool_drag_rect(&h.app, vp);
     let gap = crate::ui_kit::Container::new(&h.ctx, crate::ui_kit::Surface::Feature).gap();
-    assert!((card.bottom() - (drag_bounds.bottom() - gap)).abs() <= 1.0);
+    assert!(
+        (card.bottom() - (drag_bounds.bottom() - gap)).abs() <= 1.0,
+        "card {card:?}, bounds {drag_bounds:?}, gap {gap}, body {body:?}, footer {footer:?}"
+    );
     assert!((header.top() - card.top()).abs() <= 1.0);
     assert!((footer.bottom() - card.bottom()).abs() <= 1.0);
     assert!(header.bottom() <= body.top());
@@ -121,6 +129,9 @@ fn weld_dialog_host_fills_available_tool_height_with_pinned_actions() {
     assert!(!define.intersects(cancel));
     assert!(apply.right() <= cancel.left(), "New weld bead is at the left of the normal Cancel / OK pair");
     assert!(!cancel.intersects(ok));
+    if let Some(path) = std::env::var_os("SOLIDCRAFT_WELD_PANEL_EVIDENCE") {
+        crate::test_support::capture_tool_panel(&mut h.app, path);
+    }
     println!(
         "live dialog headless host: card {card:?}; header {header:?}; body {body:?}; footer {footer:?}; Define {define:?}; Cancel {cancel:?}; OK {ok:?}"
     );
@@ -129,7 +140,7 @@ fn weld_dialog_host_fills_available_tool_height_with_pinned_actions() {
 #[test]
 fn weld_params_save_type_sizes_names_optional_values_and_symbols() {
     crate::i18n::install();
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     let mut dialog = WeldDialog::default();
     for info in crate::weld_panel::TYPES {
         dialog.panel.pick_type(info.weld_type);
@@ -147,9 +158,14 @@ fn weld_params_save_type_sizes_names_optional_values_and_symbols() {
         assert!(p.get("overlap").is_none());
         assert!(p.get("texture").is_none());
         assert!(p.get("tack").is_none());
-        let supported = matches!(info.weld_type, crate::weld_panel::WeldType::Fillet | crate::weld_panel::WeldType::Butt);
+        let tack = info.weld_type == crate::weld_panel::WeldType::Tack;
+        let supported = tack || matches!(info.weld_type, crate::weld_panel::WeldType::Fillet | crate::weld_panel::WeldType::Butt);
         assert_eq!(!p["symbol"].is_null(), supported, "{typ}");
-        if supported {
+        if tack {
+            // ISO 2553 basic symbol: "tack" follows the process in the tail.
+            let tail = p["process"].as_str().map_or_else(|| "tack".to_owned(), |process| format!("{process}/tack"));
+            assert_eq!(p["symbol"]["tail"], tail.as_str());
+        } else if supported {
             assert_eq!(p["symbol"]["tail"], p["process"]);
         }
         if typ == "butt" {
@@ -188,6 +204,29 @@ fn weld_params_save_type_sizes_names_optional_values_and_symbols() {
     assert!(params(&dialog).is_err());
 }
 
+/// #28084: an edge weld made from the panel with its width left empty saves no `w`, so its cap
+/// spans the whole stack (`an_edge_weld_with_no_width_spans_the_whole_stack` builds it); a typed
+/// width is saved. Seam and surfacing keep their 6 mm width.
+#[test]
+fn an_edge_weld_from_the_panel_saves_a_width_only_when_typed() {
+    use crate::weld_panel::WeldType;
+    let mut dialog = WeldDialog::default();
+    dialog.panel.pick_type(WeldType::Edge);
+    assert!(dialog.panel.size.w.is_empty());
+    let p = params(&dialog).unwrap();
+    assert!(p["size"].get("w").is_none(), "{p}");
+    let mut app = app();
+    app.run("weld.create", p).unwrap();
+    assert!(!app.session.doc.welds[0].settings.size.contains_key("w"));
+    dialog.panel.size.w = "4".into();
+    assert_eq!(params(&dialog).unwrap()["size"]["w"], "4");
+    for kind in [WeldType::Seam, WeldType::Surfacing] {
+        let mut dialog = WeldDialog::default();
+        dialog.panel.pick_type(kind);
+        assert_eq!(params(&dialog).unwrap()["size"]["w"], "6.0", "{kind:?}");
+    }
+}
+
 #[test]
 fn weld_tack_modes_and_butt_choices_save_only_applicable_dimensions() {
     use crate::weld_panel::WeldType;
@@ -202,7 +241,12 @@ fn weld_tack_modes_and_butt_choices_save_only_applicable_dimensions() {
         app.run("weld.create", p).unwrap();
         assert_eq!(app.session.doc.welds.len(), 1);
     }
+    // Wrap corners round, set on an edge weld, is not sent for a butt weld (its toggle is hidden)
+    dialog.panel.pick_type(WeldType::Edge);
+    dialog.panel.wrap_corners = true;
+    assert_eq!(params(&dialog).unwrap()["wrap_corners"], true);
     dialog.panel.pick_type(WeldType::Butt);
+    assert_eq!(params(&dialog).unwrap()["wrap_corners"], false);
     dialog.panel.size.s = "2".into();
     assert!(params(&dialog).unwrap()["size"].get("s").is_none());
     dialog.panel.partial_penetration = true;

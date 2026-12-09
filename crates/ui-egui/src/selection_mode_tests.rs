@@ -1,5 +1,5 @@
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::{PickMode, Sel};
 
 use crate::scenario::Harness;
@@ -121,7 +121,7 @@ fn the_filter_narrows_the_mode() {
     stacked(&mut h);
     let top = face(&h, "Base", true);
     let edge = Hit::Edge { body: "Base".into(), index: 0, mid: Vec3::ZERO, point: Vec3::ZERO };
-    let curve = Hit::SketchCurve { sketch: 1, id: "c1".into(), straight: true, point: Vec3::ZERO };
+    let curve = Hit::SketchCurve { sketch: 1, id: "c1".into(), straight: true, point: Vec3::ZERO, ink_frame: None };
     let allowed = |h: &Harness, hit: &Hit| crate::selection_mode::allowed(&h.app, hit);
     h.app.ui.pick_off = vec!["faces".into()];
     set_mode(&mut h, PickMode::Faces);
@@ -136,8 +136,10 @@ fn the_filter_narrows_the_mode() {
     set_mode(&mut h, PickMode::Sketch);
     assert!(!allowed(&h, &top) && !allowed(&h, &edge) && allowed(&h, &curve));
     // Sketch geometry is a sketch's own: no plane, axis or construction point.
-    let plane = Hit::Plane { name: "XY".into(), point: Vec3::ZERO };
-    for construction in [plane.clone(), Hit::Axis { name: "Z".into() }, Hit::ConstructionPoint { name: "Point1".into() }] {
+    let plane = Hit::Plane { name: "XY".into(), point: Vec3::ZERO, feature: None };
+    for construction in
+        [plane.clone(), Hit::Axis { name: "Z".into(), feature: None }, Hit::ConstructionPoint { name: "Point1".into(), feature: None }]
+    {
         assert!(!allowed(&h, &construction), "{construction:?}");
     }
     set_mode(&mut h, PickMode::Faces);
@@ -221,7 +223,7 @@ fn the_bar_slot_switches_the_mode_and_shows_it() {
         assert!(h.app.session.log.iter().skip(log).any(|line| line == &echo), "{mode:?}: select.mode was not run");
         let icon = crate::navigation_slots::selection_mode_icons().find(|(m, _)| *m == mode).unwrap().1;
         assert_eq!(slot.current_icon(crate::navigation_slots::value(&h.app.ui, slot)), icon);
-        assert_eq!(crate::navigation_bar_view::slot_text(&h.app, slot), h.app.tr(crate::selection_mode::label_id(mode)));
+        assert_eq!(crate::navigation_bar_view::slot_text(&h.app, slot), h.app.tr_by_id(crate::selection_mode::label_id(mode)));
     }
     // Render picks through its own filter, and an open sketch its own geometry: the slot leaves
     // the bar in both.

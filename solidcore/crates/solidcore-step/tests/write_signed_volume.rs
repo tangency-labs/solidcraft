@@ -1322,6 +1322,58 @@ fn a_cavity_is_written_as_a_void() {
     assert_right_side_out("cavity", &mut kernel, &mut solid, 973.0, 1e-12);
 }
 
+/// A small curved `BREP_WITH_VOIDS` placed far from the world origin keeps its void shell facing
+/// into the cavity on STEP round-trip instead of flipping to `V_outer + V_void` (#23913), whether
+/// `ORIENTED_CLOSED_SHELL` carries `.T.` or `.F.` (#3730), and whether the cavity's axis is
+/// aligned with the outer cylinder's or tilted off it (its curved faces then meet the world axes
+/// obliquely, which a world-origin quadrature of the faces' flux handles worst).
+#[test]
+fn a_far_from_origin_cylindrical_cavity_keeps_its_void_orientation() {
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::mass::integrator::properties::brep_mass_properties_default;
+    use solidcore::topology::brep::p5::transform;
+    let origin = Point3::new(500.0, 400.0, 300.0);
+    let expected = std::f64::consts::PI * (2.25_f64 * 2.25 * 5.0 - 1.2_f64 * 1.2 * 3.0);
+    for tilted in [false, true] {
+        let mut kernel = Kernel::default();
+        let outer = api::create_cylinder(&mut kernel, origin, 2.25, 5.0).unwrap();
+        let mut cavity = api::create_cylinder(&mut kernel, Point3::ZERO, 1.2, 3.0).unwrap();
+        // The cavity's centre stays at the outer cylinder's (500, 400, 302.5), its base half its
+        // height behind along its axis. Tilted, the axis leans by 7:24 and the cavity still lies
+        // inside the wall (reach 1.57 of 2.25 sideways, 1.78 of 2.5 along the axis).
+        let (base, x_axis) = if tilted {
+            (Point3::new(499.58, 400.0, 301.06), Vec3::new(0.96, 0.0, -0.28))
+        } else {
+            (Point3::new(500.0, 400.0, 301.0), Vec3::new(1.0, 0.0, 0.0))
+        };
+        let placement = Axis2Placement::new(base, x_axis, Vec3::new(0.0, 1.0, 0.0));
+        transform(&mut kernel, &mut cavity, &placement, None, false).unwrap();
+        let mut solid = boolean_difference(&mut kernel, outer, cavity).unwrap();
+        let ex = p21::parse(&write_step("far_cavity", &mut kernel, &mut solid)).unwrap();
+        for flip_oriented in [false, true] {
+            let mut case = ex.clone();
+            if flip_oriented {
+                for entity in case.entities.values_mut() {
+                    if entity.name() == "ORIENTED_CLOSED_SHELL" {
+                        let p = &mut entity.records[0].params[3];
+                        *p = Param::Enum(if flag(p) { "F" } else { "T" }.to_owned());
+                    }
+                }
+            }
+            let read = solidcore_step::topology::read_solids(&case);
+            assert!(read.failures.is_empty(), "tilted={tilted} flip={flip_oriented}: {:?}", read.failures);
+            assert_eq!(read.solids.len(), 1);
+            let mut back = solidcore_convert::brep::to_kernel_body(&mut kernel, &read.solids[0].brep, true).unwrap();
+            let mass = brep_mass_properties_default(&kernel, &mut back, 1e-8, 1.0, origin).unwrap();
+            assert!(
+                (mass.properties.volume - expected).abs() <= 1e-4,
+                "tilted={tilted} flip={flip_oriented}: volume {} != expected {expected}",
+                mass.properties.volume
+            );
+        }
+    }
+}
+
 /// A quadratic Bezier.
 fn bezier(points: [P; 3]) -> Curve {
     let control: Vec<Point3> = points.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
@@ -1646,4 +1698,129 @@ fn equal_diameter_perpendicular_intersecting_holes_are_written_valid_and_right_s
         }
     }
     assert!(ellipse_edges >= 4, "expected at least 4 elliptical EDGE_CURVEs, got {ellipse_edges}");
+}
+
+/// STEP export and re-import of filleted solids containing `TightCorner` faces (#17346 concave
+/// pocket and convex rounded box): ISO 10303-42 signed volume matches closed form, and
+/// re-importing through `solidcore_step` preserves exact face count, manifoldness, and volume.
+#[test]
+fn tight_corner_concave_and_convex_step_export_and_reimport_match_faces_and_volume() {
+    use solidcore::blend::fillet_executive::api::fillet_edges;
+    use solidcore::mass::integrator::properties::brep_mass_properties_default;
+    use solidcore::query::api_queries::{edge_closest_point, get_faces};
+    use solidcore::topology::EdgeId;
+    use solidcore::topology::brep::p2::is_manifold_solid;
+    use solidcore::topology::brep::validation::{CheckLevel, check_brep};
+    use std::f64::consts::PI;
+
+    let pick = |k: &Kernel, b: &Brep, p: [f64; 3]| -> EdgeId {
+        let q = Point3::new(p[0], p[1], p[2]);
+        b.edge_list()
+            .iter()
+            .copied()
+            .filter_map(|e| edge_closest_point(k, b, e, q).ok().map(|c| (c.closest.distance, e)))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap()
+            .1
+    };
+
+    let d2 = 2.0 * (1.0 - 0.5_f64.sqrt());
+    // Place boxes away from the origin so no planar face passes through (0, 0, 0)
+    // (where the divergence integrand p·n is identically zero).
+    let ox = 3.0_f64;
+    let oy = 4.0_f64;
+    let oz = 5.0_f64;
+    let at = |x: f64, y: f64, z: f64| [ox + x, oy + y, oz + z];
+
+    // 1. Concave #17346 open pocket (r = 2, R = 5): 17 faces.
+    let mut k1 = Kernel::default();
+    let outer = api::create_box(&mut k1, Point3::new(ox, oy, oz), 40.0, 20.0, 20.0).unwrap();
+    let cut = api::create_box(&mut k1, Point3::new(ox + 10.0, oy, oz + 10.0), 20.0, 10.0, 10.0).unwrap();
+    let mut concave = boolean_difference(&mut k1, outer, cut).unwrap();
+    let v_edges = [pick(&k1, &concave, at(10.0, 10.0, 15.0)), pick(&k1, &concave, at(30.0, 10.0, 15.0))];
+    fillet_edges(&mut k1, &mut concave, &v_edges, 2.0, 1, 1, 1.0).unwrap();
+    let f_edges = [
+        pick(&k1, &concave, at(10.0, 5.0, 10.0)),
+        pick(&k1, &concave, at(20.0, 10.0, 10.0)),
+        pick(&k1, &concave, at(30.0, 5.0, 10.0)),
+        pick(&k1, &concave, at(10.0 + d2, 10.0 - d2, 10.0)),
+        pick(&k1, &concave, at(30.0 - d2, 10.0 - d2, 10.0)),
+    ];
+    fillet_edges(&mut k1, &mut concave, &f_edges, 5.0, 1, 1, 1.0).unwrap();
+    let concave_want =
+        14_000.0 + 2.0 * 10.0 * (1.0 - 0.25 * PI) * 4.0 + 20.0 * (1.0 - 0.25 * PI) * 25.0 + 2.0 * (5.0 / 3.0) * (25.0 - (1.0 - 0.25 * PI) * 4.0);
+
+    // 2. Convex rounded box (r = 2, R = 5): 18 faces.
+    let mut k2 = Kernel::default();
+    let mut convex = api::create_box(&mut k2, Point3::new(ox, oy, oz), 40.0, 20.0, 20.0).unwrap();
+    let cv_edges = [
+        pick(&k2, &convex, at(0.0, 0.0, 10.0)),
+        pick(&k2, &convex, at(40.0, 0.0, 10.0)),
+        pick(&k2, &convex, at(40.0, 20.0, 10.0)),
+        pick(&k2, &convex, at(0.0, 20.0, 10.0)),
+    ];
+    fillet_edges(&mut k2, &mut convex, &cv_edges, 2.0, 1, 1, 1.0).unwrap();
+    let t_edges = [
+        pick(&k2, &convex, at(20.0, 0.0, 20.0)),
+        pick(&k2, &convex, at(40.0, 10.0, 20.0)),
+        pick(&k2, &convex, at(20.0, 20.0, 20.0)),
+        pick(&k2, &convex, at(0.0, 10.0, 20.0)),
+        pick(&k2, &convex, at(d2, d2, 20.0)),
+        pick(&k2, &convex, at(40.0 - d2, d2, 20.0)),
+        pick(&k2, &convex, at(40.0 - d2, 20.0 - d2, 20.0)),
+        pick(&k2, &convex, at(d2, 20.0 - d2, 20.0)),
+    ];
+    fillet_edges(&mut k2, &mut convex, &t_edges, 5.0, 1, 1, 1.0).unwrap();
+    let convex_want = 16_000.0
+        - 4.0 * 20.0 * (1.0 - 0.25 * PI) * 4.0
+        - (120.0 - 40.0) * (1.0 - 0.25 * PI) * 25.0
+        - 4.0 * (5.0 / 3.0) * (25.0 - (1.0 - 0.25 * PI) * 4.0);
+
+    for (name, k, body, want_faces, want_vol) in [
+        ("tight-corner concave #17346", &mut k1, &mut concave, 17usize, concave_want),
+        ("tight-corner convex box", &mut k2, &mut convex, 18usize, convex_want),
+    ] {
+        assert_eq!(get_faces(body).unwrap().len(), want_faces, "{name}: source face count");
+        assert_right_side_out(name, k, body, want_vol, 1e-4);
+
+        let text = write_step(name, k, body);
+        let ex = p21::parse(&text).unwrap();
+
+        // Kernel trims adapter for oblique seams on cylinders (e.g. the quarter-ellipse
+        // side seams of a TightCorner on flanking cylindrical rounds), matching SolidCraft's
+        // STEP importer (`read_solids_with`).
+        struct FoldedTrims;
+        impl solidcore_ops::pcurve::Trims for FoldedTrims {
+            fn trims(&self, face: &solidcore_ops::pcurve::TrimFace<'_>) -> Result<Vec<Vec<solidcore_record::brep::Curve2>>, String> {
+                face.loops
+                    .iter()
+                    .map(|l| {
+                        l.iter()
+                            .map(|u| {
+                                if let Some(pc) = &u.pcurve {
+                                    return Ok(pc.clone());
+                                }
+                                let e = &face.edges[u.edge as usize];
+                                solidcore_ops::pcurve::folded_pcurve(face.surface, face.nurbs, e.nurbs.unwrap_or(e.curve), e.interval)
+                                    .ok_or_else(|| format!("no folded pcurve for edge {}", u.edge))
+                            })
+                            .collect()
+                    })
+                    .collect()
+            }
+        }
+
+        let read = solidcore_step::topology::read_solids_with(&ex, &FoldedTrims);
+        assert!(read.failures.is_empty(), "{name}: STEP read failures: {:?}", read.failures);
+        assert_eq!(read.solids.len(), 1, "{name}: expected 1 re-imported solid");
+
+        let mut back =
+            solidcore_convert::brep::to_kernel_body(k, &read.solids[0].brep, true).unwrap_or_else(|e| panic!("{name}: to_kernel_body failed: {e:?}"));
+        assert_eq!(get_faces(&back).unwrap().len(), want_faces, "{name}: re-imported face count");
+        assert!(is_manifold_solid(&back).unwrap(), "{name}: re-imported body not manifold");
+        let lines = check_brep(k, &mut back, CheckLevel::Level2).unwrap().lines();
+        assert!(lines.is_empty(), "{name}: re-imported check_brep {lines:?}");
+        let got_vol = brep_mass_properties_default(k, &mut back, 1e-8, 1.0, Point3::ZERO).unwrap().properties.volume;
+        assert!((got_vol - want_vol).abs() <= 1e-8 * want_vol, "{name}: re-imported volume {got_vol} vs {want_vol}");
+    }
 }

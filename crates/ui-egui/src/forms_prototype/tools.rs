@@ -3,6 +3,7 @@ use super::*;
 
 mod curve;
 mod loop_preview;
+pub(crate) use curve::{can_undo_insert_point, undo_insert_point};
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Mode {
@@ -78,7 +79,7 @@ pub(super) fn show_switches(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool
         {
             let r = crate::ui_kit::button(
                 ui,
-                app.tr(key),
+                app.tr_by_id(key),
                 if app.forms_prototype.tools.mode == mode { crate::ui_kit::Button::SmallSelected } else { crate::ui_kit::Button::Small },
             );
             crate::scenario::publish_handle(handle, r.rect.center());
@@ -91,7 +92,7 @@ pub(super) fn show_switches(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool
             }
         }
         if compact && active(app) {
-            let response = crate::ui_kit::button(ui, app.tr("forms.prototype.cancel"), crate::ui_kit::Button::Small);
+            let response = crate::ui_kit::button(ui, tr!(app, "forms.prototype.cancel"), crate::ui_kit::Button::Small);
             crate::scenario::publish_handle("forms_cancel_insertion", response.rect.center());
             if response.clicked() {
                 cancel(app);
@@ -103,13 +104,13 @@ pub(super) fn show_switches(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool
 pub(super) fn show_options(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool) {
     loop_preview::poll(app);
     if app.forms_prototype.tools.mode == Mode::Edge
-        && crate::ui_kit::button(ui, app.tr("forms.prototype.swap_direction"), crate::ui_kit::Button::Normal).clicked()
+        && crate::ui_kit::button(ui, tr!(app, "forms.prototype.swap_direction"), crate::ui_kit::Button::Normal).clicked()
     {
         app.forms_prototype.tools.axis = 1 - app.forms_prototype.tools.axis;
     }
     if app.forms_prototype.tools.mode == Mode::Edge {
         let unavailable = loop_preview::unavailable(app);
-        let label = app.tr("forms.prototype.whole_loop").to_owned();
+        let label = tr!(app, "forms.prototype.whole_loop").to_owned();
         let can_change = unavailable.is_none() || app.forms_prototype.tools.whole_loop;
         let r = ui.add_enabled_ui(can_change, |ui| crate::ui_kit::checkbox(ui, &label, &mut app.forms_prototype.tools.whole_loop)).inner;
         crate::scenario::publish_handle("forms_insert_whole_loop", r.rect.center());
@@ -117,7 +118,7 @@ pub(super) fn show_options(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool)
             loop_preview::cancel(app);
         }
         if let Some(reason) = unavailable {
-            ui.add(egui::Label::new(app.tr(reason)).wrap());
+            ui.add(egui::Label::new(app.tr_by_id(reason)).wrap());
         }
         loop_preview::show_status(app, ui);
     }
@@ -125,7 +126,7 @@ pub(super) fn show_options(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool)
         show_refinement(app, ui);
     }
     if app.forms_prototype.tools.mode == Mode::Points {
-        let r = crate::ui_kit::button(ui, app.tr("forms.prototype.commit_chain"), crate::ui_kit::Button::Normal);
+        let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.commit_chain"), crate::ui_kit::Button::Normal);
         crate::scenario::publish_handle("forms_commit_chain", r.rect.center());
         if r.clicked() {
             commit_chain(app, ui.ctx());
@@ -137,11 +138,11 @@ pub(super) fn show_options(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool)
             (true, Mode::Points) => "forms.prototype.insert_points_help",
             _ => "forms.prototype.insert_help",
         };
-        ui.add(egui::Label::new(app.tr(help)).wrap());
+        ui.add(egui::Label::new(app.tr_by_id(help)).wrap());
     }
 }
 fn show_refinement(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let labels: [String; 2] = ["forms.prototype.u", "forms.prototype.v"].map(|s| app.tr(s).to_owned());
+    let labels: [String; 2] = [msg!("forms.prototype.u"), msg!("forms.prototype.v")].map(|s| app.tr(s).to_owned());
     let options = ["1", "2", "4", "8", "16"];
     ui.columns(2, |columns| {
         for (i, ui) in columns.iter_mut().enumerate() {
@@ -154,7 +155,7 @@ fn show_refinement(app: &mut SolveApp, ui: &mut egui::Ui) {
             );
         }
     });
-    let r = crate::ui_kit::button(ui, app.tr("forms.prototype.refine_selected"), crate::ui_kit::Button::Normal);
+    let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.refine_selected"), crate::ui_kit::Button::Normal);
     crate::scenario::publish_handle("forms_refine_selected", r.rect.center());
     if r.clicked() {
         let faces: Vec<_> = surface::selected_faces(app).into_iter().collect();
@@ -339,7 +340,7 @@ mod tests {
         commit_face(&mut app, &egui::Context::default(), 0, key);
         let (message, _, error) = app.status.as_ref().unwrap();
         assert!(*error);
-        assert_eq!(message, app.tr("forms.insert.whole_loop_trim_wall"));
+        assert_eq!(message, tr!(app, "forms.insert.whole_loop_trim_wall"));
         assert!(app.forms_prototype.pending.is_none());
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), before);
     }
@@ -575,6 +576,58 @@ mod tests {
         }
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().inspect(), original);
         assert_eq!(solidcraft_engine::recovery::capture_bytes(&app.session).unwrap(), recovery);
+    }
+    #[test]
+    fn undo_insert_points_removes_the_latest_pending_click_then_the_latest_ready_point() {
+        let (mut app, descriptors, projection, a, b) = fixture();
+        let ctx = egui::Context::default();
+        let original = app.session.forms_prototype.as_ref().unwrap().inspect();
+        app.forms_prototype.tools.mode = Mode::Points;
+        curve::point(&mut app, &ctx, &projection, a, true);
+        let first = app.forms_prototype.tools.chain.clone();
+        assert_eq!(first.len(), 1);
+        let pending = curves::pending_for_test(&mut app);
+        curve::queue_for_test(&mut app, projection, b);
+        curve::queue_for_test(&mut app, projection, a);
+        assert!(curve::defer_commit(&mut app));
+
+        app.home.open = false;
+        assert!(crate::toolbar::FileAction::Undo.enabled(&app));
+        assert_eq!(app.run("edit.undo", json!({})).unwrap(), original);
+        pending.send(Ok(descriptors)).unwrap();
+        curve::tick(&mut app, &ctx);
+        assert!(app.forms_prototype.pending.is_none());
+        assert_eq!(app.forms_prototype.tools.chain.len(), 2);
+        assert_eq!(app.forms_prototype.tools.chain.last().unwrap().0, curves::nearest(&app, &projection, b).unwrap().0);
+
+        assert!(undo_insert_point_key(&mut app, egui::Key::Backspace, egui::Modifiers::NONE));
+        assert_eq!(app.forms_prototype.tools.chain, first);
+        assert!(undo_insert_point_key(&mut app, egui::Key::Z, egui::Modifiers::COMMAND));
+        assert!(curve::empty(&app));
+        assert!(active(&app));
+        assert!(!undo_insert_point(&mut app));
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().inspect(), original);
+    }
+    #[test]
+    fn undo_last_unresolved_insert_survives_a_stale_curve_reply() {
+        let (mut app, descriptors, projection, a, _) = fixture();
+        let ctx = egui::Context::default();
+        app.forms_prototype.tools.mode = Mode::Points;
+        let pending = curves::pending_for_test(&mut app);
+        curve::queue_for_test(&mut app, projection, a);
+        assert!(curve::defer_commit(&mut app));
+        assert!(undo_insert_point(&mut app));
+        app.session.execute("form.prototype.quality", &json!({"levels":3})).unwrap();
+        let changed = app.session.forms_prototype.as_ref().unwrap().inspect();
+        pending.send(Ok(descriptors)).unwrap();
+        curve::tick(&mut app, &ctx);
+        assert!(curve::empty(&app));
+        assert!(app.forms_prototype.pending.is_none());
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().inspect(), changed);
+        cancel(&mut app);
+        assert!(!undo_insert_point(&mut app));
+        let restored = app.run("edit.undo", json!({})).unwrap();
+        assert_ne!(restored["levels"], changed["levels"]);
     }
     #[test]
     fn deferred_insertion_commit_is_cancelled_by_failed_stale_or_cancelled_prefix() {

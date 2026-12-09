@@ -17,13 +17,13 @@ use solidcraft_mcp_server::{Contents, Info, ProgressReporter, Reference, Resourc
 #[cfg(not(target_arch = "wasm32"))]
 use solidcraft_mcp_server::{Incoming, cancelled_notification, read_message, response};
 
-#[cfg(not(target_arch = "wasm32"))]
-use crate::backend::Remote;
 use crate::backend::{Backend, DesignState};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::backend::{ChangeEvent, Remote, SubscribeOutcome};
 use crate::options::Options;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::tools::call_tool_with;
-use crate::tools::{CORE_TOOLS, CallContext, call_tool_with_context, tool_definitions_with};
+use crate::tools::{ASSISTANT_TOOLS, CORE_TOOLS, CallContext, call_tool_with_context, tool_definitions_with};
 
 /// Maximum number of resource URIs a single MCP session may subscribe to simultaneously.
 pub const MAX_RESOURCE_SUBSCRIPTIONS: usize = 256;
@@ -96,6 +96,41 @@ fn uri_affected_by_design_change(uri: &str) -> bool {
     uri != "solidcraft://commands"
 }
 
+/// Whether calling `name` with `args` may mutate the active design or switch tabs, so post-call
+/// change tracking should inspect the design revision afterwards. Purely local/offline tools and
+/// read-only queries return `false` to avoid redundant `document.revision` polls.
+fn tool_may_change_design(name: &str, args: &Value) -> bool {
+    match name {
+        "running" | "quit_app" | "find_commands" | "skill_reference" | "list_commands" | "describe_command" | "version" | "crash_reports"
+        | "preferences" | "agent_cursor" | "assistant_list" | "assistant_read" | "inspect_design" | "measure" | "body_topology" => false,
+        "documents" => args.get("action").is_some_and(|a| !a.is_null() && a.as_str() != Some("list")),
+        "execute" => args.get("command").and_then(Value::as_str).is_none_or(|cmd| !crate::tools::is_read_only_command(cmd)),
+        "call_command" => args.get("id").and_then(Value::as_str).is_none_or(|cmd| !crate::tools::is_read_only_command(cmd)),
+        _ => true,
+    }
+}
+
+/// Whether `name`/`args` directly invoked `document.revision` on the active design tab, so its
+/// reply already carries `(document_id, revision)` without a second `document.revision` call.
+fn is_active_document_revision_call(name: &str, args: &Value) -> bool {
+    if args.get("document").is_some_and(|v| !v.is_null()) {
+        return false;
+    }
+    let cmd = match name {
+        "execute" => args.get("command").and_then(Value::as_str),
+        "call_command" => args.get("id").and_then(Value::as_str),
+        _ => None,
+    };
+    cmd.and_then(solidcraft_engine::normalize_command_id).is_some_and(|id| id == "document.revision")
+}
+
+/// Extract `(document_id, revision)` from a tool's first JSON text content block, if present.
+fn design_state_from_tool_result(result: &Value) -> Option<DesignState> {
+    let text = result.get("content")?.as_array()?.first()?.get("text")?.as_str()?;
+    let parsed: Value = serde_json::from_str(text).ok()?;
+    DesignState::from_revision_reply(&parsed)
+}
+
 /// What every MCP client is told at `initialize`: how to plan, build and verify a part. It stays
 /// version-neutral (no workaround for a quirk of the current kernel or solver: those belong in
 /// `skills/solidcraft-modeling/reference.md`, which `skill_reference` serves per release), and
@@ -120,12 +155,17 @@ dof 0 (`sketch.solve` reports it). A pick (`edges: [[x,y,z]]`, `faces: [[x,y,z]]
 or face and follows it when parameters change.\n\n\
 Verify: `measure {}` after each stage and compare volume and bbox with your numbers; `ok: true` alone proves nothing: a cut \
 that leaves the volume unchanged has missed, a join that adds a body did not touch. Positions of holes and bosses come from \
-`body_topology` (cylinder origin, axis and radius), not from the volume or the centre of mass of a symmetric part. To check \
+`body_topology` (cylinder origin, axis and radius), not from the volume or the centre of mass of a symmetric part. \
+`screenshot {}` returns a picture of the design as an image, with no window too: look at the shape with it, and use it \
+whenever the user asks to see the part. To check \
 that the design follows its parameters, `check_parameters {\"set\": {name: value}}` tries the values and puts the design \
 back (volume, errors, cylinder axes), or change them in one `batch` with `coalesce_parameters: true` (one rebuild), `measure`, \
 then set them back the same way before saving.\n\n\
 Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
 (`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
+Python: where you can run Python, the solidcraft package from PyPI (`pip install solidcraft`, then `import solidcraft as sc`) \
+drives these same commands and tools as typed methods; a script with loops or computed positions costs fewer tokens than \
+separate calls. It needs an installed SolidCraft or downloads its CLI once.\n\n\
 The user's current selection comes with every reply; when they say 'this', 'these' or 'the selected', use it.\n\n\
 A call whose error starts `still running:` was not cancelled: don't send it again; `pending` waits for its result.";
 
@@ -152,10 +192,15 @@ dof 0 (`sketch.solve` reports it). A pick (`edges: [[x,y,z]]`, `faces: [[x,y,z]]
 or face and follows it when parameters change.\n\n\
 Verify: `measure {}` after each stage and compare volume and bbox with your numbers; `ok: true` alone proves nothing: a cut \
 that leaves the volume unchanged has missed, a join that adds a body did not touch. Positions of holes and bosses come from \
-`body_topology` (cylinder origin, axis and radius), not from the volume or the centre of mass of a symmetric part. To check that the design follows its parameters, change them in one `batch` with \
+`body_topology` (cylinder origin, axis and radius), not from the volume or the centre of mass of a symmetric part. \
+`screenshot {}` returns a picture of the design as an image, with no window too: look at the shape with it, and use it \
+whenever the user asks to see the part. To check that the design follows its parameters, change them in one `batch` with \
 `coalesce_parameters: true` (one rebuild), `measure`, then set them back the same way before saving.\n\n\
 Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
 (`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
+Python: where you can run Python, the solidcraft package from PyPI (`pip install solidcraft`, then `import solidcraft as sc`) \
+drives these same commands and tools as typed methods; a script with loops or computed positions costs fewer tokens than \
+separate calls. It needs an installed SolidCraft or downloads its CLI once.\n\n\
 The user's current selection comes with every reply; when they say 'this', 'these' or 'the selected', use it.\n\n\
 A call whose error starts `still running:` was not cancelled: don't send it again; `pending` waits for its result.\n\n\
 These are the core tools: every other SolidCraft action is a command, found with `find_commands` and run with `call_command` or \
@@ -185,28 +230,41 @@ fn design_files(name: &str, args: &Value) -> Vec<String> {
     }
 }
 
-/// The id of a `tools/call` of `running` (no arguments), the one call answered apart from the
-/// call in progress (#14007); `None` for anything else, which waits its turn.
+/// Read-only status/inspection `tools/call` answered apart from any in-flight tool call (#14007,
+/// #25) so `running`, `measure`, `inspect_design`, `body_topology`, and read-only `execute` /
+/// `call_command` queries never stall behind a long or wedged call.
 #[cfg(not(target_arch = "wasm32"))]
-fn running_call(line: &str) -> Option<Value> {
+pub(crate) fn side_call(line: &str) -> Option<(Value, String, Value)> {
     let msg: Value = serde_json::from_str(line.trim()).ok()?;
-    let id = msg.get("id").filter(|id| !id.is_null())?;
+    let id = msg.get("id").filter(|id| !id.is_null())?.clone();
+    if msg["method"] != "tools/call" {
+        return None;
+    }
     let params = msg.get("params")?;
-    let no_arguments = match params.get("arguments") {
-        None | Some(Value::Null) => true,
-        Some(Value::Object(a)) => a.is_empty(),
-        Some(_) => false,
+    let tool = params.get("name").and_then(Value::as_str)?;
+    let args = match params.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(Value::Object(map)) => Value::Object(map.clone()),
+        Some(_) => return None,
     };
-    (msg["method"] == "tools/call" && params["name"] == "running" && no_arguments).then(|| id.clone())
+    let allow = match tool {
+        "running" => args.as_object().is_some_and(|m| m.is_empty()),
+        "documents" => args.get("action").is_none_or(|a| a.is_null() || a.as_str() == Some("list")),
+        "measure" | "inspect_design" | "body_topology" | "find_commands" | "list_commands" | "describe_command" => true,
+        "execute" => args.get("command").and_then(Value::as_str).is_some_and(crate::tools::is_read_only_command),
+        "call_command" => args.get("id").and_then(Value::as_str).is_some_and(crate::tools::is_read_only_command),
+        _ => false,
+    };
+    allow.then(|| (id, tool.to_string(), args))
 }
 
-/// A fresh bridge to the app for a `running` call while another call is in progress, with the
-/// options tools run with; `None` when the backend is not bridged to an app.
+/// A fresh bridge to the app for answering a side call while another call is in progress, with the
+/// options and folder scope tools run with now; `None` when the backend is not bridged to an app.
 #[cfg(not(target_arch = "wasm32"))]
-fn side_probe(side: &Mutex<Option<(Remote, Options)>>) -> Option<(Remote, Options)> {
+fn side_probe(side: &Mutex<Option<(Remote, Options, Option<PathScope>)>>) -> Option<(Remote, Options, Option<PathScope>)> {
     let side = side.lock().ok()?;
-    let (template, options) = side.as_ref()?;
-    Some((template.side_channel()?, *options))
+    let (template, options, scope) = side.as_ref()?;
+    Some((template.side_channel()?, *options, scope.clone()))
 }
 
 /// Cap queued cancellations tracked ahead of execution so hostile input cannot grow memory.
@@ -290,6 +348,34 @@ impl FlightState {
     }
 }
 
+/// Items processed by the main [`Server::serve`] loop without polling timers when subscribed.
+#[cfg(not(target_arch = "wasm32"))]
+enum ServeEvent {
+    Message(Incoming, Vec<Value>),
+    ReaderClosed,
+    ExternalChange(ChangeEvent),
+}
+
+/// Sends [`ServeEvent::ReaderClosed`] whenever the stdin reader thread exits, even on error.
+#[cfg(not(target_arch = "wasm32"))]
+struct ReaderDoneGuard<'a>(&'a mpsc::Sender<ServeEvent>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ReaderDoneGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.send(ServeEvent::ReaderClosed);
+    }
+}
+
+/// External change-observation mode for [`Server::serve`] on out-of-process backends.
+#[cfg(not(target_arch = "wasm32"))]
+enum WatchMode {
+    Idle,
+    Subscribed { target: Option<String>, _guard: Box<dyn Send> },
+    PollingFallback { target: Option<String> },
+    Backoff { target: Option<String>, since: Instant },
+}
+
 /// SolidCraft's tools as the shared server serves them: the backend they run on, the files they
 /// may reach and the options that shape what they return.
 struct Agent {
@@ -314,6 +400,13 @@ struct Agent {
     notification_sink: Option<NotificationSink>,
     /// Bounded queue of notifications awaiting flush in `serve` or `take_notifications`.
     pending_notifications: VecDeque<Value>,
+    /// True while [`Server::serve`] manages remote change subscriptions, avoiding a redundant
+    /// synchronous `document.revision` baseline probe inside `on_initialized` / `subscribe_resource`.
+    defer_remote_baseline: bool,
+    /// Set when a remote-reaching tool call completes without an unavailable error, allowing
+    /// [`Server::serve`] to exit subscription backoff immediately when an app comes online.
+    #[cfg(not(target_arch = "wasm32"))]
+    remote_call_succeeded: bool,
 }
 
 impl Agent {
@@ -391,17 +484,25 @@ impl Agent {
         Some(self.observe_design_state(current))
     }
 
-    /// The selection block for a reply, `None` when nothing is selected or the backend cannot say
-    /// (no app listening, an app from before `document.selection`).
-    fn selection(&mut self, tool: &str, result: &Value) -> Option<String> {
+    /// The selection block for a reply (`None` when nothing is selected or the backend cannot say),
+    /// plus any piggybacked `(document_id, revision)` if the backend included them.
+    fn selection(&mut self, tool: &str, result: &Value, document: Option<&Value>) -> (Option<String>, Option<DesignState>) {
         // `running` and `pending` ask how an earlier request is getting on: they never wait for
         // another question to the app. Neither does a reply that says a request is still running,
         // or one that never reached the app.
-        if matches!(tool, "running" | "pending") || Self::result_unavailable(result) {
-            return None;
+        if matches!(tool, "running" | "pending") || Self::result_unavailable(result) || result["isError"] == true {
+            return (None, None);
         }
-        let reply = self.backend.call("document.selection", json!({})).ok()?;
-        reply["selection"].as_str().map(str::to_owned)
+        let params = match document {
+            Some(doc) if crate::tools::is_document_targeted_tool(tool) => json!({"document": doc}),
+            _ => json!({}),
+        };
+        let Ok(reply) = self.backend.call("document.selection", params) else {
+            return (None, None);
+        };
+        let state = DesignState::from_revision_reply(&reply);
+        let selection = reply["selection"].as_str().map(str::to_owned);
+        (selection, state)
     }
 
     /// The options tools use now: the server's own, with what the app's Preferences turn on. The
@@ -449,7 +550,8 @@ impl Tools for Agent {
         self.listed = self.options();
         let mut tools = tool_definitions_with(self.listed);
         if self.listed.core_tools {
-            tools.retain(|t| t["name"].as_str().is_some_and(|n| CORE_TOOLS.contains(&n)));
+            let include_assistant = self.backend.has_ui() && self.app_options.is_some() && !self.listed.in_app_assistant;
+            tools.retain(|t| t["name"].as_str().is_some_and(|n| CORE_TOOLS.contains(&n) || (include_assistant && ASSISTANT_TOOLS.contains(&n))));
         }
         // Every installed, enabled plugin's entries, read afresh: a plugin turned off or removed
         // since the last listing is gone from this one.
@@ -471,7 +573,7 @@ impl Tools for Agent {
     }
 
     fn call_with_progress(&mut self, name: &str, args: &Value, progress: Option<&ProgressReporter>) -> Value {
-        let track_changes = self.notifications_active() && !matches!(name, "running" | "quit_app");
+        let track_changes = self.notifications_active() && tool_may_change_design(name, args);
         if track_changes {
             self.ensure_design_baseline();
         }
@@ -488,6 +590,14 @@ impl Tools for Agent {
         let mut result = vfs::scoped(scope, || call_tool_with_context(backend, name, args, options, &ctx));
         self.backend.set_progress(None);
         self.backend.set_cancel_flag(None);
+        #[cfg(not(target_arch = "wasm32"))]
+        if !matches!(name, "find_commands" | "skill_reference" | "running")
+            && !Self::result_unavailable(&result)
+            && result["isError"] != true
+            && !self.backend.in_process()
+        {
+            self.remote_call_succeeded = true;
+        }
         // So does the folder of each design file the call opened or saved: the call reached it,
         // so it was one of the agent's folders already. Only paths given in full: a running app
         // resolves a relative one against its own working folder.
@@ -502,22 +612,45 @@ impl Tools for Agent {
         {
             content.push(json!({"type": "text", "text": note}));
         }
-        // What the user has selected goes with every reply, so "this" and "these" mean something.
-        if !ctx.is_cancelled()
-            && let Some(block) = self.selection(name, &result)
-            && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
+        let doc_arg = args.get("document").filter(|v| !v.is_null());
+        // Reuse `document.revision` results directly before `structure()` wraps `content`.
+        if self.notifications_active()
+            && !ctx.is_cancelled()
+            && !Self::result_unavailable(&result)
+            && result["isError"] != true
+            && is_active_document_revision_call(name, args)
+            && let Some(state) = design_state_from_tool_result(&result)
         {
-            content.push(json!({"type": "text", "text": block}));
+            if !self.backend.in_process() || self.last_design.is_some() {
+                self.observe_design_state(state);
+            } else {
+                self.ensure_design_baseline();
+            }
         }
+        // What the user has selected goes with every reply, so "this" and "these" mean something.
+        let sel_state = if !ctx.is_cancelled() {
+            let (block, sel_state) = self.selection(name, &result, doc_arg);
+            if let Some(block) = block
+                && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
+            {
+                content.push(json!({"type": "text", "text": block}));
+            }
+            sel_state
+        } else {
+            None
+        };
         if self.options.structured {
             structure(&mut result);
         }
-        if track_changes
-            && !ctx.is_cancelled()
-            && !Self::result_unavailable(&result)
-            && let Some(current) = self.backend.design_state()
-        {
-            self.observe_design_state(current);
+        if track_changes && !ctx.is_cancelled() && !Self::result_unavailable(&result) {
+            if doc_arg.is_none()
+                && !self.backend.in_process()
+                && let Some(current) = sel_state
+            {
+                self.observe_design_state(current);
+            } else if let Some(current) = self.backend.design_state() {
+                self.observe_design_state(current);
+            }
         }
         result
     }
@@ -525,6 +658,7 @@ impl Tools for Agent {
     fn resources(&self) -> Vec<Value> {
         vec![
             json!({"uri": "solidcraft://design", "name": "Active design", "description": "document.inspect with measurements", "mimeType": "application/json"}),
+            json!({"uri": "solidcraft://selection", "name": "Active selection", "description": "Active selection and picked context", "mimeType": "application/json"}),
             json!({"uri": "solidcraft://commands", "name": "Command catalog", "description": "every command with its parameter docs", "mimeType": "application/json"}),
         ]
     }
@@ -536,6 +670,7 @@ impl Tools for Agent {
     fn read_resource(&mut self, uri: &str) -> Option<Result<Contents, String>> {
         match uri {
             "solidcraft://design" => Some(self.backend.call("document.inspect", json!({"measure": true})).map(|v| Contents::json(&v))),
+            "solidcraft://selection" => Some(self.backend.call("document.selection", json!({})).map(|v| Contents::json(&v))),
             "solidcraft://commands" => Some(self.backend.call("engine.commands", json!({})).map(|v| Contents::json(&v))),
             _ => crate::resources::read_template(self.backend.as_mut(), uri),
         }
@@ -566,7 +701,9 @@ impl Tools for Agent {
             return Err(ResourceError::NotFound(format!("unknown resource `{uri}`")));
         }
         self.subscriptions.subscribe(uri)?;
-        self.ensure_design_baseline();
+        if self.backend.in_process() || !self.defer_remote_baseline {
+            self.ensure_design_baseline();
+        }
         Ok(())
     }
 
@@ -579,7 +716,9 @@ impl Tools for Agent {
 
     fn on_initialized(&mut self) {
         self.initialized = true;
-        self.ensure_design_baseline();
+        if self.backend.in_process() || !self.defer_remote_baseline {
+            self.ensure_design_baseline();
+        }
     }
 
     fn take_notifications(&mut self) -> Vec<Value> {
@@ -611,6 +750,9 @@ impl Server {
             last_design: None,
             notification_sink: None,
             pending_notifications: VecDeque::new(),
+            defer_remote_baseline: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            remote_call_succeeded: false,
         };
         Self {
             inner: solidcraft_mcp_server::Server::new(info, agent),
@@ -696,7 +838,7 @@ impl Server {
         // How to reach the app apart from the call in progress, and the options its tools run with:
         // known before the first message, and refreshed as each one is taken (the backend may
         // bridge to an app that started since).
-        let side: Mutex<Option<(Remote, Options)>> = Mutex::new(self.side());
+        let side: Mutex<Option<(Remote, Options, Option<PathScope>)>> = Mutex::new(self.side());
         let (out_tx, out_rx) = mpsc::channel::<String>();
         let notify_tx = Arc::new(Mutex::new(out_tx.clone()));
         self.inner.set_notifier(Some(Arc::new(move |msg: Value| {
@@ -704,7 +846,8 @@ impl Server {
                 let _ = tx.send(msg.to_string());
             }
         })));
-        std::thread::scope(|outer| {
+        self.inner.tools().defer_remote_baseline = true;
+        let result = std::thread::scope(|outer| {
             let writer = outer.spawn(move || -> std::io::Result<()> {
                 let mut output = output;
                 for line in out_rx {
@@ -716,15 +859,17 @@ impl Server {
             });
             let read = std::thread::scope(|scope| {
                 let (in_flight, flight, side) = (&in_flight, &flight, &side);
-                let (tx, rx) = mpsc::channel::<(Incoming, Vec<Value>)>();
+                let (tx, rx) = mpsc::channel::<ServeEvent>();
                 let reader_out = out_tx.clone();
+                let reader_tx = tx.clone();
                 let reader = scope.spawn(move || -> std::io::Result<()> {
+                    let _done = ReaderDoneGuard(&reader_tx);
                     let mut input = input;
                     while let Some(incoming) = read_message(&mut input, solidcraft_engine::MAX_LINE)? {
                         if let Incoming::Line(line) = &incoming {
                             if let Some(cancelled) = cancelled_notification(line) {
                                 let cancel_remote = flight.lock().ok().is_some_and(|mut f| f.cancel(&cancelled.request_id));
-                                if cancel_remote && let Some((mut remote, _)) = side_probe(side) {
+                                if cancel_remote && let Some((mut remote, _, _)) = side_probe(side) {
                                     scope.spawn(move || {
                                         let _ = remote.cancel_side_channel();
                                     });
@@ -732,12 +877,15 @@ impl Server {
                                 continue;
                             }
                             if in_flight.load(Ordering::SeqCst) > 0
-                                && let Some(id) = running_call(line)
-                                && let Some((mut remote, options)) = side_probe(side)
+                                && let Some((id, tool_name, args)) = side_call(line)
+                                && let Some((mut remote, options, scope_paths)) = side_probe(side)
                             {
                                 let side_out = reader_out.clone();
                                 scope.spawn(move || {
-                                    let result = call_tool_with(&mut remote, "running", &json!({}), options);
+                                    let mut result = vfs::scoped(scope_paths, || call_tool_with(&mut remote, &tool_name, &args, options));
+                                    if options.structured {
+                                        structure(&mut result);
+                                    }
                                     // The client may be gone; the main loop sees that on its own write.
                                     let _ = side_out.send(response(id, result).to_string());
                                 });
@@ -752,37 +900,21 @@ impl Server {
                             f.enqueue(&ids);
                         }
                         in_flight.fetch_add(1, Ordering::SeqCst);
-                        if tx.send((incoming, ids)).is_err() {
+                        if reader_tx.send(ServeEvent::Message(incoming, ids)).is_err() {
                             break;
                         }
                     }
                     Ok(())
                 });
-                loop {
-                    let (incoming, ids) = if self.should_poll_external() {
-                        match rx.recv_timeout(self.poll_interval) {
-                            Ok(item) => item,
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                self.poll_external_in_serve();
-                                if !self.flush_notifications(&out_tx) {
-                                    break;
-                                }
-                                continue;
-                            }
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        }
-                    } else {
-                        match rx.recv() {
-                            Ok(item) => item,
-                            Err(mpsc::RecvError) => break,
-                        }
-                    };
+                let mut watch = WatchMode::Idle;
+                let mut use_poll_timeout = self.sync_watch(&mut watch, &tx, &out_tx);
+                while let Some((incoming, ids)) = self.next_serve_message(&rx, &tx, &out_tx, &mut watch, &mut use_poll_timeout) {
                     let cancel_flag = flight.lock().ok().map(|mut f| f.start(ids));
                     self.inner.tools().cancel = cancel_flag;
+                    self.inner.tools().remote_call_succeeded = false;
                     if let Ok(mut s) = side.lock() {
                         *s = self.side();
                     }
-                    self.last_failed_poll = None;
                     let reply = match incoming {
                         Incoming::Line(line) => self.inner.handle_line(&line),
                         Incoming::Refused(reply) => Some(reply),
@@ -791,24 +923,165 @@ impl Server {
                     if let Ok(mut f) = flight.lock() {
                         f.finish();
                     }
+                    let remote_ok = std::mem::take(&mut self.inner.tools().remote_call_succeeded);
+                    if remote_ok {
+                        self.last_failed_poll = None;
+                        if matches!(watch, WatchMode::Backoff { .. }) {
+                            watch = WatchMode::Idle;
+                        }
+                    }
                     let sent = reply.is_none_or(|reply| out_tx.send(reply).is_ok()) && self.flush_notifications(&out_tx);
                     in_flight.fetch_sub(1, Ordering::SeqCst);
                     if !sent {
                         break;
                     }
+                    use_poll_timeout = self.sync_watch(&mut watch, &tx, &out_tx);
                 }
+                drop(watch);
                 reader.join().unwrap_or_else(|_| Err(std::io::Error::other("the stdin reader stopped")))
             });
             self.inner.set_notifier(None);
             drop(out_tx);
             let written = writer.join().unwrap_or_else(|_| Err(std::io::Error::other("the stdout writer stopped")));
             written.and(read)
-        })
+        });
+        self.inner.tools().defer_remote_baseline = false;
+        result
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn should_poll_external(&mut self) -> bool {
-        let agent = self.inner.tools();
-        !agent.backend.in_process() && agent.notifications_active()
+    fn backend_target(&mut self) -> Option<String> {
+        self.inner.tools().backend.side_channel().map(|r| r.addr().to_string())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sync_watch(&mut self, watch: &mut WatchMode, event_tx: &mpsc::Sender<ServeEvent>, out_tx: &mpsc::Sender<String>) -> bool {
+        let want = {
+            let agent = self.inner.tools();
+            !agent.backend.in_process() && agent.notifications_active()
+        };
+        if !want {
+            *watch = WatchMode::Idle;
+            return false;
+        }
+        let target = self.backend_target();
+        let backoff = FAILED_POLL_BACKOFF.min(self.poll_interval.saturating_mul(10));
+        match watch {
+            WatchMode::Subscribed { target: current, .. } if *current == target => return false,
+            WatchMode::PollingFallback { target: current } if *current == target => return true,
+            WatchMode::Backoff { target: current, since } if *current == target && since.elapsed() < backoff => return true,
+            _ => {}
+        }
+        *watch = WatchMode::Idle;
+        let tx = event_tx.clone();
+        let outcome = self.inner.tools().backend.subscribe_changes(Box::new(move |ev| {
+            let _ = tx.send(ServeEvent::ExternalChange(ev));
+        }));
+        match outcome {
+            SubscribeOutcome::Subscribed { initial, guard } => {
+                if let Some(state) = initial {
+                    self.inner.tools().observe_design_state(state);
+                    let _ = self.flush_notifications(out_tx);
+                }
+                self.last_failed_poll = None;
+                *watch = WatchMode::Subscribed { target, _guard: guard };
+                false
+            }
+            SubscribeOutcome::Unsupported => {
+                // Capture an initial baseline once before fallback polling begins so the first
+                // external edit emits notifications instead of silently seeding `last_design`.
+                self.inner.tools().ensure_design_baseline();
+                *watch = WatchMode::PollingFallback { target };
+                true
+            }
+            SubscribeOutcome::Unavailable => {
+                let now = Instant::now();
+                self.last_failed_poll = Some(now);
+                *watch = WatchMode::Backoff { target, since: now };
+                true
+            }
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn next_serve_message(
+        &mut self,
+        rx: &mpsc::Receiver<ServeEvent>,
+        event_tx: &mpsc::Sender<ServeEvent>,
+        out_tx: &mpsc::Sender<String>,
+        watch: &mut WatchMode,
+        use_poll_timeout: &mut bool,
+    ) -> Option<(Incoming, Vec<Value>)> {
+        loop {
+            let item = if *use_poll_timeout {
+                match rx.recv_timeout(self.poll_interval) {
+                    Ok(ev) => ev,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        self.handle_watch_timeout(watch, event_tx, out_tx, use_poll_timeout);
+                        if !self.flush_notifications(out_tx) {
+                            return None;
+                        }
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                }
+            } else {
+                match rx.recv() {
+                    Ok(ev) => ev,
+                    Err(mpsc::RecvError) => return None,
+                }
+            };
+            match item {
+                ServeEvent::Message(incoming, ids) => return Some((incoming, ids)),
+                ServeEvent::ReaderClosed => return None,
+                ServeEvent::ExternalChange(ev) => {
+                    if !self.handle_external_change(ev, watch, out_tx, use_poll_timeout) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn handle_watch_timeout(
+        &mut self,
+        watch: &mut WatchMode,
+        event_tx: &mpsc::Sender<ServeEvent>,
+        out_tx: &mpsc::Sender<String>,
+        use_poll_timeout: &mut bool,
+    ) {
+        let backoff = FAILED_POLL_BACKOFF.min(self.poll_interval.saturating_mul(10));
+        match watch {
+            WatchMode::PollingFallback { .. } => self.poll_external_in_serve(),
+            WatchMode::Backoff { since, .. } if since.elapsed() >= backoff => {
+                *use_poll_timeout = self.sync_watch(watch, event_tx, out_tx);
+            }
+            WatchMode::Backoff { .. } => {}
+            WatchMode::Idle | WatchMode::Subscribed { .. } => {
+                *use_poll_timeout = self.sync_watch(watch, event_tx, out_tx);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn handle_external_change(&mut self, ev: ChangeEvent, watch: &mut WatchMode, out_tx: &mpsc::Sender<String>, use_poll_timeout: &mut bool) -> bool {
+        match ev {
+            ChangeEvent::Changed(state) => {
+                if self.inner.tools().notifications_active() {
+                    self.inner.tools().observe_design_state(state);
+                    return self.flush_notifications(out_tx);
+                }
+            }
+            ChangeEvent::Resync => {
+                if self.inner.tools().notifications_active() {
+                    self.poll_external_in_serve();
+                    return self.flush_notifications(out_tx);
+                }
+            }
+            ChangeEvent::Closed => {
+                let now = Instant::now();
+                self.last_failed_poll = Some(now);
+                *watch = WatchMode::Backoff { target: self.backend_target(), since: now };
+                *use_poll_timeout = true;
+            }
+        }
+        true
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn poll_external_in_serve(&mut self) {
@@ -833,12 +1106,15 @@ impl Server {
         }
         true
     }
-    /// A fresh bridge to the app for answering `running` apart from the call in progress, with
-    /// the options tools run with now; `None` when the backend is not bridged to an app.
+    /// A fresh bridge to the app for answering `running` or read-only inspection apart from the
+    /// call in progress, with the options and folder scope tools run with now; `None` when the
+    /// backend is not bridged to an app.
     #[cfg(not(target_arch = "wasm32"))]
-    fn side(&mut self) -> Option<(Remote, Options)> {
-        let options = self.inner.tools().listed;
-        self.inner.tools().backend.side_channel().map(|r| (r, options))
+    fn side(&mut self) -> Option<(Remote, Options, Option<PathScope>)> {
+        let agent = self.inner.tools();
+        let options = agent.listed;
+        let scope = agent.scope.clone();
+        agent.backend.side_channel().map(|r| (r, options, scope))
     }
     /// One line in, at most one line out (notifications get no reply).
     pub fn handle_line(&mut self, line: &str) -> Option<String> {

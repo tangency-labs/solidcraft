@@ -11,7 +11,7 @@ use crate::test_support::each_shape as each;
 
 /// The sample with Fillet1 failing (the plate made narrower than its fillets).
 fn failing_sample() -> SolveApp {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.run_script(&solidcraft_engine::sample::script()).unwrap();
     s.execute("parameters.change", &json!({"name": "width", "expression": "5 mm"})).unwrap();
     SolveApp::new(s, crate::Services::default())
@@ -231,6 +231,23 @@ fn a_sketchs_icon_takes_its_states_colour_in_both_histories_and_the_browser() {
     }
 }
 
+/// A sketch's own colour (#18115) gives way to the conflict red even while the state icons are
+/// off; a sketch whose constraints solve keeps its own colour.
+#[test]
+fn a_conflicting_sketch_in_its_own_colour_shows_red_with_the_state_icons_off() {
+    let mut h = sketch_states_design();
+    h.app.preferences.sketch_state_icons = false;
+    for name in ["Reach", "Guide"] {
+        h.app.run("sketch.set_color", json!({"sketch": name, "color": [12, 34, 56]})).unwrap();
+    }
+    h.settle();
+    let states = crate::sketch_state::SketchStates::of(&h.app);
+    let t = solidcraft_theme::Tokens::get();
+    let ink = |name: &str| states.ink(&h.app, h.app.session.doc.find_feature(name).unwrap().id, &t);
+    assert_eq!(ink("Reach"), Some(t.error));
+    assert_eq!(ink("Guide"), Some(egui::Color32::from_rgb(12, 34, 56)));
+}
+
 /// With the History docked in the browser, a sketch's row in its History folder takes the state's
 /// colour and names the state in its tooltip, as the sketch's Sketches folder row does (#22185).
 #[test]
@@ -368,7 +385,7 @@ fn a_part_the_check_fails_after_the_import_shows_raises_the_chip_and_the_status_
     let dir = std::env::temp_dir().join(format!("solidcraft-17697-ui-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("block.step");
-    std::fs::write(&path, include_str!("../../../tests/step-regressions/block_edge_off_its_face.step")).unwrap();
+    std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap();
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
     app.insert_path_with(&path.to_string_lossy(), &Default::default(), false).unwrap();
     let id = app.session.doc.features.iter().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Import { .. })).expect("the import").id;
@@ -399,7 +416,7 @@ fn a_running_imports_check_asks_for_no_frames_and_its_end_wakes_the_window_once(
     let dir = std::env::temp_dir().join(format!("solidcraft-20633-ui-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("block.step");
-    std::fs::write(&path, include_str!("../../../tests/step-regressions/block_edge_off_its_face.step")).unwrap();
+    std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap();
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
     app.insert_path_with(&path.to_string_lossy(), &Default::default(), false).unwrap();
     let id = app.session.doc.features.iter().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Import { .. })).expect("the import").id;

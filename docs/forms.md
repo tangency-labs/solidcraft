@@ -54,7 +54,9 @@ and segments, or **CAD diagnostics** to run a CAD check.
    be refined. A mirrored face moves with its partner. If they share a seam,
    the drag follows the mirror plane to keep the seam joined.
    Enable **Soft selection** to influence nearby connected points with a radius
-   and falloff. Pinned source rims remain fixed. **Snap translations** quantises
+   and falloff. Pinned source rims remain fixed. On a Form with an extruded trim
+   wall, soft selection works while its influence stays clear of the wall's two
+   outer rim handles. **Snap translations** quantises
    movement in the gesture's axis or plane; its increment is frozen until release.
    The configured manipulator bypass modifier temporarily disables snapping.
    The numeric **Extrude Faces** and **Extrude Edges** actions use the same
@@ -67,6 +69,7 @@ and segments, or **CAD diagnostics** to run a CAD check.
    Desktop drags on refined forms process the latest transform target in the
    background. Release accepts the final target and Escape cancels the gesture.
 4. Use Insert Edge, Insert Point or Refine Selected Faces for local detail.
+   In Insert Point, use Undo or Backspace to take back the last pick and continue the chain.
    The panel shows the active insertion tool's options until you cancel it.
    Tools with an Apply/Cancel preview stage their result before accepting it.
    Delete faces and Dissolve edge act immediately and can be undone.
@@ -121,9 +124,16 @@ endpoints must be exclusive to the same quad and its opposite edge must
 retain one uncut neighbor. Subsequent edits must preserve the exact planar
 trim. The original endpoint handles and ordinal face aliases are retired.
 
-In the Form editor, Thicken offers Normal or Sharp construction and Reverse
-for base cages. To thicken the fitted CAD surface, Finish the open Form and use **Surface
-Thicken** on the fitted sheet. A negative thickness reverses the offset. The
+In the Form editor, **Thicken** duplicates an open base cage and joins the two
+skins at their rims. **Thickness** sets how far each copied control point moves
+along its cage normal. With **Sharp rims** off, existing rim creases keep their
+sharpness on both skins. Subdivision rounds uncreased rim edges, so the
+finished wall can be thinner than the cage offset. Turn **Sharp rims** on to
+give every rim edge full sharpness on both skins. Use **Reverse** to move the
+copy to the other side.
+
+To offset the fitted CAD surface by a specified distance, finish the open Form
+and apply **Surface Thicken** to the fitted sheet. A negative thickness reverses the offset. The
 result is a separate timeline feature and the Form stays editable. Symmetric
 thickness grows half the distance on each side. For a coplanar Form with
 spline boundaries, SolidCraft joins two exact skins with walls swept from
@@ -193,6 +203,19 @@ staged companion Forms are reported as unchecked. It does not certify continuous
 fitting error or global freedom from self-intersections. Reports are discarded
 when their source or settings change. Conversion errors and fit summaries stay
 visible above the scrolling tool settings.
+
+The report also shows how smoothly the fitted patches meet. Each seam between
+two patches has a kind: regular, beside a *star point* (a point where other
+than four patches meet, or more than three on an open boundary), ending at a
+star point, or a crease (on a creased cage edge). Each kind gets one row with
+its largest normal angle (G1) and curvature jump (G2), which the kernel measures
+at 33 stations along every seam, its ends included. Seams past 1° or 0.01 1/mm,
+Inspect Continuity's defaults, are counted under their row, as are seams the
+kernel proves to kink past 1° between the stations; the gap between the patches
+is not judged here, the fit's tolerance holds it. Creases are sharp by design
+and are not counted. Two cage faces that share a creased and an uncreased edge
+are not told apart by edge, so all their seams are counted by their kind, as
+are the seams of a sharp cage point (a vertex crease).
 
 In the browser, Check Form CAD runs in a background worker for independent
 Forms within its source and refinement limits. It checks the saved refinement

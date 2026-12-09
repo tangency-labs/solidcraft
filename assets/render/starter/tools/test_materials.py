@@ -326,7 +326,7 @@ class ExportAdmissionChecks(unittest.TestCase):
 
     def test_corrupt_png_is_rejected_before_it_can_be_admitted(self):
         record = self.manifest["items"][0]["maps"]["height"]
-        path = mat.ROOT / record["path"]
+        path = mat.physical_path(mat.ROOT / record["path"])
         original = path.read_bytes()
         try:
             path.write_bytes(original[:-10])
@@ -337,7 +337,7 @@ class ExportAdmissionChecks(unittest.TestCase):
 
     def test_color_profile_metadata_is_rejected_even_with_matching_file_receipt(self):
         record = self.manifest["items"][0]["maps"]["base_color"]
-        path = mat.ROOT / record["path"]
+        path = mat.physical_path(mat.ROOT / record["path"])
         with Image.open(path) as opened:
             image = opened.copy()
         data = io.BytesIO()

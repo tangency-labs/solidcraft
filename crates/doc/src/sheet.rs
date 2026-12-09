@@ -10,8 +10,8 @@
 //! face of its body was made for (`face_names`). The `sheet:` face names designs saved before
 //! keep ([`sheet_face_name`]) are read here too; no sheet names a face so now.
 
+use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
 
@@ -51,15 +51,32 @@ fn flat_budget_error() -> DocError {
 /// The work left to a sheet's flat: each planar boolean its flat is cut and joined by charges what
 /// it may cost, and a flat that would take more than [`MAX_FLAT_WORK`] returns an error rather than
 /// running on. A limit on work, never on the geometry.
-pub(crate) struct FlatWork(usize);
+pub(crate) struct FlatWork {
+    geometry: usize,
+    history: usize,
+}
 
 impl FlatWork {
     pub(crate) fn new() -> Self {
-        Self(MAX_FLAT_WORK)
+        Self { geometry: MAX_FLAT_WORK, history: MAX_FLAT_WORK }
     }
     pub(crate) fn charge(&mut self, work: usize) -> Result<()> {
-        self.0 = self.0.checked_sub(work).ok_or_else(flat_budget_error)?;
+        self.geometry = self.geometry.checked_sub(work).ok_or_else(flat_budget_error)?;
         Ok(())
+    }
+
+    /// Independent optional observer work: exhausting history never refuses valid geometry.
+    pub(crate) fn charge_history(&mut self, bytes_and_work: Option<usize>) -> bool {
+        match bytes_and_work.and_then(|cost| self.history.checked_sub(cost)) {
+            Some(left) => {
+                self.history = left;
+                true
+            }
+            None => {
+                self.history = 0;
+                false
+            }
+        }
     }
 }
 
@@ -681,6 +698,10 @@ pub struct SheetPerforation {
     /// edges, on a grid that starts from their bounding box. None: the whole flat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outline: Option<Vec<Region2>>,
+    /// The holes are cut into the solid too (`cut: model`), each that lies on a flat panel clear of
+    /// every bend's zone; the others stay in the flat pattern and the measured mass only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub model: bool,
 }
 
 /// The mounting hole of press-in hardware (a self-clinching nut, stud or standoff) in the flat
@@ -737,6 +758,38 @@ impl BendInfo {
     pub fn included_angle_deg(&self) -> f64 {
         AngleDisplay::Included.of(self.angle_deg)
     }
+
+    /// The bend's note, `B1 UP 90° R2.5`: its number, direction, angle as `display` reads it and
+    /// inner radius, times `scale` (a drawing's units per mm) with at most `digits` decimals. The
+    /// one text a flat pattern's DXF and the folded sheet's bend notes both show.
+    pub fn note(&self, display: AngleDisplay, scale: f64, digits: usize) -> String {
+        format!(
+            "B{} {} {}° R{}",
+            self.index,
+            if self.up { "UP" } else { "DOWN" },
+            compact_number(display.of(self.angle_deg), 3),
+            compact_number(self.radius * scale, digits)
+        )
+    }
+}
+
+/// A number as a note shows it: at most `digits` decimals, none when they are zeros (`90`, `2.5`).
+pub fn compact_number(v: f64, digits: usize) -> String {
+    let t = format!("{v:.digits$}");
+    let t = t.trim_end_matches('0').trim_end_matches('.');
+    if t.is_empty() || t == "-0" { "0".into() } else { t.into() }
+}
+
+/// A bend of the flat ([`BendInfo`]) where the folded sheet has it: the point in the middle of
+/// its line on the sheet's surface round the bend, and the bend's axis. Read from the sheet's
+/// own fold, so a note placed there stays on the bend as the sheet changes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FoldedBend {
+    pub info: BendInfo,
+    /// The middle of the bend's line, on the sheet's surface round the bend (design coordinates).
+    pub at: Vec3,
+    /// A point of the bend's axis and its unit direction.
+    pub axis: (Vec3, Vec3),
 }
 
 /// Whether every segment of `lp` lies on one of `curves` (its ends and its middle, within
@@ -817,11 +870,29 @@ pub fn split_sheet_face_name(name: &str) -> Option<(&str, &str)> {
 /// from surfaces (#6748), the model's name for the edge of its body at a free edge of the sheet
 /// (`<face A>|<face B>`, #7990), as every feature's edges are named.
 pub fn sheet_edge_names(st: &crate::ModelState, pts: &[Vec3]) -> Vec<String> {
+    sheet_edge_names_in(st, pts, |_| true)
+}
+
+/// Persistent names of free sheet edges at `pts`, restricted to `body` when named, else preferring
+/// sheets owned by `owner` before any subcomponent within `owner` (#25467). Sheets outside `owner`
+/// (hidden or inactive sibling/parent components) never match.
+pub fn sheet_edge_names_for(doc: &crate::Document, st: &crate::ModelState, body: &Option<crate::BodyName>, owner: u64, pts: &[Vec3]) -> Vec<String> {
+    if let Some(name) = body {
+        return sheet_edge_names_in(st, pts, |s| &s.body == name);
+    }
+    let exact = sheet_edge_names_in(st, pts, |s| st.body(&s.body).is_some_and(|b| doc.model_body_component(b) == owner));
+    if exact.iter().any(|n| !n.is_empty()) {
+        return exact;
+    }
+    sheet_edge_names_in(st, pts, |s| st.body(&s.body).is_some_and(|b| doc.component_within(doc.model_body_component(b), owner)))
+}
+
+fn sheet_edge_names_in(st: &crate::ModelState, pts: &[Vec3], allowed: impl Fn(&crate::SurfaceSheet) -> bool) -> Vec<String> {
     pts.iter()
         .map(|p| {
             st.surface_sheets
                 .iter()
-                .filter(|s| !s.unfolded)
+                .filter(|s| !s.unfolded && allowed(s))
                 .find_map(|s| {
                     s.free_edge_at(*p).ok().flatten()?;
                     let b = st.body(&s.body)?;
@@ -1298,6 +1369,7 @@ mod tests {
                 square,
                 from_right,
                 outline: with_outline.then(|| outline.clone()),
+                model: false,
             };
             let got = perforation_grid(std::slice::from_ref(&panel), &avoid, &perf);
             let want = ref_perforation_grid(std::slice::from_ref(&panel), &avoid, &perf);

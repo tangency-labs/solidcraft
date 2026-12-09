@@ -176,6 +176,8 @@ pub fn restart(software: bool, lost_at: u64, reason: &str, unkept: &[String]) {
 /// beside the new one (#9044). Should the exit itself get stuck in a library's exit handler, the
 /// process is aborted after [`END_GRACE`].
 pub fn end() -> ! {
+    // The next start is under way already: an abort below is no crash to start again after.
+    crate::watchdog::leaving();
     let watchdog = std::thread::Builder::new().name("solidcraft-exit".into()).spawn(|| {
         std::thread::sleep(END_GRACE);
         solidcraft_engine::note!("SolidCraft graphics: still closing after the device was lost; aborting");

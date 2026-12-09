@@ -63,6 +63,9 @@ fn geo_paths(g: &mut GeoRef, f: &mut impl FnMut(&mut Vec<u64>), depth: usize) ->
     true
 }
 
+/// `occurrence.reparent`, as the module comment describes it. The move is made on a scratch copy
+/// of the session and taken over only when no feature that worked before fails after it, so a
+/// refusal changes nothing.
 pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "occurrence.reparent";
     let id = occurrence(s, p, cmd)?;
@@ -74,8 +77,14 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     if s.doc.inside_component(to, o.component) {
         return Err(bad(cmd, format!("{} can't go inside itself or a component within it", o.name)));
     }
+    if let Some(why) = crate::cmd::component_link::kept_component_refusal(s, to) {
+        return Err(bad(cmd, why));
+    }
     if s.doc.marker.is_some_and(|m| m < s.doc.features.len()) {
         return Err(bad(cmd, "finish timeline rollback before moving placements"));
+    }
+    if let Some(why) = crate::cmd::component_link::kept_occurrence_refusal(s, id) {
+        return Err(bad(cmd, why));
     }
     if s.held_by_rigid_group(id).is_some() {
         return Err(bad(cmd, format!("{} is held by a rigid group: Unlock Contents (component.unlock) first", o.name)));
@@ -197,6 +206,14 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
             _ => {}
         }
     }
+    // So does the plane a mirrored occurrence is placed across.
+    for m in &mut scratch.doc_mut().assembly.mirrors {
+        if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(&mut m.plane) {
+            rebase(&mut anchor.path);
+            rebase(&mut anchor.author_path);
+        }
+        nested_too_deep |= !plane_paths(&mut m.plane, &mut rebase, 0);
+    }
     // A joint side on a placement's origin plane or axis names it by its path from the design
     // (`o:4/origin/XY`), which follows the move the same way (#22216), also when the plane is
     // built on it (an offset of it, a plane through one of its points).
@@ -247,18 +264,33 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("moving {} would break {}: {error}", o.name, f.name)));
         }
     }
+    let names = s.placed_body_names();
     s.accept_computed(scratch)?;
     follow_visibility(s, &old_path, &new_path);
+    s.follow_moved_body_opacity(&names, &[(old_path, new_path.clone())]);
+    // A mirrored occurrence: where it is once the design has refreshed. Its mirror places it again
+    // by its parent's first placement, which need not be the one named in `parent_path`. Any
+    // other occurrence replies with the transform worked out for `parent_path`, as before.
+    let transform = if s.doc.assembly.mirrors.iter().any(|m| m.occurrence == id) {
+        s.doc.occurrences.iter().find(|x| x.id == id).map_or(transform, |x| x.transform)
+    } else {
+        transform
+    };
     Ok(json!({"occurrence": id, "parent": to, "path": new_path, "transform": transform}))
 }
 
-/// Hidden placements and folders under `old_path` follow it to `new_path`: in the computed copy
+/// Hidden and disabled placements and folders under `old_path` follow it to `new_path`: in the computed copy
 /// before its refresh, and in the session after accepting it, for what was hidden meanwhile.
 pub(super) fn follow_visibility(s: &mut Session, old_path: &[u64], new_path: &[u64]) {
-    for hidden in &mut s.visibility.hidden_occurrences {
+    for hidden in s.visibility.hidden_occurrences.iter_mut().chain(s.visibility.disabled_occurrences.iter_mut()) {
         if let Some(moved) = rebased(hidden, old_path, new_path) {
             *hidden = moved;
         }
+    }
+    let mut opacity = (*s.visibility.opacity).clone();
+    opacity.move_placements(|path| rebased(path, old_path, new_path));
+    if opacity != *s.visibility.opacity {
+        s.visibility.opacity = opacity.into();
     }
     let (old_scope, new_scope) = (Session::folder_scope(old_path), Session::folder_scope(new_path));
     for key in &mut s.visibility.hidden_folders {

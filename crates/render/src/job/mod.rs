@@ -36,6 +36,8 @@ mod lighting;
 pub mod linear_exr;
 mod linear_exr_decode;
 pub mod looks;
+#[doc(hidden)]
+pub mod master_derivative;
 #[cfg(feature = "raytrace-cpu")]
 pub(crate) mod output;
 pub mod photographic;
@@ -53,6 +55,7 @@ pub mod volume;
 pub use caustics::CausticOptions;
 pub use cpu_budget::CpuBudget;
 pub use cpu_budget::CpuBudgetLimits;
+pub use cpu_budget::CpuWorkEstimate;
 pub use cpu_budget::MAX_CPU_BODIES;
 pub use cpu_budget::MAX_CPU_SAMPLES_PER_PIXEL;
 pub use cpu_budget::MAX_CPU_TRIANGLES;
@@ -402,6 +405,17 @@ pub trait ImageExecutor: Send + Sync {
     /// Pure metadata: complete passes this request can publish (including adaptive pilots).
     /// The host prepays at most two immutable PNG snapshots in addition to executor work.
     fn preview_samples(&self, _options: JobOptions) -> Option<u32> {
+        None
+    }
+    /// Optional sparse provisional schedule for registered executors.
+    /// Nonzero ordinals must be increasing and below preview_samples();
+    /// zero is trailing padding. None preserves strict successive passes.
+    fn sparse_preview_passes(&self, _options: JobOptions) -> Option<[u32; 2]> {
+        None
+    }
+    /// Optional upper bound for registered checkpoints whose raster may be
+    /// smaller than the final image. The final output admission is unchanged.
+    fn preview_max_pixels(&self) -> Option<u64> {
         None
     }
     fn preview_unavailable_reason(&self, _options: JobOptions) -> Option<&'static str> {
@@ -1494,7 +1508,7 @@ impl RaytraceOptions {
         }
         if let Some(lights) = &self.area_lights {
             for light in lights {
-                use solidcore_record::Vec3;
+                use cad_values::Vec3;
                 let vec = |v: [f64; 3]| Vec3::new(v[0], v[1], v[2]);
                 let c = vec(light.center_mm);
                 let u = vec(light.edge_u_mm);

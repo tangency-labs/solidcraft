@@ -258,7 +258,7 @@ pub fn menu(ui: &Ui, response: &mut Response, text: &mut dyn TextBuffer, field: 
         .into_iter()
         .map(|edit| {
             let (row, message, icon, key) = edit.row();
-            super::Item::action(row, solidcraft_ui_text::tr(message), icon).key(&super::chord_label(key)).on_if(enabled(edit, state))
+            super::Item::action(row, solidcraft_ui_text::tr_by_id(message), icon).key(&super::chord_label(key)).on_if(enabled(edit, state))
         })
         .collect::<Vec<_>>();
     let escape = super::Menu::response_is_open(response) && ui.ctx().input(|input| input.key_pressed(egui::Key::Escape));

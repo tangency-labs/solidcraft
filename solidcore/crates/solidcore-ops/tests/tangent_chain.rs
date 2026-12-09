@@ -1,5 +1,5 @@
-//! `blend::tangent_chain`, `tangent::tangent_face_chain_ordered` (#3141) and
-//! `tangent::curve_chain_ordered`, on record order.
+//! `blend::tangent_chain`, `tangent::tangent_face_chain_ordered` (#3141),
+//! `tangent::edges_smooth_ordered` and `tangent::curve_chain_ordered`, on record order.
 //!
 //! A stadium prism: two straight walls and two half-cylinders, 4 high. Its top outline is
 //! four edges each running on tangentially into the next, so a pick of one top edge chains
@@ -22,8 +22,11 @@
 
 use solidcore_ops::blend::tangent_chain;
 use solidcore_ops::boolean::{boolean, BooleanOp};
+use solidcore_ops::pick::{edge_end, EdgeEnd};
 use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
-use solidcore_ops::tangent::{curve_chain_ordered, tangent_face_chain_ordered};
+use solidcore_ops::tangent::{
+    curve_chain_ordered, edges_smooth_ordered, tangent_face_chain_ordered,
+};
 use solidcore_ops::{make_box, Body};
 use solidcore_record::brep::{Brep as Record, Surface};
 use std::f64::consts::{FRAC_PI_2, PI};
@@ -460,4 +463,68 @@ fn a_chain_on_a_body_without_uv_trims_builds_them() {
         rim.sort_unstable();
         assert_eq!(members, rim, "z {z}: {chain:?}");
     }
+}
+
+/// A stadium's vertical edges, where a wall runs on into a half-cylinder, are smooth; its top
+/// edges and a box's edges, square, are not; an index past the order or an angle not between 0
+/// and a right angle is refused.
+#[test]
+fn edges_smooth_reads_each_edge_as_the_chains_do() {
+    let b = stadium();
+    let (r, order) = b.to_record().unwrap();
+    let side = edge(&r, [0.0, 0.0, 0.0], [0.0, 0.0, H]);
+    let top = edge(&r, [0.0, 0.0, H], [20.0, 0.0, H]);
+    assert_eq!(
+        edges_smooth_ordered(&b, &order, &[side, top], ANGLE).unwrap(),
+        [Some(true), Some(false)]
+    );
+    assert_eq!(edges_smooth_ordered(&b, &order, &[], ANGLE).unwrap(), []);
+    let boxed = make_box([0.0; 3], [10.0, 6.0, H]).unwrap();
+    let (rb, ob) = boxed.to_record().unwrap();
+    let front = edge(&rb, [0.0, 0.0, H], [10.0, 0.0, H]);
+    assert_eq!(
+        edges_smooth_ordered(&boxed, &ob, &[front], ANGLE).unwrap(),
+        [Some(false)]
+    );
+    assert!(edges_smooth_ordered(&boxed, &ob, &[rb.edges.len()], ANGLE).is_err());
+    for angle in [0.0, FRAC_PI_2, f64::NAN] {
+        assert!(
+            edges_smooth_ordered(&boxed, &ob, &[front], angle).is_err(),
+            "{angle}"
+        );
+    }
+}
+
+/// A pick on a stadium's vertical edge at [0, 0, H/2], where the wall y = 0 runs on into the
+/// half-cylinder about [0, 5]: swept along y neither face is run along, and they meet smoothly
+/// there, one surface, so it is no edge pick; swept along x the wall is run along and the
+/// cylinder, the one face left, ends the sweep. A guard on the smoothness test, not on the
+/// flat-only rule it replaced (which gave the same answers here): a plane and a curved face
+/// that both can end the sweep are Both only where they meet at an angle, never where one
+/// runs on into the other.
+#[test]
+fn an_edge_pick_where_a_wall_runs_on_into_a_cylinder_is_one_surface() {
+    let b = stadium();
+    let (r, _) = b.to_record().unwrap();
+    let side = edge(&r, [0.0, 0.0, 0.0], [0.0, 0.0, H]);
+    let p = [0.0, 0.0, H / 2.0];
+    assert_eq!(
+        edge_end(&r, p, [0.0, 1.0, 0.0], 0.5).unwrap(),
+        EdgeEnd::NotEdge
+    );
+    let cylinder = r.edges[side]
+        .uses
+        .iter()
+        .map(|u| u.face as usize)
+        .find(|&f| {
+            !matches!(
+                r.faces[f].surface,
+                Surface::Plane { .. } | Surface::PlaneThrough { .. }
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        edge_end(&r, p, [1.0, 0.0, 0.0], 0.5).unwrap(),
+        EdgeEnd::Face(cylinder)
+    );
 }

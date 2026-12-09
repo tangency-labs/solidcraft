@@ -12,9 +12,10 @@ use crate::params::{bad, bool_, str_};
 use crate::schema::parameters::{
     AddedValue, Completion, CompletionKind, DrivenFeature, EvalKind, ExprCompleteParams, ExprCompletions, ExprEvaluateParams, ExprEvaluated,
     ExprEvaluatedBody, FailedFeature, ParamAddParams, ParamAdded, ParamChangeParams, ParamChanged, ParamChangedBody, ParamChangedOne,
-    ParamCommentParams, ParamCommented, ParamDeleted, ParamExportParams, ParamExportResult, ParamFavoriteParams, ParamFavorited, ParamGraphParams,
-    ParamGraphResult, ParamImportParams, ParamImportResult, ParamListParams, ParamListResult, ParamMoveParams, ParamMoved, ParamNameParams,
-    ParamRename, ParamRenameParams, ParamRenamed, ParamUsersParams, ParamUsersResult, ParameterRow, ParameterUser, SwitchedFeature,
+    ParamCommentParams, ParamCommented, ParamDeleted, ParamDrivenNamed, ParamExportParams, ParamExportResult, ParamFavoriteParams, ParamFavorited,
+    ParamGraphParams, ParamGraphResult, ParamImportParams, ParamImportResult, ParamListParams, ParamListResult, ParamMoveParams, ParamMoved,
+    ParamNameDrivenParams, ParamNameParams, ParamRename, ParamRenameParams, ParamRenamed, ParamUsersParams, ParamUsersResult, ParameterRow,
+    ParameterUser, SwitchedFeature,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -23,6 +24,7 @@ const ADD_CONTRACT: TypedContract<ParamAddParams> = TypedContract::new();
 const RENAME_CONTRACT: TypedContract<ParamRenameParams> = TypedContract::new();
 const NAME_CONTRACT: TypedContract<ParamNameParams> = TypedContract::new();
 const COMMENT_CONTRACT: TypedContract<ParamCommentParams> = TypedContract::new();
+const NAME_DRIVEN_CONTRACT: TypedContract<ParamNameDrivenParams> = TypedContract::new();
 const FAVORITE_CONTRACT: TypedContract<ParamFavoriteParams> = TypedContract::new();
 const MOVE_CONTRACT: TypedContract<ParamMoveParams> = TypedContract::new();
 const CHANGE_CONTRACT: TypedContract<ParamChangeParams> = TypedContract::new();
@@ -43,7 +45,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "name, expression (number or text), unit?: a unit expressions know (mm, in, deg, kg, mm³, m²…; every one is listed in \
          docs/book/src/guide/parameters.md), \"\" or text (new parameters default to their value's kind's unit, a length the design's units; a text \
-         parameter's expression is its text, quotes round it optional: sketch texts' words are built from it), comment?, \
+         parameter's expression is its text, quotes round it optional, or a words expression it is built from, which it follows: \
+         'STRIP-' + number(k, 0); sketch texts' words are built from it), comment?, \
              favorite?: bool, new_name?: rename (references follow; an expression `new = value` renames to `new` and sets value, \
          or sets `new` when the expression is just `new`); or delete: name; or changes: {name: expression, …} (existing \
          parameters, checked together and rebuilt once, all or nothing) → changed?: {name: value} (with changes), recomputed: features rebuilt, \
@@ -92,6 +95,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&COMMENT_CONTRACT)
         .output(output_schema_for::<ParamCommented>)
         .params("name, comment"),
+    CommandSpec::new("parameters.name_driven", "Name Driven Dimension", crate::checked!("parameters.name_driven", name_driven))
+        .icon("dimension")
+        .contract(&NAME_DRIVEN_CONTRACT)
+        .output(output_schema_for::<ParamDrivenNamed>)
+        .params("sketch: the sketch feature's id, constraint: a driven dimension's id that has no name, name: the parameter name to give it. The dimension then shows in Parameters, read-only, and other dimensions of its sketch can use it; use parameters.rename to change a name later"),
     CommandSpec::new("parameters.users", "Parameter Users", crate::checked!("parameters.users", users))
         .icon("graph")
         .noundo()
@@ -123,8 +131,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ExprEvaluated>)
         .params(
             "expression, kind?: length|angle|mass|volume|area|unitless (or unit?: mm|in|deg|kg…; text: the text a text \
-             parameter would hold, as `text`) → ok, value (mm/rad/g/mm³/mm²), kind, display_value (in the unit, else the \
-             kind's: deg, kg…), references, error",
+             parameter would hold, a words expression evaluated, as `text`) → ok, value (mm/rad/g/mm³/mm²), kind, \
+             display_value (in the unit, else the kind's: deg, kg…), references, error",
         ),
     CommandSpec::new("parameters.complete", "Complete Expression", crate::checked!("parameters.complete", complete))
         .icon("params")
@@ -157,6 +165,16 @@ pub(super) fn known(s: &Session, name: &str) -> bool {
         || s.doc.text_param(name).is_some()
         || s.doc.is_driven_param(name)
         || s.doc.features.iter().any(|f| f.param_names.iter().any(|n| n == name))
+}
+
+/// The text that text parameter `name` reads now (`None` for a number parameter). A text built
+/// from parameters that doesn't come to a text (an unknown name, a circle) is refused, so the
+/// command changes nothing (#26038).
+fn text_now(s: &Session, cmd: &str, name: &str, vals: &std::collections::BTreeMap<String, expr::Value>) -> Result<Option<String>> {
+    if s.doc.text_param(name).is_none() {
+        return Ok(None);
+    }
+    s.doc.text_value(name, vals).map(Some).map_err(|e| bad(cmd, format!("`{name}`: {}", e.to_string().trim_start_matches("expression: "))))
 }
 
 /// Whether `name` is (or, with this unit, becomes) a text parameter, whose expression is text.
@@ -340,6 +358,9 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let (unit, comment) = (str_(p, "unit"), str_(p, "comment"));
     let live_before = s.model.state().driven_params();
     let before = s.doc.param_values_with(Some(&live_before)).0;
+    if e.is_some() {
+        super::sketch_group::refuse_held_parameters(&s.doc, &[name.as_str()], cmd)?;
+    }
     match &e {
         Some(e) => s.doc_mut().change_param(&name, e, unit, comment)?,
         None => {
@@ -355,6 +376,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc_mut().set_favorite(&name, f)?;
     }
     let switched = switch_by_rules(s, &before);
+    s.doc.check_edit_limits()?;
     if let Some(expr) = e.as_deref()
         && let Some(flipped) = normalize_negative_dimension(s, &name, expr)
     {
@@ -366,11 +388,17 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     s.settle_value_edit(&solved)?;
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
+    // Only a new expression is refused for a text it can't make; a comment or a rename alone
+    // keeps working, showing the expression.
+    let text = match text_now(s, cmd, &name, &vals) {
+        Err(why) if e.is_some() => return Err(why),
+        r => r.ok().flatten().or_else(|| s.doc.text_param(&name).map(|t| t.text.clone())),
+    };
     let one = ParamChangedOne {
         renamed,
         changed_through,
         switched,
-        text: s.doc.text_param(&name).map(|t| t.text.clone()),
+        text,
         value: vals.get(&name).map(|v| expr::round_reported(expr::reported_value(*v))),
         display_value: s.doc.param_display_value(&vals, &name).map(expr::round_reported),
         recomputed: s.model.last_recomputed,
@@ -575,10 +603,13 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues) -
         }
         list.push((name.trim().to_string(), e));
     }
+    let names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();
+    super::sketch_group::refuse_held_parameters(&s.doc, &names, cmd)?;
     let live_before = s.model.state().driven_params();
     let before = s.doc.param_values_with(Some(&live_before)).0;
     s.doc_mut().change_params_atomic(&list)?;
     let switched = switch_by_rules(s, &before);
+    s.doc.check_edit_limits()?;
     for (name, expr) in &list {
         normalize_negative_dimension(s, name, expr);
         keep_dimension_start(s, name);
@@ -647,8 +678,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
-    let value = match s.doc.text_param(&name) {
-        Some(t) => AddedValue::Text { unit: solidcraft_doc::text_params::TEXT_UNIT.into(), text: t.text.clone(), value: None },
+    let value = match text_now(s, cmd, &name, &vals)? {
+        Some(text) => AddedValue::Text { unit: solidcraft_doc::text_params::TEXT_UNIT.into(), text, value: None },
         None => AddedValue::Number {
             unit: s.doc.param(&name).map(|x| x.unit.clone()),
             value: vals.get(&name).map(|v| expr::round_reported(expr::reported_value(*v))),
@@ -713,6 +744,24 @@ fn comment(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, ParamCommented { name, comment: c.to_string(), param_warnings: Vec::new() })
 }
 
+fn name_driven(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "parameters.name_driven";
+    let sketch = p.get("sketch").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "`sketch` must be a sketch feature id"))?;
+    let constraint =
+        str_(p, "constraint").filter(|c| !c.is_empty()).ok_or_else(|| bad(cmd, "`constraint` must be a driven dimension id"))?.to_string();
+    let name = param_name(cmd, p)?.to_string();
+    let named = super::sketch_store::read(&s.doc, sketch)?
+        .driven_dimensions()
+        .into_iter()
+        .find(|(id, ..)| *id == constraint)
+        .map(|(_, existing, ..)| existing.to_string());
+    if let Some(existing) = named {
+        return Err(bad(cmd, format!("`{constraint}` is already named `{existing}`; use parameters.rename to change it")));
+    }
+    s.doc_mut().set_driven_dimension_param(sketch, &constraint, Some(&name))?;
+    reply(cmd, ParamDrivenNamed { sketch, constraint, name, param_warnings: Vec::new() })
+}
+
 fn users(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.users";
     let name = param_name(cmd, p)?;
@@ -761,7 +810,13 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
                 .filter(|r| r.source == "user")
                 // The `value` field keeps the number in the parameter's own unit, as the CSV
                 // column does, rounded for reading (#10747).
-                .map(|r| json!({"name": r.name, "expression": r.expression, "unit": r.unit, "value": r.display_value.or(r.value), "comment": r.comment, "favorite": r.favorite}))
+                .map(|r| {
+                    // A text that reads like one built from parameters is written so an import gives it back (#26038).
+                    let text = s.doc.text_param(&r.name);
+                    let expression = text.map_or_else(|| r.expression.clone(), |p| solidcraft_doc::text_params::exported(&p.text, p.built));
+                    json!({"name": r.name, "expression": expression, "unit": r.unit, "value": r.display_value.or(r.value),
+                        "comment": r.comment, "favorite": r.favorite})
+                })
                 .collect();
             serde_json::to_string_pretty(&rows).map_err(|e| bad(cmd, e.to_string()))?
         }
@@ -795,9 +850,22 @@ fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "expr.evaluate";
     let e = expr_arg(p, "expression").ok_or_else(|| bad(cmd, "`expression` must be text or a number"))?;
     let unit = str_(p, "unit");
-    // A text parameter's expression is its text.
+    // A text parameter's expression is its text, or a words expression it is built from (#26038).
     if unit.is_some_and(solidcraft_doc::text_params::is_text_unit) {
-        let body = ExprEvaluatedBody::Text { ok: true, kind: "text".into(), text: solidcraft_doc::text_params::unquote(&e), references: Vec::new() };
+        let body = if solidcraft_doc::text_params::is_built(&e) {
+            let references = solidcraft_doc::text_params::references(&e);
+            let live_driven = s.model.state().driven_params();
+            let (vals, _) = s.doc.param_values_with(Some(&live_driven));
+            match s.doc.eval_words(e.trim(), &vals) {
+                Ok(text) => ExprEvaluatedBody::Text { ok: true, kind: "text".into(), text, references },
+                Err(err) => {
+                    let error = err.to_string().trim_start_matches("expression: ").to_string();
+                    ExprEvaluatedBody::Failed { ok: false, error, references, defines: None }
+                }
+            }
+        } else {
+            ExprEvaluatedBody::Text { ok: true, kind: "text".into(), text: solidcraft_doc::text_params::unquote(&e), references: Vec::new() }
+        };
         return reply(cmd, ExprEvaluated { body, param_warnings: Vec::new() });
     }
     if let Some(why) = unit.and_then(expr::unit_problem) {
@@ -850,8 +918,26 @@ fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn complete(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "parameters.complete";
-    let text = str_(p, "prefix").unwrap_or("");
+    reply("parameters.complete", completions(&completion_rows(s), str_(p, "prefix").unwrap_or("")))
+}
+
+/// What `parameters.complete` answers for each of `prefixes`, with the design's parameters listed
+/// once for them all. The expression boxes ask for every name and then for each unit's first
+/// letter: listing the parameters for each of those fourteen prefixes took 140 ms on a design of
+/// thousands of features, on the frame a feature window opened.
+pub fn parameter_completions(s: &Session, prefixes: &[String]) -> Vec<Value> {
+    let rows = completion_rows(s);
+    prefixes.iter().filter_map(|prefix| reply("parameters.complete", completions(&rows, prefix)).ok()).collect()
+}
+
+/// The design's parameters as [`completions`] reads them, with the sketches' driven values.
+fn completion_rows(s: &Session) -> Vec<solidcraft_doc::ParamRow> {
+    let live_driven = s.model.state().driven_params();
+    s.doc.param_completion_rows_with(Some(&live_driven))
+}
+
+/// What `parameters.complete` answers for `text` (the text before the cursor).
+fn completions(all: &[solidcraft_doc::ParamRow], text: &str) -> ExprCompletions {
     // The identifier being typed: trailing letters, digits and underscores.
     let word: String = text.chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<Vec<_>>().into_iter().rev().collect();
     let lower = word.to_ascii_lowercase();
@@ -863,8 +949,7 @@ fn complete(s: &mut Session, p: &Value) -> Result<Value> {
     let contains = |n: &str| word.is_empty() || n.to_ascii_lowercase().contains(&lower);
     let within = |n: &str| contains(n) || solidcraft_doc::name_words_match(n, &word);
     let mut out: Vec<Completion> = Vec::new();
-    let live_driven = s.model.state().driven_params();
-    let mut rows: Vec<solidcraft_doc::ParamRow> = s.doc.param_rows_with(Some(&live_driven)).into_iter().filter(|r| within(&r.name)).collect();
+    let mut rows: Vec<&solidcraft_doc::ParamRow> = all.iter().filter(|r| within(&r.name)).collect();
     // Names that start with the word, then names that contain it, then names matched only by
     // the starts of their words; within each, favourites, then user parameters, then the others.
     rows.sort_by_key(|r| (!starts(&r.name), !contains(&r.name), !r.favorite, r.source != "user"));
@@ -878,7 +963,7 @@ fn complete(s: &mut Session, p: &Value) -> Result<Value> {
         if !r.comment.is_empty() {
             detail.push_str(&format!(" — {}", r.comment));
         }
-        out.push(Completion { text: r.name, kind: CompletionKind::Parameter, detail });
+        out.push(Completion { text: r.name.clone(), kind: CompletionKind::Parameter, detail });
     }
     for (f, sig) in expr::FUNCTIONS {
         if starts(f) {
@@ -893,7 +978,7 @@ fn complete(s: &mut Session, p: &Value) -> Result<Value> {
             out.push(Completion { text: u.to_string(), kind: CompletionKind::Unit, detail: EvalKind::from(*k).word().to_string() });
         }
     }
-    reply(cmd, ExprCompletions { word, suggestions: out, param_warnings: Vec::new() })
+    ExprCompletions { word, suggestions: out, param_warnings: Vec::new() }
 }
 
 #[cfg(test)]

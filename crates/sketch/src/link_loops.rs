@@ -2,10 +2,16 @@
 //! Endpoint walks exclude support centres. Crossings/touches refuse before nesting.
 use super::{LCurve, curve_points};
 use crate::{Shape, intersections};
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
+
+#[cfg(test)]
+thread_local! {
+    /// Sorts of an incoming loop's curves done by `roles` on this thread (tests count them).
+    pub(super) static SORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 struct Boundary {
     curves: Vec<usize>,
@@ -317,7 +323,7 @@ pub(super) fn meets_at_corner(curves: &[LCurve], points: usize) -> bool {
 pub(super) fn valid(curves: &[LCurve], points: &[Vec2]) -> bool {
     boundaries(curves, points).is_some()
 }
-pub(super) fn roles(old_curves: &[LCurve], a: &[Vec2], fresh_curves: &[LCurve], b: &[Vec2]) -> Option<Roles> {
+pub(super) fn roles(old_curves: &[LCurve], a: &[Vec2], fresh_curves: &[LCurve], b: &[Vec2], named_order: bool) -> Option<Roles> {
     let (previous, incoming) = (boundaries(old_curves, a)?, boundaries(fresh_curves, b)?);
     if previous.len() != incoming.len() {
         return None;
@@ -325,26 +331,61 @@ pub(super) fn roles(old_curves: &[LCurve], a: &[Vec2], fresh_curves: &[LCurve], 
     let bounds = |loops: &[Boundary]| loops.iter().fold(Aabb2::EMPTY, |a, x| a.union(&x.bounds));
     let (outer_a, outer_b) = (bounds(&previous), bounds(&incoming));
     let mut mapping = Vec::new();
+    let mut used = vec![false; incoming.len()];
+    let mut sorted: Vec<Option<Vec<usize>>> = vec![None; incoming.len()];
     for x in &previous {
-        let mut candidates: Vec<_> = incoming
-            .iter()
-            .enumerate()
-            .filter(|(_, y)| x.depth == y.depth && x.signature == y.signature)
-            .map(|(i, y)| (i, outer_a.relative(x.bounds.center()).dist(outer_b.relative(y.bounds.center()))))
-            .collect();
-        candidates.sort_by(|x, y| x.1.total_cmp(&y.1));
-        let (i, d) = *candidates.first()?;
-        if mapping.contains(&i) || (candidates.len() > 1 && (d >= 0.1 || candidates.get(1).is_some_and(|(_, second)| d >= second * 0.5))) {
-            return None;
-        }
-        let y = incoming.get(i)?;
-        // Preserve the conservative bound on relative boundary changes. This does
-        // not mistake a stationary hole's coordinates for the outer loop's scaling.
-        let old_size = outer_a.relative(x.bounds.max) - outer_a.relative(x.bounds.min);
-        let new_size = outer_b.relative(y.bounds.max) - outer_b.relative(y.bounds.min);
-        if old_size.dist(new_size) >= 0.1 {
-            return None;
-        }
+        let i = if named_order {
+            // Curves are already in 1-to-1 persistent edge-name order (#18711, #25219):
+            // each loop keeps its identity across arbitrary parameter resizes or hole moves
+            // as long as the same named edges still form a loop at the same nesting depth.
+            let mut x_curves = x.curves.clone();
+            x_curves.sort_unstable();
+            let mut found = None;
+            for (i, y) in incoming.iter().enumerate() {
+                if x.depth != y.depth || x.signature != y.signature || x.curves.len() != y.curves.len() {
+                    continue;
+                }
+                // Each incoming loop's sorted curves are computed once, on first need.
+                let y_curves = sorted.get_mut(i)?.get_or_insert_with(|| {
+                    #[cfg(test)]
+                    SORTS.with(|n| n.set(n.get() + 1));
+                    let mut y_curves = y.curves.clone();
+                    y_curves.sort_unstable();
+                    y_curves
+                });
+                if x_curves == *y_curves {
+                    found = Some(i);
+                    break;
+                }
+            }
+            let i = found?;
+            if *used.get(i)? {
+                return None;
+            }
+            i
+        } else {
+            let mut candidates: Vec<_> = incoming
+                .iter()
+                .enumerate()
+                .filter(|(_, y)| x.depth == y.depth && x.signature == y.signature)
+                .map(|(i, y)| (i, outer_a.relative(x.bounds.center()).dist(outer_b.relative(y.bounds.center()))))
+                .collect();
+            candidates.sort_by(|x, y| x.1.total_cmp(&y.1));
+            let (i, d) = *candidates.first()?;
+            if *used.get(i)? || (candidates.len() > 1 && (d >= 0.1 || candidates.get(1).is_some_and(|(_, second)| d >= second * 0.5))) {
+                return None;
+            }
+            let y = incoming.get(i)?;
+            // Preserve the conservative bound on relative boundary changes. This does
+            // not mistake a stationary hole's coordinates for the outer loop's scaling.
+            let old_size = outer_a.relative(x.bounds.max) - outer_a.relative(x.bounds.min);
+            let new_size = outer_b.relative(y.bounds.max) - outer_b.relative(y.bounds.min);
+            if old_size.dist(new_size) >= 0.1 {
+                return None;
+            }
+            i
+        };
+        *used.get_mut(i)? = true;
         mapping.push(i);
     }
     let membership = |loops: &[Boundary], curves: &[LCurve], pts: &[Vec2], remap: Option<&[usize]>| -> Option<(Vec<Vec<usize>>, Vec<Vec2>)> {
@@ -395,3 +436,7 @@ pub(super) fn roles(old_curves: &[LCurve], a: &[Vec2], fresh_curves: &[LCurve], 
     let (fresh_lines, fresh_leaving) = line_roles(&incoming, fresh_curves, b)?;
     Some(Roles { old, fresh, old_normal, fresh_normal, old_lines, fresh_lines, old_leaving, fresh_leaving })
 }
+
+#[cfg(test)]
+#[path = "link_loops_tests.rs"]
+mod tests;

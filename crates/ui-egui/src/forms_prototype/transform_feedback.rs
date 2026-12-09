@@ -88,21 +88,18 @@ pub(super) fn text(app: &SolveApp, snapshot: Snapshot) -> String {
         Value::Move(delta) => {
             let (magnitude, components) = solidcraft_kernel::services::form_transform::translation_measure(delta, snapshot.basis);
             let components = components.map(length);
-            locale.format(
-                "forms.feedback.move",
-                &[("distance", &length(magnitude)), ("x", &components[0]), ("y", &components[1]), ("z", &components[2])],
-            )
+            tr!(locale, "forms.feedback.move", distance = &length(magnitude), x = &components[0], y = &components[1], z = &components[2])
         }
         Value::Rotate { axis, angle } => {
             let angle = format!("{:.*}°", usize::from(app.preferences.angle_decimals), angle.to_degrees());
-            locale.format("forms.feedback.rotate", &[("axis", ["X", "Y", "Z"][axis.min(2)]), ("angle", &angle)])
+            tr!(locale, "forms.feedback.rotate", axis = ["X", "Y", "Z"][axis.min(2)], angle = &angle)
         }
         Value::Scale(factors) => {
             let factors = factors.map(|factor| format!("{factor:.4}"));
-            locale.format("forms.feedback.scale", &[("x", &factors[0]), ("y", &factors[1]), ("z", &factors[2])])
+            tr!(locale, "forms.feedback.scale", x = &factors[0], y = &factors[1], z = &factors[2])
         }
     };
-    let value = if snapshot.soft { locale.format("forms.feedback.soft", &[("value", &value)]) } else { value };
+    let value = if snapshot.soft { tr!(locale, "forms.feedback.soft", value = &value) } else { value };
     locale.format(
         match snapshot.phase {
             Phase::Requested => "forms.feedback.requested",

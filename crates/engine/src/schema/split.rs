@@ -16,7 +16,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::check::whole;
-use super::types::{FaceRefs, FeatureCommon, PlaneParam, Point3, SketchRef, ToolFace, feature_common};
+use super::types::{Direction3, FaceRefs, FeatureCommon, PlaneParam, Point3, SketchRef, StringList, ToolFace, feature_common};
 
 /// Cut a body into pieces along a plane, a face of another body (its surface extended), or sketch
 /// curves (along the sketch's normal). Each piece becomes a body. A surface body split with
@@ -67,6 +67,11 @@ pub struct SplitBodyParams {
     /// body through.
     #[serde(default, deserialize_with = "extend")]
     pub extend: Option<bool>,
+    /// With `sketch`: true (the default) cuts with each run of spans of one spline or ellipse as
+    /// one face, so each side holds one face where the curve cut it; false a face per span, as
+    /// splits saved before it keep.
+    #[serde(default, deserialize_with = "whole_curves")]
+    pub whole_curves: Option<bool>,
     /// The plane to split across. Read when none of `tool`, `sketch`, `line` and `curves` is given;
     /// then it is required.
     #[serde(default)]
@@ -75,9 +80,9 @@ pub struct SplitBodyParams {
     pub common: FeatureCommon,
 }
 
-/// Divide faces of a body along a plane, a face of another body (its surface extended), or a
-/// sketch's curves (along the sketch's normal), without cutting the body: each face becomes
-/// several, and the body keeps its shape.
+/// Divide faces of a body along a plane, a face of another body (its surface extended), a
+/// sketch's curves (along the sketch's normal) or a sketch's 3D curves (along the faces' normal
+/// at them), without cutting the body: each face becomes several, and the body keeps its shape.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SplitFaceParams {
@@ -99,6 +104,17 @@ pub struct SplitFaceParams {
     /// extended past its ends.
     #[serde(default)]
     pub loops: Option<bool>,
+    /// With `sketch`: ids of its 3D curves (drawn lines, arcs and splines, included edges,
+    /// intersection curves) that split instead of its planar curves, each on its own, an open one
+    /// extended past its ends along its end tangents. Default: the planar curves, or every 3D
+    /// curve of a sketch that has no planar curves.
+    #[serde(default)]
+    pub wires: Option<StringList>,
+    /// With `sketch`: a non-zero direction `[x, y, z]` to sweep the curves along. Default: a
+    /// planar curve along the sketch's normal, a 3D curve along the mean normal of the faces at
+    /// it. A direction lying along the face all the way along a 3D curve is refused.
+    #[serde(default)]
+    pub direction: Option<Direction3>,
     /// The plane to split along. Read when neither `tool` nor `sketch` is given; then it is
     /// required.
     #[serde(default)]
@@ -147,6 +163,16 @@ fn extend<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     }
 }
 
+/// Split Body's `whole_curves`, with the handler's message for anything that isn't true or false.
+/// `null` is the default, as the handler reads it.
+fn whole_curves<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole("`whole_curves` must be true or false"))),
+    }
+}
+
 /// Split Body's `curves`, with the handler's message for anything that isn't a list of text.
 /// `null` is no curves, as the handler reads it.
 fn curves<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
@@ -178,7 +204,3 @@ impl JsonSchema for SketchFeatureId {
         json_schema!({"description": "A sketch's feature id.", "type": "integer", "minimum": 0, "maximum": u64::MAX})
     }
 }
-
-#[cfg(test)]
-#[path = "split_tests.rs"]
-mod tests;

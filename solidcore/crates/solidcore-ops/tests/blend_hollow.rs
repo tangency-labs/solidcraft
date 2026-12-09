@@ -480,3 +480,130 @@ fn an_inside_round_never_loaded_is_no_fill() {
         Some(NoRoomReason::BreaksThrough)
     );
 }
+
+/// A box `size` at `lo` hollowed `wall` to a closed void (no face open), less the box `notch`
+/// (its corner and size): S8496's plate and #19696's block.
+fn hollowed_and_notched(lo: [f64; 3], size: [f64; 3], wall: f64, notch: [[f64; 3]; 2]) -> Body {
+    let outer = make_box(lo, size).unwrap();
+    let order = outer.own_order();
+    shell(&outer, &order, &[], -wall).unwrap();
+    let notch = make_box(notch[0], notch[1]).unwrap();
+    boolean::boolean(outer, notch, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// The volume a mitred round `r` of a top face's outline takes off past its faces where the
+/// top is a slab `d` < r thick over the hollow, along a run of length `a` (the notch's back
+/// edge) and its two inner corners. Over a top point at plan distance t from the outline the
+/// round drops the top by g(t) = r - sqrt(r^2 - (r - t)^2), the slab's depth `d` where
+/// g(t) > d, t < t0 = r - u0, u0 = sqrt(r^2 - c^2), c = r - d. The level sets there have
+/// length a + 4t (the back edge and, at each inner corner, the max-norm square's two sides),
+/// so the round's own integral takes E = integral of (g - d)(a + 4t) over [0, t0] more than
+/// the slab holds: with u = r - t and A = a + 4r,
+/// E = c A (r - u0) - 2 c^3 - A (r^2 asin(c / r) - u0 c) / 2 + 4 c^3 / 3.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn past_the_slab(r: f64, d: f64, a: f64) -> f64 {
+    let c = r - d;
+    let u0 = (r * r - c * c).sqrt();
+    let big_a = a + 4.0 * r;
+    c * big_a * (r - u0) - 2.0 * c.powi(3) - big_a * (r * r * (c / r).asin() - u0 * c) / 2.0
+        + 4.0 * c.powi(3) / 3.0
+}
+
+/// The volume a mitred round `r` takes off a top face's outline of length `l0` with six
+/// convex and two reflex right-angled corners, every wall under it upright and deep
+/// (s3267's): L(t) = l0 - 8t, so L0 r^2 (1 - pi/4) - 8 r^3 (5/6 - pi/4).
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn mitred_outline(r: f64, l0: f64) -> f64 {
+    l0 * r * r * QUARTER - 8.0 * r.powi(3) * (5.0 / 6.0 - std::f64::consts::FRAC_PI_4)
+}
+
+/// The top loop's eight edges by their middles, rounded `r` with mitred turns: the volume,
+/// and the face count.
+fn round_top_loop(b: &Body, middles: &[[f64; 3]; 8], r: f64) -> (f64, usize) {
+    let edges: Vec<usize> = middles.iter().map(|&p| edge_at(b, p)).collect();
+    let options = BlendOptions {
+        turn: Turn::Mitre,
+        ..BlendOptions::default()
+    };
+    blend_with(b, Blend::Round, &edges, &[r], &[], Corners::Filled, options).unwrap();
+    (volume(b), b.counts().unwrap()[0])
+}
+
+fn within(v: f64, want: f64, rel: f64) {
+    assert!((v - want).abs() <= rel * want, "{v} vs {want}");
+}
+
+/// #19696: a 60 x 40 x 25 block hollowed to 2.4 mm walls, a 4.8 x 4.8 notch 12.5 deep
+/// centred on its top's +Y edge (through the wall into the hollow), the top's outer loop
+/// rounded 2.8 with mitred turns, scaled by s. The notch's back edge and its two inner
+/// corners lie over the hollow, under a 2.4 slab: the round runs past the slab's underside
+/// there and its pieces past it are trimmed off at the creases. The shape is the same at
+/// every scale, so it builds at every scale: at half size and below a piece's probe point
+/// came within the trim's tolerance of the piece's own crease and was refused as lying on
+/// the body's boundary away from its creases. V0 = 60 40 25 - 55.2 35.2 20.2 - 4.8 2.4 12.5
+/// (the notch takes only the wall), less s3267's mitred outline (L0 = 204.8), plus what
+/// the slab does not hold ([`past_the_slab`]); each scaled by s^3. Faces: bottom, top, five
+/// outer sides, the notch's sides and floor (its back is rounded away), eight rounds, the
+/// hollow's six = 23.
+#[test]
+fn a_round_past_a_slab_over_a_hollow_builds_at_every_scale() {
+    all_fixes();
+    let v0 = 60.0 * 40.0 * 25.0 - 55.2 * 35.2 * 20.2 - 4.8 * 2.4 * 12.5;
+    let want = v0 - mitred_outline(2.8, 204.8) + past_the_slab(2.8, 2.4, 4.8);
+    for s in [2.0, 1.0, 0.75, 0.7, 0.5, 0.1] {
+        let b = hollowed_and_notched(
+            [-30.0 * s, -20.0 * s, 0.0],
+            [60.0 * s, 40.0 * s, 25.0 * s],
+            2.4 * s,
+            [[-2.4 * s, 17.6 * s, 12.5 * s], [4.8 * s, 4.8 * s, 12.5 * s]],
+        );
+        let top = 25.0 * s;
+        let middles = [
+            [0.0, -20.0 * s, top],
+            [30.0 * s, 0.0, top],
+            [-30.0 * s, 0.0, top],
+            [-16.2 * s, 20.0 * s, top],
+            [16.2 * s, 20.0 * s, top],
+            [0.0, 17.6 * s, top],
+            [-2.4 * s, 18.8 * s, top],
+            [2.4 * s, 18.8 * s, top],
+        ];
+        let (v, faces) = round_top_loop(&b, &middles, 2.8 * s);
+        within(v, want * s * s * s, 1e-9);
+        assert_eq!(faces, 23, "scale {s}");
+    }
+}
+
+/// #19696, S8496: a 1000 x 200 x 1 plate hollowed to 0.24 mm walls, a 0.48 x 0.48 notch
+/// 0.5 deep centred on its top's +Y edge, the top's outer loop rounded 0.28 with mitred
+/// turns: the block's corner at a tenth of its size (the slab 0.24, the notch reaching 0.24
+/// into the top, r 0.28) on a part 1000 long. V0 = 1000 200 1 - 999.52 199.52 0.52 - 0.48
+/// 0.24 0.5, less the mitred outline (L0 = 2400.48), plus [`past_the_slab`]. Faces as the
+/// block's: 23.
+#[test]
+fn a_round_past_a_slab_over_a_hollow_builds_on_a_long_thin_plate() {
+    all_fixes();
+    let b = hollowed_and_notched(
+        [-500.0, -100.0, 0.0],
+        [1000.0, 200.0, 1.0],
+        0.24,
+        [[-0.24, 99.76, 0.5], [0.48, 0.48, 0.5]],
+    );
+    let middles = [
+        [0.0, -100.0, 1.0],
+        [500.0, 0.0, 1.0],
+        [-500.0, 0.0, 1.0],
+        [-250.0, 100.0, 1.0],
+        [250.0, 100.0, 1.0],
+        [0.0, 99.76, 1.0],
+        [-0.24, 99.88, 1.0],
+        [0.24, 99.88, 1.0],
+    ];
+    let v0 = 1000.0 * 200.0 * 1.0 - 999.52 * 199.52 * 0.52 - 0.48 * 0.24 * 0.5;
+    let want = v0 - mitred_outline(0.28, 2400.48) + past_the_slab(0.28, 0.24, 0.48);
+    let (v, faces) = round_top_loop(&b, &middles, 0.28);
+    within(v, want, 1e-9);
+    assert_eq!(faces, 23);
+}

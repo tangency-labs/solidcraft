@@ -24,7 +24,7 @@ fn unground_joint_issues_reach_status_and_messages_in_the_saved_language() {
         let locale = solidcraft_ui_text::Locale::for_language(language);
         let expected: Vec<String> = [("Foot joint", "the face no longer exists"), ("Brace joint", "the other joints give a different placement")]
             .iter()
-            .map(|(joint, reason)| locale.format("joint.unground_issue", &[("occurrence", "Part:1"), ("joint", joint), ("reason", reason)]))
+            .map(|(joint, reason)| tr!(locale, "joint.unground_issue", occurrence = "Part:1", joint = joint, reason = reason))
             .collect();
         assert_eq!(h.app.session.log.iter().skip(1).collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
         assert_eq!(h.app.messages.iter().map(|m| (&m.text, m.error)).collect::<Vec<_>>(), expected.iter().map(|m| (m, false)).collect::<Vec<_>>());
@@ -76,7 +76,7 @@ fn new_component_has_its_own_origin_folder() {
 #[test]
 fn hovering_a_parts_hidden_origin_rows_shows_them_where_the_part_is() {
     use crate::viewport::HoveredOrigin;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut h = Harness::new();
     let created = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
     let occurrence = created["occurrence"].as_u64().unwrap();
@@ -124,7 +124,7 @@ fn hovering_a_parts_hidden_origin_rows_shows_them_where_the_part_is() {
 /// drawn with (#7313).
 #[test]
 fn component_origin_plane_can_start_a_sketch_after_the_component_moves() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::geom::prelude::*;
     let mut h = Harness::new();
     let created = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
@@ -188,9 +188,9 @@ fn opening_a_sketch_keeps_a_disabled_component_origin_hidden() {
     assert!(!crate::viewport::construction_points(&h.app).iter().any(|(n, _)| n.starts_with(&hidden_prefix)));
     // The preview lights the shown plane, and refuses the disabled one (selected, or hovered as
     // its browser row).
-    h.app.session.selection = vec![Sel::Plane { name: hidden_plane.clone() }];
+    h.app.session.selection = vec![Sel::Plane { name: hidden_plane.clone(), feature: None }];
     assert!(crate::viewport::previewed_sketch_plane(&h.app).is_none(), "a disabled origin plane does not preview");
-    h.app.session.selection = vec![Sel::Plane { name: shown_plane.clone() }];
+    h.app.session.selection = vec![Sel::Plane { name: shown_plane.clone(), feature: None }];
     assert!(crate::viewport::previewed_sketch_plane(&h.app).is_some(), "the shown origin plane previews");
     h.app.session.selection.clear();
     // Starting the sketch on the hidden plane (its browser row stays a way in) does not turn the
@@ -206,7 +206,7 @@ fn opening_a_sketch_keeps_a_disabled_component_origin_hidden() {
 /// its point stays pickable while the scene draws it as the design's dot.
 #[test]
 fn component_origin_datums_are_drawn_like_the_design_origin() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::geom::prelude::*;
     let mut h = Harness::new();
     let created = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
@@ -216,8 +216,8 @@ fn component_origin_datums_are_drawn_like_the_design_origin() {
     h.step(&json!({"click":{"handle":format!("fold:occurrence:{occurrence}")}})).unwrap();
     h.step(&json!({"click":{"handle":format!("fold:o:{occurrence}/origin")}})).unwrap();
     h.step(&json!({"click":{"handle":format!("eye:o:{occurrence}/origin")}})).unwrap();
-    let size = crate::selection::origin_size(h.app.cam.half_height());
     let at = Vec3::new(20., 30., 40.);
+    let size = crate::viewport::origin_axis_size_at(&h.app, at);
     for (name, _, q) in crate::viewport::construction_quads(&h.app) {
         assert!(q[0].dist(at) < 1e-8, "{name} starts at the placement's origin, not a square around it");
         assert!((q[1].dist(at) - size).abs() < 1e-8, "{name} spans one origin size along its own axis");
@@ -250,7 +250,7 @@ fn component_origin_picks_label_the_placement() {
     // Anything else labels itself (`select_other::label` falls back to the name).
     assert_eq!(label("no/such/key"), None);
     assert_eq!(
-        crate::select_other::label(&h.app, &Sel::Axis { name: solidcraft_engine::origins::key(&[occurrence], "Y") }),
+        crate::select_other::label(&h.app, &Sel::Axis { name: solidcraft_engine::origins::key(&[occurrence], "Y"), feature: None }),
         format!("{placement} · {}", names.label("Y"))
     );
 }
@@ -260,7 +260,7 @@ fn component_origin_picks_label_the_placement() {
 /// kept that side, so the plane read flipped next to the design's (#7313).
 #[test]
 fn component_origin_xz_square_spans_the_placements_own_z() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::geom::Vec3Geom;
     let mut h = Harness::new();
     let occurrence = h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
@@ -355,7 +355,7 @@ fn folder_visibility_shortcut_targets_only_the_clicked_placement() {
     h.settle();
     let first_body = h.app.session.occurrence_bodies(&[first], false).unwrap()[0].clone();
     let second_body = h.app.session.occurrence_bodies(&[second], false).unwrap()[0].clone();
-    for (label, key) in [("Bodies", format!("o:{second}/bodies")), ("Group (1)", format!("o:{second}/g{group}"))] {
+    for (label, key) in [("Bodies", format!("o:{second}/bodies")), ("Group", format!("o:{second}/g{group}"))] {
         h.step(&json!({"click":{"handle":format!("row:{label}")}})).unwrap();
         h.step(&json!({"key":"V"})).unwrap();
         assert_eq!(h.app.session.visibility.hidden_folders, vec![key]);
@@ -550,9 +550,8 @@ fn move_copy_on_a_component_moves_on_from_its_pending_move_and_keeps_the_others(
     h.app.run("occurrence.move", json!({"occurrence":first,"translate":[0,10,0],"capture":false})).unwrap();
     h.app.run("occurrence.move", json!({"occurrence":second,"translate":[5,0,0],"capture":false})).unwrap();
     let first_pending = h.app.session.pending_moves[&first];
-    let x = |h: &Harness| {
-        solidcraft_engine::doc::apply_point(&h.app.session.occurrence_placement(&[second]).unwrap().world, solidcore_record::Vec3::ZERO).x
-    };
+    let x =
+        |h: &Harness| solidcraft_engine::doc::apply_point(&h.app.session.occurrence_placement(&[second]).unwrap().world, cad_values::Vec3::ZERO).x;
     let items = context_menu::items(&h.app, &Target::Occurrence { path: vec![second] });
     let movement = items.iter().find(|i| i.id == "ui.moveOccurrence").unwrap();
     context_menu::run_item(&mut h.app, movement, egui::Pos2::ZERO);
@@ -950,6 +949,66 @@ fn dragging_an_occurrence_row_onto_another_moves_it_into_that_component() {
     assert_eq!(o.parent, 0, "A's occurrence moved back out to the design");
 }
 
+#[test]
+fn dragging_two_selected_placements_keeps_their_world_positions_and_undoes_both() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let [first, second, parent] = ["Pin", "Plate", "Fixture"].map(|name| {
+        let out = h.app.run("component.create", json!({"name": name, "activate": false, "grounded": false})).unwrap();
+        out["occurrence"].as_u64().unwrap()
+    });
+    for (id, offset) in [(first, [12, 3, 0]), (second, [-4, 8, 2])] {
+        h.app.run("occurrence.move", json!({"occurrence": id, "translate": offset, "capture": true})).unwrap();
+    }
+    let fixture_frame = [0, -1, 0, 30, 1, 0, 0, -10, 0, 0, 1, 5];
+    h.app.run("occurrence.move", json!({"occurrence": parent, "to_matrix": fixture_frame, "capture": true})).unwrap();
+    let before = [first, second].map(|id| h.app.session.occurrence_placement(&[id]).unwrap().world);
+    let row = |id| json!({"occurrence": [id]});
+    h.settle();
+    h.step(&json!({"click": row(first)})).unwrap();
+    h.step(&json!({"click": row(second), "ctrl": true})).unwrap();
+    assert_eq!(h.app.session.selection.len(), 2);
+
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"drag": [row(first), row(parent)]})).unwrap();
+    for (id, world) in [first, second].into_iter().zip(before) {
+        assert_eq!(h.app.session.occurrence_placement(&[parent, id]).unwrap().world, world);
+    }
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    for (id, world) in [first, second].into_iter().zip(before) {
+        assert_eq!(h.app.session.occurrence_placement(&[id]).unwrap().world, world);
+    }
+}
+
+#[test]
+fn dragging_a_selected_child_and_its_parent_keeps_the_child_nested() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let branch = h.app.run("component.create", json!({"name": "Bracket"})).unwrap()["occurrence"].as_u64().unwrap();
+    let child = h.app.run("component.create", json!({"name": "Screw", "activate": false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let dest = h.app.run("component.create", json!({"name": "Fixture", "activate": false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("browser.collapse_all", json!({})).unwrap();
+    h.settle();
+    click(&mut h, &[branch], "fold");
+    let selection = [Sel::Occurrence { path: vec![branch, child] }, Sel::Occurrence { path: vec![branch] }];
+    h.app.run("select.set", json!({"items": selection})).unwrap();
+    h.step(&json!({"drag": [{"occurrence": [branch, child]}, {"occurrence": [dest]}]})).unwrap();
+    assert!(h.app.session.occurrence_placement(&[dest, branch, child]).is_ok());
+}
+
+#[test]
+fn shared_child_instances_cannot_be_dragged_to_one_position() {
+    let (mut h, component, first, second) = fixture();
+    let child =
+        h.app.run("component.create", json!({"parent": component, "name": "Pin", "activate": false})).unwrap()["occurrence"].as_u64().unwrap();
+    let mut drag = super::PlacementDrag { paths: vec![vec![first, child]] };
+    assert!(super::occurrence_can_land(&h.app, &drag, 0));
+    drag.paths.push(vec![second, child]);
+    assert!(!super::occurrence_can_land(&h.app, &drag, 0));
+}
+
 /// Dropping a placement row on the top of a sibling's row puts it before that sibling, in the
 /// order saved with the design; the rows follow. (The middle of a row moves it into that
 /// component, as above.)
@@ -970,6 +1029,29 @@ fn dragging_an_occurrence_row_onto_the_top_of_a_sibling_reorders_them() {
     let saved = &h.app.session.doc.browser_order["0/components"];
     assert_eq!(*saved, [c, a, b].map(|id| solidcraft_engine::doc::BrowserEntry::item(&id.to_string())));
     assert!(row(c).y < row(a).y && row(a).y < row(b).y, "the rows follow the saved order");
+    assert!(h.app.session.doc.occurrences.iter().all(|o| o.parent == 0), "none moved into another");
+}
+
+#[test]
+fn dragging_selected_occurrence_rows_onto_the_top_of_a_sibling_reorders_them_together() {
+    let mut h = Harness::new();
+    let mut placed = Vec::new();
+    for name in ["A", "B", "C", "D"] {
+        placed.push(h.app.run("component.create", json!({"name":name})).unwrap()["occurrence"].as_u64().unwrap());
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+    }
+    let [a, b, c, d] = [placed[0], placed[1], placed[2], placed[3]];
+    h.app.run("select.set", json!({"items": [Sel::Occurrence { path: vec![b] }, Sel::Occurrence { path: vec![d] }]})).unwrap();
+    h.frames(3);
+
+    let row = |id: u64| crate::scenario::handle_at(&format!("row:occurrence:{id}")).unwrap();
+    let (from, to) = (row(d), row(a));
+    assert_eq!(h.call("ui.drag", json!({"x0":from.x,"y0":from.y,"x1":to.x,"y1":to.y - 10.0,"steps":12}))["ok"], true);
+    h.frames(3);
+
+    let expected = [b, d, a, c].map(|id| solidcraft_engine::doc::BrowserEntry::item(&id.to_string())).to_vec();
+    assert_eq!(h.app.session.doc.browser_order.get("0/components"), Some(&expected), "both selected rows move before A");
+    assert!(row(b).y < row(d).y && row(d).y < row(a).y && row(a).y < row(c).y, "the selected rows keep their relative order");
     assert!(h.app.session.doc.occurrences.iter().all(|o| o.parent == 0), "none moved into another");
 }
 
@@ -1011,7 +1093,7 @@ fn dragging_a_sketch_onto_a_part_moves_it_when_another_is_named_like_its_id() {
     let other = h.app.run("sketch.create", json!({"name":"Other","plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
     h.app.finish_sketch();
     h.app.run("timeline.rename", json!({"feature": other, "name": dragged.to_string()})).unwrap();
-    super::apply_drop(&mut h.app, super::DropAction::Component { to: component, folder: "sketches", keys: vec![dragged.to_string()] });
+    super::apply_drop(&mut h.app, super::DropAction::Component { to: component, folder: "sketches", keys: vec![dragged.to_string()], path: None });
     assert_eq!(h.app.session.doc.feature(dragged).unwrap().component, component);
     assert_eq!(h.app.session.doc.feature(other).unwrap().component, 0);
 }
@@ -1022,7 +1104,7 @@ fn dragging_a_sketch_onto_a_part_moves_it_when_another_is_named_like_its_id() {
 /// without the feature the same key is the datum at the placement.
 #[test]
 fn resolver_order_is_feature_first_at_every_site() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::geom::prelude::*;
     let mut h = Harness::new();
     h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
@@ -1042,14 +1124,14 @@ fn resolver_order_is_feature_first_at_every_site() {
     h.app.run("construct.plane.offset", json!({"base":"XY","offset":"2 mm","name":plane_key})).unwrap();
     // A feature first: the axis where the feature is now (the root origin), the plane the feature
     // makes - not the placement's datum of the same key.
-    assert_eq!(crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key }), Some((Vec3::ZERO, Vec3::X)));
+    assert_eq!(crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key, feature: None }), Some((Vec3::ZERO, Vec3::X)));
     let pl = crate::dialogs::plane_by_name(&h.app.session, &plane_key).unwrap();
     assert!(pl.origin.dist(Vec3::new(0., 0., 2.)) < 1e-8, "{pl:?}");
     // Without the feature, the same key is the component origin's, at the placement.
     let pl = crate::dialogs::plane_by_name(&h.app.session, &solidcraft_engine::origins::key(&[occurrence], "XZ")).unwrap();
     assert!(pl.origin.dist(Vec3::new(100., 0., 0.)) < 1e-8, "{pl:?}");
     assert_eq!(
-        crate::dialogs::axis_of(&h.app, &Sel::Axis { name: solidcraft_engine::origins::key(&[occurrence], "Y") }),
+        crate::dialogs::axis_of(&h.app, &Sel::Axis { name: solidcraft_engine::origins::key(&[occurrence], "Y"), feature: None }),
         Some((Vec3::new(100., 0., 0.), Vec3::Y))
     );
 }
@@ -1062,7 +1144,7 @@ fn resolver_order_is_feature_first_at_every_site() {
 /// folder is shown, and dark once it is hidden, under either spelling.
 #[test]
 fn case_only_name_collisions_keep_the_feature_first() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::geom::prelude::*;
     let mut h = Harness::new();
     h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
@@ -1087,10 +1169,14 @@ fn case_only_name_collisions_keep_the_feature_first() {
     assert_eq!(crate::viewport::component_origin_item(&h.app, &axis_key), None, "{axis_key}: the case-variant feature keeps construction styling");
     assert_eq!(crate::dialogs::component_origin_label(&h.app.session, names, &plane_key), None, "{plane_key}: the chip keeps the feature's name");
     assert!(crate::dialogs::plane_by_name(&h.app.session, &plane_key).is_none(), "{plane_key}: the datum does not shadow the feature");
-    assert_eq!(crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key.clone() }), None, "{axis_key}: the datum does not shadow the feature");
+    assert_eq!(
+        crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key.clone(), feature: None }),
+        None,
+        "{axis_key}: the datum does not shadow the feature"
+    );
     let pl = crate::dialogs::plane_by_name(&h.app.session, &plane_key.to_ascii_lowercase()).unwrap();
     assert!(pl.origin.dist(Vec3::new(0., 0., 2.)) < 1e-8, "{pl:?}");
-    assert_eq!(crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key.to_ascii_lowercase() }), Some((Vec3::ZERO, Vec3::X)));
+    assert_eq!(crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key.to_ascii_lowercase(), feature: None }), Some((Vec3::ZERO, Vec3::X)));
     // A key no feature collides with is the datum at the placement, under either spelling.
     let pl = crate::dialogs::plane_by_name(&h.app.session, &free_key).unwrap();
     assert!(pl.origin.dist(Vec3::new(100., 0., 0.)) < 1e-8, "{pl:?}");
@@ -1108,7 +1194,7 @@ fn case_only_name_collisions_keep_the_feature_first() {
     );
     let pl = crate::dialogs::plane_by_name(&h.app.session, &plane_key.to_ascii_lowercase()).unwrap();
     assert!(pl.origin.dist(Vec3::new(0., 0., 2.)) < 1e-8, "{pl:?}");
-    assert_eq!(crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key.to_ascii_lowercase() }), Some((Vec3::ZERO, Vec3::X)));
+    assert_eq!(crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key.to_ascii_lowercase(), feature: None }), Some((Vec3::ZERO, Vec3::X)));
 }
 
 /// A construction feature keeps its own label and styling when its name shares a datum key's
@@ -1145,6 +1231,51 @@ fn construction_features_keep_their_labels_and_styling() {
     assert_eq!(crate::viewport::component_origin_item(&h.app, &xz), Some("XZ"));
     // The design's own origin keeps its bare name: not a placement's item, feature or not.
     assert_eq!(crate::viewport::component_origin_item(&h.app, "XY"), None);
+}
+
+/// #18716: several components selected are kept with Save Named Selection from their menu; the
+/// Browser lists the selection in a Named Selections folder, and its Select picks all of them
+/// again after the selection has changed. Update replaces what it holds.
+#[test]
+fn save_selection_lists_a_named_selection_whose_select_picks_the_components_again() {
+    use crate::scenario::handle_at;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let mut placed = Vec::new();
+    for name in ["LED1", "LED2", "USB"] {
+        placed.push(h.app.run("component.create", json!({"name": name})).unwrap()["occurrence"].as_u64().unwrap());
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+    }
+    h.settle();
+    assert!(handle_at("row:Named Selections").is_none(), "no folder while the design has none");
+    let target = Target::Occurrence { path: vec![placed[0]] };
+    let save = |h: &Harness| context_menu::items(&h.app, &target).into_iter().find(|i| i.id == "named_selection.save");
+    assert!(save(&h).is_none(), "nothing selected, nothing to save");
+    let all: Vec<Sel> = placed.iter().map(|o| Sel::Occurrence { path: vec![*o] }).collect();
+    h.app.session.selection = all.clone();
+    let item = save(&h).expect("Save Named Selection is offered");
+    for folder in [Target::Analysis, Target::NamedViews] {
+        let offered = context_menu::items(&h.app, &folder).iter().any(|i| i.id == "named_selection.save");
+        assert!(!offered, "not on a folder's menu");
+    }
+    context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+    let name = h.app.session.doc.named_selections.first().map(|x| x.name.clone()).expect("the selection is kept");
+    assert_eq!(name, "Selection1 – 3 components");
+    h.settle();
+    assert!(handle_at("row:Named Selections").is_some(), "the folder shows");
+    assert!(handle_at(&format!("row:{name}")).is_some(), "the named selection is listed");
+    // Select picks all three again.
+    h.app.session.selection = vec![Sel::Occurrence { path: vec![placed[1]] }];
+    let menu = context_menu::items(&h.app, &Target::NamedSelection { name: name.clone() });
+    let select = menu.iter().find(|i| i.id == "named_selection.apply").unwrap();
+    context_menu::run_item(&mut h.app, select, egui::Pos2::ZERO);
+    assert_eq!(h.app.session.selection, all);
+    // Update keeps what is selected now.
+    h.app.session.selection = vec![Sel::Occurrence { path: vec![placed[2]] }];
+    let menu = context_menu::items(&h.app, &Target::NamedSelection { name: name.clone() });
+    let update = menu.iter().find(|i| i.id == "named_selection.update").unwrap();
+    context_menu::run_item(&mut h.app, update, egui::Pos2::ZERO);
+    assert_eq!(h.app.session.doc.named_selections[0].items.len(), 1);
 }
 
 /// A part inside an assembly, active, with a closed sketch of its own on XY: (harness, assembly,

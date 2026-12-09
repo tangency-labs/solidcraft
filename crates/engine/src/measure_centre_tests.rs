@@ -5,8 +5,9 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{PI, TAU};
 
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -581,6 +582,19 @@ fn edges_the_exact_solve_cant_answer_still_measure_marked_approximate() {
     assert!(close(&r["distance_mm"], 15.0, 1e-9) && r.get("closest_exact").is_none(), "{r}");
 }
 
+/// Two whole bodies measure the distance between the bodies, not between their display meshes
+/// (#28236): two spheres of radius 20 whose centres are 41 apart have a gap of exactly 1 mm,
+/// which the chords of their display meshes put at 1.075 mm.
+#[test]
+fn two_bodies_measure_the_distance_between_the_bodies() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 20, "center": [0, 0, 0], "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.sphere", json!({"radius": 20, "center": [24, 23, 24], "operation": "new", "body_name": "B"}));
+    let r = measure(&mut s, vec![json!({"type": "body", "name": "A"}), json!({"type": "body", "name": "B"})]);
+    assert!(close(&r["distance_mm"], 1.0, 1e-9), "{r}");
+    assert!(r.get("closest_exact").is_none(), "{r}");
+}
+
 /// A cylinder's top circle is as long as its circumference, in the same reply: the length
 /// comes from the exact circle, not from the polyline drawn for it, which runs inside it
 /// (#9086, the report's own cylinder).
@@ -883,4 +897,28 @@ fn a_watertight_mesh_keeps_its_volume_and_an_open_mesh_has_none() {
     assert!(by("Open")["volume_mm3"].is_null() && by("Open")["mass_g"].is_null(), "{r}");
     assert_eq!(r["total"]["open_bodies_skipped"], 1);
     assert!(close(&r["total"]["volume_mm3"], 1000.0 / 6.0, 1e-6), "{r}");
+}
+
+/// #2668: a translated plate with an off-centre bore has a mass centre that moves away
+/// from the removed cylinder. Its volume, surface area and first moments are analytic.
+#[test]
+fn mass_properties_of_a_translated_plate_with_an_off_centre_bore() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [100, -70, 20], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 12, "base": [115, -40, 19], "operation": "cut"}));
+    let r = run(&mut s, "inspect.measure", json!({}));
+    let b = &r["bodies"][0];
+    let hole = PI * 25.0 * 10.0;
+    let volume = 24000.0 - hole;
+    let area = 2.0 * (60.0 * 40.0 + 60.0 * 10.0 + 40.0 * 10.0) - 2.0 * PI * 25.0 + TAU * 5.0 * 10.0;
+    let center = [(24000.0 * 130.0 - hole * 115.0) / volume, (24000.0 * -50.0 + hole * 40.0) / volume, 25.0];
+    assert_eq!(r["body_count"], 1, "{r}");
+    assert_eq!(b["closed"], true, "{r}");
+    assert!(close(&b["volume_mm3"], volume, 1e-6), "{r}");
+    assert!(close(&b["area_mm2"], area, 1e-6), "{r}");
+    for (i, (lo, hi)) in [(100.0, 160.0), (-70.0, -30.0), (20.0, 30.0)].into_iter().enumerate() {
+        assert!(close(&b["center_of_mass"][i], center[i], 1e-6), "{r}");
+        assert!(close(&b["bbox"]["min"][i], lo, 1e-6), "{r}");
+        assert!(close(&b["bbox"]["max"][i], hi, 1e-6), "{r}");
+    }
 }

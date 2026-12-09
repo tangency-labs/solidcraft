@@ -4,7 +4,7 @@
 //! case the Rust port covers with `issue_977_closed_shell_excess_faces_after_merge`.
 //! The ladder part is not public; this probe takes the whole offset of #977's plate
 //! (30 x 20 x 6, an r1.5 through hole 1 from the front side) 1.5 inward: a manifold solid of
-//! the closed form's volume (plan/findings/offset.offset_executive_p2--issue-400-865-shell-probes.md).
+//! the closed form's volume (finding `offset.offset_executive_p2--issue-400-865-shell-probes`).
 //! #977's excess faces are found after the merge and the offset faces' crossing loops
 //! (#854, WR-345) are resolved, both always.
 //!

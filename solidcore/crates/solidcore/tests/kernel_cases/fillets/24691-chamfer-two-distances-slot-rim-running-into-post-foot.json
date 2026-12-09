@@ -1,0 +1,335 @@
+{
+ "area": "fillets",
+ "bodies": {
+  "b4": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b5": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b8": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 10.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        25.0,
+        -10.0,
+        0.0
+       ],
+       "start": [
+        -25.0,
+        -10.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "arc": {
+       "axis": [
+        0.0,
+        0.0,
+        1.0
+       ],
+       "center": [
+        25.0,
+        0.0,
+        0.0
+       ],
+       "end": 1.5707963267948966,
+       "radius": 10.0,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": -1.5707963267948966
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -25.0,
+        10.0,
+        0.0
+       ],
+       "start": [
+        25.0,
+        10.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "arc": {
+       "axis": [
+        0.0,
+        0.0,
+        1.0
+       ],
+       "center": [
+        -25.0,
+        0.0,
+        0.0
+       ],
+       "end": 4.71238898038469,
+       "radius": 10.0,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": 1.5707963267948966
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 10.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "arc": {
+       "axis": [
+        0.0,
+        0.0,
+        1.0
+       ],
+       "center": [
+        25.0,
+        0.0,
+        10.0
+       ],
+       "end": 6.896285307179586,
+       "radius": 10.0,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": 0.6131
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b4",
+    "b5"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b6"
+   ],
+   "params": {
+    "op": "union"
+   }
+  },
+  {
+   "inputs": [
+    "b8"
+   ],
+   "op": "copy",
+   "outputs": [
+    "b9"
+   ],
+   "params": {}
+  },
+  {
+   "inputs": [
+    "b9"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b10"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b10"
+   ],
+   "op": "chamfer_sides",
+   "outputs": [
+    "b11"
+   ],
+   "params": {
+    "distance": 1.0,
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [
+        [
+         25.0,
+         10.0,
+         10.0
+        ],
+        [
+         -25.0,
+         10.0,
+         10.0
+        ]
+       ],
+       "index": 3
+      },
+      {
+       "at": [
+        [
+         -25.0,
+         10.0,
+         10.0
+        ],
+        [
+         -25.0,
+         -10.0,
+         10.0
+        ]
+       ],
+       "index": 6
+      },
+      {
+       "at": [
+        [
+         -25.0,
+         -10.0,
+         10.0
+        ],
+        [
+         25.0,
+         -10.0,
+         10.0
+        ]
+       ],
+       "index": 9
+      },
+      {
+       "at": [
+        [
+         25.0,
+         10.0,
+         10.0
+        ],
+        [
+         25.0,
+         -10.0,
+         10.0
+        ]
+       ],
+       "index": 12
+      }
+     ],
+     "points": [
+      [
+       0.0,
+       10.0,
+       10.0
+      ],
+      [
+       -35.0,
+       2.4424906541753444e-15,
+       10.0
+      ],
+      [
+       0.0,
+       -10.0,
+       10.0
+      ],
+      [
+       14.999999999999982,
+       -1.1962964227975134e-14,
+       10.0
+      ]
+     ],
+     "tolerance": 3.774874038320482
+    },
+    "first": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "second": {
+     "distance": 1.0
+    }
+   }
+  }
+ ],
+ "case": "24691-chamfer-two-distances-slot-rim-running-into-post-foot",
+ "expected": {
+  "body_count": 1,
+  "continuity": {
+   "order": "g0"
+  },
+  "edges": 25,
+  "faces": 11,
+  "method": "The result is C u B u F. C: the post's cylinder (x-25)^2 + y^2 <= 100 over 0 <= z <= 20, 2000*pi. B less C: the straight part |x| <= 25, |y| <= 10, 0 <= z <= 10 cut by |y| + z <= 19 is 10000 - 2*25 = 9950; the left half disc bevelled by a cone, 500*pi - pi*(29/3)*(1/2); the right half of the rectangle inside C is 500*pi less the two wedges W = int_9^10 (y - 9) sqrt(100 - y^2) dy = 19*sqrt(19)/3 + 40.5*sqrt(19) - 225*pi + 450*asin(0.9) that the bevel would take inside C, so B less C = 9950 - 29*pi/6 + 2W. F: the concave bevel outside C, 10 <= r <= 21 - z on x <= 25 for 10 <= z <= 11, a half ring of triangle 1/2 at radius 31/3, 31*pi/6, cut by |y| + z <= 19: with s = 21 - z, each side loses Q = int_10^11 [A(s) - B(s)] ds, A(s) = (s^2/2)(pi/2 - asin((s-2)/s)) - ((s-2)/2)*sqrt(4s-4) (the ring of radius s above y = s - 2), B(s) = G(10) - G(s-2), G(y) = (y/2)*sqrt(100-y^2) + 50*asin(y/10) (the disc of radius 10 above y = s - 2); Q = 2.96899202570889 by Simpson's rule (1e4 intervals, converged to 1e-15). V = 2000*pi + 9950 + pi/3 + 2W - 2Q = 16230.653924441.",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#24691",
+   "tangency-labs/solidcraft#24060"
+  ],
+  "tolerance": {
+   "rel": 1e-09
+  },
+  "vertices": 16,
+  "volume_mm3": 16230.653924441,
+  "what": "A slot bar (round ends R = 10 centred at x = -25 and x = 25, 10 mm high on XY) carries a post of radius 10 on its right end, coaxial with it (z 10 to 20), so the bar's end wall and the post's wall are one cylinder. The top rim y = 10, the left arc and the rim y = -10 are convex; the post's foot, the half circle x <= 25 at z = 10, is concave, and the rims run on into it tangentially at (25, +-10, 10). A Two Distances chamfer, 1 mm along the face facing up and 1 mm along the other face, on all four edges in one step. Every edge's two faces meet at a right angle, so this is the same chamfer as one 1 mm chamfer on all four edges, and the same shape: the convex bevels are built first and the concave one on what they leave, so the convex bevel y + z = 19 runs on until it meets the post's cylinder (carried on below z = 10) and the concave bevel, cut by the convex ones, ends in a point. No free-form corner face: the base's 7 faces and one bevel per edge. Volume as derived for 24060-chamfer-slot-rim-running-into-post-foot."
+ },
+ "expressible": false,
+ "operation_expressible": true,
+ "records": "24691-chamfer-two-distances-slot-rim-running-into-post-foot.bodies.json.gz",
+ "result": [
+  {
+   "body": "Bar",
+   "made": "b11"
+  }
+ ],
+ "sources": [
+  "tangency-labs/solidcraft#24691",
+  "tangency-labs/solidcraft#24060"
+ ],
+ "ungraded": [
+  "continuity: SolidCraft computes it"
+ ],
+ "what": "A slot bar (round ends R = 10 centred at x = -25 and x = 25, 10 mm high on XY) carries a post of radius 10 on its right end, coaxial with it (z 10 to 20), so the bar's end wall and the post's wall are one cylinder. The top rim y = 10, the left arc and the rim y = -10 are convex; the post's foot, the half circle x <= 25 at z = 10, is concave, and the rims run on into it tangentially at (25, +-10, 10). A Two Distances chamfer, 1 mm along the face facing up and 1 mm along the other face, on all four edges in one step. Every edge's two faces meet at a right angle, so this is the same chamfer as one 1 mm chamfer on all four edges, and the same shape: the convex bevels are built first and the concave one on what they leave, so the convex bevel y + z = 19 runs on until it meets the post's cylinder (carried on below z = 10) and the concave bevel, cut by the convex ones, ends in a point. No free-form corner face: the base's 7 faces and one bevel per edge. Volume as derived for 24060-chamfer-slot-rim-running-into-post-foot.",
+ "why_not": []
+}

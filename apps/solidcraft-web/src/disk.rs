@@ -43,6 +43,18 @@ pub fn route(path: &str) -> WriteTo {
     }
 }
 
+/// A design save needs a persistent destination. Disk handles are resolved by
+/// the asynchronous writer, including handles recalled from IndexedDB.
+pub fn design_save_route(path: &str) -> Result<WriteTo, &'static str> {
+    let target = route(path);
+    let valid = match target {
+        WriteTo::Opfs => path.strip_prefix(OPFS_PREFIX).is_some_and(|name| !name.is_empty() && !name.contains('/')),
+        WriteTo::Disk | WriteTo::Download => true,
+        WriteTo::Memory => false,
+    };
+    if valid { Ok(route(path)) } else { Err("this browser cannot keep a design at that path; use Save As to choose a file") }
+}
+
 /// The engine path of the design `name` kept under handle `id`.
 pub fn path(id: &str, name: &str) -> String {
     format!("{PREFIX}{id}/{name}")
@@ -217,11 +229,16 @@ pub fn upload_limit(extensions: &[&str]) -> Option<usize> {
 }
 
 /// The file type a Save As dialog offers for `name`: (description, MIME type, extension). A
-/// design is `.sc` unless the name already has an older design extension, which it keeps.
+/// design is `.sc` unless the name already has another design extension, which it keeps: a
+/// linked design file (`.scprt`, `.scasm`) is described by what it holds, as the desktop
+/// packages describe it.
 pub fn save_type(name: &str) -> (&'static str, &'static str, String) {
     let ext = std::path::Path::new(name).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
     match ext.as_deref() {
         Some("json") => ("Plain JSON design", "application/json", ".json".into()),
+        Some("scprt") => ("SolidCraft Part", "application/octet-stream", ".scprt".into()),
+        Some("scasm") => ("SolidCraft Assembly", "application/octet-stream", ".scasm".into()),
+        Some("scdwg") => ("SolidCraft Drawing", "application/octet-stream", ".scdwg".into()),
         Some(e) if solidcraft_engine::io::is_design_ext(e) => ("SolidCraft design", "application/octet-stream", format!(".{e}")),
         _ => ("SolidCraft design", "application/octet-stream", format!(".{}", solidcraft_engine::io::DESIGN_EXT)),
     }
@@ -230,6 +247,22 @@ pub fn save_type(name: &str) -> (&'static str, &'static str, String) {
 /// Is this a cancelled dialog (the browser's `AbortError`)? Not an error to show.
 pub fn is_abort(error_name: &str) -> bool {
     error_name == "AbortError"
+}
+
+/// Why a design stored in the browser can't take the name `name` (trimmed), if it can't: a name
+/// with a slash, `.` or `..` (which the browser's storage refuses), or one SolidCraft keeps for its
+/// own files: `reserved` (the recovered design) and the kept copies.
+pub fn stored_name_refusal(name: &str, reserved: &[&str]) -> Option<String> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.len() > 200 {
+        return Some("give a file name without slashes".into());
+    }
+    if name == "." || name == ".." {
+        return Some(format!("`{name}` is not a file name"));
+    }
+    if reserved.contains(&name) || crate::keep::parse_name(name).is_some() {
+        return Some(format!("`{name}` is a name SolidCraft keeps for its own files"));
+    }
+    None
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -640,6 +673,21 @@ mod web {
 mod tests {
     use super::*;
 
+    /// A renamed design is refused a name the browser's storage can't hold or the app keeps for
+    /// its own files, so the rename can't lose it.
+    #[test]
+    fn a_stored_design_is_refused_names_that_are_not_its_own() {
+        let reserved = ["recovery.sc", "recovery.json"];
+        let (kept, kept_meta) = (crate::keep::design_file("p1-a1"), crate::keep::meta_file("p1-a1"));
+        for name in ["", "a/b.sc", "a\\b.sc", ".", "..", "recovery.sc", "recovery.json", &kept, &kept_meta] {
+            assert!(stored_name_refusal(name, &reserved).is_some(), "`{name}` is refused");
+        }
+        assert!(stored_name_refusal(&"x".repeat(201), &reserved).is_some(), "a name past 200 bytes is refused");
+        for name in ["Bracket v2.sc", "..sc", ".hidden.sc", "recovery copy.sc", "keep-notes.sc"] {
+            assert_eq!(stored_name_refusal(name, &reserved), None, "`{name}` is a design's own name");
+        }
+    }
+
     #[test]
     fn a_file_picked_twice_is_listed_once_under_its_newest_entry() {
         // #23033: the same file opened twice from the computer has two handles, so two paths.
@@ -697,6 +745,20 @@ mod tests {
         assert_eq!(route("/upload/part.step"), WriteTo::Memory);
         // The temporary folder (a screenshot without a path, #7192) stays in memory.
         assert_eq!(route(&format!("{}/solidcraft-shot.png", solidcraft_engine::io::vfs::BROWSER_TEMP)), WriteTo::Memory);
+    }
+
+    #[test]
+    fn design_saves_require_persistent_routes() {
+        for path in ["/x/y.sc", "/upload/part.sc", "/tmp/script.sc", "/disk/", "/disk/id/folder/part.sc", "/opfs/folder/part.sc", "/opfs/"] {
+            assert!(design_save_route(path).is_err(), "{path}");
+        }
+        for (path, target) in [("/opfs/part.sc", WriteTo::Opfs), ("/downloads/part.sc", WriteTo::Download), ("/disk/18f-2a/part.sc", WriteTo::Disk)] {
+            assert_eq!(design_save_route(path), Ok(target));
+        }
+        // The disk writer must still check whether a syntactically valid handle
+        // is actually remembered. Do not reject handles just because they have
+        // not yet been recalled from IndexedDB.
+        assert_eq!(design_save_route("/disk/unknown/part.sc"), Ok(WriteTo::Disk));
     }
 
     #[test]
@@ -802,6 +864,10 @@ mod tests {
         assert_eq!(save_type("Plate").2, ".sc");
         // A design opened under an older extension keeps it.
         assert_eq!(save_type("Plate.solidcraft").2, ".solidcraft");
+        // A linked design file keeps its extension and says what it holds.
+        assert_eq!(save_type("Plate.SCPRT"), ("SolidCraft Part", "application/octet-stream", ".scprt".to_string()));
+        assert_eq!(save_type("Frame.scasm"), ("SolidCraft Assembly", "application/octet-stream", ".scasm".to_string()));
+        assert_eq!(save_type("Frame.scdwg"), ("SolidCraft Drawing", "application/octet-stream", ".scdwg".to_string()));
     }
 
     #[test]

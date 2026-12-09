@@ -5,6 +5,50 @@ use egui::Ui;
 use solidcraft_ui_registry as registry;
 
 #[test]
+fn form_checkbox_hit_target_fits_an_overwide_scroll_body() {
+    frame(&context(), vec![], |ui| {
+        ui.set_width(502.0);
+        let mut visible = ui.available_rect_before_wrap();
+        visible.set_width(305.0);
+        ui.set_clip_rect(visible);
+        let response = form_checkbox_with_help(ui, "Flip vertical", false, None);
+        assert!(visible.contains_rect(response.rect), "{visible:?} excludes {:?}", response.rect);
+        assert!((response.rect.width() - 305.0).abs() < 0.1);
+    });
+}
+
+#[test]
+fn suggestion_popup_uses_the_screen_width_for_long_names() {
+    use crate::choice::suggestion_width;
+
+    assert_eq!(suggestion_width(120.0, 230.0, 810.0, 1200.0, 12.0), 810.0);
+    assert_eq!(suggestion_width(120.0, 230.0, 810.0, 400.0, 12.0), 388.0);
+    assert_eq!(suggestion_width(120.0, 230.0, 80.0, 1200.0, 12.0), 230.0);
+
+    let ctx = context();
+    let name = format!("Mount_{}_Left", "long_parameter_".repeat(7));
+    let t = solidcraft_theme::Tokens::get();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 400.0));
+    let anchor = egui::Rect::from_min_size(egui::pos2(1040.0, 50.0), egui::vec2(120.0, 28.0));
+    let id = egui::Id::unique("long_parameter_popup");
+    for _ in 0..3 {
+        raw_frame(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            popup_list(
+                ui.ctx(),
+                id,
+                anchor,
+                Some(0),
+                &[PopupOption { text: &name, detail: "10 mm", kind: "Parameter", color: t.form_ink }],
+                "Choose",
+            );
+        });
+    }
+    let rect = registry::rect_of("dialog:suggestions").unwrap();
+    assert!(rect.width() > t.form_card_width * 2.5, "long name should outgrow the old fixed cap: {rect:?}");
+    assert!(rect.left() >= screen.left() && rect.right() <= screen.right() + 1.0, "popup remains on screen: {rect:?}");
+}
+
+#[test]
 fn swatch_picker_filters_titles_and_selects_original_option_indices() {
     let ctx = context();
     let texture = ctx.load_texture("synthetic", egui::ColorImage::filled([2, 2], egui::Color32::from_rgb(137, 61, 23)), Default::default());
@@ -533,31 +577,4 @@ fn a_checkbox_grid_gives_up_columns_for_labels_that_do_not_fit() {
     assert_eq!(fits(&[50.0, 120.0, 60.0], 300.0, 3), 2);
     assert_eq!(fits(&[50.0, 120.0, 60.0], 300.0, 1), 1, "a single column stays one");
     assert_eq!(fits(&[], 300.0, 2), 2, "no labels, no change");
-}
-
-/// A click reports its button and marks the row changed; a row wider than the space draws nothing,
-/// so the caller can draw its dropdown instead.
-#[test]
-fn icon_choices_report_the_clicked_button_and_refuse_a_row_that_does_not_fit() {
-    let ctx = context();
-    let keys = ["icons:a", "icons:b", "icons:c"];
-    let options: Vec<_> = keys.iter().map(|key| IconChoice { key, icon: "normal", tip: key }).collect();
-    let mut last = None;
-    let mut draw = |ui: &mut Ui| {
-        if let Some((response, clicked)) = icon_choices(ui, &options, &[true, false, false])
-            && clicked.is_some()
-        {
-            last = Some((clicked, response.changed()));
-        }
-    };
-    frame(&ctx, vec![], &mut draw);
-    let b = registry::handle_at("icons:b").unwrap();
-    frame(&ctx, pointer(b, true), &mut draw);
-    frame(&ctx, pointer(b, false), &mut draw);
-    assert_eq!(last, Some((Some(1), true)));
-
-    let many: Vec<_> = (0..20).map(|_| IconChoice { key: "icons:many", icon: "normal", tip: "Many" }).collect();
-    let mut drawn = true;
-    frame(&ctx, vec![], |ui: &mut Ui| drawn = icon_choices(ui, &many, &[]).is_some());
-    assert!(!drawn, "twenty buttons do not fit a dialog row");
 }
