@@ -2359,6 +2359,7 @@ impl Session {
         let (doc, model) = Self::with_fold_sides(doc, model);
         let document_id = solidcraft_doc::ids::new_document_id();
         let design_state = Arc::downgrade(&doc);
+        let issued_ids = doc.next_id;
         let mut session = Session {
             stop: Default::default(),
             is_copy: false,
@@ -2401,7 +2402,7 @@ impl Session {
             path: None,
             source_path: None,
             ids: solidcraft_doc::ids::IdSource::from_entropy(),
-            issued_ids: doc.next_id,
+            issued_ids,
             uid: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             disk: None,
             read_only: false,
