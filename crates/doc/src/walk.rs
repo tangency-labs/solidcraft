@@ -598,6 +598,7 @@ impl PlaneRef {
                 }
             }
             Self::AlongPath { path, .. } => path.walk_feature_refs(f, depth + 1),
+            Self::Sketch { sketch } => f(Ref::Sketch(sketch)),
             Self::Origin { .. } | Self::Custom { .. } | Self::Datum { .. } | Self::Placed { .. } | Self::Face { .. } => {}
         }
     }
@@ -642,6 +643,7 @@ impl PlaneRef {
                 }
             }
             Self::AlongPath { path, .. } => path.walk_feature_refs_mut(f, depth + 1),
+            Self::Sketch { sketch } => f(Ref::Sketch(sketch)),
             Self::Origin { .. } | Self::Custom { .. } | Self::Datum { .. } | Self::Placed { .. } | Self::Face { .. } => {}
         }
     }

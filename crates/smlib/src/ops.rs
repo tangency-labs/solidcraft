@@ -600,6 +600,24 @@ impl Brep {
         r
     }
 
+    /// A thread's end chamfered: the cut by the cone through the circle `distance` in from the
+    /// crest's (out from it in a `bore`) on the end's flat face and the circle `depth` down the
+    /// crest's wall, the crest the circle of `radius` about `axis` (the end face's outward
+    /// normal) through `centre`, whose wall runs on `wall` from the end. The construction and refusals of a chamfer of a threaded rim
+    /// picked by its edges, so the thread's chamfered end and a chamfer of its rim after it are
+    /// one result.
+    #[allow(clippy::too_many_arguments)]
+    pub fn chamfer_end(&self, centre: [f64; 3], axis: [f64; 3], radius: f64, distance: f64, depth: f64, bore: bool, wall: f64) -> Result<Brep> {
+        let r = core::blend::chamfer_end(self.core(), centre, axis, radius, distance, depth, bore, wall).map(Brep::made_core);
+        trace::made(
+            "chamfer_end",
+            &[self],
+            &r,
+            || json!({"centre": centre, "axis": axis, "radius": radius, "distance": distance, "depth": depth, "bore": bore, "wall": wall}),
+        );
+        r
+    }
+
     /// Round the nearest edges with a tangent conic between two face setbacks.
     pub fn fillet_two_distances(&self, edges: &[[f64; 3]], tolerance: f64, distances: [f64; 2], flip: bool) -> Result<Brep> {
         if edges.is_empty() || edges.len() > MAX_POINTS {
