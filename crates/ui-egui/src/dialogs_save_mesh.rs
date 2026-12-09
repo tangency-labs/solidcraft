@@ -117,10 +117,21 @@ impl SlicerMenu {
         // A program that has been uninstalled drops out of the list (it stays in the settings).
         self.custom = paths.iter().filter_map(|p| slicers::custom(p).map(|s| (p.clone(), s))).collect();
         self.names.clear();
+        // A program the user added and the found installs of the same slicer are compared by the
+        // slicer's own name: the found ones may already carry their version (`PrusaSlicer 3.0.0`),
+        // and the added one must get its own too. Found ones alone keep how detection named them.
+        let base = |s: &Slicer| match s.target().name {
+            "" => s.name.clone(),
+            known => known.to_string(),
+        };
         let entries = self.entries();
-        let mut list: Vec<Slicer> = entries.iter().map(|e| e.slicer.clone()).collect();
+        let added: Vec<String> = entries.iter().filter(|e| e.user).map(|e| base(&e.slicer)).collect();
+        let compared: Vec<String> =
+            entries.iter().map(|e| if added.contains(&base(&e.slicer)) { base(&e.slicer) } else { e.slicer.name.clone() }).collect();
+        let mut list: Vec<Slicer> = entries.iter().zip(&compared).map(|(e, name)| Slicer { name: name.clone(), ..e.slicer.clone() }).collect();
         slicers::tell_apart(&mut list);
-        self.names = entries.into_iter().zip(list).filter(|(e, s)| e.slicer.name != s.name).map(|(e, s)| (e.key, s.name)).collect();
+        self.names =
+            entries.into_iter().zip(compared).zip(list).filter(|((_, before), s)| *before != s.name).map(|((e, _), s)| (e.key, s.name)).collect();
     }
 
     /// The list key for a remembered one: itself; or, for one remembered under another install
@@ -1267,6 +1278,51 @@ mod tests {
         assert_eq!(menu(vec![prusa("prusa#appimage-1f")]).key_for("prusa#appimage-1f").as_deref(), Some("prusa#appimage-1f"));
         // A different slicer is never picked for it.
         assert_eq!(menu(vec![orca]).key_for("prusa#x"), None);
+    }
+
+    /// #29522 as on a real Mac: PrusaSlicer 3.0 found in /Applications, and 2.9.7 from the Original Prusa
+    /// Drivers both found and added by hand. Detection has already named the found ones by version,
+    /// so the added one, listed in place of its found twin, must get its version too.
+    #[test]
+    fn a_slicer_both_found_and_added_shows_its_version_beside_another_found_install() {
+        let root = std::env::temp_dir().join(format!("solidcraft-slicer-menu-real-{}", std::process::id()));
+        let bundle = |dir: &str, version: &str| {
+            let app = root.join(dir).join("PrusaSlicer.app");
+            std::fs::create_dir_all(app.join("Contents")).unwrap();
+            let plist = format!(
+                "<plist><dict><key>CFBundleShortVersionString</key><string>PrusaSlicer PrusaSlicer-{version}</string><key>CFBundleVersion</key><string>PrusaSlicer-{version}</string></dict></plist>"
+            );
+            std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+            app.to_str().unwrap().to_string()
+        };
+        let (drivers, alpha) = (bundle("Original Prusa Drivers", "2.9.7"), bundle("Applications", "3.0.0-alpha11"));
+        let found = |id: &str, name: &str, app: &str| slicers::Slicer {
+            id: id.into(),
+            name: name.into(),
+            command: vec!["open".into(), "-a".into(), app.into()],
+            icon: None,
+            prusa_major: None,
+        };
+        // As detection names them when it finds both.
+        let detected =
+            vec![found("prusa#prusaslicer", "PrusaSlicer 2.9.7", &drivers), found("prusa#prusaslicer2", "PrusaSlicer 3.0.0-alpha11", &alpha)];
+        let mut menu = SlicerMenu { detected, ..Default::default() };
+        menu.set_custom(std::slice::from_ref(&drivers));
+        let listed: Vec<(String, String, bool)> = menu.entries().into_iter().map(|e| (e.key, e.slicer.name, e.user)).collect();
+        assert_eq!(
+            listed,
+            [
+                (drivers.clone(), "PrusaSlicer 2.9.7".to_string(), true),
+                ("prusa#prusaslicer2".to_string(), "PrusaSlicer 3.0.0-alpha11".to_string(), false)
+            ]
+        );
+        // The added one alone, with only a plainly named found install of another slicer: names as they are.
+        let orca = found("orca", "OrcaSlicer", "/Applications/OrcaSlicer.app");
+        let mut menu = SlicerMenu { detected: vec![orca], ..Default::default() };
+        menu.set_custom(std::slice::from_ref(&drivers));
+        let names: Vec<String> = menu.entries().into_iter().map(|e| e.slicer.name).collect();
+        assert_eq!(names, ["PrusaSlicer", "OrcaSlicer"]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// #29522: a PrusaSlicer added by hand and another found are told apart by their versions, and a
