@@ -1687,7 +1687,15 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         })
         .and_then(|r| r);
         self.merge.intersector = cleanup.mates;
-        result
+        result?;
+        // A copy from a coarser operand can keep a tolerance wider than the result allows.
+        // Re-enclose the gaps only on copies. Intersection edges keep their construction bounds.
+        crate::heal::bad_gaps::tighten_wide_tolerances(
+            kernels.primary,
+            primary,
+            self.merge.intersector.copied_edges.iter().copied(),
+        )?;
+        Ok(())
     }
 
     fn object_key(&self, other: bool, entity: MergeEntity) -> ObjectKey {

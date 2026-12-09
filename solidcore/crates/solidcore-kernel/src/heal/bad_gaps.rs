@@ -953,16 +953,24 @@ fn trim_ends_within(k: &Kernel, b: &Brep, v: VertexId, width: f64) -> Result<boo
     Ok(true)
 }
 
-/// Remove the importer's margins only from widths the check refuses. The edge's
+/// Remove excess width only from edge tolerances at or past the body's limit. The edge's
 /// tube covers both the distance to each surface and the distance to every trim;
 /// at each end, the vertex bounds the two incident curve ends' separation by
 /// twice its largest gap. All curves, trims, surfaces and points stay in place.
-pub(super) fn tighten_wide_tolerances(k: &mut Kernel, b: &mut Brep) -> Result<(usize, usize)> {
+/// The candidate list may include edges that cleanup removed from the body.
+pub(crate) fn tighten_wide_tolerances(
+    k: &mut Kernel,
+    b: &mut Brep,
+    candidates: impl IntoIterator<Item = EdgeId>,
+) -> Result<(usize, usize)> {
     let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
     let mut ends = BTreeMap::new();
     let mut tightened_edges = 0;
-    for e in b.edge_list().to_vec() {
-        let width = b.edge(e)?.tolerance;
+    for e in candidates {
+        let Some(edge) = b.edges().get(e) else {
+            continue;
+        };
+        let width = edge.tolerance;
         if !width.is_finite() || width < limit {
             continue;
         }
