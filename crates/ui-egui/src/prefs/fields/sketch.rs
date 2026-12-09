@@ -148,6 +148,10 @@ macro_rules! sketch_preferences {
             /// A sketch's icon in History and the browser takes the colour of its solve state, and its
             /// tooltip names the state (#7245). Off: every sketch has the same icon, as before.
             sketch_state_icons: bool = true, PAGE_SKETCH;
+            /// A drawing tool's guidance ("Dimension: pick one or two entities…") appears at the bottom of the
+            /// view while the tool runs (#27902). Off: it is not shown; errors, warnings and the other
+            /// messages still are.
+            sketch_tool_hints: bool = true, PAGE_SKETCH => check_tr("prefs.sketch.tool_hints");
             /// Temporary horizontal/vertical guides from hovered centres and edge midpoints.
             sketch_tracking_guides: bool = true, PAGE_SKETCH;
             /// While a drawing tool waits for a point, hovered sketch points (ends, corners, free

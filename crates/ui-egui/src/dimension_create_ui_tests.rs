@@ -3173,6 +3173,26 @@ fn after_a_dimension_is_applied_the_status_shows_the_tool_is_still_on() {
     crate::dim_view::cancel();
 }
 
+/// With the Show tool hints preference off, a running tool's guidance is not drawn, while the tool
+/// still runs and the hint is still the status (#27902). The default keeps showing it.
+#[test]
+fn tool_hints_can_be_turned_off_in_preferences() {
+    assert!(crate::prefs::Prefs::default().sketch_tool_hints, "the default keeps showing the hints");
+    let mut h = line([25., 0.]);
+    h.call("ui.prefs", json!({"sketch_tool_hints": false}));
+    assert!(!h.app.preferences.sketch_tool_hints);
+    h.step(&json!({"key":"D"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.dimension"), "the tool runs");
+    assert!(h.app.status_is_tool_hint, "its hint is still the status");
+    assert!(crate::scenario::rect_of("toast").is_none(), "the hint is not drawn");
+    h.call("ui.prefs", json!({"sketch_tool_hints": true}));
+    h.frames(2);
+    assert!(crate::scenario::rect_of("toast").is_some(), "turned back on, the hint shows again");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    crate::dim_view::cancel();
+}
+
 /// A 20 mm line near the top of the drawable area: room below its dimension's text whatever
 /// panels dock around the view.
 fn roomy_line() -> Harness {

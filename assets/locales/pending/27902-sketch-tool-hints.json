@@ -1,0 +1,6 @@
+{
+  "en": {
+    "prefs.sketch.tool_hints": "Show tool hints",
+    "prefs.sketch.tool_hints_note": "While a sketch or drawing tool runs, show its guidance (for example \"Dimension: pick one or two entities and type the value\") at the bottom of the view. Off hides it; errors, warnings and other messages still appear."
+  }
+}
