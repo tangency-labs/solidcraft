@@ -655,24 +655,121 @@ fn flare(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
 fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<BuiltWeld> {
     // a run closed round its joint (a ring round a stud, a rod or a tube) has one side only
     let closed = fillet_runs_closed(s, parts);
+    // all around a part standing on a flat foot: one bead round every edge of the foot, its
+    // corners wrapped; where that does not build, a bead on each side as below
+    if s.all_around
+        && !closed
+        && let Some(around) = around_picks(s, parts)
+        && let Ok(built) = fillet_side(s, parts, level, false, Some(around))
+    {
+        return Ok(built);
+    }
     if s.both_sides && !closed {
-        let mut built = fillet_side(s, parts, level, false)?;
-        other_side_added(&mut built, fillet_side(s, parts, level, true), false);
+        let mut built = fillet_side(s, parts, level, false, None)?;
+        other_side_added(&mut built, fillet_side(s, parts, level, true, None), false);
         return Ok(built);
     }
     let other = s.side == "other" && !closed;
-    let mut built = fillet_side(s, parts, level, other)?;
+    let mut built = fillet_side(s, parts, level, other, None)?;
     // all around a joint that is not closed: the bead on the standing part's other side as
-    // well, where it has one to take (its ends are not welded round yet)
+    // well, where it has one to take
     if s.all_around
         && !closed
         && far_side_is_free(s, parts)
-        && let Ok(far) = fillet_side(s, parts, level, !other)
+        && let Ok(far) = fillet_side(s, parts, level, !other, None)
     {
         built.bodies.extend(far.bodies);
         built.notices.extend(far.notices);
     }
+    // all around a round bar lying on a face: a bead across each of its ends as well, once a bar
+    // (both its sides are the joint between the same two faces)
+    if s.all_around
+        && !closed
+        && let Ok(line) = picked(s, "line", parts)
+    {
+        let size = fillet_size(s)?;
+        let mut seen = Vec::new();
+        for pick in fillet_joints(&line, parts).0 {
+            let Some((_, on)) = joint_faces(&pick, parts) else { continue };
+            let mut key = [(on[0].0, on[0].1), (on[1].0, on[1].1)];
+            key.sort_unstable();
+            if !seen.contains(&key) {
+                seen.push(key);
+                built.bodies.extend(bar_ends(&pick, parts, size, fillet_face(s)));
+            }
+        }
+    }
     Ok(built)
+}
+
+/// A bead across each end of a round bar lying on a flat face (a rod on a plate), for a fillet
+/// all around: in the corner between the bar's flat end and the face, square to the axis, as
+/// wide as the beads along its sides reach out (the leg on the face either way), so the three
+/// meet. Only at an end that is a flat face square to the axis, with the face running on under
+/// the bead; none for any other joint.
+fn bar_ends(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: FilletFace) -> Vec<Body> {
+    let Some((pair, on)) = joint_faces(pick, parts) else { return Vec::new() };
+    let surface = |i: usize| face_surface(parts[on[i].0].1, on[i].1);
+    let (flat, origin, axis, radius) = match (surface(0), surface(1)) {
+        (Some(FaceSurface::Plane { .. }), Some(FaceSurface::Cylinder { origin, axis, radius })) => (0, origin, axis, radius),
+        (Some(FaceSurface::Cylinder { origin, axis, radius }), Some(FaceSurface::Plane { .. })) => (1, origin, axis, radius),
+        _ => return Vec::new(),
+    };
+    let (bar, plate) = (parts[on[1 - flat].0].1, parts[on[flat].0].1);
+    let n = on[flat].2;
+    let (o, a) = ([origin.x, origin.y, origin.z], [axis.vec().x, axis.vec().y, axis.vec().z]);
+    let height = dot(vsub(o, pair[flat]), n);
+    // the bar lies along the face, touching it
+    if dot(a, n).abs() >= 1e-6 || radius <= 1e-6 || (height - radius).abs() > TOUCH {
+        return Vec::new();
+    }
+    let foot = vsub(o, vscale(n, height));
+    let dip = match face {
+        FilletFace::Concave { depth } => depth,
+        _ => 0.0,
+    };
+    // a throat's legs at the end's right angle
+    let [on_flat, on_end] = match size {
+        FilletSize::Legs(legs) => [legs[flat], legs[1 - flat]],
+        FilletSize::Throat(t) => [(t + dip) * std::f64::consts::SQRT_2; 2],
+    };
+    // the bar's ends: as far as its round face reaches along the axis
+    let round = on[1 - flat].1 as u32;
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (faces, points) in bar.edge_faces_and_points() {
+        if faces.contains(&round) {
+            for p in points {
+                let t = dot(vsub([p.x, p.y, p.z], foot), a);
+                (lo, hi) = (lo.min(t), hi.max(t));
+            }
+        }
+    }
+    let mut beads = Vec::new();
+    for (t, way) in [(lo, -1.0), (hi, 1.0)] {
+        if !t.is_finite() {
+            continue;
+        }
+        let root = vadd(foot, vscale(a, t));
+        let x = vscale(a, way);
+        // the end: a flat face square to the axis, up from the face under the leg on it
+        let up = vadd(root, vscale(n, on_end.min(radius)));
+        let end_is_flat = bar
+            .face_within(up.into(), TOUCH)
+            .ok()
+            .flatten()
+            .is_some_and(|f| bar.face_plane_normal(f).ok().flatten().is_some_and(|m| dot(m.value, x) > 1.0 - 1e-6));
+        let on_plate = |q: [f64; 3]| plate.face_within(q.into(), TOUCH).ok().flatten().is_some();
+        let reaches = [vscale(x, on_flat * 0.98), vadd(vscale(x, on_flat * 0.98), vscale(cross(n, a), on_flat))];
+        if !end_is_flat || !reaches.iter().all(|&d| on_plate(vadd(root, d))) {
+            continue;
+        }
+        let Some(region) = straight_section(Vec2::new(0.0, 0.0), [Vec2::new(on_flat, 0.0), Vec2::new(0.0, on_end)], face) else { continue };
+        let frame = Plane { origin: Vec3::from(root), x: Vec3::from(x), y: Vec3::from(n) };
+        if let Ok(bead) = extrude_planar_regions(&frame, &[region], -on_flat, on_flat) {
+            beads.push(bead);
+        }
+    }
+    beads
 }
 
 /// Whether a fillet all around its joints takes the corner behind the standing part as well:
@@ -886,7 +983,130 @@ fn far_pick(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<FilletPick> {
     far_side(pair, parts).map(FilletPick::Faces)
 }
 
-fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: bool) -> Result<BuiltWeld> {
+/// All around a part standing on a flat foot (a web, a block, a rectangular tube on a plate): the
+/// joints at every edge of the foot's loop the picked joint lies on, so the bead runs round the
+/// part's ends as well. Only the loop the joint is on (not a tube's inside). `None` where the
+/// standing part has no flat face lying on the other part's face next to the joint, or an edge
+/// of the loop has no joint there (the foot flush with the other part's end).
+fn around_foot(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<Vec<FilletPick>> {
+    let (_, on) = joint_faces(pick, parts)?;
+    for wall in [0, 1] {
+        let (part, side, _) = on[wall];
+        let m = on[1 - wall].2;
+        let body = parts[part].1;
+        let adjacency = body.edge_faces_and_points();
+        let down = |f: usize| body.face_plane_normal(f).ok().flatten().is_some_and(|n| dot(n.value, m) < -0.999);
+        // the foot: a face next to the picked side, lying face down on the other part's face
+        let Some(foot) = adjacency
+            .iter()
+            .filter(|(fs, _)| fs.contains(&(side as u32)))
+            .flat_map(|(fs, _)| fs.iter().map(|&f| f as usize))
+            .find(|&f| f != side && down(f))
+        else {
+            continue;
+        };
+        // the foot's edges: the side face each meets, its two ends and its middle
+        let edges: Vec<(usize, [[f64; 3]; 2], [f64; 3])> = adjacency
+            .iter()
+            .filter(|(fs, pts)| fs.len() == 2 && pts.len() >= 2 && fs.contains(&(foot as u32)))
+            .filter_map(|(fs, pts)| {
+                let g = fs.iter().map(|&f| f as usize).find(|&f| f != foot)?;
+                let pts: Vec<[f64; 3]> = pts.iter().map(|v| [v.x, v.y, v.z]).collect();
+                let ends = [*pts.first()?, *pts.last()?];
+                let mid = if pts.len() == 2 { vscale(vadd(ends[0], ends[1]), 0.5) } else { *pts.get(pts.len() / 2)? };
+                Some((g, ends, mid))
+            })
+            .collect();
+        // the loop of the picked side's edge: the edges meeting end to end from it
+        let Some(start) = edges.iter().position(|e| e.0 == side) else { continue };
+        let mut chain = vec![start];
+        let mut i = 0;
+        while let Some(&k) = chain.get(i) {
+            let ends = edges[k].1;
+            for (j, e) in edges.iter().enumerate() {
+                let meets = e.1.iter().any(|a| ends.iter().any(|b| dot(vsub(*a, *b), vsub(*a, *b)) < 1e-6));
+                if meets && !chain.contains(&j) {
+                    chain.push(j);
+                }
+            }
+            i += 1;
+        }
+        // each edge's joint: a point up its side face, a point out on the other part's face. Every
+        // edge of the loop must have one: a foot flush with the other part's end (a web as long as
+        // its base) keeps the bead on each side
+        let picks: Option<Vec<FilletPick>> = chain
+            .iter()
+            .map(|&k| {
+                let (g, _, mid) = edges[k];
+                let (_, ng) = on_face(body, g, mid, 0.05)?;
+                let up = vunit(vsub(m, vscale(ng, dot(m, ng))))?;
+                let (a, _) = on_face(body, g, vadd(mid, vscale(up, OFF_JOINT)), 0.05)?;
+                let b = vadd(mid, vscale(ng, OFF_JOINT));
+                face_at(parts, b).filter(|(other, ..)| *other != part)?;
+                Some(FilletPick::Faces([a, b]))
+            })
+            .collect();
+        if chain.len() >= 3 {
+            return picks;
+        }
+    }
+    None
+}
+
+/// A fillet's joints all around ([`around_foot`] for each joint picked, each joint once), where
+/// that names more joints than were picked; `None` otherwise.
+fn around_picks(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Vec<FilletPick>> {
+    let line = picked(s, "line", parts).ok()?;
+    let (picks, _) = fillet_joints(&line, parts);
+    let key = |pick: &FilletPick| {
+        joint_faces(pick, parts).map(|(_, on)| {
+            let mut key = [(on[0].0, on[0].1), (on[1].0, on[1].1)];
+            key.sort_unstable();
+            key
+        })
+    };
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for pick in &picks {
+        for joint in around_foot(pick, parts).unwrap_or_else(|| vec![*pick]) {
+            let k = key(&joint);
+            if k.is_none() || !seen.contains(&k) {
+                seen.push(k);
+                out.push(joint);
+            }
+        }
+    }
+    (out.len() > picks.len()).then_some(out)
+}
+
+/// A fillet's size: the one it is given by (`size_by_leg`: z, else a), the other one when only it
+/// is saved; unequal legs where both are given, or one and the other the equal-leg size (z, or a·√2).
+fn fillet_size(s: &WeldSettings) -> Result<FilletSize> {
+    let (z, a) = (s.size.get("z").map(|&z| FilletSize::Legs([z, z])), s.size.get("a").map(|&a| FilletSize::Throat(a)));
+    let equal = s.size.get("z").copied().or(s.size.get("a").map(|a| a * std::f64::consts::SQRT_2));
+    Ok(match (s.size.get("z1").copied(), s.size.get("z2").copied(), equal) {
+        (Some(z1), Some(z2), _) => FilletSize::Legs([z1, z2]),
+        (Some(z1), None, Some(z2)) | (None, Some(z2), Some(z1)) => FilletSize::Legs([z1, z2]),
+        _ => {
+            let given = if s.size_by_leg { z.or(a) } else { a.or(z) };
+            given.ok_or(WeldBuildRefusal::NoSize("a or z"))?
+        }
+    })
+}
+
+/// A fillet's face, its height `h` (else [`FACE_HEIGHT`]).
+fn fillet_face(s: &WeldSettings) -> FilletFace {
+    let h = s.size.get("h").copied().unwrap_or(FACE_HEIGHT);
+    match s.face.as_str() {
+        "convex" => FilletFace::Convex { height: h },
+        "concave" => FilletFace::Concave { depth: h },
+        _ => FilletFace::Flat,
+    }
+}
+
+/// A fillet on one side; `around`: the joints all around ([`around_picks`]) in place of the picks,
+/// built as one bead so its corners wrap.
+fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: bool, around: Option<Vec<FilletPick>>) -> Result<BuiltWeld> {
     let _span = solidcraft_profile::span("weld", "fillet_side");
     if s.spans.is_some() {
         return Err(WeldBuildRefusal::NotBuiltYet("a fillet weld's spans from the saved weld"));
@@ -903,7 +1123,11 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
     };
     // the picks that name no joint: left out, and the user is told how many
     let mut skipped = fillet_joints(&line, parts).1;
-    let picks = joints(false)?;
+    let wrapped = around.is_some();
+    let picks = match around {
+        Some(around) => around,
+        None => joints(false)?,
+    };
     let mut order = named(&[&line]);
     // one part named: the parts touching the picks are the ones it is welded to
     if let [first] = order[..] {
@@ -928,24 +1152,8 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
         order.extend((0..parts.len()).filter(|&i| i != first && points.iter().any(|&q| distance(parts[i].1, q) <= BELOW_REACH)));
     }
     let one_pick = picks.len() == 1;
-    // the size the weld is given by (`size_by_leg`: z, else a), the other one when only it is saved
-    let (z, a) = (s.size.get("z").map(|&z| FilletSize::Legs([z, z])), s.size.get("a").map(|&a| FilletSize::Throat(a)));
-    // unequal legs: both given, or one given and the other the equal-leg size (z, or a·√2)
-    let equal = s.size.get("z").copied().or(s.size.get("a").map(|a| a * std::f64::consts::SQRT_2));
-    let size = match (s.size.get("z1").copied(), s.size.get("z2").copied(), equal) {
-        (Some(z1), Some(z2), _) => FilletSize::Legs([z1, z2]),
-        (Some(z1), None, Some(z2)) | (None, Some(z2), Some(z1)) => FilletSize::Legs([z1, z2]),
-        _ => {
-            let given = if s.size_by_leg { z.or(a) } else { a.or(z) };
-            given.ok_or(WeldBuildRefusal::NoSize("a or z"))?
-        }
-    };
-    let h = s.size.get("h").copied().unwrap_or(FACE_HEIGHT);
-    let face = match s.face.as_str() {
-        "convex" => FilletFace::Convex { height: h },
-        "concave" => FilletFace::Concave { depth: h },
-        _ => FilletFace::Flat,
-    };
+    let size = fillet_size(s)?;
+    let face = fillet_face(s);
     // a run closed round its joint (a ring round a stud, a rod or a tube) has no ends to shape
     let closed = picks.iter().all(|pick| closed_joint(pick, parts));
     let end = match s.ends.as_str() {
@@ -961,7 +1169,8 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
     // are kept and given back with that builder's bead)
     let mut quick_bodies: Vec<Body> = Vec::new();
     let mut picks = picks;
-    if matches!(end, End::Square) {
+    // (all around: the general builder, which wraps the corners the separate prisms leave open)
+    if matches!(end, End::Square) && !wrapped {
         let across = if far { picks.iter().map(|p| far_pick(p, parts)).collect::<Option<Vec<FilletPick>>>() } else { Some(picks.clone()) };
         if let Some(quick_picks) = across {
             let largest = match size {
@@ -2746,6 +2955,32 @@ fn plug_site(hole: &[Picked], area: &[Picked], parts: &[(&str, &Body)]) -> Resul
         }
         if let Some((_, below, wall)) = best {
             return Ok(Some((top, below, wall)));
+        }
+    }
+    // the part below alone, clicked through the hole: the hole of another part straight above the
+    // click, the click nearer its walls than the plate's sides (a click beside the plate is open
+    // straight up too)
+    for p in &all {
+        let Some(q) = p.at else { continue };
+        for top in (0..parts.len()).filter(|&i| i != p.part) {
+            let body = parts[top].1;
+            let Ok(holes) = crate::weld_plug::plug_holes(body, parts[p.part].1) else { continue };
+            let near = |faces: &[usize]| body.closest_to_point(faces, &[], q).ok().flatten().map(|c| c.distance);
+            let mut best: Option<(f64, usize)> = None;
+            for (k, h) in holes.iter().enumerate() {
+                let rest: Vec<usize> = (0..body.face_count()).filter(|f| !h.faces.contains(f) && !h.ends.contains(f)).collect();
+                let open = body.face_hits_by_ray(q, h.up).is_ok_and(|hits| hits.is_empty());
+                if open
+                    && let Some(d) = near(&h.faces)
+                    && near(&rest).is_none_or(|r| d < r)
+                    && best.is_none_or(|(b, _)| d < b)
+                {
+                    best = Some((d, k));
+                }
+            }
+            if let Some(&wall) = best.and_then(|(_, k)| holes[k].faces.first()) {
+                return Ok(Some((top, p.part, wall)));
+            }
         }
     }
     Ok(None)

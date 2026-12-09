@@ -711,9 +711,19 @@ fn a_fillet_along_a_rod_lying_on_a_plate_builds_on_either_side_on_both_and_all_a
     assert!(off.max.y < 0.0 && (off.min.y + 5.0).abs() < 1e-6, "{off:?}");
     let (here, there) = (arrow[0].volume_at(1e-9).unwrap(), other[0].volume_at(1e-9).unwrap());
     assert!(here > 0.0 && (here - there).abs() < 1e-6 * here, "{here} on the arrow side, {there} on the other");
-    // both sides, and all around: one bead on each side
+    // both sides: one bead on each side
     assert_eq!(beads(&|s| s.both_sides = true).len(), 2);
-    assert_eq!(beads(&|s| s.all_around = true).len(), 2);
+    // all around: a bead across each end as well, legs of 5 out along the plate and up the end,
+    // as wide as the side beads reach (Test change: all around now welds round the rod's ends)
+    let around = beads(&|s| s.all_around = true);
+    assert_eq!(around.len(), 4);
+    for x in [-1.0, 1.0] {
+        let end = around.iter().map(|b| b.exact_bounds().unwrap()).find(|bb| (bb.min.x + bb.max.x) / 2.0 * x > 31.0);
+        let bb = end.unwrap_or_else(|| panic!("no bead past the rod's end at x {}", 30.0 * x));
+        let got = [bb.min.x.abs().min(bb.max.x.abs()), bb.min.x.abs().max(bb.max.x.abs()), bb.min.y, bb.max.y, bb.min.z, bb.max.z];
+        let want = [30.0, 35.0, -5.0, 5.0, 0.0, 5.0];
+        assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6), "end at x {}: {got:?}", 30.0 * x);
+    }
     // both sides, each its own size (ISO 2553:2019 5.5.1): a leg of 5 here, of 3 on the far side
     let other = |s: &mut WeldSettings, weld_type: &str, size: (&str, f64)| {
         s.both_sides = true;
@@ -791,6 +801,31 @@ fn a_fillet_from_one_face_of_a_web_under_a_plate_is_on_the_side_asked() {
     assert!(b.max.x < -4.0 + 1e-6 && b.max.z < 32.0 + 1e-6, "{b:?}");
     // the plate's top face is not at the joint: no corner is guessed from where it was clicked
     assert!(one("plate", &plate, UP, [15.0, 0.0, 40.0], false).is_err());
+}
+
+#[test]
+fn a_fillet_all_around_a_web_shorter_than_its_base_runs_round_its_ends() {
+    // a web 8 x 20 standing on a larger plate, and a rectangular tube of that size (walls of 2):
+    // one bead round all four sides of its foot, outside only
+    let solid = block([-4.0, -10.0, 8.0], [4.0, 10.0, 40.0]);
+    let tube = solidcraft_kernel::boolean(&solid, &block([-2.0, -8.0, 7.0], [2.0, 8.0, 41.0]), BoolOp::Cut).unwrap().unwrap();
+    let base = block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]);
+    for (what, web) in [("a web", &solid), ("a rectangular tube", &tube)] {
+        let parts = [("web", web), ("base", &base)];
+        let (w, b) = ([4.0, 0.0, 20.0], [15.0, 0.0, 8.0]);
+        let line = vec![face("web", face_at(web, [1.0, 0.0, 0.0], w), w), face("base", face_at(&base, UP, b), b)];
+        let s = saved("fillet", &[("z", 4.0)], vec![("line", line)], |s| (s.face, s.all_around) = ("flat".into(), true));
+        let bodies = built(&s, &parts);
+        assert_eq!(bodies.len(), 1, "{what}: one bead all around");
+        let bb = bodies[0].exact_bounds().unwrap();
+        let reach = [bb.min.x, bb.max.x, bb.min.y, bb.max.y, bb.min.z, bb.max.z];
+        let expected = [-8.0, 8.0, -14.0, 14.0, 8.0, 12.0];
+        assert!(reach.iter().zip(expected).all(|(a, e)| (a - e).abs() < 1e-3), "{what}: {reach:?} against {expected:?}");
+        // the four straight runs and no more than their corners: a triangle of area 8 along the
+        // foot's 56 mm outline (a bead inside the tube would add another 40 mm of it)
+        let v = bodies[0].volume_at(1e-9).unwrap();
+        assert!((8.0 * 56.0 * 0.99..8.0 * 56.0 + 8.0 * 30.0).contains(&v), "{what}: {v}");
+    }
 }
 
 #[test]
@@ -1392,6 +1427,14 @@ fn a_groove_between_two_tubes_is_read_round_their_axis() {
     let whole = TAU * (164.0 + 540.0 + 276.0 * o);
     let volume = beads[0].volume_at(1e-9).unwrap();
     assert!((volume - whole).abs() < 1e-3 * whole, "volume {volume}, the whole groove {whole}");
+    // one bevel clicked alone: a butt weld, the other tube found across the gap, the same bead
+    assert_eq!(super::weld_type_for(&parts, &[("left", lb.face, false, lb.point)]), Some("butt"));
+    let one = saved("butt", &[("h", 1.0)], vec![("groove", vec![face("left", lb.face, lb.point)])], |s| s.face = "flat".into());
+    assert_eq!(super::groove_shape_of(&one, &parts), Some("v"));
+    let alone = build_weld(&one, &parts).map(|b| b.bodies).unwrap_or_else(|e| panic!("one bevel clicked: {e}"));
+    assert_eq!(alone.len(), 1);
+    let v = alone[0].volume_at(1e-9).unwrap();
+    assert!((v - volume).abs() < 1e-6 * volume, "one bevel: {v} against {volume}");
 }
 
 #[test]
@@ -1465,7 +1508,10 @@ fn a_plug_weld_builds_from_its_hole_s_rim_or_the_plate_s_face_alone() {
         .find(|(_, (faces, _))| [wall.face, up].iter().all(|&g| faces.iter().any(|&f| f as usize == g)))
         .expect("the hole's rim");
     let on_rim = [points[0].x, points[0].y, points[0].z];
-    for (what, pick) in [("the rim", edge_pick("top", rim, on_rim)), ("the plate's face", face("top", up, over))] {
+    // the part below alone, clicked through the hole (it named face 0 "not a face of a closed hole")
+    let through = [1.0, 2.0, 0.0];
+    let below = ("the part below seen through the hole", face("below", face_at(&parts[1], UP, through), through));
+    for (what, pick) in [("the rim", edge_pick("top", rim, on_rim)), ("the plate's face", face("top", up, over)), below] {
         let (v, x) = volume_and_x(&plugged(&parts, vec![pick]).unwrap_or_else(|e| panic!("{what}: {e}")));
         assert!((v - volume).abs() <= 1e-9 * volume && x.abs() < 1e-6, "{what}: volume {v} against {volume}, at x {x}");
     }

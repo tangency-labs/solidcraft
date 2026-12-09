@@ -59,7 +59,7 @@ pub enum PlugRefusal {
     /// onto a planar face facing the part below: no hole's face, the hole's own top or bottom
     /// face, or a hole that reaches the part's sides (a top that is not flat and square to the weld
     /// included).
-    #[error("face {face} is not a face of a closed hole over the part below")]
+    #[error("no hole at the pick (face {face}): click the hole's wall or rim, the plate round it, or the part below through it")]
     NotAHole {
         /// The picked face.
         face: usize,
