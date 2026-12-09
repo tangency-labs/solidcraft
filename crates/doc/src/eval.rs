@@ -25711,6 +25711,7 @@ fn hole_threads(
             && let Some(next) = thread::cut_apart_taps(st, &own.ons, false)?
         {
             *st = next;
+            record_taps(st, id, &own.ons);
             return Ok(0);
         }
     }
@@ -25721,7 +25722,12 @@ fn hole_threads(
             continue;
         }
         let done = plan(st, p, walls).and_then(|t| match t {
-            Tapped::Cut(on) => on.into_iter().try_for_each(|o| thread::cut(st, o, (crate::thread_forms::ThreadTip::None, None, None)).map(drop)),
+            Tapped::Cut(on) => on.into_iter().try_for_each(|o| {
+                let info = o.info.clone();
+                thread::cut(st, o, (crate::thread_forms::ThreadTip::None, None, None))?;
+                st.modelled_threads.entry(id).or_default().push(info);
+                Ok(())
+            }),
             Tapped::Listed(threads) => {
                 st.threads.extend(threads);
                 Ok(())
@@ -25741,6 +25747,12 @@ struct TapBatch {
     ons: Vec<thread::ThreadOn>,
     /// A spot could not be planned: the copies go one by one, as before.
     failed: bool,
+}
+
+/// Lists the modelled taps `ons` just cut as feature `id`'s modelled threads, as a Thread feature
+/// lists its own (`model.threads`, thread engagement).
+fn record_taps(st: &mut ModelState, id: u64, ons: &[thread::ThreadOn]) {
+    st.modelled_threads.entry(id).or_default().extend(ons.iter().map(|o| o.info.clone()));
 }
 
 /// Threads the hole copies at every axis group of one source: the modelled taps that lie apart
@@ -25766,6 +25778,7 @@ fn hole_threads_copies(
             && let Some(next) = thread::cut_apart_taps(st, &batch.ons, false)?
         {
             *st = next;
+            record_taps(st, id, &batch.ons);
             return Ok(0);
         }
     }
