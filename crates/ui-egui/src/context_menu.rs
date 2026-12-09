@@ -192,6 +192,15 @@ pub enum Target {
     Annotation {
         id: u64,
     },
+    /// An annotation plane's row in the Browser (RFC 0025).
+    AnnotationPlane {
+        id: u64,
+    },
+    /// An annotation plane's dimension, at its text on the model (RFC 0025; #29110).
+    PlaneDimension {
+        plane: u64,
+        id: String,
+    },
 }
 
 /// A command entry: label, icon, shortcut and enablement come from the registry.
@@ -716,6 +725,14 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             Item::sep(),
             act("ui.deleteAnnotation", "Delete", "delete").key("Del").with(json!({ "annotation": id })),
         ],
+        Target::AnnotationPlane { id } => vec![
+            act("ui.annotateOnPlane", "Annotate", "drawing_gdt").with(json!({ "plane": id })),
+            Item::sep(),
+            act("ui.deleteAnnotationPlane", "Delete", "delete").with(json!({ "plane": id })),
+        ],
+        Target::PlaneDimension { plane, id } => {
+            vec![act("ui.deletePlaneDimension", "Delete", "delete").key("Del").with(json!({ "plane": plane, "dimension": id }))]
+        }
         Target::Note { id } => vec![
             act("ui.editNote", "Edit Note", "edit").with(json!({ "note": id })),
             act("ui.hideNote", "Hide", "eye").with(json!({ "note": id })),
@@ -2864,6 +2881,25 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 crate::model_gdt::delete(app, id);
             }
         }
+        "ui.annotateOnPlane" => {
+            if let Some(plane) = id_of(&p, "plane") {
+                crate::model_gdt::annotate_on(app, plane);
+            }
+        }
+        "ui.deleteAnnotationPlane" => {
+            if let Some(plane) = id_of(&p, "plane")
+                && let Err(why) = app.run("annotation.plane.delete", json!({ "plane": plane }))
+            {
+                app.set_status(why, true);
+            }
+        }
+        "ui.deletePlaneDimension" => {
+            if let (Some(plane), Some(dimension)) = (id_of(&p, "plane"), p.get("dimension").and_then(|d| d.as_str()))
+                && let Err(why) = app.run("sketch.delete", json!({ "sketch": plane, "entities": [dimension] }))
+            {
+                app.set_status(why, true);
+            }
+        }
         "ui.appBarCustomize" | "ui.appBarReset" => app.start(&item.id),
         "ui.repeat" => {
             app.repeat_last();
@@ -3363,6 +3399,13 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
     {
         return open_for(app, at, Target::Annotation { id });
     }
+    // And an annotation plane's dimension text: its menu deletes it (#29110).
+    if app.session.active_sketch.is_none()
+        && app.dialog.is_none()
+        && let Some((plane, id)) = crate::dim_view::plane_dimension_at(at)
+    {
+        return open_for(app, at, Target::PlaneDimension { plane, id });
+    }
     app.menu.opened = Some((at, held));
     app.menu.picked = None;
     let before = app.session.selection.clone();
@@ -3634,6 +3677,8 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::Annotation { id } => {
             doc.annotations.planes.iter().any(|p| p.frames.iter().any(|f| f.id == *id) || p.datums.iter().any(|d| d.id == *id))
         }
+        Target::AnnotationPlane { id } => doc.annotations.plane(*id).is_some(),
+        Target::PlaneDimension { plane, id } => doc.annotations.plane(*plane).is_some_and(|p| p.sketch.constraints.iter().any(|c| &c.id == id)),
         Target::SketchGroup { sketch, group } => doc.sketch(*sketch).is_ok_and(|sk| sk.groups.iter().any(|b| &b.id == group)),
         // Construction geometry, as the browser's Construction folder lists it.
         Target::Plane { id } => doc.feature(*id).is_some_and(|f| f.kind.is_construction()),

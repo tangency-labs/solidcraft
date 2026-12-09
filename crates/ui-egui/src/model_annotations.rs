@@ -443,7 +443,8 @@ pub(crate) fn folder_items(app: &SolveApp, component: u64) -> Vec<crate::ui_kit:
 /// §5.2): shown only when the component has an annotation plane. Each plane is a row with its eye;
 /// under it, its datum features and feature control frames, each marked when what it references is
 /// lost. The folder's eye hides them all.
-/// A right-click on the folder's row asks for its menu (the type filter): where, and for what.
+/// A right-click on the folder's row asks for its menu (the type filter), and one on a plane,
+/// frame, datum or note row for that one's menu (#29110): where, and for what.
 pub(crate) fn browser_rows(
     app: &mut SolveApp,
     rows: &mut crate::ui_kit::browser::Rows<'_>,
@@ -469,7 +470,7 @@ pub(crate) fn browser_rows(
         Spec { key: &key, ..Default::default() },
         Row { depth, fold: Some(open), eye: Some(folder_shown), icon: "folder", label: "Annotations", dim: !folder_shown, ..Default::default() },
     );
-    let menu =
+    let mut menu =
         r.secondary.map(|p| (p, crate::context_menu::Target::Folder { component, folder: "annotations".into(), scope: format!("c{component}") }));
     if r.eye {
         crate::browser::toggle_folder(app, &key);
@@ -506,6 +507,10 @@ pub(crate) fn browser_rows(
                 ..Default::default()
             },
         );
+        // A right-click on a plane, a frame, a datum or a note opens its own menu, which deletes it (#29110).
+        if let Some(at) = r.secondary {
+            menu = Some((at, crate::context_menu::Target::AnnotationPlane { id: plane.id }));
+        }
         if r.eye {
             let _ = app.run("annotation.plane.edit", serde_json::json!({"plane": plane.id, "set": {"hidden": !plane.hidden}}));
         } else if r.double {
@@ -544,6 +549,9 @@ pub(crate) fn browser_rows(
                     ..Default::default()
                 },
             );
+            if let Some(at) = r.secondary {
+                menu = Some((at, crate::context_menu::Target::Annotation { id }));
+            }
             // A double-click opens it in its tool, in Annotate mode.
             if r.double {
                 crate::model_gdt::edit(app, id);
@@ -551,9 +559,9 @@ pub(crate) fn browser_rows(
         }
         // The notes on the plane, after its frames, read faded when the Notes eye hides them.
         let notes_hidden = app.session.folder_hidden(&kind_key(component, NOTES));
-        note_rows(app, rows, &plane_notes, depth + 2, plane.hidden || !folder_shown || notes_hidden);
+        menu = note_rows(app, rows, &plane_notes, depth + 2, plane.hidden || !folder_shown || notes_hidden).or(menu);
     }
-    notes_rows(app, rows, component, &notes, depth + 1, folder_shown);
+    menu = notes_rows(app, rows, component, &notes, depth + 1, folder_shown).or(menu);
     weld_rows(app, rows, &welds, depth + 1, folder_shown);
     menu
 }
@@ -609,10 +617,10 @@ fn notes_rows(
     notes: &[(u64, String, bool)],
     depth: usize,
     folder_shown: bool,
-) {
+) -> Option<(Pos2, crate::context_menu::Target)> {
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
     if notes.is_empty() {
-        return;
+        return None;
     }
     let key = kind_key(component, NOTES);
     let open = is_open(app, &key, true);
@@ -636,15 +644,23 @@ fn notes_rows(
         toggle(app, &key, true);
     }
     if !open {
-        return;
+        return None;
     }
-    note_rows(app, rows, notes, depth + 1, !shown || !folder_shown);
+    note_rows(app, rows, notes, depth + 1, !shown || !folder_shown)
 }
 
-/// One row per note, with its eye; a click selects it, as a click on its callout does. `faded`:
-/// what holds them (the folder, a plane, the Notes eye) is hidden.
-fn note_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, notes: &[(u64, String, bool)], depth: usize, faded: bool) {
+/// One row per note, with its eye; a click selects it, as a click on its callout does, and a
+/// right-click asks for the note's menu, as on its callout. `faded`: what holds them (the folder,
+/// a plane, the Notes eye) is hidden.
+fn note_rows(
+    app: &mut SolveApp,
+    rows: &mut crate::ui_kit::browser::Rows<'_>,
+    notes: &[(u64, String, bool)],
+    depth: usize,
+    faded: bool,
+) -> Option<(Pos2, crate::context_menu::Target)> {
     use crate::browser::{Row, Spec, node_row};
+    let mut menu = None;
     for (id, label, hidden) in notes {
         let row_key = format!("note:{id}");
         let r = node_row(
@@ -661,12 +677,17 @@ fn note_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, no
                 ..Default::default()
             },
         );
+        if let Some(at) = r.secondary {
+            crate::model_notes::select(app, Some(*id));
+            menu = Some((at, crate::context_menu::Target::Note { id: *id }));
+        }
         if r.eye {
             let _ = app.run("note.update", serde_json::json!({"note": id, "hidden": !hidden}));
         } else if r.clicked {
             crate::model_notes::select(app, Some(*id));
         }
     }
+    menu
 }
 
 /// A note's row: its first line, cut short.
