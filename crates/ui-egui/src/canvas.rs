@@ -512,6 +512,7 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || crate::place_gizmo::frame_anchor::contains_pointer(app, p)
         || app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::Measure { labels, .. } if labels.contains(p)))
         || app.dialog.as_ref().is_some_and(|d| crate::loft_handles::owns_pointer(d, p))
+        || weld_section_at(app, proj, p)
         || app.quick_measure.details().is_some() && app.quick_measure.labels.contains(p)
 }
 
@@ -702,6 +703,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         }
     }
     weld_extent_arrows(app, ui, painter, proj, &mut d);
+    weld_sections_view(app, ui, painter, proj, &mut d);
     if let Some((base, dir)) = anchor(app, &d)
         && let Some(bs) = proj.to_screen(base)
     {
@@ -2362,7 +2364,8 @@ fn drag_arrow_looked(
 fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
     let Kind::Weld(state) = &mut d.kind else { return };
     let p = &mut state.panel;
-    let Some([a, b]) = p.path_run.filter(|_| p.extent && p.extent_built()) else { return };
+    // a length picked on its own (6d) has its own arrows instead
+    let Some([a, b]) = p.path_run.filter(|_| p.extent && p.extent_built() && p.section_picked.is_none()) else { return };
     let (a, b) = (Vec3::new(a[0], a[1], a[2]), Vec3::new(b[0], b[1], b[2]));
     let Some(n) = (b - a).normalized() else { return };
     let Some(bs) = proj.to_screen(a) else { return };
@@ -2372,7 +2375,7 @@ fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
     let length_of =
         |v: &str| crate::length_input::eval(doc, if v.trim().is_empty() { "0" } else { v }, ValueKind::Length).ok().filter(|v| v.is_finite());
     if let Some(start) = length_of(&p.extent_start) {
-        let id = egui::Id::new("sc_weld_extent_start");
+        let id = egui::Id::unique("sc_weld_extent_start");
         drag_arrow_looked(
             doc,
             ui,
@@ -2393,8 +2396,159 @@ fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
     let base = a + n * length_of(&p.extent_start).unwrap_or(0.0).max(0.0);
     if let (Some(length), Some(ls)) = (length_of(&p.extent_length), proj.to_screen(base)) {
         let line = ArrowLine { base, bs: ls, n, l: length, signed: false, clear_px: 0.0, look: ArrowLook::Plain, max: None, head_on_value: false };
-        let id = egui::Id::new("sc_weld_extent_length");
+        let id = egui::Id::unique("sc_weld_extent_length");
         drag_arrow_to(doc, ui, painter, proj, line, id, half_height, &[], decimals, &mut p.extent_length, second_inks());
+    }
+}
+
+/// How near (px) the pointer lights up and picks a length of a weld's intermittent row (6d).
+const SECTION_REACH: f32 = 8.0;
+
+/// A length of the Weld panel's intermittent row on screen (6d): (other side, number), its ends,
+/// its own start and length where set, and whether it is left out.
+type SectionLine = ((bool, u32), Pos2, Pos2, bool);
+
+/// The [`SectionLine`]s of the Weld panel's row, both sides'.
+fn weld_section_lines(p: &crate::weld_panel::WeldPanelState, proj: &Proj) -> Vec<SectionLine> {
+    p.section_runs
+        .iter()
+        .flat_map(|(_, row)| row.iter())
+        .filter_map(|s| {
+            let span = p.section_span(s.other_side, s.number)?;
+            let [a, b] = span.run.map(|q| Vec3::new(q[0], q[1], q[2]));
+            let n = (b - a).normalized()?;
+            let skip = p.sections.iter().find(|e| e.number == s.number && e.other_side == s.other_side).map_or(s.skip, |e| e.skip);
+            Some(((s.other_side, s.number), proj.to_screen(a + n * span.start)?, proj.to_screen(a + n * (span.start + span.length))?, skip))
+        })
+        .collect()
+}
+
+/// The Instances to skip checkbox of the length from `a` to `b` on screen: above its centre.
+fn section_checkbox(a: Pos2, b: Pos2) -> egui::Rect {
+    egui::Rect::from_center_size(a.lerp(b, 0.5) - vec2(0.0, 18.0), vec2(14.0, 14.0))
+}
+
+/// Is `p` on a length of the open Weld panel's intermittent row, or on its checkbox?
+fn weld_section_at(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
+    let Some(Kind::Weld(state)) = app.dialog.as_ref().map(|d| &d.kind) else { return false };
+    let skipping = state.panel.skipping;
+    weld_section_lines(&state.panel, proj)
+        .iter()
+        .any(|&(_, a, b, _)| to_segment(p, a, b) <= SECTION_REACH || (skipping && section_checkbox(a, b).contains(p)))
+}
+
+/// The lengths of the Weld panel's intermittent row in the view (6d). The beads are one body per
+/// pair of end shapes, not one per length, so a length shows as a line along its joint: the one
+/// under the pointer lights up with "Section n of N · length", and a click picks it. The picked
+/// one has two drag arrows like From/To's, its start from the run's first end and its length,
+/// which stop at its neighbours and set its own start and length. A length left out is a faint
+/// line; while the Instances to skip field is active, a checkbox above each length's centre
+/// leaves it out.
+fn weld_sections_view(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
+    let Kind::Weld(state) = &mut d.kind else { return };
+    let p = &mut state.panel;
+    if p.section_runs.is_empty() {
+        return;
+    }
+    let doc = &app.session.doc;
+    let t = Tokens::get();
+    let lines = weld_section_lines(p, proj);
+    // nothing lights up while a handle is dragged, or over a placement handle
+    let hover = ui.input(|i| i.pointer.hover_pos()).filter(|h| ui.ctx().dragged_id().is_none() && !crate::place_gizmo::drawn_at(*h));
+    let under = hover.and_then(|h| {
+        lines
+            .iter()
+            .map(|l| (to_segment(h, l.1, l.2), l.0))
+            .filter(|(gap, key)| *gap <= SECTION_REACH && Some(*key) != p.section_picked)
+            .min_by(|x, y| x.0.total_cmp(&y.0))
+            .map(|(_, key)| key)
+    });
+    for &(key, a, b, skip) in &lines {
+        let (col, width) = if p.section_picked == Some(key) {
+            (t.accent, 4.0)
+        } else if under == Some(key) {
+            (t.accent, 5.0)
+        } else if skip {
+            (t.text.gamma_multiply(0.35), 1.5)
+        } else {
+            continue;
+        };
+        painter.line_segment([a, b], Stroke::new(width, col));
+    }
+    if let (Some(h), Some(key)) = (hover, under) {
+        // a click on the picked one goes to its arrows, so it takes none
+        let r = crate::motion::handle(
+            ui,
+            egui::Rect::from_center_size(h, vec2(2.0 * SECTION_REACH, 2.0 * SECTION_REACH)),
+            egui::Id::unique("sc_weld_section"),
+            egui::Sense::click(),
+        );
+        if r.clicked() {
+            p.section_picked = Some(key);
+        }
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        if let Some(span) = p.section_span(key.0, key.1) {
+            let text = format!("Section {} of {} · {}", key.1, span.of, format_len(doc, span.length));
+            let galley = painter.layout_no_wrap(text, egui::FontId::proportional(t.font_small), t.text);
+            let rect = egui::Rect::from_min_size(h + vec2(18.0, -18.0 - galley.size().y), galley.size()).expand(4.0);
+            painter.rect_filled(rect, 4.0, t.panel);
+            painter.galley(rect.min + vec2(4.0, 4.0), galley, t.text);
+        }
+    }
+    if p.skipping {
+        for &(key, a, b, skip) in &lines {
+            let rect = section_checkbox(a, b);
+            let r = crate::motion::handle(ui, rect, egui::Id::unique("sc_weld_section_skip").with(key), egui::Sense::click());
+            if r.clicked() {
+                p.section_mut(key.0, key.1).skip = !skip;
+            }
+            painter.rect_filled(rect, 2.0, t.panel);
+            painter.rect_stroke(rect, 2.0, Stroke::new(1.5, if r.hovered() { t.accent } else { t.text }), egui::StrokeKind::Inside);
+            if skip {
+                let tick = [rect.left_center() + vec2(3.0, 0.0), rect.center_bottom() - vec2(1.0, 3.0), rect.right_top() + vec2(-3.0, 3.0)];
+                painter.add(egui::Shape::line(tick.to_vec(), Stroke::new(1.8, t.text)));
+            }
+        }
+    }
+    let Some((side, number)) = p.section_picked else { return };
+    let Some(span) = p.section_span(side, number) else { return };
+    let [a, b] = span.run.map(|q| Vec3::new(q[0], q[1], q[2]));
+    let (Some(n), Some(bs)) = ((b - a).normalized(), proj.to_screen(a)) else { return };
+    let (half_height, decimals) = (app.cam.half_height(), app.preferences.length_decimals);
+    let [low, high] = span.room;
+    let length_of = |v: &str| crate::length_input::eval(doc, v, ValueKind::Length).ok().filter(|v| v.is_finite());
+    // the start, from the run's first end: its length kept, it stops at its neighbours
+    let mut start = format_len(doc, span.start);
+    let shown = start.clone();
+    let id = egui::Id::unique("sc_weld_section_start");
+    drag_arrow_looked(doc, ui, painter, proj, (a, bs, n), (span.start, true, 0.0, true), id, (half_height, decimals), ArrowLook::Plain, &mut start);
+    if start != shown
+        && let Some(v) = length_of(&start)
+    {
+        p.section_mut(side, number).start = Some(v.clamp(low, (high - span.length).max(low)));
+    }
+    // the length, on from the start: it stops at the next one
+    let begin = p.section_span(side, number).map_or(span.start, |s| s.start);
+    let base = a + n * begin;
+    let Some(ls) = proj.to_screen(base) else { return };
+    let mut length = format_len(doc, span.length);
+    let shown = length.clone();
+    let line = ArrowLine {
+        base,
+        bs: ls,
+        n,
+        l: span.length,
+        signed: false,
+        clear_px: 0.0,
+        look: ArrowLook::Plain,
+        max: Some(high - begin),
+        head_on_value: false,
+    };
+    drag_arrow_to(doc, ui, painter, proj, line, egui::Id::unique("sc_weld_section_length"), half_height, &[], decimals, &mut length, second_inks());
+    if length != shown
+        && let Some(v) = length_of(&length)
+    {
+        p.section_mut(side, number).length = Some(v.min(high - begin));
     }
 }
 

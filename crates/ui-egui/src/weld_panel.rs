@@ -186,6 +186,18 @@ pub struct WeldTypeDraft {
     overlap: String,
 }
 
+/// A length of an intermittent row on its run (6d): `start` mm from the run's first end and
+/// `length` long, between `room` (the previous length's end, or the run's first end, and the next
+/// one's start, or the run's last end); `of` lengths on its side.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SectionSpan {
+    pub run: [[f64; 3]; 2],
+    pub start: f64,
+    pub length: f64,
+    pub room: [f64; 2],
+    pub of: usize,
+}
+
 /// The command adapter consumes the active draft.
 #[derive(Clone, Debug)]
 pub struct WeldPanelState {
@@ -234,6 +246,15 @@ pub struct WeldPanelState {
     /// The straight run From/To is laid along, from the end its start is measured from, as the
     /// preview's builder tells it: the drag arrows for the start and the length stand on it.
     pub path_run: Option<[[f64; 3]; 2]>,
+    /// The lengths of an intermittent row in space, per side built, with the run they are laid
+    /// along from the end they are measured from, as the preview's builder tells them (6d).
+    pub section_runs: Vec<([[f64; 3]; 2], Vec<solidcraft_engine::doc::weld_fillet::PlacedSection>)>,
+    /// The lengths set on their own (6d), saved with the weld.
+    pub sections: Vec<solidcraft_engine::doc::weld::WeldSection>,
+    /// The length picked in the view, as (other side, number): its drag arrows are shown.
+    pub section_picked: Option<(bool, u32)>,
+    /// The Instances to skip field is active: each length has a checkbox in the view.
+    pub skipping: bool,
     pub both_sides: bool,
     pub staggered: bool,
     /// The start end's shape and the last end's (6c): square, tapered, rounded.
@@ -321,6 +342,10 @@ impl Default for WeldPanelState {
             extent_length: "100".into(),
             path_length: None,
             path_run: None,
+            section_runs: Vec::new(),
+            sections: Vec::new(),
+            section_picked: None,
+            skipping: false,
             both_sides: false,
             staggered: false,
             ends: 0,
@@ -377,6 +402,41 @@ impl WeldPanelState {
             WeldType::Butt | WeldType::Edge | WeldType::Seam => true,
             _ => false,
         }
+    }
+
+    /// The length `number` of a side's row as set on its own (6d), added with nothing set when it
+    /// has no edit yet.
+    pub fn section_mut(&mut self, other_side: bool, number: u32) -> &mut solidcraft_engine::doc::weld::WeldSection {
+        let at = match self.sections.iter().position(|s| s.number == number && s.other_side == other_side) {
+            Some(at) => at,
+            None => {
+                self.sections.push(solidcraft_engine::doc::weld::WeldSection { number, other_side, ..Default::default() });
+                self.sections.len() - 1
+            }
+        };
+        &mut self.sections[at]
+    }
+
+    /// Where the length `number` of a side's row stands on its run (6d), its own start and length
+    /// where set: see [`SectionSpan`].
+    pub fn section_span(&self, other_side: bool, number: u32) -> Option<SectionSpan> {
+        let (run, row) = self.section_runs.iter().find(|(_, row)| row.first().is_some_and(|s| s.other_side == other_side))?;
+        let along = |q: [f64; 3]| (0..3).map(|k| (q[k] - run[0][k]).powi(2)).sum::<f64>().sqrt();
+        let mut spans: Vec<(u32, [f64; 2])> = row
+            .iter()
+            .map(|s| {
+                let edit = self.sections.iter().find(|e| e.number == s.number && e.other_side == other_side);
+                let start = edit.and_then(|e| e.start).unwrap_or_else(|| along(s.ends[0]));
+                let length = edit.and_then(|e| e.length).unwrap_or_else(|| along(s.ends[1]) - along(s.ends[0]));
+                (s.number, [start, length])
+            })
+            .collect();
+        spans.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+        let k = spans.iter().position(|(n, _)| *n == number)?;
+        let [start, length] = spans[k].1;
+        let low = k.checked_sub(1).map_or(0.0, |j| spans[j].1[0] + spans[j].1[1]);
+        let high = spans.get(k + 1).map_or_else(|| along(run[1]), |(_, s)| s[0]);
+        Some(SectionSpan { run: *run, start, length, room: [low, high], of: row.len() })
     }
 
     /// Staggered is offered: a fillet's intermittent lengths on both sides (6b).

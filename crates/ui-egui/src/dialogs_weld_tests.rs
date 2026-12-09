@@ -399,6 +399,38 @@ fn weld_from_to_is_saved_on_the_types_that_build_it_and_edit_keeps_its_start() {
     assert_eq!(p["extent"], json!(["5", "20"]));
 }
 
+/// 6d: the row's lengths the preview tells reach the panel; a length's drag room ends at its
+/// neighbours (as edited), its edits are saved with the row only, and Edit Weld brings them back.
+#[test]
+fn weld_section_edits_stop_at_their_neighbours_and_are_saved_with_the_row() {
+    use solidcraft_engine::doc::weld_fillet::PlacedSection;
+    let at = |x: f64| [x, 0.0, 0.0];
+    let placed = |number, a, b| PlacedSection { number, ends: [at(a), at(b)], skip: false, other_side: false };
+    let row = vec![placed(1, 0.0, 10.0), placed(2, 40.0, 50.0), placed(3, 80.0, 90.0)];
+    let mut dialog = WeldDialog::default();
+    let preview = solidcraft_engine::weld_beads::WeldPreview { sections: vec![([at(0.0), at(100.0)], row)], ..Default::default() };
+    show_preview(&mut dialog, Ok(preview));
+    let p = &mut dialog.panel;
+    let span = p.section_span(false, 2).unwrap();
+    assert_eq!((span.start, span.length, span.room, span.of), (40.0, 10.0, [10.0, 80.0], 3));
+    assert!(p.section_span(true, 2).is_none(), "no other side's row was built");
+    p.section_mut(false, 2).length = Some(35.0);
+    p.section_mut(false, 3).skip = true;
+    assert_eq!(p.section_span(false, 3).unwrap().room, [75.0, 100.0], "the next one's room starts where the edited one ends");
+    assert_eq!(p.section_span(false, 1).unwrap().room, [0.0, 40.0]);
+    (p.spans, p.span_count) = (true, "3".into());
+    assert_eq!(params(&dialog).unwrap()["sections"], json!([{"number":2,"length":35.0},{"number":3,"skip":true}]));
+    dialog.panel.spans = false;
+    assert!(params(&dialog).unwrap().get("sections").is_none(), "no row, no lengths of it");
+    dialog.panel.spans = true;
+    let mut app = app();
+    app.run("weld.create", params(&dialog).unwrap()).unwrap();
+    let id = app.session.doc.welds[0].id;
+    edit(&mut app, id);
+    let Kind::Weld(state) = &app.dialog.as_ref().expect("Edit Weld opens the Weld panel").kind else { panic!() };
+    assert_eq!(state.panel.sections, dialog.panel.sections);
+}
+
 #[test]
 fn weld_tack_modes_and_butt_choices_save_only_applicable_dimensions() {
     use crate::weld_panel::WeldType;

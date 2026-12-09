@@ -74,6 +74,9 @@ pub struct WeldPreview {
     /// The straight run a From/To is laid along, from the end its start is measured from (6a,
     /// the From/To drag arrows).
     pub path_run: Option<[[f64; 3]; 2]>,
+    /// The lengths of an intermittent row in space, one entry per side built, with the run they
+    /// are laid along from the end they are measured from (6d, picked and dragged in the view).
+    pub sections: Vec<([[f64; 3]; 2], Vec<solidcraft_doc::weld_fillet::PlacedSection>)>,
 }
 
 /// [`build_weld_preview_noted`], saving in `settings` the start its From/To or intermittent
@@ -93,6 +96,14 @@ pub fn build_weld_preview_saving(settings: &mut WeldSettings, world: &ModelState
                 WeldNotice::PathRun { ends } => Some(*ends),
                 _ => None,
             }),
+            sections: built
+                .notices
+                .iter()
+                .filter_map(|n| match n {
+                    WeldNotice::Sections { run, sections } => Some((*run, sections.clone())),
+                    _ => None,
+                })
+                .collect(),
             beads: built.bodies,
         })
         .map_err(|e| e.to_string())

@@ -214,6 +214,7 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             state.notes = built.notes;
             state.panel.path_length = built.path_length;
             state.panel.path_run = built.path_run;
+            state.panel.section_runs = built.sections;
             built.beads
         }
         Err(why) => {
@@ -221,6 +222,7 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             state.notes.clear();
             state.panel.path_length = None;
             state.panel.path_run = None;
+            state.panel.section_runs.clear();
             Vec::new()
         }
     };
@@ -518,6 +520,8 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
             let start = if p.extent_start.trim().is_empty() { "0" } else { p.extent_start.as_str() };
             json!([start, p.extent_length])
         }),
+        // the row's lengths set on their own (6d), with the row they belong to
+        "sections":(p.spans && p.extent_built() && !p.sections.is_empty()).then_some(&p.sections),
         "both_sides":both_sides,
         // staggered: a fillet's intermittent lengths on both sides only (6b)
         "staggered":p.staggered_shown() && p.staggered,
@@ -784,6 +788,7 @@ pub(crate) fn edit(app: &mut SolveApp, id: u64) {
     p.side = if s.both_sides { 0 } else { usize::from(s.side == "other") };
     p.ends = ["square", "tapered", "rounded"].iter().position(|e| *e == s.ends).unwrap_or(p.ends);
     p.last_end = ["square", "tapered", "rounded"].iter().position(|e| *e == s.last_end.as_deref().unwrap_or(&s.ends)).unwrap_or(p.ends);
+    p.sections = s.sections.clone();
     if let Some(process) = &s.process {
         p.process = process.clone();
     }
