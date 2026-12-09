@@ -3027,7 +3027,8 @@ fn without_repeated_loops<'a>(kids: &[usize], loop_of: impl Fn(usize) -> Option<
             let l = loop_of(k)?;
             let size: f64 = l.segs.iter().map(Seg2::length).sum();
             let outer = l.ccw();
-            let reach = loop_reach(&outer, 1e-7 * (1.0 + size));
+            // Every point `same_region` measures on it, grown by twice its tolerance.
+            let reach = cad_geom::sketch::segs_reach(&outer.segs, 2.0 * (1e-7 * (1.0 + size))).map(|(min, max)| Aabb2 { min, max });
             Some((Region2 { outer, holes: Vec::new() }, size, reach))
         })
         .collect();
@@ -3085,36 +3086,6 @@ fn without_repeated_loops<'a>(kids: &[usize], loop_of: impl Fn(usize) -> Option<
         }
     }
     kids.iter().copied().filter(|k| !dropped.contains(k)).collect()
-}
-
-/// A box round every point of `l` that [`same_region`] measures with tolerance `tol`, grown by
-/// `2 tol` and round-off: a line's ends, an arc's whole circle, a curve's control points (a
-/// Bézier, and a conic of weight >= 0, stays within them). None when not finite or empty.
-fn loop_reach(l: &Loop2, tol: f64) -> Option<Aabb2> {
-    let mut bx = Aabb2::EMPTY;
-    for s in &l.segs {
-        let mut add = |p: Vec2| {
-            if !p.is_finite() {
-                return None;
-            }
-            bx.add(p);
-            Some(())
-        };
-        match *s {
-            Seg2::Line { a, b } => [a, b].into_iter().try_for_each(&mut add)?,
-            Seg2::Arc { center, radius, .. } => {
-                let r = Vec2::new(radius.abs(), radius.abs());
-                [center - r, center + r].into_iter().try_for_each(&mut add)?;
-            }
-            Seg2::Cubic { p0, p1, p2, p3 } => [p0, p1, p2, p3].into_iter().try_for_each(&mut add)?,
-            Seg2::Conic { a, apex, b, w } if w >= 0.0 && w.is_finite() => [a, apex, b].into_iter().try_for_each(&mut add)?,
-            Seg2::Conic { .. } => return None,
-            Seg2::Bezier { p, .. } => p.into_iter().try_for_each(&mut add)?,
-        }
-    }
-    let extent = [bx.min.x, bx.min.y, bx.max.x, bx.max.y].into_iter().fold(0.0, |m: f64, v| m.max(v.abs()));
-    let bx = bx.inflated(2.0 * tol + 1e-9 * (1.0 + extent));
-    (!bx.is_empty() && bx.min.is_finite() && bx.max.is_finite()).then_some(bx)
 }
 
 /// Why no single profile is bounded by a list of curves.
