@@ -1378,7 +1378,7 @@ fn segment_runs(
 /// body, or there is none.
 fn no_sheet(body: &Option<crate::BodyName>) -> DocError {
     match body {
-        Some(n) => DocError::Invalid(format!("`{n}` is not a sheet metal body")),
+        Some(n) => DocError::Invalid(crate::sheet::not_sheet_metal(n.as_ref())),
         None => DocError::Invalid("there is no sheet metal body".into()),
     }
 }
@@ -2353,7 +2353,7 @@ pub(super) fn sheet_eval(
                     st.surface_sheets
                         .iter()
                         .position(|s| &s.body == n)
-                        .ok_or_else(|| DocError::Invalid(format!("`{n}` is not a sheet metal body")))?,
+                        .ok_or_else(|| DocError::Invalid(crate::sheet::not_sheet_metal(n.as_ref())))?,
                 ],
                 None => (0..st.surface_sheets.len()).collect(),
             };
@@ -2428,11 +2428,9 @@ pub(super) fn sheet_eval(
                 s.bead_line(origin, normal, crate::apply_point(&m, a), crate::apply_point(&m, b))
             };
             let i = match body {
-                Some(n) => st
-                    .surface_sheets
-                    .iter()
-                    .position(|s| &s.body == n)
-                    .ok_or_else(|| DocError::Invalid(format!("`{n}` is not a sheet metal body")))?,
+                Some(n) => {
+                    st.surface_sheets.iter().position(|s| &s.body == n).ok_or_else(|| DocError::Invalid(crate::sheet::not_sheet_metal(n.as_ref())))?
+                }
                 None => {
                     let on: Vec<usize> =
                         (0..st.surface_sheets.len()).filter(|&i| st.surface_sheets.get(i).is_some_and(|s| on(s, a0, b0).is_ok())).collect();
