@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use cad_values::Vec3;
 use solidcraft_geom::Mesh;
-use solidcraft_geom::tess::TessPlan;
+use solidcraft_kernel::api::TessPlan;
 use solidcraft_kernel::{self as kernel, Body};
 
 use super::ModelBody;
@@ -122,7 +122,7 @@ impl PlacedMesh {
     /// The definition's display plan at quality `q` (made once, in its own cell), moved here.
     pub(super) fn plan(&self, q: crate::display_quality::DisplayQuality, name: &str) -> Option<Arc<TessPlan>> {
         let source = definition_plan(&self.body, self.plans.get(q.index())?, q, name)?;
-        Some(Arc::new(source.transformed(&self.transform)))
+        Some(Arc::new(kernel::transformed_plan(&source, &self.transform)))
     }
 
     /// The definition's display plan mesh at quality `q`, moved here.
@@ -255,8 +255,10 @@ pub(super) fn reference_mesh(body: &Body, mesh: &OnceLock<Arc<Mesh>>, tolerance:
 /// Display lines for an imported triangle mesh: open boundaries, non-manifold sides and
 /// creases of at least 30 degrees. The shared vertex indices come from the existing mesh body;
 /// the geometry, winding and triangle topology are left to the importer. Sides the reader
-/// marked as fan diagonals are left out whatever their fold: a polygon fan split added them
-/// inside a face, so no surface boundary or crease runs along them (#26924).
+/// marked as fan diagonals are left out whatever their fold when they are an interior side of
+/// exactly two valid triangles, as a polygon fan split's own diagonal is: a degenerate
+/// neighbour or a second face using the side turns it into a boundary or a non-manifold side,
+/// which is drawn (#26924).
 fn mesh_outlines(positions: &[Vec3], triangles: &[[u32; 3]], fan_diagonals: &[[u32; 2]]) -> Vec<Vec<Vec3>> {
     let normal = |index: usize| {
         let t = triangles.get(index)?;
@@ -280,7 +282,7 @@ fn mesh_outlines(positions: &[Vec3], triangles: &[[u32; 3]], fan_diagonals: &[[u
     let mut edges = Vec::new();
     for side in sides.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
         let Some(&(a, b, _)) = side.first() else { continue };
-        if marked.contains(&(a, b)) {
+        if marked.contains(&(a, b)) && side.len() == 2 {
             continue;
         }
         let visible = match side {
@@ -419,7 +421,7 @@ mod tests {
     use cad_values::{Plane, Vec2};
 
     use super::*;
-    use solidcraft_geom::tess::EvaluateMesh as _;
+    use solidcraft_kernel::services::tess::EvaluateMesh as _;
 
     #[test]
     fn fan_diagonals_stay_out_of_the_drawn_edges() {
@@ -439,6 +441,27 @@ mod tests {
         assert_eq!(mesh_outlines(&p, &triangles, &[[0, 2]]).len(), 4);
         // A pair that collapsed onto one vertex marks no side and hides nothing.
         assert_eq!(mesh_outlines(&q, &triangles, &[[1, 1]]).len(), 5);
+    }
+
+    #[test]
+    fn fan_diagonal_marks_keep_the_boundaries_and_non_manifold_sides_they_leave() {
+        // A fan-split face whose first triangle collapsed onto the split's own line: the
+        // degenerate triangle carries no normal, so the mark's side has one valid incident
+        // triangle and is the surface boundary it used to be. Hiding it would erase the
+        // outline the reader's face leaves (#26924).
+        let p = [Vec3::ZERO, Vec3::X, Vec3::X * 2., Vec3::new(0., 1., 0.)];
+        let triangles = [[0, 1, 2], [0, 2, 3]];
+        let edges = mesh_outlines(&p, &triangles, &[[0, 2]]);
+        assert_eq!(edges.len(), 3, "{edges:?}");
+        assert!(edges.iter().any(|e| e == &[Vec3::ZERO, Vec3::X * 2.] || e == &[Vec3::X * 2., Vec3::ZERO]), "{edges:?}");
+        // A second face using the marked pair as its own side makes it non-manifold: the
+        // three triangles leave seven distinct sides and every one is drawn, as before the
+        // mark existed.
+        let p = [Vec3::ZERO, Vec3::new(0.5, 1., 0.5), Vec3::X, Vec3::new(0.5, -1., 0.5), Vec3::new(0.5, 0., -1.)];
+        let triangles = [[0, 1, 2], [0, 2, 3], [0, 2, 4]];
+        let edges = mesh_outlines(&p, &triangles, &[[0, 2]]);
+        assert_eq!(edges.len(), 7, "{edges:?}");
+        assert!(edges.iter().any(|e| e == &[Vec3::ZERO, Vec3::X] || e == &[Vec3::X, Vec3::ZERO]), "{edges:?}");
     }
 
     #[test]

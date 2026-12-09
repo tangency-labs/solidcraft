@@ -3,8 +3,10 @@
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
+use solidcore_record::brep::history::FaceProv;
 
 use crate::Backend;
+use crate::assembly::Assembly;
 use crate::sweep::{Helix, PathSpan, PointPath, RailFit, SolidMotion, SweepOptions};
 
 /// Which boolean: the names are saved in designs, so they never change.
@@ -144,6 +146,10 @@ pub enum RevolveSides<'a> {
     /// Each run of free-form segments the predicate calls one curve turned as that curve into
     /// one face.
     JoinFreeForm(OneCurve<'a>),
+    /// [`RevolveSides::JoinArcs`] and [`RevolveSides::JoinFreeForm`] together: contiguous pieces
+    /// of one circle joined, and each run of free-form segments the predicate calls one curve
+    /// turned as that curve into one face.
+    JoinArcsAndFreeForm(OneCurve<'a>),
 }
 
 impl std::fmt::Debug for RevolveSides<'_> {
@@ -152,6 +158,7 @@ impl std::fmt::Debug for RevolveSides<'_> {
             RevolveSides::AsDrawn => "AsDrawn",
             RevolveSides::JoinArcs => "JoinArcs",
             RevolveSides::JoinFreeForm(_) => "JoinFreeForm",
+            RevolveSides::JoinArcsAndFreeForm(_) => "JoinArcsAndFreeForm",
         })
     }
 }
@@ -341,6 +348,12 @@ pub trait Modelling: Backend {
         whole: bool,
         sides: RevolveSides<'_>,
     ) -> Result<Vec<Self::Form>, Self::Error>;
+    /// Whether the material of the solids `parts`, placed in one frame, is its own mirror image
+    /// in the plane through `origin` square to `normal`, decided on their faces and edges.
+    /// `None` from a kernel that does not decide this.
+    fn mirror_symmetric(&self, _parts: &[&Self::Form], _origin: Vec3, _normal: Vec3) -> Result<Option<bool>, Self::Error> {
+        Ok(None)
+    }
     /// `a` with `b` by `op`. `None` when nothing is left.
     fn boolean(&self, a: &Self::Form, b: &Self::Form, op: BoolOp) -> Result<Option<Self::Form>, Self::Error>;
     /// Constant-radius rounds of the edges nearest `edges`, turning at side edges as `turn` says.
@@ -423,9 +436,15 @@ pub trait Modelling: Backend {
     fn loft(&self, sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], fit: RailFit) -> Result<Self::Form, Self::Error>;
     /// A loft through regions with matching hole counts: the hole walls share the end caps.
     fn loft_regions(&self, sections: &[(Plane, Region2)]) -> Result<Self::Form, Self::Error>;
-    /// A solid from a planar loop to an apex off its plane, following 0 to 2 guide `rails`.
+    /// A solid from a planar loop to an apex off its plane, following 0 to 16 guide `rails`.
     fn loft_to_point(&self, plane: &Plane, section: &Loop2, apex: Vec3, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Self::Form, Self::Error>;
     /// A solid from a planar loop to an apex off its plane that closes in a dome instead of a
     /// point: its walls reach the apex tangent to the plane through it parallel to the section's.
     fn loft_to_point_tangent(&self, plane: &Plane, section: &Loop2, apex: Vec3) -> Result<Self::Form, Self::Error>;
+    /// The body `assembly` builds ([`crate::assembly`]), finished into a record in canonical order:
+    /// with the history over its one operand when `from` gives it and the provenance of each of
+    /// the assembly's faces (in its face order, taken-away faces skipped), each kept edge the
+    /// operand edge it is, each re-made one the operand edges it is a piece of, and each new one
+    /// where its two faces meet; with none otherwise.
+    fn assemble(&self, assembly: &Assembly, from: Option<(&Self::Form, Vec<FaceProv>)>) -> Result<Self::Form, Self::Error>;
 }

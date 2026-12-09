@@ -769,6 +769,55 @@ fn motion_study_plays_and_exports() {
     assert_eq!(run(&mut s, "motion.list", json!({}))["studies"].as_array().map(Vec::len), Some(0));
 }
 
+/// `motion.play` with `preview` only shows a step, as a joint drag shows its frames: the design and
+/// its history stay as they are, the step's moves are the drag preview over the world the first
+/// previewed step began on, and they are the moves a play without `preview` applies, which ends
+/// the preview.
+#[test]
+fn motion_play_preview_shows_a_step_without_changing_the_design() {
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 100, "keys": [{"joint": "Rail", "points": [[0, 10], [100, -5]]}]}));
+    let design = s.doc.clone();
+    let undo = s.undo.len();
+    let b = occ(&s, "B");
+    let r = run(&mut s, "motion.play", json!({"study": "Push", "step": 50, "preview": true}));
+    assert!(r["moved"] == true && r["positions"].as_array().is_some_and(Vec::is_empty), "{r}");
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &design) && s.undo.len() == undo, "a preview changes neither the design nor its history");
+    assert!(s.play_preview.as_ref().is_some_and(|p| std::sync::Arc::ptr_eq(&p.design, &design)));
+    let shown = s.drag_moves().get(&b).copied().expect("B is shown moved");
+    // A later step is shown over the same world, with the same design.
+    let world = s.play_preview.as_ref().map(|p| p.world.clone()).unwrap();
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 20, "preview": true}));
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &design) && s.undo.len() == undo);
+    assert!(s.play_preview.as_ref().is_some_and(|p| std::sync::Arc::ptr_eq(&p.world, &world)), "the steps share the world they began on");
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 50, "preview": true}));
+    // The step shown is the step a play applies; applying it ends the preview.
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 50}));
+    let applied = s.doc.occurrences.iter().find(|o| o.id == b).map(|o| o.transform).unwrap();
+    assert!(shown.iter().flatten().zip(applied.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-9), "{shown:?} vs {applied:?}");
+    assert!((b_x(&s) - 12.5).abs() < 1e-6, "{}", b_x(&s));
+    assert!(s.play_preview.is_none() && s.drag_moves().is_empty() && s.undo.len() == undo + 1, "applying a step ends the preview");
+}
+
+/// A part an exploded view shows apart keeps the view's shift in a previewed step, as it does in
+/// an applied one (#25873): B shown 50 mm up is previewed 50 mm up where the step puts it, not
+/// back on the rail, so applying the step moves nothing that was shown.
+#[test]
+fn motion_play_preview_keeps_an_exploded_views_shift() {
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 100, "keys": [{"joint": "Rail", "points": [[0, 10], [100, -5]]}]}));
+    run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": "B", "translate": [0, 0, 50]}]}));
+    run(&mut s, "explode.show", json!({"view": "Apart"}));
+    let b = occ(&s, "B");
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 50, "preview": true}));
+    let shown = s.drag_moves().get(&b).copied().expect("B is shown moved");
+    let design = s.doc.occurrences.iter().find(|o| o.id == b).map(|o| o.transform).unwrap();
+    assert!((shown[3][2] - design[3][2] - 50.0).abs() < 1e-9, "shown 50 mm over the design: {shown:?} vs {design:?}");
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 50}));
+    let applied = s.pending_moves.get(&b).copied().expect("the applied step keeps B shown apart");
+    assert!(shown.iter().flatten().zip(applied.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-9), "{shown:?} vs {applied:?}");
+}
+
 /// A placement's name in a motion CSV is one field, whatever it holds (#12728). A comma is kept in
 /// quotes, where it used to become a space; a quote or a line break no longer splits the row; and a
 /// name that a spreadsheet would run as a formula opens as text.
@@ -4566,4 +4615,64 @@ fn route_check_reports_where_a_cable_of_set_length_is_too_short() {
     // A saved route reads its own lengths: the call cannot give others.
     let e = s.execute("route.check", &json!({"route": made["route"], "lengths": [50.0], "joint": "Hinge", "from": 0, "to": 90})).unwrap_err();
     assert!(e.to_string().contains("its own lengths"), "{e}");
+}
+
+fn placed_part(id: u64, component: u64, parent: u64, x: f64) -> solidcraft_doc::Occurrence {
+    let mut transform = solidcraft_doc::IDENTITY;
+    transform[0][0] = 1.0 + x / 7.0;
+    transform[0][3] = x;
+    transform[1][2] = x * 0.1;
+    solidcraft_doc::Occurrence {
+        id,
+        component,
+        parent,
+        name: format!("part{id}"),
+        transform,
+        base_transform: None,
+        grounded: false,
+        bom_type: None,
+        expressed_moves: Vec::new(),
+    }
+}
+
+/// Three levels, the second component placed twice, one id used twice and one parent that does
+/// not exist.
+fn placed_parts() -> solidcraft_doc::Document {
+    solidcraft_doc::Document {
+        occurrences: vec![
+            placed_part(1, 1, 0, 10.0),
+            placed_part(2, 2, 1, 3.3),
+            placed_part(3, 2, 1, 5.1),
+            placed_part(4, 4, 2, 0.7),
+            placed_part(4, 5, 2, 9.9),
+            placed_part(6, 6, 77, 2.2),
+        ],
+        ..solidcraft_doc::Document::default()
+    }
+}
+
+/// `positions` against the search for each occurrence's world that it used to make, on `doc`.
+fn positions_same_as_old(doc: solidcraft_doc::Document) {
+    let bits = |m: &solidcraft_doc::Mat| m.iter().flatten().map(|x| x.to_bits()).collect::<Vec<u64>>();
+    let s = Session::new(doc);
+    let got = super::positions(&s);
+    let old_world = |id| solidcraft_doc::joints::occurrence_world(&s.doc, id);
+    let old: Vec<(String, solidcraft_doc::Mat)> = s.doc.occurrences.iter().map(|o| (o.name.clone(), old_world(o.id))).collect();
+    assert!(got.len() >= old.len());
+    for ((name, world), (was_name, was)) in got.iter().zip(&old) {
+        assert_eq!((name, bits(world)), (was_name, bits(was)));
+    }
+}
+
+/// #27896: each occurrence's world is looked up once for the design, and `positions` puts it
+/// where the search for each one did, to the bit.
+#[test]
+fn positions_are_where_each_occurrence_is_as_before() {
+    positions_same_as_old(placed_parts());
+    // With a flexible occurrence's copy posed, which `positions` lists after the occurrences.
+    let mut doc = placed_parts();
+    let transform = placed_part(0, 0, 0, 4.4).transform;
+    doc.assembly.poses = vec![solidcraft_doc::joints::PlacedPose { occurrence: 2, through: Vec::new(), inner: 4, transform }];
+    doc.assembly.order_poses();
+    positions_same_as_old(doc);
 }

@@ -617,6 +617,12 @@ fn compute_constraint(app: &SolveApp, places: &[Vec<u64>]) -> MoveConstraint {
     let mut blocked: Vec<(&[u64], u64, String)> = Vec::new();
     for path in places {
         let Some(&occ_id) = path.last() else { continue };
+        // Move/Copy places a component on purpose, so a grounded one moves and stays grounded
+        // (`move_grounded`). Grounding stops drags and joints, not this dialog. A design's
+        // first component is grounded when it is made, so without this it could never move here.
+        if is_grounded(app, occ_id) && s.held_by_rigid_group(occ_id).is_none() {
+            continue;
+        }
         if let Err(err) = s.drag_group(path) {
             blocked.push((path.as_slice(), occ_id, err.to_string()));
         }
@@ -875,6 +881,9 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
                     "space": "world",
                     "capture": false,
                 });
+                if is_grounded(app, occurrence) {
+                    cmd_params["move_grounded"] = json!(true);
+                }
                 if let Some(ref matrix) = matrix {
                     cmd_params["matrix"] = json!(matrix);
                     cmd_params["tolerance"] = json!(1e-6);
@@ -901,6 +910,11 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
         out.push(("solid.move".to_string(), p));
     }
     Ok(out)
+}
+
+/// Whether the occurrence `id` is grounded.
+fn is_grounded(app: &SolveApp, id: u64) -> bool {
+    app.session.doc.occurrences.iter().any(|o| o.id == id && o.grounded)
 }
 
 /// Expand floating joint chains so moving or previewing any member carries its free connected group.
@@ -1239,13 +1253,13 @@ fn length(app: &SolveApp, v: f64) -> String {
 }
 
 fn len(app: &SolveApp, s: &str) -> Result<f64, String> {
-    crate::length_input::eval(&app.session.doc, s, ValueKind::Length)
+    crate::length_input::eval_or_zero(&app.session.doc, s, ValueKind::Length)
         .map_err(|e| e.to_string())
         .and_then(|v| if v.is_finite() { Ok(v) } else { Err("not a number".into()) })
 }
 
 fn ang(app: &SolveApp, s: &str) -> Result<f64, String> {
-    crate::length_input::eval(&app.session.doc, s, ValueKind::Angle)
+    crate::length_input::eval_or_zero(&app.session.doc, s, ValueKind::Angle)
         .map_err(|e| e.to_string())
         .and_then(|v| if v.is_finite() { Ok(v) } else { Err("not a number".into()) })
 }
@@ -1338,10 +1352,10 @@ fn names(p: &Value) -> Vec<String> {
     p.get("bodies").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
 }
 
-/// Whether Keep Axes With Body is ticked. It starts unticked, so an ordinary Move moves what it
-/// always did.
-pub(crate) fn keeps_axes(_app: &SolveApp, d: &Dialog) -> bool {
-    d.extra.get("keep_axes").and_then(Value::as_bool).unwrap_or(false)
+/// Whether Keep Axes With Body is ticked. It starts ticked in Creative Mode and unticked
+/// otherwise, so an ordinary Move moves what it always did.
+pub(crate) fn keeps_axes(app: &SolveApp, d: &Dialog) -> bool {
+    d.extra.get("keep_axes").and_then(Value::as_bool).unwrap_or_else(|| crate::creative_mode::on(app))
 }
 
 /// The construction axes held only by fixed points (a Center Pole) whose line runs through one
@@ -1370,14 +1384,19 @@ pub(crate) fn axes_through(app: &SolveApp, editing: Option<u64>, bodies: &[Strin
     through
 }
 
-/// Whether the construction axis `feature` is drawn through two fixed points (or the origin), so
-/// nothing a Move does takes it along unless it is carried.
+/// Whether the construction axis `feature` is a Center Pole: drawn through two fixed points (or
+/// the origin), or square to a body's face through a fixed point on it, as Creative Mode's face
+/// pole is. A Move takes neither along unless it is carried; an axis from a point of a body out to
+/// a fixed point (a tether) is neither, and stays.
 fn fixed_points_axis(app: &SolveApp, feature: u64) -> bool {
+    use solidcraft_engine::doc::FeatureKind::ConstructionAxis;
     use solidcraft_engine::doc::construct::{AxisDef, GeoRef};
     let fixed = |g: &GeoRef| matches!(g, GeoRef::Point { .. } | GeoRef::Origin);
-    app.session.doc.feature(feature).is_some_and(
-        |f| matches!(&f.kind, solidcraft_engine::doc::FeatureKind::ConstructionAxis { def: AxisDef::TwoPoints { a, b } } if fixed(a) && fixed(b)),
-    )
+    app.session.doc.feature(feature).is_some_and(|f| match &f.kind {
+        ConstructionAxis { def: AxisDef::TwoPoints { a, b } } => fixed(a) && fixed(b),
+        ConstructionAxis { def: AxisDef::NormalToFace { face: GeoRef::Face { .. }, point } } => fixed(point),
+        _ => false,
+    })
 }
 
 /// The current type's move, or what it still needs picked.
@@ -1441,15 +1460,17 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
     // parameter conversion which unit these distances use.
     let point_delta = |t: Vec3| json!(<[f64; 3]>::from(t).map(|distance| format!("{distance} mm")));
     let mut p = targets_json(app, d);
+    let axis_len = |s: &str| crate::length_input::or_zero(&app.session.doc, s, ValueKind::Length);
+    let axis_ang = |s: &str| crate::length_input::or_zero(&app.session.doc, s, ValueKind::Angle);
     match *mode {
-        TRANSLATE => p["translate"] = json!([x, y, z]),
+        TRANSLATE => p["translate"] = json!([axis_len(x), axis_len(y), axis_len(z)]),
         FREE => {
             let a = [ang(app, rx)?, ang(app, ry)?, ang(app, rz)?];
             let turned: Vec<usize> = (0..3).filter(|i| a[*i].abs() > 1e-12).collect();
             let zero_param: Vec<usize> =
                 (0..3).filter(|i| a[*i].abs() <= 1e-12 && !solidcraft_engine::doc::expr::references([rx, ry, rz][*i]).is_empty()).collect();
             if turned.is_empty() && zero_param.is_empty() {
-                p["translate"] = json!([x, y, z]);
+                p["translate"] = json!([axis_len(x), axis_len(y), axis_len(z)]);
                 // A rotation kept from an edited move about another axis.
                 for k in ["axis", "angle", "origin"] {
                     if let Some(v) = d.extra.get(k) {
@@ -1467,7 +1488,7 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
                 let r = gizmo::turn_of(a, order(d));
                 let (axis, th) = gizmo::axis_angle(&r);
                 p["origin"] = if items(d, 1).is_empty() { d.extra.get("origin").cloned().unwrap_or_else(|| num(piv)) } else { num(piv) };
-                p["translate"] = json!([x, y, z]);
+                p["translate"] = json!([axis_len(x), axis_len(y), axis_len(z)]);
                 let single = match turned.as_slice() {
                     [i] => Some(*i),
                     [] => zero_param.first().copied(),
@@ -1477,7 +1498,7 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
                     // A single turn keeps its angle expression and pivot independently.
                     Some(i) => {
                         p["axis"] = json!([[1, 0, 0], [0, 1, 0], [0, 0, 1]][i]);
-                        p["angle"] = json!([rx, ry, rz][i]);
+                        p["angle"] = json!(axis_ang([rx, ry, rz][i]));
                     }
                     None => {
                         p["axis"] = json!([axis.x, axis.y, axis.z]);
@@ -1503,7 +1524,7 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
                 p["axis"] = json!([a.x, a.y, a.z]);
             }
             ang(app, angle)?;
-            p["angle"] = json!(angle);
+            p["angle"] = json!(axis_ang(angle));
             // A body's edge or round face is kept as a reference, so the turn follows it when an
             // earlier step moves the body (#17974).
             if let Some(about) = items(d, 1).first().and_then(turn_about) {

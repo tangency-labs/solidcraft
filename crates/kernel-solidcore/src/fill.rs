@@ -14,6 +14,8 @@
 //! order asked: the neighbour as a height over its tangent plane to that order
 //! (`solidcraft_geom::linkage`).
 
+use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Curve2};
 use solidcraft_geom::bspline::{HPoint, SplineError};
@@ -21,8 +23,6 @@ use solidcraft_geom::fill_general::{Across, MAX_FILL_POINTS, Station};
 use solidcraft_geom::fill_iso::{IsoEdge, IsoFill, IsoSpec};
 use solidcraft_geom::fill_matched::{MatchedFill, MatchedSpec};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_services::brep::eval::CurveEval;
-use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
 use crate::body::Body;
 use crate::bridge::Continuity;
@@ -117,8 +117,8 @@ fn partition_tensor(source: &solidcraft_geom::bspline::NurbsSurface, tolerance: 
 }
 
 fn checked_rechart(sheet: &Body) -> Result<()> {
-    let native = solidcraft_smlib::Brep::from_record(sheet.record(), true).map_err(|e| KernelError::smlib("recharted subdivision sheet", e))?;
-    let checked = native.check(solidcraft_smlib::CheckLevel::All).map_err(|e| KernelError::smlib("recharted subdivision sheet", e))?;
+    let native = solidcraft_smlib::Brep::from_record(sheet.record(), true).map_err(|e| crate::smlib_error("recharted subdivision sheet", e))?;
+    let checked = native.check(solidcraft_smlib::CheckLevel::All).map_err(|e| crate::smlib_error("recharted subdivision sheet", e))?;
     if !checked.is_valid() {
         return Err(KernelError::Invalid(format!("recharted subdivision sheet failed native validation: {checked}")));
     }
@@ -320,6 +320,7 @@ fn general_fill(
         IsoSpec { tol: face_tolerance(body), angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(), crown, corner_turn: CORNER_TURN_DEG.to_radians(), points };
     let fill = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &spec).map_err(spline_error)?;
     let made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
+    refuse_flat_corners(&made)?;
     let a = fill.achieved;
     let report = PatchReport {
         general: true,
@@ -331,6 +332,36 @@ fn general_fill(
         point_gap: a.point_deviation,
     };
     Ok((made, report))
+}
+
+/// Refuses a general fill with a flat corner: a corner of one of its patches where the surface's
+/// u and v directions are parallel, which the kernel's check refuses (`SmSurface::Test #1 Bad
+/// Surf FlatCorner`) and Stitch runs that check (#27709). Each corner of the loop is a corner of
+/// a patch, and where two edges meet tangent to each other there and the loop turns back (a
+/// cusp), the patch's two sides leave that corner along one line: no four-sided patch on them
+/// has a corner the check accepts. The fill's other corners (the middles of a side and the
+/// centre of a loop of five or more, the ring of a loop with fewer than three corners) are asked
+/// too, so the message gives the cusp as the usual cause, not the only one. Whether a corner is
+/// flat is the kernel's own test of the built faces
+/// ([`solidcraft_smlib::Brep::face_flat_corners`], as Surface Boundary asks it); the refusal names
+/// the first such corner. (A planar loop is its plane, and a height field's u and v directions
+/// project onto its plane's two axes, so neither path has a flat corner and neither is asked.)
+fn refuse_flat_corners(made: &Body) -> Result<()> {
+    let smlib = made.smlib()?;
+    for face in 0..made.face_count() {
+        let flat = smlib.face_flat_corners(face).map_err(|e| crate::smlib_error("patch: SMLib flat corners", e))?;
+        if let Some(&[x, y, z]) = flat.first() {
+            // to the thousandth, with no "-0.000"
+            let mm = |v: f64| (v * 1000.0).round() / 1000.0 + 0.0;
+            return Err(KernelError::Invalid(format!(
+                "patch: the patch's two directions run parallel at its corner at ({:.3}, {:.3}, {:.3}), which the kernel's check (and so Stitch) refuses. A patch gets such a corner where two edges of the loop meet tangent to each other and the loop turns back there: fill a loop whose edges meet at an angle at every corner",
+                mm(x),
+                mm(y),
+                mm(z)
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// How far (degrees) the loop may turn at a vertex for it not to be a corner of the loop.
@@ -533,7 +564,7 @@ fn iso_edge(record: &b::Brep, piece: &Piece) -> Result<IsoEdge> {
 /// it is outward, whether its boundary runs the edge the loop's way, and how much of it is read
 /// (`order`: its tangent plane for G1, and its jet to that order above).
 struct Beside {
-    surface: SurfaceEval,
+    surface: ExactSurface,
     side: f64,
     along: bool,
     edge: usize,
@@ -549,7 +580,7 @@ impl Beside {
             return Err(KernelError::Invalid("an edge of the loop lies between two faces: g1 and up need the one face beside it".into()));
         };
         let face = record.faces.get(u.face as usize).ok_or_else(|| KernelError::Failed("patch: face reference".into()))?;
-        let surface = SurfaceEval::new(face.parameters())
+        let surface = ExactSurface::new(face.parameters())
             .map_err(|err| KernelError::Invalid(format!("the face beside edge {e} cannot be evaluated: {err}")))?;
         let outward = record
             .shells
@@ -588,7 +619,7 @@ impl Beside {
         let edge = record.edges.get(self.edge).ok_or_else(|| KernelError::Failed("patch: edge reference".into()))?;
         let [a, z] = edge.interval;
         let tau = if self.forward { t } else { a + z - t };
-        let curve = CurveEval::new(edge.parameters()).map_err(|e| KernelError::Invalid(e.to_string()))?;
+        let curve = ExactCurve::read(edge.parameters()).map_err(|e| KernelError::Invalid(e.to_string()))?;
         let Some((p, d)) = curve.derivs(tau) else { return Ok(None) };
         let Some(tangent) = (d * if self.forward { 1.0 } else { -1.0 }).normalized() else { return Ok(None) };
         let uv =
@@ -605,9 +636,10 @@ impl Beside {
             return Ok(Some(Across { leave, normal, bend: None, jet: None }));
         }
         let bend = Some(normal * normal_curvature(&self.surface, uv, normal, leave)?);
-        let jet = solidcraft_geom::linkage::surface_jet(&self.surface, uv, normal, leave, order).ok_or_else(|| {
-            KernelError::Invalid(format!("not supported yet: g{order} to a face whose surface has no derivatives of order {order} there"))
-        })?;
+        let jet =
+            solidcraft_geom::linkage::surface_jet(&crate::record_geometry::SurfaceRef(&self.surface), uv, normal, leave, order).ok_or_else(|| {
+                KernelError::Invalid(format!("not supported yet: g{order} to a face whose surface has no derivatives of order {order} there"))
+            })?;
         Ok(Some(Across { leave, normal, bend, jet: Some(jet) }))
     }
 }
@@ -619,7 +651,7 @@ fn continuity_order(g: Continuity) -> usize {
 
 /// The normal curvature of a surface at `uv` along the unit tangent `w`: `n·r''` of the unit-speed
 /// curve on it leaving that way (the second fundamental form, exact second derivatives).
-fn normal_curvature(s: &SurfaceEval, uv: [f64; 2], n: Vec3, w: Vec3) -> Result<f64> {
+fn normal_curvature(s: &ExactSurface, uv: [f64; 2], n: Vec3, w: Vec3) -> Result<f64> {
     let fail = || KernelError::Failed("patch: the face beside an edge has no curvature there".into());
     let (_, ru, rv) = s.derivs(uv[0], uv[1]).ok_or_else(fail)?;
     let (ruu, ruv, rvv) = s.second(uv[0], uv[1]).ok_or_else(fail)?;
@@ -738,7 +770,7 @@ fn picked_loop(record: &b::Brep, at: &[Vec3], reach: f64) -> Result<Vec<(usize, 
 fn nearest_edge(record: &b::Brep, p: Vec3, reach: f64) -> Option<usize> {
     let mut best: Option<(f64, usize)> = None;
     for (i, e) in record.edges.iter().enumerate() {
-        let Ok(c) = CurveEval::new(e.parameters()) else { continue };
+        let Ok(c) = ExactCurve::read(e.parameters()) else { continue };
         let [t0, t1] = e.interval;
         for k in 0..=32 {
             let Some(q) = c.point(t0 + (t1 - t0) * k as f64 / 32.0) else { continue };
@@ -755,7 +787,7 @@ fn nearest_edge(record: &b::Brep, p: Vec3, reach: f64) -> Option<usize> {
 /// its end, the start being the edge's own vertex (an imported edge's curve may end a little off
 /// it).
 struct Side {
-    curve: CurveEval,
+    curve: ExactCurve,
     interval: [f64; 2],
     forward: bool,
     start: Vec3,
@@ -764,7 +796,7 @@ struct Side {
 impl Side {
     fn new(record: &b::Brep, e: usize, forward: bool) -> Result<Side> {
         let edge = record.edges.get(e).ok_or_else(|| KernelError::Failed("patch: edge reference".into()))?;
-        let curve = CurveEval::new(edge.parameters()).map_err(|err| KernelError::Invalid(format!("edge {e} cannot be sampled: {err}")))?;
+        let curve = ExactCurve::read(edge.parameters()).map_err(|err| KernelError::Invalid(format!("edge {e} cannot be sampled: {err}")))?;
         let v = edge.vertices[if forward { 0 } else { 1 }];
         let start = record.vertices.get(v as usize).map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]));
         let start = start.ok_or_else(|| KernelError::Failed("patch: vertex reference".into()))?;
@@ -944,7 +976,7 @@ fn patch_body(body: &Body, record: &b::Brep, chain: &[(usize, bool)], surface: b
     }
     let mut made = assemble(Parts { vertices, edges, faces: vec![PartFace { surface, forward: true, loops: vec![uses] }], tolerance: tol }, false)?;
     hold_gap(&mut made.brep, tol);
-    let smlib = solidcraft_smlib::Brep::from_record(&made.brep, true).map_err(|e| KernelError::smlib("patch: SMLib", e))?;
+    let smlib = solidcraft_smlib::Brep::from_record(&made.brep, true).map_err(|e| crate::smlib_error("patch: SMLib", e))?;
     let (patch, order) = crate::native::body_from_smlib_ordered(&smlib)?;
     // The patch's edges in its own order, each from the loop edge it is.
     let Some(order) = order else { return Ok(patch) };
@@ -1069,7 +1101,7 @@ fn quilt_body(body: &Body, record: &b::Brep, chain: &[Piece], fill: &IsoFill, to
     }
     let mut made = assemble(Parts { vertices, edges, faces, tolerance: tol }, false)?;
     hold_gap(&mut made.brep, tol);
-    let smlib = solidcraft_smlib::Brep::from_record(&made.brep, true).map_err(|e| KernelError::smlib("patch: SMLib", e))?;
+    let smlib = solidcraft_smlib::Brep::from_record(&made.brep, true).map_err(|e| crate::smlib_error("patch: SMLib", e))?;
     let (sheet, order) = crate::native::body_from_smlib_ordered(&smlib)?;
     let Some(order) = order else { return Ok(sheet) };
     let place = |list: &[usize], c: usize| if list.is_empty() { Some(c) } else { list.get(c).copied() };
@@ -1137,8 +1169,10 @@ fn middle(vertices: &mut Vec<[f64; 3]>, made: &mut std::collections::HashMap<(us
     if let Some(v) = made.get(&k) {
         return Ok(*v);
     }
-    let p =
-        CurveEval::new(edge.parameters()).ok().and_then(|c| c.point(t)).ok_or_else(|| KernelError::Failed("patch: an edge has no middle".into()))?;
+    let p = ExactCurve::read(edge.parameters())
+        .ok()
+        .and_then(|c| c.point(t))
+        .ok_or_else(|| KernelError::Failed("patch: an edge has no middle".into()))?;
     let v = u32::try_from(vertices.len()).map_err(|_| KernelError::Failed("patch: vertex budget".into()))?;
     vertices.push([p.x, p.y, p.z]);
     made.insert(k, v);
@@ -1179,10 +1213,11 @@ pub(crate) fn face_tolerance(body: &Body) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use solidcore_ops::eval_curve::ExactCurve;
+    use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::brep::{self as b};
     use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
     use solidcraft_geom::prelude::*;
-    use solidcraft_kernel_services::brep::{eval::CurveEval, eval::SurfaceEval};
 
     use crate::body::Body;
     use crate::boolean_record::tests::{Reach, checked};
@@ -1236,7 +1271,7 @@ mod tests {
 
     /// The distance from `p` to the surface (its nearest point).
     fn to_surface(s: &b::Surface, p: Vec3) -> f64 {
-        let e = SurfaceEval::new(s).unwrap();
+        let e = ExactSurface::new(s).unwrap();
         let uv = e.project(p, None, f64::INFINITY).expect("a nearest point");
         e.point(uv).unwrap().dist(p)
     }
@@ -1250,7 +1285,7 @@ mod tests {
             let b::Loop::Edges { edges } = l else { continue };
             for u in edges {
                 let e = &r.edges[u.edge as usize];
-                let c = CurveEval::new(e.parameters()).unwrap();
+                let c = ExactCurve::read(e.parameters()).unwrap();
                 let [t0, t1] = e.interval;
                 for k in 0..=24 {
                     worst = worst.max(to_surface(&face.surface, c.point(t0 + (t1 - t0) * k as f64 / 24.0).unwrap()));
@@ -1328,7 +1363,7 @@ mod tests {
     fn height_over(body: &Body, x: f64, y: f64, start: &mut Option<(f64, f64)>) -> Option<f64> {
         let r = record(body);
         let face = &r.faces[0];
-        let s = SurfaceEval::new(face.parameters()).ok()?;
+        let s = ExactSurface::new(face.parameters()).ok()?;
         let [[u0, u1], [v0, v1]] = face.domain;
         let (mut u, mut v) = start.unwrap_or(((u0 + u1) / 2.0, (v0 + v1) / 2.0));
         for _ in 0..30 {
@@ -1527,7 +1562,7 @@ mod tests {
         shuffled.swap(0, 1);
         let (b, _) = fill_rim(&open, &shuffled);
         let (ra, rb) = (record(&a), record(&b));
-        let (sa, sb) = (SurfaceEval::new(ra.faces[0].parameters()).unwrap(), SurfaceEval::new(rb.faces[0].parameters()).unwrap());
+        let (sa, sb) = (ExactSurface::new(ra.faces[0].parameters()).unwrap(), ExactSurface::new(rb.faces[0].parameters()).unwrap());
         let [[u0, u1], [v0, v1]] = ra.faces[0].domain;
         let mut gap = 0.0f64;
         for (x, y) in [(0.2, 0.3), (0.5, 0.5), (0.7, 0.9)] {
@@ -1602,7 +1637,7 @@ mod tests {
             knots.extend((1..spans).map(|i| i as f64 / spans as f64));
             knots.extend([1.0; 4]);
             let spline = b::Curve::Spline { knots, points };
-            let c = CurveEval::new(&spline).unwrap();
+            let c = ExactCurve::read(&spline).unwrap();
             let corners: Vec<Vec3> = [(0.0, 0.0), (20.0, 0.0), (20.0, 10.0), (0.0, 10.0)].iter().map(|&(x, y)| Vec3::new(x, y, 0.0)).collect();
             let line = |a: Vec3, z: Vec3| b::Curve::Line { start: [a.x, a.y, a.z], end: [z.x, z.y, z.z] };
             let top = vec![spline.clone(), line(corners[1], corners[2]), line(corners[2], corners[3]), line(corners[3], corners[0])];
@@ -1634,7 +1669,7 @@ mod tests {
             .filter(|e| e.uses.len() == 1)
             .map(|e| {
                 let [t0, t1] = e.interval;
-                CurveEval::new(e.parameters()).unwrap().point(0.5 * (t0 + t1)).unwrap()
+                ExactCurve::read(e.parameters()).unwrap().point(0.5 * (t0 + t1)).unwrap()
             })
             .collect()
     }
@@ -1689,7 +1724,7 @@ mod tests {
         assert!(axis[0].abs() <= 1e-12 && axis[1].abs() <= 1e-12 && (axis[2].abs() - 1.0).abs() <= 1e-12, "axis {axis:?}");
         assert!(o[0].abs() <= 1e-12 && o[1].abs() <= 1e-12, "origin {o:?}");
         for e in &r.edges {
-            let c = CurveEval::new(e.parameters()).unwrap();
+            let c = ExactCurve::read(e.parameters()).unwrap();
             let [t0, t1] = e.interval;
             for k in 0..=24 {
                 let p = c.point(t0 + (t1 - t0) * k as f64 / 24.0).unwrap();
@@ -1783,7 +1818,7 @@ mod tests {
             mesh_is_clean(&full);
             // The middle of the fill's box moved by crown × its diagonal (the bump is 1 there).
             let (ra, rb) = (record(&plain), record(&full));
-            let (a, b) = (SurfaceEval::new(ra.faces[0].parameters()).unwrap(), SurfaceEval::new(rb.faces[0].parameters()).unwrap());
+            let (a, b) = (ExactSurface::new(ra.faces[0].parameters()).unwrap(), ExactSurface::new(rb.faces[0].parameters()).unwrap());
             // The height field's box is its surface's whole domain (the loop's box and 1% more
             // each way, where the bubble is nought), not the face's: SMLib holds a face's domain
             // as its loop's extent, 2% less across.
@@ -1852,6 +1887,78 @@ mod tests {
         let far = [Vec3::new(5.0, 1.0, 5.0), moved[1], moved[2], moved[3]];
         let e = super::patch_edges_across(&[&first, &second], &far, &spec).unwrap_err();
         assert!(e.to_string().contains("no edge at [5, 1, 5]"), "{e}");
+    }
+
+    /// Walls hanging 10 below a closed loop of `n` cubic arcs: the region between `n` circles of
+    /// radius 10 whose centres are a regular `n`-gon and which each touch the next, bounded by the
+    /// arc of each circle that faces the middle. The loop's corners are the cusps where two
+    /// circles touch, at 10·cot(π/n) from the middle on the angles 2πk/n ((±10, 0) and (0, ±10) for
+    /// four): there two arcs meet tangent to each other and the loop turns back. Each arc is the
+    /// cubic Bézier of its circular arc (sweep φ = π − 2π/n, handles 4/3·tan(φ/4)·10 long along its
+    /// end tangents), so the two handles at a cusp are one point. Every control point is lifted to
+    /// the saddle `z = lift·(x² − y²)`, so two arcs meeting at a cusp still share their tangent
+    /// there. Returns the walls, a point on each arc and the cusps.
+    fn cusp_loop(n: usize, lift: f64) -> (Body, Vec<Vec3>, Vec<Vec3>) {
+        use std::f64::consts::PI;
+        let r = 10.0;
+        let step = 2.0 * PI / n as f64;
+        let sweep = PI - step;
+        let handle = 4.0 / 3.0 * (sweep / 4.0).tan() * r;
+        let lifted = |p: Vec2| [p.x, p.y, lift * (p.x * p.x - p.y * p.y)];
+        let tangent = |a: f64| Vec2::new(-a.sin(), a.cos());
+        // Circle j touches the next at the cusps on the angles j·step and (j + 1)·step; its arc
+        // runs from the second to the first, so the loop takes the circles from the last down.
+        let arcs: Vec<(Vec3, b::Curve)> = (0..n)
+            .rev()
+            .map(|j| {
+                let middle = (j as f64 + 0.5) * step;
+                let centre = Vec2::from_angle(middle) * (r / (PI / n as f64).sin());
+                let (from, to) = (middle + PI - sweep / 2.0, middle + PI + sweep / 2.0);
+                let (p0, p3) = (centre + Vec2::from_angle(from) * r, centre + Vec2::from_angle(to) * r);
+                let points = [p0, p0 + tangent(from) * handle, p3 - tangent(to) * handle, p3].map(lifted).to_vec();
+                (v3(lifted(p0)), b::Curve::Spline { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], points })
+            })
+            .collect();
+        let corners: Vec<Vec3> = arcs.iter().map(|a| a.0).collect();
+        let top: Vec<b::Curve> = arcs.into_iter().map(|a| a.1).collect();
+        let rim = top.iter().map(|c| ExactCurve::read(c).unwrap().point(0.5).unwrap()).collect();
+        (walls(&corners, &top, Vec3::new(0.0, 0.0, -10.0)), rim, corners)
+    }
+
+    /// The point a patch refusal names: the three numbers in the brackets after "corner at".
+    fn corner_named(m: &str) -> Vec3 {
+        let at = m.split("corner at (").nth(1).and_then(|rest| rest.split(')').next()).expect("a corner named");
+        let xyz: Vec<f64> = at.split(", ").map(|x| x.parse().unwrap()).collect();
+        Vec3::new(xyz[0], xyz[1], xyz[2])
+    }
+
+    /// A loop whose edges meet tangent to each other and turn back (cusps) and that lies in no
+    /// plane (#27709): every four-sided patch on it has its u and v directions parallel at those
+    /// corners, which the kernel's check refuses (`SmSurface::Test #1 Bad Surf FlatCorner`), so
+    /// the patch failed only at the next Stitch. It is refused when it is built, naming a cusp (to
+    /// the thousandth in each coordinate), both as a plain patch and through a point, for four
+    /// cusps (one patch) and five (five patches about a centre). The same loops in the plane
+    /// z = 0 are still that plane, one face on the loop's own edges, which stitches to the walls.
+    #[test]
+    fn a_loop_out_of_plane_whose_edges_meet_tangent_is_refused_at_a_corner() {
+        let through_middle = super::PatchSpec { points: vec![Vec3::ZERO], ..super::PatchSpec::default() };
+        for n in [4, 5] {
+            let (walls, rim, cusps) = cusp_loop(n, 0.02);
+            for (name, made) in [("plain", patch_edges(&walls, &rim)), ("through a point", super::patch_edges_with(&walls, &rim, &through_middle))] {
+                let e = made.unwrap_err();
+                let m = e.to_string();
+                assert!(matches!(e, crate::KernelError::Invalid(_)), "{n} cusps, {name}: {e:?}");
+                assert!(m.contains("run parallel at its corner at") && m.contains("meet tangent to each other"), "{n} cusps, {name}: {m}");
+                let named = corner_named(&m);
+                assert!(cusps.iter().any(|c| c.dist(named) <= 1e-3), "{n} cusps, {name}: the corner named is a cusp: {m}");
+            }
+            let (walls, rim, _) = cusp_loop(n, 0.0);
+            let lid = patch_edges(&walls, &rim).unwrap();
+            assert!(matches!(first_surface(&lid), b::Surface::Plane { .. }), "{n} cusps: the loop's plane");
+            assert_eq!((lid.face_count(), lid.edge_count()), (1, n), "{n} cusps: one face on the loop's edges");
+            assert!(own_edges(&lid, &walls), "{n} cusps: the walls' own edges");
+            assert!(stitch(&[&walls, &lid], 0.0).is_ok(), "{n} cusps: the plane stitches to the walls");
+        }
     }
 }
 

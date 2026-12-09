@@ -1,6 +1,6 @@
+use crate::services::tess::EvaluateMesh as _;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::tess::EvaluateMesh as _;
 
 use super::*;
 use crate::{BoolOp, boolean, box_solid, cylinder, extrude, fillet, measure, revolve, sphere, step_export, torus};
@@ -1070,6 +1070,44 @@ fn a_part_read_finer_than_its_file_states_keeps_its_vertices_within_their_tolera
     assert!(imp.warnings.iter().any(|w| w.ends_with("read at 1.739e-5 mm")), "{:?}", imp.warnings);
     assert_eq!(crate::validation::failing_check(&body.body).unwrap(), None, "{:?}", imp.warnings);
     assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", imp.warnings);
+}
+
+/// Two cylinders of radius 17.65 and height 10, one on the other, whose axes are 1 um apart, in a
+/// file stating 0.01 mm (#25974). At the step their circles cross and leave two strips, each
+/// between two arcs of one circle and two of the other, at most 1 um wide, like the plane strip in
+/// the reported part. Read at the stated tolerance, each strip's sides lay within it of each other,
+/// and SMLib's check failed the part and every cut through the step (SmFace test 34, partially
+/// coincident edges), so the part needed Repair Part first. A strip is a feature as narrow as its
+/// circles are apart, so the part is read at a quarter of that and passes the full check, with the
+/// two cylinders' volume (the strips have none). A hole of radius 1.5 cut through the step passes
+/// it too.
+#[test]
+fn a_strip_between_two_circles_a_micrometre_apart_reads_finer_and_passes_the_check() {
+    use std::f64::consts::PI;
+    let imp = step_import(include_str!("../../../../tests/step-regressions/cylinders_offset_by_a_strip.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let body = &imp.bodies[0];
+    assert!(body.closed, "{:?}", imp.warnings);
+    assert_eq!(body.body.face_count(), 6);
+    assert_eq!(crate::validation::failing_check(&body.body).unwrap(), None, "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", imp.warnings);
+    let (r, h) = (17.65, 10.0);
+    assert!(rel(measure(&body.body).unwrap().volume, 2.0 * PI * r * r * h) < 1e-6);
+    // A hole of radius 1.5 about x = -r, from z = 5 to 15, through the wall of both cylinders and
+    // the strip between them.
+    let cut = cylinder(Vec3::new(-r, 0.0, 5.0), Vec3::Z, 1.5, 10.0).unwrap();
+    let holed = boolean(&body.body, &cut, BoolOp::Cut).unwrap().unwrap();
+    assert_eq!(crate::validation::failing_check(&holed).unwrap(), None);
+    // Each half takes the overlap of the hole's disc with its cylinder's disc (radius r, centres
+    // `d` apart: r below, r + 1e-3 above) over a height of 5.
+    let overlap = |d: f64| {
+        let (a, b) = (1.5_f64, r);
+        let s = ((-d + a + b) * (d + a - b) * (d - a + b) * (d + a + b)).sqrt();
+        a * a * ((d * d + a * a - b * b) / (2.0 * d * a)).acos() + b * b * ((d * d + b * b - a * a) / (2.0 * d * b)).acos() - 0.5 * s
+    };
+    let volume = 2.0 * PI * r * r * h - 5.0 * (overlap(r) + overlap(r + 1e-3));
+    let got = measure(&holed).unwrap().volume;
+    assert!(rel(got, volume) < 1e-6, "{got} vs {volume}");
 }
 
 /// The midpoint rule over n even steps of [a, b].
@@ -3947,6 +3985,24 @@ fn a_spline_top_split_by_an_edge_with_a_trim_past_4096_points_imports_closed() {
     }
 }
 
+/// #28105: a solid whose B-spline top is split by a rational cubic B-spline edge of 5,185 control
+/// points (more than 4,096, within `MAX_SPLINE_CONTROLS = 131,072`) imports whole and closed.
+/// Before the fix, `smlib::export::long_spline` rejected any rational edge spline over 4,096
+/// control points when building the top faces' SMLib pcurves, dropping the solid.
+#[test]
+fn a_spline_top_split_by_a_rational_edge_past_4096_points_imports_closed() {
+    let mut w = Synthetic::default();
+    let block = w.rational_split_top_block(1_728);
+    let imp = step_import(&w.file(&[block])).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|m| m.contains("left out") || m.contains("not imported") || m.contains("as surfaces")), "{:?}", imp.warnings);
+    let body = &imp.bodies[0];
+    assert!(body.closed && !body.body.is_surface(), "{:?}", imp.warnings);
+    assert_eq!(body.body.face_count(), 7);
+    let m = measure(&body.body).unwrap();
+    assert!(rel(m.volume, 100_000.0) < 1e-9, "volume {} vs 100000", m.volume);
+}
+
 /// Times importing a block whose top is one B-spline surface of 4,400 x 2 control points (cubic
 /// along its length, a gentle wave; [`Synthetic::spline_lid_block`]), and prints its faces,
 /// volume and warnings. `SPLINE_LID_POLES` and `SPLINE_LID_DEGREE` change the net. Run by hand:
@@ -5121,7 +5177,7 @@ fn a_swept_tube_wall_with_its_seam_on_the_knots_start_reads_whole() {
         .faces
         .iter()
         .filter_map(|face| {
-            let domain = solidcraft_kernel_services::brep::eval::SurfaceEval::new(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap().domain();
+            let domain = solidcore_ops::eval_surface::ExactSurface::new(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap().domain();
             domain.period[0].map(|period| (domain.range[0], period))
         })
         .collect();
@@ -5152,7 +5208,7 @@ fn assert_periodic_trim_domains_and_seams(body: &Body) {
     let record = body.record();
     let mut seams = 0;
     for (fi, face) in record.faces.iter().enumerate() {
-        let domain = solidcraft_kernel_services::brep::eval::SurfaceEval::new(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap().domain();
+        let domain = solidcore_ops::eval_surface::ExactSurface::new(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap().domain();
         for l in &face.loops {
             let Loop::Edges { edges } = l else { continue };
             for u in edges {
@@ -9895,6 +9951,90 @@ impl Synthetic {
         self.add(format_args!("MANIFOLD_SOLID_BREP('split top',#{shell})"))
     }
 
+    /// Like [`Self::split_top_block`], but the splitting edge is a rational cubic B-spline of
+    /// `3 * spans + 1` control points (C0 Bézier spans with alternating Möbius weights
+    /// `[1, α, α², α³]` / `[α³, α², α, 1]`, which reparameterise each span without moving it off
+    /// the top surface z = 10 + 0.003 x²). `spans = 1_728` gives 5,185 control points (#28105).
+    fn rational_split_top_block(&mut self, spans: usize) -> u64 {
+        let (l, w, h, c) = (100.0_f64, 50.0_f64, 10.0_f64, 0.003_f64);
+        let top = |x: f64| h + c * x * x;
+        let alpha = 1.2_f64;
+        let even_w = [1.0, alpha, alpha * alpha, alpha * alpha * alpha];
+        let odd_w = [even_w[3], even_w[2], even_w[1], even_w[0]];
+        let mut poles = Vec::with_capacity(3 * spans + 1);
+        let mut weights = Vec::with_capacity(3 * spans + 1);
+        for k in 0..spans {
+            let (a, b) = (l * k as f64 / spans as f64, l * (k + 1) as f64 / spans as f64);
+            let xs = [a, (2.0 * a + b) / 3.0, (a + 2.0 * b) / 3.0, b];
+            let x2s = [a * a, (a * a + 2.0 * a * b) / 3.0, (2.0 * a * b + b * b) / 3.0, b * b];
+            let ws = if k % 2 == 0 { even_w } else { odd_w };
+            let start = usize::from(k > 0);
+            for j in start..4 {
+                let x = xs[j];
+                poles.push([x, 25.0 + 10.0 * (2.0 * std::f64::consts::TAU * x / l).sin(), h + c * x2s[j]]);
+                weights.push(ws[j]);
+            }
+        }
+        let (p, q) = ([0.0, poles[0][1], top(0.0)], [l, poles[poles.len() - 1][1], top(l)]);
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [l, 0.0, 0.0],
+            [l, w, 0.0],
+            [0.0, w, 0.0],
+            [0.0, 0.0, top(0.0)],
+            [l, 0.0, top(l)],
+            [l, w, top(l)],
+            [0.0, w, top(0.0)],
+            p,
+            q,
+        ];
+        let v: Vec<(u64, [f64; 3])> = pts.iter().map(|p| (self.vertex(*p), *p)).collect();
+        let [a0, b0, c0, d0, a, b, cc, d, p, q] = [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]];
+        let (a0b0, b0c0, c0d0, d0a0) = (self.line_edge(a0, b0), self.line_edge(b0, c0), self.line_edge(c0, d0), self.line_edge(d0, a0));
+        let (a0a, b0b, c0c, d0d) = (self.line_edge(a0, a), self.line_edge(b0, b), self.line_edge(c0, cc), self.line_edge(d0, d));
+        let (bq, qc, dp, pa) = (self.line_edge(b, q), self.line_edge(q, cc), self.line_edge(d, p), self.line_edge(p, a));
+        let parabola = |s: &mut Self, (va, pa): (u64, [f64; 3]), (vb, _): (u64, [f64; 3])| {
+            let y = pa[1];
+            let curve = s.spline_of_degree(&[[0.0, y, h], [l / 2.0, y, h], [l, y, top(l)]], 2);
+            s.add(format_args!("EDGE_CURVE('',#{va},#{vb},#{curve},.T.)"))
+        };
+        let (ab, dc) = (parabola(self, a, b), parabola(self, d, cc));
+        let ps: Vec<String> = poles.iter().map(|pt| format!("#{}", self.point(*pt))).collect();
+        let mults: Vec<String> = (0..=spans).map(|i| if i == 0 || i == spans { "4" } else { "3" }.to_string()).collect();
+        let knots: Vec<String> = (0..=spans).map(|i| format!("{i}.")).collect();
+        let ws: Vec<String> = weights.iter().map(|weight| format!("{weight:.16}")).collect();
+        let wavy_curve = self.add(format_args!(
+            "(BOUNDED_CURVE()B_SPLINE_CURVE(3,({}),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS(({}),({}),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({}))REPRESENTATION_ITEM(''))",
+            ps.join(","),
+            mults.join(","),
+            knots.join(","),
+            ws.join(","),
+        ));
+        let pq = self.add(format_args!("EDGE_CURVE('',#{},#{},#{wavy_curve},.T.)", p.0, q.0));
+        let net = [[0.0, 0.0, h], [0.0, w, h], [l / 2.0, 0.0, h], [l / 2.0, w, h], [l, 0.0, top(l)], [l, w, top(l)]].map(|p| self.point(p));
+        let lid = self.add(format_args!(
+            "B_SPLINE_SURFACE_WITH_KNOTS('',2,1,((#{},#{}),(#{},#{}),(#{},#{})),.UNSPECIFIED.,.F.,.F.,.F.,(3,3),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)",
+            net[0], net[1], net[2], net[3], net[4], net[5]
+        ));
+        let mut faces = vec![
+            self.face(&[(bq, true), (pq, false), (pa, true), (ab, true)], lid),
+            self.face(&[(dp, true), (pq, true), (qc, true), (dc, false)], lid),
+        ];
+        let floor = self.plane(a0.1, [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        faces.push(self.face(&[(d0a0, false), (c0d0, false), (b0c0, false), (a0b0, false)], floor));
+        let front = self.plane(a0.1, [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+        faces.push(self.face(&[(a0b0, true), (b0b, true), (ab, false), (a0a, false)], front));
+        let back = self.plane(d0.1, [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]);
+        faces.push(self.face(&[(d0d, true), (dc, true), (c0c, false), (c0d0, true)], back));
+        let left = self.plane(a0.1, [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]);
+        faces.push(self.face(&[(a0a, true), (pa, false), (dp, false), (d0d, false), (d0a0, true)], left));
+        let right = self.plane(b0.1, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        faces.push(self.face(&[(b0c0, true), (c0c, true), (qc, false), (bq, false), (b0b, false)], right));
+        let list: Vec<String> = faces.iter().map(|f| format!("#{f}")).collect();
+        let shell = self.add(format_args!("CLOSED_SHELL('',({}))", list.join(",")));
+        self.add(format_args!("MANIFOLD_SOLID_BREP('rational split top',#{shell})"))
+    }
+
     /// The file: every item in one shape representation, in millimetres.
     fn file(mut self, items: &[u64]) -> String {
         let l = self.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
@@ -10596,5 +10736,125 @@ fn a_closed_spline_tube_split_on_or_near_its_seam_imports_closed_at_its_volume()
         let volume = measure(&body.body).unwrap().volume;
         assert!(rel(volume, expected) < 1e-6, "{bottom} {top}: {volume} against {expected}: {:?}", imported.warnings);
         assert_face_domains_hold_their_trims(&body.body);
+    }
+}
+
+/// A kept import decodes its B-reps on threads (#28643): what comes back, and the first error of a
+/// damaged entry, are those of the serial decode it replaced (`store::decode_serial`).
+mod kept_decode_on_threads {
+    use super::*;
+
+    /// Kept bytes of twelve separate solids, and of an assembly placing one part twice (a shared
+    /// display) whose check healed a part.
+    fn kept_entries() -> Vec<Vec<u8>> {
+        let solids: Vec<crate::Body> = (0..12)
+            .map(|i| {
+                let x = 30.0 * f64::from(i);
+                match i % 2 {
+                    0 => box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 10.0 + f64::from(i), 8.0, 5.0)).unwrap(),
+                    _ => cylinder(Vec3::new(x, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 3.0 + f64::from(i) / 4.0, 9.0).unwrap(),
+                }
+            })
+            .collect();
+        let separate = step_import(&step_export(&solids.iter().collect::<Vec<_>>(), "kept").unwrap()).unwrap();
+        let mut placed = step_import(&two_instance_assembly()).unwrap();
+        let healed = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 5.0, 6.0)).unwrap();
+        let heal = HealedBody { index: 1, body: healed, face_origin: vec![11; 6], face_source: vec![0, 1, 2, 3, 4, 5] };
+        placed.report.checks = ImportChecks::ended_for_tests(Vec::new(), vec![heal]);
+        [separate, placed].iter().map(|imp| crate::step_in::store::encode(imp).unwrap()).collect()
+    }
+
+    /// A decode's result to compare: the import, each body's and healed part's measure and
+    /// encoding, what the check found; or the error.
+    fn outcome(decoded: Result<StepImport>) -> std::result::Result<serde_json::Value, String> {
+        use sha2::Digest as _;
+        let imp = decoded.map_err(|e| e.to_string())?;
+        let brep = |b: &crate::Body| format!("{:x} {:?}", sha2::Sha256::digest(crate::encode_native_body(b).unwrap()), b.cached_measure_bits());
+        let heals = imp.report.checks.heals();
+        let healed = heals.as_deref().map_or(&[][..], ImportHeals::bodies);
+        let healed: Vec<_> = healed.iter().map(|h| (h.index, &h.face_origin, &h.face_source, brep(&h.body))).collect();
+        let bodies: Vec<String> = imp.bodies.iter().map(|b| brep(&b.body)).collect();
+        Ok(serde_json::json!([import_fingerprint(&imp), bodies, healed, format!("{:?}", imp.report.checks.issues())]))
+    }
+
+    /// `bytes` damaged from `seed`: B-reps zeroed or with a byte flipped, share or healed part
+    /// indices out of range, then bytes cut off or added at the end.
+    fn damaged(bytes: &[u8], seed: u64) -> Vec<u8> {
+        let mut state = seed;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+        let mut record: serde_json::Value = serde_json::from_slice(&bytes[16..16 + len]).unwrap();
+        let mut tail = bytes[16 + len..].to_vec();
+        // Each B-rep's length, in the order of the tail: bodies, healed parts, shares.
+        let lengths = |r: &serde_json::Value, key: &str, field: Option<&str>| -> Vec<usize> {
+            let items = r.pointer(key).and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            items.iter().map(|v| field.map_or(v, |f| &v[f]).as_u64().unwrap() as usize).collect()
+        };
+        let mut sizes = lengths(&record, "/bodies", Some("bytes"));
+        sizes.extend(lengths(&record, "/check/healed", Some("bytes")));
+        sizes.extend(lengths(&record, "/shares", None));
+        let bodies = record["bodies"].as_array().unwrap().len();
+        let identity = serde_json::json!([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+        for _ in 0..1 + next(3) {
+            match next(5) {
+                0 | 1 => {
+                    let k = next(sizes.len());
+                    let start: usize = sizes[..k].iter().sum();
+                    let brep = &mut tail[start..start + sizes[k]];
+                    if next(2) == 0 {
+                        brep.fill(0);
+                    } else {
+                        let at = next(brep.len());
+                        brep[at] ^= 0x5a;
+                    }
+                }
+                2 => record["bodies"][next(bodies)]["share"] = serde_json::json!([7, identity]),
+                3 if record["check"]["healed"].is_array() => record["check"]["healed"][0]["index"] = serde_json::json!(99),
+                _ => {}
+            }
+        }
+        match next(4) {
+            0 => tail.truncate(tail.len() - 1 - next(tail.len() / 2)),
+            1 => tail.push(0),
+            _ => {}
+        }
+        let json = serde_json::to_vec(&record).unwrap();
+        [&bytes[..8], &(json.len() as u64).to_le_bytes()[..], &json[..], &tail[..]].concat()
+    }
+
+    #[test]
+    fn a_kept_import_decoded_on_threads_is_the_serial_decode_to_the_bit() {
+        use std::sync::atomic::Ordering;
+        let entries = kept_entries();
+        let helpers_before = crate::step_in::store::DECODED_ON_HELPERS.load(Ordering::Relaxed);
+        for bytes in &entries {
+            let serial = outcome(crate::step_in::store::decode_serial(bytes));
+            assert!(serial.is_ok(), "{serial:?}");
+            assert_eq!(outcome(crate::step_in::store::decode(bytes)), serial);
+        }
+        // Damaged entries (fixed seeds): the same import, or the same first error.
+        let mut errors = std::collections::HashSet::new();
+        for seed in 1..=120u64 {
+            let bytes = damaged(&entries[(seed % 2) as usize], seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let serial = outcome(crate::step_in::store::decode_serial(&bytes));
+            assert_eq!(outcome(crate::step_in::store::decode(&bytes)), serial, "seed {seed}");
+            errors.extend(serial.err());
+        }
+        assert!(errors.len() >= 4, "the damage reaches several checks: {errors:?}");
+        // The twelve solids are spread over threads where there are several.
+        if std::thread::available_parallelism().map_or(1, usize::from) > 1 {
+            for _ in 0..50 {
+                if crate::step_in::store::DECODED_ON_HELPERS.load(Ordering::Relaxed) > helpers_before {
+                    break;
+                }
+                crate::step_in::store::decode(&entries[0]).unwrap();
+            }
+            assert!(crate::step_in::store::DECODED_ON_HELPERS.load(Ordering::Relaxed) > helpers_before, "no B-rep was decoded on a helper thread");
+        }
     }
 }
