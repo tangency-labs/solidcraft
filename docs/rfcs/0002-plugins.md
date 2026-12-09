@@ -289,7 +289,7 @@ Phase 1 therefore builds the host as `craft-plugin` plus `craft-plugin-wasm` aga
 9. **Recorded macros.** A plugin kind or a core feature?
 10. **Version numbers.** Decided: `craft:plugin@0.1.0`.
 
-## Amendment 1: plugin features, a first phase
+## Amendment 1: plugin features, two versions of the same design side by side
 
 | | |
 |---|---|
@@ -309,6 +309,12 @@ features with no memory of how they were made, so the only way is to remove the 
 run the plugin again and redo what came after. What they want is one step in the timeline whose
 parameters they can open and change, with everything after it rebuilt and kept, as for a native
 feature.
+
+The heart of this proposal is that a design file carries **two versions of the same design side by
+side**: the plugin's parameters, which someone with the plugin can open and edit, and the plain
+SolidCraft steps those parameters last produced, which anyone can open. The plain version is what
+every reader's model is built from, so a design gives the identical model with or without the
+plugin, and nobody ever has to convert anything before sharing it.
 
 ### What a plugin declares
 
@@ -379,12 +385,19 @@ its plain result, and someone without the font still sees the right shapes.
 
 Opening a design never downloads, installs or runs a plugin it doesn't have.
 
-### Bake
+### Removing plugin data (optional)
 
-**Bake to SolidCraft steps**, on the row's menu, replaces the row with its plain version as ordinary
-timeline rows, in its place, as one undo step. The new rows keep the ids the row's steps had
-(`P12.1`, `P12.2`, ...), so features after them keep their references. After a bake the design no
-longer mentions the plugin. To get the editable row back, Undo; no separate copy is kept.
+Nothing ever needs to be converted: a design with plugin rows opens the same for everyone. A
+designer who would rather not share the plugin's parameters can remove them:
+
+- **Remove plugin data** on a row's menu, or on the whole design from the Plugins menu, replaces
+  each plugin row with its plain version as ordinary timeline rows, in place, as one undo step.
+- **Save a Copy** offers "Without plugin data", which does the same in the copy only and leaves
+  the open design as it is.
+
+The new rows keep the ids the row's steps had (`P12.1`, `P12.2`, ...), so features after them keep
+their references, and the model is unchanged. Afterwards the design no longer mentions the plugin.
+Undo brings the rows back.
 
 ### Not in this phase
 
@@ -416,9 +429,10 @@ helical groove into a picked cylindrical face from a size and a pitch.
 7. **Pinned versions.** The same plugin at another version, and the same version with a changed
    package, each open with the stored result unchanged and the "Made with" notice. Update to
    installed version re-runs the row; one Undo brings back the stored result exactly.
-8. **Bake.** Baking the grooved row gives ordinary rows with the same ids and a byte-equal model;
-   the chamfer and pattern after it still build; the saved file names no plugin. One Undo brings
-   back the row exactly.
+8. **Removing plugin data.** Remove plugin data on the grooved row gives ordinary rows with the
+   same ids and a byte-equal model; the chamfer and pattern after it still build; the saved file
+   names no plugin. One Undo brings back the row exactly. Save a Copy "Without plugin data" writes
+   the same file and leaves the open design's row untouched.
 9. **Failures.** A run that traps, loops past its fuel, or issues a failing command leaves the row
    failed with its message and none of its steps applied, later rows rebuild, and nothing panics.
 10. **A run stays pure.** Opening a form, writing storage or reading a file during a run is refused.
