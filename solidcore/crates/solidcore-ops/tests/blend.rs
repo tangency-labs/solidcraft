@@ -13961,6 +13961,77 @@ fn tight_corner_filleted_parts_shell_in_both_directions() {
     );
 }
 
+/// A 70 x 50 x 30 box with its four upright edges rounded curvature-continuous (G2, 11) and
+/// shelled inward 1, 2 and 3, open at the top, is the wall each time (solidcore#3589: at 2 the
+/// shell gave the inner offset block, 83057, with no error). The two sides of each round's
+/// section were extended one after the other for the offset, and the second side's bound grew
+/// from the first's, not from the round's own, so the offset's box was 1.4e10 wide and the
+/// region test's ray, fired from past it, found no edge to aim at and left the offset solid
+/// inside out.
+///
+/// The wall is closed form in the inward distance d below the rounds' least radius of
+/// curvature: the faces but the top, area A, swept inward d, less half of d² per unit of mean
+/// curvature on the rounds (each turns a quarter over the height 30: 30 pi in all), less the
+/// d by d overlap along the bottom face's rim (its perimeter P, square edges), plus the d³ pi
+/// that overlap counts twice where the rim follows the rounds (a quarter turn each):
+/// `W = d A - 30 pi d² - P d² + pi d³`.
+#[test]
+fn a_box_with_curvature_continuous_upright_edges_shells_to_its_wall() {
+    all_fixes();
+    let make = || {
+        let part = make_box([0.0; 3], [70.0, 50.0, 30.0]).unwrap();
+        let uprights: Vec<usize> = [
+            [70.0, 0.0, 15.0],
+            [70.0, 50.0, 15.0],
+            [0.0, 50.0, 15.0],
+            [0.0, 0.0, 15.0],
+        ]
+        .iter()
+        .map(|&p| edge_at(&part, p))
+        .collect();
+        blend(
+            &part,
+            Blend::Curvature,
+            &uprights,
+            &[11.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        part
+    };
+    let part = make();
+    let (_, order) = part.to_record().unwrap();
+    let top = part
+        .face_at(&order, [35.0, 25.0, 30.0], 1e-6)
+        .unwrap()
+        .unwrap();
+    let open_area = part.area(1e-12).unwrap() - part.face_area(&order, top, 1e-12).unwrap();
+    let rim: f64 = (0..order.edges.len())
+        .filter(|&e| part.edge_middle(&order, e).unwrap()[2].abs() < 1e-9)
+        .map(|e| part.edge_length(&order, e, 1e-12).unwrap())
+        .sum();
+    for d in [1.0_f64, 2.0, 3.0] {
+        let part = make();
+        let (_, order) = part.to_record().unwrap();
+        let top = part
+            .face_at(&order, [35.0, 25.0, 30.0], 1e-6)
+            .unwrap()
+            .unwrap();
+        solidcore_ops::shell(&part, &order, &[top], -d)
+            .unwrap_or_else(|e| panic!("wall {d}: shell failed: {e}"));
+        part.check_solid().unwrap();
+        let report = part.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "wall {d}: {report}");
+        let wall = part.volume(1e-10).unwrap();
+        let expected = d * open_area - 30.0 * PI * d * d - rim * d * d + PI * d * d * d;
+        assert!(
+            rel(wall, expected) < 1e-7,
+            "wall {d}: volume {wall}, the closed form {expected}"
+        );
+    }
+}
+
 /// #17346 (`TestFillet01` at `R = 4` and `R = 5`) and convex rounded box (`R = 5`): verifies
 /// closed-form volumes to `1e-9` and G1 seam continuity across every edge bordering a
 /// `TightCorner` face using `continuity_report`.

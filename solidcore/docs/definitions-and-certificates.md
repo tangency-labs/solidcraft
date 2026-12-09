@@ -533,7 +533,11 @@ growth asked was not bracketed or found, or its certified enclosure is not withi
   the chord or circle continued is the same chord or circle; the net is continued Natural, and its
   distance from S past the old range grows in closed form by Chebyshev's extremal property [13]:
   |S − B|(t) ≤ ε T_m(x) (max W max V)/(min W min V), m the sum of the section's and the net's
-  degrees. Along the spine, the definition gains a new station and the net gains one span of the
+  degrees. The two sides across are extended in turn; each grows from the ε and the t range of
+  the blend as it stood before the first of them (its net is kept there bit for bit), and the
+  result's bound is the larger of that growth and the bound the first side proved. Grown from
+  the first side's bound instead, the second side's would compound the two growths (a G² round
+  of a box shelled 2 inward: 7·10⁹ where each side's is 5.6). Along the spine, the definition gains a new station and the net gains one span of the
   construction's, certified by `gn_certify_span` and joined at multiplicity 3.
 - **Ball patches** (`surface/extend/ball.rs`) continue their own net Natural; the identity
   |H − Cw|² = R²w² is polynomial, so it holds on the continuation, and the result is certified on
