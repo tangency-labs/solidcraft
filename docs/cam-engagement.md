@@ -55,8 +55,9 @@ is not 2.5D.
   apart is 180° — and the radial depth reads back `s`.
 - A pass over ground an earlier pass cleared: 0.
 - A plunge into virgin material: 2π.
-- A 40 × 30 pocket: the passes through its middle run a full slot, so the report is over a 90°
-  limit and says how many moves are.
+- A 40 × 30 pocket: the passes through its middle run a full slot, so the report is over the
+  2 rad limit that test passes — the command's default limit is π/2 — and says how many moves
+  are.
 
 ## Where this is going
 
