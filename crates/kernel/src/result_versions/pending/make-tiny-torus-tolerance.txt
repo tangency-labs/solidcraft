@@ -1,0 +1,1 @@
+make: tiny tori use a tolerance based on their dimensions (tangency-labs/solidcore#3592)

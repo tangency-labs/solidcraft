@@ -552,6 +552,11 @@ fn frames_planes_placements_and_apexes_are_the_kernels() {
     assert_eq!(check::validate(&b).map_err(|e| e.0), Err("nonorthonormal frame"));
 }
 
+/// A face's box on its label ([`solidcore_ops::eval_surface::extent`]), poles to rounding.
+fn extent(label: &Surface, loops: &[Vec<(&Curve, [f64; 2], bool)>]) -> [[f64; 2]; 2] {
+    solidcore_ops::eval_surface::extent(label, loops, 1e-9).expect("no refusal").expect("an extent")
+}
+
 /// A cylinder face round its axis with a hole beside its seam: the seam at 350 degrees (so its
 /// loop projects from 350 degrees on), the hole at 15..25 degrees (which on its own projects a
 /// turn below). The face's box is the outer loop's turn with the hole in it; the hole's own
@@ -572,7 +577,7 @@ fn a_hole_beside_the_seam_lies_in_its_face_turn() {
         Curve::Spline { knots: vec![0., 0., 1., 2., 3., 4., 4.], points: vec![at(a0, 25.), at(a1, 25.), at(a1, 35.), at(a0, 35.), at(a0, 25.)] };
     let outer = vec![(&bottom, [0., TAU], true), (&seam, [0., 1.], true), (&top, [0., TAU], false), (&seam, [0., 1.], false)];
     let inner = vec![(&hole, [0., 4.], true)];
-    let [u, v] = form::extent(&cylinder, &[outer, inner]).expect("an extent");
+    let [u, v] = extent(&cylinder, &[outer, inner]);
     assert!((u[1] - u[0] - TAU).abs() < 1e-9, "one turn: {u:?}");
     assert!((u[0].rem_euclid(TAU) - s.rem_euclid(TAU)).abs() < 1e-9, "from the seam: {u:?}");
     let hole_u = a0 + ((u[0] - a0) / TAU).ceil() * TAU;
@@ -594,7 +599,7 @@ fn a_loop_through_a_pole_closes_its_turn_from_the_seam() {
     let seam = Curve::Circle { frame: Frame { origin: [0.; 3], x_axis: [1., 0., 0.], y_axis: [0., 0., -1.] }, radius: r };
     let outer =
         vec![(&rim, [0., FRAC_PI_2], false), (&seam, [0., FRAC_PI_2], true), (&seam, [0., FRAC_PI_2], false), (&rim, [FRAC_PI_2, TAU], false)];
-    let [u, v] = form::extent(&sphere, &[outer]).expect("an extent");
+    let [u, v] = extent(&sphere, &[outer]);
     assert!((u[1] - u[0] - TAU).abs() < 1e-9, "one turn: {u:?}");
     let from = u[0].rem_euclid(TAU);
     assert!(from.min(TAU - from) < 1e-9, "from the seam: {u:?}");
@@ -611,7 +616,7 @@ fn a_face_box_reaches_its_boundary_extremes() {
     let cylinder = Surface::Cylinder { frame: Frame { origin: [0.; 3], x_axis: [1., 0., 0.], y_axis: [0., 1., 0.] }, radius: r };
     let c = std::f64::consts::FRAC_1_SQRT_2;
     let cut = Curve::Ellipse { frame: Frame { origin: [0., 0., 30.], x_axis: [c, 0., c], y_axis: [0., 1., 0.] }, radii: [r * 2f64.sqrt(), r] };
-    let [_, v] = form::extent(&cylinder, &[vec![(&cut, [0.1, 0.1 + TAU], true)]]).expect("an extent");
+    let [_, v] = extent(&cylinder, &[vec![(&cut, [0.1, 0.1 + TAU], true)]]);
     assert!((v[0] - 10.0).abs() < 1e-9 && (v[1] - 50.0).abs() < 1e-9, "{v:?}");
 }
 
@@ -632,7 +637,7 @@ fn a_point_beside_a_pole_is_one_within_its_reach() {
 /// derivatives and are each the derivative of the order below (central differences).
 #[test]
 fn analytic_partials_are_the_derivatives_of_the_order_below() {
-    use solidcraft_geom::tess::partials::MAX_PARTIAL_ORDER;
+    use crate::services::tess::partials::MAX_PARTIAL_ORDER;
     let f = Frame { origin: [1., 2., 3.], x_axis: [0.6, 0.8, 0.], y_axis: [0., 0., 1.] };
     let surfaces = [
         Surface::Cylinder { frame: f.clone(), radius: 3. },

@@ -1721,6 +1721,32 @@ fn a_curve_dipping_between_samples_drops_the_cell_it_reaches() {
 }
 
 #[test]
+fn a_star_of_long_spikes_is_bucketed_within_the_entry_budget_and_measured_the_same() {
+    use crate::exact::{CellOutline, Edge, ExactField};
+    // 2000 spikes from 1 mm out to 2000 mm: each edge's box reaches across a good part of the
+    // field, so one bucket list per covered bucket would take about 21 million entries.
+    let spikes = 2000;
+    let corner = |k: usize| {
+        let a = std::f64::consts::TAU * k as f64 / (2 * spikes) as f64;
+        let r = if k.is_multiple_of(2) { 2000.0 } else { 1.0 };
+        v(r * a.cos(), r * a.sin())
+    };
+    let edges: Vec<Edge> = (0..2 * spikes).map(|k| Edge::of(&Seg2::Line { a: corner(k), b: corner(k + 1) }).unwrap()).collect();
+    let field = ExactField::new(edges.clone(), 1.0);
+    assert!(field.entries() <= 4_000_000, "{} entries", field.entries());
+    // Wider buckets only choose which edges are measured: round cells across the star keep or drop
+    // as measuring every edge does.
+    let r = 3.0;
+    for i in -10..=10 {
+        for j in -10..=10 {
+            let c = v(f64::from(i) * 190.0 + 0.5, f64::from(j) * 190.0 + 0.25);
+            let every = edges.iter().any(|e| e.within_point(c, r - EPS));
+            assert_eq!(field.meets(&CellOutline::Circle { c, r }, 0.0), every, "cell at {c:?}");
+        }
+    }
+}
+
+#[test]
 fn a_curve_too_fine_to_follow_is_refused_not_guessed_at() {
     // A cubic that takes more than the allowed pieces to cut to within 0.001 mm.
     let wild = Loop2 {

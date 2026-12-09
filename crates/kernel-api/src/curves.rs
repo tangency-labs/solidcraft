@@ -18,6 +18,16 @@ use crate::Backend;
 #[error("{0}")]
 pub struct CurveRefused(pub String);
 
+/// One chain of [`Curves::join_bezier_chains`]: its pieces in order, each the index of a given
+/// piece and whether it runs backwards, and the one spline they join into or why they do not.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BezierChain {
+    /// The pieces in the order they run, each with whether it runs backwards.
+    pub pieces: Vec<(usize, bool)>,
+    /// The pieces joined as [`Curves::join_bezier_pieces`] joins them.
+    pub curve: Result<Curve, CurveRefused>,
+}
+
 /// A rational B-spline borrowed for a continuous gap query.
 #[derive(Clone, Copy, Debug)]
 pub struct RationalCurveRef<'a> {
@@ -197,6 +207,14 @@ pub trait Curves: Backend {
     /// homogeneous ones) add up to at most `tolerance`. On its own knots, so only
     /// joints the curve crosses with one derivative in its own parameter lose copies.
     fn without_smooth_joints(&self, curve: &Curve, tolerance: f64) -> Result<Curve, CurveRefused>;
+    /// Loose planar Bézier `pieces` of one degree (each its control points, in any order, any
+    /// of them backwards) sorted into the chains that run on smoothly, and each chain joined as
+    /// [`Curves::join_bezier_pieces`] joins it. A piece follows another where one of its ends
+    /// lies within `tolerance` of the other's end and leaves it the way the other arrives (within
+    /// about a microradian), so a chain never turns a corner. The pieces one curve was cut into
+    /// (a profile split into faces, a sketch spline kept as its spans) come back as that curve,
+    /// with as few control points as its smoothness allows; every piece is in one chain.
+    fn join_bezier_chains(&self, pieces: &[Vec<[f64; 2]>], tolerance: f64) -> Vec<BezierChain>;
     /// `curve` (a clamped spline) refitted as a clamped spline of `degree` on `[0, 1]` within
     /// `tolerance` of it at every parameter, through its ends (leaving along `start`, reaching
     /// along `end`, where given), with the certified bound of how far it is from `curve`.

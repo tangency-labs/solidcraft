@@ -453,9 +453,6 @@ pub fn frames_across(body: &Body, face: usize, stations: &[(Vec3, Vec3)], length
 /// station must lie to it.
 struct Support {
     surf: ExactSurface,
-    /// The display evaluator's form of a plane, spline or revolution, for the derivatives of a
-    /// parameter line at a spline corner (solidcore's evaluator has no such call yet).
-    lines: Option<solidcraft_kernel_services::brep::eval::SurfaceEval>,
     range: [(f64, f64); 2],
     forward: bool,
     tol: f64,
@@ -497,13 +494,7 @@ impl Support {
         // A face's own edges may sit a fit tolerance off its surface, so the projection is only
         // asked to be close, not exact.
         let tol = (length * 1e-4).max(1e-6);
-        let lines = match solidcraft_kernel_services::brep::eval::SurfaceEval::new(f.parameters()) {
-            Ok(solidcraft_kernel_services::brep::eval::SurfaceEval::Eval(e, d)) => {
-                Some(solidcraft_kernel_services::brep::eval::SurfaceEval::Eval(e, d))
-            }
-            _ => None,
-        };
-        Ok(Support { surf, lines, range, forward, tol })
+        Ok(Support { surf, range, forward, tol })
     }
 
     /// The frame at `p`, leaving in `leave(n)` (`n` the surface's natural unit normal there), and
@@ -534,10 +525,7 @@ impl Support {
         let dv = (a * w.dot(sv) - b * w.dot(su)) / det;
         // At a spline corner the parameter line can run outside the box in both directions.
         // Derivatives of the boundary span still give the shape at exactly the projected UV.
-        if let Some(solidcraft_kernel_services::brep::eval::SurfaceEval::Eval(spline, _)) = &self.lines
-            && let Some(jet) = spline.spline_line_derivatives([u, v], [du, dv])
-        {
-            let [d1, d2, d3] = jet.map(solidcraft_geom::tess::from_kernel);
+        if let Some([d1, d2, d3]) = surf.spline_line_derivatives([u, v], [du, dv]) {
             let (_, bend, bend_change) = shape(d1, d2, d3)?;
             return Ok((Frame { p, leave: w, bend, bend_change }, n));
         }

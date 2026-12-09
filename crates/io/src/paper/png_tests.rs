@@ -376,7 +376,7 @@ impl Pictures for Provider {
 }
 
 fn picture(source: u64, min: Vec2, max: Vec2, opacity: f64) -> Item {
-    Item::Picture(Picture { source, rect: Aabb2 { min, max }, opacity })
+    Item::Picture(Picture { source, rect: Aabb2 { min, max }, opacity, clip: None })
 }
 
 fn pictured(scene: &Scene, options: PngOptions, pictures: &Provider) -> Image {

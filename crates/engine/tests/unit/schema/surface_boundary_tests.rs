@@ -38,7 +38,7 @@ fn schemas_and_the_key_check_agree() {
 /// sketch, with no curves to name).
 #[test]
 fn strict_keeps_todays_errors() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let [a, b, ..] = square(&mut s);
     let many: Vec<Value> = (0..33).map(|_| json!(a)).collect();
     let point = json!([0, 0, 0]);

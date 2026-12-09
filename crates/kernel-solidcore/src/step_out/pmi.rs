@@ -21,6 +21,13 @@
 //! - an angle between two features is an `ANGULAR_LOCATION` with its value and limits as
 //!   plane angles in the export's angle unit, `.SMALL.` for an angle under 180°, `.LARGE.` for a
 //!   reflex one and `.EQUAL.` for a straight one;
+//! - a size of several like features (`4X Ø6`) is a `DIMENSIONAL_SIZE` on a
+//!   `COMPOSITE_GROUP_SHAPE_ASPECT` described as `pattern of features`, related by a
+//!   `SHAPE_ASPECT_RELATIONSHIP` to one shape aspect per feature (RP 4.1, §6.4.1);
+//! - a distance from a hole's or boss's centre ends on a `CENTRE_OF_SYMMETRY` derived by a
+//!   `SHAPE_ASPECT_DERIVING_RELATIONSHIP` from a shape aspect of its cylinder face, identified with
+//!   the cylinder's axis, an `AXIS1_PLACEMENT` in a `CONSTRUCTIVE_GEOMETRY_REPRESENTATION` of
+//!   supplemental geometry related to the face's representation (RP 4.1, §5.1.4);
 //! - a size whose feature is also a datum feature is one `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE`,
 //!   with its `DATUM` as a datum feature has;
 //! - a basic (theoretical) or reference (auxiliary) dimension has a `DESCRIPTIVE_REPRESENTATION_ITEM`
@@ -62,6 +69,10 @@ pub enum PmiItem {
     Face(PmiFace),
     Edge(PmiEdge),
     Vertex(PmiVertex),
+    /// The centre of symmetry of a cylinder face (a hole or boss seen end on): its axis, written
+    /// as supplemental geometry derived from the face. Only a dimension's end is a centre, and
+    /// only on its own.
+    Centre(PmiFace),
 }
 
 /// A material modifier, on a tolerance zone or a datum reference.
@@ -214,6 +225,9 @@ impl PmiSize {
 pub enum PmiMeasured {
     /// A size of one feature (`DIMENSIONAL_SIZE`), on its faces or edges.
     Size { size: PmiSize, items: Vec<PmiItem> },
+    /// One size of two or more like features (`4X Ø6`): a `DIMENSIONAL_SIZE` on a pattern of
+    /// features, each feature given by its faces or edges.
+    PatternSize { size: PmiSize, features: Vec<Vec<PmiItem>> },
     /// A linear distance between two features (`DIMENSIONAL_LOCATION`, `linear distance`).
     Distance { from: Vec<PmiItem>, to: Vec<PmiItem> },
     /// An angle between two features (`ANGULAR_LOCATION`): the dimension's value and deviations
@@ -450,6 +464,7 @@ pub fn write_pmi(
         PmiItem::Face(f) => face_of(f),
         PmiItem::Edge(e) => edge_of(e),
         PmiItem::Vertex(v) => vertex_of(v),
+        PmiItem::Centre(_) => Err(invalid("a centre is only a dimension's end on its own")),
     };
     // One usage per face, edge or vertex; the representation of the last one.
     let usages = |out: &mut Lines, aspect: u64, items: &[PmiItem]| -> Result<u64> {
@@ -496,9 +511,34 @@ pub fn write_pmi(
         datums.insert(&d.label, datum);
     }
 
+    // A cylinder face's centre of symmetry: a `CENTRE_OF_SYMMETRY` derived from a shape aspect of
+    // the face, identified with the face's axis as supplemental geometry (RP 4.1, §5.1.4).
+    let centre = |out: &mut Lines, f: &PmiFace| -> Result<(u64, u64)> {
+        let record = records.get(f.body).ok_or_else(|| invalid(format!("body {} was not written", f.body)))?;
+        let Some(crate::FaceSurface::Cylinder { origin, axis, .. }) = crate::surface_kind::surface_of(record, f.face) else {
+            return Err(invalid(format!("face {} of body {} is not a cylinder, so it has no axis to measure from", f.face, f.body)));
+        };
+        let source = out.add(&format!("SHAPE_ASPECT('','',{},.T.)", r(pds)));
+        let rep = usages(out, source, &[PmiItem::Face(*f)])?;
+        let context = at.context_of_rep.get(&rep).copied().ok_or_else(|| invalid("the representation of a dimensioned feature has no context"))?;
+        let derived = out.add(&format!("CENTRE_OF_SYMMETRY('','',{},.T.)", r(pds)));
+        out.add(&format!("SHAPE_ASPECT_DERIVING_RELATIONSHIP('','',{},{})", r(derived), r(source)));
+        let d = axis.vec();
+        let point = out.add(&format!("CARTESIAN_POINT('',({},{},{}))", real(origin.x), real(origin.y), real(origin.z)));
+        let direction = out.add(&format!("DIRECTION('',({},{},{}))", real(d.x), real(d.y), real(d.z)));
+        let line = out.add(&format!("AXIS1_PLACEMENT('axis',{},{})", r(point), r(direction)));
+        let supplemental = out.add(&format!("CONSTRUCTIVE_GEOMETRY_REPRESENTATION('supplemental geometry',{},{})", refs(&[line]), r(context)));
+        out.add(&format!("CONSTRUCTIVE_GEOMETRY_REPRESENTATION_RELATIONSHIP('supplemental geometry','',{},{})", r(rep), r(supplemental)));
+        out.add(&format!("GEOMETRIC_ITEM_SPECIFIC_USAGE('','',{},{},{})", r(derived), r(supplemental), r(line)));
+        Ok((derived, rep))
+    };
+
     // Dimensions before tolerances: a sized feature may establish a datum a frame names.
     for d in &pmi.dimensions {
         let aspect = |out: &mut Lines, items: &[PmiItem]| -> Result<(u64, u64)> {
+            if let [PmiItem::Centre(f)] = items {
+                return centre(out, f);
+            }
             let aspect = out.add(&format!("SHAPE_ASPECT('','',{},.T.)", r(pds)));
             Ok((aspect, usages(out, aspect, items)?))
         };
@@ -523,6 +563,22 @@ pub fn write_pmi(
                     (feature, rep)
                 }
             },
+            PmiMeasured::PatternSize { size, features } => {
+                if d.datum.is_some() {
+                    return Err(invalid("a pattern of features establishing a datum is not written"));
+                }
+                if features.len() < 2 {
+                    return Err(invalid("a pattern of features needs two features or more"));
+                }
+                let group = out.add(&format!("COMPOSITE_GROUP_SHAPE_ASPECT('','pattern of features',{},.T.)", r(pds)));
+                let mut rep = 0;
+                for items in features {
+                    let (member, member_rep) = aspect(&mut out, items)?;
+                    out.add(&format!("SHAPE_ASPECT_RELATIONSHIP('','',{},{})", r(group), r(member)));
+                    rep = member_rep;
+                }
+                (out.add(&format!("DIMENSIONAL_SIZE({},{})", r(group), string(size.name()))), rep)
+            }
             PmiMeasured::Distance { .. } | PmiMeasured::Angle { .. } if d.datum.is_some() => {
                 return Err(invalid("only a size's feature can establish a datum"));
             }

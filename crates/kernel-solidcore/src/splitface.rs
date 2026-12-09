@@ -861,12 +861,7 @@ fn split(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<us
             .map(|f| f.origins.iter().find_map(|o| if let FaceOrigin::Face { face, .. } = o { Some(*face) } else { None }))
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| failed(NAME, "a face of the result comes from no face of the body"))?;
-        // The new edges, remembered so that export keeps the pieces apart.
-        let mut lines: Vec<Vec<Vec3>> = body.split_lines().map(|l| l.to_vec()).unwrap_or_default();
-        lines.extend(new_lines(&out, &h)?);
-        let mut out = out.with_split_lines(Some(std::sync::Arc::new(lines))).with_checked_history(Some(h), &record::counts(&[body]));
-        // An authored boundary: later rebuilds keep it.
-        out.regularization_protected = true;
+        let out = with_split_boundary(out, body, &h)?.with_checked_history(Some(h), &record::counts(&[body]));
         Ok((out, map, made))
     })
 }
@@ -883,19 +878,33 @@ fn stops_short(tool: &SplitTool) -> KernelError {
     })
 }
 
+/// `split` (a split of `body`'s faces, `h` its history over `[body]`) with the lines its faces
+/// were split along kept: `body`'s and the split's new edges, remembered so that export and later
+/// rebuilds keep the pieces apart (an authored boundary, never merged back). The same for the
+/// split solidcore makes and for one another kernel made of a body it holds, read through the
+/// body's edge curves, so the held one reads no record.
+///
+/// # Errors
+/// An edge of the split has no curve.
+pub(crate) fn with_split_boundary(split: Body, body: &Body, h: &History) -> Result<Body> {
+    let mut lines: Vec<Vec<Vec3>> = body.split_lines().map(|l| l.to_vec()).unwrap_or_default();
+    lines.extend(new_lines(&split, h)?);
+    let mut split = split.with_split_lines(Some(std::sync::Arc::new(lines)));
+    split.regularization_protected = true;
+    Ok(split)
+}
+
 /// The edges of `split` that no edge of the body was before (its split lines), as polylines
 /// through their exact points.
 fn new_lines(split: &Body, h: &History) -> Result<Vec<Vec<Vec3>>> {
-    // The split's own record (solidcore's form of the body it made).
-    let record = split.kernel_record();
     let mut out = Vec::new();
-    for (e, prov) in record.edges.iter().zip(&h.edges) {
+    for (e, prov) in h.edges.iter().enumerate() {
         if prov.origins.iter().any(|o| matches!(o, EdgeOrigin::Edge { .. })) {
             continue;
         }
-        let c = ExactCurve::read(e.parameters()).map_err(|err| failed("split face", err))?;
-        let n = if matches!(e.curve, brep::Curve::Line { .. }) { 1 } else { 64 };
-        let [t0, t1] = e.interval;
+        let c = split.edge_curve(e).ok_or_else(|| failed("split face", format!("edge {e} has no curve")))?;
+        let n = if matches!(c.kind(), crate::EdgeCurveKind::Line) { 1 } else { 64 };
+        let [t0, t1] = c.interval();
         let pts: Option<Vec<Vec3>> = (0..=n).map(|k| c.point(t0 + (t1 - t0) * k as f64 / n as f64)).collect();
         if let Some(pts) = pts.filter(|p| p.iter().all(|q| q.is_finite())) {
             out.push(pts);

@@ -1643,8 +1643,9 @@ pub(crate) fn frames(sk: &SurfaceSheet, dev: &Development) -> Result<Vec<Option<
 
 /// The frame `r` puts a chart in, within the plane of `base`.
 pub(crate) fn lift(base: &Rigid3, r: &Rigid2) -> Rigid3 {
-    let (x, y) = (base.x * r.cos + base.y * r.sin, base.y * r.cos - base.x * r.sin);
-    Rigid3 { x, y, z: base.z, shift: base.shift + base.x * r.shift.x + base.y * r.shift.y }
+    let (cos, sin, shift) = (r.cos(), r.sin(), r.shift());
+    let (x, y) = (base.x * cos + base.y * sin, base.y * cos - base.x * sin);
+    Rigid3 { x, y, z: base.z, shift: base.shift + base.x * shift.x + base.y * shift.y }
 }
 
 /// What feature `f` cut from each sheet made from surfaces whose body it changed, read back onto

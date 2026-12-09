@@ -14,6 +14,48 @@ pub const MAX_PARTIAL_ORDER: usize = 4;
 /// `i + j ≤` [`MAX_PARTIAL_ORDER`] and zero past it.
 pub type Partials = [[Vec3; MAX_PARTIAL_ORDER + 1]; MAX_PARTIAL_ORDER + 1];
 
+/// A surface's parameter box and periods, per parameter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParamDomain {
+    /// Bounded ranges (`None`: unbounded, as a plane's).
+    pub range: [Option<(f64, f64)>; 2],
+    /// Periods (`None`: not periodic).
+    pub period: [Option<f64>; 2],
+}
+
+/// A frame's origin and axes, z = x × y, as an analytic surface's form gives it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FormFrame {
+    /// The origin.
+    pub origin: Vec3,
+    /// The x axis.
+    pub x: Vec3,
+    /// The y axis.
+    pub y: Vec3,
+    /// The z axis, x × y.
+    pub z: Vec3,
+}
+
+/// The exact form an evaluated surface has, in the record's own parameters, borrowed from it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SurfaceForm<'a> {
+    /// `origin + u·du + v·dv`.
+    Plane { origin: Vec3, du: Vec3, dv: Vec3 },
+    /// Angle u about the frame's z axis, height v along it.
+    Cylinder { frame: FormFrame, radius: f64 },
+    /// As a cylinder, with the radius `radius_at_origin + slope·v`.
+    Cone { frame: FormFrame, radius_at_origin: f64, slope: f64 },
+    /// Longitude u about the frame's z axis, latitude v.
+    Sphere { frame: FormFrame, radius: f64 },
+    /// Angle u about the frame's z axis, tube angle v from `tube` at v = 0.
+    Torus { frame: FormFrame, major: f64, minor: f64, tube: f64 },
+    /// A rational tensor B-spline: control `(i, j)` is `ctrl[j·count[0] + i]`, homogeneous
+    /// `[x·w, y·w, z·w, w]`.
+    Nurbs { degree: [usize; 2], knots: [&'a [f64]; 2], count: [usize; 2], ctrl: &'a [[f64; 4]] },
+    /// A form this query does not spell out (a revolved profile).
+    Other,
+}
+
 /// A curve record ready to evaluate. `None` when the point cannot be had (outside the curve's
 /// domain, a vanishing weight, a step that does not converge).
 pub trait CurveEval {
@@ -31,6 +73,12 @@ pub trait SurfaceEval {
     fn derivs(&self, u: f64, v: f64) -> Option<(Vec3, Vec3, Vec3)>;
     /// The partials up to [`MAX_PARTIAL_ORDER`] at (u, v).
     fn partials(&self, u: f64, v: f64) -> Option<Partials>;
+    /// The parameter box and periods.
+    fn domain(&self) -> ParamDomain;
+    /// The parameters of `p`, a point within `accept` of the surface, from `near` when given.
+    fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]>;
+    /// The surface's exact form.
+    fn form(&self) -> SurfaceForm<'_>;
 }
 
 /// Why a record's curve or surface was not made ready to evaluate.
@@ -81,6 +129,15 @@ impl SurfaceEval for NoEval {
         match *self {}
     }
     fn partials(&self, _: f64, _: f64) -> Option<Partials> {
+        match *self {}
+    }
+    fn domain(&self) -> ParamDomain {
+        match *self {}
+    }
+    fn project(&self, _: Vec3, _: Option<[f64; 2]>, _: f64) -> Option<[f64; 2]> {
+        match *self {}
+    }
+    fn form(&self) -> SurfaceForm<'_> {
         match *self {}
     }
 }

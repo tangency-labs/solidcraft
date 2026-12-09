@@ -1548,7 +1548,9 @@ fn align_coaxial_frames(faces: &mut [PartFace], edges: &[PartEdge], tol: f64) {
                         }
                     })
                     .collect();
-                solidcraft_kernel_services::brep::form::extent(&aligned, &boundary)
+                solidcore_ops::eval_surface::extent(&aligned, &boundary, tol)
+                    .ok()
+                    .flatten()
                     .and_then(|ex| solidcraft_kernel_services::brep::form::turn_quarters(&aligned, ex, 0.0))
                     .is_some_and(|q| q <= 4)
             })
@@ -1673,7 +1675,8 @@ pub(crate) fn assemble(parts: Parts, solid: bool) -> Result<Assembled> {
                     .iter()
                     .map(|l| l.iter().filter_map(|&(e, forward, _)| labels.get(e as usize).map(|(c, i)| (c, *i, forward))).collect())
                     .collect();
-                let extent = solidcraft_kernel_services::brep::form::extent(&f.surface, &boundary)
+                let extent = solidcore_ops::eval_surface::extent(&f.surface, &boundary, tol)
+                    .map_err(|e| fail(format!("face {fi}: {e}")))?
                     .ok_or_else(|| fail(format!("face {fi}: its boundary is not on its surface")))?;
                 Some(
                     solidcraft_kernel_services::brep::form::surface(&f.surface, extent)

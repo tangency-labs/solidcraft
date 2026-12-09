@@ -1977,3 +1977,136 @@ fn driven_dimension_parameter_rejects_cycles_forward_refs_and_mutations() {
     let fwd_err = err(&mut s, "parameters.change", json!({"name": "w", "expression": "late_dim"}));
     assert!(fwd_err.contains("forward reference"), "{fwd_err}");
 }
+
+thread_local! {
+    static PARAM_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One parameter row read while looking up dimension parameters (#28857).
+pub(super) fn count_param_row() {
+    PARAM_ROWS.with(|n| n.set(n.get() + 1));
+}
+
+/// A parameter change reads the parameter table once, not once per dimension (#28857).
+mod param_lookup {
+    use super::super::{construction_offset_hold, dimension_held_points, held_for_parameter, param_exprs};
+    use super::*;
+    use solidcraft_doc::{Document, FeatureKind, expr};
+    use solidcraft_sketch::Sketch;
+
+    /// The lookup before #28857, a `Document::param` scan per dimension, and the rows it read.
+    fn held_before(sketch: &Sketch, doc: &Document, name: &str) -> (Option<Vec<usize>>, usize) {
+        let (mut offset, mut rows) = (None, 0);
+        for c in sketch.constraints.iter().filter(|c| !c.driven) {
+            let Some(param) = c.param.as_deref() else { continue };
+            if param == name {
+                let points = dimension_held_points(sketch, &c.kind);
+                return ((!points.is_empty()).then_some(points), rows);
+            }
+            let found = doc.params.iter().position(|p| p.name == param);
+            rows += found.map_or(doc.params.len(), |i| i + 1);
+            if !found.is_some_and(|i| expr::references(&doc.params[i].expr).iter().any(|r| r == name)) {
+                continue;
+            }
+            let points = construction_offset_hold(sketch, &c.kind);
+            if !points.is_empty() && offset.is_none() {
+                offset = Some(points);
+            }
+        }
+        (offset, rows)
+    }
+
+    /// `k` pockets, each its own sketch: a rectangle placed from the origin by `gap` (a
+    /// construction offset that mentions it) and sized by `w<i>` and a plain number.
+    fn pockets(k: usize) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "gap", "expression": "5 mm"}));
+        for i in 0..k {
+            let x = 30.0 * i as f64;
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x + 5.0, 5], "p1": [x + 25.0, 20]}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p1"], "type": "horizontal", "value": format!("gap + {x}")}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p1"], "type": "vertical", "value": "gap"}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": format!("w{i} = 20")}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 15}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        s
+    }
+
+    fn sketches(doc: &Document) -> impl Iterator<Item = &Sketch> {
+        doc.features.iter().filter_map(|f| match &f.kind {
+            FeatureKind::Sketch { sketch, .. } => Some(sketch),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_parameter_change_reads_the_table_once_and_holds_the_same_points() {
+        let mut s = pockets(12);
+        // The last width's dimension has its own parameter, whose expression is `w11`: that
+        // one drives it directly and holds the side's start; `w11` only mentions it.
+        let side = s.doc.params.iter().find(|p| p.expr == "w11").map(|p| p.name.clone()).unwrap();
+        let exprs = param_exprs(&s.doc);
+        for name in [side.as_str(), "w11", "gap"] {
+            let before: Vec<_> = sketches(&s.doc).map(|sk| held_before(sk, &s.doc, name).0).collect();
+            let now: Vec<_> = sketches(&s.doc).map(|sk| held_for_parameter(sk, &exprs, name)).collect();
+            assert_eq!(now, before, "{name}");
+            assert_eq!(before.iter().any(Option::is_some), name != "w11", "{name} holds points: {before:?}");
+        }
+        let name = side.as_str();
+        let rows_before: usize = sketches(&s.doc).map(|sk| held_before(sk, &s.doc, name).1).sum();
+        PARAM_ROWS.with(|n| n.set(0));
+        run(&mut s, "parameters.change", json!({"name": name, "expression": "22 mm"}));
+        let rows = PARAM_ROWS.with(|n| n.get());
+        println!("rows read: {rows_before} before, {rows} now");
+        assert_eq!(rows, s.doc.params.len());
+        assert!(rows_before >= 10 * rows, "rows read: {rows_before} before, {rows} now");
+    }
+
+    /// Random parameters, expressions, duplicate names (the first wins), missing parameters and
+    /// driven dimensions give the same held points as the scan.
+    #[test]
+    fn held_points_match_the_scan_on_random_tables() {
+        let session = pockets(4);
+        let base: &Document = &session.doc;
+        let mut seed = 28857u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n.max(1)
+        };
+        for _ in 0..40 {
+            let mut doc = base.clone();
+            let mut pool: Vec<String> = doc.params.iter().map(|p| p.name.clone()).collect();
+            pool.push("ghost".into());
+            for p in doc.params.iter_mut() {
+                p.expr = match next(3) {
+                    0 => format!("{} * 2 + {}", pool[next(pool.len())], pool[next(pool.len())]),
+                    1 => pool[next(pool.len())].clone(),
+                    _ => "7 mm".into(),
+                };
+            }
+            for _ in 0..next(4) {
+                let mut dup = doc.params[next(doc.params.len())].clone();
+                dup.expr = pool[next(pool.len())].clone();
+                let at = next(doc.params.len() + 1);
+                doc.params.insert(at, dup);
+            }
+            for f in doc.features.iter_mut() {
+                let FeatureKind::Sketch { sketch, .. } = &mut f.kind else { continue };
+                for c in sketch.constraints.iter_mut() {
+                    if next(3) == 0 {
+                        c.param = (next(5) > 0).then(|| pool[next(pool.len())].clone());
+                    }
+                    c.driven = next(8) == 0;
+                }
+            }
+            let exprs = param_exprs(&doc);
+            for name in &pool {
+                for sk in sketches(&doc) {
+                    assert_eq!(held_for_parameter(sk, &exprs, name), held_before(sk, &doc, name).0, "{name}");
+                }
+            }
+        }
+    }
+}

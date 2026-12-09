@@ -28,9 +28,9 @@ use std::f64::consts::{PI, TAU};
 
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{Bent, Fold, Query, Rigid2, Rigid3, Surface, curve_through};
+use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _, SurfaceEval as _};
 use solidcraft_kernel::api::record::brep::{Face as RecordFace, Loop as Bounds, Shell};
-use solidcraft_kernel::services::brep::eval::{CurveEval, SurfaceEval};
-use solidcraft_kernel::{Body, FaceSurface, face_surface};
+use solidcraft_kernel::{Body, FaceSurface, RecordCurve, RecordEvaluator, RecordSurface, face_surface};
 
 use crate::Result as DocResult;
 use crate::sheet_surface::entry;
@@ -213,7 +213,7 @@ const ON_FORM: f64 = 1e-9;
 /// The flat segments of an edge's piece from its parameter `a` to `b`, where it lies in the plane
 /// of `frame`, which the chart takes rigidly by `place`: a line or a circular arc where the piece
 /// is one (its points within [`ON_FORM`] of it, whatever form its record holds it in), else none.
-fn exact(curve: &CurveEval, a: f64, b: f64, frame: &Rigid3, place: &Rigid2) -> Vec<Seg2> {
+fn exact(curve: &RecordCurve, a: f64, b: f64, frame: &Rigid3, place: &Rigid2) -> Vec<Seg2> {
     const N: usize = 16;
     let from = frame.inverse();
     let pts: Option<Vec<Vec2>> = (0..=N)
@@ -417,7 +417,7 @@ impl Kind {
 struct Edge {
     e: usize,
     kind: Kind,
-    curve: CurveEval,
+    curve: RecordCurve,
     span: [f64; 2],
     corners: Vec<(f64, usize)>,
 }
@@ -434,7 +434,7 @@ enum End {
 /// form, whose pole a projection can't settle near), and whether its natural normal turns
 /// against the wall's out of the material.
 struct Wall {
-    surface: SurfaceEval,
+    surface: RecordSurface,
     sign: f64,
 }
 
@@ -499,7 +499,7 @@ impl Reader<'_> {
 
     /// Where wall `f`'s leaning changes along `curve` between parameters `a`, where it widens
     /// the hole as `wa` says, and `b`.
-    fn corner(&self, curve: &CurveEval, f: usize, (mut a, wa): (f64, bool), mut b: f64) -> Result<f64, String> {
+    fn corner(&self, curve: &RecordCurve, f: usize, (mut a, wa): (f64, bool), mut b: f64) -> Result<f64, String> {
         for _ in 0..64 {
             let m = 0.5 * (a + b);
             let p = curve.point(m).ok_or_else(|| format!("an edge of the cut on {} can't be read", self.name))?;
@@ -738,7 +738,7 @@ pub(crate) fn shadow(
     let rec = q.record();
     let mine: BTreeSet<usize> = walls.iter().copied().collect();
     let wall = |f: usize, face: &solidcraft_kernel::api::record::brep::Face| -> Option<Wall> {
-        let surface = SurfaceEval::new(&face.surface).ok()?;
+        let surface = RecordEvaluator::default().surface(&face.surface).ok()?;
         // Its side from a point of its edges where the record's own normal is had.
         let sign = face.loops.iter().find_map(|l| {
             let Bounds::Edges { edges } = l else { return None };
@@ -784,7 +784,7 @@ pub(crate) fn shadow(
                 };
                 if seen.insert(e) {
                     let edge = nth(&rec.edges, e, "edge")?;
-                    let curve = CurveEval::new(edge.parameters()).map_err(|_| unread())?;
+                    let curve = RecordEvaluator::default().curve(edge.parameters()).map_err(|_| unread())?;
                     edges.push(Edge { e, kind, curve, span: edge.interval, corners: Vec::new() });
                 }
             }
@@ -1203,6 +1203,7 @@ fn nest(loops: Vec<Loop2>) -> Result<Vec<Region2>, String> {
 mod tests {
     use cad_values::{Loop2, Region2, Vec2, Vec3};
     use solidcraft_feature_sheet_metal::{Query, Rigid3, Surface};
+    use solidcraft_kernel::api::eval::RecordEval as _;
 
     use super::{Edge, Folded, Kind, Reader, Slab, components, reached, shadow, within};
     use crate::DocError;
@@ -1247,7 +1248,7 @@ mod tests {
         let slab = Slab::new(&surface, Rigid3::IDENTITY, 2.0);
         let rec = body.record();
         let first = rec.edges.first().expect("a box has edges");
-        let curve = solidcraft_kernel::services::brep::eval::CurveEval::new(first.parameters()).expect("a box's edge");
+        let curve = solidcraft_kernel::RecordEvaluator::default().curve(first.parameters()).expect("a box's edge");
         let r = Reader { q: &q, slab: &slab, surfaces: Vec::new(), tol: 1e-6, sag: 1e-3, step: 0.1, name: "the panel" };
         let stale = Edge { e: rec.edges.len() + 3, kind: Kind::Rim { far: false, wall: 0 }, curve, span: first.interval, corners: Vec::new() };
         assert_eq!(r.crossing(&stale, 0, Vec3::ZERO), Err("an edge of the cut on the panel can't be read".to_string()));
