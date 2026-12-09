@@ -706,14 +706,14 @@ mod tests {
             ("crash_with_edit", None) => {
                 let recovery = dir.join("recovery");
                 let saved = dir.join("bracket.sc");
-                let mut session = solidcraft_engine::Session::default();
+                let mut session = solidcraft_engine_app::session();
                 session.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10})).unwrap();
                 session.execute("file.save", &serde_json::json!({"path": saved})).unwrap();
                 session.execute("solid.box", &serde_json::json!({"length": 5, "width": 5, "height": 30})).unwrap();
                 let mut saver = solidcraft_engine::recovery::Autosaver::new(&recovery, std::time::Duration::ZERO).unwrap();
                 saver.save(&session).unwrap();
                 let other = dir.join("other.sc");
-                solidcraft_engine::Session::default().execute("file.save", &serde_json::json!({"path": other})).unwrap();
+                solidcraft_engine_app::session().execute("file.save", &serde_json::json!({"path": other})).unwrap();
                 let files = vec![saved.to_string_lossy().into_owned(), other.to_string_lossy().into_owned()];
                 solidcraft_engine::recovery::record_open_designs(
                     &recovery,
@@ -762,6 +762,7 @@ mod tests {
 
     #[test]
     fn a_crash_starts_the_app_again_into_its_designs() {
+        solidcraft_engine_app::install();
         let (code, log, starts) = watch("restore", "crash_with_edit", &stop());
         assert_eq!(code, Some(0), "{log:?}");
         assert_eq!(starts, 2, "{log:?}");

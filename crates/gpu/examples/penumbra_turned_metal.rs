@@ -89,6 +89,7 @@ fn look(dx: f64, dy: f64, quick: bool) -> R<(ImageRequest, JobOptions)> {
     Ok((camera, opts))
 }
 fn main() -> R<()> {
+    solidcraft_engine_app::install();
     let args: Vec<_> = std::env::args_os().collect();
     if args.len() != 3 {
         return Err("usage: turned NEW_OUT all|quick".into());

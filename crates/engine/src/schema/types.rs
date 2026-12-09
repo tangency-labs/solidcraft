@@ -1967,6 +1967,49 @@ impl JsonSchema for PlaneOrFace {
     }
 }
 
+/// Offset Plane's `base`, as `features::plane_offset` reads it: a sketch `{sketch: id or name}`,
+/// whose plane it is parallel to, else a [`PlaneOrFace`]. Kept as given, for the handler, which
+/// checks that the sketch exists.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OffsetBase(pub Value);
+
+impl<'de> Deserialize<'de> for OffsetBase {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        match v.get("sketch") {
+            Some(Value::Number(n)) if n.as_u64().is_some() => {}
+            Some(Value::String(name)) if !name.trim().is_empty() => {}
+            Some(_) => return Err(D::Error::custom(whole("`base.sketch` must be a sketch id or name"))),
+            None => return PlaneOrFace::deserialize(v).map(|base| OffsetBase(base.0)).map_err(D::Error::custom),
+        }
+        match v.as_object().map(|o| o.len()) {
+            Some(1) => Ok(OffsetBase(v)),
+            _ => Err(D::Error::custom(whole("a sketch base is {\"sketch\": id or name} alone"))),
+        }
+    }
+}
+
+impl JsonSchema for OffsetBase {
+    fn schema_name() -> Cow<'static, str> {
+        "OffsetBase".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let plane_or_face = generator.subschema_for::<PlaneOrFace>();
+        json_schema!({
+            "description": "A plane or planar face, as PlaneOrFace (a face gives the plane its origin at the face's middle), or a sketch {\"sketch\": id or name}: the plane the sketch lies on, with its origin at the middle of the sketch's geometry, which it follows as the sketch changes.",
+            "anyOf": [
+                {
+                    "type": "object",
+                    "properties": {"sketch": {"anyOf": [{"type": "integer", "minimum": 0, "maximum": u64::MAX}, {"type": "string", "minLength": 1}]}},
+                    "required": ["sketch"],
+                    "additionalProperties": false
+                },
+                {"anyOf": [plane_or_face], "not": {"type": "object", "required": ["sketch"]}}
+            ]
+        })
+    }
+}
+
 /// What `construct::model_axis_param` finds wrong with an edge or face axis before it looks
 /// anything up in the design: a reference that isn't a picked or saved face or edge.
 fn model_axis_problem(v: &Value) -> Option<String> {
