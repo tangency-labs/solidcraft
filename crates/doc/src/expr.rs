@@ -860,12 +860,37 @@ fn rename_where(s: &str, old: &str, new: &str, rename: impl Fn(&[Tok], usize, &s
             && rename(toks.as_slice(), i, id.as_str())
         {
             out.push_str(s.get(last..*a).unwrap_or_default());
+            // Written straight after a number, a name that starts like an exponent would join it:
+            // `2x` with `x` renamed to `e3` would read as 2000. A space keeps the product.
+            let after_number = i.checked_sub(1).and_then(|k| spans.get(k)).is_some_and(|(t, _, end)| matches!(t, Tok::Num(_)) && end == a);
+            if after_number && joins_number(new, s.get(*a..*b).unwrap_or_default(), s.get(*b..).unwrap_or_default()) {
+                out.push(' ');
+            }
             out.push_str(new);
             last = *b;
         }
     }
     out.push_str(s.get(last..).unwrap_or_default());
     out
+}
+
+/// Whether the name `new`, written where `old` was straight after a number and before `rest`,
+/// would change how that number reads, so that a space has to keep them apart. `e` or `E` and then
+/// a digit, or a sign and a digit, is the number's exponent (`2e3`, `2e+1`). `e` or `E` and then a
+/// sign alone is no exponent, but a mixed number (`2 1/8`) stops being one there
+/// ([`mixed_fraction`]); where `old` stood so already, a space would make it one.
+fn joins_number(new: &str, old: &str, rest: &str) -> bool {
+    // Whether `name` and the text after it start as an exponent, and as what stops a mixed number.
+    let starts = |name: &str| {
+        let mut cs = name.chars().chain(rest.chars()).map(ascii_form);
+        let e = matches!(cs.next(), Some('e' | 'E'));
+        let (second, third) = (cs.next(), cs.next());
+        let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+        let sign = matches!(second, Some('+' | '-'));
+        (e && (digit(second) || (sign && digit(third))), e && (digit(second) || sign))
+    };
+    let (exponent, stops_mixed) = starts(new);
+    exponent || (stops_mixed && !starts(old).1)
 }
 
 /// Is the expression just a number (with an optional unit), like `20`, `20 mm` or `-1.5 in`?
@@ -2509,6 +2534,50 @@ mod tests {
         // A leading `=` only marks a formula (#4681): `=5` is the bare number `5`, not `==5`.
         assert!(is_bare_number("=5") && is_bare_number(" = -1.5") && !is_bare_number("=5 mm") && !is_bare_number("==5") && !is_bare_number("=d3"));
         assert_eq!((length_unit_or_mm(" in "), length_unit_or_mm("deg"), length_unit_or_mm("")), ("in", "mm", "mm"));
+    }
+
+    /// A rename to a name that starts like an exponent (`e3`) keeps a product written without a
+    /// sign (`2x`) a product: closed up, `2e3` would read as the number 2000.
+    #[test]
+    fn a_rename_keeps_the_new_name_apart_from_the_number_before_it() {
+        assert_eq!(rename_reference("2x", "x", "e3"), "2 e3");
+        assert_eq!(rename_reference("2x + 1.5x", "x", "E3"), "2 E3 + 1.5 E3");
+        assert_eq!(rename_reference("2x+1", "x", "e"), "2 e+1");
+        assert_eq!(rename_reference("2 1/8x-1", "x", "e"), "2 1/8 e-1");
+        assert_eq!(rename_word("2x", "x", "e3"), "2 e3");
+        // Nothing would join: a space is there, no number is before it, or the name can't be an exponent.
+        assert_eq!(rename_reference("2 x + (2)x + x", "x", "e3"), "2 e3 + (2)e3 + e3");
+        assert_eq!(rename_reference("2x + 2x*3", "x", "edge"), "2edge + 2edge*3");
+        assert_eq!(rename_reference("2x + 1", "x", "e"), "2e + 1");
+        let worth = |s: &str, name: &str| {
+            let lookup = |n: &str| if n == name { Ok(Value::num(7.0)) } else { Err(DocError::Expr(format!("unknown parameter `{n}`"))) };
+            eval_with(s, &lookup).map(|v| v.v).map_err(|e| e.to_string())
+        };
+        // Before a sign alone, `e` is no exponent, but a mixed number stops being one there:
+        // `2 1/8e+e` is 2 × 1/8 × e + e. A name that stood so still stands so, and a name that
+        // did not is kept apart, so each expression keeps its value (#29596 review).
+        assert_eq!(rename_reference("2 1/8e+e", "e", "E"), "2 1/8E+E");
+        assert_eq!((worth("2 1/8e+e", "e"), worth("2 1/8E+E", "E")), (Ok(8.75), Ok(8.75)));
+        assert_eq!(rename_reference("2 1/8x+x", "x", "e"), "2 1/8 e+e");
+        assert_eq!((worth("2 1/8x+x", "x"), worth("2 1/8 e+e", "e")), (Ok(21.875), Ok(21.875)));
+        assert_eq!(rename_reference("2e+e", "e", "e3"), "2 e3+e3");
+        let renames = [
+            ("2x", "e3"),
+            ("2x + 1", "E3"),
+            ("2x+1", "e"),
+            ("2x-1", "e"),
+            ("2.x", "e3"),
+            ("1,5x", "e2"),
+            ("2 1/8x", "e3"),
+            ("2 1/8x+1", "e"),
+            ("2x^2", "e2"),
+            ("２x", "e3"),
+        ];
+        for (typed, to) in renames {
+            let renamed = rename_reference(typed, "x", to);
+            assert_eq!(worth(&renamed, to), worth(typed, "x"), "{typed} renamed to {renamed}");
+            assert!(worth(typed, "x").is_ok(), "{typed}");
+        }
     }
 
     /// `name = expression` splits at the first `=` when the left side is shaped like a name; the
