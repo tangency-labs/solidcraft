@@ -147,6 +147,30 @@ fn refuse_covered_edge(k: &Kernel, curve: &Curve, interval: &Extent1d, tol: f64)
     Ok(())
 }
 
+/// Not upstream (#28719): the curve an interval classified along the edge whose curve is
+/// `edge_curve` is measured on. That is the classified curve `classified`, unless it no longer
+/// spans the interval and the edge's curve does: the classified curve is then the curve of an
+/// edge the merge split under the classification (a coincident edge classified against its own
+/// B-rep), which the split trimmed in place to the piece that edge kept. The piece the interval
+/// runs along, the edge it is classified to, carries the rest of that curve over the same
+/// parameters. A curve evaluated past its natural interval is clamped to its end, so the
+/// interval would read as one point and its gap to the edge as the edge's length.
+fn interval_curve<'c>(
+    classified: &'c Curve,
+    edge_curve: &'c Curve,
+    interval: &Extent1d,
+) -> &'c Curve {
+    let spans = |c: &Curve| {
+        let natural = c.natural_interval();
+        natural.contains_value(interval.min(), 0.0) && natural.contains_value(interval.max(), 0.0)
+    };
+    if !spans(classified) && spans(edge_curve) {
+        edge_curve
+    } else {
+        classified
+    }
+}
+
 /// Peer supplied through legacy handle metadata or an explicitly linked local pair.
 #[derive(Clone, Copy)]
 pub(super) enum FilletPeer<'a, O> {
@@ -1270,7 +1294,7 @@ impl<O: ClassObject> CurveClassification<O> {
             let g = a.geometry();
             let curve = super::p3::edge_curve(g, e)?
                 .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::EdgeWithoutCurve))?;
-            let this_curve = self.curve_geometry(g)?;
+            let this_curve = interval_curve(self.curve_geometry(g)?, curve, &ivl.interval);
 
             // Drop classificationInterval MidPoint to Edge->curve
             let pv = this_curve.evaluate(k, ivl.interval.evaluate(0.5), 1, true, true)?;
