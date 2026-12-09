@@ -40,6 +40,7 @@ pub struct State {
     gdt: Option<gdt::Draft>,
     view_edit: Option<panels::ViewEdit>,
     detail: Option<detail::Draft>,
+    detail_edit: Option<detail::DetailEdit>,
     breaks: Option<breaks::Draft>,
     export: Option<export::ExportForm>,
     dimension: Option<dimension::Draft>,
@@ -346,7 +347,7 @@ pub(crate) fn placing_break(app: &SolveApp) -> bool {
 }
 
 pub(crate) fn placing_detail(app: &SolveApp) -> bool {
-    app.drawing_workspace.options == Some(Tool::Detail)
+    app.drawing_workspace.options == Some(Tool::Detail(None))
 }
 
 pub(crate) fn placing_note(app: &SolveApp) -> bool {
@@ -400,6 +401,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.note = None;
     app.drawing_workspace.view_edit = None;
     app.drawing_workspace.detail = None;
+    app.drawing_workspace.detail_edit = None;
     app.drawing_workspace.breaks = None;
     app.drawing_workspace.export = None;
     app.drawing_workspace.dimension = None;
@@ -718,6 +720,8 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         return;
     }
     let tool = match kind {
+        // A detail view has its own card (#25423); its other settings are a button away there.
+        "view" if detail::is_detail(app, object) => Tool::Detail(Some(object)),
         "view" => Tool::Edit(Some(object)),
         "dimension" => Tool::Dimension(Some(object)),
         "note" => Tool::Note(Some(object)),
@@ -958,7 +962,7 @@ fn sheet_card(
         if open {
             app.drawing_workspace.sheet_menu = None;
         } else {
-            open_sheet_menu(app, drawing.id, row, menu);
+            open_sheet_menu(app, drawing.id, row, ui_kit::MenuAnchor::Rect(menu));
         }
     }
 }
@@ -974,11 +978,12 @@ pub(super) enum MenuRow {
 struct SheetMenu {
     owner: (u64, u64),
     row: MenuRow,
-    anchor: Rect,
+    /// The button the menu hangs from, or the point of the right-click that opened it.
+    anchor: ui_kit::MenuAnchor,
     first: bool,
 }
 
-fn open_sheet_menu(app: &mut SolveApp, drawing: u64, row: MenuRow, anchor: Rect) {
+fn open_sheet_menu(app: &mut SolveApp, drawing: u64, row: MenuRow, anchor: ui_kit::MenuAnchor) {
     app.drawing_workspace.sheet_menu = Some(SheetMenu { owner: (app.session.uid, drawing), row, anchor, first: true });
 }
 
@@ -1021,7 +1026,7 @@ fn show_sheet_menu(app: &mut SolveApp, ctx: &egui::Context) {
         }
     };
     let id = egui::Id::unique(("drawing_sheet_actions", menu.owner, menu.row));
-    let output = ui_kit::Menu::popup(ctx, id, ui_kit::MenuAnchor::Rect(menu.anchor), &items, menu.first);
+    let output = ui_kit::Menu::popup(ctx, id, menu.anchor, &items, menu.first);
     menu.first = false;
     if let Some(action) = output.picked {
         if action.id == "delete" {
@@ -1282,6 +1287,16 @@ pub fn chrome(app: &mut SolveApp, ui: &mut egui::Ui, domain: Rect) {
     crate::scenario::publish_rect("drawing:sheets", card.response.rect);
 }
 
+/// The card of the tool in hand, for the tools drawn as their own card (`Tool::carded`): Detail View
+/// while it places a detail or edits one, Parts List while it places a list or edits one.
+pub(crate) fn tool_card(app: &mut SolveApp, ctx: &egui::Context) {
+    match app.drawing_workspace.options.filter(|_| active(app)) {
+        Some(Tool::Detail(view)) => detail::card(app, ctx, view),
+        Some(Tool::PartsList(selected)) => parts_list::card(app, ctx, selected),
+        _ => {}
+    }
+}
+
 pub(crate) fn show_add_sheet(app: &mut SolveApp, ctx: &egui::Context) {
     first_sheet::show_picker(app, ctx);
     show_sheet_menu(app, ctx);
@@ -1524,10 +1539,6 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
     } else if app.drawing_workspace.options == Some(Tool::Break) {
         if breaks::panel(app, ui) {
-            close_panel(app);
-        }
-    } else if app.drawing_workspace.options == Some(Tool::Detail) {
-        if detail::panel(app, ui) {
             close_panel(app);
         }
     } else if app.drawing_workspace.options == Some(Tool::Export) {
@@ -2023,6 +2034,93 @@ mod tests {
             assert_eq!(style, expected);
             assert!(h.app.drawing_workspace.options.is_none(), "OK closes the panel");
         }
+    }
+
+    /// A detail view's card (#25423). Editing a detail view opens it, and editing a base view still
+    /// opens Edit View. Shape switches the region keeping its centre and size (a circle of radius r
+    /// becomes a square of side 2r), Width sets its size about its centre, the centre's X box moves
+    /// it, and Border draws its outline round the detail. Each Apply or OK is one undo step; Cancel
+    /// and Esc save nothing; View settings… opens Edit View for the same view.
+    #[test]
+    fn a_detail_views_card_reshapes_its_region_and_sets_its_border() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing::view::{DetailBoundary, ViewKind};
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        let base = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1"})).unwrap();
+        let boundary = json!({"circle": {"centre": [5, 2], "radius": 4}});
+        let made = h.app.run("drawing.view.detail", json!({"parent": base["view"], "boundary": boundary, "place": {"at": [300, 100]}})).unwrap();
+        let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        let base = solidcraft_engine::doc::ids::decode(base["view"].as_str().unwrap()).unwrap();
+        let detail = |h: &Harness| match h.app.session.drawing("drawing.inspect").unwrap().view(view).unwrap().kind {
+            ViewKind::Detail { boundary, border, .. } => (boundary, border),
+            _ => panic!("not a detail"),
+        };
+        h.frames(4);
+        edit(&mut h.app, base, egui::pos2(400.0, 300.0));
+        h.frames(2);
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::Edit(Some(base))), "a base view opens Edit View");
+        close_panel(&mut h.app);
+        let steps = h.app.session.undo.len();
+        let open = |h: &mut Harness| {
+            edit(&mut h.app, view, egui::pos2(400.0, 300.0));
+            h.frames(4);
+            assert_eq!(h.app.drawing_workspace.options, Some(Tool::Detail(Some(view))), "a detail view opens its card");
+            assert!(!inspector_visible(&h.app), "and not the drawing's panel too");
+        };
+        open(&mut h);
+        h.step(&json!({"widget": "Rectangle"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "8", "near": "Width"})).unwrap();
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&json!({"text": "10"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "Apply"})).unwrap();
+        h.frames(2);
+        assert_eq!(detail(&h), (DetailBoundary::Rectangle { min: [0.0, -2.0], max: [10.0, 6.0] }, false));
+        assert_eq!(h.app.session.undo.len(), steps + 1, "Apply is one undo step");
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::Detail(Some(view))), "and the card stays");
+        h.step(&json!({"widget": "5", "near": "X"})).unwrap();
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&json!({"text": "7"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert_eq!(detail(&h).0, DetailBoundary::Rectangle { min: [2.0, -2.0], max: [12.0, 6.0] }, "X moves the centre");
+        assert_eq!(h.app.session.undo.len(), steps + 2);
+        assert_eq!(h.app.drawing_workspace.options, None, "OK closes the card");
+
+        // Cancel and Esc save nothing.
+        for close in [json!({"widget": "Cancel"}), json!({"key": "Escape"})] {
+            open(&mut h);
+            h.step(&json!({"widget": "Border"})).unwrap();
+            h.frames(2);
+            h.step(&close).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.drawing_workspace.options, None, "{close} closes the card");
+            assert!(!detail(&h).1, "{close} saves nothing");
+            assert_eq!(h.app.session.undo.len(), steps + 2);
+        }
+
+        open(&mut h);
+        h.step(&json!({"widget": "Border"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert!(detail(&h).1, "the border is on");
+        assert_eq!(h.app.session.undo.len(), steps + 3);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(!detail(&h).1, "and undone in one step");
+
+        open(&mut h);
+        h.step(&json!({"widget": "View settings…"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::Edit(Some(view))), "View settings… opens Edit View");
+        assert!(inspector_visible(&h.app));
     }
 
     /// A view's panel has a Tangent edges tick (#26524). It shows the view's value, which a projected
@@ -2803,6 +2901,44 @@ mod tests {
     }
 
     #[test]
+    fn gost_paper_stays_standard_when_adding_a_sheet_and_can_be_changed_to_a5() {
+        use serde_json::json;
+        use solidcraft_engine::geom::drawing_sheet::{PaperSize, SheetSize};
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"drawing:first:blank"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"drawing:paper-size:extended"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"drawing:paper-size:A0x2"}})).unwrap();
+        h.step(&json!({"widget":"Create Drawing"})).unwrap();
+        h.frames(4);
+        let extended = SheetSize::Standard(PaperSize::A0x2);
+        assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].sheet.size, extended);
+
+        assert!(start(&mut h.app, "drawing.sheet.add"));
+        h.frames(3);
+        assert!(h.widget("A0 × 2 · 1682 × 1189 mm").is_some());
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.frames(4);
+        assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().sheets[1].sheet.size, extended);
+
+        assert!(start(&mut h.app, "drawing.sheet.set"));
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"drawing:settings:paper"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"drawing:settings:paper:A5"}})).unwrap();
+        h.frames(4);
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        assert_eq!(drawing.sheets[0].sheet.size, extended);
+        assert_eq!(drawing.sheets[1].sheet.size, SheetSize::Standard(PaperSize::A5));
+    }
+
+    #[test]
     fn standard_view_layout_starts_a_drawing_with_four_views() {
         let mut h = Harness::new();
         h.app.home.open = false;
@@ -2908,10 +3044,15 @@ mod tests {
         let (drawing, sheet) = (h.app.session.open_drawing.unwrap(), first.unwrap());
         crate::sheet_views::open_in(&mut h.app, drawing, sheet, false).unwrap();
         h.frames(8);
-        h.step(&serde_json::json!({"click":{"handle":format!("drawing:browser:sheet:{second}")},"button":"right"})).unwrap();
+        let row = serde_json::json!({"handle":format!("drawing:browser:sheet:{second}")});
+        let at = h.at(&row).unwrap();
+        h.step(&serde_json::json!({"click":row,"button":"right"})).unwrap();
         h.frames(3);
 
         assert_eq!(active_sheet(&h.app), first);
+        // The menu opens at the pointer, not in the middle of the drawing (#28755).
+        let item = h.widget("Delete Sheet").expect("the sheet's menu is open");
+        assert!((item[0] - at[0]).abs() < 200.0 && (item[1] - at[1]).abs() < 300.0, "menu item at {item:?}, right-click at {at:?}");
         h.step(&serde_json::json!({"widget":"Delete Sheet"})).unwrap();
         h.frames(3);
         h.step(&serde_json::json!({"click":{"handle":"dialog:ok"}})).unwrap();

@@ -1,4 +1,5 @@
-//! A left-button drag on a free part repositions it (#2804).
+//! In Assemble mode (#28099) a left-button drag on a free part repositions it (#2804); outside the
+//! mode parts don't move loosely.
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
@@ -21,8 +22,8 @@ fn origin(h: &Harness, path: &[u64]) -> Vec3 {
     Vec3::new(w[3][0], w[3][1], w[3][2])
 }
 
-/// A grounded base (the design's first part) and a free 10 mm cube beside it, seen from the top:
-/// (harness, base occurrence, free occurrence).
+/// A grounded base (the design's first part) and a free 10 mm cube beside it, seen from the top, in
+/// Assemble mode: (harness, base occurrence, free occurrence).
 fn two_parts() -> (Harness, u64, u64) {
     let mut h = Harness::new();
     h.app.home.open = false;
@@ -33,6 +34,7 @@ fn two_parts() -> (Harness, u64, u64) {
         run(&mut h, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": corner}));
     }
     run(&mut h, "component.activate", json!({"component": "root"}));
+    run(&mut h, "assemble.begin", json!({}));
     h.call("ui.view", json!({"view": "top"}));
     h.app.cam.distance = 200.0;
     h.frames(3);
@@ -81,12 +83,14 @@ fn dragging_a_free_part_moves_it_in_one_undo_step() {
     assert!(origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9, "{:?}", origin(&h, &[free]));
 }
 
-/// Only the primary button drags a part (owner, 12-04): a right drag and a middle drag on the
-/// free part leave it where it was, start no part drag and add no undo step; the middle one pans
-/// the view instead. A left drag after them still moves it.
+/// Only the primary button drags a part (owner, 12-04): outside Assemble mode (where the right
+/// button spins a free part instead) a right drag and a middle drag on the free part leave it where
+/// it was, start no part drag and add no undo step; the middle one pans the view instead. A left
+/// drag in the mode after them still moves it.
 #[test]
 fn only_the_primary_button_drags_a_part() {
     let (mut h, _, free) = two_parts();
+    run(&mut h, "assemble.finish", json!({}));
     let undo = h.app.session.undo.len();
     let view = h.app.cam;
     for button in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
@@ -109,10 +113,27 @@ fn only_the_primary_button_drags_a_part() {
     // Back to the top view the right and middle drags turned and panned.
     h.app.cam = view;
     h.frames(2);
+    run(&mut h, "assemble.begin", json!({}));
     let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
     press_and_move(&mut h, a, b, Default::default());
     release(&mut h, b);
     assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 30.0, 0.0)) < 0.5, "a left drag still moves it: {:?}", origin(&h, &[free]));
+}
+
+/// Outside Assemble mode nothing moves loosely (owner, 12-07, #28099): a left drag on a free part
+/// leaves it where it is, draws a selection box and adds no undo step. Move, Align and Joints still
+/// place it.
+#[test]
+fn outside_assemble_mode_a_drag_on_a_free_part_moves_nothing() {
+    let (mut h, _, free) = two_parts();
+    run(&mut h, "assemble.finish", json!({}));
+    let undo = h.app.session.undo.len();
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    assert!(h.app.viewport.occurrence_drag.is_none() && h.app.viewport.boxsel.is_some(), "a selection box, no part drag");
+    release(&mut h, b);
+    assert!(origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9, "{:?}", origin(&h, &[free]));
+    assert_eq!(h.app.session.undo.len(), undo);
 }
 
 /// A drag on the grounded part, from empty space, or with Shift, Ctrl or Alt held on a free part

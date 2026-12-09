@@ -42,6 +42,39 @@ fn cuboid(low: V3, high: V3) -> (Vec<V3>, Vec<Tri>) {
     (points, triangles)
 }
 
+#[test]
+fn repair_identifies_closed_shells_sharing_edges_instead_of_only_reporting_holes() {
+    // The box above plugs the square opening of a plate, touching its top rim but sharing
+    // no faces. Use separate corners at the contact, as an STL gives them.
+    let outer = [[-15., -15.], [15., -15.], [15., 15.], [-15., 15.]];
+    let inner = [[-5., -5.], [5., -5.], [5., 5.], [-5., 5.]];
+    let mut points = Vec::new();
+    for (ring, z) in [(outer, 0.), (outer, 10.), (inner, 0.), (inner, 10.)] {
+        points.extend(ring.map(|[x, y]| [x, y, z]));
+    }
+    let mut triangles = Vec::new();
+    let mut quad = |[a, b, c, d]: [u32; 4]| triangles.extend([[a, b, c], [a, c, d]]);
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        quad([i, j, 4 + j, 4 + i]); // Outer wall.
+        quad([8 + j, 8 + i, 12 + i, 12 + j]); // Hole wall.
+        quad([4 + i, 4 + j, 12 + j, 12 + i]); // Top of plate.
+        quad([j, i, 8 + i, 8 + j]); // Bottom of plate.
+    }
+    let (box_points, box_triangles) = cuboid([-5., -5., 10.], [5., 5., 20.]);
+    points.extend(box_points);
+    triangles.extend(box_triangles.into_iter().map(|t| t.map(|c| c + 16)));
+
+    let answer = repair(&points, &triangles, NEVER).unwrap();
+    assert!(!answer.report.closed(), "{:?}", answer.report);
+    assert!(answer.report.shells_sharing_edges, "{:?}", answer.report);
+
+    // A genuinely open input and one with a duplicate facet are not diagnosed as shells.
+    assert!(!shells_sharing_edges(&points, &triangles[1..], NEVER).unwrap());
+    triangles.push(triangles[0]);
+    assert!(!shells_sharing_edges(&points, &triangles, NEVER).unwrap());
+}
+
 /// A closed prism of `sides` round a circle of `radius` (mm) from z = 0 to `height`, facing out;
 /// each cap is a fan about its centre. The bottom cap's triangles come first.
 fn cylinder(sides: u32, radius: f64, height: f64) -> (Vec<V3>, Vec<Tri>) {

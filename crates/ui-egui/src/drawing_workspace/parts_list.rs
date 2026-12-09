@@ -109,11 +109,7 @@ fn millimetres(text: &str) -> Result<f64, String> {
 /// to place a list, and Finish puts the tool down. For list `selected` it shows the list's fields:
 /// Apply and OK send what differs in one edit, so each is one undo step, and OK closes the card;
 /// Cancel and Esc close it and leave the list as it is.
-pub(crate) fn card(app: &mut SolveApp, ctx: &egui::Context) {
-    let Some(Tool::PartsList(selected)) = app.drawing_workspace.options else { return };
-    if !super::active(app) {
-        return;
-    }
+pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64>) {
     let title = Tool::PartsList(selected).title();
     let saved = selected.and_then(|id| {
         let drawing = app.session.drawing("drawing.inspect").ok()?;

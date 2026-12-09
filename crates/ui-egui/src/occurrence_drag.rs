@@ -1,5 +1,5 @@
-//! Dragging a free part puts it somewhere else (#2804): with the design (or the assembly holding
-//! it) active, a left-button drag on a part moves its placement in that assembly, the one on the
+//! Dragging a free part puts it somewhere else (#2804), in Assemble mode (#28099): with the design
+//! (or the assembly holding it) active, a left-button drag on a part moves its placement in that assembly, the one on the
 //! picked body's exact path just inside the active placement. The point grabbed follows the
 //! pointer in the plane through it that faces the view. Each frame runs `occurrence.drag`; the
 //! whole drag is one undo step, and Escape puts everything back as it was.
@@ -85,7 +85,9 @@ fn grabbed(app: &SolveApp, proj: &Proj, p: Pos2) -> Option<(String, usize, Vec3)
     faces(crate::viewport::pick_all(app, proj, p)).find(|(body, ..)| crate::selection::holds_body(s, body)).or(Some(front))
 }
 
-/// Begin a drag on the part under `p` when nothing holds it in place. True when one began.
+/// Begin a drag on the part under `p` when nothing holds it in place. True when the press is on
+/// such a part. Parts move loosely only in Assemble mode (#28099): outside it the press starts no
+/// drag, and the part stays where it is (Move, Align and Joints still place it).
 pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let Some((body, face, at)) = grabbed(app, proj, p) else { return false };
     let Some(path) = placement_of(app, &body) else { return false };
@@ -94,6 +96,9 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let Some(local) = s.occurrence_placement(&path).ok().and_then(|x| mat_inverse(&x.world)).map(|inv| apply_point(&inv, at)) else {
         return false;
     };
+    if !s.assembling() {
+        return true;
+    }
     // In Assemble mode the grabbed face's points snap to the other parts' (`assemble_snap`).
     let snap = app.session.assembling().then(|| Arc::new(crate::assemble_snap::gather(app, &path, &group, &body, face, at)));
     let checkpoint = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64());
