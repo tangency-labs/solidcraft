@@ -120,7 +120,7 @@ pub struct Entry {
     pub path: PathBuf,
     pub name: String,
     pub kind: Kind,
-    /// A folder's designs and parts (not counting its subfolders).
+    /// A folder's designs and parts, those in its subfolders included.
     pub count: usize,
     /// The file's last modification, for the date sorts (#23334); None when it can't be read.
     pub modified: Option<std::time::SystemTime>,
@@ -205,11 +205,37 @@ pub fn sorted(mut entries: Vec<Entry>, sort: LibrarySort) -> Vec<Entry> {
     entries
 }
 
-/// How many designs and parts a folder holds directly (0 when it can't be read).
+/// How many folders deep a folder card's count looks, and how many directory entries it reads in all:
+/// a library on a network drive or with a huge tree does not stall its listing.
+const COUNT_DEPTH: usize = 6;
+const COUNT_READS: usize = MAX_ENTRIES * 5;
+
+/// How many designs and parts a folder holds, the ones in its subfolders included (0 when it can't
+/// be read). A folder that holds only subfolders says how many parts they hold, so the card is
+/// worth opening (ticket 5546). Hidden entries are left out as in the listing; a linked folder is
+/// followed, to a limit of depth and entries read, so a link back up the tree ends.
 fn parts_in(dir: &Path) -> usize {
-    std::fs::read_dir(dir).map_or(0, |read| {
-        read.flatten().take(MAX_ENTRIES).filter(|i| !i.file_name().to_string_lossy().starts_with('.') && Kind::of(&i.path()).is_some()).count()
-    })
+    fn walk(dir: &Path, depth: usize, reads: &mut usize) -> usize {
+        let Ok(read) = std::fs::read_dir(dir) else { return 0 };
+        let mut count = 0;
+        for item in read.flatten() {
+            if *reads >= COUNT_READS {
+                break;
+            }
+            *reads += 1;
+            if item.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let path = item.path();
+            if Kind::of(&path).is_some() {
+                count += 1;
+            } else if depth < COUNT_DEPTH && item.file_type().map(|t| if t.is_symlink() { path.is_dir() } else { t.is_dir() }).unwrap_or(false) {
+                count += walk(&path, depth + 1, reads);
+            }
+        }
+        count
+    }
+    walk(dir, 0, &mut 0)
 }
 
 fn root(app: &SolveApp) -> Option<PathBuf> {
@@ -1135,6 +1161,27 @@ mod tests {
         b.execute("file.save", &json!({"path": dir.join("Fasteners").join("pin.solidcraft")})).unwrap();
         std::fs::write(dir.join("notes.txt"), "not a part").unwrap();
         std::fs::write(dir.join(".hidden.step"), "x").unwrap();
+    }
+
+    /// A folder card counts the designs and parts in its subfolders too, so a folder that holds only
+    /// subfolders does not say 0 (ticket 5546); hidden files and other files are not counted.
+    #[test]
+    fn a_folder_card_counts_the_parts_in_its_subfolders() {
+        let h = crate::scenario::Harness::new();
+        let deep = h.dir.join("part").join("dir1").join("dir2");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(h.dir.join("part").join("dir1").join("sp.step"), "x").unwrap();
+        std::fs::write(h.dir.join("part").join("dir1").join("sp2.stl"), "x").unwrap();
+        std::fs::write(deep.join("deep.step"), "x").unwrap();
+        std::fs::write(deep.join("notes.txt"), "x").unwrap();
+        std::fs::write(deep.join(".hidden.step"), "x").unwrap();
+        let entries = list(&h.dir).unwrap();
+        let part = entries.iter().find(|e| e.name == "part").unwrap();
+        assert_eq!(part.count, 3, "the folder holds only a subfolder, which holds three parts in all");
+        let inner = list(&h.dir.join("part")).unwrap();
+        assert_eq!(inner[0].count, 3, "dir1 counts its own two and the one in dir2");
+        let deepest = list(&h.dir.join("part").join("dir1")).unwrap();
+        assert_eq!(deepest.iter().find(|e| e.name == "dir2").unwrap().count, 1);
     }
 
     #[test]
