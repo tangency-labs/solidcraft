@@ -7972,6 +7972,197 @@ fn hole_to_object_and_at_sketch_points() {
     assert!(rel(w0 - volume(&mut t), 3.0 * PI * 2.25 * 10.0) < 1e-3, "{r} {}", w0 - volume(&mut t));
 }
 
+/// A 40 x 30 x 20 box and `D` = 12 mm: a construction plane `Floor` at z = 20 - D, inside it.
+fn hole_reference_box() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut s, "parameters.add", json!({"name": "D", "expression": "12 mm"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "20 mm - D", "name": "Floor"}));
+    s
+}
+
+/// Hole To Object on a construction plane keeps the plane, so the hole follows it when a
+/// parameter moves it, also after a save and reload, and at each point of a sketch (#8527). A
+/// 4 mm hole from the top face to z = 20 - D removes 4 pi D mm³.
+#[test]
+fn hole_to_a_construction_plane_follows_it() {
+    let mut s = hole_reference_box();
+    let v0 = volume(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 4, "to": {"plane": "Floor"}}));
+    assert!(rel(v0 - volume(&mut s), PI * 4.0 * 12.0) < 1e-6, "{}", v0 - volume(&mut s));
+    let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let mut cold = Session::new(doc);
+    for current in [&mut s, &mut cold] {
+        run(current, "parameters.change", json!({"name": "D", "expression": "6 mm"}));
+        assert!(rel(v0 - volume(current), PI * 4.0 * 6.0) < 1e-6, "{}", v0 - volume(current));
+    }
+    // Two sketch points on the top face, each drilled down to the plane.
+    let mut t = hole_reference_box();
+    run(&mut t, "sketch.create", json!({"plane": {"face": [20, 15, 20]}, "name": "Spots"}));
+    for x in [10, 30] {
+        run(&mut t, "sketch.point", json!({"point": [x, 15]}));
+    }
+    run(&mut t, "sketch.finish", json!({}));
+    let w0 = volume(&mut t);
+    run(&mut t, "solid.hole", json!({"sketch": "Spots", "diameter": 4, "to": "Floor"}));
+    assert!(rel(w0 - volume(&mut t), 2.0 * PI * 4.0 * 12.0) < 1e-6, "{}", w0 - volume(&mut t));
+}
+
+/// Hole To Object on a construction point beside the hole ends level with it, along the hole's
+/// axis (#8527): from z = 20 to z = 13, 4 pi 7 mm³.
+#[test]
+fn hole_to_a_construction_point_ends_level_with_it() {
+    let mut s = hole_reference_box();
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [30, 20, 13]}, "name": "Stop"}));
+    let v0 = volume(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 4, "to": {"construct_point": "Stop"}}));
+    assert!(rel(v0 - volume(&mut s), PI * 4.0 * 7.0) < 1e-6, "{}", v0 - volume(&mut s));
+}
+
+/// Hole To Object on a plane at a slant ends where the hole's axis meets it, as on a slanted face
+/// (#8527): the plane z = 10 + (x - 20) / 2 meets the axis x = 20 at z = 10, 4 pi 10 mm³. A
+/// plane the hole runs along gives no end.
+#[test]
+fn hole_to_a_slanted_plane_ends_where_its_axis_meets_it_and_one_along_it_is_refused() {
+    let mut s = hole_reference_box();
+    let slope = json!({"a": {"point": [20, 0, 10]}, "b": {"point": [40, 0, 20]}, "c": {"point": [20, 30, 10]}, "name": "Slope"});
+    run(&mut s, "construct.plane.three_points", slope);
+    let v0 = volume(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 4, "to": {"plane": "Slope"}}));
+    assert!(rel(v0 - volume(&mut s), PI * 4.0 * 10.0) < 1e-6, "{}", v0 - volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    let e = s
+        .execute("solid.hole", &json!({"position": [20, 15, 20], "diameter": 4, "to": {"plane": "YZ"}}))
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(e.contains("gives no end"), "{e}");
+}
+
+/// A hole to a construction plane follows a rename of the plane, and the stored point on it names
+/// no face. A plane moved after the hole in the timeline is refused, by name (#8527).
+#[test]
+fn a_hole_reference_follows_a_rename_and_must_come_first() {
+    let mut s = hole_reference_box();
+    let v0 = volume(&mut s);
+    let id = run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 4, "to": {"plane": "Floor"}, "name": "H"}))["feature"].clone();
+    // Only the position names a face: the plane's origin, at x = y = 0, lies on the box's edge.
+    assert_eq!(s.doc.feature(id.as_u64().unwrap()).unwrap().face_names.len(), 1);
+    run(&mut s, "timeline.rename", json!({"feature": "Floor", "name": "Bottom"}));
+    run(&mut s, "parameters.change", json!({"name": "D", "expression": "6 mm"}));
+    assert!(rel(v0 - volume(&mut s), PI * 4.0 * 6.0) < 1e-6, "{}", v0 - volume(&mut s));
+    run(&mut s, "timeline.reorder", json!({"feature": "Bottom", "position": 2, "allow_errors": true}));
+    let error = s.model.results.iter().find_map(|r| r.error.clone()).unwrap_or_default();
+    assert!(error.contains("`Bottom` must come before the feature that uses it"), "{error}");
+}
+
+/// Copies of a hole to a construction plane drill to the plane too, and follow it (#8527): a row
+/// of three 4 mm holes to z = 20 - D removes 3 x 4 pi D mm³.
+#[test]
+fn a_patterned_hole_to_a_construction_plane_follows_it() {
+    let mut s = hole_reference_box();
+    let v0 = volume(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [10, 15, 20], "diameter": 4, "to": {"plane": "Floor"}, "name": "H"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10, "name": "Row"}));
+    assert!(rel(v0 - volume(&mut s), 3.0 * PI * 4.0 * 12.0) < 1e-6, "{}", v0 - volume(&mut s));
+    run(&mut s, "parameters.change", json!({"name": "D", "expression": "6 mm"}));
+    assert!(rel(v0 - volume(&mut s), 3.0 * PI * 4.0 * 6.0) < 1e-6, "{}", v0 - volume(&mut s));
+}
+
+/// An edit that sends back the point stored with a Hole's To plane keeps the plane, as the Hole
+/// dialog reopens it as that point; another point ends the hole there (#8527).
+#[test]
+fn a_hole_edit_that_sends_the_stored_to_point_keeps_the_plane() {
+    for (to, depth) in [(None, 6.0), (Some([20.0, 15.0, 10.0]), 10.0)] {
+        let mut s = hole_reference_box();
+        let v0 = volume(&mut s);
+        let id = run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 4, "to": {"plane": "Floor"}}))["feature"].clone();
+        let solidcraft_doc::FeatureKind::Hole { to: Some(stored), .. } = &s.doc.feature(id.as_u64().unwrap()).unwrap().kind else {
+            panic!("a hole to an object")
+        };
+        let point = to.unwrap_or([stored.0.x, stored.0.y, stored.0.z]);
+        let params = json!({"position": [20, 15, 20], "diameter": 4, "to": point});
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.hole", "params": params}));
+        run(&mut s, "parameters.change", json!({"name": "D", "expression": "6 mm"}));
+        assert!(rel(v0 - volume(&mut s), PI * 4.0 * depth) < 1e-6, "{to:?}: {}", v0 - volume(&mut s));
+    }
+}
+
+/// A Hole redefined with the point stored with its To plane keeps drilling to the plane, also when
+/// that point (the plane's origin) lies behind the hole (#8527). The plane z = 25 - x meets a
+/// downward hole at x = 20 at z = 5, 15 mm below the top: a 4 mm hole removes 4 pi 15 mm³, and
+/// one redefined to 6 mm removes 9 pi 15 mm³.
+#[test]
+fn a_hole_redefined_with_a_stored_to_point_behind_it_keeps_the_plane() {
+    let mut s = hole_reference_box();
+    let v0 = volume(&mut s);
+    run(
+        &mut s,
+        "construct.plane.three_points",
+        json!({"a": {"point": [0, 0, 25]}, "b": {"point": [10, 0, 15]}, "c": {"point": [0, 10, 25]}, "name": "Ramp"}),
+    );
+    let id = run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 4, "to": {"plane": "Ramp"}}))["feature"].clone();
+    assert!(rel(v0 - volume(&mut s), PI * 4.0 * 15.0) < 1e-6, "{}", v0 - volume(&mut s));
+    let solidcraft_doc::FeatureKind::Hole { to: Some(stored), .. } = &s.doc.feature(id.as_u64().unwrap()).unwrap().kind else {
+        panic!("a hole to an object")
+    };
+    assert!(stored.0.z > 20.0, "the stored point lies behind the hole: {stored:?}");
+    let params = json!({"position": [20, 15, 20], "diameter": 6, "to": [stored.0.x, stored.0.y, stored.0.z]});
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.hole", "params": params}));
+    assert!(rel(v0 - volume(&mut s), PI * 9.0 * 15.0) < 1e-6, "{}", v0 - volume(&mut s));
+    let f = s.doc.feature(id.as_u64().unwrap()).unwrap();
+    assert!(matches!(&f.kind, solidcraft_doc::FeatureKind::Hole { to_ref: Some(_), .. }), "{:?}", f.kind);
+    assert_eq!(f.face_names.len(), 1, "only the position names a face: {:?}", f.face_names);
+}
+
+/// The same in a component placed 10 mm up, for a hole placed 2 mm above the top face (kept in
+/// its component's frame): the Hole dialog shows it where the component puts it, so it sends the
+/// stored point 10 mm up too. The redefine
+/// still knows it as the stored point and keeps drilling to the plane (#8527).
+#[test]
+fn a_hole_in_a_placed_component_redefined_with_its_stored_to_point_keeps_the_plane() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(
+        &mut s,
+        "construct.plane.three_points",
+        json!({"a": {"point": [0, 0, 25]}, "b": {"point": [10, 0, 15]}, "c": {"point": [0, 10, 25]}, "name": "Ramp"}),
+    );
+    let v0 = volume(&mut s);
+    let hole = json!({"position": [20, 15, 22], "direction": [0, 0, -1], "diameter": 4, "to": {"plane": "Ramp"}});
+    let id = run(&mut s, "solid.hole", hole)["feature"].clone();
+    assert!(rel(v0 - volume(&mut s), PI * 4.0 * 15.0) < 1e-6, "{}", v0 - volume(&mut s));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Part:1", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 0, 10]}));
+    let f = s.doc.feature(id.as_u64().unwrap()).unwrap();
+    let solidcraft_doc::FeatureKind::Hole { to: Some(stored), position_in_component: true, .. } = &f.kind else {
+        panic!("a hole kept in its component's frame, to an object: {:?}", f.kind)
+    };
+    assert!(stored.0.z > 20.0, "the stored point lies behind the hole: {stored:?}");
+    let shown = [stored.0.x, stored.0.y, stored.0.z + 10.0];
+    let params = json!({"position": [20, 15, 32], "direction": [0, 0, -1], "diameter": 6, "to": shown});
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.hole", "params": params}));
+    assert!(rel(v0 - volume(&mut s), PI * 9.0 * 15.0) < 1e-6, "{}", v0 - volume(&mut s));
+    let f = s.doc.feature(id.as_u64().unwrap()).unwrap();
+    assert!(matches!(&f.kind, solidcraft_doc::FeatureKind::Hole { to_ref: Some(_), .. }), "{:?}", f.kind);
+}
+
+/// A `timeline.edit` that replaces a Hole's To plane with a point on a face makes that point a
+/// face pick again: it takes the face's name, as a hole made to that point does (#8527).
+#[test]
+fn a_hole_edit_that_replaces_its_to_plane_with_a_point_names_its_face() {
+    let mut s = hole_reference_box();
+    let id = run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 4, "to": {"plane": "Floor"}, "name": "H"}))["feature"].clone();
+    run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"to": [20, 15, 0]}}));
+    let f = s.doc.feature(id.as_u64().unwrap()).unwrap();
+    assert!(matches!(&f.kind, solidcraft_doc::FeatureKind::Hole { to_ref: None, .. }), "{:?}", f.kind);
+    let made = run(&mut s, "solid.hole", json!({"position": [30, 15, 20], "diameter": 4, "to": [30, 15, 0]}))["feature"].clone();
+    let plain = s.doc.feature(made.as_u64().unwrap()).unwrap().face_names.len();
+    assert_eq!(plain, 2);
+    assert_eq!(s.doc.feature(id.as_u64().unwrap()).unwrap().face_names.len(), plain, "{:?}", s.doc.feature(id.as_u64().unwrap()).unwrap().face_names);
+}
+
 /// #8087: deleting one sketch point of a Hole drilled at several points drops only that point's
 /// hole, and the Hole's warning names it; the feature keeps the point's id, so undo brings the hole
 /// back. With every point gone the Hole fails, naming them.
