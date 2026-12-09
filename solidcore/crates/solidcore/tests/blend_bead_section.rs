@@ -2351,20 +2351,20 @@ fn a_tolerance_the_net_cannot_hold_is_refused_at_the_station_cap() {
     }
 }
 
-/// A sagitta's fit is named only where the feet are proved: on a branch off the main tube's
-/// axis (main r 20, branch r 10 from (0, 6, 0) along (1, 0, 0.3)) the feet at legs of 4 are
-/// not, and a bead with a sagitta is refused without a sagitta to retry at, concave and
-/// convex. The refusal is the feet's proof's own (`NotCertified`: a piece of one side's feet
-/// stays unproved after its halvings), the proof the build and the sagitta's search both run
-/// before a size is named; it names no size. The part does not change.
+/// A sagitta too large is refused with a sagitta that builds, where the feet are proved: on a
+/// branch off the main tube's axis (main r 20, branch r 10 from (0, 6, 0) along (1, 0, 0.3))
+/// the feet at legs of 4 are proved, and a bead with a sagitta past what the faces allow is
+/// refused as `BeadCutsFace` (`FilletTooLarge`), naming a sagitta (a magnitude, smaller than
+/// the one asked for) at which the bead, with the sign asked for, builds, concave and convex.
+/// The part does not change. (The bead built there has a strip across the branch's seam,
+/// which is #29434's: with it, the bead is also sound.)
 ///
-/// The joint is #22763's: at one of its check stations a foot's Newton does not converge, so
-/// no bound on the sagitta is enclosed over it either. That defect is still there, but it is
-/// not what this refusal reports any more: the proof makes its own stations and fails first.
-/// When #22763 is fixed this joint should build, or be refused with a size that builds, and
-/// this test is to be rewritten.
+/// The joint is #22763's. Its feet were not proved before the chain's steps were halved up the
+/// leg (#24180 W80), and the bead was refused as `NotCertified` with no size; its foot's
+/// Newton that did not converge at a check station was the one past the branch's seam.
 #[test]
-fn a_sagitta_s_fit_is_named_only_where_the_feet_are_proved() {
+fn a_sagitta_too_large_is_refused_with_a_sagitta_that_builds() {
+    use solidcore::blend::fillet_executive::NoRoomReason;
     let mut k = kernel();
     let offset = [
         Tube {
@@ -2386,18 +2386,30 @@ fn a_sagitta_s_fit_is_named_only_where_the_feet_are_proved() {
     for h in [-0.5, 1.0] {
         let err = weld_bead_body(&mut k, &mut part, &joints, &[size], h, &[], &[], SQUARE)
             .err()
-            .unwrap();
+            .unwrap_or_else(|| panic!("sagitta {h} builds"));
         println!("sagitta {h}: {err}");
         assert!(
-            err.fit()
-                .is_none_or(|fit| fit.measure != FitMeasure::Sagitta),
+            matches!(
+                err.blend_failure(),
+                Some(BlendFailure::NoRoom(NoRoomReason::BeadCutsFace))
+            ),
             "{err:?}"
         );
+        assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
+        let fit = err
+            .fit()
+            .unwrap_or_else(|| panic!("no size named: {err:?}"));
+        assert_eq!(fit.measure, FitMeasure::Sagitta, "{err:?}");
         assert!(
-            matches!(err.blend_failure(), Some(BlendFailure::NotCertified { .. })),
-            "{err:?}"
+            fit.size > 0.0 && fit.size < h.abs(),
+            "sagitta {h}: {}",
+            fit.size
         );
-        assert_eq!(err.kind(), ErrorKind::NotWithinTolerance, "{err}");
+        let named = fit.size.copysign(h);
+        if let Err(e) = weld_bead_body(&mut k, &mut part, &joints, &[size], named, &[], &[], SQUARE)
+        {
+            panic!("the bead at the sagitta named, {named}: {e}");
+        }
     }
     assert!(smb(&k, &part) == before, "the tubes changed");
 }
