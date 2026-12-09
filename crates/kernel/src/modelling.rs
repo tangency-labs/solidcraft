@@ -18,8 +18,8 @@
 
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{
-    Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, HeldBody, HeldKernel, Helix, Modelling, OpKind, Primitive, RailFit,
-    RevolveSides, Taper, TrimKeep,
+    Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletTurn, HeldBody, HeldKernel, Helix, Modelling, OpKind, Primitive,
+    RailFit, RevolveSides, Taper, TrimKeep,
 };
 
 use crate::{Body, PathSeg, PointPath, Result, SplitTool, SweepControl, Which, which};
@@ -466,6 +466,23 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fl
     }
     match which(OpKind::Chamfer) {
         Which::Solidcore => crate::held_kernel::reran(OpKind::Chamfer.name(), || Solidcore.chamfer_sides(body, edges, d1, side, flip)),
+    }
+}
+
+/// A thread's end chamfered ([`EndChamfer`]): the cut by its cone, the construction a chamfer of
+/// a rim a modelled thread's groove crosses takes, so a thread's chamfered end and a chamfer of
+/// its rim after it are one result.
+///
+/// # Errors
+/// The kernel's refusal: numbers that make no chamfer, or a cone that would take off more than
+/// the ring of the end as it was before it was threaded (it runs off the end face into
+/// material).
+pub fn chamfer_end(body: &Body, end: &EndChamfer) -> Result<Body> {
+    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer_end(h, end)) {
+        return made;
+    }
+    match which(OpKind::Chamfer) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Chamfer.name(), || Solidcore.chamfer_end(body, end)),
     }
 }
 
