@@ -27,7 +27,7 @@
 use crate::det;
 use std::f64::consts::{PI, TAU};
 
-use crate::analysis::{Efficiencies, MeshKind, StepKind, classify, drive_table, plan_mesh_checks};
+use crate::analysis::{Efficiencies, MeshKind, StepKind, classify, plan_drive_table, plan_mesh_checks};
 use crate::axes::{Axis, add, cross, dot, len, mul, num, square_to, sub, unit};
 use crate::blocks::block_spec;
 use crate::drivetrain::{self as dt, Outcome};
@@ -721,16 +721,20 @@ fn shaft_unit(
             continue;
         };
         let coaxial = gear_on_line(u, &g, |c| Axis { origin: a, dir: u }.distance(c));
-        if !coaxial || crate::items::on_shaft_line(line, &g) || others.iter().any(|o| crate::items::on_shaft_line(o, &g)) {
+        let on_this = crate::items::on_shaft_line(line, &g);
+        if !coaxial || (!on_this && others.iter().any(|o| crate::items::on_shaft_line(o, &g))) {
+            continue;
+        }
+        let span = planned.iter().find(|x| x.gear == *r).map(|x| body_span(&x.body, |q| dot(sub(q, a), u)));
+        // A gear on its own line (its centre within a radius of the line's ends) whose body the
+        // bar already reaches keeps the bar as drawn; one whose face lies past the end is reached.
+        if on_this && span.is_none_or(|(s0, s1)| s1 >= lo && s0 <= hi) {
             continue;
         }
         // Into the middle of its body along the axis (a hypoid pinion's drawn place is where its
         // axis passes the ring's, past its teeth), else to its centre.
-        let at = match planned.iter().find(|x| x.gear == *r) {
-            Some(x) => {
-                let (lo, hi) = body_span(&x.body, |q| dot(sub(q, a), u));
-                0.5 * (lo + hi)
-            }
+        let at = match span {
+            Some((s0, s1)) => 0.5 * (s0 + s1),
             None => dot(sub(g.centre, a), u),
         };
         if at < lo || at > hi {
@@ -1027,13 +1031,16 @@ fn pair_unit(items: &[GearItem], s: &Stage, mapped: &crate::items::Mapped, base:
         // A worm's "teeth" are its thread starts, its pitch Ø its own.
         let worm = m.role == "worm";
         let sp = &solved.spec;
+        // A bevel's faces as planned: the Auto limit may have narrowed the width read.
+        let planned = matches!(sp.kind, Kind::Bevel | Kind::SpiralBevel).then(|| if k == 0 { sp.face_width } else { sp.face_width_of2() });
+        let width = planned.or(m.face_width).unwrap_or(face);
         members.push(SetMember {
             source: 0,
             module: m.module.unwrap_or(sp.module),
             teeth: if worm { sp.starts.max(1) } else { m.teeth.unwrap_or(0) },
             pitch_diameter: if worm && sp.worm_diameter > 0.0 { sp.worm_diameter } else { m.pitch_diameter.unwrap_or(0.0) },
-            face_width: m.face_width.unwrap_or(face),
-            face_a: m.face_width.unwrap_or(face),
+            face_width: width,
+            face_a: width,
             face_b: 0.0,
             ring: false,
             meshes_with: vec![1 - k],
@@ -2073,6 +2080,13 @@ fn trim_shafts(items: &[GearItem], out: &mut SystemPlan, sweeps: &mut Sweeps) {
             if to - from < 1e-3 || (below.is_none() && above.is_none()) {
                 continue;
             }
+            // The gap kept off what is in the way can leave a gear the run was chosen for (one
+            // whose face lies within it of the run's end) off the cut shaft: then the shaft is
+            // not cut, and what it runs into is a collision `collisions` names.
+            let counted = |(lo, hi): &&(f64, f64)| *hi >= z0 + dz * from_band as f64 - 1e-9 && *lo <= z0 + dz * (to_band + 1) as f64 + 1e-9;
+            if anchors.iter().filter(counted).any(|(lo, hi)| *hi < from || *lo > to) {
+                continue;
+            }
             let mut by: Vec<String> = [below, above].into_iter().flatten().filter_map(taken).map(name).collect();
             by.dedup();
             let shaft = on_body(sh.body, true).map_or_else(|| format!("the shaft of {}", name(sh.body)), |g| who(items, g));
@@ -2160,7 +2174,7 @@ fn replies(
     let root = out.driver;
     let states = match (drive.and_then(|d| d.rpm), root) {
         (Some(rpm), Some(r)) if !p.assembly.members.is_empty() => {
-            drive_table(&p.assembly, r, rpm, drive.and_then(|d| d.torque).unwrap_or(0.0), &out.efficiencies(&p.assembly))
+            plan_drive_table(p, r, rpm, drive.and_then(|d| d.torque).unwrap_or(0.0), &out.efficiencies(&p.assembly))
         }
         _ => Vec::new(),
     };

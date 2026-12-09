@@ -373,7 +373,8 @@ pub fn item_id(i: usize) -> String {
 pub fn item_number(id: &str) -> Option<usize> {
     let mut c = id.chars();
     let letter = c.next().filter(char::is_ascii_uppercase)?;
-    let round: usize = c.as_str().parse().unwrap_or(1);
+    let rest = c.as_str();
+    let round: usize = if rest.is_empty() { 1 } else { rest.parse().ok()? };
     // Checked: a round past usize / 26 (easily reached on wasm32) overflowed.
     round.checked_sub(1)?.checked_mul(26)?.checked_add(usize::from(letter as u8 - b'A'))
 }
@@ -949,16 +950,22 @@ pub fn validate_slot(kind: ItemKind, existing: &[Thing], thing: &Thing) -> Resul
     if existing.iter().any(|t| t.same(thing)) {
         return Err("already picked into this item: pick another".into());
     }
-    if let Thing::Line { construction: true, .. } = thing
-        && matches!(kind, ItemKind::Shaft | ItemKind::Spur | ItemKind::Helical | ItemKind::Herringbone | ItemKind::Compound)
-    {
-        return Err("a construction line is a helper, not a shaft: pick a solid line, or turn this one off construction".into());
-    }
+    construction_shaft(kind, thing)?;
     let mut all = existing.to_vec();
     all.push(thing.clone());
     let slots_now = assign(kind, &all)?;
     check_geometry(kind, &all)?;
     Ok(slots_now.last().cloned().unwrap_or(SlotIndex { layout: 0, slot: 0, name: String::new() }))
+}
+
+/// Refuses a construction line as the shaft of an item that needs a solid one.
+fn construction_shaft(kind: ItemKind, thing: &Thing) -> Result<(), String> {
+    if let Thing::Line { construction: true, .. } = thing
+        && matches!(kind, ItemKind::Shaft | ItemKind::Spur | ItemKind::Helical | ItemKind::Herringbone | ItemKind::Compound)
+    {
+        return Err("a construction line is a helper, not a shaft: pick a solid line, or turn this one off construction".into());
+    }
+    Ok(())
 }
 
 /// Whether an item is complete and its geometry fits its type.
@@ -967,6 +974,7 @@ pub fn validate_item(item: &GearItem) -> Result<(), String> {
         if let Some(e) = t.degenerate() {
             return Err(format!("{}: {e}", item.who()));
         }
+        construction_shaft(item.kind, t).map_err(|e| format!("{}: {e}", item.who()))?;
     }
     assign(item.kind, &item.things).map_err(|e| format!("{}: {e}", item.who()))?;
     if let Some(want) = next_slot(item.kind, &item.things) {
@@ -1280,6 +1288,22 @@ fn cone(c: &Circ, apex: V) -> f64 {
     (det::powi(len(sub(c.c, apex)), 2) + c.r * c.r).sqrt()
 }
 
+/// Why two bevel pitch circles (centre, radius) about axes meeting at `apex` don't touch, when
+/// they are more than `t` apart along their sphere. On one sphere about the apex, the circles
+/// touch when the angle between the directions to their centres is the sum of their half cone
+/// angles.
+pub(crate) fn bevel_apart(a: (V, f64), b: (V, f64), apex: V, t: f64) -> Option<String> {
+    let (a, b) = (Circ { c: a.0, n: [0.0; 3], r: a.1 }, Circ { c: b.0, n: [0.0; 3], r: b.1 });
+    let (ua, ub) = (unit(sub(a.c, apex))?, unit(sub(b.c, apex))?);
+    let half = |c: &Circ| det::asin((c.r / cone(c, apex)).clamp(-1.0, 1.0));
+    let between = det::acos(dot(ua, ub).clamp(-1.0, 1.0));
+    let gap = (between - half(&a) - half(&b)) * cone(&a, apex);
+    (gap.abs() > t).then(|| {
+        let what = if gap < 0.0 { "cross each other" } else { "are apart" };
+        format!("the pitch circles {what} ({} mm along the cone): a bevel pair's circles meet at one point; move or resize one", num(gap.abs()))
+    })
+}
+
 fn bevel_geometry(cs: &[Circ], ls: &[Ln]) -> Result<(), String> {
     let axes_meet = |o1: V, u1: V, o2: V, u2: V, t: f64, what: &str| -> Result<V, String> {
         match lie(o1, u1, o2, u2, t) {
@@ -1310,19 +1334,8 @@ fn bevel_geometry(cs: &[Circ], ls: &[Ln]) -> Result<(), String> {
                     return Err("a circle is centred where the shafts meet: move it along its shaft".into());
                 }
             }
-            // On one sphere about the apex, the circles touch when the angle between the
-            // directions to their centres is the sum of their half cone angles.
-            if let (Some(ua), Some(ub)) = (unit(sub(a.c, apex)), unit(sub(b.c, apex))) {
-                let half = |c: &Circ| det::asin((c.r / cone(c, apex)).clamp(-1.0, 1.0));
-                let between = det::acos(dot(ua, ub).clamp(-1.0, 1.0));
-                let gap = (between - half(a) - half(b)) * r1;
-                if gap.abs() > t {
-                    let what = if gap < 0.0 { "cross each other" } else { "are apart" };
-                    return Err(format!(
-                        "the pitch circles {what} ({} mm along the cone): a bevel pair's circles meet at one point; move or resize one",
-                        num(gap.abs())
-                    ));
-                }
+            if let Some(e) = bevel_apart((a.c, a.r), (b.c, b.r), apex, t) {
+                return Err(e);
             }
         }
         (_, [l1, l2, ..]) => {
@@ -1766,23 +1779,15 @@ pub fn suggest_links(items: &[GearItem]) -> Vec<Suggestion> {
     // Gears already joined on one shaft by the suggestions so far (a union–find by gear): a
     // third gear on a shaft is suggested to one of the others, not to each of them, so three
     // gears on one axis get two shaft links, not three.
-    let at: Vec<(usize, usize)> = geoms.iter().enumerate().flat_map(|(i, g)| (0..g.len()).map(move |k| (i, k))).collect();
-    let mut root: Vec<usize> = (0..at.len()).collect();
-    let index = |i: usize, g: usize| at.iter().position(|p| *p == (i, g)).unwrap_or(0);
+    let mut sets = ShaftSets::new(items, &geoms);
     let mut out = Vec::new();
     for (i, gi) in geoms.iter().enumerate() {
         for (j, gj) in geoms.iter().enumerate().skip(i + 1) {
             for (ga, a) in gi.iter().enumerate() {
                 for (gb, b) in gj.iter().enumerate() {
                     if let Some((kind, why)) = suggest(a, b) {
-                        if kind == LinkKind::Shaft {
-                            let (x, y) = (find(&mut root, index(i, ga)), find(&mut root, index(j, gb)));
-                            if x == y {
-                                continue;
-                            }
-                            if let Some(up) = root.get_mut(y) {
-                                *up = x;
-                            }
+                        if kind == LinkKind::Shaft && !sets.join(GearRef::new(i, ga), GearRef::new(j, gb)) {
+                            continue;
                         }
                         out.push(Suggestion { a: GearRef::new(i, ga), b: GearRef::new(j, gb), kind, why });
                     }
@@ -1790,9 +1795,59 @@ pub fn suggest_links(items: &[GearItem]) -> Vec<Suggestion> {
             }
         }
     }
-    // A Shaft item carries the gears on its line: a Shaft link to one gear of each set of gears
-    // already on one shaft (the gears on its line are on one axis, so usually just the first).
+    out.extend(shaft_item_links(items, &geoms, &mut sets, |_| true));
+    out
+}
+
+/// Gears on one shaft (a union–find by gear): a compound's gears from the start, then those
+/// joined.
+struct ShaftSets {
+    at: Vec<GearRef>,
+    root: Vec<usize>,
+}
+
+impl ShaftSets {
+    fn new(items: &[GearItem], geoms: &[Vec<GearGeom>]) -> Self {
+        let at: Vec<GearRef> = geoms.iter().enumerate().flat_map(|(i, g)| (0..g.len()).map(move |k| GearRef::new(i, k))).collect();
+        let mut sets = ShaftSets { root: (0..at.len()).collect(), at };
+        for (i, it) in items.iter().enumerate() {
+            if it.kind == ItemKind::Compound {
+                for g in 1..geoms.get(i).map_or(0, Vec::len) {
+                    sets.join(GearRef::new(i, 0), GearRef::new(i, g));
+                }
+            }
+        }
+        sets
+    }
+
+    /// The set gear `r` is in (`None`: no such gear).
+    fn of(&mut self, r: GearRef) -> Option<usize> {
+        let k = self.at.iter().position(|p| *p == r)?;
+        Some(find(&mut self.root, k))
+    }
+
+    /// Puts `a` and `b` on one shaft: `false` when they were already (or either is no gear).
+    fn join(&mut self, a: GearRef, b: GearRef) -> bool {
+        let (Some(x), Some(y)) = (self.of(a), self.of(b)) else { return false };
+        if x == y {
+            return false;
+        }
+        if let Some(up) = self.root.get_mut(y) {
+            *up = x;
+        }
+        true
+    }
+}
+
+/// A Shaft item (of those `take` keeps) carries the gears on its line: a Shaft link to one gear
+/// of each set of gears already on one shaft (the gears on its line are on one axis, so usually
+/// just the first).
+fn shaft_item_links(items: &[GearItem], geoms: &[Vec<GearGeom>], sets: &mut ShaftSets, take: impl Fn(usize) -> bool) -> Vec<Suggestion> {
+    let mut out = Vec::new();
     for (s, it) in items.iter().enumerate() {
+        if !take(s) {
+            continue;
+        }
         let Some(sg) = shaft_geom(it) else { continue };
         let mut joined: Vec<usize> = Vec::new();
         for (j, gj) in geoms.iter().enumerate() {
@@ -1800,7 +1855,7 @@ pub fn suggest_links(items: &[GearItem]) -> Vec<Suggestion> {
                 if j == s || !on_shaft_line(&sg, b) {
                     continue;
                 }
-                let x = find(&mut root, index(j, gb));
+                let Some(x) = sets.of(GearRef::new(j, gb)) else { continue };
                 if joined.contains(&x) {
                     continue;
                 }
@@ -1819,17 +1874,18 @@ pub fn suggest_links(items: &[GearItem]) -> Vec<Suggestion> {
 }
 
 /// The Shaft links a request's own links leave out (decision 3 for Shaft items): a Shaft item
-/// that no link names carries the gears on its line, as [`suggest_links`] suggests. A request
+/// that no link names carries the gears on its line, as [`suggest_links`] suggests, one link to
+/// each set of gears the request's own Shaft links and the compounds put on one shaft. A request
 /// with no links at all uses every suggestion ([`effective_links`]).
 pub fn implicit_shaft_links(items: &[GearItem], links: &[ItemLink]) -> Vec<ItemLink> {
     let named = |i: usize| links.iter().any(|l| l.a.item == i || l.b.item == i);
-    suggest_links(items)
-        .iter()
-        .filter(|s| {
-            s.kind == LinkKind::Shaft && [s.a, s.b].iter().any(|r| items.get(r.item).is_some_and(|it| it.kind == ItemKind::Shaft) && !named(r.item))
-        })
-        .map(Suggestion::link)
-        .collect()
+    let geoms: Vec<Vec<GearGeom>> = items.iter().map(gear_geoms).collect();
+    let mut sets = ShaftSets::new(items, &geoms);
+    for l in links.iter().filter(|l| l.kind == LinkKind::Shaft) {
+        sets.join(l.a, l.b);
+    }
+    let unnamed_shaft = |i: usize| items.get(i).is_some_and(|it| it.kind == ItemKind::Shaft) && !named(i);
+    shaft_item_links(items, &geoms, &mut sets, unnamed_shaft).iter().map(Suggestion::link).collect()
 }
 
 /// A gear's details picked as circles (`gear.create` component slots `bore` and `hub`, beside
@@ -2305,14 +2361,16 @@ fn classify(items: &[GearItem], ra: GearRef, rb: GearRef, a: &GearGeom, b: &Gear
             let err = match (a.radius, b.radius) {
                 (Some(r1), Some(r2)) => {
                     let (c1, c2) = (cone(&Circ { c: a.centre, n: a.axis, r: r1 }, apex), cone(&Circ { c: b.centre, n: b.axis, r: r2 }, apex));
-                    ((c1 - c2).abs() > t).then(|| {
-                        format!(
-                            "{} don't touch: as a bevel pair their circles must be the same distance from where the shafts meet ({} and {} mm)",
-                            names(),
-                            num(c1),
-                            num(c2)
-                        )
-                    })
+                    ((c1 - c2).abs() > t)
+                        .then(|| {
+                            format!(
+                                "{} don't touch: as a bevel pair their circles must be the same distance from where the shafts meet ({} and {} mm)",
+                                names(),
+                                num(c1),
+                                num(c2)
+                            )
+                        })
+                        .or_else(|| bevel_apart((a.centre, r1), (b.centre, r2), apex, t).map(|e| format!("{}: {e}", names())))
                 }
                 _ => None,
             };
@@ -2536,7 +2594,11 @@ pub fn to_drivetrain(items: &[GearItem], links: &[ItemLink], blocks: &[ModuleBlo
             }
         }
     }
-    let find = |out: &Mapped, r: GearRef| out.source.iter().position(|s| *s == Source::Gear(r));
+    // A Shaft item's end of a link (its gear 0) is its line.
+    let find = |out: &Mapped, r: GearRef| {
+        let line = (r.gear == 0 && items.get(r.item).is_some_and(|it| it.kind == ItemKind::Shaft)).then_some(Source::Line { item: r.item, k: 0 });
+        out.source.iter().position(|s| *s == Source::Gear(r) || Some(*s) == line)
+    };
     for l in &links {
         if let (Some(a), Some(b)) = (find(&out, l.a), find(&out, l.b)) {
             let list = if l.kind == LinkKind::Mesh { &mut out.meshes } else { &mut out.shafts };

@@ -17,7 +17,7 @@ use crate::axes::{self, Axis, Drive, Relation, Solved, dot, num};
 use crate::det;
 use crate::geom::V2;
 use crate::plan::{Fact, Frame, Kind, Spec, Unit};
-use crate::sketch_rules::{Circle, fit_module, is_style, train_spec};
+use crate::sketch_rules::{Circle, TrainCircle, fit_module, is_style, size_train};
 
 /// One selected shaft and the size asked for the gear on it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -338,7 +338,8 @@ fn train_on(shafts: &[Shaft], ask: &Ask, style: Option<Kind>, helix: f64, base: 
         if s.pitch_diameter.is_none() {
             notes.push(format!("gear {}: Ø{} fills the spacing to its neighbour", i + 1, num(2.0 * r)));
         }
-        circles.push(Circle { c: *c, r });
+        // A tooth count given holds: only the gears given none are counted automatically.
+        circles.push(TrainCircle { teeth: s.teeth, ..TrainCircle::of(Circle { c: *c, r }) });
     }
     let style = style.unwrap_or(Kind::Spur);
     let settings = crate::simple::Simple {
@@ -348,8 +349,11 @@ fn train_on(shafts: &[Shaft], ask: &Ask, style: Option<Kind>, helix: f64, base: 
         left_hand: Some(ask.left_hand),
         ..Default::default()
     };
-    let (mut spec, more) = train_spec(&circles, style, &settings, base)?;
-    notes.extend(more);
+    let sized = size_train(&circles, style, &settings, base);
+    let Some(mut spec) = sized.spec else {
+        return Err(sized.error.unwrap_or_else(|| "the circles make no gear train".into()));
+    };
+    notes.extend(sized.notes);
     spec.origin = [0.0; 3];
     spec.placement = Some(frame);
     let facts: Vec<Fact> = centres

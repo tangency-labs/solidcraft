@@ -277,7 +277,10 @@ fn shaft_with_bearings_on_it() {
     refused(ItemKind::Shaft, std::slice::from_ref(&l), Thing::point([3.0, 0.0, 10.0]), "off the shaft line");
     refused(ItemKind::Shaft, &[], Thing::point([0.0; 3]), "shaft line first");
     let construction = Thing::Line { a: [0.0; 3], b: [0.0, 0.0, 9.0], construction: true, ids: ThingIds::default() };
-    refused(ItemKind::Shaft, &[], construction, "construction");
+    refused(ItemKind::Shaft, &[], construction.clone(), "construction");
+    // A command reader fills an item directly, so a complete item refuses it too.
+    let e = validate_item(&GearItem::new("S", ItemKind::Shaft).with(vec![construction])).unwrap_err();
+    assert!(e.contains("construction"), "{e}");
     assert_eq!(GearItem::new("S", ItemKind::Shaft).with(vec![l]).gear_count(), 0);
 }
 
@@ -401,6 +404,30 @@ fn graph_splits_into_stages() {
     assert_eq!(shafts[0].gears, vec![GearRef::new(1, 0), GearRef::new(1, 1)]);
 }
 
+/// Two gears on a drawn Shaft, with an unrelated explicit mesh: the request's links don't join
+/// the gears, so the Shaft carries each of them; with no links, one Shaft link and the gears'
+/// own join them.
+#[test]
+fn a_shaft_item_carries_every_gear_the_request_leaves_unjoined() {
+    let items = vec![
+        item("S", ItemKind::Shaft, vec![line([0.0, 0.0, -10.0], [0.0, 0.0, 40.0])]),
+        item("A", ItemKind::Spur, vec![circ([0.0; 3], Z, 10.0)]),
+        item("B", ItemKind::Spur, vec![circ([0.0, 0.0, 20.0], Z, 15.0)]),
+        item("C", ItemKind::Spur, vec![circ([100.0, 0.0, 0.0], Z, 10.0)]),
+        item("D", ItemKind::Spur, vec![circ([130.0, 0.0, 0.0], Z, 20.0)]),
+    ];
+    let carried = |links: &[ItemLink]| {
+        let mut g: Vec<usize> = links.iter().filter(|l| l.kind == LinkKind::Shaft && l.a.item == 0).map(|l| l.b.item).collect();
+        g.sort_unstable();
+        g
+    };
+    let (links, _) = effective_links(&items, &[mesh((3, 0), (4, 0))]);
+    assert_eq!(carried(&links), vec![1, 2], "{links:?}");
+    let (links, _) = effective_links(&items, &[]);
+    assert_eq!(carried(&links), vec![1], "{links:?}");
+    assert!(links.iter().any(|l| l.kind == LinkKind::Shaft && l.a.item == 1 && l.b.item == 2), "{links:?}");
+}
+
 #[test]
 fn explicit_links_decide_and_none_falls_back_to_inference() {
     let items = train();
@@ -501,11 +528,28 @@ fn cross_item_worm_and_bevel_links_classify() {
         // A spur on the worm's own shaft? No: a bevel gear meeting a spur's axis.
         item("B", ItemKind::Spur, vec![circ([0.0, 200.0, 30.0], Z, 20.0)]),
         item("C", ItemKind::Spur, vec![circ([20.0, 200.0, 0.0], X, 30.0)]),
+        // A second wheel for A's worm, on a z axis that passes the worm's x axis 60 mm off.
+        item("D", ItemKind::Spur, vec![circ([0.0, 100.0, 0.0], Z, 50.0)]),
     ];
-    let st = stages(&items, &[mesh((1, 0), (2, 0))]);
+    let st = stages(&items, &[mesh((1, 0), (2, 0)), mesh((0, 1), (3, 0))]);
     let s = st.iter().find(|s| s.from == StageFrom::Link(0)).unwrap();
     assert_eq!(s.kind, StageKind::Bevel);
     assert!(s.error.is_none(), "{:?}", s.error);
+    let w = st.iter().find(|s| s.from == StageFrom::Link(1)).unwrap();
+    assert_eq!(w.kind, StageKind::Worm);
+    assert!(w.error.is_none(), "{:?}", w.error);
+}
+
+#[test]
+fn bevel_links_between_circles_that_do_not_touch_are_refused() {
+    // Two Ø40 circles 30 mm from where their square shafts meet: the same cone distance, but
+    // their half cone angles add up to 67° of the 90° between them.
+    let items =
+        vec![item("A", ItemKind::Spur, vec![circ([0.0, 0.0, 30.0], Z, 20.0)]), item("B", ItemKind::Spur, vec![circ([30.0, 0.0, 0.0], X, 20.0)])];
+    let st = stages(&items, &[mesh((0, 0), (1, 0))]);
+    let s = st.iter().find(|s| s.from == StageFrom::Link(0)).unwrap();
+    assert_eq!(s.kind, StageKind::Bevel);
+    assert!(s.error.as_deref().is_some_and(|e| e.contains("are apart")), "{:?}", s.error);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -531,6 +575,16 @@ fn mapping_carries_modules_faces_and_meshes() {
     assert_eq!(m.faces[2], None);
     assert_eq!(m.meshes, vec![(0, 2)]);
     assert_eq!(m.items[1].ask.role, Some(crate::drivetrain::Role::Shaft));
+}
+
+#[test]
+fn a_shaft_link_to_a_shaft_item_maps_onto_its_line() {
+    let items =
+        vec![item("S", ItemKind::Shaft, vec![line([0.0, 0.0, -10.0], [0.0, 0.0, 30.0])]), item("A", ItemKind::Spur, vec![circ([0.0; 3], Z, 10.0)])];
+    let m = to_drivetrain(&items, &[shaft((1, 0), (0, 0))], &[]);
+    let at = |s: Source| m.source.iter().position(|x| *x == s).unwrap();
+    let (gear, line) = (at(Source::Gear(GearRef::new(1, 0))), at(Source::Line { item: 0, k: 0 }));
+    assert!(m.shafts.iter().any(|p| *p == (gear, line) || *p == (line, gear)), "{:?}", m.shafts);
 }
 
 #[test]
@@ -689,6 +743,8 @@ fn item_numbers_past_the_index_range_are_no_item() {
     assert_eq!(item_number(&format!("B{}", u64::MAX)), None);
     assert_eq!(item_number(&format!("Z{}", usize::MAX)), None);
     assert_eq!(item_number("C2"), Some(28));
+    assert_eq!(item_number("B"), Some(1));
+    assert_eq!(item_number("Bxy"), None);
 }
 
 #[test]

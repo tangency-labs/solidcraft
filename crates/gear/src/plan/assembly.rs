@@ -153,7 +153,7 @@ pub(crate) fn fill(s: &Spec, p: &mut Plan) {
                 links.push(gear(a, b, ra, ra / m.ratio.abs(), m.ratio > 0.0));
             }
             // The planets turn on the carrier's pins (when it is built).
-            let carrier = bodies.iter().position(|b| b.name.contains(super::bevel_planet::CARRIER));
+            let carrier = bodies.iter().position(|b| super::bevel_planet::is_carrier(&b.name));
             if let (Some(c), Some(sun)) = (carrier, bodies.first().map(|b| &b.frame)) {
                 for ((i, m), b) in members.iter_mut().enumerate().zip(bodies) {
                     if i != 0 && i != c && !coaxial(sun, &b.frame) {
@@ -172,21 +172,20 @@ pub(crate) fn fill(s: &Spec, p: &mut Plan) {
 /// inside a ring (each about its own axis direction); shafts that meet (bevels) turn the other
 /// way when both axes point at the apex, as rolling cones do, and the same way when one points
 /// away; shafts that cross without meeting are taken as a pair that turns the other way.
-fn mesh_sign(a: &Axis, b: &Axis, internal: bool) -> f64 {
+pub(crate) fn mesh_sign(a: &Axis, b: &Axis, internal: bool) -> f64 {
     let dot = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
     let par = dot(a.dir, b.dir);
     if par.abs() > 1.0 - 1e-9 {
         let own = if internal { 1.0 } else { -1.0 };
         return own * par.signum();
     }
-    // Where the shafts come closest (the apex when they meet).
-    let w = [a.origin[0] - b.origin[0], a.origin[1] - b.origin[1], a.origin[2] - b.origin[2]];
-    let (bb, d, e) = (par, dot(a.dir, w), dot(b.dir, w));
-    let den = 1.0 - bb * bb;
-    let (s, t) = ((bb * e - d) / den, (e - bb * d) / den);
-    // `s` along a from its origin, `t` along b from its: positive when the axis points at the apex.
+    let crate::axes::Relation::Intersecting { apex, .. } = crate::axes::relate(a, b) else {
+        return -1.0;
+    };
+    // How far along each axis from its origin the apex is: positive when the axis points at it.
+    let along = |x: &Axis| dot(x.dir, [apex[0] - x.origin[0], apex[1] - x.origin[1], apex[2] - x.origin[2]]);
     let toward = |x: f64| if x >= 0.0 { 1.0 } else { -1.0 };
-    -toward(s) * toward(t)
+    -toward(along(a)) * toward(along(b))
 }
 
 /// The assembly of a set read from a sketch or a selection ([`Plan::members`]): a gear link per

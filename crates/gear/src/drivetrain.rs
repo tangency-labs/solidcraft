@@ -70,7 +70,7 @@ impl Line3 {
 /// One thing read.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Thing {
-    /// A circle: a gear's pitch circle, a bearing or a shaft's section.
+    /// A circle: a gear's pitch circle (a shaft or bearing is a line or a point).
     Circle(Circle3),
     /// A line: a shaft line, or a gear's axis.
     Line(Line3),
@@ -88,7 +88,7 @@ pub enum Role {
     Wheel,
     /// A ring gear (teeth inside).
     Internal,
-    /// A shaft (a line, or a circle's axis).
+    /// A shaft (a line).
     Shaft,
     /// A bearing on a shaft.
     Bearing,
@@ -276,11 +276,13 @@ pub fn fill_unsized_shafts(items: &mut [Item]) -> Vec<String> {
         if near.iter().any(|(_, c, d)| *d <= 1e-6 + TOLERANCE * c.r) {
             continue;
         }
-        let Some(&(j, c, d)) = near.iter().min_by(|a, b| a.2.total_cmp(&b.2)) else {
+        // The nearest pitch circle's edge, not the nearest centre: a big gear further off can
+        // leave less room than a small one nearer (equal room: the nearer centre is named).
+        let Some(&(j, c, d)) = near.iter().min_by(|a, b| (a.2 - a.1.r).total_cmp(&(b.2 - b.1.r)).then(a.2.total_cmp(&b.2))) else {
             continue;
         };
         let r = d - c.r;
-        if r.is_nan() || r <= 0.0 || near.iter().any(|(_, o, e)| e - o.r < r - (1e-6 + TOLERANCE * r)) {
+        if r.is_nan() || r <= 0.0 {
             continue;
         }
         slot.ask.pitch_diameter = Some(2.0 * r);
@@ -708,6 +710,12 @@ fn crossed(
                 });
                 return;
             }
+            if family != Some(Kind::FaceGear)
+                && let Some(e) = crate::items::bevel_apart((g1.1.c, g1.1.r), (g2.1.c, g2.1.r), apex, 1e-6 + TOLERANCE * r1.min(r2))
+            {
+                refuse(err, g2.0, || format!("{} and {}: {e}", who(items, g1.0), who(items, g2.0)));
+                return;
+            }
         }
         crate::axes::Relation::Skew { offset, .. }
             if !matches!(family, Some(Kind::Worm | Kind::Hypoid)) && (offset - g1.1.r - g2.1.r).abs() > 1e-6 + TOLERANCE * g1.1.r.min(g2.1.r) =>
@@ -766,23 +774,43 @@ fn crossed(
     let helical = [g1.0, g2.0].iter().any(|i| matches!(role.get(*i).copied().flatten(), Some(Role::Gear(Kind::Helical | Kind::Herringbone))))
         || matches!(style, Kind::Helical | Kind::Herringbone);
     let kind = family.or_else(|| helical.then_some(Kind::Helical)).or(Some(style));
+    // The pair is built at one face width: asked of either member, the same if of both.
+    let widths: Vec<f64> = [g1.0, g2.0].iter().filter_map(|i| ask(*i).face_width).collect();
+    if let [w0, w1] = *widths.as_slice()
+        && (w0 - w1).abs() > 1e-9
+    {
+        refuse(err, g2.0, || {
+            format!(
+                "{} asks a {} mm face but {} it meshes with asks {} mm: the pair is built at one face width",
+                who(items, g2.0),
+                num(w1),
+                who(items, g1.0),
+                num(w0)
+            )
+        });
+        return;
+    }
     let sa = ShaftAsk {
         kind,
         module: modules.first().copied().or(settings.module),
         ratio: None,
         along: 0.0,
-        face_width: ask(g1.0).face_width.or(settings.face_width),
+        face_width: widths.first().copied().or(settings.face_width),
         helix: settings.helix,
         left_hand: settings.left_hand == Some(true),
     };
     match set_on_shafts(&shafts, &sa, base) {
         Ok(solved) => {
             let s = &solved.spec;
-            for (i, z) in [(g1.0, s.teeth), (g2.0, s.teeth2)] {
+            // A crossed helical gear's pitch circle is its transverse one, module / cos β a tooth
+            // (gear 2's helix the shaft angle less gear 1's); a bevel's is module × teeth at the heel.
+            let lean = |b: f64| if s.kind == Kind::CrossedHelical { det::cos(b.to_radians()).abs() } else { 1.0 };
+            for (i, z, cos_b) in [(g1.0, s.teeth, lean(s.helix)), (g2.0, s.teeth2, lean(s.shaft_angle - s.helix))] {
                 let Some(m) = out.members.get_mut(i) else {
                     continue;
                 };
-                (m.module, m.teeth, m.pitch_diameter, m.face_width) = (Some(s.module), Some(z), Some(s.module * f64::from(z)), Some(s.face_width));
+                (m.module, m.teeth, m.pitch_diameter, m.face_width) =
+                    (Some(s.module), Some(z), Some(s.module * f64::from(z) / cos_b), Some(s.face_width));
             }
             if let Some(m) = out.members.get_mut(g1.0) {
                 m.meshes_with = vec![g2.0];

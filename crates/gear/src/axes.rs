@@ -348,7 +348,9 @@ pub struct Drive {
     /// Put gear 1 on the other side: bevels sit on the other ray from the apex; skew sets take
     /// the supplementary shaft angle; a parallel or single gear faces the other way.
     pub flip1: bool,
-    /// Put gear 2 on the other side (as `flip1` does gear 1).
+    /// Put gear 2 on the other side of the apex where the shafts meet (bevels, face gears and
+    /// bevel planetary sets, as `flip1` does gear 1). Parallel and skew sets don't take it: there
+    /// gear 2 faces as the builders place it from gear 1.
     pub flip2: bool,
     /// Gear 1 on axis 2 and gear 2 on axis 1.
     pub swap: bool,
@@ -452,6 +454,10 @@ pub fn solve(axis1: &Axis, axis2: Option<&Axis>, kind: Option<Kind>, base: &Spec
     let (Some(a2), Some(rel), true) = (a2, relation, sets_both) else {
         spec.center_distance = base.center_distance;
         if let Some(r) = drive.ratio
+            && kind == Kind::Worm
+        {
+            worm_ratio(r, &mut spec, drive, &mut out.derived);
+        } else if let Some(r) = drive.ratio
             && sets_both
         {
             let (z1, z2) = pick_teeth(r, &spec, drive, kind);
@@ -505,7 +511,9 @@ pub fn solve(axis1: &Axis, axis2: Option<&Axis>, kind: Option<Kind>, base: &Spec
             let s2 = along(&a2, drive.flip2);
             let x = unit(sub(s2, mul(t1, dot(s2, t1)))).unwrap_or_else(|| square_to(t1));
             let place = Frame { origin: sub(apex, mul(t1, r1)), x, z: t1 };
-            let local2 = Frame { origin: [0.0, 0.0, r1], x: [0.0, 0.0, -1.0], z: [1.0, 0.0, 0.0] };
+            // The pinion's body starts where the face gear's teeth do, out along its axis.
+            let ri = crate::plan::extras::face_gear_inner(&spec);
+            let local2 = Frame { origin: [ri, 0.0, r1], x: [0.0, 0.0, -1.0], z: [1.0, 0.0, 0.0] };
             out.frames = [place, place.compose(&local2)];
             out.notes.push(format!(
                 "{} pinion teeth, {} face gear teeth (ratio {})",
@@ -548,9 +556,14 @@ pub fn solve(axis1: &Axis, axis2: Option<&Axis>, kind: Option<Kind>, base: &Spec
                 out.notes.push(format!("module {} from the cone distance {} mm", num(spec.module), num(re)));
             }
             let g = crate::plan::bevel_planet::geometry(&spec)?;
+            // The planets must turn on the shaft picked for them.
             if (g.sigma - sigma).abs() > 1e-4 {
-                out.notes.push(format!(
-                    "the planets sit at {}° to the sun's shaft (not the axes' {}°): the second sun's or ring's whole teeth set the cone angle",
+                return Err(format!(
+                    "with {} sun and {} planet teeth the planets sit at {}° to the sun's shaft, not the axes' {}° (the second sun's or ring's whole teeth set the cone angle): put the shafts at {}°, or give tooth counts that fit {}°",
+                    spec.teeth,
+                    spec.teeth2,
+                    num(g.sigma.to_degrees()),
+                    num(sigma.to_degrees()),
                     num(g.sigma.to_degrees()),
                     num(sigma.to_degrees())
                 ));
@@ -919,17 +932,30 @@ fn elliptical(a: f64, spec: &mut Spec, out: &mut Solved) {
 /// A worm and wheel across a fixed centre distance: the wheel (gear 1) on axis 1, the worm on
 /// axis 2. The worm's pitch diameter is what is left of the distance after the wheel; a free
 /// module is the standard one that brings the worm nearest 10 modules across.
+/// A worm set's starts and wheel teeth for `ratio` (wheel teeth per start), where `drive` frees
+/// them; on one axis or two alike.
+fn worm_ratio(r: f64, spec: &mut Spec, drive: &Drive, derived: &mut Derived) {
+    if drive.starts_free {
+        spec.starts = if drive.teeth_free {
+            // The fewest starts that give the wheel about 20 teeth or more.
+            (1..=6u32).find(|s| r * f64::from(*s) >= 19.5).unwrap_or(6)
+        } else {
+            // The wheel fixed: the starts whose ratio with it is nearest (the fewest on a tie).
+            let zw = f64::from(spec.teeth);
+            let miss = |s: u32| (zw / f64::from(s) - r).abs();
+            (1..=6u32).min_by(|a, b| miss(*a).total_cmp(&miss(*b))).unwrap_or(1)
+        };
+        derived.starts = true;
+    }
+    if drive.teeth_free {
+        spec.teeth = (r * f64::from(spec.starts)).round().clamp(3.0, 2000.0) as u32;
+        derived.teeth = true;
+    }
+}
+
 fn worm(a: f64, spec: &mut Spec, drive: &Drive, out: &mut Solved) -> Result<(), String> {
     if let Some(r) = drive.ratio {
-        if drive.starts_free {
-            // The fewest starts that give the wheel about 20 teeth or more.
-            spec.starts = (1..=6u32).find(|s| r * f64::from(*s) >= 19.5).unwrap_or(6);
-            out.derived.starts = true;
-        }
-        if drive.teeth_free {
-            spec.teeth = (r * f64::from(spec.starts)).round().clamp(3.0, 2000.0) as u32;
-            out.derived.teeth = true;
-        }
+        worm_ratio(r, spec, drive, &mut out.derived);
     }
     let zw = f64::from(spec.teeth);
     let diameter = |m: f64| 2.0 * (a - spec.shift * m) - m * zw;

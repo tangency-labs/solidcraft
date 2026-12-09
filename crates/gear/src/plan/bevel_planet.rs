@@ -68,7 +68,7 @@ use super::{
     tooth_warnings, wanted,
 };
 use crate::axes::num;
-use crate::geom::{Outline, Region, V2};
+use crate::geom::{Outline, Region, Seg, V2};
 use crate::involute::{
     Internal, PROFILE_TOLERANCE, ToothSides, external_outline, mesh_phase, mesh_phase_internal, side_points, sided_outline, teeth_outline,
 };
@@ -534,6 +534,18 @@ fn ring_member(s: &Spec, g: &Geometry, spiral: f64, phase: f64, p: &mut Plan) ->
 /// cutout tell it from the gears by it.
 pub(crate) const CARRIER: &str = "Carrier (";
 
+/// Whether a body's name is the carrier's: it ends in "Carrier (n planets)" (whatever the set's
+/// name before it says, "Carrier (prototype)" included).
+pub(crate) fn is_carrier(name: &str) -> bool {
+    let Some(rest) = name.rfind(CARRIER).map(|i| &name[i + CARRIER.len()..]) else {
+        return false;
+    };
+    let Some(count) = rest.strip_suffix(" planets)").or_else(|| rest.strip_suffix(" planet)")) else {
+        return false;
+    };
+    !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// The carrier: a hub round the apex, inside every member's small end (so it touches no teeth),
 /// and a pin of Ø`pin` from the apex along each planet's axis through its bore, out past its back
 /// (flush with it in ring mode, where the ring's blank lies beyond).
@@ -560,6 +572,20 @@ fn carrier(s: &Spec, g: &Geometry, planet: &ConeEnds, pin: f64, h_planet: f64) -
     }
     let frame = Frame { origin: s.origin, x: [1.0, 0.0, 0.0], z: [0.0, 0.0, 1.0] };
     Body { name: name(s, &format!("{CARRIER}{} planet{})", g.azimuths.len(), if g.azimuths.len() == 1 { "" } else { "s" })), frame, steps }
+}
+
+/// The Ø of the largest round pin about its axis that `bore` clears: its own for a round or keyed
+/// bore and across the flats of a hex or square, less for a D-flat (its flat is nearer the axis
+/// than its round side), none when the flat passes the axis.
+fn pin_room(bore: &crate::hub::Bore) -> f64 {
+    let flat = match (bore.kind, bore.outline()) {
+        (crate::hub::BoreKind::DFlat, Some(o)) => o.segs.iter().find_map(|seg| match seg {
+            Seg::Line(a, _) => Some(a.y),
+            _ => None,
+        }),
+        _ => None,
+    };
+    flat.map_or(bore.diameter, |y| (2.0 * y).min(bore.diameter)).max(0.0)
 }
 
 fn rot(v: [f64; 3], t: f64) -> [f64; 3] {
@@ -633,7 +659,7 @@ pub(super) fn build(s: &Spec, p: &mut Plan) {
     // axis, the planets turning on the pins. A planet with no bore of its own gets one for its pin
     // (half its root Ø at the small end, so its roots keep their wall).
     let whole = s.only == 0;
-    let pin_bore = if s.bore2.outline().is_some() { s.bore2.diameter } else { planet.ends.small_root };
+    let pin_bore = if s.bore2.outline().is_some() { pin_room(&s.bore2) } else { planet.ends.small_root };
     let pin = (pin_bore - 0.2).max(0.0);
     let with_pin_bore;
     let sp: &Spec = if whole && s.bore2.outline().is_none() && pin > 0.5 {
@@ -783,6 +809,11 @@ pub(super) fn build(s: &Spec, p: &mut Plan) {
     if whole && pin > 0.5 {
         p.bodies.push(carrier(s, &g, &planet.ends, pin, h_planet));
         p.fact("carrier pin diameter", pin, Unit::Mm);
+    } else if whole && s.bore2.outline().is_some() {
+        p.warn(format!(
+            "the planets' bore leaves room for no carrier pin (Ø{} round its axis): the carrier is left out; use a round bore or a shallower flat",
+            num(pin_bore)
+        ));
     }
 
     // ---- Preview: one spoke developed on the back cones (Tredgold) at the large end. ----

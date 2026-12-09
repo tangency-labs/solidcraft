@@ -224,3 +224,20 @@ fn a_cluster_member_facing_the_other_way_turns_with_its_cluster() {
     let world: Vec<f64> = (0..3).map(|i| speed[i].unwrap() * a.members[i].axis.dir[2]).collect();
     assert_eq!(world, vec![1.0, 1.0, -1.0], "{:?}", a.links);
 }
+
+/// Shafts that cross without meeting turn the other way wherever their origins sit along them;
+/// shafts that meet keep the toward-the-apex rule.
+#[test]
+fn skew_shafts_turn_the_other_way_wherever_their_origins_sit() {
+    use crate::axes::Axis;
+    use crate::plan::assembly::mesh_sign;
+    let z = Axis { origin: [0.0; 3], dir: [0.0, 0.0, 1.0] };
+    for o in [[0.0, 1.0, 1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0]] {
+        assert_eq!(mesh_sign(&z, &Axis { origin: o, dir: [1.0, 0.0, 0.0] }, false), -1.0, "{o:?}");
+    }
+    // Meeting at the origin: both pointing at the apex turn the other way, one away the same.
+    let at = |origin: [f64; 3]| Axis { origin, dir: [0.0, 0.0, 1.0] };
+    let x_in = Axis { origin: [5.0, 0.0, 0.0], dir: [-1.0, 0.0, 0.0] };
+    assert_eq!(mesh_sign(&at([0.0, 0.0, -5.0]), &x_in, false), -1.0);
+    assert_eq!(mesh_sign(&at([0.0, 0.0, 5.0]), &x_in, false), 1.0);
+}

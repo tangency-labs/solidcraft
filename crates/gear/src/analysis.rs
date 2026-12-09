@@ -114,6 +114,8 @@ pub struct Step {
     /// A worm step that can't be driven from its wheel (self-locking), whichever way it is
     /// walked.
     pub self_locking: bool,
+    /// Walked the way it can't be driven: a self-locking worm's step from its wheel.
+    pub blocked: bool,
 }
 
 /// The ratio between two members ([`ratio_between`]).
@@ -495,11 +497,11 @@ pub(crate) fn classify(asm: &Assembly, k: usize, e: &Efficiencies) -> (StepKind,
                     // The same way round in space: a ring gear (or a chain).
                     if l.ratio() * par > 0.0 { e.parallel_same } else { e.parallel }
                 } else {
-                    let w = [ma.axis.origin[0] - mb.axis.origin[0], ma.axis.origin[1] - mb.axis.origin[1], ma.axis.origin[2] - mb.axis.origin[2]];
-                    let n = [da[1] * db[2] - da[2] * db[1], da[2] * db[0] - da[0] * db[2], da[0] * db[1] - da[1] * db[0]];
-                    let gap = dot(w, n).abs() / dot(n, n).sqrt();
-                    let scale = dot(w, w).sqrt().max(1.0);
-                    if gap < 1e-6 * scale { e.meeting } else { e.skew }
+                    // Meeting or not as the sizing takes the shafts (`axes::relate`).
+                    match crate::axes::relate(&ma.axis, &mb.axis) {
+                        crate::axes::Relation::Skew { .. } => e.skew,
+                        _ => e.meeting,
+                    }
                 }
             });
             let worm = (kind == MeshKind::Worm).then_some(if ra <= rb { a } else { b });
@@ -522,8 +524,8 @@ fn step(asm: &Assembly, k: usize, from: usize, e: &Efficiencies) -> Option<Step>
     let (kind, teeth, worm) = classify(asm, k, e);
     let teeth = teeth.map(|(x, y)| if forward { (x, y) } else { (y, x) });
     let override_eff = e.per_link.iter().rev().find(|(i, _)| *i == k).map(|(_, v)| *v);
-    let (efficiency, self_locking) = match (kind, worm) {
-        (StepKind::Shaft, _) => (override_eff.unwrap_or(1.0), false),
+    let (efficiency, self_locking, blocked) = match (kind, worm) {
+        (StepKind::Shaft, _) => (override_eff.unwrap_or(1.0), false, false),
         (StepKind::Mesh(MeshKind::Worm), Some(w)) => {
             let starts = teeth.map_or(1, |(x, y)| x.min(y));
             let we = e.worm_of(Some(k), starts);
@@ -536,11 +538,11 @@ fn step(asm: &Assembly, k: usize, from: usize, e: &Efficiencies) -> Option<Step>
             } else {
                 override_eff.unwrap_or(we.back)
             };
-            (eff, we.self_locking)
+            (eff, we.self_locking, from != w && we.self_locking)
         }
-        (StepKind::Mesh(m), _) => (override_eff.unwrap_or_else(|| e.of(m, 1)), false),
+        (StepKind::Mesh(m), _) => (override_eff.unwrap_or_else(|| e.of(m, 1)), false, false),
     };
-    Some(Step { link: k, from, to, kind, teeth, ratio, efficiency, self_locking })
+    Some(Step { link: k, from, to, kind, teeth, ratio, efficiency, self_locking, blocked })
 }
 
 /// A breadth-first walk of the links from `root`: each reached member's motion per unit of
@@ -673,7 +675,7 @@ pub fn ratio_between_with(asm: &Assembly, a: usize, b: usize, e: &Efficiencies) 
     }
     for s in &path {
         if s.self_locking {
-            let w = if s.efficiency == 0.0 {
+            let w = if s.blocked {
                 "is driven from its wheel and is self-locking: it won't turn this way"
             } else {
                 "is self-locking: the wheel can't drive it back"
@@ -766,7 +768,7 @@ pub fn drive_table(asm: &Assembly, driver: usize, rpm: f64, torque: f64, e: &Eff
             {
                 st.locked = true;
                 st.note = Some(format!("member {} is held (grounded): nothing it joins turns", x + 1));
-            } else if let Some(sl) = st.path.iter().find(|s| s.self_locking && s.efficiency == 0.0) {
+            } else if let Some(sl) = st.path.iter().find(|s| s.blocked) {
                 st.locked = true;
                 st.note =
                     Some(format!("the worm between members {} and {} is self-locking: driven from its wheel it won't turn", sl.from + 1, sl.to + 1));
@@ -792,6 +794,26 @@ pub fn drive_table(asm: &Assembly, driver: usize, rpm: f64, torque: f64, e: &Eff
             st
         })
         .collect()
+}
+
+/// [`drive_table`] over a planned set: a loop the planner found doesn't turn
+/// ([`Plan::assembly_issues`]; the assembly leaves its closing mesh out, so the links alone would
+/// hide it) locks everything joined to the driver through it, as a loop the links show does.
+pub fn plan_drive_table(p: &Plan, driver: usize, rpm: f64, torque: f64, e: &Efficiencies) -> Vec<MemberState> {
+    let mut table = drive_table(&p.assembly, driver, rpm, torque, e);
+    let reached = |t: &[MemberState], m: usize| t.get(m).is_some_and(|s| s.reached);
+    if let Some(issue) = p.assembly_issues.iter().find(|i| i.members.iter().any(|&m| reached(&table, m))) {
+        let note = format!("the drivetrain can't turn: {}", issue.message);
+        for st in table.iter_mut().filter(|s| s.reached) {
+            st.locked = true;
+            st.rpm = 0.0;
+            st.linear_speed = st.linear_speed.map(|_| 0.0);
+            st.force = st.linear.then_some(0.0);
+            (st.torque, st.power, st.efficiency) = (0.0, 0.0, 0.0);
+            st.note = Some(note.clone());
+        }
+    }
+    table
 }
 
 /// The meshes from `driver` to `output` (shared shafts left out), each with its own ratio: the

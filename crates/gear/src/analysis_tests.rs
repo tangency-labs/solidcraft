@@ -11,7 +11,7 @@ use crate::analysis::{
 use crate::axes::Axis;
 use crate::plan::{Assembly, AssemblyLink, AssemblyMember, Frame, Kind, Plan, Spec, plan};
 use crate::simple::Simple;
-use crate::sketch_rules::{Circle, Drawn, Reading, read, train_spec};
+use crate::sketch_rules::{Circle, Drawn, Reading, TrainCircle, read, size_train, train_spec};
 
 use crate::test_util::close_rel as close;
 
@@ -40,6 +40,12 @@ fn ten() -> (Spec, Plan) {
     let (spec, _) = train_spec(&cs, Kind::Spur, &settings, &Spec::defaults_for(Kind::Spur)).unwrap();
     let p = plan(&spec).unwrap();
     (spec, p)
+}
+
+/// [`ten`]'s circles as read, in the train's order.
+fn ten_circles() -> Vec<Circle> {
+    let (s, _) = ten();
+    s.train.unwrap().gears.iter().map(|g| circle(g.center.x, g.center.y, g.module * f64::from(g.teeth) / 2.0)).collect()
 }
 
 fn by_hand() -> Vec<f64> {
@@ -210,6 +216,13 @@ fn a_bevel_compound_and_ring_graph_names_each_step() {
     bad.assembly_issues = issues;
     let err = plan_ratio_between(&Spec::defaults_for(Kind::Spur), &bad, 0, 4).unwrap_err();
     assert!(err.contains("can't turn"), "{err}");
+    // Driven, every member joined to that loop shows locked, with the reason.
+    let t = crate::analysis::plan_drive_table(&bad, 0, 60.0, 1.0, &Efficiencies::default());
+    assert!(t.iter().any(|s| s.reached));
+    for s in t.iter().filter(|s| s.reached) {
+        assert!(s.locked && s.rpm == 0.0 && s.power == 0.0, "{s:?}");
+        assert!(s.note.as_deref().is_some_and(|n| n.contains("can't turn")), "{s:?}");
+    }
 }
 
 fn member(i: usize, origin: [f64; 3], dir: [f64; 3]) -> AssemblyMember {
@@ -366,16 +379,27 @@ fn an_efficiency_override_does_not_make_a_self_locking_worm_turn_back() {
     assert!(back[1].locked, "{:?}", back[1]);
     let forward = drive_table(&asm, 1, 60.0, 1.0, &e);
     assert!(!forward[0].locked && (forward[0].efficiency - 0.5).abs() < 1e-12, "{:?}", forward[0]);
+    // A zero override from the worm transmits nothing, but it is not the wheel back-driving.
+    let none = Efficiencies { per_link: vec![(0, 0.0)], ..e.clone() };
+    let t = drive_table(&asm, 1, 60.0, 1.0, &none);
+    assert!(!t[0].locked && t[0].power == 0.0 && t[0].note.is_none(), "{:?}", t[0]);
+    assert!(ratio_between_with(&asm, 1, 0, &none).unwrap().notes.iter().all(|n| !n.contains("driven from its wheel")));
+    // And a reverse override still doesn't unlock it.
+    assert!(drive_table(&asm, 0, 60.0, 1.0, &Efficiencies { per_link: vec![(0, 0.9)], ..e })[1].locked);
 }
 
 #[test]
 fn a_trains_meshes_each_take_their_own_gears_style() {
-    // Gears 1–2 helical, 3–4 spur: the train's style is helical, but 3–4 is a spur mesh.
-    let (mut s, p) = ten();
-    if let Some(t) = &mut s.train {
-        t.gears[0].helix = 15.0;
-        t.gears[1].helix = -15.0;
-    }
+    // Gears 1–2 helical, 3–4 spur, asked before sizing and planning: the train's style is
+    // helical, but 3–4 is a spur mesh.
+    let mut tc: Vec<TrainCircle> = ten_circles().into_iter().map(TrainCircle::of).collect();
+    tc[0].helix = Some(15.0);
+    let settings = Simple { module: Some(2.0), ..Simple::default() };
+    let sized = size_train(&tc, Kind::Spur, &settings, &Spec::defaults_for(Kind::Spur));
+    let s = sized.spec.unwrap_or_else(|| panic!("{:?}", sized.error));
+    let p = plan(&s).unwrap();
+    let helix: Vec<f64> = s.train.as_ref().unwrap().gears.iter().map(|g| g.helix).collect();
+    assert!(helix[0].abs() == 15.0 && helix[1] == -helix[0] && helix[2] == 0.0 && helix[3] == 0.0, "{helix:?}");
     let e = Efficiencies::for_plan(&s, &p);
     assert_eq!(e.parallel, MeshKind::Helical);
     let kind = |a: usize, b: usize| {

@@ -490,3 +490,32 @@ fn long_shaft_directions_give_the_same_placement_as_short_ones() {
     assert!(placement_from_shafts([0.0; 3], [f64::INFINITY, 0.0, 0.0], planet).is_err());
     assert!(placement_from_shafts([0.0; 3], [f64::NAN, 0.0, 0.0], planet).is_err());
 }
+
+/// The planets turn on the carrier, whatever the set is named: a set named like the carrier
+/// ("Carrier (prototype)") puts that before every body's name.
+#[test]
+fn planets_turn_on_the_carrier_whatever_the_set_is_named() {
+    for name in ["", "Carrier (prototype)"] {
+        let p = plan(&Spec { name: name.into(), ..d() }).unwrap();
+        let c = p.bodies.len() - 1;
+        assert!(crate::plan::bevel_planet::is_carrier(&p.bodies[c].name), "{}", p.bodies[c].name);
+        let on: Vec<Option<usize>> = p.assembly.members.iter().map(|m| m.carrier).collect();
+        assert_eq!(on[0], None, "{name:?}: {on:?}");
+        assert!(on[1..5].iter().all(|m| *m == Some(c)), "{name:?}: {on:?}");
+    }
+}
+
+/// A D-flat planet bore's flat is nearer the axis than its round side: the carrier's pins clear
+/// the flat (a Ø4 bore 3.6 across the flat: 1.6 from the axis, a Ø3 pin, 0.2 under Ø3.2).
+#[test]
+fn carrier_pins_clear_a_d_flat_planet_bore() {
+    use crate::hub::{Bore, BoreKind};
+    let pin = |bore2: Bore| {
+        let p = plan(&Spec { bore2, ..d() }).unwrap();
+        p.facts.iter().find(|f| f.label == "carrier pin diameter").map(|f| f.value)
+    };
+    let round = Bore { kind: BoreKind::Round, diameter: 4.0, ..Bore::default() };
+    assert!((pin(round).unwrap() - 3.8).abs() < 1e-9);
+    let d_flat = Bore { kind: BoreKind::DFlat, diameter: 4.0, flat: 3.6, ..Bore::default() };
+    assert!((pin(d_flat).unwrap() - 3.0).abs() < 1e-9);
+}

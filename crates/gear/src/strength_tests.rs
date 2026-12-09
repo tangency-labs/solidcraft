@@ -260,6 +260,39 @@ fn a_herringbone_reports_each_halfs_own_axial_force() {
     let want = 0.5 * ft * det::tan(s.helix.to_radians()).abs();
     assert!(want > 0.0);
     assert!((fact(&p, "axial force per half, cancelling (N)") - want).abs() < 1e-9 * want);
+    // The halves cancel: no net axial force is given for the whole gear.
+    assert!(!p.facts.iter().any(|f| f.label == "axial force Fa (N)"));
+    s.kind = Kind::Helical;
+    assert!(plan(&s).unwrap().facts.iter().any(|f| f.label == "axial force Fa (N)"));
+}
+
+#[test]
+fn a_pair_is_rated_on_the_face_both_gears_share() {
+    // Gear 1 20 mm wide, gear 2 5 mm centred on it: the mesh carries the load on 5 mm.
+    let wide = plan(&rated_pair(50.0, Material::SteelCaseHardened)).unwrap();
+    let mut s = rated_pair(50.0, Material::SteelCaseHardened);
+    s.face_width2 = 5.0;
+    let narrow = plan(&s).unwrap();
+    let root = |p: &Plan| fact(p, "gear 1 root stress σF (MPa)");
+    assert!(root(&narrow) > 3.5 * root(&wide), "{} vs {}", root(&narrow), root(&wide));
+}
+
+#[test]
+fn a_worm_wheel_is_rated_on_the_face_the_planner_builds() {
+    // m 2, single start, Ø20 worm, 20 mm asked: the planner narrows the wheel's face.
+    let mut s = Spec::defaults_for(Kind::Worm);
+    (s.module, s.starts, s.worm_diameter, s.face_width) = (2.0, 1, 20.0, 20.0);
+    s.load = Load { torque: 2.0, speed: 1450.0, material: Material::Bronze, material2: Material::SteelCaseHardened, ..Load::default() };
+    let p = plan(&s).unwrap();
+    let built = fact(&p, "wheel face width");
+    assert!(built < 20.0 - 1e-6, "{built}");
+    let ft2 = fact(&p, "wheel tangential force = worm axial force (N)");
+    // Asking for the built face rates the same: the wider face asked was never rated.
+    let q = plan(&Spec { face_width: built, ..s.clone() }).unwrap();
+    let sf = |p: &Plan| fact(p, "wheel root stress σF (MPa)");
+    assert!((fact(&q, "wheel face width") - built).abs() < 1e-9);
+    assert!((fact(&q, "wheel tangential force = worm axial force (N)") - ft2).abs() < 1e-9);
+    assert!((sf(&q) - sf(&p)).abs() < 1e-9 * sf(&p), "{} vs {}", sf(&q), sf(&p));
 }
 
 #[test]
