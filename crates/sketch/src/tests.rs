@@ -45,6 +45,24 @@ pub(crate) fn count_id_scan() {
     ID_SCANS.with(|c| c.set(c.get() + 1));
 }
 
+thread_local! {
+    static CHAIN_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A curve `Sketch::chain` looks at as a neighbour of the curve it reached, on this thread.
+pub(crate) fn count_chain_candidate() {
+    CHAIN_CANDIDATES.with(|c| c.set(c.get() + 1));
+}
+
+thread_local! {
+    static CONSTRAINT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A search of every constraint in a sketch (`same_constraint`) on this thread.
+pub(crate) fn count_constraint_scan() {
+    CONSTRAINT_SCANS.with(|c| c.set(c.get() + 1));
+}
+
 /// Run `f` with the constructive seed on or off, without the seed-on/seed-off comparison (for
 /// tests that measure the difference).
 pub(crate) fn seeded<T>(on: bool, f: impl FnOnce() -> T) -> T {
@@ -5454,4 +5472,257 @@ fn a_tolerance_follows_the_dimension_rules_whatever_holds_it() {
     assert_eq!(pm(0.1, -0.05).suffix(mm), " +0.1/+0.05");
     assert_eq!(pm(-0.05, 0.1).suffix(mm), " -0.05/-0.1");
     assert_eq!(pm(0.1, 0.0).suffix(mm), " +0.1/0");
+}
+
+/// `Sketch::chain` follows each curve to the curves at its ends' roots (#28657).
+mod chain_adjacency {
+    use super::*;
+    use crate::union_find::{find, union};
+
+    /// The old `Sketch::chain`, kept as the reference: each curve reached is compared with every
+    /// curve. `pairs` counts those comparisons.
+    fn chain_old(sk: &Sketch, ci: usize, pairs: &mut usize) -> Vec<usize> {
+        if ci >= sk.curves.len() {
+            return Vec::new();
+        }
+        let mut root: Vec<usize> = (0..sk.points.len()).collect();
+        for c in &sk.constraints {
+            if let ConstraintKind::Coincident { p, q } = c.kind {
+                union(&mut root, p, q);
+            }
+        }
+        let ends: Vec<Vec<usize>> =
+            sk.curves.iter().map(|c| c.kind.ends().map(|(a, b)| vec![find(&mut root, a), find(&mut root, b)]).unwrap_or_default()).collect();
+        let ellipses: Vec<Vec<usize>> = (0..sk.curves.len())
+            .filter_map(|e| {
+                let (major, minor) = sk.ellipse_axis_lines(e)?;
+                Some(std::iter::once(e).chain(major.map(|(l, _)| l)).chain(minor.map(|(l, ..)| l)).collect())
+            })
+            .collect();
+        let mut seen = vec![false; sk.curves.len()];
+        let (mut stack, mut out) = (vec![ci], Vec::new());
+        while let Some(i) = stack.pop() {
+            if seen.get(i).copied().unwrap_or(true) {
+                continue;
+            }
+            seen[i] = true;
+            out.push(i);
+            let mine = ends[i].clone();
+            for (j, e) in ends.iter().enumerate() {
+                *pairs += 1;
+                if !seen[j] && e.iter().any(|p| mine.contains(p)) {
+                    stack.push(j);
+                }
+            }
+            for group in ellipses.iter().filter(|g| g.contains(&i)) {
+                stack.extend(group);
+            }
+        }
+        let first = out[0];
+        out.sort_unstable();
+        out.retain(|x| *x != first);
+        out.insert(0, first);
+        out
+    }
+
+    fn curve(sk: &mut Sketch, kind: CurveKind) -> usize {
+        let id = format!("t{}", sk.curves.len());
+        sk.curves.push(Curve {
+            id,
+            kind,
+            construction: false,
+            reversed: false,
+            link: None,
+            centerline: false,
+            fixed: false,
+            infinite: false,
+            spline_handle_of: None,
+            spline_control_polygon_of: None,
+        });
+        sk.curves.len() - 1
+    }
+
+    fn constraint(sk: &mut Sketch, kind: ConstraintKind, driven: bool) {
+        let id = format!("k{}", sk.constraints.len());
+        sk.constraints.push(Constraint {
+            id,
+            kind,
+            param: None,
+            driven,
+            driven_param: None,
+            text: None,
+            tolerance: None,
+            role: DimensionRole::Normal,
+            count: None,
+        });
+    }
+
+    /// `n` curves over few points, so ends are often shared: every curve kind, ellipses with
+    /// both, one or none of their axes, coincident constraints (some driven, some to a point out
+    /// of range) and lines with an end out of range.
+    fn random_sketch(rnd: &mut Lcg, n: usize) -> Sketch {
+        let mut sk = Sketch::new();
+        let np = n / 2 + 2;
+        for _ in 0..np {
+            sk.add_point(v(rnd.range(-50.0, 50.0), rnd.range(-50.0, 50.0)), None).unwrap();
+        }
+        let pick = |rnd: &mut Lcg, k: usize| ((rnd.next() * k as f64) as usize).min(k - 1);
+        for _ in 0..n {
+            let (a, b, c) = (pick(rnd, np), pick(rnd, np), pick(rnd, np));
+            let spline = |periodic| CurveKind::Spline { pts: vec![a, c, b], control: true, degree: 2, periodic, nurbs: None, handles: Vec::new() };
+            match pick(rnd, 9) {
+                0 | 1 => curve(&mut sk, CurveKind::Line { a, b }),
+                2 => curve(&mut sk, CurveKind::Arc { c, a, b }),
+                3 => curve(&mut sk, CurveKind::Circle { c, r: 2.0 }),
+                4 => curve(&mut sk, CurveKind::Conic { a, b, apex: c, rho: 0.5 }),
+                5 => curve(&mut sk, spline(rnd.next() < 0.3)),
+                6 => curve(&mut sk, CurveKind::Line { a: np + pick(rnd, 3), b }),
+                _ => {
+                    let e = curve(&mut sk, CurveKind::Ellipse { c, m: a, r: 3.0 });
+                    if rnd.next() < 0.7 {
+                        let major = curve(&mut sk, CurveKind::Line { a: b, b: a });
+                        constraint(&mut sk, ConstraintKind::Midpoint { p: c, l: major }, rnd.next() < 0.1);
+                    }
+                    if rnd.next() < 0.7 {
+                        let q = pick(rnd, np);
+                        let minor = curve(&mut sk, CurveKind::Line { a: q, b: pick(rnd, np) });
+                        constraint(&mut sk, ConstraintKind::Midpoint { p: c, l: minor }, false);
+                        constraint(&mut sk, ConstraintKind::PointOnCurve { p: q, c: e }, rnd.next() < 0.1);
+                    }
+                    e
+                }
+            };
+        }
+        for _ in 0..n / 4 {
+            let (p, q) = (pick(rnd, np + 3), pick(rnd, np + 3));
+            constraint(&mut sk, ConstraintKind::Coincident { p, q }, rnd.next() < 0.2);
+        }
+        sk
+    }
+
+    #[test]
+    fn chain_matches_the_old_scan() {
+        let mut rnd = Lcg(28657);
+        for round in 0..60 {
+            let sk = random_sketch(&mut rnd, 2 + round % 30);
+            for ci in 0..=sk.curves.len() {
+                assert_eq!(sk.chain(ci), chain_old(&sk, ci, &mut 0), "round {round}, curve {ci}");
+            }
+        }
+        // An empty sketch, and a curve past the end.
+        assert!(Sketch::new().chain(0).is_empty());
+        assert!(random_sketch(&mut rnd, 5).chain(usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn a_long_outline_looks_at_its_neighbours_only() {
+        // A closed outline of 2000 lines, an ellipse with its axes on it and a circle apart.
+        let n = 2000;
+        let mut sk = Sketch::new();
+        for k in 0..n {
+            let t = k as f64 / n as f64 * std::f64::consts::TAU;
+            sk.add_point(v(100.0 * t.cos(), 100.0 * t.sin()), None).unwrap();
+        }
+        for k in 0..n {
+            sk.add_line_pts(k, (k + 1) % n, None).unwrap();
+        }
+        let c = sk.add_point(v(0.0, 0.0), None).unwrap();
+        let e = curve(&mut sk, CurveKind::Ellipse { c, m: 0, r: 50.0 });
+        let major = sk.add_line_pts(n / 2, 0, None).unwrap();
+        constraint(&mut sk, ConstraintKind::Midpoint { p: c, l: major }, false);
+        sk.add_circle(v(300.0, 0.0), 5.0, None, None).unwrap();
+        let mut pairs = 0;
+        let old = chain_old(&sk, 1, &mut pairs);
+        CHAIN_CANDIDATES.with(|k| k.set(0));
+        assert_eq!(sk.chain(1), old);
+        let candidates = CHAIN_CANDIDATES.with(std::cell::Cell::get);
+        assert_eq!(old.len(), n + 2, "the outline, the ellipse and its axis");
+        assert!(old.contains(&e));
+        assert!(candidates * 200 < pairs, "{candidates} neighbours looked at, the old scan compared {pairs} pairs");
+    }
+}
+
+/// Adding many constraints searched every constraint (is it already said?) and every id for each
+/// one (#28858). A batch gives the same results one at a time does: the same checks and errors,
+/// the same ids in the same order, the first same constraint returned, the same refusal at the
+/// limit, with no search of the sketch for a constraint a table answers.
+#[test]
+fn a_batch_adds_constraints_as_one_at_a_time_does() {
+    use ConstraintKind::*;
+    let mut base = Sketch::new();
+    let lines = rect(&mut base, [v(0.0, 0.0), v(4.0, 0.0), v(4.0, 3.0), v(0.0, 3.0)]);
+    base.add_arc(v(10.0, 0.0), v(12.0, 0.0), v(10.0, 2.0), [None; 3], None).unwrap();
+    // An id the `k` counter comes to next is taken, so the next constraint skips it.
+    base.add_point(v(7.0, 7.0), Some("k3")).unwrap();
+    base.add_constraint(Fix { p: 1 }, None).unwrap();
+    base.add_constraint(Horizontal { l: lines[0] }, None).unwrap();
+    let (np, nc) = (base.points.len(), base.curves.len());
+    // Indices up to one past the last, which is refused.
+    let mut rng = Lcg(28858);
+    let mut pick = |n: usize| (rng.next() * (n + 1) as f64) as usize;
+    let world = vec![Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, 0.0, 1.0)];
+    let kinds: Vec<ConstraintKind> = (0..3000)
+        .map(|_| {
+            let (p, q, a, b, l) = (pick(np), pick(np), pick(nc), pick(nc), pick(nc));
+            match pick(8) {
+                0 => Fix { p },
+                1 => Coincident { p, q },
+                2 => Horizontal { l },
+                3 => Vertical { l },
+                4 => Parallel { a, b },
+                5 => Symmetric { p, q, l },
+                6 => Distance { p, q, value: 1.0 },
+                7 => Pierce { p, sketch: 7, curve: format!("l{a}"), plane: Plane::XY, world: world.clone() },
+                _ => Equal { a, b },
+            }
+        })
+        .collect();
+    let mut one_by_one = base.clone();
+    let mut batched = base.clone();
+    let want: Vec<_> = kinds.iter().map(|k| one_by_one.add_constraint(k.clone(), None)).collect();
+    let mut batch = batched.batch();
+    let got: Vec<_> = kinds.iter().map(|k| batch.add_constraint(k.clone(), None)).collect();
+    assert_eq!(got, want);
+    assert!(want.iter().any(Result::is_err) && want.iter().filter(|r| r.as_deref() == Ok("k1")).count() > 1, "refusals and repeats");
+    assert_eq!(batched, one_by_one, "the same constraints, ids and order");
+    assert_eq!(batched.fresh("k").unwrap(), one_by_one.fresh("k").unwrap(), "the counters carry on alike");
+
+    // At the limit, what the sketch already says is still returned and anything new refused.
+    for sk in [&mut one_by_one, &mut batched] {
+        let mut extra = sk.constraints[0].clone();
+        extra.kind = Distance { p: 0, q: 1, value: 2.0 };
+        sk.constraints.resize(limits::max_constraints(), extra);
+    }
+    let at_limit = [Fix { p: 1 }, Length { l: lines[1], value: 3.0 }];
+    let want: Vec<_> = at_limit.iter().map(|k| one_by_one.add_constraint(k.clone(), None)).collect();
+    let mut batch = batched.batch();
+    let got: Vec<_> = at_limit.iter().map(|k| batch.add_constraint(k.clone(), None)).collect();
+    assert_eq!(got, want);
+    assert_eq!(want, [Ok("k1".to_string()), Err(SketchError::TooLarge)]);
+
+    // A Fix on each of many points: no search of every constraint or id for any of them.
+    let mut one_by_one = Sketch::new();
+    for i in 0..2000 {
+        one_by_one.add_point(v(f64::from(i), 0.0), None).unwrap();
+    }
+    let mut batched = one_by_one.clone();
+    let counts = |f: &mut dyn FnMut()| {
+        CONSTRAINT_SCANS.with(|c| c.set(0));
+        ID_SCANS.with(|c| c.set(0));
+        f();
+        (CONSTRAINT_SCANS.with(std::cell::Cell::get), ID_SCANS.with(std::cell::Cell::get))
+    };
+    let before = counts(&mut || {
+        for p in 0..2000 {
+            one_by_one.add_constraint(Fix { p }, None).unwrap();
+        }
+    });
+    let mut batch = batched.batch();
+    let after = counts(&mut || {
+        for p in 0..2000 {
+            batch.add_constraint(Fix { p }, None).unwrap();
+        }
+    });
+    assert_eq!((before, after), ((2000, 2000), (0, 0)), "searches of every constraint and of every id");
+    assert_eq!(batched, one_by_one);
 }

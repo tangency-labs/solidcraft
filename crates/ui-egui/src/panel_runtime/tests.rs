@@ -970,6 +970,7 @@ fn panel_layout_tile_selection_tracks_complete_arrangements_and_manual_reversion
 /// is converted again.
 #[test]
 fn a_save_with_the_same_panel_layout_reuses_the_portable_preferences() {
+    solidcraft_engine_app::install();
     use commands::LayoutCatalogue as _;
     let mut fixture = PanelMountHarness::new(true).unwrap();
     fixture.command("panel.open", &panel_command_editor()).unwrap();
@@ -1035,6 +1036,7 @@ fn a_save_with_the_same_panel_layout_reuses_the_portable_preferences() {
 
 #[test]
 fn panel_preference_disk_projection_removes_native_geometry_without_changing_the_live_or_recovery_state() {
+    solidcraft_engine_app::install();
     use commands::LayoutCatalogue as _;
     let mut fixture = PanelMountHarness::new(true).unwrap();
     fixture.command("panel.open", &panel_command_editor()).unwrap();
@@ -7176,6 +7178,7 @@ fn application_structural_commands_require_a_captured_host_environment() {
 
 #[test]
 fn panel_commands_use_runtime_guards_and_keep_every_authoritative_state_on_preflight_failure() {
+    solidcraft_engine_app::install();
     use commands::LayoutCatalogue;
     let mut h = PanelMountHarness::new(true).unwrap();
     h.command("panel.open", &panel_command_editor()).unwrap();
@@ -7226,6 +7229,7 @@ fn panel_commands_use_runtime_guards_and_keep_every_authoritative_state_on_prefl
 
 #[test]
 fn panel_commands_replace_layouts_and_workspaces_on_retained_runtime_with_live_hidden_services() {
+    solidcraft_engine_app::install();
     let mut h = PanelMountHarness::new(false).unwrap();
     h.command("panel.open", &panel_command_editor()).unwrap();
     h.tick().unwrap();
@@ -7258,6 +7262,7 @@ fn panel_commands_replace_layouts_and_workspaces_on_retained_runtime_with_live_h
 
 #[test]
 fn panel_workspace_commands_reuse_each_workspaces_controller_and_background_draft() {
+    solidcraft_engine_app::install();
     let mut h = PanelMountHarness::new(false).unwrap();
     let mut input = panel_command_editor();
     input["kind"] = serde_json::json!("fixture.log");
@@ -7288,6 +7293,7 @@ fn panel_workspace_commands_reuse_each_workspaces_controller_and_background_draf
 
 #[test]
 fn panel_native_close_command_redocks_without_cancelling_or_replacing_editor() {
+    solidcraft_engine_app::install();
     let mut h = PanelMountHarness::new(true).unwrap();
     h.command("panel.open", &panel_command_editor()).unwrap();
     h.tick().unwrap();
@@ -7466,7 +7472,7 @@ impl AppPanelServices for CurrentContextServices {
 }
 fn current_context_app() -> (crate::SolveApp, FixtureProbe) {
     let PanelMountHarness { runtime, probe, .. } = PanelMountHarness::new(false).unwrap();
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("file.new", &serde_json::json!({"name":"Same name"})).unwrap();
     session.document_id = "context-a".into();
     session.execute("parameters.change", &serde_json::json!({"name":"fixture_editable","expression":1,"unit":""})).unwrap();
@@ -7499,7 +7505,7 @@ fn application_command_query_and_failure_refresh_same_named_document_before_any_
     app.run("panel.open", panel_command_editor()).unwrap();
     let a = ControllerKey { instance: id("editor"), owner: ContentOwner::Document(DocumentId::new("context-a").unwrap()) };
     probe.edit(&a, |state| state.draft = "document A draft".into()).unwrap();
-    let mut b = solidcraft_engine::Session::default();
+    let mut b = solidcraft_engine_app::session();
     b.execute("file.new", &serde_json::json!({"name":"Same name"})).unwrap();
     b.document_id = "context-b".into();
     app.session.replace_design(b);
@@ -7555,7 +7561,7 @@ fn unsupported_atomic_intent_mixtures_refuse_before_context_or_controller_public
     let before = app.panel_runtime().unwrap().layout().inspect();
     let controllers = app.panel_runtime().unwrap().controller_count();
     let retained = probe.state(&key).unwrap();
-    let mut next = solidcraft_engine::Session::default();
+    let mut next = solidcraft_engine_app::session();
     next.document_id = "context-b".into();
     app.session.replace_design(next);
     for commands in [
@@ -7875,7 +7881,7 @@ fn same_frame_session_switch_after_logic_cancels_old_capture_menu_focus_and_rout
         let old_focus = h.ctx.memory(|memory| memory.focused());
         let saved = h.app.panel_runtime().unwrap().layout().layout().clone();
         let drop = egui::pos2(1500.0, 600.0);
-        let incoming_session = solidcraft_engine::Session::default();
+        let incoming_session = solidcraft_engine_app::session();
         let document = incoming_session.doc.clone();
         let model = incoming_session.model.state();
         let undo = incoming_session.undo.len();
@@ -7937,7 +7943,7 @@ fn same_frame_refresh_refusal_fails_closed_before_render_dispatch_or_content_act
         h.frame_with(vec![egui::Event::PointerMoved(at), button_event(at, true)]);
         let before = probe.state(&key).unwrap();
         let saved = h.app.panel_runtime().unwrap().layout().inspect();
-        let mut incoming = Some(solidcraft_engine::Session::default());
+        let mut incoming = Some(solidcraft_engine_app::session());
         boundary_frame(&mut h, vec![button_event(at + egui::vec2(500.0, 0.0), false)], |app| {
             crate::documents::open_tab(app, incoming.take().unwrap()).unwrap();
             app.home.open = false;
@@ -7974,7 +7980,7 @@ fn same_frame_programmatic_actions_and_mount_reconcile_a_switch_after_host_prepa
     let (mut h, probe, trace) = boundary_app();
     let old_key = app_editor_key(&h.app);
     let before = probe.state(&old_key).unwrap();
-    let mut incoming = Some(solidcraft_engine::Session::default());
+    let mut incoming = Some(solidcraft_engine_app::session());
     let time = h.ctx.input(|input| input.time) + 1.0 / 60.0;
     let mut output =
         h.ctx.run_ui(egui::RawInput { screen_rect: Some(egui_rect(capacity())), time: Some(time), focused: true, ..Default::default() }, |ui| {
@@ -10072,7 +10078,7 @@ fn tick_failed_document_refresh_preserves_old_owners_and_attempts_services_once(
             let layout = h.app.panel_runtime().unwrap().layout().layout().clone();
             let factory_keys = trace.borrow().factory_keys.clone();
             let controllers = h.app.panel_runtime().unwrap().controller_count();
-            let incoming = solidcraft_engine::Session::default();
+            let incoming = solidcraft_engine_app::session();
             crate::documents::open_tab(&mut h.app, incoming).unwrap();
             h.app.home.open = false;
             // Switching documents has its own revision invalidation. The
@@ -10181,7 +10187,7 @@ fn tick_failed_document_refresh_preserves_old_owners_and_attempts_services_once(
     let key = app_editor_key(&h.app);
     let environment = h.app.panel_runtime().unwrap().environment().clone();
     probe.edit(&key, |state| state.fail_update = true).unwrap();
-    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
     trace.borrow_mut().fail_refresh = true;
     assert_eq!(h.app.tick_panel_runtime().unwrap_err(), error(Rule::Availability, "boundary refresh refused"));
     assert_eq!(h.app.panel_runtime().unwrap().environment(), &environment);
@@ -10456,6 +10462,7 @@ fn explicit_late_foreign_raise_blocks_popup_actions_but_lower_and_background_lay
 
 #[test]
 fn native_reply_capabilities_match_live_sink_across_prepare_show_finish_stale_and_error_paths() {
+    solidcraft_engine_app::install();
     for layout_native in [false, true] {
         for adapter_native in [false, true] {
             let mut content = PanelMountHarness::new(layout_native).unwrap();
@@ -11634,6 +11641,7 @@ fn raw_full_envelope_reservations_skip_quarantine_and_native_return_ids_and_canc
 
 #[test]
 fn atomic_batch_growing_projections_reuse_one_private_cohort_and_measure_each_new_controller_once() {
+    solidcraft_engine_app::install();
     let (mut h, trace) = review_cohort_host(|_| {});
     let mut host = WorkspacePanelHost::new(HostOptions::default()).unwrap();
     host.capture_metrics(&h.runtime, &h.models).unwrap();
@@ -12539,6 +12547,7 @@ fn raw_bottom_thickness_release_without_move_cannot_commit_an_unseen_landing() {
 
 #[test]
 fn atomic_overlapping_explicit_pair_commands_keep_composed_tiers_and_one_cohort() {
+    solidcraft_engine_app::install();
     for direction in [Direction::Ltr, Direction::Rtl] {
         let (mut raw, trace) = priority_raw_stack(1.0, direction, Zone::Left, 1000.0);
         let factories = trace.borrow().factories.clone();
@@ -12698,7 +12707,7 @@ fn raw_bottom_tab_header_top_edge_resize_owns_label_grip_and_close_overlaps() {
             let key = editor_key(&content);
             content.probe.edit(&key, |state| state.draft = "resize retains this document draft".into()).unwrap();
             let PanelMountHarness { runtime, probe, catalogue, .. } = content;
-            let mut session = solidcraft_engine::Session::default();
+            let mut session = solidcraft_engine_app::session();
             session.document_id = "fixture.document".into();
             let mut app = crate::SolveApp::new(session, Default::default());
             app.enable_panel_runtime(runtime, Box::new(FakeAppPanelServices { models: FakeModels { editable: true }, ..Default::default() }))
@@ -12804,6 +12813,7 @@ fn raw_bottom_tab_header_top_edge_resize_owns_label_grip_and_close_overlaps() {
 
 #[test]
 fn raw_bottom_two_tab_expanded_120_drag_down_88_reaches_inline_32_without_changing_width_intent() {
+    solidcraft_engine_app::install();
     for scale in [1.0, 2.0] {
         for direction in [Direction::Ltr, Direction::Rtl] {
             let (mut h, trace) = review_cohort_host(|spec| {
@@ -13021,6 +13031,7 @@ fn assert_context_batch_identity(raw: &RawPanelHost, trace: &ReviewTrace, before
 
 #[test]
 fn raw_pair_batch_and_closed_outgoing_unavailable_floating_open_share_one_captured_cohort_in_either_order() {
+    solidcraft_engine_app::install();
     use commands::LayoutCatalogue;
     for scale in [1.0, 2.0] {
         for direction in [Direction::Ltr, Direction::Rtl] {
@@ -13080,6 +13091,7 @@ fn raw_pair_batch_and_closed_outgoing_unavailable_floating_open_share_one_captur
 
 #[test]
 fn raw_open_or_move_into_stack_before_pair_uses_captured_prefix_geometry_and_true_unavailable_refuses() {
+    solidcraft_engine_app::install();
     use commands::LayoutCatalogue;
     for scale in [1.0, 2.0] {
         for direction in [Direction::Ltr, Direction::Rtl] {
@@ -13368,6 +13380,7 @@ fn actual_catalogue_prepare_context_only_drift_refuses_command_widget_and_owned_
 
 #[test]
 fn runtime_sink_without_shared_host_forwards_full_recovery_context_and_retains_native_lifecycle() {
+    solidcraft_engine_app::install();
     let mut h = PanelMountHarness::new(true).unwrap();
     open_editor(&mut h);
     h.tick().unwrap();
@@ -13437,6 +13450,7 @@ fn bare_host_context_is_incomplete_and_only_full_envelope_capture_admits_authore
 
 #[test]
 fn app_atomic_workspace_replacements_accept_distinct_incoming_contexts_and_match_headless_commit() {
+    solidcraft_engine_app::install();
     use commands::LayoutCatalogue;
     let mut outcomes = Vec::new();
     for admitted in [false, true] {
@@ -13539,7 +13553,7 @@ fn app_atomic_workspace_replacements_accept_distinct_incoming_contexts_and_match
         let factories = trace.borrow().factories.len();
         let (reply, state, count, hosts, commits) = if admitted {
             let native = std::rc::Rc::new(std::cell::RefCell::new(FakeNativeAdapter::new(true)));
-            let mut session = solidcraft_engine::Session::default();
+            let mut session = solidcraft_engine_app::session();
             session.document_id = "fixture.document".into();
             let mut app = crate::SolveApp::new(session, Default::default());
             let doc = app.session.doc.clone();
@@ -14811,7 +14825,7 @@ fn plugin_panels_visibility_requests_are_scoped_to_the_document() {
         h.app.panel_runtime().unwrap().layout().layout().instance(&instance).unwrap().requested_open,
         "the second document's first request is independent"
     );
-    h.app.session.uid = solidcraft_engine::Session::default().uid;
+    h.app.session.uid = solidcraft_engine_app::session().uid;
     h.app.session.plugin_state.panels.get_mut("machining").unwrap().visible.insert("tools".into(), false);
     h.frames(2);
     assert!(
@@ -17079,6 +17093,7 @@ fn assistant_header_follow_opened_tabs_toggles_pref_and_pressed_state() {
     let pres = production::Product::Assistant.presentation(&h.app);
     let binding = pres.actions.iter().find(|a| a.id == action_id).expect("follow-opened-tabs in Assistant header");
     assert_eq!(binding.pressed, Some(true));
+    assert_eq!(binding.label, solidcraft_ui_text::tr_by_id("ui.agent_follow_opened_tabs_tip"));
 
     let control = h
         .app
@@ -17096,8 +17111,12 @@ fn assistant_header_follow_opened_tabs_toggles_pref_and_pressed_state() {
     let pres = production::Product::Assistant.presentation(&h.app);
     let binding = pres.actions.iter().find(|a| a.id == action_id).unwrap();
     assert_eq!(binding.pressed, Some(false));
+    assert_eq!(binding.label, solidcraft_ui_text::tr_by_id("ui.agent_follow_opened_tabs_off_tip"));
 
     h.step(&serde_json::json!({"click": [at.x, at.y]})).unwrap();
     h.frames(3);
     assert!(h.app.preferences.agent_follow_opened_tabs, "clicking header icon again toggles follow-opened-tabs back on");
+    let pres = production::Product::Assistant.presentation(&h.app);
+    let binding = pres.actions.iter().find(|a| a.id == action_id).unwrap();
+    assert_eq!(binding.label, solidcraft_ui_text::tr_by_id("ui.agent_follow_opened_tabs_tip"));
 }

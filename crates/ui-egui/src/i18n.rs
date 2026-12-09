@@ -922,6 +922,64 @@ mod tests {
         }
     }
 
+    /// The byte Windows-1252 gives `c`, with U+0080 to U+00FF standing for themselves (the
+    /// bytes 1252 leaves undefined decode to those code points in the usual mis-reading).
+    fn cp1252_byte(c: char) -> Option<u8> {
+        const HIGH: [char; 32] = [
+            '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–',
+            '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+        ];
+        match c as u32 {
+            0..=0x7f | 0xa0..=0xff => Some(c as u8),
+            _ => HIGH.iter().position(|&h| h == c).map(|i| 0x80 + i as u8),
+        }
+    }
+
+    /// `text` read back as the UTF-8 it was before someone decoded it as Windows-1252, when it
+    /// is that (`wÃ¤hlen` gives `wählen`); `None` for ordinary text.
+    fn undo_cp1252_misread(text: &str) -> Option<String> {
+        let bytes: Vec<u8> = text.chars().map(cp1252_byte).collect::<Option<_>>()?;
+        String::from_utf8(bytes).ok().filter(|fixed| fixed != text)
+    }
+
+    /// No message is mojibake: UTF-8 read as Windows-1252 and saved again, which showed the
+    /// Finger Joint dialog as Latin symbols in Arabic (#28925). Checks the catalog files and
+    /// pending files as written, so a bad batch fails here before it ships.
+    #[test]
+    fn no_message_is_utf8_misread_as_windows_1252() {
+        // Real text whose characters also happen to spell valid UTF-8 bytes.
+        const GENUINE: &[(&str, &str)] = &[("fi", "Sort Z to A")];
+        assert_eq!(undo_cp1252_misread("gewÃ¼nschten Reihenfolge wÃ¤hlen"), Some("gewünschten Reihenfolge wählen".into()));
+        assert_eq!(undo_cp1252_misread("Ø§Ù„ØµÙ\u{81}Ø§Ø¦Ø\u{ad}"), Some("الصفائح".into()));
+        assert_eq!(undo_cp1252_misread("æ\u{9d}¿"), Some("板".into()), "undefined 1252 bytes pass through");
+        assert_eq!(undo_cp1252_misread("Gebürstet, längs"), None);
+        assert_eq!(undo_cp1252_misread("Rør Ølæg"), None);
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/locales");
+        let mut found = Vec::new();
+        let mut check = |locale: &str, messages: BTreeMap<String, serde_json::Value>| {
+            for (id, text) in messages {
+                if let Some(fixed) = text.as_str().and_then(undo_cp1252_misread)
+                    && !GENUINE.contains(&(locale, id.as_str()))
+                {
+                    found.push(format!("{locale}: {id}: {text:?} should read {fixed:?}"));
+                }
+            }
+        };
+        let json = |path: &std::path::Path| path.extension().is_some_and(|x| x == "json");
+        for path in std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).map(|e| e.path()).filter(|p| json(p)) {
+            let locale = path.file_stem().unwrap().to_string_lossy().into_owned();
+            check(&locale, serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap());
+        }
+        for path in std::fs::read_dir(dir.join("pending")).unwrap().filter_map(Result::ok).map(|e| e.path()).filter(|p| json(p)) {
+            let pending: BTreeMap<String, BTreeMap<String, serde_json::Value>> =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            for (locale, messages) in pending {
+                check(&locale, messages);
+            }
+        }
+        assert!(found.is_empty(), "mojibake in assets/locales:\n{}", found.join("\n"));
+    }
+
     /// A name someone gave is shown in display order, like a catalog message: a multi-word
     /// Hebrew name must read from the right, not with its words backwards (#10471).
     #[test]
@@ -1425,7 +1483,7 @@ mod tests {
             wanted.push(section.tab);
             wanted.push(section.panel);
         }
-        for spec in solidcraft_engine::command_specs() {
+        for spec in solidcraft_engine_app::command_specs() {
             wanted.push(spec.tab);
             wanted.push(spec.panel);
         }
@@ -1446,7 +1504,8 @@ mod tests {
     fn every_command_label_is_in_the_english_catalog() {
         install();
         let texts = english_texts();
-        let mut untranslated: Vec<&str> = solidcraft_engine::command_specs().iter().map(|c| c.label).filter(|label| !texts.contains(label)).collect();
+        let mut untranslated: Vec<&str> =
+            solidcraft_engine_app::command_specs().iter().map(|c| c.label).filter(|label| !texts.contains(label)).collect();
         untranslated.sort_unstable();
         untranslated.dedup();
         assert!(
@@ -1535,7 +1594,7 @@ mod tests {
         let own_entry = |id: &str, label: &str| {
             [format!("cmd.{id}"), format!("cmd.{}", id.replace('.', "_"))].into_iter().find(|key| english.get(key).is_some_and(|text| text == label))
         };
-        let commands = solidcraft_engine::command_specs();
+        let commands = solidcraft_engine_app::command_specs();
         let mut told_apart = Vec::new();
         for catalog in LOCALES {
             let locale = Locale::new(catalog);
@@ -1803,8 +1862,8 @@ mod tests {
             ] {
                 assert_ne!(locale.text(id), Locale::for_language("en").text(id), "{language}: {id}");
             }
-            let session = solidcraft_engine::Session::default();
-            for command in solidcraft_engine::command_specs().into_iter().filter(|c| c.planned.is_some() && crate::workspace::render_tab(c.tab)) {
+            let session = solidcraft_engine_app::session();
+            for command in solidcraft_engine_app::command_specs().into_iter().filter(|c| c.planned.is_some() && crate::workspace::render_tab(c.tab)) {
                 assert_ne!(locale.label(command.label), command.label, "{language}: {}", command.id);
                 let reason = command.info(&session).disabled_reason.unwrap();
                 assert_ne!(locale.label(&reason), reason, "{language}: {} reason", command.id);

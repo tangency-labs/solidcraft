@@ -53,7 +53,7 @@ use solidcore::blend::blend_corner::separate_ends::{
 };
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{
-    chains_among, BlendRefusal, NotBlendable, SetbackTooShortWhy,
+    chain_continuation, chains_among, BlendRefusal, NotBlendable, SetbackTooShortWhy,
 };
 use solidcore::blend::chain_seams::{
     seam_turns_for_open_round, seam_turns_off_chain, seams_back, sphere_seam_turns_off_chain,
@@ -91,7 +91,7 @@ use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use solidcore::{Brep, EntityRef, Kernel, SolidError, Vec3};
 
-use crate::body::{finish, finish_under, Body, Contract, Expect, Proof};
+use crate::body::{finish, finish_under, Body, Contract, Expect, FinishJudge, Proof};
 use crate::error::status;
 use crate::session::{answer, measure_body, read_body, with_body};
 use crate::tangent::Chain;
@@ -104,6 +104,7 @@ mod room;
 pub use carry_on::{
     carry_on, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause, StepFailure,
 };
+pub use rim_cone::chamfer_end_by_cone;
 pub use room::{band_room, BandRoom, EndRoom, Room};
 pub use solidcore::blend::fit_search::{
     fit_step, largest_that_fits, FitRefusal, FitSearch, FIT_CANDIDATES,
@@ -374,6 +375,11 @@ pub struct BlendOptions {
     /// What is tested of the body and required of the result ([`Contract::Closed`] unless
     /// asked).
     pub contract: Contract,
+    /// Who judges that the result of a blend of a solid that passes the validity check at
+    /// level 2 passes it too: the caller's [`FinishJudge`], on the body it keeps of the result,
+    /// in place of the level-2 check of the result (which still decides where the judge does
+    /// not pass it). `None` (the default): the level-2 check alone.
+    pub judge: Option<FinishJudge>,
 }
 
 /// A corner set back: its vertex and the setback along each of its edges.
@@ -2867,6 +2873,26 @@ fn blend_impl(
         }),
         made => made,
     };
+    // a failure the kernel gave no reason for (its bare step failure, class `Failed`), of edges
+    // whose tangent chain runs on past an end of theirs: the blend cannot end there (the kernel
+    // builds such an end only for a round alone, WR-674), so it is refused naming that end, not
+    // the step that failed past it. A failure of any other class keeps its class, status and
+    // statement.
+    let made = match made {
+        Err(
+            e @ Error::BlendFailed {
+                class: solidcore::error::ErrorKind::Failed,
+                ..
+            },
+        ) => match chain_runs_on(body, order, edges) {
+            Some((edge, continues_into)) => Err(Error::ContinuesInto {
+                edge,
+                continues_into,
+            }),
+            None => Err(e),
+        },
+        made => made,
+    };
     let Err(Error::TooLarge {
         size: estimate,
         kind: fit,
@@ -2947,6 +2973,48 @@ fn blend_impl(
             why,
             builds: false,
         }),
+    }
+}
+
+/// Not the kernel's: where one of the edges of `body` at record indices `edges` (through
+/// `order`, or the body's own edge order) runs on tangentially at its end into an edge with a
+/// blend that is not among them, as a tangent chain takes it on
+/// ([`chain_continuation`], at [`BAND_CHAIN_TANGENCY`], the executive's 10 degrees): that edge's
+/// index and the index of the edge it runs on into. `None` where none does, or where the
+/// question cannot be asked (a copy the kernel cannot make, a query that fails): asked only of a
+/// blend that has failed, it decides nothing but the refusal's reason.
+fn chain_runs_on(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+) -> Option<(usize, usize)> {
+    let run = |k: &mut Kernel, b: &mut Brep, list: &[EdgeId]| {
+        let mut picked = Vec::new();
+        for &i in edges {
+            match list.get(i) {
+                Some(&e) => picked.push(e),
+                None => return Ok(None),
+            }
+        }
+        let Some((e, _, f)) = chain_continuation(k, b, &picked, BAND_CHAIN_TANGENCY)? else {
+            return Ok(None);
+        };
+        let at = |x: EdgeId| list.iter().position(|&y| y == x);
+        Ok(at(e).zip(at(f)))
+    };
+    match order {
+        Some(order) => {
+            let (copy, mapped) = body.copy_with_order(order).ok()?;
+            with_body("chain_runs_on", &copy, |k, b| run(k, b, &mapped.edges))
+                .ok()
+                .flatten()
+        }
+        None => measure_body("chain_runs_on", body, |k, b| {
+            let list = b.edge_list().to_vec();
+            run(k, b, &list)
+        })
+        .ok()
+        .flatten(),
     }
 }
 
@@ -3243,7 +3311,15 @@ fn blend_impl_in(
         {
             // a run-out that cannot be built (`body` untouched) leaves the kernel's refusal,
             // which says what to change, the answer
-            match blend_running_out(body, order, kind, edges, &each, options.contract) {
+            match blend_running_out(
+                body,
+                order,
+                kind,
+                edges,
+                &each,
+                options.contract,
+                options.judge,
+            ) {
                 Ok(Some(made)) => {
                     return Ok(Blended {
                         dropped: vec![false; edges.len()],
@@ -4256,8 +4332,9 @@ fn sharp_edge_of_made(k: &Kernel, b: &mut Brep, e: EdgeId) -> solidcore::Result<
 /// some of them have no length: a plate's upright edges rounded at half its thickness, whose
 /// two corner balls are one ([`exact_round::full_round_shorts`]). Built in two turns on a copy
 /// of `body`: those short edges first, then the rest with the arcs the first turn left on the
-/// faces it rounds to, so no round of no length is ever asked. Here (one radius, convex edges,
-/// square corners whose balls coincide) either order takes the same solid. One fillet session
+/// faces it rounds to, so no round of no length is ever asked. Here (one radius, convex short
+/// edges square to the planes they end on, corners whose balls coincide) either order takes the
+/// same solid, whatever angle the short edges' own faces make (solidcore#3577). One fillet session
 /// merges once, and the arcs the second turn rounds do not exist until the first is merged, so
 /// this is two turns, not one kernel form. `body` takes the result. `None`, `body` untouched,
 /// where the rounds are not such, an asked edge is not found again or a turn is refused.
@@ -4482,7 +4559,8 @@ fn blend_on_body_inner(
     let expect = match expect_override {
         Some(e) => e,
         None => blend_expect(k, b, contract)?,
-    };
+    }
+    .judged_by(options.judge);
     let mut dropped = vec![false; edges.len()];
     if picked.len() > 1
         && back.is_empty()
@@ -6041,6 +6119,7 @@ fn blend_running_out(
     edges: &[usize],
     each: &[f64],
     contract: Contract,
+    judge: Option<FinishJudge>,
 ) -> Result<Option<Vec<usize>>> {
     use solidcore::blend::run_out::{plan, RunOutKind};
     let kind = match kind {
@@ -6072,7 +6151,7 @@ fn blend_running_out(
         let Some(plans) = plan(k, b, &picked, kind, each)? else {
             return Ok(Ok(None));
         };
-        let expect = blend_expect(k, b, contract)?;
+        let expect = blend_expect(k, b, contract)?.judged_by(judge);
         Ok(Ok::<_, Error>(Some((plans, expect))))
     })??;
     let Some((plans, expect)) = planned else {
