@@ -40,7 +40,8 @@
 //! certified face holds within its bound of the definition (that bound is not added here),
 //! except a round of one radius between NURBS faces ([`definition_enclosable`]), which is
 //! integrated on its definition, read by the rows of its arc ([`rows_partials`]), so its
-//! enclosure holds the defined body whatever its net.
+//! enclosure holds the defined body whatever its net's control points (its knots at the
+//! round's stations, the station invariant the rows' held pieces take).
 //! The enclosure refines the cell of widest enclosure, one bisection at a time,
 //! until it is as narrow as asked ([`enclose_volume`]) or decides the sign
 //! ([`volume_sign`]), or until [`CELL_BUDGET`] refinement cells are spent or no cell is left to cut
