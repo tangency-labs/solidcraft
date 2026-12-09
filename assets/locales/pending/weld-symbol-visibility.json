@@ -1,4 +1,7 @@
 {
+  "ar": {
+    "cmd.weld.symbol.visibility": "إظهار رموز اللحام أو إخفاؤها"
+  },
   "de": {
     "cmd.weld.symbol.visibility": "Schweißsymbole ein- oder ausblenden"
   },
@@ -7,5 +10,17 @@
   },
   "fr": {
     "cmd.weld.symbol.visibility": "Afficher ou masquer les symboles de soudure"
+  },
+  "he": {
+    "cmd.weld.symbol.visibility": "הצגה או הסתרה של סמלי ריתוך"
+  },
+  "ja": {
+    "cmd.weld.symbol.visibility": "溶接記号の表示/非表示"
+  },
+  "vi": {
+    "cmd.weld.symbol.visibility": "Hiện hoặc ẩn ký hiệu hàn"
+  },
+  "zh": {
+    "cmd.weld.symbol.visibility": "显示或隐藏焊接符号"
   }
 }
