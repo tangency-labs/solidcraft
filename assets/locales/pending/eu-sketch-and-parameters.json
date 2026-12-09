@@ -101,7 +101,7 @@
     "sketch.hint.constraint.horizontal_vertical": "Horizontala/Bertikala: hautatu lerro bat, bi puntu, edo puntu bat eta lerro bat; eutsi Shift lerro baten erdiko puntua hautatzeko",
     "sketch.hint.constraint.midpoint": "Erdiko puntua: hautatu puntu bat eta lerro edo arku bat, edo bi lerro bigarrena lehenengoan zentratzeko",
     "sketch.hint.constraint.vertical": "Bertikala: hautatu lerro bat, bi puntu, edo puntu bat eta lerro bat; eutsi Shift lerro baten erdiko puntua hautatzeko",
-    "sketch.hint.create3d": "3D bozetoa: egin klik puntuetan 3D lerro bat marrazteko; eskuineko klik edo Esc amaitzeko. Hutsunean egindako klika XY planoan geratzen da. Planotik irteteko, atxiki ereduari, edo egin klik gero marraztutako puntu batean eta arrastatu haren geziak",
+    "sketch.hint.create3d": "3D bozetoa: egin klik puntuetan 3D lerro bat marrazteko; eskuineko klik edo Esc amaitzeko. Hutsunean egindako klika XY planoan geratzen da. Planotik irteteko, atxiki ereduari, edo egin klik gero marraztutako puntu batean eta arrastatu ikuspegiaren planoan (Mugitu/kopiatu komandoak X, Y edo Z ardatzean mugitzen du)",
     "sketch.hint.dimension": "Kota: hautatu entitate bat edo bi (ereduaren ertzak eta erpinak proiektatu egiten dira) eta idatzi balioa (edo egin klik lehenik kokatzeko); egin klik kota batean editatzeko; Enter teklak aplikatzen du",
     "sketch.hint.erase_ink": "Egin klik edo arrastatu trazuen gainetik ezabatzeko. Aukeratu kolore bat berriro marrazteko.",
     "sketch.hint.extend": "Luzatu: egin klik kurba batean luzatu beharreko muturraren ondoan (Shift: egin klik bi kurbatan biak elkartzen diren tokiraino luzatzeko)",

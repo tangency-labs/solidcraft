@@ -2435,7 +2435,7 @@
     "sketch.hint.constraint.fix": "Fissa: scegli le entità dello schizzo da fissare in posizione",
     "sketch.hint.constraint.horizontal": "Orizzontale: scegli una linea, due punti, o un punto e una linea; tieni premuto Maiusc per scegliere il punto medio di una linea",
     "sketch.hint.constraint.vertical": "Verticale: scegli una linea, due punti, o un punto e una linea; tieni premuto Maiusc per scegliere il punto medio di una linea",
-    "sketch.hint.create3d": "Schizzo 3D: fai clic sui punti per disegnare una linea 3D; clic destro o Esc per terminare. Un clic nello spazio vuoto cade sul piano XY. Per uscirne, aggancia al modello, oppure fai clic su un punto disegnato e trascinane le frecce",
+    "sketch.hint.create3d": "Schizzo 3D: fai clic sui punti per disegnare una linea 3D; clic destro o Esc per terminare. Un clic nello spazio vuoto cade sul piano XY. Per uscirne, aggancia al modello, oppure fai clic su un punto disegnato e trascinalo nel piano della vista (Sposta/Copia lo sposta lungo X, Y o Z)",
     "sketch.hint.erase_ink": "Fai clic o trascina sui tratti per cancellarli. Scegli un colore per disegnare di nuovo.",
     "sketch.hint.rectangle.edge_center": "Rettangolo dal centro di un lato: fai clic sul centro di un lato, poi su un estremo di quel lato (ne imposta direzione e lunghezza), poi sulla larghezza",
     "sketch.hint.spline3d.control_point": "Spline 3D per punti di controllo: fai clic su tre o più punti di controllo in 3D; clic destro o Esc per terminare",

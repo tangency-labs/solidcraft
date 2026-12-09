@@ -3236,7 +3236,7 @@
     "sketch.hint.constraint.horizontal_vertical": "Vandret/lodret: Vælg en linje, to punkter eller et punkt og en linje. Hold Shift nede for at vælge en linjes midtpunkt",
     "sketch.hint.constraint.midpoint": "Midtpunkt: Vælg et punkt og en linje eller bue eller to linjer for at centrere den anden på den første",
     "sketch.hint.constraint.vertical": "Lodret: Vælg en linje, to punkter eller et punkt og en linje. Hold Shift nede for at vælge et linjemidtpunkt",
-    "sketch.hint.create3d": "3D-skitse: Klik på punkter for at tegne en 3D-linje. Højreklik eller Esc afslutter. Et klik på et tomt område placeres i XY-planet. Snap til modellen for at forlade planet, eller klik bagefter på et tegnet punkt, og træk dets pile",
+    "sketch.hint.create3d": "3D-skitse: Klik på punkter for at tegne en 3D-linje. Højreklik eller Esc afslutter. Et klik på et tomt område placeres i XY-planet. Snap til modellen for at forlade planet, eller klik bagefter på et tegnet punkt, og træk det i visningens plan (Flyt/kopiér flytter det langs X, Y eller Z)",
     "sketch.hint.dimension": "Målsætning: Vælg et eller to elementer. Modelkanter og hjørnepunkter projiceres. Indtast værdien, eller klik først for at placere den. Klik på et mål for at redigere det. Enter anvender",
     "sketch.hint.erase_ink": "Klik eller træk over strøg for at slette dem. Vælg en farve for at tegne igen.",
     "sketch.hint.extend": "Forlæng: Klik på en kurve nær den ende, der skal forlænges. Hold Shift nede, og klik på to kurver for at forlænge begge til deres skæringspunkt",

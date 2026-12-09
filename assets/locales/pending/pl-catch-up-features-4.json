@@ -1222,7 +1222,7 @@
     "sketch.hint.brush_3d": "Najedź na bryłę lub pociągnięcie, aby ustawić głębokość. Esc kończy.",
     "sketch.hint.constraint.horizontal": "Poziomo: wybierz linię, dwa punkty lub punkt i linię; przytrzymaj Shift, aby wybrać punkt środkowy linii",
     "sketch.hint.constraint.vertical": "Pionowo: wybierz linię, dwa punkty lub punkt i linię; przytrzymaj Shift, aby wybrać punkt środkowy linii",
-    "sketch.hint.create3d": "Szkic 3D: klikaj punkty, aby rysować linię 3D; prawy przycisk lub Esc kończy. Kliknięcie w pustym miejscu trafia na płaszczyznę XY. Aby z niej wyjść, przyciągnij do modelu albo kliknij później narysowany punkt i przeciągnij jego strzałki",
+    "sketch.hint.create3d": "Szkic 3D: klikaj punkty, aby rysować linię 3D; prawy przycisk lub Esc kończy. Kliknięcie w pustym miejscu trafia na płaszczyznę XY. Aby z niej wyjść, przyciągnij do modelu albo kliknij później narysowany punkt i przeciągnij go w płaszczyźnie widoku (Przesuń/kopiuj przesuwa go wzdłuż X, Y lub Z)",
     "sketch.hint.erase_ink": "Kliknij lub przeciągnij po pociągnięciach, aby je wymazać. Wybierz kolor, aby znów rysować.",
     "sketch.hint.spline3d.control_point": "Splajn 3D z punktów kontrolnych: kliknij w 3D trzy lub więcej punktów kontrolnych; prawy przycisk lub Esc kończy",
     "sketch.rectangle.can_turn": "Może się obracać",

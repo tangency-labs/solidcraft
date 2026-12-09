@@ -6970,7 +6970,7 @@
   "sketch.hint.constraint.horizontal_vertical": "Yatay/Dikey: bir çizgi, iki nokta ya da bir nokta ve bir çizgi seçin; çizginin orta noktasını seçmek için Shift tuşunu basılı tutun",
   "sketch.hint.constraint.midpoint": "Orta Nokta: bir nokta ve bir çizgi ya da ikinciyi birincinin üzerine ortalamak için iki çizgi seçin",
   "sketch.hint.constraint.vertical": "Dikey: bir çizgi, iki nokta veya bir nokta ve bir çizgi seçin; bir çizginin orta noktasını seçmek için Shift'i basılı tutun",
-  "sketch.hint.create3d": "3B Eskiz: 3B çizgi çizmek için noktalara tıklayın; bitirmek için sağ tıklayın veya Esc. Boş alana tıklama XY düzlemine düşer. Oradan çıkmak için modele yakalayın veya sonradan çizilmiş bir noktaya tıklayıp görünüm düzleminde sürükleyin (Taşı/kopyala onu X, Y veya Z boyunca taşır)",
+  "sketch.hint.create3d": "3B Eskiz: 3B çizgi çizmek için noktalara tıklayın; bitirmek için sağ tıklayın veya Esc. Boş alana tıklama XY düzlemine düşer. Oradan çıkmak için modele yakalayın veya sonradan çizilmiş bir noktaya tıklayıp görünüm düzleminde sürükleyin (Taşı/Kopyala komutu onu X, Y veya Z boyunca taşır)",
   "sketch.hint.dimension": "Ölçü: bir veya iki öğe seçip değeri yazın (veya önce yerleştirmek için tıklayın); düzenlemek için bir ölçüye tıklayın; Enter uygular",
   "sketch.hint.erase_ink": "Vuruşları silmek için üzerlerine tıklayın veya sürükleyin. Yeniden çizmek için bir renk seçin.",
   "sketch.hint.extend": "Uzat: uzatılacak eğrinin ucuna yakın bir yere tıklayın (Shift: iki eğriyi kesiştikleri yere kadar uzatmak için ikisine tıklayın)",
