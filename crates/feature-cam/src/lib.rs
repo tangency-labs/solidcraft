@@ -265,6 +265,11 @@ pub struct CamPlan {
 pub fn evaluate_stage(stage: &CamStage, u: f64) -> (f64, f64, f64) {
     let beta = stage.sweep_deg.to_radians();
     let h = stage.end_lift - stage.start_lift;
+    // No lift is a dwell whatever the law: its rate is 0 over any sweep, not 0 / 0 over one
+    // whose square underflows.
+    if h == 0.0 {
+        return (stage.start_lift, 0.0, 0.0);
+    }
     match stage.law {
         LiftLaw::Dwell => (stage.start_lift, 0.0, 0.0),
         LiftLaw::Linear => (stage.start_lift + h * u, h / beta, 0.0),
@@ -709,6 +714,21 @@ mod tests {
                 Err(CamRefusal::SweepTooSmall { stage: 0, .. }) => {}
                 other => panic!("{law:?} over {sweep_deg:e} deg must be refused for its sweep, got {other:?}"),
             }
+        }
+        // A stage of no lift has no rate to overflow: it is a dwell over any sweep, here one
+        // whose square underflows to 0.
+        for law in [LiftLaw::Linear, LiftLaw::Harmonic, LiftLaw::Cycloidal] {
+            let flat = CamSpec {
+                base_radius: 20.0,
+                roller_radius: 0.0,
+                stages: vec![
+                    CamStage { law, sweep_deg: 1e-170, start_lift: 0.0, end_lift: 0.0 },
+                    CamStage { law: LiftLaw::Dwell, sweep_deg: 360.0, start_lift: 0.0, end_lift: 0.0 },
+                ],
+                samples_per_stage: 36,
+            };
+            let p = plan(&flat).unwrap_or_else(|e| panic!("{law:?} with no lift is a dwell, refused: {e}"));
+            assert!(p.max_lever_radius == 0.0 && p.profile_points.iter().all(|q| (q[0].hypot(q[1]) - 20.0).abs() < 1e-12), "{p:?}");
         }
         // A narrow stage whose numbers are finite is planned as before.
         let narrow = CamSpec {
