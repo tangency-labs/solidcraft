@@ -4792,10 +4792,12 @@ struct Before {
     moved: Cell<usize>,
 }
 
-/// [`crate::body::edge_points`] before #28211, word for word but for the two counters.
+/// [`crate::body::edge_points`] before #28211, word for word but for the two counters. It reads
+/// the curve with the same evaluator (`ExactCurve` since #28560): another one may round a rational
+/// curve's points differently.
 fn edge_points_before(e: &brep::Edge, chord: f64, count: &Before) -> Result<Vec<Vec3>> {
     const MAX_POINTS: usize = 4096;
-    let curve = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
+    let curve = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
     let [t0, t1] = e.interval;
     let at = |t: f64| {
         count.evaluations.set(count.evaluations.get() + 1);
