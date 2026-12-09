@@ -3601,6 +3601,26 @@ fn section_folder_hides_and_shows_its_planes() {
     assert_eq!(s.section_folder, None);
     assert!(s.execute("inspect.section", &json!({"folder": false, "hide": 1})).is_err());
     assert!(s.execute("inspect.section", &json!({"folder": "no"})).is_err());
+    // A plane the hidden folder would bring back cuts nothing: adding it again shows the folder,
+    // with it, and adds no plane (#29123). A plane hidden with its own eye is still refused.
+    run(&mut s, "inspect.section", json!({"plane": "YZ", "offset": "0 mm"}));
+    run(&mut s, "inspect.section", json!({"plane": "XY", "at": 7, "add": true}));
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 9, "add": true}));
+    run(&mut s, "inspect.section", json!({"hide": 3}));
+    run(&mut s, "inspect.section", json!({"folder": false}));
+    assert_eq!((ids(&s.section), ids(&s.section_hidden), s.section_folder.clone()), (vec![], vec![1, 2, 3], Some(vec![1, 2])));
+    let own_eye = s.execute("inspect.section", &json!({"plane": "XZ", "at": 9, "add": true})).unwrap_err();
+    assert!(own_eye.to_string().contains("already cuts"), "{own_eye}");
+    let r = run(&mut s, "inspect.section", json!({"plane": "YZ", "offset": "0 mm", "add": true}));
+    assert_eq!((ids(&s.section), ids(&s.section_hidden), s.section_folder.clone()), (vec![1, 2], vec![3], None));
+    assert_eq!(
+        (r["section"]["id"].as_u64(), r["section"]["axis"].as_str(), r["planes"].as_array().map(Vec::len)),
+        (Some(1), Some("X"), Some(3)),
+        "{r}"
+    );
+    assert_eq!(r["folder"], Value::Null, "{r}");
+    let shown = s.execute("inspect.section", &json!({"plane": "YZ", "offset": "0 mm", "add": true})).unwrap_err();
+    assert!(shown.to_string().contains("already cuts"), "on show, it does cut: {shown}");
 }
 
 /// Switching linked views restores every section plane, its hidden-folder state and hatch,
