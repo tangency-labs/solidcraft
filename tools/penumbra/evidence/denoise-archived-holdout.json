@@ -1,0 +1,228 @@
+{
+  "fixture": "Opus directional beam holdout 0062, archived RX 9070 XT source renders",
+  "width": 408,
+  "height": 312,
+  "qualification": "Archived still-image rejection only; 48 and 384 spp captures share seed 211, not a statistically independent reference or temporal qualification.",
+  "frames": {
+    "-6": {
+      "accepted": false,
+      "checks": {
+        "alpha_exact": true,
+        "reference_coverage_compatible": true,
+        "masters_and_derivative_zero_alpha_black": true,
+        "rmse_improved": false,
+        "edges_sufficient": true,
+        "hard_edge_retained": false,
+        "no_hard_edge_overshoot": true,
+        "inputs_unchanged": true
+      },
+      "metrics": {
+        "alpha_changed_pixels": 0,
+        "reference_alpha_mae": 0.0001062770775167578,
+        "raw_zero_alpha_leak_pixels": 0,
+        "derivative_zero_alpha_leak_pixels": 0,
+        "covered_rgb_pixels": 72503,
+        "raw_rgb_rmse": 9.304767412800457e-07,
+        "derivative_rgb_rmse": 8.823270176993272e-07,
+        "relative_rmse_gain": 0.05174736932648037,
+        "reference_hard_edge_pairs": 13157,
+        "signed_edge_retention_p05": 0.5501769643845766,
+        "signed_edge_retention_p95": 1.2552639447990297
+      },
+      "input_sha256": {
+        "raw": "d102e3b3f34f945b79469313993ee829ecf250736b514b999cfc4596e0b690c3",
+        "derivative": "db08ebc7aab2574414cb1e5cef79926360a33d0b2fc49a3ebcfd34f4255c176e",
+        "reference": "bc09e66a3eb43ce9f1cafd0a0da57f59eefef13003dbefc44481320ead1ab8f3"
+      },
+      "after_sha256": {
+        "raw": "d102e3b3f34f945b79469313993ee829ecf250736b514b999cfc4596e0b690c3",
+        "derivative": "db08ebc7aab2574414cb1e5cef79926360a33d0b2fc49a3ebcfd34f4255c176e",
+        "reference": "bc09e66a3eb43ce9f1cafd0a0da57f59eefef13003dbefc44481320ead1ab8f3"
+      },
+      "thresholds": {
+        "min_rmse_gain": 0.1,
+        "edge_floor": 1e-05,
+        "min_edge_pairs": 32,
+        "min_edge_retention": 0.9,
+        "max_edge_retention": 1.35,
+        "max_reference_alpha_mae": 0.02
+      }
+    },
+    "-3": {
+      "accepted": false,
+      "checks": {
+        "alpha_exact": true,
+        "reference_coverage_compatible": true,
+        "masters_and_derivative_zero_alpha_black": true,
+        "rmse_improved": false,
+        "edges_sufficient": true,
+        "hard_edge_retained": false,
+        "no_hard_edge_overshoot": true,
+        "inputs_unchanged": true
+      },
+      "metrics": {
+        "alpha_changed_pixels": 0,
+        "reference_alpha_mae": 0.0001062770775167578,
+        "raw_zero_alpha_leak_pixels": 0,
+        "derivative_zero_alpha_leak_pixels": 0,
+        "covered_rgb_pixels": 72503,
+        "raw_rgb_rmse": 9.299016732538184e-07,
+        "derivative_rgb_rmse": 8.821329172072694e-07,
+        "relative_rmse_gain": 0.051369685011321074,
+        "reference_hard_edge_pairs": 13817,
+        "signed_edge_retention_p05": 0.5460973045496875,
+        "signed_edge_retention_p95": 1.2508836859145442
+      },
+      "input_sha256": {
+        "raw": "acf0226cd27e8e2eaeb9ed95c0ec6266faba72106a56f13363439368f11f08c3",
+        "derivative": "ef61b63fe7f1ea408147f8ed8371f1e3b9cb71733dc4cbbe9a3d4d25240a9da9",
+        "reference": "e89e2550fbe1c9c7e3224db8bd07696c6683e74884433bb3372e07a3f523fb9a"
+      },
+      "after_sha256": {
+        "raw": "acf0226cd27e8e2eaeb9ed95c0ec6266faba72106a56f13363439368f11f08c3",
+        "derivative": "ef61b63fe7f1ea408147f8ed8371f1e3b9cb71733dc4cbbe9a3d4d25240a9da9",
+        "reference": "e89e2550fbe1c9c7e3224db8bd07696c6683e74884433bb3372e07a3f523fb9a"
+      },
+      "thresholds": {
+        "min_rmse_gain": 0.1,
+        "edge_floor": 1e-05,
+        "min_edge_pairs": 32,
+        "min_edge_retention": 0.9,
+        "max_edge_retention": 1.35,
+        "max_reference_alpha_mae": 0.02
+      }
+    },
+    "0": {
+      "accepted": false,
+      "checks": {
+        "alpha_exact": true,
+        "reference_coverage_compatible": true,
+        "masters_and_derivative_zero_alpha_black": true,
+        "rmse_improved": false,
+        "edges_sufficient": true,
+        "hard_edge_retained": false,
+        "no_hard_edge_overshoot": true,
+        "inputs_unchanged": true
+      },
+      "metrics": {
+        "alpha_changed_pixels": 0,
+        "reference_alpha_mae": 0.0001062770775167578,
+        "raw_zero_alpha_leak_pixels": 0,
+        "derivative_zero_alpha_leak_pixels": 0,
+        "covered_rgb_pixels": 72503,
+        "raw_rgb_rmse": 9.466271596572491e-07,
+        "derivative_rgb_rmse": 9.012343183812628e-07,
+        "relative_rmse_gain": 0.04795218562334717,
+        "reference_hard_edge_pairs": 14028,
+        "signed_edge_retention_p05": 0.5494155923523353,
+        "signed_edge_retention_p95": 1.2679318775002093
+      },
+      "input_sha256": {
+        "raw": "05f8477c0c8ba6d42e3454e762cf20fbdd8eb6b227b1d9dc99b7f5ff18d1836b",
+        "derivative": "6e18f28fd82a566ecd053ef04f84f8f92c39081aca9487261f98e1a0a651c966",
+        "reference": "aad0a42f00202cd6d2673a805babf19bfe52ecbf06f4180ce1f3960d48668e49"
+      },
+      "after_sha256": {
+        "raw": "05f8477c0c8ba6d42e3454e762cf20fbdd8eb6b227b1d9dc99b7f5ff18d1836b",
+        "derivative": "6e18f28fd82a566ecd053ef04f84f8f92c39081aca9487261f98e1a0a651c966",
+        "reference": "aad0a42f00202cd6d2673a805babf19bfe52ecbf06f4180ce1f3960d48668e49"
+      },
+      "thresholds": {
+        "min_rmse_gain": 0.1,
+        "edge_floor": 1e-05,
+        "min_edge_pairs": 32,
+        "min_edge_retention": 0.9,
+        "max_edge_retention": 1.35,
+        "max_reference_alpha_mae": 0.02
+      }
+    },
+    "3": {
+      "accepted": false,
+      "checks": {
+        "alpha_exact": true,
+        "reference_coverage_compatible": true,
+        "masters_and_derivative_zero_alpha_black": true,
+        "rmse_improved": false,
+        "edges_sufficient": true,
+        "hard_edge_retained": false,
+        "no_hard_edge_overshoot": true,
+        "inputs_unchanged": true
+      },
+      "metrics": {
+        "alpha_changed_pixels": 0,
+        "reference_alpha_mae": 0.0001062770775167578,
+        "raw_zero_alpha_leak_pixels": 0,
+        "derivative_zero_alpha_leak_pixels": 0,
+        "covered_rgb_pixels": 72503,
+        "raw_rgb_rmse": 9.438203299815591e-07,
+        "derivative_rgb_rmse": 9.51599729798707e-07,
+        "relative_rmse_gain": -0.008242458410807807,
+        "reference_hard_edge_pairs": 14484,
+        "signed_edge_retention_p05": 0.5385824326188595,
+        "signed_edge_retention_p95": 1.2719260246889756
+      },
+      "input_sha256": {
+        "raw": "1c9c8f4bfbe19e96bce2d656a3737f06510edb1473fbd237f95d7a4a9821fa6f",
+        "derivative": "de83f875ecb313fee3d20d1add2041e95dbde36393e31e51e556f90eeb93ab2f",
+        "reference": "dfec57f796601292755b7454d38ff8522fb18b56d60bfce6104a10fe648b70af"
+      },
+      "after_sha256": {
+        "raw": "1c9c8f4bfbe19e96bce2d656a3737f06510edb1473fbd237f95d7a4a9821fa6f",
+        "derivative": "de83f875ecb313fee3d20d1add2041e95dbde36393e31e51e556f90eeb93ab2f",
+        "reference": "dfec57f796601292755b7454d38ff8522fb18b56d60bfce6104a10fe648b70af"
+      },
+      "thresholds": {
+        "min_rmse_gain": 0.1,
+        "edge_floor": 1e-05,
+        "min_edge_pairs": 32,
+        "min_edge_retention": 0.9,
+        "max_edge_retention": 1.35,
+        "max_reference_alpha_mae": 0.02
+      }
+    },
+    "6": {
+      "accepted": false,
+      "checks": {
+        "alpha_exact": true,
+        "reference_coverage_compatible": true,
+        "masters_and_derivative_zero_alpha_black": true,
+        "rmse_improved": false,
+        "edges_sufficient": true,
+        "hard_edge_retained": false,
+        "no_hard_edge_overshoot": true,
+        "inputs_unchanged": true
+      },
+      "metrics": {
+        "alpha_changed_pixels": 0,
+        "reference_alpha_mae": 0.0001062770775167578,
+        "raw_zero_alpha_leak_pixels": 0,
+        "derivative_zero_alpha_leak_pixels": 0,
+        "covered_rgb_pixels": 72503,
+        "raw_rgb_rmse": 9.307279613734187e-07,
+        "derivative_rgb_rmse": 9.331177381845638e-07,
+        "relative_rmse_gain": -0.0025676426521221134,
+        "reference_hard_edge_pairs": 14009,
+        "signed_edge_retention_p05": 0.5173183100685829,
+        "signed_edge_retention_p95": 1.2735775474499758
+      },
+      "input_sha256": {
+        "raw": "6a92d8e0a3e65bb77dc29361629a8e0c24414ed69ff044600463bcd3a91e783c",
+        "derivative": "21f5ec5097a2cfb0bd57922b372a192df1129b273861ebff81d8616e3ea3c239",
+        "reference": "5844d8435a47596aae257642ed6762b439e33c66cbe0c5f630918fa26a041f68"
+      },
+      "after_sha256": {
+        "raw": "6a92d8e0a3e65bb77dc29361629a8e0c24414ed69ff044600463bcd3a91e783c",
+        "derivative": "21f5ec5097a2cfb0bd57922b372a192df1129b273861ebff81d8616e3ea3c239",
+        "reference": "5844d8435a47596aae257642ed6762b439e33c66cbe0c5f630918fa26a041f68"
+      },
+      "thresholds": {
+        "min_rmse_gain": 0.1,
+        "edge_floor": 1e-05,
+        "min_edge_pairs": 32,
+        "min_edge_retention": 0.9,
+        "max_edge_retention": 1.35,
+        "max_reference_alpha_mae": 0.02
+      }
+    }
+  }
+}

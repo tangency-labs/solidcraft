@@ -441,22 +441,7 @@ pub(crate) fn rebase(h: &History, later: &Later, body: &Body) -> Option<History>
 
 /// Fillet each edge nearest a point with its own radius.
 pub fn fillet_radii(body: &Body, edges: &[(Vec3, f64)]) -> Result<Body> {
-    let checked = || -> Result<()> {
-        if edges.is_empty() || edges.len() > 1000 {
-            return Err(KernelError::Invalid("select 1…1000 edges".into()));
-        }
-        if edges.iter().any(|(p, r)| !(p.is_finite() && r.is_finite() && *r > 1e-6 && *r < 1e6)) {
-            return Err(KernelError::Invalid("fillet size must be positive".into()));
-        }
-        Ok(())
-    };
-    if let Some(asked) = crate::route::asked_holds(&[body], solidcraft_kernel_api::OpKind::Fillet.name()) {
-        asked?;
-        checked()?;
-        if let Some(made) = crate::route::held_one(body, solidcraft_kernel_api::OpKind::Fillet, |k, h| k.fillet_radii(h, edges)) {
-            return made;
-        }
-    }
+    let checked = || crate::checks::fillet_radii(edges);
     body.require_brep("fillet")?;
     checked()?;
     let (points, radii): (Vec<Vec3>, Vec<f64>) = edges.iter().copied().unzip();
@@ -469,8 +454,8 @@ mod tests {
     use super::*;
     use crate::blend::Faces;
     use crate::{box_solid, fillet, measure};
+    use solidcore_ops::eval_curve::ExactCurve;
     use solidcraft_geom::prelude::*;
-    use solidcraft_kernel_services::brep::eval::CurveEval;
 
     /// The 20 mm box and the three edges at its corner (20, 0, 20): `a` along y, `b` along x,
     /// `c` up.
@@ -515,7 +500,7 @@ mod tests {
             if rec.plane_normal(f).is_some() || rec.plane_normal(g).is_some() {
                 continue;
             }
-            let c = CurveEval::new(e.parameters()).unwrap();
+            let c = ExactCurve::read(e.parameters()).unwrap();
             let [t0, t1] = e.interval;
             for k in 1..10 {
                 let p = c.point(t0 + (t1 - t0) * k as f64 / 10.0).unwrap();

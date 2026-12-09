@@ -21,13 +21,6 @@ pub use solidcraft_kernel_api::topology::{
     BodyTopology, Numbering, TopoEdge, TopoLoop, TopoUse, Topology, TopologyError, Uses, canonical, of_record, record_topology,
 };
 
-impl From<TopologyError> for KernelError {
-    /// A topology that does not number, as invalid input in its words.
-    fn from(e: TopologyError) -> KernelError {
-        KernelError::Invalid(e.0)
-    }
-}
-
 fn bad(what: &str) -> KernelError {
     KernelError::Invalid(format!("a held body's topology: {what}"))
 }

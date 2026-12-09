@@ -1150,6 +1150,31 @@ fn dragging_a_datum_moves_it_on_its_plane_in_one_step() {
     assert_eq!(h.app.session.doc.annotations.planes[0].datums[0].at, [40.0, -10.0]);
 }
 
+/// RFC 0025 §4.6 (S1W): a weld's symbol is drawn on the model at its joint, from the weld's own
+/// record, and listed under Weld Symbols in the root's Annotations folder; that group's eye hides
+/// them all, one undo step.
+#[test]
+fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let id = h.app.run("weld.create", json!({"weld_type": "fillet", "size": {"a": "4"}, "picks": {"line": [{"point": [40, 0, 30]}]}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    h.frames(3);
+    let rect = crate::model_weld_symbols::drawn_rect(id).expect("the symbol is drawn");
+    assert!(rect.width() > 10.0 && rect.height() > 10.0, "{rect:?}");
+    assert!(crate::scenario::handle_at("row:Weld Symbols").is_some(), "{:?}", crate::browser::drawn_rows());
+    assert!(crate::scenario::handle_at("row:W1").is_some());
+    let steps = h.app.session.undo.len();
+    click(&mut h, "eye:Weld Symbols");
+    h.frames(2);
+    assert!(!crate::model_weld_symbols::shown(&h.app), "the group's eye hides them");
+    assert!(crate::model_weld_symbols::drawn_rect(id).is_none());
+    assert_eq!(h.app.session.undo.len(), steps + 1);
+}
+
 /// RFC 0025: what is lost reads lost, never vanishes. A plane whose construction plane is deleted
 /// keeps its annotations where they were, marked lost, and a hidden plane's lost annotation is
 /// still marked in the Browser.

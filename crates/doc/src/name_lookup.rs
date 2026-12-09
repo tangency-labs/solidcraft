@@ -104,10 +104,11 @@ impl BodyEdges {
         }
         // By the faces it separates: the best way any edge matches.
         let wanted = strip_edge_number(name);
+        let read = WantedEdge::read(wanted);
         let mut best: Option<(Match, Vec<usize>)> = None;
         for (i, fs) in self.mesh.edge_faces.iter().enumerate() {
             let [fa, fb] = fs.as_slice() else { continue };
-            let Some(level) = edge_match(&self.faces, *fa as usize, *fb as usize, wanted) else { continue };
+            let Some(level) = read.matches(&self.faces, *fa as usize, *fb as usize) else { continue };
             keep_best(&mut best, level, i);
         }
         let (level, cands) = best?;
@@ -153,10 +154,11 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
     }
     // By the faces it separates: the best way any edge matches.
     let wanted = strip_edge_number(name);
+    let read = WantedEdge::read(wanted);
     let (mut best, mut loose): (Option<(Match, Vec<usize>)>, bool) = (None, false);
     for (i, fs) in m.edge_faces.iter().enumerate() {
         let [fa, fb] = fs.as_slice() else { continue };
-        let Some(level) = edge_match(&faces, *fa as usize, *fb as usize, wanted) else { continue };
+        let Some(level) = read.matches(&faces, *fa as usize, *fb as usize) else { continue };
         if exactly(level) {
             keep_best(&mut best, level, i);
         } else {
@@ -676,10 +678,11 @@ pub(crate) fn recover_split_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
     let faces = naming::names(b);
     let topology = b.body.topology();
     // The B-rep's edges between the name's faces, each face answering exactly (see [`exactly`]).
+    let read = WantedEdge::read(name);
     let mut cands: Vec<usize> = Vec::new();
     for i in 0..topology.edge_count() {
         let Some([p, q]) = topology.edge_face_pair(i) else { continue };
-        if edge_match(&faces, p as usize, q as usize, name).is_some_and(exactly) {
+        if read.matches(&faces, p as usize, q as usize).is_some_and(exactly) {
             cands.push(i);
         }
     }
@@ -1513,20 +1516,35 @@ fn edge_mid(m: &Mesh, i: usize) -> Option<Vec3> {
     e.first().copied()
 }
 
-/// How well the stored edge name `wanted` (without its own number) names the edge between faces
-/// `a` and `b`: the weaker of its two faces' matches, read every way the name splits into two
-/// face names (a face name may hold `|` itself: a fillet face is named after its edge).
-fn edge_match(faces: &Names, a: usize, b: usize, wanted: &str) -> Option<Match> {
-    let mut best = None;
-    for (i, _) in wanted.match_indices('|') {
-        let (Some(x), Some(y)) = (wanted.get(..i), wanted.get(i + 1..)) else { continue };
-        for (p, q) in [(a, b), (b, a)] {
-            if let (Some(m1), Some(m2)) = (crate::history_names::matches(faces, p, x), crate::history_names::matches(faces, q, y)) {
-                best = best.max(Some(m1.min(m2)));
+/// A stored edge name (without its own number) split every way into two face names (a face name
+/// may hold `|` itself: a fillet face is named after its edge), each half read once: a lookup
+/// compares the name with every edge of a body, and reading it per edge took most of the time.
+struct WantedEdge<'a> {
+    splits: Vec<[(&'a str, Option<crate::persistent_name::FaceName>); 2]>,
+}
+
+impl<'a> WantedEdge<'a> {
+    fn read(wanted: &'a str) -> Self {
+        let read = |n: &'a str| (n, crate::persistent_name::FaceName::parse(n).ok());
+        let splits = wanted.match_indices('|').filter_map(|(i, _)| Some([read(wanted.get(..i)?), read(wanted.get(i + 1..)?)])).collect();
+        Self { splits }
+    }
+
+    /// How well the name names the edge between faces `a` and `b`: the weaker of its two faces'
+    /// matches, the best over its splits.
+    fn matches(&self, faces: &Names, a: usize, b: usize) -> Option<Match> {
+        let mut best = None;
+        for [(x, xr), (y, yr)] in &self.splits {
+            for (p, q) in [(a, b), (b, a)] {
+                if let (Some(m1), Some(m2)) =
+                    (crate::history_names::matches_read(faces, p, x, xr.as_ref()), crate::history_names::matches_read(faces, q, y, yr.as_ref()))
+                {
+                    best = best.max(Some(m1.min(m2)));
+                }
             }
         }
+        best
     }
-    best
 }
 
 /// Keep `item` among the best matches so far.
@@ -2533,10 +2551,11 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
     let p = pick.unwrap_or(Vec3::ZERO);
     let mut best: Option<(Match, Vec<(usize, &ModelBody, usize)>)> = None;
     let mut stem: Vec<(usize, &ModelBody, usize)> = Vec::new();
+    let wanted = crate::persistent_name::FaceName::parse(name).ok();
     for (bi, b) in bodies.clone() {
         let names = naming::names(b);
         for face in 0..names.faces.len() {
-            match crate::history_names::matches(&names, face, name) {
+            match crate::history_names::matches_read(&names, face, name, wanted.as_ref()) {
                 Some(level) if exactly(level) => keep_best(&mut best, level, (bi, b, face)),
                 Some(Match::Stem) if best.is_none() => stem.push((bi, b, face)),
                 _ => {}
@@ -2995,9 +3014,9 @@ fn recover_numbered_projected_face(body: &ModelBody, name: &str, pick: Vec3) -> 
 /// the whole face whatever piece it was saved on; no other feature may use this.
 fn recover_numbered_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Option<(usize, Vec3)> {
     let (face, _) = numbered_whole_face(body, name, pick)?;
-    let record = body.body.record().faces.get(face)?;
+    let exact = body.body.face_exact(face)?;
     let round = matches!(
-        record.surface,
+        exact.surface,
         solidcraft_kernel::api::record::brep::Surface::Cylinder { .. } | solidcraft_kernel::api::record::brep::Surface::Cone { .. }
     );
     if !round {
@@ -3060,9 +3079,9 @@ fn recover_renumbered_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Op
         }
     }
     let face = found?;
-    let record = body.body.record().faces.get(face)?;
+    let exact = body.body.face_exact(face)?;
     let round = matches!(
-        record.surface,
+        exact.surface,
         solidcraft_kernel::api::record::brep::Surface::Cylinder { .. } | solidcraft_kernel::api::record::brep::Surface::Cone { .. }
     );
     (round && names.info.get(face)?.verified).then(|| on_face(body, face, pick)).flatten()
@@ -3161,6 +3180,11 @@ pub fn locate_one(st: &ModelState, body: Option<&str>, name: &str) -> Result<Fac
         }
     })
 }
+
+#[cfg(test)]
+#[path = "name_lookup_parse_tests.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod parse_tests;
 
 #[cfg(test)]
 mod tests {

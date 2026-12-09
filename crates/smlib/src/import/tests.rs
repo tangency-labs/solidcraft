@@ -179,7 +179,7 @@ fn first_nurbs(a: &Arrays) -> (Surface, [f64; 4]) {
 
 #[test]
 fn revolutions_become_the_same_surface_as_a_rational_spline() {
-    use solidcraft_kernel_services::brep::eval::SurfaceEval;
+    use solidcore_ops::eval_surface::ExactSurface;
     // A quarter-circle profile (rational) away from the axis, so the surface is a torus piece.
     let s = std::f64::consts::FRAC_1_SQRT_2;
     let profile = Curve::RationalSpline {
@@ -197,7 +197,7 @@ fn revolutions_become_the_same_surface_as_a_rational_spline() {
             let mut a = Arrays::default();
             surface(&mut a, &rev, domain, true).unwrap();
             let (nurbs, range) = first_nurbs(&a);
-            let (re, ne) = (SurfaceEval::new(&rev).unwrap(), SurfaceEval::new(&nurbs).unwrap());
+            let (re, ne) = (ExactSurface::new(&rev).unwrap(), ExactSurface::new(&nurbs).unwrap());
             let det = {
                 let col = |c: usize| [matrix[c][0], matrix[c][1], matrix[c][2]];
                 dot(cross(col(0), col(1)), col(2))

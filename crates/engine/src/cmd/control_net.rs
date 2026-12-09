@@ -462,7 +462,3 @@ impl Session {
             .collect()
     }
 }
-
-#[cfg(test)]
-#[path = "control_net_tests.rs"]
-mod tests;

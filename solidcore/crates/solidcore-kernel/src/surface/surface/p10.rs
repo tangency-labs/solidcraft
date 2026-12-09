@@ -3500,4 +3500,80 @@ mod tests {
         assert_eq!(k.work_counters.line_searches_reused(), 1);
         assert_eq!(other_kept, other_alone);
     }
+
+    #[test]
+    fn a_bounded_line_crossing_near_leaf_boundary_is_single_crossing() {
+        use crate::curve::line::{BoundedLineOptions, Line};
+        use crate::geom::global_solver::SolutionRequested;
+        use crate::intersect::topology_solver::p1::{CurveRef, TopologySolver};
+        use crate::intersect::topology_solver::p2::TopologySolveOptions;
+        use crate::query::brep::{BrepQuery, LiveBrepObjects};
+        use crate::topology::brep_cache::CacheObject;
+
+        let mut k = Kernel::default();
+        let mut torus = crate::surface::torus::Torus::new(
+            &k,
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Extent2d::from_bounds(0.0, 150.0, 90.0, 230.0),
+            25.0,
+            3.0,
+            crate::surface::torus::TorusOptions::default(),
+        )
+        .unwrap();
+        torus.make_nurb(&k).unwrap();
+        let s = Surface::from(torus);
+        let domain = s.natural_uv_domain_with_nurb(&k).unwrap();
+
+        // Cross cleanly inside a patch near an internal leaf split (`u = 0.75 * span`) at a slant
+        // whose adjacent leaf pseudo-box touches the line within a 0.02 face tolerance.
+        let uv_hit = domain.evaluate(0.7, 0.5);
+        let hit_pt = s.evaluate_point(&k, uv_hit).unwrap();
+        let norm = s
+            .evaluate_normal(&k, uv_hit, Side::Left, Side::Left)
+            .unwrap();
+        let dir = (norm + 0.35 * Vec3::Z).unitize().unwrap();
+        let line = Curve::from(Line::bounded(
+            hit_pt - 2.0 * dir,
+            dir,
+            &Extent1d::from_min_max(0.0, 10.0),
+            &BoundedLineOptions {
+                scale: 1.0,
+                dim: 3,
+                ..Default::default()
+            },
+        ));
+
+        let (mut b, _) = crate::topology::brep::sheet::sheet_on(&mut k, s, 0.025).unwrap();
+        let query = BrepQuery::of_brep(&b);
+        let cache = query.cache(&k, &b).unwrap();
+        let idt = query.effective_identity();
+        let live = LiveBrepObjects::new(&mut b, &idt, Some(cache)).unwrap();
+        let cref = CurveRef {
+            curve: &line,
+            handle: CacheObject::Other(crate::geom::object::ObjectRef {
+                type_code: Line::TYPE,
+                key: crate::geom::attribute::ObjectKey(0),
+            }),
+        };
+        let sols = TopologySolver::brep_curve_solve(
+            &k,
+            &live,
+            Some(CacheObject::Brep),
+            cref,
+            &line.natural_interval(),
+            TopologySolveOptions {
+                operation: SolverOperation::Intersect,
+                requested: SolutionRequested::All,
+                tolerance_3d: 1e-6,
+                best_answer_so_far_sq: 0.0,
+                opt_vectors: &[],
+            },
+        )
+        .unwrap();
+        assert_eq!(sols.len(), 1, "{:?}", sols.as_slice());
+        assert_eq!(sols.as_slice()[0].solution_type, SolutionType::SingleValue);
+        assert!((sols.as_slice()[0].start.parameters[0] - 2.0).abs() < 1e-9);
+    }
 }

@@ -487,7 +487,7 @@ fn zone(end: Vec3, toward: Vec3, (w, out): (f64, f64), depth: f64) -> Result<ker
 /// `toward`, of the vertices nearer the end than `middle` is (all of them when none is).
 fn diagonal(body: &kernel::Body, end: Vec3, toward: Vec3, middle: Vec3) -> f64 {
     let half = end.dist(middle);
-    let points: Vec<Vec3> = body.record().vertices.iter().map(|v| Vec3::new(v.point[0], v.point[1], v.point[2])).collect();
+    let points: Vec<Vec3> = (0..body.vertex_count()).filter_map(|v| body.vertex_point(v)).collect();
     let off = |p: &Vec3| {
         let d = *p - end;
         (d - toward * d.dot(toward)).len()

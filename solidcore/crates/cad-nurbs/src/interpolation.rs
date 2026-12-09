@@ -1,4 +1,5 @@
-//! Clamped global interpolation using averaged knots and a pivoted linear solve.
+//! Clamped global interpolation using averaged knots and a pivoted linear solve, and its
+//! closed form, which continues itself across its seam.
 //! The same operator fits curve coordinates and tensor rows. See Piegl and Tiller,
 //! The NURBS Book, algorithm A9.1.
 
@@ -57,6 +58,137 @@ pub fn curve<const N: usize>(
         knots: system.knots,
         controls,
     })
+}
+
+/// Interpolate a closed sequence: `points[i]` at `parameters[i]`, and `points[0]` again at
+/// the last parameter (one parameter more than points), by a clamped spline of odd `degree`
+/// with its interior knots at the inner parameters, its first and last control points both
+/// exactly `points[0]`, and its first `degree - 1` derivatives equal at its two ends. It
+/// continues itself across the seam as across each inner knot: the periodic spline through
+/// the points (de Boor, A Practical Guide to Splines, periodic spline interpolation), which an
+/// open fit of the same points (free at both ends) is not, its two ends then meeting at an
+/// angle. An even degree is refused: on evenly spaced parameters its periodic system is
+/// singular for an even count of points.
+pub fn closed_curve<const N: usize>(
+    parameters: &[f64],
+    points: &[[f64; N]],
+    degree: usize,
+) -> Result<Interpolated<N>> {
+    let m = points.len();
+    if degree % 2 == 0
+        || !(1..=MAX_SPLINE_DEGREE).contains(&degree)
+        || !(2..=1023).contains(&m)
+        || parameters.len() != m + 1
+        || parameters.iter().any(|t| !t.is_finite())
+        || parameters
+            .windows(2)
+            .any(|pair| matches!(pair, [a, b] if a >= b))
+        || points.iter().flatten().any(|x| !x.is_finite())
+    {
+        return Err(invalid(
+            "a closed fit needs an odd bounded degree, 2 to 1,023 finite points and one finite increasing parameter more",
+        ));
+    }
+    let (Some(&first), Some(&last), Some(&seam)) =
+        (parameters.first(), parameters.last(), points.first())
+    else {
+        return Err(invalid("missing closed interpolation input"));
+    };
+    let count = m + degree;
+    let mut knots = vec![first; degree + 1];
+    knots.extend(parameters.iter().skip(1).take(m - 1));
+    knots.extend(std::iter::repeat_n(last, degree + 1));
+    let knot = |i: usize| {
+        knots
+            .get(i)
+            .copied()
+            .ok_or_else(|| invalid("missing closed interpolation knot"))
+    };
+    // Every row is over all `count` controls. The value rows at the inner parameters.
+    let mut rows: Vec<Vec<f64>> = Vec::new();
+    for &t in parameters.iter().skip(1).take(m - 1) {
+        let span = span_of(&knots, degree, count, t);
+        let [basis, _] = basis_ders(&knots, span, degree, t)
+            .ok_or_else(|| invalid("cannot evaluate closed interpolation basis"))?;
+        let mut row = vec![0.0; count];
+        for (x, value) in row
+            .iter_mut()
+            .skip(span.saturating_sub(degree))
+            .zip(basis.into_iter().take(degree + 1))
+        {
+            *x = value;
+        }
+        rows.push(row);
+    }
+    // The k-th derivative at each end, k = 1 .. degree - 1: the first and last control points
+    // of the k-th derivative curve (The NURBS Book eq. 3.8), which a clamped spline takes at
+    // its ends, built from the `degree` controls at that end. Each row is scaled by the mean
+    // parameter step to the k (its right-hand side is zero), so its size is that of a value
+    // row whatever the parameters' scale.
+    let step = (last - first) / m as f64;
+    let ends = |from: usize| -> Result<Vec<Vec<Vec<f64>>>> {
+        let mut q: Vec<Vec<f64>> = (0..degree)
+            .map(|j| {
+                let mut row = vec![0.0; count];
+                if let Some(x) = row.get_mut(from + j) {
+                    *x = 1.0;
+                }
+                row
+            })
+            .collect();
+        let mut out = Vec::new();
+        for k in 1..degree {
+            let mut next = Vec::new();
+            for (j, pair) in q.windows(2).enumerate() {
+                let i = from + j;
+                let width = knot(i + degree + 1)? - knot(i + k)?;
+                if width <= 0.0 {
+                    return Err(invalid("closed interpolation knots do not advance"));
+                }
+                // `q` already carries step^(k - 1): one more step makes level k step^k
+                let f = (degree - k + 1) as f64 / width * step;
+                if let [lower, upper] = pair {
+                    next.push(upper.iter().zip(lower).map(|(u, l)| f * (u - l)).collect());
+                }
+            }
+            q = next;
+            out.push(q.clone());
+        }
+        Ok(out)
+    };
+    let (start, end) = (ends(0)?, ends(count - degree)?);
+    for (at_start, at_end) in start.iter().zip(&end) {
+        if let (Some(a), Some(b)) = (at_start.first(), at_end.last()) {
+            rows.push(a.iter().zip(b).map(|(x, y)| x - y).collect());
+        }
+    }
+    // The end controls are `seam` itself: their columns go to the right-hand side, and the
+    // inner controls are solved for.
+    let mut values = points.iter().skip(1).copied().collect::<Vec<_>>();
+    values.extend(std::iter::repeat_n([0.0; N], degree - 1));
+    let mut inner = Vec::new();
+    for (row, value) in rows.iter().zip(values.iter_mut()) {
+        let known = row.first().copied().unwrap_or(0.0) + row.last().copied().unwrap_or(0.0);
+        for (v, s) in value.iter_mut().zip(seam) {
+            *v -= known * s;
+        }
+        inner.push(
+            row.iter()
+                .skip(1)
+                .take(count - 2)
+                .copied()
+                .collect::<Vec<f64>>(),
+        );
+    }
+    let solved = System {
+        knots: Vec::new(),
+        rows: inner,
+    }
+    .solve(&values)?;
+    let mut controls = vec![seam];
+    controls.extend(solved);
+    controls.push(seam);
+    Ok(Interpolated { knots, controls })
 }
 
 /// Cubic interpolation of a complete square grid with the same knots on both
@@ -248,5 +380,40 @@ mod tests {
             assert!(gap < 1e-24);
         }
         assert!(curve(&[0.0, 0.0, 1.0], &[[0.0]; 3], 2).is_err());
+    }
+
+    #[test]
+    fn a_closed_fit_of_high_odd_degree_on_a_short_range_is_solved() {
+        // Nine points on evenly spaced parameters, of degree 5 to 9, on [0, 1] and on a range a
+        // thousand times shorter. Each end-derivative row is scaled by the parameter step once
+        // per derivative level; scaling it again for the levels before (step^(k(k+1)/2) at
+        // level k) left the degree-9 rows below the solve's pivot floor and refused the fit.
+        let points: Vec<[f64; 2]> = (0..9)
+            .map(|i| [i as f64, ((3 * i) % 5) as f64 - 2.0])
+            .collect();
+        for degree in [5, 7, 9] {
+            for scale in [1.0, 1e-3] {
+                let parameters: Vec<f64> = (0..=9).map(|i| scale * i as f64 / 9.0).collect();
+                let fit = closed_curve(&parameters, &points, degree)
+                    .unwrap_or_else(|e| panic!("degree {degree}, scale {scale}: {e}"));
+                let count = fit.controls.len();
+                assert_eq!(count, points.len() + degree);
+                for (&t, p) in parameters.iter().zip(points.iter().chain([&points[0]])) {
+                    let span = span_of(&fit.knots, degree, count, t);
+                    let [values, _] = basis_ders(&fit.knots, span, degree, t).unwrap();
+                    let mut at = [0.0; 2];
+                    for (j, value) in values.iter().take(degree + 1).enumerate() {
+                        let c = fit.controls[span - degree + j];
+                        at[0] += value * c[0];
+                        at[1] += value * c[1];
+                    }
+                    let gap = (at[0] - p[0]).abs() + (at[1] - p[1]).abs();
+                    assert!(
+                        gap < 1e-9,
+                        "degree {degree}, scale {scale}, {t}: {at:?} not {p:?}"
+                    );
+                }
+            }
+        }
     }
 }

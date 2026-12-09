@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.sketch_tap_size": "Edit this item’s size",
+    "ui.sketch_tap_size_fixed": "Other sketch constraints fix this size. Edit or remove those constraints to change it."
+  },
+  "ar": {
+    "ui.sketch_tap_size": "تعديل حجم هذا العنصر",
+    "ui.sketch_tap_size_fixed": "تحدد قيود أخرى في الرسم هذا الحجم. عدّل تلك القيود أو أزلها لتغييره."
+  },
+  "de": {
+    "ui.sketch_tap_size": "Größe dieses Elements bearbeiten",
+    "ui.sketch_tap_size_fixed": "Andere Skizzenbedingungen legen diese Größe fest. Bearbeiten oder entfernen Sie diese Bedingungen, um sie zu ändern."
+  },
+  "he": {
+    "ui.sketch_tap_size": "עריכת גודל הפריט הזה",
+    "ui.sketch_tap_size_fixed": "אילוצים אחרים בסקיצה קובעים את הגודל הזה. כדי לשנות אותו, יש לערוך או להסיר אותם."
+  },
+  "ja": {
+    "ui.sketch_tap_size": "この要素のサイズを編集",
+    "ui.sketch_tap_size_fixed": "他のスケッチ拘束がこのサイズを固定しています。変更するには、それらの拘束を編集または削除してください。"
+  },
+  "ko": {
+    "ui.sketch_tap_size": "이 항목의 크기 편집",
+    "ui.sketch_tap_size_fixed": "다른 스케치 구속 조건이 이 크기를 고정합니다. 크기를 변경하려면 해당 구속 조건을 편집하거나 제거하세요."
+  },
+  "vi": {
+    "ui.sketch_tap_size": "Chỉnh sửa kích thước mục này",
+    "ui.sketch_tap_size_fixed": "Các ràng buộc khác của bản phác thảo cố định kích thước này. Hãy chỉnh sửa hoặc xóa các ràng buộc đó để thay đổi kích thước."
+  },
+  "zh": {
+    "ui.sketch_tap_size": "编辑此项目的尺寸",
+    "ui.sketch_tap_size_fixed": "其他草图约束固定了此尺寸。要更改尺寸，请编辑或删除这些约束。"
+  }
+}

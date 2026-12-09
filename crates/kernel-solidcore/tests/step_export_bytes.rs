@@ -125,6 +125,23 @@ const NO_READ_BACK: &[&str] = &[];
 /// `SPHERICAL_SURFACE`, `discord-2026-10-30-fillet.step`'s four toroidal fillet patches export as
 /// `TOROIDAL_SURFACE`, and `torus_ring_nurbs.step` takes the revolution-derived torus placement.
 /// Every one of the six reads back with identical face count and volume within 1e-6.
+/// The record's spline and revolution surfaces are now evaluated by solidcore's evaluator
+/// (`solidcore_ops::eval_surface::ExactSurface`), which differs from the services evaluator it
+/// replaces in the last bits only (a 400k-record differential: spline points within 1.2e-14
+/// relative, first derivatives 2.5e-13, projections 1.2e-11, second derivatives 1.8e-11). Three
+/// rows move with it, each only on a cylinder recognised from another surface (a B-spline in the
+/// rod, an extruded circle in 3208). Both `rod_doubled_edge.step` exports: the cylinder's radius
+/// 19.999999999999783 -> 20.000000000000306
+/// (5.2e-13, 2.6e-14 relative), its placement point by at most 5.4e-13 (4.5e-15 of the model's
+/// 120 mm), its reference direction by 9.1e-15, and its axis comes out exactly (0, 0, 1) where it
+/// was (0, 0, 1.0000000000000002), so the writer shares the file's existing +Z direction and
+/// every later entity number drops by one (DIRECTION 14 -> 13); line #8, the uncertainty,
+/// 0.21407085951836702 -> 0.2140708595183102 (2.7e-13 relative, inside the projection bound).
+/// Kernel-case 3208: its cylinder's radius 10.000000000000009 -> 10.000000000000002 (7.1e-15),
+/// one placement coordinate by 7.1e-15 and two direction components by at most 8.9e-16. In all
+/// three every other entity, topology included, is the same text after that renumbering, and
+/// every count of entities by type is equal apart from the shared direction. The macOS rows
+/// were not measured again.
 /// Entries whose export's bytes differ only on macOS's math functions, beside the pinned values
 /// above: the reader's seam split now lands on the edge's own knot, and the pcurves made beside it
 /// carry macOS libm's rounding for these fixtures (on Linux the split solves within the export's
@@ -172,7 +189,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-side-edge-bulging-into-its-gap.step", "f69c2c4bb066ee1f"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-starting-at-a-vertex-coarse-tolerance.step", "299a413ead9e56dc"),
     ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "0cb877702d6d2640"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "fc69a5154f525f58"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "2dc60108a9199d81"),
     // #431: remeasuring the 24 over-wide edges and their vertices changes only #8, the
     // exported uncertainty, from 0.00010310795324751082 mm to 9.994469179163577E-5 mm.
     ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "bc5058ffbe75374e"),
@@ -184,7 +201,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/kernel-cases/import/258-cone-to-point/input.step", "112fb1ed128b8863"),
     ("tests/kernel-cases/import/258-tiny-pin/input.step", "7b4b8437f83a83a3"),
     ("tests/kernel-cases/import/3098-bspline-edges-over-tiny-knot-span/input.step", "07d600c03b506f20"),
-    ("tests/kernel-cases/import/3208-extruded-ellipse-face-over-parameter-seam/input.step", "cb1a867bf1b66556"),
+    ("tests/kernel-cases/import/3208-extruded-ellipse-face-over-parameter-seam/input.step", "4223dcb36d301b5f"),
     ("tests/kernel-cases/import/3352-vertex-off-its-edge-curve/input.step", "5e6454bed8d85bc3"),
     ("tests/kernel-cases/import/3730-void-oriented-shell-false/input.step", "e461e3732a479928"),
     ("tests/kernel-cases/import/3880-cylinder-seam-edge/input.step", "183935caa3bdda17"),
@@ -221,12 +238,13 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/cylinder_rim_off_its_wall.step", "87df449c1ae0a37d"),
     ("tests/step-regressions/cylinder_rim_two_edges_at_spline_seam.step", "8f0205848faca50c"),
     ("tests/step-regressions/cylinder_spline_rims.step", "ed34ee7908eddf1d"),
+    ("tests/step-regressions/cylinders_offset_by_a_strip.step", "9e227c320bec5ff8"),
     ("tests/step-regressions/grooved_shaft_one_cylinder_face.step", "3f37d2b9d6ff6c7a"),
     ("tests/step-regressions/grooved_shaft_without_outer_bound.step", "6d71a0aace555fe6"),
     ("tests/step-regressions/hole_round_revolved.step", "260e07ac4dec005d"),
     ("tests/step-regressions/net_steps_back_within_tolerance.step", "f05af8eafaea1448"),
     ("tests/step-regressions/rod_cross_hole_rim_off_curve_start.step", "9a0a7306662bdff7"),
-    ("tests/step-regressions/rod_doubled_edge.step", "fc69a5154f525f58"),
+    ("tests/step-regressions/rod_doubled_edge.step", "2dc60108a9199d81"),
     ("tests/step-regressions/rounded_disc_cut_vertices_off.step", "5dda1e626a95d58c"),
     ("tests/step-regressions/stepped_block_lens.step", "04c9ae5be0257814"),
     ("tests/step-regressions/stepped_block_plain.step", "1c2cdf7982d5694f"),

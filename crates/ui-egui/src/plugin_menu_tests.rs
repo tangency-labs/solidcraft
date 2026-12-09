@@ -404,6 +404,58 @@ fn empty_forms_draw_checking_and_worker_failure_status() {
 
 /// #23388: an entry's dialog leaves out the plugin's name, version and description, which say what
 /// the plugin does rather than this form; an entry whose schema has a description shows that.
+/// What the host's own checks find wrong is said at the field it is about, not in one line at
+/// the foot of the form: the required field Run waits for, until it is filled.
+/// An edit form whose required text was stored empty asks for it to be filled in, as a run form
+/// does, rather than calling the empty text out of range because of its `minLength`.
+#[test]
+fn an_edit_form_asks_for_an_empty_required_text() {
+    let mut h = box_and_pick_plugin();
+    let mut command = entry("label", "edit", json!([]));
+    command.input_schema = json!({"type":"object","required":["name"],"properties":{"name":{"type":"string","title":"Name","minLength":1}}});
+    h.app.plugin_menu.listed = vec![listed("labels", vec![command])];
+    open_form(&mut h.app, "labels", "label", &json!({"name":""})).unwrap();
+    checked_prefill(&h.app);
+    let errors = h.app.plugin_menu.dialog().unwrap().field_errors(&h.app);
+    assert_eq!(errors.get("name").map(String::as_str), Some(tr!("ui.plugin_dialog_missing", field = "Name").as_str()));
+}
+
+#[test]
+fn a_required_empty_field_says_so_at_the_field_until_it_is_filled() {
+    let mut h = crate::scenario::Harness::new();
+    let mut label = entry("label", "edit", json!([]));
+    label.input_schema = json!({
+        "type":"object",
+        "required":["name"],
+        "properties":{"name":{"type":"string","title":"Name"},"size":{"type":"number","title":"Size","default":3}}
+    });
+    h.app.plugin_menu.listed = vec![listed("labels", vec![label])];
+    h.app.plugin_menu.loaded = true;
+    open_entry(&mut h.app, 0, 0);
+    let mut dialog = h.app.plugin_menu.dialogs.pop().unwrap();
+    let missing = tr!("ui.plugin_dialog_missing", field = "Name");
+    let frame = |h: &mut crate::scenario::Harness, dialog: &mut EntryDialog| {
+        let mut output = None;
+        for _ in 0..2 {
+            output = Some(form_frame(&h.ctx, |ui| {
+                show_dialog(&mut h.app, ui.ctx(), dialog);
+            }));
+        }
+        output.unwrap()
+    };
+    let output = frame(&mut h, &mut dialog);
+    let y = |text: &str| crate::test_support::text_shapes(&output).filter(|t| t.galley.text().starts_with(text)).map(|t| t.pos.y).collect::<Vec<_>>();
+    let (message, name, size) = (y(&missing), y("Name"), y("Size"));
+    assert_eq!(message.len(), 1, "said once, at the field, not again at the foot: {message:?}");
+    assert!(name[0] < message[0] && message[0] < size[0], "between Name ({name:?}) and the next field ({size:?}): {message:?}");
+    assert_eq!(dialog.ready(&h.app), Err(missing.clone()), "Run stays off");
+
+    set_input(dialog.fields.as_mut().unwrap(), "name", Input::Text("Gear".into()));
+    let output = frame(&mut h, &mut dialog);
+    assert!(!crate::test_support::text_shapes(&output).any(|t| t.galley.text() == missing), "filled, it says nothing");
+    assert!(dialog.ready(&h.app).is_ok(), "Run is on");
+}
+
 #[test]
 fn entry_dialogs_show_the_entrys_purpose_not_the_plugins_about_line() {
     let mut h = crate::scenario::Harness::new();
@@ -4793,6 +4845,45 @@ fn importer_file_facts_drive_visibility_enabled_choices_and_defaults_without_run
     file.format = "different.convert".into();
     let fields = form(&solidcraft_engine::plugin::conditions::bind_file_conditions(&schema, Some(&file)).unwrap()).unwrap();
     assert!(params(&fields).unwrap().get("flatten").is_none());
+}
+
+#[test]
+fn import_options_long_help_does_not_cover_footer() {
+    let help = "Choose the direction that should point upwards after import. The source file may use a different coordinate convention from this design. Inspect the preview before opening the model and choose the axis that keeps the part in its intended working position. This choice rotates the imported geometry without changing its dimensions. If the file contains several parts, the same direction applies to every part so their relative positions stay consistent. Check the orientation of mounting faces and holes as well as the overall outline. When comparing several files from the same source, use the same axis convention for each import to keep their working directions aligned.";
+    for language in ["en", "de"] {
+        let _language = solidcraft_ui_text::scope(language);
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = language.into();
+        let mut importer = importing_entry();
+        importer.input_schema = json!({"type":"object","properties":{
+            "axis":{"type":"string","title":"Up axis","enum":["Y","Z"],"default":"Z","description":help}
+        }});
+        h.app.plugin_menu.listed = vec![listed("sample", vec![importer])];
+        h.app.plugin_menu.loaded = true;
+        h.app.home.open = false;
+        open_entry(&mut h.app, 0, 0);
+        h.app.plugin_menu.dialogs.last_mut().unwrap().source = Some("part.smp".into());
+        h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+        h.frames(4);
+        let at = crate::scenario::handle_at("plugin_dialog:field:axis").expect("axis choice");
+        h.frame_with(vec![egui::Event::PointerMoved(at)]);
+        h.frames(4);
+        let mut tooltip = None;
+        for shape in &h.shapes {
+            crate::test_support::each_shape(&shape.shape, &mut |shape| {
+                if let egui::Shape::Text(text) = shape
+                    && text.galley.text() == help
+                {
+                    tooltip = Some(egui::Rect::from_min_size(text.pos, text.galley.size()).expand(8.0));
+                }
+            });
+        }
+        let tooltip = tooltip.expect("description tooltip is painted");
+        for key in ["dialog:cancel", "dialog:ok"] {
+            let button = crate::scenario::rect_of(key).expect("footer button");
+            assert!(!tooltip.intersects(button), "help {tooltip:?} covers {key} {button:?}");
+        }
+    }
 }
 
 /// Deliver a completed hook deterministically, preserving the snapshot set when it was submitted.

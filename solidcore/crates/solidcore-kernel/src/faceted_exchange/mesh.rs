@@ -20,85 +20,8 @@ pub enum Refusal {
 /// Source points and triangles over them.
 pub type IndexedFacets = (Vec<[f64; 3]>, Vec<[u32; 3]>);
 
-/// Volume and centroidal inertia of a uniformly filled triangle mesh at unit density.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MeshMassProperties {
-    /// Enclosed volume, independent of winding.
-    pub volume: f64,
-    /// Center of mass in the input coordinates.
-    pub centroid: [f64; 3],
-    /// Inertia about the center of mass, in the input axes.
-    pub inertia: [[f64; 3]; 3],
-}
-
-/// Integrate over an indexed mesh whose edges each occur once in both directions.
-/// Returns `None` for missing vertices, non-finite results or volume at most 1e-12.
-pub fn closed_mesh_mass_properties<P: Copy + Into<[f64; 3]>>(
-    points: &[P],
-    triangles: &[[u32; 3]],
-) -> Option<MeshMassProperties> {
-    let point = |i: u32| points.get(i as usize).map(|p| Vec3::from((*p).into()));
-    // Using a corner keeps both the tetrahedra and the parallel-axis correction
-    // on the scale of the part, however far it lies from the coordinate origin.
-    let origin = point(triangles.first()?[0])?;
-    let mut edges = std::collections::HashSet::new();
-    let mut six = 0.0;
-    let mut first = Vec3::ZERO;
-    let mut second = [[0.0; 3]; 3];
-    for &[i, j, k] in triangles {
-        for edge in [(i, j), (j, k), (k, i)] {
-            if !edges.insert(edge) {
-                return None;
-            }
-        }
-        let [a, b, c] = [point(i)?, point(j)?, point(k)?].map(|p| p - origin);
-        let det = a.dot(b.cross(c));
-        let sum = a + b + c;
-        six += det;
-        first += sum * det;
-        // Integral of x xᵀ over (0,a,b,c) = det/120 · (Σ p pᵀ + sum sumᵀ).
-        let axes = [
-            [a.x, b.x, c.x, sum.x],
-            [a.y, b.y, c.y, sum.y],
-            [a.z, b.z, c.z, sum.z],
-        ];
-        for (row, v) in second.iter_mut().zip(axes) {
-            for (entry, w) in row.iter_mut().zip(axes) {
-                *entry += det / 120.0 * v.iter().zip(w).map(|(x, y)| x * y).sum::<f64>();
-            }
-        }
-    }
-    let volume = six.abs() / 6.0;
-    if !volume.is_finite()
-        || volume <= 1e-12
-        || edges.iter().any(|&(i, j)| !edges.contains(&(j, i)))
-    {
-        return None;
-    }
-    let local_center = first / (4.0 * six);
-    let c = local_center.to_array();
-    for (row, ci) in second.iter_mut().zip(c) {
-        for (entry, cj) in row.iter_mut().zip(c) {
-            *entry = six.signum() * *entry - volume * ci * cj;
-        }
-    }
-    let [[xx, xy, xz], [_, yy, yz], [_, _, zz]] = second;
-    let inertia = [
-        [yy + zz, -xy, -xz],
-        [-xy, xx + zz, -yz],
-        [-xz, -yz, xx + yy],
-    ];
-    let centroid = (origin + local_center).to_array();
-    centroid
-        .iter()
-        .chain(inertia.iter().flatten())
-        .all(|v| v.is_finite())
-        .then_some(MeshMassProperties {
-            volume,
-            centroid,
-            inertia,
-        })
-}
+/// The mass properties moved to `cad_geom::mass`; this path keeps them for the kernel's callers.
+pub use cad_geom::mass::{closed_mesh_mass_properties, MeshMassProperties};
 
 /// Weld to the first retained corner within `tolerance`, preserving source order.
 /// Unlike transitive coincidence for boundary detection, a discarded point cannot
@@ -525,6 +448,149 @@ impl Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The kernel's mass properties before they moved to `cad_geom::mass`, verbatim.
+    mod oracle {
+        use crate::Vec3;
+
+        /// Integrate over an indexed mesh whose edges each occur once in both directions.
+        /// Returns `None` for missing vertices, non-finite results or volume at most 1e-12.
+        pub fn closed_mesh_mass_properties<P: Copy + Into<[f64; 3]>>(
+            points: &[P],
+            triangles: &[[u32; 3]],
+        ) -> Option<super::MeshMassProperties> {
+            let point = |i: u32| points.get(i as usize).map(|p| Vec3::from((*p).into()));
+            // Using a corner keeps both the tetrahedra and the parallel-axis correction
+            // on the scale of the part, however far it lies from the coordinate origin.
+            let origin = point(triangles.first()?[0])?;
+            let mut edges = std::collections::HashSet::new();
+            let mut six = 0.0;
+            let mut first = Vec3::ZERO;
+            let mut second = [[0.0; 3]; 3];
+            for &[i, j, k] in triangles {
+                for edge in [(i, j), (j, k), (k, i)] {
+                    if !edges.insert(edge) {
+                        return None;
+                    }
+                }
+                let [a, b, c] = [point(i)?, point(j)?, point(k)?].map(|p| p - origin);
+                let det = a.dot(b.cross(c));
+                let sum = a + b + c;
+                six += det;
+                first += sum * det;
+                // Integral of x xᵀ over (0,a,b,c) = det/120 · (Σ p pᵀ + sum sumᵀ).
+                let axes = [
+                    [a.x, b.x, c.x, sum.x],
+                    [a.y, b.y, c.y, sum.y],
+                    [a.z, b.z, c.z, sum.z],
+                ];
+                for (row, v) in second.iter_mut().zip(axes) {
+                    for (entry, w) in row.iter_mut().zip(axes) {
+                        *entry += det / 120.0 * v.iter().zip(w).map(|(x, y)| x * y).sum::<f64>();
+                    }
+                }
+            }
+            let volume = six.abs() / 6.0;
+            if !volume.is_finite()
+                || volume <= 1e-12
+                || edges.iter().any(|&(i, j)| !edges.contains(&(j, i)))
+            {
+                return None;
+            }
+            let local_center = first / (4.0 * six);
+            let c = local_center.to_array();
+            for (row, ci) in second.iter_mut().zip(c) {
+                for (entry, cj) in row.iter_mut().zip(c) {
+                    *entry = six.signum() * *entry - volume * ci * cj;
+                }
+            }
+            let [[xx, xy, xz], [_, yy, yz], [_, _, zz]] = second;
+            let inertia = [
+                [yy + zz, -xy, -xz],
+                [-xy, xx + zz, -yz],
+                [-xz, -yz, xx + yy],
+            ];
+            let centroid = (origin + local_center).to_array();
+            centroid
+                .iter()
+                .chain(inertia.iter().flatten())
+                .all(|v| v.is_finite())
+                .then_some(super::MeshMassProperties {
+                    volume,
+                    centroid,
+                    inertia,
+                })
+        }
+    }
+
+    #[test]
+    fn closed_mesh_mass_properties_match_the_kernel_code_they_came_from_bit_for_bit() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+        };
+        let triangles = [
+            [0, 2, 1],
+            [1, 2, 3],
+            [4, 5, 6],
+            [5, 7, 6],
+            [0, 1, 4],
+            [1, 5, 4],
+            [2, 6, 3],
+            [3, 6, 7],
+            [0, 4, 2],
+            [2, 4, 6],
+            [1, 3, 5],
+            [3, 7, 5],
+        ];
+        let bits = |m: Option<MeshMassProperties>| {
+            m.map(|m| {
+                let mut out = vec![m.volume.to_bits()];
+                out.extend(m.centroid.map(f64::to_bits));
+                out.extend(m.inertia.iter().flatten().map(|v| v.to_bits()));
+                out
+            })
+        };
+        let special = [0.0, -0.0, f64::NAN, f64::INFINITY, 1e-300, 1e300];
+        let mut solved = 0;
+        for case in 0..20_000 {
+            let scale = [1e-6, 1e-3, 1.0, 1e3, 1e6, 1e9][case % 6];
+            let offset = [next(), next(), next()].map(|v| v * scale * 1e3);
+            let jitter = next().abs() * 0.4;
+            let mut points: Vec<[f64; 3]> = (0..8)
+                .map(|i| {
+                    [i & 1, (i >> 1) & 1, (i >> 2) & 1]
+                        .map(f64::from)
+                        .map(|c| c + next() * jitter)
+                        .iter()
+                        .zip(offset)
+                        .map(|(c, o)| c * scale + o)
+                        .collect::<Vec<_>>()
+                        .try_into()
+                        .unwrap()
+                })
+                .collect();
+            if case % 40 == 0 {
+                points[case / 40 % 8][case % 3] = special[case / 40 % special.len()];
+            }
+            let mesh: &[[u32; 3]] = match case % 25 {
+                0 => &triangles[1..],
+                1 => &[],
+                _ => &triangles,
+            };
+            let ours = closed_mesh_mass_properties(&points, mesh);
+            solved += usize::from(ours.is_some());
+            assert_eq!(
+                bits(ours),
+                bits(oracle::closed_mesh_mass_properties(&points, mesh)),
+                "case {case}"
+            );
+        }
+        assert!(solved > 15_000, "{solved}");
+    }
 
     #[test]
     fn a_discarded_vertex_does_not_extend_the_weld_radius() {

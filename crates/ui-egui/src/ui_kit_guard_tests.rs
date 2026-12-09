@@ -1856,6 +1856,8 @@ fn desktop_tool_panels_route_to_the_complete_description() {
                 call.as_str(),
                 "crate::dialogs_parts::prepare_preview"
                     | "crate::dialogs_save_mesh::prepare_images"
+                    // The Flange window's Profile Sketch choice, kept in egui's persisted memory.
+                    | "crate::dialogs_sheet::remember_profile_sketch"
                     | "crate::dialogs_motion::window_rows"
                     | "crate::material_editor::rows"
                     | "error_rows"

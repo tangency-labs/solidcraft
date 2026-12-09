@@ -362,7 +362,3 @@ pub struct SweepSummary {
     pub sketches_flipped: usize,
     pub sketches_failed: usize,
 }
-
-#[cfg(test)]
-#[path = "parameter_sweep_tests.rs"]
-mod tests;

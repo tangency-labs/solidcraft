@@ -1,0 +1,44 @@
+{
+  "en": {
+    "ASSEMBLE MODE": "ASSEMBLE MODE",
+    "cmd.assemble.begin": "Assemble Mode",
+    "cmd.assemble.finish": "Finish Assemble",
+    "help.assemble.begin": "Enters Assemble mode, for putting parts together by hand: drag a part to move it, and right-drag a free part to spin it. Each drag captures the part's position as one undo step.",
+    "help.assemble.finish": "Leaves Assemble mode. The parts stay where you dragged them."
+  },
+  "ar": {
+    "ASSEMBLE MODE": "وضع التجميع",
+    "cmd.assemble.begin": "وضع التجميع",
+    "cmd.assemble.finish": "إنهاء التجميع",
+    "help.assemble.begin": "يدخل وضع التجميع لتركيب الأجزاء يدويًا: اسحب جزءًا لتحريكه، واسحب جزءًا حرًا بالزر الأيمن لتدويره. كل سحب يثبّت موضع الجزء كخطوة تراجع واحدة.",
+    "help.assemble.finish": "يغادر وضع التجميع. تبقى الأجزاء حيث سحبتها."
+  },
+  "he": {
+    "ASSEMBLE MODE": "מצב הרכבה",
+    "cmd.assemble.begin": "מצב הרכבה",
+    "cmd.assemble.finish": "סיום הרכבה",
+    "help.assemble.begin": "נכנס למצב הרכבה, לחיבור חלקים ביד: גרור חלק כדי להזיז אותו, וגרור חלק חופשי בלחצן הימני כדי לסובב אותו. כל גרירה שומרת את מיקום החלק כצעד ביטול אחד.",
+    "help.assemble.finish": "יוצא ממצב הרכבה. החלקים נשארים במקום שאליו גררת אותם."
+  },
+  "ja": {
+    "ASSEMBLE MODE": "アセンブルモード",
+    "cmd.assemble.begin": "アセンブルモード",
+    "cmd.assemble.finish": "アセンブルを終了",
+    "help.assemble.begin": "部品を手で組み付けるアセンブルモードに入ります。部品をドラッグすると移動し、拘束のない部品を右ドラッグすると自由に回転します。ドラッグごとに部品の位置が1回の元に戻す操作として記録されます。",
+    "help.assemble.finish": "アセンブルモードを終了します。部品はドラッグした位置に残ります。"
+  },
+  "vi": {
+    "ASSEMBLE MODE": "CHẾ ĐỘ LẮP RÁP",
+    "cmd.assemble.begin": "Chế độ lắp ráp",
+    "cmd.assemble.finish": "Hoàn tất lắp ráp",
+    "help.assemble.begin": "Vào chế độ lắp ráp để ghép các chi tiết bằng tay: kéo một chi tiết để di chuyển nó, và kéo chuột phải trên một chi tiết tự do để xoay nó. Mỗi lần kéo ghi lại vị trí của chi tiết thành một bước hoàn tác.",
+    "help.assemble.finish": "Thoát chế độ lắp ráp. Các chi tiết ở lại nơi bạn đã kéo chúng tới."
+  },
+  "zh": {
+    "ASSEMBLE MODE": "装配模式",
+    "cmd.assemble.begin": "装配模式",
+    "cmd.assemble.finish": "完成装配",
+    "help.assemble.begin": "进入装配模式，手动组装零件：拖动零件可移动它，右键拖动自由零件可自由旋转它。每次拖动都会将零件位置记录为一个撤销步骤。",
+    "help.assemble.finish": "退出装配模式。零件保留在拖动到的位置。"
+  }
+}

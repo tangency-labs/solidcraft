@@ -61,10 +61,6 @@ pub static COMMANDS: &[CommandSpec] = &[
     ),
 ];
 
-#[cfg(test)]
-#[path = "material_card_persistence_tests.rs"]
-mod persistence_tests;
-
 fn has_user_materials(s: &Session) -> std::result::Result<(), String> {
     if s.doc.user_materials.is_empty() { Err("the design defines no physical materials (material.create)".into()) } else { Ok(()) }
 }

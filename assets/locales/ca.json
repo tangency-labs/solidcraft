@@ -8904,8 +8904,6 @@
   "ui.profiles": "Perfils",
   "ui.project": "Projectar",
   "ui.project_face_edges_sketch": "Projectar arestes de cares als bocets nous",
-  "ui.project_link_tools": "Visualització i selecció de projeccions",
-  "ui.project_link_tools_note": "Només per a aquesta sessió. Agrupeu accions de projecció, mostreu files de projecció, i projecteu la geometria d'un altre bosquet mentre afegiu restriccions o cotes. Desactivat manté els menús existents i la selecció.",
   "ui.project_references_construction": "Projectar les referències com a geometria de construcció",
   "ui.project_references_construction_note": "Projectar, Intersecar, Incloure geometria 3D i les arestes de cara d'un bocet nou sobre una cara creen geometria de construcció: referències sobre les quals dibuixar, excloses dels perfils. Continuen vinculades al model.",
   "ui.projection_of_new_drawings": "Projecció dels dibuixos nous",

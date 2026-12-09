@@ -121,7 +121,7 @@ fn contact_on_wall(skin: &Body, face: usize, base: &Body, wall: usize, tolerance
 /// Two coplanar sheets differenced on their exact curves. Each input already has
 /// history over `[base, skin]`; compose the native tags through both inputs.
 fn difference(a: &Body, b: &Body, counts: &[(usize, usize)]) -> Result<Option<Body>> {
-    let failed = |e| KernelError::smlib("Form planar wall difference", e);
+    let failed = |e| crate::smlib_error("Form planar wall difference", e);
     let (sa, oa) = crate::native::smlib_body_ordered(a)?;
     let (sb, ob) = crate::native::smlib_body_ordered(b)?;
     let ta = sa.tagged(0).map_err(failed)?;

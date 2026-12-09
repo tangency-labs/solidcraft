@@ -34,6 +34,7 @@ use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::vector2d::Point2;
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::certificate::{span_bound, Node, RailSpans};
+use solidcore::query::distance_bound::BezierPatches;
 use solidcore::topology::edgeuse::p1 as eu1;
 use solidcore::topology::{edge, face, Brep, EdgeuseId};
 
@@ -141,6 +142,8 @@ fn trim_bound(k: &Kernel, b: &Brep, eu: EdgeuseId) -> (f64, f64) {
     let i = edge::interval(b, e).unwrap();
     let p = rail.evaluate_point(k, i.min()).unwrap();
     let spans = RailSpans::about(rb.gw_nurb().unwrap(), p).unwrap();
+    // a surface without patches bounds nothing: every span infinite, as its error gave before
+    let patches = BezierPatches::of(k, surf).ok();
     let vs = polyline(trim(b, eu));
     let (s0, s1) = (vs.first().unwrap().0, vs.last().unwrap().0);
     let mut best = f64::INFINITY;
@@ -168,7 +171,11 @@ fn trim_bound(k: &Kernel, b: &Brep, eu: EdgeuseId) -> (f64, f64) {
                 uv: w[1].1,
             };
             for (a, z) in own_parts(a, z, &dom) {
-                let d = span_bound(k, surf, rail, &spans, p, a, z, f64::INFINITY)
+                let d = patches
+                    .as_ref()
+                    .and_then(|pt| {
+                        span_bound(k, surf, pt, rail, &spans, p, a, z, f64::INFINITY).ok()
+                    })
                     .unwrap_or(f64::INFINITY);
                 worst = worst.max(d);
             }

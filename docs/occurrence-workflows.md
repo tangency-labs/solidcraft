@@ -112,6 +112,8 @@ thread; OK cuts a modeled one. In scripts, `parts.insert` and `parts.resize` tak
 
 Resizing regenerates the standard part, replacing any extra features added inside
 that component. The dialog warns about this before applying the change.
+A feature that was already failing elsewhere in the timeline does not stop a resize;
+a failure the resize itself causes does.
 
 This edits the component definition: every occurrence of that component receives
 the new size. Its occurrences and their placements and joints are retained. Undo

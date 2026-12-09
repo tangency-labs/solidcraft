@@ -16,6 +16,31 @@ fn trace_seeds_grade_from_one_end_to_the_other() {
     assert!(graded([0.0, 0.0], [0.5, 0.0], 1.0, 1.0, 10.0, [1.0, 1.0], &|_, _| true).is_empty());
 }
 
+/// Graded seeds are the same bits on every target: the spacing ratio's powers `q^j` have a
+/// run-time exponent. These are the bits on x86_64-unknown-linux-gnu; with `f64::powi` behind
+/// `det::powi`, x86_64-pc-windows-msvc gives nine of the eleven one or two units in the last
+/// place higher (`...66de`, `...a718`, `...ce62`, ...), and a chord-only mesh of the same body
+/// then differs between the two.
+#[test]
+fn graded_seeds_are_the_same_bits_on_every_target() {
+    let t = graded([0.0, 0.0], [5.0, 0.0], 0.1, 1.0, 10.0, [1.0, 1.0], &|_, _| true);
+    let bits: Vec<u64> = t.iter().map(|f| f.to_bits()).collect();
+    let want: [u64; 11] = [
+        0x3f96_1cf8_94ac_39f2,
+        0x3fa8_99d4_8bcc_66dd,
+        0x3fb4_98a9_edfe_a717,
+        0x3fbe_c241_824f_ce60,
+        0x3fc5_9a9a_6599_9c0d,
+        0x3fcd_3a9c_3571_b335,
+        0x3fd3_48e8_d06d_3496,
+        0x3fd9_0186_556a_240b,
+        0x3fe0_01d6_d8f6_64b0,
+        0x3fe4_4cc2_2806_69f5,
+        0x3fe9_8eef_35ad_3d36,
+    ];
+    assert_eq!(bits, want, "{bits:#x?}");
+}
+
 /// Thinning keeps a grid within its cap whatever the rounding, both ends of each direction,
 /// and never fewer than two lines a direction (a cap below four points takes four).
 #[test]

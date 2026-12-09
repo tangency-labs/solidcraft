@@ -497,17 +497,18 @@ fn a_distance_angle_chamfer_with_equal_setbacks_too_large_names_its_distance() {
 /// A setback shorter than where the rails of its corner's rounds cross: the 60 x 40 x 20 box's
 /// corner (60, 40, 20) with its three edges rounded 5, set back 1. The kernel refuses it naming
 /// 5, the farthest the rails cross an edge from the vertex (solidcore's
-/// `a_setback_asked_that_does_not_fit_or_stops_short_is_refused`); a setback of 5 passes that
-/// test only, so it is not named as building (`builds: false`). The kernel's 8 builds. (Before
-/// the refusals were ops', this refusal was not sized.)
+/// `a_setback_asked_that_does_not_fit_or_stops_short_is_refused`), as `rails_cross` and as
+/// `least`; a setback of 5 passes that test only, so it is not named as building
+/// (`builds: false`). The kernel's 8 builds.
 #[test]
 fn a_setback_short_of_where_the_rails_cross_names_the_least() {
     const BOX: Shape = Shape::Box([0.0; 3], [60.0, 40.0, 20.0]);
     const EDGES: [[f64; 3]; 3] = [[30.0, 40.0, 20.0], [60.0, 20.0, 20.0], [60.0, 40.0, 10.0]];
     let set_back = |s: f64| blend(&BOX.core(), Blend::Round, &EDGES, &[5.0], TOL, &[[60.0, 40.0, 20.0]], &[s], Corners::Filled);
     let e = timed("rails_cross", move || set_back(1.0).map(|_| ()).unwrap_err());
-    let Error::SetbackTooShort { least, at: Some(at), builds: false } = e else { panic!("{e:?}") };
-    assert!((least - 5.0).abs() < 1e-9, "{least}");
+    let Error::SetbackTooShort { least, at: Some(at), builds: false, rails_cross: Some(cross) } = e else { panic!("{e:?}") };
+    assert!((cross - 5.0).abs() < 1e-9, "{cross}");
+    assert_eq!(least.to_bits(), cross.to_bits());
     assert_eq!(at, [60.0, 40.0, 20.0]);
     timed("rails_cross_builds", move || set_back(8.0).unwrap());
 }

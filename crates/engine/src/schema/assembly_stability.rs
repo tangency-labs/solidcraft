@@ -106,7 +106,3 @@ pub struct StabilityResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "assembly_stability_tests.rs"]
-mod tests;

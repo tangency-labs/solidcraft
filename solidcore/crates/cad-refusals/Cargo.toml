@@ -1,0 +1,17 @@
+[package]
+name = "cad-refusals"
+description = "Typed refusals a kernel gives its applications for a datum construction or a dome, with their words. Belongs to no kernel; computes nothing."
+edition = "2024"
+license.workspace = true
+version.workspace = true
+rust-version = "1.88"
+repository = "https://github.com/tangency-labs/solidcore"
+keywords = ["cad", "error"]
+categories = ["data-structures"]
+
+# Layers §3: a kernel-neutral crate depends on no kernel, no geometry and no maths crate.
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true

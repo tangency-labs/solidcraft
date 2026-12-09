@@ -4293,3 +4293,111 @@ fn save_as_says_when_the_link_check_stops_at_its_limit_as_opening_the_copy_does(
     assert!(again.get("link_warning").is_none() && again.get("warnings").is_none(), "{again}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// #28246: relinking all instances of a linked `.sc` design to a renamed file must not rename a
+/// generic-named body (such as `Body3`) to the new filename or unhide hidden bodies across any of
+/// the component's placements.
+#[test]
+fn relink_all_instances_preserves_generic_body_name_and_hidden_visibility() {
+    let dir = folder("relink-hidden-generic-body");
+    let old_part = dir.join("Battery.sc");
+    let new_part = dir.join("Battery PAP 20 B3.sc");
+
+    // Source design: visible Housing, hidden solid Body3, hidden surface Surface Partition.
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Housing"}));
+    run(&mut part, "solid.box", json!({"length": 8, "width": 8, "height": 8, "corner": [40, 0, 0], "body_name": "Body3"}));
+    run(&mut part, "sketch.create", json!({"plane": "XY"}));
+    run(&mut part, "sketch.line", json!({"points": [[0, 30], [20, 30]]}));
+    run(&mut part, "sketch.finish", json!({}));
+    run(&mut part, "surface.extrude", json!({"curves": ["l1"], "distance": 10, "body_name": "Surface Partition"}));
+    run(&mut part, "browser.visibility", json!({"items": ["Body3", "Surface Partition"], "visible": false}));
+    run(&mut part, "file.save", json!({"path": old_part}));
+    std::fs::copy(&old_part, &new_part).unwrap();
+
+    // 1. Assembly with two placements (Battery:1 and Battery:2).
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": old_part}));
+    let comp = inserted["component"].as_u64().unwrap();
+    run(&mut s, "occurrence.copy", json!({"component": comp, "translate": [0, 80, 0]}));
+
+    let world_visibility = |s: &Session| -> std::collections::BTreeMap<String, bool> {
+        s.world_state().unwrap().bodies.iter().map(|b| (b.name.clone(), s.body_visible(&b.name))).collect()
+    };
+    let names_before = linked_names(&s, comp);
+    let before = world_visibility(&s);
+    assert_eq!(before.get("Housing"), Some(&true));
+    assert_eq!(before.get("Housing (Battery:2)"), Some(&true));
+    assert_eq!(before.get("Battery"), Some(&false));
+    assert_eq!(before.get("Battery (Battery:2)"), Some(&false));
+    assert_eq!(before.get("Surface Partition"), Some(&false));
+    assert_eq!(before.get("Surface Partition (Battery:2)"), Some(&false));
+
+    // Relink all instances to the renamed file: must keep the body's existing name instead of
+    // renaming it to the new filename (`Battery PAP 20 B3`) and keep it hidden across all instances.
+    run(&mut s, "component.relink", json!({"component": comp, "path": new_part}));
+    assert_eq!(
+        linked_names(&s, comp),
+        names_before,
+        "relink (names: keep) must keep the body's existing name instead of renaming it to the linked filename"
+    );
+    assert_eq!(world_visibility(&s), before, "all instances must keep the exact same visibility after relink");
+
+    // 2. Assembly where the hidden solid body was named `Body3` (matching its source body name),
+    //    relinked to the renamed file `Battery PAP 20 B3.sc`: keeps `Body3` and stays hidden in
+    //    both Battery:1 and Battery:2.
+    run(&mut s, "body.rename", json!({"body": "Battery", "name": "Body3"}));
+    if let Some(link) = s.doc_mut().links.get_mut(&comp) {
+        link.path = old_part.to_string_lossy().into_owned();
+        link.source_names = vec!["Housing".into(), "Battery".into(), "Surface Partition".into()];
+    }
+    let before_body3 = world_visibility(&s);
+    assert_eq!(before_body3.get("Body3"), Some(&false));
+    assert_eq!(before_body3.get("Body3 (Battery:2)"), Some(&false));
+    run(&mut s, "component.relink", json!({"component": comp, "path": new_part}));
+    assert_eq!(linked_names(&s, comp), ["Housing", "Body3", "Surface Partition"]);
+    assert_eq!(world_visibility(&s), before_body3, "Body3 must stay hidden in every placement after relink");
+
+    // 3. Relink to a revision that adds a new hidden body (`Helper`) while the user explicitly
+    //    unhid `Body3` in Battery:1: surviving visibility stays intact, and the newly added hidden
+    //    body starts hidden across every placement.
+    run(&mut s, "browser.visibility", json!({"items": ["Body3"], "visible": true}));
+    let v2_part = dir.join("Battery PAP 20 B3 v2.sc");
+    run(&mut part, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "body_name": "Helper"}));
+    run(&mut part, "browser.visibility", json!({"items": ["Helper"], "visible": false}));
+    run(&mut part, "file.save", json!({"path": v2_part}));
+    run(&mut s, "component.relink", json!({"component": comp, "path": v2_part}));
+    let added = world_visibility(&s);
+    assert_eq!(added.get("Body3"), Some(&true), "explicitly unhidden surviving body stays visible");
+    assert_eq!(added.get("Body3 (Battery:2)"), Some(&false), "still-hidden placement stays hidden");
+    assert_eq!(added.get("Helper"), Some(&false), "newly added hidden body is hidden in Battery:1");
+    assert_eq!(added.get("Helper (Battery:2)"), Some(&false), "newly added hidden body is hidden in Battery:2");
+
+    // 4. Relinking a deleted locally renamed body when the new source introduces a different body
+    //    bearing that local assembly name must not falsely match the deleted body via `old_names`
+    //    when valid old records exist (the replacement gets a disambiguated name and fresh visibility).
+    let replace_v1 = dir.join("replace_v1.sc");
+    let replace_v2 = dir.join("replace_v2.sc");
+    let mut r1 = Session::default();
+    run(&mut r1, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Keep"}));
+    run(&mut r1, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "PartA"}));
+    run(&mut r1, "file.save", json!({"path": replace_v1}));
+    let mut r2 = Session::default();
+    run(&mut r2, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Keep"}));
+    run(&mut r2, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "PartA_New"}));
+    run(&mut r2, "file.save", json!({"path": replace_v2}));
+    let mut rs = Session::default();
+    let rcomp = run(&mut rs, "component.insert_design", json!({"path": replace_v1}))["component"].as_u64().unwrap();
+    run(&mut rs, "body.rename", json!({"body": "PartA", "name": "PartA_New"}));
+    run(&mut rs, "browser.visibility", json!({"items": ["PartA_New"], "visible": false}));
+    run(&mut rs, "component.relink", json!({"component": rcomp, "path": replace_v2}));
+    assert_eq!(linked_names(&rs, rcomp), ["Keep", "PartA_New (2)"]);
+    assert!(rs.body_visible("PartA_New (2)"), "new replacement body starts visible rather than inheriting deleted body's hidden state");
+    assert!(
+        !rs.visibility.hidden_bodies.iter().any(|n| n == "PartA_New"),
+        "deleted body's hidden entry is pruned: {:?}",
+        rs.visibility.hidden_bodies
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}

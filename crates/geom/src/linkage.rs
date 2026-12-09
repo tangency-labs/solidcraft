@@ -32,14 +32,12 @@
 //!
 //! Input is hostile: orders are capped at [`MAX_CONTINUITY`], and every evaluation is checked.
 
-#[cfg(test)]
-use crate::prelude::*;
 pub use cad_nurbs::form_fill::linkage::{Jet, MAX_CONTINUITY, Target};
 use cad_values::Vec3;
-use solidcraft_kernel_services::brep::eval::SurfaceEval;
+use solidcraft_kernel_api::eval::SurfaceEval;
 
 /// Read the exact source partials; cad-nurbs constructs the directed height jet.
-pub fn surface_jet(s: &SurfaceEval, uv: [f64; 2], normal: Vec3, leave: Vec3, order: usize) -> Option<Jet> {
+pub fn surface_jet(s: &(impl SurfaceEval + ?Sized), uv: [f64; 2], normal: Vec3, leave: Vec3, order: usize) -> Option<Jet> {
     if !(2..=MAX_CONTINUITY).contains(&order) {
         return None;
     }

@@ -58,6 +58,8 @@ solidcore-convert = { path = "../solidcore-convert" }
 cad-geom = { path = "../cad-geom" }
 # Plain spline maths moved out of the kernel: ops keeps its public paths as re-exports.
 cad-nurbs = { path = "../cad-nurbs" }
+# The typed refusals applications name without a kernel (a datum construction's), defined once.
+cad-refusals = { path = "../cad-refusals" }
 # The hidden-line drawing's types are written out as JSON by the apps (`hlr`).
 serde = { version = "1", features = ["derive"] }
 

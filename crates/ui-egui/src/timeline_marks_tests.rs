@@ -231,6 +231,23 @@ fn a_sketchs_icon_takes_its_states_colour_in_both_histories_and_the_browser() {
     }
 }
 
+/// A sketch's own colour (#18115) gives way to the conflict red even while the state icons are
+/// off; a sketch whose constraints solve keeps its own colour.
+#[test]
+fn a_conflicting_sketch_in_its_own_colour_shows_red_with_the_state_icons_off() {
+    let mut h = sketch_states_design();
+    h.app.preferences.sketch_state_icons = false;
+    for name in ["Reach", "Guide"] {
+        h.app.run("sketch.set_color", json!({"sketch": name, "color": [12, 34, 56]})).unwrap();
+    }
+    h.settle();
+    let states = crate::sketch_state::SketchStates::of(&h.app);
+    let t = solidcraft_theme::Tokens::get();
+    let ink = |name: &str| states.ink(&h.app, h.app.session.doc.find_feature(name).unwrap().id, &t);
+    assert_eq!(ink("Reach"), Some(t.error));
+    assert_eq!(ink("Guide"), Some(egui::Color32::from_rgb(12, 34, 56)));
+}
+
 /// With the History docked in the browser, a sketch's row in its History folder takes the state's
 /// colour and names the state in its tooltip, as the sketch's Sketches folder row does (#22185).
 #[test]

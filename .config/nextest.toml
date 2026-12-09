@@ -15,8 +15,8 @@ not (
     (package(solidcraft-engine) & (
         test(=tests::hostile_params_never_panic)
         | test(/^tests::robustness::/)
-        | test(=pattern_suppress_tests::enclosure_arc_extinction_keeps_a_real_sharp_inner_lip_after_resize_and_reopen)
-        | test(=pattern_suppress_tests::enclosure_datums_follow_wall_height_and_board_depth_with_material_proofs)
+        | test(=unit::pattern_suppress_tests::enclosure_arc_extinction_keeps_a_real_sharp_inner_lip_after_resize_and_reopen)
+        | test(=unit::pattern_suppress_tests::enclosure_datums_follow_wall_height_and_board_depth_with_material_proofs)
         | test(=cmd::plastic::tests::enclosure_snap_fit_follows_resized_front_wall)
     ))
     | (package(solidcraft-kernel-solidcore) & test(=tests::boolean_identity_on_tangent_primitives))
@@ -87,7 +87,7 @@ filter = """
     | test(=tests::pleat_join::the_pleats_join_at_every_wall_from_2_4_to_2_6_mm)
     | test(=tests::flush_join_loft::a_flange_flush_with_the_end_of_a_bent_tapered_tube_joins)
     | test(=cmd::sheet::tests::perforated_sheet_takes_a_thousand_round_holes)
-    | test(=boolean_regression_tests::joined_loft_frames_plan_their_display_at_every_quality)
+    | test(=unit::boolean_regression_tests::joined_loft_frames_plan_their_display_at_every_quality)
     | test(=tests::join_onto_a_finely_faceted_import)
     | test(=tests::chord_and_variable_fillets)
     | test(=cmd::joints::tests::motion_sweep::find_limits_sees_arms_meet_behind_pins_already_in_each_other)
@@ -158,7 +158,7 @@ filter = """
     | test(=tests::pleat_join::the_pleats_join_at_every_wall_from_2_4_to_2_6_mm)
     | test(=tests::flush_join_loft::a_flange_flush_with_the_end_of_a_bent_tapered_tube_joins)
     | test(=cmd::sheet::tests::perforated_sheet_takes_a_thousand_round_holes)
-    | test(=boolean_regression_tests::joined_loft_frames_plan_their_display_at_every_quality)
+    | test(=unit::boolean_regression_tests::joined_loft_frames_plan_their_display_at_every_quality)
 ))
 | (package(solidcraft-engine) & (binary(atomic_commands) | binary(step_export_regressions)))
 | (package(solidcraft-kernel-solidcore) & (

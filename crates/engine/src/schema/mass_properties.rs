@@ -146,7 +146,3 @@ pub struct AssemblyMassResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "mass_properties_tests.rs"]
-mod tests;

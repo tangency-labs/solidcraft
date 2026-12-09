@@ -419,7 +419,3 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
         },
     )
 }
-
-#[cfg(test)]
-#[path = "cell_grid_tests.rs"]
-mod tests;

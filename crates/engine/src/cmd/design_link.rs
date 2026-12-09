@@ -733,6 +733,17 @@ pub(super) fn link_presence(file: &Path, design: Option<&str>) -> Option<LinkPro
     refusal(&shown, design).or_else(|| solidcraft_io::vfs::len(&shown).err().map(|e| io_problem(&shown, &e)))
 }
 
+/// Coalesced presence, regular-file, and stamp probe for `component.links`: performs at most one
+/// VFS/filesystem metadata call, and zero calls when [`design_path_refusal`] refuses the path.
+pub(super) fn link_stat(file: &Path, design: Option<&str>) -> (Option<bool>, Option<LinkProblem>, Option<(std::time::SystemTime, u64)>) {
+    let shown = file.display().to_string();
+    match solidcraft_io::vfs::design_path_stat(&shown, design) {
+        None => (None, refusal(&shown, design), None),
+        Some(Ok(stat)) => (Some(stat.is_file), None, stat.stamp),
+        Some(Err(e)) => (Some(false), Some(io_problem(&shown, &e)), None),
+    }
+}
+
 /// The bytes of the linked design at `file`, linked from the design saved at `design`, read
 /// through the folders the caller may use, or why they can't be: a network location not allowed
 /// or a device (judged from the path's text before anything is read), not a design or STEP file

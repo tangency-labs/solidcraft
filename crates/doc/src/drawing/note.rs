@@ -27,7 +27,7 @@
 
 use std::ops::RangeInclusive;
 
-use cad_values::Vec3;
+use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::cell::{Content, HAlign, Part, Source};
 use solidcraft_geom::drawing_view::is_paper_coordinate;
@@ -80,18 +80,19 @@ impl Anchor {
         }
     }
 
-    /// The model reference its leader points at, if it points at one.
-    pub fn reference(&self) -> Option<Reference<'_>> {
+    /// The model references its leader points at (empty for a sheet or view anchor; one for an
+    /// edge or body corner/centre; two for a line intersection).
+    pub fn references(&self) -> Vec<Reference<'_>> {
         match self {
-            Anchor::Sheet(_) | Anchor::View(_) => None,
-            Anchor::Edge { edge, .. } => Some(Reference::Edge(edge)),
-            Anchor::Corner { point, .. } => Some(Reference::Point(point)),
+            Anchor::Sheet(_) | Anchor::View(_) => Vec::new(),
+            Anchor::Edge { edge, .. } => vec![Reference::Edge(edge)],
+            Anchor::Corner { point, .. } => point.references(),
         }
     }
 
-    /// The occurrence path of the model reference its leader points at, if it points at one.
-    pub fn path(&self) -> Option<&[u64]> {
-        self.reference().map(Reference::path)
+    /// Whether its leader points at the model (an edge or a corner).
+    pub fn on_model(&self) -> bool {
+        matches!(self, Anchor::Edge { .. } | Anchor::Corner { .. })
     }
 
     /// Whether it is on sheet `sheet` or in one of `views` (listed by id): it goes with them.
@@ -101,11 +102,11 @@ impl Anchor {
 
     /// Where its leader stands with the model now: a sheet or a view alone reads no model
     /// ([`End::NONE`]). A note's and anything else placed as one is.
-    pub(super) fn end(&self, lookup: &mut Lookup<'_>) -> End {
+    pub(super) fn end(&self, lookup: &mut Lookup<'_>, basis: Option<&Plane>) -> End {
         match self {
             Anchor::Sheet(_) | Anchor::View(_) => End::NONE,
             Anchor::Edge { edge, along, .. } => End::edge(lookup, edge, *along),
-            Anchor::Corner { point, .. } => End::corner(lookup, point),
+            Anchor::Corner { point, .. } => End::corner(lookup, point, basis),
         }
     }
 
@@ -130,19 +131,12 @@ pub enum Branch {
 }
 
 impl Branch {
-    /// The model reference it points at.
-    pub fn reference(&self) -> Reference<'_> {
+    /// The model references it points at (one for an edge or body corner; two for a line
+    /// intersection).
+    pub fn references(&self) -> Vec<Reference<'_>> {
         match self {
-            Branch::Edge(edge) => Reference::Edge(edge),
-            Branch::Corner(point) => Reference::Point(point),
-        }
-    }
-
-    /// The occurrence path of the model reference it points at.
-    pub fn path(&self) -> &[u64] {
-        match self {
-            Branch::Edge(edge) => &edge.path,
-            Branch::Corner(point) => &point.path,
+            Branch::Edge(edge) => vec![Reference::Edge(edge)],
+            Branch::Corner(point) => point.references(),
         }
     }
 }
@@ -193,13 +187,7 @@ pub struct Note {
 impl Note {
     /// The model references its leaders point at: the anchor's, then each branch's.
     pub fn references(&self) -> impl Iterator<Item = Reference<'_>> {
-        fn branch(branch: &Branch) -> Reference<'_> {
-            match branch {
-                Branch::Edge(edge) => Reference::Edge(edge),
-                Branch::Corner(point) => Reference::Point(point),
-            }
-        }
-        self.anchor.reference().into_iter().chain(self.branches.iter().map(branch))
+        self.anchor.references().into_iter().chain(self.branches.iter().flat_map(Branch::references))
     }
 
     /// The occurrence paths of the model references its leaders point at ([`Note::references`]).
@@ -261,7 +249,8 @@ impl Drawing {
 
     fn check_note(&self, n: &Note) -> Result<()> {
         self.check_anchor(&n.anchor)?;
-        if let Some(why) = leaders_refused(n.anchor.view().is_some(), n.branches.len(), n.paths().count()) {
+        let leaders = usize::from(n.anchor.on_model()) + n.branches.len();
+        if let Some(why) = leaders_refused(n.anchor.view().is_some(), n.branches.len(), leaders) {
             return Err(DocError::Invalid(why));
         }
         for branch in &n.branches {
@@ -303,9 +292,9 @@ impl End {
         End { status, point, exact }
     }
 
-    fn corner(lookup: &mut Lookup<'_>, point: &ModelPoint) -> End {
-        match lookup.corner(point) {
-            Ok((at, exact)) => End { status: Status::Ok, point: Some(at), exact },
+    fn corner(lookup: &mut Lookup<'_>, point: &ModelPoint, basis: Option<&Plane>) -> End {
+        match lookup.point(point, basis) {
+            Ok(resolved) => End { status: Status::Ok, point: Some(resolved.at), exact: resolved.exact },
             Err(status) => End { status, point: None, exact: false },
         }
     }
@@ -332,10 +321,11 @@ impl Document {
             .iter()
             .map(|id| {
                 let n = drawing.notes.by_id(*id).ok_or_else(|| DocError::Unknown(format!("note {}", ids::encode(*id))))?;
-                let anchor = n.anchor.end(&mut lookup);
+                let basis = n.anchor.view().and_then(|v| drawing.resolve_view(v).ok().map(|r| r.basis));
+                let anchor = n.anchor.end(&mut lookup, basis.as_ref());
                 let mut branch = |branch: &Branch| match branch {
                     Branch::Edge(edge) => End::edge(&mut lookup, edge, None),
-                    Branch::Corner(point) => End::corner(&mut lookup, point),
+                    Branch::Corner(point) => End::corner(&mut lookup, point, basis.as_ref()),
                 };
                 let mut anchor = anchor;
                 if let Some(hole) = &n.hardware

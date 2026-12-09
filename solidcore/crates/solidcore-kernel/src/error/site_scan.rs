@@ -901,11 +901,15 @@ fn crate_sources() -> &'static [(String, String)] {
         let ops = solidcore.join("../solidcore-ops");
         let sweep = solidcore.join("../solidcore-sweep");
         let blend = solidcore.join("../solidcore-blend");
+        let forms = solidcore.join("../solidcore-forms");
         let offset = solidcore.join("../solidcore-offset");
+        let deform = solidcore.join("../solidcore-deform");
         let mut out = Vec::new();
         for (name, dir, least) in [
             ("solidcore", solidcore, 400),
             ("solidcore-blend", &*blend, 100),
+            ("solidcore-deform", &*deform, 3),
+            ("solidcore-forms", &*forms, 10),
             ("solidcore-offset", &*offset, 18),
             ("solidcore-ops", &*ops, 20),
             ("solidcore-sweep", &*sweep, 20),

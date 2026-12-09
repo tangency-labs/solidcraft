@@ -114,8 +114,9 @@
 //! - **Loops.** `FlushCurve`'s span equalisation stops once the knot count exceeds
 //!   three times its start, as upstream; each pass at most doubles it. The skin's
 //!   stations are added in at most `SKIN_ROUNDS` rounds and to at most
-//!   `SKIN_STATION_FACTOR` times the stations the curve starts with; past either the
-//!   round is refused. No recursion.
+//!   `SKIN_STATION_FACTOR` times the stations the curve starts with; past either, or at a
+//!   round after the first that leaves some span unmeasured, the round is refused. No
+//!   recursion.
 //! - **Not ported.** `Dump` and the `SM_DEBUG_CODE` drawing blocks; `SM_ASSERT`s.
 
 mod skin_bound;
@@ -189,7 +190,10 @@ const SRFS: [SrfIndex; 2] = [SrfIndex::First, SrfIndex::Second];
 /// circles is farther than the tolerance from them (#15256). Between stations the skin
 /// is a cubic interpolant, whose distance from the balls falls about sixteenfold each
 /// time a span is halved: the farthest measured, 10.2 times the tolerance, needs one
-/// round, and six reach a skin `16^6` times the tolerance off.
+/// round, and six reach a skin `16^6` times the tolerance off. A round after the first
+/// whose worst distance is infinite (some span's section not placed on the skin) ends the
+/// refinement before that (#27335): the stations added did not place it, and the next
+/// rounds only add more of them.
 const SKIN_ROUNDS: usize = 6;
 
 /// The most stations a curve's skin may take, as a multiple of the stations it starts
@@ -2184,7 +2188,8 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         //     5b to 10 build the curves and the skin, then each span's middle section is
         //     solved and the skin measured against it (`skin_splits`); a span whose skin
         //     is farther than the tolerance takes that section as a station, the spans are
-        //     equalised again and everything is built again, at most `SKIN_ROUNDS` times.
+        //     equalised again and everything is built again, at most `SKIN_ROUNDS` times
+        //     and only while every round after the first measures every span.
         let skin_held = Self::holds_skin(solver)?;
         let station_cap = pnts.len().saturating_mul(SKIN_STATION_FACTOR);
         let (deviations, curve_types) = (out.deviations.len(), out.curve_types.len());
@@ -2245,7 +2250,20 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
                 };
                 SolidError::blend(OP_FLUSH, failure)
             };
-            if round == SKIN_ROUNDS || measured.saturating_add(splits.len()) > station_cap {
+            // (#27335) a round after the first that again leaves some span unmeasured (its
+            // worst distance infinite) is refused at once: the stations the round before added
+            // did not place that span's section on the skin, whether that round measured every
+            // span (finite, then infinite) or not (infinite twice). More stations only crowd
+            // the spans where no section is found, and each further round costs a full build of
+            // the skin (seconds on a variable round run past its edge's end into a corner
+            // round). A finite worst distance goes on to the cap even where a round does not
+            // bring it down: a variable round's skin can stall for a round and then come
+            // within the tolerance.
+            let unmeasured_again = round > 0 && !worst.is_finite();
+            if round == SKIN_ROUNDS
+                || unmeasured_again
+                || measured.saturating_add(splits.len()) > station_cap
+            {
                 return Err(past_cap());
             }
             let Some((more, more_knots)) =
@@ -4730,7 +4748,10 @@ mod tests {
     }
 
     /// A skin that stays off its balls whatever the stations (the mock builds the same flat
-    /// chord every round) reaches the cap and is refused with the numbers.
+    /// chord every round) reaches the cap and is refused with the numbers. Its worst
+    /// distance is the same every round, but finite: the check goes on to the cap, as a
+    /// variable round whose worst distance stalls for a round and then drops is kept
+    /// (#27335).
     #[test]
     fn a_skin_still_off_its_balls_at_the_cap_is_refused_with_its_numbers() {
         let e = flush_with(SkinMock::new(1.0, 0.0, Some(chord_skin(1.0, 0.0)))).unwrap_err();
@@ -4760,6 +4781,28 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(e.kind(), crate::error::ErrorKind::NotWithinTolerance);
+    }
+
+    /// A skin whose spans' sections stay off it (the mock's chord runs 5 past the balls, as
+    /// in `a_section_off_its_skin_splits_the_span_at_its_knot`) measures no span in round 0
+    /// nor in round 1: its worst distance is infinite twice, so it is refused after round 1
+    /// with the numbers, not after `SKIN_ROUNDS` rounds of stations (#27335).
+    #[test]
+    fn a_skin_whose_sections_stay_off_it_is_refused_after_round_1() {
+        let e = flush_with(SkinMock::new(1.0, 0.0, Some(chord_skin(1.0, 5.0)))).unwrap_err();
+        match e.blend_failure() {
+            Some(&BlendFailure::SkinPastStationCap {
+                asked,
+                reached,
+                rounds,
+                ..
+            }) => {
+                assert_eq!(asked, mock_tol());
+                assert!(reached.is_infinite(), "{reached}");
+                assert_eq!(rounds, 1, "{e}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     /// The tolerance of the mock's intersector.

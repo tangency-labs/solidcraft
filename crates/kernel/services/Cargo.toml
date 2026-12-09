@@ -13,6 +13,15 @@ workspace = true
 solidcore-ops = { workspace = true }
 solidcore-record = { workspace = true }
 solidcore-tess = { workspace = true }
+# The display plan as plain data the application holds (`plan_glue::TessPlan`).
+cad-mesh = { workspace = true }
 cad-values = { workspace = true }
+# The kernel interface: the record's exact NURBS forms (`forms`, re-exported as `brep::form`)
+# and its read-only eval traits.
+solidcraft-kernel-api = { workspace = true }
 solidcraft-math = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+# The vector maths kernel-api's forms run on, pinned to solidcraft-math's in `brep::form`'s tests.
+cad-geom = { workspace = true }

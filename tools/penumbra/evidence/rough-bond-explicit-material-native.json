@@ -1,0 +1,141 @@
+{
+  "scope": "validated explicit complex-index and roughness parameter path on synthetic aligned bonded fixture",
+  "original_materials_changed": false,
+  "admission_changed": false,
+  "new_frames_per_backend": 2,
+  "gallery_sha256": "bc0e90072267d2e9a484b6bef7186979dc2ef5e10fcfa002614c9f79db4cd31f",
+  "backends": {
+    "radeon": {
+      "new_parameter_image_metrics": {
+        "matched-normal": {
+          "observed": [
+            0.6501903629585286,
+            0.46336619820649505,
+            0.3105660802546481
+          ],
+          "expected": [
+            0.6499763632421984,
+            0.46321371014529145,
+            0.3104634320954594
+          ],
+          "max_absolute_error": 0.0002139997163301821
+        },
+        "matched-oblique": {
+          "observed": [
+            0.6430263964968617,
+            0.45842468811461,
+            0.3081675568479113
+          ],
+          "expected": [
+            0.6427108757325827,
+            0.45820026510743156,
+            0.3080192075541379
+          ],
+          "max_absolute_error": 0.000315520764278987
+        },
+        "explicit-higher-alpha": {
+          "observed": [
+            0.3899059221803327,
+            0.2779854272877856,
+            0.18692907307995482
+          ],
+          "expected": [
+            0.3899097797614512,
+            0.2779884623378938,
+            0.18693266562306357
+          ],
+          "max_absolute_error": 3.857581118482667e-06
+        },
+        "explicit-different-index": {
+          "observed": [
+            0.06829041105975193,
+            0.48561599039821884,
+            0.4845379341029911
+          ],
+          "expected": [
+            0.06826282244371232,
+            0.4853821794886651,
+            0.4843012029118918
+          ],
+          "max_absolute_error": 0.00023673119109929308
+        },
+        "reflected_glass_attenuation": {
+          "minimum_pixel_delta": 0.019732773303985596,
+          "mean_channel_deltas": [
+            0.3103337585926056,
+            0.14033269882202148,
+            0.03269709646701813
+          ]
+        },
+        "wide_changed_pixels_vs_polished": 1260
+      },
+      "byte_identical_previous_image_files": 70
+    },
+    "software": {
+      "new_parameter_image_metrics": {
+        "matched-normal": {
+          "observed": [
+            0.6501903792086523,
+            0.46336621075752193,
+            0.31056608823200804
+          ],
+          "expected": [
+            0.6499763632421984,
+            0.46321371014529145,
+            0.3104634320954594
+          ],
+          "max_absolute_error": 0.00021401596645387322
+        },
+        "matched-oblique": {
+          "observed": [
+            0.6430264029520913,
+            0.4584246943049948,
+            0.30816755993510014
+          ],
+          "expected": [
+            0.6427108757325827,
+            0.45820026510743156,
+            0.3080192075541379
+          ],
+          "max_absolute_error": 0.00031552721950867113
+        },
+        "explicit-higher-alpha": {
+          "observed": [
+            0.38990591709298317,
+            0.2779854244901799,
+            0.1869290705995809
+          ],
+          "expected": [
+            0.3899097797614512,
+            0.2779884623378938,
+            0.18693266562306357
+          ],
+          "max_absolute_error": 3.8626684680242995e-06
+        },
+        "explicit-different-index": {
+          "observed": [
+            0.06829041244036489,
+            0.4856159954069881,
+            0.48453794116794596
+          ],
+          "expected": [
+            0.06826282244371232,
+            0.4853821794886651,
+            0.4843012029118918
+          ],
+          "max_absolute_error": 0.00023673825605413645
+        },
+        "reflected_glass_attenuation": {
+          "minimum_pixel_delta": 0.019732728600502014,
+          "mean_channel_deltas": [
+            0.3103336989879608,
+            0.1403326839208603,
+            0.03269706293940544
+          ]
+        },
+        "wide_changed_pixels_vs_polished": 1260
+      },
+      "byte_identical_previous_image_files": 70
+    }
+  }
+}

@@ -459,6 +459,17 @@ fn references(controls: &ModelControls) -> Vec<ReferenceResult> {
     }
 }
 
+/// Where what `controls` names on `plane` stands with the model now. A frame on a size dimension
+/// is lost with what the dimension measures.
+pub(super) fn reference_status(s: &Session, plane: &AnnotationPlane, controls: &ModelControls) -> Status {
+    match s.doc.resolve_model_controls(&s.model, plane, controls).0 {
+        Status::Ok if matches!(controls, ModelControls::Dimension { constraint } if plane_now(s, plane).is_lost(constraint)) => {
+            Status::Lost("what its dimension measures is gone from the model".into(), Vec::new())
+        }
+        status => status,
+    }
+}
+
 /// Why record `id` needs attention, in sentences: its reference's status first, then the findings.
 fn attention(
     s: &Session,
@@ -468,13 +479,7 @@ fn attention(
     id: u64,
 ) -> (String, Vec<String>) {
     let mut out = Vec::new();
-    let status = match s.doc.resolve_model_controls(&s.model, plane, controls).0 {
-        // A frame on a size dimension is lost with what the dimension measures.
-        Status::Ok if matches!(controls, ModelControls::Dimension { constraint } if plane_now(s, plane).is_lost(constraint)) => {
-            Status::Lost("what its dimension measures is gone from the model".into(), Vec::new())
-        }
-        status => status,
-    };
+    let status = reference_status(s, plane, controls);
     let lost = !matches!(status, Status::Ok);
     let (word, why, _) = status_words(status);
     if lost {

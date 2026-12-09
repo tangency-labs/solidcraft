@@ -5,8 +5,8 @@ use crate::Refused;
 use crate::bound::{self, Bend};
 use crate::teeth_error::{CHORD, TeethFailure, Why};
 use crate::{MAX_CURVE_POINTS, MAX_LENGTH, MAX_OUTLINE_POINTS, bspline, in_range};
+use cad_geom::interval::{Ivl, UNIT, gamma, next_up};
 use cad_values::Vec2;
-use solidcraft_math::interval::{Ivl, UNIT, gamma, next_up};
 use solidcraft_math::prelude::*;
 
 /// A point of the plane of the teeth, in millimetres. The part's axis is at the origin.

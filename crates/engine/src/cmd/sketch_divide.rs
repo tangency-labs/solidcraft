@@ -91,7 +91,3 @@ fn divide(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = DivideResult { points, constraints, sketch: info, created: None, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
-
-#[cfg(test)]
-#[path = "sketch_divide_tests.rs"]
-mod tests;

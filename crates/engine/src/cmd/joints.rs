@@ -474,7 +474,8 @@ fn apply_solution(s: &mut Session, sol: &joints::Solution, adjust_base: bool) {
                     moved.insert(n.id);
                 }
             }
-            *s.doc_mut() = next;
+            // Stored as is: `doc_mut` would first copy the shared design (its undo step holds it) to overwrite the copy.
+            s.set_doc(next);
             s.revision += 1;
             for (id, shown, before, after) in follow {
                 let placed = solidcraft_doc::mat_inverse(&before)
@@ -1724,6 +1725,12 @@ pub(crate) fn value(s: &Session, v: &Value, angle: bool, cmd: &str) -> Result<f6
     Ok(x)
 }
 
+/// What `p` gives for `key`, or `None` when it is left out or is blank text: a field emptied in a
+/// dialog means its default, not an expression to refuse (#28018).
+fn filled<'a>(p: &'a Value, key: &str) -> Option<&'a Value> {
+    p.get(key).filter(|v| !matches!(v, Value::String(t) if t.trim().is_empty()))
+}
+
 /// Lateral offsets are evaluated once and stored as finite distances, like the dialog's X/Y.
 fn lateral_value(s: &Session, v: &Value, cmd: &str) -> Result<f64> {
     let distance = value(s, v, false, cmd)?;
@@ -1815,6 +1822,14 @@ fn limits_param(s: &Session, p: &Value, kind: JointKind, cmd: &str) -> Result<Ve
         }
     }
     Ok(out)
+}
+
+/// Refuses a joint side on a mirrored occurrence, or on a part reached through one.
+fn not_placed_by_mirror(s: &Session, side: &JointOrigin, cmd: &str) -> Result<()> {
+    for id in std::iter::once(side.occurrence).chain(side.inside.iter().copied()) {
+        super::component::mirror::placed_by_mirror(s, id, cmd)?;
+    }
+    Ok(())
 }
 
 /// A joint's two origins on different occurrences (joint.create and joint.edit). Several parts as
@@ -1917,6 +1932,10 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value) -> Result<Value> {
     j.a = s.doc.through_subassembly(&j.a);
     j.b = s.doc.through_subassembly(&j.b);
     check_sides(s, &j.a, &j.b, "joint.create")?;
+    // A mirror places its occurrence after the joints are solved, so a joint to one would not hold.
+    for side in [&j.a, &j.b] {
+        not_placed_by_mirror(s, side, "joint.create")?;
+    }
     // Relations, constraints and loop-closing typed joints start where their parts are. A typed joint in
     // an open chain keeps its usual initial values; explicitly supplied values also keep theirs.
     // A joint on a plane or axis side anchors its part to that geometry: it starts where its
@@ -2235,17 +2254,17 @@ fn joint(s: &mut Session, p: &Value) -> Result<Value> {
 /// name `p` gives (as joint.create reads them), not yet added.
 fn new_joint(s: &mut Session, p: &Value, kind: JointKind, a: JointOrigin, b: JointOrigin, cmd: &str) -> Result<Joint> {
     let name = new_joint_name(s, p, kind);
-    let offset = match p.get("offset") {
+    let offset = match filled(p, "offset") {
         Some(v) => value(s, v, false, cmd)?,
         None => 0.0,
     };
     let offset_xy = [
-        p.get("offset_x").map(|v| lateral_value(s, v, cmd)).transpose()?.unwrap_or(0.0),
-        p.get("offset_y").map(|v| lateral_value(s, v, cmd)).transpose()?.unwrap_or(0.0),
+        filled(p, "offset_x").map(|v| lateral_value(s, v, cmd)).transpose()?.unwrap_or(0.0),
+        filled(p, "offset_y").map(|v| lateral_value(s, v, cmd)).transpose()?.unwrap_or(0.0),
     ];
     check_alignment_offsets(&a, &b, offset_xy, cmd)?;
     let id = s.doc_mut().allocate_id()?;
-    let angle = match p.get("angle") {
+    let angle = match filled(p, "angle") {
         Some(v) => Some(value(s, v, true, cmd)?),
         None => None,
     };
@@ -2589,6 +2608,7 @@ pub const MAX_REACH_JOINTS: usize = 1000;
 fn reach(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "joint.reach";
     let occ = occurrence_id(s, p.get("occurrence"), cmd)?;
+    super::component::mirror::placed_by_mirror(s, occ, cmd)?;
     // The copy of it to move, when it is inside a sub-assembly placed more than once.
     let path = match p.get("path").filter(|path| !path.is_null()) {
         Some(_) => super::component::occurrence_path(s, p, occ, cmd)?,
@@ -3760,6 +3780,9 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         let orig_a = a.as_ref().unwrap_or(&j.a);
         let orig_b = b.as_ref().unwrap_or(&j.b);
         check_sides(s, orig_a, orig_b, cmd)?;
+        for side in [orig_a, orig_b] {
+            not_placed_by_mirror(s, side, cmd)?;
+        }
         if j.constraint == Some(joints::Constraint::Center) && (!plain || kind.is_none_or(|kind| kind == j.kind)) {
             constraint::check_center_sides(orig_a, orig_b, cmd)?;
         }
@@ -4236,6 +4259,9 @@ pub(crate) fn overlapping_pairs_where(boxes: &[Aabb3], limit: usize, keep: impl 
     (pairs, skipped)
 }
 
+#[cfg(test)]
+#[path = "joints_apply_tests.rs"]
+mod apply_tests;
 #[cfg(test)]
 #[path = "joints_as_built_tests.rs"]
 mod as_built_tests;

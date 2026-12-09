@@ -190,6 +190,11 @@ pub struct Empty {}
 pub struct Commit {
     pub name: Option<String>,
     pub operation: Option<String>,
+    /// `true` makes the Form in its own component; `false` takes an edited Form out of the
+    /// component it started.
+    pub new_component: Option<bool>,
+    /// The name of the component `new_component` makes.
+    pub component_name: Option<String>,
     #[serde(default)]
     pub targets: Vec<String>,
     pub tolerance: Option<f64>,

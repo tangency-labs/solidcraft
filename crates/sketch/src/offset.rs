@@ -275,6 +275,113 @@ impl Sketch {
             && self.offsets.iter().position(|o| o.owns_output(&circle.id)).is_some_and(|i| !self.offset_is_driven(i))
     }
 
+    /// The offset output curve that pins `point` in place (`point.fixed = true` on every
+    /// `refresh_offsets`), if any: a line or arc endpoint or convex-offset node of a non-driven
+    /// analytic offset (not a shared circle or arc centre), or a curve point of a free-form
+    /// offset (#28023).
+    pub fn offset_pinned_point_curve(&self, point: usize) -> Option<&str> {
+        for (index, offset) in self.offsets.iter().enumerate() {
+            if self.offset_is_driven(index) {
+                continue;
+            }
+            for id in &offset.outputs {
+                let Some(curve) = self.curve_index(id).and_then(|ci| self.curves.get(ci)) else { continue };
+                let pinned = match &curve.kind {
+                    CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } => *a == point || *b == point,
+                    CurveKind::Circle { .. } => false,
+                    other => other.uses(point),
+                };
+                if pinned {
+                    return Some(curve.id.as_str());
+                }
+            }
+            if let Some(topology) = &offset.topology
+                && let Some(point_id) = self.points.get(point).map(|p| p.id.as_str())
+                && let Some(role) = topology.roles.iter().find(|role| role.start == point_id || role.end == point_id)
+            {
+                return Some(role.output.as_str());
+            }
+        }
+        for offset in &self.freeform_offsets {
+            if self.curve_index(&offset.output).and_then(|ci| self.curves.get(ci)).is_some_and(|c| c.kind.uses(point)) {
+                return Some(offset.output.as_str());
+            }
+        }
+        for offset in &self.freeform_chain_offsets {
+            for id in &offset.outputs {
+                if self.curve_index(id).and_then(|ci| self.curves.get(ci)).is_some_and(|c| c.kind.uses(point)) {
+                    return Some(id.as_str());
+                }
+            }
+        }
+        None
+    }
+
+    /// Mark every point whose `fixed` flag is maintained by a non-driven offset association
+    /// (`refresh_offsets`) rather than by a user Fix constraint (#28023).
+    pub fn mark_offset_pinned_points(&self, out: &mut [bool]) {
+        if self.offsets.is_empty() && self.freeform_offsets.is_empty() && self.freeform_chain_offsets.is_empty() {
+            return;
+        }
+        let curves_by_id: std::collections::HashMap<&str, &crate::Curve> = self.curves.iter().map(|c| (c.id.as_str(), c)).collect();
+        let points_by_id: std::collections::HashMap<&str, usize> = if self.offsets.iter().any(|o| o.topology.is_some()) {
+            self.points.iter().enumerate().map(|(i, p)| (p.id.as_str(), i)).collect()
+        } else {
+            std::collections::HashMap::new()
+        };
+        let mark = |out: &mut [bool], pi: usize| {
+            if let Some(slot) = out.get_mut(pi) {
+                *slot = true;
+            }
+        };
+        let mark_curve = |out: &mut [bool], id: &str, analytic: bool| {
+            let Some(curve) = curves_by_id.get(id) else { return };
+            if analytic {
+                match &curve.kind {
+                    CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } => {
+                        mark(out, *a);
+                        mark(out, *b);
+                    }
+                    CurveKind::Circle { .. } => {}
+                    other => {
+                        for pi in other.point_ids() {
+                            mark(out, pi);
+                        }
+                    }
+                }
+            } else {
+                for pi in curve.kind.point_ids() {
+                    mark(out, pi);
+                }
+            }
+        };
+        for (index, offset) in self.offsets.iter().enumerate() {
+            if self.offset_is_driven(index) {
+                continue;
+            }
+            for id in &offset.outputs {
+                mark_curve(out, id, true);
+            }
+            if let Some(topology) = &offset.topology {
+                for role in &topology.roles {
+                    for pid in [role.start.as_str(), role.end.as_str()] {
+                        if let Some(&pi) = points_by_id.get(pid) {
+                            mark(out, pi);
+                        }
+                    }
+                }
+            }
+        }
+        for offset in &self.freeform_offsets {
+            mark_curve(out, &offset.output, false);
+        }
+        for offset in &self.freeform_chain_offsets {
+            for id in &offset.outputs {
+                mark_curve(out, id, false);
+            }
+        }
+    }
+
     /// Endpoints of a normal-distance annotation, evaluated from its source curve.
     pub fn offset_dimension_points(&self, output: &str) -> Option<(Vec2, Vec2)> {
         let (source, forward, distance) = self

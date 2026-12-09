@@ -165,16 +165,17 @@ fn dual_run(
         *steps = steps.saturating_add(1);
         let mut p = m;
         let mut worst = -tol;
-        for i in 0..m {
-            let s = if rounding {
-                violation(cm, b, y, i, n)?
-            } else {
-                slack(y, i)?
-            };
-            if s < worst {
-                worst = s;
-                p = i;
+        let mut i = 0;
+        while i < m {
+            let lanes = LANES.min(m - i);
+            let values = scan_rows(cm, b, y, i, lanes, n, rounding)?;
+            for (j, &s) in values.iter().take(lanes).enumerate() {
+                if s < worst {
+                    worst = s;
+                    p = i + j;
+                }
             }
+            i += lanes;
         }
         if p == m {
             return Ok(QpOutcome::Solved(y.clone()));
@@ -338,6 +339,71 @@ pub(super) fn dual_qp(
     dual_run(&mut st, cm, b, n, m, tol, rounding, &mut 0)
 }
 
+/// The rows a scan sums side by side ([`scan_rows`]).
+const LANES: usize = 4;
+
+/// The values a scan compares for rows `i .. i + lanes` (`lanes <= LANES`): [`violation`] when
+/// `rounding`, else the slack `C_i y - b_i`, each row summed in the same order with the same
+/// operations as those compute it. Only the rows' sums are interleaved, so the processor
+/// overlaps four dependent chains of additions instead of waiting on one.
+fn scan_rows(
+    cm: &[f64],
+    b: &[f64],
+    y: &[f64],
+    i: usize,
+    lanes: usize,
+    n: usize,
+    rounding: bool,
+) -> Result<[f64; LANES]> {
+    let mut out = [0.0; LANES];
+    if lanes != LANES {
+        for (j, o) in out.iter_mut().enumerate().take(lanes) {
+            *o = if rounding {
+                violation(cm, b, y, i + j, n)?
+            } else {
+                let ci = row_of(cm, i + j, n)?;
+                let mut s = -at(b, i + j)?;
+                for (&c, &yk) in ci.iter().zip(y) {
+                    s += c * yk;
+                }
+                s
+            };
+        }
+        return Ok(out);
+    }
+    let (r0, r1, r2, r3) = (
+        row_of(cm, i, n)?,
+        row_of(cm, i + 1, n)?,
+        row_of(cm, i + 2, n)?,
+        row_of(cm, i + 3, n)?,
+    );
+    let bs = [at(b, i)?, at(b, i + 1)?, at(b, i + 2)?, at(b, i + 3)?];
+    let mut s = bs.map(|v| -v);
+    let rows = r0.iter().zip(r1).zip(r2).zip(r3).zip(y);
+    if rounding {
+        let mut size = bs.map(f64::abs);
+        for ((((&c0, &c1), &c2), &c3), &yk) in rows {
+            let t = [c0 * yk, c1 * yk, c2 * yk, c3 * yk];
+            for ((sj, zj), tj) in s.iter_mut().zip(size.iter_mut()).zip(t) {
+                *sj += tj;
+                *zj += tj.abs();
+            }
+        }
+        for ((o, sj), zj) in out.iter_mut().zip(s).zip(size) {
+            *o = sj + (n + 1) as f64 * f64::EPSILON * zj;
+        }
+    } else {
+        for ((((&c0, &c1), &c2), &c3), &yk) in rows {
+            s[0] += c0 * yk;
+            s[1] += c1 * yk;
+            s[2] += c2 * yk;
+            s[3] += c3 * yk;
+        }
+        out = s;
+    }
+    Ok(out)
+}
+
 /// Row `i`'s slack `C_i y - b_i` past its own rounding bound: the slack plus
 /// `(n + 1) eps (sum_k |C_ik y_k| + |b_i|)`, the bound of its dot product's rounding. Negative
 /// only where the row is violated by more than its rounding can account for.
@@ -450,11 +516,13 @@ impl QpRows for DenseRows<'_> {
 /// set of rows with no solution is one the full set has none of either (`proven` as
 /// the dense dual solver's).
 ///
-/// `native` (the curved fill's, #2343; not the fork): a row counts as violated only past its
-/// own rounding bound ([`violation`]), and each round continues the dual method from the
-/// last round's state on the rows added ([`DualState`]) instead of solving the working set
-/// afresh. The method adds rows to a dual-feasible state as it goes, so the state solving
-/// one set starts the next; the programme being strictly convex, its solution is the same.
+/// Each round continues the dual method from the last round's state on the rows added
+/// ([`DualState`]) instead of solving the working set afresh. The method adds rows to a
+/// dual-feasible state as it goes, so the state solving one set starts the next; the
+/// programme being strictly convex, its solution is the same. Planar (not `native`), that
+/// state only chooses the rows: the answer is a fresh start's on the rows taken, as the
+/// fork's (solidcore#3574). `native` (the curved fill's, #2343; not the fork): a row counts as
+/// violated only past its own rounding bound ([`violation`]), and the continued state answers.
 #[cfg(test)]
 pub(super) fn dual_qp_rows(
     gm: &[f64],
@@ -542,8 +610,26 @@ fn dual_qp_source_inner(
     let mut sc: Vec<f64> = Vec::new();
     let mut sb: Vec<f64> = Vec::new();
     let mut row = Vec::new();
+    // A planar programme continues its dual state over each block of rows to choose the next
+    // block, as the curved one does; its answer (and a verdict of no solution) comes from a
+    // fresh start on the rows taken, as solving each block afresh gives it. The continued
+    // state's solution is the same up to rounding, so it takes the same rows, and the answer
+    // is the same bits (solidcore#3574). `fresh`: the state is a fresh start's on the rows
+    // taken (no rows, or the first block's run from the start, or a fresh answer).
+    let mut fresh = true;
     for _ in 0..200 {
         let mut violated = rows.violated(&y, tol, &taken, native)?;
+        if violated.is_empty() && !native && !fresh {
+            match fresh_run(gm, g, &sc, &sb, n, set.len(), tol, &mut state, stats)? {
+                // the same bits: the scan just made is the one the fresh answer's would be
+                QpOutcome::Solved(next) if same_bits(&next, &y) => {}
+                QpOutcome::Solved(next) => {
+                    y = next;
+                    violated = rows.violated(&y, tol, &taken, native)?;
+                }
+                other => return Ok(other),
+            }
+        }
         if violated.is_empty() {
             return Ok(QpOutcome::Solved(y));
         }
@@ -561,38 +647,59 @@ fn dual_qp_source_inner(
             sb.push(b);
         }
         stats.peak_rows_held = stats.peak_rows_held.max(set.len());
-        let outcome = if native {
-            dual_run(
-                &mut state,
-                &sc,
-                &sb,
-                n,
-                set.len(),
-                tol,
-                true,
-                &mut stats.steps,
-            )?
-        } else {
-            let Some(mut fresh) = dual_start(gm, g, n)? else {
-                return Ok(QpOutcome::NotDefinite);
-            };
-            dual_run(
-                &mut fresh,
-                &sc,
-                &sb,
-                n,
-                set.len(),
-                tol,
-                false,
-                &mut stats.steps,
-            )?
-        };
+        // the dual state continued over the grown row set (each block's rows appended, so the
+        // active indices stay valid)
+        let outcome = dual_run(
+            &mut state,
+            &sc,
+            &sb,
+            n,
+            set.len(),
+            tol,
+            native,
+            &mut stats.steps,
+        )?;
+        // the first block's run, from the start, is a fresh start's on its rows
+        fresh = set.len() == take;
         match outcome {
             QpOutcome::Solved(next) => y = next,
-            other => return Ok(other),
+            other if native || fresh => return Ok(other),
+            _ => match fresh_run(gm, g, &sc, &sb, n, set.len(), tol, &mut state, stats)? {
+                QpOutcome::Solved(next) => {
+                    y = next;
+                    fresh = true;
+                }
+                other => return Ok(other),
+            },
         }
     }
     Ok(QpOutcome::Infeasible { proven: false })
+}
+
+/// Whether two solutions are the same bits.
+fn same_bits(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+/// A planar programme's solve of the rows `cm`, `b` (`m` of them) from a fresh start, as the
+/// fork solves each working set; `state` becomes its state.
+#[allow(clippy::too_many_arguments)] // the programme, its rows, tolerance, state and counters
+fn fresh_run(
+    gm: &[f64],
+    g: &[f64],
+    cm: &[f64],
+    b: &[f64],
+    n: usize,
+    m: usize,
+    tol: f64,
+    state: &mut DualState,
+    stats: &mut QpStats,
+) -> Result<QpOutcome> {
+    let Some(start) = dual_start(gm, g, n)? else {
+        return Ok(QpOutcome::NotDefinite);
+    };
+    *state = start;
+    dual_run(state, cm, b, n, m, tol, false, &mut stats.steps)
 }
 
 #[cfg(test)]

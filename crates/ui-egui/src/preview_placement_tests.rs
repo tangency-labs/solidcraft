@@ -169,3 +169,20 @@ fn pattern_of_components_preview_shows_the_placed_copies() {
         assert!((built.bounds.max.x - 50.0).abs() < 1e-6, "{objects}: {:?}", built.bounds);
     }
 }
+
+/// #8400: the live preview of a mirror of components shows the copy across the plane, for the
+/// same part and for a new opposite-hand part, not beside the original or not at all.
+#[test]
+fn mirror_of_components_preview_shows_the_copy_across_the_plane() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Peg"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "PegBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::dark());
+    for how in ["instance", "opposite_hand"] {
+        let cmds = vec![("solid.mirror".to_string(), json!({"components": ["Peg"], "plane": "YZ", "as": how}))];
+        let built = crate::preview::compute(&s, &cmds, colors).unwrap();
+        // The original spans 20..30 in x; its mirror across YZ spans -30..-20.
+        assert!((built.bounds.min.x + 30.0).abs() < 1e-6, "{how}: {:?}", built.bounds);
+    }
+}

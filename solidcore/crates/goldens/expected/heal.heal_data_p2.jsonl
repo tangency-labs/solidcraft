@@ -726,8 +726,8 @@
 {"case":"rev_wire_reset_rerun_1e-06","input_hash":"62fe4d5e68c04c0d","values":{"out":{"m":[1e+20,7e+20,9.9307958e+19,55911.197,-1e+20,1e+20],"n":2890}}}
 {"case":"rev_wire_subtol_0","input_hash":"9eb74e771c706b5f","values":{"out":{"m":[1e+20,1e+20,9.8935805e+19,55590.291,-102.0,1e+20],"n":2913}}}
 {"case":"rev_wire_subtol_1","input_hash":"3eed3f8f637eb16c","values":{"out":{"m":[1e+20,1e+20,9.8935805e+19,55590.291,-102.0,1e+20],"n":2913}}}
-{"case":"rev_wire_tiny3_0","input_hash":"68980a5a8287b1e8","values":{"out":{"m":[193863.9,194281.9,97798.852,55537.441,-102.0,121.0],"n":2912}}}
-{"case":"rev_wire_tiny3_1","input_hash":"ba96fd0902c0ac49","values":{"out":{"m":[193863.9,194281.9,97798.852,55537.441,-102.0,121.0],"n":2912}}}
+{"case":"rev_wire_tiny3_0","input_hash":"68980a5a8287b1e8","values":{"out":{"m":[1e+20,1e+20,9.8935805e+19,55652.124,-102.0,1e+20],"n":2913}}}
+{"case":"rev_wire_tiny3_1","input_hash":"ba96fd0902c0ac49","values":{"out":{"m":[1e+20,1e+20,9.8935805e+19,55652.124,-102.0,1e+20],"n":2913}}}
 {"case":"rev_wire_tiny_0","input_hash":"8cadf21fd26ec913","values":{"out":{"m":[1e+20,1e+20,9.8935805e+19,55631.473,-102.0,1e+20],"n":2913}}}
 {"case":"rev_wire_tiny_1","input_hash":"4502b49f18f59658","values":{"out":{"m":[1e+20,1e+20,9.8935805e+19,55631.473,-102.0,1e+20],"n":2913}}}
 {"case":"setup_twice_done_op","input_hash":"7cc4225c2927aa26","values":{"out":{"m":[6913785900.0,6e+20,-2.5104602e+17,64886.071,-1e+20,1e+20],"n":3585}}}

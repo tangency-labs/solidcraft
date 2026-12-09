@@ -131,6 +131,146 @@ pub enum PlanSurface<'a> {
     },
 }
 
+/// A rational B-spline curve of a display plan, owned ([`PlanCurve`] is the borrowed view).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Curve {
+    /// The degree.
+    pub degree: usize,
+    /// The knot vector (`ctrl.len() + degree + 1` knots).
+    pub knots: Vec<f64>,
+    /// The homogeneous control points `[x·w, y·w, z·w, w]`.
+    pub ctrl: Vec<[f64; 4]>,
+}
+
+impl Curve {
+    /// The curve as a borrowed view.
+    #[must_use]
+    pub fn view(&self) -> PlanCurve<'_> {
+        PlanCurve {
+            degree: self.degree,
+            knots: &self.knots,
+            ctrl: &self.ctrl,
+        }
+    }
+}
+
+/// A surface of a display plan, owned ([`PlanSurface`] is the borrowed view); the fields mean
+/// what [`PlanSurface`]'s do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Surface {
+    /// `origin + u·du + v·dv`.
+    Plane {
+        /// The point at `(0, 0)`.
+        origin: Vec3,
+        /// The step per unit `u`.
+        du: Vec3,
+        /// The step per unit `v`.
+        dv: Vec3,
+    },
+    /// A rational tensor B-spline; control point `(i, j)` is `ctrl[j·count[0] + i]`.
+    Nurbs {
+        /// The degree along `u` and along `v`.
+        degree: [usize; 2],
+        /// The knot vectors along `u` and along `v`.
+        knots: [Vec<f64>; 2],
+        /// The control points along `u` and along `v`.
+        count: [usize; 2],
+        /// The homogeneous control points `[x·w, y·w, z·w, w]`.
+        ctrl: Vec<[f64; 4]>,
+        /// Whether it closes on itself along each direction.
+        closed: [bool; 2],
+    },
+    /// `profile(u)` turned by the angle `v` about the axis through `origin` along the unit
+    /// `axis`, then mapped by `transform` (row-major 3×4); with `swap` the parameters are
+    /// exchanged first.
+    Revolved {
+        /// The curve turned.
+        profile: Curve,
+        /// A point on the axis.
+        origin: Vec3,
+        /// The unit axis direction.
+        axis: Vec3,
+        /// The affine map applied after the turn (row-major 3×4).
+        transform: [[f64; 4]; 3],
+        /// The parameters are exchanged first.
+        swap: bool,
+    },
+}
+
+impl Surface {
+    /// The surface as a borrowed view.
+    #[must_use]
+    pub fn view(&self) -> PlanSurface<'_> {
+        match self {
+            Self::Plane { origin, du, dv } => PlanSurface::Plane {
+                origin: *origin,
+                du: *du,
+                dv: *dv,
+            },
+            Self::Nurbs {
+                degree,
+                knots,
+                count,
+                ctrl,
+                closed,
+            } => PlanSurface::Nurbs {
+                degree: *degree,
+                knots: [&knots[0], &knots[1]],
+                count: *count,
+                ctrl,
+                closed: *closed,
+            },
+            Self::Revolved {
+                profile,
+                origin,
+                axis,
+                transform,
+                swap,
+            } => PlanSurface::Revolved {
+                profile: profile.view(),
+                origin: *origin,
+                axis: *axis,
+                transform: *transform,
+                swap: *swap,
+            },
+        }
+    }
+}
+
+/// A body's display tessellation as plain data: every face's triangulation in its own
+/// parameters, the surfaces to evaluate it on, and the shared edge nodes. The kernel plans and
+/// evaluates it; an application holds it, hands it back to the kernel and reads it through
+/// [`DisplayPlan`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TessPlan {
+    /// The faces' surfaces.
+    pub surfaces: Vec<Surface>,
+    /// Each face's share of the plan, in the body's face order.
+    pub faces: Vec<FacePlan>,
+    /// B-rep edges as polylines (the shared edge nodes), in the body's edge order.
+    pub edges: Vec<Vec<Vec3>>,
+    /// Per edge: the faces it bounds.
+    pub edge_faces: Vec<Vec<u32>>,
+}
+
+impl DisplayPlan for TessPlan {
+    fn surface_count(&self) -> usize {
+        self.surfaces.len()
+    }
+    fn surface(&self, i: usize) -> Option<PlanSurface<'_>> {
+        self.surfaces.get(i).map(Surface::view)
+    }
+    fn faces(&self) -> &[FacePlan] {
+        &self.faces
+    }
+    fn edges(&self) -> &[Vec<Vec3>] {
+        &self.edges
+    }
+    fn edge_faces(&self) -> &[Vec<u32>] {
+        &self.edge_faces
+    }
+}
+
 /// A body's display plan as a viewport reads it: its surfaces, each face's share, and its edges.
 /// The kernel's own plan type implements it, so a viewport names no kernel type to draw it.
 pub trait DisplayPlan: Send + Sync + std::fmt::Debug {
@@ -147,6 +287,19 @@ pub trait DisplayPlan: Send + Sync + std::fmt::Debug {
     /// Every face's vertices, counted.
     fn vertex_count(&self) -> usize {
         self.faces().iter().map(|f| f.uv.len()).sum()
+    }
+    /// Which of the body's `faces` faces have triangles in the plan's mesh, without
+    /// evaluating it.
+    fn faces_with_triangles(&self, faces: usize) -> Vec<bool> {
+        let mut has = vec![false; faces];
+        for f in self.faces() {
+            if f.triangles.iter().any(|t| f.has_nodes(t))
+                && let Some(h) = has.get_mut(f.face as usize)
+            {
+                *h = true;
+            }
+        }
+        has
     }
 }
 

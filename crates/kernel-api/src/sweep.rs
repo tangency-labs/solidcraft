@@ -1,7 +1,7 @@
 //! The inputs of sweeps and lofts ([`crate::Modelling::sweep`], [`crate::Modelling::loft`]):
 //! paths as plain data, how the profile turns along them, how guide rails reshape it.
 
-use cad_values::{Plane, Seg2, Vec3};
+use cad_values::Vec3;
 
 /// How the profile turns as it follows a sweep path.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -29,44 +29,14 @@ pub enum RailFit {
 }
 
 /// A rational Bézier span in space: 2 to 10 homogeneous control points `[x·w, y·w, z·w, w]`
-/// with positive weights, on 0…1.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SpaceSpan {
-    /// The homogeneous control points.
-    pub ctrl: Vec<[f64; 4]>,
-}
+/// with positive weights, on 0…1, with its maths (point, derivative, length, polyline). One type
+/// for every kernel and application.
+pub use cad_geom::bezier::SpaceBezier;
 
-/// A 3D path segment of a sweep.
-#[derive(Clone, Debug, PartialEq)]
-pub enum PathSpan {
-    /// A line from `a` to `b`.
-    Line {
-        /// Its start.
-        a: Vec3,
-        /// Its end.
-        b: Vec3,
-    },
-    /// An arc around `center`, turning by `angle` about `axis` (right hand) from `a`.
-    Arc {
-        /// Its start.
-        a: Vec3,
-        /// Its centre.
-        center: Vec3,
-        /// The axis it turns about.
-        axis: Vec3,
-        /// The angle it turns by, radians.
-        angle: f64,
-    },
-    /// A free-form curve of a sketch (a Bézier or conic piece): `seg` on `plane`.
-    Curve {
-        /// The sketch plane.
-        plane: Plane,
-        /// The piece.
-        seg: Seg2,
-    },
-    /// A rational Bézier span in space.
-    Bezier(SpaceSpan),
-}
+/// A 3D path segment of a sweep: a line, an arc, a sketch curve on its plane, or a rational
+/// Bézier span, with its maths (ends, directions, length, points along it). One type for every
+/// kernel and application.
+pub use cad_geom::path::PathSpan;
 
 /// One curve of a [`PointPath`], in the path's direction of travel.
 #[derive(Clone, Debug, PartialEq)]

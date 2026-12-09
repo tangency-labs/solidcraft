@@ -11,7 +11,7 @@ pub use crate::ops::dogbone::{BodyOptions, Cylinder, Options, Plan, Side, Skip, 
 
 use cad_values::Vec3;
 
-use solidcraft_kernel::body::Body;
+use solidcraft_kernel::Body;
 use solidcraft_kernel::{KernelError, Result, guard};
 
 /// The reliefs of `body` at its record edges `edges` and at the corners of the faces under the
@@ -37,6 +37,6 @@ pub fn plan(body: &Body, edges: &[usize], faces: &[Vec3], reach: f64, options: &
             }
             idx
         };
-        crate::ops::dogbone::plan(body.record(), edges, &face_idx, options).map_err(|e| KernelError::Invalid(format!("dogbone: {e}")))
+        crate::ops::dogbone::plan(body.try_record()?, edges, &face_idx, options).map_err(|e| KernelError::Invalid(format!("dogbone: {e}")))
     })
 }

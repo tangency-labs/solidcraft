@@ -2,7 +2,7 @@
 # or a higher layer (layers.toml [modules]). Written by `cargo xtask layers --update`; may only
 # shrink. A planned crate is cut when no row names a file of it.
 file	to	refs
-crates/solidcore-kernel/src/blend/blend_setback.rs	topology::brep::p3	2
+crates/solidcore-kernel/src/blend/blend_setback.rs	topology::brep::p3	1
 crates/solidcore-kernel/src/blend/fillet_law/radii.rs	topology	1
 crates/solidcore-kernel/src/blend/fillet_law/radii.rs	topology::edge	1
 crates/solidcore-kernel/src/blend/fillet_law/radii.rs	topology::vertex	1
@@ -52,10 +52,6 @@ crates/solidcore-kernel/src/geom/datum/curve.rs	eval::geometry	1
 crates/solidcore-kernel/src/geom/datum/curve.rs	nurbs::math	1
 crates/solidcore-kernel/src/geom/datum/surface.rs	eval	1
 crates/solidcore-kernel/src/geom/datum/surface.rs	eval::geometry	1
-crates/solidcore-kernel/src/geom/form_curves.rs	eval::pcurve	1
-crates/solidcore-kernel/src/geom/form_curves.rs	eval::plan	1
-crates/solidcore-kernel/src/geom/form_curves.rs	eval::vec	1
-crates/solidcore-kernel/src/geom/form_curves/sampling.rs	eval::ray_tensor	3
 crates/solidcore-kernel/src/geom/form_fill/linkage.rs	eval::plan::partials	2
 crates/solidcore-kernel/src/geom/form_fill/linkage.rs	eval::surface	1
 crates/solidcore-kernel/src/geom/form_fill/quad_cap.rs	eval	1
@@ -69,12 +65,6 @@ crates/solidcore-kernel/src/geom/form_fill/rechart/chart.rs	eval::plan::uv	3
 crates/solidcore-kernel/src/geom/form_fill/rechart/chart.rs	eval::vec	1
 crates/solidcore-kernel/src/geom/form_fill/regularity.rs	eval::ray_spline	4
 crates/solidcore-kernel/src/geom/form_fill/regularity.rs	eval::ray_tensor	4
-crates/solidcore-kernel/src/geom/form_match.rs	eval::plan::differential	1
-crates/solidcore-kernel/src/geom/form_match.rs	eval::vec	1
-crates/solidcore-kernel/src/geom/form_pipe.rs	eval::vec	1
-crates/solidcore-kernel/src/geom/form_pipe/junction.rs	eval::vec	1
-crates/solidcore-kernel/src/geom/form_pipe/sweep.rs	eval::vec	1
-crates/solidcore-kernel/src/geom/form_subdivision.rs	eval::vec	1
 crates/solidcore-kernel/src/geom/form_surface_replace.rs	eval::plan	1
 crates/solidcore-kernel/src/geom/global_solver.rs	curve::crv_on_surf	1
 crates/solidcore-kernel/src/geom/grid.rs	nurbs::b_spline_surface_n_lib::p2	1

@@ -148,9 +148,8 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
 /// `b.mass`'s lock while this runs and stores the result there, so another thread asking for
 /// either waits for this one instead of integrating again.
 fn integrate(b: &Body) -> Result<crate::body::MassKept> {
-    let m = crate::guard("SMLib mass properties", || {
-        b.smlib()?.mass_properties(ACCURACY).map_err(|e| crate::KernelError::smlib("SMLib mass properties", e))
-    })?;
+    let m =
+        crate::guard("SMLib mass properties", || b.smlib()?.mass_properties(ACCURACY).map_err(|e| crate::smlib_error("SMLib mass properties", e)))?;
     let tensor = m.inertia_tensor();
     let inertia = (m.volume > 0.0 && tensor.iter().flatten().all(|x| x.is_finite())).then_some(tensor);
     let [x, y, z] = m.centroid;

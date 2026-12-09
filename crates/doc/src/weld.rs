@@ -34,7 +34,7 @@ pub fn size_keys(weld_type: &str) -> &'static [&'static str] {
     match weld_type {
         "fillet" => &["a", "z", "z1", "z2", "h", "s"],
         "butt" => &["h", "s"],
-        "edge" => &["w", "h"],
+        "edge" => &["w", "h", "c"],
         "seam" => &["w", "l"],
         "plug" => &["h", "e"],
         "spot" | "stud" => &["d", "e"],
@@ -151,6 +151,8 @@ pub struct WeldSettings {
     pub both_sides: bool,
     pub staggered: bool,
     pub sharp_mitre: bool,
+    /// An edge weld's cap wrapped round its path's corners instead of following the material.
+    pub wrap_corners: bool,
     pub merge_crossing: bool,
     pub different_halves: bool,
     pub field_weld: bool,
@@ -169,6 +171,12 @@ pub struct WeldSettings {
     pub ends: String,
     pub process: Option<String>,
     pub spot_look: String,
+    /// A resistance seam's nugget depth (T353): the fraction, over 0 and under 1, of each of its
+    /// two sheets the nugget reaches into from the faying face; none: half
+    /// ([`crate::weld_seam::NUGGET_DEPTH`]). Drawn when `spot_look` shows the nugget. Left out of
+    /// the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nugget_depth: Option<f64>,
     pub reference_plane: String,
     pub density: Option<f64>,
     pub overlap: Option<f64>,
@@ -236,6 +244,7 @@ impl Default for WeldSettings {
             both_sides: false,
             staggered: false,
             sharp_mitre: false,
+            wrap_corners: false,
             merge_crossing: true,
             different_halves: false,
             field_weld: false,
@@ -248,6 +257,7 @@ impl Default for WeldSettings {
             ends: "square".into(),
             process: None,
             spot_look: "marks".into(),
+            nugget_depth: None,
             reference_plane: "sketch".into(),
             density: None,
             overlap: None,
@@ -342,7 +352,8 @@ impl WeldSettings {
         if !["flat", "convex", "concave"].contains(&self.face.as_str()) {
             return Err("unknown weld face".into());
         }
-        if self.size.is_empty()
+        // an edge weld needs no size: its cap spans the stack at its default face
+        if (self.size.is_empty() && self.weld_type != "edge")
             || self.size.len() > SIZE_KEYS.len()
             || self.size.iter().any(|(k, v)| !size_keys(&self.weld_type).contains(&k.as_str()) || !dimension(*v))
         {
@@ -438,6 +449,11 @@ impl WeldSettings {
         if self.stretch.is_some_and(|[a, b]| !(a.is_finite() && b.is_finite() && 0.0 <= a && a < b && b <= 1.0)) {
             return Err("a stretch is a start and an end, 0 <= start < end <= 1".into());
         }
+        if let Some(f) = self.nugget_depth
+            && (self.weld_type != "seam" || !(f.is_finite() && f > 0. && f < 1.))
+        {
+            return Err("a nugget depth is a seam weld's, over 0 and under 1".into());
+        }
         if [self.density, self.overlap].into_iter().flatten().any(|v| !dimension(v)) {
             return Err("density and overlap must be finite and between 1e-6 and 100000".into());
         }
@@ -451,10 +467,11 @@ impl WeldSettings {
         Ok(())
     }
 
-    /// The tolerance band for `deviation` at a `joint` of these `sizes` in this weld's standard,
-    /// with the user's own silent band where set (Q135, Q190).
+    /// The tolerance band for `deviation` at a `joint` of these `sizes` in this weld's standard
+    /// (ISO 10042's rows when its quality names it), with the user's own silent band where set
+    /// (Q135, Q190).
     pub fn tolerance(&self, joint: Joint, deviation: Deviation, sizes: Sizes, level: Level) -> Option<Band> {
-        tolerance(Family::of(&self.symbol_standard), joint, deviation, sizes, level)
+        tolerance(Family::of_weld(&self.symbol_standard, self.quality.as_deref()), joint, deviation, sizes, level)
             .map(|b| b.with_override(self.tolerances.get(deviation.key()).copied()))
     }
 }

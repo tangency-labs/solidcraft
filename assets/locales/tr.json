@@ -9041,8 +9041,6 @@
   "ui.profiles": "Profiller",
   "ui.project": "Yansıt",
   "ui.project_face_edges_sketch": "Yüz kenarlarını yeni eskizlere yansıt",
-  "ui.project_link_tools": "İzdüşüm gösterimi ve seçimi",
-  "ui.project_link_tools_note": "Yalnızca bu oturum için. İzdüşüm eylemlerini grupla, izdüşüm satırlarını göster ve kısıt veya ölçü eklerken başka bir eskizin geometrisini yansıt. Kapalı: mevcut menüler ve seçim korunur.",
   "ui.project_references_construction": "Referansları yardımcı geometri olarak yansıt",
   "ui.project_references_construction_note": "Yansıt, Kesiştir, 3B Geometri Ekle ve bir yüzey üzerindeki yeni eskizin yüzey kenarları yardımcı geometri oluşturur: Bunlar çizim yaparken kullanılan ve profillerin dışında bırakılan referanslardır. Modele bağlı kalırlar.",
   "ui.projection_of_new_drawings": "Yeni teknik resimlerin izdüşümü",

@@ -2,10 +2,10 @@
 //! pcurves: a quadrature for the sign of a shell's volume or a winding number. Moved here from
 //! SolidCraft's record evaluator (`solidcraft_kernel_services::brep::eval`), as it was: its pieces and
 //! pcurve points are solidcore's (`solidcore_ops::pcurve`), so it belongs to the kernel adapter.
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::Curve2;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
 /// Four-point Gauss–Legendre nodes and weights on `[−1, 1]`.
 const GAUSS4: [(f64, f64); 4] = [
@@ -24,7 +24,7 @@ const FLUX_PANELS: usize = 4;
 /// shell's volume (`field = p / 3`) or a winding number, which only has to be right to well
 /// under a half: no geometry is made from it. Loops round a periodic direction need no seam
 /// edge, as a seam's two runs at constant u add nothing to `∮ G du`.
-pub(crate) fn face_flux(s: &SurfaceEval, v0: f64, loops: &[Vec<(&Curve2, bool)>], field: &dyn Fn(Vec3) -> Vec3) -> Option<f64> {
+pub(crate) fn face_flux(s: &ExactSurface, v0: f64, loops: &[Vec<(&Curve2, bool)>], field: &dyn Fn(Vec3) -> Vec3) -> Option<f64> {
     let g = |u: f64, v: f64| -> Option<f64> {
         let (mut sum, h) = (0.0, (v - v0) / FLUX_PANELS as f64);
         for panel in 0..FLUX_PANELS {

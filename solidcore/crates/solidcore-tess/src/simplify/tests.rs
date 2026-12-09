@@ -420,3 +420,20 @@ fn flat_facets_are_flat_whatever_the_sign_of_a_zero_normal() {
     mesh.normals[2] = Vec3::new(0.0, 0.6, 0.8);
     assert!(!mesh.is_flat_lit());
 }
+
+/// A flat top whose corners are a rounding error off its plane is lit straight up exactly, so
+/// every triangle of it shades alike (the studio lighting turns any leftover into a direction).
+#[test]
+fn a_flat_top_with_rounding_noise_is_lit_exactly_along_its_axis() {
+    let positions = vec![
+        Vec3::new(0.0, 0.0, 10.0),
+        Vec3::new(8.0, 0.0, 10.0 + 2e-15),
+        Vec3::new(8.0, 3.0, 10.0),
+        Vec3::new(0.0, 5.0, 10.0 - 2e-15),
+    ];
+    let mesh = level(positions, vec![[0, 1, 2], [0, 2, 3]]).smoothed();
+    assert_eq!(mesh.normals.len(), 6);
+    for n in &mesh.normals {
+        assert_eq!((n.x, n.y, n.z), (0.0, 0.0, 1.0));
+    }
+}

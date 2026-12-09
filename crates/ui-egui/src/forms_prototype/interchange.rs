@@ -217,9 +217,7 @@ mod tests {
             std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
-        let cage = solidcraft_engine::geom::subdivision::primitives::Parameters { segments: [1; 3], dimensions: [6.; 3], ..Default::default() }
-            .build()
-            .unwrap();
+        let cage = solidcraft_feature_forms::primitives::Parameters { segments: [1; 3], dimensions: [6.; 3], ..Default::default() }.build().unwrap();
         std::fs::write(
             &source,
             solidcraft_engine::io::blend::write(&[solidcraft_engine::io::blend::Object { name: "Picked cage".into(), cage, levels: 2 }]).unwrap(),
@@ -273,9 +271,7 @@ mod tests {
         let document = h.app.session.execute("document.revision", &json!({})).unwrap();
         let input = h.dir.join("picked-input.blend");
         let output = h.dir.join("picked-output.blend");
-        let cage = solidcraft_engine::geom::subdivision::primitives::Parameters { segments: [1; 3], dimensions: [6.; 3], ..Default::default() }
-            .build()
-            .unwrap();
+        let cage = solidcraft_feature_forms::primitives::Parameters { segments: [1; 3], dimensions: [6.; 3], ..Default::default() }.build().unwrap();
         std::fs::write(
             &input,
             solidcraft_engine::io::blend::write(&[solidcraft_engine::io::blend::Object {
@@ -286,7 +282,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let assert_picked_cage = |actual: &solidcraft_engine::geom::subdivision::Cage| {
+        let assert_picked_cage = |actual: &solidcraft_feature_forms::Cage| {
             assert_eq!(actual.faces, cage.faces);
             assert_eq!(actual.edge_creases, cage.edge_creases);
             assert_eq!(actual.vertex_creases, cage.vertex_creases);

@@ -857,6 +857,15 @@ impl Level {
                 }
             }
         }
+        // A normal along an axis is exactly along it: the viewport's studio lighting reads a
+        // compass direction from what is left over, so rounding noise would shade each triangle
+        // of a flat top differently.
+        let clean = |n: Vec3| {
+            // The cutoff: on a 10 mm cylinder's flat top the leftover was up to 3e-13, so 1e-9
+            // clears it with room to spare. A real tilt that small (1e-9 radians) cannot be seen.
+            let zero = |x: f64| if x.abs() < 1e-9 { 0.0 } else { x };
+            Vec3::new(zero(n.x), zero(n.y), zero(n.z))
+        };
         let mut out = crate::Mesh::default();
         for (i, tri) in tris.iter().enumerate() {
             let Some((points, _, own)) = tri else {
@@ -866,8 +875,8 @@ impl Level {
             for (k, point) in points.iter().enumerate() {
                 let r = root(&mut parent, 3 * i + k);
                 out.positions.push(*point);
-                out.normals
-                    .push(sums.get(r).and_then(|s| unit(*s)).unwrap_or(*own));
+                let normal = sums.get(r).and_then(|s| unit(*s)).unwrap_or(*own);
+                out.normals.push(clean(normal));
             }
             out.triangles.push([base, base + 1, base + 2]);
         }

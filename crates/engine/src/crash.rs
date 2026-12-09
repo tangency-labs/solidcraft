@@ -719,7 +719,7 @@ fn hook(info: &std::panic::PanicHookInfo<'_>) -> bool {
     }
     let message = limited(info.payload_as_str().unwrap_or("(not a text message)"), MAX_MESSAGE);
     let location = info.location().map_or_else(|| "(unknown)".to_string(), |l| format!("{}:{}", l.file(), l.line()));
-    if graphics_device_lost(&message, &location) {
+    if graphics_device_lost(&message, &location, std::thread::current().name()) {
         // What met the loss survives it (the window's painter, a command), and the app starts
         // again as for any lost device: not a crash to report.
         solidcraft_geom::note!("SolidCraft graphics: the device was lost during GPU work ({location}); starting again");
@@ -833,9 +833,21 @@ fn write_panic_now(state: &State, p: &Panic) {
 /// A panic inside wgpu that unwraps the driver's `Lost`: a graphics device reset (Windows' TDR)
 /// met first by a queue write or a present, which wgpu-core unwraps instead of losing the device
 /// (`PendingWrites::activate`, #10240). It is the device loss, not a SolidCraft bug.
-fn graphics_device_lost(message: &str, location: &str) -> bool {
-    location.contains("wgpu-core") && message.ends_with(": Lost")
+fn graphics_device_lost(message: &str, location: &str, thread: Option<&str>) -> bool {
+    let unwrapped = location.contains("wgpu-core") && message.ends_with(": Lost");
+    // wgpu's own panic for a poll error it can't return, whose cause is the lost device, on the
+    // thread that releases a lost device (#27752): that thread survives it and goes on releasing
+    // (`window-gpu`'s `survive_lost_poll`). The same panic anywhere else ends the app and is a
+    // crash to report.
+    let released = thread == Some(LOST_DEVICE_THREAD)
+        && location.contains("wgpu_core.rs")
+        && message.starts_with("Error in Device::poll:")
+        && message.lines().map(str::trim).rfind(|l| !l.is_empty()) == Some("Parent device is lost");
+    unwrapped || released
 }
+
+/// The name of `window-gpu`'s thread that releases a lost device (`Painter::reset_device`).
+const LOST_DEVICE_THREAD: &str = "lost device";
 
 /// Marks a command running on this thread; panics inside it wait for [`command_done`].
 pub(crate) struct Scope(bool);

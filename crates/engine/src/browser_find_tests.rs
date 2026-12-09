@@ -490,3 +490,33 @@ fn groups_are_searchable_by_name_and_kind_across_folders_and_placements() {
     assert_eq!(found[0]["path"], json!([occ1]));
     assert_eq!(found[1]["path"], json!([occ2]));
 }
+
+/// #28547: a grouped item says which groups hold it, and a key that names nothing in the
+/// folder is refused instead of making an empty group.
+#[test]
+fn a_grouped_item_names_its_groups_and_an_unknown_key_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Body1"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Body2"}));
+    let frame = run(&mut s, "browser.group", json!({"folder": "bodies", "name": "Frame"}))["group"].as_u64().unwrap();
+    let rails =
+        run(&mut s, "browser.group", json!({"folder": "bodies", "name": "Rails", "parent": frame, "items": ["Body1"]}))["group"].as_u64().unwrap();
+
+    let found = run(&mut s, "browser.find", json!({"kinds": ["body", "group"]}));
+    let groups_of = |name: &str| found["found"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap().get("groups").cloned();
+    assert_eq!(groups_of("Body1"), Some(json!([frame, rails])), "{found}");
+    assert_eq!(groups_of("Rails"), Some(json!([frame])), "{found}");
+    assert_eq!(groups_of("Body2"), None, "{found}");
+    assert_eq!(groups_of("Frame"), None, "{found}");
+
+    let before = s.doc.browser_groups.clone();
+    for (command, params) in [
+        ("browser.group", json!({"folder": "bodies", "items": ["Body2", "Nothing"]})),
+        ("browser.group", json!({"folder": "sketches", "items": ["Body2"]})),
+        ("browser.move", json!({"folder": "bodies", "items": ["Nothing"], "group": frame})),
+    ] {
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        assert!(e.contains("component 0 has no"), "{command} {params}: {e}");
+    }
+    assert_eq!(s.doc.browser_groups, before, "nothing changed");
+}

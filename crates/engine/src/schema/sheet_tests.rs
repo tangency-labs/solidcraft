@@ -67,6 +67,8 @@ fn schemas_and_the_key_check_agree() {
             "offset",
             "orientation",
             "position",
+            "profile",
+            "profile_sketch",
             "profiles",
             "radius",
             "reverse",

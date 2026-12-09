@@ -17,9 +17,10 @@ use solidcraft_geom::prelude::*;
 use std::borrow::Cow;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
+use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep as b;
-use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 
 use super::{R, Unsupported};
 
@@ -119,7 +120,7 @@ fn extruded_circle(u_knots: &[f64], v_knots: &[f64], net: &[Vec<[f64; 4]>], trim
     if arc_knots.len() == first.len() + 3 && !circular_spans(arc_knots, first, tol) {
         return None;
     }
-    let arc = CurveEval::new(&b::Curve::RationalSpline { knots: arc_knots.to_vec(), homogeneous: first.clone() }).ok()?;
+    let arc = ExactCurve::read(&b::Curve::RationalSpline { knots: arc_knots.to_vec(), homogeneous: first.clone() }).ok()?;
     // The circle from the arc's widest span, not from the face's range: three points on a
     // face a small part of a turn round (6 mm of a 3000 mm radius) put the centre off the
     // circle's plane and the radius off by 1e-8 mm, which SMLib does not take back as a cylinder.
@@ -350,7 +351,7 @@ fn arr(v: Vec3) -> [f64; 3] {
 
 /// A revolution in world space: its profile placed, its axis placed, the turning sense.
 struct Revolution {
-    profile: CurveEval,
+    profile: ExactCurve,
     line: Option<[Vec3; 2]>,
     /// A point on the axis and the axis, oriented so that the revolution's angle turns about it
     /// by the right-hand rule.
@@ -406,7 +407,7 @@ impl Revolution {
             b::Curve::Line { start, end } => Some([v3(*start), v3(*end)]),
             _ => None,
         };
-        let profile = CurveEval::new(&world).map_err(|_| Unsupported::Invalid("revolution profile"))?;
+        let profile = ExactCurve::read(&world).map_err(|_| Unsupported::Invalid("revolution profile"))?;
         Ok(Revolution { profile, line, o: place(v3(origin)), z, forward })
     }
 
@@ -567,8 +568,8 @@ fn analytic_uv(s: &b::Surface, p: Vec3, near: [f64; 2]) -> Option<[f64; 2]> {
 /// read at the domain's middle.
 fn agree((record, domain): (&b::Surface, [[f64; 2]; 2]), (analytic, range): (&b::Surface, [[f64; 2]; 2]), tol: f64) -> R<bool> {
     let bad = Unsupported::Invalid("a surface its analytic form does not match");
-    let s = SurfaceEval::new(record).map_err(|_| bad.clone())?;
-    let a = SurfaceEval::new(analytic).map_err(|_| bad.clone())?;
+    let s = ExactSurface::new(record).map_err(|_| bad.clone())?;
+    let a = ExactSurface::new(analytic).map_err(|_| bad.clone())?;
     let [[u0, u1], [v0, v1]] = domain;
     let near = [0.5 * (range[0][0] + range[0][1]), 0.5 * (range[1][0] + range[1][1])];
     let normals = |u: f64, w: f64| -> R<f64> {
@@ -602,7 +603,7 @@ fn widest_span(knots: &[f64], points: usize) -> Option<[f64; 2]> {
 /// circle a good part of a turn round, where three points fix the circle to rounding): centre,
 /// radius and unit normal (its turning sense over `fit`), checked at 65 points over `t` within
 /// 10⁻⁹ of the radius (at least 1 mm).
-fn circle(c: &CurveEval, fit: [f64; 2], t: [f64; 2]) -> Option<(Vec3, f64, Vec3)> {
+fn circle(c: &ExactCurve, fit: [f64; 2], t: [f64; 2]) -> Option<(Vec3, f64, Vec3)> {
     let on = |s: f64| c.point(fit[0] + (fit[1] - fit[0]) * s);
     let at = |s: f64| c.point(t[0] + (t[1] - t[0]) * s);
     let (p, q, r) = (on(0.0)?, on(1.0 / 3.0)?, on(2.0 / 3.0)?);

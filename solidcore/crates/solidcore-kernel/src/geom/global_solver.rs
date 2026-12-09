@@ -381,6 +381,14 @@ pub enum PreferredSolution {
     Second,
 }
 
+/// The most tolerance a minimisation asked for its single best answer culls with once it
+/// keeps a solution at its best answer ([`GlobalSolver::cull_tolerance`]): twice
+/// [`EFF_ZERO_SQRT`], the gap within which two solutions' values are identical. The kept
+/// solution may lie up to one [`EFF_ZERO_SQRT`] past the best answer (an identical solution
+/// it was preferred to set it), so a culled solution still lies more than that past the kept
+/// one.
+pub const SINGLE_MINIMUM_CULL_MARGIN: f64 = 2.0 * EFF_ZERO_SQRT;
+
 /// The arguments of [`GlobalSolve::solve_it`] (`SmGlobalSolver::SolveIt`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SolveRequest<'v> {
@@ -963,6 +971,64 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
         self.tree(index)?.node(id.ok_or_else(|| null_node(OP))?)
     }
 
+    /// The tolerance a minimisation culls with: the solve's own, except (not upstream) that a
+    /// minimisation asked for its single best answer culls with at most
+    /// [`SINGLE_MINIMUM_CULL_MARGIN`] once it keeps a solution at its best answer: one
+    /// [`SolutionType::SingleValue`] solution whose value lies within [`EFF_ZERO_SQRT`] of
+    /// the best answer so far (`self.solutions`, the list a solve is filling), and only when
+    /// every tree it traverses vouches that its boxes hold what its local solves evaluate
+    /// ([`Tree::boxes_hold_pieces`]).
+    ///
+    /// Callers ask for the nearest point with a tolerance of [`BIG_DOUBLE`] ("none"), which
+    /// made the cull keep every span: each was solved from all its guesses only for its
+    /// solutions to be dropped. With such a solution kept, a branch or span whose box lies more
+    /// than the margin past the best answer holds only solutions more than [`EFF_ZERO_SQRT`]
+    /// past the kept one. [`GlobalSolve::add_sorted_solution`] would sort each after it (by
+    /// value), not take it as identical (that needs values within [`EFF_ZERO_SQRT`]) and then
+    /// cut the list to its first solution. Nor could it combine with the kept point: a range
+    /// that takes a point in covers the point's parameter, and the span that holds that
+    /// parameter holds the kept point, so its box is never culled.
+    ///
+    /// Until then the solve's own tolerance stays: a caller's starting bound (a target
+    /// distance) takes solutions up to the bound plus the tolerance while no solution reaches
+    /// it, a kept range can join a touching range from a farther span, and the base solver's
+    /// leaves record every surviving branch as a [`SolutionType::NodesOnly`] candidate.
+    ///
+    /// Nor does it cap when a tree's boxes hold a fit of the object rather than the object:
+    /// a curve cache's cubic Hermite spans of a curve that is no B-spline (an offset or
+    /// projected curve, say) or a surface cache's bicubic patches of a surface that is none
+    /// (or the net of a procedural definition). A fit is only sampled against the object at
+    /// the cache's approximation tolerance, larger than the margin, and a span too short to
+    /// split is not checked at all, so the object may come nearer than its box by more than
+    /// the margin. There the solve's own tolerance stays, as upstream.
+    #[must_use]
+    pub fn cull_tolerance(&self) -> f64 {
+        if self.operation == SolverOperation::Minimize
+            && self.solution_requested == SolutionRequested::Single
+            && self.trees_hold_pieces()
+            && self.best_answer_so_far_sq >= 0.0
+            && self.solutions.len() == 1
+            && self.solutions.get(0).is_some_and(|kept| {
+                kept.solution_type == SolutionType::SingleValue
+                    && kept.start.solution_value.abs()
+                        <= sqrt(self.best_answer_so_far_sq) + EFF_ZERO_SQRT
+            })
+        {
+            self.tolerance_3d.min(SINGLE_MINIMUM_CULL_MARGIN)
+        } else {
+            self.tolerance_3d
+        }
+    }
+
+    /// (not upstream, #27545) Whether every tree this solve traverses vouches that its node
+    /// boxes hold what its local solves evaluate ([`Tree::boxes_hold_pieces`]).
+    fn trees_hold_pieces(&self) -> bool {
+        self.trees
+            .iter()
+            .take(self.num_trees)
+            .all(|t| t.is_some_and(Tree::boxes_hold_pieces))
+    }
+
     /// `SmGlobalSolver::BranchMayContainAnswers`: false when the node boxes of
     /// `branch` prove that it holds no answer for the operation.
     ///
@@ -1003,7 +1069,7 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
                 let b1 = self.bbox(branch, 1)?;
                 let min_dist_sq = b0.min_distance_squared(&b1);
                 if min_dist_sq > self.best_answer_so_far_sq
-                    && sqrt(min_dist_sq) - tol > sqrt(self.best_answer_so_far_sq)
+                    && sqrt(min_dist_sq) - self.cull_tolerance() > sqrt(self.best_answer_so_far_sq)
                 {
                     return Ok(false); // no answers in this branch
                 }
@@ -2514,7 +2580,7 @@ mod tests {
     use super::*;
     use crate::geom::extent1d::Extent1d;
     use crate::geom::solution_array::ObjectKind;
-    use crate::geom::tree::TreeNode;
+    use crate::geom::tree::{TreeNode, TreeOwner};
 
     #[derive(Debug, Clone, Copy, PartialEq)]
     struct Obj;
@@ -2557,6 +2623,80 @@ mod tests {
         s.start.solution_value = value;
         s.start.parameters[0] = p0;
         s
+    }
+
+    /// Only a minimisation asked for its single best answer, keeping one point solution at
+    /// that answer, caps the tolerance it culls with; every other solve, and that one before it
+    /// keeps such a solution, culls with its own.
+    #[test]
+    fn only_a_single_minimum_at_its_kept_point_caps_its_cull_tolerance() {
+        let mut s: GlobalSolver<'_, Obj> = GlobalSolver {
+            tolerance_3d: BIG_DOUBLE,
+            operation: SolverOperation::Minimize,
+            solution_requested: SolutionRequested::Single,
+            best_answer_so_far_sq: BIG_DOUBLE,
+            ..GlobalSolver::default()
+        };
+        // nothing kept yet
+        assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
+
+        // a kept point at the best answer
+        s.solutions.add(&single(2.0, 0.5));
+        s.best_answer_so_far_sq = 4.0;
+        assert_eq!(s.cull_tolerance(), SINGLE_MINIMUM_CULL_MARGIN);
+        // (one preferred to an identical solution that set the best answer)
+        s.best_answer_so_far_sq = (2.0 - 0.5 * EFF_ZERO_SQRT) * (2.0 - 0.5 * EFF_ZERO_SQRT);
+        assert_eq!(s.cull_tolerance(), SINGLE_MINIMUM_CULL_MARGIN);
+        s.tolerance_3d = 1e-7;
+        assert_eq!(s.cull_tolerance(), 1e-7);
+        s.tolerance_3d = BIG_DOUBLE;
+
+        // a caller's bound that the kept point does not reach (a target distance)
+        s.best_answer_so_far_sq = 1.0;
+        assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
+        s.best_answer_so_far_sq = 4.0;
+
+        // a kept range, a node candidate, more than one solution
+        s.solutions.reset();
+        s.solutions.add(&range(2.0, 0.0, 2.0, 1.0));
+        assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
+        s.solutions.reset();
+        let mut nodes = single(2.0, 0.5);
+        nodes.solution_type = SolutionType::NodesOnly;
+        s.solutions.add(&nodes);
+        assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
+        s.solutions.reset();
+        s.solutions.add(&single(2.0, 0.5));
+        s.solutions.add(&single(2.0, 0.7));
+        assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
+
+        // every other request and operation
+        s.solutions.reset();
+        s.solutions.add(&single(2.0, 0.5));
+        s.solution_requested = SolutionRequested::All;
+        assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
+        s.solution_requested = SolutionRequested::Single;
+        s.operation = SolverOperation::Maximize;
+        assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
+        s.operation = SolverOperation::Minimize;
+
+        // (#27545) only over trees whose boxes hold what their local solves evaluate: a point
+        // tree's do, a cache's of fitted spans do not
+        let point: Tree<Obj> = Tree::from_point(Point3::ZERO, 0.0, false);
+        let fitted: Tree<Obj> = Tree::new(Some(TreeOwner::CurveCache));
+        s.num_trees = 2;
+        s.trees[0] = Some(&point);
+        s.trees[1] = Some(&fitted);
+        assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
+        let mut exact = fitted.clone();
+        exact.set_boxes_hold_pieces(true);
+        s.trees[1] = Some(&exact);
+        assert_eq!(s.cull_tolerance(), SINGLE_MINIMUM_CULL_MARGIN);
+        s.trees[1] = None;
+        assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
+        s.trees[0] = Some(&fitted);
+        s.trees[1] = Some(&exact);
+        assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
     }
 
     fn range(v0: f64, p0: f64, v1: f64, p1: f64) -> Solution<Obj> {

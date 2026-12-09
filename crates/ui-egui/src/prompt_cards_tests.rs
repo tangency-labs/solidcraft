@@ -151,6 +151,66 @@ fn save_prompt_moves_between_its_actions_with_the_arrow_keys() {
     assert!(h.app.session.is_dirty(), "nothing was discarded");
 }
 
+/// A letter typed as a keyboard does it: the key, then its text, then the key let go.
+fn type_letter(h: &mut Harness, key: egui::Key, letter: &str) {
+    let press = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![press(true), egui::Event::Text(letter.into())]);
+    h.frame_with(vec![press(false)]);
+    h.frames(2);
+}
+
+/// A letter typed while "save changes?" is up is the card's, never a shortcut of the sketch behind it:
+/// D does not start Dimension there, and with the first-letter buttons on, C answers Cancel without
+/// starting Circle.
+#[test]
+fn a_letter_typed_at_the_save_prompt_starts_no_tool_in_the_sketch_behind_it() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.frames(2);
+    for letter in ["D", "C"] {
+        assert!(!crate::keymap::commands_for(&h.app, letter).is_empty(), "{letter} is a shortcut in the sketch");
+    }
+    assert!(h.app.tool.is_none());
+    h.app.docs.closing = Some(h.app.docs.active);
+    card_is_drawn(&mut h);
+    type_letter(&mut h, egui::Key::D, "d");
+    let card_up = h.app.docs.closing == Some(h.app.docs.active);
+    let after_d = h.app.tool.take().map(|t| t.cmd);
+
+    h.app.preferences.dialog_first_letter_buttons = true;
+    h.frames(2);
+    type_letter(&mut h, egui::Key::C, "c");
+    let cancelled = h.app.docs.closing.is_none();
+    let after_c = h.app.tool.as_ref().map(|t| t.cmd);
+    // (card still up after D, the tool D started, C answered Cancel, the tool C started)
+    assert_eq!((card_up, after_d, cancelled, after_c), (true, None, true, None));
+    assert!(h.app.session.is_dirty(), "nothing was discarded");
+}
+
+/// With the first-letter buttons on, S at "save changes?" saves and closes the design. Search
+/// Commands, whose key S is everywhere, stays shut.
+#[test]
+fn s_at_the_save_prompt_saves_instead_of_opening_search_commands() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.dialog_first_letter_buttons = true;
+    let file = h.dir.join("Plate.sc");
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 2})).unwrap();
+    h.app.run("file.save_as", json!({"path": file.to_string_lossy()})).unwrap();
+    h.app.run("solid.sphere", json!({"diameter": 4})).unwrap();
+    assert!(crate::keymap::commands_for(&h.app, "S").contains(&"ui.palette"), "S is Search Commands");
+    h.app.docs.closing = Some(h.app.docs.active);
+    card_is_drawn(&mut h);
+    type_letter(&mut h, egui::Key::S, "s");
+    crate::save_job::tick(&mut h.app, true);
+    h.frames(2);
+    let saved_and_closed = h.app.docs.closing.is_none() && !h.app.session.is_dirty();
+    // (Search Commands open, S answered Save and the saved design closed)
+    assert_eq!((h.app.ui.palette_open, saved_and_closed), (false, true));
+    assert!(file.exists());
+}
+
 #[test]
 fn capture_question_offers_capture_revert_and_cancel() {
     let mut h = Harness::new();

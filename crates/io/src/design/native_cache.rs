@@ -25,9 +25,16 @@ pub(super) fn max_manifest() -> usize {
     MIN_MANIFEST.max(max_design() / 8)
 }
 
-/// The build that wrote a cache (recorded; earlier builds read only their own caches).
+/// The build that wrote a cache (recorded; earlier builds read only their own caches). A program
+/// that never set its commit (a test or an example, `crate::set_source_commit`) is a build of its
+/// own for each run, so it never takes the import caches of another build.
 fn build() -> String {
-    format!("{}/{}-{}", env!("SOLIDCRAFT_SOURCE_COMMIT"), std::env::consts::ARCH, std::env::consts::OS)
+    static UNSET: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        use std::hash::BuildHasher as _;
+        format!("unset-{:016x}", std::collections::hash_map::RandomState::new().hash_one(0_u8))
+    });
+    let commit = crate::source_commit_set().unwrap_or(UNSET.as_str());
+    format!("{commit}/{}-{}", std::env::consts::ARCH, std::env::consts::OS)
 }
 
 /// What computed a cache: the same evaluation source (build.rs), compiled for the same platform,
@@ -40,6 +47,20 @@ fn evaluation() -> String {
 
 pub(super) fn identity() -> Value {
     identity_for_route(solidcraft_kernel::active_backend(), &solidcraft_kernel::held_kernel::route().spelling())
+}
+
+/// What a model kept for an opened design is keyed by ([`super::ImportCache::design_key`]): the
+/// cache's format and producer and the kernel by name (with its route when that asks other
+/// kernels), never the version, commit or source of the build that computed it, so the next
+/// day's build takes it too, as a design's own saved model.
+pub(super) fn kept_identity() -> Value {
+    let route = solidcraft_kernel::held_kernel::route().spelling();
+    let mut identity = vec![json!(FORMAT), json!(PRODUCER), json!(solidcraft_kernel::active_backend())];
+    if !route.is_empty() {
+        let spelled: Vec<String> = route.iter().map(|(op, k)| format!("{op}={k}")).collect();
+        identity.push(json!(format!("route:{}", spelled.join(","))));
+    }
+    Value::Array(identity)
 }
 
 /// Keep the normal import identity unchanged and separate caches from other kernels.
@@ -736,7 +757,14 @@ impl Encoded {
             bodies: table,
             build: build(),
             document: digest(document),
-            evaluation: evaluation(),
+            // A model saved while its checks still ran ([`SavedModel::is_unchecked`]) is written
+            // as another build's: no build takes it as the design's model, and a window shows it
+            // at once while it rebuilds the design.
+            evaluation: if records.get("unchecked").and_then(Value::as_bool) == Some(true) {
+                format!("{}/unchecked", evaluation())
+            } else {
+                evaluation()
+            },
             format: FORMAT,
             kernel,
             model: records,
@@ -830,6 +858,11 @@ pub(super) fn import_store_identity() -> Option<String> {
 /// unless `in_tests` (the `trust-unknown-source` feature is only enabled by dev-dependencies).
 pub(super) fn source_trusted(source: &str, in_tests: bool) -> bool {
     source != "unknown" || in_tests
+}
+
+/// [`read_geometry_with`], a cache another build computed too, saying which it read.
+pub(super) fn read_geometry_any_build<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(SavedModel, CacheStanding)> {
+    read_geometry(reader, document, true)
 }
 
 pub(super) fn read_geometry_with<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<SavedModel> {

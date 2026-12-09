@@ -22,6 +22,7 @@ use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
+use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
 use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::topology::api_files::rebuild_native;
@@ -32,7 +33,7 @@ use solidcore::Result as KernelResult;
 use solidcore::{Brep, SolidError};
 
 use crate::body::{finish_under, Body, Contract, Expect, Outward, Proof};
-use crate::measure::{locate_points, Located};
+use crate::measure::{locate_points_with_tolerances, Located};
 use crate::session::{read_locked, run_on, run_taking};
 use crate::{Error, Result};
 
@@ -408,9 +409,17 @@ fn intersect_pair(
     })
 }
 
-/// Each operand's vertices with a copy of the other operand, which the boolean consumes, and
-/// the side of it (material or void) on which a vertex proves the result is not empty.
-struct Witnesses(Vec<(Vec<[f64; 3]>, Brep, bool)>);
+/// One operand's vertices (point and 3D zone tolerance) paired with a copy of the other
+/// operand, which the boolean consumes, and the side of it (material or void) on which a
+/// vertex proves the result is not empty.
+struct WitnessCheck {
+    points: Vec<([f64; 3], f64)>,
+    against: Brep,
+    material: bool,
+}
+
+/// The witness checks held across a boolean so an empty answer can be verified.
+struct Witnesses(Vec<WitnessCheck>);
 
 impl Witnesses {
     fn of(k: &mut Kernel, a: &Brep, b: &Brep, op: BooleanOp, expect: Expect) -> KernelResult<Self> {
@@ -424,16 +433,25 @@ impl Witnesses {
         };
         let mut held = Vec::new();
         for &(from, against, material) in pairs {
-            held.push((vertices(from)?, brep_copy(k, against)?, material));
+            held.push(WitnessCheck {
+                points: vertices(k, from)?,
+                against: brep_copy(k, against)?,
+                material,
+            });
         }
         Ok(Self(held))
     }
 
     fn refute(self, k: &Kernel) -> Done {
-        for (points, against, material) in &self.0 {
-            let located = locate_points(k, against, points);
-            let on_its_side = |l: &std::result::Result<Located, _>| matches!(l, Ok(Located::InRegion { material: Some(m), .. }) if m == material);
-            if let Some((&at, _)) = points.iter().zip(located).find(|(_, l)| on_its_side(l)) {
+        for check in &self.0 {
+            let located = locate_points_with_tolerances(k, &check.against, &check.points);
+            let on_its_side = |l: &std::result::Result<Located, _>| matches!(l, Ok(Located::InRegion { material: Some(m), .. }) if *m == check.material);
+            if let Some((&(at, _), _)) = check
+                .points
+                .iter()
+                .zip(located)
+                .find(|(_, l)| on_its_side(l))
+            {
                 return Done::Refused(Error::EmptyRefuted { at });
             }
         }
@@ -441,10 +459,20 @@ impl Witnesses {
     }
 }
 
-fn vertices(b: &Brep) -> KernelResult<Vec<[f64; 3]>> {
+fn vertices(k: &Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {
+    let body_tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
     b.vertex_list()
         .iter()
-        .map(|&v| b.vertex(v).map(|v| [v.point.x, v.point.y, v.point.z]))
+        .map(|&v| {
+            b.vertex(v).map(|v| {
+                let tol = if v.tolerance.is_finite() && v.tolerance > 0.0 {
+                    zone_tol3d(k, v.tolerance)
+                } else {
+                    body_tol
+                };
+                ([v.point.x, v.point.y, v.point.z], tol.max(body_tol))
+            })
+        })
         .collect()
 }
 
@@ -1193,5 +1221,108 @@ mod tests {
         assert!((a.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
         assert!((overlap.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
         assert!((flush.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    /// solidcraft#28340: an empty-result witness vertex carries its own 3D zone tolerance.
+    /// A vertex whose position lies inside the other operand only within its vertex tolerance
+    /// (e.g. a coarse imported corner against a fine analytic cylinder) sits on the boundary
+    /// and does not refute `Done::Empty`; a vertex past its vertex tolerance still refutes.
+    #[test]
+    fn empty_witness_respects_vertex_tolerance_and_refutes_past_it() {
+        all_fixes();
+        let make_shifted_box = |x_shift: f64, vertex_tol: f64| {
+            let b = make_box([1.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+            {
+                let mut g = b.lock();
+                let mut shifted = 0usize;
+                let ids: Vec<_> = g.vertex_list().to_vec();
+                for vid in ids {
+                    let v = g.vertex_mut(vid).unwrap();
+                    if (v.point.x - 1.0).abs() < 1e-9 {
+                        v.point.x -= x_shift;
+                        v.tolerance = vertex_tol;
+                        shifted += 1;
+                    }
+                }
+                assert_eq!(shifted, 4);
+            }
+            b
+        };
+        let tool = make_box([0.0, -0.5, -0.5], [1.0, 2.0, 2.0]).unwrap();
+
+        // Within vertex tolerance (0.001 mm <= 0.002 mm): on boundary, so empty is not refuted.
+        let within = make_shifted_box(0.001, 0.002);
+        let outcome = session::run("witness_within", |k| {
+            let a = within.lock();
+            let b = tool.lock();
+            let w = Witnesses::of(k, &a, &b, BooleanOp::Intersect, Expect::SOLID)?;
+            Ok(Some(matches!(w.refute(k), Done::Empty)))
+        })
+        .unwrap()
+        .unwrap();
+        assert!(outcome, "vertex within its tolerance must not refute empty");
+
+        // Past vertex tolerance (0.005 mm > 0.002 mm): strictly inside, so empty IS refuted.
+        let past = make_shifted_box(0.005, 0.002);
+        let refuted = session::run("witness_past", |k| {
+            let a = past.lock();
+            let b = tool.lock();
+            let w = Witnesses::of(k, &a, &b, BooleanOp::Intersect, Expect::SOLID)?;
+            Ok(Some(matches!(
+                w.refute(k),
+                Done::Refused(Error::EmptyRefuted { .. })
+            )))
+        })
+        .unwrap()
+        .unwrap();
+        assert!(refuted, "vertex past its tolerance must still refute empty");
+
+        // Same rule for Subtract (void side of the tool): a coarse vertex sticking out of
+        // the tool within its own vertex tolerance does not refute empty, while one past
+        // its vertex tolerance still refutes.
+        let make_outer_shifted = |x_shift: f64, vertex_tol: f64| {
+            let b = make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+            {
+                let mut g = b.lock();
+                let ids: Vec<_> = g.vertex_list().to_vec();
+                for vid in ids {
+                    let v = g.vertex_mut(vid).unwrap();
+                    if (v.point.x - 1.0).abs() < 1e-9 {
+                        v.point.x += x_shift;
+                        v.tolerance = vertex_tol;
+                    }
+                }
+            }
+            b
+        };
+        let sub_within = make_outer_shifted(0.001, 0.002);
+        let sub_ok = session::run("witness_sub_within", |k| {
+            let a = sub_within.lock();
+            let b = tool.lock();
+            let w = Witnesses::of(k, &a, &b, BooleanOp::Subtract, Expect::SOLID)?;
+            Ok(Some(matches!(w.refute(k), Done::Empty)))
+        })
+        .unwrap()
+        .unwrap();
+        assert!(
+            sub_ok,
+            "subtract witness within vertex tolerance must not refute empty"
+        );
+        let sub_past = make_outer_shifted(0.005, 0.002);
+        let sub_refuted = session::run("witness_sub_past", |k| {
+            let a = sub_past.lock();
+            let b = tool.lock();
+            let w = Witnesses::of(k, &a, &b, BooleanOp::Subtract, Expect::SOLID)?;
+            Ok(Some(matches!(
+                w.refute(k),
+                Done::Refused(Error::EmptyRefuted { .. })
+            )))
+        })
+        .unwrap()
+        .unwrap();
+        assert!(
+            sub_refuted,
+            "subtract witness past vertex tolerance must still refute empty"
+        );
     }
 }

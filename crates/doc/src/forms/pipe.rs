@@ -2,11 +2,11 @@
 use super::{NamedEdge, SupportRef};
 use crate::{BodyName, DocError, ModelBody, ModelState, Result, SketchId, SolvedSketch, kernel};
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::prelude::*;
-use solidcraft_geom::subdivision::{
+use solidcraft_feature_forms::{
     Cage,
     pipe_network::{BuiltPipe, Network, PathEdge, PipeSettings},
 };
+use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn invalid(message: impl Into<String>) -> DocError {

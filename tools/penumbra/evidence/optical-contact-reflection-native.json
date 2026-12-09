@@ -1,0 +1,168 @@
+{
+  "scope": "native controlled closed-box reflector with fixed RGB reflectance or synthetic absolute complex index",
+  "full_original_opus_rendered": false,
+  "original_contacts_allowed": false,
+  "original_geometry_changed": false,
+  "reflection_keeps_incident_medium": true,
+  "spectral_transport": false,
+  "rgb_synthetic_material_samples": true,
+  "real_metal_material_mapping": false,
+  "finite_light_or_rough_contact_support": false,
+  "rendered_arms_per_backend": 19,
+  "quantitative_reference_cases_per_backend": 9,
+  "backends": {
+    "radeon": {
+      "quantitative_reference_cases": {
+        "enclosed-normal-reference": {
+          "metric": "center_max",
+          "absolute_rgb_error": 4.153998663936065e-07,
+          "threshold": 2e-06
+        },
+        "enclosed-conductor-normal": {
+          "metric": "center_max",
+          "absolute_rgb_error": 2.5196667102767023e-07,
+          "threshold": 2e-06
+        },
+        "enclosed-conductor-oblique": {
+          "metric": "center_max",
+          "absolute_rgb_error": 3.0459738170618422e-06,
+          "threshold": 8e-06
+        },
+        "enclosed-conductor-relative": {
+          "metric": "full_frame_mean_max",
+          "absolute_rgb_error": 6.225300260320754e-05,
+          "threshold": 0.0005
+        },
+        "bonded-normal-reference": {
+          "metric": "center_max",
+          "absolute_rgb_error": 3.1490777352427557e-07,
+          "threshold": 2e-06
+        },
+        "bonded-conductor-normal": {
+          "metric": "center_max",
+          "absolute_rgb_error": 1.5103348821599027e-07,
+          "threshold": 2e-06
+        },
+        "bonded-conductor-oblique": {
+          "metric": "center_max",
+          "absolute_rgb_error": 4.6652530221180655e-06,
+          "threshold": 8e-06
+        },
+        "bonded-conductor-relative": {
+          "metric": "full_frame_mean_max",
+          "absolute_rgb_error": 6.417409178599565e-05,
+          "threshold": 0.0005
+        },
+        "bonded-conductor-exterior": {
+          "metric": "center_max",
+          "absolute_rgb_error": 1.5130409847241566e-07,
+          "threshold": 2e-06
+        }
+      },
+      "wide_field": {
+        "enclosed": {
+          "coverage_identical_to_absorber": true,
+          "return_not_below_black_control": true,
+          "reflection_affected_pixels": 1472,
+          "capture_order_byte_identical": true
+        },
+        "enclosed-conductor": {
+          "coverage_identical_to_absorber": true,
+          "return_not_below_black_control": true,
+          "reflection_affected_pixels": 1472,
+          "capture_order_byte_identical": true
+        },
+        "bonded": {
+          "coverage_identical_to_absorber": true,
+          "return_not_below_black_control": true,
+          "reflection_affected_pixels": 1260,
+          "capture_order_byte_identical": true
+        },
+        "bonded-conductor": {
+          "coverage_identical_to_absorber": true,
+          "return_not_below_black_control": true,
+          "reflection_affected_pixels": 1260,
+          "capture_order_byte_identical": true
+        }
+      },
+      "prior_exports_byte_identical": 34
+    },
+    "software": {
+      "quantitative_reference_cases": {
+        "enclosed-normal-reference": {
+          "metric": "center_max",
+          "absolute_rgb_error": 4.750045111689971e-07,
+          "threshold": 2e-06
+        },
+        "enclosed-conductor-normal": {
+          "metric": "center_max",
+          "absolute_rgb_error": 2.5196667102767023e-07,
+          "threshold": 2e-06
+        },
+        "enclosed-conductor-oblique": {
+          "metric": "center_max",
+          "absolute_rgb_error": 3.0459738170618422e-06,
+          "threshold": 8e-06
+        },
+        "enclosed-conductor-relative": {
+          "metric": "full_frame_mean_max",
+          "absolute_rgb_error": 6.229087988368631e-05,
+          "threshold": 0.0005
+        },
+        "bonded-normal-reference": {
+          "metric": "center_max",
+          "absolute_rgb_error": 5.195572533311932e-07,
+          "threshold": 2e-06
+        },
+        "bonded-conductor-normal": {
+          "metric": "center_max",
+          "absolute_rgb_error": 1.5103348821599027e-07,
+          "threshold": 2e-06
+        },
+        "bonded-conductor-oblique": {
+          "metric": "center_max",
+          "absolute_rgb_error": 4.814264634056542e-06,
+          "threshold": 8e-06
+        },
+        "bonded-conductor-relative": {
+          "metric": "full_frame_mean_max",
+          "absolute_rgb_error": 6.425807572751907e-05,
+          "threshold": 0.0005
+        },
+        "bonded-conductor-exterior": {
+          "metric": "center_max",
+          "absolute_rgb_error": 1.5130409847241566e-07,
+          "threshold": 2e-06
+        }
+      },
+      "wide_field": {
+        "enclosed": {
+          "coverage_identical_to_absorber": true,
+          "return_not_below_black_control": true,
+          "reflection_affected_pixels": 1472,
+          "capture_order_byte_identical": true
+        },
+        "enclosed-conductor": {
+          "coverage_identical_to_absorber": true,
+          "return_not_below_black_control": true,
+          "reflection_affected_pixels": 1472,
+          "capture_order_byte_identical": true
+        },
+        "bonded": {
+          "coverage_identical_to_absorber": true,
+          "return_not_below_black_control": true,
+          "reflection_affected_pixels": 1260,
+          "capture_order_byte_identical": true
+        },
+        "bonded-conductor": {
+          "coverage_identical_to_absorber": true,
+          "return_not_below_black_control": true,
+          "reflection_affected_pixels": 1260,
+          "capture_order_byte_identical": true
+        }
+      },
+      "prior_exports_byte_identical": 34
+    }
+  },
+  "gallery_sha256": "e50705e7a0ee43207b7ede1b65adfc001208826b989f9fd65161d6ac81edb86a"
+}

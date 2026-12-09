@@ -409,9 +409,16 @@ impl Default for EnvironmentRequest {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ExperimentalExecutor {
+    WavefrontV2,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ProgressiveStart {
+    experimental_executor: Option<ExperimentalExecutor>,
     supersampling: Option<u32>,
     denoise_settings: solidcraft_render::job::DenoiseSettings,
     denoise_diagnostics: bool,
@@ -507,9 +514,13 @@ struct Normalized {
     optics: solidcraft_doc::render_optics::OpticalBindings,
 }
 
-/// The runtime key beside a saved job, refused: the job already decides the method and its options.
-fn job_companion_refusal(object: &serde_json::Map<String, Value>) -> Option<String> {
-    let key = object.keys().find(|key| !matches!(key.as_str(), "setup" | "settings" | "replace" | "studio_weights"))?;
+/// The saved job owns all of its options. The only optional engine selector
+/// is explicit Penumbra for a saved GPU path job, never raster or CPU jobs.
+fn job_companion_refusal(object: &serde_json::Map<String, Value>, gpu_path: bool) -> Option<String> {
+    let penumbra = gpu_path && object.get("experimental_executor").and_then(Value::as_str) == Some("wavefront_v2");
+    let key = object.keys().find(|key| {
+        !matches!(key.as_str(), "setup" | "settings" | "replace" | "studio_weights") && !(penumbra && key.as_str() == "experimental_executor")
+    })?;
     Some(format!(
         "saved job already defines the active method and its options; runtime `{key}` cannot override it (use job: null for a runtime request)"
     ))
@@ -526,10 +537,11 @@ pub(crate) fn saved_job_refusal(params: &Value) -> Option<String> {
         return Some("choose either setup or settings".into());
     }
     let inline = inline.filter(|value| value.get("job").is_some_and(|job| !job.is_null()))?;
-    if let Err(e) = serde_json::from_value::<RenderSetup>(inline.clone()) {
-        return Some(e.to_string());
-    }
-    job_companion_refusal(object)
+    let setup = match serde_json::from_value::<RenderSetup>(inline.clone()) {
+        Ok(setup) => setup,
+        Err(e) => return Some(e.to_string()),
+    };
+    job_companion_refusal(object, matches!(setup.job, Some(RenderJob::GpuPath { .. })))
 }
 
 /// What `prepare` and `prepare_progressive` refuse from the JSON alone before parsing: the runtime
@@ -546,6 +558,9 @@ pub(crate) fn form_refusal(params: &Value, progressive: bool) -> Option<&'static
             || params.get("led_samples").is_some()
             || environment.is_some_and(|e| e.is_object() && e.get("kind").is_none());
         return refused.then_some("progressive rendering does not accept CPU raytrace, environment or LED options");
+    }
+    if params.get("experimental_executor").is_some() {
+        return Some("experimental_executor requires progressive rendering");
     }
     let refused = raytrace.is_some_and(|o| ["clear_coats", "textures"].iter().any(|key| o.contains_key(*key)))
         || environment.is_some_and(|e| e.get("kind").is_some())
@@ -579,7 +594,8 @@ fn normalize_saved_job(s: &Session, params: &Value, command: &str) -> Result<Opt
     } else {
         return Ok(None);
     };
-    if let Some(message) = job_companion_refusal(object) {
+    let gpu_path = matches!(settings.job, Some(RenderJob::GpuPath { .. }));
+    if let Some(message) = job_companion_refusal(object, gpu_path) {
         return Err(bad(command, message));
     }
     settings.validate().map_err(|e| bad(command, e.to_string()))?;
@@ -615,6 +631,9 @@ fn normalize_saved_job(s: &Session, params: &Value, command: &str) -> Result<Opt
         }
     };
     lowered["settings"] = serde_json::to_value(settings).map_err(|e| bad(command, e.to_string()))?;
+    if let Some(executor) = object.get("experimental_executor") {
+        lowered["experimental_executor"] = executor.clone();
+    }
     if let Some(weights) = object.get("studio_weights") {
         lowered["studio_weights"] = weights.clone();
     }
@@ -1100,6 +1119,25 @@ pub(crate) fn prepare_with_metadata(
     Ok(Prepared { replace: input.replace, submission: Some(submission), reply })
 }
 
+// The progressive request form selects the native path-tracing machinery.
+// Explicit Penumbra Final may use a final-only tiled executor, which does not
+// publish uniformly sampled provisional frames. Legacy and Preview selections
+// still require their previously advertised progressive feature.
+fn requests_progressive_frames(
+    explicit_penumbra: bool,
+    mode: solidcraft_render::RenderMode,
+    executors: &[solidcraft_render::ExecutorDescriptor],
+) -> bool {
+    use solidcraft_render::{EXPERIMENTAL_WAVEFRONT_V2_ID, RenderMode, RenderOperation};
+    !(explicit_penumbra
+        && mode == RenderMode::Final
+        && executors.iter().any(|e| {
+            e.id.as_str() == EXPERIMENTAL_WAVEFRONT_V2_ID
+                && e.profiles.iter().any(|p| p.mode == RenderMode::Final && p.operation == RenderOperation::Image)
+                && !e.profiles.iter().any(|p| p.mode == RenderMode::Preview && p.operation == RenderOperation::Image)
+        }))
+}
+
 fn prepare_progressive(
     s: &Session,
     params: &Value,
@@ -1115,6 +1153,19 @@ fn prepare_progressive(
         return Err(bad(command, message));
     }
     let mut input: ProgressiveStart = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let explicit_v2 = matches!(input.experimental_executor, Some(ExperimentalExecutor::WavefrontV2));
+    let require_gpu_path = require_gpu_path && !explicit_v2;
+    let v2 = solidcraft_render::EXPERIMENTAL_WAVEFRONT_V2_ID;
+    let mut backend = s.render_backend();
+    if explicit_v2 {
+        backend.executors.retain(|executor| executor.id.as_str() == v2);
+        if backend.executors.is_empty() {
+            return Err(bad(command, "experimental Wavefront V2 image executor is not installed"));
+        }
+    } else {
+        // Registration permits explicit requests only, never automatic promotion or fallback.
+        backend.executors.retain(|executor| executor.id.as_str() != v2);
+    }
     let coats = input.settings.as_mut().map_or_else(Default::default, |settings| std::mem::take(&mut settings.coats));
     let inline_optics = input.settings.as_mut().map_or_else(Default::default, |settings| std::mem::take(&mut settings.optics));
     let normalized_optics = saved_optics.filter(|bindings| !bindings.is_empty());
@@ -1305,12 +1356,13 @@ fn prepare_progressive(
         features.push(solidcraft_render::RenderFeature::Hdri);
     }
     if input.progressive {
-        features.push(solidcraft_render::RenderFeature::Progressive);
+        if requests_progressive_frames(explicit_v2, settings.mode, &backend.executors) {
+            features.push(solidcraft_render::RenderFeature::Progressive);
+        }
         if scene.has_transmission() {
             features.push(solidcraft_render::RenderFeature::Refraction);
         }
     }
-    let mut backend = s.render_backend();
     if require_gpu_path {
         backend.executors.retain(|executor| executor.id.as_str() == "gpu-path");
         if backend.executors.is_empty() {
@@ -1333,6 +1385,9 @@ fn prepare_progressive(
     .map_err(|e| bad(command, e.to_string()))?;
     if require_gpu_path && resolved.executor.as_str() != "gpu-path" {
         return Err(bad(command, "saved gpu_path method requires the gpu-path executor; another progressive executor cannot substitute for it"));
+    }
+    if explicit_v2 && resolved.executor.as_str() != v2 {
+        return Err(bad(command, "another executor cannot substitute for explicit Wavefront V2"));
     }
     if options.denoise && resolved.executor.as_str() != "gpu-path" {
         return Err(bad(command, "denoise requires the native gpu-path executor"));
@@ -2041,5 +2096,30 @@ mod capture_cache_tests {
         }
         assert_eq!(prog_cache.entries.len(), MAX_PROGRESSIVE_CACHE_ENTRIES);
         assert_eq!(prog_cache.total_texture_bytes, MAX_PROGRESSIVE_CACHE_ENTRIES as u64 * 1024);
+    }
+}
+
+#[cfg(test)]
+mod tiled_final_profile_tests {
+    use super::requests_progressive_frames;
+    use solidcraft_render::{EXPERIMENTAL_WAVEFRONT_V2_ID, ExecutorId, RenderMode};
+
+    #[test]
+    fn only_explicit_penumbra_final_can_use_a_final_only_profile() {
+        let mut executor = solidcraft_render::builtin_backend().executors.remove(0);
+        executor.id = ExecutorId::new(EXPERIMENTAL_WAVEFRONT_V2_ID).unwrap();
+        let mut profile = executor.profiles[0].clone();
+        profile.mode = RenderMode::Final;
+        executor.profiles = vec![profile.clone()];
+        assert!(!requests_progressive_frames(true, RenderMode::Final, &[executor.clone()]));
+        assert!(requests_progressive_frames(true, RenderMode::Preview, &[executor.clone()]));
+        assert!(requests_progressive_frames(false, RenderMode::Final, &[executor.clone()]));
+        assert!(requests_progressive_frames(true, RenderMode::Final, &[]));
+        profile.mode = RenderMode::Preview;
+        executor.profiles.push(profile);
+        assert!(requests_progressive_frames(true, RenderMode::Final, &[executor.clone()]));
+        executor.profiles.remove(1);
+        executor.id = ExecutorId::new("other-engine").unwrap();
+        assert!(requests_progressive_frames(true, RenderMode::Final, &[executor]));
     }
 }

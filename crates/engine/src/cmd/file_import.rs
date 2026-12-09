@@ -684,10 +684,11 @@ pub(crate) fn add_into_component(
     // The occurrences made: what the import's rigid group holds.
     let mut made: Vec<u64> = Vec::with_capacity(plan.places.len());
     let mut names = PlacementNames::new(&s.doc.occurrences);
+    let mut batch = solidcraft_doc::OccurrenceBatch::new(&s.doc);
     for place in &plan.places {
         let parent_comp = place.parent.and_then(|p| comps.get(p).copied()).unwrap_or(top);
         let occ = if let Some(&comp) = comps.get(place.slot) {
-            s.doc_mut().add_occurrence(comp, parent_comp, place.transform)?
+            batch.add(s.doc_mut(), comp, parent_comp, place.transform)?
         } else {
             let slot = plan.slots.get(place.slot).ok_or_else(|| EngineError::Other("import: component plan".into()))?;
             let label = if slot.name.is_empty() { None } else { Some(slot.name.as_str()) };
@@ -702,10 +703,12 @@ pub(crate) fn add_into_component(
             }
             occ
         };
+        batch.sync(&s.doc);
         // The occurrence was just made, so it is at the end of the list.
         if let Some(o) = s.doc_mut().occurrences.iter_mut().rev().find(|o| o.id == occ) {
             names.note(&o.name);
             if let Some(name) = place.name.as_deref().and_then(|wanted| names.take(wanted)) {
+                batch.rename(&o.name, &name);
                 o.name = name;
             }
         }

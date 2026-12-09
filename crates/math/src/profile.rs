@@ -2,8 +2,11 @@
 //! record): evaluation, derivatives, lengths, areas, containment, polylines and triangles.
 //! Sketches produce profiles; the kernel turns them into faces.
 
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::f64::consts::TAU;
+#[cfg(test)]
+use std::f64::consts::{FRAC_PI_2, PI};
 
+use cad_geom::sketch::{MIN_POSITIVE, bezier_controls as bez, casteljau};
 use cad_values::{Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Region2, Seg2, Vec2};
 
 use crate::prelude::*;
@@ -92,12 +95,8 @@ pub fn bezier(pts: &[Vec2]) -> Option<Seg2> {
     })
 }
 
-/// Smallest radius, conic weight and absolute arc sweep [`Seg2Geom::check`] accepts.
-const MIN_POSITIVE: f64 = 1e-12;
 /// Largest conic weight [`Seg2Geom::check`] accepts.
 const MAX_WEIGHT: f64 = 1e12;
-/// Largest arc start angle either way, in radians, [`Seg2Geom::check`] accepts.
-const MAX_START_ANGLE: f64 = 1e6;
 
 fn require(condition: bool, message: &'static str) -> Result<(), &'static str> {
     if condition { Ok(()) } else { Err(message) }
@@ -113,25 +112,6 @@ fn controls(points: &[Vec2], max_abs: f64) -> Result<(), &'static str> {
     coordinates(points.iter().flat_map(|p| [p.x, p.y]), max_abs)?;
     let Some((first, rest)) = points.split_first() else { return Err("empty controls") };
     require(rest.iter().any(|p| p != first), "collapsed curve")
-}
-
-/// de Casteljau: the point at `t` and the two halves' control points.
-fn casteljau(c: &[Vec2], t: f64) -> (Vec2, Vec<Vec2>, Vec<Vec2>) {
-    let mut w = c.to_vec();
-    let mut left = Vec::with_capacity(c.len());
-    let mut right = Vec::with_capacity(c.len());
-    while let Some(first) = w.first().copied() {
-        left.push(first);
-        if let Some(last) = w.last().copied() {
-            right.push(last);
-        }
-        if w.len() == 1 {
-            break;
-        }
-        w = w.windows(2).map(|x| x[0].lerp(x[1], t)).collect();
-    }
-    right.reverse();
-    (left.last().copied().unwrap_or(Vec2::ZERO), left, right)
 }
 
 /// Binomial coefficient `C(n, k)` for the small orders the derivative rules need (0 when
@@ -409,10 +389,7 @@ impl Seg2Geom for Seg2 {
         match *self {
             Seg2::Line { a, b } => controls(&[a, b], max_abs)?,
             Seg2::Arc { center, radius, start, sweep } => {
-                coordinates([center.x, center.y], max_abs)?;
-                require(radius.is_finite() && (MIN_POSITIVE..=max_abs).contains(&radius), "arc radius")?;
-                require(start.is_finite() && start.abs() <= MAX_START_ANGLE, "arc start angle")?;
-                require(sweep.is_finite() && (MIN_POSITIVE..=TAU + 1e-12).contains(&sweep.abs()), "arc sweep")?;
+                return cad_geom::sketch::check_arc(center, radius, start, sweep, max_abs);
             }
             Seg2::Cubic { p0, p1, p2, p3 } => controls(&[p0, p1, p2, p3], max_abs)?,
             Seg2::Conic { a, apex, b, w } => {
@@ -522,78 +499,25 @@ impl Seg2Geom for Seg2 {
         d.iter().all(|q| q.is_finite()).then_some(d)
     }
     fn start(&self) -> Vec2 {
-        match *self {
-            Seg2::Line { a, .. } | Seg2::Conic { a, .. } => a,
-            Seg2::Cubic { p0, .. } => p0,
-            Seg2::Bezier { p, .. } => p[0],
-            Seg2::Arc { center, radius, start, .. } => center + Vec2::from_angle(start) * radius,
-        }
+        cad_geom::sketch::seg_start(self)
     }
     fn end(&self) -> Vec2 {
-        match *self {
-            Seg2::Line { b, .. } | Seg2::Conic { b, .. } => b,
-            Seg2::Cubic { p3, .. } => p3,
-            Seg2::Bezier { n, ref p } => bez(n, p).last().copied().unwrap_or(p[0]),
-            Seg2::Arc { center, radius, start, sweep } => center + Vec2::from_angle(start + sweep) * radius,
-        }
+        cad_geom::sketch::seg_end(self)
     }
     fn point_at(&self, t: f64) -> Vec2 {
-        match *self {
-            Seg2::Line { a, b } => a.lerp(b, t),
-            Seg2::Arc { center, radius, start, sweep } => center + Vec2::from_angle(start + sweep * t) * radius,
-            Seg2::Cubic { p0, p1, p2, p3 } => {
-                let u = 1.0 - t;
-                p0 * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + p3 * (t * t * t)
-            }
-            Seg2::Conic { a, apex, b, w } => {
-                let u = 1.0 - t;
-                let d = u * u + 2.0 * w * u * t + t * t;
-                (a * (u * u) + apex * (2.0 * w * u * t) + b * (t * t)) / d.max(1e-300)
-            }
-            Seg2::Bezier { n, ref p } => casteljau(bez(n, p), t).0,
-        }
+        cad_geom::sketch::seg_point_at(self, t)
     }
     fn mid(&self) -> Vec2 {
         self.point_at(0.5)
     }
     fn start_tangent(&self) -> Vec2 {
-        match *self {
-            Seg2::Line { a, b } => (b - a).normalized().unwrap_or(Vec2::X),
-            Seg2::Arc { start, sweep, .. } => Vec2::from_angle(start).perp() * sweep.signum(),
-            Seg2::Cubic { p0, p1, p2, .. } => (p1 - p0).normalized().or_else(|| (p2 - p0).normalized()).unwrap_or(Vec2::X),
-            Seg2::Conic { a, apex, b, .. } => (apex - a).normalized().or_else(|| (b - a).normalized()).unwrap_or(Vec2::X),
-            Seg2::Bezier { n, ref p } => {
-                let c = bez(n, p);
-                c.iter().skip(1).find_map(|q| (*q - c[0]).normalized()).unwrap_or(Vec2::X)
-            }
-        }
+        cad_geom::sketch::seg_start_tangent(self)
     }
     fn end_tangent(&self) -> Vec2 {
-        match *self {
-            Seg2::Line { a, b } => (b - a).normalized().unwrap_or(Vec2::X),
-            Seg2::Arc { start, sweep, .. } => Vec2::from_angle(start + sweep).perp() * sweep.signum(),
-            Seg2::Cubic { p1, p2, p3, .. } => (p3 - p2).normalized().or_else(|| (p3 - p1).normalized()).unwrap_or(Vec2::X),
-            Seg2::Conic { a, apex, b, .. } => (b - apex).normalized().or_else(|| (b - a).normalized()).unwrap_or(Vec2::X),
-            Seg2::Bezier { n, ref p } => {
-                let c = bez(n, p);
-                let last = c.last().copied().unwrap_or(p[0]);
-                c.iter().rev().skip(1).find_map(|q| (last - *q).normalized()).unwrap_or(Vec2::X)
-            }
-        }
+        cad_geom::sketch::seg_end_tangent(self)
     }
     fn reversed(&self) -> Seg2 {
-        match *self {
-            Seg2::Line { a, b } => Seg2::Line { a: b, b: a },
-            Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center, radius, start: start + sweep, sweep: -sweep },
-            Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: p3, p1: p2, p2: p1, p3: p0 },
-            Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: b, apex, b: a, w },
-            Seg2::Bezier { n, ref p } => {
-                let mut q = *p;
-                let k = (n as usize).clamp(1, MAX_BEZIER_DEGREE);
-                q[..=k].reverse();
-                Seg2::Bezier { n, p: q }
-            }
-        }
+        cad_geom::sketch::seg_reversed(self)
     }
     fn map_controls(&self, f: impl Fn(Vec2) -> Vec2) -> Seg2 {
         match *self {
@@ -623,22 +547,7 @@ impl Seg2Geom for Seg2 {
     fn bounds(&self) -> Aabb2 {
         match *self {
             Seg2::Line { a, b } => [a, b].into_iter().collect(),
-            Seg2::Arc { center, radius, start, sweep } => {
-                let mut bounds: Aabb2 = [self.start(), self.end()].into_iter().collect();
-                let quarters = [
-                    (0.0, Vec2::new(1.0, 0.0)),
-                    (FRAC_PI_2, Vec2::new(0.0, 1.0)),
-                    (PI, Vec2::new(-1.0, 0.0)),
-                    (3.0 * FRAC_PI_2, Vec2::new(0.0, -1.0)),
-                ];
-                for (at, way) in quarters {
-                    let along = if sweep >= 0.0 { at - start } else { start - at };
-                    if along.rem_euclid(TAU) <= sweep.abs() {
-                        bounds.add(center + way * radius);
-                    }
-                }
-                bounds
-            }
+            Seg2::Arc { center, radius, start, sweep } => cad_geom::sketch::arc_bounds(center, radius, start, sweep),
             _ => self.polyline(1e-3).into_iter().collect(),
         }
     }
@@ -784,29 +693,10 @@ impl Seg2Geom for Seg2 {
         }
     }
     fn chords(&self, tol: f64) -> f64 {
-        // A chord over 1/k of t strays at most an eighth of the second derivative's bound over k².
-        let bound = |d2: f64| (d2 / (8.0 * tol)).sqrt();
-        match *self {
-            Seg2::Line { .. } => 1.0,
-            Seg2::Arc { radius, sweep, .. } => {
-                sweep.abs() / if tol < radius { 2.0 * (1.0 - tol / radius).clamp(-1.0, 1.0).acos() } else { TAU / 8.0 }
-            }
-            Seg2::Cubic { p0, p1, p2, p3 } => bound((p0 - p1 * 2.0 + p2).len().max((p1 - p2 * 2.0 + p3).len()) * 6.0),
-            Seg2::Conic { a, apex, b, w } => bound((a - apex * 2.0 + b).len() * 2.0 * w.max(1.0)),
-            Seg2::Bezier { n, ref p } => {
-                // Second derivative ≤ n(n−1) × the largest second difference of the controls.
-                let c = bez(n, p);
-                bound(c.windows(3).map(|w| (w[0] - w[1] * 2.0 + w[2]).len()).fold(0.0, f64::max) * (n as f64) * (n as f64 - 1.0))
-            }
-        }
+        cad_geom::sketch::seg_chords(self, tol)
     }
     fn polyline(&self, tol: f64) -> Vec<Vec2> {
-        if let Seg2::Line { a, b } = *self {
-            return vec![a, b];
-        }
-        let tol = if let Seg2::Arc { radius, .. } = *self { tol.max(radius.abs() * 1e-6) } else { tol }.max(1e-9);
-        let n = (self.chords(tol).ceil() as usize).clamp(2, 4096);
-        (0..=n).map(|i| self.point_at(i as f64 / n as f64)).collect()
+        cad_geom::sketch::seg_polyline(self, tol)
     }
 }
 
@@ -852,7 +742,7 @@ impl Loop2Geom for Loop2 {
         if self.is_ccw() { self.clone() } else { self.reversed() }
     }
     fn joints(&self) -> impl Iterator<Item = (&Seg2, &Seg2)> + Clone {
-        crate::chain::around(&self.segs)
+        cad_geom::ring::around(&self.segs)
     }
     fn polyline(&self, tol: f64) -> Ring<Vec2> {
         self.segs
@@ -1015,9 +905,6 @@ impl Region2Geom for Region2 {
 }
 
 // Helpers of Seg2Geom.
-fn bez(n: u8, p: &[Vec2; MAX_BEZIER_CTRL]) -> &[Vec2] {
-    &p[..(n as usize).clamp(1, MAX_BEZIER_DEGREE) + 1]
-}
 /// Newton's method for the parameter of the point nearest `p`, from `t`, within `[lo, hi]`: the
 /// range closes in on the minimum, and a step that leaves it bisects.
 fn newton_closest(seg: &Seg2, p: Vec2, mut t: f64, mut lo: f64, mut hi: f64) -> f64 {

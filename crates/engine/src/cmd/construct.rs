@@ -531,6 +531,33 @@ pub fn picked_plane_refs(plane: &PlaneRef) -> Option<(&'static str, Vec<(&'stati
     })
 }
 
+/// The construction axes, read from `cmd`'s parameters as that command reads them (`None`:
+/// `cmd` makes no axis). Shared by the constructors and the world-to-authoring-frame boundary,
+/// which maps an edit's saved references once (`frames`).
+pub(crate) fn picked_axis(s: &Session, cmd: &str, p: &Value) -> Result<Option<AxisDef>> {
+    let pick = |key: &str| geo(s, p.get(key), cmd, key);
+    Ok(Some(match cmd {
+        "construct.axis.through_cylinder" => AxisDef::ThroughFace { face: pick("face")? },
+        "construct.axis.normal_to_face" => AxisDef::NormalToFace { face: pick("face")?, point: pick("point")? },
+        "construct.axis.two_planes" => AxisDef::TwoPlanes { a: pick("a")?, b: pick("b")? },
+        "construct.axis.two_points" => AxisDef::TwoPoints { a: pick("a")?, b: pick("b")? },
+        "construct.axis.edge" => AxisDef::Edge { edge: pick("edge")? },
+        _ => return Ok(None),
+    }))
+}
+
+/// An axis as its command and saved references, each under the parameter of the command that
+/// takes it. Edit Feature fills the command's form from it; every kind of axis is made of picks.
+pub fn picked_axis_refs(def: &AxisDef) -> (&'static str, Vec<(&'static str, &GeoRef)>) {
+    match def {
+        AxisDef::ThroughFace { face } => ("construct.axis.through_cylinder", vec![("face", face)]),
+        AxisDef::NormalToFace { face, point } => ("construct.axis.normal_to_face", vec![("face", face), ("point", point)]),
+        AxisDef::TwoPlanes { a, b } => ("construct.axis.two_planes", vec![("a", a), ("b", b)]),
+        AxisDef::TwoPoints { a, b } => ("construct.axis.two_points", vec![("a", a), ("b", b)]),
+        AxisDef::Edge { edge } => ("construct.axis.edge", vec![("edge", edge)]),
+    }
+}
+
 fn plane_tangent(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.plane.tangent";
     let face = geo(s, p.get("face"), cmd, "face")?;

@@ -1809,3 +1809,49 @@ fn undo_during_line_keeps_typed_length_input_working() {
     assert_eq!(sketch.sketch.curves.len(), 1);
     assert!(sketch.sketch.points.iter().any(|p| (p.pos.len() - 22.0).abs() < 1e-6));
 }
+
+/// #28157: clearing a Sketch draw tool's dimension box (Length on Line, Width on Two-Point
+/// Rectangle) means "not typed" rather than an empty-expression error: clicking or pressing
+/// Enter places the geometry freely without a bogus dimension or `expression: empty expression`.
+#[test]
+fn clearing_sketch_draw_dim_box_does_not_error_and_draws_freely() {
+    let no_error = |h: &Harness| h.app.status.as_ref().is_none_or(|(_, _, err)| !*err);
+
+    // 1. Line tool: type a length, clear it with Backspace, press Enter -> draws freely at cursor.
+    let mut h = drawing("sketch.line");
+    h.step(&json!({"move": {"world": [24, 0, 0]}})).unwrap();
+    assert_focus(&h, 0);
+    h.step(&json!({"text": "15"})).unwrap();
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    h.step(&json!({"key": "Backspace"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(no_error(&h), "clearing Line Length must not report an error: {:?}", h.app.status);
+    {
+        let state = h.app.session.world_state().unwrap();
+        let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        assert_eq!(sketch.sketch.curves.len(), 1, "Line should be placed freely after clearing Length");
+        assert!(
+            !sketch.sketch.constraints.iter().any(|c| c.kind.is_dimension()),
+            "cleared Length must not create a dimension constraint: {:?}",
+            sketch.sketch.constraints
+        );
+    }
+
+    // 2. Two-Point Rectangle: clear Width, Tab to Height (Width unlocks cleanly), enter Height,
+    //    then press Enter -> places rectangle freely along X with Height=10 and no error.
+    let mut h = drawing("sketch.rectangle.two_point");
+    h.step(&json!({"move": {"world": [30, 18, 0]}})).unwrap();
+    assert_focus(&h, 0);
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    h.step(&json!({"key": "Backspace"})).unwrap();
+    assert!(no_error(&h), "clearing Rectangle Width must not error: {:?}", h.app.status);
+    assert!(!super::has_locked(h.app.tool.as_ref().unwrap(), "Width"), "cleared Width must not count as a typed lock");
+    h.step(&json!({"key": "Tab"})).unwrap();
+    assert!(!h.app.tool.as_ref().unwrap().dims[0].locked, "Tabbing away from cleared Width unlocks it so cursor tracking resumes");
+    h.step(&json!({"text": "10"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(no_error(&h), "finishing Rectangle after clearing Width must not error: {:?}", h.app.status);
+    let state = h.app.session.world_state().unwrap();
+    let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert_eq!(sketch.sketch.curves.len(), 4, "Two-Point Rectangle should place all 4 edges");
+}

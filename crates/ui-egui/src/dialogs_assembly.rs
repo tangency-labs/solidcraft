@@ -906,13 +906,45 @@ fn placed_geometry_pick(s: &Session, o: &JointOrigin, pick: Vec3, face: Option<&
     let (_, at) = s.doc.path_placement(&path)?;
     let p = solidcraft_engine::doc::apply_point(&at, pick);
     let st = crate::open_meshing::session_world(s);
-    let own: Vec<&solidcraft_engine::doc::ModelBody> = st.bodies.iter().filter(|b| placement_of_body(s, &b.name).as_ref() == Some(&path)).collect();
+    let own = bodies_placed_at(s, &st, &path);
     let named = match (face, edge) {
         (Some(name), _) => own.iter().filter_map(|b| named_face(b, name, p)).min_by(|a, b| a.0.total_cmp(&b.0)),
         (None, Some(name)) => own.iter().filter_map(|b| named_edge(b, name, p)).min_by(|a, b| a.0.total_cmp(&b.0)),
         (None, None) => None,
     };
     named.map(|(_, sel)| sel).or_else(|| nearest_pick(&own, p, matches!(o.snap, Snap::Edge { .. })))
+}
+
+/// The bodies of `st` whose [`placement_of_body`] is `path`, from one walk of the placements
+/// (asking it of each body walked the whole design every time).
+fn bodies_placed_at<'a>(s: &Session, st: &'a solidcraft_engine::doc::ModelState, path: &[u64]) -> Vec<&'a solidcraft_engine::doc::ModelBody> {
+    let mut first: HashMap<&str, &solidcraft_engine::doc::ModelBody> = HashMap::new();
+    for b in &st.bodies {
+        first.entry(b.name.as_str()).or_insert(b);
+    }
+    let mut table: Option<HashMap<String, Vec<u64>>> = None;
+    let mut own = Vec::new();
+    for b in &st.bodies {
+        // `st.body(name)` finds the first body of that name, whichever one is asked.
+        let at = if s.doc.model_body_component(first[b.name.as_str()]) == 0 {
+            path.is_empty()
+        } else {
+            let table = table.get_or_insert_with(|| {
+                #[cfg(test)]
+                FRAME_WALKS.with(|c| c.set(c.get() + 1));
+                let mut t = HashMap::new();
+                for (world, _, _, p, _) in s.doc.body_frames_with_source(&s.model.state()) {
+                    t.entry(world).or_insert(p);
+                }
+                t
+            });
+            table.get(&b.name).is_some_and(|p| !p.is_empty() && p == path)
+        };
+        if at {
+            own.push(b);
+        }
+    }
+    own
 }
 
 /// The distance from `p` to the face `f` of `m`, measured to its triangles.
@@ -1325,6 +1357,12 @@ pub(crate) fn occurrence_of_body(s: &Session, body: &str) -> Option<u64> {
     placement_of_body(s, body).map(|path| path.last().copied().unwrap_or(0))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Walks of the design's placements, by [`placement_of_body`] and [`bodies_placed_at`].
+    static FRAME_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The placement of a world body: the occurrence ids from the root (empty: the root design).
 /// The world name tells the instance, a copy of a sub-assembly placed more than once included.
 pub(crate) fn placement_of_body(s: &Session, body: &str) -> Option<Vec<u64>> {
@@ -1333,6 +1371,8 @@ pub(crate) fn placement_of_body(s: &Session, body: &str) -> Option<Vec<u64>> {
     if s.doc.model_body_component(b) == 0 {
         return Some(Vec::new());
     }
+    #[cfg(test)]
+    FRAME_WALKS.with(|c| c.set(c.get() + 1));
     let model = s.model.state();
     let (_, _, _, path, _) = s.doc.body_frames_with_source(&model).into_iter().find(|(world, ..)| world == body)?;
     (!path.is_empty()).then_some(path)
@@ -5163,6 +5203,10 @@ fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> std::collect
 #[cfg(test)]
 #[path = "dialogs_assembly_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "dialogs_assembly_pick_tests.rs"]
+mod pick_tests;
 
 /// Is a named joint origin's triad drawn: its occurrence shown (with its parents), and the
 /// Joints folder shown in the design and on that placement. Hidden hardware keeps no triad.

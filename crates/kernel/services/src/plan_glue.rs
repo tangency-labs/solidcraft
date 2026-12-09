@@ -2,10 +2,13 @@
 //! limits, and its vectors, jets and partials converted to `cad_values` (moved from
 //! solidcraft-geom's `tess` module, docs/design/kernel-layer.md §12 step 6; geom re-exports it
 //! under its old path).
+/// The display plan as the application holds it: plain data
+/// ([`cad_mesh::TessPlan`]), evaluated by solidcore-tess ([`EvaluateMesh`]).
+pub use cad_mesh::TessPlan;
 use solidcore_tess::SurfaceJet as PlanSurfaceJet;
 pub use solidcore_tess::eval::{MAX_EVAL_KNOTS, MAX_EVAL_POINTS, MAX_SPLINE_DEGREE, basis, basis_ders, span_of, uv};
 pub use solidcore_tess::nurbs_derivs;
-pub use solidcore_tess::{EvalCurve, EvalSurface, FacePlan, TessPlan};
+pub use solidcore_tess::{EvalCurve, EvalSurface, FacePlan};
 
 use cad_values::Vec3;
 
@@ -98,12 +101,20 @@ pub mod partials {
 
 /// A plan evaluated into SolidCraft's `Mesh`.
 pub trait EvaluateMesh {
-    /// The plan's mesh ([`TessPlan::evaluate`]), as SolidCraft's mesh.
+    /// The plan's mesh ([`solidcore_tess::TessPlan::evaluate`]), as SolidCraft's mesh.
     fn evaluate_mesh(&self) -> solidcore_tess::Mesh;
 }
 
-impl EvaluateMesh for TessPlan {
+impl EvaluateMesh for solidcore_tess::TessPlan {
     fn evaluate_mesh(&self) -> solidcore_tess::Mesh {
         self.evaluate().0
+    }
+}
+
+/// Plain data is evaluated as the plan it was made from
+/// ([`solidcore_tess::TessPlan::evaluate_data`]), so the mesh is the same.
+impl EvaluateMesh for TessPlan {
+    fn evaluate_mesh(&self) -> solidcore_tess::Mesh {
+        solidcore_tess::TessPlan::evaluate_data(self).0
     }
 }

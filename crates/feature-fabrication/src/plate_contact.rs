@@ -670,7 +670,7 @@ struct FaceRead {
 /// Every face of `b` read over `frame` ([`FaceRead`]) from the body's record; nothing is changed
 /// and no region is built.
 fn read_faces(b: &Body, frame: &SketchPlane) -> Result<Vec<FaceRead>> {
-    let record = b.record();
+    let record = b.try_record().map_err(kernel)?;
     let mut out = Vec::with_capacity(record.faces.len());
     for (index, face) in record.faces.iter().enumerate() {
         let (mut high, mut start_low, mut at) = (f64::NEG_INFINITY, f64::INFINITY, None);

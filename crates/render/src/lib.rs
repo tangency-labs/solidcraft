@@ -40,6 +40,9 @@ pub use backend::BackendId;
 pub use backend::ExecutorDescriptor;
 pub use backend::ExecutorId;
 pub use backend::MAX_RENDER_ID_BYTES;
+
+/// The image executor that requires explicit, unsaved selection in render jobs.
+pub const EXPERIMENTAL_WAVEFRONT_V2_ID: &str = "wavefront-v2-experimental";
 pub use backend::RenderFeature;
 pub use backend::RenderFormat;
 pub use backend::RenderLimits;
@@ -94,3 +97,5 @@ pub const SURF_001_ROUGHNESS_PATH: &str =
 pub const SURF_001_METALLIC: &[u8] = include_bytes!("../inputs/assets/render/starter/materials/exports/SURF-001/metallic.png");
 /// Path for file-based readers of `crates/render/inputs/assets/render/starter/materials/exports/SURF-001/metallic.png`.
 pub const SURF_001_METALLIC_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/inputs/assets/render/starter/materials/exports/SURF-001/metallic.png");
+
+pub mod denoise_guard;

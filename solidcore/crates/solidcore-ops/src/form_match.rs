@@ -1,6 +1,6 @@
 //! Pass ordered Match samples and their control responses to the kernel.
 use solidcore::eval::plan::SurfaceJet;
-use solidcore::geom::form_match as kernel;
+use solidcore::form_match as kernel;
 use solidcore_convert::{record_list, vec3};
 use solidcore_record::Vec3;
 

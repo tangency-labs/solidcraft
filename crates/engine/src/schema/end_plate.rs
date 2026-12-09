@@ -30,16 +30,17 @@ pub struct ChamfersParams {
     /// The four corners, 45°.
     #[serde(default)]
     pub corner: Option<LengthExpr>,
-    /// The outline's edges on the outer face.
+    /// The Bottom Chamfer: the outline's edges on the face away from the member, towards the beam
+    /// it bolts to (named `top` in older files).
     #[serde(default)]
     pub top: Option<LengthExpr>,
-    /// The outline's edges on the face against the member.
+    /// The Top Chamfer: the outline's edges on the member side, the face welded to the member.
     #[serde(default)]
     pub bottom: Option<LengthExpr>,
-    /// The holes' edges on the outer face.
+    /// The Hole Bottom Chamfer: the holes' edges on the face away from the member.
     #[serde(default)]
     pub hole_top: Option<LengthExpr>,
-    /// The holes' edges on the face against the member.
+    /// The Hole Top Chamfer: the holes' edges on the member side.
     #[serde(default)]
     pub hole_bottom: Option<LengthExpr>,
 }

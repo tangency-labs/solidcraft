@@ -32,7 +32,7 @@
 //! The search is the kernel's (`solidcore-ops`' `edge_contacts`, through [`Body::contacts_with`],
 //! [`open_stretches_among`] and [`Body::open_stretches`], which also cuts an inside corner's run
 //! set off its corner), and where a kept stretch lies along its run, and how far and where the run
-//! is set off its corner, is the weld feature crate's ([`run::fractions`],
+//! is set off its corner, is solidcore's maths ([`run::fractions`],
 //! [`run::corner_standoff`], [`run::off_corner`]): this module only names what they find, as apps
 //! compute no geometry.
 //!
@@ -42,15 +42,15 @@
 //! round the same corner, with their [`FoundJoint::arc`]); tubes and pipes are not yet, and a mesh
 //! part has no joints.
 
+use cad_geom::run;
 use cad_values::Vec3;
-use solidcraft_feature_weld::run;
 use solidcraft_kernel::{Body, Contact, ContactKind, Result, RunArc, open_stretches_among};
 
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_tab_slot::tab_in_slot;
 
 /// How far apart parts may be for their joint to be found: AWS D1.1's largest fillet root
-/// opening (D1.1:2000 5.22.1, D1.1:2020 7.21.1), the widest gap the weld tolerances build.
+/// opening (D1.1:2025 7.21.1; 2000: 5.22.1), the widest gap the weld tolerances build.
 pub const DEFAULT_REACH_MM: f64 = 5.0;
 
 /// What a found joint is.

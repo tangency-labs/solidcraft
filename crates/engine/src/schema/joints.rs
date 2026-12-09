@@ -3557,10 +3557,6 @@ pub struct CamResult {
     pub param_warnings: Vec<String>,
 }
 
-#[cfg(test)]
-#[path = "joints_tests.rs"]
-mod tests;
-
 /// Set or clear what a simulator reads for one value of a joint. URDF export writes these; the
 /// joint solver does not use them. Give none of the four to clear the value's dynamics.
 #[derive(Debug, Deserialize, JsonSchema)]

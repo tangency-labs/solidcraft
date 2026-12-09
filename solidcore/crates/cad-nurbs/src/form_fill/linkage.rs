@@ -38,6 +38,8 @@
 //! and a [`from_partials`] in its vectors. Points are plain `[x, y, z]` here, carried in a private
 //! vector whose arithmetic is the kernel vector's, operation for operation.
 
+use crate::powi;
+
 /// The highest continuity order handled: G4, the highest order of the surfaces' exact partials
 /// (the kernel pins its partials' order to this).
 pub const MAX_CONTINUITY: usize = 4;
@@ -101,13 +103,6 @@ impl std::ops::AddAssign for Vec3 {
         self.y += o.y;
         self.z += o.z;
     }
-}
-
-/// `x^n`, as the kernel's `det::powi` takes it (which is `f64::powi`: the integer power is
-/// repeated multiplication, with no platform libm involved).
-#[allow(clippy::disallowed_methods)]
-fn powi(x: f64, n: i32) -> f64 {
-    x.powi(n)
 }
 
 /// A surface near a point as a height over its tangent plane, to order `order` (2 … 4): the

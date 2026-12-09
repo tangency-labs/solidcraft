@@ -21,10 +21,9 @@ use crate::body::{Body, FaceSource};
 use crate::{KernelError, Result};
 use solidcore_record::brep::{Brep, Edge, part::Part};
 
-impl From<solidcore_record::brep::history::Failed> for KernelError {
-    fn from(e: solidcore_record::brep::history::Failed) -> KernelError {
-        KernelError::Failed(e.to_string())
-    }
+/// A history check's failure as the kernel's: the operation's failure, in its words.
+pub(crate) fn history_failed(e: solidcore_record::brep::history::Failed) -> KernelError {
+    KernelError::Failed(e.to_string())
 }
 
 /// What a [`History`] needs a kernel body for: the history types belong to
@@ -59,7 +58,7 @@ impl BodyHistory for History {
     /// edge, and every origin within its operand's faces and edges.
     fn check(&self, result: &Body, operands: &[&Body]) -> Result<()> {
         let counts: Vec<(usize, usize)> = operands.iter().map(|b| (b.face_count(), b.edge_count())).collect();
-        Ok(self.check_counts((result.face_count(), result.edge_count()), &counts)?)
+        self.check_counts((result.face_count(), result.edge_count()), &counts).map_err(history_failed)
     }
 
     /// The result's face sources, carried from its operands' through this history: a face

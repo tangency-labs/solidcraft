@@ -108,6 +108,12 @@ pub fn nearest_on_screen_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) ->
     (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / length2).clamp(0.0, 1.0)
 }
 
+/// Whether a pointer has moved at least `reach` screen points from where it was pressed (a flick
+/// or a drag, not a tap).
+pub fn moved_past(pointer: (f64, f64), press: (f64, f64), reach: f64) -> bool {
+    distance(pointer, press) >= reach
+}
+
 fn distance(a: (f64, f64), b: (f64, f64)) -> f64 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
@@ -129,6 +135,14 @@ mod tests {
     fn pixel(c: &Camera, p: Vec3) -> (f64, f64) {
         let (x, y, _) = c.to_screen(p, W, H, 100.0).unwrap_or((f64::NAN, f64::NAN, 0.0));
         (x, y)
+    }
+
+    #[test]
+    fn a_pointer_moved_past_its_reach_from_the_press() {
+        assert!(!moved_past((10.0, 10.0), (10.0, 10.0), 36.0));
+        assert!(!moved_past((30.0, 30.0), (10.0, 10.0), 36.0), "about 28 points away");
+        assert!(moved_past((46.0, 10.0), (10.0, 10.0), 36.0), "exactly the reach");
+        assert!(moved_past((10.0, -40.0), (10.0, 10.0), 36.0));
     }
 
     #[test]

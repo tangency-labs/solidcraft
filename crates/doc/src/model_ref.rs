@@ -60,11 +60,42 @@ fn end_of_first<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<O
     })
 }
 
-/// A point of a body: a corner, the end its named edges share, or with `centre` the centre of the
-/// circle or arc its one named edge is.
+/// A line of a body, by its persistent name: a straight edge (or a round edge seen edge-on), or
+/// the axis of a cylinder or cone face.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ModelLine {
+    /// A straight edge (or a round edge seen edge-on).
+    Edge(ModelEdge),
+    /// The axis of a cylinder or cone face.
+    Axis(ModelFace),
+}
+
+impl ModelLine {
+    /// The underlying edge or face reference.
+    pub fn reference(&self) -> Reference<'_> {
+        match self {
+            ModelLine::Edge(edge) => Reference::Edge(edge),
+            ModelLine::Axis(face) => Reference::Face(face),
+        }
+    }
+
+    /// The occurrences its body is placed through, as [`ModelEdge::path`].
+    pub fn path(&self) -> &[u64] {
+        self.reference().path()
+    }
+
+    /// Its body's name, as its definition names it.
+    pub fn body(&self) -> &str {
+        self.reference().body()
+    }
+}
+
+/// A point of one body: a corner, the end its named edges share, or with `centre` the centre of
+/// the circle or arc its one named edge is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ModelPoint {
+pub struct BodyPoint {
     pub body: String,
     /// The feature that made the body.
     pub origin_feature: u64,
@@ -81,6 +112,51 @@ pub struct ModelPoint {
     /// As [`ModelEdge::path`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path: Vec<u64>,
+}
+
+/// Two named lines whose intersection defines a virtual sharp point.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LineIntersection {
+    pub a: ModelLine,
+    pub b: ModelLine,
+}
+
+/// Saved wrapper for a line-intersection point: `{"intersection": {"a": …, "b": …}}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntersectionPoint {
+    pub intersection: LineIntersection,
+}
+
+/// A named point: a corner or circle/arc centre on one body ([`BodyPoint`]), or the virtual sharp
+/// where two named lines intersect ([`IntersectionPoint`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ModelPoint {
+    Body(BodyPoint),
+    Intersection(IntersectionPoint),
+}
+
+impl ModelPoint {
+    /// A virtual sharp at the intersection of two named lines.
+    pub fn intersection(a: ModelLine, b: ModelLine) -> ModelPoint {
+        ModelPoint::Intersection(IntersectionPoint { intersection: LineIntersection { a, b } })
+    }
+
+    /// Whether this point names the centre of a circle or arc.
+    pub fn is_centre(&self) -> bool {
+        matches!(self, ModelPoint::Body(point) if point.centre)
+    }
+
+    /// The underlying model references this point depends on: one for a corner or centre, two
+    /// (one per line) for a line intersection.
+    pub fn references(&self) -> Vec<Reference<'_>> {
+        match self {
+            ModelPoint::Body(point) => vec![Reference::Point(point)],
+            ModelPoint::Intersection(point) => vec![point.intersection.a.reference(), point.intersection.b.reference()],
+        }
+    }
 }
 
 /// Where a dimension, or a balloon's edge, stands with the model.
@@ -128,7 +204,7 @@ pub enum Candidate {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Reference<'a> {
     Edge(&'a ModelEdge),
-    Point(&'a ModelPoint),
+    Point(&'a BodyPoint),
     Face(&'a ModelFace),
 }
 

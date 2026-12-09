@@ -513,31 +513,14 @@ fn fill_outline(s: &Session, sketch: u64, [bl, br, tl]: [Vec2; 3]) -> Option<(St
     let state = s.model.state();
     let solved = state.sketch(sketch)?;
     let sk = &solved.sketch;
-    let dist = |a: Vec2, b: Vec2| ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt();
     let cross = |o: Vec2, a: Vec2, b: Vec2| (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
     let centre = Vec2::new((br.x + tl.x) / 2.0, (br.y + tl.y) / 2.0);
     let tolerance = 1e-6 * dist(bl, br).max(dist(bl, tl)).max(1.0);
-    // Corners (a place and the first point there) and the lines between them.
-    let mut corners: Vec<(Vec2, usize)> = Vec::new();
-    let mut edges: Vec<(usize, usize)> = Vec::new();
-    for curve in sk.curves.iter().take(MOST_LINES) {
-        let solidcraft_sketch::CurveKind::Line { a, b } = curve.kind else { continue };
-        let (Some(pa), Some(pb)) = (sk.point(a), sk.point(b)) else { continue };
-        let mut ends = [0usize; 2];
-        for (slot, (point, at)) in ends.iter_mut().zip([(a, pa), (b, pb)]) {
-            *slot = match corners.iter().position(|(q, _)| dist(*q, at) <= tolerance) {
-                Some(k) => k,
-                None => {
-                    corners.push((at, point));
-                    corners.len() - 1
-                }
-            };
-        }
-        let [a, b] = ends;
-        if a != b && !edges.contains(&(a.min(b), a.max(b))) {
-            edges.push((a.min(b), a.max(b)));
-        }
-    }
+    let lines = sk.curves.iter().take(MOST_LINES).filter_map(|curve| {
+        let solidcraft_sketch::CurveKind::Line { a, b } = curve.kind else { return None };
+        Some([(sk.point(a)?, a), (sk.point(b)?, b)])
+    });
+    let (corners, edges) = weld(lines, tolerance);
     let mut next: Vec<Vec<usize>> = vec![Vec::new(); corners.len()];
     for &(a, b) in &edges {
         next.get_mut(a)?.push(b);
@@ -576,6 +559,70 @@ fn fill_outline(s: &Session, sketch: u64, [bl, br, tl]: [Vec2; 3]) -> Option<(St
     let (right, up) = if along(after) >= along(before) { (after, before) } else { (before, after) };
     let id = |n: usize| quad.get(n).and_then(|&c| corners.get(c)).and_then(|&(_, point)| sk.points.get(point)).map(|p| p.id.clone());
     Some((id(k)?, id(right)?, id(up)?))
+}
+
+fn dist(a: Vec2, b: Vec2) -> f64 {
+    ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
+}
+
+#[cfg(test)]
+thread_local!(static NEAR_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+/// The corners (a place and the first point there) and the distinct lines between them, for line
+/// ends `[(place, point); 2]`; an end within `tolerance` of a corner already found joins the first
+/// such corner.
+///
+/// A grid of cells twice the tolerance only narrows the corners tried: [`dist`] decides, and the
+/// smallest index it accepts is the first a scan finds, as long as no corner within the tolerance
+/// is left out. None is:
+/// - A corner without a cell (a coordinate not finite or `|x / cell| >= 1e15`, or a tolerance not
+///   finite or under `1e-100`) goes into `loose`, which every end with a cell tries too, and an
+///   end without a cell tries every corner.
+/// - For an end and a corner that both have cells, `dist <= tolerance` bounds each coordinate's
+///   difference by `tolerance * (1 + 4ε)`, half a cell and a hair: a larger difference is over
+///   `1e-100`, so its square does not underflow, and `dist` rounds monotonically. Each `x / cell`
+///   is under `2^50` (its floor is under `1e15`), so it is off by at most `1/16`: the two
+///   quotients differ by less than `1/2 + 1/8 + 2ε < 1`, their floors by at most one, and the 3 by
+///   3 cells around the end hold the corner.
+fn weld(lines: impl Iterator<Item = [(Vec2, usize); 2]>, tolerance: f64) -> (Vec<(Vec2, usize)>, Vec<(usize, usize)>) {
+    let cell = 2.0 * tolerance;
+    let key = |p: Vec2| {
+        let (x, y) = ((p.x / cell).floor(), (p.y / cell).floor());
+        (cell.is_finite() && tolerance >= 1e-100 && x.abs() < 1e15 && y.abs() < 1e15).then_some((x as i64, y as i64))
+    };
+    let (mut corners, mut edges): (Vec<(Vec2, usize)>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
+    let (mut grid, mut seen) = (std::collections::HashMap::<(i64, i64), Vec<usize>>::new(), std::collections::HashSet::new());
+    let mut loose: Vec<usize> = Vec::new();
+    for line in lines {
+        let mut ends = [0usize; 2];
+        for (slot, (at, point)) in ends.iter_mut().zip(line) {
+            let near = |k: usize| {
+                #[cfg(test)]
+                NEAR_TESTS.with(|n| n.set(n.get() + 1));
+                corners.get(k).is_some_and(|(q, _)| dist(*q, at) <= tolerance)
+            };
+            let found = match key(at) {
+                Some((x, y)) => {
+                    let cells = (-1..=1).flat_map(|i| (-1..=1).map(move |j| (x + i, y + j)));
+                    cells.filter_map(|c| grid.get(&c)).flatten().chain(&loose).copied().filter(|&k| near(k)).min()
+                }
+                None => (0..corners.len()).find(|&k| near(k)),
+            };
+            *slot = found.unwrap_or_else(|| {
+                corners.push((at, point));
+                match key(at) {
+                    Some(c) => grid.entry(c).or_default().push(corners.len() - 1),
+                    None => loose.push(corners.len() - 1),
+                }
+                corners.len() - 1
+            });
+        }
+        let [a, b] = ends;
+        if a != b && seen.insert((a.min(b), a.max(b))) {
+            edges.push((a.min(b), a.max(b)));
+        }
+    }
+    (corners, edges)
 }
 
 /// The bottom-left, bottom-right and top-left corners of canvas `c`'s frame (unmirrored) in the
@@ -619,6 +666,10 @@ fn corners_in_sketch(s: &Session, c: &Canvas, sketch: u64, cmd: &str) -> Result<
     // A mirrored image's bottom-left corner is the frame's bottom-right.
     Ok(Some(if c.flip { [k[1], k[0], k[2]] } else { [k[0], k[1], k[3]] }))
 }
+
+#[cfg(test)]
+#[path = "sketch_canvas_outline_tests.rs"]
+mod outline_tests;
 
 #[cfg(test)]
 mod tests {

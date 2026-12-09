@@ -1,0 +1,59 @@
+{
+  "source": "SolidCraft HDR-001 Neutral Side Softbox",
+  "source_sha256": "09a4ff8376eff857fb1c7181e99bdf69310358e4bcc024af37922ec4361f3156",
+  "renderer_probe": [
+    126,
+    76,
+    72
+  ],
+  "native_showcase": [
+    720,
+    432,
+    192
+  ],
+  "thumbnail_probe": {
+    "resolution": [
+      256,
+      128
+    ],
+    "manifest_sources_verified": 24,
+    "distinct_thumbnail_digests": 24,
+    "live_desktop_tested": false
+  },
+  "radeon": {
+    "double_intensity_max_error": 0.0,
+    "uniform_matte_Y": 0.34747597872796065,
+    "uniform_matte_expected_Y": 0.35,
+    "original_and_solid_backdrop_raw_master_equal": true,
+    "environment_changes_matte": {
+      "fully_covered_pixels": 648,
+      "changed_over_0_02": 624,
+      "mean_original_Y": 1.2358588702412585,
+      "mean_rotated_Y": 0.9666698729890998
+    },
+    "environment_changes_metal_reflections": {
+      "fully_covered_pixels": 645,
+      "changed_over_0_02": 198,
+      "mean_original_Y": 1.0263857264810006,
+      "mean_rotated_Y": 0.9330722106640157
+    }
+  },
+  "software": {
+    "double_intensity_max_error": 0.0,
+    "uniform_matte_Y": 0.34747598069865765,
+    "uniform_matte_expected_Y": 0.35,
+    "original_and_solid_backdrop_raw_master_equal": true,
+    "environment_changes_matte": {
+      "fully_covered_pixels": 648,
+      "changed_over_0_02": 624,
+      "mean_original_Y": 1.2358588504621446,
+      "mean_rotated_Y": 0.9666698786410775
+    },
+    "environment_changes_metal_reflections": {
+      "fully_covered_pixels": 645,
+      "changed_over_0_02": 198,
+      "mean_original_Y": 1.026385725658848,
+      "mean_rotated_Y": 0.9330722080634095
+    }
+  }
+}

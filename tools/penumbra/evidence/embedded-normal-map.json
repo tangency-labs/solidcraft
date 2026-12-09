@@ -1,0 +1,14 @@
+{
+  "radv": {
+    "relative_l1_normal_contribution": 1.0251530757964669,
+    "relative_l1_brush_contribution": 0.6844808958684417,
+    "x_over_y_relief_gradient_energy_before": 28.093280887596876,
+    "x_over_y_relief_gradient_energy_after": 0.0595146544788618
+  },
+  "software": {
+    "relative_l1_normal_contribution": 1.0817662842622675,
+    "relative_l1_brush_contribution": 0.6957555159125954,
+    "x_over_y_relief_gradient_energy_before": 11.169332441913598,
+    "x_over_y_relief_gradient_energy_after": 0.0990804974914651
+  }
+}

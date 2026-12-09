@@ -133,7 +133,7 @@ Every area is a regression suite: each case is one small case of one issue, with
 answer. `.github/workflows/kernel-rig.yml` runs them, and the ladder, on pull requests (not
 drafts; once approved for CI) and merge groups: CI (`ci.yml`) calls it, and the required `ci`
 check fails when it does. A plan job (`scripts/ci/kernel_rig_plan.py`) picks the areas from the
-changed files, one job builds `solidcraft-cli` (release) and the rig's runner, and a matrix of
+changed files, one job builds `solidcraft-cli` (the profiling profile: release without LTO) and the rig's runner, and a matrix of
 shards runs them in parallel: the ladder in one, the selected areas in up to three (each runs its
 areas one after another, every one even after a failure); the rig's summary job
 (`Kernel rig / kernel-rig`) passes when every selected shard does (and when none was selected).
@@ -252,6 +252,18 @@ PR checks take the label off again (best effort: a fork's token can't), so an ol
 stands for a line a later push adds. A line counts only for the change that adds it, or raises its limit (the gate compares the list with the base's, and a raised limit needs the label like a new line; a reworded reason does not);
 once merged, the base has the slowdown too and the line stays as its record. A line for a case
 the change does not make slower or worse fails, as does one naming no case.
+
+**Result numbers.** A saved design keeps each feature's result, tagged with the number of every
+kernel family the feature called (make, boolean, blend, offset, split, exchange:
+`RESULT_VERSIONS` in `crates/kernel/src/result_versions.rs`). Another build opens it with those
+results up to the first feature whose fingerprint (its inputs) or tag numbers differ, and evaluates
+the rest. So the gate also compares each case's features (`features` in `results.json`: name,
+fingerprint, tag and a digest of the bodies after the feature, read from what the commands already
+computed) with main's: up to the first feature whose fingerprint or numbers differ, a feature whose
+bodies changed fails, and no acceptance covers it. The message names the families the feature
+called: raise the one whose operations now give another result. If the feature's own code changed
+and not the kernel's, change its fingerprint in `fingerprint()` (`crates/doc/src/eval.rs`) instead.
+A main run from before the check recorded no features, so it checks nothing then.
 
 **Before pushing** a change that can affect geometry or speed, run the same comparison:
 

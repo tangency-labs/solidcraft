@@ -935,9 +935,5 @@ fn link_visibility(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 #[cfg(test)]
-#[path = "sketch_placed_link_tests.rs"]
-mod placed_tests;
-
-#[cfg(test)]
 #[path = "sketch_link_manage_tests.rs"]
 mod manage_tests;

@@ -283,7 +283,7 @@ These calls never open a dialog, and neither review nor installation runs plugin
 A zip holds one plugin, with `plugin.json` and its component at the top or inside one top-level folder.
 The existing `solidcraft_io::safe_zip` reader refuses absolute paths, `..`, symlinks and device entries.
 The installer limits the archive to 256 entries, each file to 16 MiB (an importer component may be up to 64 MiB), and input and unpacked content to
-64 MiB. The manifest has a separate 64 KiB cap. Panel layout files have their own limits:
+64 MiB. The manifest has a separate 128 KiB cap. Panel layout files have their own limits:
 256 KiB per file and 1 MiB across distinct layout files in one plugin. Before publication, the host checks
 `min_host_version`, then parses and validates the manifest. It refuses unknown or incompatible
 required capabilities; unsupported optional capabilities are left ungranted. It unpacks into a
@@ -893,7 +893,7 @@ with its own `default` or `description`:
 
 The app inlines every `$ref` once, when it loads the manifest, so dialogs, tools, conditions and
 input checks see the full field. Only these local names are followed. An unknown name, a definition
-that refers back to itself, or nesting too deep to expand refuses the manifest. The 64 KiB cap
+that refers back to itself, or nesting too deep to expand refuses the manifest. The 128 KiB cap
 applies to `plugin.json` as written.
 
 ### Conditional fields, choices and defaults
@@ -1476,7 +1476,7 @@ no `.` or `..` components, no links, at most 128 characters, ending in `.json`.
 The host reads and validates files when it loads the manifest, before install review,
 dialogs or the runtime `describe` comparison. Missing, unreadable, oversized or invalid
 files refuse the manifest with a message naming the file. Each file is at most 256 KiB;
-all distinct layout files together are at most 1 MiB, separate from plugin.json's 64 KiB cap.
+all distinct layout files together are at most 1 MiB, separate from plugin.json's 128 KiB cap.
 
 Panels are transient view state, cleared when a design closes or the plugin is disabled.
 The host remembers placement by plugin id, panel id and dock zones. Code and data updates keep

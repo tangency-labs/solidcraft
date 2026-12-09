@@ -4,6 +4,17 @@
 //! kernel makes (a spline) is [`Never`], and the runtime's cancel token works as a kernel's does,
 //! since work outside the kernel (a sketch solve) stops with it.
 
+/// The stub build's bodies built face by face: the assembly is kernel-api's, its body refused.
+pub mod assemble;
+/// The stub build's bodies: one another kernel holds, each operation on its geometry refused.
+pub mod body;
+/// The stub build's analytic surfaces of a record's faces, unanswered.
+pub mod offset;
+/// The stub build's sweep path searches, unanswered.
+pub mod path;
+/// The stub build's exact record queries, each refused or answered with nothing.
+pub mod query;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -103,6 +114,36 @@ impl Stub {
 
     pub(crate) fn take_failure_code(self) -> Option<solidcraft_kernel_api::runtime::FailureCode> {
         None
+    }
+
+    /// Runs `f` with a panic in it caught, as the kernel guards its own calls: a refusal comes
+    /// back as it is, and a panic as the kernel's internal error naming `call`. The stub keeps
+    /// no failure codes, so `kind` names nothing.
+    pub(crate) fn guarded_refusable<T, R>(
+        self,
+        call: &'static str,
+        _kind: &'static str,
+        f: impl FnOnce() -> Result<T, R>,
+    ) -> crate::Result<Result<T, R>> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| {
+            let words = p.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+            crate::KernelError::Internal(format!("{call}: {words}"))
+        })
+    }
+}
+
+#[cfg(test)]
+mod guarded_tests {
+    use super::*;
+
+    /// A refusal comes back as it is; a panic as the kernel's internal error naming the call.
+    #[test]
+    #[allow(clippy::panic)]
+    fn a_guarded_call_keeps_its_refusal_and_catches_its_panic() {
+        assert_eq!(Stub.guarded_refusable("frame_member", "FrameMember", || Err::<(), _>("no path")), Ok(Err("no path")));
+        assert_eq!(Stub.guarded_refusable("frame_member", "FrameMember", || Ok::<_, String>(3)), Ok(Ok(3)));
+        let caught = Stub.guarded_refusable("frame_member", "FrameMember", || -> Result<(), String> { panic!("index out of bounds") });
+        assert_eq!(caught, Err(crate::KernelError::Internal("frame_member: index out of bounds".into())));
     }
 }
 

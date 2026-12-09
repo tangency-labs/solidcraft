@@ -1,6 +1,8 @@
-//! The kernel's derivative-aware numbers and their record-vector conversion.
+//! The derivative-aware numbers the kernel and the solver share (`cad_geom::constraint`) and
+//! their record-vector conversion.
 
-pub use solidcraft_kernel::services::constraint::{Dual, Num, V, of};
+pub use cad_geom::constraint::values::of;
+pub use cad_geom::constraint::{Dual, Num, V};
 
 #[cfg(test)]
-pub use solidcraft_kernel::services::constraint::N;
+pub use cad_geom::constraint::N;

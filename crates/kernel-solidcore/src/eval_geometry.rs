@@ -2,11 +2,11 @@
 use crate::{Body, KernelError, Result};
 
 mod trim_orientation;
+use crate::services::brep::eval::CurveEval;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Curve, Loop};
 use solidcraft_geom::{
-    brep::eval::CurveEval,
     prelude::*,
     tess::{EvalCurve, EvalSurface},
 };
@@ -170,8 +170,8 @@ fn shape(source: &Curve, interval: [f64; 2]) -> Result<(EvalCurve, [f64; 2])> {
             if let Curve::SurfaceIntersection { leader, .. } = source {
                 return shape(leader, interval);
             }
-            let (form, shape_range) = solidcraft_kernel_services::brep::form::curve(source, interval)
-                .ok_or_else(|| invalid("edge has no exact rational shape representation"))?;
+            let (form, shape_range) =
+                solidcraft_kernel_api::forms::curve(source, interval).ok_or_else(|| invalid("edge has no exact rational shape representation"))?;
             let CurveEval::Spline(curve) = CurveEval::new(&form).map_err(invalid)? else {
                 return Err(invalid("invalid rational edge form"));
             };
@@ -241,14 +241,19 @@ pub fn face_parameter_span(body: &Body, face: usize) -> Result<[[f64; 2]; 2]> {
     let Loop::Edges { edges } = source.loops.get(outer).ok_or_else(|| invalid("missing outer boundary"))? else {
         return Err(invalid("outer boundary is a point"));
     };
+    let record = body.record();
+    // The face's tolerance: its outer loop's edges' and their vertices', and the record's.
+    let mut reach = record.tolerance;
     let curves = edges
         .iter()
         .map(|use_| {
-            let edge = body.record().edges.get(use_.edge as usize).ok_or_else(|| invalid("missing exterior edge"))?;
+            let edge = record.edges.get(use_.edge as usize).ok_or_else(|| invalid("missing exterior edge"))?;
+            reach = edge.vertices.iter().filter_map(|v| record.vertices.get(*v as usize)).fold(reach.max(edge.tolerance), |r, v| r.max(v.tolerance));
             Ok((edge.parameters(), edge.interval, use_.forward))
         })
         .collect::<Result<Vec<_>>>()?;
-    let span = solidcraft_kernel_services::brep::form::extent(source.parameters(), &[curves])
+    let span = solidcore_ops::eval_surface::extent(source.parameters(), &[curves], reach)
+        .map_err(invalid)?
         .ok_or_else(|| invalid("face has no bounded parameter span"))?;
     let (_, map) = solidcore_ops::face_surface::eval_surface(source.parameters(), source.domain).map_err(invalid)?;
     let corners = [

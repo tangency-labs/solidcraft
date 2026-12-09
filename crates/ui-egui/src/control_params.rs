@@ -353,7 +353,12 @@ pub(crate) struct Start {
 /// `ui.menu`: close the menu, open one at a point, or say what is open.
 pub(crate) enum Menu {
     Close,
-    Open { at: Xy, target: crate::context_menu::Target },
+    /// `pen`: as a pen's right-click (the view's menu opens as the pen wheel).
+    Open {
+        at: Xy,
+        target: crate::context_menu::Target,
+        pen: bool,
+    },
     Describe,
 }
 
@@ -363,6 +368,7 @@ impl Menu {
         field::<f64>(p, "x")?;
         field::<f64>(p, "y")?;
         field::<crate::context_menu::Target>(p, "target")?;
+        let pen = field::<bool>(p, "pen")?.unwrap_or(false);
         if field::<bool>(p, "close")?.unwrap_or(false) {
             return Ok(Menu::Close);
         }
@@ -370,7 +376,7 @@ impl Menu {
             return Ok(Menu::Describe);
         }
         let at = parse::<Xy>(p)?;
-        Ok(Menu::Open { at, target: field(p, "target")?.unwrap_or_default() })
+        Ok(Menu::Open { at, target: field(p, "target")?.unwrap_or_default(), pen })
     }
 }
 

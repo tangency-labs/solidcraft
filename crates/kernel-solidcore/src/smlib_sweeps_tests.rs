@@ -1303,7 +1303,7 @@ fn a_loft_from_a_blob_to_a_folded_outline_does_not_pass_through_itself() {
         .unwrap();
     let rb::Surface::Spline { points, .. } = side else { panic!("a side wall that is not a spline: {side:?}") };
     assert_eq!(points.len(), 2, "the side wall is ruled from the first section to the second");
-    let e = solidcraft_kernel_services::brep::eval::SurfaceEval::new(side).unwrap();
+    let e = solidcore_ops::eval_surface::ExactSurface::new(side).unwrap();
     for k in 1..50 {
         let u = f64::from(k) / 50.0;
         let ring: Vec<Vec2> = (0..1500)

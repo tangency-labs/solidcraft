@@ -172,6 +172,13 @@ pub(crate) fn record(d: &mut Dialog, before: serde_json::Map<String, serde_json:
     track.keep(values);
 }
 
+/// The last drag went back by itself (a loft handle dropped where the loft is refused, #16528):
+/// the dialog is as it was before it, so its Undo step goes too, and Undo takes back the drag
+/// before it.
+pub(crate) fn taken_back(d: &mut Dialog) {
+    d.drag_undo.undo.pop();
+}
+
 /// Undo's or Redo's key, pressed while a dialog is open and the keyboard is free or in that
 /// dialog's value box: the last handle drag or pick goes back (or again), and the key is used up,
 /// so the design's history and the value box's own text undo are left alone. False when nothing

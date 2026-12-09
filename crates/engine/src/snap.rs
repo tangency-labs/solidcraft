@@ -14,9 +14,9 @@
 use serde::Serialize;
 use solidcraft_geom::UnitVec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::api::record::brep::{Brep, Curve, Loop};
-use solidcraft_kernel::services::brep::eval::CurveEval;
 use solidcraft_kernel::{Body, EdgeCircle};
 
 use crate::cmd::Shape;
@@ -285,7 +285,7 @@ fn outline_points(body: &Body, face: usize) -> Vec<(Vec3, SnapKind, Vec3)> {
         let circles: Vec<Option<EdgeCircle>> = edges.iter().map(|oe| solidcraft_kernel::edge_circle(body, oe.edge as usize)).collect();
         for (i, oe) in edges.iter().enumerate() {
             let Some(e) = record.edges.get(oe.edge as usize) else { continue };
-            let Some(c) = CurveEval::new(e.parameters()).ok() else { continue };
+            let Some(c) = solidcraft_kernel::record_eval().curve(e.parameters()).ok() else { continue };
             let [t0, t1] = e.interval;
             let Some(inside) = c.point((t0 + t1) * 0.5) else { continue };
             match (circles.get(i).and_then(Option::as_ref), &e.curve) {

@@ -1565,6 +1565,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             native_menu: None,
             nav_bridge: crate::nav_bridge::NavBridge::inactive(),
+            openaxis: crate::openaxis::OpenAxis::inactive(),
             pointers: crate::winit_pointers::WinitPointers::default(),
             dialog_folder: crate::DialogFolder::default(),
             ctx: ctx.clone(),

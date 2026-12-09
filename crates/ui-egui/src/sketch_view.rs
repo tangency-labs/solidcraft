@@ -357,6 +357,7 @@ pub(crate) fn poll_refreshes(app: &mut SolveApp, ctx: &egui::Context) {
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
     }
+    let mut finished_background = false;
     for (uid, result) in completed {
         let cancelled = app.sketch_refreshes.remove(&uid).is_some_and(|job| job.progress.is_cancelled());
         if cancelled {
@@ -371,8 +372,10 @@ pub(crate) fn poll_refreshes(app: &mut SolveApp, ctx: &egui::Context) {
                 let _ = app.session.accept_refreshed_sketch_model(prepared);
             }
             Some(Ok(prepared)) => {
-                if let Some(slot) = app.docs.background_slot_mut(uid) {
-                    let _ = slot.session.accept_refreshed_sketch_model(prepared);
+                if let Some(slot) = app.docs.background_slot_mut(uid)
+                    && slot.session.accept_refreshed_sketch_model(prepared)
+                {
+                    finished_background = true;
                 }
             }
             Some(Err(error)) if uid == app.session.uid => app.set_status(error, true),
@@ -392,6 +395,9 @@ pub(crate) fn poll_refreshes(app: &mut SolveApp, ctx: &egui::Context) {
         {
             app.sketch_refreshes.insert(session.uid, job);
         }
+    }
+    if finished_background {
+        crate::documents::release_idle_background_forms(app);
     }
     if !app.sketch_refreshes.is_empty()
         || (app.session.needs_sketch_finish_evaluation() && !app.stopped_sketch_refreshes.contains(&app.session.uid))

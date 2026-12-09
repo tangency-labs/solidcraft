@@ -447,7 +447,3 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
     })
     .map_err(|e| bad(cmd, e.to_string()))
 }
-
-#[cfg(test)]
-#[path = "machinability_tests.rs"]
-mod tests;

@@ -559,6 +559,7 @@ mod tests {
             ms: 0.0,
             state: Arc::new(ModelState::default()),
             unchecked: None,
+            results: None,
         };
         CacheEntry { key, feature: 0, whole, bytes: 1, change: None }
     }

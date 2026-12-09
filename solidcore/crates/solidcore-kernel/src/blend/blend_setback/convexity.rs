@@ -17,9 +17,10 @@ use super::certify::{affine_fundamentals, t_make, t_nonneg, t_pieces, t_scale, A
 use super::qp::QpRows;
 use super::{el, el_mut, el_ref, past_table, smax, tensor_elevate, Tensor};
 use crate::error::Result;
+use crate::geom::vector3d::sqrt;
 use crate::math::det;
 use crate::math::{Vec3, PI};
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 
 /// `SM_SB_GRAPH_LEVELS`: the sector conditions' halvings.
 pub(super) const GRAPH_LEVELS: usize = 1;
@@ -86,6 +87,11 @@ struct SectorPatch {
     end: usize,
     coefficients: usize,
     weights: Vec<[f64; 3]>,
+    /// Every weight finite and at most 2 in size (the cheap scan's premise on them).
+    tame: bool,
+    /// The least `w_0 + w_2` over the weights: the cosine of the widest turn between the two
+    /// directions of a row ([`every_direction`]).
+    turn: f64,
     side: f64,
     scale: f64,
     inside: f64,
@@ -97,6 +103,21 @@ struct SectorPatch {
 }
 
 impl SectorPatch {
+    /// [`SectorPatch::free_run`] of components 0, 1 and 2, one after the other.
+    fn free_runs(&self, free: usize, piece: usize, i: usize) -> Result<&[f64]> {
+        let start = piece
+            .checked_mul(self.coefficients)
+            .and_then(|n| n.checked_add(i))
+            .and_then(|n| n.checked_mul(3))
+            .and_then(|n| n.checked_mul(free))
+            .ok_or_else(past_table)?;
+        let end = free
+            .checked_mul(3)
+            .and_then(|n| n.checked_add(start))
+            .ok_or_else(past_table)?;
+        self.pcf.get(start..end).ok_or_else(past_table)
+    }
+
     /// Coefficient `i` of affine piece `piece` of curvature component `k`, for each of the
     /// `free` unknowns in order.
     fn free_run(&self, free: usize, piece: usize, i: usize, k: usize) -> Result<&[f64]> {
@@ -122,7 +143,97 @@ pub(super) struct SectorRows {
     slots: usize,
     patches: Vec<SectorPatch>,
     rows_built: Cell<usize>,
+    /// What earlier scans computed of each piece's coefficient ([`Seen`]).
+    seen: RefCell<(Drift, Vec<Seen>)>,
 }
+
+/// The `y` of each scan of one programme, and how far this scan's `y` is from each
+/// (`max_k |y_k - y'_k|`), for proving rows still satisfied from what an earlier scan computed.
+#[derive(Default)]
+struct Drift {
+    ys: Vec<Vec<f64>>,
+    /// Per earlier scan: its distance from this one (`NaN`: not measured yet).
+    dist: Vec<f64>,
+}
+
+impl Drift {
+    /// A scan at `y`; the same bits as the last scan's keep its index.
+    fn at(&mut self, y: &[f64]) {
+        if self.ys.last().is_some_and(|last| {
+            last.len() == y.len() && last.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits())
+        }) {
+            return;
+        }
+        self.ys.push(y.to_vec());
+        self.dist.clear();
+        self.dist.resize(self.ys.len(), f64::NAN);
+    }
+
+    /// This scan's index.
+    fn now(&self) -> Result<usize> {
+        self.ys.len().checked_sub(1).ok_or_else(past_table)
+    }
+
+    /// `max_k |y_k - y'_k|` from scan `r`'s `y'` to this one's, as computed (infinite where a
+    /// `y` is not finite).
+    fn since(&mut self, r: usize) -> Result<f64> {
+        let d = el(&self.dist, r)?;
+        if !d.is_nan() {
+            return Ok(d);
+        }
+        let now = self.ys.last().ok_or_else(past_table)?;
+        let then = el_ref(&self.ys, r)?;
+        let mut d = if now.len() == then.len() {
+            0.0
+        } else {
+            f64::INFINITY
+        };
+        for (a, b) in now.iter().zip(then) {
+            let e = (a - b).abs();
+            // a non-finite y proves nothing
+            d = if e.is_finite() {
+                smax(d, e)
+            } else {
+                f64::INFINITY
+            };
+        }
+        *el_mut(&mut self.dist, r)? = d;
+        Ok(d)
+    }
+}
+
+/// One affine piece coefficient's `l`, `m`, `n` as a scan computed them at some `y`, and what
+/// proves every one of its sector rows still skipped at a later `y` without computing them again.
+///
+/// A row is skipped where its computed `v` exceeds `1e-10 a` plus the underflow term (`v`, `a`
+/// as [`SectorRows::violated`] computes them). With `d = max_f |y_f - y'_f|` and
+/// `W = sum_k |w_k| N_k` (`N_k = sum_f |C_kf|`, the coefficient's free run), the exact `v` and
+/// `a` move by at most `W d`, and a computed one is within `gamma a` (`gamma <= 2.5e-11`, the
+/// `cheap` premise) of the exact. So from `margin = min_w (v - 4e-10 a)` at `y'`, every row's
+/// computed `v` at `y` still exceeds `1e-10 a` plus the underflow term where
+/// `margin - 5 d max_w W > 2 underflow`, with `max_w a + 5 d max_w W` finite and below `1e300`
+/// (no overflow on the way): the scan would skip every row of it, as it skips them here.
+#[derive(Clone, Copy)]
+struct Seen {
+    /// The scan it was computed at ([`Drift`]); `usize::MAX`: not yet, or not provable.
+    scan: usize,
+    margin: f64,
+    amax: f64,
+    /// `max_w W`, the largest free coefficient and whether every coefficient is finite and
+    /// at most `MAX / 16`, independent of `y` (`wmax` `NaN`: not yet).
+    wmax: f64,
+    raw_scale: f64,
+    regular: bool,
+}
+
+const UNSEEN: Seen = Seen {
+    scan: usize::MAX,
+    margin: 0.0,
+    amax: 0.0,
+    wmax: f64::NAN,
+    raw_scale: f64::NAN,
+    regular: false,
+};
 
 impl SectorRows {
     /// An empty programme with `free` unknown heights.
@@ -132,6 +243,7 @@ impl SectorRows {
             slots: 0,
             patches: Vec::new(),
             rows_built: Cell::new(0),
+            seen: RefCell::new((Drift::default(), Vec::new())),
         }
     }
 
@@ -194,10 +306,19 @@ impl SectorRows {
                 }
             }
         }
+        let tame = weights
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite() && v.abs() <= 2.0);
+        let turn = weights
+            .iter()
+            .fold(f64::INFINITY, |least, w| least.min(w[0] + w[2]));
         self.patches.push(SectorPatch {
             start: self.slots,
             end,
             coefficients,
+            tame,
+            turn,
             weights,
             side,
             scale,
@@ -208,6 +329,40 @@ impl SectorRows {
         self.slots = end;
         Ok(())
     }
+}
+
+/// A lower bound on the exact `side (w . (l, m, n)) - inside` of every sector row of one piece
+/// coefficient, and a bound on each row's `a` (`|inside| + sum_k |w_k| magnitude_k`), from
+/// `value = (l, m, n)` as computed; `None` where it proves nothing.
+///
+/// A row's weights are `(c0 c1, c0 s1 + s0 c1, s0 s1)` for directions `u0 = (c0, s0)`,
+/// `u1 = (c1, s1)`, so the row is `u0' S u1` with `S = side [[l, m], [m, n]]`, and
+/// `4 u0' S u1 = (u0 + u1)' S (u0 + u1) - (u0 - u1)' S (u0 - u1)`, which is at least
+/// `lo |u0 + u1|^2 - hi |u0 - u1|^2` for `S`'s eigenvalues `lo > 0`, `hi`, with
+/// `|u0 +- u1|^2 = 2 +- 2 u0 . u1` and `u0 . u1 = w_0 + w_2 >= turn`. The weights,
+/// directions and eigenvalues are floating-point: each is within a few `eps` of the exact,
+/// which the `1e-14` terms (about 45 `eps` of the sizes involved) cover. Each `|w_k| <= 1`
+/// up to rounding, so `a <= (|inside| + sum_k magnitude_k) (1 + 1e-12)`.
+fn every_direction(
+    value: &[f64; 3],
+    magnitude: &[f64; 3],
+    side: f64,
+    inside: f64,
+    turn: f64,
+) -> Option<(f64, f64)> {
+    let [l, m, n] = value.map(|v| side * v);
+    let size = l.abs() + m.abs() + n.abs();
+    let half = 0.5 * (l - n);
+    let root = sqrt(half * half + m * m);
+    let mean = 0.5 * (l + n);
+    let slop = 1.0e-14 * size;
+    let lo = mean - root - slop;
+    let hi = smax(mean + root + slop, 0.0);
+    let low = 0.25 * (lo * (2.0 + 2.0 * turn - 1.0e-14) - hi * (2.0 - 2.0 * turn + 1.0e-14))
+        - slop
+        - inside;
+    let big = (inside.abs() + magnitude[0] + magnitude[1] + magnitude[2]) * (1.0 + 1.0e-12);
+    (lo > 0.0 && turn > -1.0 && low.is_finite() && big.is_finite()).then_some((low, big))
 }
 
 impl QpRows for SectorRows {
@@ -251,37 +406,126 @@ impl QpRows for SectorRows {
             && y_size < f64::MAX / 16.0;
         let mut out = Vec::new();
         let mut scratch = Vec::new();
+        let mut seen = self.seen.borrow_mut();
+        let (drift, entries) = &mut *seen;
+        let mut entry = 0_usize;
+        let total = self.patches.iter().try_fold(0_usize, |sum, patch| {
+            el_ref(&patch.pc0, 0)
+                .ok()
+                .and_then(|p| p.len().checked_mul(patch.coefficients))
+                .and_then(|count| sum.checked_add(count))
+        });
+        if total != Some(entries.len()) {
+            *drift = Drift::default();
+            entries.clear();
+            entries.resize(total.ok_or_else(past_table)?, UNSEEN);
+        }
+        drift.at(y);
+        let now = drift.now()?;
         for patch in &self.patches {
             let mut slot = patch.start;
             for piece in 0..el_ref(&patch.pc0, 0)?.len() {
                 for i in 0..patch.coefficients {
+                    let here = entry;
+                    entry = entry.checked_add(1).ok_or_else(past_table)?;
+                    let mut known = el(entries, here)?;
+                    if cheap && known.scan != usize::MAX {
+                        let d = drift.since(known.scan)?;
+                        let reach = 5.0 * d * known.wmax;
+                        let underflow = operations
+                            * f64::MIN_POSITIVE
+                            * (1.0 + known.raw_scale)
+                            * (1.0 + y_size)
+                            * 8.0;
+                        let big = known.amax + reach;
+                        if big.is_finite()
+                            && big < 1.0e300
+                            && known.margin - reach > 2.0 * underflow
+                        {
+                            slot = slot
+                                .checked_add(patch.weights.len())
+                                .ok_or_else(past_table)?;
+                            continue;
+                        }
+                    }
                     let mut value = [0.0; 3];
                     let mut magnitude = [0.0; 3];
                     let mut raw_scale = 0.0;
                     let mut regular = cheap && patch.side.abs() == 1.0;
                     if cheap {
-                        for k in 0..3 {
-                            let c = el(&el_ref(el_ref(&patch.pc0, k)?, piece)?.c, i)?;
-                            regular &= c.is_finite() && c.abs() <= f64::MAX / 16.0;
-                            let mut v = c;
-                            let mut a = c.abs();
-                            for (&c, &yf) in patch.free_run(self.free, piece, i, k)?.iter().zip(y) {
-                                regular &= c.is_finite() && c.abs() <= f64::MAX / 16.0;
-                                raw_scale = smax(raw_scale, c.abs());
-                                let term = yf * c;
-                                v += term;
-                                a += term.abs();
+                        let run = patch.free_runs(self.free, piece, i)?;
+                        let c0 = [
+                            el(&el_ref(el_ref(&patch.pc0, 0)?, piece)?.c, i)?,
+                            el(&el_ref(el_ref(&patch.pc0, 1)?, piece)?.c, i)?,
+                            el(&el_ref(el_ref(&patch.pc0, 2)?, piece)?.c, i)?,
+                        ];
+                        if known.wmax.is_nan() {
+                            // what does not depend on y, once: the coefficients' sizes
+                            let fits = |c: f64| c.is_finite() && c.abs() <= f64::MAX / 16.0;
+                            let mut norm = [0.0; 3];
+                            known.regular = c0.iter().all(|&c| fits(c));
+                            known.raw_scale = 0.0;
+                            for (k, nk) in norm.iter_mut().enumerate() {
+                                for &c in patch.free_run(self.free, piece, i, k)? {
+                                    known.regular &= fits(c);
+                                    known.raw_scale = smax(known.raw_scale, c.abs());
+                                    *nk += c.abs();
+                                }
                             }
-                            *el_mut(&mut value, k)? = v;
-                            *el_mut(&mut magnitude, k)? = a;
+                            known.wmax = patch.weights.iter().fold(0.0, |most, w| {
+                                let mut reach = 0.0;
+                                for (&wk, &nk) in w.iter().zip(&norm) {
+                                    reach += (patch.side * wk).abs() * nk;
+                                }
+                                smax(most, reach)
+                            });
+                        }
+                        regular &= known.regular;
+                        raw_scale = known.raw_scale;
+                        // l, m and n each summed in order, the three side by side
+                        let (r0, rest) = run.split_at_checked(self.free).ok_or_else(past_table)?;
+                        let (r1, r2) = rest.split_at_checked(self.free).ok_or_else(past_table)?;
+                        value = c0;
+                        magnitude = c0.map(f64::abs);
+                        for (((&x0, &x1), &x2), &yf) in r0.iter().zip(r1).zip(r2).zip(y) {
+                            let t = [yf * x0, yf * x1, yf * x2];
+                            for ((v, a), tk) in value.iter_mut().zip(magnitude.iter_mut()).zip(t) {
+                                *v += tk;
+                                *a += tk.abs();
+                            }
                         }
                     }
+                    // Division by dmax can itself underflow. In unnormalized
+                    // units its absolute error also scales with dmax, which
+                    // is at most six times the largest affine coefficient.
+                    let underflow =
+                        operations * f64::MIN_POSITIVE * (1.0 + raw_scale) * (1.0 + y_size) * 8.0;
+                    let provable = regular && patch.tame && known.wmax.is_finite();
+                    known.scan = usize::MAX;
+                    if provable {
+                        if let Some((low, big)) = every_direction(
+                            &value,
+                            &magnitude,
+                            patch.side,
+                            patch.inside,
+                            patch.turn,
+                        ) {
+                            if big < 1.0e300 && low > 2.0e-10 * big + 2.0 * underflow {
+                                known.scan = now;
+                                known.margin = low - 4.0e-10 * big;
+                                known.amax = big;
+                                *el_mut(entries, here)? = known;
+                                slot = slot
+                                    .checked_add(patch.weights.len())
+                                    .ok_or_else(past_table)?;
+                                continue;
+                            }
+                        }
+                    }
+                    let (mut margin, mut amax) = (f64::INFINITY, 0.0_f64);
                     for w in &patch.weights {
                         let current = slot;
                         slot = slot.checked_add(1).ok_or_else(past_table)?;
-                        if *taken.get(current).ok_or_else(past_table)? {
-                            continue;
-                        }
                         let mut v = 0.0;
                         let mut a = patch.inside.abs();
                         if cheap {
@@ -291,15 +535,21 @@ impl QpRows for SectorRows {
                                 a += weight.abs() * el(&magnitude, k)?;
                             }
                             v -= patch.inside;
+                            let m = v - 4.0e-10 * a;
+                            margin = if m.is_finite() {
+                                margin.min(m)
+                            } else {
+                                f64::NEG_INFINITY
+                            };
+                            amax = if a.is_finite() {
+                                amax.max(a)
+                            } else {
+                                f64::INFINITY
+                            };
                         }
-                        // Division by dmax can itself underflow. In unnormalized
-                        // units its absolute error also scales with dmax, which
-                        // is at most six times the largest affine coefficient.
-                        let underflow = operations
-                            * f64::MIN_POSITIVE
-                            * (1.0 + raw_scale)
-                            * (1.0 + y_size)
-                            * 8.0;
+                        if *taken.get(current).ok_or_else(past_table)? {
+                            continue;
+                        }
                         let bound = 1.0e-10 * a + underflow;
                         if regular
                             && w.iter().all(|v| v.is_finite() && v.abs() <= 2.0)
@@ -328,6 +578,12 @@ impl QpRows for SectorRows {
                             out.push((slack, current));
                         }
                     }
+                    if provable && margin.is_finite() && amax.is_finite() {
+                        known.scan = now;
+                        known.margin = margin;
+                        known.amax = amax;
+                    }
+                    *el_mut(entries, here)? = known;
                 }
             }
         }
@@ -1003,6 +1259,86 @@ mod tests {
         }
         assert!(built > 0, "near-boundary rows require exact arithmetic");
         assert!(skipped > 0, "well-inside rows still use the cheap bound");
+    }
+
+    /// The rows a scan proves still skipped from an earlier scan's values (`Seen`) are the
+    /// rows a first scan at the same `y` skips: the same violated rows, slacks and exact rows
+    /// built as a new programme's scan, over `y` moving by steps from 1e-14 to 10.
+    #[test]
+    fn later_scans_are_a_first_scans_bits() {
+        const FREE: usize = 40;
+        let scalar = |c| {
+            vec![Tensor {
+                p: 0,
+                q: 2,
+                c: vec![c, 0.5 * c, -0.25 * c],
+            }]
+        };
+        let base: Vec<f64> = (0..FREE)
+            .map(|f| if f % 3 == 0 { -0.75 } else { 1.125 })
+            .collect();
+        let patch = |delta: f64| {
+            let mut pc0 = Vec::new();
+            let mut pcf = Vec::new();
+            for k in 0..3 {
+                let mut sum = 0.0;
+                for (f, &yf) in base.iter().enumerate() {
+                    let sign = if (f + k) % 2 == 0 { 1.0 } else { -1.0 };
+                    let c = sign * ((f % 7 + 1) as f64 / 13.0) * (k + 1) as f64;
+                    sum += yf * c;
+                    pcf.push(scalar(c));
+                }
+                pc0.push(scalar(-sum + delta + k as f64));
+            }
+            (pc0, pcf)
+        };
+        let theta: Vec<f64> = (0..=GRAPH_DIRECTIONS)
+            .map(|k| PI * k as f64 / GRAPH_DIRECTIONS as f64)
+            .collect();
+        let mut skipped_later = 0;
+        for side in [-1.0, 1.0] {
+            for delta in [-1.0, -1e-9, 0.0, 1e-9, 1.0, 50.0] {
+                let make = || {
+                    let (pc0, pcf) = patch(delta);
+                    let mut rows = SectorRows::new(FREE);
+                    rows.add_patch(&theta, side, 1.0, 1e-12, pc0, &pcf).unwrap();
+                    rows
+                };
+                let kept = make();
+                for native in [false, true] {
+                    for (step, size) in [0.0, 1e-14, 1e-10, 1e-6, 1e-3, 0.1, 10.0]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let y: Vec<f64> = base
+                            .iter()
+                            .enumerate()
+                            .map(|(f, &v)| v + size * if (f + step) % 2 == 0 { 1.0 } else { -0.5 })
+                            .collect();
+                        let taken: Vec<bool> = (0..kept.slot_count())
+                            .map(|i| (i + step) % 11 == 0)
+                            .collect();
+                        let fresh = make();
+                        let before = kept.rows_built();
+                        let later = kept.violated(&y, 1e-13, &taken, native).unwrap();
+                        let first = fresh.violated(&y, 1e-13, &taken, native).unwrap();
+                        let bits = |v: &[(f64, usize)]| {
+                            v.iter()
+                                .map(|&(slack, slot)| (slack.to_bits(), slot))
+                                .collect::<Vec<_>>()
+                        };
+                        assert_eq!(
+                            bits(&later),
+                            bits(&first),
+                            "side={side} delta={delta} native={native} size={size}"
+                        );
+                        assert_eq!(kept.rows_built() - before, fresh.rows_built());
+                        skipped_later += kept.slot_count() - fresh.rows_built();
+                    }
+                }
+            }
+        }
+        assert!(skipped_later > 0);
     }
 
     #[test]

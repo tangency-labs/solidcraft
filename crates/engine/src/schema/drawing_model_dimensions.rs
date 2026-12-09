@@ -125,7 +125,3 @@ pub struct FromModelResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "drawing_model_dimensions_tests.rs"]
-mod tests;

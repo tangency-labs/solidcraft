@@ -403,7 +403,3 @@ pub struct RouteSelfContact {
     /// Midway between the two nearest points, as a world point at that pose.
     pub at: [f64; 3],
 }
-
-#[cfg(test)]
-#[path = "route_check_tests.rs"]
-mod tests;

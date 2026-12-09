@@ -1,0 +1,47 @@
+{
+  "en": {
+    "ui.assemble_snap": "Snap",
+    "ui.assemble_snap_axes": "Axes",
+    "ui.assemble_snap_centres": "Centers",
+    "ui.assemble_snap_corners": "Corners",
+    "ui.assemble_snap_middles": "Middles"
+  },
+  "ar": {
+    "ui.assemble_snap": "الالتقاط",
+    "ui.assemble_snap_axes": "المحاور",
+    "ui.assemble_snap_centres": "المراكز",
+    "ui.assemble_snap_corners": "الزوايا",
+    "ui.assemble_snap_middles": "المنتصفات"
+  },
+  "he": {
+    "ui.assemble_snap": "הצמדה",
+    "ui.assemble_snap_axes": "צירים",
+    "ui.assemble_snap_centres": "מרכזים",
+    "ui.assemble_snap_corners": "פינות",
+    "ui.assemble_snap_middles": "אמצעים"
+  },
+  "ja": {
+    "ui.assemble_snap": "スナップ",
+    "ui.assemble_snap_axes": "軸",
+    "ui.assemble_snap_centres": "中心",
+    "ui.assemble_snap_corners": "角",
+    "ui.assemble_snap_middles": "中点"
+  },
+  "vi": {
+    "ui.assemble_snap": "Bắt điểm",
+    "ui.assemble_snap_axes": "Trục",
+    "ui.assemble_snap_centres": "Tâm",
+    "ui.assemble_snap_corners": "Góc",
+    "ui.assemble_snap_middles": "Trung điểm"
+  },
+  "zh": {
+    "ui.assemble_snap": "捕捉",
+    "ui.assemble_snap_axes": "轴",
+    "ui.assemble_snap_centres": "中心",
+    "ui.assemble_snap_corners": "角点",
+    "ui.assemble_snap_middles": "中点"
+  },
+  "en-GB": {
+    "ui.assemble_snap_centres": "Centres"
+  }
+}

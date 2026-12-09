@@ -3,7 +3,7 @@
 
 use crate::selection::BoxSel;
 use solidcraft_engine::geom::bspline::HPoint;
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::Vec3;
 
 use solidcraft_kernel::services::forms_view_queries::native_face::{
     self as exact, RegionBoundary, contains, segment_touches_box, visibility_outside,

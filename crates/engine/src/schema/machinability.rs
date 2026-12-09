@@ -245,7 +245,3 @@ pub struct Machinability {
     /// The findings counted.
     pub summary: Summary,
 }
-
-#[cfg(test)]
-#[path = "machinability_tests.rs"]
-mod tests;

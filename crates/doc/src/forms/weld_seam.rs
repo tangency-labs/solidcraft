@@ -2,7 +2,7 @@
 use crate::{DocError, Document, FeatureId, FeatureKind, Operation, Result};
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::subdivision::hierarchy::{FreeRimSide, Hierarchy};
+use solidcraft_feature_forms::hierarchy::{FreeRimSide, Hierarchy};
 
 const MAX_RIM_SIDES: usize = 256;
 

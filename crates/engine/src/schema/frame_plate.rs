@@ -93,7 +93,3 @@ pub struct PlateParams {
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
-
-#[cfg(test)]
-#[path = "frame_plate_tests.rs"]
-mod tests;

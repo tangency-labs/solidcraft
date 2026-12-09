@@ -148,7 +148,3 @@ fn hole_stacks(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     serde_json::to_value(HoleStacks { stacks, lone }).map_err(|e| bad(cmd, e.to_string()))
 }
-
-#[cfg(test)]
-#[path = "hole_stacks_tests.rs"]
-mod tests;

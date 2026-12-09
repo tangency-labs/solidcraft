@@ -929,6 +929,65 @@ pub fn bridge_frame(app: &mut SolveApp, ctx: &egui::Context, motion: BridgeMotio
     moved || viewed
 }
 
+/// The 3D mouse key a device app's `motion` and `button` are read and saved under (calibration,
+/// button jobs): `bridge ` and the name it gave for its device, else for itself.
+pub fn bridge_device(name: &str) -> String {
+    format!("{BRIDGE_DEVICE_PREFIX}{name}")
+}
+
+/// What every [`bridge_device`] key starts with.
+pub const BRIDGE_DEVICE_PREFIX: &str = "bridge ";
+
+/// The 3D mouse key a device read over OpenAxis (Rotatrix's ball, through its desktop app) is read
+/// and saved under: `openaxis ` and the name its server gave.
+pub fn openaxis_device(name: &str) -> String {
+    format!("{OPENAXIS_DEVICE_PREFIX}{name}")
+}
+
+/// What every [`openaxis_device`] key starts with.
+pub const OPENAXIS_DEVICE_PREFIX: &str = "openaxis ";
+
+/// Whether `device` is a 3D mouse that another program reads and hands on already calibrated (the
+/// navigation bridge's, or one read over OpenAxis): there is nothing to calibrate here.
+pub fn read_by_device_app(device: &str) -> bool {
+    device.starts_with(BRIDGE_DEVICE_PREFIX) || device.starts_with(OPENAXIS_DEVICE_PREFIX)
+}
+
+/// One axis of a cap read by another program (a device app's `motion`), a share of the cap's full deflection (-1 to 1; a value
+/// past that is the cap at the end of its travel, and one that isn't a finite number is none), in
+/// the raw units a cap reports: 0 stays 0, and any other value lands past the dead zone by its share
+/// of the travel there is beyond it, so [`DriverMapping::apply`] reads back the share sent. Shares
+/// under about 0.0015 round to rest.
+pub fn cap_units(share: f64) -> i16 {
+    let share = bridge_step(share).clamp(-1.0, 1.0);
+    if share == 0.0 {
+        return 0;
+    }
+    // Within ±FULL_TRAVEL, so the cast is exact.
+    (share.signum() * (DEAD_ZONE + share.abs() * (FULL_TRAVEL - DEAD_ZONE))).round() as i16
+}
+
+/// A device app's six `motion` shares (tx, ty, tz, rx, ry, rz) as a cap's reading.
+pub fn share_axes(shares: [f64; 6]) -> Axes {
+    shares.map(cap_units).into()
+}
+
+/// One frame of a 3D mouse that another program reads and hands on as shares of full deflection
+/// (the navigation bridge's `motion`, or any other client of a device's own program): the device,
+/// keyed `device` (for the bridge, [`bridge_device`]), is the 3D mouse read this frame, and
+/// `shares` (tx, ty, tz, rx, ry, rz, see [`cap_units`]) its reading, zeros at rest. Call it every
+/// frame while that device is the one read, as the HID reader calls [`navigate_frame`]. It goes
+/// through [`navigate_frame`] as a cap read without a driver profile does (3DxWare's object mode),
+/// so calibration, axis assignment, invert, speed, the motion model, the Traced pivot and its rest,
+/// horizon lock and the sketch rules all apply. `arrived` says whether a reading came since the
+/// last frame (the calibration window needs it). Its keys go to [`buttons_hook`] with the same
+/// `device`. Returns whether the view got motion.
+pub fn cap_shares_frame(app: &mut SolveApp, ctx: &egui::Context, device: String, shares: [f64; 6], arrived: bool, seconds: f64) -> bool {
+    app.space_mouse.device = Some(device);
+    app.space_mouse.retained = !arrived;
+    navigate_frame(app, ctx, DriverMapping::object_mode(), share_axes(shares), seconds)
+}
+
 /// The cap's `motion` as the chosen motion model moves the view. Object moves the model the way
 /// the cap goes. Target camera moves the camera that way instead, so the model goes the other way
 /// along every axis; the view still turns around the same point. The user's per-axis Invert is
@@ -944,8 +1003,13 @@ pub fn moved_as(motion: Motion, model: crate::prefs::SpaceMouseMotion) -> Motion
 /// per second to pan and about two radians per second to turn, independent of frame rate.
 fn normalized(value: i16) -> f64 {
     let v = f64::from(value);
-    if v.abs() <= 20.0 { 0.0 } else { v.signum() * ((v.abs() - 20.0) / 330.0).min(1.0) }
+    if v.abs() <= DEAD_ZONE { 0.0 } else { v.signum() * ((v.abs() - DEAD_ZONE) / (FULL_TRAVEL - DEAD_ZONE)).min(1.0) }
 }
+
+/// The raw reading, either way of 0, that counts as rest.
+const DEAD_ZONE: f64 = 20.0;
+/// The raw reading of a full deflection ([`FULL_SCALE`]).
+const FULL_TRAVEL: f64 = 350.0;
 
 #[cfg(test)]
 mod tests {
@@ -2505,6 +2569,83 @@ mod tests {
         let summed = (0..10).fold(BridgeMotion::default(), |sum, _| sum.plus(BridgeMotion { pan: [f64::MAX, 1.0], ..Default::default() }));
         assert_eq!(summed.pan, [BRIDGE_MAX_STEP, 10.0]);
         assert_eq!(BridgeMotion { zoom: f64::NAN, ..Default::default() }.plus(BridgeMotion::default()), BridgeMotion::default());
+    }
+
+    /// A device app's `motion` shares read back as the cap's: 1 is full deflection, a share is that
+    /// share of the travel past the dead zone, and values past the travel or not numbers are clamped.
+    #[test]
+    fn a_device_apps_motion_shares_are_the_caps_deflection() {
+        for share in [0.0, 0.25, -0.5, 1.0, -1.0, 0.003] {
+            let read = DriverMapping::default().apply(share_axes([share; 6]));
+            for value in read.translation.into_iter().chain(read.rotation) {
+                // Rounded to a whole raw unit: within half of one of the 330 past the dead zone.
+                assert!((value - share).abs() <= 0.5 / 330.0 + 1e-12, "{share} read as {value}");
+            }
+        }
+        assert_eq!(cap_units(1.0), FULL_SCALE);
+        assert_eq!(cap_units(5.0), FULL_SCALE, "past full deflection is full deflection");
+        assert_eq!(cap_units(f64::NAN), 0);
+        assert_eq!(cap_units(-f64::INFINITY), 0);
+        assert!(!share_axes([0.001; 6]).moving(), "a share too small to see is rest");
+    }
+
+    /// A device app's `motion` moves the view exactly as the same values from a 3D mouse on HID,
+    /// read without a driver profile: in both motion models, with an axis inverted and with the horizon
+    /// kept level.
+    #[test]
+    fn a_device_apps_motion_moves_the_view_as_the_same_cap_does() {
+        use crate::prefs::SpaceMouseMotion;
+        // Shares whose raw units are whole, so both paths read the same numbers: (raw - 20) / 330.
+        let shares = [0.5, -0.25, 0.1, 0.4, -0.3, 0.2];
+        let cap = Axes { translation: [185, -103, 53], rotation: [152, -119, 86] };
+        assert_eq!(share_axes(shares), cap);
+        for model in [SpaceMouseMotion::Object, SpaceMouseMotion::TargetCamera] {
+            for reverse in [[false; 6], [true, false, false, false, true, false]] {
+                for lock in [false, true] {
+                    let ctx = window(true);
+                    let setup = || {
+                        let mut app = app();
+                        app.preferences.space_mouse_motion = model;
+                        app.preferences.space_mouse_reverse = reverse;
+                        app.preferences.space_mouse_horizon_lock = lock;
+                        app.preferences.space_mouse_model_pivot = true;
+                        app.preferences.nav_bridge_enabled = true;
+                        app
+                    };
+                    let page = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+                    let mut hid = setup();
+                    hid.space_mouse.device = Some("hid 046d:c62b".into());
+                    let mut from_app = setup();
+                    for _ in 0..5 {
+                        assert!(frame(&mut hid, &ctx, DriverMapping::object_mode(), cap, 0.016));
+                        assert!(cap_shares_frame(&mut from_app, &ctx, bridge_device("Rotatrix"), shares, true, 0.016));
+                        crate::navigation::device(&mut from_app, page, crate::navigation::NavCaps::MODEL);
+                    }
+                    let what = format!("{model:?} reverse {reverse:?} lock {lock}");
+                    assert_ne!(hid.cam, app().cam, "{what}: the cap moved the view");
+                    assert_eq!(from_app.cam, hid.cam, "{what}");
+                    assert_eq!(from_app.viewport.device_pivot, hid.viewport.device_pivot, "{what}: the same Traced point");
+                    assert_eq!(from_app.space_mouse.device.as_deref(), Some("bridge Rotatrix"));
+                    // Rest from the app lets go of the turning point, as the cap's does.
+                    cap_shares_frame(&mut from_app, &ctx, bridge_device("Rotatrix"), [0.0; 6], true, 0.016);
+                    assert_eq!(from_app.viewport.device_pivot, None, "{what}");
+                }
+            }
+        }
+    }
+
+    /// A device app's keys run the jobs set for them in the Buttons section, as a 3D mouse's do.
+    #[test]
+    fn a_device_apps_keys_run_their_button_jobs() {
+        let mut app = app();
+        let ctx = window(true);
+        let device = bridge_device("Rotatrix");
+        app.preferences.space_mouse_buttons.insert(device.clone(), [(2, ButtonJob::Key(ButtonKey::Esc))].into_iter().collect());
+        let seen = |down: ButtonSet, taps: ButtonSet| Buttons { device: Some(device.clone()), down, taps, ..Default::default() };
+        press_seen(&mut app, &ctx, seen(ButtonSet::EMPTY, ButtonSet::EMPTY));
+        assert_eq!(escapes(&press_seen(&mut app, &ctx, seen(ButtonSet::of(2), ButtonSet::of(2)))), 1, "pressed once");
+        assert!(app.space_mouse.seen.contains(2), "the Buttons section lists it");
+        assert_eq!(escapes(&press_seen(&mut app, &ctx, seen(ButtonSet::of(2), ButtonSet::EMPTY))), 0, "held, not pressed again");
     }
 
     #[test]

@@ -1,5 +1,7 @@
-//! The Line tool's switch to tangent arcs and back (#9489), with Preferences › Sketch asking for
-//! it: leave the chain's last point, come back and hold the pointer still on it. While switched
+//! The Line tool's tangent arcs. Press on the chain's last point and drag: a tangent arc follows
+//! the pointer, the release places it and the chain goes on as lines. With Preferences › Sketch
+//! asking for it (#9489), a rest also switches: leave the chain's last point, come back and hold
+//! the pointer still on it, and the chain draws arcs until the same again. While switched
 //! the tool is `sketch.arc.tangent`, so the arc is that command's and whatever asks which tool is
 //! out gets the true answer; [`LineChain`] is what makes it part of the chain.
 
@@ -39,6 +41,18 @@ pub struct LineChain {
     /// Where each segment started and the curve the chain was on there, oldest first: where it
     /// goes back to when Undo takes that segment away (#10016).
     back: Vec<((Vec2, Option<String>), Option<String>)>,
+    /// A press on the last point is being dragged into an arc.
+    drag: Option<ArcDrag>,
+}
+
+/// A press on the chain's last point that became a drag: the arc follows the pointer until the
+/// release places it.
+#[derive(Clone, Copy, Debug)]
+struct ArcDrag {
+    /// Where the press was (screen points).
+    from: Pos2,
+    /// The chain was drawing lines, and goes back to them once the arc is placed or dropped.
+    lines: bool,
 }
 
 impl LineChain {
@@ -92,7 +106,8 @@ pub fn rejoin(app: &SolveApp, t: &mut Tool) {
     t.pts = pts;
     t.lined.clear();
     crate::sketch_dims::reset(t);
-    t.chain = LineChain { curve, back, ..LineChain::default() };
+    let drag = t.chain.drag;
+    t.chain = LineChain { curve, back, drag, ..LineChain::default() };
 }
 
 /// A drawing snap has no point id until the command materializes it. Keep its picked position
@@ -136,12 +151,7 @@ pub fn follow_pointer(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, poin
     if crate::sketch3d::active(app) || app.dialog.is_some() || crate::dim_view::editing() {
         return;
     }
-    let screen = {
-        let state = crate::open_meshing::session_world(&app.session);
-        let plane = app.session.active_sketch.and_then(|s| state.sketch(s)).map(|ss| ss.plane);
-        let last = app.tool.as_ref().and_then(|t| t.pts.first()).map(|p| p.0);
-        plane.zip(last).and_then(|(plane, last)| proj.to_screen(plane.to_world(last)))
-    };
+    let screen = last_point_on_screen(app, proj);
     let now = ctx.input(|i| i.time);
     let Some(chain) = app.tool.as_mut().map(|t| &mut t.chain) else { return };
     let (Some(p), Some(point)) = (pointer, screen) else {
@@ -172,6 +182,82 @@ pub fn follow_pointer(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, poin
     }
 }
 
+/// Whether the pointer at `p` is on the point drawn at `point` (screen points).
+fn on_point(point: Pos2, p: Pos2) -> bool {
+    egui::Rect::from_center_size(point, egui::Vec2::splat(2.0 * ON_POINT)).contains(p)
+}
+
+/// Where the chain's last point is on screen.
+fn last_point_on_screen(app: &SolveApp, proj: &Proj) -> Option<Pos2> {
+    let state = crate::open_meshing::session_world(&app.session);
+    let plane = app.session.active_sketch.and_then(|s| state.sketch(s)).map(|ss| ss.plane);
+    let last = app.tool.as_ref().and_then(|t| t.pts.first()).map(|p| p.0);
+    plane.zip(last).and_then(|(plane, last)| proj.to_screen(plane.to_world(last)))
+}
+
+/// A press of the tool at `press` has become a drag. On the chain's last point, with a segment
+/// to be tangent to, it draws a tangent arc: true, and the drag is the arc's. Anywhere else it is
+/// the click that moved on the way it always was (#2448): false.
+pub fn start_drag(app: &mut SolveApp, proj: &Proj, press: Pos2) -> bool {
+    if !app.tool.as_ref().is_some_and(can_switch) || crate::sketch3d::active(app) || app.dialog.is_some() || crate::dim_view::editing() {
+        return false;
+    }
+    if !last_point_on_screen(app, proj).is_some_and(|point| on_point(point, press)) {
+        return false;
+    }
+    let lines = app.tool.as_ref().is_some_and(|t| t.cmd == LINE);
+    if lines {
+        switch(app);
+    }
+    if let Some(t) = app.tool.as_mut() {
+        t.chain.drag = Some(ArcDrag { from: press, lines });
+        t.chain.back_to_lines = false;
+    }
+    app.set_tool_hint(tr!(app, "ui.line_arc_drag_hint").to_string());
+    true
+}
+
+/// Whether a press on the last point is being dragged into an arc.
+pub fn dragging(app: &SolveApp) -> bool {
+    app.tool.as_ref().is_some_and(|t| t.chain.drag.is_some())
+}
+
+/// The drag has reached `p`: the arc's end follows it. The arc carries on from the chain's last
+/// segment, tangent to it, and bends toward the pointer's side.
+pub fn drag_to(app: &mut SolveApp, proj: &Proj, p: Pos2, shift: bool) {
+    crate::tools::on_hover(app, proj, p, shift);
+}
+
+/// The drag let go at `at` (`None`: outside the view): the arc ends there, unless the pointer came
+/// back onto the point. A chain that was drawing lines goes back to them.
+pub fn end_drag(app: &mut SolveApp, proj: &Proj, at: Option<Pos2>, shift: bool) {
+    let Some(drag) = app.tool.as_mut().and_then(|t| t.chain.drag.take()) else { return };
+    let before = app.status.clone();
+    if let Some(p) = at.filter(|p| !on_point(drag.from, *p)) {
+        crate::tools::on_hover(app, proj, p, shift);
+        crate::tools::on_click(app, proj, p, shift);
+    }
+    // A refused arc (its end straight ahead) has said why: that stays in the status line.
+    let refused = app.status.clone().filter(|s| s.2 && app.status != before);
+    after_drag(app, drag);
+    if let Some((text, _, _)) = refused {
+        app.set_status(text, true);
+    }
+}
+
+/// Back to the mode the drag started in, with the pointer counted as on the point.
+fn after_drag(app: &mut SolveApp, drag: ArcDrag) {
+    if drag.lines && app.tool.as_ref().is_some_and(in_arc_mode) {
+        switch(app);
+        if let Some(t) = app.tool.as_mut() {
+            t.chain.back_to_lines = false;
+        }
+    } else if let Some(t) = app.tool.as_ref() {
+        let hint = if in_arc_mode(t) { tr!(app, "ui.line_arc_hint").to_string() } else { crate::tools::hint(LINE) };
+        app.set_tool_hint(hint);
+    }
+}
+
 /// Lines to tangent arcs, or back. The chain's point and curve go across; the pointer has to leave
 /// the point before it can switch again.
 fn switch(app: &mut SolveApp) {
@@ -190,6 +276,11 @@ fn switch(app: &mut SolveApp) {
 /// Right-click or Esc while drawing tangent arcs: the chain ends as a line chain does, and the Line
 /// tool stays out. False when the tool isn't that.
 pub fn finish(app: &mut SolveApp) -> bool {
+    // Dragging an arc out: Esc drops that arc only, and the chain goes on from its point.
+    if let Some(drag) = app.tool.as_mut().and_then(|t| t.chain.drag.take()) {
+        after_drag(app, drag);
+        return true;
+    }
     if !app.tool.as_ref().is_some_and(in_arc_mode) {
         return false;
     }

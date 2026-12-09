@@ -1571,3 +1571,58 @@ fn a_face_stand_in_takes_half_the_least_stated_half_tolerance() {
     assert_eq!(approximation_tolerance(f64::NAN, 2e-3), 5e-4);
     assert_eq!(approximation_tolerance(0.0, 2e-3), 5e-4);
 }
+
+/// A spline face costs its knots, its rows and its points on top of what a plane cost: the
+/// knots are 8 numbers of 8 bytes, the two rows are two lists, and the four points 24 bytes each.
+#[test]
+fn heap_bytes_counts_a_spline_face_by_its_knots_rows_and_points() {
+    // Both clones: a clone's lists hold no spare room, so only the face's surface differs.
+    let plane = tetra().clone();
+    let mut spline = plane.clone();
+    let Some(face) = spline.faces.get_mut(0) else {
+        panic!("a tetrahedron has faces")
+    };
+    face.surface = Surface::Spline {
+        u_knots: vec![0., 0., 1., 1.],
+        v_knots: vec![0., 0., 1., 1.],
+        points: vec![
+            vec![[0., 0., 0.], [0., 1., 0.]],
+            vec![[1., 0., 0.], [1., 1., 0.]],
+        ],
+    };
+    let expected =
+        8 * size_of::<f64>() + 2 * size_of::<Vec<[f64; 3]>>() + 4 * size_of::<[f64; 3]>();
+    assert_eq!(spline.heap_bytes() - plane.heap_bytes(), expected);
+}
+
+/// A list is counted by its capacity: room reserved for vertices costs what the vertices would.
+#[test]
+fn heap_bytes_counts_a_list_by_its_capacity() {
+    let mut b = tetra();
+    let before = b.heap_bytes();
+    let room = b.vertices.capacity();
+    b.vertices.reserve_exact(room + 100);
+    let added = b.vertices.capacity() - room;
+    assert_eq!(b.heap_bytes() - before, added * size_of::<Vertex>());
+}
+
+/// A blend face is charged at least what its definition's points and knots hold (#19629).
+/// `a_blend(1)` holds 14 points of `[f64; 3]` (two 2 × 2 support nets, a two-point leader and
+/// two two-point seeds), 14 × 24 = 336 bytes, and 28 knots of `f64` (4 + 4 per net, 4 for the
+/// leader and each seed), 28 × 8 = 224 bytes: 560 in all. Charging each item one `f64` gave
+/// 352, short of the points and knots alone.
+#[test]
+fn heap_bytes_charges_a_blend_face_at_least_its_points_and_knots() {
+    let plane = tetra().clone();
+    let mut blended = plane.clone();
+    let Some(face) = blended.faces.get_mut(0) else {
+        panic!("a tetrahedron has faces")
+    };
+    face.surface = blend_label(1);
+    let points_and_knots = 14 * size_of::<[f64; 3]>() + 28 * size_of::<f64>();
+    let charged = blended.heap_bytes() - plane.heap_bytes();
+    assert!(
+        charged >= size_of::<blend::BlendDefinition>() + points_and_knots,
+        "charged {charged}, the points and knots hold {points_and_knots}"
+    );
+}

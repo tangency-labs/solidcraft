@@ -134,6 +134,18 @@ pub fn left_side_inside_circle(centre: [f64; 2], radius: f64, sweep: f64, c: [f6
     }
 }
 
+/// The middle of the shorter piece the circle about `c` of radius `r` is cut into by a crossing `x`
+/// and its mirror image across the line from `c` towards `toward`: the piece that faces `toward`
+/// when the crossings lie within a right angle of it, else the one facing away. Where two circles
+/// cross, the piece of one inside the other faces the other's centre. `None` where `toward` is on
+/// `c`.
+#[must_use]
+pub fn shorter_piece_middle(c: [f64; 2], r: f64, toward: [f64; 2], x: [f64; 2]) -> Option<[f64; 2]> {
+    match which(OpKind::Planar) {
+        Which::Solidcore => Solidcore.shorter_piece_middle(c, r, toward, x),
+    }
+}
+
 /// The angle in radians, in `[0, PI]`, between the planar directions `before` (the first curve's
 /// end tangent) and `after` (the next curve's start tangent): 0 where the path runs straight on,
 /// `PI` where it doubles back. The directions need not be unit.

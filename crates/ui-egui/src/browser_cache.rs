@@ -112,7 +112,6 @@ pub(super) struct Cache {
     colors: [Color32; 2],
     /// The interface language the defect tips are worded in.
     language: &'static str,
-    project_link_tools: bool,
     components: BTreeMap<u64, Component>,
     ids: BTreeMap<u64, usize>,
     /// The linked component that keeps an occurrence for its linked design, by the occurrence:
@@ -138,7 +137,6 @@ impl Cache {
         if self.sketch == app.session.active_sketch
             && self.colors == colors
             && self.language == language
-            && self.project_link_tools == app.ui.project_link_tools
             && ((std::ptr::eq(self.doc.as_ptr(), Arc::as_ptr(&app.session.doc)) && std::ptr::eq(self.model.as_ptr(), Arc::as_ptr(&state)))
                 || self.follow_body_rename(app, &state))
         {
@@ -181,7 +179,6 @@ impl Cache {
         self.sketch = app.session.active_sketch;
         self.colors = colors;
         self.language = language;
-        self.project_link_tools = app.ui.project_link_tools;
     }
 
     fn follow_body_rename(&mut self, app: &SolveApp, state: &Arc<ModelState>) -> bool {
