@@ -408,6 +408,9 @@ pub struct Written {
     /// The EDGE_CURVE of each record edge, in the record's edge order (0 for an edge no written
     /// face uses).
     pub edges: Vec<u64>,
+    /// The VERTEX_POINT of each record vertex, in the record's vertex order (0 for a vertex no
+    /// written edge ends at).
+    pub vertices: Vec<u64>,
 }
 
 /// A solid of a record: the outer shell of a material region and the shells of the voids inside it.
@@ -572,6 +575,7 @@ fn named_brep(g: &mut GeomWriter<'_>, b: &Brep, name: &str, use_form: fn(&BSurfa
     }
     out.faces = w.faces.iter().map(|f| f.map_or(0, |(id, _)| id)).collect();
     out.edges = w.edges.iter().map(|e| e.unwrap_or(0)).collect();
+    out.vertices = w.vertices.iter().map(|v| v.unwrap_or(0)).collect();
     Ok(out)
 }
 

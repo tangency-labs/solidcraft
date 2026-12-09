@@ -452,8 +452,12 @@ fn resolve_with_analysis(s: &mut Session, held: &joints::Held, analysis: joints:
 fn apply_solution(s: &mut Session, sol: &joints::Solution, adjust_base: bool) {
     // `placed`: the copies flexible occurrences of linked subassemblies have of their parts.
     if !sol.world.is_empty() || !sol.placed.is_empty() {
-        let mut next = (*s.doc).clone();
-        if next.apply_joint_solution(sol) {
+        // Copied only once the solution writes to it: most solves (each joint `joint.rigid_group`
+        // makes, as built) move nothing, and copying the whole design for each made the command
+        // quadratic (#28896).
+        if let Some(mut next) = s.doc.with_joint_solution(sol) {
+            #[cfg(test)]
+            solve_counts::copied();
             let mut moved = BTreeSet::new();
             // A part an exploded view shows apart that the joints move keeps being shown apart:
             // the view's own shift, its shown placement over the design's in the parent's frame,
@@ -1824,6 +1828,14 @@ fn limits_param(s: &Session, p: &Value, kind: JointKind, cmd: &str) -> Result<Ve
     Ok(out)
 }
 
+/// Refuses a joint side on a mirrored occurrence, or on a part reached through one.
+fn not_placed_by_mirror(s: &Session, side: &JointOrigin, cmd: &str) -> Result<()> {
+    for id in std::iter::once(side.occurrence).chain(side.inside.iter().copied()) {
+        super::component::mirror::placed_by_mirror(s, id, cmd)?;
+    }
+    Ok(())
+}
+
 /// A joint's two origins on different occurrences (joint.create and joint.edit). Several parts as
 /// bodies of one component (a multi-body STEP import, #1239) say how to get two components.
 fn check_sides(s: &Session, a: &JointOrigin, b: &JointOrigin, cmd: &str) -> Result<()> {
@@ -1924,6 +1936,10 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value) -> Result<Value> {
     j.a = s.doc.through_subassembly(&j.a);
     j.b = s.doc.through_subassembly(&j.b);
     check_sides(s, &j.a, &j.b, "joint.create")?;
+    // A mirror places its occurrence after the joints are solved, so a joint to one would not hold.
+    for side in [&j.a, &j.b] {
+        not_placed_by_mirror(s, side, "joint.create")?;
+    }
     // Relations, constraints and loop-closing typed joints start where their parts are. A typed joint in
     // an open chain keeps its usual initial values; explicitly supplied values also keep theirs.
     // A joint on a plane or axis side anchors its part to that geometry: it starts where its
@@ -2596,6 +2612,7 @@ pub const MAX_REACH_JOINTS: usize = 1000;
 fn reach(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "joint.reach";
     let occ = occurrence_id(s, p.get("occurrence"), cmd)?;
+    super::component::mirror::placed_by_mirror(s, occ, cmd)?;
     // The copy of it to move, when it is inside a sub-assembly placed more than once.
     let path = match p.get("path").filter(|path| !path.is_null()) {
         Some(_) => super::component::occurrence_path(s, p, occ, cmd)?,
@@ -3767,6 +3784,9 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         let orig_a = a.as_ref().unwrap_or(&j.a);
         let orig_b = b.as_ref().unwrap_or(&j.b);
         check_sides(s, orig_a, orig_b, cmd)?;
+        for side in [orig_a, orig_b] {
+            not_placed_by_mirror(s, side, cmd)?;
+        }
         if j.constraint == Some(joints::Constraint::Center) && (!plain || kind.is_none_or(|kind| kind == j.kind)) {
             constraint::check_center_sides(orig_a, orig_b, cmd)?;
         }
@@ -3823,7 +3843,11 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         let kept = joints::keep_in_place_params(&s.doc, &st, &candidate, &q_cur, forbids_lateral).map_err(|e| bad(cmd, e))?;
         check_alignment_offsets(&candidate.a, &candidate.b, kept.offset_xy, cmd)?;
         if candidate.constraint.is_some() && kept.offset_xy != [0.0, 0.0] {
-            return Err(bad(cmd, "lateral offsets require a plain joint; assembly constraints keep their reference geometry"));
+            let lat_err = f64::hypot(kept.offset_xy[0], kept.offset_xy[1]);
+            return Err(bad(
+                cmd,
+                format!("lateral offsets require a plain joint; assembly constraints keep their reference geometry (lateral offset {lat_err:.4} mm)"),
+            ));
         }
         candidate.flip = kept.flip;
         candidate.offset_xy = kept.offset_xy;
@@ -4345,6 +4369,17 @@ pub(super) mod solve_counts {
 
     thread_local! {
         static COUNTS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        static COPIES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// `apply_solution` copied the design to write a solution to it.
+    pub fn copied() {
+        COPIES.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The copies since the last call.
+    pub fn take_copies() -> usize {
+        COPIES.with(|c| c.replace(0))
     }
 
     pub fn record(analysis: Analysis) {

@@ -900,6 +900,18 @@ impl FootBlend {
         Ok(det::atan2(a.cross(b).length(), a.dot(b)))
     }
 
+    /// The root at the middle of the leader, where [`FootBlend::middle_angle`] reads the angle.
+    /// (not upstream, #28032: the point a weld reads its parts' thickness at, on the stretch two
+    /// parts' faces really meet along, where a part ends before the other's edge does.)
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluation.
+    pub fn middle_root(&self, k: &Kernel) -> Result<Point3> {
+        self.root_at(k, self.interval.evaluate(0.5))
+            .map(|(root, _)| root)
+    }
+
     /// Support `i`'s foot at the root `root` (tangent `tangent`) at the leg `z`: from the
     /// root's direction into the face, and, where that misses, from `near`'s foot (the
     /// previous station's). The foot, its parameters and the root's, or why it was missed.
@@ -1760,8 +1772,12 @@ impl FootBlend {
             SolidError::Failed(failure) => failure,
             other => return Ok(other),
         };
-        let Some(fit) = failure.fit else {
-            return Ok(SolidError::Failed(failure));
+        // where no size builds, the search runs as for a size of 0, below which it finds none;
+        // an error of its evaluations is returned as for any size
+        let fit = match (failure.fit, failure.none_builds) {
+            (Some(fit), _) => fit,
+            (None, Some(measure)) => Fit::closed(0.0, measure, Bound::AtMost, None),
+            (None, None) => return Ok(SolidError::Failed(failure)),
         };
         let size = match fit.measure {
             FitMeasure::Leg if no_toe => {
@@ -1794,7 +1810,7 @@ impl FootBlend {
         // the same fit at the size found: its bound and whether it is met hold for it too
         let mut fit = fit;
         fit.size = size;
-        failure.fit = Some(fit);
+        failure.set_fit(fit);
         Ok(SolidError::Failed(failure))
     }
 

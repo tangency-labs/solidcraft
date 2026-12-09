@@ -1,7 +1,7 @@
 //! Headless test fixtures. Callers retain frame counts, input and command parameters.
 use crate::{Services, SolveApp, scenario::Harness};
 use serde_json::{Value, json};
-use solidcraft_engine::{Sel, Session};
+use solidcraft_engine::Sel;
 
 // The generic frame and event helpers are the kit's; SolidCraft's tests use them under these names.
 pub(crate) use crate::ui_kit::test_support::{each_shape, key, pointer, raw_frame as frame, text_shapes};
@@ -95,7 +95,7 @@ pub(crate) fn host_data() {
 }
 
 pub(crate) fn app_with_script(script: Value) -> SolveApp {
-    let mut session = Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.run_script(&script).unwrap();
     SolveApp::new(session, Services::default())
 }

@@ -3,6 +3,21 @@
 #[allow(unused_imports)]
 pub use solidcraft_engine::cmd::*;
 
+/// [`solidcraft_engine::cmd::command_specs`], with every command family installed first (a test
+/// that lists the commands before making a session would otherwise see the lookup panic).
+#[allow(dead_code)]
+pub(crate) fn command_specs() -> Vec<&'static CommandSpec> {
+    solidcraft_engine_app::install();
+    solidcraft_engine::cmd::command_specs()
+}
+
+/// [`solidcraft_engine::cmd::find_command`], with every command family installed first.
+#[allow(dead_code)]
+pub(crate) fn find_command(id: &str) -> Option<&'static CommandSpec> {
+    solidcraft_engine_app::install();
+    solidcraft_engine::cmd::find_command(id)
+}
+
 #[path = "."]
 pub(crate) mod assembly_stability {
     #[allow(unused_imports)]
@@ -18,11 +33,23 @@ pub(crate) mod cell_grid {
 }
 #[path = "."]
 pub(crate) mod component {
+    #[path = "."]
+    pub(crate) mod drag {
+        #[path = "component_drag_tests.rs"]
+        mod tests;
+    }
+    #[path = "."]
+    pub(crate) mod foreign {
+        #[path = "component_foreign_tests.rs"]
+        mod tests;
+    }
     #[path = "component_history_tests.rs"]
     mod history_tests;
 }
 #[path = "."]
 pub(crate) mod config {
+    #[path = "config_certificate_tests.rs"]
+    mod certificate_tests;
     #[path = "config_style_tests.rs"]
     mod style_tests;
 }
@@ -62,6 +89,7 @@ pub(crate) mod features {
     mod lineage_face_tests;
     mod loft_centerline_tests;
     mod loft_rails_tests;
+    mod model_axis_tests;
     mod offset_chain_tangent_tests;
     mod offset_edit_guard_tests;
     mod offset_ends_tests;
@@ -75,7 +103,18 @@ pub(crate) mod features {
     mod single_hole_tests;
     mod stable_profiles_sides_tests;
     mod stacked_face_tests;
+    mod sweep_options_tests;
     mod sweep_rails_tests;
+    mod thin_extrude_tests;
+}
+#[path = "."]
+pub(crate) mod file {
+    mod sdf_tests;
+    /// The helpers of src/cmd/urdf_tests.rs that sdf_tests uses; the URDF tests stay in the library.
+    #[allow(dead_code)]
+    mod urdf_tests {
+        include!("../../../src/cmd/urdf_test_helpers.rs");
+    }
 }
 #[path = "."]
 pub(crate) mod free_occurrences {
@@ -98,6 +137,11 @@ pub(crate) mod hole_stacks {
 pub(crate) mod holes {
     #[path = "holes_tests.rs"]
     mod tests;
+}
+#[path = "."]
+pub(crate) mod inspect {
+    #[path = "pbr_appearance_tests.rs"]
+    mod pbr_tests;
 }
 mod kernel_heal_tests;
 #[path = "."]
@@ -124,6 +168,9 @@ pub(crate) mod notes {
 pub(crate) mod parameter_sweep {
     #[path = "parameter_sweep_tests.rs"]
     mod tests;
+}
+pub(crate) mod render {
+    mod light_union_tests;
 }
 #[path = "."]
 pub(crate) mod sheet {

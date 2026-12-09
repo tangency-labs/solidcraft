@@ -1012,6 +1012,47 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         )
     }
 
+    fn remate_edge(
+        &mut self,
+        kernels: &mut BooleanKernels<'_>,
+        primary: &mut Brep,
+        other: &mut Brep,
+        attributes: &mut AttributeStore,
+        from: (EdgeId, EdgeId),
+        to: (EdgeId, EdgeId),
+    ) -> Result<()> {
+        let pair_of = |(e, oe): (EdgeId, EdgeId)| {
+            (
+                arena_pair::encode(EntityRef::Edge(e), false),
+                arena_pair::encode(EntityRef::Edge(oe), true),
+            )
+        };
+        let (from, to) = (pair_of(from), pair_of(to));
+        Context::with_notification_context(kernels.primary, |k, context| {
+            let mut pair = ArenaPair::new(
+                primary,
+                Some(other),
+                &mut self.curves,
+                &mut self.extra_curves,
+                &mut self.records,
+                attributes,
+                cache_kernels(k, kernels.other.as_deref(), context),
+                context,
+                kernels.other.as_deref_mut().map(|k| &mut k.context),
+                self.keys,
+            );
+            self.merge.intersector.with_intersector(
+                &mut self.intersector,
+                arena_pair::encode,
+                arena_pair::decode,
+                |ti| {
+                    ti.remove_relationship(Some(from.0), Some(from.1))?;
+                    ti.relate(k, &mut pair, Some(to.0), Some(to.1))
+                },
+            )
+        })?
+    }
+
     fn close_intersection_loop(
         &mut self,
         kernels: &mut BooleanKernels<'_>,
@@ -2629,6 +2670,102 @@ mod tests {
     }
 
     #[test]
+    fn boolean_solve_reads_the_kept_tree_and_discards_an_interrupted_build() {
+        use crate::boolean::topology_intersector::p1::solve_with_face_caches;
+        use crate::kernel::CancelToken;
+        use crate::query::face::p2::face_surface_cache;
+
+        let mut k = Kernel::default();
+        let mut brep =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Vec3::ZERO, 3.0, 10.0)
+                .unwrap();
+        k.context.set_doing_boolean(true);
+        let face = brep
+            .faces()
+            .ids()
+            .find(|&face| {
+                !matches!(
+                    brep.face(face).unwrap().surface.as_ref().unwrap().kind(),
+                    crate::surface::surface::p2::SurfaceKind::Plane(_)
+                )
+            })
+            .unwrap();
+        let face_handle = arena_pair::encode(EntityRef::Face(face), false);
+        let solve = |k: &mut Kernel, brep: &mut Brep| {
+            Context::with_notification_context(k, |k, context| {
+                let mut curves = Vec::new();
+                let mut extra = Vec::new();
+                let mut records = crate::topology::topology::NotifyRecords::new();
+                let mut attrs = AttributeStore::new();
+                let settings = cache_kernels(k, None, context);
+                let mut pair = ArenaPair::new(
+                    brep,
+                    None,
+                    &mut curves,
+                    &mut extra,
+                    &mut records,
+                    &mut attrs,
+                    settings,
+                    context,
+                    None,
+                    NotificationKeys::Namespace(4),
+                );
+                solve_with_face_caches(k, &mut pair, |objects| {
+                    let handle = objects.face_surface(face_handle)?;
+                    let surface = objects.surface(handle)?;
+                    objects
+                        .surface_solve_context()
+                        .unwrap()
+                        .build_surface_cache(k, surface, Some(handle))
+                })
+            })
+            .unwrap()
+        };
+
+        assert!(solve(&mut k, &mut brep).unwrap().have_t_surface_cache);
+        let mut kept = face_surface_cache(&k, &mut brep, face).unwrap();
+        assert!(kept.cache.base().have_t_surface_cache);
+        kept.cache.base_mut().process_boundary_curves = true;
+        kept.release();
+        assert!(solve(&mut k, &mut brep).unwrap().process_boundary_curves);
+
+        let has_cache = |b: &Brep| {
+            b.face(face)
+                .unwrap()
+                .surface
+                .as_ref()
+                .unwrap()
+                .has_trim_cache()
+        };
+        brep.face(face)
+            .unwrap()
+            .surface
+            .as_ref()
+            .unwrap()
+            .delete_trim_cache();
+        let unbuilt = face_surface_cache(&k, &mut brep, face).unwrap();
+        assert!(unbuilt.cache.base().tree().is_none());
+        unbuilt.release();
+        assert!(has_cache(&brep));
+        k.set_cancel_token(CancelToken::after_polls(1));
+        assert!(matches!(
+            solve(&mut k, &mut brep),
+            Err(SolidError::Cancelled { .. })
+        ));
+        k.clear_cancel_token();
+        // The interrupted build published nothing: the kept cache is still without tree.
+        assert!(has_cache(&brep));
+        let unbuilt = face_surface_cache(&k, &mut brep, face).unwrap();
+        assert!(unbuilt.cache.base().tree().is_none());
+        unbuilt.release();
+        assert!(solve(&mut k, &mut brep).unwrap().have_t_surface_cache);
+        // The next solve's build became the kept tree.
+        let kept = face_surface_cache(&k, &mut brep, face).unwrap();
+        assert!(kept.cache.base().have_t_surface_cache);
+        kept.release();
+    }
+
+    #[test]
     fn wire_stage_uses_other_context_marks_and_resets_output() {
         let mut adapter = KernelManifoldIntersector::new(0).unwrap();
         let mut a = Brep::new();
@@ -2765,6 +2902,144 @@ mod tests {
                         assert!(keys.insert(adapter.object_key(other, entity)));
                     }
                 }
+            }
+        }
+    }
+
+    /// #28719: `IIREdgeBrep` builds both classifications from an existing edge's curve and then
+    /// merges them into the two B-reps. When merging splits that edge with `MakeVertexSplitEdge`,
+    /// the edge's live B-spline curve is trimmed in place to one half (lower for `Same`, upper for
+    /// `Opposite`). Snapshotting the curve in `IIREdgeBrep` keeps both halves evaluable so neither
+    /// `merge_point_class` nor `merge_edge_interval` clamps the discarded half to the split vertex.
+    #[test]
+    fn iir_edge_brep_splits_bspline_edge_without_truncating_classification_curve() {
+        use crate::curve::curve::p2::{Curve as SmCurve, CurveKind};
+        use crate::geom::extent1d::Extent1d;
+        use crate::math::Point3;
+        use crate::nurbs::b_spline_curve::p1::BSplineCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::brep::p1 as bp1;
+        use crate::topology::topology::NotifyRecords;
+        use crate::topology::{edge as ed, vertex as vx};
+
+        for flip_primary in [false, true] {
+            let mut k = Kernel::default();
+            let mut other_k = Kernel::default();
+            let mut a = create_box(&mut k, Point3::ZERO, 2.0, 2.0, 2.0).unwrap();
+            a.set_editing_enabled(true);
+
+            // Pick an edge of `a` running along X on its top/front corner, replace its curve with
+            // a cubic B-spline on [0, 1] (whose `trim` drops knots outside the kept half), and
+            // choose the primary edgeuse orientation so `MakeVertexSplitEdge` trims the live curve
+            // to the *other* half from the one `b` overlaps.
+            let target_edge = bp1::edges(&a, None)
+                .unwrap()
+                .into_iter()
+                .find(|&e| {
+                    let (Some(v0), Some(v1)) = (
+                        ed::start_vertex(&a, e).unwrap(),
+                        ed::end_vertex(&a, e).unwrap(),
+                    ) else {
+                        return false;
+                    };
+                    let p0 = vx::point(&a, v0).unwrap();
+                    let p1 = vx::point(&a, v1).unwrap();
+                    (p1.x - p0.x).abs() > 1.5 && p0.y.abs() < 1e-6 && p0.z > 1.5
+                })
+                .expect("box X edge");
+
+            if flip_primary {
+                a.edge_mut(target_edge).unwrap().edgeuses.swap(0, 1);
+            }
+            let primary_eu = ed::primary_edgeuse(&a, target_edge).unwrap().unwrap();
+            let primary_same = a.edgeuse(primary_eu).unwrap().orientation == OrientType::Same;
+
+            // Endpoints ordered along the curve parameter (start -> end).
+            let v_start = ed::start_vertex(&a, target_edge).unwrap().unwrap();
+            let v_end = ed::end_vertex(&a, target_edge).unwrap().unwrap();
+            let p0 = vx::point(&a, v_start).unwrap();
+            let p1 = vx::point(&a, v_end).unwrap();
+            let pts: Vec<CPoint> = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0]
+                .into_iter()
+                .map(|t| {
+                    let p = p0 + (p1 - p0) * t;
+                    CPoint::new(p.x, p.y, p.z, NOW)
+                })
+                .collect();
+            let nurb = crate::nurbs::crv_basic::Curve::new(
+                pts,
+                3,
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap();
+            let bspline = SmCurve::new(CurveKind::BSpline(BSplineCurve::from_nurb(nurb, 3, false)));
+            {
+                let edge_rec = a.edge_mut(target_edge).unwrap();
+                edge_rec.curve = Some(bspline);
+                edge_rec.interval = Extent1d::from_min_max(0.0, 1.0);
+                let eus = edge_rec.edgeuses.clone();
+                for eu in eus {
+                    a.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+                }
+            }
+
+            // Place box `b` so it overlaps the half that `MakeVertexSplitEdge` discards from the
+            // live curve: [0.5, 1.0] when primary_same (live trimmed to [0.0, 0.5]), or [0.0, 0.5]
+            // when !primary_same (live trimmed to [0.5, 1.0]).
+            let half_mid = if primary_same {
+                p0 + (p1 - p0) * 0.75
+            } else {
+                p0 + (p1 - p0) * 0.25
+            };
+            let b_origin = Point3::new(half_mid.x - 0.5, p0.y - 1.0, p0.z);
+            let mut b = create_box(&mut other_k, b_origin, 1.0, 1.0, 1.0).unwrap();
+            b.set_editing_enabled(true);
+
+            let edge_count_before = bp1::edges(&a, None).unwrap().len();
+            let mut records = NotifyRecords::default();
+            let mut attrs = AttributeStore::default();
+            let mut curves = Vec::new();
+            let mut extra = Vec::new();
+            let brep_h = arena_pair::brep_h(0);
+            let other_h = arena_pair::brep_h(1);
+            let edge_h = arena_pair::encode(EntityRef::Edge(target_edge), false);
+            let mut ti = TopologyIntersector::new(Some(brep_h), Some(other_h), 1e-5, 0.1);
+
+            let res: Result<()> = Context::with_notification_context(&mut k, |k, context| {
+                let settings = cache_kernels(k, Some(&other_k), context);
+                let mut pair = ArenaPair::new(
+                    &mut a,
+                    Some(&mut b),
+                    &mut curves,
+                    &mut extra,
+                    &mut records,
+                    &mut attrs,
+                    settings,
+                    context,
+                    Some(&mut other_k.context),
+                    NotificationKeys::Namespace(7),
+                );
+                ti.iir_edge_brep(k, &mut pair, edge_h, other_h, false, true)?;
+                Ok(())
+            })
+            .unwrap();
+            assert!(
+                res.is_ok(),
+                "primary_same={primary_same}: iir_edge_brep failed: {res:?}"
+            );
+            let edges_after = bp1::edges(&a, None).unwrap();
+            assert_eq!(
+                edges_after.len(),
+                edge_count_before + 1,
+                "primary_same={primary_same}: expected target edge to split into two halves"
+            );
+            for e in edges_after {
+                let tol = a.edge(e).unwrap().tolerance;
+                assert!(
+                    tol < 1e-4,
+                    "primary_same={primary_same}: split edge {e:?} tolerance exploded to {tol}"
+                );
             }
         }
     }

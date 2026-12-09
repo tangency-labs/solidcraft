@@ -1,4 +1,4 @@
-//! The solidcore services that stay outside the kernel interface's families (`crate::route`), and
+//! The solidcore services that stay outside the kernel interface's families (the router's), and
 //! the midsurface helpers that are still on their way into one:
 //!
 //! - `constraint`, an exception by decision: the sketch solver's forward-mode dual numbers and the
@@ -60,4 +60,7 @@ pub mod tess {
     pub use solidcore_tess::mesh;
     pub use solidcore_tess::plan;
     pub use solidcore_tess::simplify;
+    /// The plan evaluator's glue in SolidCraft's values: a plan's mesh ([`EvaluateMesh`]), and the
+    /// evaluator's vectors and partials as `cad_values`' (the kernel services' `plan_glue`).
+    pub use solidcraft_kernel_services::plan_glue::{EvaluateMesh, from_kernel, from_kernel3, partials, to_kernel};
 }
