@@ -144,6 +144,18 @@ fn distance_stream_keeps_feature_selection_and_extent_context() {
         changed[0].1[field] = value;
         assert_ne!(stream_key(&draft(1), 7, colors()), stream_key(&changed, 7, colors()), "changed {field} is another setup");
     }
+    // Renamed in Edit Feature, the redefine is followed by a rename: the angle still streams,
+    // and another name is another setup.
+    let renamed = |angle, name| {
+        vec![
+            ("timeline.redefine".into(), json!({"feature": 4, "command": "solid.draft", "params": {"faces":[[5,0,5]],"neutral":"XY","angle":angle}})),
+            ("timeline.rename".into(), json!({"feature": 4, "name": name})),
+        ]
+    };
+    assert!(stream_key(&renamed(1, "Taper"), 7, colors()).is_some(), "a renamed Draft's angle streams");
+    assert_eq!(stream_key(&renamed(1, "Taper"), 7, colors()), stream_key(&renamed(15, "Taper"), 7, colors()));
+    assert_ne!(stream_key(&renamed(1, "Taper"), 7, colors()), stream_key(&renamed(1, "Taper2"), 7, colors()), "another name is another setup");
+    assert!(stream_key(&renamed(1, "Taper")[1..], 7, colors()).is_none(), "a rename on its own doesn't stream");
     let mut mixed = old;
     mixed.push(("select.clear".into(), json!({})));
     assert!(stream_key(&mixed, 7, colors()).is_none());
