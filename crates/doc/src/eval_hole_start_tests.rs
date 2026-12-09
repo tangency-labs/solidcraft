@@ -296,4 +296,29 @@ mod classify_once {
         });
         assert_eq!((mouth + hit, new), (2, 1));
     }
+
+    #[test]
+    fn a_body_only_one_spot_asks_keeps_no_classes_and_its_spot_asks_alone() {
+        let (model, _, _) = plate_with_bore(4);
+        let st = model.state();
+        // One spot over each far box and one on the plate: each body has a single spot to classify.
+        let points: Vec<Vec3> = [(310.0, 10.0, 30.0), (340.0, 10.0, 30.0), (370.0, 10.0, 30.0), (400.0, 10.0, 30.0), (20.0, 30.0, 10.0)]
+            .map(|(x, y, z)| Vec3::new(x, y, z))
+            .into();
+        let dir = Vec3::new(0.0, 0.0, -1.0);
+        let eps = hole_surface_eps(&st);
+        for b in &st.bodies {
+            assert!(hole_points_classes(b, &points, 0, dir, eps).is_empty(), "{}", b.name);
+        }
+        for from_inside in [true, false] {
+            assert_eq!(old_spots(&st, &points, dir, &[], from_inside), new_spots(&st, &points, dir, &[], from_inside));
+        }
+        let old = kernel_calls(|| {
+            old_spots(&st, &points, dir, &[], true);
+        });
+        let new = kernel_calls(|| {
+            new_spots(&st, &points, dir, &[], true);
+        });
+        assert_eq!((old, new), (5, 5));
+    }
 }

@@ -13443,25 +13443,25 @@ fn holes_on_surface(st: &ModelState, points: &[Vec3], dir: Vec3, scope: &[String
 }
 
 /// The classes of `points` from `first` on against `b`, by index in `points`, for those whose
-/// axis meets it, in one call; none at all for a mesh, a body another kernel holds (it answers
-/// one point at a time) or when the call fails, so each point then asks on its own.
+/// axis meets it, in one call. Empty when no call is made or it fails: for a mesh, a body another
+/// kernel holds (it answers one point at a time), a body only one point asks, or a failed call;
+/// each point then asks on its own.
 fn hole_points_classes(b: &ModelBody, points: &[Vec3], first: usize, dir: Vec3, eps: f64) -> Vec<Option<kernel::PointClass>> {
-    let mut classes: Vec<Option<kernel::PointClass>> = points.iter().map(|_| None).collect();
     if b.body.is_mesh() || b.body.held_body().is_some() {
-        return classes;
+        return Vec::new();
     }
     let (asked, at): (Vec<usize>, Vec<Vec3>) =
         points.iter().copied().enumerate().skip(first).filter(|&(_, p)| !hole_axis_misses(b, p, dir, eps)).unzip();
     if at.len() < 2 {
-        return classes;
+        return Vec::new();
     }
     #[cfg(test)]
     hole_start_tests::count_class();
-    if let Ok(found) = b.body.classify_points(&at) {
-        for (k, c) in asked.into_iter().zip(found) {
-            if let Some(slot) = classes.get_mut(k) {
-                *slot = Some(c);
-            }
+    let Ok(found) = b.body.classify_points(&at) else { return Vec::new() };
+    let mut classes: Vec<Option<kernel::PointClass>> = points.iter().map(|_| None).collect();
+    for (k, c) in asked.into_iter().zip(found) {
+        if let Some(slot) = classes.get_mut(k) {
+            *slot = Some(c);
         }
     }
     classes
