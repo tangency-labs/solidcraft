@@ -9643,3 +9643,22 @@ fn bench_offset_leaves_out_corner_tests() {
         println!("| {name} | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
     }
 }
+
+/// Perpendicular between a line and a circle holds the line normal to the curve (#29416): its
+/// direction passes through the circle's centre, as a line from the centre does.
+#[test]
+fn perpendicular_between_a_line_and_a_circle_aims_the_line_at_its_centre() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "ring"}));
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[10, 3], [20, 9]], "connect": false, "infer": false}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.perpendicular", json!({"a": line, "b": "ring"}));
+    let sk = sketch(&s);
+    let (a, b) = sk.curves[sk.curve_index(&line).unwrap()].kind.ends().map(|(p, q)| (sk.point(p).unwrap(), sk.point(q).unwrap())).unwrap();
+    let off_centre = (b - a).cross(Vec2::new(0.0, 0.0) - a) / (b - a).len();
+    assert!(off_centre.abs() < 1e-6, "the line's direction passes through the centre: {off_centre}");
+    // The pick order does not matter.
+    let mut t = new_sketch();
+    run(&mut t, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "ring"}));
+    let other = ids(&run(&mut t, "sketch.line", json!({"points": [[10, 3], [20, 9]], "connect": false, "infer": false}))["curves"])[0].clone();
+    run(&mut t, "sketch.constraint.perpendicular", json!({"a": "ring", "b": other}));
+}

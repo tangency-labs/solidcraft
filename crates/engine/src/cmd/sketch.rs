@@ -4546,9 +4546,22 @@ fn c_perpendicular(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let p = &super::sketch_project::project_operands(s, p, "sketch.constraint.perpendicular", &["a", "b"])?;
     constrain_reply(s, p, "sketch.constraint.perpendicular", |sk| {
-        two_curves_or_axes(sk, p, "sketch.constraint.perpendicular")
-            .and_then(|ab| two_different("sketch.constraint.perpendicular", ab))
-            .map(|(a, b)| ConstraintKind::Perpendicular { a, b })
+        two_curves_or_axes(sk, p, "sketch.constraint.perpendicular").and_then(|ab| two_different("sketch.constraint.perpendicular", ab)).map(
+            |(a, b)| {
+                // A line normal to a circle or arc passes through its centre (#29416): that is
+                // the constraint, as Concentric with a point is a Coincident.
+                let centre = |i: usize| match sk.curves.get(i).map(|c| &c.kind) {
+                    Some(CurveKind::Circle { c, .. } | CurveKind::Arc { c, .. }) => Some(*c),
+                    _ => None,
+                };
+                let line = |i: usize| matches!(sk.curves.get(i).map(|c| &c.kind), Some(CurveKind::Line { .. }));
+                match (centre(a), centre(b)) {
+                    (None, Some(p)) if line(a) => ConstraintKind::PointOnCurve { p, c: a },
+                    (Some(p), None) if line(b) => ConstraintKind::PointOnCurve { p, c: b },
+                    _ => ConstraintKind::Perpendicular { a, b },
+                }
+            },
+        )
     })
 }
 fn c_concentric(s: &mut Session, p: &Value) -> Result<Value> {
