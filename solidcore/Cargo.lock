@@ -36,18 +36,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "cad-mesh"
+name = "cad-geom"
 version = "0.1.0"
 dependencies = [
+ "cad-nurbs",
  "cad-values",
  "serde",
 ]
 
 [[package]]
-name = "cad-geom"
+name = "cad-mesh"
 version = "0.1.0"
 dependencies = [
- "cad-nurbs",
  "cad-values",
  "serde",
 ]
