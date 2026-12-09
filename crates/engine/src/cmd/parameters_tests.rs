@@ -534,6 +534,20 @@ fn parameter_import_preserves_input_and_existing_table_order() {
     assert_eq!(row(&run(&mut s, "parameters.list", json!({})), "a")["value"], 3.0);
 }
 
+/// Forward references resolve through a chain of any length. The rows stay in the file's order,
+/// and in that order a chain of more than 512 rows was refused: "parameters nested too deeply".
+#[test]
+fn parameter_import_resolves_a_long_chain_of_forward_references() {
+    let rows: Vec<String> = (0..600).rev().map(|i| if i == 0 { "p0,1".to_string() } else { format!("p{i},p{} + 1", i - 1) }).collect();
+    let mut s = Session::default();
+    let imported = run(&mut s, "parameters.import", json!({"text": format!("name,expression\n{}\n", rows.join("\n"))}));
+    assert_eq!(imported["imported"].as_array().map(Vec::len), Some(600));
+    assert_eq!(s.doc.params.first().map(|p| p.name.as_str()), Some("p599"));
+    let (values, errors) = s.doc.param_values();
+    assert_eq!(errors.iter().next(), None);
+    assert_eq!(values.get("p599").map(|v| v.v), Some(600.0));
+}
+
 #[test]
 fn parameter_import_keeps_last_duplicate_and_inherited_metadata() {
     let mut s = Session::default();
