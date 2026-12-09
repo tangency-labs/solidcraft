@@ -9,6 +9,8 @@
 
 use core::cmp::Ordering;
 
+use cad_geom::interval::Ivl;
+
 use super::exact_rat::ExactRat;
 use super::{
     cross3, eval_bez_cell, norm3, scale3, try_vec, AffineMap, BezCell, CellVerdict,
@@ -1139,6 +1141,200 @@ fn build_exact_common_grid(
 const MAX_RAW_WITNESS_KNOTS: usize = 256;
 const MAX_RAW_WITNESS_DEGREE: usize = 8;
 
+/// Positive-weight raw tensor de Boor evaluation using one-ULP outward IEEE
+/// operations. Not finding a single strict span (including at a knot or near
+/// overflow) means the probe is unavailable, not equal.
+fn raw_interval_curve(
+    knots: &[f64],
+    degree: usize,
+    count: usize,
+    t: Ivl,
+    mut pole: impl FnMut(usize) -> Option<[Ivl; 4]>,
+) -> Option<[Ivl; 4]> {
+    if !t.is_finite() || degree > MAX_RAW_WITNESS_DEGREE {
+        return None;
+    }
+    let span = (degree..count).find(|&i| {
+        knots.get(i).is_some_and(|&k| k < t.lo) && knots.get(i + 1).is_some_and(|&k| t.hi < k)
+    })?;
+    let first = span.checked_sub(degree)?;
+    let mut d = [[Ivl::from(0.0); 4]; MAX_RAW_WITNESS_DEGREE + 1];
+    for (j, slot) in d.iter_mut().take(degree + 1).enumerate() {
+        *slot = pole(first + j)?;
+    }
+    for r in 1..=degree {
+        for j in (r..=degree).rev() {
+            let i = first + j;
+            let left = Ivl::from(*knots.get(i)?);
+            let right = Ivl::from(*knots.get(i + degree + 1 - r)?);
+            let den = right.sub_ulp(left);
+            if !den.is_positive() {
+                return None;
+            }
+            let alpha = t.sub_ulp(left).div_ulp(den);
+            if !alpha.is_finite() {
+                return None;
+            }
+            // On this strict span and a nondecreasing knot vector the exact
+            // de Boor fraction lies in [0,1], independently of rounding.
+            let alpha = Ivl::new(alpha.lo.max(0.0), alpha.hi.min(1.0));
+            let beta = Ivl::from(1.0).sub_ulp(alpha);
+            let before = *d.get(j - 1)?;
+            let slot = d.get_mut(j)?;
+            for (value, prev) in slot.iter_mut().zip(before) {
+                *value = value.mul_ulp(alpha).add_ulp(prev.mul_ulp(beta));
+            }
+        }
+    }
+    let result = *d.get(degree)?;
+    result.iter().all(|x| x.is_finite()).then_some(result)
+}
+
+fn eval_raw_interval_point(net: &RawBSplineNet, u: Ivl, v: Ivl) -> Option<[Ivl; 3]> {
+    let h = raw_interval_curve(&net.u_knots, net.u_degree, net.u_count, u, |i| {
+        let row = i.checked_mul(net.v_count)?;
+        raw_interval_curve(&net.v_knots, net.v_degree, net.v_count, v, |j| {
+            let idx = row.checked_add(j)?;
+            match &net.poles {
+                RawPoles::Homogeneous(h) => {
+                    let h = *h.get(idx)?;
+                    (h.iter().all(|x| x.is_finite()) && h[3] > 0.0).then_some(h.map(Ivl::from))
+                }
+                RawPoles::Cartesian { .. } => None, // P8 has untouched homogeneous nets.
+            }
+        })
+    })?;
+    if !h[3].is_positive() {
+        return None;
+    }
+    let xyz = [h[0], h[1], h[2]].map(|x| x.div_ulp(h[3]));
+    xyz.iter().all(|x| x.is_finite()).then_some(xyz)
+}
+
+/// At an exactly clamped natural corner the one-sided tensor basis tends to the
+/// corresponding corner control point. Enclose those four limits once for all eight
+/// full-domain dihedral maps. The span immediately inside each end must be nonempty.
+pub(super) fn clamped_corner_intervals(
+    net: &RawBSplineNet,
+    domain: [f64; 4],
+) -> Option<[[Ivl; 3]; 4]> {
+    if net.clip_domain.is_some() {
+        return None;
+    }
+    let clamped = |k: &[f64], degree: usize, count: usize| -> Option<(f64, f64)> {
+        let (&lo, &hi) = k.get(degree).zip(k.get(count))?;
+        (lo.is_finite()
+            && hi.is_finite()
+            && lo < hi
+            && k.get(..=degree)?.iter().all(|&value| value == lo)
+            && k.get(count..)?.iter().all(|&value| value == hi)
+            && lo < *k.get(degree.checked_add(1)?)?
+            && *k.get(count.checked_sub(1)?)? < hi)
+            .then_some((lo, hi))
+    };
+    let (u0, u1) = clamped(&net.u_knots, net.u_degree, net.u_count)?;
+    let (v0, v1) = clamped(&net.v_knots, net.v_degree, net.v_count)?;
+    if [u0, u1, v0, v1] != domain {
+        return None;
+    }
+    let RawPoles::Homogeneous(poles) = &net.poles else {
+        return None;
+    };
+    let last_u = net.u_count.checked_sub(1)?.checked_mul(net.v_count)?;
+    let last_v = net.v_count.checked_sub(1)?;
+    let mut corners = [[Ivl::from(0.0); 3]; 4];
+    for (slot, i) in corners
+        .iter_mut()
+        .zip([0, last_v, last_u, last_u.checked_add(last_v)?])
+    {
+        let [x, y, z, w] = *poles.get(i)?;
+        if !w.is_finite() || w <= 0.0 || ![x, y, z].iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        *slot = [x, y, z].map(|v| {
+            let v = Ivl::from(v);
+            if w == 1.0 {
+                v
+            } else {
+                v.div_ulp(Ivl::from(w))
+            }
+        });
+        if !slot.iter().all(|value| value.is_finite()) {
+            return None;
+        }
+    }
+    Some(corners)
+}
+
+/// If two one-sided corner limits differ under the map, the surfaces cannot
+/// agree on the adjacent open cells. Agreement or overlapping enclosures
+/// proves nothing; a mismatch also does not rule out partial coincidence.
+pub(super) fn dihedral_corner_mismatch(
+    a: &[[Ivl; 3]; 4],
+    b: &[[Ivl; 3]; 4],
+    swap: bool,
+    flip_u: bool,
+    flip_v: bool,
+) -> bool {
+    a.iter().enumerate().any(|(i, source)| {
+        let u = (i >= 2) ^ flip_u;
+        let v = (i & 1 != 0) ^ flip_v;
+        let (u, v) = if swap { (v, u) } else { (u, v) };
+        b.get(2 * usize::from(u) + usize::from(v))
+            .is_some_and(|target| {
+                source
+                    .iter()
+                    .zip(target)
+                    .any(|(x, y)| x.hi < y.lo || y.hi < x.lo)
+            })
+    })
+}
+
+/// A few exact dyadic fractions specify corresponding arguments on both ends
+/// of a direct whole-domain dihedral map, without evaluating a rounded affine
+/// inverse. Every elementary operation encloses its real result by one ULP;
+/// we reject only if one Cartesian coordinate interval is strictly disjoint.
+/// Unknowns, agreement, and non-dihedral maps keep the existing verifier.
+pub(super) fn raw_dihedral_fp_mismatch(
+    a: &RawBSplineNet,
+    b: &RawBSplineNet,
+    swap: bool,
+    flip_u: bool,
+    flip_v: bool,
+) -> bool {
+    if [a, b].into_iter().any(|r| {
+        r.clip_domain.is_some()
+            || r.u_degree.max(r.v_degree) > MAX_RAW_WITNESS_DEGREE
+            || r.u_knots.len().saturating_add(r.v_knots.len()) > MAX_RAW_WITNESS_KNOTS
+    }) {
+        return false;
+    }
+    let lerp = |k: &[f64], degree: usize, count: usize, f| {
+        let Some((&lo, &hi)) = k.get(degree).zip(k.get(count)) else {
+            return Ivl::whole();
+        };
+        Ivl::from(lo).add_ulp(Ivl::from(hi).sub_ulp(Ivl::from(lo)).mul_ulp(Ivl::from(f)))
+    };
+    let at = |r: &RawBSplineNet, u, v| {
+        eval_raw_interval_point(
+            r,
+            lerp(&r.u_knots, r.u_degree, r.u_count, u),
+            lerp(&r.v_knots, r.v_degree, r.v_count, v),
+        )
+    };
+    for (u, v) in [(0.5, 0.5), (0.25, 0.75), (0.75, 0.25), (0.125, 0.375)] {
+        let ub = if flip_u { 1.0 - u } else { u };
+        let vb = if flip_v { 1.0 - v } else { v };
+        let target = if swap { at(b, vb, ub) } else { at(b, ub, vb) };
+        if let (Some(x), Some(y)) = (at(a, u, v), target) {
+            if x.iter().zip(y).any(|(x, y)| x.hi < y.lo || y.hi < x.lo) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Exact nonvanishing Cox basis values at a point strictly within its knot span.
 /// The first value is for control index `span - degree`. All divided knot
 /// differences include the strict positive containing span.
@@ -1245,7 +1441,13 @@ pub(super) fn raw_map_has_point_mismatch(
         f64_slice_to_exact(&b.v_knots)?,
     );
     let mut compared = false;
-    for (fu, fv) in [(0.5, 0.5), (0.25, 0.75), (0.75, 0.25)] {
+    let probes = [(0.5, 0.5), (0.25, 0.75), (0.75, 0.25), (0.125, 0.375)];
+    for (i, (fu, fv)) in probes.into_iter().enumerate() {
+        // Keep the existing work limit unless all three regular probes were
+        // unavailable (for example, every u landed on an interior knot).
+        if i == 3 && compared {
+            break;
+        }
         let u = u0.add(&du.mul(&ExactRat::from_f64(fu)?)?)?;
         let v = v0.add(&dv.mul(&ExactRat::from_f64(fv)?)?)?;
         let (s, t) = map.apply_pair(&u, &v)?;
@@ -3070,6 +3272,97 @@ mod tests {
         // This says the map cannot qualify as full. It does not deny the
         // genuine identical left half, which a deferred exact replay keeps.
         assert_eq!(raw_probe(&a, &b, &id), Some(true));
+    }
+
+    #[test]
+    fn raw_p8_witness_uses_one_off_knot_probe_when_regular_probes_are_unavailable() {
+        let k = [0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0];
+        let xs = [0.0, 0.25, 0.5, 0.75, 1.0];
+        let a = raw_probe_graph(1, &k, &xs.map(|x| (x, 1.0)), 1.0);
+        let b = raw_probe_graph(
+            1,
+            &k,
+            &xs.map(|x| (x, if x == 0.0 { 2.0 } else { 1.0 })),
+            2.0,
+        );
+        let map = ExactAffineMap::identity(false);
+        let knots = f64_slice_to_exact(&k).unwrap();
+        for u in [0.25, 0.5, 0.75] {
+            assert!(raw_basis_at(&knots, 1, xs.len(), &ExactRat::from_f64(u).unwrap()).is_none());
+        }
+        // Only the first span differs: at u=1/8 the heights are 1 and 3/2.
+        // Equality at the fallback is still not a positive identity proof.
+        assert_eq!(raw_probe(&a, &b, &map), Some(true));
+        assert_eq!(raw_probe(&a, &a, &map), Some(false));
+    }
+
+    #[test]
+    fn exact_clamped_corner_limits_only_disprove_corresponding_maps() {
+        let k = [0.0, 0.0, 1.0, 1.0];
+        let domain = [0.0, 1.0, 0.0, 1.0];
+        let a = raw_probe_graph(1, &k, &[(0.0, 1.0), (1.0, 2.0)], 1.0);
+        let ac = clamped_corner_intervals(&a, domain).unwrap();
+        for swap in [false, true] {
+            for flip_u in [false, true] {
+                for flip_v in [false, true] {
+                    let mut b = a.clone();
+                    let RawPoles::Homogeneous(source) = &a.poles else {
+                        unreachable!();
+                    };
+                    let RawPoles::Homogeneous(target) = &mut b.poles else {
+                        unreachable!();
+                    };
+                    // Move the input corners to their independently computed target
+                    // locations, with an extreme but exactly proportional weight gauge.
+                    let gauge = crate::math::det::powi(2.0, -600);
+                    for u in 0..2 {
+                        for v in 0..2 {
+                            let x = if flip_u { 1 - u } else { u };
+                            let y = if flip_v { 1 - v } else { v };
+                            let row = if swap { y } else { x };
+                            let col = if swap { x } else { y };
+                            target[row * 2 + col] = source[u * 2 + v].map(|p| p * gauge);
+                        }
+                    }
+                    let shifted = [2.0, 5.0, -3.0, 0.0];
+                    b.u_knots = k.map(|x| 2.0 + 3.0 * x).to_vec();
+                    b.v_knots = k.map(|x| -3.0 + 3.0 * x).to_vec();
+                    let bc = clamped_corner_intervals(&b, shifted).unwrap();
+                    assert!(!dihedral_corner_mismatch(&ac, &bc, swap, flip_u, flip_v));
+                    assert!(dihedral_corner_mismatch(&ac, &bc, swap, !flip_u, flip_v));
+                    b.clip_domain = Some([2.5, 5.0, -3.0, 0.0]);
+                    assert!(clamped_corner_intervals(&b, shifted).is_none());
+                }
+            }
+        }
+        assert!(clamped_corner_intervals(&a, [0.125, 1.0, 0.0, 1.0]).is_none());
+        let zero_end_span = raw_probe_graph(
+            1,
+            &[0.0, 0.0, 0.0, 1.0, 1.0],
+            &[(0.0, 0.0), (0.0, 1.0), (1.0, 2.0)],
+            1.0,
+        );
+        assert!(clamped_corner_intervals(&zero_end_span, domain).is_none());
+    }
+
+    #[test]
+    fn raw_p8_dihedral_interval_refuses_a_gap_without_changing_exact_matches() {
+        let k = [0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0];
+        let xs = [0.0, 0.25, 0.5, 0.75, 1.0];
+        let a = raw_probe_graph(1, &k, &xs.map(|x| (x, 1.0)), 1.0);
+        let b = raw_probe_graph(
+            1,
+            &k,
+            &xs.map(|x| (x, if x == 0.0 { 2.0 } else { 1.0 })),
+            2.0,
+        );
+        assert!(raw_dihedral_fp_mismatch(&a, &b, false, false, false));
+        let same = raw_probe_graph(1, &k, &xs.map(|x| (x, 1.0)), 1.0e-200);
+        assert!(!raw_dihedral_fp_mismatch(&a, &same, false, false, false));
+        let mut reverse = raw_probe_graph(1, &k, &xs.map(|x| (1.0 - x, 1.0)), 4.0);
+        reverse.u_knots = k.map(|u| u * 3.0 + 2.0).to_vec();
+        assert!(!raw_dihedral_fp_mismatch(&a, &reverse, false, true, false));
+        assert!(raw_dihedral_fp_mismatch(&a, &reverse, false, false, false));
     }
 
     #[test]

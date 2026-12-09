@@ -1263,7 +1263,7 @@ mod tests {
     }
 
     /// Independent input verification for `gen0344`, whose golden changed from
-    /// `[0.0, 0.0, 1e20]` to `[0.0, 1.0, 0.0]` under exact B-spline coincidence.
+    /// `[0.0, 0.0, 1e20]` to `[0.0, 1.0, 1e20]` under exact B-spline coincidence.
     #[test]
     fn gen0344_coinc_inputs_are_exact_bspline_clones() {
         let case = crate::case::regression_case(&Runner, "gen0344");
@@ -1286,8 +1286,9 @@ mod tests {
             s1_json == s2_json
         );
         assert_eq!(s1_json, s2_json, "gen0344 surfaces should be identical clones");
+        assert!(!whole, "gen0344 uses overlap mode, not the whole-surface distance");
         let row = rust_run(&i).unwrap_or_else(|_| panic!("rust_run gen0344 failed"));
-        assert_eq!(row, [0.0, 1.0, 0.0]);
+        assert_eq!(row, [0.0, 1.0, 1e20]);
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

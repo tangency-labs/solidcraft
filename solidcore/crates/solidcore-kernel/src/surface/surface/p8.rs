@@ -1088,7 +1088,12 @@ impl Surface {
                     ) == Some(true)
                     {
                         res.are_coincident = true;
-                        res.max_distance = 0.0;
+                        // Only the whole-surface result carries a measured maximum.
+                        // Keep the overlap-mode sentinel: face intersection uses it
+                        // to distinguish a coincidence result without that measurement.
+                        if whole_surface {
+                            res.max_distance = 0.0;
+                        }
                         return Ok(res);
                     }
                 }

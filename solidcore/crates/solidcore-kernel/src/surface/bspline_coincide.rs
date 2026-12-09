@@ -8,8 +8,8 @@
 //!
 //! `D_k(s, t) = X_{A,k}(s, t) W_B(s, t) - X_{B,k}(s, t) W_A(s, t) == 0`  (`k in {x, y, z}`)
 //!
-//! on every Bernstein coefficient of each common Bézier span, within an exact IEEE-754 rounding
-//! bound (`gamma_K * scale`, never a geometric tolerance). Because Bernstein polynomials form a
+//! on every Bernstein coefficient of each common Bézier span in exact rational arithmetic.
+//! Floating-point enclosures can only disprove candidate maps, not certify identity. Because Bernstein polynomials form a
 //! basis, vanishing of all coefficients of `D_k` proves algebraic identity identically across the
 //! span, handling unequal degrees, knot refinement, affine reparameterization, all 8 dihedral
 //! orientations `(swap_uv, flip_u, flip_v)`, and arbitrary positive weight scaling
@@ -36,7 +36,8 @@ use crate::surface::surface::Surface;
 
 use exact_rat::ExactRat;
 use exact_verify::{
-    exact_bezier_identical_exact, exact_certify_with_map, exact_structural_full_coincidence,
+    clamped_corner_intervals, dihedral_corner_mismatch, exact_bezier_identical_exact,
+    exact_certify_with_map, exact_structural_full_coincidence, raw_dihedral_fp_mismatch,
     raw_map_has_point_mismatch, ExactAffineMap, ExactCertData, ExactNet, RawBSplineNet, RawPoles,
 };
 
@@ -557,9 +558,11 @@ impl SurfaceNet {
         let all_unit_w = flat_poles.iter().all(|h| h[3] == 1.0);
         // Decompose along v for each u-row, then along u for each column of each v-span,
         // propagating outward rounding errors per coordinate and weight.
-        let mut v_decomposed = Vec::new();
+        let v_plan = AxisExtraction::new(v_knots, q, v_count)?;
+        let u_plan = AxisExtraction::new(u_knots, p, u_count)?;
+        let mut v_decomposed = try_vec(u_count)?;
         for row in rows_h {
-            v_decomposed.push(decompose_curve(v_knots, q, row, 0.0, 0.0, all_unit_w)?);
+            v_decomposed.push(v_plan.apply(row, 0.0, 0.0, all_unit_w)?);
         }
         let v_spans = v_decomposed.first().map_or(0, Vec::len);
         if v_spans == 0 {
@@ -579,14 +582,7 @@ impl SurfaceNet {
                     col_err_xyz = col_err_xyz.max(span.err_xyz);
                     col_err_w = col_err_w.max(span.err_w);
                 }
-                columns.push(decompose_curve(
-                    u_knots,
-                    p,
-                    col,
-                    col_err_xyz,
-                    col_err_w,
-                    all_unit_w,
-                )?);
+                columns.push(u_plan.apply(col, col_err_xyz, col_err_w, all_unit_w)?);
             }
             let u_spans = columns.first().map_or(0, Vec::len);
             for r in 0..u_spans {
@@ -961,7 +957,21 @@ fn certify_bspline_coincidence_inner(
 
     // Fast bounding-box disprove when Euclidean bounds are finite (skip disprove on extreme
     // homogeneous gauges where `x / w` might underflow/overflow; exact `ExactRat` handles them).
-    let fp_boxes = net_bounds(&a.pieces).zip(net_bounds(&b.pieces));
+    // The same per-piece bounds feed the Stage 2 probe filter. Keep them for
+    // P8 while computing the net hull (all are derived from these exact
+    // pieces, not a geometry result cached across either call or edit).
+    let mut box_a = p8_whole_surface.and_then(|_| try_vec(a.pieces.len()));
+    let mut box_b = p8_whole_surface.and_then(|_| try_vec(b.pieces.len()));
+    let fp_boxes = net_bounds_with(&a.pieces, |b| {
+        if let Some(cached) = &mut box_a {
+            cached.push(b);
+        }
+    })
+    .zip(net_bounds_with(&b.pieces, |b| {
+        if let Some(cached) = &mut box_b {
+            cached.push(b);
+        }
+    }));
     let (mag, pad) = if let Some(((box_a, mag_a), (box_b, mag_b))) = fp_boxes {
         let mag = mag_a.max(mag_b);
         let pad = 1024.0 * f64::EPSILON * mag.max(1.0);
@@ -998,35 +1008,56 @@ fn certify_bspline_coincidence_inner(
         let (ex_a, ex_b) = exact_pair.as_ref()?;
         exact_certify_with_map(a, ex_a, ex_b, cand)
     };
+    let fp_grid_disproves = |cand: &ExactAffineMap| {
+        fp_boxes.is_some()
+            && cand
+                .to_f64_map()
+                .is_some_and(|m| fp_map_definitely_not_identical(a, b, m, pad))
+    };
+    let raw_p8_pair = p8_whole_surface.and_then(|_| a.raw_net.as_ref().zip(b.raw_net.as_ref()));
+    let corner_intervals = raw_p8_pair.and_then(|(ra, rb)| {
+        clamped_corner_intervals(ra, a.domain).zip(clamped_corner_intervals(rb, b.domain))
+    });
     let mut deferred = Vec::new();
-    let mut try_exact = |cand: &ExactAffineMap| -> Option<CertifiedCoincidence> {
-        if fp_boxes.is_some() {
-            if let Some(m_fp) = cand.to_f64_map() {
-                if fp_map_definitely_not_identical(a, b, m_fp, pad) {
-                    return None;
-                }
-            }
-        }
-        if p8_whole_surface.is_some() {
-            let mismatch = a
-                .raw_net
+    let mut try_exact = |cand: &ExactAffineMap,
+                         direct: Option<(bool, bool, bool)>|
+     -> Option<CertifiedCoincidence> {
+        if let (Some((ra, rb)), Some((swap, fu, fv))) = (raw_p8_pair, direct) {
+            if corner_intervals
                 .as_ref()
-                .zip(b.raw_net.as_ref())
-                .is_some_and(|(ra, rb)| {
-                    raw_map_has_point_mismatch(ra, rb, cand, &dom_a_ex, &dom_b_ex) == Some(true)
-                });
-            if mismatch {
-                deferred.push(cand.clone());
+                .is_some_and(|(a, b)| dihedral_corner_mismatch(a, b, swap, fu, fv))
+                || raw_dihedral_fp_mismatch(ra, rb, swap, fu, fv)
+            {
+                // This point excludes full identity, but not partial identity.
+                // Defer before the old per-map floating grid/preprocessing.
+                deferred.push((cand.clone(), true));
                 return None;
             }
         }
+        if fp_grid_disproves(cand) {
+            return None;
+        }
+        if raw_p8_pair.is_some_and(|(ra, rb)| {
+            raw_map_has_point_mismatch(ra, rb, cand, &dom_a_ex, &dom_b_ex) == Some(true)
+        }) {
+            deferred.push((cand.clone(), false));
+            return None;
+        }
         let cert = exact(cand)?;
         let full = p8_whole_surface.is_some_and(|whole| cert.qualifies_as_full_coincidence(whole));
-        Some(p8_restore_prefix(cert, full, &deferred, |previous| {
-            // Each deferred map already passed the original fp filter.
-            // Use exactly the original verifier and its existing limits.
-            exact(previous)
-        }))
+        Some(p8_restore_prefix(
+            cert,
+            full,
+            &deferred,
+            |(previous, grid_not_checked)| {
+                // Restore the original order and the original floating prefilter
+                // if a later full match would otherwise hide an earlier partial one.
+                if *grid_not_checked && fp_grid_disproves(previous) {
+                    return None;
+                }
+                exact(previous)
+            },
+        ))
     };
 
     // Stage 1: Direct exact affine candidates in `ExactRat` (zero numerical inversion).
@@ -1039,7 +1070,7 @@ fn certify_bspline_coincidence_inner(
                 {
                     if !seen_exact.contains(&m) {
                         seen_exact.push(m.clone());
-                        if let Some(cert) = try_exact(&m) {
+                        if let Some(cert) = try_exact(&m, Some((swap_uv, flip_u, flip_v))) {
                             return Some(cert);
                         }
                     }
@@ -1051,7 +1082,7 @@ fn certify_bspline_coincidence_inner(
         let m = ExactAffineMap::identity(swap_uv);
         if !seen_exact.contains(&m) {
             seen_exact.push(m.clone());
-            if let Some(cert) = try_exact(&m) {
+            if let Some(cert) = try_exact(&m, None) {
                 return Some(cert);
             }
         }
@@ -1061,7 +1092,7 @@ fn certify_bspline_coincidence_inner(
     // and Jacobian factorization (propose-only; every candidate MUST still pass exact `ExactRat`
     // certification!).
     if fp_boxes.is_some() {
-        let proposed = propose_subpatch_maps(a, b, mag, pad);
+        let proposed = propose_subpatch_maps(a, b, mag, pad, [box_a.as_deref(), box_b.as_deref()]);
         for map_fp in proposed {
             for m_ex in [
                 ExactAffineMap::rationalize_f64_map(&map_fp),
@@ -1072,7 +1103,7 @@ fn certify_bspline_coincidence_inner(
             {
                 if !seen_exact.contains(&m_ex) {
                     seen_exact.push(m_ex.clone());
-                    if let Some(cert) = try_exact(&m_ex) {
+                    if let Some(cert) = try_exact(&m_ex, None) {
                         return Some(cert);
                     }
                 }
@@ -1296,7 +1327,7 @@ pub fn certify_nets_within_tolerance(
                 return Some(bound_ba);
             }
         }
-        for map_ab in propose_subpatch_maps(a, b, mag, pad) {
+        for map_ab in propose_subpatch_maps(a, b, mag, pad, [None; 2]) {
             let flip_u = map_ab.au < 0.0;
             let flip_v = map_ab.av < 0.0;
             if let Some(bound_ab) = certify_directed_proximity(
@@ -1312,7 +1343,7 @@ pub fn certify_nets_within_tolerance(
                 return Some(bound_ab);
             }
         }
-        for map_ba in propose_subpatch_maps(b, a, mag, pad) {
+        for map_ba in propose_subpatch_maps(b, a, mag, pad, [None; 2]) {
             let flip_u = map_ba.au < 0.0;
             let flip_v = map_ba.av < 0.0;
             if let Some(bound_ba) = certify_directed_proximity(
@@ -1471,7 +1502,6 @@ fn corners_match_dihedral(
 type ProxWorkItem = (usize, [f64; 4], [(f64, f64); 4], usize);
 
 type ShiftedNet = (Vec<[f64; 4]>, Vec<[f64; 3]>);
-type InsertedKnotRow = (Vec<f64>, Vec<[f64; 4]>, Vec<f64>, Vec<f64>);
 
 /// Directed certified enclosure of `sup_{(u, v) in D_A} dist(A(u, v), B) <= tol_3d`.
 ///
@@ -2655,7 +2685,13 @@ pub fn extract_coincident_boundary_segments(
 /// Proposes candidate axis-aligned affine sub-patch maps `A -> B` using deterministic probe
 /// points, bounding-box + normal-cone filtering, local Gauss-Newton, and 2x2 Jacobian
 /// factorization. Every proposed map MUST pass exact Bernstein certification in `certify_with_map`.
-fn propose_subpatch_maps(a: &SurfaceNet, b: &SurfaceNet, mag: f64, pad: f64) -> Vec<AffineMap> {
+fn propose_subpatch_maps(
+    a: &SurfaceNet,
+    b: &SurfaceNet,
+    mag: f64,
+    pad: f64,
+    [box_a, box_b]: [Option<&[[f64; 6]]>; 2],
+) -> Vec<AffineMap> {
     let mut out = Vec::new();
     let probes = [
         (0.5, 0.5),
@@ -2687,11 +2723,11 @@ fn propose_subpatch_maps(a: &SurfaceNet, b: &SurfaceNet, mag: f64, pad: f64) -> 
             continue;
         }
         let nb_unit = scale3(nb, 1.0 / nb_len);
-        for pa in &a.pieces {
+        for (i, pa) in a.pieces.iter().enumerate() {
             if out.len() >= MAX_STAGE2_CANDIDATES {
                 break;
             }
-            if !point_in_piece_box_and_normal(pa, p, nb_unit, pad) {
+            if !point_in_piece_box_and_normal(pa, box_a.and_then(|v| v.get(i)), p, nb_unit, pad) {
                 continue;
             }
             let Some((u_star, v_star)) = newton_on_piece(pa, p, pt_tol) else {
@@ -2729,11 +2765,11 @@ fn propose_subpatch_maps(a: &SurfaceNet, b: &SurfaceNet, mag: f64, pad: f64) -> 
             continue;
         }
         let na_unit = scale3(na, 1.0 / na_len);
-        for pb in &b.pieces {
+        for (i, pb) in b.pieces.iter().enumerate() {
             if out.len() >= MAX_STAGE2_CANDIDATES {
                 break;
             }
-            if !point_in_piece_box_and_normal(pb, p, na_unit, pad) {
+            if !point_in_piece_box_and_normal(pb, box_b.and_then(|v| v.get(i)), p, na_unit, pad) {
                 continue;
             }
             let Some((s_star, t_star)) = newton_on_piece(pb, p, pt_tol) else {
@@ -2969,8 +3005,17 @@ fn push_unique_map(list: &mut Vec<AffineMap>, cand: AffineMap) {
 
 /// Checks whether `p` lies inside `piece`'s padded bounding box AND `±n_unit` is compatible with
 /// `piece`'s control-net normal cone (fast filter before running local Gauss-Newton).
-fn point_in_piece_box_and_normal(piece: &BezCell, p: [f64; 3], n_unit: [f64; 3], pad: f64) -> bool {
-    let Some((b, _)) = cell_bounds(piece) else {
+fn point_in_piece_box_and_normal(
+    piece: &BezCell,
+    cached_box: Option<&[f64; 6]>,
+    p: [f64; 3],
+    n_unit: [f64; 3],
+    pad: f64,
+) -> bool {
+    let Some(b) = cached_box
+        .copied()
+        .or_else(|| cell_bounds(piece).map(|(b, _)| b))
+    else {
         return false;
     };
     if p[0] < b[0] - pad
@@ -3388,148 +3433,152 @@ fn span_of(knots: &[f64], p: usize, n: usize, t: f64) -> Option<usize> {
     Some(k)
 }
 
-/// One Boehm knot insertion (The NURBS Book, A5.1) on homogeneous control points,
-/// propagating per-point outward error bounds.
-fn insert_knot_h(
-    knots: &[f64],
-    p: usize,
-    points: &[[f64; 4]],
-    errs_xyz: &[f64],
-    errs_w: &[f64],
-    t: f64,
-    all_unit_w: bool,
-) -> Option<InsertedKnotRow> {
-    let n = points.len().checked_sub(1)?;
-    let k = span_of(knots, p, n, t)?;
-    let mut out = try_vec(points.len().checked_add(1)?)?;
-    let mut out_ex = try_vec(points.len().checked_add(1)?)?;
-    let mut out_ew = try_vec(points.len().checked_add(1)?)?;
-    let head_end = k.checked_sub(p)?;
-    for idx in 0..=head_end {
-        out.push(*points.get(idx)?);
-        out_ex.push(*errs_xyz.get(idx)?);
-        out_ew.push(*errs_w.get(idx)?);
-    }
-    for i in (head_end + 1)..=k {
-        let ki = *knots.get(i)?;
-        let kip = *knots.get(i + p)?;
-        let denom = kip - ki;
-        if !denom.is_finite() || denom <= 0.0 {
-            return None;
-        }
-        let alpha = (t - ki) / denom;
-        let a = *points.get(i - 1)?;
-        let b = *points.get(i)?;
-        let ea_x = *errs_xyz.get(i - 1)?;
-        let eb_x = *errs_xyz.get(i)?;
-        let ea_w = *errs_w.get(i - 1)?;
-        let eb_w = *errs_w.get(i)?;
-        let mut h = [0.0_f64; 4];
-        let mut max_c = 0.0_f64;
-        for ((hk, &ak), &bk) in h
-            .iter_mut()
-            .take(3)
-            .zip(a.iter().take(3))
-            .zip(b.iter().take(3))
-        {
-            *hk = (1.0 - alpha) * ak + alpha * bk;
-            max_c = max_c.max(ak.abs() + bk.abs());
-        }
-        h[3] = if all_unit_w {
-            1.0
-        } else {
-            (1.0 - alpha) * a[3] + alpha * b[3]
-        };
-        let ex = r_up(ea_x.max(eb_x) + r_up(12.0 * f64::EPSILON * max_c + f64::MIN_POSITIVE));
-        let ew = if all_unit_w {
-            0.0
-        } else {
-            r_up(
-                ea_w.max(eb_w)
-                    + r_up(12.0 * f64::EPSILON * (a[3].abs() + b[3].abs()) + f64::MIN_POSITIVE),
-            )
-        };
-        out.push(h);
-        out_ex.push(ex);
-        out_ew.push(ew);
-    }
-    for idx in k..points.len() {
-        out.push(*points.get(idx)?);
-        out_ex.push(*errs_xyz.get(idx)?);
-        out_ew.push(*errs_w.get(idx)?);
-    }
-    let mut grown = try_vec(knots.len().checked_add(1)?)?;
-    for &kv in knots.get(..=k)? {
-        grown.push(kv);
-    }
-    grown.push(t);
-    for &kv in knots.get((k + 1)..)? {
-        grown.push(kv);
-    }
-    Some((grown, out, out_ex, out_ew))
+/// Knot insertion is a fixed linear operator on homogeneous poles for a given axis.
+/// Its indices and blend fractions depend only on knots, not on the transverse row
+/// or its weights. Prepare once per axis; propagate each row's own errors as before.
+struct AxisExtraction {
+    input_count: usize,
+    insertions: Vec<(usize, Vec<f64>)>,
+    spans: Vec<(usize, usize, f64, f64)>,
 }
 
-/// Decomposes a homogeneous B-spline curve into Bézier spans over `[knots[p], knots[n + 1]]`,
-/// propagating outward per-pole rounding errors through every Boehm insertion.
-fn decompose_curve(
-    knots_in: &[f64],
-    p: usize,
-    points_in: Vec<[f64; 4]>,
-    init_err_xyz: f64,
-    init_err_w: f64,
-    all_unit_w: bool,
-) -> Option<Vec<CurveSpan>> {
-    let mut knots = knots_in.to_vec();
-    let mut points = points_in;
-    let mut errs_xyz = vec![init_err_xyz; points.len()];
-    let mut errs_w = vec![init_err_w; points.len()];
-    let n0 = points.len().checked_sub(1)?;
-    let start = *knots.get(p)?;
-    let end = *knots.get(n0 + 1)?;
-    if !(start.is_finite() && end.is_finite()) || start >= end {
-        return None;
-    }
-    let mut values: Vec<f64> = knots
-        .iter()
-        .copied()
-        .filter(|&t| t >= start && t <= end)
-        .collect();
-    values.sort_by(f64::total_cmp);
-    values.dedup();
-    for t in values {
-        let mut mult = knots.iter().filter(|&&k| k == t).count();
-        while mult < p {
-            (knots, points, errs_xyz, errs_w) =
-                insert_knot_h(&knots, p, &points, &errs_xyz, &errs_w, t, all_unit_w)?;
-            mult += 1;
+impl AxisExtraction {
+    fn new(knots_in: &[f64], p: usize, input_count: usize) -> Option<Self> {
+        let mut knots = knots_in.to_vec();
+        let mut count = input_count;
+        let start = *knots.get(p)?;
+        let end = *knots.get(count)?;
+        if !(start.is_finite() && end.is_finite()) || start >= end {
+            return None;
         }
+        let mut values: Vec<_> = knots
+            .iter()
+            .copied()
+            .filter(|&t| t >= start && t <= end)
+            .collect();
+        values.sort_by(f64::total_cmp);
+        values.dedup();
+        let mut insertions = Vec::new();
+        for t in values {
+            let mult = knots.iter().filter(|&&k| k == t).count();
+            for _ in mult..p {
+                let k = span_of(&knots, p, count.checked_sub(1)?, t)?;
+                let lo = k.checked_sub(p)?;
+                let mut alpha = try_vec(p)?;
+                for i in lo.checked_add(1)?..=k {
+                    let ki = *knots.get(i)?;
+                    let denom = *knots.get(i.checked_add(p)?)? - ki;
+                    if !denom.is_finite() || denom <= 0.0 {
+                        return None;
+                    }
+                    alpha.push((t - ki) / denom);
+                }
+                insertions.push((lo, alpha));
+                let at = k.checked_add(1)?;
+                if at > knots.len() {
+                    return None;
+                }
+                knots.try_reserve(1).ok()?;
+                knots.insert(at, t);
+                count = count.checked_add(1)?;
+            }
+        }
+        let mut spans = Vec::new();
+        for (k, pair) in knots.windows(2).enumerate().take(count).skip(p) {
+            if let &[t0, t1] = pair {
+                if t0 < t1 && t0 >= start && t1 <= end {
+                    spans.push((k.checked_sub(p)?, k.checked_add(1)?, t0, t1));
+                }
+            }
+        }
+        Some(Self {
+            input_count,
+            insertions,
+            spans,
+        })
     }
-    let mut spans = Vec::new();
-    for (k, pair) in knots.windows(2).enumerate().take(points.len()).skip(p) {
-        if let &[t0, t1] = pair {
-            if t0 < t1 && t0 >= start && t1 <= end {
-                let seg = points.get((k - p)..=k)?.to_vec();
-                let ex = errs_xyz
-                    .get((k - p)..=k)?
-                    .iter()
-                    .copied()
-                    .fold(0.0_f64, f64::max);
-                let ew = errs_w
-                    .get((k - p)..=k)?
-                    .iter()
-                    .copied()
-                    .fold(0.0_f64, f64::max);
+
+    fn apply(
+        &self,
+        input: Vec<[f64; 4]>,
+        init_xyz: f64,
+        init_w: f64,
+        unit: bool,
+    ) -> Option<Vec<CurveSpan>> {
+        if input.len() != self.input_count {
+            return None;
+        }
+        let mut spans = try_vec(self.spans.len())?;
+        // Already in Bézier form: no arithmetic, no error arrays, no knot insertion.
+        if self.insertions.is_empty() {
+            for &(lo, hi, t0, t1) in &self.spans {
                 spans.push(CurveSpan {
                     t0,
                     t1,
-                    points: seg,
-                    err_xyz: ex,
-                    err_w: ew,
+                    points: input.get(lo..hi)?.to_vec(),
+                    err_xyz: init_xyz,
+                    err_w: init_w,
                 });
             }
+            return Some(spans);
         }
+        let mut work = try_vec(input.len().checked_add(self.insertions.len())?)?;
+        work.extend(input.into_iter().map(|h| (h, init_xyz, init_w)));
+        for (lo, alphas) in &self.insertions {
+            let k = lo.checked_add(alphas.len())?;
+            let k_pole = *work.get(k)?;
+            // Shift the unaffected suffix once. Then blend right-to-left, so both
+            // operands are still the coefficients from BEFORE this insertion.
+            work.insert(k, k_pole);
+            for (j, &alpha) in alphas.iter().enumerate().rev() {
+                let prev = lo.checked_add(j)?;
+                let (a, ea_x, ea_w) = *work.get(prev)?;
+                let i = prev.checked_add(1)?;
+                let (b, eb_x, eb_w) = *work.get(i)?;
+                let mut h = [0.0; 4];
+                let mut mag = 0.0_f64;
+                for ((hk, &ak), &bk) in h.iter_mut().take(3).zip(&a).zip(&b) {
+                    *hk = (1.0 - alpha) * ak + alpha * bk;
+                    mag = mag.max(ak.abs() + bk.abs());
+                }
+                h[3] = if unit {
+                    1.0
+                } else {
+                    (1.0 - alpha) * a[3] + alpha * b[3]
+                };
+                let ex = r_up(ea_x.max(eb_x) + r_up(12.0 * f64::EPSILON * mag + f64::MIN_POSITIVE));
+                let ew = if unit {
+                    0.0
+                } else {
+                    r_up(
+                        ea_w.max(eb_w)
+                            + r_up(
+                                12.0 * f64::EPSILON * (a[3].abs() + b[3].abs()) + f64::MIN_POSITIVE,
+                            ),
+                    )
+                };
+                *work.get_mut(i)? = (h, ex, ew);
+            }
+        }
+        for &(lo, hi, t0, t1) in &self.spans {
+            let row = work.get(lo..hi)?;
+            let mut points = try_vec(row.len())?;
+            let (mut err_xyz, mut err_w) = (0.0_f64, 0.0_f64);
+            for &(h, ex, ew) in row {
+                points.push(h);
+                err_xyz = err_xyz.max(ex);
+                err_w = err_w.max(ew);
+            }
+            spans.push(CurveSpan {
+                t0,
+                t1,
+                points,
+                err_xyz,
+                err_w,
+            });
+        }
+        Some(spans)
     }
-    Some(spans)
 }
 
 // ---------------------------------------------------------------------------
@@ -3636,11 +3685,19 @@ fn cell_bounds(cell: &BezCell) -> Option<([f64; 6], f64)> {
 }
 
 fn net_bounds(pieces: &[BezCell]) -> Option<([f64; 6], f64)> {
+    net_bounds_with(pieces, |_| {})
+}
+
+fn net_bounds_with(
+    pieces: &[BezCell],
+    mut seen_piece: impl FnMut([f64; 6]),
+) -> Option<([f64; 6], f64)> {
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
     let mut mag = 0.0_f64;
     for p in pieces {
         let (b, m) = cell_bounds(p)?;
+        seen_piece(b);
         for ((l, u), (&bl, &bh)) in lo
             .iter_mut()
             .zip(hi.iter_mut())
@@ -3715,6 +3772,54 @@ mod tests {
     use super::*;
     use crate::math::det;
     use crate::nurbs::math::CPoint;
+
+    #[test]
+    fn cached_proposal_boxes_preserve_affine_candidate_order() {
+        let s = wavy_cubic_nurb();
+        let a = SurfaceNet::from_nurb(&s).unwrap();
+        let b = a.restrict_to_domain([0.125, 0.75, 1.125, 1.75]).unwrap();
+        let prepare = |net: &SurfaceNet| {
+            let mut boxes = Vec::new();
+            let (hull, mag) = net_bounds_with(&net.pieces, |bx| boxes.push(bx)).unwrap();
+            assert_eq!(net_bounds(&net.pieces), Some((hull, mag)));
+            (boxes, mag)
+        };
+        let (box_a, mag_a) = prepare(&a);
+        let (box_b, mag_b) = prepare(&b);
+        let mag = mag_a.max(mag_b).max(1.0);
+        let pad = 1024.0 * f64::EPSILON * mag;
+        let original = propose_subpatch_maps(&a, &b, mag, pad, [None; 2]);
+        let cached = propose_subpatch_maps(&a, &b, mag, pad, [Some(&box_a), Some(&box_b)]);
+        assert!(
+            !original.is_empty(),
+            "the fixture must propose a subpatch map"
+        );
+        assert_eq!(original, cached);
+    }
+
+    #[test]
+    fn axis_extraction_reuses_only_knot_fractions_not_homogeneous_error() {
+        // Quadratic with a simple knot at 1/2. Inserting it once must blend
+        // P1 and P2 into the shared tip of both spans at exactly 1/2.
+        let k = [0., 0., 0., 0.5, 1., 1., 1.];
+        let plan = AxisExtraction::new(&k, 2, 4).unwrap();
+        let poles = vec![
+            [0., 1., 0., 1.],
+            [2., 2., 0., 2.],
+            [6., 4., 0., 4.],
+            [8., 8., 0., 8.],
+        ];
+        let a = plan.apply(poles.clone(), 0., 0., false).unwrap();
+        let b = plan.apply(poles, 2., 3., false).unwrap();
+        for row in [&a, &b] {
+            assert_eq!(row.len(), 2);
+            assert_eq!(row[0].points[2], [4., 3., 0., 3.]);
+            assert_eq!(row[1].points[0], row[0].points[2]);
+            assert_eq!(row[0].t1, row[1].t0);
+        }
+        assert!(a[0].err_xyz < b[0].err_xyz && a[0].err_w < b[0].err_w);
+        assert!(b[0].err_xyz >= 2. && b[0].err_w >= 3.);
+    }
 
     #[test]
     fn p8_deferred_prefix_preserves_first_success_boolean() {
@@ -4156,7 +4261,7 @@ mod tests {
     }
 
     #[test]
-    fn base_coincidence_check_sets_zero_distance_and_rejects_nonpositive_weights() {
+    fn base_coincidence_check_preserves_distance_contract_and_rejects_nonpositive_weights() {
         use crate::kernel::Kernel;
         use crate::nurbs::b_spline_surface::BSplineSurface;
 
@@ -4168,15 +4273,15 @@ mod tests {
         assert!(is_exact_bspline_definition(&sa));
         assert!(is_exact_bspline_definition(&sb));
 
-        // Both `whole_surface == true` and `whole_surface == false` must certify with exact
-        // `max_distance == 0.0` (never leaving `max_distance == BIG_DOUBLE`).
+        // The exact witness sets the distance for a whole check, but overlap mode
+        // keeps the existing unmeasured-distance sentinel.
         let c_whole = sa.base_coincidence_check(&k, &sb, 1e-5, true).unwrap();
         assert!(c_whole.are_coincident);
         assert_eq!(c_whole.max_distance, 0.0);
 
         let c_overlap = sa.base_coincidence_check(&k, &sb, 1e-5, false).unwrap();
         assert!(c_overlap.are_coincident);
-        assert_eq!(c_overlap.max_distance, 0.0);
+        assert_eq!(c_overlap.max_distance, crate::math::BIG_DOUBLE);
 
         // Non-positive weight must be rejected by exact certification.
         let uk = vec![0.0, 0.0, 1.0, 1.0];
