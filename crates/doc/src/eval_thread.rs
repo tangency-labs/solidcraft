@@ -1652,7 +1652,7 @@ fn cut_with_flanks(
     // The face set to the thread's own size first ([`sized_face`]); the groove is cut from there.
     // A thread kept as drawn keeps its face as it was made, a hole wider than it needs narrowed
     // first ([`narrowed_bore`]).
-    let (input, radius) = match (size, narrow) {
+    let (mut input, radius) = match (size, narrow) {
         (Some(size), _) => sized_face(mb.traced(), &t, &cyl, size)?,
         (None, Some(r_min)) => narrowed_bore(mb.traced(), &t, &cyl, ease, drill, r_min)?,
         (None, None) => (mb.traced(), cyl.radius),
@@ -1662,11 +1662,16 @@ fn cut_with_flanks(
     // ([`thread_on`]): an internal one's gauge (reference) diameter at its face, an external
     // one's small end's.
     let taper = taper_start.map(|d0| (d0, from_side));
-    // The chamfered ends, after the groove: the chamfer of a threaded rim ([`chamfer_ends`]), as a
-    // Chamfer of the rim after the Thread builds it. Asked for first, so a refusal of their
-    // numbers comes before the groove is cut.
+    // The chamfered ends: the cut a Chamfer of the threaded rim after the Thread makes
+    // ([`chamfer_ends`]). The cut and the groove's commute, so a parallel thread's ends are cut
+    // first, on the face as it was set to size, and the groove's check (at a shoulder) holds the
+    // finished result; a taper thread's after its groove has trimmed its crests to the taper.
     let tips =
         if tip == ThreadTip::None { Vec::new() } else { tip_ends(&t, &groove, (cyl.start, cyl.end), ends, (tip, from_side), angle, depth, taper)? };
+    let first = continuous_flanks && taper.is_none();
+    if first {
+        input = chamfer_ends(input, &t, radius, true, &tips)?;
+    }
     let cut_grooves = |ends: [End; 2]| -> Result<(Option<Body>, Body, Option<Body>)> {
         let tool = groove_tool(&t, &groove, drill, cyl, ends, steep, ease, radius, taper, continuous_flanks)?;
         #[cfg(test)]
@@ -1706,9 +1711,15 @@ fn cut_with_flanks(
     let named = crate::lineage::Lineage::groove(&groove_tool);
     let lineage = input.lineage.and_then(|l| crate::lineage::Lineage::step(&nb, &[&l, &named]));
     let nb = Traced { body: nb, lineage, recipe: None };
-    // A thread kept as drawn before its flanks were continuous keeps its ring's cut, and so its
-    // faces and the names saved on them.
-    let nb = if continuous_flanks { chamfer_ends(nb, &t, radius, true, &tips)? } else { legacy_chamfer_ends(nb, &t, &groove, radius, &tips)? };
+    // A thread kept as drawn before its flanks were continuous keeps its ring's cut after the
+    // groove, and so its faces and the names saved on them.
+    let nb = if first {
+        nb
+    } else if continuous_flanks {
+        chamfer_ends(nb, &t, radius, true, &tips)?
+    } else {
+        legacy_chamfer_ends(nb, &t, &groove, radius, &tips)?
+    };
     if let Some(slot) = st.bodies.get_mut(i) {
         // A later tip boolean needs its own check; the unmodified shoulder cut already passed.
         if checked.as_ref().is_some_and(|body| body.same_shape(&nb.body)) {
