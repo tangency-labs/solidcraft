@@ -1537,6 +1537,14 @@ fn the_total_angle_has_step_arrows() {
     h.step(&json!({"click":{"handle":"dialog:Total angle up"}})).unwrap();
     let d = h.app.dialog.clone().unwrap();
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["angle"], json!("100 deg"));
+    // No arrow writes an angle the sketch command refuses.
+    for (angle, arrow) in [("10 deg", "down"), ("-360 deg", "down"), ("360 deg", "up")] {
+        circ(&mut h, "4", angle);
+        h.frames(3);
+        h.step(&json!({"click":{"handle":format!("dialog:Total angle {arrow}")}})).ok();
+        let d = h.app.dialog.clone().unwrap();
+        assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["angle"], json!(angle));
+    }
     // The solid pattern's field steps the same way.
     h.app.run("sketch.finish", json!({})).unwrap();
     h.app.dialog = None;
