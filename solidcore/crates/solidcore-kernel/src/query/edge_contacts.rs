@@ -130,7 +130,9 @@ pub fn side_edges(k: &Kernel, b: &mut Brep, tol: f64) -> Result<Vec<SideEdge>> {
         return Ok(out);
     }
     for e in get_edges(b)? {
-        let Some(curve) = edge::curve(b, e)? else {
+        // the evaluation copy carries the edge's tolerance: a borrowed curve with an owner (a
+        // coped tube's end) cannot reach it, and its line test then fails
+        let Some(curve) = edge::evaluation_curve(b, e)? else {
             continue;
         };
         if curve.is_line(k, 9, tol)?.is_none() {
@@ -491,11 +493,12 @@ fn runs_on_face(
     let mut cuts = vec![0.0, 1.0];
     for e in face::edges(b, f, None, false, None)? {
         // An edge without a curve is a point: it crosses nothing.
-        let Some(curve) = edge::curve(b, e)? else {
+        // (the evaluation copy, which carries the edge's tolerance, as in `side_edges`)
+        let Some(curve) = edge::evaluation_curve(b, e)? else {
             continue;
         };
         let interval = edge::interval(b, e)?;
-        for s in curve_plane_parameters(k, curve, &interval, a, across)? {
+        for s in curve_plane_parameters(k, &curve, &interval, a, across)? {
             let &p = curve
                 .evaluate(k, s, 0, true, false)?
                 .first()

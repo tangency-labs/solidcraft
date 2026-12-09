@@ -17,7 +17,7 @@
 )]
 
 use super::*;
-use crate::body::{make_box, make_sphere};
+use crate::body::{make_box, make_cylinder, make_sphere};
 use crate::boolean::{boolean, BooleanOp};
 use solidcore::query::edge_contacts::FacePlane;
 use solidcore::Point3;
@@ -89,6 +89,21 @@ fn a_standing_plate_s_foot_edges_lie_on_the_base_in_four_inside_corners() {
         "the base's edges lie on no face of the plate"
     );
     assert!(flush(&base, &plate, REACH).is_empty());
+}
+
+#[test]
+fn a_tube_coped_to_a_saddle_is_read_beside_a_plate_on_the_same_base() {
+    // A tube coped by an off-axis ball (its end a saddle curve, as a frame member's) standing on
+    // the base beside the plate: its curved edges are read, not refused, and are no contact.
+    let (base, plate) = t_joint(0.0);
+    let tube = make_cylinder([18.0, 0.0, 0.0], 8.0, 30.0).unwrap();
+    let ball = make_sphere([18.0, 9.0, 34.0], 10.0).unwrap();
+    let tube = boolean(tube, ball, BooleanOp::Subtract).unwrap().unwrap();
+    assert!(
+        on_faces(&tube, &base, REACH).is_empty(),
+        "a round tube has no straight foot"
+    );
+    assert_eq!(on_faces(&plate, &base, REACH).len(), 4);
 }
 
 #[test]
