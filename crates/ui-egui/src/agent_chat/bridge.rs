@@ -747,6 +747,9 @@ pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, Stri
             }
         }
         clear_conversation(&mut app.agent_chat, &mut app.session, running, &allow_paths, &instructions, switch_agent);
+        if shared {
+            crate::documents::release_idle_background_forms(app);
+        }
     } else {
         let Some(slot) = app.docs.slot_mut(tab.index) else { return Err(gone()) };
         let running = slot.agent_chat.state() == State::Busy;
@@ -757,6 +760,7 @@ pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, Stri
         end_turn_on(&mut slot.agent_chat, &mut slot.session);
         slot.jobs.chat_jobs.cancel_all();
         clear_conversation(&mut slot.agent_chat, &mut slot.session, running, &allow_paths, &instructions, switch_agent);
+        crate::documents::release_idle_background_forms(app);
     }
     let effective_agent = with_chat(app, tab, |chat, _| {
         agents::pick_entry(&entries, chat.agent_id.as_deref(), &default_agent).map(|e| e.id).or_else(|| chat.agent_id.clone())
@@ -1052,7 +1056,7 @@ mod tests {
 
     /// A tab behind the shown one (index 1) with a ready agent of its own.
     fn tab_behind(app: &mut SolveApp, title: &str, path: Option<&str>) -> Probe {
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.doc_mut().name = title.into();
         session.path = path.map(str::to_string);
         crate::documents::open_tab_behind(app, session).expect("a tab opens behind");
@@ -1510,9 +1514,9 @@ mod tests {
             "assistant.approve",
             "assistant.permission",
         ] {
-            assert!(solidcraft_engine::find_command(id).is_none(), "{id} is an engine command");
+            assert!(solidcraft_engine_app::find_command(id).is_none(), "{id} is an engine command");
         }
-        assert!(solidcraft_engine::command_specs().iter().all(|c| !c.id.starts_with("assistant.")));
+        assert!(solidcraft_engine_app::command_specs().iter().all(|c| !c.id.starts_with("assistant.")));
     }
 
     fn wait_req(

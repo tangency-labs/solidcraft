@@ -980,6 +980,121 @@ fn two_sides_second_arrow_stays_put_when_the_first_distance_turns_negative() {
     assert!(first > 0.0 && second > 0.0, "the first arrow turned below the sketch, the second stayed below it: {first} {second}");
 }
 
+/// The open extrude's Direction, Distance and Distance 2 (mm).
+fn dialog_sides(h: &Harness) -> (usize, f64, f64) {
+    let d = h.app.dialog.as_ref().unwrap();
+    let crate::dialogs::Kind::Extrude { direction, distance, distance2, .. } = &d.kind else { panic!("extrude") };
+    let eval = |e: &str| h.app.session.doc.eval(e, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+    (*direction, eval(distance), eval(distance2))
+}
+
+/// Two Sides with both sides below the sketch (Distance -27 mm, Distance 2 15.5 mm, an extrude
+/// offset from it): the second arrow lies along the first, and a press anywhere on its line or
+/// head takes it, as a press anywhere on the first arrow takes that one.
+#[test]
+fn two_sides_second_arrow_takes_a_press_anywhere_on_its_line_like_the_first() {
+    let open_offset = || {
+        let mut h = make(json!({"distance":"-27 mm","distance2":"15.5 mm"}));
+        h.call("ui.view", json!({"view":"fit"}));
+        h.frames(4);
+        open(&mut h);
+        assert_eq!(dialog_sides(&h), (crate::dialogs::TWO_SIDES, -27.0, 15.5));
+        h
+    };
+    for at in [-5.0, -10.0, -15.5] {
+        let mut h = open_offset();
+        h.step(&json!({"drag":[on_arrow(&h, at), on_arrow(&h, at - 4.0)]})).unwrap();
+        let (_, distance, distance2) = dialog_sides(&h);
+        assert_eq!(distance, -27.0, "a press {at} mm along the second arrow moved the first");
+        assert!((distance2 - 19.5).abs() <= 0.5, "a press {at} mm along the second arrow: Distance 2 {distance2}");
+    }
+    // Past the second arrow's head, the first arrow's line and head are still its own.
+    for at in [-21.0, -27.0] {
+        let mut h = open_offset();
+        h.step(&json!({"drag":[on_arrow(&h, at), on_arrow(&h, at - 4.0)]})).unwrap();
+        let (_, distance, distance2) = dialog_sides(&h);
+        assert_eq!(distance2, 15.5, "a press {at} mm along the first arrow moved the second");
+        assert!((distance + 31.0).abs() <= 0.5, "a press {at} mm along the first arrow: Distance {distance}");
+    }
+}
+
+/// The base dot drags the extrude off the sketch: One Side becomes Two Sides with the dragged
+/// side as the offset (Distance 2, the other way from the first side), the first side's end and
+/// the dot staying where they are. Dragged back onto the sketch it is One Side again.
+#[test]
+fn dragging_the_base_dot_offsets_one_side_into_two_sides_and_back() {
+    let base = json!({"world":[5,5,0]});
+    for (params, one, two, off) in [
+        (json!({"distance":"10 mm"}), 0, crate::dialogs::TWO_SIDES, 3.0),
+        (json!({"distance":"10 mm","direction":"negative"}), 1, crate::dialogs::TWO_SIDES_REVERSED, -3.0),
+    ] {
+        let mut h = make(params.clone());
+        open(&mut h);
+        assert_eq!(dialog_sides(&h).0, one, "{params}");
+        // A middle drag that starts on the dot pans the view and leaves the sides alone.
+        let (cam, sides) = (h.app.cam, dialog_sides(&h));
+        h.step(&json!({"drag":[base, on_arrow(&h, off)], "button":"middle"})).unwrap();
+        h.frames(2);
+        assert_eq!(dialog_sides(&h), sides, "{params}: a middle drag on the dot changed the sides");
+        assert_ne!(h.app.cam, cam, "{params}: the middle drag pans the view");
+        h.step(&json!({"drag":[base, on_arrow(&h, off)]})).unwrap();
+        let (direction, distance, distance2) = dialog_sides(&h);
+        assert_eq!((direction, distance), (two, 10.0), "{params}: the dot's drag gives Two Sides and keeps Distance");
+        assert!((distance2 + 3.0).abs() < 1e-9, "{params}: Distance 2 is the 3 mm offset, toward the first side: {distance2}");
+        assert!(crate::scenario::handle_at("arrow2").is_some(), "{params}: the second arrow shows the offset");
+        // The dot stays on the sketch: a second drag from there sets the offset anew, and back
+        // onto the sketch the extrude is One Side again.
+        h.step(&json!({"drag":[base, on_arrow(&h, off * 2.0), base]})).unwrap();
+        assert_eq!(dialog_sides(&h).0, one, "{params}: dragged back onto the sketch, One Side");
+        h.step(&json!({"drag":[base, on_arrow(&h, off)]})).unwrap();
+        assert_eq!(dialog_sides(&h).0, two, "{params}");
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{params}: {:?}", h.app.session.log);
+        let bounds = h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds();
+        let (lo, hi) = if off > 0.0 { (3.0, 10.0) } else { (-10.0, -3.0) };
+        assert!((bounds.min.z - lo).abs() < 1e-7 && (bounds.max.z - hi).abs() < 1e-7, "{params}: {bounds:?}");
+    }
+    // An offset extrude (Distance -27 mm, Distance 2 15.5 mm): the dot sets the offset anew,
+    // and back onto the sketch it is One Side.
+    let mut h = make(json!({"distance":"-27 mm","distance2":"15.5 mm"}));
+    open(&mut h);
+    h.step(&json!({"drag":[base, on_arrow(&h, -10.0)]})).unwrap();
+    let (direction, distance, distance2) = dialog_sides(&h);
+    assert_eq!((direction, distance), (crate::dialogs::TWO_SIDES, -27.0));
+    assert!((distance2 - 10.0).abs() <= 0.5, "Distance 2 {distance2}");
+    h.step(&json!({"drag":[base, on_arrow(&h, -5.0), base]})).unwrap();
+    assert_eq!(dialog_sides(&h).0, 0, "dragged back onto the sketch, One Side");
+}
+
+/// A click on the base dot, without a drag, changes nothing: One Side stays One Side, and an
+/// offset Two Sides extrude keeps its offset.
+#[test]
+fn a_click_on_the_base_dot_keeps_the_sides() {
+    for params in [json!({"distance":"10 mm"}), json!({"distance":"-27 mm","distance2":"15.5 mm"})] {
+        let mut h = make(params.clone());
+        open(&mut h);
+        let before = dialog_sides(&h);
+        let at = h.at(&json!({"world":[5,5,0]})).unwrap();
+        let at = egui::pos2(at[0] as f32, at[1] as f32);
+        assert!(h.ctx.content_rect().contains(at), "{params}: the dot is in view at {at:?}");
+        h.app.synthetic.push(egui::Event::PointerMoved(at + egui::vec2(0.0, 3.0)));
+        h.frame();
+        for pressed in [true, false] {
+            h.app.synthetic.push(egui::Event::PointerButton {
+                pos: at + egui::vec2(0.0, 3.0),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: h.app.synthetic_mods,
+            });
+            h.frames(3);
+            if pressed {
+                assert!(h.ctx.is_being_dragged(egui::Id::unique("sc_base_dot")), "{params}: the press is the dot's");
+            }
+        }
+        assert_eq!(dialog_sides(&h), before, "{params}");
+    }
+}
+
 /// The texts painted in the main value box in the view, left to right.
 fn value_box_texts(h: &Harness) -> Vec<String> {
     fn walk(shape: &egui::Shape, area: egui::Rect, out: &mut Vec<(f32, String)>) {
@@ -2280,6 +2395,68 @@ fn extrude_body_name_row_shows_for_new_body_and_a_typed_name_is_sent() {
     h.frames(2);
     assert!(shows(&h));
     assert_eq!(sent(&h).as_deref(), Some("Slab"));
+}
+
+/// An extrude to a construction plane or point reopens with that reference as its To Object, and
+/// OK keeps it: the extrude still follows the plane when it moves (#8527).
+#[test]
+fn edited_extrude_to_a_reference_shows_it_and_keeps_it() {
+    for (to, shown) in [
+        (json!({"plane":"Ceiling"}), solidcraft_engine::Sel::Plane { name: "Ceiling".into() }),
+        (json!({"construct_point":"Tip"}), solidcraft_engine::Sel::ConstructionPoint { name: "Tip".into() }),
+    ] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("parameters.add", json!({"name":"H","expression":"25 mm"})).unwrap();
+        h.app.run("construct.plane.offset", json!({"base":"XY","offset":"H","name":"Ceiling"})).unwrap();
+        h.app.run("construct.point.vertex", json!({"point":{"point":[5,5,25]},"name":"Tip"})).unwrap();
+        let mut h = make_in(h, json!({"to": to}));
+        let stored = extent(&h).to_ref;
+        assert!(stored.is_some());
+        open(&mut h);
+        let d = h.app.dialog.as_ref().unwrap();
+        let picked = d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()).cloned();
+        assert_eq!(picked, Some(shown), "{to}");
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none());
+        assert_eq!(extent(&h).to_ref, stored, "{to}");
+    }
+    // Moved by its parameter after the edit, the plane still ends the extrude: 10 x 10 x 40 mm.
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("parameters.add", json!({"name":"H","expression":"25 mm"})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base":"XY","offset":"H","name":"Ceiling"})).unwrap();
+    let mut h = make_in(h, json!({"to":{"plane":"Ceiling"}}));
+    open(&mut h);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(2);
+    h.app.run("parameters.change", json!({"name":"H","expression":"40 mm"})).unwrap();
+    h.frames(2);
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let volume = solidcraft_engine::doc::kernel::measure(&state.body("Main").unwrap().body).unwrap().volume;
+    assert!((volume - 4000.0).abs() < 1e-6, "{volume}");
+}
+
+/// The window's arrow runs from a From plane or point to a To plane or point the extrude
+/// follows (#8527): it starts at the From one's height, 5 mm, and reaches the To one's, 25 mm.
+#[test]
+fn the_arrow_runs_between_from_and_to_references() {
+    use solidcraft_engine::geom::PlaneGeom as _;
+    for (from, to) in [(json!({"plane":"Floor"}), json!({"plane":"Ceiling"})), (json!({"construct_point":"Low"}), json!({"construct_point":"High"}))]
+    {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("construct.plane.offset", json!({"base":"XY","offset":5,"name":"Floor"})).unwrap();
+        h.app.run("construct.plane.offset", json!({"base":"XY","offset":25,"name":"Ceiling"})).unwrap();
+        h.app.run("construct.point.vertex", json!({"point":{"point":[5,5,5]},"name":"Low"})).unwrap();
+        h.app.run("construct.point.vertex", json!({"point":{"point":[5,5,25]},"name":"High"})).unwrap();
+        let mut h = make_in(h, json!({"from": from, "to": to}));
+        open(&mut h);
+        let d = h.app.dialog.as_ref().unwrap();
+        let (base, dir) = crate::canvas::anchor(&h.app, d).unwrap();
+        assert!((base.z - 5.0).abs() < 1e-6, "{from}: the arrow starts at z {}", base.z);
+        let plane = cad_values::Plane::from_normal(base, dir.unwrap()).unwrap();
+        let span = crate::canvas::reference_height(&h.app, d, solidcraft_engine::doc::ObjectEnd::To, &plane, base).unwrap();
+        assert!((span - 20.0).abs() < 1e-6, "{to}: the arrow reaches {span} past its start");
+    }
 }
 
 /// A new Extrude with a box made before it: a sketch's square, its profile picked, the dialog open.

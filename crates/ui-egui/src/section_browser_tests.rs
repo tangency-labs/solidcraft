@@ -424,6 +424,37 @@ fn editing_programmatic_sections_keeps_actual_plane_flip_hatch_and_cancel_then_m
     }
 }
 
+/// With the navigation bar on the top edge the Section status sits under it, not over it (#28996).
+#[test]
+fn the_section_status_keeps_clear_of_a_navigation_bar_at_the_top() {
+    use crate::ui_kit::NavigationEdge;
+    for edge in [NavigationEdge::Top, NavigationEdge::Bottom] {
+        let mut h = box_in_view();
+        h.app.preferences.navigation_bar.edge = edge;
+        h.app.run("inspect.section", json!({"plane":"YZ","offset":3})).unwrap();
+        h.frames(3);
+        let effect = h.app.session.status_items().into_iter().find(|e| e.command == "inspect.section").unwrap();
+        let item = crate::viewport_status::presentation(&h.app, &effect).unwrap();
+        let pill = crate::scenario::rect_of(&format!("viewport_status:{}:item", item.id)).unwrap();
+        let bar = h.app.viewport.layout.as_ref().unwrap().navigation;
+        assert!(bar.is_positive() && !pill.intersects(bar), "{edge:?}: status {pill:?} over the bar {bar:?}");
+        assert!(pill.center().y < bar.center().y || edge == NavigationEdge::Top, "at the bottom the status stays up top");
+    }
+    // A short bar off to one side is not in the way, so the status stays where it was.
+    let mut h = box_in_view();
+    h.app.preferences.navigation_bar.edge = NavigationEdge::Top;
+    h.app.preferences.navigation_bar.position = serde_json::from_value(json!("right")).unwrap();
+    h.app.preferences.navigation_bar.slots = vec!["home".into(), "fit".into()];
+    h.app.run("inspect.section", json!({"plane":"YZ","offset":3})).unwrap();
+    h.frames(4);
+    let effect = h.app.session.status_items().into_iter().find(|e| e.command == "inspect.section").unwrap();
+    let item = crate::viewport_status::presentation(&h.app, &effect).unwrap();
+    let pill = crate::scenario::rect_of(&format!("viewport_status:{}:item", item.id)).unwrap();
+    let bar = h.app.viewport.layout.as_ref().unwrap().navigation;
+    assert!(!pill.x_range().intersects(bar.x_range()), "the bar is off to the side: {pill:?} {bar:?}");
+    assert!(pill.top() < bar.bottom(), "the status stays at the top: {pill:?} {bar:?}");
+}
+
 #[test]
 fn section_ribbon_toggle_and_setting_edit_have_separate_intent_and_compatibility() {
     let mut h = harness();
@@ -962,6 +993,37 @@ fn section_view_on_a_plane_row_starts_a_section_on_that_plane() {
         cuts.iter().any(|c| c.normal.x.abs() < 1e-9 && c.normal.y.abs() < 1e-9 && (c.origin.z - 12.0).abs() < 1e-9),
         "on the Shelf plane: {cuts:?}"
     );
+}
+
+/// With dialog values remembered, Section View on a plane after a section plane was edited adds
+/// a plane: it does not replace the plane edited last, whose id the recalled dialog still held.
+#[test]
+fn section_view_after_editing_a_plane_adds_a_plane_with_remembered_dialog_values() {
+    let mut h = box_in_view();
+    h.app.preferences.remember_dialog_values = true;
+    let run = |h: &mut Harness, target: Target| {
+        let items = context_menu::items(&h.app, &target);
+        let item = items.iter().find(|i| i.label == "Section View").unwrap_or_else(|| panic!("no Section View in {items:?}")).clone();
+        context_menu::run_item(&mut h.app, &item, pos2(0.0, 0.0));
+        h.frames(3);
+    };
+    run(&mut h, Target::OriginPlane { name: "XZ".into() });
+    ok(&mut h);
+    let first = h.app.session.section.first().expect("a section plane").id;
+    crate::dialogs::edit_section_plane(&mut h.app, Some(first));
+    h.frames(3);
+    set_offset(&mut h, "5 mm");
+    ok(&mut h);
+    assert_eq!(h.app.session.section.len(), 1, "the edit replaces its plane");
+    run(&mut h, Target::OriginPlane { name: "YZ".into() });
+    assert!(
+        matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Section { add: true, edit: None, .. })),
+        "a new plane, not an edit"
+    );
+    ok(&mut h);
+    let cuts = &h.app.session.section;
+    assert_eq!(cuts.len(), 2, "the YZ plane joins the section: {cuts:?}");
+    assert!(cuts.iter().any(|c| c.id == first), "the edited plane stays: {cuts:?}");
 }
 
 /// Turn Off Section View on a cut face: with one plane it turns the section off; with two it

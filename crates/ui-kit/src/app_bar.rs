@@ -267,7 +267,7 @@ pub const ITEM_PILL_RADIUS: u8 = (PILL_HEIGHT / 2.0) as u8;
 const HOVER_TIME: f32 = 0.12;
 
 pub fn control_height(control: Control<'_>) -> f32 {
-    if matches!(control, Control::Pill { .. } | Control::Report { .. }) { PILL_HEIGHT } else { ITEM_HEIGHT }
+    if matches!(control, Control::Pill { .. } | Control::Report { .. } | Control::Switch { .. }) { PILL_HEIGHT } else { ITEM_HEIGHT }
 }
 
 pub fn item_rect(rect: Rect, control: Control<'_>) -> Rect {
@@ -313,7 +313,7 @@ pub fn edit_palette(t: Tokens) -> EditPalette {
 }
 
 pub fn control_radius(control: Control<'_>) -> u8 {
-    if matches!(control, Control::Pill { .. } | Control::Report { .. }) { ITEM_PILL_RADIUS } else { ITEM_RADIUS }
+    if matches!(control, Control::Pill { .. } | Control::Report { .. } | Control::Switch { .. }) { ITEM_PILL_RADIUS } else { ITEM_RADIUS }
 }
 
 /// Layout objects stay grab-able without competing with command buttons.
@@ -540,13 +540,43 @@ pub enum Control<'a> {
     Separator,
     Space,
     Documents,
-    Icon { icon: &'a str, size: f32, enabled: bool },
-    Command { icon: &'a str, enabled: bool },
-    File { label: &'a str, enabled: bool, open: bool },
-    Pill { data: Pill<'a>, lift: f32, veil: f32, focused: bool },
-    Report { label: &'a str, labelled: bool },
+    Icon {
+        icon: &'a str,
+        size: f32,
+        enabled: bool,
+    },
+    Command {
+        icon: &'a str,
+        enabled: bool,
+    },
+    File {
+        label: &'a str,
+        enabled: bool,
+        open: bool,
+    },
+    Pill {
+        data: Pill<'a>,
+        lift: f32,
+        veil: f32,
+        focused: bool,
+    },
+    Report {
+        label: &'a str,
+        labelled: bool,
+    },
+    /// An on/off capsule (Creative Mode): filled with the accent while `on`, outlined while off,
+    /// with `icon` and, on a wide bar (`labelled`), `label`.
+    Switch {
+        icon: &'a str,
+        label: &'a str,
+        labelled: bool,
+        on: bool,
+    },
     Version(&'a str),
-    Assistant { state: crate::AssistantEntryState, open: bool },
+    Assistant {
+        state: crate::AssistantEntryState,
+        open: bool,
+    },
 }
 
 pub fn editing(ctx: &egui::Context, active: bool, lifted: Option<String>) {
@@ -693,6 +723,38 @@ pub fn paint_control(ui: &mut egui::Ui, rect: Rect, control: Control<'_>, respon
                     );
                 }
             }
+            Control::Switch { icon, label, labelled, on } => {
+                let capsule_rect =
+                    Rect::from_center_size(rect.center(), vec2(rect.width().min(if labelled { f32::MAX } else { PILL_HEIGHT }), PILL_HEIGHT));
+                let radius = egui::CornerRadius::same((capsule_rect.height() / 2.0) as u8);
+                if on {
+                    capsule(ui, capsule_rect, t.accent, hot);
+                } else {
+                    if hot {
+                        p.rect_filled(capsule_rect, radius, t.app_bar_hover_button);
+                    }
+                    p.rect_stroke(capsule_rect, radius, Stroke::new(1.0, t.app_bar_text.gamma_multiply(0.45)), egui::StrokeKind::Inside);
+                }
+                let icon_x = if labelled {
+                    capsule_rect.left() + crate::app_bar_layout::application::CONTENT_PADDING + PILL_ICON_SIZE / 2.0
+                } else {
+                    capsule_rect.center().x
+                };
+                crate::icons::paint_on(
+                    p,
+                    Rect::from_center_size(pos2(icon_x, capsule_rect.center().y), vec2(PILL_ICON_SIZE, PILL_ICON_SIZE)),
+                    icon,
+                    Some(true),
+                    1.0,
+                );
+                if labelled {
+                    let text = Rect::from_min_max(
+                        pos2(capsule_rect.left() + REPORT_TEXT_X, capsule_rect.top()),
+                        pos2(capsule_rect.right() - crate::app_bar_layout::application::CONTENT_PADDING, capsule_rect.bottom()),
+                    );
+                    crate::paint_text(ui, text, label, FontId::proportional(t.font_button), t.app_bar_text, false);
+                }
+            }
             Control::Version(text) => {
                 if hot {
                     p.rect_filled(rect, ITEM_RADIUS, t.app_bar_hover);
@@ -733,6 +795,10 @@ pub fn control_size(ctx: &egui::Context, control: Control<'_>) -> egui::Vec2 {
         Control::File { label, .. } => text(label, t.font_button) + 16.0,
         Control::Pill { data, .. } => pill_width(ctx, &data),
         Control::Report { label, labelled: true } => REPORT_TEXT_X + text(label, t.font_button) + crate::app_bar_layout::application::CONTENT_PADDING,
+        Control::Switch { label, labelled: true, .. } => {
+            REPORT_TEXT_X + text(label, t.font_button) + crate::app_bar_layout::application::CONTENT_PADDING
+        }
+        Control::Switch { labelled: false, .. } => PILL_HEIGHT,
         Control::Version(label) => text(label, t.font_small) + crate::app_bar_layout::application::VERSION_PADDING * 2.0,
         _ => ITEM_HEIGHT,
     };

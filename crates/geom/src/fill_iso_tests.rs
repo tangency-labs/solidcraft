@@ -1,6 +1,6 @@
 use super::*;
 use crate::linkage::surface_jet;
-use solidcore_record::brep::{Curve, Frame, Surface};
+use solidcraft_kernel_api::record::brep::{Curve, Frame, Surface};
 use solidcraft_kernel_services::eval_surface::ExactSurface;
 
 /// solidcore's surface evaluator behind kernel-api's trait, which [`surface_jet`] takes.
@@ -15,6 +15,27 @@ impl solidcraft_kernel_api::eval::SurfaceEval for Exact<'_> {
     }
     fn partials(&self, u: f64, v: f64) -> Option<solidcraft_kernel_api::eval::Partials> {
         self.0.partials(u, v)
+    }
+    fn domain(&self) -> solidcraft_kernel_api::eval::ParamDomain {
+        let solidcraft_kernel_services::eval_surface::Domain { range, period } = self.0.domain();
+        solidcraft_kernel_api::eval::ParamDomain { range, period }
+    }
+    fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
+        self.0.project(p, near, accept)
+    }
+    fn form(&self) -> solidcraft_kernel_api::eval::SurfaceForm<'_> {
+        use solidcraft_kernel_api::eval::{FormFrame as F, SurfaceForm as S};
+        use solidcraft_kernel_services::eval_surface::{Form, FormFrame};
+        let frame = |f: FormFrame| F { origin: f.origin, x: f.x, y: f.y, z: f.z };
+        match self.0.form() {
+            Form::Plane { origin, du, dv } => S::Plane { origin, du, dv },
+            Form::Cylinder { frame: f, radius } => S::Cylinder { frame: frame(f), radius },
+            Form::Cone { frame: f, radius_at_origin, slope } => S::Cone { frame: frame(f), radius_at_origin, slope },
+            Form::Sphere { frame: f, radius } => S::Sphere { frame: frame(f), radius },
+            Form::Torus { frame: f, major, minor, tube } => S::Torus { frame: frame(f), major, minor, tube },
+            Form::Nurbs { degree, knots, count, ctrl } => S::Nurbs { degree, knots, count, ctrl },
+            Form::Other => S::Other,
+        }
     }
 }
 
