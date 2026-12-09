@@ -85,11 +85,7 @@ pub const EFF_ZERO_SQ: f64 = 1.0e-24;
 #[must_use]
 #[inline]
 pub fn non_negative_sqrt(x: f64) -> f64 {
-    if x <= 0.0 {
-        0.0
-    } else {
-        crate::det::sqrt(x)
-    }
+    if x <= 0.0 { 0.0 } else { crate::det::sqrt(x) }
 }
 
 /// How far `p` is from the axis-aligned box `lo`..`hi` (0 inside or on it), less `margin` for the
