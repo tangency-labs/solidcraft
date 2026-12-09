@@ -1950,20 +1950,20 @@ fn same_parameter_gap_bounds_a_record_pcurve_on_its_face() {
     );
 }
 
-/// #17740: a STEP cylinder written as its rational spline, the radius-5 circle about z at z = 0
-/// and z = 10 ruled along v (the rows of [`tube`]'s rings), and its rim circle at z = 0 with the
+/// #17740: a STEP cylinder written as its rational spline, the radius-10 circle about z at z = 0
+/// and z = 30 ruled along v (the rows of [`tube`]'s rings), and its rim circle at z = 0 with the
 /// pcurve from (0, 0) to (1, 0) along that row: the circle is the row, so the gap at equal
 /// parameters is rounding only. The kernel takes such a surface for its cylinder, whose evaluation
 /// snaps an angle just short of the seam onto it (up to about 1.05e-7 mm off the spline at the
 /// default zone tolerance), but the record's face is the spline the file wrote, and the bound is
 /// the spline's: within the 5e-8 mm it is asked for, half a 1e-7 mm tolerance, so an exact rim
-/// keeps the file's tolerance.
+/// keeps the file's tolerance. So does its seam (below).
 #[test]
 fn same_parameter_gap_of_a_rim_on_a_rational_cylinder_is_the_splines() {
     use solidcore_ops::curve_gap::GapFace;
     use solidcore_record::brep::Curve2;
 
-    let r = 5.0;
+    let r = 10.0;
     let w = std::f64::consts::FRAC_1_SQRT_2;
     let knots = vec![
         0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
@@ -1980,7 +1980,7 @@ fn same_parameter_gap_of_a_rim_on_a_rational_cylinder_is_the_splines() {
         (r, 0.0, 1.0),
     ];
     let at = |z: f64| square.map(|(x, y, w)| [x * w, y * w, z * w, w]);
-    let (bottom, top) = (at(0.0), at(10.0));
+    let (bottom, top) = (at(0.0), at(30.0));
     let cylinder = Surface::RationalSpline {
         u_knots: knots.clone(),
         v_knots: vec![0.0, 0.0, 1.0, 1.0],
@@ -2002,6 +2002,34 @@ fn same_parameter_gap_of_a_rim_on_a_rational_cylinder_is_the_splines() {
         .unwrap()
         .unwrap();
     assert!(bound <= 5e-8, "the rim on its row: {bound}");
+
+    // The seam, a line on the column at u = 0 (30 mm, as the conformance parts' NURBS
+    // cylinder's): the bound is the segment's, with its ends'
+    // rounding, not the kernel's line data, whose slack (about 4.3e-8 mm here) kept it at
+    // about 1.02e-7 mm (#17740).
+    let seam = Curve::Line {
+        start: [r, 0.0, 0.0],
+        end: [r, 0.0, 30.0],
+    };
+    let column = Curve2::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![[0.0, 0.0], [0.0, 1.0]],
+    };
+    let bound = face
+        .same_parameter_gap(&seam, [0.0, 1.0], &column, 1e-9, [5e-8, f64::INFINITY])
+        .unwrap()
+        .unwrap();
+    assert!(bound <= 5e-8, "the seam on its column: {bound}");
+    // A seam 1 mm off the column is bounded past its gap, as before.
+    let off = Curve::Line {
+        start: [r + 1.0, 0.0, 0.0],
+        end: [r + 1.0, 0.0, 30.0],
+    };
+    let bound = face
+        .same_parameter_gap(&off, [0.0, 1.0], &column, 1e-9, [5e-8, f64::INFINITY])
+        .unwrap()
+        .unwrap();
+    assert!((1.0..1.01).contains(&bound), "a seam 1 mm off: {bound}");
 }
 
 /// `Body::face_internal_point` and `Body::face_internal_points` return a point strictly inside

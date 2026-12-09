@@ -4335,6 +4335,29 @@ fn step_conformance_parts() {
     }
 }
 
+/// #17740: the conformance parts' NURBS cylinder and dome, whose spline circles their faces'
+/// frames take about 1e-16 rad past a quarter line. Each circle's form ends on its knots (its
+/// interval whole quarters, not 5.55e-17 past one), so the kernel proves its pcurves' gaps
+/// from their spans, and every edge, the seams too, keeps the file's 1e-7 mm.
+#[test]
+fn spline_circles_a_rounding_past_a_quarter_line_end_on_it() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/step-conformance");
+    if !dir.is_dir() {
+        return;
+    }
+    for (name, circles) in [("cylinder_nurbs", 2), ("dome_nurbs", 2)] {
+        let r = read_solids(&p21::parse(&std::fs::read_to_string(dir.join(format!("{name}.step"))).unwrap()).unwrap());
+        assert!(r.failures.is_empty() && r.solids.len() == 1, "{name}: {:?}", r.failures);
+        let b = &r.solids[0].brep;
+        let on_grid: Vec<_> = b.edges.iter().filter(|e| e.nurbs.is_some()).map(|e| e.interval).collect();
+        assert_eq!(on_grid.len(), circles, "{name}: {on_grid:?}");
+        assert!(on_grid.iter().flatten().all(|t| t.fract() == 0.0), "{name}: {on_grid:?}");
+        for e in &b.edges {
+            assert_eq!(e.tolerance, 1e-7, "{name}: {e:?}");
+        }
+    }
+}
+
 /// Every solid of every STEP file in `SOLIDCRAFT_STEP_CORPUS` (the tangency-labs/models files)
 /// read into schema 4: solids read and refused (by reason), faces, edges, time. Run with
 /// `--ignored --nocapture`.
