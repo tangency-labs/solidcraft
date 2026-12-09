@@ -6,7 +6,7 @@
 
 use cad_values::Vec2;
 use quick_xml::Reader;
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::{BytesRef, BytesStart, Event};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::curves::CubicStanding;
 use std::collections::HashMap;
@@ -160,6 +160,16 @@ fn parse_transform(s: &str) -> Tf {
     t
 }
 
+/// The character a reference in a text stands for: a character reference (`&#65;`, `&#x41;`) or
+/// one of XML's five named ones (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`). `None` for another
+/// name: only a document type could say what it stands for, and that is not read.
+fn reference_char(r: &BytesRef) -> Option<char> {
+    if let Some(ch) = r.resolve_char_ref().ok()? {
+        return Some(ch);
+    }
+    quick_xml::escape::resolve_predefined_entity(&r.decode().ok()?)?.chars().next()
+}
+
 fn attrs(e: &BytesStart) -> Vec<(String, String)> {
     e.attributes()
         .flatten()
@@ -295,6 +305,16 @@ impl Out {
     fn quad(&mut self, t: Tf, a: Vec2, c: Vec2, b: Vec2) -> Result<()> {
         let (a, c, b) = (t.apply(a), t.apply(c), t.apply(b));
         if (b - a).cross(c - a).abs() < 1e-12 { self.push(Geom2::Line(a, b)) } else { self.push(Geom2::Conic { a, apex: c, b, rho: 0.5 }) }
+    }
+    /// The characters of a `text` element, drawn at `at` in its font size `h`: nothing when it
+    /// has none.
+    fn text(&mut self, characters: &str, (t, at, h): (Tf, Vec2, f64)) -> Result<()> {
+        let text = characters.trim();
+        if text.is_empty() {
+            return Ok(());
+        }
+        let k = t.uniform().unwrap_or(1.0);
+        self.push(Geom2::Text { text: text.to_string(), at: t.apply(at), height: h * 0.7 * k, angle: t.vec(Vec2::X).angle() })
     }
     /// Ellipse `c + rx·cos t·u + ry·sin t·v` (u at angle `phi`) from `t0` sweeping `dt`.
     fn elliptic(&mut self, t: Tf, c: Vec2, rx: f64, ry: f64, phi: f64, t0: f64, dt: f64) -> Result<()> {
@@ -697,8 +717,8 @@ impl SvgReader<'_> {
     /// gives it.
     fn read_span(&mut self, span: Range<usize>, base: Tf, depth: usize, target: Option<Reference>) -> Result<()> {
         let Some(part) = self.text.get(span.clone()) else { return Ok(()) };
+        // Text is read untrimmed: a reference (`&amp;`) splits it, and the space beside one counts.
         let mut rd = Reader::from_reader(part.as_bytes());
-        rd.config_mut().trim_text(true);
         let mut buf = Vec::new();
         let mut stack: Vec<Tf> = Vec::new();
         let mut root: Option<Tf> = None;
@@ -706,6 +726,10 @@ impl SvgReader<'_> {
         // that points at them stands in, else the one the root element establishes.
         let mut containing = target.map(|r| r.containing).unwrap_or_default();
         let mut pending_text: Option<(Tf, Vec2, f64)> = None;
+        // The characters read so far for that `text` element, and how deep the element stands: it
+        // has ended when the reading is back at that depth.
+        let mut text_run = String::new();
+        let mut text_depth = 0;
         // The depth of the element whose contents are not drawn (#11039), while inside one.
         let mut skip_from: Option<usize> = None;
         // Whether the element being read is the one a reference points at.
@@ -720,20 +744,38 @@ impl SvgReader<'_> {
                     if skip_from.is_some_and(|d| stack.len() <= d) {
                         skip_from = None;
                     }
-                    buf.clear();
-                    continue;
-                }
-                Event::Text(tx) => {
-                    if let Some((tf, at, h)) = pending_text.take() {
-                        let s = String::from_utf8_lossy(tx.as_ref()).trim().to_string();
-                        if !s.is_empty() {
-                            let k = tf.uniform().unwrap_or(1.0);
-                            let dir = tf.vec(Vec2::X);
-                            self.out.push(Geom2::Text { text: s, at: tf.apply(at), height: h * 0.7 * k, angle: dir.angle() })?;
-                        }
+                    // The `text` element's own end ends its text, and so does the end of an
+                    // element in it once there are characters.
+                    if (stack.len() <= text_depth || !text_run.trim().is_empty())
+                        && let Some(place) = pending_text.take()
+                    {
+                        self.out.text(&text_run, place)?;
+                        text_run.clear();
                     }
                     buf.clear();
                     continue;
+                }
+                // A `text` element's characters: plain text, a CDATA section, and the references
+                // between them, which the reader hands over one piece at a time.
+                Event::Text(tx) => {
+                    if pending_text.is_some() {
+                        text_run.push_str(&String::from_utf8_lossy(tx.as_ref()));
+                    }
+                    (None, false)
+                }
+                Event::CData(tx) => {
+                    if pending_text.is_some() {
+                        text_run.push_str(&String::from_utf8_lossy(tx.as_ref()));
+                    }
+                    (None, false)
+                }
+                Event::GeneralRef(r) => {
+                    if pending_text.is_some()
+                        && let Some(ch) = reference_char(r)
+                    {
+                        text_run.push(ch);
+                    }
+                    (None, false)
                 }
                 Event::Eof => break,
                 _ => (None, false),
@@ -742,6 +784,14 @@ impl SvgReader<'_> {
                 buf.clear();
                 continue;
             };
+            // An element in a `text` ends its text once there are characters: what follows the
+            // element is not read.
+            if !text_run.trim().is_empty()
+                && let Some(place) = pending_text.take()
+            {
+                self.out.text(&text_run, place)?;
+                text_run.clear();
+            }
             let a = attrs(&e);
             let parent = stack.last().copied().or(root).unwrap_or(base);
             let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
@@ -858,6 +908,15 @@ impl SvgReader<'_> {
                 }
                 _ => {}
             }
+            if name == "text" {
+                // Its characters are what comes before it ends: an element with no contents has
+                // none, and is not left waiting for the text of another element.
+                text_run.clear();
+                text_depth = stack.len();
+                if empty {
+                    pending_text = None;
+                }
+            }
             if !empty {
                 stack.push(tf);
                 if stack.len() > MAX_DEPTH {
@@ -865,6 +924,10 @@ impl SvgReader<'_> {
                 }
             }
             buf.clear();
+        }
+        // A `text` element the file never closes still has the characters it was given.
+        if let Some(place) = pending_text.take() {
+            self.out.text(&text_run, place)?;
         }
         Ok(())
     }
@@ -1285,6 +1348,40 @@ mod tests {
         // What follows a skipped part still reads, and a shape that is merely styled still draws.
         let g = read_svg(&doc(r#"<defs><circle r="1"/></defs><g style="display:inline"><circle cx="20" cy="20" r="10"/></g>"#)).unwrap();
         assert_eq!(g.len(), 5, "{g:?}");
+    }
+
+    /// A `text` element's characters are all of its character data. XML hands a reference in it
+    /// (`&amp;`, `&#65;`) and a CDATA section over apart from the text around them, and each is
+    /// part of the text. An element with no characters draws no text, whatever another holds.
+    #[test]
+    fn a_text_keeps_the_characters_its_references_stand_for() {
+        let texts = |body: &str| -> Vec<String> {
+            read_svg(&format!(r#"<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>"#))
+                .unwrap()
+                .into_iter()
+                .filter_map(|g| if let Geom2::Text { text, .. } = g { Some(text) } else { None })
+                .collect()
+        };
+        assert_eq!(texts(r#"<text x="0" y="0">R&amp;D &lt;1&gt;</text>"#), ["R&D <1>"]);
+        assert_eq!(texts(r#"<text x="0" y="0">&#65;B&#x43; d &quot;e&apos;</text>"#), ["ABC d \"e'"]);
+        assert_eq!(texts(r#"<text x="0" y="0">&lt;</text>"#), ["<"]);
+        assert_eq!(texts(r#"<text x="0" y="0"><![CDATA[x < y]]></text>"#), ["x < y"]);
+        assert_eq!(texts(r#"<text x="0" y="0">a<!-- not text -->b</text>"#), ["ab"]);
+        assert_eq!(texts(r#"<text x="0" y="0"><tspan>5 &#xB5;m</tspan></text>"#), ["5 \u{b5}m"]);
+        // A name only a document type could define is left out; the text around it stays.
+        assert_eq!(texts(r#"<text x="0" y="0">a&unknown;b</text>"#), ["ab"]);
+        // As before: the text is what comes before the first element in it, or else what that
+        // element holds, and the space around it is not part of it.
+        assert_eq!(texts("<text x=\"0\" y=\"0\">\n   Hi there \n</text>"), ["Hi there"]);
+        assert_eq!(texts(r#"<text x="0" y="0">a<tspan>b</tspan>c</text>"#), ["a"]);
+        assert_eq!(texts(r#"<text x="0" y="0"> <tspan>ab</tspan><tspan>cd</tspan></text>"#), ["ab"]);
+        // An element with no characters draws no text: not a description's, nor a later title's.
+        assert_eq!(texts(r#"<text x="5" y="5"></text><desc>made by hand</desc>"#), Vec::<String>::new());
+        assert_eq!(texts(r#"<text x="5" y="5"/><g><title>a group</title></g>"#), Vec::<String>::new());
+        assert_eq!(texts(r#"<text x="5" y="5"> </text><text x="9" y="9">second</text>"#), ["second"]);
+        // A text with a reference in it stands where its element puts it, like any other.
+        let g = read_svg(r#"<svg width="10mm" height="10mm" viewBox="0 0 10 10"><text x="2" y="3" font-size="1">&gt;</text></svg>"#).unwrap();
+        assert!(matches!(&g[..], [Geom2::Text { text, at, .. }] if text == ">" && at.dist(Vec2::new(2.0, -3.0)) < 1e-9), "{g:?}");
     }
 
     /// #15538: a file that draws its shapes through a reference (a `use` element pointing at a
