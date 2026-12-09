@@ -32,7 +32,8 @@ pub(super) fn refused(error: solidcore_ops::Error, diagnostic: String) -> Error 
             why:
                 solidcore_ops::OffsetRefusal::Phrase { .. }
                 | solidcore_ops::OffsetRefusal::DraftConeCloses
-                | solidcore_ops::OffsetRefusal::DraftNeutralPlanePastApex,
+                | solidcore_ops::OffsetRefusal::DraftNeutralPlanePastApex
+                | solidcore_ops::OffsetRefusal::SectionOrderLost { .. },
             ..
         } => Error::Refused(error),
         refusal => Error::RefusedWithDiagnostic { refusal, diagnostic },
@@ -66,6 +67,7 @@ fn offset_error(call: &'static str, e: solidcore_ops::Error, detail: Option<Stri
         Ops::Argument => Error::Argument,
         Ops::Empty => Error::Empty,
         Ops::NoRoom => Error::NoRoom,
+        Ops::WallLeavesNoRoom { wall, needs, deepest, unproved } => Error::WallLeavesNoRoom { wall, needs, deepest, unproved },
         Ops::NoEffect => Error::NoEffect,
         Ops::NotExact => Error::NotExact,
         Ops::NotSolid => Error::NotSolid,
@@ -116,7 +118,8 @@ fn working_copy(call: &'static str, body: &Body) -> Result<Body> {
 
 /// `smlib_shell`: the faces nearest `points` (each within `tolerance`) opened, the rest offset
 /// by `thickness` (negative: inward) into a wall; none gives a closed hollow body. An inward
-/// wall of a solid that leaves no cavity is [`Error::NoRoom`], refused before the shell.
+/// wall of a solid that leaves no cavity is [`Error::WallLeavesNoRoom`], refused before the
+/// shell.
 pub(crate) fn shell(body: &Body, points: &[[f64; 3]], tolerance: f64, thickness: f64) -> Result<Body> {
     if !points_ok(points, true) || !tolerance_ok(tolerance) || !distance_ok(thickness) {
         return Err(Error::Argument);
@@ -167,7 +170,11 @@ pub(crate) fn offset_faces(body: &Body, points: &[[f64; 3]], tolerance: f64, dis
     let picked = picked_faces(CALL, body, points, tolerance)?;
     let w = working_copy(CALL, body)?;
     let order = w.own_order();
-    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::offset_faces(&w, &order, &picked, distance))?;
+    // Closed: the input's orientation taken as given and the result tested by topology alone;
+    // SolidCraft checks the feature's body itself, so neither is proved here as well
+    ops_as(CALL, &[("brep", body)], offset_error, || {
+        solidcore_ops::offset::offset_faces_with(&w, &order, &picked, distance, solidcore_ops::Contract::Closed)
+    })?;
     Ok(w)
 }
 
@@ -177,7 +184,9 @@ pub(crate) fn transform_face(body: &Body, face: usize, translate: [f64; 3], orig
     require_finished(CALL, body)?;
     ops_as(CALL, &[("brep", body)], offset_error, || {
         let (w, order) = body.copy_with_order(&body.own_order())?;
-        let changed = solidcore_ops::offset::transform_face(&w, &order, face, translate, origin, axis, angle)?;
+        // Closed, as offset_faces: the feature's body is checked by SolidCraft, not proved here too
+        let motion = solidcore_ops::offset::Motion { translate, origin, axis, angle };
+        let changed = solidcore_ops::offset::transform_face_with(&w, &order, face, motion, solidcore_ops::Contract::Closed)?;
         Ok((w, changed))
     })
 }
@@ -215,7 +224,8 @@ pub(crate) fn offset_sheet(body: &Body, distance: f64) -> Result<Body> {
     }
     const CALL: &str = "smlib_offset_sheet";
     let w = working_copy(CALL, body)?;
-    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::offset_sheet(&w, distance))?;
+    // Closed, as offset_faces: the feature's body is checked by SolidCraft, not proved here too
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::offset_sheet_with(&w, distance, solidcore_ops::Contract::Closed))?;
     Ok(w)
 }
 

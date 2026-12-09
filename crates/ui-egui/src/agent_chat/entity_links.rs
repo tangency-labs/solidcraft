@@ -8,11 +8,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{FeatureKind, apply_point};
 use solidcraft_engine::geom::Aabb3;
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::SolveApp;
 
@@ -380,7 +380,7 @@ pub(crate) fn apply_hover(app: &mut SolveApp, entity: &EntityRef) {
             if let Some(feature) = app.session.doc.feature(*id) {
                 if feature.kind.is_construction() {
                     match solidcraft_engine::browser_find::construction_sel(feature) {
-                        Sel::Plane { name } => {
+                        Sel::Plane { name, .. } => {
                             app.viewport.hover_plane = Some(name.clone());
                             app.agent_chat.link_hover.plane = Some(name);
                         }

@@ -20,10 +20,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io::{Cursor, Read, Write};
 
+use cad_values::Vec3;
 use quick_xml::Reader;
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::{IoError, Result};
 
@@ -68,6 +68,11 @@ pub struct MeshObject {
     pub tri_faces: Vec<u32>,
     /// Number of B-rep faces (written as `ft:faces` when the object is tagged).
     pub faces: u32,
+    /// Vertex index pairs the reader marked as fan diagonals: sides its polygon fan split
+    /// added inside a face (an OBJ's `f` with more than three corners). The viewport keeps
+    /// them out of the drawn edges; the 3MF writer leaves them out (a triangle file has
+    /// nothing to mark).
+    pub fan_diagonals: Vec<[u32; 2]>,
 }
 
 impl MeshObject {

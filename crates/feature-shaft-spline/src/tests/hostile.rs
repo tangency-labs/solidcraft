@@ -753,7 +753,7 @@ fn sweep_refusals_and_bodies(s: &mut Sweep) {
     use crate::tests::common::plane_of;
     use cad_values::Vec3;
 
-    let body = solidcraft_kernel::route::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 30.0).ok();
+    let body = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 30.0).ok();
     let v = |k: usize| Vec3::new(arg(k), arg(k + 1), arg(k + 2));
     let plain =
         SeatFrame { plane: plane_of([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), inward: 1.0, room: 30.0, at: Vec3::new(10.0, 0.0, 15.0) };

@@ -4,9 +4,9 @@
 //! takes two points along an edge of the image the same way and turns the image so that edge is
 //! horizontal, vertical or at a typed angle (#11989).
 
+use cad_values::{Plane, Vec2};
 use egui::{Pos2, Stroke, vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Plane, Vec2};
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
@@ -185,8 +185,9 @@ fn compute_trace(
     resolution: u32,
 ) -> TraceResult {
     let started = web_time::Instant::now();
-    let prepared =
-        prepared.filter(|image| image.resolution() == resolution).or_else(|| PreparedTrace::with_resolution(c.bytes(), resolution).map(Arc::new));
+    let prepared = prepared
+        .filter(|image| image.resolution() == resolution)
+        .or_else(|| PreparedTrace::with_resolution(c.bytes(), c.orientation, resolution).map(Arc::new));
     let mut result = TraceResult {
         elapsed_ms: 0.0,
         duplicate_of: Vec::new(),
@@ -669,7 +670,15 @@ pub(crate) fn trace_overlay(app: &SolveApp, canvas: u64) -> Option<crate::gpu::G
 fn overlay_image(app: &SolveApp, c: &Canvas, overlay: &TraceOverlay) -> Option<crate::gpu::GpuImage> {
     let (vals, _) = app.session.doc.param_values();
     let corners = app.session.doc.canvas_corners(&vals, c, &app.session.model.state()).ok()?.map(|p| [p.x as f32, p.y as f32, p.z as f32]);
-    Some(crate::gpu::GpuImage { id: u64::MAX, version: overlay.version, size: overlay.size, rgba: overlay.rgba.clone(), corners, opacity: 1.0 })
+    Some(crate::gpu::GpuImage {
+        id: u64::MAX,
+        version: overlay.version,
+        size: overlay.size,
+        rgba: overlay.rgba.clone(),
+        corners,
+        opacity: 1.0,
+        region: None,
+    })
 }
 
 fn tracing(panel: &crate::browser::CanvasPanel) -> bool {
@@ -1219,7 +1228,7 @@ fn canvas_point(app: &SolveApp, c: &Canvas, proj: &Proj, screen: Pos2, trace: bo
     let world = plane.intersect_ray(origin, direction)?;
     let local = plane.to_local(world);
     let on_canvas = if trace {
-        TracePlacement::new(c, trace_frame(app, c), c.pixels.map(|v| v as usize)).pixel(local).is_some()
+        TracePlacement::new(c, trace_frame(app, c), c.shown_pixels().map(|v| v as usize)).pixel(local).is_some()
     } else {
         on_image(corners, local)
     };
@@ -1524,11 +1533,13 @@ mod tests {
         for running in [false, true, false, true, false] {
             let (_sender, receiver) = std::sync::mpsc::channel();
             panel.trace_state.preview.lock().unwrap().running = running.then_some((1, 1, receiver));
-            let _ = h.ctx.run_ui(Default::default(), |ui| {
-                ui.set_width(320.0);
-                super::trace_rows(ui, &mut panel, 700.0);
-                positions.push(ui.next_widget_position());
-            });
+            h.ctx
+                .run_ui(Default::default(), |ui| {
+                    ui.set_width(320.0);
+                    super::trace_rows(ui, &mut panel, 700.0);
+                    positions.push(ui.next_widget_position());
+                })
+                .drop_without_applying_deltas();
         }
         assert!(positions.windows(2).all(|pair| pair[0] == pair[1]), "preview status moved the controls: {positions:?}");
     }
@@ -1543,12 +1554,14 @@ mod tests {
             panel.trace_state.tolerances = vec![20.0; count];
             super::activate(&mut panel, count - 1);
             let mut size = None;
-            let _ = h.ctx.run_ui(Default::default(), |ui| {
-                ui.set_width(320.0);
-                let list = super::trace_rows(ui, &mut panel, 700.0);
-                // ScrollAreaOutput reports the pre-shrink viewport; measure the actual occupied UI as well.
-                size = Some((ui.min_rect().width(), ui.min_rect().height(), list.inner_rect.height(), list.content_size.y));
-            });
+            h.ctx
+                .run_ui(Default::default(), |ui| {
+                    ui.set_width(320.0);
+                    let list = super::trace_rows(ui, &mut panel, 700.0);
+                    // ScrollAreaOutput reports the pre-shrink viewport; measure the actual occupied UI as well.
+                    size = Some((ui.min_rect().width(), ui.min_rect().height(), list.inner_rect.height(), list.content_size.y));
+                })
+                .drop_without_applying_deltas();
             let (width, height, viewport_height, content) = size.unwrap();
             assert!(width <= 320.5, "{count} regions widened the panel to {width}");
             let first = crate::scenario::rect_of("trace:remove:0").unwrap();
@@ -1610,11 +1623,13 @@ mod tests {
         for elapsed in [None, Some(3.0), Some(250.0), Some(9999.0)] {
             panel.trace_state.preview.lock().unwrap().compute_ms = elapsed;
             let mut measured = None;
-            let _ = h.ctx.run_ui(Default::default(), |ui| {
-                ui.set_width(320.0);
-                super::trace_rows(ui, &mut panel, 700.0);
-                measured = Some(ui.min_rect());
-            });
+            h.ctx
+                .run_ui(Default::default(), |ui| {
+                    ui.set_width(320.0);
+                    super::trace_rows(ui, &mut panel, 700.0);
+                    measured = Some(ui.min_rect());
+                })
+                .drop_without_applying_deltas();
             let rect = measured.unwrap();
             assert!(rect.width() <= 320.5);
             if let Some(previous) = baseline {
@@ -1628,7 +1643,7 @@ mod tests {
     fn resolution_changes_invalidate_preview_keys_and_prepared_images() {
         let mut h = crate::scenario::Harness::new();
         let c = colored_canvas(&mut h);
-        let image = std::sync::Arc::new(super::PreparedTrace::new(c.bytes()).unwrap());
+        let image = std::sync::Arc::new(super::PreparedTrace::new(c.bytes(), c.orientation).unwrap());
         let regions = vec![([-20.0, 0.0], 20.0)];
         assert_ne!(super::preview_key(&c, None, &regions, 512), super::preview_key(&c, None, &regions, 1024));
         let result = super::compute_trace(c, None, regions, Some(image.clone()), vec![], vec![], 1024);
@@ -1719,7 +1734,7 @@ mod tests {
     fn preview_reuses_other_masks_and_active_region_wins_overlaps_in_both_render_paths() {
         let mut h = crate::scenario::Harness::new();
         let c = colored_canvas(&mut h);
-        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes()).unwrap());
+        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes(), c.orientation).unwrap());
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let p = placement.point(super::Vec2::new(20.0, 20.0));
         let q = placement.point(super::Vec2::new(60.0, 20.0));
@@ -1762,9 +1777,10 @@ mod tests {
         assert_eq!(images[1].rgba, overlay.rgba);
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         let proj = crate::viewport::projection(&h.app, rect);
-        let output = h.ctx.run_ui(Default::default(), |ui| {
+        let mut output = h.ctx.run_ui(Default::default(), |ui| {
             crate::ref_images::show(&h.app, ui, ui.painter(), &proj);
         });
+        output.textures_delta.clear();
         assert!(output.shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).count() >= 2);
         // A changed selection cannot be painted with the old masks, even before the next poll.
         h.app.tree.canvas_panel.as_mut().unwrap().points.remove(0);
@@ -1777,7 +1793,7 @@ mod tests {
         h.app.run("component.create", json!({"name": "Picture"})).unwrap();
         let c = colored_canvas(&mut h);
         let panel_resolution = super::PreparedTrace::DEFAULT_RESOLUTION;
-        let prepared = super::PreparedTrace::new(c.bytes()).unwrap();
+        let prepared = super::PreparedTrace::new(c.bytes(), c.orientation).unwrap();
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let p = placement.point(super::Vec2::new(20.0, 20.0));
         let regions = vec![([p.x, p.y], 20.0)];
@@ -1818,7 +1834,7 @@ mod tests {
     fn completed_old_tolerance_is_not_mistaken_for_the_current_request() {
         let mut h = crate::scenario::Harness::new();
         let c = colored_canvas(&mut h);
-        let prepared = super::PreparedTrace::new(c.bytes()).unwrap();
+        let prepared = super::PreparedTrace::new(c.bytes(), c.orientation).unwrap();
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let p = placement.point(super::Vec2::new(20.0, 20.0));
         let mut panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
@@ -2261,7 +2277,7 @@ mod tests {
     fn repeated_picks_in_one_region_keep_its_first_tolerance_and_other_regions() {
         let mut h = crate::scenario::Harness::new();
         let c = colored_canvas(&mut h);
-        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes()).unwrap());
+        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes(), c.orientation).unwrap());
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let pixels = [(15.0, 15.0), (60.0, 20.0), (20.0, 20.0), (25.0, 15.0), (30.0, 25.0), (15.0, 25.0)];
         let mut panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
@@ -2311,7 +2327,7 @@ mod tests {
     }
 
     fn trace_point(c: &solidcraft_engine::doc::canvas::Canvas, x: f64, y: f64) -> [f64; 2] {
-        let image = super::PreparedTrace::new(c.bytes()).unwrap();
+        let image = super::PreparedTrace::new(c.bytes(), c.orientation).unwrap();
         let point = super::TracePlacement::new(c, None, image.dimensions()).point(super::Vec2::new(x, y));
         [point.x, point.y]
     }
@@ -2523,7 +2539,7 @@ mod tests {
     fn repeated_picks_in_a_shaded_jpeg_region_are_not_separate_colours() {
         let mut h = crate::scenario::Harness::new();
         let c = shaded_canvas(&mut h);
-        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes()).unwrap());
+        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes(), c.orientation).unwrap());
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let points: Vec<_> = [15.0, 20.0, 25.0, 30.0, 60.0]
             .into_iter()
@@ -2554,11 +2570,11 @@ mod tests {
         h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::trace(&h.app, c.id));
         h.frames(4);
         let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
-        let prepared = super::PreparedTrace::new(c.bytes()).unwrap();
+        let prepared = super::PreparedTrace::new(c.bytes(), c.orientation).unwrap();
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let screen = |x| {
             let point = placement.point(super::Vec2::new(x, 20.0));
-            proj.to_screen(solidcore_record::Vec3::new(point.x, point.y, 0.0)).unwrap()
+            proj.to_screen(cad_values::Vec3::new(point.x, point.y, 0.0)).unwrap()
         };
         let first = screen(11.0);
         let second = screen(14.0);
@@ -2573,7 +2589,7 @@ mod tests {
     fn broad_tolerance_does_not_prevent_adding_another_source_colour() {
         let mut h = crate::scenario::Harness::new();
         let c = colored_canvas(&mut h);
-        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes()).unwrap());
+        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes(), c.orientation).unwrap());
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let points: Vec<_> = [(20.0, 20.0), (60.0, 20.0)]
             .into_iter()
@@ -2599,7 +2615,7 @@ mod tests {
     fn changing_confirmed_tolerances_does_not_merge_existing_regions() {
         let mut h = crate::scenario::Harness::new();
         let c = colored_canvas(&mut h);
-        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes()).unwrap());
+        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes(), c.orientation).unwrap());
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let points: Vec<_> = [(20.0, 20.0), (60.0, 20.0)]
             .into_iter()
@@ -2620,7 +2636,7 @@ mod tests {
         h.app.preferences.language = "en".into();
         h.app.home.open = false;
         let c = colored_canvas(&mut h);
-        let prepared = super::PreparedTrace::new(c.bytes()).unwrap();
+        let prepared = super::PreparedTrace::new(c.bytes(), c.orientation).unwrap();
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let mut panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
         panel.trace_state.resolution = super::PreparedTrace::DEFAULT_RESOLUTION;

@@ -1,10 +1,10 @@
 use super::{Tool, polygon_outline, preview_curve};
 use crate::scenario::Harness;
 use crate::viewport::Proj;
+use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::Sketch;
-use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 use solidcraft_viewport::{Camera, Mat4};
 
 fn tool(command: &str, points: &[[f64; 2]]) -> Tool {
@@ -12,7 +12,7 @@ fn tool(command: &str, points: &[[f64; 2]]) -> Tool {
     tool.pts = points.iter().map(|p| (Vec2::new(p[0], p[1]), None)).collect();
     tool
 }
-fn spans(sk: &Sketch) -> Vec<solidcraft_kernel::api::record::Seg2> {
+fn spans(sk: &Sketch) -> Vec<cad_values::Seg2> {
     sk.exact_segs(0).unwrap_or_else(|| sk.segs(0))
 }
 fn projection(scale: f64) -> Proj {
@@ -140,6 +140,7 @@ fn pixel_preview_fully_offscreen_circle_is_clipped_without_false_connections() {
 
 #[test]
 fn pixel_preview_rejects_degenerate_and_unbounded_input_without_changing_document() {
+    solidcraft_engine_app::install();
     assert!(preview_curve(&tool("sketch.circle.center", &[[0., 0.]]), Vec2::new(f64::NAN, 0.), None, None, None).is_none());
     assert!(preview_curve(&tool("sketch.arc.three_point", &[[0., 0.], [1., 0.]]), Vec2::new(2., 0.), None, None, None).is_none());
     let points = vec![[0., 0.]; 500];
@@ -272,7 +273,7 @@ fn typed_small_slot_width_preview_matches_the_final_click() {
         let state = h.app.session.world_state().unwrap();
         let committed = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
         assert_eq!(committed.curves.len(), 5, "{command}: final click commits the typed width (and the middle's centre line)");
-        let solidcraft_kernel::api::record::Seg2::Arc { radius, .. } = committed.segs(1)[0] else { panic!("missing slot cap") };
+        let cad_values::Seg2::Arc { radius, .. } = committed.segs(1)[0] else { panic!("missing slot cap") };
         assert!((radius - 0.00005).abs() < 1e-10, "{command}: the typed width determines the cap radius");
         let mut output = ctx.run_ui(input(), |ui| {
             super::paint_preview_curve(committed.clone(), &Plane::XY, ui.painter(), &proj, egui::Stroke::new(1.5, egui::Color32::WHITE), 0);
@@ -292,6 +293,7 @@ fn typed_small_slot_width_preview_matches_the_final_click() {
 
 #[test]
 fn slot_preview_rejects_invalid_extents() {
+    solidcraft_engine_app::install();
     let cases = [
         ("sketch.slot.center_to_center", vec![[0., 0.], [0., 0.]], [0., 8.]),
         ("sketch.slot.overall", vec![[0., 0.], [10., 0.]], [5., 5.]),

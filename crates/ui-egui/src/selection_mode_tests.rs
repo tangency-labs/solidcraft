@@ -1,6 +1,6 @@
+use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::{PickMode, Sel};
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::scenario::Harness;
 use crate::viewport::Hit;
@@ -136,8 +136,10 @@ fn the_filter_narrows_the_mode() {
     set_mode(&mut h, PickMode::Sketch);
     assert!(!allowed(&h, &top) && !allowed(&h, &edge) && allowed(&h, &curve));
     // Sketch geometry is a sketch's own: no plane, axis or construction point.
-    let plane = Hit::Plane { name: "XY".into(), point: Vec3::ZERO };
-    for construction in [plane.clone(), Hit::Axis { name: "Z".into() }, Hit::ConstructionPoint { name: "Point1".into() }] {
+    let plane = Hit::Plane { name: "XY".into(), point: Vec3::ZERO, feature: None };
+    for construction in
+        [plane.clone(), Hit::Axis { name: "Z".into(), feature: None }, Hit::ConstructionPoint { name: "Point1".into(), feature: None }]
+    {
         assert!(!allowed(&h, &construction), "{construction:?}");
     }
     set_mode(&mut h, PickMode::Faces);

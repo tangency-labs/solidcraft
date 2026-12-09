@@ -133,6 +133,10 @@ CommandSpec::new("view.navigation_bar", "Navigation Bar", crate::checked!("view.
     .icon("pan").noundo().doc_only()
     .contract(&NAVIGATION_BAR_CONTRACT).output(output_schema_for::<NavigationBarResult>)
     .params("visible?: bool (omitted: toggle) → visible?; show the navigation bar (window setting)"),
+CommandSpec::new("view.review", "Review", crate::checked!("view.review", review))
+    .at("SOLID", "INSPECT").icon("review_mark").noundo().doc_only()
+    .contract(&NAVIGATION_BAR_CONTRACT).output(output_schema_for::<NavigationBarResult>)
+    .params("visible?: bool (omitted: toggle) → visible?; show the Review list and the review pins on the model, and let M mark (window setting; the markups themselves are markup.*)"),
 CommandSpec::new("view.navigator", "Custom View Navigator", crate::checked!("view.navigator", navigator))
     .icon("nav_settings").noundo().doc_only()
     .contract(&NAVIGATOR_CONTRACT).output(output_schema_for::<NavigatorParams>)
@@ -268,7 +272,8 @@ fn isometric(s: &mut Session, p: &Value) -> Result<Value> {
 /// A view command's `camera` as its handler reads it: a [`Camera`] with finite fields, a positive
 /// distance and a field of view in [0, π). None for anything else, which the handlers refuse as
 /// "invalid camera" (and `CameraParam`, its contract type, too).
-pub(crate) fn camera_form(v: &Value) -> Option<Camera> {
+#[doc(hidden)]
+pub fn camera_form(v: &Value) -> Option<Camera> {
     serde_json::from_value::<Camera>(v.clone()).ok().filter(usable_camera)
 }
 
@@ -301,23 +306,27 @@ fn turn_to(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     camera_reply(cmd, cam)
 }
 
-fn normal_target(s: &Session) -> Option<(solidcore_record::Vec3, solidcore_record::Vec3)> {
+fn normal_target(s: &Session) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
     let state = s.world_state().ok()?;
     s.selection.iter().find_map(|selection| match selection {
         Sel::Face { body, index, point } if point.is_finite() => {
             let plane = state.body(body)?.body.planar_face(*index)?;
             Some((*point, plane.normal()))
         }
-        Sel::Plane { name } => {
+        Sel::Plane { name, feature: picked } => {
             // The design's world planes keep the precedence they always had: `XY` looks at the
             // design's XY plane before a construction plane of the same name answers (an older
             // design can hold one named `XY`) (#7313 review). A component origin key follows
             // its placement, with a construction plane of the same name still winning over it.
-            let feature = || crate::view::construction_planes(s).into_iter().find(|(_, n, _)| n == name).map(|(_, _, plane)| plane);
-            let plane = if crate::origins::datum(name).is_some() {
+            let feature = || {
+                crate::view::construction_planes(s).into_iter().find(|(f, n, _)| picked.map_or(n == name, |id| *f == id)).map(|(_, _, plane)| plane)
+            };
+            let plane = if picked.is_some() {
+                feature()
+            } else if crate::origins::datum(name).is_some() {
                 feature().or_else(|| s.origin_plane(name))
             } else {
-                solidcore_record::Plane::named(name).or_else(feature)
+                cad_values::Plane::named(name).or_else(feature)
             };
             plane.map(|plane| (plane.origin, plane.normal()))
         }
@@ -445,6 +454,9 @@ fn ground_shadow(_s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn navigation_bar(_s: &mut Session, p: &Value) -> Result<Value> {
     view_toggle(p, "view.navigation_bar", "visible")
+}
+fn review(_s: &mut Session, p: &Value) -> Result<Value> {
+    view_toggle(p, "view.review", "visible")
 }
 fn parts_library(_s: &mut Session, p: &Value) -> Result<Value> {
     view_toggle(p, "view.parts_library", "visible")
@@ -706,7 +718,7 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
             let roll = cam.roll.rem_euclid(std::f64::consts::TAU);
             roll < 1e-6 || std::f64::consts::TAU - roll < 1e-6
         };
-        let turn = |toward: solidcore_record::Vec3, about: solidcore_record::Vec3| {
+        let turn = |toward: cad_values::Vec3, about: cad_values::Vec3| {
             if quarter || !upright {
                 let mut to = cam;
                 to.rotate_in_view(about * step_rad);
@@ -727,7 +739,7 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
             }
         };
         // Screen axes for `rotate_in_view`: a turn about up moves the view toward the right.
-        let (x, y) = (solidcore_record::Vec3::X, solidcore_record::Vec3::Y);
+        let (x, y) = (cad_values::Vec3::X, cad_values::Vec3::Y);
         match p.get("action").and_then(Value::as_str) {
             Some("left") => cam = step(1.0).unwrap_or_else(|| turn(-r, -y)),
             Some("right") => cam = step(-1.0).unwrap_or_else(|| turn(r, y)),
@@ -735,7 +747,7 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
             Some("down") => cam = turn(-u, x),
             Some("clockwise") => cam.roll = (cam.roll + step_rad).rem_euclid(std::f64::consts::TAU),
             Some("counterclockwise") => cam.roll = (cam.roll - step_rad).rem_euclid(std::f64::consts::TAU),
-            Some("turn_around") => cam.rotate_in_view(solidcore_record::Vec3::new(0.0, std::f64::consts::PI, 0.0)),
+            Some("turn_around") => cam.rotate_in_view(cad_values::Vec3::new(0.0, std::f64::consts::PI, 0.0)),
             Some("home") => {
                 cam.set_view(StandardView::Iso);
                 fit = true;
@@ -776,7 +788,7 @@ fn continuous(mut cam: Camera, p: &Value) -> Result<Value> {
             }
             let orbit = |cam: &mut Camera| {
                 if free_orbit {
-                    cam.rotate_in_view(solidcore_record::Vec3::new(-delta.y * 0.008, -delta.x * 0.008, 0.0));
+                    cam.rotate_in_view(cad_values::Vec3::new(-delta.y * 0.008, -delta.x * 0.008, 0.0));
                 } else {
                     cam.orbit(delta.x, delta.y);
                 }
@@ -809,7 +821,7 @@ fn continuous(mut cam: Camera, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_viewport::UpAxis;
 
     #[test]
@@ -844,6 +856,7 @@ mod tests {
             ("view.ground_shadow", "on"),
             ("view.navigation_bar", "visible"),
             ("view.parts_library", "visible"),
+            ("view.review", "visible"),
         ] {
             assert_eq!(s.execute(id, &json!({})).unwrap(), json!({}));
             assert_eq!(s.execute(id, &Value::Null).unwrap(), json!({}));
@@ -868,6 +881,7 @@ mod tests {
             "view.ground_shadow",
             "view.navigation_bar",
             "view.parts_library",
+            "view.review",
         ] {
             for params in [json!(true), json!(1), json!("orbit"), json!([]), json!({"unexpected":true})] {
                 assert!(s.execute(id, &params).is_err(), "{id}: {params}");
@@ -979,7 +993,11 @@ mod tests {
     fn look_at_planes_uses_the_first_supported_selection_and_flips_on_repeat() {
         let original = Camera { yaw: 0.3, pitch: 0.4, roll: 0.7, fov: 0.6, distance: 123.0, ..Default::default() };
         let mut s = Session {
-            selection: vec![Sel::Plane { name: "missing".into() }, Sel::Plane { name: "XY".into() }, Sel::Plane { name: "YZ".into() }],
+            selection: vec![
+                Sel::Plane { name: "missing".into(), feature: None },
+                Sel::Plane { name: "XY".into(), feature: None },
+                Sel::Plane { name: "YZ".into(), feature: None },
+            ],
             camera: Some(original),
             ..Default::default()
         };

@@ -1855,6 +1855,7 @@ impl crate::SolveApp {
         self.shell.browser = None;
         self.shell.history = None;
         self.shell.workspace_panels.clear();
+        crate::review_pins::register(self);
         self.publish_tab_accent(ui.ctx());
         crate::browser::publish_row_prefs(self, ui.ctx());
         let prepared = self.prepare_workspace_panels(ui, render_domain, true);
@@ -1914,6 +1915,7 @@ impl crate::SolveApp {
             crate::drawing_workspace::chrome(self, ui, render_domain);
         }
         crate::drawing_workspace::show_add_sheet(self, ui.ctx());
+        crate::drawing_workspace::detail_card(self, ui.ctx());
         if self.panel_runtime.as_ref().is_some_and(|integration| integration.production.is_some()) && !self.preferences.agent_chat_popped {
             crate::agent_chat::finish_shared(self, ui.ctx());
         }
@@ -1939,7 +1941,7 @@ impl AppPanelRuntime {
                     .find(|declared| declared.id == *panel)
                     .ok_or_else(|| error(Rule::MissingTarget, "workspace places an undeclared panel"))?;
                 let instance = self.plugins.ensure_registered(&mut self.runtime, &workspace.plugin.id, declared)?;
-                placed.push((crate::plugin_workspaces::zone(*dock), instance, declared.initially_visible));
+                placed.push((crate::plugin_workspaces::zone(*dock), instance, declared.initially_visible, declared.default_height.is_some()));
             }
         }
         if registered {
@@ -1963,10 +1965,12 @@ impl AppPanelRuntime {
         }
         layout.sections.retain(|section| !section.tabs.is_empty());
         layout.columns.retain(|column| layout.sections.iter().any(|section| section.column.as_ref() == Some(&column.id)));
-        for (zone, instance, shown) in placed {
+        for (zone, instance, shown, declared_height) in placed {
             let kind = PanelKind::new(&instance.0)?;
             let spec = registry.get(&kind)?;
             let size = spec.default_size;
+            // A side column shares its height out evenly; a panel that declares its height asks for it.
+            let preferred_extent = (zone.side() && declared_height).then_some(size.height);
             let section = SectionId::new(&instance.0)?;
             let location = SectionLocation::Dock { zone };
             let dock_key = format!("{}.{zone:?}", workspace.spec.id);
@@ -1998,7 +2002,9 @@ impl AppPanelRuntime {
                     column_index,
                     column_width: column.as_ref().map(|_| size.width),
                     weight: 1.0,
-                    preferred_extent: None,
+                    // A panel declared hidden claims its height when the plugin opens it; a remembered
+                    // extent here would block that claim.
+                    preferred_extent: preferred_extent.filter(|_| shown),
                     extent_priority: 0,
                 },
             });
@@ -2014,7 +2020,7 @@ impl AppPanelRuntime {
                 collapsed: false,
                 column,
                 weight: 1.0,
-                preferred_extent: None,
+                preferred_extent,
                 extent_priority: 0,
             });
         }

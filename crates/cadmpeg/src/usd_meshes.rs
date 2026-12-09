@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
+use cad_values::Vec3;
 use cadmpeg_ir::appearance::AppearanceTarget;
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::products::{Occurrence, ProductDefinition, Storage};
@@ -13,7 +14,6 @@ use cadmpeg_ir::tessellation::{Meshed, Tessellation};
 use cadmpeg_ir::topology::Color;
 use solidcraft_doc::MeshData;
 use solidcraft_doc::appearance::Look;
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::{MeshPlace, MeshScene};
 
@@ -517,6 +517,7 @@ impl<'a> Reader<'a> {
                 positions: positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
                 triangles: triangles.iter().flatten().copied().collect(),
                 corner_normals: corner_normals.into(),
+                fan_diagonals: Default::default(),
                 color: None,
             });
             self.body_looks.push(look);

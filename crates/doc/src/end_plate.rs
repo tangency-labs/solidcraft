@@ -33,20 +33,24 @@ pub struct End {
     pub number: u32,
 }
 
-/// A plate's chamfers, mm; 0 = none. `top` and `bottom` are the edges on the outer face and on
-/// the face against the member, `hole_top` and `hole_bottom` the same for the holes.
+/// A plate's chamfers, mm; 0 = none. What a person reads as Top is each plate's z = 0 face: on the
+/// end plate, the tube side (the face welded to the member); on the face plate, the side against
+/// the end plate. Bottom is the opposite face of each plate (z = t). The field names are older
+/// and kept for files: `top` (the outline's edges at z = t) is the Bottom Chamfer, `bottom` (at
+/// z = 0) the Top Chamfer; `hole_top` is the Hole Bottom Chamfer and `hole_bottom` the Hole Top
+/// Chamfer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
 pub struct Chamfers {
     #[walk(length = "Corner Chamfer")]
     pub corner: Expr,
-    #[walk(length = "Top Chamfer")]
-    pub top: Expr,
     #[walk(length = "Bottom Chamfer")]
+    pub top: Expr,
+    #[walk(length = "Top Chamfer")]
     pub bottom: Expr,
-    #[walk(length = "Hole Top Chamfer")]
-    pub hole_top: Expr,
     #[walk(length = "Hole Bottom Chamfer")]
+    pub hole_top: Expr,
+    #[walk(length = "Hole Top Chamfer")]
     pub hole_bottom: Expr,
 }
 
@@ -258,8 +262,10 @@ pub fn plate_region(p: &PlateNums, holes: &[HoleAt]) -> Result<Region2> {
 }
 
 /// The plate as a solid in plate coordinates: [`plate_region`] extruded from the face against
-/// the member (z = 0) to the outer face (z = `t`), with its edge chamfers (`ch[1]` on the
-/// outline at z = t, `ch[2]` at z = 0) and hole chamfers (`ch[3]`, `ch[4]` the same way). Refuses
+/// the member (z = 0, the Top a person reads) to the face away from it (z = `t`, the Bottom),
+/// with its edge chamfers (`ch[1]`, the field `top` shown as Bottom Chamfer, on the outline at
+/// z = t; `ch[2]`, the field `bottom` shown as Top Chamfer, at z = 0) and hole chamfers (`ch[3]`,
+/// `ch[4]` the same way). Refuses
 /// chamfers that are negative or add up to the plate's thickness or more.
 pub fn plate_solid(p: &PlateNums, holes: &[HoleAt]) -> Result<solidcraft_kernel::Body> {
     #[cfg(test)]
@@ -1277,7 +1283,7 @@ mod tests {
                     let i = (0..b.body.face_count()).find(|i| b.body.planar_face(*i).is_some_and(|f| f.normal().dot(dir).abs() > 1.0 - 1e-9))?;
                     let picked = b.body.planar_face(i)?;
                     let anchor = doc.capture_face_anchor(b, i, &picked, &[], 0, &[]).unwrap();
-                    let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)) };
+                    let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)), centred: false };
                     let member = crate::end_cap::member(&doc, &st, &plane).unwrap();
                     Some(end_frame(&doc, &vals, 0, &st, &End { plane, member, number: 1 }))
                 })
@@ -1357,7 +1363,7 @@ mod tests {
             .unwrap();
         let picked = b.body.planar_face(i).unwrap();
         let anchor = doc.capture_face_anchor(b, i, &picked, &[], 0, &[]).unwrap();
-        let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)) };
+        let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)), centred: false };
         let member = crate::end_cap::member(doc, st, &plane).unwrap();
         End { plane, member, number }
     }
@@ -1794,7 +1800,7 @@ mod tests {
     fn end_plate_feature_round_trips() {
         let top = Plane::new(Vec3::new(0.0, 0.0, 10.0), Vec3::X, Vec3::Y).unwrap();
         let end = End {
-            plane: PlaneRef::Face { plane: top, at: Vec3::new(5.0, 5.0, 10.0), name: None, anchor: None },
+            plane: PlaneRef::Face { plane: top, at: Vec3::new(5.0, 5.0, 10.0), name: None, anchor: None, centred: false },
             member: crate::end_cap::Member { feature: crate::FeatureId(3), line: "l1".into() },
             number: 1,
         };

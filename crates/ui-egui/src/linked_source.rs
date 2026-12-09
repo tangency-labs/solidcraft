@@ -82,6 +82,23 @@ pub(crate) fn start(app: &mut SolveApp, component: u64, occurrence: Option<u64>)
     start_with(app, component, occurrence, false);
 }
 
+/// Read the saved configurations of the source this placement already shows.
+pub(crate) fn start_configuration(app: &mut SolveApp, component: u64, occurrence: u64) {
+    if app.file_picker_busy() || app.file_load_holds() {
+        return;
+    }
+    let Some(link) = app.session.doc.links.get(&component).filter(|link| link.is_design() && !link.path.is_empty()) else { return };
+    if !app.session.doc.occurrences.iter().any(|placement| placement.id == occurrence && placement.component == component) {
+        return;
+    }
+    let path = solidcraft_engine::cmd::resolve_design_link_path(app.session.path.as_deref(), &link.path).to_string_lossy().into_owned();
+    crate::network_prompt::change_configuration(app, path, component, occurrence);
+}
+
+pub(crate) fn report_configuration_changed(app: &mut SolveApp, result: &Value) {
+    report(app, result, "insert_design.change_configuration_done");
+}
+
 /// `start`; with `sync` the bodies take the new source's names (#16711).
 pub(crate) fn start_with(app: &mut SolveApp, component: u64, occurrence: Option<u64>, sync: bool) {
     if app.file_picker_busy() || app.file_load_holds() {
@@ -232,17 +249,40 @@ fn report(app: &mut SolveApp, result: &Value, done: &str) {
 /// not allowed, or the platform keeps no times).
 pub(crate) type Stamp = Option<(std::time::SystemTime, u64)>;
 
-fn stamp(file: &str) -> Stamp {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let meta = std::fs::metadata(file).ok()?;
-        Some((meta.modified().ok()?, meta.len()))
+/// Run `component.links` once when disk link tracking is active (`on`, non-wasm, and the design
+/// has links).
+fn query_links(session: &mut solidcraft_engine::Session, on: bool) -> Option<Value> {
+    if cfg!(target_arch = "wasm32") || !on || session.doc.links.is_empty() {
+        return None;
     }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = file;
-        None
-    }
+    session.execute("component.links", &json!({})).ok()
+}
+
+/// Extract `(component, Stamp)` entries from a `component.links` reply using the exact file
+/// stamps captured by the engine in the same pass that decided `changed`.
+fn stamps_from(session: &solidcraft_engine::Session, links: &Value) -> Vec<(u64, Stamp)> {
+    links["links"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| {
+            let component = l["component"].as_u64()?;
+            let found = l["found"].as_bool() == Some(true);
+            let stamp = if found { session.last_link_stamps().get(&component).copied().flatten() } else { None };
+            Some((component, stamp))
+        })
+        .collect()
+}
+
+/// Extract component ids whose files are no longer what the design last read (`changed: true`)
+/// from a `component.links` reply (#9739).
+fn changed_from(links: &Value) -> Vec<u64> {
+    links["links"].as_array().into_iter().flatten().filter(|l| l["changed"].as_bool() == Some(true)).filter_map(|l| l["component"].as_u64()).collect()
+}
+
+/// Extract resolved `(component, PathBuf)` entries from a `component.links` reply.
+fn files_from(links: &Value) -> Vec<(u64, PathBuf)> {
+    links["links"].as_array().into_iter().flatten().filter_map(|l| Some((l["component"].as_u64()?, PathBuf::from(l["file"].as_str()?)))).collect()
 }
 
 /// The shown design's linked components with their files as they are on disk now: `None` for a
@@ -255,19 +295,7 @@ fn disk_stamps(app: &mut SolveApp) -> Vec<(u64, Stamp)> {
 
 /// [`disk_stamps`] for any open design (`on`: the preference `update_changed_links`).
 pub(crate) fn stamps_of(session: &mut solidcraft_engine::Session, on: bool) -> Vec<(u64, Stamp)> {
-    if cfg!(target_arch = "wasm32") || !on || session.doc.links.is_empty() {
-        return Vec::new();
-    }
-    let Ok(links) = session.execute("component.links", &json!({})) else { return Vec::new() };
-    links["links"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|l| {
-            let found = l["found"].as_bool() == Some(true);
-            Some((l["component"].as_u64()?, if found { stamp(l["file"].as_str()?) } else { None }))
-        })
-        .collect()
+    query_links(session, on).as_ref().map(|links| stamps_from(session, links)).unwrap_or_default()
 }
 
 /// Set `component`'s entry in `stamps` (each link's file as the design last read it).
@@ -278,20 +306,6 @@ pub(crate) fn record(stamps: &mut Vec<(u64, Stamp)>, component: u64, stamp: Stam
     }
 }
 
-/// The shown design's linked components whose files are no longer what the design last read
-/// (`component.links` `changed`), as when one changed while the design was closed (#9739).
-fn changed_since_read(session: &mut solidcraft_engine::Session) -> Vec<u64> {
-    let Ok(links) = session.execute("component.links", &json!({})) else { return Vec::new() };
-    links["links"].as_array().into_iter().flatten().filter(|l| l["changed"].as_bool() == Some(true)).filter_map(|l| l["component"].as_u64()).collect()
-}
-
-/// The shown design's linked components with the files they read, as the engine resolves them
-/// (`component.links` `file`).
-fn read_files(session: &mut solidcraft_engine::Session) -> Vec<(u64, PathBuf)> {
-    let Ok(links) = session.execute("component.links", &json!({})) else { return Vec::new() };
-    links["links"].as_array().into_iter().flatten().filter_map(|l| Some((l["component"].as_u64()?, PathBuf::from(l["file"].as_str()?)))).collect()
-}
-
 /// The links of the shown design it holds no record of yet (it was just opened, a link was just
 /// made) are taken as their files are now, except a file that changed since the design last read
 /// it (#9739): that one counts as not read yet, so [`update_changed`] reads it.
@@ -299,8 +313,9 @@ pub(crate) fn note_unread(app: &mut SolveApp) {
     if app.session.doc.links.keys().all(|c| app.docs.link_stamps.iter().any(|(k, _)| k == c)) {
         return;
     }
-    let now = disk_stamps(app);
-    let stale = if now.is_empty() { Vec::new() } else { changed_since_read(&mut app.session) };
+    let Some(links) = query_links(&mut app.session, app.preferences.update_changed_links) else { return };
+    let now = stamps_from(&app.session, &links);
+    let stale = if now.is_empty() { Vec::new() } else { changed_from(&links) };
     for (c, s) in now {
         if !app.docs.link_stamps.iter().any(|(k, _)| *k == c) {
             app.docs.link_stamps.push((c, if stale.contains(&c) { None } else { s }));
@@ -316,11 +331,12 @@ pub(crate) fn update_changed(app: &mut SolveApp) {
     if app.docs.keep_saved_links_on_open {
         return;
     }
-    let now = disk_stamps(app);
+    let links = query_links(&mut app.session, app.preferences.update_changed_links);
+    let now = links.as_ref().map(|l| stamps_from(&app.session, l)).unwrap_or_default();
     // Links met here for the first time: those whose files changed since the design last read
     // them (#9739) are read again too.
     let first: Vec<u64> = now.iter().map(|(c, _)| *c).filter(|c| !app.docs.link_stamps.iter().any(|(k, _)| k == c)).collect();
-    let stale = if first.is_empty() { Vec::new() } else { changed_since_read(&mut app.session) };
+    let stale = if first.is_empty() { Vec::new() } else { links.as_ref().map(changed_from).unwrap_or_default() };
     // Only links inside the design's own folder, or in a folder the user allowed linked files from
     // (`linked_file_folders`), are read unasked, when the design is met or when their files change
     // later: a design received from someone else names what it likes as "changed since last read",
@@ -328,12 +344,13 @@ pub(crate) fn update_changed(app: &mut SolveApp) {
     // others the user is asked whether to load them (`link_folders_prompt`); after Not now they stay
     // out of date until their folder is allowed, and Update Links reads them anyway.
     let design = app.session.path.clone();
+    let design_folder = DesignFolder::of(design.as_deref());
     let outside: Vec<u64> = now
         .iter()
         .map(|(c, _)| *c)
-        .filter(|c| !app.session.doc.links.get(c).is_some_and(|l| inside_design_folder(design.as_deref(), &l.path)))
+        .filter(|c| !app.session.doc.links.get(c).is_some_and(|l| design_folder.as_ref().is_some_and(|f| f.contains(&l.path))))
         .collect();
-    let files = if outside.is_empty() { Vec::new() } else { read_files(&mut app.session) };
+    let files = if outside.is_empty() { Vec::new() } else { links.as_ref().map(files_from).unwrap_or_default() };
     let mut allowed: Vec<u64> = Vec::new();
     let mut ask: Vec<(u64, String)> = Vec::new();
     for &c in &outside {
@@ -467,32 +484,39 @@ fn lexical(p: &Path) -> PathBuf {
     out
 }
 
+/// The folder a saved design lives in, with its lexical absolute path computed once and its
+/// canonical path resolved at most once across all links of the design.
+struct DesignFolder {
+    dir: PathBuf,
+    real: std::cell::OnceCell<Option<PathBuf>>,
+}
+
+impl DesignFolder {
+    fn of(design: Option<&str>) -> Option<Self> {
+        let dir = design.and_then(|d| Path::new(d).parent()).filter(|d| !d.as_os_str().is_empty())?;
+        let dir = lexical(&std::path::absolute(dir).ok()?);
+        Some(Self { dir, real: std::cell::OnceCell::new() })
+    }
+
+    /// Whether `link` names a file inside this folder or below it, judged from the link's text
+    /// (`..` is followed, the link itself is not asked of the disk). Counts both the folder as the
+    /// design's path names it and as the disk resolves it (for symlinked folders).
+    fn contains(&self, link: &str) -> bool {
+        let target = lexical(&self.dir.join(link));
+        if target.starts_with(&self.dir) {
+            return true;
+        }
+        let real = self.real.get_or_init(|| std::fs::canonicalize(&self.dir).ok());
+        real.as_ref().is_some_and(|real| target.starts_with(real))
+    }
+}
+
 /// Whether `link`, as the design saved at `design` keeps it, names a file in the design's own
 /// folder or below it, judged from the link's text (`..` is followed, the link itself is not
-/// asked of the disk). The folder counts both as the design's path names it and as the disk
-/// resolves it: a link is kept with its symlinks resolved, so a design opened through a symlink
-/// (`/var` → `/private/var` on macOS, a linked home folder) still finds its own links inside.
-/// An unsaved design has no folder.
+/// asked of the disk). An unsaved design has no folder.
+#[cfg(test)]
 fn inside_design_folder(design: Option<&str>, link: &str) -> bool {
-    use std::path::{Component, Path, PathBuf};
-    let Some(dir) = design.and_then(|d| Path::new(d).parent()).filter(|d| !d.as_os_str().is_empty()) else { return false };
-    let lexical = |p: &Path| {
-        let mut out = PathBuf::new();
-        for c in p.components() {
-            match c {
-                Component::ParentDir => {
-                    out.pop();
-                }
-                Component::CurDir => {}
-                c => out.push(c),
-            }
-        }
-        out
-    };
-    let Ok(dir) = std::path::absolute(dir) else { return false };
-    let dir = lexical(&dir);
-    let target = lexical(&dir.join(link));
-    target.starts_with(&dir) || std::fs::canonicalize(&dir).is_ok_and(|real| target.starts_with(real))
+    DesignFolder::of(design).is_some_and(|folder| folder.contains(link))
 }
 
 /// Whether `folder` is `allowed` or below it. Windows paths compare without case, as Windows does,
@@ -598,7 +622,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let source = folder.join("source.solidcraft");
         let moved = folder.join("moved.solidcraft");
-        let mut part = Session::default();
+        let mut part = solidcraft_engine_app::session();
         part.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
         part.execute("file.save", &json!({"path": source})).unwrap();
         let mut app = SolveApp::new(Session::default(), Default::default());
@@ -642,11 +666,11 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         let dir = h.dir.clone();
         let plate = dir.join("plate.solidcraft");
-        let mut part = Session::default();
+        let mut part = solidcraft_engine_app::session();
         part.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
         part.execute("file.save", &json!({"path": plate})).unwrap();
         // The unit: the plate twice, the second on a slider from the first.
-        let mut design = Session::default();
+        let mut design = solidcraft_engine_app::session();
         design.execute("component.insert_design", &json!({"path": plate})).unwrap();
         design.execute("component.insert_design", &json!({"path": plate, "reuse": true, "translate": [40, 0, 0]})).unwrap();
         let origin = |occurrence: &str| json!({"occurrence": occurrence, "point": [0, 0, 0], "z": [0, 0, 1]});
@@ -707,12 +731,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let (plate, unit) = (folder.join("plate.sc"), folder.join("unit.sc"));
-        let mut part = Session::default();
+        let mut part = solidcraft_engine_app::session();
         part.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
         part.execute("file.save", &json!({"path": plate})).unwrap();
         // The unit: the plate twice, the second on a slider from the first. An occurrence is
         // flexible by the joints it has from its linked design, so the unit needs one.
-        let mut design = Session::default();
+        let mut design = solidcraft_engine_app::session();
         design.execute("component.insert_design", &json!({"path": plate})).unwrap();
         design.execute("component.insert_design", &json!({"path": plate, "reuse": true, "translate": [40, 0, 0]})).unwrap();
         let origin = |occurrence: &str| json!({"occurrence": occurrence, "point": [0, 0, 0], "z": [0, 0, 1]});
@@ -781,11 +805,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let (plate, unit) = (folder.join("plate.sc"), folder.join("unit.sc"));
-        let mut part = Session::default();
+        let mut part = solidcraft_engine_app::session();
         part.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
         part.execute("file.save", &json!({"path": plate})).unwrap();
         // The unit: an assembly of the one plate.
-        let mut design = Session::default();
+        let mut design = solidcraft_engine_app::session();
         design.execute("component.insert_design", &json!({"path": plate})).unwrap();
         design.execute("file.save", &json!({"path": unit})).unwrap();
 
@@ -865,6 +889,75 @@ mod tests {
     }
 
     #[test]
+    fn change_configuration_keeps_the_other_placement_and_survives_reopening() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "en".into();
+        let file = h.dir.join("family.sc");
+        let mut source = Session::default();
+        for (command, params) in [
+            ("parameters.add", json!({"name": "L", "expression": "25 mm"})),
+            ("solid.box", json!({"length": "L", "width": 10, "height": 10})),
+            ("config.configure", json!({"params": ["L"]})),
+            ("config.row", json!({"name": "Default", "rename": "Short"})),
+            ("config.row", json!({"name": "Long", "values": {"L": "30 mm"}})),
+            ("config.activate", json!({"row": "Short"})),
+            ("file.save", json!({"path": file})),
+        ] {
+            source.execute(command, &params).unwrap();
+        }
+        let short = source.doc.configs.active_row().unwrap().id;
+        let long = source.doc.configs.rows.iter().find(|row| row.name == "Long").unwrap().id;
+        let inserted = h.app.run("component.insert_design", json!({"path": file, "configuration": short})).unwrap();
+        let component = inserted["component"].as_u64().unwrap();
+        let first = inserted["occurrence"].as_u64().unwrap();
+        let second = h.app.run("occurrence.copy", json!({"occurrence": first, "translate": [50,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+        let target = Target::Occurrence { path: vec![second] };
+        let item = context_menu::entries(&h.app, &target).into_iter().find(|i| i.id == "ui.changeConfiguration").unwrap();
+        assert_eq!(item.params, Some(json!({"component": component, "occurrence": second})));
+        assert!(!context_menu::entries(&h.app, &Target::Component { id: component }).iter().any(|i| i.id == "ui.changeConfiguration"));
+        let before = h.app.session.doc.clone();
+        let undo = h.app.session.undo.len();
+
+        context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+        h.settle();
+        let ask = h.app.insert_design_options.as_ref().expect("the linked source has saved configurations");
+        assert_eq!(ask.rows.rows[ask.selected - 1].id, short);
+        let state = h.call("ui.inspect", json!({}));
+        assert!(state["result"]["windows"].as_array().unwrap().iter().any(|window| window == "component.relink"));
+        h.step(&json!({"click": {"handle": "insert_design:cancel"}})).unwrap();
+        assert!(h.app.insert_design_options.is_none());
+        assert!(Arc::ptr_eq(&h.app.session.doc, &before));
+        assert_eq!(h.app.session.undo.len(), undo);
+
+        h.app.run("select.set", json!({"items": [solidcraft_engine::Sel::Occurrence { path: vec![first] }]})).unwrap();
+        let selection = h.app.session.selection.clone();
+        context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+        h.settle();
+        h.step(&json!({"click": {"handle": "insert_design:configuration"}})).unwrap();
+        h.step(&json!({"widget": "Long"})).unwrap();
+        h.step(&json!({"click": {"handle": "insert_design:ok"}})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.selection, selection);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+
+        let assert_configurations = |s: &mut Session| {
+            for (occurrence, configuration, expected_volume) in [(first, short, 2500.0), (second, long, 3000.0)] {
+                let placed = s.doc.occurrences.iter().find(|placed| placed.id == occurrence).unwrap();
+                assert_eq!(s.doc.links[&placed.component].configuration, Some(configuration));
+                let measured = s.execute("occurrence.properties", &json!({"occurrence": occurrence})).unwrap();
+                assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - expected_volume).abs() < 1e-6, "{measured}");
+            }
+        };
+        assert_configurations(&mut h.app.session);
+        let assembly = h.dir.join("assembly.sc");
+        h.app.run("file.save", json!({"path": assembly})).unwrap();
+        let mut reopened = Session::default();
+        reopened.execute("doc.open", &json!({"path": assembly})).unwrap();
+        assert_configurations(&mut reopened);
+    }
+
+    #[test]
     fn relink_picker_cancel_bad_file_and_changed_document_keep_the_link() {
         let (mut app, component, _, folder, moved) = fixture("cancel");
         let before = serde_json::to_value(&*app.session.doc).unwrap();
@@ -911,7 +1004,7 @@ mod tests {
     fn relink_picks_a_plain_json_design_as_insert_design_does() {
         let (mut app, component, _, folder, _) = fixture("json");
         let plain = folder.join("plain.json");
-        let mut part = Session::default();
+        let mut part = solidcraft_engine_app::session();
         part.execute("solid.box", &json!({"length": 10, "width": 20, "height": 45})).unwrap();
         part.execute("file.save", &json!({"path": plain})).unwrap();
         answer(&mut app, Some(plain.to_string_lossy().into_owned()));
@@ -1001,7 +1094,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("solidcraft-changed-link-ui-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join("plate.solidcraft");
-        let mut part = Session::default();
+        let mut part = solidcraft_engine_app::session();
         part.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
         part.execute("file.save", &json!({"path": file})).unwrap();
         let mut app = SolveApp::new(Session::default(), Default::default());
@@ -1029,7 +1122,7 @@ mod tests {
             crate::documents::switch(app, 0);
         };
         assert!((volume(&app) - 6000.0).abs() < 1e-6);
-        let mut opened = Session::default();
+        let mut opened = solidcraft_engine_app::session();
         opened.execute("doc.open", &json!({"path": file})).unwrap();
         crate::documents::open_tab(&mut app, opened).unwrap();
         assert_eq!(app.docs.active, 1);
@@ -1047,7 +1140,7 @@ mod tests {
         // The part's own tab now refuses to save over that change, so it stays out of the rest
         let saved_elsewhere = |app: &mut SolveApp| {
             crate::documents::switch(app, 1);
-            let mut elsewhere = Session::default();
+            let mut elsewhere = solidcraft_engine_app::session();
             elsewhere.execute("doc.open", &json!({"path": file})).unwrap();
             elsewhere.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
             elsewhere.execute("file.save", &json!({})).unwrap();
@@ -1078,14 +1171,14 @@ mod tests {
         app.run("component.insert_design", json!({"path": plate})).unwrap();
         app.run("component.insert_design", json!({"path": cube, "translate": [100, 0, 0]})).unwrap();
         app.run("file.save", json!({"path": folder.join("case.solidcraft")})).unwrap();
-        crate::documents::open_tab(&mut app, Session::default()).unwrap();
+        crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
         crate::documents::switch(&mut app, 0);
         (app, folder, plate, cube)
     }
 
     /// A box design at `path`; `extra` adds a 5x5x10 box on top (250 mm³).
     fn save_part(path: &std::path::Path, size: [f64; 3], extra: bool) {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": size[0], "width": size[1], "height": size[2]})).unwrap();
         if extra {
             s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 10, "corner": [0, 0, size[2]], "operation": "join"})).unwrap();
@@ -1196,12 +1289,12 @@ mod tests {
         let (app, folder, plate, _) = two_links("adopted");
         drop(app);
         let mut app = SolveApp::new(Session::default(), Default::default());
-        let mut opened = Session::default();
+        let mut opened = solidcraft_engine_app::session();
         opened.execute("doc.open", &json!({"path": folder.join("case.solidcraft")})).unwrap();
         crate::documents::adopt(&mut app, opened);
         assert_eq!(app.docs.count(), 1);
         save_part(&plate, [10.0, 20.0, 30.0], true);
-        crate::documents::open_tab(&mut app, Session::default()).unwrap();
+        crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
         crate::documents::switch(&mut app, 0);
         settle(&mut app);
         assert!((volume(&app) - 7250.0).abs() < 1e-6, "{}", volume(&app));
@@ -1220,7 +1313,7 @@ mod tests {
             if in_tab {
                 app.run("solid.box", json!({"length": 1, "width": 1, "height": 1})).unwrap();
             }
-            let mut opened = Session::default();
+            let mut opened = solidcraft_engine_app::session();
             opened.execute("doc.open", &json!({"path": case})).unwrap();
             crate::documents::adopt(&mut app, opened);
             assert_eq!(app.docs.count(), if in_tab { 2 } else { 1 });
@@ -1255,7 +1348,7 @@ mod tests {
         drop(app);
         save_part(&outside, [10.0, 20.0, 30.0], true);
         let mut app = SolveApp::new(Session::default(), Default::default());
-        let mut opened = Session::default();
+        let mut opened = solidcraft_engine_app::session();
         opened.execute("doc.open", &json!({"path": case})).unwrap();
         crate::documents::adopt(&mut app, opened);
         assert!(app.file_load.idle(), "a link out of the design's folder is not read unasked");
@@ -1310,7 +1403,7 @@ mod tests {
         let view = real.join("sub").join("view");
         std::os::unix::fs::symlink(&real, &view).unwrap();
         let through = view.join("case.solidcraft");
-        let mut opened = Session::default();
+        let mut opened = solidcraft_engine_app::session();
         opened.execute("doc.open", &json!({"path": through})).unwrap();
         let mut app = SolveApp::new(Session::default(), Default::default());
         crate::documents::adopt(&mut app, opened);
@@ -1435,11 +1528,11 @@ mod tests {
         let housing = root.join("parts").join("housing.solidcraft");
         save_part(&housing, [10.0, 20.0, 30.0], false);
         let case = root.join("received").join("case.solidcraft");
-        let mut saved = Session::default();
+        let mut saved = solidcraft_engine_app::session();
         saved.execute("component.insert_design", &json!({"path": housing})).unwrap();
         saved.execute("file.save", &json!({"path": case, "linked_bodies": false})).unwrap();
         // The design as the app had it when it stopped: the link not read yet, and a change.
-        let mut stopped = Session::default();
+        let mut stopped = solidcraft_engine_app::session();
         stopped.execute("doc.open", &json!({"path": case, "linked_bodies": "folder"})).unwrap();
         stopped.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0]})).unwrap();
         let recovery = root.join("recovery");
@@ -1541,7 +1634,7 @@ mod tests {
     fn a_design_cannot_allow_a_folder_itself() {
         let (root, case, folder) = outside_link("design");
         // The same design as plain JSON beside it, with the folder named in it.
-        let mut read = Session::default();
+        let mut read = solidcraft_engine_app::session();
         read.execute("doc.open", &json!({"path": case})).unwrap();
         let mut text = serde_json::to_value(&*read.doc).unwrap();
         text["linked_file_folders"] = json!([folder]);
@@ -1718,7 +1811,7 @@ mod tests {
         app.run("component.insert_design", json!({"path": part})).unwrap();
         app.run("file.save", json!({"path": case})).unwrap();
         drop(app);
-        let mut opened = Session::default();
+        let mut opened = solidcraft_engine_app::session();
         opened.execute("doc.open", &json!({"path": case})).unwrap();
         let link = opened.doc.links.values().next().unwrap().path.clone();
         // As the plugin host records it when a plugin inserts the link, reading only `a/b`.
@@ -1742,11 +1835,11 @@ mod tests {
         let (assembly, folder, plate, _) = two_links("cancelled");
         drop(assembly);
         // An unsaved design, a blank tab (shown) and the assembly after it
-        let mut unsaved = Session::default();
+        let mut unsaved = solidcraft_engine_app::session();
         unsaved.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1})).unwrap();
         let mut app = SolveApp::new(unsaved, Default::default());
-        crate::documents::open_tab(&mut app, Session::default()).unwrap();
-        let mut opened = Session::default();
+        crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
+        let mut opened = solidcraft_engine_app::session();
         opened.execute("doc.open", &json!({"path": folder.join("case.solidcraft")})).unwrap();
         crate::documents::open_tab(&mut app, opened).unwrap();
         settle(&mut app);
@@ -1769,10 +1862,10 @@ mod tests {
         drop(app);
         std::fs::remove_file(&plate).unwrap();
         let mut app = SolveApp::new(Session::default(), Default::default());
-        let mut opened = Session::default();
+        let mut opened = solidcraft_engine_app::session();
         opened.execute("doc.open", &json!({"path": folder.join("case.solidcraft")})).unwrap();
         crate::documents::adopt(&mut app, opened);
-        crate::documents::open_tab(&mut app, Session::default()).unwrap();
+        crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
         crate::documents::switch(&mut app, 0);
         assert!(app.file_load.idle(), "a missing file is not read");
         save_part(&plate, [10.0, 20.0, 30.0], true);
@@ -1808,7 +1901,7 @@ mod tests {
             json!({"name": "Seat", "type": "rigid", "a": {"occurrence": 0, "point": [0,0,0]}, "b": {"occurrence": occurrence, "point": [0,0,0]}}),
         )
         .unwrap();
-        let mut changed = Session::default();
+        let mut changed = solidcraft_engine_app::session();
         changed.execute("solid.box", &json!({"length": 10, "width": 20, "height": 45})).unwrap();
         changed.execute("file.save", &json!({"path": moved})).unwrap();
         answer(&mut app, Some(moved.to_string_lossy().into_owned()));
@@ -1824,7 +1917,7 @@ mod tests {
     fn relink_source_and_use_its_names_takes_the_new_sources_body_names() {
         let (mut app, component, _, folder, _) = fixture("names");
         let named = folder.join("named.solidcraft");
-        let mut part = Session::default();
+        let mut part = solidcraft_engine_app::session();
         part.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30, "body_name": "Plate"})).unwrap();
         part.execute("file.save", &json!({"path": named})).unwrap();
         let names = |app: &SolveApp| -> Vec<String> {
@@ -1876,7 +1969,7 @@ mod tests {
         std::fs::create_dir_all(root.join("parts")).unwrap();
         let source = root.join("parts").join("bracket.step");
         let export = |length: u32| {
-            let mut part = Session::default();
+            let mut part = solidcraft_engine_app::session();
             part.execute("solid.box", &json!({"length": length, "width": 10, "height": 10})).unwrap();
             part.execute("file.export", &json!({"path": source})).unwrap();
         };
@@ -1889,7 +1982,7 @@ mod tests {
         assert!((volume(&app) - 1000.0).abs() < 1e-6, "{}", volume(&app));
         let folder = engine_folder(&root.join("parts"));
         // Away to another tab; the source is replaced there by a longer part.
-        crate::documents::open_tab(&mut app, Session::default()).unwrap();
+        crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
         export(30);
         crate::documents::switch(&mut app, 0);
         let prompt = app.link_folders_prompt.first().cloned().expect("asked about the folder on tab return");
@@ -1909,7 +2002,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let source = folder.join("bracket.step");
         let export = |length| {
-            let mut part = Session::default();
+            let mut part = solidcraft_engine_app::session();
             part.execute("solid.box", &json!({"length": length, "width": 10, "height": 10})).unwrap();
             part.execute("file.export", &json!({"path": source})).unwrap();
         };
@@ -1920,7 +2013,7 @@ mod tests {
         app.session.doc_mut().links.get_mut(&linked).unwrap().importer = Some(named);
         // Its folder is allowed, so that only the plugin's turn is left to wait for.
         app.session.plugin_state.link_folders.push(folder.clone());
-        crate::documents::open_tab(&mut app, Session::default()).unwrap();
+        crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
         export(20);
         crate::documents::switch(&mut app, 0);
         assert!(app.file_load.idle(), "no plugin runs on its own when the tab comes back");
@@ -1956,7 +2049,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let source = folder.join("bracket.step");
         let export = |length| {
-            let mut part = Session::default();
+            let mut part = solidcraft_engine_app::session();
             part.execute("solid.box", &json!({"length": length, "width": 10, "height": 10})).unwrap();
             part.execute("file.export", &json!({"path": source})).unwrap();
         };
@@ -1981,7 +2074,7 @@ mod tests {
         crate::file_load::begin_request(&mut app, request).unwrap();
         settle(&mut app);
         assert_eq!(app.session.doc.links.len(), 1);
-        crate::documents::open_tab(&mut app, Session::default()).unwrap();
+        crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
         export(20);
         app.preferences.update_changed_links = false;
         crate::documents::switch(&mut app, 0);
@@ -2015,5 +2108,40 @@ mod tests {
         settle(&mut app);
         assert!((volume(&app) - 3000.0).abs() < 1e-6);
         let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn note_unread_and_update_changed_query_component_links_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (root, case, folder) = outside_link("single-query");
+        let mut opened = solidcraft_engine_app::session();
+        opened.execute("doc.open", &json!({"path": &case})).unwrap();
+        let mut app = SolveApp::new(opened, Default::default());
+        let link_queries = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&link_queries);
+        app.session.set_command_check(Some(Arc::new(move |id, _, _| {
+            if id == "component.links" {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        })));
+        app.docs.link_stamps.clear();
+
+        note_unread(&mut app);
+        assert_eq!(link_queries.swap(0, Ordering::Relaxed), 1, "note_unread must execute component.links at most once");
+        assert_eq!(app.docs.link_stamps.len(), 1);
+        assert_eq!(app.docs.link_stamps[0].1, None, "stale link recorded as unread");
+
+        app.docs.link_stamps.clear();
+        update_changed(&mut app);
+        assert_eq!(
+            link_queries.swap(0, Ordering::Relaxed),
+            1,
+            "update_changed must execute component.links at most once even with first-seen outside links"
+        );
+        let prompt = app.link_folders_prompt.first().cloned().expect("outside stale link asks once");
+        assert_eq!(prompt.folders, std::slice::from_ref(&folder));
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

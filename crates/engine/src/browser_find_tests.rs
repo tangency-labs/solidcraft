@@ -363,17 +363,17 @@ fn a_body_removed_later_is_not_found_while_a_sketch_is_edited() {
 #[test]
 fn construction_axes_and_points_are_found_and_select_as_their_rows() {
     let mut s = Session::default();
-    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Shelf"}));
-    run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Spine"}));
-    run(&mut s, "construct.point.three_planes", json!({"a": "XY", "b": "XZ", "c": "YZ", "name": "Peg"}));
+    let shelf = run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Shelf"}))["feature"].as_u64();
+    let spine = run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Spine"}))["feature"].as_u64();
+    let peg = run(&mut s, "construct.point.three_planes", json!({"a": "XY", "b": "XZ", "c": "YZ", "name": "Peg"}))["feature"].as_u64();
     let found = find(&s, None, &[Kind::Construction]);
     let items: Vec<(&str, Option<Sel>)> = found.found.iter().map(|f| (f.name.as_str(), f.item.clone())).collect();
     assert_eq!(
         items,
         [
-            ("Shelf", Some(Sel::Plane { name: "Shelf".into() })),
-            ("Spine", Some(Sel::Axis { name: "Spine".into() })),
-            ("Peg", Some(Sel::ConstructionPoint { name: "Peg".into() })),
+            ("Shelf", Some(Sel::Plane { name: "Shelf".into(), feature: shelf })),
+            ("Spine", Some(Sel::Axis { name: "Spine".into(), feature: spine })),
+            ("Peg", Some(Sel::ConstructionPoint { name: "Peg".into(), feature: peg })),
         ]
     );
     assert_eq!(names(&s, "peg", &[]), [(Kind::Construction, "Peg".to_string(), vec![])]);
@@ -489,4 +489,34 @@ fn groups_are_searchable_by_name_and_kind_across_folders_and_placements() {
     assert!(found.iter().all(|row| row["kind"] == "group" && row["key"].as_str() == Some(hardware_key.as_str())));
     assert_eq!(found[0]["path"], json!([occ1]));
     assert_eq!(found[1]["path"], json!([occ2]));
+}
+
+/// #28547: a grouped item says which groups hold it, and a key that names nothing in the
+/// folder is refused instead of making an empty group.
+#[test]
+fn a_grouped_item_names_its_groups_and_an_unknown_key_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Body1"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Body2"}));
+    let frame = run(&mut s, "browser.group", json!({"folder": "bodies", "name": "Frame"}))["group"].as_u64().unwrap();
+    let rails =
+        run(&mut s, "browser.group", json!({"folder": "bodies", "name": "Rails", "parent": frame, "items": ["Body1"]}))["group"].as_u64().unwrap();
+
+    let found = run(&mut s, "browser.find", json!({"kinds": ["body", "group"]}));
+    let groups_of = |name: &str| found["found"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap().get("groups").cloned();
+    assert_eq!(groups_of("Body1"), Some(json!([frame, rails])), "{found}");
+    assert_eq!(groups_of("Rails"), Some(json!([frame])), "{found}");
+    assert_eq!(groups_of("Body2"), None, "{found}");
+    assert_eq!(groups_of("Frame"), None, "{found}");
+
+    let before = s.doc.browser_groups.clone();
+    for (command, params) in [
+        ("browser.group", json!({"folder": "bodies", "items": ["Body2", "Nothing"]})),
+        ("browser.group", json!({"folder": "sketches", "items": ["Body2"]})),
+        ("browser.move", json!({"folder": "bodies", "items": ["Nothing"], "group": frame})),
+    ] {
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        assert!(e.contains("component 0 has no"), "{command} {params}: {e}");
+    }
+    assert_eq!(s.doc.browser_groups, before, "nothing changed");
 }

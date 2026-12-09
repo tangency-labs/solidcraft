@@ -86,7 +86,10 @@ pub(crate) fn edit(app: &mut SolveApp, note: u64) {
 fn point_of(app: &SolveApp, sel: &Sel) -> Option<[f64; 3]> {
     let p = match sel {
         Sel::Face { point, .. } | Sel::Edge { point, .. } | Sel::Vertex { point, .. } => *point,
-        Sel::ConstructionPoint { name } => app
+        Sel::ConstructionPoint { feature: Some(id), .. } => {
+            solidcraft_engine::view::construction_points(&app.session).into_iter().find(|(f, ..)| f == id).map(|(_, _, p)| p)?
+        }
+        Sel::ConstructionPoint { name, .. } => app
             .session
             .origin_point(name)
             .or_else(|| solidcraft_engine::view::construction_points(&app.session).into_iter().find(|(_, n, _)| n == name).map(|(_, _, p)| p))?,
@@ -150,7 +153,12 @@ pub fn commands(app: &SolveApp, k: &Draft, inputs: &[SelInput]) -> Result<Vec<(S
     if text.is_empty() {
         return Err(tr!(app, "ui.note_type_first").into());
     }
-    Ok(vec![(ADD.into(), json!({"anchor": at, "text": text}))])
+    let mut params = json!({"anchor": at, "text": text});
+    // In Annotate mode, the note lies on the mode's plane, and is its component's.
+    if let Some(plane) = app.session.annotation_plane_active() {
+        params["plane"] = json!(plane);
+    }
+    Ok(vec![(ADD.into(), params)])
 }
 
 /// The note whose callout is drawn at `p` (screen), the top one where callouts overlap.

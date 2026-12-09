@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use solidcraft_engine::Session;
+use solidcraft_engine::io::vfs::same_path_text;
 
 use crate::SolveApp;
 use crate::start_page;
@@ -144,7 +145,9 @@ impl HomeState {
         // Opened or saved just now, so reachable: the Mac App Store build keeps a bookmark to
         // reopen it after a relaunch (#26091). A no-op in every other build.
         solidcraft_bookmarks::remember(std::path::Path::new(path));
-        self.recent.retain(|p| p != path);
+        // The same file spelt another way (`D:/a.sc` and `D:\a.sc` on Windows) is one entry (#27583).
+        // Text only: the list is kept on the window thread, and a recent design may be on a slow share.
+        self.recent.retain(|p| !same_path_text(p, path));
         self.recent.insert(0, path.to_string());
         self.recent.truncate(MAX_RECENT);
         self.opened_at.insert(path.to_string(), web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
@@ -156,7 +159,7 @@ impl HomeState {
         #[cfg(not(target_arch = "wasm32"))]
         self.present_asked.remove(path);
         // Opening or saving a design undoes an earlier removal from the list.
-        self.forgotten.remove(path);
+        self.forgotten.retain(|p| !same_path_text(p, path));
         // A fresh open or save earns another attempt at the picture.
         self.failed.remove(path);
     }
@@ -165,8 +168,8 @@ impl HomeState {
     /// rebuilds the list from its stored designs (the web build) does not add it back.
     pub fn forget(&mut self, path: &str) {
         solidcraft_bookmarks::forget(std::path::Path::new(path));
-        self.recent.retain(|p| p != path);
-        self.opened_at.remove(path);
+        self.recent.retain(|p| !same_path_text(p, path));
+        self.opened_at.retain(|p, _| !same_path_text(p, path));
         self.thumbs.remove(path);
         self.signed.remove(path);
         *self.generation.entry(path.to_string()).or_default() += 1;
@@ -467,6 +470,9 @@ fn make_unless(key: &str, stopped: &dyn Fn() -> bool) -> Made {
             s.mark_saved();
             ok
         }),
+        // A recent STEP file that may need more memory than the machine can spare is not imported
+        // for its picture: Home's card shows its placeholder, and opening it stays the person's choice (#28021).
+        None if too_big_for_a_picture(key) => false,
         None => s.execute("doc.open", &serde_json::json!({ "path": key })).is_ok(),
     };
     if !built || stopped() {
@@ -481,6 +487,12 @@ fn make_unless(key: &str, stopped: &dyn Fn() -> bool) -> Made {
         None => remember_file(&s, key),
     };
     (key.to_string(), img, sample.map(|_| s))
+}
+
+/// A file Home must not import just to draw its card: a STEP file the machine may not have the
+/// memory to read ([`solidcraft_engine::io::limits::memory_short`]). The same file still opens when asked for.
+fn too_big_for_a_picture(key: &str) -> bool {
+    solidcraft_engine::io::vfs::len(key).ok().and_then(|size| solidcraft_engine::io::limits::memory_short(key, size)).is_some()
 }
 
 /// Send every readable picture before starting any cold model work. A portable picture in a
@@ -1332,7 +1344,7 @@ mod tests {
     /// the design's own. Past [`PICTURE_MAX_BODIES`] no picture is made.
     #[test]
     fn a_designs_picture_is_left_out_past_a_count_of_its_placed_bodies() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &serde_json::json!({"length": 5, "width": 5, "height": 5, "body_name": "Own"})).unwrap();
         let c = s.execute("component.create", &serde_json::json!({"name": "Part", "grounded": false})).unwrap();
         for k in 0..10 {
@@ -1504,7 +1516,7 @@ mod tests {
         for (i, sample) in solidcraft_engine::sample::samples().into_iter().enumerate() {
             let began = std::time::Instant::now();
             let script = (sample.script)();
-            let mut session = Session::default();
+            let mut session = solidcraft_engine_app::session();
             session.run_script(&script).unwrap();
             let png = solidcraft_engine::thumbnail::encode(&render(&session).unwrap()).unwrap();
             std::fs::write(dir.join(format!("{i}.png")), &png).unwrap();
@@ -1529,7 +1541,7 @@ mod tests {
         let bytes = b"{\"thumbnail_test\":true}";
         std::fs::write(&path, bytes).unwrap();
         let key = path.to_string_lossy().to_string();
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &serde_json::json!({"length":10,"width":10,"height":10})).unwrap();
         s.path = Some(key.clone());
         let image = remember_file(&s, &key).unwrap();
@@ -1550,7 +1562,7 @@ mod tests {
         if !crate::gpu::test_picture_renderer() {
             return;
         }
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         for body in &session.world_state().unwrap().bodies {
             body.mesh();
@@ -1599,7 +1611,7 @@ mod tests {
         std::fs::create_dir_all(&own).unwrap();
         let blank = solidcraft_viewport::png(THUMB[0], THUMB[1], vec![0; THUMB[0] * THUMB[1] * 4]).unwrap();
         let visible = solidcraft_viewport::png(THUMB[0], THUMB[1], vec![128; THUMB[0] * THUMB[1] * 4]).unwrap();
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         for (name, embedded) in [("visible", &visible), ("blank", &blank)] {
             let bytes = solidcraft_engine::io::write_design_container_with_thumbnail(
@@ -1702,7 +1714,7 @@ mod tests {
     #[test]
     fn pictures_of_designs_opened_one_after_another_are_all_kept() {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         let keys: Vec<String> = (0..3)
             .map(|i| {
@@ -1740,11 +1752,11 @@ mod tests {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("solidcraft-import-thumb-{}-{nonce}.step", std::process::id()));
         let key = path.to_string_lossy().into_owned();
-        let mut part = Session::default();
+        let mut part = solidcraft_engine_app::session();
         part.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         part.execute("file.export", &serde_json::json!({"path":key})).unwrap();
         let original = std::fs::read(&path).unwrap();
-        let mut opened = Session::default();
+        let mut opened = solidcraft_engine_app::session();
         opened.execute("doc.open", &serde_json::json!({"path":key})).unwrap();
         assert!(opened.path.is_none(), "an imported file is an unsaved design");
         let mut home = HomeState::default();
@@ -1766,6 +1778,26 @@ mod tests {
         std::fs::remove_file(png).unwrap();
     }
 
+    /// #28021: a recent STEP file that may need more memory than there is for it is not imported
+    /// at startup to draw its card; its card settles on the placeholder.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_recent_step_file_too_big_for_the_memory_is_not_imported_for_its_picture() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("solidcraft-too-big-{}-{nonce}.step", std::process::id()));
+        let key = path.to_string_lossy().into_owned();
+        let mut part = Session::default();
+        part.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
+        part.execute("file.export", &serde_json::json!({"path":key})).unwrap();
+        let stop = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+        // As if the machine could spare 1 MB: the file is over it.
+        let (made, _, rebuilt) = solidcraft_kernel::step_with_memory_to_spare(1, || make_watched(&key, &stop));
+        assert_eq!(made, key);
+        assert!(rebuilt.is_none());
+        assert_eq!(stop.features().1, 0, "the file was imported for its picture");
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn portable_pictures_are_sent_before_any_cold_recent_is_built() {
@@ -1775,7 +1807,7 @@ mod tests {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("solidcraft-fast-thumb-{}-{nonce}.solidcraft", std::process::id()));
         let key = path.to_string_lossy().into_owned();
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         for b in &s.world_state().unwrap().bodies {
             b.mesh();
@@ -1799,7 +1831,7 @@ mod tests {
     #[test]
     fn closing_stops_the_cold_recent_pictures_instead_of_waiting_for_them() {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let mut part = Session::default();
+        let mut part = solidcraft_engine_app::session();
         part.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         let keys: Vec<String> = (0..4)
             .map(|n| {
@@ -1868,7 +1900,7 @@ mod tests {
         assert!(!h.app.agent_chat.open);
 
         // Deliver a ready sample during Home's paint, after the panel services' frame tick.
-        h.app.home.samples.insert(0, Session::default());
+        h.app.home.samples.insert(0, solidcraft_engine_app::session());
         h.app.home.wanted = Some(0);
         h.frames(3);
         assert!(!h.app.home.open);
@@ -1943,10 +1975,44 @@ mod tests {
         assert_eq!(app.home.recent.len(), MAX_RECENT);
     }
 
+    /// One file spelt two ways is one entry (#27583): saving it again moves its entry to the top,
+    /// removing it removes both spellings, and saved preferences that hold both show it once.
+    /// Redundant separators and `.` count on every desktop; `/` against `\` and the drive
+    /// letter's case count on Windows only, where they name the same file.
+    #[test]
+    fn one_design_spelt_two_ways_is_listed_once() {
+        let spellings: Vec<(&str, &str)> = if cfg!(windows) {
+            vec![(r"D:\d\a.sc", "D:/d/a.sc"), (r"D:\d\a.sc", r"d:\d\a.sc"), (r"D:\d\a.sc", r"D:\d\.\a.sc")]
+        } else {
+            vec![("/d/a.sc", "/d/./a.sc"), ("/d/a.sc", "/d//a.sc")]
+        };
+        for (one, other) in spellings {
+            let mut h = HomeState::default();
+            h.add_recent(one);
+            h.add_recent("/d/b.sc");
+            h.add_recent(other);
+            assert_eq!(h.recent, [other, "/d/b.sc"], "{one} and {other}");
+            assert_eq!(h.opened_at.len(), 2, "{one} and {other}");
+            h.forget(one);
+            assert_eq!(h.recent, ["/d/b.sc"], "{one} and {other}");
+            assert!(h.opened_at.keys().all(|p| p == "/d/b.sc"), "{one} and {other}");
+
+            let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+            app.load_prefs(&serde_json::json!({ "recent": [one, "/d/b.sc", other] }).to_string());
+            assert_eq!(app.home.recent, [one, "/d/b.sc"], "{one} and {other}");
+        }
+        // Different files stay apart, and case beyond the drive letter is never folded.
+        assert!(!same_path_text("/d/a.sc", "/d/b.sc"));
+        assert!(!same_path_text("/d/A.sc", "/d/a.sc"));
+        #[cfg(not(windows))]
+        assert!(!same_path_text("/d/a\\b.sc", "/d/a/b.sc"), "a backslash is part of a Unix file name");
+    }
+
     /// Samples build in the background and make a picture; picking one opens its design.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn sample_card_makes_a_picture_and_opens() {
+        solidcraft_engine_app::install();
         if !crate::gpu::test_picture_renderer() {
             return;
         }

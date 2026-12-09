@@ -17,7 +17,7 @@
 use std::f64::consts::FRAC_PI_2;
 
 use cad_values::{Loop2, Region2, Seg2, Vec2};
-use solidcore_record::brep::{Curve2, Frame, Surface as Placed};
+use solidcraft_kernel::api::record::brep::{Curve2, Frame, Surface as Placed};
 use solidcraft_kernel::developables::{DevelopRefused, FlatEdge, chart_jacobian, chart_param, chart_point, flatten_curves};
 use solidcraft_kernel::profiles::seg_spans;
 use solidcraft_math::prelude::*;
@@ -259,7 +259,7 @@ fn refusal(e: DevelopRefused) -> PanelRefusal {
         DevelopRefused::Apex => PanelRefusal::ConeApex,
         DevelopRefused::NotCertified => PanelRefusal::ConeSpiral,
         DevelopRefused::NotFinite => PanelRefusal::NotFinite,
-        DevelopRefused::Unreadable => PanelRefusal::ChartRefused,
+        DevelopRefused::Unreadable | DevelopRefused::NoKernel => PanelRefusal::ChartRefused,
     }
 }
 
