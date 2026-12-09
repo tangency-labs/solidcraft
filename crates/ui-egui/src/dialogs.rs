@@ -7633,9 +7633,9 @@ pub(crate) fn right_click(app: &mut SolveApp) {
     if enter_applies(&d) && app.applying.is_none() {
         // Coil can use its own section and direction, so empty pick fields do not stop OK.
         let coil = matches!(d.kind, Kind::Primitive { cmd: "solid.coil", .. });
-        let empty = |i: &usize| !coil && d.inputs.get(*i).is_some_and(|input| input.items.is_empty());
+        let empty = |i: &usize| !coil && input_needs_pick(&d, *i);
         let next = (d.active.saturating_add(1)..d.inputs.len()).chain(0..d.active.min(d.inputs.len())).find(empty);
-        match d.active_input().filter(|input| input.items.is_empty()) {
+        match d.active_input().filter(|_| input_needs_pick(&d, d.active)) {
             // An empty input is optional when the dialog makes its feature without it.
             Some(input) if apply_commands(app, &d).is_err() => app.set_status(pick_first(input), false),
             _ => {
@@ -7654,6 +7654,22 @@ pub(crate) fn right_click(app: &mut SolveApp) {
         }
     }
     app.dialog = Some(d);
+}
+
+/// Whether input `index` still asks for a pick. A Construct input with no pick is filled by the
+/// saved reference the dialog submits for it (`feature_commands` reads it from `extra` under the
+/// input's key), so a reference that no selection chip can show does not ask for one (#28024).
+fn input_needs_pick(d: &Dialog, index: usize) -> bool {
+    let Some(input) = d.inputs.get(index) else { return false };
+    if !input.items.is_empty() {
+        return false;
+    }
+    // A list parameter takes everything picked: `feature_commands` never falls back for it.
+    if input.multi {
+        return true;
+    }
+    let Kind::Construct { keys, .. } = &d.kind else { return true };
+    !keys.get(index).is_some_and(|key| d.extra.contains_key(*key))
 }
 
 /// The hint a right-click shows while `input` is empty and needed.
