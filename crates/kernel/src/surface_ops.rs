@@ -12,9 +12,9 @@ use std::sync::Arc;
 use solidcraft_kernel_api::record::Vec3;
 use solidcraft_kernel_api::{BackendError, HeldBody, HeldKernel};
 
+use crate::morph::MorphOptions;
 use crate::{Body, Continuity, Result};
 use solidcraft_kernel_solidcore as adapter;
-use solidcraft_kernel_solidcore::services::morph::MorphOptions;
 use solidcraft_kernel_solidcore::{adopt, checks};
 
 /// What the kernel interface gives back for one body made.
@@ -71,12 +71,13 @@ pub fn morph_surface(target: &Body, base: &Body, base_face: usize, control: &Bod
         };
         let (base_id, control_id) = (adopt::face_ids(base, kernel, &[base_face])?, adopt::face_ids(control, kernel, &[control_face])?);
         let ([t, b, c], [bf], [cf]) = (held, base_id.as_slice(), control_id.as_slice()) else { return None };
-        k.morph(*t, *b, *bf, *c, *cf, &adopt::held_morph(options, faces))
+        k.morph(*t, *b, *bf, *c, *cf, &adopt::held_morph(&crate::morph::solidcore_options(options), faces))
     };
     if let Some(made) = held_as(&bodies, "morph", || Ok(()), ask, |made| adopt::made_of(made, &bodies)) {
         return made;
     }
-    crate::held_kernel::reran("morph", || adapter::morph_surface(target, base, base_face, control, control_face, options))
+    let options = crate::morph::solidcore_options(options);
+    crate::held_kernel::reran("morph", || adapter::morph_surface(target, base, base_face, control, control_face, &options))
 }
 
 /// A surface filling a closed loop of a body's edges, each picked by a point on it

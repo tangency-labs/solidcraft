@@ -877,6 +877,21 @@ pub fn thicken(_body: &Body, _thickness: f64, _symmetric: bool) -> Result<Body> 
     refused("thicken")
 }
 
+/// `target` morphed by mapping `base`'s face `base_face` onto `control`'s face `control_face`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn morph_surface(
+    _target: &Body,
+    _base: &Body,
+    _base_face: usize,
+    _control: &Body,
+    _control_face: usize,
+    _options: &crate::morph::MorphOptions,
+) -> Result<Body> {
+    refused("morph")
+}
+
 /// `body` split by face `face` of `sheet` where it cuts.
 ///
 /// # Errors
@@ -1103,6 +1118,8 @@ mod tests {
         let (o, z) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
         assert_eq!(words(transform(&body, o, o, z, 1.0)), "the operation failed: transform: this build has no geometry kernel");
         assert_eq!(words(surfaces::offset_faces(&body, &[0], 1.0, 1e-6)), "the operation failed: offset: this build has no geometry kernel");
+        let morphed = morph_surface(&body, &body, 0, &body, 0, &crate::morph::MorphOptions::default());
+        assert_eq!(words(morphed), "the operation failed: morph: this build has no geometry kernel");
         assert!(extrude(&Plane::XY, &[], 0.0, 1.0).is_err());
         assert!(matches!(ops::join_pieces(Vec::new()), Ok(None)));
         assert_eq!(ops::join_pieces(vec![body.clone()]).ok().flatten().map(|b| b.face_count()), Some(6));
