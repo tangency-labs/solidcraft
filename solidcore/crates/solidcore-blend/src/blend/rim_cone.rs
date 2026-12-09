@@ -129,8 +129,9 @@ impl RimCone {
     /// reaches no more than half way from the chamfer's foot to its far end, so its cut stays
     /// clear of a shallow hole's bottom; `f64::INFINITY` where nothing is there). The
     /// tolerances are `b`'s as [`plan`] takes them. The cut and its checks are the same as a
-    /// planned rim's. `None` where the numbers make no section: an axis of no length, a radius,
-    /// distance or depth not positive and finite, or a boss's section that reaches its axis.
+    /// planned rim's. `None` where the numbers make no section: a centre or axis not finite, an
+    /// axis of no length, a radius, distance or depth not positive and finite, or a boss's
+    /// section that reaches its axis.
     ///
     /// # Errors
     /// The kernel's errors from the bounding box and the zone tolerance.
@@ -148,6 +149,10 @@ impl RimCone {
     ) -> Result<Option<RimCone>> {
         let positive = |x: f64| x > 0.0 && x.is_finite();
         if !(positive(radius) && positive(distance) && positive(depth)) || wall.is_nan() {
+            return Ok(None);
+        }
+        let finite = |v: [f64; 3]| v.iter().all(|x| x.is_finite());
+        if !(finite([centre.x, centre.y, centre.z]) && finite([axis.x, axis.y, axis.z])) {
             return Ok(None);
         }
         let Ok(axis) = axis.unitize() else {
@@ -813,6 +818,27 @@ mod tests {
     /// A plain hole's rim and a plain shaft's are each one whole circle: no thread crosses
     /// them, so they get no plan at any size, and no size that is not a positive number gets
     /// one either.
+    /// A thread's end on a d10 shaft 20 long: the end's cone where the numbers make a section,
+    /// none where the centre or the axis is not finite (or the axis has no length).
+    #[test]
+    fn a_threads_end_needs_a_finite_centre_and_axis() -> Result<()> {
+        let mut k = Kernel::default();
+        let mut shaft = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 5.0, 20.0)?;
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let top = Point3::new(0.0, 0.0, 20.0);
+        let end = |k: &Kernel, b: &mut Brep, c: Point3, a: Vec3| {
+            RimCone::at_end(k, b, c, a, 5.0, 1.0, 1.0, false, f64::INFINITY)
+        };
+        let cone = end(&k, &mut shaft, top, up)?.expect("the end's cone");
+        assert_eq!(cone.section, section(5.0, 1.0, false));
+        for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(end(&k, &mut shaft, Point3::new(x, 0.0, 20.0), up)?, None);
+            assert_eq!(end(&k, &mut shaft, top, Vec3::new(0.0, x, 1.0))?, None);
+        }
+        assert_eq!(end(&k, &mut shaft, top, Vec3::new(0.0, 0.0, 0.0))?, None);
+        Ok(())
+    }
+
     #[test]
     fn a_plain_rim_gets_no_plan() -> Result<()> {
         let mut k = Kernel::default();

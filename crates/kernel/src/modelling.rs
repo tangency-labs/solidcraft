@@ -473,10 +473,14 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fl
 /// a rim a modelled thread's groove crosses takes, so a thread's chamfered end and a chamfer of
 /// its rim after it are one result.
 ///
+/// The end is laid out from the thread itself, so what lies within its cone is the thread's own
+/// and is not read for material the chamfer would run into.
+///
 /// # Errors
-/// The kernel's refusal: numbers that make no chamfer, or a cone that would take off more than
-/// the ring of the end as it was before it was threaded (it runs off the end face into
-/// material).
+/// The kernel's refusal of numbers that make no section (a radius, distance or depth not positive
+/// and finite, a centre or axis not finite, a section that reaches a shaft's axis), of a cut that
+/// leaves none of the part, and the kernel's own errors from the revolve, the boolean and the
+/// result's checks.
 pub fn chamfer_end(body: &Body, end: &EndChamfer) -> Result<Body> {
     if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer_end(h, end)) {
         return made;
