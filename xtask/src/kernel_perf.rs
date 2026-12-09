@@ -479,6 +479,22 @@ pub(crate) fn verdict_with(
     recorded: bool,
     blocking: bool,
 ) -> (String, bool) {
+    verdict_against(what, findings, accepted, compared, recorded, blocking, None)
+}
+
+/// [`verdict_with`] for a run against `nightly_base`, last night's main commit (the nightly sets
+/// `KERNEL_PERF_BASE_SHA`): each command the report gives to check a case locally compares this
+/// run's main commit with that one ([`perf_command`]), as its annotations do
+/// ([`annotations_against`]). The pull-request command would compare main with itself there.
+pub(crate) fn verdict_against(
+    what: &str,
+    findings: &[Finding],
+    accepted: &BTreeMap<String, String>,
+    compared: usize,
+    recorded: bool,
+    blocking: bool,
+    nightly_base: Option<&str>,
+) -> (String, bool) {
     let mut md = String::new();
     let mut pass = true;
     let fail = fail_label(blocking);
@@ -536,9 +552,9 @@ pub(crate) fn verdict_with(
         md += &table;
     }
     if !unaccepted.is_empty() {
-        md += &explain_as(&unaccepted, recorded, blocking);
+        md += &explain_as(&unaccepted, recorded, blocking, nightly_base);
     }
-    md += &renumber_help(&findings.iter().filter(|f| f.unversioned.is_some()).collect::<Vec<_>>(), blocking);
+    md += &renumber_help(&findings.iter().filter(|f| f.unversioned.is_some()).collect::<Vec<_>>(), blocking, nightly_base);
     if !stale.is_empty() {
         let why = if blocking { "**Why this fails.**" } else { "**Why the check flags this, without blocking.**" };
         let _ = write!(
@@ -552,13 +568,13 @@ pub(crate) fn verdict_with(
 
 /// Why the cases `failing` fail on their result number, or are flagged when the check does not
 /// block, and what to do, with the command that shows each before a push (nothing for none).
-fn renumber_help(failing: &[&Finding], blocking: bool) -> String {
+fn renumber_help(failing: &[&Finding], blocking: bool, nightly_base: Option<&str>) -> String {
     let unversioned = failing.len();
     let mut md = String::new();
     if unversioned > 0 {
         let local = failing
             .iter()
-            .map(|f| format!("`cargo xtask perf {}`", perf_scope(&f.case)))
+            .map(|f| format!("`{}`", perf_command(&f.case, nightly_base)))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>()
@@ -572,7 +588,7 @@ fn renumber_help(failing: &[&Finding], blocking: bool) -> String {
              main's result for it, not this build's. **What to do:** raise the number the message names by one in `RESULT_VERSIONS` \
              (crates/kernel/src/result_versions.rs) in this pull request. Designs then rebuild that family's features once when they \
              open. If the change is the feature's own code and not the kernel's, change its fingerprint in fingerprint() \
-             (crates/doc/src/eval.rs) instead, so only that kind of feature is rebuilt. Before you push, see it on your machine: {local}.\n",
+             (crates/doc/src/eval.rs) instead, so only that kind of feature is rebuilt. {}{local}.\n",
             if unversioned == 1 { "this case".to_string() } else { format!("these {unversioned} cases") },
             if blocking { "fails" } else { "is flagged, without blocking," },
             if blocking {
@@ -580,6 +596,7 @@ fn renumber_help(failing: &[&Finding], blocking: bool) -> String {
             } else {
                 " The note at the top says why this check does not block your pull request: nothing is required unless your change touches this case."
             },
+            local_intro(nightly_base),
         );
     }
     md
@@ -619,12 +636,12 @@ const MEANINGS: &[(&str, &str)] = &[
 /// step by step, with the commands for these cases.
 #[cfg(test)]
 fn explain(failing: &[&Finding], recorded: bool) -> String {
-    explain_as(failing, recorded, true)
+    explain_as(failing, recorded, true, None)
 }
 
 /// [`explain`], for a check that blocks (`blocking`) or one that only shows what it finds: then it
 /// says why first, that nothing is required, and how to check the case before a push.
-fn explain_as(failing: &[&Finding], recorded: bool, blocking: bool) -> String {
+fn explain_as(failing: &[&Finding], recorded: bool, blocking: bool, nightly_base: Option<&str>) -> String {
     let n = failing.len();
     let how = if recorded {
         format!(
@@ -665,9 +682,15 @@ fn explain_as(failing: &[&Finding], recorded: bool, blocking: bool) -> String {
             let _ = writeln!(md, "- {meaning}");
         }
     }
-    md += "\n**What to do:**\n\n1. See it on your machine, with this branch checked out:\n\n   ```sh\n";
+    md += match nightly_base {
+        Some(base) => format!(
+            "\n**What to do:**\n\n1. See it on your machine, with this run's main commit checked out: it builds that commit and last night's main ({base}) and compares them.\n\n   ```sh\n"
+        ),
+        None => "\n**What to do:**\n\n1. See it on your machine, with this branch checked out:\n\n   ```sh\n".to_string(),
+    }
+    .as_str();
     for f in failing {
-        for line in reproduce(&f.case).lines() {
+        for line in reproduce_against(&f.case, nightly_base).lines() {
             let _ = writeln!(md, "   {line}");
         }
     }
@@ -761,7 +784,9 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
     let (accepted, unknown) = this_run(accepted, &ran, |c| cases_dir.join(c).join("recipe.json").is_file());
     let what = if o.ladder { "the ladder".to_string() } else { o.area.clone().unwrap_or_else(|| "every area".into()) };
     let mode = std::env::var("KERNEL_PERF_GATE").ok();
-    let (mut md, mut pass) = verdict_with(&what, &findings, &accepted, list.len(), recorded, blocks(mode.as_deref()));
+    let nightly_base = std::env::var("KERNEL_PERF_BASE_SHA").ok().filter(|sha| !sha.trim().is_empty());
+    let nightly_base = nightly_base.as_deref().map(str::trim);
+    let (mut md, mut pass) = verdict_against(&what, &findings, &accepted, list.len(), recorded, blocks(mode.as_deref()), nightly_base);
     if !unknown_acceptances(&mut md, &unknown, blocks(mode.as_deref())) {
         pass = false;
     }
@@ -773,8 +798,7 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
     // On GitHub, each failure is an annotation too: it shows on the pull request's checks, by
     // name, without opening the log.
     if std::env::var_os("GITHUB_ACTIONS").is_some() {
-        let nightly_base = std::env::var("KERNEL_PERF_BASE_SHA").ok().filter(|sha| !sha.trim().is_empty());
-        for line in annotations_against(&findings, &accepted, mode.as_deref(), nightly_base.as_deref().map(str::trim)) {
+        for line in annotations_against(&findings, &accepted, mode.as_deref(), nightly_base) {
             println!("{line}");
         }
     }
@@ -831,7 +855,7 @@ pub(crate) fn versions_verdict(what: &str, findings: &[Finding], blocking: bool)
         for f in &failing {
             let _ = writeln!(md, "| {} | {} | {} |", f.case, fail_label(blocking), f.unversioned.as_deref().unwrap_or_default().replace('|', "/"));
         }
-        md += &renumber_help(&failing, blocking);
+        md += &renumber_help(&failing, blocking, None);
     }
     (md, failing.is_empty())
 }
@@ -1095,15 +1119,37 @@ fn built_exe(messages: &str) -> Option<String> {
 
 /// The commands that show a failing case on the author's machine: the gate on its area (or the
 /// ladder), then the case alone with the profiler, on this build and on main's.
+#[cfg(test)]
 pub(crate) fn reproduce(case: &str) -> String {
-    let scope = match case.split('/').next() {
-        Some("ladder") | None => "--ladder".to_string(),
-        Some(area) => format!("--area {area}"),
-    };
+    reproduce_against(case, None)
+}
+
+/// [`reproduce`] for a nightly run against `nightly_base`: its first command is [`perf_command`].
+fn reproduce_against(case: &str, nightly_base: Option<&str>) -> String {
     format!(
-        "cargo xtask perf {scope}      # the gate, as CI ran it\n\
-         SOLIDCRAFT_PROFILE=1 target/profiling/solidcraft-cli kernel-cases tests/kernel-cases/{case}      # where its time goes (and target/perf-base/target/profiling/ for main's)"
+        "{}      # the gate, as CI ran it\n\
+         SOLIDCRAFT_PROFILE=1 target/profiling/solidcraft-cli kernel-cases tests/kernel-cases/{case}      # where its time goes (and target/perf-base/target/profiling/ for main's)",
+        perf_command(case, nightly_base)
     )
+}
+
+/// The command that checks `case` locally as CI compared it: for a pull request, the branch with
+/// its merge-base (`cargo xtask perf <scope>`); for a nightly run against `nightly_base`, this
+/// run's main commit with last night's (`--base <commit>`), the comparison the nightly made.
+fn perf_command(case: &str, nightly_base: Option<&str>) -> String {
+    match nightly_base {
+        Some(base) => format!("cargo xtask perf --base {base} {}", perf_scope(case)),
+        None => format!("cargo xtask perf {}", perf_scope(case)),
+    }
+}
+
+/// How a report introduces [`perf_command`]: before a push for a pull request, on main's commit
+/// for a nightly finding.
+fn local_intro(nightly_base: Option<&str>) -> &'static str {
+    match nightly_base {
+        Some(_) => "To see it on your machine, check out this run's main commit and run: ",
+        None => "Before you push, see it on your machine: ",
+    }
 }
 
 /// The `cargo xtask perf` scope that runs `case` as CI ran it: its area, or the ladder.
@@ -2213,6 +2259,28 @@ echo 'RESULT'
         for line in nightly.iter().chain(&pr) {
             assert!(!line.contains("  "), "{line}");
         }
+    }
+
+    /// #28191 review: a nightly run's job summary names the command its annotations name. Against
+    /// last night's main, the slowdown's step 1 and the result-number help both say
+    /// `cargo xtask perf --base <commit>` on this run's main commit; the pull-request summary keeps
+    /// the plain command, which would compare main with itself on a nightly finding.
+    #[test]
+    fn a_nightly_summary_checks_against_last_nights_main() {
+        let slow = Finding { case: "fillets/2852".into(), fails: vec!["slower: 0.38 s vs 0.05 s (7.6×)".into()], ..Finding::default() };
+        let renumbered = Finding { case: "drafts/7".into(), unversioned: Some("another result".into()), ..Finding::default() };
+        let findings = [slow, renumbered];
+        let (nightly, _) = verdict_against("every area", &findings, &BTreeMap::new(), 2, false, false, Some("0123abcd"));
+        assert!(nightly.contains("with this run's main commit checked out") && nightly.contains("last night's main (0123abcd)"), "{nightly}");
+        assert!(nightly.contains("   cargo xtask perf --base 0123abcd --area fillets      # the gate"), "{nightly}");
+        assert!(nightly.contains("check out this run's main commit and run: `cargo xtask perf --base 0123abcd --area drafts`"), "{nightly}");
+        let (pr, _) = verdict_with("every area", &findings, &BTreeMap::new(), 2, false, false);
+        assert!(!pr.contains("--base"), "{pr}");
+        assert!(
+            pr.contains("   cargo xtask perf --area fillets      # the gate")
+                && pr.contains("Before you push, see it on your machine: `cargo xtask perf --area drafts`"),
+            "{pr}"
+        );
     }
 
     #[test]
