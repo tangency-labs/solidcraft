@@ -17,7 +17,7 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 /// The demo enclosure (80 × 60 × 30, rounded, shelled) with a USB port cut through a side, the
 /// port picked by index as the Extrude dialog does.
 fn enclosure() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let script = json!([
         {"command": "parameters.change", "params": {"name": "width", "expression": "80 mm", "comment": "outside, X"}},
         {"command": "parameters.change", "params": {"name": "depth", "expression": "60 mm", "comment": "outside, Y"}},
@@ -72,7 +72,7 @@ fn a_port_picked_by_index_stays_a_cut_after_a_width_change() {
     let mesh = world.body("Enclosure").unwrap().mesh();
     assert!(!mesh.contains(solidcraft_kernel::api::record::Vec3::new(49., 0., 12.)));
     assert!(mesh.contains(solidcraft_kernel::api::record::Vec3::new(49., 0., 20.)));
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert!(reopened.model.result(id).unwrap().error.is_none());
     let world = reopened.world_state().unwrap();
     let mesh = world.body("Enclosure").unwrap().mesh();
@@ -83,7 +83,7 @@ fn a_port_picked_by_index_stays_a_cut_after_a_width_change() {
 /// A pick the sketch no longer has is an error on the feature, never a different profile.
 #[test]
 fn a_lost_profile_is_an_error_not_another_pick() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
     run(&mut s, "sketch.circle.center", json!({"center": [30, 5], "radius": 3, "id": "ring"}));
@@ -111,7 +111,7 @@ fn a_lost_profile_is_an_error_not_another_pick() {
 /// each hole is as near to either old place, so without persistent edge names the refreshed
 /// outline cannot be matched to the old one and the sketch keeps its last outline.
 fn skinned_disc(a: &str) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let script = json!([
         {"command": "parameters.add", "params": {"name": "a", "expression": a}},
         {"command": "solid.cylinder", "params": {"radius": 10, "height": 5, "base": [0, 0, 0], "body_name": "Disc"}},

@@ -315,6 +315,8 @@ pub const SHORT_COMMIT: &str = env!("SOLIDCRAFT_SHORT_COMMIT");
 pub const BUILD_DATE: &str = env!("SOLIDCRAFT_BUILD_DATE");
 
 pub fn run() -> ExitCode {
+    // The command families that live in crates of their own, before the first command lookup.
+    solidcraft_engine_app::install();
     solidcraft_engine::io::set_source_commit(COMMIT);
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // The app bundle's `solidcraft-cli` starts the app's own executable with `--cli`, so one
@@ -857,14 +859,37 @@ fn run_script_warning(s: &mut Session, path: &str, script: &Value) -> Result<Vec
     run_script_noting(s, path, script, &mut Vec::new())
 }
 
+/// Whether a command id might read or restore undo/redo step evaluations.
+fn command_may_undo(id: &str) -> bool {
+    matches!(id, "edit.undo" | "edit.redo" | "edit.checkpoint" | "edit.restore_checkpoint" | "engine.batch") || id.starts_with("plugin.")
+}
+
+/// Whether a CLI script contains any command that might undo, redo, or restore a checkpoint.
+/// Scripts without one never consume kept step evaluations, so disabling them avoids pinning
+/// superseded model states across an edit's evaluation (#29271).
+fn script_may_undo(script: &Value) -> bool {
+    let steps = script.as_array().or_else(|| script.get("commands").and_then(Value::as_array));
+    let Some(list) = steps else {
+        return true;
+    };
+    list.iter().any(|step| step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).is_none_or(command_may_undo))
+}
+
 /// [`run_script_warning`], also keeping in `lost` what each `component.update_links` step
 /// warned about (a feature that newly fails after the update, as `<feature>: <error>`).
 fn run_script_noting(s: &mut Session, path: &str, script: &Value, lost: &mut Vec<String>) -> Result<Vec<Value>, String> {
-    s.run_script_each(script, &mut |step, r| {
-        print_param_warnings(path, step, r);
-        note_lost_references(r, lost);
-    })
-    .map_err(|e| e.to_string())
+    let prev = s.keep_step_evaluations();
+    if !script_may_undo(script) {
+        s.set_keep_step_evaluations(false);
+    }
+    let result = s
+        .run_script_each(script, &mut |step, r| {
+            print_param_warnings(path, step, r);
+            note_lost_references(r, lost);
+        })
+        .map_err(|e| e.to_string());
+    s.set_keep_step_evaluations(prev);
+    result
 }
 
 /// The warnings of a `component.update_links` result that updated something, added to `lost`.
@@ -1078,12 +1103,18 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         let script = path.ok_or(needs)?;
         let mut v = script_of(read_script_json(script)?)?;
         override_script("run", &mut v, &for_script, base.is_some())?;
+        let prev_keep = s.keep_step_evaluations();
+        if !script_may_undo(&v) {
+            s.set_keep_step_evaluations(false);
+        }
         let run = s
             .run_script_kept(&v, timings.then_some(profile), &mut |step, r| {
                 print_param_warnings(script, step, r);
                 note_lost_references(r, &mut lost);
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string());
+        s.set_keep_step_evaluations(prev_keep);
+        let run = run?;
         let mut out = match run.timings {
             Some(mut t) => {
                 if want_results && let Some(o) = t.as_object_mut() {
@@ -2031,6 +2062,9 @@ fn cmd_exec(args: &[String]) -> Result<(), String> {
         Some(path) => load(path)?,
         None => Session::default(),
     };
+    if !command_may_undo(id) {
+        s.set_keep_step_evaluations(false);
+    }
     let v = s.execute(id, &p).map_err(|e| e.to_string())?;
     if let Some(path) = save {
         settle_import_checks(&mut s);
@@ -2042,10 +2076,14 @@ fn cmd_exec(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `mcp setup`: add the server to each installed AI client, with this program's own path.
+/// `mcp setup`: add the server to each installed AI client, with the path that runs this CLI
+/// again ([`program`]): under a package's launcher (`solidcraft --cli`) that is the launcher, not
+/// the app's executable, which would open the window (#29089).
 fn cmd_mcp_setup(args: &[String]) -> Result<(), String> {
     use solidcraft_engine::agent_setup as setup;
-    let exe = setup::lasting_cli(&setup::current_exe()?).ok_or(setup::NO_LASTING_CLI)?;
+    let program = program()?;
+    let cli = setup::plain_path(&program.canonicalize().unwrap_or(program));
+    let exe = setup::lasting_cli(&cli).ok_or(setup::NO_LASTING_CLI)?;
     let (lines, ok) = setup::setup(args, &setup::Env::from_process(), &exe)?;
     for l in lines {
         println!("{l}");
@@ -2562,7 +2600,7 @@ mod tests {
         // The profiler is process-wide and kernel-case tests switch it on: hold it for this test.
         let _profiler = super::kernel_cases::profiler_lock();
         let path = Temp(std::env::temp_dir().join(format!("solidcraft-read-session-{}.solidcraft", std::process::id())));
-        let mut built = Session::default();
+        let mut built = solidcraft_engine_app::session();
         built.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
         built.execute("solid.fillet", &json!({"edges": [[10, 20, 15]], "radius": 2})).unwrap();
         built.execute("file.save_as", &json!({"path": path.0.to_string_lossy()})).unwrap();
@@ -2593,7 +2631,7 @@ mod tests {
         let path = Temp(std::env::temp_dir().join(format!("solidcraft-load-step-{}.step", std::process::id())));
         // A cached import would come back checked: this read must make its own check.
         solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-cli-test-imports-{}", std::process::id())));
-        let mut built = Session::default();
+        let mut built = solidcraft_engine_app::session();
         built.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
         built.execute("file.export", &json!({"path": path.0.to_string_lossy()})).unwrap();
         // The check is held open while the load runs on another thread.
@@ -2619,7 +2657,7 @@ mod tests {
         let path = Temp(std::env::temp_dir().join(format!("solidcraft-measure-step-{}.step", std::process::id())));
         // A cached import would come back checked: this read must make its own check.
         solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-cli-test-imports-{}", std::process::id())));
-        let mut built = Session::default();
+        let mut built = solidcraft_engine_app::session();
         built.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
         built.execute("file.export", &json!({"path": path.0.to_string_lossy()})).unwrap();
         let file = path.0.to_string_lossy().into_owned();
@@ -2659,7 +2697,7 @@ mod tests {
         let design = Temp(std::env::temp_dir().join(format!("solidcraft-save-checked-{}.{}", std::process::id(), solidcraft_engine::io::DESIGN_EXT)));
         // A cached import would come back checked: this insert must make its own check.
         solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-cli-test-imports-{}", std::process::id())));
-        let mut built = Session::default();
+        let mut built = solidcraft_engine_app::session();
         built.execute("solid.box", &json!({"length": 11, "width": 21, "height": 31})).unwrap();
         built.execute("file.export", &json!({"path": step.0.to_string_lossy()})).unwrap();
         // The check is held open while the insert and the save run on another thread.
@@ -2667,7 +2705,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (file, out) = (step.0.to_string_lossy().into_owned(), design.0.to_string_lossy().into_owned());
         let saving = std::thread::spawn(move || {
-            let mut s = Session::default();
+            let mut s = solidcraft_engine_app::session();
             s.execute("file.insert_step", &json!({"path": file})).unwrap();
             super::settle_import_checks(&mut s);
             tx.send(s.execute("file.save_as", &json!({"path": out})).unwrap()).unwrap();
@@ -2723,7 +2761,7 @@ mod tests {
     fn a_failing_feature_and_an_unmeasurable_body_are_both_named() {
         // The box is made while its length is a real size and broken by the parameter after it: a
         // failed feature is a rebuild result, not a rejected command.
-        let mut broken = Session::default();
+        let mut broken = solidcraft_engine_app::session();
         broken.execute("parameters.add", &json!({"name": "Size", "expression": "10 mm"})).unwrap();
         broken.execute("solid.box", &json!({"length": "Size", "width": 10, "height": 10, "body_name": "Block"})).unwrap();
         broken.execute("parameters.change", &json!({"name": "Size", "expression": "0 mm"})).unwrap();
@@ -2736,7 +2774,7 @@ mod tests {
         assert!(both[0].starts_with("1 timeline feature(s) failed") && both[0].contains("Box1"), "{both:?}");
         assert!(both[1].starts_with("1 body(s) could not be measured") && both[1].contains("BrokenSliver"), "{both:?}");
         assert_eq!(eval_problems(&broken, &json!({"body_count": 2})), both[..1].to_vec());
-        let mut whole = Session::default();
+        let mut whole = solidcraft_engine_app::session();
         whole.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
         assert!(eval_problems(&whole, &json!({"body_count": 1, "total": {"volume_mm3": 6000.0}})).is_empty());
     }
@@ -2869,5 +2907,29 @@ mod dispatch_tests {
         assert!(!is_cli_name(OsStr::new("solidcraft")));
         assert!(!is_cli_name(OsStr::new("SolidCraft")));
         assert!(!is_cli_name(OsStr::new("")));
+    }
+
+    #[test]
+    fn script_may_undo_inspects_array_and_commands_wrapper() {
+        use super::script_may_undo;
+        use serde_json::json;
+
+        let renames = json!([
+            {"command": "body.rename", "params": {"body": "Box1", "name": "A"}},
+            {"command": "body.rename", "params": {"body": "Box2", "name": "B"}},
+        ]);
+        assert!(!script_may_undo(&renames));
+        assert!(!script_may_undo(&json!({"commands": renames})));
+
+        let with_undo = json!([
+            {"command": "body.rename", "params": {"body": "Box1", "name": "A"}},
+            {"command": "edit.undo", "params": {}},
+        ]);
+        assert!(script_may_undo(&with_undo));
+        assert!(script_may_undo(&json!({"commands": with_undo})));
+
+        // Unsupported script forms fall back conservatively to keeping step evaluations.
+        assert!(script_may_undo(&json!({"other": []})));
+        assert!(script_may_undo(&json!("not-a-script")));
     }
 }

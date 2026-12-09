@@ -41,6 +41,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::linked_source::start_with(app, component, None, true);
             }
         }
+        "ui.changeConfiguration" => {
+            if let (Some(component), Some(occurrence)) = (id_of(p, "component"), id_of(p, "occurrence")) {
+                crate::linked_source::start_configuration(app, component, occurrence);
+            }
+        }
         "ui.extractComponent" => {
             if let Some(component) = id_of(p, "component") {
                 crate::linked_source::extract(app, component);
@@ -178,9 +183,8 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 let Some(path) = path else { return };
                 let mut params = json!({"bodies": bodies, "path": path, "hierarchy": app.preferences.glb_export_hierarchy});
                 crate::toolbar::with_export_writer(app, &path, &mut params);
-                if let Ok(result) = app.run("file.export", params) {
-                    crate::toolbar::exported(app, &path, &result);
-                }
+                // Written on the file worker, as File › Export is.
+                crate::file_load::export(app, &path, params, false);
             });
         }
         "ui.groupFeatures" => {
