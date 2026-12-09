@@ -2614,6 +2614,8 @@ fn choice_files_in_schema_branches_expand_too() {
         Ok(serde_json::to_vec(&options).unwrap())
     })
     .unwrap();
+    // (properties are visited in key order: fit, part, size)
+    read.sort();
     assert_eq!(read, ["choices/a.json", "choices/b.json", "choices/c.json"]);
     let schema = &loaded.runtime.unwrap().entries[0].input_schema["properties"];
     assert_eq!(schema["part"]["anyOf"][0]["oneOf"], options);
