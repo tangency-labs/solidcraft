@@ -5,8 +5,9 @@
 //! name as another component's. A design saved before opens with each name resolved once, the way
 //! the rebuild resolved it: a construction feature by its exact name, the first in the timeline
 //! that is not suppressed (a joint's axis: in the joint side's component), and a frame trim member
-//! as `Document::find_feature` finds it. Metadata is left as it was saved. A name that finds nothing gets an
-//! id no feature has, and `deleted_feature_names` keeps the name, so the feature that used it
+//! as `Document::find_feature` finds it. Only the features, the assembly and the canvases hold
+//! such references; the rest of the design, metadata included, is left as it was saved. A name
+//! that finds nothing gets an id no feature has, and `deleted_feature_names` keeps the name, so the feature that used it
 //! fails as before, with an error that names it. The last release cannot read the ids: it warns
 //! about the newer format number and drops what it cannot read.
 
@@ -255,13 +256,13 @@ pub fn step(v: &mut Value) -> Result<()> {
             }
         }
     }
-    // References outside the features: assembly joints and the like. Metadata, plugin data and
-    // images are kept exactly as saved.
-    if let Some(o) = v.as_object_mut() {
-        for (key, x) in o.iter_mut() {
-            if !matches!(key.as_str(), "features" | "metadata" | "plugin_data" | "markup_images") {
-                rewrite(x, &mut index, false, None, 0)?;
-            }
+    // References outside the features: the assembly's joints, contacts, motion studies and
+    // mirrors, and a canvas's plane. Nothing else a design saves holds one: named selections,
+    // links, metadata and the rest are kept exactly as saved, though a pick there can look like
+    // a reference.
+    for key in ["assembly", "canvases"] {
+        if let Some(x) = v.get_mut(key) {
+            rewrite(x, &mut index, false, None, 0)?;
         }
     }
     if !index.dangling.is_empty()
@@ -386,17 +387,28 @@ mod tests {
     }
 
     #[test]
-    fn metadata_is_kept_as_saved() {
+    fn data_that_holds_no_reference_is_kept_as_saved() {
         let mut f = base();
         let tool = json!({"com.example.tool": {"type": "axis", "name": "Spine"}});
         f[0]["metadata"] = tool.clone();
         let mut d = design(f);
         d["metadata"] = tool.clone();
         d["components"] = json!([{"id": 1, "metadata": tool}]);
+        // A named selection's axis pick and a link's saved options look like references.
+        let picks = json!([{"name": "Picks", "items": [{"type": "axis", "name": "X"}, {"type": "axis", "name": "Spine"}]}]);
+        d["named_selections"] = picks.clone();
+        let link = json!({"7": {"path": "part.solidcraft", "feature": 4, "inherited_metadata": tool, "importer": {"options": tool}}});
+        d["links"] = link.clone();
+        // A canvas's plane does hold one.
+        d["canvases"] = json!([{"plane": {"type": "through_point", "base": {"type": "origin", "name": "XY"},
+            "point": {"type": "construct_point", "name": "Pin"}}}]);
         let out = migrated(d);
         assert_eq!(out["metadata"], tool);
         assert_eq!(out["features"][0]["metadata"], tool);
         assert_eq!(out["components"][0]["metadata"], tool);
+        assert_eq!(out["named_selections"], picks);
+        assert_eq!(out["links"], link);
+        assert_eq!(out["canvases"][0]["plane"]["point"], json!({"type": "construct_point", "feature": 2}));
     }
 
     #[test]
