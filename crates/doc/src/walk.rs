@@ -113,6 +113,7 @@ impl<T: Walk> Walk for Box<T> {
 }
 impl Walk for ProfileSel {}
 impl Walk for std::collections::BTreeMap<String, String> {}
+impl Walk for std::collections::BTreeMap<String, f64> {}
 impl Walk for crate::frame::Anchor {}
 impl Walk for crate::frame::UpAxis {}
 impl Walk for crate::frame::CornerType {}
@@ -597,6 +598,7 @@ impl PlaneRef {
                 }
             }
             Self::AlongPath { path, .. } => path.walk_feature_refs(f, depth + 1),
+            Self::Sketch { sketch } => f(Ref::Sketch(sketch)),
             Self::Origin { .. } | Self::Custom { .. } | Self::Datum { .. } | Self::Placed { .. } | Self::Face { .. } => {}
         }
     }
@@ -641,6 +643,7 @@ impl PlaneRef {
                 }
             }
             Self::AlongPath { path, .. } => path.walk_feature_refs_mut(f, depth + 1),
+            Self::Sketch { sketch } => f(Ref::Sketch(sketch)),
             Self::Origin { .. } | Self::Custom { .. } | Self::Datum { .. } | Self::Placed { .. } | Self::Face { .. } => {}
         }
     }

@@ -32,7 +32,7 @@ fn open_edges(triangles: &[[u32; 3]]) -> Vec<((u32, u32), u32)> {
 /// own surface, and the exported mesh had a crack there (four edges used once).
 #[test]
 fn a_rim_cut_by_a_cylinder_exports_closed() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(
         &mut s,
         json!([
@@ -83,7 +83,7 @@ fn a_rim_cut_by_a_cylinder_exports_closed() {
 /// edges used by only one triangle. The exported mesh is closed: every edge is used twice.
 #[test]
 fn a_cut_floor_meeting_an_extruded_cylinder_exports_closed() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(
         &mut s,
         json!([

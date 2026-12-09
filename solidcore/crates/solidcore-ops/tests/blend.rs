@@ -4717,16 +4717,16 @@ fn a_round_at_a_notch_s_radius_ending_on_a_side_through_its_axis_names_the_size_
 
 /// A body the kernel sweeps along +z, `height` high, from a closed profile in z = 0.
 fn swept(profile: &[solidcore::curve::curve::Curve], height: f64) -> Body {
+    swept_along(profile, Vec3::new(0.0, 0.0, 1.0), height)
+}
+
+/// A body the kernel sweeps along the unit `direction`, `length` long, from a closed profile in
+/// z = 0.
+fn swept_along(profile: &[solidcore::curve::curve::Curve], direction: Vec3, length: f64) -> Body {
     let mut k = Kernel::default();
     let refs: Vec<Option<&solidcore::curve::curve::Curve>> = profile.iter().map(Some).collect();
-    let b = solidcore::sweep::api_brep::create_linear_sweep(
-        &mut k,
-        &refs,
-        Vec3::new(0.0, 0.0, 1.0),
-        height,
-        true,
-    )
-    .unwrap();
+    let b = solidcore::sweep::api_brep::create_linear_sweep(&mut k, &refs, direction, length, true)
+        .unwrap();
     let store = AttributeStore::default();
     let records = NotifyRecords::new();
     let env = FromBrepEnv {
@@ -5792,9 +5792,19 @@ fn ledge() -> Body {
 
 /// The ledge's concave edge rounded first (r 0.5, alone: it ends flush on the bore's flat
 /// wall x = 12), then its convex edge's remainder with the concave round's end rib on that
-/// wall rounded as one chain: the second pass's trim leaks past its rails (the convex ball
-/// would have to end where the chain runs into the sharp edge it leaves unselected). The
-/// refusal keeps the kernel's class and statement, not a bare status 1001.
+/// wall rounded as one chain. At the rib's top, (12, 30, 33.5), the rib runs on tangentially
+/// (straight up) into the sharp edge between the wall and the arch's front face y = 30, which
+/// is not picked: the concave round runs on smoothly into that face there, so the convex ball
+/// rolls onto it and, touching the wall and that face, rounds that edge. The chain cannot end
+/// there, and the refusal says so ([`Error::ContinuesInto`]: the rib, and the edge it runs on
+/// into), not the step that failed past it.
+///
+/// Before, `Error::BlendFailed` with status 1001 and the trim's "the faces the rails enclose
+/// reach past the rails": the trim of a corner the old Join placed at the rib's foot, the same
+/// corner whose face comes to a point, by the first blend's search wherever it found its rail
+/// on the smooth edge. With that Join built on the rounds' one ball, the step that fails is the
+/// rollover's, a bare step failure (class `Failed`, "Unable to Process Rollover"); neither
+/// names the rib's top, where the chain cannot end.
 #[test]
 fn a_ledge_rounded_concave_first_refuses_its_convex_chain_with_its_reason() {
     rig_fixes();
@@ -5807,16 +5817,18 @@ fn a_ledge_rounded_concave_first_refuses_its_convex_chain_with_its_reason() {
         nearest_edge(&b, [12.0, 25.0, 33.0]),
     ];
     assert_ne!(chain[0], chain[1]);
+    // the sharp edge up the arch's corner, from the rib's top to the arch's top
+    let up_the_corner = nearest_edge(&b, [12.0, 30.0, 39.25]);
     let got = blend(&b, Blend::Round, &chain, &[0.5], &[], Corners::Filled);
     match got {
-        Err(Error::BlendFailed { status, phrase, .. }) => {
-            assert_eq!(status, 1001);
-            assert!(
-                phrase.contains("the faces the rails enclose reach past the rails"),
-                "{phrase}"
-            );
+        Err(Error::ContinuesInto {
+            edge,
+            continues_into,
+        }) => {
+            assert_eq!(edge, chain[0]);
+            assert_eq!(continues_into, up_the_corner);
         }
-        other => panic!("not the trim's typed refusal: {other:?}"),
+        other => panic!("not refused where the chain runs on into the corner's edge: {other:?}"),
     }
 }
 
@@ -10526,10 +10538,128 @@ fn a_plate_s_twelve_edges_at_half_its_thickness_are_a_full_round() {
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
 }
 
+/// solidcore#3577: a plate whose upright faces meet at any angle, all its edges rounded at half
+/// its thickness, is a full round too. Rounding all edges of a convex solid at one radius r is
+/// its opening (shrink by r, then swell by r), whatever its corners' angles, so the solid is the
+/// outline shrunk by r at the mid-plane and swelled by r. By Steiner's formula for a convex
+/// polygon of area A and perimeter P shrunk by r, with exterior angles `e_i`, the shrunk polygon
+/// has area A - P r + r^2 S and perimeter P - 2 r S, where S is the sum of `tan(e_i / 2)`; the
+/// solid's volume and area then follow as for the rectangle above. The cases: the issue's plate
+/// 100 x 100 x 20 with its upright corners chamfered 32 (135 degree corners), a triangle (60),
+/// a regular hexagon (120), an irregular pentagon, a square with one corner chamfered (90 and
+/// 135 together) and a parallelogram (about 72 and 108), each in both orders of the edges.
+#[test]
+fn a_plate_with_corners_that_are_not_square_at_half_its_thickness_is_a_full_round() {
+    type Plate = (&'static str, Vec<(f64, f64)>, f64);
+    solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let hexagon: Vec<(f64, f64)> = (0..6)
+        .map(|i| {
+            let a = f64::from(i) * PI / 3.0;
+            (50.0 * a.cos(), 50.0 * a.sin())
+        })
+        .collect();
+    // (name, the outline counter-clockwise, the thickness); the radius is half the thickness
+    let plates: Vec<Plate> = vec![
+        (
+            "chamfered square (the issue)",
+            vec![
+                (-18.0, -50.0),
+                (18.0, -50.0),
+                (50.0, -18.0),
+                (50.0, 18.0),
+                (18.0, 50.0),
+                (-18.0, 50.0),
+                (-50.0, 18.0),
+                (-50.0, -18.0),
+            ],
+            20.0,
+        ),
+        (
+            "triangle",
+            vec![(-60.0, -40.0), (60.0, -40.0), (0.0, 64.0)],
+            20.0,
+        ),
+        ("regular hexagon", hexagon, 20.0),
+        (
+            "pentagon",
+            vec![
+                (-50.0, -40.0),
+                (45.0, -45.0),
+                (60.0, 20.0),
+                (0.0, 55.0),
+                (-55.0, 10.0),
+            ],
+            20.0,
+        ),
+        (
+            "square, one corner chamfered",
+            vec![
+                (-50.0, -50.0),
+                (50.0, -50.0),
+                (50.0, 18.0),
+                (18.0, 50.0),
+                (-50.0, 50.0),
+            ],
+            20.0,
+        ),
+        (
+            "parallelogram",
+            vec![(0.0, 0.0), (40.0, 0.0), (50.0, 30.0), (10.0, 30.0)],
+            6.0,
+        ),
+    ];
+    for (name, corners, thickness) in &plates {
+        let r = thickness / 2.0;
+        let n = corners.len();
+        let (mut area, mut perimeter, mut turns) = (0.0, 0.0, 0.0);
+        for i in 0..n {
+            let (p, q, o) = (corners[(i + n - 1) % n], corners[i], corners[(i + 1) % n]);
+            area += (q.0 * o.1 - o.0 * q.1) / 2.0;
+            perimeter += (o.0 - q.0).hypot(o.1 - q.1);
+            let (a, b) = ((q.0 - p.0, q.1 - p.1), (o.0 - q.0, o.1 - q.1));
+            turns += ((a.0 * b.1 - a.1 * b.0).atan2(a.0 * b.0 + a.1 * b.1) / 2.0).tan();
+        }
+        let (shrunk_area, shrunk_perimeter) = (
+            area - perimeter * r + r * r * turns,
+            perimeter - 2.0 * r * turns,
+        );
+        let want_volume = 2.0 * r * shrunk_area
+            + shrunk_perimeter * PI * r * r / 2.0
+            + 4.0 * PI * r * r * r / 3.0;
+        let want_area = 2.0 * shrunk_area + shrunk_perimeter * PI * r + 4.0 * PI * r * r;
+        for reversed in [false, true] {
+            let case = format!("{name} r {r}, reversed {reversed}");
+            let profile: Vec<_> = (0..n)
+                .map(|i| segment(corners[i], corners[(i + 1) % n]))
+                .collect();
+            let b = swept(&profile, *thickness);
+            let mut edges: Vec<usize> = (0..b.counts().unwrap()[1]).collect();
+            if reversed {
+                edges.reverse();
+            }
+            let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {report}");
+            assert!(made.dropped.iter().all(|d| !d), "{case}: {made:?}");
+            assert!(
+                rel(volume(&b), want_volume) < 1e-9,
+                "{case}: volume {} vs {want_volume}",
+                volume(&b)
+            );
+            let got = b.area(1e-8).unwrap();
+            assert!(
+                rel(got, want_area) < 1e-9,
+                "{case}: area {got} vs {want_area}"
+            );
+        }
+    }
+}
+
 /// #23551's two turns are for a plate's full round only: whatever else the kernel refuses as
 /// taking a face whole stays refused as before (above the full round, faces that become a
-/// point, a chamfer, unequal radii, open corners, a setback, a concave corner, corners that
-/// are not square, swept turns).
+/// point, a chamfer, unequal radii, open corners, a setback, a concave corner, uprights that
+/// are not square to the top and bottom, swept turns).
 #[test]
 fn what_is_not_a_plate_s_full_round_stays_refused() {
     solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
@@ -10593,15 +10723,18 @@ fn what_is_not_a_plate_s_full_round_stays_refused() {
         "L plate r 3",
         blend(&b, Blend::Round, &e, &[3.0], &[], Corners::Filled),
     ));
-    // not square: a parallelogram plate's corner balls are one point too
+    // uprights not square to the top and bottom: a parallelogram plate swept on a slant has
+    // corner balls that are one point too (solidcore#3577 builds the upright one)
     let corners = [(0.0, 0.0), (40.0, 0.0), (50.0, 30.0), (10.0, 30.0)];
     let profile: Vec<_> = (0..4)
         .map(|i| segment(corners[i], corners[(i + 1) % 4]))
         .collect();
-    let b = swept(&profile, 6.0);
+    let slant = Vec3::new(0.3, 0.0, 1.0);
+    let slant = slant * (1.0 / slant.length());
+    let b = swept_along(&profile, slant, 6.0 / slant.z);
     let e: Vec<usize> = (0..b.counts().unwrap()[1]).collect();
     got.push((
-        "parallelogram plate r 3",
+        "leaning parallelogram plate r 3",
         blend(&b, Blend::Round, &e, &[3.0], &[], Corners::Filled),
     ));
     let (b, e) = all(plate);
@@ -10613,7 +10746,8 @@ fn what_is_not_a_plate_s_full_round_stays_refused() {
         "plate swept turns",
         blend_with(&b, Blend::Round, &e, &[3.0], &[], Corners::Filled, options),
     ));
-    // as main refuses each (main 23ccfa4da21); the parallelogram reaches the squareness check
+    // as main refuses each (main 23ccfa4da21); the leaning parallelogram reaches the
+    // squareness check
     // and the swept turns the request's own
     let want: [(&str, FitKind, Option<solidcore_ops::RoomReason>); 10] = [
         (
@@ -10653,7 +10787,7 @@ fn what_is_not_a_plate_s_full_round_stays_refused() {
             Some(solidcore_ops::RoomReason::FaceConsumed),
         ),
         (
-            "parallelogram plate r 3",
+            "leaning parallelogram plate r 3",
             FitKind::Radius,
             Some(solidcore_ops::RoomReason::FaceConsumed),
         ),
@@ -18525,5 +18659,172 @@ fn chamfer_ends_at_a_pole_of_a_narrow_sphere_slice() {
             (taken - expected).abs() < 1e-5,
             "d {d}: took {taken}, expected {expected}"
         );
+    }
+}
+
+/// solidcraft#28695: a 16.5 mm thick slab bounded by two large-radius cylinders (R ≈ 937.5 mm
+/// and R ≈ 980.19 mm) at imported STEP tolerance (`zone_tol_3d = 1e-5`, from STEP uncertainty
+/// `2e-5`) fillets cleanly along the bottom edge across radii that fit its faces (`9.3..16.0 mm`).
+/// Previously `end_sections_fit` checked a trailing tangent stub against `approx_tol` (`4e-5`)
+/// instead of the classification's edge intersection tolerance (`approx_tol + edge_tol = 5e-5`),
+/// falsely flagging `cliff_overflow` for `r = 9.35..14.0 mm` and failing to sew in
+/// `trim_at_creases`.
+#[test]
+fn round_on_curved_slab_at_step_tolerance_fits_its_end_faces() {
+    all_fixes();
+    let top_c = [0.0_f64, 40.789_469_000_592_064, -901.389_711_000_043_1];
+    let top_r = 937.499_999_999_561_9_f64;
+    let bot_c = [0.0_f64, 39.101_035_000_369_33, 968.592_821_000_038];
+    let bot_r = 980.186_009_002_999_3_f64;
+    let pt_on = |c: [f64; 3], r: f64, theta: f64| {
+        [0.0, c[1] + r * det::cos(theta), c[2] - r * det::sin(theta)]
+    };
+    let top_a0 = det::atan2(
+        -34.645_906_294_674_04 + top_c[2],
+        -11.589_660_000_148_271 - top_c[1],
+    );
+    let top_a1 = det::atan2(
+        -33.105_473_577_218_29 + top_c[2],
+        115.789_469_007_848_33 - top_c[1],
+    );
+    let bot_a0 = det::atan2(
+        8.588_583_007_648_465 + bot_c[2],
+        115.789_468_983_561_5 - bot_c[1],
+    );
+    let bot_a1 = det::atan2(
+        10.281_566_082_190_92 + bot_c[2],
+        -11.589_659_999_980_2 - bot_c[1],
+    );
+    let p_tl = pt_on(top_c, top_r, top_a0);
+    let p_tr = pt_on(top_c, top_r, top_a1);
+    let p_br = pt_on(bot_c, bot_r, bot_a0);
+    let p_bl = pt_on(bot_c, bot_r, bot_a1);
+
+    let profile = [
+        Curve::Line {
+            start: p_bl,
+            end: p_tl,
+        },
+        Curve::Arc {
+            center: top_c,
+            axis: [-1.0, 0.0, 0.0],
+            reference: [0.0, 1.0, 0.0],
+            radius: top_r,
+            start: top_a0,
+            end: top_a1,
+        },
+        Curve::Line {
+            start: p_tr,
+            end: p_br,
+        },
+        Curve::Arc {
+            center: bot_c,
+            axis: [-1.0, 0.0, 0.0],
+            reference: [0.0, 1.0, 0.0],
+            radius: bot_r,
+            start: bot_a0,
+            end: bot_a1,
+        },
+    ];
+    let make_slab = |tol: Option<f64>| {
+        let body = extrude(
+            &profile,
+            [1.0, 0.0, 0.0],
+            16.5,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        if let Some(t) = tol {
+            let (mut rec, _) = body.to_record().unwrap();
+            let mut near_verts = Vec::new();
+            let mut far_verts = Vec::new();
+            // Match the sub-nanometre STEP x-drift on the two vertical edges of the +X face:
+            // Δx = 1.0e-10 mm (near) and 1.4e-10 mm (far) yield tangent stub lengths
+            // Δz ≈ sqrt(2 * r * Δx) in (4e-5, 5e-5] for r = 9.4..14.0 mm — strictly above
+            // approx_tol (4e-5) yet within the curve classifier's boundary xsect_tol_3d (5e-5).
+            for (idx, v) in rec.vertices.iter_mut().enumerate() {
+                if (v.point[0] - 16.5).abs() < 1e-4 {
+                    if v.point[1] < 0.0 {
+                        v.point[0] -= 1.0e-10;
+                        near_verts.push(idx as u32);
+                    } else if v.point[1] > 100.0 {
+                        v.point[0] -= 1.4e-10;
+                        far_verts.push(idx as u32);
+                    }
+                }
+                if v.tolerance < t {
+                    v.tolerance = t;
+                }
+            }
+            assert_eq!(near_verts.len(), 2);
+            assert_eq!(far_verts.len(), 2);
+            for e in &mut rec.edges {
+                let dx = if near_verts.contains(&e.vertices[0])
+                    && near_verts.contains(&e.vertices[1])
+                {
+                    1.0e-10
+                } else if far_verts.contains(&e.vertices[0]) && far_verts.contains(&e.vertices[1]) {
+                    1.4e-10
+                } else {
+                    0.0
+                };
+                if dx > 0.0 {
+                    if let solidcore_record::brep::Curve::Line { start, end } = &mut e.curve {
+                        start[0] -= dx;
+                        end[0] -= dx;
+                    }
+                    e.nurbs = None;
+                }
+                if e.tolerance < t {
+                    e.tolerance = t;
+                }
+            }
+            rec.tolerance = t;
+            let (rebuilt, _) = Body::from_record(&rec, false).unwrap();
+            return rebuilt;
+        }
+        body
+    };
+    let mid_bot = pt_on(bot_c, bot_r, 0.5 * (bot_a0 + bot_a1));
+    let on_edge = [16.5, mid_bot[1], mid_bot[2]];
+
+    // Native tolerance reference at r = 9.5 mm.
+    let native = make_slab(None);
+    let e_native = edge_at(&native, on_edge);
+    blend(
+        &native,
+        Blend::Round,
+        &[e_native],
+        &[9.5],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(native.check(CheckLevel::All).unwrap().is_valid());
+    let native_vol_95 = native.volume(1e-9).unwrap();
+
+    // STEP tolerance (uncertainty 2e-5 -> zone_tol_3d = 1e-5) across the previously failing band and beyond.
+    let mut prev_vol = f64::INFINITY;
+    for r in [9.3, 9.4, 9.5, 10.0, 12.0, 14.0, 16.0] {
+        let body = make_slab(Some(2.000_000_022_961_087_4e-5));
+        let e = edge_at(&body, on_edge);
+        blend(&body, Blend::Round, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("r={r}: {err:?}"));
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "r={r}: invalid {check:?}");
+        let v = body.volume(1e-9).unwrap();
+        assert!(
+            v < prev_vol,
+            "r={r}: volume {v} did not decrease from {prev_vol}"
+        );
+        prev_vol = v;
+        if (r - 9.5).abs() < 1e-12 {
+            assert!(
+                (v - native_vol_95).abs() < 1e-3,
+                "r=9.5 vol {v} differs from native {native_vol_95}"
+            );
+        }
     }
 }
