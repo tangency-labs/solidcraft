@@ -38,7 +38,7 @@ use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{Body, BoolOp, Contour, FaceSurface, FillOptions, KernelError, extrude_planar_regions, face_surface, fill_channel, revolve};
 
 use crate::weld::{WeldPick, WeldRecord, WeldSettings};
-use crate::weld_edge::{EdgeCorner, EdgeFace, EdgeNotice, EdgeRefusal, edge_weld_found};
+use crate::weld_edge::{EdgeAsked, EdgeCorner, EdgeEnd, EdgeFace, EdgeNotice, EdgeRefusal, EdgeSide, edge_weld_found_as};
 use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, Row, RowSection, fillet_weld};
 use crate::weld_fillet_apart::fillet_weld_between;
 use crate::weld_flare::{FlareRefusal, rod_on_plate, rounds_side_by_side};
@@ -1869,7 +1869,8 @@ fn bead_run(bodies: &[Body]) -> Option<[[f64; 3]; 2]> {
 /// groove's straight run, and the start chosen afresh. A groove with no straight run (round tubes
 /// end to end, a bent groove) is built whole, with a notice.
 fn butt_extent(s: &WeldSettings, parts: &[(&str, &Body)], built: &mut BuiltWeld) -> Result<Option<WeldPick>> {
-    let Some(ends) = bead_run(&built.bodies) else {
+    // a ring (round a slot, all around) has no straight run to lay From/To along: built whole
+    let Some(ends) = bead_run(&built.bodies).filter(|_| !rings(&built.bodies)) else {
         row_not_shown(s, &mut built.notices);
         return Ok(None);
     };
@@ -3849,10 +3850,20 @@ fn end_shape(name: &str) -> End {
 fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let _span = solidcraft_profile::span("weld", "edge");
     let what = "an edge weld joins two plates standing face to face: pick an edge or a face of one at their flush ends";
-    let face = match (s.face.as_str(), s.size.get("h")) {
-        ("flat", _) => Some(EdgeFace::Flush),
-        ("convex", Some(&height)) => Some(EdgeFace::Convex { height }),
-        _ => None,
+    // `h` and `c` together: `h` the face's height at its highest, `c` its bulge (convex) or dip
+    // (concave) from its toes; `h` or `c` alone keeps the older meaning (T344)
+    let (h, c) = (s.size.get("h").copied(), s.size.get("c").copied());
+    let face = match (s.face.as_str(), h, c) {
+        ("flat", ..) => Some(EdgeFace::Flush),
+        ("concave", Some(height), Some(c)) => Some(EdgeFace::Crowned { height, crown: -c }),
+        ("concave", h, c) => Some(EdgeFace::Concave { depth: h.or(c).unwrap_or(FACE_HEIGHT) }),
+        (_, Some(height), Some(crown)) => Some(EdgeFace::Crowned { height, crown }),
+        (_, h, c) => h.or(c).map(|height| EdgeFace::Convex { height }),
+    };
+    let side = match (s.both_sides, s.side.as_str()) {
+        (true, _) => EdgeSide::Both,
+        (false, "other") => EdgeSide::Other,
+        _ => EdgeSide::Arrow,
     };
     // a flush tab in a slot: a cap round it on top, with the face asked (built whole: no From/To
     // round a slot yet)
@@ -3893,12 +3904,24 @@ fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Buil
     // runs join (shortcut: several runs take the shapes by each run's own direction; upgrade when
     // From/To runs over corners)
     let free = crate::weld_edge::free_ends(&joints.iter().map(|j| j.path).collect::<Vec<_>>());
+    let edge_end = |e: End| match e {
+        End::Taper => EdgeEnd::Taper,
+        End::Round => EdgeEnd::Round,
+        _ => EdgeEnd::Square,
+    };
     let mut runs = Vec::new();
+    // shortcut: the other side's welds of a weld on both sides stay one per joint, not joined
+    // round corners; upgrade when a both-sides edge weld runs over corners
+    let mut behind = Vec::new();
     for (i, (joint, free)) in joints.iter().zip(free).enumerate() {
         let mine = own.get(i).copied().unwrap_or_default();
         let ends = [0, 1].map(|k| if free[k] { mine[k].unwrap_or(shapes[k]) } else { End::Square });
-        let weld = edge_weld_found(pair, joint, face, ends, s, level)?;
+        let asked = EdgeAsked { face, ends: ends.map(edge_end), side, width: None };
+        // the arrow side first (or the one side asked), then the other side's
+        let mut welds = edge_weld_found_as(pair, joint, &asked, s, level)?.into_iter();
+        let Some(weld) = welds.next() else { continue };
         runs.push(crate::weld_edge::EdgeRun { edge: weld, path: joint.path, normal: joint.air });
+        behind.extend(welds);
     }
     // picks whose runs meet end to end are one weld that runs round the plates' corner (wrapped
     // or sharp, as asked); runs that close a loop are a weld all around, with no ends
@@ -3909,6 +3932,10 @@ fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Buil
         if closed {
             built.notices.push(WeldNotice::AllAround);
         }
+    }
+    for e in behind {
+        built.bodies.push(e.body);
+        built.notices.extend(e.notices.into_iter().map(WeldNotice::Edge));
     }
     Ok((built, start))
 }

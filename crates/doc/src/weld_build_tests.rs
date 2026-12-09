@@ -13,6 +13,12 @@ use crate::weld::{WeldOtherSide, WeldPick, WeldRecord, WeldSection, WeldSettings
 use crate::weld_motion_tests::{UP, at, block, dir, face_at, moved_read_back, same_moved, same_moved_within, sheet, sheets, vee_plates};
 use crate::weld_spot::SpotNotice;
 
+/// `notices` without the path's length, which every weld along a path gives the panel (it has no
+/// text of its own).
+fn shown(notices: &[WeldNotice]) -> Vec<&WeldNotice> {
+    notices.iter().filter(|n| !matches!(n, WeldNotice::PathLength { .. })).collect()
+}
+
 /// A face pick: the face `index` of part `body`, picked at `p`.
 fn face(body: &str, index: usize, p: [f64; 3]) -> WeldPick {
     WeldPick { point: None, edge: None, face: Some(p), body: Some(body.into()), index: Some(index), name: None, from_edges: None, source: None }
@@ -110,7 +116,7 @@ fn a_flare_bevel_groove_weld_builds_from_its_record() {
             s.face = "flat".into();
         });
         let weld = build_weld(&s, &[("rod", &rod), ("plate", &plate)]).unwrap_or_else(|e| panic!("{e}"));
-        assert!(weld.notices.is_empty(), "{:?}", weld.notices);
+        assert!(shown(&weld.notices).is_empty(), "{:?}", weld.notices);
         weld.bodies
     };
     let here = build(false);
@@ -174,7 +180,7 @@ fn a_flare_v_groove_weld_builds_from_its_record() {
         (weld.bodies, weld.notices)
     };
     let (here, notices) = build(false, None);
-    assert!(notices.is_empty(), "{notices:?}");
+    assert!(shown(&notices).is_empty(), "{notices:?}");
     let want = (55.0 - 2.0 * 25.0 * std::f64::consts::FRAC_PI_4) * 60.0;
     let got = here[0].volume_at(1e-9).unwrap();
     assert!((got - want).abs() <= 1e-6 * want, "{got} against {want}");
@@ -182,7 +188,7 @@ fn a_flare_v_groove_weld_builds_from_its_record() {
     assert!((b.min.z - 13.0).abs() < 1e-6 && (b.max.z - 18.0).abs() < 1e-6, "the side picked, above: {b:?}");
     same_moved(&here, &build(true, None).0, "flare-V");
     let (_, notices) = build(false, Some(0.5));
-    assert!(matches!(notices.as_slice(), [WeldNotice::Groove(n)] if n.text.contains("1.00 mm apart") && !n.warning), "{notices:?}");
+    assert!(matches!(shown(&notices).as_slice(), [WeldNotice::Groove(n)] if n.text.contains("1.00 mm apart") && !n.warning), "{notices:?}");
 }
 
 /// T348: the fillet round an M10 stud standing on a plate, throat 3, builds from its record with
@@ -429,7 +435,7 @@ fn a_butt_weld_past_a_plate_s_end_stops_there_with_a_note() {
     assert!((v - 800.0).abs() <= 1e-6 * 800.0, "{v}");
     let notices = &here.notices;
     assert!(
-        matches!(notices.as_slice(), [WeldNotice::Groove(n)] if n.text.contains("100.00 mm of the joint's 120.00 mm") && !n.warning),
+        matches!(shown(notices).as_slice(), [WeldNotice::Groove(n)] if n.text.contains("100.00 mm of the joint's 120.00 mm") && !n.warning),
         "{notices:?}"
     );
     same_moved(&here.bodies, &build(true).bodies, "butt past a plate's end");
@@ -1179,7 +1185,8 @@ fn an_edge_weld_with_no_width_spans_the_whole_stack() {
     let area = vec![face("a", face_at(&a, UP, p), p), face("b", face_at(&b, UP, q), q)];
     let s = saved("edge", &[], vec![("area", area)], |_| ());
     let built = build_weld(&s, &[("a", &a), ("b", &b)]).unwrap();
-    assert!(built.notices.is_empty(), "{:?}", built.notices);
+    // only the path's length, which the panel shows and has no text
+    assert_eq!(built.notices, vec![WeldNotice::PathLength { length: 30.0 }]);
     let [cap] = &built.bodies[..] else { panic!("one cap: {}", built.bodies.len()) };
     let bb = cap.exact_bounds().unwrap();
     assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 10.0).abs() < 1e-6, "the whole 10 mm stack: {bb:?}");
