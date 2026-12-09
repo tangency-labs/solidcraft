@@ -2428,11 +2428,28 @@ impl Default for Slider {
     }
 }
 
+/// The static display suffix a slider's formatter appends to an unscaled value (such as `"×"`,
+/// `"pt"` or `"°"`), or `None` when the formatter has no suffix or scales the number (such as
+/// `"100%"` for `1.0`).
+fn format_suffix(format: fn(f64) -> String) -> Option<String> {
+    let split = |v: f64| -> Option<(f64, String)> {
+        let s: String = format(v).chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
+        let num_end = s.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))).unwrap_or(s.len());
+        let num: f64 = s.get(..num_end)?.parse().ok()?;
+        let suffix = s.get(num_end..)?.to_string();
+        Some((num, suffix))
+    };
+    let (n1, s1) = split(1.0)?;
+    let (n2, s2) = split(2.0)?;
+    if !s1.is_empty() && s1 == s2 && (n1 - 1.0).abs() < 1e-6 && (n2 - 2.0).abs() < 1e-6 { Some(s1) } else { None }
+}
+
 /// A number typed into a slider's value box, read as egui's own parser reads it: spaces are
-/// ignored and "−" is a minus.
-fn typed_number(text: &str) -> Option<f64> {
+/// ignored, "−" is a minus, and an unscaled display suffix (such as `"×"` or `"pt"`) is stripped.
+fn typed_number(text: &str, suffix: Option<&str>) -> Option<f64> {
     let text: String = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
-    text.parse().ok()
+    let trimmed = suffix.and_then(|s| text.strip_suffix(s)).unwrap_or(&text);
+    trimmed.parse().ok()
 }
 
 /// Whether `event` changes the text of a focused editor.
@@ -2504,6 +2521,12 @@ pub(crate) fn slider_with_clamping<T: egui::emath::Numeric>(
         let shown = Rc::new(RefCell::new(String::new()));
         if options.show_value {
             let (current, ctx) = (Rc::clone(&shown), ui.ctx().clone());
+            let suffix = format_suffix(options.format);
+            // Match egui's effective step and integer mode: `Slider::new` enables integer
+            // mode (`step = 1.0`) for integral `T`, `step_by` overrides that unless
+            // `options.integer` later calls `widget.integer()` (which sets `step = 1.0`).
+            let integer = options.integer || T::INTEGRAL;
+            let step = if options.integer { Some(1.0) } else { options.step.or(T::INTEGRAL.then_some(1.0)) };
             widget = widget
                 .custom_formatter(move |v, _| {
                     let text = (options.format)(v);
@@ -2522,11 +2545,27 @@ pub(crate) fn slider_with_clamping<T: egui::emath::Numeric>(
                         }
                     }
                     ctx.data_mut(|data| data.insert_temp(edited, true));
-                    typed_number(text)
+                    let mut parsed = typed_number(text, suffix.as_deref())?;
+                    // Quantize to the stored representation (clamping, step grid, integer and `T`)
+                    // so `DragValue`'s `EditState::value` equals what `Slider::get_value` reads
+                    // back on the next frame instead of clobbering typed text mid-edit on `f32`
+                    // or stepped sliders (#28681).
+                    let (lo, hi) = (limits.0.min(limits.1), limits.0.max(limits.1));
+                    parsed = parsed.clamp(lo, hi);
+                    if let Some(step) = step.filter(|s| s.is_finite() && *s > 0.0) {
+                        let start = limits.0;
+                        parsed = (start + ((parsed - start) / step).round() * step).clamp(lo, hi);
+                    }
+                    if integer {
+                        parsed = parsed.round().clamp(lo, hi);
+                    }
+                    Some(T::from_f64(parsed).to_f64())
                 });
         }
         if let Some(step) = options.step {
-            widget = widget.step_by(step);
+            // When a step grid is specified, disable egui's smart aim so pixel drags round
+            // cleanly onto every step instead of skipping odd half-steps (#28681).
+            widget = widget.step_by(step).smart_aim(false);
         }
         if options.integer {
             widget = widget.integer();
