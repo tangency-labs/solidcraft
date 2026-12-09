@@ -2495,19 +2495,22 @@ fn shares_area(a: &Aabb2, b: &Aabb2) -> bool {
 /// with nothing in its way, it is moved on into the room where the direction leads there, and the way
 /// is given up where it leads further out. None when no way is clear. Layout arithmetic only.
 fn clear_of(ours: Aabb2, others: &[Aabb2], room: &Room, ways: &[(Vec2, Vec2)]) -> Option<Vec2> {
+    clear_of_with_gap(ours, others, room, ways, DEFAULT_GAP_MM)
+}
+
+/// [`clear_of`] with a caller-chosen clearance `gap` in paper millimetres (used for both views and
+/// tables placed by default).
+pub(super) fn clear_of_with_gap(ours: Aabb2, others: &[Aabb2], room: &Room, ways: &[(Vec2, Vec2)], gap: f64) -> Option<Vec2> {
     for &(start, toward) in ways {
         let mut by = start;
-        // Moved one way only, it passes each view (and the title block) once: one step for each, one
-        // into the room, and one to be taken.
+        // Moved one way only, it passes each obstacle (and the title block) once: one step for
+        // each, one into the room, and one to be taken.
         for _ in 0..others.len() + 3 {
             let at = shifted(ours, by);
             // At its default place edge contact is allowed; once moved, it keeps the gap behind it too.
-            let reach = if by == start { at } else { behind(at, toward, DEFAULT_GAP_MM) };
-            let past = others
-                .iter()
-                .chain(room.block.iter())
-                .filter(|other| shares_area(&reach, other))
-                .map(|other| past_by_gap(toward, &at, other, DEFAULT_GAP_MM));
+            let reach = if by == start { at } else { behind(at, toward, gap) };
+            let past =
+                others.iter().chain(room.block.iter()).filter(|other| shares_area(&reach, other)).map(|other| past_by_gap(toward, &at, other, gap));
             let step = past.fold(None, |far: Option<f64>, d| Some(far.map_or(d, |far| far.max(d))));
             match step {
                 None if room.holds(&at) => return Some(by),

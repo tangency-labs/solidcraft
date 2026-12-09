@@ -1,0 +1,1 @@
+boolean: keeps the exact hyperbola where a plane meets a cone rim
