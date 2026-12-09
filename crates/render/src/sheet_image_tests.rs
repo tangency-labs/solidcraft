@@ -5,6 +5,11 @@ use image::{DynamicImage, ImageFormat, RgbaImage};
 
 use super::*;
 
+// Pictures with an EXIF orientation, shared with the orientation crate's own tests.
+#[path = "../../image-orientation/src/test_files.rs"]
+mod test_files;
+use test_files::{QUARTERS, app1, photo, tiff, with_segment};
+
 fn encoded(width: u32, height: u32, pixels: &[[u8; 4]], format: ImageFormat) -> Vec<u8> {
     let image = DynamicImage::ImageRgba8(RgbaImage::from_raw(width, height, pixels.concat()).unwrap());
     let image = if format == ImageFormat::Jpeg { DynamicImage::ImageRgb8(image.to_rgb8()) } else { image };
@@ -206,4 +211,25 @@ fn an_exif_orientation_is_applied() {
     assert_eq!(image.size(), [1, 2]);
     let grid = PixelGrid::new(0.0, 0.0, 1.0, 2.0, 25.4).unwrap();
     assert_eq!(image.rows(rect(0.0, 0.0, 1.0, 2.0), &grid, all(&grid)).unwrap(), [[255, 0, 0, 255], [0, 0, 255, 255]].concat());
+}
+
+/// A JPEG's orientation stands it up as the size of its file says (#19106): quarter turns swap the
+/// sides, a half turn and the mirrors don't. Of two EXIF blocks the last counts, as it does for the
+/// size, so the two never disagree.
+#[test]
+fn the_size_and_the_decoder_read_one_orientation() {
+    for (value, size) in [(1, [32, 16]), (2, [32, 16]), (3, [32, 16]), (5, [16, 32]), (6, [16, 32]), (8, [16, 32])] {
+        let image = SheetImage::decode(&photo(Some(tiff(&[[0x0112, 3, value]])))).unwrap();
+        assert_eq!(image.size(), size, "orientation {value}");
+    }
+    // Orientation 6 turns a quarter clockwise: the stored bottom-left quarter shows top-left.
+    let image = SheetImage::decode(&photo(Some(tiff(&[[0x0112, 3, 6]])))).unwrap();
+    let grid = PixelGrid::new(0.0, 0.0, 2.0, 2.0, 25.4).unwrap();
+    let corners = image.rows(rect(0.0, 0.0, 2.0, 2.0), &grid, all(&grid)).unwrap();
+    for (got, want) in corners.chunks(4).zip([QUARTERS[2], QUARTERS[0], QUARTERS[3], QUARTERS[1]]) {
+        assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(b) < 40), "{got:?} for {want:?}");
+    }
+    // An EXIF block put first says 6; the encoder's own, later, says 1, and the last counts.
+    let twice = with_segment(&photo(Some(tiff(&[[0x0112, 3, 1]]))), 0xE1, &app1(6));
+    assert_eq!(SheetImage::decode(&twice).unwrap().size(), [32, 16]);
 }
