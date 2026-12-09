@@ -265,6 +265,7 @@ pub struct WorkCounters {
     loops_classified: Cell<u64>,
     wall_body_copies: Cell<u64>,
     keep_feature_creases: Cell<u64>,
+    keep_feature_edge_drops: Cell<u64>,
     proto_edge_intersections: Cell<u64>,
     shell_traversal_faces: Cell<u64>,
     proto_vertex_point_solves: Cell<u64>,
@@ -358,6 +359,13 @@ impl WorkCounters {
     #[must_use]
     pub fn keep_feature_creases(&self) -> u64 {
         self.keep_feature_creases.get()
+    }
+
+    /// Points keep features drops on a crease or rim curve to find whether an edge lies along
+    /// it (`edge_along`). Not the fork's.
+    #[must_use]
+    pub fn keep_feature_edge_drops(&self) -> u64 {
+        self.keep_feature_edge_drops.get()
     }
 
     /// Curve intersections a boolean ran to split its proto edges where they cross
@@ -876,6 +884,7 @@ impl WorkCounters {
         self.loops_classified.set(0);
         self.wall_body_copies.set(0);
         self.keep_feature_creases.set(0);
+        self.keep_feature_edge_drops.set(0);
         self.proto_edge_intersections.set(0);
         self.shell_traversal_faces.set(0);
         self.proto_vertex_point_solves.set(0);
@@ -1106,6 +1115,12 @@ impl WorkCounters {
     pub fn add_keep_feature_crease(&self) {
         self.keep_feature_creases
             .set(self.keep_feature_creases.get().saturating_add(1));
+    }
+
+    /// Counts one point keep features drops on a curve to find whether an edge lies along it.
+    pub fn add_keep_feature_edge_drop(&self) {
+        self.keep_feature_edge_drops
+            .set(self.keep_feature_edge_drops.get().saturating_add(1));
     }
 
     /// Counts one curve intersection of two proto edges.

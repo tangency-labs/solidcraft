@@ -1009,3 +1009,39 @@ fn a_groove_floor_loop_on_a_cylinder_chamfers_clear_of_its_island() {
         "the ends add {ends}, not in [{lo}, {hi}]"
     );
 }
+
+// ---- A row of kept bosses (#28666) ----
+
+/// Four cylinder bosses as `cylinder_boss`'s, at x 8, 16, 24 and 32: each in the round r 8's band.
+fn four_cylinder_bosses(k: &mut Kernel, mut block: Brep) -> Result<Brep> {
+    for x in [8.0, 16.0, 24.0, 32.0] {
+        let c = create_cylinder(k, Point3::new(x, 4.0, 20.0), 2.0, 5.0)?;
+        block = boolean_union(k, block, c)?;
+    }
+    Ok(block)
+}
+
+/// Keep features imprints the kept sheet's lamina edges on the target faces they lie on, leaving
+/// out those along a kept boss's creases or rim: whether an edge lies along them is decided once
+/// per sheet edge, not again for each target face (4868 drops when it was). The part is
+/// unchanged: its volume as before, bit for bit, and its four columns' closed form.
+#[test]
+fn kept_bosses_test_each_sheet_edge_along_their_creases_once() {
+    let (k, mut b) = rounded_body(four_cylinder_bosses, 8.0).unwrap();
+    let drops = k.work_counters.keep_feature_edge_drops();
+    println!(
+        "volume {:.17}; {} faces; {drops} edge drops",
+        volume_of(&k, &mut b),
+        b.face_list().len()
+    );
+    let v = assert_pinned(
+        four_cylinder_bosses,
+        8.0,
+        23760.804078728223,
+        23760.804078728223,
+        15,
+    );
+    let want = featured_rounded(true, 8.0) + 60.0 * PI + 4.0 * column_under_footprint();
+    assert_near_closed_form(v, want);
+    assert_eq!(drops, 864);
+}
