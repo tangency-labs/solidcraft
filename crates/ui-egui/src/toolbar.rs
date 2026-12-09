@@ -3746,8 +3746,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     });
                 }
                 // Select All's key (Ctrl+A by default) works on the drawing's sheet.
-                // Save and Save As keep their own arms below: a drawing's sheet tools take no S chord (#29427).
-                _ if !shown && !matches!(k, Key::S) && !(drawing_history && matches!(k, Key::Z | Key::Y)) => {
+                // Save and Save As keep their own arms below: a drawing's sheet tools take no S chord (#29427); the Home screen handles its own Ctrl+S (home.rs).
+                _ if !shown && !(matches!(k, Key::S) && design_shown(app)) && !(drawing_history && matches!(k, Key::Z | Key::Y)) => {
                     let key = crate::keymap::key_name(k, mods);
                     if drawing_history && crate::keymap::command_for(app, &key) == Some("select.all") {
                         crate::keymap::press(app, &key, repeat);
