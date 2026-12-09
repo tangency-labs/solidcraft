@@ -1063,6 +1063,32 @@ pub fn same_path_text(a: &str, b: &str) -> bool {
     false
 }
 
+/// Whether two paths name the same file, asking the disk where that is safe: the one answer for
+/// "is this the open design / the file being moved / the linked file" (#27594). Equal text is the
+/// same file. Natively both paths are then canonicalized, which resolves symlinks and, on a
+/// case-insensitive filesystem, case; nothing is lowercased, because Windows can host
+/// case-sensitive folders. A path [`design_path_refusal`] refuses for the other (a network location
+/// not allowed, other than the host the other path is on, or a device) is never resolved: on
+/// Windows that connects to the host before any "network location" question. When either path
+/// can't be resolved, a file that is gone included, the answer is [`same_path_text`]'s, so a deleted
+/// file still matches its open editing session. In the browser it is [`same_path_text`].
+pub fn same_file(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let reachable = |p: &str, other: &str| design_path_refusal(p, Some(other)).is_none();
+        if reachable(a, b)
+            && reachable(b, a)
+            && let (Ok(a), Ok(b)) = (canonicalize(a), canonicalize(b))
+        {
+            return a == b;
+        }
+    }
+    same_path_text(a, b)
+}
+
 /// The temporary folder in the browser. std has none there (`std::env::temp_dir` panics on
 /// wasm32-unknown-unknown), so it is a folder of the in-memory files: what is written in it stays
 /// in memory, neither stored nor downloaded (#7192).
@@ -1235,6 +1261,51 @@ pub fn read_to_string(path: &str, max: usize) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A design's link to a network location not allowed is never resolved to see whether it is
+    /// an open design (Edit in Place asks that before the "network location" question), nor the
+    /// file a file command moves or trashes (#27594).
+    #[test]
+    fn same_file_never_resolves_a_refused_network_path() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-vfs-same-file-net-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = dir.join("assembly.solidcraft").to_string_lossy().into_owned();
+        let calls = super::file_calls();
+        for link in [r"\\server\share\part.solidcraft", "//server/share/part.solidcraft", r"\\.\pipe\part.solidcraft"] {
+            assert!(!super::same_file(&open, link), "{link}");
+            assert!(!super::same_file(link, &open), "{link}");
+        }
+        assert_eq!(super::file_calls(), calls, "a refused path was resolved");
+        // Two paths on the same server (a design opened from it) are still compared.
+        assert!(super::same_file(r"\\files\share\a.solidcraft", r"\\files\share\a.solidcraft"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn same_file_uses_the_filesystem_without_folding_case() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-vfs-same-file-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        let path = dir.join("design.solidcraft");
+        std::fs::write(&path, b"identity test").unwrap();
+        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        assert!(super::same_file(&text(&path), &text(&dir.join("other/../design.solidcraft"))));
+        assert!(!super::same_file(&text(&path), &text(&dir.join("other/design.solidcraft"))));
+        #[cfg(windows)]
+        assert!(super::same_file(&text(&path), &text(&dir.join("DESIGN.solidcraft"))));
+        #[cfg(unix)]
+        {
+            let link = dir.join("alias.solidcraft");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(super::same_file(&text(&path), &text(&link)));
+            std::fs::write(dir.join("DESIGN.solidcraft"), b"distinct").unwrap();
+            if std::fs::read(&path).unwrap() != b"distinct" {
+                assert!(!super::same_file(&text(&path), &text(&dir.join("DESIGN.solidcraft"))));
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(super::same_file(&text(&path), &text(&dir.join("./design.solidcraft"))));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn files_round_trip() {
         let dir = std::env::temp_dir().join(format!("solidcraft-vfs-{}", std::process::id()));

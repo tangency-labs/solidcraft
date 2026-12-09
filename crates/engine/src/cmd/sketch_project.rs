@@ -252,8 +252,21 @@ fn source_into(s: &Session, v: &Value, cmd: &str, target: Option<u64>) -> Result
         RefForm::Body(b) => Ok(LinkSource::Body { body: b.to_string() }),
         RefForm::Point(p) => point_source(s, p, cmd),
         RefForm::Axis(a) => axis_source(s, a, cmd),
-        RefForm::Plane(p) => Ok(LinkSource::Plane { name: p.to_string() }),
+        RefForm::Plane(p) => Ok(LinkSource::Plane { name: plane_source_name(s, p) }),
         RefForm::Origin => Ok(LinkSource::Origin),
+    }
+}
+
+/// The name a projected plane is kept by: an origin plane or a component's origin plane as given,
+/// a construction plane by its own name, which an id or another letter case finds here and the
+/// rebuild reads exactly (#28984). Anything else as given, for the projection to refuse.
+fn plane_source_name(s: &Session, p: &str) -> String {
+    if cad_values::Plane::named(p).is_some() {
+        return p.to_string();
+    }
+    match s.doc.find_feature(p) {
+        Some(f) if matches!(f.kind, FeatureKind::ConstructionPlane { .. }) => f.name.clone(),
+        _ => p.to_string(),
     }
 }
 
@@ -1224,7 +1237,7 @@ fn project_operands_with(s: &mut Session, p: &Value, cmd: &str, keys: &[&str], e
         }
     }
     sketch_store::write(&mut doc, id, sk)?;
-    *s.doc_mut() = doc;
+    s.set_doc(doc);
     Ok(out)
 }
 
@@ -1305,7 +1318,7 @@ pub(super) fn project_operand_array(s: &mut Session, p: &Value, cmd: &str, key: 
         o.insert(key.into(), Value::Array(out));
     }
     sketch_store::write(&mut doc, id, sk)?;
-    *s.doc_mut() = doc;
+    s.set_doc(doc);
     Ok(params)
 }
 
@@ -1611,7 +1624,7 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
     if let Some((mut d, sk)) = doc {
         let id = target.ok_or_else(|| bad(cmd, "no model sketch is being edited"))?;
         sketch_store::write(&mut d, id, sk)?;
-        *s.doc_mut() = d;
+        s.set_doc(d);
     }
     Ok(out)
 }
@@ -1647,7 +1660,7 @@ pub(super) fn project_internal_faces(s: &mut Session, id: u64, body: &str, indic
         links.push(link);
     }
     sketch_store::write(&mut doc, id, sk)?;
-    *s.doc_mut() = doc;
+    s.set_doc(doc);
     Ok(links)
 }
 
@@ -1677,7 +1690,7 @@ pub(super) fn auto_project_face(s: &mut Session, id: u64, _at: Vec3) -> Result<O
         link.auto_face = true;
     }
     sketch_store::write(&mut doc, id, sk)?;
-    *s.doc_mut() = doc;
+    s.set_doc(doc);
     Ok(Some(link))
 }
 

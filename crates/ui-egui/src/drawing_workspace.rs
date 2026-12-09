@@ -950,7 +950,7 @@ fn sheet_card(
         if open {
             app.drawing_workspace.sheet_menu = None;
         } else {
-            open_sheet_menu(app, drawing.id, row, menu);
+            open_sheet_menu(app, drawing.id, row, ui_kit::MenuAnchor::Rect(menu));
         }
     }
 }
@@ -966,11 +966,12 @@ pub(super) enum MenuRow {
 struct SheetMenu {
     owner: (u64, u64),
     row: MenuRow,
-    anchor: Rect,
+    /// The button the menu hangs from, or the point of the right-click that opened it.
+    anchor: ui_kit::MenuAnchor,
     first: bool,
 }
 
-fn open_sheet_menu(app: &mut SolveApp, drawing: u64, row: MenuRow, anchor: Rect) {
+fn open_sheet_menu(app: &mut SolveApp, drawing: u64, row: MenuRow, anchor: ui_kit::MenuAnchor) {
     app.drawing_workspace.sheet_menu = Some(SheetMenu { owner: (app.session.uid, drawing), row, anchor, first: true });
 }
 
@@ -1013,7 +1014,7 @@ fn show_sheet_menu(app: &mut SolveApp, ctx: &egui::Context) {
         }
     };
     let id = egui::Id::unique(("drawing_sheet_actions", menu.owner, menu.row));
-    let output = ui_kit::Menu::popup(ctx, id, ui_kit::MenuAnchor::Rect(menu.anchor), &items, menu.first);
+    let output = ui_kit::Menu::popup(ctx, id, menu.anchor, &items, menu.first);
     menu.first = false;
     if let Some(action) = output.picked {
         if action.id == "delete" {
@@ -2796,6 +2797,44 @@ mod tests {
     }
 
     #[test]
+    fn gost_paper_stays_standard_when_adding_a_sheet_and_can_be_changed_to_a5() {
+        use serde_json::json;
+        use solidcraft_engine::geom::drawing_sheet::{PaperSize, SheetSize};
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"drawing:first:blank"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"drawing:paper-size:extended"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"drawing:paper-size:A0x2"}})).unwrap();
+        h.step(&json!({"widget":"Create Drawing"})).unwrap();
+        h.frames(4);
+        let extended = SheetSize::Standard(PaperSize::A0x2);
+        assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].sheet.size, extended);
+
+        assert!(start(&mut h.app, "drawing.sheet.add"));
+        h.frames(3);
+        assert!(h.widget("A0 × 2 · 1682 × 1189 mm").is_some());
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.frames(4);
+        assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().sheets[1].sheet.size, extended);
+
+        assert!(start(&mut h.app, "drawing.sheet.set"));
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"drawing:settings:paper"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"drawing:settings:paper:A5"}})).unwrap();
+        h.frames(4);
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        assert_eq!(drawing.sheets[0].sheet.size, extended);
+        assert_eq!(drawing.sheets[1].sheet.size, SheetSize::Standard(PaperSize::A5));
+    }
+
+    #[test]
     fn standard_view_layout_starts_a_drawing_with_four_views() {
         let mut h = Harness::new();
         h.app.home.open = false;
@@ -2901,10 +2940,15 @@ mod tests {
         let (drawing, sheet) = (h.app.session.open_drawing.unwrap(), first.unwrap());
         crate::sheet_views::open_in(&mut h.app, drawing, sheet, false).unwrap();
         h.frames(8);
-        h.step(&serde_json::json!({"click":{"handle":format!("drawing:browser:sheet:{second}")},"button":"right"})).unwrap();
+        let row = serde_json::json!({"handle":format!("drawing:browser:sheet:{second}")});
+        let at = h.at(&row).unwrap();
+        h.step(&serde_json::json!({"click":row,"button":"right"})).unwrap();
         h.frames(3);
 
         assert_eq!(active_sheet(&h.app), first);
+        // The menu opens at the pointer, not in the middle of the drawing (#28755).
+        let item = h.widget("Delete Sheet").expect("the sheet's menu is open");
+        assert!((item[0] - at[0]).abs() < 200.0 && (item[1] - at[1]).abs() < 300.0, "menu item at {item:?}, right-click at {at:?}");
         h.step(&serde_json::json!({"widget":"Delete Sheet"})).unwrap();
         h.frames(3);
         h.step(&serde_json::json!({"click":{"handle":"dialog:ok"}})).unwrap();
