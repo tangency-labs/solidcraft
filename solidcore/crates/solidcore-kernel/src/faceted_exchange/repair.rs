@@ -143,6 +143,9 @@ pub struct RepairReport {
     /// the repair says so rather than closing it. A rim whose fill would only lay facets on the
     /// mesh's own is a sheet for certain: it is left open, and loose, it goes as debris.
     pub sheets_left_open: usize,
+    /// The input can be separated into consistently wound, edge-closed shells that share edges.
+    /// Only reported after an unsuccessful repair; no shell separation was attempted.
+    pub shells_sharing_edges: bool,
 }
 
 impl RepairReport {
@@ -239,17 +242,23 @@ pub fn repair(
         // Every piece would be erased: the mesh is kept as given.
         return keep_whole(positions, triangles, &held, None, cancelled);
     };
-    if held.is_empty() {
-        return Ok(repaired);
+    if !held.is_empty() {
+        repaired.report.triangles_before = triangles.len();
+        repaired = keep_whole(
+            positions,
+            triangles,
+            &held,
+            Some((repaired, given)),
+            cancelled,
+        )?;
     }
-    repaired.report.triangles_before = triangles.len();
-    keep_whole(
-        positions,
-        triangles,
-        &held,
-        Some((repaired, given)),
-        cancelled,
-    )
+    if !repaired.report.closed()
+        && (repaired.report.facets_unhooked > 0 || repaired.report.crowded_edges > 0)
+    {
+        repaired.report.shells_sharing_edges =
+            shells_sharing_edges(positions, triangles, cancelled)?;
+    }
+    Ok(repaired)
 }
 
 /// The closed pieces of `triangles` at `held` put back as they were given (points with the very
@@ -1784,21 +1793,142 @@ fn root(group: &mut [usize], mut i: usize) -> usize {
 
 /// The edge-connected piece of each triangle, as the index of one triangle of it.
 fn pieces(tris: &[Tri]) -> Vec<usize> {
+    pieces_joining(tris, |_| true)
+}
+
+fn pieces_joining(tris: &[Tri], joins: impl Fn((u32, u32)) -> bool) -> Vec<usize> {
     let mut group: Vec<usize> = (0..tris.len()).collect();
     let mut first: HashMap<(u32, u32), usize> = HashMap::new();
     for (index, t) in tris.iter().enumerate() {
         for (a, b) in sides(*t) {
-            if let Some(&other) = first.get(&key(a, b)) {
+            let side = key(a, b);
+            if !joins(side) {
+                continue;
+            }
+            if let Some(&other) = first.get(&side) {
                 let (x, y) = (root(&mut group, index), root(&mut group, other));
                 if let Some(slot) = group.get_mut(x) {
                     *slot = y;
                 }
             } else {
-                first.insert(key(a, b), index);
+                first.insert(side, index);
             }
         }
     }
     (0..tris.len()).map(|i| root(&mut group, i)).collect()
+}
+
+/// A conservative diagnosis, not a repair: fuse only exactly coincident STL corners, then
+/// follow facets across ordinary edges. Each resulting piece must close with opposite edge uses
+/// even on the shared edges. Reject open meshes, odd edge counts and duplicate facets rather than
+/// guessing which facets belong to a shell.
+fn shells_sharing_edges(
+    positions: &[V3],
+    triangles: &[Tri],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<bool, RepairError> {
+    if cancelled() {
+        return Err(RepairError::Cancelled);
+    }
+    let same = same_points(positions)?;
+    let mut exact = Vec::new();
+    exact
+        .try_reserve_exact(triangles.len())
+        .map_err(|_| RepairError::Limit)?;
+    let mut uses = HashMap::<_, u8>::new();
+    uses.try_reserve(triangles.len().saturating_mul(3))
+        .map_err(|_| RepairError::Limit)?;
+    for (i, t) in triangles.iter().enumerate() {
+        if i % 1024 == 0 && cancelled() {
+            return Err(RepairError::Cancelled);
+        }
+        let t = t.map(|c| same.get(c as usize).copied().unwrap_or(c));
+        for (a, b) in sides(t) {
+            let count = uses.entry(key(a, b)).or_default();
+            if *count == 4 {
+                return Ok(false);
+            }
+            *count += 1;
+        }
+        exact.push(t);
+    }
+    drop(same);
+    if !uses.values().any(|&count| count == 4)
+        || uses.values().any(|&count| !matches!(count, 2 | 4))
+    {
+        return Ok(false);
+    }
+    let mut groups = pieces_joining(&exact, |side| uses.get(&side) == Some(&2));
+
+    // Removing a shared rim may also split a cap from the rest of its own shell. If two
+    // of a shared edge's four facets already lie in one piece, only the other two may
+    // be joined. Decide all these joins from the original groups before applying any.
+    let mut contacts = HashMap::<_, Vec<usize>>::new();
+    contacts
+        .try_reserve(uses.values().filter(|&&count| count == 4).count())
+        .map_err(|_| RepairError::Limit)?;
+    for (&triangle, &group) in exact.iter().zip(&groups) {
+        for (a, b) in sides(triangle) {
+            let side = key(a, b);
+            if uses.get(&side) == Some(&4) {
+                contacts.entry(side).or_default().push(group);
+            }
+        }
+    }
+    drop(uses);
+    for (i, mut groups_at_edge) in contacts.into_values().enumerate() {
+        if i % 1024 == 0 && cancelled() {
+            return Err(RepairError::Cancelled);
+        }
+        groups_at_edge.sort_unstable();
+        let join = match groups_at_edge.as_slice() {
+            [a, b, c, d] if a == b && b != c && c == d => continue,
+            [a, b, c, d] if a == b && b != c && c != d => (c, d),
+            [a, b, c, d] if a != b && b == c && c != d => (a, d),
+            [a, b, c, d] if a != b && b != c && c == d => (a, b),
+            _ => return Ok(false),
+        };
+        let a = root(&mut groups, *join.0);
+        let b = root(&mut groups, *join.1);
+        if let Some(parent) = groups.get_mut(a) {
+            *parent = b;
+        }
+    }
+
+    let mut facets = std::collections::HashSet::new();
+    let mut pairs = HashMap::new();
+    facets
+        .try_reserve(exact.len())
+        .map_err(|_| RepairError::Limit)?;
+    pairs
+        .try_reserve(exact.len().saturating_mul(2))
+        .map_err(|_| RepairError::Limit)?;
+    for (i, &triangle) in exact.iter().enumerate() {
+        if i % 1024 == 0 && cancelled() {
+            return Err(RepairError::Cancelled);
+        }
+        let group = root(&mut groups, i);
+        let [a, b, c] = triangle;
+        if area_vector(positions, a, b, c) == [0.0; 3] || !facets.insert(sorted_tri(triangle)) {
+            return Ok(false);
+        }
+        for (a, b) in sides(triangle) {
+            let pending = pairs.entry((key(a, b), group));
+            let forward = a < b;
+            match pending {
+                std::collections::hash_map::Entry::Vacant(new) => {
+                    new.insert(Some(forward));
+                }
+                std::collections::hash_map::Entry::Occupied(mut old) => {
+                    if *old.get() != Some(!forward) {
+                        return Ok(false);
+                    }
+                    old.insert(None);
+                }
+            }
+        }
+    }
+    Ok(pairs.values().all(Option::is_none))
 }
 
 /// Why the repair refuses when the weld does: a limit stays a limit (the weld could not reserve
