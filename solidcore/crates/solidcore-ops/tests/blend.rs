@@ -112,6 +112,87 @@ fn top_front(b: &Body) -> usize {
     edge_at(b, [15.0, 0.0, 10.0])
 }
 
+/// A caller's judge of a blend's result ([`BlendOptions::judge`]) gets a copy of the result
+/// once, on a thread whose calls run as the blend's call: under its stop token and fuel, with
+/// its fixes. A result it passes is taken without the level-2 check; one it does not pass still
+/// goes to that check, which keeps a valid result; a judge stopping the blend's token stops the
+/// blend, the body as it was.
+#[test]
+fn a_finish_judge_runs_as_the_blend_runs_and_never_refuses_a_valid_result() {
+    use solidcore_ops::body::FinishJudge;
+    use solidcore_ops::cancel::{self, CancelToken};
+    use solidcore_ops::fuel::{self, Fuel};
+    use std::sync::Mutex;
+
+    /// Per judge call: the faces of the copy it got (counted by a call of its own), whether a
+    /// token was over it, and its fuel.
+    static SEEN: Mutex<Vec<(usize, bool, Fuel)>> = Mutex::new(Vec::new());
+    fn seen(copy: &Body) {
+        let faces = copy.counts().unwrap()[0];
+        SEEN.lock()
+            .unwrap()
+            .push((faces, cancel::current().is_some(), fuel::current()));
+    }
+    // (each has the judge's signature, `fn(Body) -> Option<bool>`)
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+    fn passes(copy: Body) -> Option<bool> {
+        seen(&copy);
+        Some(true)
+    }
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+    fn fails(copy: Body) -> Option<bool> {
+        seen(&copy);
+        Some(false)
+    }
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+    fn stops(copy: Body) -> Option<bool> {
+        seen(&copy);
+        cancel::current().unwrap().cancel();
+        Some(true)
+    }
+
+    all_fixes();
+    let round = |judge: fn(Body) -> Option<bool>, fuel: Fuel| {
+        let b = block();
+        let options = BlendOptions {
+            judge: Some(FinishJudge(judge)),
+            ..BlendOptions::default()
+        };
+        let edge = top_front(&b);
+        let token = CancelToken::new();
+        let made = cancel::within(&token, || {
+            fuel::within(fuel, || {
+                blend_with(
+                    &b,
+                    Blend::Round,
+                    &[edge],
+                    &[2.0],
+                    &[],
+                    Corners::Filled,
+                    options,
+                )
+            })
+        });
+        (b, made, std::mem::take(&mut *SEEN.lock().unwrap()))
+    };
+    // a quarter round of R2 along the 30-long edge: 2 * 2 * 30 * (1 - pi / 4)
+    let volume = 6000.0 - 120.0 * (1.0 - PI / 4.0);
+    let fuel = Fuel::Limit(1 << 40);
+    for judge in [passes as fn(Body) -> Option<bool>, fails] {
+        let (b, made, seen) = round(judge, fuel);
+        made.unwrap();
+        assert_eq!(seen, vec![(7, true, fuel)]);
+        assert_eq!(b.counts().unwrap()[0], 7);
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        assert!(rel(b.volume(1e-10).unwrap(), volume) < 1e-9);
+    }
+    // (no fuel tank: the token over the blend's call is the caller's own)
+    let (b, made, seen) = round(stops, Fuel::Default);
+    assert!(matches!(made, Err(Error::Cancelled)), "{made:?}");
+    assert_eq!(seen, vec![(7, true, Fuel::Default)]);
+    assert_eq!(b.counts().unwrap()[0], 6, "the body as it was");
+}
+
 #[test]
 fn unequal_upright_and_bottom_rounds_close_all_four_corners() {
     use solidcore_ops::continuity::ContinuityTolerances;
