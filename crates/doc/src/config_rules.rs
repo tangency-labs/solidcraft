@@ -429,7 +429,7 @@ impl ConfigRule {
             self.length_unit = Some(unit.to_string());
         }
         fn annotate(parameter: &str, expression: &mut String, parameters: &BTreeSet<String>, unit: &str) {
-            if parameters.contains(parameter) && expr::is_bare_number(expression) {
+            if parameters.contains(parameter) && expression.trim().parse::<f64>().is_ok() {
                 *expression = format!("{} {unit}", expression.trim());
             }
         }

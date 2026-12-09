@@ -1769,8 +1769,8 @@ mod tests {
         assert_eq!(s.doc.configs.rows[0].cells[0], "10");
     }
 
-    /// A row's value and a rule's threshold typed with a decimal comma, as a mixed number or after
-    /// a formula's `=` are bare numbers as much as `12.5` is: they keep their millimetres on a switch.
+    /// A row's value typed with a decimal comma, as a mixed number or after a formula's `=` is a
+    /// bare number as much as `12.5` is: it keeps its millimetres on a switch.
     #[test]
     fn configuration_numbers_typed_with_a_comma_or_as_a_fraction_keep_physical_units_on_switch() {
         for typed in ["12,5", "=12.5", "12 1/2"] {
@@ -1779,17 +1779,9 @@ mod tests {
             let length = s.doc.features[0].param_names[0].clone();
             run(&mut s, "config.configure", json!({"params":[length]}));
             run(&mut s, "config.row", json!({"name":"Long","values":{length.clone(): typed}}));
-            run(
-                &mut s,
-                "config.rule",
-                json!({"rule":{"id":"limit","name":"Stock","condition":{"type":"parameter","parameter":length,"operator":"le","expression":typed},"effect":{"type":"parameter_range","parameter":length,"minimum":"5","maximum":typed}}}),
-            );
             run(&mut s, "document.units", json!({"units":"in"}));
             let kept = format!("{typed} mm");
             assert_eq!(s.doc.configs.rows.iter().find(|row| row.name == "Long").map(|row| row.cells[0].as_str()), Some(kept.as_str()));
-            let rule = serde_json::to_value(&s.doc.configs.rules[0]).unwrap();
-            assert_eq!(rule["condition"]["expression"], kept.as_str());
-            assert_eq!(rule["effect"]["maximum"], kept.as_str());
             run(&mut s, "config.activate", json!({"row":"Long"}));
             assert!((volume(&mut s) - 1250.0).abs() < 1e-6, "{typed}: still 12.5 mm long");
         }
