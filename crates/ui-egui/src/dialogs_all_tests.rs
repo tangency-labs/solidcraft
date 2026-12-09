@@ -86,6 +86,29 @@ fn profile_refill_of_a_curve_pick_follows_its_sides_when_a_change_makes_a_twin()
     assert_eq!(profile_indices(ss, &profiles), vec![here]);
 }
 
+/// A loop that no region has exactly any more, as after a sketch pattern grows, is built from its
+/// closest match; the dialog refills with that region instead of none (#29098).
+#[test]
+fn profile_refill_of_a_curve_loop_follows_its_closest_match() {
+    use solidcraft_engine::doc::FeatureKind;
+    let mut h = Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [4, 4]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let made = h.app.run("solid.extrude", json!({"sketch": sketch, "profiles": [0], "distance": 2})).unwrap();
+    let feature = made["feature"].as_u64().unwrap();
+    let Some(FeatureKind::Extrude { profiles, .. }) = h.app.session.doc.feature(feature).map(|f| f.kind.clone()) else { panic!("an extrude") };
+    let mut loops = match profiles {
+        ProfileSel::Curves { loops, .. } => loops,
+        _ => vec![h.app.session.world_state().unwrap().sketch(sketch).unwrap().profiles[0].outer_curves.clone()],
+    };
+    // One of its sides is now a curve the sketch no longer has.
+    loops[0][0] = "gone".into();
+    let state = h.app.session.world_state().unwrap();
+    let selection = ProfileSel::Curves { loops, sides: Vec::new() };
+    assert_eq!(profile_indices(state.sketch(sketch).unwrap(), &selection), vec![0]);
+}
+
 #[test]
 fn profile_refill_resolves_each_region_once_for_extrude_and_sweep() {
     for command in ["solid.extrude", "solid.sweep"] {
@@ -304,6 +327,58 @@ fn point_at_edge_and_plane_picks_a_construction_axis() {
         let points = solidcraft_engine::view::construction_points(&h.app.session);
         assert_eq!(points.len(), 1);
         assert!(points[0].2.dist(Vec3::new(20.0, 10.0, 0.0)) < 1e-9, "{:?}", points[0].2);
+    }
+}
+
+#[test]
+fn point_through_two_edges_accepts_preselected_axes() {
+    for (first, second, expected) in [("DiagA", "DiagB", Vec3::new(30.0, 20.0, 20.0)), ("X", "Y", Vec3::ZERO)] {
+        let mut h = Harness::new();
+        h.app.run("construct.axis.two_points", json!({"a":{"point":[0,0,20]},"b":{"point":[60,40,20]},"name":"DiagA"})).unwrap();
+        h.app.run("construct.axis.two_points", json!({"a":{"point":[60,0,20]},"b":{"point":[0,40,20]},"name":"DiagB"})).unwrap();
+        let a = Sel::Axis { name: first.into() };
+        let b = Sel::Axis { name: second.into() };
+        h.app.session.selection = vec![a.clone(), b.clone()];
+        let d = Dialog::for_command(&h.app, "construct.point.two_edges").unwrap();
+        assert_eq!(d.inputs[0].items, vec![a], "{first}, {second}: First edge takes axis");
+        assert_eq!(d.inputs[1].items, vec![b], "{first}, {second}: Second edge takes axis");
+        let commands = apply_commands(&h.app, &d).unwrap();
+        assert_eq!(commands[0].1["a"], json!({"axis": first}));
+        assert_eq!(commands[0].1["b"], json!({"axis": second}));
+        for (command, params) in commands {
+            h.app.run(&command, params).unwrap();
+        }
+        let points = solidcraft_engine::view::construction_points(&h.app.session);
+        assert_eq!(points.len(), 1);
+        assert!(points[0].2.dist(expected) < 1e-9, "{first}, {second}: {:?}", points[0].2);
+    }
+}
+
+#[test]
+fn point_through_two_edges_picks_construction_axes() {
+    for browser in [true, false] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.tree.collapsed.insert("c0/features".into());
+        h.app.run("construct.axis.two_points", json!({"a":{"point":[0,0,20]},"b":{"point":[60,40,20]},"name":"DiagA"})).unwrap();
+        h.app.run("construct.axis.two_points", json!({"a":{"point":[60,0,20]},"b":{"point":[0,40,20]},"name":"DiagB"})).unwrap();
+        h.app.session.selection = vec![Sel::Axis { name: "DiagA".into() }];
+        h.app.start("construct.point.two_edges");
+        h.frames(4);
+        let axis_b = Sel::Axis { name: "DiagB".into() };
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.candidate(&h.app.session, &Hit::Axis { name: "DiagB".into() }), Some(axis_b.clone()));
+        assert!(fits(d.inputs[0].accept, &Sel::Edge { body: "Body1".into(), index: 0, point: Vec3::ZERO }));
+        assert!(fits(d.inputs[0].accept, &Sel::SketchCurve { id: "l1".into(), sketch: None }));
+        let target = if browser { json!({"handle":"row:DiagB"}) } else { json!({"world":[60,0,20]}) };
+        h.step(&json!({"click":target})).unwrap();
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items, vec![axis_b], "browser: {browser}");
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none());
+        let points = solidcraft_engine::view::construction_points(&h.app.session);
+        assert_eq!(points.len(), 1);
+        assert!(points[0].2.dist(Vec3::new(30.0, 20.0, 20.0)) < 1e-9, "{:?}", points[0].2);
     }
 }
 
@@ -2862,7 +2937,7 @@ fn picked_geometry_list_resolves_only_visible_labels() {
                 clearable: true,
                 expanded: Some(expanded),
                 chain: None,
-                listed: expanded.then_some(PickList { count, label: &label, missing: 0 }),
+                listed: expanded.then_some(PickList { count, label: &label, missing: 0, turn: None }),
             };
             crate::tool_form::render(ui, [Field::accessory("test_pick", Accessory::GeometryPick(&pick, &mut outcome))]);
         });
