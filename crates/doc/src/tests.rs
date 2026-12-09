@@ -410,6 +410,69 @@ lines"
         }
     }
 
+    /// A fillet weld's face set on each half (#24180 W23): the second half's contour `face2` and
+    /// height `h2`, saved only when set.
+    fn halves() -> crate::weld::WeldSettings {
+        crate::weld::WeldSettings {
+            different_halves: true,
+            face2: Some("concave".into()),
+            size: [("a".into(), 3.), ("h2".into(), 0.5)].into_iter().collect(),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn a_saved_weld_with_halves_round_trips() {
+        let settings = halves();
+        settings.validate().unwrap();
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["face2"], "concave");
+        assert_eq!(json["size"]["h2"], 0.5);
+        let back: crate::weld::WeldSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(back, settings);
+    }
+    #[test]
+    fn an_older_weld_without_halves_saves_no_face2() {
+        let json = serde_json::to_value(crate::weld::WeldSettings::default()).unwrap();
+        assert!(json.get("face2").is_none(), "{json}");
+        let older: crate::weld::WeldSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(older.face2, None);
+    }
+    #[test]
+    fn face2_on_a_butt_weld_is_refused() {
+        let butt = crate::weld::WeldSettings {
+            weld_type: "butt".into(),
+            size: [("h".into(), 1.)].into_iter().collect(),
+            face2: Some("flat".into()),
+            ..Default::default()
+        };
+        assert_eq!(butt.validate().unwrap_err(), "the second half's face belongs to a fillet weld");
+        let mut unknown = halves();
+        unknown.face2 = Some("wavy".into());
+        assert!(unknown.validate().is_err());
+        // an older file's switch on another type opens: it is ignored, not refused
+        let switched = crate::weld::WeldSettings { face2: None, different_halves: true, ..butt };
+        switched.validate().unwrap();
+    }
+    #[test]
+    fn h2_on_a_butt_weld_is_refused() {
+        let butt = crate::weld::WeldSettings {
+            weld_type: "butt".into(),
+            size: [("h".into(), 1.), ("h2".into(), 1.)].into_iter().collect(),
+            ..Default::default()
+        };
+        assert_eq!(butt.validate().unwrap_err(), "the second half's face belongs to a fillet weld");
+    }
+    #[test]
+    fn the_symbol_shows_no_contour_when_the_halves_differ() {
+        let contour = |s: &crate::weld::WeldSettings| s.symbol().unwrap().arrow_side.unwrap().contour;
+        assert_eq!(contour(&halves()), None, "convex and concave halves");
+        let same = crate::weld::WeldSettings { face2: Some("convex".into()), ..halves() };
+        assert!(contour(&same).is_some(), "both halves convex");
+        let unset = crate::weld::WeldSettings { face2: None, ..halves() };
+        assert!(contour(&unset).is_some(), "no face2: the second half takes the first's");
+        let off = crate::weld::WeldSettings { different_halves: false, ..halves() };
+        assert!(contour(&off).is_some(), "switch off");
+    }
     #[test]
     fn weld_tolerances_are_left_out_of_files_until_set_and_replace_the_silent_band() {
         use crate::weld::WeldSettings;
