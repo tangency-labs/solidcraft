@@ -16,8 +16,9 @@ pub struct Saving {
     /// How far the file is written, and its Cancel: until the file is replaced, a cancelled save
     /// leaves the file and its backup as they were, and the design unsaved.
     pub(crate) progress: std::sync::Arc<solidcraft_engine::doc::progress::Progress>,
-    /// An agent's save (#29137): answered once it is taken up.
-    request: Option<ControlSave>,
+    /// An agent's save (#29137): answered once it is taken up. Boxed: a save still under way is
+    /// handed back by `take_outcome`, and most saves are the window's own.
+    request: Option<Box<ControlSave>>,
 }
 
 /// What an agent's save, sent through the control channel, is answered and taken up with.
@@ -112,7 +113,7 @@ impl Saving {
         self.command
     }
 
-    fn take_outcome(self, wait: bool) -> Result<(SaveFinished, Option<ControlSave>), Self> {
+    fn take_outcome(self, wait: bool) -> Result<(SaveFinished, Option<Box<ControlSave>>), Self> {
         let Self { command, done, progress, request } = self;
         match done {
             SaveDone::Single(rx) => {
@@ -272,7 +273,7 @@ pub(crate) fn start_control(app: &mut SolveApp, command: &'static str, req: &cra
             return false;
         }
         let request = ControlSave { reply: req.reply.clone(), params, check, scope, chat_turn: req.chat_turn.clone() };
-        app.saving = Some(Saving { command, done: SaveDone::Single(rx), progress, request: Some(request) });
+        app.saving = Some(Saving { command, done: SaveDone::Single(rx), progress, request: Some(Box::new(request)) });
         true
     })
 }
@@ -281,8 +282,13 @@ pub(crate) fn start_control(app: &mut SolveApp, command: &'static str, req: &cra
 /// as `SolveApp::run` takes up a save it ran: the same `design.saved`, echo, status line, recent
 /// file and reply. A tab left or closed meanwhile takes it up as it takes up the window's own
 /// Save, and so does a save stopped from its row in the operations panel.
-fn finish_control(app: &mut SolveApp, command: &'static str, outcome: Option<(Session, solidcraft_engine::Result<Value>)>, request: ControlSave) {
-    let ControlSave { reply, params, check, scope, chat_turn } = request;
+fn finish_control(
+    app: &mut SolveApp,
+    command: &'static str,
+    outcome: Option<(Session, solidcraft_engine::Result<Value>)>,
+    request: Box<ControlSave>,
+) {
+    let ControlSave { reply, params, check, scope, chat_turn } = *request;
     let cancelled = matches!(&outcome, Some((_, Err(solidcraft_engine::EngineError::Cancelled(_)))));
     let r = solidcraft_engine::io::vfs::scoped(scope, || {
         crate::agent_chat::with_tool_request(app, chat_turn.as_ref(), |app| take_up_control(app, command, &params, outcome, cancelled))
