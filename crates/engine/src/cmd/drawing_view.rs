@@ -775,6 +775,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = InspectResult {
         view: ids::encode(view.id),
         sheet: ids::encode(view.sheet),
+        breaks: view.breaks.as_ref().map(Into::into),
         kind: view.kind.name(),
         source: ids::encode(resolved.source),
         parent: view.kind.parent().map(ids::encode),
@@ -1661,7 +1662,8 @@ fn base(s: &mut Session, p: &Value) -> Result<Value> {
     let place = ViewPlace::At([position.x, position.y]);
     let kind = ViewKind::Base { source, view: direction };
     let percent = request.reference_shown_percent.unwrap_or(0.0);
-    let mut view = View { id, sheet, kind, place, settings, reference_shown_percent: percent, centre_marks: None, label: None, rotation: 0.0 };
+    let mut view =
+        View { id, sheet, kind, place, settings, reference_shown_percent: percent, centre_marks: None, breaks: None, label: None, rotation: 0.0 };
     // The record's rules first, at 1:1 unless a scale is given, so a bad direction, percent or place
     // is refused as the record says; then what it shows; then the fitted scale, which is saved. With
     // nothing to measure, 1:1.
@@ -1721,6 +1723,7 @@ fn projected(s: &mut Session, p: &Value) -> Result<Value> {
         settings: ViewOverrides::default(),
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     };
@@ -1794,6 +1797,7 @@ fn auxiliary(s: &mut Session, p: &Value) -> Result<Value> {
         settings: ViewOverrides::default(),
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     };
@@ -1870,6 +1874,7 @@ fn along_reference(
         settings: ViewOverrides::default(),
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     };
@@ -2029,6 +2034,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
             label: None,
             centre_marks: None,
             rotation: 0.0,
+            breaks: None,
         })]);
     }
     let [main, top, right, iso] = ids;
@@ -2046,6 +2052,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
             label: None,
             centre_marks: None,
             rotation: 0.0,
+            breaks: None,
         };
         let projected = |id, side: ProjectedSide, at: Vec2| View {
             id,
@@ -2057,6 +2064,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
             label: None,
             centre_marks: None,
             rotation: 0.0,
+            breaks: None,
         };
         let mut views = vec![base(main, direction, at[0]), projected(top, top_side, at[1]), projected(right, right_side, at[2])];
         if with_iso {
@@ -2371,6 +2379,7 @@ fn flat(s: &mut Session, p: &Value) -> Result<Value> {
         settings,
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     };
@@ -2612,7 +2621,7 @@ fn detail(s: &mut Session, p: &Value) -> Result<Value> {
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(DETAIL, e.to_string()))?;
     let kind = ViewKind::Detail { parent, boundary };
     let settings = ViewOverrides { scale: Some(scale), ..ViewOverrides::default() };
-    let view = View { id, sheet, kind, place, settings, reference_shown_percent: 0.0, centre_marks: None, label: None, rotation: 0.0 };
+    let view = View { id, sheet, kind, place, settings, reference_shown_percent: 0.0, centre_marks: None, breaks: None, label: None, rotation: 0.0 };
     s.edit_drawing(DETAIL, |d| {
         d.add_views([Arc::new(view)]);
         d.give_letter(id).map_err(|e| bad(DETAIL, e.to_string()))?;
@@ -2663,6 +2672,7 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
         label: None,
         centre_marks: None,
         rotation: 0.0,
+        breaks: None,
     };
     let mut staged = Drawing::clone(&record);
     staged.add_views([Arc::new(view.clone())]);
