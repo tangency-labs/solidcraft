@@ -1689,6 +1689,7 @@ fn a_copy_with_history_undoes_like_the_session_it_copies() {
 /// others' keys on it (about 170, nearly all unknown to it) checked the same thing 170 times.
 #[test]
 fn hostile_params_never_panic() {
+    let started = std::time::SystemTime::now();
     // `file.slicers` gets every hostile value like every command, but lists made-up slicers (none)
     // instead of searching this machine's programs on each of its ~5,600 calls: a third of a second
     // a call on Windows, half an hour in all. The tests that make slicers up take turns, and
@@ -1965,6 +1966,17 @@ fn hostile_params_never_panic() {
         workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
     });
     assert!(internal.is_empty(), "commands panicked:\n{}", internal.join("\n"));
+    // No hostile value became a file in the folder the test runs in: a command that writes where
+    // it's told is skipped above and writes into a temporary folder in its own test. The margin
+    // allows for file times rounded down; files left by older runs are older still.
+    let since = started.checked_sub(std::time::Duration::from_secs(2)).unwrap_or(started);
+    let values = hostile_values();
+    let stray: Vec<&str> =
+        values.iter().filter_map(Value::as_str).filter(|name| std::fs::metadata(name).and_then(|m| m.modified()).is_ok_and(|t| t >= since)).collect();
+    for name in &stray {
+        let _ = std::fs::remove_file(name);
+    }
+    assert!(stray.is_empty(), "a command wrote hostile values as files in {:?}: {stray:?}", std::env::current_dir());
 }
 
 /// #6651: a list parameter of the wrong type is refused, not read as an empty list. An empty
