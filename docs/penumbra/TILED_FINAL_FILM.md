@@ -76,3 +76,27 @@ See [machine-readable evidence](../../tools/penumbra/evidence/tiled-final-film.j
    temporal edges on an Opus motion sequence. Keep raw masters immutable.
 4. Only then run the original complete scene at 4K Final, followed by 8K and
    the 60-second 4K showcase. No upscaling or synthetic image substitutes.
+
+## Dense geometry capacity
+
+Tiled Final admits up to 1,250,000 triangles, subject to a negotiated storage
+binding of up to 256 MiB and a 2 GiB work estimate. A shared, physical
+host-memory ledger and the packed-buffer checks still apply. The normal host
+and older 750,000-triangle benchmark retain their existing caps.
+
+On Radeon RX 9070 XT, the synthetic 511-body / 1,250,000-triangle fixture
+completed at 7680×4320, 2× supersampling, 2 spp (8 subpixel paths per
+output pixel), with decoded PNG and a matching full-window linear RGBA EXR.
+Preflight estimated 1,841,185,696 bytes. The 1,250,002-triangle case refused.
+Software Vulkan negotiated only 128 MiB per binding, correctly refused the
+1,250,000-triangle tier, passed 8K 2× preflight at 800,000 triangles and
+rendered that fallback fixture at 513×289. This is a geometry and film test,
+not an optical quality or performance claim.
+
+```sh
+PENUMBRA_CAPACITY_8K=1 cargo run --release -p solidcraft-gpu --example penumbra_tiled_scene_capacity -- /path/to/new-results
+```
+
+With the same 603-body Opus V derivative, the 4K native check passed beyond
+the old geometry refusal but still refused the bounded optical placement.
+No complete Opus V frame was emitted.
