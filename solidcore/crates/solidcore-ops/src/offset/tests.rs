@@ -9816,6 +9816,89 @@ fn a_box_whose_open_top_is_split_from_its_other_half_on_one_plane_is_no_overhang
     assert!(rel(got, 776.0) < 1e-9, "{got} vs 776");
 }
 
+/// solidcraft#29345: a closed fit-point spline (~2.4 m across) extruded 1000 mm, its top rim
+/// rounded by a closed-form plane-and-wall fillet of radius 90 or 120 mm, and hollowed by a
+/// closed shell whose wall (77 or 85 mm) is near the fillet radius. On the closed-form fillet
+/// net the plane row's first and last control points differed by 2 ulps (~4.5e-13 mm), so
+/// `sheets::seam_meets` (which checked bit-equality `first == last`) left the offset seam
+/// unclosed; the resulting ~1.8e-12 mm overshoot across the seam was then flagged by
+/// `SmBSplineSurface::Test #5 Bad NonMonotonic CPts` as a 180-degree reversal.
+#[test]
+fn a_closed_shell_of_a_filleted_spline_extrusion_near_the_fillet_radius_builds() {
+    all_fixes();
+    let pts: [[f64; 4]; 25] = [
+        [1200.0, 0.0, 0.0, 1.0],
+        [1227.015841517122, 213.884740219935, 0.0, 1.0],
+        [1090.4900939101392, 475.21786197926656, 0.0, 1.0],
+        [909.0, 606.0, 0.0, 1.0],
+        [661.6703136081389, 784.2262848921146, 0.0, 1.0],
+        [330.8351568040695, 720.0, 0.0, 1.0],
+        [0.0, 720.0, 0.0, 1.0],
+        [-330.83515680406947, 720.0, 0.0, 1.0],
+        [-661.6703136081389, 784.2262848921146, 0.0, 1.0],
+        [-909.0, 606.0, 0.0, 1.0],
+        [-1090.4900939101392, 475.21786197926656, 0.0, 1.0],
+        [-1227.0158415171222, 213.88474021993497, 0.0, 1.0],
+        [-1200.0, 0.0, 0.0, 1.0],
+        [-1173.1737301009755, -212.38389945344682, 0.0, 1.0],
+        [-985.0929787619214, -377.982976762981, 0.0, 1.0],
+        [-789.0, -526.0, 0.0, 1.0],
+        [-534.9645129556301, -717.7538140645332, 0.0, 1.0],
+        [-267.48225647781504, -880.0, 0.0, 1.0],
+        [0.0, -880.0, 0.0, 1.0],
+        [267.48225647781504, -880.0, 0.0, 1.0],
+        [534.9645129556301, -717.7538140645332, 0.0, 1.0],
+        [789.0, -526.0, 0.0, 1.0],
+        [985.0929787619214, -377.982976762981, 0.0, 1.0],
+        [1173.1737301009755, -212.3838994534468, 0.0, 1.0],
+        [1200.0, 0.0, 0.0, 1.0],
+    ];
+    let distinct = [
+        0.0,
+        1.0,
+        2.3627723754130674,
+        3.725544750826135,
+        4.725544750826135,
+        5.718527696851434,
+        7.004922079317076,
+        8.291316461782719,
+        9.284299407808017,
+    ];
+    let mults = [4usize, 3, 3, 3, 3, 3, 3, 3, 4];
+    let knots: Vec<f64> = distinct
+        .iter()
+        .zip(mults)
+        .flat_map(|(&x, m)| std::iter::repeat_n(x, m))
+        .collect();
+    let profile = vec![crate::sweep::Curve::Nurbs {
+        degree: 3,
+        points: pts.to_vec(),
+        knots,
+    }];
+    let b = crate::sweep::extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        1000.0,
+        0.0,
+        crate::sweep::DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let edge = edge_at(&b, [0.0, -880.0, 1000.0]);
+    blend(&b, Blend::Round, &[edge], &[90.0], &[], Corners::Filled).unwrap();
+    let o = order(&b);
+    shell(&b, &o, &[], -77.0).unwrap_or_else(|e| panic!("radius=90, wall=77: {e:?}"));
+    b.check_solid().unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "radius=90, wall=77: {}", report.text);
+    let got = volume(&b);
+    let want_vol = 853_398_249.80;
+    assert!(
+        rel(got, want_vol) < 1e-5,
+        "radius=90, wall=77: got {got}, want {want_vol}"
+    );
+}
+
 /// solidcraft#29336: a sphere of radius 500 cut flat 0.00025 below its pole (leaving a flat
 /// disc of radius 0.5), with a cylindrical notch of radius 0.06 cut 0.5 down into the rim at
 /// (0.4964018603218457, 0.0598759597332938), shelled inward open at the flat. At the rim the
