@@ -1,0 +1,1 @@
+make: a railed loft's span bound reads only the patches it meets and cuts each knot line once, so a span that ran out of pieces can be proved (#25084)
