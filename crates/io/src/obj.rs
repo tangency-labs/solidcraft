@@ -89,7 +89,9 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                 let is_o = line.starts_with('o');
                 // The name is the rest of the line as written. A `#` in it is part of the name
                 // (`o Part #2`, as this crate's writer names a body called that), not a comment.
-                let name = raw.split_whitespace().skip(1).collect::<Vec<_>>().join(" ");
+                // A `#` right after the keyword (`o# note`) leaves no name at all.
+                let mut words = raw.split_whitespace();
+                let name = if matches!(words.next(), Some("o" | "g")) { words.collect::<Vec<_>>().join(" ") } else { String::new() };
                 if name.is_empty() || (!is_o && named_by_o) {
                     continue;
                 }
@@ -279,6 +281,10 @@ mod tests {
         let (objs, warnings) = read_obj(src.as_bytes(), "x").unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(objs.iter().map(|o| (o.name.as_str(), o.triangles.len())).collect::<Vec<_>>(), [("Tri", 1)]);
+        // A comment right after the keyword names nothing, so the groups after it are still read.
+        let src = "o# a note\nv 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\ng First\nf 1 2 3\ng Second\nf 1 2 4\n";
+        let (objs, _) = read_obj(src.as_bytes(), "x").unwrap();
+        assert_eq!(objs.iter().map(|o| (o.name.as_str(), o.triangles.len())).collect::<Vec<_>>(), [("First", 1), ("Second", 1)]);
     }
 
     #[test]
