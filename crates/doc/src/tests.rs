@@ -243,9 +243,9 @@ mod weld_tests {
     }
     #[test]
     fn weld_data_fields_validate_round_trip_and_stay_out_of_older_saves() {
-        use crate::weld::{WeldNdt, WeldSettings};
+        use crate::weld::{WeldNdt, WeldSettings, WeldTreatment};
         let plain = serde_json::to_value(WeldSettings::default()).unwrap();
-        for key in ["position", "quality", "wps", "ndt", "tail_text", "filler"] {
+        for key in ["position", "quality", "wps", "ndt", "tail_text", "filler", "treatment"] {
             assert!(plain.get(key).is_none(), "{key} is not saved while empty");
         }
         let full = WeldSettings {
@@ -256,6 +256,7 @@ mod weld_tests {
             ndt: Some(WeldNdt { methods: [("VT".into(), 100.), ("UT".into(), 10.)].into_iter().collect(), note: Some("to ISO 17640".into()) }),
             tail_text: Some("see note 4".into()),
             filler: Some("ISO 14341-A G 42 4 M21 3Si1".into()),
+            treatment: Some(WeldTreatment { preheat: Some("min 100 °C".into()), pwht: Some("stress relief, see WPS".into()), low_hydrogen: true }),
             ..Default::default()
         };
         full.validate().unwrap();
@@ -291,6 +292,20 @@ mod weld_tests {
         assert!(bad(|s| s.ndt = Some(WeldNdt { methods: [("UT".into(), 0.)].into_iter().collect(), note: None })));
         assert!(bad(|s| s.ndt = Some(WeldNdt { methods: [("UT".into(), 100.5)].into_iter().collect(), note: None })));
         assert!(!bad(|s| s.ndt = Some(WeldNdt { methods: Default::default(), note: Some("visual only".into()) })));
+        // a treatment needs one of its fields; its texts are plain lines (W39)
+        assert!(bad(|s| s.treatment = Some(WeldTreatment::default())));
+        assert!(bad(|s| s.treatment = Some(WeldTreatment { preheat: Some("x".repeat(65)), ..Default::default() })));
+        assert!(bad(|s| s.treatment = Some(WeldTreatment {
+            pwht: Some(
+                "two
+lines"
+                    .into()
+            ),
+            ..Default::default()
+        })));
+        assert!(!bad(|s| s.treatment = Some(WeldTreatment { low_hydrogen: true, ..Default::default() })));
+        let only = serde_json::to_value(WeldTreatment { low_hydrogen: true, ..Default::default() }).unwrap();
+        assert_eq!(only, serde_json::json!({"low_hydrogen": true}), "unset fields are not saved");
     }
     #[test]
     fn weld_numbers_renumber_in_creation_order_and_labels_stay_unique() {
@@ -3952,7 +3967,7 @@ fn frame_member_pairs_default_to_none_and_round_trip() {
     assert_eq!(*next_pair, 0);
     assert_eq!(serde_json::to_value(&kind).unwrap(), old);
     let with_pairs = serde_json::json!({"type": "frame_member", "profile": profile, "pairs": [
-        {"id": "pair1", "a": {"type": "vertex", "at": [0.0, 0.0, 0.0]}, "b": {"type": "construct_point", "name": "Top"}},
+        {"id": "pair1", "a": {"type": "vertex", "at": [0.0, 0.0, 0.0]}, "b": {"type": "construct_point", "feature": 7}},
         {"id": "pair3", "a": {"type": "sketch_point", "sketch": 3, "point": "p1"}, "b": {"type": "origin"}}
     ], "next_pair": 4});
     let kind: FeatureKind = serde_json::from_value(with_pairs.clone()).unwrap();
@@ -4557,7 +4572,7 @@ fn an_extrude_to_the_construction_point_of_another_component_ends_level_with_it(
     f.component = part;
     let FeatureKind::Extrude { extent, .. } = &mut f.kind else { panic!("an extrude") };
     extent.to = Some(crate::FacePick(Vec3::new(50.0, 50.0, 25.0)));
-    extent.to_ref = Some(crate::ObjectRef(crate::construct::GeoRef::ConstructPoint { name: "Stop".into() }));
+    extent.to_ref = Some(crate::ObjectRef(crate::construct::GeoRef::ConstructPoint { feature: point.into() }));
 
     let mut model = Model::new();
     model.evaluate(&doc);
@@ -5953,7 +5968,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
         .add_feature(
             FeatureKind::ConstructionAxis {
                 def: crate::construct::AxisDef::TwoPoints {
-                    a: crate::construct::GeoRef::ConstructPoint { name: "PointA".into() },
+                    a: crate::construct::GeoRef::ConstructPoint { feature: pt_a.into() },
                     b: crate::construct::GeoRef::Point { p: Vec3::new(0.0, 0.0, 20.0) },
                 },
             },
@@ -5982,7 +5997,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
     let pt_foreign = doc
         .add_feature(
             FeatureKind::ConstructionPoint {
-                def: crate::construct::PointDef::At { point: crate::construct::GeoRef::ConstructPoint { name: "PointA".into() } },
+                def: crate::construct::PointDef::At { point: crate::construct::GeoRef::ConstructPoint { feature: pt_a.into() } },
             },
             Some("PtForeign"),
         )
@@ -6010,20 +6025,20 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
         .unwrap();
     doc.feature_mut(move_about).unwrap().component = comp_b;
 
-    // 4) Sketch in CompB projecting LinkSource::Plane { name: "PlaneA" } and LinkSource::Axis { name: "AxisA" }.
+    // 4) Sketch in CompB projecting construction plane PlaneA and construction axis AxisA.
     let mut sk = Sketch::new();
     let p0 = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
     let p1 = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
     sk.add_line_pts(p0, p1, None).unwrap();
     sk.add_link(
         solidcraft_sketch::LinkKind::Project,
-        solidcraft_sketch::LinkSource::Plane { name: "PlaneA".into() },
+        solidcraft_sketch::LinkSource::ConstructionPlane { feature: plane_a },
         &[solidcraft_sketch::LinkGeom::Line(Vec2::new(13.0, -5.0), Vec2::new(13.0, 5.0))],
     )
     .unwrap();
     sk.add_link(
         solidcraft_sketch::LinkKind::Project,
-        solidcraft_sketch::LinkSource::Axis { name: "AxisA".into() },
+        solidcraft_sketch::LinkSource::ConstructionAxis { feature: axis_a },
         &[solidcraft_sketch::LinkGeom::Line(Vec2::new(10.0, -5.0), Vec2::new(10.0, 5.0))],
     )
     .unwrap();
@@ -6152,7 +6167,7 @@ fn capture_position_is_current_saved_adopt_and_adopt_solved_sketches() {
     sk.add_line_pts(p0, p1, None).unwrap();
     sk.add_link(
         solidcraft_sketch::LinkKind::Project,
-        solidcraft_sketch::LinkSource::Plane { name: "PlaneA".into() },
+        solidcraft_sketch::LinkSource::ConstructionPlane { feature: plane_a },
         &[solidcraft_sketch::LinkGeom::Line(Vec2::new(30.0, -5.0), Vec2::new(30.0, 5.0))],
     )
     .unwrap();
@@ -6362,7 +6377,7 @@ fn capture_position_moved_component_sketch_same_and_foreign_axis_links_match_col
         id
     };
 
-    let sk_same_axis = make_sketch(&mut doc, solidcraft_sketch::LinkSource::Axis { name: "AxB".into() }, "SkSameAxis");
+    let sk_same_axis = make_sketch(&mut doc, solidcraft_sketch::LinkSource::ConstructionAxis { feature: ax_b }, "SkSameAxis");
     let sk_same_datum = make_sketch(&mut doc, solidcraft_sketch::LinkSource::Axis { name: format!("o:{occ_b}/origin/Y") }, "SkSameDatum");
     let sk_foreign_datum = make_sketch(&mut doc, solidcraft_sketch::LinkSource::Axis { name: format!("o:{occ_a}/origin/Y") }, "SkForeignDatum");
 

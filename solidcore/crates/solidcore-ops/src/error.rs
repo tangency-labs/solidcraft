@@ -472,6 +472,20 @@ pub enum Error {
         /// The index of the edge it runs on into.
         continues_into: usize,
     },
+    /// A variable round of closed edge `edge` (its index) whose radius law has a corner where
+    /// the edge closes: its slope along the edge at the start differs from its slope at the end
+    /// (the kernel's `BlendRefusal::LawCornerWhereItCloses`, #24765). The round's two ends at
+    /// the edge's one vertex are two circles of one ball, which a round closing on itself joins
+    /// only where they nearly coincide. Given in place of the round's own failure to build (a
+    /// generic kernel failure, [`Error::BlendFailed`], or a result that is not a solid) because
+    /// the law has that corner, not as a proof that the corner caused it: the failure is kept as
+    /// `cause`. A law with one slope at both ends has no such corner.
+    LawCornerWhereItCloses {
+        /// The closed edge's index.
+        edge: usize,
+        /// The round's own failure, which this is given in place of.
+        cause: Box<Error>,
+    },
     /// A round too small to change the part or to build (the kernel's
     /// `BlendRefusal::RoundTooSmall`): it lies within the edge's tolerance of the edge, or is
     /// narrower across its faces than eight times the body's tolerance.
@@ -757,6 +771,7 @@ impl Error {
             Error::Unported(..) => "Unported",
             Error::EdgeNotBlendable { .. } => "EdgeNotBlendable",
             Error::ContinuesInto { .. } => "ContinuesInto",
+            Error::LawCornerWhereItCloses { .. } => "LawCornerWhereItCloses",
             Error::RoundTooSmall { .. } => "RoundTooSmall",
             Error::SeamMismatch { .. } => "SeamMismatch",
             Error::EdgeLeftBehind { .. } => "EdgeLeftBehind",
@@ -963,6 +978,7 @@ impl Error {
             | Error::ChangedMeanwhile
             | Error::NotOneFoot { .. }
             | Error::LoopLeftOpen(..)
+            | Error::LawCornerWhereItCloses { .. }
             | Error::Record(..)
             | Error::EdgeNotBlendable { .. }
             | Error::SeamMismatch { .. }
@@ -1883,6 +1899,13 @@ impl std::fmt::Display for Error {
                 f,
                 "the blend of edge {edge} cannot end where it runs on into edge {continues_into}"
             ),
+            Error::LawCornerWhereItCloses { edge, cause } => write!(
+                f,
+                "the variable round of closed edge {edge} did not build; its radius law changes \
+                 slope where the closed edge meets itself, which this blend cannot build except \
+                 when the two ends nearly coincide; give the law the same slope at both ends \
+                 (the round's failure: {cause})"
+            ),
             Error::RoundTooSmall { edge, smallest, .. } => write!(
                 f,
                 "the round of edge {edge} is too small to change the part: the smallest is {smallest}"
@@ -2034,6 +2057,7 @@ fn typed(e: SolidError) -> Error {
                     face,
                     edge,
                     in_other,
+                    ..
                 }) => Error::LoopLeftOpen(OpenLoop::SectorsDisagree {
                     face: face.index(),
                     edge: edge.index(),

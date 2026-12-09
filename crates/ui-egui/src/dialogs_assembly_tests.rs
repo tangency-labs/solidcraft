@@ -726,6 +726,16 @@ fn secondary_alignment_filter_covers_construction_sketch_and_nested_occurrences(
             assert!(!alignment_accepts(&app.session, &d, &sel));
         }
     }
+    // A pick with an id is the construction it names, though an older design calls it after an
+    // origin axis or plane.
+    for (name, origin, axis) in [("BAxis", "X", true), ("BPlane", "XY", false)] {
+        let id = app.session.doc.find_feature(name).unwrap().id;
+        app.session.doc_mut().features.iter_mut().find(|f| f.id == id).unwrap().name = origin.into();
+        let sel = if axis { Sel::Axis { name: origin.into(), feature: Some(id) } } else { Sel::Plane { name: origin.into(), feature: Some(id) } };
+        let pick = alignment_pick(&app.session, &sel, false).unwrap();
+        assert_eq!(pick["reference"], json!({"type": if axis { "construction" } else { "construction_plane" }, "feature": id}));
+        assert_eq!(pick["occurrence"], json!(occ(&app, "B")));
+    }
     d.active = 2;
     let a = occ(&app, "A");
     let b = occ(&app, "B");

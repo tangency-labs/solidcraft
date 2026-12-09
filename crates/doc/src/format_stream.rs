@@ -3196,7 +3196,7 @@ fn validate_whole_profiles_str(s: &str) -> Result<()> {
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Vec<Vec<String>>, A::Error> {
             let mut holes = Vec::new();
             while let Some(raw) = seq.next_element::<&'de RawValue>()? {
-                if holes.len() >= 128 {
+                if holes.len() >= crate::profile_refs::MAX_MODEL_WHOLE_HOLES {
                     return Err(de::Error::custom("too many holes"));
                 }
                 let hole = parse_whole_loop(raw.get(), self.total).map_err(|_| de::Error::custom("invalid hole"))?;
