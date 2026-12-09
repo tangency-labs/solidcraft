@@ -6632,7 +6632,10 @@ pub(crate) fn bar_docked(
     let drawn = ctx.memory(|m| m.area_rect(window)).map_or(guess, |r| r.size());
     // Placed for its whole height: a card held short by the room below its top would stay short.
     let r = crate::canvas::dialog_by_bar(bar, bounds, side, drawn + egui::vec2(0.0, crate::ui_kit::Panel::wanted_height(ctx, window)))?;
-    let room = if bar.center().y < bounds.center().y { bounds } else { egui::Rect::from_min_max(bounds.min, egui::pos2(bounds.right(), r.bottom())) };
+    // The card keeps its surface's gap from the bottom of its room.
+    let gap = crate::ui_kit::Container::new(ctx, crate::ui_kit::Surface::Feature).gap();
+    let room =
+        if bar.center().y < bounds.center().y { bounds } else { egui::Rect::from_min_max(bounds.min, egui::pos2(bounds.right(), r.bottom() + gap)) };
     Some(BarDocked { at: egui::pos2(r.right(), r.top().max(bounds.top())), drawn, room })
 }
 
