@@ -285,6 +285,7 @@
     "section.plane_row": "{n}. sekzioa",
     "section.hatch_lines": "Marradura-lerroak",
     "section.plane_copy_hint": "Eraikuntza-planoa editatzeak edo ezabatzeak ebaki hau dagoen bezala uzten du.",
-    "ui.quantity": "Kopurua"
+    "ui.quantity": "Kopurua",
+    "ui.quantity_2": "Kopurua 2"
   }
 }
