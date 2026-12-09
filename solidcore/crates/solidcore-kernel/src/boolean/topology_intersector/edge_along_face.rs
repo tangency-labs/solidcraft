@@ -142,6 +142,10 @@ fn side_classes<O>(pair: &FacePairIntersection<O>, second: bool) -> &[CurveClass
     }
 }
 
+/// The handle an edge was first listed under, and the face pairs that cut one of its
+/// faces, each with whether the other operand's face is exact.
+type EdgePairs<O> = (O, Vec<(usize, bool)>);
+
 /// An interval to classify as on its edge: the pair, the curve, the interval, and the
 /// parameters on the edge its two ends drop onto.
 type Run = (usize, usize, usize, [f64; 2]);
@@ -164,7 +168,7 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
     // edge, with the handle the edge was first listed under; each pair with whether the
     // other operand's face is exact
     let mut spline: BTreeMap<(bool, EdgeId), bool> = BTreeMap::new();
-    let mut pairs_of: BTreeMap<(bool, EdgeId), (O, Vec<(usize, bool)>)> = BTreeMap::new();
+    let mut pairs_of: BTreeMap<(bool, EdgeId), EdgePairs<O>> = BTreeMap::new();
     for (pi, pair) in intersections.iter().enumerate() {
         if pair.2 {
             continue;
@@ -197,14 +201,13 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
                 let Some((eb, id)) = edge_of(&*brep, e) else {
                     continue;
                 };
-                let is_spline = match spline.get(&(second, id)) {
-                    Some(known) => *known,
-                    None => {
-                        let found = edge::curve(eb, id)?
-                            .is_some_and(|c| matches!(c.kind(), CurveKind::BSpline(_)));
-                        spline.insert((second, id), found);
-                        found
-                    }
+                let is_spline = if let Some(known) = spline.get(&(second, id)) {
+                    *known
+                } else {
+                    let found = edge::curve(eb, id)?
+                        .is_some_and(|c| matches!(c.kind(), CurveKind::BSpline(_)));
+                    spline.insert((second, id), found);
+                    found
                 };
                 if is_spline {
                     pairs_of
