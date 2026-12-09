@@ -945,6 +945,7 @@ pub fn wall(
 }
 
 /// The procedural sweep definition data for a screw wall produced by [`wall`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScrewWallSpec {
     /// The profile curve in its NURBS form (non-rational or rational 3D spline).
@@ -961,14 +962,39 @@ pub struct ScrewWallSpec {
     pub half_angles: Vec<f64>,
     /// Total turn angle, in radians (`v` in `[0, 1]` maps to `t = angle * v`).
     pub angle: f64,
-    /// Upper bound on the wall's axial lift deviation from the ideal screw surface (carried as a
-    /// record label; `adopt_sweeps` checks the net against it).
+    /// Upper bound on the wall's axial lift deviation (carried as a record label).
     pub bound: f64,
 }
 
+/// Closed-form upper bound on the rational quadratic lift error `E_l*(half)` for `0 < half <= pi/8`
+/// via non-cancelling 9-term alternating series for `K - 2` and `atan(x) - x / (1 + x^2)`.
+fn screw_lift_error_upper(half: f64) -> f64 {
+    let t2 = {
+        let tau = det::tan(0.5 * half);
+        tau * tau
+    };
+    let (mut k_m2, mut p) = (0.0_f64, t2);
+    for k in 1_u32..=9 {
+        let sign = if k % 2 == 1 { 1.0 } else { -1.0 };
+        k_m2 += sign * 4.0 * p / f64::from((2 * k - 1) * (2 * k + 1));
+        p *= t2;
+    }
+    if !(k_m2 > 0.0 && k_m2.is_finite()) {
+        return 0.0;
+    }
+    let x = det::sqrt(k_m2 / (4.0 + k_m2));
+    let x2 = x * x;
+    let (mut tail, mut q) = (0.0_f64, x * x2);
+    for k in 1_u32..=9 {
+        let sign = if k % 2 == 1 { 1.0 } else { -1.0 };
+        tail += sign * (f64::from(2 * k) / f64::from(2 * k + 1)) * q;
+        q *= x2;
+    }
+    ((x / (1.0 + x2)) * k_m2 - 2.0 * tail).max(0.0) * (1.0 + 128.0 * f64::EPSILON)
+}
+
 /// The procedural definition matching the screw wall [`wall`] builds for `curve` over `interval`
-/// under a checked `Motion::Screw`; `None` for any other motion or if the curve or span count
-/// fails.
+/// under a `Motion::Screw`; `None` for any other or invalid motion, coarse span, or curve failure.
 #[must_use]
 pub fn screw_wall_spec(
     motion: &Motion,
@@ -976,18 +1002,27 @@ pub fn screw_wall_spec(
     interval: [f64; 2],
     fit: f64,
 ) -> Option<ScrewWallSpec> {
+    if !(fit > 0.0 && fit.is_finite()) {
+        return None;
+    }
     let Motion::Screw {
         point,
         axis,
         angle,
         rise,
-    } = *motion
+    } = motion.checked().ok()?
     else {
         return None;
     };
     let (u_knots, net) = nurbs_of(curve, interval).ok()?;
     let pieces = screw_pieces(angle, rise, fit).ok()?;
     let half = 0.5 * angle / pieces as f64;
+    if pieces == 0
+        || pieces > MAX_SCREW_PIECES
+        || !(half > 0.0 && half <= core::f64::consts::TAU / 16.0)
+    {
+        return None;
+    }
     let profile = if matches!(curve, Curve::RationalSpline { .. }) {
         Curve::RationalSpline {
             knots: u_knots,
@@ -999,21 +1034,21 @@ pub fn screw_wall_spec(
             points: net.into_iter().map(|h| [h[0], h[1], h[2]]).collect(),
         }
     };
-    let stations: Vec<f64> = (0..=pieces)
-        .map(|k| angle * k as f64 / pieces as f64)
-        .collect();
-    let half_angles = vec![half; pieces];
-    let lead = (rise / angle).abs();
     let pitch = rise * core::f64::consts::TAU / angle;
-    let err = lead * super::screw::lift_error(half);
+    let err = (rise / angle).abs() * screw_lift_error_upper(half);
     let bound = err + 64.0 * f64::EPSILON * (err + rise.abs() + 1.0);
+    if !(pitch.is_finite() && pitch != 0.0 && bound.is_finite() && bound >= 0.0) {
+        return None;
+    }
     Some(ScrewWallSpec {
         profile,
         origin: point,
         axis,
         pitch,
-        stations,
-        half_angles,
+        stations: (0..=pieces)
+            .map(|k| angle * k as f64 / pieces as f64)
+            .collect(),
+        half_angles: vec![half; pieces],
         angle,
         bound,
     })

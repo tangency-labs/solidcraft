@@ -1590,7 +1590,7 @@ fn issue_22576_every_trimmed_wall_reports_its_profile_curve() {
 }
 
 /// A coaxial cylinder whose radius stays strictly off a multi-turn screw wall's profile certifies
-/// disjointness directly from the profile and control grid without running general SSI starts,
+/// disjointness on the net's control grid without running general SSI starts,
 /// while an intersecting cylinder still produces the exact crossing helix with zero SSI starts.
 #[test]
 fn disjoint_coaxial_cylinder_intersection_uses_zero_ssi_starts() {

@@ -630,7 +630,7 @@ fn an_arc_of_a_box_is_refused_by_name() {
 }
 
 /// Screw-swept walls from `swept_volume` carry `Surface::Sweep` procedural definitions alongside
-/// their NURBS nets and build valid bodies without redundant healing on open-edge prisms
+/// their NURBS nets, and the swept volume and the cut of a rod by it stay as before
 /// (tangency-labs/solidcore#3392).
 #[test]
 fn screw_swept_volume_walls_keep_procedural_sweep_labels() {
@@ -679,14 +679,12 @@ fn screw_swept_volume_walls_keep_procedural_sweep_labels() {
             _ => {}
         }
     }
+    // Of the eleven screw walls, six keep their label through the union of the prisms; the union
+    // gives the other five back as bare splines.
     assert_eq!(
-        sweep_faces + bare_splines,
-        11,
-        "expected 11 screw-wall faces"
-    );
-    assert!(
-        sweep_faces >= 6,
-        "expected procedural sweep labels on non-vertical screw walls, got {sweep_faces} sweep / {bare_splines} bare spline"
+        (sweep_faces, bare_splines),
+        (6, 5),
+        "procedural sweep labels / bare spline walls"
     );
 
     let threaded = boolean_with(rod, swept, BooleanOp::Subtract, Contract::Proved)
