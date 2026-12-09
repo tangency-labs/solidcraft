@@ -303,13 +303,16 @@ impl SessionStore {
         Self { sessions: HashMap::new(), max_sessions, generator }
     }
 
+    /// A new session's id; `None` only when no id could be generated. A full store first drops
+    /// the sessions unused for [`SESSION_IDLE_TTL`]. When none is that old, the session unused
+    /// the longest gives its seat: its client, if it is still there, reads `404` on its next
+    /// request and initializes again, as it does for any session the server has ended. Turning
+    /// the new client away instead kept every client out for up to a day once `max_sessions`
+    /// clients had come and gone without a `DELETE`.
     fn create(&mut self) -> Option<String> {
         if self.sessions.len() >= self.max_sessions {
             let now = Instant::now();
             self.sessions.retain(|_, last_used| now.saturating_duration_since(*last_used) < SESSION_IDLE_TTL);
-            if self.sessions.len() >= self.max_sessions {
-                return None;
-            }
         }
         for _ in 0..8 {
             let candidate = match &self.generator {
@@ -320,6 +323,12 @@ impl SessionStore {
                 continue;
             }
             if !self.sessions.contains_key(&candidate) {
+                if self.sessions.len() >= self.max_sessions {
+                    let longest_unused = self.sessions.iter().min_by_key(|(_, last_used)| **last_used).map(|(id, _)| id.clone());
+                    if let Some(id) = longest_unused {
+                        self.sessions.remove(&id);
+                    }
+                }
                 self.sessions.insert(candidate.clone(), Instant::now());
                 return Some(candidate);
             }
@@ -1141,8 +1150,15 @@ fn handle_post(
     let response_session_id = if initializing {
         if reply.as_ref().is_some_and(|r| r.get("result").is_some()) {
             let Some(sid) = shared.sessions().create() else {
-                return write_json_response(writer, 503, "Service Unavailable", None, &json!({"error": "too many active MCP sessions"}), keep_alive)
-                    .is_ok();
+                return write_json_response(
+                    writer,
+                    503,
+                    "Service Unavailable",
+                    None,
+                    &json!({"error": "could not create an MCP session ID"}),
+                    keep_alive,
+                )
+                .is_ok();
             };
             Some(sid)
         } else {
@@ -1541,6 +1557,33 @@ mod tests {
             format!("DELETE /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nMcp-Session-Id: {sid}\r\nConnection: close\r\n\r\n");
         assert_eq!(send_raw(addr, del.as_bytes()).status, 204);
         assert_eq!(post_json(addr, Some(token), Some(&sid), &ping).status, 404);
+
+        stop.stop();
+        handle.join().unwrap().unwrap();
+    }
+
+    /// A client that never sends `DELETE` leaves its session behind. When the store is full, a
+    /// new client takes the seat of the session unused the longest; it was turned away with 503
+    /// until the others had been idle for a day.
+    #[test]
+    fn a_full_session_store_gives_the_seat_unused_the_longest_to_a_new_client() {
+        let token = "session-seats-token-0123456789abcdef";
+        let (addr, stop, handle) = start_test_server_with_config(HttpConfig::new(token).with_max_sessions(2));
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+        let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+        let open = || {
+            let r = post_json(addr, Some(token), None, &init);
+            assert_eq!(r.status, 200, "{}", r.body);
+            r.header("mcp-session-id").unwrap().to_string()
+        };
+        let status = |session: &str| post_json(addr, Some(token), Some(session), &ping).status;
+
+        let (first, second) = (open(), open());
+        // `first` is used again, so `second` is now the one unused the longest.
+        assert_eq!(status(&first), 200);
+        let third = open();
+        assert_eq!(status(&second), 404, "the session unused the longest gave its seat");
+        assert_eq!((status(&first), status(&third)), (200, 200), "the other sessions go on");
 
         stop.stop();
         handle.join().unwrap().unwrap();

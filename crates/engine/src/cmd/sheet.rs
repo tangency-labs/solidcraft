@@ -14,7 +14,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
 
 use super::CommandSpec;
-use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, profiles, sketch_id};
+use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, sketch_id};
 use crate::params::{bad, bool_, expr, expr_problem, req_expr, str_, string_list, vec3};
 use crate::schema::features::FeatureResult;
 use crate::schema::sheet::{
@@ -647,7 +647,8 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
         FlangeType::Base => {
             let sketch = feature_sketch(s, p, cmd)?;
             let rule = rule_param(s, p, cmd)?;
-            let profiles = if p.get("profiles").is_none() { default_extrude_profiles(s, sketch) } else { profiles(p, cmd)? };
+            let profiles =
+                if p.get("profiles").is_none() { default_extrude_profiles(s, sketch) } else { super::feature_sketch_profiles(s, p, sketch, cmd)? };
             add_feature(s, p, FeatureKind::SheetBase { sketch: SketchId(sketch), profiles, rule, flip: bool_(p, "flip").unwrap_or(false) })
         }
         FlangeType::Contour => {
@@ -1018,7 +1019,10 @@ fn perforate(s: &mut Session, p: &Value) -> Result<Value> {
         None if p.get("profiles").is_some() => return Err(bad(cmd, "`profiles` picks the outline's profiles: it needs `sketch`")),
         None => None,
     };
-    let profiles = p.get("profiles").map(|_| profiles(p, cmd)).transpose()?;
+    let profiles = match sketch {
+        Some(SketchId(id)) if p.get("profiles").is_some() => Some(super::feature_sketch_profiles(s, p, id, cmd)?),
+        _ => None,
+    };
     add_feature(
         s,
         p,
@@ -1416,7 +1420,7 @@ fn jog(s: &mut Session, p: &Value) -> Result<Value> {
 fn tab(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sheet.tab";
     let sketch = feature_sketch(s, p, cmd)?;
-    let profiles = profiles(p, cmd)?;
+    let profiles = super::feature_sketch_profiles(s, p, sketch, cmd)?;
     add_feature(s, p, FeatureKind::SheetTab { sketch: SketchId(sketch), profiles, body: str_(p, "body").map(BodyName::from) })
 }
 
@@ -1882,7 +1886,7 @@ fn surfaces_named(s: &Session, body: Option<&str>, cmd: &str) -> Result<solidcra
 /// [`surfaces_named`]'s sheet in `st`, read where it is.
 fn sheet_named<'a>(st: &'a solidcraft_doc::ModelState, body: Option<&str>, cmd: &str) -> Result<&'a solidcraft_doc::SurfaceSheet> {
     match body {
-        Some(b) => st.surface_sheets.iter().find(|x| x.body == b).ok_or_else(|| bad(cmd, format!("`{b}` is not a sheet metal body"))),
+        Some(b) => st.surface_sheets.iter().find(|x| x.body == b).ok_or_else(|| bad(cmd, solidcraft_doc::sheet::not_sheet_metal(b))),
         None => st.surface_sheets.last().ok_or_else(|| no_sheet_body(cmd)),
     }
 }

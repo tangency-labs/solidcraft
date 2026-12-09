@@ -572,6 +572,10 @@ pub(crate) fn form_refusal(params: &Value, progressive: bool) -> Option<&'static
     )
 }
 
+fn has_explicit_settings_camera(params: &Value) -> bool {
+    params.get("settings").and_then(Value::as_object).is_some_and(|o| o.contains_key("camera"))
+}
+
 fn normalize_saved_job(s: &Session, params: &Value, command: &str) -> Result<Option<Normalized>> {
     let Some(object) = params.as_object() else {
         return Ok(None);
@@ -585,7 +589,13 @@ fn normalize_saved_job(s: &Session, params: &Value, command: &str) -> Result<Opt
         if value.get("job").is_none_or(Value::is_null) {
             return Ok(None);
         }
-        serde_json::from_value::<RenderSetup>(value.clone()).map_err(|e| bad(command, e.to_string()))?
+        let mut parsed = serde_json::from_value::<RenderSetup>(value.clone()).map_err(|e| bad(command, e.to_string()))?;
+        if value.as_object().is_some_and(|o| !o.contains_key("camera"))
+            && let Some(camera) = s.effective_render_camera()
+        {
+            parsed.camera = camera;
+        }
+        parsed
     } else if let Some(settings) = named.and_then(Value::as_str).and_then(|name| s.doc.render.setups.get(name)) {
         if settings.job.is_none() {
             return Ok(None);
@@ -681,6 +691,7 @@ pub(crate) fn prepare_with_metadata(
         return Err(bad(command, message));
     }
     let mut input: Start = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let explicit_settings_camera = has_explicit_settings_camera(params);
     let coats = input.settings.as_mut().map_or_else(Default::default, |settings| std::mem::take(&mut settings.coats));
     // A checked file HDR uses the runtime request lane, but its optical targets
     // remain stable authored identities. Extract them before validating job:null
@@ -794,8 +805,9 @@ pub(crate) fn prepare_with_metadata(
                 .as_ref()
                 .and_then(|name| s.doc.render.setups.get(name))
                 .map(|setup| setup.camera)
+                .or_else(|| input.settings.as_ref().filter(|_| explicit_settings_camera).map(|setup| setup.camera))
+                .or_else(|| s.effective_render_camera())
                 .or_else(|| input.settings.as_ref().map(|setup| setup.camera))
-                .or(s.camera)
                 .unwrap_or_default();
             lens.validate_camera(&camera).map_err(job_error)?;
         }
@@ -915,10 +927,14 @@ pub(crate) fn prepare_with_metadata(
     let settings = if let Some(name) = &input.setup {
         s.doc.render.setups.get(name).cloned().ok_or_else(|| bad(command, "no saved render setup with that name"))?
     } else if let Some(settings) = &input.settings {
-        settings.clone()
+        let mut settings = settings.clone();
+        if !explicit_settings_camera && let Some(camera) = s.effective_render_camera() {
+            settings.camera = camera;
+        }
+        settings
     } else {
         let mut settings = RenderSetup::default();
-        if let Some(camera) = s.camera {
+        if let Some(camera) = s.effective_render_camera() {
             settings.camera = camera;
         } else {
             settings.camera.fit(&solidcraft_render::view_bounds(&scene.bounds));
@@ -1153,6 +1169,7 @@ fn prepare_progressive(
         return Err(bad(command, message));
     }
     let mut input: ProgressiveStart = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let explicit_settings_camera = has_explicit_settings_camera(params);
     let explicit_v2 = matches!(input.experimental_executor, Some(ExperimentalExecutor::WavefrontV2));
     let require_gpu_path = require_gpu_path && !explicit_v2;
     let v2 = solidcraft_render::EXPERIMENTAL_WAVEFRONT_V2_ID;
@@ -1219,10 +1236,14 @@ fn prepare_progressive(
     let (mut settings, needs_camera_fit) = if let Some(name) = &input.setup {
         (s.doc.render.setups.get(name).cloned().ok_or_else(|| bad(command, "no saved render setup with that name"))?, false)
     } else if let Some(settings) = &input.settings {
-        (settings.clone(), false)
+        let mut settings = settings.clone();
+        if !explicit_settings_camera && let Some(camera) = s.effective_render_camera() {
+            settings.camera = camera;
+        }
+        (settings, false)
     } else {
         let mut settings = RenderSetup::default();
-        let needs_fit = if let Some(camera) = s.camera {
+        let needs_fit = if let Some(camera) = s.effective_render_camera() {
             settings.camera = camera;
             false
         } else {

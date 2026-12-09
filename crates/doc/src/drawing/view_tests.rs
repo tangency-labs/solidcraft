@@ -1185,6 +1185,7 @@ fn a_sections_label_reads_its_letter_twice_about_a_dash() {
     assert_eq!(d.label_text(cut).as_deref(), Some("A-A"), "its scale is its sheet's, so nothing else reads");
     view_mut(&mut d, cut).label.as_mut().unwrap().words = "THROUGH THE HOLES".into();
     assert_eq!(d.label_text(cut).as_deref(), Some("THROUGH THE HOLES A-A"), "words of its own print before it");
+    assert_eq!(d.view(cut).unwrap().called().as_deref(), Some("THROUGH THE HOLES A-A"), "what a list calls it is what its label reads");
     view_mut(&mut d, cut).label.as_mut().unwrap().name = "BORE".into();
     assert_eq!(d.label_text(cut).as_deref(), Some("THROUGH THE HOLES A-A\nBORE"));
     view_mut(&mut d, cut).label.as_mut().unwrap().show_letter = false;
@@ -1265,6 +1266,31 @@ fn a_pictorial_view_saves_its_parent_and_diagonal_and_resolves_isometric() {
     assert_eq!(d.view_centre(iso).unwrap(), Vec2::new(60.0, 250.0));
     view_mut(&mut d, front).place = ViewPlace::At([100.0, 100.0]);
     assert_eq!(d.view_centre(iso).unwrap(), Vec2::new(60.0, 250.0));
+}
+
+/// A detail view saves its border only when it has one (#25423): an older drawing's detail has none,
+/// and reads back the same bytes; one with a border reads back as saved. Anything but true or false
+/// is refused.
+#[test]
+fn a_detail_views_border_is_saved_when_it_has_one() {
+    let (mut d, mut id_source, front) = front();
+    let boundary = DetailBoundary::Circle { centre: [0.0, 0.0], radius: 5.0 };
+    let kind = ViewKind::Detail { parent: front, boundary, border: false };
+    let detail = add(&mut d, &mut id_source, kind, ViewPlace::At([300.0, 100.0]), scaled("2:1"));
+    d.validate().unwrap();
+    let front_id = ids::encode(front);
+    let at = d.views.iter().position(|v| v.id == detail).unwrap();
+    let saved = |d: &Drawing| file(d)["views"][at]["kind"].clone();
+    let circle = json!({"circle": {"centre": [0.0, 0.0], "radius": 5.0}});
+    assert_eq!(saved(&d), json!({"detail": {"parent": front_id, "boundary": circle}}));
+    view_mut(&mut d, detail).kind = ViewKind::Detail { parent: front, boundary, border: true };
+    assert_eq!(saved(&d), json!({"detail": {"parent": front_id, "boundary": circle, "border": true}}));
+    let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+    assert_eq!(reopened, d);
+    assert_eq!(reopened.to_json().unwrap(), d.to_json().unwrap());
+    for bad in [json!(1), json!("yes"), json!(null)] {
+        assert_ne!(refused(&d, |v| v["views"][at]["kind"]["detail"]["border"] = bad.clone()), "read", "{bad}");
+    }
 }
 
 /// A pictorial view saves its axonometry only when it isn't isometric (an older drawing's pictorial
@@ -1790,6 +1816,17 @@ fn hidden_bodies_follow_their_chain_and_keep_their_limits() {
     }
 }
 
+/// Switching a detail's shape keeps its centre and size, and a square switches back exactly (#25423).
+#[test]
+fn a_detail_boundary_switches_shape_keeping_its_centre_and_size() {
+    let circle = DetailBoundary::Circle { centre: [5.0, 2.0], radius: 4.0 };
+    let square = DetailBoundary::Rectangle { min: [1.0, -2.0], max: [9.0, 6.0] };
+    assert_eq!(circle.switched(), square);
+    assert_eq!(square.switched(), circle);
+    let wide = DetailBoundary::Rectangle { min: [0.0, 0.0], max: [10.0, 4.0] };
+    assert_eq!(wide.switched(), DetailBoundary::Circle { centre: [5.0, 2.0], radius: 5.0 });
+}
+
 fn parallel_breaks() -> ViewBreaks {
     ViewBreaks { line_angle: -std::f64::consts::FRAC_PI_2, shortening_axis: [1.0, 0.0], bands: vec![Band { start: 40.0, end: 80.0, gap_mm: 6.0 }] }
 }
@@ -1885,13 +1922,20 @@ fn broken_view_static_limits_keep_future_edits_explicit() {
     assert!(drawing.validate().unwrap_err().to_string().contains("other than a base view"));
     view_mut(&mut drawing, right).breaks = None;
     view_mut(&mut drawing, base).breaks = Some(parallel_breaks());
-    for style in VisualStyle::ALL.into_iter().filter(|style| *style != VisualStyle::Visible) {
+    // Hidden lines are cut like visible ones (#29148); shading has no break-aware picture yet.
+    for style in VisualStyle::ALL {
         view_mut(&mut drawing, base).settings.visual_style = Some(style);
-        assert!(drawing.validate().unwrap_err().to_string().contains("hidden lines or shading"));
+        if matches!(style, VisualStyle::Visible | VisualStyle::VisibleHidden) {
+            drawing.validate().unwrap();
+        } else {
+            assert!(drawing.validate().unwrap_err().to_string().contains("shading"), "{style:?}");
+        }
     }
     view_mut(&mut drawing, base).settings.visual_style = None;
     view_mut(&mut drawing, base).settings.reference_style = Some(VisualStyle::VisibleHidden);
-    assert!(drawing.validate().unwrap_err().to_string().contains("hidden lines or shading"));
+    drawing.validate().unwrap();
+    view_mut(&mut drawing, base).settings.reference_style = Some(VisualStyle::Shaded);
+    assert!(drawing.validate().unwrap_err().to_string().contains("shading"));
     view_mut(&mut drawing, base).settings.reference_style = None;
     view_mut(&mut drawing, base).rotation = 90.0;
     assert!(drawing.validate().unwrap_err().to_string().contains("turned view"));
@@ -1899,7 +1943,7 @@ fn broken_view_static_limits_keep_future_edits_explicit() {
     view_mut(&mut drawing, base).centre_marks = Some(AutoMarks::default());
     assert!(drawing.validate().unwrap_err().to_string().contains("automatic centre marks"));
     view_mut(&mut drawing, base).centre_marks = None;
-    let detail = ViewKind::Detail { parent: base, boundary: DetailBoundary::Circle { centre: [0.0, 0.0], radius: 5.0 } };
+    let detail = ViewKind::Detail { parent: base, boundary: DetailBoundary::Circle { centre: [0.0, 0.0], radius: 5.0 }, border: false };
     add(&mut drawing, &mut source, detail, ViewPlace::At([250.0, 50.0]), scaled("1:1"));
     assert!(drawing.validate().unwrap_err().to_string().contains("section trace or detail marker"));
 }
@@ -1921,6 +1965,7 @@ fn broken_views_allow_sheet_notes_but_refuse_unmapped_view_anchors() {
         align: None,
         branches: Vec::new(),
         hardware: None,
+        format: false,
     })]);
     drawing.validate().unwrap();
     let index = drawing.notes.index_of(note).unwrap();

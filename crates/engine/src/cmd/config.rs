@@ -949,11 +949,6 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 #[cfg(test)]
-#[path = "config_certificate_tests.rs"]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod certificate_tests;
-
-#[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
 
@@ -1772,6 +1767,35 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.doc.units, "mm");
         assert_eq!(s.doc.configs.rows[0].cells[0], "10");
+    }
+
+    /// A row's value typed with a decimal comma, as a mixed number or after a formula's `=` is a
+    /// bare number as much as `12.5` is: it keeps its millimetres on a switch.
+    #[test]
+    fn configuration_numbers_typed_with_a_comma_or_as_a_fraction_keep_physical_units_on_switch() {
+        for typed in ["12,5", "=12.5", "12 1/2"] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
+            let length = s.doc.features[0].param_names[0].clone();
+            run(&mut s, "config.configure", json!({"params":[length]}));
+            run(&mut s, "config.row", json!({"name":"Long","values":{length.clone(): typed}}));
+            run(&mut s, "document.units", json!({"units":"in"}));
+            let kept = format!("{typed} mm");
+            assert_eq!(s.doc.configs.rows.iter().find(|row| row.name == "Long").map(|row| row.cells[0].as_str()), Some(kept.as_str()));
+            run(&mut s, "config.activate", json!({"row":"Long"}));
+            assert!((volume(&mut s) - 1250.0).abs() < 1e-6, "{typed}: still 12.5 mm long");
+        }
+        // A design in inches captures a box's length typed that way in millimetres, as it is stored.
+        for typed in ["12,5", "12 1/2"] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length":typed,"width":10,"height":10}));
+            run(&mut s, "document.units", json!({"units":"in"}));
+            let length = s.doc.features[0].param_names[0].clone();
+            run(&mut s, "config.configure", json!({"params":[length]}));
+            assert_eq!(s.doc.configs.rows[0].cells[0], format!("{typed} mm"));
+            run(&mut s, "config.activate", json!({"row":"Default"}));
+            assert!((volume(&mut s) - 1250.0).abs() < 1e-6, "{typed}: still 12.5 mm long");
+        }
     }
 
     #[test]

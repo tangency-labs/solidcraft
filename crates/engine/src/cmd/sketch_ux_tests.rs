@@ -2728,10 +2728,18 @@ fn editing_a_mid_timeline_sketch_rebuilds_later_features_once_at_finish() {
     assert_eq!(s.doc.marker, None);
     assert_eq!(s.model.state().bodies.len(), bodies);
     assert!(s.model.results.iter().all(|r| !r.stale && !r.skipped));
-    run(&mut s, "edit.undo", json!({}));
+    let undone = run(&mut s, "edit.undo", json!({}));
+    assert_eq!(undone["undone"], "Edit Sketch");
+    assert_eq!(undone["undone_steps"], 2);
     assert!(unchanged(&s), "the edit is one Undo step");
     assert_eq!(s.active_sketch, None);
     assert_eq!(s.model.state().bodies.len(), bodies);
+    let redone = run(&mut s, "edit.redo", json!({}));
+    assert_eq!(redone["redone"], "Edit Sketch");
+    assert_eq!(redone["redone_steps"], 2);
+    let undone_again = run(&mut s, "edit.undo", json!({}));
+    assert_eq!(undone_again["undone"], "Edit Sketch");
+    assert_eq!(undone_again["undone_steps"], 2);
 
     // Cancel puts the timeline back as well, a save during the edit included.
     run(&mut s, "sketch.edit", json!({"sketch": id}));
