@@ -94,6 +94,7 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
     ("crates/doc/src/eval.rs:ModelState::warm_meshes", "display meshes made ahead"),
     ("crates/doc/src/eval.rs:PreparedMeshImport::body", "mesh-body imports: compares retained source-array identities"),
     ("crates/doc/src/eval.rs:build_import_mesh", "mesh bodies: a mesh import's triangles"),
+    ("crates/doc/src/eval.rs:edge_places", "mesh bodies: names where Convert Mesh's repair left the source mesh open, in its refusal"),
     ("crates/doc/src/eval.rs:feature_json", "fingerprints feature inputs; triangles are only embedded mesh-body source data"),
     ("crates/doc/src/eval.rs:mesh_content_digest", "mesh-body imports: hashes source arrays without geometric classification"),
     ("crates/doc/src/forms/profile.rs:Profile::display_with_body", "the fitted CAD surface's display mesh and editable guide drawing"),

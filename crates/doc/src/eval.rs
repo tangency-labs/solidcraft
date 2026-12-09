@@ -27818,11 +27818,46 @@ fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<solidcraft_
             n => format!("; {n} of its holes are the rims of parts flat to within rounding, which may be lone sheets or solids too thin to tell, so they were not closed"),
         };
         return Err(DocError::Invalid(format!(
-            "mesh repair could not close the mesh: {} open edges and {} edges of more than two triangles are left{sheets}",
-            report.open_edges, report.crowded_edges
+            "mesh repair could not close the mesh: {} open edges and {} edges of more than two triangles are left{sheets}{}",
+            report.open_edges,
+            report.crowded_edges,
+            edge_places(&repaired)
         )));
     }
     Ok(repaired)
+}
+
+/// Where a mesh repair could not close the mesh, for its refusal (#29487): the middles of the
+/// first few edges of the repaired mesh with one triangle, and of those with more than two, so
+/// the user can find them in the source file. Empty when it has neither.
+#[cfg(feature = "mesh-convert")]
+fn edge_places(repaired: &solidcraft_feature_mesh_fit::ops::mesh::MeshRepair) -> String {
+    /// The places named of each kind; the rest are counted.
+    const NAMED: usize = 3;
+    let (positions, triangles) = (&repaired.positions, &repaired.triangles);
+    let mut uses: std::collections::BTreeMap<(u32, u32), usize> = std::collections::BTreeMap::new();
+    for t in triangles {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            *uses.entry((a.min(b), a.max(b))).or_default() += 1;
+        }
+    }
+    let middle = |(a, b): (u32, u32)| {
+        let (a, b) = (positions.get(a as usize)?, positions.get(b as usize)?);
+        let m = (*a + *b) * 0.5;
+        Some(format!("({:.3}, {:.3}, {:.3})", m.x, m.y, m.z))
+    };
+    let named = |what: &str, edges: Vec<(u32, u32)>| {
+        let places: Vec<String> = edges.iter().take(NAMED).filter_map(|e| middle(*e)).collect();
+        if places.is_empty() {
+            return String::new();
+        }
+        let more = edges.len().saturating_sub(places.len());
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        format!("; {what} at {}{more}", places.join(", "))
+    };
+    let open = uses.iter().filter(|(_, n)| **n == 1).map(|(e, _)| *e).collect();
+    let crowded = uses.iter().filter(|(_, n)| **n > 2).map(|(e, _)| *e).collect();
+    format!("{}{}", named("open edges", open), named("edges of more than two triangles", crowded))
 }
 
 #[cfg(all(test, feature = "mesh-convert"))]
@@ -27857,6 +27892,32 @@ mod repair_mesh_tests {
             Err(DocError::Invalid(why)) => assert!(why.contains("flat to within rounding") && why.contains("too thin to tell"), "{why}"),
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    /// #29487: a refusal says where the edges it could not close are, the first three of each kind
+    /// and how many more, so they can be found in the source file.
+    #[test]
+    fn a_refusal_names_where_its_open_and_crowded_edges_are() {
+        let positions = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]].map(|[x, y, z]| Vec3::new(x, y, z));
+        match repair_mesh(&positions, &[[0, 1, 2], [0, 2, 3]]) {
+            Err(DocError::Invalid(why)) => {
+                assert!(why.contains("; open edges at (0.500, 0.000, 0.000), (0.000, 0.500, 0.000), (1.000, 0.500, 0.000) and 1 more"), "{why}");
+                assert!(!why.contains("edges of more than two triangles at"), "{why}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        // Three triangles on one edge, and their open edges.
+        let tris = [[0, 1, 2], [1, 0, 3], [0, 1, 4]];
+        let places = [[0., 0., 0.], [2., 0., 0.], [1., 1., 0.], [1., -1., 0.], [1., 0., 1.]].map(|[x, y, z]| Vec3::new(x, y, z));
+        let mesh = |triangles: &[[u32; 3]]| solidcraft_feature_mesh_fit::ops::mesh::MeshRepair {
+            positions: places.to_vec(),
+            triangles: triangles.to_vec(),
+            report: Default::default(),
+        };
+        let said = edge_places(&mesh(&tris));
+        assert!(said.ends_with("; edges of more than two triangles at (1.000, 0.000, 0.000)"), "{said}");
+        assert!(said.starts_with("; open edges at ") && said.contains(" and 3 more"), "{said}");
+        assert_eq!(edge_places(&mesh(&[])), "");
     }
 }
 
