@@ -62,6 +62,46 @@ fn parse(s: &Session, p: &Value) -> Result<(WeldSettings, Option<Symbol>, Option
     Ok((settings, symbol, replace))
 }
 
+/// The sizes of the weld `raw` (weld.create's parameters, or its `other_side`) evaluated, and its
+/// face: omitted sizes are just its type's basic fields, never the fillet default.
+fn sized(s: &Session, cmd: &str, raw: &mut serde_json::Map<String, Value>, tack_mode: Option<&str>) -> Result<()> {
+    if !raw.contains_key("size") {
+        let sizes = match raw.get("weld_type").and_then(Value::as_str) {
+            Some("butt") => serde_json::json!({"h":1}),
+            // an edge weld's width only when asked: without it the cap spans the stack
+            Some("edge") => serde_json::json!({}),
+            Some("seam") => serde_json::json!({"w":6}),
+            Some("plug") => serde_json::json!({"h":20}),
+            Some("spot" | "stud") => serde_json::json!({"d":5}),
+            Some("surfacing") => serde_json::json!({"t":2}),
+            Some("tack") => match tack_mode {
+                Some("count") => serde_json::json!({"l":5,"n":4}),
+                Some("points") => serde_json::json!({"l":5}),
+                _ => serde_json::json!({"l":5,"e":40}),
+            },
+            _ => serde_json::json!({"a":3}),
+        };
+        raw.insert("size".into(), sizes);
+    }
+    if !raw.contains_key("face") && raw.get("weld_type").and_then(Value::as_str).is_some_and(|t| matches!(t, "butt" | "plug")) {
+        raw.insert("face".into(), serde_json::json!("flat"));
+    }
+    if let Some(size) = raw.get("size") {
+        let values = size.as_object().ok_or_else(|| bad(cmd, "size must be an object"))?;
+        if values.len() > solidcraft_doc::weld::SIZE_KEYS.len() {
+            return Err(bad(cmd, "too many size fields"));
+        }
+        let mut evaluated = serde_json::Map::new();
+        for key in values.keys() {
+            let expr = req_expr(cmd, size, key)?;
+            let value = s.doc.eval(&expr, if key == "n" { Kind::Unitless } else { Kind::Length }).map_err(|e| bad(cmd, e.to_string()))?;
+            evaluated.insert(key.clone(), serde_json::json!(value));
+        }
+        raw.insert("size".into(), Value::Object(evaluated));
+    }
+    Ok(())
+}
+
 fn create_parsed(s: &mut Session, settings: WeldSettings, symbol: Option<Symbol>, replace: Option<u64>) -> Result<Value> {
     const CMD: &str = "weld.create";
     // Validate saved references against exact topology, never the display mesh.
@@ -241,40 +281,13 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
             }
         }
     }
-    // Omitted sizes use just the chosen type's basic fields, never the fillet default.
-    if !raw.contains_key("size") {
-        let sizes = match raw.get("weld_type").and_then(Value::as_str) {
-            Some("butt") => serde_json::json!({"h":1}),
-            // an edge weld's width only when asked: without it the cap spans the stack
-            Some("edge") => serde_json::json!({}),
-            Some("seam") => serde_json::json!({"w":6}),
-            Some("plug") => serde_json::json!({"h":20}),
-            Some("spot" | "stud") => serde_json::json!({"d":5}),
-            Some("surfacing") => serde_json::json!({"t":2}),
-            Some("tack") => match raw.get("tack_mode").and_then(Value::as_str) {
-                Some("count") => serde_json::json!({"l":5,"n":4}),
-                Some("points") => serde_json::json!({"l":5}),
-                _ => serde_json::json!({"l":5,"e":40}),
-            },
-            _ => serde_json::json!({"a":3}),
-        };
-        raw.insert("size".into(), sizes);
-    }
-    if !raw.contains_key("face") && raw.get("weld_type").and_then(Value::as_str).is_some_and(|t| matches!(t, "butt" | "plug")) {
-        raw.insert("face".into(), serde_json::json!("flat"));
-    }
-    if let Some(size) = raw.get("size") {
-        let values = size.as_object().ok_or_else(|| bad(cmd, "size must be an object"))?;
-        if values.len() > solidcraft_doc::weld::SIZE_KEYS.len() {
-            return Err(bad(cmd, "too many size fields"));
-        }
-        let mut evaluated = serde_json::Map::new();
-        for key in values.keys() {
-            let expr = req_expr(cmd, size, key)?;
-            let value = s.doc.eval(&expr, if key == "n" { Kind::Unitless } else { Kind::Length }).map_err(|e| bad(cmd, e.to_string()))?;
-            evaluated.insert(key.clone(), serde_json::json!(value));
-        }
-        raw.insert("size".into(), Value::Object(evaluated));
+    let tack_mode = raw.get("tack_mode").and_then(Value::as_str).map(str::to_owned);
+    sized(s, cmd, &mut raw, tack_mode.as_deref())?;
+    // the other side's own weld: its sizes and face the same way (the tack mode is the weld's)
+    if let Some(other) = raw.get_mut("other_side") {
+        let other = other.as_object_mut().ok_or_else(|| bad(cmd, "other_side must be an object"))?;
+        other.retain(|_, v| !v.is_null());
+        sized(s, cmd, other, tack_mode.as_deref())?;
     }
     if let Some(spans) = raw.get_mut("spans") {
         for key in ["length_mm", "pitch_mm"] {

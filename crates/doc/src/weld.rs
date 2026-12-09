@@ -170,6 +170,37 @@ pub struct WeldNdt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
+/// The other side's own weld, where a weld on both sides differs from side to side (ISO 2553:2019
+/// 4.4.3 and 5.4.2: each side of a double-sided weld is given, and dimensioned, on its own): its
+/// type, groove shape, penetration, face and sizes. Everything else is the arrow side's.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WeldOtherSide {
+    pub weld_type: String,
+    pub groove: String,
+    pub penetration: String,
+    pub face: String,
+    pub size_by_leg: bool,
+    pub size: BTreeMap<String, f64>,
+}
+impl Default for WeldOtherSide {
+    fn default() -> Self {
+        Self::of(&WeldSettings::default())
+    }
+}
+impl WeldOtherSide {
+    /// The side `s` describes, as the other side of another weld.
+    pub fn of(s: &WeldSettings) -> Self {
+        Self {
+            weld_type: s.weld_type.clone(),
+            groove: s.groove.clone(),
+            penetration: s.penetration.clone(),
+            face: s.face.clone(),
+            size_by_leg: s.size_by_leg,
+            size: s.size.clone(),
+        }
+    }
+}
 /// Values evaluated at creation: millimetres except count and density (kg/m³).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -263,6 +294,10 @@ pub struct WeldSettings {
     /// faces meet once. Left out of the file when none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contact: Option<[usize; 2]>,
+    /// With `both_sides`: the other side's own weld where it differs from the arrow side's. None:
+    /// the same weld on both sides. Left out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other_side: Option<WeldOtherSide>,
 }
 impl Default for WeldSettings {
     fn default() -> Self {
@@ -313,22 +348,78 @@ impl Default for WeldSettings {
             plain_texture: false,
             stretch: None,
             contact: None,
+            other_side: None,
         }
     }
 }
 impl WeldSettings {
+    /// The other side's weld (`other_side`) as settings of its own: a weld on the other side
+    /// alone, with the arrow side's picks. Where the two types read their joint from different
+    /// pick groups (a fillet's `line`, a groove weld's `groove`), the arrow side's group names the
+    /// other side's joint too.
+    fn other_settings(&self) -> Option<WeldSettings> {
+        let o = self.other_side.as_ref()?;
+        let mut other = WeldSettings {
+            weld_type: o.weld_type.clone(),
+            groove: o.groove.clone(),
+            penetration: o.penetration.clone(),
+            face: o.face.clone(),
+            size_by_leg: o.size_by_leg,
+            size: o.size.clone(),
+            both_sides: false,
+            side: "other".into(),
+            other_side: None,
+            ..self.clone()
+        };
+        for (from, to) in [("line", "groove"), ("groove", "line")] {
+            if other.weld_type != self.weld_type
+                && !other.picks.contains_key(to)
+                && let Some(picks) = other.picks.get(from).cloned()
+            {
+                other.picks.insert(to.into(), picks);
+            }
+        }
+        // a backing strip is a groove weld's own
+        if other.weld_type != "butt" {
+            other.picks.remove("backing");
+        }
+        Some(other)
+    }
+
+    /// A weld on both sides whose other side is a weld of its own (`other_side`), as two one-sided
+    /// welds: the arrow side's and the other side's. All around is left to the symbol: each side
+    /// is built along its own joint only. None: one weld, the same on both sides.
+    pub fn sides_apart(&self) -> Option<(WeldSettings, WeldSettings)> {
+        if !self.both_sides {
+            return None;
+        }
+        let mut other = self.other_settings()?;
+        let mut arrow = WeldSettings { both_sides: false, side: "arrow".into(), other_side: None, ..self.clone() };
+        arrow.all_around = false;
+        other.all_around = false;
+        Some((arrow, other))
+    }
+
     /// The symbol's tail: process, `tack` for a tack weld, quality level, position, filler, the
     /// procedure and the free note, in that order with `/` between, as ISO 2553 lists them. Cut
     /// to the bytes a tail may hold.
     fn symbol_tail(&self, tack: bool) -> Option<String> {
         use solidcraft_feature_weld::symbol_drawing::MAX_TAIL_BYTES;
         let wps = self.wps.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(|t| format!("WPS {t}"));
-        let parts: Vec<&str> = [self.process.as_deref(), tack.then_some("tack"), self.quality.as_deref(), self.position.as_deref(), self.filler.as_deref(), wps.as_deref(), self.tail_text.as_deref()]
-            .into_iter()
-            .flatten()
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-            .collect();
+        let parts: Vec<&str> = [
+            self.process.as_deref(),
+            tack.then_some("tack"),
+            self.quality.as_deref(),
+            self.position.as_deref(),
+            self.filler.as_deref(),
+            wps.as_deref(),
+            self.tail_text.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
         if parts.is_empty() {
             return None;
         }
@@ -348,10 +439,23 @@ impl WeldSettings {
     /// this settings record; no symbol is invented.
     pub fn symbol(&self) -> solidcraft_feature_weld::symbol_drawing::Result<Weld> {
         use solidcraft_feature_weld::symbol_drawing::{Contour, Intermittent, Invalid, Kind, Size, WeldSide};
+        // each side its own elementary symbol and sizes (ISO 2553:2019 4.4.2, 4.4.3, 5.4.2, 5.5.1)
+        if let Some((arrow, other)) = self.sides_apart() {
+            let symbol = Weld {
+                arrow_side: arrow.symbol()?.arrow_side,
+                other_side: other.symbol()?.other_side,
+                all_round: self.all_around,
+                field: self.field_weld,
+                tail: self.symbol_tail(false),
+            };
+            symbol.validate()?;
+            return Ok(symbol);
+        }
         if self.weld_type == "tack" {
             // ISO 2553:2019 4.2: the basic welding symbol (no elementary symbol) marks tack welds;
             // "tack" goes in the tail after the process
-            let symbol = Weld { arrow_side: None, other_side: None, all_round: self.all_around, field: self.field_weld, tail: self.symbol_tail(true) };
+            let symbol =
+                Weld { arrow_side: None, other_side: None, all_round: self.all_around, field: self.field_weld, tail: self.symbol_tail(true) };
             symbol.validate()?;
             return Ok(symbol);
         }
@@ -400,7 +504,11 @@ impl WeldSettings {
                 })
             }
         } else if butt {
-            if self.penetration == "partial" { Some(Size::ButtPenetration(*self.size.get("s").ok_or(Invalid("partial penetration requires s"))?)) } else { None }
+            if self.penetration == "partial" {
+                Some(Size::ButtPenetration(*self.size.get("s").ok_or(Invalid("partial penetration requires s"))?))
+            } else {
+                None
+            }
         } else {
             // the one size the symbol carries: a spot's or a stud's diameter, a seam's or an edge
             // weld's width, a surfacing layer's thickness (a plug's hole is the model's)
@@ -438,7 +546,7 @@ impl WeldSettings {
         };
         // a groove welded from one side: its backing run or strip is drawn on the side away
         let backing = (butt && !double && !self.both_sides)
-            .then(|| match self.root.as_str() {
+            .then_some(match self.root.as_str() {
                 "backing_run" => Some(Kind::BackingRun),
                 "backing_permanent" | "backing_removable" => Some(Kind::BackingStrip),
                 _ => None,
@@ -577,6 +685,9 @@ impl WeldSettings {
             && (self.weld_type != "seam" || !(f.is_finite() && f > 0. && f < 1.))
         {
             return Err("a nugget depth is a seam weld's, over 0 and under 1".into());
+        }
+        if let Some(other) = self.other_settings() {
+            other.validate().map_err(|e| format!("other side: {e}"))?;
         }
         if [self.density, self.overlap].into_iter().flatten().any(|v| !dimension(v)) {
             return Err("density and overlap must be finite and between 1e-6 and 100000".into());

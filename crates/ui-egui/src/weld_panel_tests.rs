@@ -576,6 +576,31 @@ fn weld_symbol_flipped_side_moves_the_weld_to_the_other_side_of_the_line() {
 }
 
 #[test]
+fn weld_symbol_other_side_takes_a_weld_of_its_own() {
+    use solidcraft_feature_weld::symbol_drawing::{Kind, Size};
+    let mut state = WeldPanelState::specimen(WeldType::Fillet, false);
+    state.size.a = "5".into();
+    state.both_sides = true;
+    // ISO 2553:2019 5.5.1: each side's fillet sized on its own
+    let mut other = state.clone();
+    other.size.a = "3".into();
+    state.other = Some(Box::new(other.clone()));
+    let record = symbol::record(&state).expect("record");
+    let size = |side: Option<&solidcraft_feature_weld::symbol_drawing::WeldSide>| side.and_then(|side| side.size);
+    assert_eq!((size(record.arrow_side.as_ref()), size(record.other_side.as_ref())), (Some(Size::Throat(5.0)), Some(Size::Throat(3.0))));
+    // ISO 2553:2019 Table 2 No. 4: a bevel on one side, a fillet on the other
+    other.pick_type(WeldType::Butt);
+    other.groove = 2;
+    state.other = Some(Box::new(other));
+    let record = symbol::record(&state).expect("record");
+    assert_eq!((record.arrow_side.map(|side| side.kind), record.other_side.map(|side| side.kind)), (Some(Kind::Fillet), Some(Kind::SingleBevelButt)));
+    // the same weld on both sides again
+    state.other = None;
+    let record = symbol::record(&state).expect("record");
+    assert_eq!(record.arrow_side, record.other_side);
+}
+
+#[test]
 fn weld_symbol_record_maps_size_contour_sides_flags_and_process() {
     use solidcraft_feature_weld::symbol_drawing::{Contour, Kind, Size};
     crate::i18n::install();
@@ -981,7 +1006,9 @@ fn weld_fillet_all_around_is_offered_and_a_closed_run_has_no_side_or_ends() {
     state.side = 1;
     let closed = shown(&mut state);
     assert!(has(&closed, "all_around") && has(&closed, "all_around_hint") && !has(&closed, "side") && !has(&closed, "ends"), "{closed:?}");
-    assert_eq!((state.side, state.both_sides), (0, false));
+    // the side set in the symbol editor is kept; the editor says the ring has no other side
+    assert_eq!((state.side, state.both_sides), (1, false));
+    assert!(super::sections::symbol_form::not_built(&state).iter().any(|said| said.contains("no other side")));
     // all around an open joint: a bead on each side, so no side to choose; its ends stay
     state.closed_run = false;
     state.all_around = true;

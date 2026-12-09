@@ -129,7 +129,10 @@ pub(super) fn passes(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
             sink,
             [
                 Field::text("passes_layout", "Layers", &mut state.passes_layout, "3"),
-                Field::hint("passes_layout_hint", "One number: that many layers, one pass each, root first. A list (1, 2, 3): the passes side by side in each layer."),
+                Field::hint(
+                    "passes_layout_hint",
+                    "One number: that many layers, one pass each, root first. A list (1, 2, 3): the passes side by side in each layer.",
+                ),
             ],
         );
     }

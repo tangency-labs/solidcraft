@@ -1,10 +1,10 @@
 //! Adapter from the local weld editor to saved, undoable weld graphic commands.
+use crate::weld_panel::WeldType;
 use crate::{
     SolveApp,
     dialogs::{Dialog, Kind},
     weld_panel::{Face, Picks, WeldPanelEvent, WeldPanelState},
 };
-use crate::weld_panel::WeldType;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::kernel::Body;
@@ -427,7 +427,11 @@ fn next_number(app: &SolveApp) -> String {
 /// The weld's settings without its picks: chip strings are display labels, never references
 /// ([`request`] adds the picks from the dialog's selection).
 pub fn params(state: &WeldDialog) -> Result<Value, String> {
-    let p = &state.panel;
+    panel_params(&state.panel)
+}
+
+/// The settings of the weld the panel `p` describes, without its picks.
+fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
     let weld_type = p.weld_type.info().label.strip_prefix("ui.weld.type.").ok_or_else(|| tr!("ui.weld.create.invalid_type").to_string())?;
     let mut size = serde_json::Map::new();
     for (key, value) in [
@@ -483,7 +487,20 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
     // a weld on both sides is kept as the arrow side with `both_sides`; only a fillet and a
     // groove weld are built on both
     let both_sides = p.both_sides && matches!(p.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge);
+    // the other side's own weld, as its panel gives it
+    let other_side = match p.other.as_deref().filter(|_| both_sides) {
+        Some(other) => {
+            let o = panel_params(other)?;
+            // no size given: the type's basic sizes
+            let size = o["size"].as_object().filter(|size| !size.is_empty()).map(|_| o["size"].clone());
+            Some(
+                json!({"weld_type":o["weld_type"],"groove":o["groove"],"penetration":o["penetration"],"face":o["face"],"size_by_leg":o["size_by_leg"],"size":size}),
+            )
+        }
+        None => None,
+    };
     let mut result = json!({
+        "other_side":other_side,
         "weld_type":weld_type, "picks":{}, "size":size,
         "symbol_standard":p.symbol_standard,
         "groove":solidcraft_engine::doc::weld::GROOVES.get(p.groove).copied().unwrap_or("v"),
@@ -656,7 +673,11 @@ pub(crate) fn request(d: &Dialog) -> Result<Value, String> {
             size.insert("s".into(), json!(3.0));
         }
         // one unequal leg typed: the weld needs a or z for the other
-        if state.panel.weld_type == WeldType::Fillet && !size.contains_key("a") && !size.contains_key("z") && size.contains_key("z1") != size.contains_key("z2") {
+        if state.panel.weld_type == WeldType::Fillet
+            && !size.contains_key("a")
+            && !size.contains_key("z")
+            && size.contains_key("z1") != size.contains_key("z2")
+        {
             size.insert("a".into(), json!(3.0));
         }
     }
@@ -697,7 +718,6 @@ fn chips(d: &mut Dialog, removed: bool) {
 /// Edit Weld: the Weld panel opened on weld `id` with its type, sizes, face, groove, side and
 /// process, and its picks picked. OK replaces the weld (same id and number).
 pub(crate) fn edit(app: &mut SolveApp, id: u64) {
-    use crate::weld_panel::TYPES;
     let Some(w) = app.session.doc.welds.iter().find(|w| w.id == id).cloned() else { return };
     if app.dialog.is_some() {
         crate::dialogs::cancel(app);
@@ -706,53 +726,25 @@ pub(crate) fn edit(app: &mut SolveApp, id: u64) {
     let Kind::Weld(state) = &mut d.kind else { return };
     let (s, p) = (&w.settings, &mut state.panel);
     p.number = w.name();
-    if let Some(info) = TYPES.iter().find(|t| t.label.strip_prefix("ui.weld.type.") == Some(s.weld_type.as_str())) {
-        p.pick_type(info.weld_type);
-    }
-    for (key, value) in &s.size {
-        let field = match key.as_str() {
-            "a" => &mut p.size.a,
-            "z" => &mut p.size.z,
-            "z1" => &mut p.size.z1,
-            "z2" => &mut p.size.z2,
-            "h" => &mut p.size.h,
-            "s" => &mut p.size.s,
-            "d" => &mut p.size.d,
-            "n" => &mut p.size.n,
-            "l" => &mut p.size.l,
-            "e" => &mut p.size.e,
-            "t" => &mut p.size.t,
-            "w" => &mut p.size.w,
-            _ => continue,
-        };
-        *field = value.to_string();
-    }
-    p.size_by_leg = s.size_by_leg;
-    // a leg of its own opens a fillet sized by its legs; a row width opens a surfacing layer as
-    // separate rows
-    p.unequal_legs = s.size.contains_key("z1") || s.size.contains_key("z2");
-    p.surfacing_rows = s.size.contains_key("w");
-    p.face = match s.face.as_str() {
-        "standard" => Face::Standard,
-        "flat" => Face::Flat,
-        "concave" => Face::Concave,
-        _ => Face::Convex,
-    };
-    p.blend_toes = s.blend_toes;
+    shape_from(p, s);
     if let Some(overlap) = s.overlap {
         p.overlap = overlap.to_string();
     }
-    p.groove = solidcraft_engine::doc::weld::GROOVES.iter().position(|g| *g == s.groove).unwrap_or(p.groove);
     // a backing strip is no longer offered (8a): a weld saved on one opens as welded
     p.root = if solidcraft_engine::doc::weld::BACKING_ROOTS.contains(&s.root.as_str()) {
         0
     } else {
         solidcraft_engine::doc::weld::ROOTS.iter().position(|r| *r == s.root).unwrap_or(p.root)
     };
-    p.partial_penetration = s.penetration == "partial";
     // a weld on both sides is the arrow side with the flag: the panel's third side choice
     p.both_sides = s.both_sides;
     p.side = if s.both_sides { 0 } else { usize::from(s.side == "other") };
+    // the other side's own weld, in a panel of its own
+    p.other = s.sides_apart().map(|(_, other)| {
+        let mut panel = (*p).clone();
+        shape_from(&mut panel, &other);
+        Box::new(panel)
+    });
     p.ends = ["square", "tapered", "rounded"].iter().position(|e| *e == s.ends).unwrap_or(p.ends);
     if let Some(process) = &s.process {
         p.process = process.clone();
@@ -790,6 +782,46 @@ pub(crate) fn edit(app: &mut SolveApp, id: u64) {
     }
     chips(&mut d, false);
     app.dialog = Some(d);
+}
+
+/// The weld's type, sizes, face and groove from its settings `s` into the panel `p`.
+fn shape_from(p: &mut WeldPanelState, s: &solidcraft_engine::doc::weld::WeldSettings) {
+    use crate::weld_panel::TYPES;
+    if let Some(info) = TYPES.iter().find(|t| t.label.strip_prefix("ui.weld.type.") == Some(s.weld_type.as_str())) {
+        p.pick_type(info.weld_type);
+    }
+    for (key, value) in &s.size {
+        let field = match key.as_str() {
+            "a" => &mut p.size.a,
+            "z" => &mut p.size.z,
+            "z1" => &mut p.size.z1,
+            "z2" => &mut p.size.z2,
+            "h" => &mut p.size.h,
+            "s" => &mut p.size.s,
+            "d" => &mut p.size.d,
+            "n" => &mut p.size.n,
+            "l" => &mut p.size.l,
+            "e" => &mut p.size.e,
+            "t" => &mut p.size.t,
+            "w" => &mut p.size.w,
+            _ => continue,
+        };
+        *field = value.to_string();
+    }
+    p.size_by_leg = s.size_by_leg;
+    // a leg of its own opens a fillet sized by its legs; a row width opens a surfacing layer as
+    // separate rows
+    p.unequal_legs = s.size.contains_key("z1") || s.size.contains_key("z2");
+    p.surfacing_rows = s.size.contains_key("w");
+    p.face = match s.face.as_str() {
+        "standard" => Face::Standard,
+        "flat" => Face::Flat,
+        "concave" => Face::Concave,
+        _ => Face::Convex,
+    };
+    p.blend_toes = s.blend_toes;
+    p.groove = solidcraft_engine::doc::weld::GROOVES.iter().position(|g| *g == s.groove).unwrap_or(p.groove);
+    p.partial_penetration = s.penetration == "partial";
 }
 
 /// The fillet's size measured once up to the last pick (an edge or a face the weld should
@@ -895,13 +927,14 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
     }
     chips(d, false);
     // a stud picked by its own part (its foot edge or its side) takes its size from that part
-    let stud_picked = d.inputs.first().and_then(|input| input.items.iter().find(|sel| matches!(sel, Sel::Face { .. } | Sel::Edge { .. }))).is_some_and(
-        |sel| match sel {
-            Sel::Edge { .. } => true,
-            Sel::Face { body, index, .. } => world.body(body).is_some_and(|part| part.body.planar_face(*index).is_none()),
-            _ => false,
-        },
-    );
+    let stud_picked =
+        d.inputs.first().and_then(|input| input.items.iter().find(|sel| matches!(sel, Sel::Face { .. } | Sel::Edge { .. }))).is_some_and(|sel| {
+            match sel {
+                Sel::Edge { .. } => true,
+                Sel::Face { body, index, .. } => world.body(body).is_some_and(|part| part.body.planar_face(*index).is_none()),
+                _ => false,
+            }
+        });
     if let Kind::Weld(state) = &mut d.kind {
         state.panel.stud_picked = stud_picked;
     }
@@ -933,7 +966,9 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
 /// The weld symbol's editor, in its own window while it is open.
 pub(crate) fn symbol_window(app: &mut SolveApp, d: &mut Dialog, ctx: &egui::Context) {
     let Kind::Weld(state) = &mut d.kind else { return };
-    let requested = crate::weld_panel::symbol_window(ctx, &mut state.panel);
+    // what the parts cannot build, as the preview found it
+    let found: Vec<String> = state.why.iter().chain(&state.notes).cloned().collect();
+    let requested = crate::weld_panel::symbol_window(ctx, &mut state.panel, &found);
     if requested != crate::weld_panel::WeldPanelEvent::None {
         event(app, d, requested);
     }

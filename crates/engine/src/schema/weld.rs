@@ -69,6 +69,13 @@ mod tests {
         s.execute("weld.create", &json!({"weld_type":"fillet","spans":{"count":2,"length_mm":"1 cm","pitch_mm":"40 mm"}})).unwrap();
         let spans = s.doc.welds.last().unwrap().settings.spans.as_ref().unwrap();
         assert_eq!((spans.count, spans.length_mm, spans.pitch_mm), (2, 10., 40.));
+        // the other side's own weld: its sizes evaluated, or its type's basic ones
+        s.execute("weld.create", &json!({"weld_type":"fillet","both_sides":true,"other_side":{"weld_type":"fillet","size":{"a":"0.5 cm"}}})).unwrap();
+        assert_eq!(s.doc.welds.last().unwrap().settings.other_side.as_ref().unwrap().size.get("a"), Some(&5.));
+        s.execute("weld.create", &json!({"weld_type":"fillet","both_sides":true,"other_side":{"weld_type":"butt","groove":"bevel"}})).unwrap();
+        let other = s.doc.welds.last().unwrap().settings.other_side.clone().unwrap();
+        assert_eq!((other.size.get("h"), other.face.as_str()), (Some(&1.), "flat"));
+        assert!(s.execute("weld.create", &json!({"weld_type":"fillet","both_sides":true,"other_side":{"weld_type":"butt","groove":"w"}})).is_err());
     }
     #[test]
     fn weld_schemas_match_keys_and_replies() {
@@ -94,6 +101,7 @@ mod tests {
                 "merge_crossing",
                 "ndt",
                 "nugget_depth",
+                "other_side",
                 "overlap",
                 "passes",
                 "passes_shown",
@@ -104,6 +112,7 @@ mod tests {
                 "process",
                 "quality",
                 "reference_plane",
+                "replace",
                 "root",
                 "root_gap",
                 "sharp_mitre",
@@ -126,7 +135,9 @@ mod tests {
         );
         let mut s = Session { param_check: ParamCheck::Warn, ..Default::default() };
         let schema = serde_json::to_value(output_schema_for::<WeldCreated>()).unwrap();
-        for p in [json!({"weld_type":"fillet"}), json!({"weld_type":"spot","size":{"d":"5 mm"},"picks":{"point":[{"point":{"x":0,"y":0,"z":0}}]}})] {
+        // (a weld placed on the model must build: picks on an empty design are refused, so these
+        // carry none)
+        for p in [json!({"weld_type":"fillet"}), json!({"weld_type":"spot","size":{"d":"5 mm"}})] {
             let r = s.execute("weld.create", &p).unwrap();
             assert!(r.get("param_warnings").is_none(), "{r}");
             assert!(conforms(&schema, &schema, &r), "{r}");
@@ -315,6 +326,10 @@ pub struct WeldCreateParams {
     /// both sides. Default: false.
     #[serde(default)]
     pub both_sides: Option<bool>,
+    /// With both_sides: the other side's own weld where it differs from the arrow side's (its
+    /// type, groove, penetration, face and sizes). Omitted: the same weld on both sides.
+    #[serde(default)]
+    pub other_side: Option<WeldOtherSideParams>,
     /// staggered. Default: false.
     #[serde(default)]
     pub staggered: Option<bool>,
@@ -405,6 +420,30 @@ pub struct WeldNdtParams {
     /// One plain line of at most 256 bytes.
     #[serde(default)]
     pub note: Option<String>,
+}
+
+/// The other side's own weld, on a weld on both sides (ISO 2553:2019 5.4.2: each side dimensioned
+/// on its own). The picks and everything else are the arrow side's.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldOtherSideParams {
+    /// Type id, as weld_type.
+    pub weld_type: String,
+    /// Butt groove, as groove. Default: v.
+    #[serde(default)]
+    pub groove: Option<String>,
+    /// Butt penetration, as penetration. Default: full.
+    #[serde(default)]
+    pub penetration: Option<String>,
+    /// Face, as face. Default: convex.
+    #[serde(default)]
+    pub face: Option<String>,
+    /// size by leg. Default: false.
+    #[serde(default)]
+    pub size_by_leg: Option<bool>,
+    /// Sizes, as size. Omitted: the type's basic sizes.
+    #[serde(default)]
+    pub size: Option<BTreeMap<String, LengthExpr>>,
 }
 
 /// Intermittent elements; dimensions accept length expressions in mm.
