@@ -6,8 +6,8 @@
 //! Edges and faces are named by their indices in the body's record, as every other pick is.
 
 pub use solidcore_ops::bead::{
-    AngleRange, BeadFace, Between, CutShort, End, HoleUnder, JointRead, Meet, MeetRead, Placed, Run, Size, legs_and_throat,
-    stretches,
+    AngleRange, BeadFace, BeadStop, BeadStretch, Between, CutShort, End, HoleUnder, JointRead, Meet, MeetRead, Placed, Run, Size,
+    StopCause, legs_and_throat, stretches,
 };
 use solidcore_record::Vec3;
 
@@ -87,24 +87,24 @@ pub fn angle_range(body: &Body, edge: usize, faces: Option<[usize; 2]>) -> Resul
     guard(WHAT, || solidcore_ops::bead::pair_angle_range(ops, order, edge, faces).map_err(kernel_error))
 }
 
-/// The stretches of record edge `edge` of `body` where the angle between the two faces a bead
-/// on it lies between is at most `max_angle` (radians), in order, each `[from, to]` fractions of
-/// the edge's length as [`weld`]'s spans; faces as [`angle`]'s. A fillet weld round a tube on a
-/// tube stops where they end (#24180 W20).
+/// The stretches of `run`'s edge of `body` a bead of the run's size and profile `sagitta`
+/// builds along when it stops where the angle between its faces passes `max_angle` (radians) or
+/// a toe runs off its face, each with its ends as fractions of the edge's length as [`weld`]'s
+/// spans, and how each end stops. A fillet weld round a tube on a tube stops there (#24180 W20).
 ///
 /// # Errors
-/// As [`angle`]'s; a limit that is not finite.
-pub fn stretches_within(body: &Body, edge: usize, faces: Option<[usize; 2]>, max_angle: f64) -> Result<Vec<[f64; 2]>> {
+/// As [`angle`]'s; a limit or a size the bead cannot take.
+pub fn run_stretches(body: &Body, run: &Run, face: BeadFace, max_angle: f64) -> Result<Vec<BeadStretch>> {
     let form = ops_of(body)?;
     let (ops, order) = &*form;
-    guard(WHAT, || solidcore_ops::bead::pair_stretches_within(ops, order, edge, faces, max_angle).map_err(kernel_error))
+    guard(WHAT, || solidcore_ops::bead::run_stretches(ops, order, run, face, max_angle).map_err(kernel_error))
 }
 
 /// One weld's beads along `runs` of `body`, as one body: face `face` (one arc, its sagitta `> 0`
 /// convex, `< 0` concave, `0` flat; or two halves meeting at the chord's middle, each its own
 /// sagitta, the first at the first leg's toe), along `spans` of each edge (fractions of its
 /// length; none: the whole edge) with `ends` at each span's ends, each run's bead only within its stretches in `within`
-/// (one per run, or none; `None`: the whole edge; [`stretches_within`]). `body` is left as it
+/// (one per run, or none; `None`: the whole edge; [`run_stretches`]). `body` is left as it
 /// was.
 ///
 /// # Errors
