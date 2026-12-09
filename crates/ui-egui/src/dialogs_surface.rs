@@ -1289,7 +1289,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             // A picked direction, else the one the feature was made with (Edit Feature).
             let kept = extra.get("direction").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2]));
             let dir = match items(inputs, 2).first() {
-                Some(x) => Some(crate::dialogs::axis_of(app, x).ok_or("the direction must be an axis, a sketch line or a straight edge")?.1),
+                Some(x) => Some(crate::dialogs::picked_axis(app, x).ok_or("the direction must be an axis, a sketch line or a straight edge")?.1),
                 None => kept,
             };
             match (mode, dir) {

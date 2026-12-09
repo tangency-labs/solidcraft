@@ -1149,7 +1149,7 @@ pub fn rows(host: &mut impl ToolBody, k: &mut Mod, doc: &Document, two_parallel_
 /// sketch, or when the axis stands perpendicular to the sketch plane and so has no direction
 /// in it.
 fn sketch_dir(app: &SolveApp, sel: &Sel) -> Option<Vec2> {
-    let dir = crate::dialogs::axis_of(app, sel)?.1;
+    let dir = crate::dialogs::picked_axis(app, sel)?.1;
     let plane = crate::open_meshing::session_world(&app.session).sketch(app.session.active_sketch?)?.plane;
     Vec2::new(dir.dot(plane.x), dir.dot(plane.y)).normalized()
 }
@@ -1619,6 +1619,14 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                     } else {
                         return Err("The origin axis is perpendicular to the sketch plane, so it has no line in the plane".into());
                     }
+                }
+                // A component's origin axis by its Browser key, or a construction axis (#29270):
+                // the command brings its line into the sketch, or says it has none there.
+                Some(sel @ Sel::Axis { name, .. }) => {
+                    if crate::dialogs::picked_axis(app, sel).is_some() && sketch_dir(app, sel).is_none() {
+                        return Err("The origin axis is perpendicular to the sketch plane, so it has no line in the plane".into());
+                    }
+                    json!({"axis": name})
                 }
                 Some(_) => return Err("The mirror line must be a straight curve of this sketch or an origin axis in its plane".into()),
                 None => return Err("Select the mirror line".into()),

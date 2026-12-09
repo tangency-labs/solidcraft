@@ -5,7 +5,7 @@
 
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcraft_doc::project::{resolve, resolve_at};
+use solidcraft_doc::project::resolve_at;
 use solidcraft_doc::{Document, FeatureKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, LinkKind, LinkPlacement, LinkSource, Sketch, SurfaceDirection};
@@ -884,8 +884,10 @@ pub(super) mod refresh_count {
     }
 }
 
-/// Resolve an origin axis as a mirror line: the axis's projection into the sketch plane, kept
-/// linked and fixed. An axis perpendicular to the plane has no line in it and is refused.
+/// Resolve an axis as a mirror line: the axis's projection into the sketch plane, kept linked and
+/// fixed. Any axis a sketch can project is taken (`X`, `Y` or `Z`, a construction axis by name, or
+/// a component's origin axis by its Browser key, #29270), where it stands in the sketch's frame. An
+/// axis perpendicular to the plane projects to a point, not a line, and is refused.
 pub(super) fn origin_axis_line(s: &Session, p: &Value, line: &Value, cmd: &str) -> Result<(LinkSource, Vec<solidcraft_sketch::LinkGeom>)> {
     let id = sketch_store::target(s, p, cmd)?;
     let doc = placed_candidate(s, &s.doc);
@@ -893,20 +895,16 @@ pub(super) fn origin_axis_line(s: &Session, p: &Value, line: &Value, cmd: &str) 
     let st = state_for_sketch(s, &doc, id, &st, &[])?;
     let plane = sketch_plane(&doc, id, &st)?;
     let src = source(s, line, cmd)?;
-    let LinkSource::Axis { name } = &src else { return Err(bad(cmd, "the mirror line must be a straight sketch curve or an origin axis")) };
-    let dir = match name.as_str() {
-        "X" => Vec3::X,
-        "Y" => Vec3::Y,
-        "Z" => Vec3::Z,
-        _ => return Err(bad(cmd, "the origin axis must be X, Y or Z")),
-    };
-    // The resolve below projects the axis into the plane: its direction there is the plane's
-    // share of `dir`, and empty means a point, not a mirror line.
-    if Vec2::new(dir.dot(plane.x), dir.dot(plane.y)).len() <= 1e-9 {
-        return Err(bad(cmd, "the origin axis is perpendicular to the sketch plane, so it has no line in it"));
+    if !matches!(src, LinkSource::Axis { .. }) {
+        return Err(bad(cmd, "the mirror line must be a straight sketch curve or an axis"));
     }
     let (vals, _) = doc.param_values();
-    let r = resolve(&doc, &vals, &st, &plane, LinkKind::Project, &src)?;
+    // In the sketch's frame, as every projection resolves (a sketch of a placed part).
+    let frame = sketch_frame(s, &doc, id);
+    let r = resolve_at(&doc, &vals, &st, &plane, LinkKind::Project, &src, frame.as_ref())?;
+    if !r.geom.iter().any(|g| matches!(g, solidcraft_sketch::LinkGeom::Line(..))) {
+        return Err(bad(cmd, "the axis is perpendicular to the sketch plane, so it has no line in it"));
+    }
     Ok((r.source, r.geom))
 }
 
