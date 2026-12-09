@@ -4153,3 +4153,54 @@ fn cpu_preflight_warns_when_estimated_work_exceeds_profile_budget() {
     let raster = s.execute("render.preflight", &json!({"settings": {"width": 64, "height": 64}})).unwrap();
     assert!(raster["admission"].get("estimated_work_units").is_none());
 }
+
+#[test]
+fn render_start_without_settings_camera_keeps_render_camera_after_viewport_consumes_request() {
+    let (mut s, host) = session();
+    s.execute("solid.box", &json!({"length": 20, "width": 15, "height": 10})).unwrap();
+    let fitted = s.execute("render.camera.fit", &json!({})).unwrap()["camera"].clone();
+
+    let custom = solidcraft_viewport::Camera {
+        target: cad_values::Vec3::new(1.0, 2.0, 3.0),
+        yaw: 0.7,
+        pitch: -0.3,
+        roll: 0.15,
+        distance: 42.0,
+        fov: 0.5,
+        ..Default::default()
+    };
+    assert_ne!(json!(custom), fitted);
+    s.execute("render.camera.set", &json!({"camera": custom})).unwrap();
+
+    // Simulate desktop `follow_view_request` consuming the transient viewport camera request.
+    assert_eq!(s.camera.take(), Some(custom));
+    assert!(s.camera.is_none());
+
+    let inspected = s.execute("render.camera.get", &json!({})).unwrap();
+    assert_eq!(inspected["explicit_view"], json!(true));
+    assert_eq!(inspected["camera"], json!(custom));
+
+    let no_settings = s.execute("render.preflight", &json!({})).unwrap();
+    assert_eq!(no_settings["request"]["camera"], json!(custom));
+
+    let settings_without_camera = s.execute("render.preflight", &json!({"settings": {"width": 64, "height": 48}})).unwrap();
+    assert_eq!(settings_without_camera["request"]["camera"], json!(custom));
+
+    let other = solidcraft_viewport::Camera { yaw: -0.8, pitch: 0.4, distance: 75.0, ..Default::default() };
+    let explicit_camera = s.execute("render.preflight", &json!({"settings": {"width": 64, "height": 48, "camera": other}})).unwrap();
+    assert_eq!(explicit_camera["request"]["camera"], json!(other));
+
+    let started_default = s.execute("render.start", &json!({})).unwrap();
+    let default_id: JobId = serde_json::from_value(started_default["job"].clone()).unwrap();
+    let default_status = s.execute("render.status", &json!({"job": default_id})).unwrap();
+    assert_eq!(default_status["request"]["camera"], json!(custom));
+    s.execute("render.cancel", &json!({"job": default_id})).unwrap();
+    finish(&host);
+
+    let started_small = s.execute("render.start", &json!({"settings": {"width": 16, "height": 16}})).unwrap();
+    let small_id: JobId = serde_json::from_value(started_small["job"].clone()).unwrap();
+    finish(&host);
+    let small_status = s.execute("render.status", &json!({"job": small_id})).unwrap();
+    assert_eq!(small_status["progress"]["phase"], "completed");
+    assert_eq!(small_status["request"]["camera"], json!(custom));
+}

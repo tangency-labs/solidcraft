@@ -111,6 +111,7 @@ fn current(source: &Session, session: &Session) -> bool {
         && same_moves(&source.pending_moves, &session.pending_moves)
         && same_moves(&source.exploded, &session.exploded)
         && camera_bits(source.camera) == camera_bits(session.camera)
+        && camera_bits(source.render_camera) == camera_bits(session.render_camera)
 }
 
 /// Strict synchronous owner wrapper. Native UI completion uses finish_retained

@@ -646,7 +646,8 @@ mod native {
             fn context(s: &solidcraft_engine::Session) -> Value {
                 json!({"visibility":s.visibility,"sketch":s.active_sketch,"feature_sketch":s.feature_edit_sketch,
                     "component":s.active_component,"occurrence":s.active_occurrence_path,
-                    "camera":s.camera.map(|c|(c.up,[c.target.x,c.target.y,c.target.z,c.yaw,c.pitch,c.roll,c.distance,c.fov].map(f64::to_bits)))})
+                    "camera":s.camera.map(|c|(c.up,[c.target.x,c.target.y,c.target.z,c.yaw,c.pitch,c.roll,c.distance,c.fov].map(f64::to_bits))),
+                    "render_camera":s.render_camera.map(|c|(c.up,[c.target.x,c.target.y,c.target.z,c.yaw,c.pitch,c.roll,c.distance,c.fov].map(f64::to_bits)))})
             }
             fn new(s: &solidcraft_engine::Session) -> Self {
                 Self {

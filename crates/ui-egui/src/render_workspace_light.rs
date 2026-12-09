@@ -434,11 +434,21 @@ pub(crate) fn filter_request(app: &SolveApp, mut request: Value) -> Result<Value
         return Err("render request must be an object".into());
     }
     let mut setup = if let Some(inline) = request.get("settings").filter(|value| !value.is_null()) {
-        serde_json::from_value::<RenderSetup>(inline.clone()).map_err(|e| e.to_string())?
+        let mut setup = serde_json::from_value::<RenderSetup>(inline.clone()).map_err(|e| e.to_string())?;
+        if inline.as_object().is_some_and(|o| !o.contains_key("camera"))
+            && let Some(camera) = app.session.effective_render_camera()
+        {
+            setup.camera = camera;
+        }
+        setup
     } else if let Some(name) = request.get("setup").and_then(Value::as_str) {
         app.session.doc.render.setups.get(name).cloned().ok_or_else(|| tr!(app, "render.light_missing").to_string())?
     } else {
-        RenderSetup::default()
+        let mut setup = RenderSetup::default();
+        if let Some(camera) = app.session.effective_render_camera() {
+            setup.camera = camera;
+        }
+        setup
     };
     if setup.job.is_some() {
         if let Some(weights) = solidcraft_engine::render_lights::filter(&mut setup, visibility)? {
