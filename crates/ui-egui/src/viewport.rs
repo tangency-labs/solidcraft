@@ -4254,7 +4254,10 @@ fn body_scene(
                     let mut material = finish(color, pbr);
                     if brushed(&material) {
                         material.turn = turn_axis(&b.body, f);
-                        material.sphere = matches!(solidcraft_engine::kernel::face_surface(&b.body, f), Some(solidcraft_engine::kernel::FaceSurface::Sphere { .. }));
+                        material.sphere = matches!(
+                            solidcraft_engine::kernel::face_surface(&b.body, f),
+                            Some(solidcraft_engine::kernel::FaceSurface::Sphere { .. })
+                        );
                     }
                     arena.set_material(slot, material);
                     face_colors.push(slot);
