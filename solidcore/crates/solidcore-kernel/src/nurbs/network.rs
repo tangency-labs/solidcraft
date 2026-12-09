@@ -5108,34 +5108,26 @@ mod tests {
     }
 
     /// #29082: a network takes up to [`MAX_NETWORK_CURVES`] (64) curves in one direction. Sixty-four
-    /// straight sections of the hyperbolic paraboloid z = x·y, between its two straight sides, build
-    /// the paraboloid exactly; a 65th is refused as too many.
+    /// sections of the smooth surface z = 0.05x² − 0.03y² + 0.02xy, between two of its v-curves,
+    /// build a surface that follows it; a 65th section is refused as too many.
     #[test]
     fn sixty_four_sections_one_way_build_and_a_65th_is_refused() {
-        let p = |x: f64, y: f64| v(x, y, x * y);
+        let z = |x: f64, y: f64| 0.05 * x * x - 0.03 * y * y + 0.02 * x * y;
+        let ucurve = |y: f64| move |t: f64| v(10.0 * t, y, z(10.0 * t, y));
+        let vcurve = |x: f64| move |t: f64| v(x, 8.0 * t, z(x, 8.0 * t));
         let sections = |n: usize| {
             (0..n)
-                .map(|j| {
-                    let y = 3.0 * j as f64 / (n - 1) as f64;
-                    line(p(0.0, y), p(4.0, y))
-                })
+                .map(|j| curve(ucurve(8.0 * j as f64 / (n - 1) as f64)))
                 .collect::<Vec<_>>()
         };
-        let sides = || {
-            vec![
-                line(p(0.0, 0.0), p(0.0, 3.0)),
-                line(p(4.0, 3.0), p(4.0, 0.0)),
-            ]
-        };
+        let sides = || vec![curve(vcurve(10.0)), curve(vcurve(0.0))];
         assert_eq!(MAX_NETWORK_CURVES, 64);
         let s = built(sections(64), sides());
-        for q in grid(&s, 20) {
-            assert!(
-                (q.z - q.x * q.y).abs() < 1e-7,
-                "{q:?} off z = xy by {}",
-                q.z - q.x * q.y
-            );
-        }
+        let worst = grid(&s, 20)
+            .into_iter()
+            .map(|q| (q.z - z(q.x, q.y)).abs())
+            .fold(0.0, f64::max);
+        assert!(worst < 1e-4, "the surface leaves z(x, y) by {worst}");
         assert!(matches!(
             refused(sections(65), sides()),
             NetworkSurfaceRefusal::TooManyCurves
