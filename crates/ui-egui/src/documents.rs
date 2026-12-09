@@ -365,6 +365,9 @@ pub struct Documents {
     /// (`agent_chat::with_tool_request`), so foreground command guards see whether Main or a
     /// specific Dedicated owner tab is following.
     pub(crate) active_tool_caller: ActiveToolCaller,
+    /// Recently active tab ids, oldest first and current last, so `document.close` returns to
+    /// the previously active tab instead of jumping to a neighbour.
+    recent_tabs: Vec<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -512,6 +515,14 @@ fn close_group_row(app: &mut SolveApp, i: usize) {
 }
 
 impl Documents {
+    fn note_recent_tab(&mut self, tab: u64) {
+        if tab == 0 {
+            return;
+        }
+        self.recent_tabs.retain(|&id| id != tab);
+        self.recent_tabs.push(tab);
+    }
+
     /// Whether a close, busy-assistant close, quit, batch-close, or grouped-save prompt is active.
     pub(crate) fn save_prompt_busy(&self) -> bool {
         self.closing.is_some() || self.closing_busy.is_some() || self.quitting.is_some() || self.batch.is_some() || self.group.is_some()
@@ -523,6 +534,11 @@ impl Documents {
 
     pub(crate) fn background_mut(&mut self) -> impl Iterator<Item = &mut DocSlot> {
         self.slots.iter_mut().filter_map(Option::as_mut)
+    }
+
+    /// Disjoint mutable access to one background tab slot and the parked Main assistant.
+    pub(crate) fn slot_and_shared_mut(&mut self, index: usize) -> (Option<&mut DocSlot>, Option<&mut crate::agent_chat::AgentChat>) {
+        (self.slots.get_mut(index).and_then(Option::as_mut), self.shared_agent_chat.as_deref_mut())
     }
 
     /// Disjoint mutable access to background tab slots and the parked Main assistant.
@@ -1100,6 +1116,8 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     let Some(incoming) = app.docs.slots.get_mut(i).and_then(Option::take) else {
         return;
     };
+    let prev_tab = app.docs.active_tab();
+    let incoming_tab = incoming.tab;
     crate::linked_source::note_unread(app);
     let fit = incoming.fit;
     let mut out = swap_in(app, incoming, false);
@@ -1120,6 +1138,8 @@ pub fn switch(app: &mut SolveApp, i: usize) {
         *s = Some(out);
     }
     app.docs.active = i;
+    app.docs.note_recent_tab(prev_tab);
+    app.docs.note_recent_tab(incoming_tab);
     // Closing several tabs, quitting, or a "save changes?" for this tab goes through them, and a
     // save then must not wait for a read: what they missed waits for their return.
     // An assembly reading its links for a part edited in place takes them all up once it is done.
@@ -2814,28 +2834,9 @@ pub(crate) fn tab_for_path(app: &SolveApp, path: &str) -> Option<u64> {
     app.docs.slots.iter().flatten().find(|s| s.session.path.as_deref().is_some_and(|p| same_path(p, path))).map(|s| s.tab)
 }
 
-pub(crate) fn same_path(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        // canonicalize resolves symlinks and Windows long names/case using the filesystem.
-        // Never lowercase: Windows can also host case-sensitive directories. A path on a network
-        // location not allowed (other than the host the other path is on) or a device is never
-        // resolved: on Windows that connects to the host before any "network location" question.
-        use solidcraft_engine::io::vfs;
-        let reachable = |p: &str, other: &str| vfs::design_path_refusal(p, Some(other)).is_none();
-        if reachable(a, b)
-            && reachable(b, a)
-            && let (Ok(a), Ok(b)) = (vfs::canonicalize(a), vfs::canonicalize(b))
-        {
-            return a == b;
-        }
-    }
-    // A deleted file can still select its live editing session.
-    solidcraft_engine::io::vfs::same_path_text(a, b)
-}
+/// Whether two saved paths name one design file: [`vfs::same_file`](solidcraft_engine::io::vfs::same_file),
+/// shared with the engine's file commands (#27594).
+pub(crate) use solidcraft_engine::io::vfs::same_file as same_path;
 
 /// Open `session` in a new tab after the active one, leaving the shown design as it is (a file
 /// opened while the person is busy in another design). Its view is framed when it is shown.
@@ -3371,8 +3372,35 @@ pub fn prepare_open(app: &mut SolveApp) {
     }
 }
 
+fn resolve_then_activate(app: &SolveApp, closing_index: usize, then_activate: &str) -> Result<usize, String> {
+    if then_activate.len() > 128 {
+        return Err("document.close: no open design has that then_activate document_id (document.list names the open designs)".into());
+    }
+    let sessions = open_sessions(app);
+    let Some(idx) = sessions.iter().position(|s| s.document_id == then_activate) else {
+        return Err("document.close: no open design has that then_activate document_id (document.list names the open designs)".into());
+    };
+    if idx == closing_index {
+        return Err("document.close: then_activate cannot name the design being closed".into());
+    }
+    if sessions[idx].path.as_deref().is_some_and(|p| solidcraft_engine::io::vfs::check(p).is_err()) {
+        return Err("document.close: the target design is outside the folders this caller may use".into());
+    }
+    Ok(idx)
+}
+
+fn mru_next_tab(app: &SolveApp, closing_index: usize) -> usize {
+    app.docs
+        .recent_tabs
+        .iter()
+        .rev()
+        .filter_map(|&id| app.docs.tab_index(id))
+        .find(|&idx| idx != closing_index)
+        .unwrap_or_else(|| if closing_index + 1 < app.docs.count() { closing_index + 1 } else { closing_index - 1 })
+}
+
 /// Close only the specified clean background `tab_id` for control/MCP `document.close { document }`,
-/// without changing the active tab.
+/// without changing the active tab unless `then_activate` asks for another tab.
 pub(crate) fn close_clean_tab(app: &mut SolveApp, tab_id: u64, p: &Value) -> Result<Value, String> {
     use solidcraft_engine::schema::documents::{DocumentCloseParams, DocumentCloseResult};
     let request: DocumentCloseParams = read_params("document.close", p)?;
@@ -3382,6 +3410,13 @@ pub(crate) fn close_clean_tab(app: &mut SolveApp, tab_id: u64, p: &Value) -> Res
     if at == app.docs.active {
         return close_clean(app, p);
     }
+    let activate_after = match request.then_activate.as_deref() {
+        Some(target) => {
+            let target_idx = resolve_then_activate(app, at, target)?;
+            Some(tab_id_mut(app, target_idx))
+        }
+        None => None,
+    };
     let Some(slot) = app.docs.slot(at) else {
         return Err("document.close: background tab unavailable".into());
     };
@@ -3414,9 +3449,16 @@ pub(crate) fn close_clean_tab(app: &mut SolveApp, tab_id: u64, p: &Value) -> Res
     if app.docs.tab_open(tab_id) {
         return Err("the targeted design could not be closed".into());
     }
+    if let Some(target_tab) = activate_after
+        && let Some(new_idx) = app.docs.tab_index(target_tab)
+        && new_idx != app.docs.active
+    {
+        switch(app, new_idx);
+    }
     serde_json::to_value(DocumentCloseResult {
         closed_document_id: closed,
         document_id: app.session.document_id.clone(),
+        active_document_id: app.session.document_id.clone(),
         documents: app.docs.count(),
         param_warnings: Vec::new(),
     })
@@ -3496,6 +3538,7 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
         return serde_json::to_value(DocumentCloseResult {
             closed_document_id: closed,
             document_id: current_doc_id,
+            active_document_id: app.session.document_id.clone(),
             documents: app.docs.count(),
             param_warnings: Vec::new(),
         })
@@ -3510,20 +3553,28 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
         return Err("cannot close a design tab during an assistant turn unless shared session across tabs is enabled".into());
     }
     // Enforce the same folder scope as `document.activate`: a scoped caller cannot close an
-    // outside design or land on an outside neighbour tab by closing the current one.
+    // outside design or land on an outside neighbour/MRU tab by closing the current one.
     if let Some(path) = app.session.path.as_deref()
         && solidcraft_engine::io::vfs::check(path).is_err()
     {
         return Err("document.close: that design is outside the folders this caller may use".into());
     }
-    if app.docs.count() > 1 {
-        let next = if app.docs.active + 1 < app.docs.count() { app.docs.active + 1 } else { app.docs.active - 1 };
+    let next_override = if app.docs.count() > 1 {
+        let next = match request.then_activate.as_deref() {
+            Some(id) => resolve_then_activate(app, app.docs.active, id)?,
+            None => mru_next_tab(app, app.docs.active),
+        };
         if let Some(path) = open_sessions(app)[next].path.as_deref()
             && solidcraft_engine::io::vfs::check(path).is_err()
         {
             return Err("document.close: the next design is outside the folders this caller may use".into());
         }
-    }
+        Some(next)
+    } else if request.then_activate.is_some() {
+        return Err("document.close: no open design has that then_activate document_id (document.list names the open designs)".into());
+    } else {
+        None
+    };
     if app.file_picker_busy() || app.file_load.busy() || app.saving.is_some() || app.docs.save_prompt_busy() || app.docs.group.is_some() {
         return Err("finish the file operation or save prompt before closing a document".into());
     }
@@ -3540,13 +3591,14 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
         app.docs.busy_close_confirmed = Some(tab);
     }
     let closed = app.session.document_id.clone();
-    close(app, app.docs.active, false);
+    close_with_next(app, app.docs.active, false, next_override);
     if app.session.document_id == closed {
         return Err("the active design could not be closed".into());
     }
     serde_json::to_value(DocumentCloseResult {
         closed_document_id: closed,
         document_id: app.session.document_id.clone(),
+        active_document_id: app.session.document_id.clone(),
         documents: app.docs.count(),
         param_warnings: Vec::new(),
     })
@@ -3576,6 +3628,10 @@ pub(crate) fn tab_assistant_busy(app: &SolveApp, i: usize) -> bool {
 /// Close tab `i`: asks first when an assistant is busy on it or when it has unsaved changes
 /// (`force`: close anyway).
 pub fn close(app: &mut SolveApp, i: usize, force: bool) {
+    close_with_next(app, i, force, None);
+}
+
+fn close_with_next(app: &mut SolveApp, i: usize, force: bool, next_override: Option<usize>) {
     if app.docs.group.is_some() || app.file_picker_busy() || (!force && (app.docs.closing.is_some() || app.docs.closing_busy.is_some())) {
         return;
     }
@@ -3678,11 +3734,12 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
         crate::agent_chat::leave_document(app);
     }
     if i == app.docs.active {
-        // Show a neighbour first, then drop this one.
-        let next = if i + 1 < n { i + 1 } else { i - 1 };
+        // Show `next_override` (if given) or a neighbour first, then drop this one.
+        let next = next_override.filter(|&idx| idx < n && idx != i).unwrap_or_else(|| if i + 1 < n { i + 1 } else { i - 1 });
         switch(app, next);
     }
     if let Some(mut slot) = app.docs.slots.remove(i) {
+        app.docs.recent_tabs.retain(|&id| id != closing_tab);
         slot.agent_chat.disconnect_document(&mut slot.session, false);
         slot.jobs.chat_jobs.cancel_all();
         slot.session.stop_computing();
@@ -6128,50 +6185,6 @@ mod tests {
         assert_eq!(a.docs.count(), 2);
     }
 
-    /// A design's link to a network location not allowed is never resolved to see whether it is
-    /// an open design (Edit in Place asks that before the "network location" question).
-    #[test]
-    fn saved_path_identity_never_resolves_a_refused_network_path() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-tab-paths-net-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let open = dir.join("assembly.solidcraft").to_string_lossy().into_owned();
-        let calls = solidcraft_engine::io::vfs::file_calls();
-        for link in [r"\\server\share\part.solidcraft", "//server/share/part.solidcraft", r"\\.\pipe\part.solidcraft"] {
-            assert!(!same_path(&open, link), "{link}");
-            assert!(!same_path(link, &open), "{link}");
-        }
-        assert_eq!(solidcraft_engine::io::vfs::file_calls(), calls, "a refused path was resolved");
-        // Two paths on the same server (a design opened from it) are still compared.
-        assert!(same_path(r"\\files\share\a.solidcraft", r"\\files\share\a.solidcraft"));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn saved_path_identity_uses_the_filesystem_without_folding_case() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-tab-paths-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("other")).unwrap();
-        let path = dir.join("design.solidcraft");
-        std::fs::write(&path, b"identity test").unwrap();
-        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
-        assert!(same_path(&text(&path), &text(&dir.join("other/../design.solidcraft"))));
-        assert!(!same_path(&text(&path), &text(&dir.join("other/design.solidcraft"))));
-        #[cfg(windows)]
-        assert!(same_path(&text(&path), &text(&dir.join("DESIGN.solidcraft"))));
-        #[cfg(unix)]
-        {
-            let link = dir.join("alias.solidcraft");
-            std::os::unix::fs::symlink(&path, &link).unwrap();
-            assert!(same_path(&text(&path), &text(&link)));
-            std::fs::write(dir.join("DESIGN.solidcraft"), b"distinct").unwrap();
-            if std::fs::read(&path).unwrap() != b"distinct" {
-                assert!(!same_path(&text(&path), &text(&dir.join("DESIGN.solidcraft"))));
-            }
-        }
-        std::fs::remove_file(&path).unwrap();
-        assert!(same_path(&text(&path), &text(&dir.join("./design.solidcraft"))));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
     use super::*;
     use crate::Services;
     use egui::Color32;
@@ -6298,7 +6311,7 @@ mod tests {
     #[test]
     fn a_refused_tab_name_is_given_up_when_another_tab_is_shown() {
         let mut h = design_open();
-        open_tab(&mut h.app, Session::default()).unwrap();
+        open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
         h.frames(2);
         let taken = "x".repeat(128);
         h.app.run("component.create", json!({"name": taken, "activate": false})).unwrap();
@@ -6464,7 +6477,7 @@ mod tests {
         let kept = live_look.scenes.mark_uploaded_for_test(72);
         app.docs.navigation.insert(live, live_look);
         assert!(app.docs.views.close(closed));
-        let mut background = DocSlot::new(Session::default());
+        let mut background = DocSlot::new(solidcraft_engine_app::session());
         let background_id = (1u64 << 40) + 7;
         background.views =
             ViewSet::from_json(&json!({"views":[{"id":background_id,"kind":"model","name":"Background"}],"active":background_id})).unwrap();
@@ -6542,7 +6555,7 @@ mod tests {
             assert!(Arc::ptr_eq(before, &after), "native views are still open");
         }
         assert_eq!(view_picture_window_owners(&app)[&(tab, window)], vec![native]);
-        open_tab(&mut app, Session::default()).unwrap();
+        open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
         assert_eq!(view_picture_window_owners(&app)[&(tab, window)], vec![native], "background designs keep their hidden hosts");
         let _ = live_view_picture_slots(&mut app);
         let background = app.docs.slots.iter().flatten().find(|slot| slot.tab == tab).unwrap();
@@ -6570,7 +6583,7 @@ mod tests {
         let mut look = ViewLook::from_ui(&app.ui);
         let uploads = look.scenes.mark_uploaded_for_test(91);
         app.docs.navigation.insert(parked, look);
-        open_tab(&mut app, Session::default()).unwrap();
+        open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
         assert_ne!(app.docs.active_tab(), tab, "the new tab is shown");
         let background = app.docs.slots.iter().flatten().find(|slot| slot.tab == tab).unwrap();
         assert!(background.views.get(parked).is_some(), "the view stays in the background design");
@@ -6635,10 +6648,10 @@ mod tests {
     fn four_tabs() -> SolveApp {
         let mut a = app();
         a.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
-        open_tab(&mut a, Session::default()).unwrap();
-        open_tab(&mut a, Session::default()).unwrap();
+        open_tab(&mut a, solidcraft_engine_app::session()).unwrap();
+        open_tab(&mut a, solidcraft_engine_app::session()).unwrap();
         a.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
-        open_tab(&mut a, Session::default()).unwrap();
+        open_tab(&mut a, solidcraft_engine_app::session()).unwrap();
         assert_eq!(a.docs.count(), 4);
         a
     }
@@ -6682,11 +6695,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-close-step-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let step = dir.join("Block.step");
-        let mut maker = Session::default();
+        let mut maker = solidcraft_engine_app::session();
         maker.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         maker.execute("file.export", &json!({"path": step.to_string_lossy()})).unwrap();
         let opened = || {
-            let mut s = Session::default();
+            let mut s = solidcraft_engine_app::session();
             s.execute("doc.open", &json!({"path": step.to_string_lossy()})).unwrap();
             s
         };
@@ -6833,7 +6846,7 @@ mod tests {
         h.app.run("solid.sphere", json!({"diameter":4})).unwrap();
         h.app.run("file.save_as", json!({"path":file.to_string_lossy()})).unwrap();
         // Another copy of the app adds a second feature to the same file.
-        let mut other = Session::default();
+        let mut other = solidcraft_engine_app::session();
         other.execute("doc.open", &json!({"path":file.to_string_lossy()})).unwrap();
         other.execute("solid.sphere", &json!({"diameter":9})).unwrap();
         other.execute("file.save_as", &json!({"path":file.to_string_lossy()})).unwrap();
@@ -7179,7 +7192,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-tab-drop-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let plate = dir.join("plate.sc");
-        let mut saved = Session::default();
+        let mut saved = solidcraft_engine_app::session();
         saved.execute("solid.box", &json!({"length": 40, "width": 30, "height": 2})).unwrap();
         saved.execute("file.save_as", &json!({"path": plate})).unwrap();
         let tetra = dir.join("tetra.stl");
@@ -7192,7 +7205,7 @@ mod tests {
         h.app.custom_titlebar = true;
         h.call("ui.resize", json!({"width": 1400, "height": 720}));
         h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
-        open_tab(&mut h.app, Session::default()).unwrap();
+        open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
         switch(&mut h.app, 0);
         h.frames(3);
         let at = |h: &mut crate::scenario::Harness, handle: &str| {
@@ -7277,7 +7290,7 @@ mod tests {
         let mut paths = Vec::new();
         for name in ["first", "last"] {
             let path = dir.join(format!("{name}.sc"));
-            let mut s = Session::default();
+            let mut s = solidcraft_engine_app::session();
             s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
             s.execute("file.save_as", &json!({"path": path})).unwrap();
             paths.push(path.to_string_lossy().to_string());
@@ -7312,7 +7325,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-tab-and-new-tab-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("first.sc");
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
         s.execute("file.save_as", &json!({"path": path})).unwrap();
         let mut h = crate::scenario::Harness::new();
@@ -7333,7 +7346,7 @@ mod tests {
     fn a_place_keeps_the_blank_design() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
         open_tab_at(&mut h.app, s, 0).unwrap();
         assert_eq!(tab_names(&h.app), ["Untitled", "Untitled"]);
@@ -7341,7 +7354,7 @@ mod tests {
         assert_eq!(h.app.session.doc.features.len(), 1);
         switch(&mut h.app, 1);
         assert!(h.app.session.doc.features.is_empty(), "the blank design kept its tab");
-        open_tab_behind_at(&mut h.app, Session::default(), 0).unwrap();
+        open_tab_behind_at(&mut h.app, solidcraft_engine_app::session(), 0).unwrap();
         assert_eq!(h.app.docs.count(), 3);
         assert_eq!(h.app.docs.active, 2, "the shown design is still shown, one place on");
         assert!(h.app.session.doc.features.is_empty());
@@ -7354,8 +7367,8 @@ mod tests {
         h.app.home.open = false;
         h.app.custom_titlebar = true;
         h.call("ui.resize", json!({"width": 1400, "height": 720}));
-        open_tab(&mut h.app, Session::default()).unwrap();
-        open_tab(&mut h.app, Session::default()).unwrap();
+        open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+        open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
         assert_eq!(h.app.docs.count(), 3);
         h.frames(3);
         h.step(&json!({"click": {"handle": "tab:design:1"}, "button": "right"})).unwrap();
@@ -7379,7 +7392,7 @@ mod tests {
         h.app.run("file.save_as", json!({"path": first})).unwrap();
         h.app.run("solid.box", json!({"length": 2, "width": 2, "height": 2})).unwrap();
         assert!(h.app.session.is_dirty());
-        open_tab(&mut h.app, Session::default()).unwrap();
+        open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
         h.app.run("solid.box", json!({"length": 3, "width": 3, "height": 3})).unwrap();
         h.frames(3);
         let menu = |h: &mut crate::scenario::Harness, tab: usize, row: &str| {
@@ -7434,7 +7447,7 @@ mod tests {
         h.app.run("solid.box", json!({"length": 1, "width": 1, "height": 1, "body_name": "Spare"})).unwrap();
         h.app.run("browser.visibility", json!({"items": ["Spare"], "visible": false})).unwrap();
         assert!(!h.app.session.body_visible("Spare"), "a body hidden in the original");
-        open_tab(&mut h.app, Session::default()).unwrap();
+        open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
         h.frames(3);
         switch(&mut h.app, 0);
         h.frames(2);
@@ -7486,7 +7499,7 @@ mod tests {
         h.app.custom_titlebar = true;
         h.call("ui.resize", json!({"width": 1400, "height": 720}));
         h.app.run("solid.box", json!({"length": 1, "width": 1, "height": 1})).unwrap();
-        open_tab(&mut h.app, Session::default()).unwrap();
+        open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
         h.app.run("solid.box", json!({"length": 2, "width": 2, "height": 2})).unwrap();
         h.frames(3);
         assert_eq!(h.app.docs.active, 1);
@@ -7642,9 +7655,9 @@ mod tests {
         h.app.home.open = false;
         h.app.custom_titlebar = true;
         h.call("ui.resize", json!({"width": 1400, "height": 720}));
-        open_tab(&mut h.app, Session::default()).unwrap();
+        open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
         h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
-        open_tab(&mut h.app, Session::default()).unwrap();
+        open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
         assert_eq!(h.app.docs.count(), 3);
         h.frames(3);
         // The second tab holds unsaved changes: closing it asks first
@@ -7660,7 +7673,7 @@ mod tests {
         h.frames(2);
         assert_eq!(h.app.docs.count(), 1);
         // A middle click on the ×, which lies over the tab and takes its clicks, closes it too
-        open_tab(&mut h.app, Session::default()).unwrap();
+        open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
         h.frames(3);
         h.step(&json!({"click": {"handle": "tab:close:0"}, "button": "middle"})).unwrap();
         h.frames(2);
@@ -7674,7 +7687,7 @@ mod tests {
         let mut a = app();
         a.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
         for k in 1..3 {
-            open_tab(&mut a, Session::default()).unwrap();
+            open_tab(&mut a, solidcraft_engine_app::session()).unwrap();
             for _ in 0..=k {
                 a.run("solid.sphere", json!({"diameter": 4})).unwrap();
             }
@@ -7720,7 +7733,7 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         for k in 1..3 {
-            open_tab(&mut h.app, Session::default()).unwrap();
+            open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
             for _ in 0..k {
                 h.app.run("solid.sphere", json!({"diameter": 4})).unwrap();
             }
@@ -7884,7 +7897,7 @@ mod tests {
         assert_eq!(call(&mut h, "tab.view.move", json!({"from": 1, "to": 3}))["ok"], false);
         assert_eq!(list(&mut h)[0], ("sheet".into(), "Drawing".into(), true));
         // Each design has its own set; the badge counts come from them.
-        open_tab(&mut h.app, Session::default()).unwrap();
+        open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
         assert_eq!(view_counts(&h.app), [3, 1]);
         assert_eq!(views_info(&h.app, 0).len(), 3);
         switch(&mut h.app, 0);
@@ -8056,7 +8069,7 @@ mod tests {
     fn inspection_snapshots_drop_stale_sampled_geometry_but_keep_requested_settings() {
         use cad_values::Vec3;
         use solidcraft_engine::{CombPick, CombView, IsoPick, SurfaceAnalysis};
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 7.0 });
         session.colored_components = Some(());
         session.isocurves = vec![IsoPick { body: "Body1".into(), at: Vec3::ZERO, count: 4 }];
@@ -8092,7 +8105,7 @@ mod tests {
         let path = h.dir.join("background.solidcraft").to_string_lossy().into_owned();
         h.app.session.path = Some(path.clone());
         h.app.cam.yaw = 1.7;
-        open_tab(&mut h.app, Session::default()).unwrap();
+        open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
         let slot = h.app.docs.slots[0].as_mut().unwrap();
         let active = slot.views.active().id;
         slot.views.set_spec(active, solidcraft_viewport::ViewSpec::new(Camera::default()));
@@ -8173,7 +8186,7 @@ mod tests {
         h.app.home.open = false;
         h.app.preferences.design_reopen_views = true;
         let path = h.dir.join("restored.solidcraft").to_string_lossy().into_owned();
-        let mut incoming = Session::default();
+        let mut incoming = solidcraft_engine_app::session();
         incoming.path = Some(path.clone());
         open_tab_behind(&mut h.app, incoming).unwrap();
         let mut saved = ViewSet::new();
@@ -8254,7 +8267,7 @@ mod tests {
         ]);
         h.frames(3);
         assert!(crate::scenario::handle_at("menu:view.close").is_some());
-        open_tab(&mut h.app, Session::default()).unwrap();
+        open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
         h.frames(3);
         assert!(crate::scenario::handle_at("menu:view.close").is_none(), "the old design's popup is discarded");
         assert_eq!(h.app.docs.views.len(), 1);
@@ -8471,7 +8484,7 @@ mod tests {
         assert!(!h.app.docs.views.collapsed(), "a new view shows the sub-tabs");
         // Each design keeps its own: folding the first leaves the second as it was.
         call(&mut h, "tab.view.collapse", json!({"collapsed": true}));
-        open_tab(&mut h.app, Session::default()).unwrap();
+        open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
         assert!(!views_collapsed(&h.app, 1));
         switch(&mut h.app, 0);
         assert!(views_collapsed(&h.app, 0) && !views_collapsed(&h.app, 1));
@@ -8483,7 +8496,7 @@ mod tests {
         h.app.preferences.design_reopen_views = true;
         let root = h.app.docs.active_tab();
         let path = h.dir.join("background.solidcraft").to_string_lossy().into_owned();
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.path = Some(path.clone());
         open_tab_behind(&mut h.app, session).unwrap();
         let background = h.app.docs.slots[1].as_ref().unwrap().tab;
@@ -8579,8 +8592,8 @@ mod tests {
         h.app.custom_titlebar = true;
         h.call("ui.resize", json!({"width": 1400, "height": 720}));
         h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
-        open_tab(&mut h.app, Session::default()).unwrap();
-        open_tab(&mut h.app, Session::default()).unwrap();
+        open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+        open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
         switch(&mut h.app, 0);
         h.frames(3);
         let at = |h: &mut crate::scenario::Harness, i: usize| {
@@ -8861,7 +8874,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-doc-open-tab-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("sheet.solidcraft").to_string_lossy().into_owned();
-        let mut saved = Session::default();
+        let mut saved = solidcraft_engine_app::session();
         saved.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
         saved.execute("file.save_as", &json!({"path": file})).unwrap();
 
@@ -8894,6 +8907,7 @@ mod tests {
     /// that change the design, in any spelling, so it is not held while a file loads.
     #[test]
     fn new_tab_values_and_the_list_request_are_read_exactly() {
+        solidcraft_engine_app::install();
         for (given, taken, kept) in [
             (json!({"new_tab": true}), true, false),
             (json!({"new_tab": false}), false, false),
@@ -9063,7 +9077,7 @@ mod tests {
         close(&mut a, 1, true);
         close(&mut a, 0, true);
         assert!(active_is_blank(&a) && !a.session.auto_project, "after the last tab closes");
-        adopt(&mut a, Session::default());
+        adopt(&mut a, solidcraft_engine_app::session());
         assert_eq!(a.docs.count(), 1);
         assert!(!a.session.auto_project, "a design adopted over a blank one");
     }
@@ -9086,7 +9100,7 @@ mod tests {
         close(&mut a, 1, true);
         close(&mut a, 0, true);
         assert!(active_is_blank(&a) && a.session.project_construction, "after the last tab closes");
-        adopt(&mut a, Session::default());
+        adopt(&mut a, solidcraft_engine_app::session());
         assert!(a.session.project_construction, "a design adopted over a blank one");
     }
 
@@ -9110,7 +9124,7 @@ mod tests {
         close(&mut a, 1, true);
         close(&mut a, 0, true);
         assert!(a.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).is_err(), "after the last tab closes");
-        adopt(&mut a, Session::default());
+        adopt(&mut a, solidcraft_engine_app::session());
         assert!(a.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).is_err(), "a design adopted over a blank one");
     }
 
@@ -9138,7 +9152,7 @@ mod tests {
         let text = a.session.design().to_json();
         let mut c = app();
         c.preferences.hide_origin = crate::prefs::OriginDisplay::Hidden;
-        c.session = Session::new(solidcraft_engine::doc::Document::from_json(&text).unwrap());
+        c.session = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::from_json(&text).unwrap());
         assert!(c.origin_shown() && c.session.visibility == a.session.visibility);
     }
 
@@ -9189,7 +9203,7 @@ mod tests {
         a.set_origin_shown(true);
         assert!(a.origin_shown(), "the Browser's eye wins");
         let text = a.session.design().to_json();
-        a.session = Session::new(solidcraft_engine::doc::Document::from_json(&text).unwrap());
+        a.session = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::from_json(&text).unwrap());
         assert!(a.origin_shown(), "and the design keeps it");
     }
 
@@ -9240,12 +9254,12 @@ mod tests {
     #[test]
     fn adopt_reuses_a_blank_design() {
         let mut a = app();
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.run_script(&solidcraft_engine::sample::script()).unwrap();
         adopt(&mut a, s);
         assert_eq!(a.docs.count(), 1);
         assert!(!a.session.doc.features.is_empty());
-        adopt(&mut a, Session::default());
+        adopt(&mut a, solidcraft_engine_app::session());
         assert_eq!(a.docs.count(), 2);
         let v = control(&mut a, &json!({"action": "switch", "index": 0}));
         assert_eq!(v["active"], 0);
@@ -9531,7 +9545,7 @@ mod tests {
         a.drawing_workspace.settings_open = true;
         crate::drawing_sheet_page::set_zoom(&mut a, &ctx, 2.0);
         assert!(active_is_blank(&a));
-        let mut design = Session::default();
+        let mut design = solidcraft_engine_app::session();
         design.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         assert!(adopt(&mut a, design));
         assert_eq!(a.docs.count(), 1, "the blank tab took it");
@@ -9612,7 +9626,7 @@ mod tests {
     #[test]
     fn idle_tab_closes_immediately_without_busy_prompt() {
         let mut a = app();
-        open_tab(&mut a, Session::default()).unwrap();
+        open_tab(&mut a, solidcraft_engine_app::session()).unwrap();
         assert!(!tab_assistant_busy(&a, 0) && !tab_assistant_busy(&a, 1));
         close(&mut a, 0, false);
         assert!(a.docs.closing_busy.is_none() && a.docs.closing.is_none());
@@ -9626,7 +9640,7 @@ mod tests {
         let tab0 = a.docs.active_tab();
         a.agent_chat.start_test_turn(&a.session, Some(tab0));
         let turn_active = a.agent_chat.active_turn().unwrap();
-        open_tab(&mut a, Session::default()).unwrap();
+        open_tab(&mut a, solidcraft_engine_app::session()).unwrap();
         assert!(tab_assistant_busy(&a, 0) && !tab_assistant_busy(&a, 1));
 
         // Closing the idle active tab closes immediately without interrupting tab 0's turn.
@@ -9636,7 +9650,7 @@ mod tests {
         assert!(turn_active.load(std::sync::atomic::Ordering::Relaxed) && !a.agent_chat.is_stopped());
 
         // Closing the busy background tab prompts without cancelling or stopping the turn.
-        open_tab(&mut a, Session::default()).unwrap();
+        open_tab(&mut a, solidcraft_engine_app::session()).unwrap();
         close(&mut a, 0, false);
         assert_eq!(a.docs.closing_busy, Some(0));
         assert_eq!(a.docs.count(), 2);
@@ -9663,7 +9677,7 @@ mod tests {
         let mut a = app();
         a.preferences.agent_shared_session = false;
         a.agent_chat.start_test_turn(&a.session, None);
-        open_tab(&mut a, Session::default()).unwrap();
+        open_tab(&mut a, solidcraft_engine_app::session()).unwrap();
         switch(&mut a, 0);
         assert!(tab_assistant_busy(&a, 0));
 
@@ -9680,12 +9694,100 @@ mod tests {
     }
 
     #[test]
+    fn document_close_returns_to_previously_active_mru_tab_instead_of_neighbour() {
+        let mut a = app();
+        a.session.doc_mut().name = "TabA".into();
+        a.session.mark_saved();
+        let id_a = a.session.document_id.clone();
+
+        let mut b = Session::default();
+        b.doc_mut().name = "TabB".into();
+        b.mark_saved();
+        open_tab(&mut a, b).unwrap();
+
+        let mut c = Session::default();
+        c.doc_mut().name = "TabC".into();
+        c.mark_saved();
+        open_tab(&mut a, c).unwrap();
+
+        // Return focus to TabA, then open TabD at the end of the strip (neighbour of TabD is TabC).
+        switch(&mut a, 0);
+        assert_eq!(a.session.document_id, id_a);
+
+        let mut d = Session::default();
+        d.doc_mut().name = "TabD".into();
+        d.mark_saved();
+        let id_d = d.document_id.clone();
+        open_tab(&mut a, d).unwrap();
+        assert_eq!(a.docs.count(), 4);
+        assert_eq!(a.session.document_id, id_d);
+
+        let reply = close_clean(&mut a, &json!({})).unwrap();
+        assert_eq!(reply["closed_document_id"], id_d, "{reply}");
+        assert_eq!(reply["document_id"], id_a, "{reply}");
+        assert_eq!(reply["active_document_id"], id_a, "{reply}");
+        assert_eq!(reply["documents"], 3, "{reply}");
+        assert_eq!(a.session.document_id, id_a);
+    }
+
+    #[test]
+    fn document_close_honors_then_activate_and_rejects_invalid_targets() {
+        let mut a = app();
+        a.session.doc_mut().name = "TabA".into();
+        a.session.mark_saved();
+        let id_a = a.session.document_id.clone();
+
+        let mut b = Session::default();
+        b.doc_mut().name = "TabB".into();
+        b.mark_saved();
+        let id_b = b.document_id.clone();
+        open_tab(&mut a, b).unwrap();
+
+        let mut c = Session::default();
+        c.doc_mut().name = "TabC".into();
+        c.mark_saved();
+        let id_c = c.document_id.clone();
+        open_tab(&mut a, c).unwrap();
+
+        switch(&mut a, 0);
+        switch(&mut a, 2);
+        assert_eq!(a.session.document_id, id_c);
+
+        for target in [id_c.as_str(), "no-such-doc"] {
+            let err = close_clean(&mut a, &json!({"then_activate": target})).unwrap_err();
+            assert!(!err.is_empty());
+            assert_eq!(a.docs.count(), 3);
+            assert_eq!(a.session.document_id, id_c);
+        }
+
+        let reply = close_clean(&mut a, &json!({"then_activate": id_b})).unwrap();
+        assert_eq!(reply["closed_document_id"], id_c, "{reply}");
+        assert_eq!(reply["document_id"], id_b, "{reply}");
+        assert_eq!(reply["active_document_id"], id_b, "{reply}");
+        assert_eq!(a.session.document_id, id_b);
+
+        // Background close with `then_activate` closes TabA and switches from TabD to TabB.
+        let mut d = Session::default();
+        d.doc_mut().name = "TabD".into();
+        d.mark_saved();
+        let id_d = d.document_id.clone();
+        open_tab(&mut a, d).unwrap();
+        assert_eq!(a.session.document_id, id_d);
+        let tab_a = a.docs.slot(0).expect("TabA slot").tab;
+        let bg = close_clean_tab(&mut a, tab_a, &json!({"then_activate": id_b})).unwrap();
+        assert_eq!(bg["closed_document_id"], id_a, "{bg}");
+        assert_eq!(bg["document_id"], id_b, "{bg}");
+        assert_eq!(bg["active_document_id"], id_b, "{bg}");
+        assert_eq!(a.session.document_id, id_b);
+    }
+
+    #[test]
     fn busy_per_tab_session_prompts_without_stopping_turn() {
         let mut a = app();
         a.preferences.agent_shared_session = false;
         a.agent_chat.start_test_turn(&a.session, None);
         let turn0 = a.agent_chat.active_turn().unwrap();
-        open_tab(&mut a, Session::default()).unwrap();
+        open_tab(&mut a, solidcraft_engine_app::session()).unwrap();
         assert!(tab_assistant_busy(&a, 0) && !tab_assistant_busy(&a, 1));
 
         // Closing the background busy tab sets `closing_busy` without stopping its turn.
@@ -9724,7 +9826,7 @@ mod tests {
         let tab0 = h.app.docs.active_tab();
         h.app.agent_chat.start_test_turn(&h.app.session, Some(tab0));
         let turn_active = h.app.agent_chat.active_turn().unwrap();
-        open_tab(&mut h.app, Session::default()).unwrap();
+        open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
 
         for dismiss in [
             json!({"click": {"handle": "dialog:Keep open"}}),
@@ -9757,7 +9859,7 @@ mod tests {
         let tab0 = h.app.docs.active_tab();
         h.app.agent_chat.start_test_turn(&h.app.session, Some(tab0));
         let turn_active = h.app.agent_chat.active_turn().unwrap();
-        open_tab(&mut h.app, Session::default()).unwrap();
+        open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
 
         close(&mut h.app, 0, false);
         assert_eq!(h.app.docs.closing_busy, Some(0));
@@ -9777,7 +9879,7 @@ mod tests {
         h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
         h.app.agent_chat.start_test_turn(&h.app.session, None);
         let turn_active = h.app.agent_chat.active_turn().unwrap();
-        open_tab(&mut h.app, Session::default()).unwrap();
+        open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
 
         close(&mut h.app, 0, false);
         assert_eq!(h.app.docs.closing_busy, Some(0));
@@ -9830,7 +9932,7 @@ mod tests {
         a.preferences.agent_shared_session = true;
         let tab0 = a.docs.active_tab();
         a.agent_chat.start_test_turn(&a.session, Some(tab0));
-        open_tab(&mut a, Session::default()).unwrap();
+        open_tab(&mut a, solidcraft_engine_app::session()).unwrap();
         assert_eq!(a.docs.active, 1);
 
         close(&mut a, 0, false);

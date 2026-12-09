@@ -2028,10 +2028,45 @@ fn cell_editor_frame(
     response
 }
 
+/// Where the larger cell editor drawn open in this pass is kept: its id and the frame.
+fn larger_cell_editor_id() -> egui::Id {
+    egui::Id::unique("sc_larger_cell_editor")
+}
+
+/// Record that the larger editor of the cell `id` is open in this pass.
+fn note_larger_cell_editor(ctx: &egui::Context, id: egui::Id) {
+    // Read the frame first: the context is locked while its data is written.
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(larger_cell_editor_id(), (id, frame)));
+}
+
+/// Close the larger editor a cell had open in the last pass ([`wide_cell_editor`] or
+/// [`expandable_cell_editor`]) and keep the typing in its cell, which stays in edit with the
+/// focus. Returns whether one was open. For an Escape that a window routes before it draws its
+/// cells (#28413): egui has taken the focus from the editor by then, so it is handed back.
+pub fn close_larger_cell_editor(ctx: &egui::Context) -> bool {
+    let Some((id, frame)) = ctx.data(|d| d.get_temp::<(egui::Id, u64)>(larger_cell_editor_id())) else { return false };
+    ctx.data_mut(|d| d.remove::<(egui::Id, u64)>(larger_cell_editor_id()));
+    if frame.saturating_add(1) < ctx.cumulative_frame_nr() || !ctx.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id)) {
+        return false;
+    }
+    let now = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        d.insert_temp(id.with("expanded"), false);
+        d.insert_temp(id.with("compact"), now);
+    });
+    ctx.memory_mut(|m| {
+        m.move_focus(egui::FocusDirection::None);
+        m.request_focus(id);
+    });
+    true
+}
+
 /// Table cell editor that opens wide while it has the focus and its text no longer fits
 /// (#9358): over the cells to its right up to `right`, wrapping onto as many lines as the text
 /// needs, with `note` (the live value, or an error when its flag is set) under it. Otherwise,
-/// and when there is no room to its right, it is [`cell_editor`]. Enter does not break the
+/// when there is no room to its right, and once [`close_larger_cell_editor`] closed it (until
+/// that edit of the cell ends), it is [`cell_editor`]. Enter does not break the
 /// line: the caller commits on it as for the cell. Tokens: cell_editor tokens, popup frame.
 pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, invalid: bool, right: f32, note: (&str, bool)) -> Response {
     let t = Tokens::get();
@@ -2043,9 +2078,23 @@ pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &st
     let font = egui::FontId::monospace(t.font_label);
     let text_width = ui.fonts_mut(|f| f.layout_no_wrap(value.clone(), font.clone(), t.form_ink)).size().x;
     let fits = text_width + 2.0 * inset <= cell.width();
-    if !focused || fits || right <= cell.right() || !ui.is_rect_visible(cell) {
+    // Closed by `close_larger_cell_editor`, it stays in its cell for the rest of that edit only:
+    // the mark is the frame it was last drawn compact in, and it holds while the editor is
+    // drawn in every frame and keeps the focus. The cell's next edit opens wide again.
+    let compact_id = id.with("compact");
+    let now = ui.ctx().cumulative_frame_nr();
+    let marked = ui.data(|d| d.get_temp::<u64>(compact_id));
+    let kept_focus = ui.memory(|m| m.had_focus_last_frame(id));
+    let compact = focused && marked.is_some_and(|at| at == now || (at.saturating_add(1) >= now && kept_focus));
+    if compact {
+        ui.data_mut(|d| d.insert_temp(compact_id, now));
+    } else if marked.is_some() {
+        ui.data_mut(|d| d.remove::<u64>(compact_id));
+    }
+    if !focused || fits || compact || right <= cell.right() || !ui.is_rect_visible(cell) {
         return cell_editor(ui, id, value, hint, invalid);
     }
+    note_larger_cell_editor(ui.ctx(), id);
     // The cell keeps its place in the row; the editor itself floats over it.
     let (rect, _) = ui.allocate_exact_size(cell.size(), egui::Sense::hover());
     ui.painter().rect_filled(rect, t.control_radius, if invalid { t.form_error_fill } else { t.input_fill() });
@@ -2218,6 +2267,7 @@ pub fn expandable_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hin
         let width = (text_width + 2.0 * t.form_inset).max(width);
         let height = (ui.fonts_mut(|f| f.row_height(&font)) + ui.spacing().extra_text_line_spacing) * 5.0 + t.space_8;
         let ctx = ui.ctx().clone();
+        note_larger_cell_editor(&ctx, id);
         let shown = Container::new(&ctx, Surface::Popup)
             .area(id.with("expanded_popup"))
             .fixed_pos(response.rect.min)

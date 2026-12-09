@@ -569,6 +569,13 @@ crates/solidcore-forms/src/form_pipe/sweep.rs	add_cap	with_capacity	1	proven	Vec
 crates/solidcore-forms/src/form_pipe/sweep.rs	frames	with_capacity	1	proven	Vec::with_capacity(points.len())	Private frames is only called by tube after input.len() is checked in 2..=4096; removing a closed endpoint only reduces len, so capacity<=4096 Vec3 or three-Vec3 Frame entries
 crates/solidcore-forms/src/form_pipe/sweep.rs	frames	with_capacity	2	proven	Vec::with_capacity(points.len())	Private frames is only called by tube after input.len() is checked in 2..=4096; removing a closed endpoint only reduces len, so capacity<=4096 Vec3 or three-Vec3 Frame entries
 crates/solidcore-forms/src/form_subdivision.rs	step_points	with_capacity	1	proven	Vec::with_capacity(size)	size is the checked sum of three existing bounded input collections and is rejected above MAX_STEP_POINTS (600000) before allocation
+crates/solidcore-meshfit/src/mesh_reconstruction/cap.rs	slits	int-rem	1	proven	n % 2	constant non-zero divisor
+crates/solidcore-meshfit/src/mesh_reconstruction/geometry.rs	distance_to_segment	f64::clamp	1	proven	clamp(0., 1.)	constant bounds, min <= max
+crates/solidcore-meshfit/src/mesh_reconstruction/geometry.rs	nest_regions	int-rem	1	proven	owners % 2	constant non-zero divisor
+crates/solidcore-meshfit/src/mesh_reconstruction/mod.rs	certify_nesting	f64::clamp	1	proven	clamp(1e-9, 1.)	constant bounds, min <= max
+crates/solidcore-meshfit/src/mesh_reconstruction/mod.rs	fit_loop	int-div	1	proven	points.len() / 3	constant non-zero divisor
+crates/solidcore-meshfit/src/mesh_reconstruction/mod.rs	fit_loop	int-div	2	proven	2 * points.len() / 3	constant non-zero divisor
+crates/solidcore-meshfit/src/mesh_reconstruction/mod.rs	restore_closing_needles	rotate	1	proven	rotate_left(first)	first is an index enumerate() gives over the needle, a [u32; 3], so it is below its length
 crates/solidcore-kernel/src/geom/geom_utility/p1.rs	add_sorted	Vec::insert	1	proven	insert(found_idx, value)	found_idx is position() or len() of sorted_values; indices insertion guarded by found_idx < indices.len()
 crates/solidcore-kernel/src/geom/geom_utility/p1.rs	add_sorted	Vec::insert	2	proven	insert(found_idx, idx)	found_idx is position() or len() of sorted_values; indices insertion guarded by found_idx < indices.len()
 crates/solidcore-kernel/src/geom/geom_utility/p1.rs	segment_point_distance	f64::clamp	1	proven	clamp(0.0, 1.0)	constant bounds, min <= max

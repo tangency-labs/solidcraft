@@ -3391,6 +3391,13 @@ fn write_bytes(
     // A design still rebuilt beside the window (it opened as another build's saved model) is
     // saved as this build computes it: its rebuild ends first.
     let mut notes: Vec<String> = s.settle_recheck(true);
+    // Finalize pending document normalizations (body-name pinning and dropped sketch link names)
+    // before serializing bytes and calling `mark_saved`, so the written file matches the final
+    // document and post-command execution cannot dirty the session after a successful save.
+    if !s.model.is_stale() {
+        s.pin_body_names();
+        s.pin_dropped_link_names();
+    }
     // A rebuild still pending (a live link edit holds it): the model shown is another build's,
     // which a save never keeps as this build's. The design is saved without it, and opening it
     // evaluates the design.
@@ -4008,15 +4015,26 @@ impl Session {
     }
 
     fn adopt_save_state(&mut self, done: &Session, adopt_name: bool) {
+        let base_unmodified = done.scratch_doc.as_ref().is_some_and(|base| std::sync::Arc::ptr_eq(base, &self.doc));
         if adopt_name && done.doc.name != self.doc.name {
             let (from, to) = (self.doc.name.clone(), done.doc.name.clone());
             rename_design(self, &from, &to);
+        }
+        // The save's copy may differ only by what the save normalized (pinned body and link
+        // names): take that up so the design is not left unsaved (#29330). A rebuild still pending
+        // here (another build's saved model) is settled by this session itself (`settle_recheck`),
+        // which realigns imports in the undo history and commits the design token; the copy
+        // settled its own, so its document is not taken up then.
+        if adopt_name && base_unmodified && self.recheck.is_none() && *self.doc != *done.doc {
+            self.doc = done.doc.clone();
+            self.refresh();
         }
         self.path.clone_from(&done.path);
         self.disk = done.disk;
         self.read_only = done.read_only;
         self.provenance_chain.clone_from(&done.provenance_chain);
         self.provenance.clone_from(&done.provenance);
+        self.forget_dirty_answer();
         self.saved = done.saved.clone();
         self.saved_visibility = done.saved_visibility.clone();
         self.linked_bodies = done.linked_bodies;
@@ -4199,6 +4217,7 @@ fn rolled_back_feature_needs_body_names(f: &solidcraft_doc::Feature) -> bool {
         | FeatureKind::Loft { operation: Operation::NewBody, .. }
         | FeatureKind::Sweep { operation: Operation::NewBody, .. }
         | FeatureKind::Pipe { operation: Operation::NewBody, .. }
+        | FeatureKind::CableBody { .. }
         | FeatureKind::Coil { operation: Operation::NewBody, .. }
         | FeatureKind::BoundaryFill { operation: Operation::NewBody, .. }
         | FeatureKind::Thicken { operation: Operation::NewBody, .. }
@@ -5175,8 +5194,7 @@ fn shown_decals(doc: &solidcraft_doc::Document, st: &solidcraft_doc::ModelState,
     let (vals, _) = doc.param_values();
     let mut decals = Vec::new();
     for c in doc.canvases.iter().filter(|c| c.visible) {
-        let image = c.bytes().to_vec();
-        if image.is_empty() {
+        if c.bytes().is_empty() {
             warnings.push(format!("decal `{}`: its image is damaged: left out", c.name));
             continue;
         }
@@ -5195,11 +5213,33 @@ fn shown_decals(doc: &solidcraft_doc::Document, st: &solidcraft_doc::ModelState,
         if c.opacity < 1.0 {
             warnings.push(format!("decal `{}` is partly transparent in SolidCraft: exported opaque", c.name));
         }
+        let image = exported_image(c, warnings);
         let m = doc.component_transform(owner);
         let corners = if solidcraft_doc::is_identity(&m) { local } else { local.map(|p| solidcraft_doc::apply_point(&m, p)) };
         decals.push(ShownDecal { name: c.name.clone(), component: owner, local, corners, image });
     }
     decals
+}
+
+/// `c`'s picture as an export writes it: its own bytes, or, when its orientation turns or mirrors
+/// it, the pixels as it shows them, as a PNG. A reader that ignores the EXIF tag would show the
+/// bytes on their side on a quad of the shape SolidCraft shows (#19112). The picture is read under
+/// the limits the view reads it with (`image::load_from_memory`'s defaults), so a picture the view
+/// shows is exported upright. One that can't be turned is written as stored, with a warning.
+fn exported_image(c: &solidcraft_doc::canvas::Canvas, warnings: &mut Vec<String>) -> Vec<u8> {
+    let bytes = c.bytes();
+    if !(2..=8).contains(&c.orientation) {
+        return bytes.to_vec();
+    }
+    let turned = super::canvas_sketch::shown_picture(bytes, c.orientation, image::Limits::default()).and_then(|shown| {
+        let mut png = std::io::Cursor::new(Vec::new());
+        shown.write_to(&mut png, image::ImageFormat::Png)?;
+        Ok(png.into_inner())
+    });
+    turned.unwrap_or_else(|e| {
+        warnings.push(format!("decal `{}`: its picture can't be turned upright ({e}): written as stored, on its side", c.name));
+        bytes.to_vec()
+    })
 }
 
 /// What an export through cadmpeg writes beyond the bodies: OpenUSD's physics, a render setup's
@@ -5902,10 +5942,6 @@ fn recovery_discard(_s: &mut Session, p: &Value) -> Result<Value> {
     }
     serde_json::to_value(RecoveryDiscardResult { discarded: ids, param_warnings: Vec::new() }).map_err(|e| EngineError::Other(format!("{cmd}: {e}")))
 }
-
-#[cfg(test)]
-#[path = "sdf_tests.rs"]
-mod sdf_tests;
 
 #[cfg(test)]
 #[path = "mjcf_tests.rs"]
@@ -6616,6 +6652,58 @@ Shape { geometry Box { size 2 2 2 } }",
         let objects = read(&sent.bytes);
         assert!(near(objects[1].2, [0., 20.]), "{objects:?}");
         assert!((objects[1].1[1] - objects[1].1[0] - 16.).abs() < 1e-6, "{objects:?}");
+    }
+
+    /// #28199: the component's bodies sent to a slicer are one object with ONE mesh that holds
+    /// both bodies as shells of their own, not an object with components: SuperSlicer 2.7.62
+    /// splits an object with components into its parts and drops each onto the bed, so Bar came
+    /// down into Base. The mesh has as many vertices as the two bodies sent alone (none merged),
+    /// and Bar still floats 4 mm above Base. `file.export` with `objects: "component"` still
+    /// writes components.
+    #[test]
+    fn a_component_sent_to_a_slicer_is_one_mesh_with_a_shell_per_body() {
+        let model = |bytes: &[u8]| {
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+            let mut x = String::new();
+            std::io::Read::read_to_string(&mut zip.by_name("3D/3dmodel.model").unwrap(), &mut x).unwrap();
+            x
+        };
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name": "Bracket"})).unwrap();
+        s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 10, "body_name": "Base"})).unwrap();
+        // Bar floats 4 mm above Base and touches nothing.
+        s.execute("solid.box", &json!({"length": 20, "width": 4, "height": 2, "corner": [0, 0, 14], "operation": "new", "body_name": "Bar"}))
+            .unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        let [(_, members)] = component_parts(&s).try_into().expect("one component with parts");
+        let sent = easyprint::export_bodies(&s, "file.send_to_slicer", &members, Format::ThreeMf).unwrap();
+        let x = model(&sent.bytes);
+        assert!(!x.contains("<components>"), "{x}");
+        assert_eq!(x.matches("<object ").count(), 1, "{x}");
+        // each body's own vertices, as when it is sent alone: none merged with the other body's
+        let alone: usize = members
+            .iter()
+            .map(|b| {
+                model(&easyprint::export_bodies(&s, "file.send_to_slicer", std::slice::from_ref(b), Format::ThreeMf).unwrap().bytes)
+                    .matches("<vertex ")
+                    .count()
+            })
+            .sum();
+        assert_eq!(x.matches("<vertex ").count(), alone, "{x}");
+        let mut levels: Vec<f64> = x.split("z=\"").skip(1).filter_map(|r| r.split('"').next().and_then(|z| z.parse().ok())).collect();
+        levels.sort_by(f64::total_cmp);
+        levels.dedup();
+        // Base spans 0 to 10 and Bar 14 to 16, with nothing between: Bar still floats above Base
+        assert_eq!((levels.first(), levels.last()), (Some(&0.0), Some(&16.0)), "{levels:?}");
+        assert!(levels.contains(&10.0) && levels.contains(&14.0), "{levels:?}");
+        assert!(!levels.iter().any(|z| *z > 10.0 && *z < 14.0), "{levels:?}");
+
+        // The export's object with parts is unchanged.
+        let path = std::env::temp_dir().join(format!("sc-28199-{}.3mf", std::process::id()));
+        s.execute("file.export", &json!({"path": path.to_string_lossy(), "objects": "component"})).unwrap();
+        let exported = model(&std::fs::read(&path).unwrap());
+        let _ = std::fs::remove_file(&path);
+        assert!(exported.contains("<components>"), "{exported}");
     }
 
     /// The JSON chunk of a GLB file, after checking its header and chunk lengths.
@@ -7789,6 +7877,17 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(copy.doc.features.len(), 4, "the rebuild was taken before the bytes were made");
         let reread = solidcraft_io::read_design_file_once(&again.to_string_lossy(), None::<fn(solidcraft_io::DesignPreview)>, false).unwrap();
         assert!(reread.model.is_some(), "this build's model, saved as this build's");
+
+        // The window takes the save up without the copy's document: it settles its own rebuild,
+        // which realigns its history and commits the design token (#29330 review).
+        saving.adopt_save(&copy);
+        assert!(saving.rechecking(), "the window's own rebuild is still pending");
+        assert!(!std::sync::Arc::ptr_eq(&saving.doc, &copy.doc), "the copy's document is not taken up");
+        assert_eq!(saving.doc.features.len(), 2, "only the save's name is taken up before the window settles");
+        assert_eq!(saving.doc.name, copy.doc.name);
+        let _ = saving.settle_recheck(true);
+        assert!(!saving.rechecking());
+        assert_eq!(saving.doc.features.len(), 4, "the window settles the rebuild itself");
 
         // A feature that failed in that build: taken as it is, and tried again by the rebuild.
         let mut failed = s.model.saved(&s.doc).unwrap();
@@ -9937,6 +10036,71 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(warm_data, cold_data, "warm bounds and mass properties must be bit-identical to cold");
         let speedup = cold_ms / warm_ms.max(0.001);
         println!("STEP cache bench (plate_100_holes, {faces} faces): cold_ms={cold_ms:.2}, warm_ms={warm_ms:.2}, speedup={speedup:.2}x");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Saving after a state with unpinned body names finalizes pinning before serializing bytes
+    /// and calling `mark_saved`, leaving the session clean and `document.close` unblocked (#29330).
+    #[test]
+    fn file_save_pins_before_writing_and_leaves_document_clean() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-file-save-pins-clean-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("saved.sc").to_string_lossy().to_string();
+
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        {
+            let doc = s.doc_mut();
+            doc.features[0].body_names.clear();
+            doc.reserved_body_names.clear();
+        }
+        assert!(s.doc.features[0].body_names.is_empty());
+
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+        assert!(!s.is_dirty(), "session must be clean right after file.save_as");
+        assert!(!s.doc.features[0].body_names.is_empty(), "body_names must be pinned during save");
+
+        let first_disk = solidcraft_io::read_design(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(first_disk.features[0].body_names, s.doc.features[0].body_names);
+
+        s.execute("file.save", &json!({})).unwrap();
+        assert!(!s.is_dirty(), "session must stay clean after second save");
+        let second_disk = solidcraft_io::read_design(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(second_disk, first_disk, "second save must write the same document");
+
+        s.execute("document.close", &json!({})).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Adopting a background save keeps the live session clean when no concurrent edit occurred
+    /// (adopting save-time normalizations), while still keeping concurrent edits dirty (#29330).
+    #[test]
+    fn adopt_save_keeps_session_clean_after_save_time_pinning_and_preserves_concurrent_edits() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-adopt-save-pins-clean-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("adopted.sc").to_string_lossy().to_string();
+
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        {
+            let doc = s.doc_mut();
+            doc.features[0].body_names.clear();
+            doc.reserved_body_names.clear();
+        }
+
+        let mut copy = s.scratch();
+        copy.execute("file.save_as", &json!({"path": path})).unwrap();
+        s.adopt_save(&copy);
+        assert!(!s.is_dirty(), "adopt_save must leave session clean after save-time normalization");
+        assert_eq!(s.doc.features[0].body_names, copy.doc.features[0].body_names);
+
+        let mut copy2 = s.scratch();
+        copy2.path.clone_from(&s.path);
+        copy2.execute("file.save", &json!({})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0]})).unwrap();
+        s.adopt_save(&copy2);
+        assert!(s.is_dirty(), "concurrent edit made while saving must stay dirty (#6003)");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
