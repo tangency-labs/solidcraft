@@ -86,6 +86,29 @@ fn profile_refill_of_a_curve_pick_follows_its_sides_when_a_change_makes_a_twin()
     assert_eq!(profile_indices(ss, &profiles), vec![here]);
 }
 
+/// A loop that no region has exactly any more, as after a sketch pattern grows, is built from its
+/// closest match; the dialog refills with that region instead of none (#29098).
+#[test]
+fn profile_refill_of_a_curve_loop_follows_its_closest_match() {
+    use solidcraft_engine::doc::FeatureKind;
+    let mut h = Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [4, 4]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let made = h.app.run("solid.extrude", json!({"sketch": sketch, "profiles": [0], "distance": 2})).unwrap();
+    let feature = made["feature"].as_u64().unwrap();
+    let Some(FeatureKind::Extrude { profiles, .. }) = h.app.session.doc.feature(feature).map(|f| f.kind.clone()) else { panic!("an extrude") };
+    let mut loops = match profiles {
+        ProfileSel::Curves { loops, .. } => loops,
+        _ => vec![h.app.session.world_state().unwrap().sketch(sketch).unwrap().profiles[0].outer_curves.clone()],
+    };
+    // One of its sides is now a curve the sketch no longer has.
+    loops[0][0] = "gone".into();
+    let state = h.app.session.world_state().unwrap();
+    let selection = ProfileSel::Curves { loops, sides: Vec::new() };
+    assert_eq!(profile_indices(state.sketch(sketch).unwrap(), &selection), vec![0]);
+}
+
 #[test]
 fn profile_refill_resolves_each_region_once_for_extrude_and_sweep() {
     for command in ["solid.extrude", "solid.sweep"] {
