@@ -1199,9 +1199,7 @@ mod imp {
     /// in. A path that leaves the plane anywhere is left to the sweep, as a profile off the path
     /// whose plane holds only the start's direction sweeps a volume.
     fn in_path_plane_check(plane: &Plane, path: &[crate::PathSeg]) -> Result<()> {
-        let n = plane.normal().normalized().ok_or_else(|| KernelError::Invalid("sweep frame".into()))?;
-        let mut tangents = path.iter().flat_map(|s| (0..=CROSSING_SAMPLES).map(move |i| seg_at(s, i as f64 / CROSSING_SAMPLES as f64)));
-        if tangents.all(|at| at.is_some_and(|(_, t)| n.dot(t).abs() < 1e-6)) && !path.is_empty() {
+        if cad_geom::path::runs_square_to(path, plane.normal(), CROSSING_SAMPLES, 1e-6) {
             return Err(KernelError::Invalid(
                 "the profile lies in the path's own plane, so carried along the path it would stay in that plane and sweep no volume: draw the profile across the path".into(),
             ));
