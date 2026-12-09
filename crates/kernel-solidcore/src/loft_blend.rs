@@ -129,8 +129,8 @@ pub fn section_frames(body: &Body, edges: &[Vec3], leave: Vec3, stations: usize)
     let form = body.ops_body_result("loft blend", || KernelError::Invalid("a mesh body has no edges to blend from".into()))?;
     let (ops, order) = &*form;
     let edges: Vec<usize> = chain.iter().map(|&(e, _)| e).collect();
-    let frames = railed::section_frames_ordered(ops, Some(order), &edges, [leave.x, leave.y, leave.z], stations, MIN_IN_PLANE)
-        .map_err(|e| match e {
+    let frames =
+        railed::section_frames_ordered(ops, Some(order), &edges, [leave.x, leave.y, leave.z], stations, MIN_IN_PLANE).map_err(|e| match e {
             // solidcore names its own routine; the caller's refusal says what to change: the run
             // lies across the face's normal, so an end held past G0 cannot leave through it.
             solidcore_ops::Error::Refused { reason, .. } if reason.contains("lies in no face at the chain") => {
