@@ -130,6 +130,39 @@ fn hanging_body_pin_carries_its_weight() {
 }
 
 #[test]
+fn a_heavy_body_beside_a_light_one_keeps_its_joint() {
+    // A 50 kg wheel on a horizontal hinge, its centre of mass 100 mm out along the axis (it hangs
+    // off its bearing), beside a 1 g lever on a pin of its own. The hinge holds the wheel still:
+    // its centre stays at (100, 0, 0) and the reactions carry its weight and the moment of it.
+    let wheel = Body::at_rest(50.0, Vec3::new(5e6, 5e6, 5e6), Vec3::new(100.0, 0.0, 0.0));
+    let lever = Body::at_rest(1e-3, Vec3::new(0.3, 0.3, 0.3), Vec3::new(0.0, 500.0, -30.0));
+    let hinge = Joint {
+        kind: JointKind::Revolute,
+        a: Marker::ground(Vec3::ZERO, Vec3::X, Vec3::Y),
+        b: Marker::new(Some(0), Vec3::new(-100.0, 0.0, 0.0), Vec3::X, Vec3::Y),
+    };
+    let pin = Joint {
+        kind: JointKind::Revolute,
+        a: Marker::ground(Vec3::new(0.0, 500.0, 0.0), Vec3::X, Vec3::Y),
+        b: Marker::new(Some(1), Vec3::new(0.0, 0.0, 30.0), Vec3::X, Vec3::Y),
+    };
+    let model =
+        Model { bodies: vec![wheel, lever], joints: vec![hinge, pin], forces: vec![], drives: vec![], links: vec![], stops: vec![], gravity: down() };
+    let traj = ok(simulate(&model, &Settings::rk4(0.5, 1e-3, 0.25)));
+    for s in &traj.samples {
+        let centre = s.bodies.first().map(|b| b.position).unwrap_or(Vec3::ZERO);
+        assert!(centre.dist(Vec3::new(100.0, 0.0, 0.0)) < 1e-9, "t={}: the wheel left its hinge: centre {centre:?}", s.time);
+        let (force, torque) = s.joints.first().map(|j| (j.force, j.torque)).unwrap_or_default();
+        // The hinge holds up the weight, 50·g, and takes the moment of it 100 mm out:
+        // (100, 0, 0) × (0, 0, −50·g) = (0, 100·50·g, 0), so the hinge puts −100·50·g about y.
+        assert!(force.dist(Vec3::new(0.0, 0.0, 50.0 * G)) < 1e-6 * G, "force {force:?}");
+        assert!(torque.dist(Vec3::new(0.0, -100.0 * 50.0 * G, 0.0)) < 1e-6 * 100.0 * G, "torque {torque:?}");
+    }
+    assert!(traj.stats.max_constraint_error < 1e-9, "{:?}", traj.stats);
+    assert_eq!(traj.stats.redundant_equations, 0, "{:?}", traj.stats);
+}
+
+#[test]
 fn large_swing_conserves_energy() {
     // Released from horizontal: a compound pendulum swinging through ±90°.
     let model = pendulum(100.0, PI / 2.0, 0.0, 400.0);
