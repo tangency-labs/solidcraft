@@ -3298,10 +3298,15 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         // app can record for it) within the pick's reach of both its ends (T-4536).
         let in_one_chain = || st.bodies.get(row.body).is_some_and(|b| one_tangent_chain(b, hit.q, &wholes.concat()));
         if chains > 1 && !(chained && in_one_chain()) {
-            return Err(bad(
-                cmd,
-                format!("[{}, {}, {}] is where {chains} edges meet: give a point along one edge, such as its midpoint", shown.x, shown.y, shown.z),
-            ));
+            // Edges meet at a point they share. A pick off them all is only as near to each, and
+            // they need not meet anywhere: the two edges of a thin wall picked from between them
+            // (#12906). The refusal then says how far they are.
+            let why = if nearest > 1e-3 {
+                format!("is equally near {chains} edges, {nearest:.3} mm from each: give a point on one of them, such as its midpoint")
+            } else {
+                format!("is where {chains} edges meet: give a point along one edge, such as its midpoint")
+            };
+            return Err(bad(cmd, format!("[{}, {}, {}] {why}", shown.x, shown.y, shown.z)));
         }
         found.push((row.body, row.name.clone(), hit.q, shown, hit.d));
         out.push(hit.q);
