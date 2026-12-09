@@ -15,8 +15,8 @@
 //!
 //! An overlap (the edge inside the other part) builds on the outer faces, legs from where they
 //! meet, with a notice past the silent band. A leg that runs off its face is refused, except
-//! where the face the edge lies on ends across the joint's end (a mitred tube on a rounded
-//! tube's flat): the weld is trimmed along that end.
+//! where its face ends across the joint's end (a mitred tube on a rounded tube's flat, a leaning
+//! brace's flat side): the weld is trimmed along that end.
 //!
 //! | Rust                     | What it is                                   |
 //! |--------------------------|----------------------------------------------|
@@ -184,13 +184,14 @@ pub fn fillet_weld_between(
     let start = largest.max(0.0) / rise;
     let web_from = Vec2::new(on_web.x * start / size, on_web.y * start / size);
     let into = |v: [f64; 3]| in_frame(affine::parallelogram_point(o, v, o, -1.0, 0.0));
-    // where the base face ends across a joint's end (a mitred tube on a rounded tube's flat), the
-    // weld is trimmed along that end, not refused
-    let ends = face_ends(base, on.face, n, c, affine::parallelogram_point(o, x, o, away * size, 0.0), zone)?;
+    // where a face ends across a joint's end (a mitred tube on a rounded tube's flat, a leaning
+    // brace's flat side), the weld is trimmed along that end, not refused
+    let base_ends = face_ends(base, on.face, n, c, affine::parallelogram_point(o, x, o, away * size, 0.0), zone)?;
+    let web_ends = face_ends(web, rising.face, m, joint.path, affine::parallelogram_point(o, up, o, size, 0.0), zone)?;
     // the rising part stands on the other face: its slab is kept above that face's plane
     for (part, body, from, toe, leg, inward, above, trims) in [
-        (0, base, Vec2::new(0.0, 0.0), on_base, size, into(n), None, ends.as_slice()),
-        (1, web, web_from, on_web, size - start, into(m), Some(web_from.y), &[][..]),
+        (0, base, Vec2::new(0.0, 0.0), on_base, size, into(n), None, base_ends.as_slice()),
+        (1, web, web_from, on_web, size - start, into(m), Some(web_from.y), web_ends.as_slice()),
     ] {
         if leg <= 0.0 || !whole_under(body, &frame, length, [from, toe], leg, inward, above, trims, zone)? {
             return Err(FilletRefusal::LegPastFace { part, legs: size });
@@ -207,19 +208,21 @@ pub fn fillet_weld_between(
         Err(refusal) => return Err(FilletRefusal::Fill { why: refusal.why, fit: refusal.fit }),
     };
     let mut body = extrude_planar_regions(&frame, std::slice::from_ref(&fill.region), 0.0, length)?;
-    for end in &ends {
-        body = half_space(&body, end, true)?.0.ok_or(FilletRefusal::LegPastFace { part: 0, legs: size })?;
+    for (part, end) in base_ends.iter().map(|e| (0, e)).chain(web_ends.iter().map(|e| (1, e))) {
+        body = half_space(&body, end, true)?.0.ok_or(FilletRefusal::LegPastFace { part, legs: size })?;
     }
     Ok(FilletBetween { body, legs: size, notices })
 }
 
-/// The planes square to the base face (normal `n`) along its straight edges through the joint's
-/// ends `c` where the base leg's toe (`toe` from the end) runs past them, each facing the joint's
-/// other end: the face ends across the joint there.
+/// The planes square to a leg's face (normal `n`) along its straight edges through the joint's
+/// ends `c` (on that face) where the leg's toe (`toe` from the end) runs past them, each facing
+/// the joint's other end: the face ends across the joint there. None where the toe would keep less
+/// than a leg's length on the face (a sliver of a face): the weld is refused as before.
 fn face_ends(body: &Body, face: usize, n: [f64; 3], c: [[f64; 3]; 2], toe: [f64; 3], zone: f64) -> Result<Vec<Plane>> {
     let o = [0.0; 3];
     let tol = zone * ALLOWANCE;
-    let mut ends = Vec::new();
+    // (where the face ends, the unit way into it)
+    let mut ends: Vec<([f64; 3], [f64; 3])> = Vec::new();
     for (i, &at) in c.iter().enumerate() {
         let to_other = affine::parallelogram_point(c[1 - i], at, o, -1.0, 0.0);
         for edge in face_edge_indices(body, face) {
@@ -234,16 +237,41 @@ fn face_ends(body: &Body, face: usize, n: [f64; 3], c: [[f64; 3]; 2], toe: [f64;
             }
             // square to the edge in the face, towards the other end; a joint along the edge has none
             let w = affine::parallelogram_point(to_other, e, n, -affine::distance_along(o, e, to_other), -affine::distance_along(o, n, to_other));
-            let Some(w) = affine::directed_unit(w) else { continue };
-            if affine::distance_along(o, w, to_other) <= tol || affine::distance_along(o, w, toe) >= -tol {
+            if affine::distance_along(o, w, w) <= tol * tol {
                 continue;
             }
-            let [x, y] = affine::frame_axes(w, n).map_err(|e| KernelError::Failed(format!("face end: {e:?}")))?;
-            ends.push(Plane { origin: Vec3::from(at), x: Vec3::from(x), y: Vec3::from(y) });
+            let Some(w) = affine::directed_unit(w) else { continue };
+            if affine::distance_along(o, w, toe) >= -tol {
+                continue;
+            }
+            ends.push((at, w));
             break;
         }
     }
-    Ok(ends)
+    // the toe's line from end to end, `t` 0..1, kept where it is on every end's inner side
+    let run = affine::parallelogram_point(c[1], c[0], o, -1.0, 0.0);
+    let from = affine::parallelogram_point(c[0], toe, o, 1.0, 0.0);
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    for &(at, w) in &ends {
+        let (a, b) = (affine::distance_along(at, w, from), affine::distance_along(o, w, run));
+        if b > 0.0 {
+            lo = lo.max(-a / b);
+        } else if b < 0.0 {
+            hi = hi.min(-a / b);
+        } else if a < 0.0 {
+            hi = lo;
+        }
+    }
+    let leg = affine::distance_along(o, toe, toe).sqrt();
+    if (hi - lo) * affine::distance_along(o, run, run).sqrt() < leg {
+        return Ok(Vec::new());
+    }
+    ends.into_iter()
+        .map(|(at, w)| {
+            let [x, y] = affine::frame_axes(w, n).map_err(|e| KernelError::Failed(format!("face end: {e:?}")))?;
+            Ok(Plane { origin: Vec3::from(at), x: Vec3::from(x), y: Vec3::from(y) })
+        })
+        .collect()
 }
 
 /// Whether `body` is whole under a leg `leg` long from `from` to `toe` (in the section's frame,
@@ -267,10 +295,14 @@ fn whole_under(
     zone: f64,
 ) -> Result<bool> {
     let gap = zone * ALLOWANCE;
+    // a part ending in an edge sharper than square (a brace mitred in plan) is a wedge at the
+    // joint's end: the slab stops its own depth short of each end, reading wedges down to 45°
+    // (a joint shorter than that keeps the middle half of its length)
     let (dx, dy) = (toe.x - from.x, toe.y - from.y);
     if leg <= 2.0 * gap || length <= 2.0 * gap {
         return Ok(true);
     }
+    let short = (gap + MARK_HEIGHT).min(length / 4.0).max(gap);
     let at = |s: f64, depth: f64| Vec2::new(from.x + dx * s + inward.x * depth, from.y + dy * s + inward.y * depth);
     let (a, b) = (gap / leg, 1.0 - gap / leg);
     // where the slab's start may stand at `depth`: `gap` above the other face's plane
@@ -289,7 +321,7 @@ fn whole_under(
         corners.reverse();
     }
     let region = Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() };
-    let mut under = extrude_planar_regions(frame, &[region], gap, length - gap)?;
+    let mut under = extrude_planar_regions(frame, &[region], short, length - short)?;
     for trim in trims {
         let Some(kept) = half_space(&under, trim, true)?.0 else { return Ok(true) };
         under = kept;
