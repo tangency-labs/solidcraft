@@ -1,5 +1,8 @@
 //! Overhang measurements from a body's trimmed CAD surfaces.
 
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
 use solidcraft_kernel::{Body, FaceSurface, KernelError, Result, face_surface};
 use solidcraft_kernel_api::TrimmedFace;
 use solidcraft_math::{Vec3, Vec3Geom};
@@ -9,9 +12,23 @@ const PLATE_TOLERANCE_MM: f64 = 1e-4;
 /// Roundoff at an exact angle limit, separate from the requested allowance.
 const ANGLE_ROUNDOFF: f64 = 32.0 * f64::EPSILON;
 const PANELS: usize = 16;
+/// Initial panel counts along `u` and `v` for trimmed-face overhang integration, dense enough
+/// to resolve multi-ripple textured faces before adaptive refinement.
+const U_PANELS: usize = 16;
+const V_PANELS: usize = 24;
 const MAX_REFINEMENTS: u8 = 12;
-/// Stops area refinement on a face when the cutoff remains expensive to resolve.
-const MAX_AREA_SAMPLES: usize = 100_000;
+/// Maximum adaptive depth along the outer `u` axis; with [`U_PANELS`] initial panels this
+/// resolves down to 1/131072 of the face's `u` span near step cutoffs and trim corners.
+const OUTER_MAX_REFINEMENTS: u8 = 13;
+/// Maximum smooth-panel refinement depth along an inner `v` span once crossings are split.
+const INNER_MAX_REFINEMENTS: u8 = 6;
+/// Maximum bracketed secant/bisection iterations to locate a `v` cutoff crossing.
+const MAX_CROSSING_ITERS: u8 = 16;
+/// Once best-first refinement reaches this sample count, stop if the global error bound is
+/// already within 1% of the integrated area so dense multi-ripple textures still report.
+const SOFT_AREA_SAMPLES: usize = 120_000;
+/// Hard sample ceiling on a single face.
+const MAX_AREA_SAMPLES: usize = 250_000;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
@@ -86,10 +103,6 @@ impl Cut {
         let n = Vec3::new(normal[0], normal[1], normal[2]);
         (-n.dot(self.direction)).atan2(n.cross(self.direction).len())
     }
-
-    fn above_plate(self, height: f64) -> bool {
-        height - self.plate_level > PLATE_TOLERANCE_MM
-    }
 }
 
 fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option<FaceReport>, ()> {
@@ -127,15 +140,18 @@ fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option
         return Ok(None);
     }
     let full_area = square.and_then(|_| body.face_area(face).ok().flatten());
-    let measurement = body.with_trimmed_face(face, |surface| {
+    let measurement = body.with_trimmed_face(face, |surface| -> Measured {
         let mut samples = Samples::default();
         let area = if let Some(area) = full_area {
             let [[u0, u1], _] = surface.uv_bounds();
             for i in 0..PANELS {
                 let fraction = (i as f64 + 0.5) / PANELS as f64;
                 let u = u0 + (u1 - u0) * fraction;
-                for [v0, v1] in surface.v_spans(u)? {
-                    samples.measure(surface, cut, [u, v0.midpoint(v1)])?;
+                let Some(spans) = surface.v_spans(u) else { return Measured::Failed };
+                for [v0, v1] in spans {
+                    if samples.eval(surface, cut, [u, v0.midpoint(v1)]).is_none() {
+                        return Measured::Failed;
+                    }
                 }
                 if samples.lowest.is_some() {
                     break;
@@ -144,32 +160,41 @@ fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option
             area
         } else {
             let [[u0, u1], _] = surface.uv_bounds();
-            integrate(u0, u1, |u| {
+            let Some(area) = integrate_u(u0, u1, &mut samples, |samples, u| {
                 let u = inside(u, u0, u1);
-                let mut area = 0.0;
+                let mut line_area = 0.0;
                 for [v0, v1] in surface.v_spans(u)? {
-                    area += integrate(v0, v1, |v| samples.measure(surface, cut, [u, inside(v, v0, v1)]))?;
+                    line_area += integrate_v_span(surface, cut, samples, u, v0, v1)?;
                 }
-                Some(area)
-            })?
+                Some(line_area)
+            }) else {
+                return Measured::Failed;
+            };
+            area
         };
-        if !(area.is_finite() && area > 0.0) {
-            return None;
+        if !area.is_finite() || area < 0.0 {
+            return Measured::Failed;
         }
         if full_area.is_none()
             && let Some(boundary) = surface.boundary_samples(PANELS as u16)
         {
             for uv in boundary {
-                let _ = samples.measure(surface, cut, uv);
+                let _ = samples.eval(surface, cut, uv);
             }
         }
-        let mut steepest = samples.steepest?;
-        let mut lowest = samples.lowest?;
+        if area == 0.0 {
+            // Every sample and span succeeded with zero overhang area; if no boundary point
+            // qualified either, the trimmed face is cleanly within the limit.
+            return if samples.steepest.is_none() { Measured::None } else { Measured::Failed };
+        }
+        let (Some(mut steepest), Some(mut lowest)) = (samples.steepest, samples.lowest) else {
+            return Measured::Failed;
+        };
         if full_area.is_none() {
             steepest = refine(surface, cut, steepest, |s| s.angle);
             lowest = refine(surface, cut, lowest, |s| -s.height);
         }
-        Some(FaceReport {
+        Measured::Overhang(FaceReport {
             face,
             area_mm2: area,
             steepest_angle_deg: steepest.angle.to_degrees(),
@@ -178,9 +203,16 @@ fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option
         })
     });
     match measurement {
-        Ok(Some(Some(row))) => Ok(Some(row)),
+        Ok(Some(Measured::Overhang(row))) => Ok(Some(row)),
+        Ok(Some(Measured::None)) => Ok(None),
         _ => Err(()),
     }
+}
+
+enum Measured {
+    Overhang(FaceReport),
+    None,
+    Failed,
 }
 
 // Evaluate just inside the trim at a line endpoint so UV seams and singular poles are
@@ -198,14 +230,29 @@ struct Sample {
     angle: f64,
 }
 
+#[derive(Clone, Copy)]
+struct Eval {
+    passes: bool,
+    jacobian: f64,
+    /// Continuous signed distance into the qualifying region (> 0 iff `passes`).
+    margin: f64,
+}
+
 impl Sample {
-    fn qualified(surface: &dyn TrimmedFace, cut: Cut, uv: [f64; 2]) -> Option<(Option<Self>, f64)> {
+    fn qualified(surface: &dyn TrimmedFace, cut: Cut, uv: [f64; 2]) -> Option<(Option<Self>, Eval)> {
         let value = surface.sample(uv)?;
         let angle = cut.angle(value.normal);
         let p = value.point;
         let height = Vec3::new(p[0], p[1], p[2]).dot(cut.direction);
-        let passes = angle > cut.limit + ANGLE_ROUNDOFF && cut.above_plate(height);
-        Some((passes.then_some(Self { uv, point: p, height, angle }), value.jacobian))
+        let angle_margin = angle - (cut.limit + ANGLE_ROUNDOFF);
+        let height_margin = (height - cut.plate_level) - PLATE_TOLERANCE_MM;
+        let passes = angle_margin > 0.0 && height_margin > 0.0;
+        let margin = angle_margin.min(height_margin);
+        if !(value.jacobian.is_finite() && margin.is_finite()) {
+            return None;
+        }
+        let sample = passes.then_some(Self { uv, point: p, height, angle });
+        Some((sample, Eval { passes, jacobian: value.jacobian, margin }))
     }
 }
 
@@ -217,22 +264,21 @@ struct Samples {
 }
 
 impl Samples {
-    fn measure(&mut self, surface: &dyn TrimmedFace, cut: Cut, uv: [f64; 2]) -> Option<f64> {
+    fn eval(&mut self, surface: &dyn TrimmedFace, cut: Cut, uv: [f64; 2]) -> Option<Eval> {
         if self.area_samples >= MAX_AREA_SAMPLES {
             return None;
         }
         self.area_samples += 1;
-        let (sample, jacobian) = Sample::qualified(surface, cut, uv)?;
-        let Some(sample) = sample else {
-            return Some(0.0);
-        };
-        if self.steepest.is_none_or(|best| sample.angle > best.angle) {
-            self.steepest = Some(sample);
+        let (sample, eval) = Sample::qualified(surface, cut, uv)?;
+        if let Some(sample) = sample {
+            if self.steepest.is_none_or(|best| sample.angle > best.angle) {
+                self.steepest = Some(sample);
+            }
+            if self.lowest.is_none_or(|best| sample.height < best.height) {
+                self.lowest = Some(sample);
+            }
         }
-        if self.lowest.is_none_or(|best| sample.height < best.height) {
-            self.lowest = Some(sample);
-        }
-        Some(jacobian)
+        Some(eval)
     }
 }
 
@@ -260,37 +306,267 @@ fn refine(surface: &mut dyn TrimmedFace, cut: Cut, mut best: Sample, score: impl
     best
 }
 
-/// Sample a set of initial panels before refinement so a single coincident set of
-/// quadrature nodes does not decide the whole line. Split near the trim and angle cuts.
-fn integrate(lo: f64, hi: f64, mut f: impl FnMut(f64) -> Option<f64>) -> Option<f64> {
-    let mut left = (lo, f(lo)?);
-    let mut area = 0.0;
-    for n in 1..=PANELS {
-        let x = lo + (hi - lo) * (n as f64 / PANELS as f64);
-        let right = (x, f(x)?);
-        let middle = f(left.0.midpoint(right.0))?;
-        let panel = simpson(left, middle, right);
-        area += refine_panel(&mut f, left, middle, right, panel, MAX_REFINEMENTS)?;
+struct UPanel {
+    left: (f64, f64),
+    center: (f64, f64),
+    right: (f64, f64),
+    ml: f64,
+    mr: f64,
+    al: f64,
+    ar: f64,
+    err: f64,
+    depth: u8,
+}
+
+impl PartialEq for UPanel {
+    fn eq(&self, other: &Self) -> bool {
+        self.err.total_cmp(&other.err) == Ordering::Equal
+    }
+}
+
+impl Eq for UPanel {}
+
+impl PartialOrd for UPanel {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for UPanel {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.err.total_cmp(&other.err)
+    }
+}
+
+fn eval_u_panel(
+    samples: &mut Samples,
+    f: &mut impl FnMut(&mut Samples, f64) -> Option<f64>,
+    left: (f64, f64),
+    middle: f64,
+    right: (f64, f64),
+    estimate: f64,
+    depth: u8,
+) -> Option<UPanel> {
+    let center = (left.0.midpoint(right.0), middle);
+    let ml = f(samples, left.0.midpoint(center.0))?;
+    let mr = f(samples, center.0.midpoint(right.0))?;
+    let al = simpson(left, ml, center);
+    let ar = simpson(center, mr, right);
+    let err = ((al + ar) - estimate).abs();
+    if !(al.is_finite() && ar.is_finite() && err.is_finite()) {
+        return None;
+    }
+    Some(UPanel { left, center, right, ml, mr, al, ar, err, depth })
+}
+
+/// Best-first adaptive Simpson integration along `u`: always splits the panel with the
+/// largest error estimate first so every region of a multi-ripple trimmed face converges
+/// together instead of exhausting the sample budget on the first discontinuity.
+fn integrate_u(lo: f64, hi: f64, samples: &mut Samples, mut f: impl FnMut(&mut Samples, f64) -> Option<f64>) -> Option<f64> {
+    if !(lo.is_finite() && hi.is_finite()) {
+        return None;
+    }
+    if hi <= lo {
+        return Some(0.0);
+    }
+    let mut heap = BinaryHeap::with_capacity(U_PANELS * 2);
+    let mut left = (lo, f(samples, lo)?);
+    let mut total_area = 0.0;
+    let mut total_err = 0.0;
+    for n in 1..=U_PANELS {
+        let x = lo + (hi - lo) * (n as f64 / U_PANELS as f64);
+        let right = (x, f(samples, x)?);
+        let middle = f(samples, left.0.midpoint(right.0))?;
+        let estimate = simpson(left, middle, right);
+        let panel = eval_u_panel(samples, &mut f, left, middle, right, estimate, OUTER_MAX_REFINEMENTS)?;
+        total_area += panel.al + panel.ar;
+        total_err += panel.err;
+        if panel.err > 0.0 && panel.depth > 0 {
+            heap.push(panel);
+        }
         left = right;
     }
-    Some(area)
+    while total_err > 1e-10 + 1e-6 * total_area.abs() {
+        if samples.area_samples >= SOFT_AREA_SAMPLES {
+            if total_err <= 1e-2 * total_area.abs() {
+                break;
+            }
+            return None;
+        }
+        let Some(panel) = heap.pop() else { break };
+        total_area -= panel.al + panel.ar;
+        total_err = (total_err - panel.err).max(0.0);
+        let next_depth = panel.depth - 1;
+        let left_child = eval_u_panel(samples, &mut f, panel.left, panel.ml, panel.center, panel.al, next_depth)?;
+        let right_child = eval_u_panel(samples, &mut f, panel.center, panel.mr, panel.right, panel.ar, next_depth)?;
+        for child in [left_child, right_child] {
+            total_area += child.al + child.ar;
+            total_err += child.err;
+            if child.err > 0.0 && child.depth > 0 {
+                heap.push(child);
+            }
+        }
+    }
+    Some(total_area)
 }
 
 fn simpson(left: (f64, f64), mid: f64, right: (f64, f64)) -> f64 {
     (right.0 - left.0) * (left.1 + 4.0 * mid + right.1) / 6.0
 }
 
-fn refine_panel(f: &mut impl FnMut(f64) -> Option<f64>, left: (f64, f64), middle: f64, right: (f64, f64), estimate: f64, depth: u8) -> Option<f64> {
-    let center = (left.0.midpoint(right.0), middle);
-    let ml = f(left.0.midpoint(center.0))?;
-    let mr = f(center.0.midpoint(right.0))?;
-    let al = simpson(left, ml, center);
-    let ar = simpson(center, mr, right);
+/// Integrate the qualifying surface Jacobian along one trimmed iso-`u` span `[v0, v1]`.
+///
+/// Panels that straddle the overhang or plate cutoff split at the root of `Eval::margin`
+/// via bracketed secant/bisection so adaptive Simpson only integrates smooth pieces.
+fn integrate_v_span(surface: &dyn TrimmedFace, cut: Cut, samples: &mut Samples, u: f64, v0: f64, v1: f64) -> Option<f64> {
+    if !(v0.is_finite() && v1.is_finite()) {
+        return None;
+    }
+    if v1 <= v0 {
+        return Some(0.0);
+    }
+    let span = v1 - v0;
+    let mut eval_at = |v: f64| samples.eval(surface, cut, [u, inside(v, v0, v1)]);
+    let mut left = (v0, eval_at(v0)?);
+    let mut area = 0.0;
+    for n in 1..=V_PANELS {
+        let v = v0 + span * (n as f64 / V_PANELS as f64);
+        let right = (v, eval_at(v)?);
+        let mid_v = left.0.midpoint(right.0);
+        let middle = (mid_v, eval_at(mid_v)?);
+        area += integrate_v_panel(&mut eval_at, left, middle, right, span, INNER_MAX_REFINEMENTS)?;
+        left = right;
+    }
+    Some(area)
+}
+
+fn integrate_v_panel(
+    eval_at: &mut impl FnMut(f64) -> Option<Eval>,
+    left: (f64, Eval),
+    middle: (f64, Eval),
+    right: (f64, Eval),
+    span: f64,
+    depth: u8,
+) -> Option<f64> {
+    match (left.1.passes, middle.1.passes, right.1.passes) {
+        (false, false, false) => Some(0.0),
+        (true, true, true) => {
+            let estimate = simpson((left.0, left.1.jacobian), middle.1.jacobian, (right.0, right.1.jacobian));
+            refine_v_smooth(eval_at, left, middle, right, estimate, span, depth)
+        }
+        _ => {
+            let a = integrate_v_half(eval_at, left, middle, span, depth)?;
+            let b = integrate_v_half(eval_at, middle, right, span, depth)?;
+            Some(a + b)
+        }
+    }
+}
+
+fn integrate_v_half(eval_at: &mut impl FnMut(f64) -> Option<Eval>, left: (f64, Eval), right: (f64, Eval), span: f64, depth: u8) -> Option<f64> {
+    match (left.1.passes, right.1.passes) {
+        (false, false) => Some(0.0),
+        (true, true) => {
+            let mid_v = left.0.midpoint(right.0);
+            let mid = (mid_v, eval_at(mid_v)?);
+            if mid.1.passes {
+                let estimate = simpson((left.0, left.1.jacobian), mid.1.jacobian, (right.0, right.1.jacobian));
+                if depth == 0 { Some(estimate) } else { refine_v_smooth(eval_at, left, mid, right, estimate, span, depth - 1) }
+            } else if depth == 0 {
+                Some(0.0)
+            } else {
+                Some(integrate_v_half(eval_at, left, mid, span, depth - 1)? + integrate_v_half(eval_at, mid, right, span, depth - 1)?)
+            }
+        }
+        (true, false) => {
+            let cut_pt = find_v_crossing(eval_at, left, right, span)?;
+            integrate_v_piece(eval_at, left, cut_pt, depth)
+        }
+        (false, true) => {
+            let cut_pt = find_v_crossing(eval_at, left, right, span)?;
+            integrate_v_piece(eval_at, cut_pt, right, depth)
+        }
+    }
+}
+
+/// Integrate a smooth qualifying sub-segment `[lo, hi]` bounded on one side by a cutoff root.
+fn integrate_v_piece(eval_at: &mut impl FnMut(f64) -> Option<Eval>, left: (f64, Eval), right: (f64, Eval), depth: u8) -> Option<f64> {
+    if right.0 <= left.0 {
+        return Some(0.0);
+    }
+    let mid_v = left.0.midpoint(right.0);
+    let mid = (mid_v, eval_at(mid_v)?);
+    let estimate = simpson((left.0, left.1.jacobian), mid.1.jacobian, (right.0, right.1.jacobian));
+    if depth <= 1 {
+        return Some(estimate);
+    }
+    let ml_v = left.0.midpoint(mid.0);
+    let mr_v = mid.0.midpoint(right.0);
+    let ml = eval_at(ml_v)?;
+    let mr = eval_at(mr_v)?;
+    let al = simpson((left.0, left.1.jacobian), ml.jacobian, (mid.0, mid.1.jacobian));
+    let ar = simpson((mid.0, mid.1.jacobian), mr.jacobian, (right.0, right.1.jacobian));
+    Some(al + ar)
+}
+
+fn refine_v_smooth(
+    eval_at: &mut impl FnMut(f64) -> Option<Eval>,
+    left: (f64, Eval),
+    middle: (f64, Eval),
+    right: (f64, Eval),
+    estimate: f64,
+    span: f64,
+    depth: u8,
+) -> Option<f64> {
+    let ml_v = left.0.midpoint(middle.0);
+    let mr_v = middle.0.midpoint(right.0);
+    let ml = (ml_v, eval_at(ml_v)?);
+    let mr = (mr_v, eval_at(mr_v)?);
+    if !ml.1.passes || !mr.1.passes {
+        if depth == 0 {
+            let al = if ml.1.passes { simpson((left.0, left.1.jacobian), ml.1.jacobian, (middle.0, middle.1.jacobian)) } else { 0.0 };
+            let ar = if mr.1.passes { simpson((middle.0, middle.1.jacobian), mr.1.jacobian, (right.0, right.1.jacobian)) } else { 0.0 };
+            return Some(al + ar);
+        }
+        let a = integrate_v_panel(eval_at, left, ml, middle, span, depth - 1)?;
+        let b = integrate_v_panel(eval_at, middle, mr, right, span, depth - 1)?;
+        return Some(a + b);
+    }
+    let al = simpson((left.0, left.1.jacobian), ml.1.jacobian, (middle.0, middle.1.jacobian));
+    let ar = simpson((middle.0, middle.1.jacobian), mr.1.jacobian, (right.0, right.1.jacobian));
     let refined = al + ar;
     if depth == 0 || (refined - estimate).abs() <= 1e-10 + 1e-5 * refined.abs() {
         return Some(refined);
     }
-    Some(refine_panel(f, left, ml, center, al, depth - 1)? + refine_panel(f, center, mr, right, ar, depth - 1)?)
+    Some(refine_v_smooth(eval_at, left, ml, middle, al, span, depth - 1)? + refine_v_smooth(eval_at, middle, mr, right, ar, span, depth - 1)?)
+}
+
+/// Locate the root where `Eval::passes` flips between `left` and `right` using safeguarded
+/// secant/bisection on `Eval::margin`.
+fn find_v_crossing(eval_at: &mut impl FnMut(f64) -> Option<Eval>, mut a: (f64, Eval), mut b: (f64, Eval), span: f64) -> Option<(f64, Eval)> {
+    let tol = span * 1e-9;
+    let mut last = a;
+    for iter in 0..MAX_CROSSING_ITERS {
+        let width = b.0 - a.0;
+        if width <= tol {
+            break;
+        }
+        let dm = b.1.margin - a.1.margin;
+        let candidate = if iter % 3 != 2 && dm.abs() > 1e-15 {
+            let t = (-a.1.margin / dm).clamp(0.05, 0.95);
+            a.0 + t * width
+        } else {
+            a.0.midpoint(b.0)
+        };
+        let eval = eval_at(candidate)?;
+        last = (candidate, eval);
+        if eval.passes == a.1.passes {
+            a = last;
+        } else {
+            b = last;
+        }
+    }
+    let mid_v = a.0.midpoint(b.0);
+    if (last.0 - mid_v).abs() <= tol { Some(last) } else { Some((mid_v, eval_at(mid_v)?)) }
 }
 
 #[cfg(test)]
@@ -434,6 +710,134 @@ mod tests {
         for p in [roof.steepest_point_mm, roof.lowest_point_mm] {
             assert!((p[0] - a.x).abs() < 1e-5 && (p[2] - 200.0 - a.y).abs() < 1e-5, "{roof:?}");
         }
+        Ok(())
+    }
+
+    fn wavy_trimmed_solid(amplitude: f64, ripples: f64, n_spans: usize, circular: bool) -> Result<Body> {
+        use solidcraft_kernel::{loft_sheet, split_body_by_sheet_where_it_cuts};
+
+        let block =
+            if circular { cylinder(Vec3::new(20.0, 20.0, 0.0), Vec3::Z, 18.0, 20.0)? } else { box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 20.0))? };
+        let n_sec = n_spans + 3;
+        let mut sections = Vec::new();
+        let k = ripples * std::f64::consts::PI / 40.0;
+        for iy in 0..n_sec {
+            let y = -5.0 + 50.0 * (iy as f64 / (n_sec - 1) as f64);
+            let sy = (k * y).sin();
+            let mut segs = Vec::new();
+            let dx = 50.0 / n_spans as f64;
+            for ix in 0..n_spans {
+                let x0 = -5.0 + dx * ix as f64;
+                let x1 = x0 + dx;
+                let z0 = 12.0 + amplitude * (k * x0).sin() * sy;
+                let z1 = 12.0 + amplitude * (k * x1).sin() * sy;
+                let dz0 = amplitude * k * (k * x0).cos() * sy;
+                let dz1 = amplitude * k * (k * x1).cos() * sy;
+                segs.push(Seg2::Cubic {
+                    p0: Vec2::new(x0, z0),
+                    p1: Vec2::new(x0 + dx / 3.0, z0 + dz0 * dx / 3.0),
+                    p2: Vec2::new(x1 - dx / 3.0, z1 - dz1 * dx / 3.0),
+                    p3: Vec2::new(x1, z1),
+                });
+            }
+            let plane = Plane { origin: Vec3::new(0.0, y, 0.0), x: Vec3::X, y: Vec3::Z };
+            sections.push((plane, segs));
+        }
+        let sheet = loft_sheet(&sections)?;
+        let pieces =
+            split_body_by_sheet_where_it_cuts(&block, &sheet, 0)?.ok_or_else(|| KernelError::Failed("wavy sheet did not split the block".into()))?;
+        pieces
+            .into_iter()
+            .min_by(|a, b| a.exact_bounds().unwrap().min.z.total_cmp(&b.exact_bounds().unwrap().min.z))
+            .ok_or_else(|| KernelError::Failed("wavy split produced no pieces".into()))
+    }
+
+    /// Independent midpoint Riemann sum over the exact trimmed face for cross-checking area
+    /// and steepest angle on complex wavy B-spline faces.
+    fn reference_trimmed_overhang(body: &Body, face: usize, cut: Cut, grid: usize) -> (f64, f64) {
+        body.with_trimmed_face(face, |surface| {
+            let [[u0, u1], _] = surface.uv_bounds();
+            let du = (u1 - u0) / grid as f64;
+            let mut area = 0.0;
+            let mut steepest = f64::NEG_INFINITY;
+            for iu in 0..grid {
+                let u = u0 + (iu as f64 + 0.5) * du;
+                let spans = surface.v_spans(u).expect("reference v_spans");
+                for [v0, v1] in spans {
+                    let dv = (v1 - v0) / grid as f64;
+                    for iv in 0..grid {
+                        let v = v0 + (iv as f64 + 0.5) * dv;
+                        let s = surface.sample([u, v]).expect("reference sample");
+                        let angle = cut.angle(s.normal);
+                        let height = Vec3::new(s.point[0], s.point[1], s.point[2]).dot(cut.direction);
+                        if angle > cut.limit + ANGLE_ROUNDOFF && height - cut.plate_level > PLATE_TOLERANCE_MM {
+                            area += s.jacobian * du * dv;
+                            steepest = steepest.max(angle.to_degrees());
+                        }
+                    }
+                }
+            }
+            (area, steepest)
+        })
+        .unwrap()
+        .unwrap()
+    }
+
+    #[test]
+    fn trimmed_bspline_faces_with_partial_and_multi_ripple_overhangs_are_measured() -> Result<()> {
+        for (label, amplitude, ripples, n_spans, angle_deg, circular) in [
+            ("steep_3_ripples", 8.0_f64, 3.0_f64, 6usize, 45.0_f64, false),
+            ("steep_6_ripples", 4.0, 6.0, 12, 45.0, false),
+            ("gentle_low_limit", 3.0, 3.0, 6, 20.0, false),
+            ("circular_trim", 8.0, 3.0, 6, 45.0, true),
+        ] {
+            let body = wavy_trimmed_solid(amplitude, ripples, n_spans, circular)?;
+            let bounds = body.exact_bounds()?;
+            let settings = Settings { direction: Vec3::X, angle_deg, angle_tolerance_deg: 0.0 };
+            let report = report_body(&body, settings, bounds.min.x)?;
+            assert!(report.unchecked_faces.is_empty(), "{label}: unchecked faces {:?}", report.unchecked_faces);
+            let spline_face = (0..body.face_count()).find(|&f| face_surface(&body, f).is_none()).expect("trimmed B-spline face");
+            let row = report
+                .faces
+                .iter()
+                .find(|r| r.face == spline_face)
+                .unwrap_or_else(|| panic!("{label}: expected B-spline face {spline_face} in {report:?}"));
+            let cut = Cut { direction: Vec3::X, limit: angle_deg.to_radians(), plate_level: bounds.min.x };
+            let (ref_area, ref_steepest) = reference_trimmed_overhang(&body, spline_face, cut, 192);
+            assert!(ref_area > 1.0, "{label}: expected substantial overhang area, got {ref_area}");
+            let rel_err = (row.area_mm2 - ref_area).abs() / ref_area;
+            assert!(rel_err < 0.01, "{label}: area {} vs reference {} (rel err {rel_err})", row.area_mm2, ref_area);
+            assert!(
+                row.steepest_angle_deg + 0.25 >= ref_steepest && row.steepest_angle_deg <= 90.0 + 1e-6,
+                "{label}: steepest {} vs reference {ref_steepest}",
+                row.steepest_angle_deg
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn trimmed_bspline_face_without_overhang_is_not_marked_unchecked() -> Result<()> {
+        // A trimmed wavy B-spline face whose control-net normal cone can exceed a limit just
+        // above its true steepest slope (about 34.7° in +X), so the face reaches trimmed-face
+        // integration and measures zero overhang rather than failing as unchecked.
+        let body = wavy_trimmed_solid(3.0, 3.0, 6, false)?;
+        let bounds = body.exact_bounds()?;
+        let spline_face = (0..body.face_count()).find(|&f| face_surface(&body, f).is_none()).expect("trimmed B-spline face");
+        let iv = body.face_normal_angle_interval(spline_face, Vec3::X)?;
+        // Pick a limit strictly above the true maximum (~34.7°) yet below the proved upper
+        // bound (if one exists) so `report_face` actually enters `with_trimmed_face`.
+        let limit_deg = match iv {
+            Some([_, high]) => {
+                let bound_overhang_deg = (high - std::f64::consts::FRAC_PI_2).to_degrees();
+                assert!(bound_overhang_deg > 35.5, "expected loose B-spline normal bound, got {bound_overhang_deg}");
+                35.5
+            }
+            None => 45.0,
+        };
+        let report = report_body(&body, Settings { direction: Vec3::X, angle_deg: limit_deg, angle_tolerance_deg: 0.0 }, bounds.min.x)?;
+        assert!(report.unchecked_faces.is_empty(), "clean trimmed B-spline must not be unchecked: {report:?}");
+        assert!(report.faces.iter().all(|r| r.face != spline_face), "clean trimmed B-spline must report no overhang: {report:?}");
         Ok(())
     }
 }
