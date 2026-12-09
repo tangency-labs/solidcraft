@@ -2710,6 +2710,33 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
         let mut split_u: Vec<f64> = Vec::new();
         let mut split_v: Vec<f64> = Vec::new();
         let mut proofs: Vec<PatchProof> = Vec::new();
+        // each patch judged: worked out ahead, beside each other, where the round's
+        // certificates are proved ([`judged_ahead`]), else here
+        let judge_patch = |gpatch: &Bernstein3, sub: [f64; 4]| -> Result<Judged> {
+            let [a, bb, c, e] = sub;
+            let um = 0.5 * (a + bb);
+            let vm = 0.5 * (c + e);
+            let spatch = ps
+                .get(span_of(&ub, um))
+                .and_then(|r| r.get(span_of(&vb, vm)))
+                .ok_or_else(|| invalid("no base patch under an offset patch"))?;
+            Ok(match judge {
+                Judge::Proved => {
+                    let proof = patch_proof(spatch, sub, gpatch, d, tol, &b, (um, vm))?;
+                    (proof.bound, proof.splits, Some(proof))
+                }
+                Judge::Sampled => {
+                    let (bound, splits) =
+                        sampled_patch_bound(&ub, &vb, &evals, sub, gpatch, d, tol, (um, vm))?;
+                    (bound, splits, None)
+                }
+            })
+        };
+        let mut ahead = match judge {
+            Judge::Proved => judged_ahead(k, &gp, &gub, &gvb, &judge_patch),
+            Judge::Sampled => None,
+        }
+        .map(Vec::into_iter);
         for (iu, row) in gp.iter().enumerate() {
             let (Some(&a), Some(&bb)) = (gub.get(iu), gub.get(iu + 1)) else {
                 return Err(invalid("offset u breakpoint"));
@@ -2719,30 +2746,12 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
                 let (Some(&c), Some(&e)) = (gvb.get(iv), gvb.get(iv + 1)) else {
                     return Err(invalid("offset v breakpoint"));
                 };
-                let um = 0.5 * (a + bb);
-                let vm = 0.5 * (c + e);
-                let spatch = ps
-                    .get(span_of(&ub, um))
-                    .and_then(|r| r.get(span_of(&vb, vm)))
-                    .ok_or_else(|| invalid("no base patch under an offset patch"))?;
-                let (bound, splits) = match judge {
-                    Judge::Proved => {
-                        let proof =
-                            patch_proof(spatch, [a, bb, c, e], gpatch, d, tol, &b, (um, vm))?;
-                        proofs.push(proof);
-                        (proof.bound, proof.splits)
-                    }
-                    Judge::Sampled => sampled_patch_bound(
-                        &ub,
-                        &vb,
-                        &evals,
-                        [a, bb, c, e],
-                        gpatch,
-                        d,
-                        tol,
-                        (um, vm),
-                    )?,
+                let judged = match ahead.as_mut().and_then(Iterator::next) {
+                    Some(judged) => judged,
+                    None => judge_patch(gpatch, [a, bb, c, e]),
                 };
+                let (bound, splits, proof) = judged?;
+                proofs.extend(proof);
                 split_u.extend(splits[0]);
                 split_v.extend(splits[1]);
                 worst = worst.max(bound);
@@ -2777,6 +2786,51 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
         operation: OP,
         iterations: u32::try_from(MAX_ROUNDS).unwrap_or(u32::MAX),
     })
+}
+
+/// One patch of a candidate net judged ([`offset_net`]): its bound, the splits it asks for,
+/// and its certificates where they were proved.
+type Judged = (f64, [Option<f64>; 2], Option<PatchProof>);
+
+/// The fewest patches [`judged_ahead`] judges beside each other: a patch's certificate takes
+/// some tenths of a millisecond, about what the workers' start costs.
+const JUDGED_AHEAD_FROM: usize = 8;
+
+/// Not upstream: every patch of the net `gp` (over the breakpoints `gub`, `gvb`) judged by
+/// `judge` on worker threads beside each other ([`crate::beside::work_beside`]), in
+/// [`offset_net`]'s order (row by row). A patch's judgement reads the base's patches and the
+/// net's patch alone and takes no kernel, so a worker's is the one the round would make, bit
+/// for bit; the round takes them in its own order, and fails at the first patch that fails,
+/// as before. `None`, before anything is listed, where the helper declines
+/// ([`crate::beside::declines`]), for fewer than [`JUDGED_AHEAD_FROM`] patches, for a net
+/// whose breakpoints do not cover its patches (the round fails there itself), or where
+/// nothing is worked out beside each other: the round then judges every patch itself.
+fn judged_ahead(
+    k: &Kernel,
+    gp: &[Vec<Bernstein3>],
+    gub: &[f64],
+    gvb: &[f64],
+    judge: &(impl Fn(&Bernstein3, [f64; 4]) -> Result<Judged> + Sync),
+) -> Option<Vec<Result<Judged>>> {
+    if crate::beside::declines(k) {
+        return None;
+    }
+    let mut listed: Vec<(&Bernstein3, [f64; 4])> = Vec::new();
+    for (iu, row) in gp.iter().enumerate() {
+        let (&a, &bb) = (gub.get(iu)?, gub.get(iu + 1)?);
+        for (iv, gpatch) in row.iter().enumerate() {
+            let (&c, &e) = (gvb.get(iv)?, gvb.get(iv + 1)?);
+            listed.push((gpatch, [a, bb, c, e]));
+        }
+    }
+    if listed.len() < JUDGED_AHEAD_FROM {
+        return None;
+    }
+    // (a patch's judgement takes no kernel: nothing is counted on the workers')
+    let made = crate::beside::work_beside(k, listed.len(), |_, i| {
+        listed.get(i).map(|&(gpatch, sub)| judge(gpatch, sub))
+    })?;
+    made.into_iter().map(|(judged, _)| judged).collect()
 }
 
 /// The regularity forms of one patch: `Q = q0 - X q1` with `X = sqrt(x2)`, built in the
