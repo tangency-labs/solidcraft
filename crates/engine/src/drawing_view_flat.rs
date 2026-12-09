@@ -11,8 +11,10 @@ use solidcraft_doc::drawing::view::{FlatOf, QuarterTurn, turn_sin_cos};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
+use solidcraft_geom::paper::text::Font;
 use solidcraft_geom::paper::{Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
+use solidcraft_sketch::{PaperFonts, TextStyle};
 
 use super::lines::{chain_dashes_mm, chain_line, drawable};
 use crate::params::bad;
@@ -23,8 +25,8 @@ use crate::{Result, Session};
 pub struct Flat {
     /// Each loop of the flat, its outlines first, then its cut-outs.
     loops: Vec<Vec<Seg2>>,
-    /// Each bend line's ends, and whether it bends up.
-    bends: Vec<(Vec2, Vec2, bool)>,
+    /// Each bend line's ends, whether it bends up, and its bend's number.
+    bends: Vec<(Vec2, Vec2, bool, usize)>,
     /// The box round its outlines.
     pub model: Aabb2,
     /// Each press-in hardware hole's feature, copy and centre (#20112), in the order the reply lists them.
@@ -57,7 +59,10 @@ pub fn flat_from(reply: &Value, turn: QuarterTurn, rotation: f64, cmd: &str) -> 
     let model = outlines.iter().flatten().fold(Aabb2::EMPTY, |b, seg| b.union(&seg.bounds()));
     let cut_outs = list(reply, "cutout_shapes").ok_or_else(|| unread("cutout_shapes"))?;
     let cut_outs = cut_outs.iter().map(|shape| shape_segs(shape, &turn)).collect::<Option<Vec<_>>>().ok_or_else(|| unread("cutout_shapes"))?;
-    let bend = |b: &Value| Some((point(b.get("start")?, &turn)?, point(b.get("end")?, &turn)?, b.get("direction")? == "up"));
+    let bend = |b: &Value| {
+        let number = usize::try_from(b.get("bend")?.as_u64()?).ok()?;
+        Some((point(b.get("start")?, &turn)?, point(b.get("end")?, &turn)?, b.get("direction")? == "up", number))
+    };
     let bends = list(reply, "bends").ok_or_else(|| unread("bends"))?.iter().map(bend).collect::<Option<Vec<_>>>().ok_or_else(|| unread("bends"))?;
     // Absent when the part has no press-in hardware.
     let hardware = list(reply, "hardware").map_or_else(Vec::new, |all| {
@@ -160,12 +165,38 @@ pub fn flat_group(flat: &Flat, frame: &ViewFrame, object: u64, group: LineGroup)
         (!path.is_empty()).then_some(Item::Stroke { path, closed: true, width_mm, pattern: None })
     });
     let map = frame.paper_map();
-    let bends = flat.bends.iter().filter_map(|&(a, b, up)| {
+    let bends = flat.bends.iter().filter_map(|&(a, b, up, _)| {
         let path = vec![drawable(Seg2::Line { a: map.apply(a), b: map.apply(b) })?];
         let pattern = Some(chain_line(bend_dots(up), group, path.iter().map(Seg2::length).sum()));
         Some(Item::Stroke { path, closed: false, width_mm: LineKind::Thin.width_mm(group), pattern })
     });
     Group { object, kind: ObjectKind::View, items: loops.chain(bends).collect() }
+}
+
+/// The bend notes of `flat` through `frame` (RFC 0025 §4.6): each of `notes`' texts, by its bend's
+/// number, along its bend line as the flat DXF writes it, read from below or from the right, centred
+/// on the line's middle, half a capital's height beside it, set in `lettering` at the drawing's text
+/// height. A bend the flat no longer has, or a text that can't be set, is left out. With them the
+/// fonts their text uses.
+pub fn bend_note_items(flat: &Flat, frame: &ViewFrame, notes: &[(usize, String)], lettering: &PaperFonts) -> (Vec<Item>, Vec<Font>) {
+    use crate::drawing_dimension_paper::{TEXT_MM, Text, placed};
+    let map = frame.paper_map();
+    let (mut items, mut fonts) = (Vec::new(), Vec::new());
+    for (number, text) in notes {
+        let Some(&(a, b, _, _)) = flat.bends.iter().find(|bend| bend.3 == *number) else { continue };
+        let (a, b) = (map.apply(a), map.apply(b));
+        let Some(along) = cad_geom::vec_geom::reading_way(a, b) else { continue };
+        let set = Text::set(Some(text), TEXT_MM, lettering, &TextStyle::default());
+        if set.runs.is_empty() {
+            continue;
+        }
+        // Its baseline half a capital's height off the line, as the DXF's: `placed` starts the
+        // baseline `half.y - TEXT_MM` above the centre.
+        let centre = (a + b) * 0.5 + along.perp() * (TEXT_MM * 1.5 - set.half.y);
+        items.extend(placed(set.runs, set.half, TEXT_MM, centre, along));
+        fonts.extend(set.fonts);
+    }
+    (items, fonts)
 }
 
 /// A bend line's dashes in line `group`: bent up, ISO 128's chain line (type 04: long dash, dot);
