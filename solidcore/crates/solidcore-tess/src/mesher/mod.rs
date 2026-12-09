@@ -492,7 +492,7 @@ fn plan_with_stations(
             }
             let rebuilt = match (faces.get(fi), evals.get(fi), params.get(fi)) {
                 (Some(face), Some(eval), Some(map)) => {
-                    boundary(b, fi, face, eval, map, &nodes, &rules)
+                    boundary(b, fi, face, eval, map, &nodes, &rules, purpose)
                 }
                 _ => Err(unsupported(format!("face {fi}: missing"))),
             };
@@ -549,7 +549,7 @@ fn plan_with_stations(
                 params.get(fi),
             ) {
                 (Some(face), Some(eval), Some(map)) => {
-                    boundary(b, fi, face, eval, map, nodes, &rules)
+                    boundary(b, fi, face, eval, map, nodes, &rules, purpose)
                 }
                 _ => Err(unsupported(format!("face {fi}: missing"))),
             };
@@ -775,7 +775,7 @@ pub(crate) fn prepare(
         .iter()
         .enumerate()
         .map(
-            |(fi, f)| match surface::eval_surface(f.parameters(), f.domain) {
+            |(fi, f)| match surface::eval_face(f) {
                 Ok(e) => e,
                 Err(e) => {
                     if let Some(slot) = why.get_mut(fi) {
@@ -921,7 +921,7 @@ pub(crate) fn prepare(
         else {
             return Err(unsupported(format!("face {fi}: missing")));
         };
-        boundary(b, fi, face, eval, map, nodes, &rules)
+        boundary(b, fi, face, eval, map, nodes, &rules, purpose)
     };
     let skip: Vec<bool> = why.iter().map(Option::is_some).collect();
     let mut boundaries: Vec<Boundary> = Vec::with_capacity(faces.len());
@@ -1001,6 +1001,7 @@ pub(crate) fn prepare(
 /// surface (a seam's two sides, a closed spline's ends). A pcurve that does not cover its edge's
 /// interval, or puts a node farther off the edge than the tolerances allow, is an error naming
 /// the face and edge: the record is wrong there.
+#[allow(clippy::too_many_arguments)] // a boundary's face, geometry and meshing purpose
 fn boundary(
     b: &brep::Brep,
     fi: usize,
@@ -1009,6 +1010,7 @@ fn boundary(
     map: &surface::Params,
     nodes: &[edges::Nodes],
     rules: &size::Rules,
+    purpose: Purpose<'_>,
 ) -> Result<Boundary> {
     let dom = uv::domain(s);
     let fail = |e: u32, why: String| {
@@ -1103,7 +1105,14 @@ fn boundary(
         let mut shared: Vec<bool> = Vec::new();
         // Where the previous edge ended, and the periods its pcurve was moved by.
         let (mut end, mut shift): (Option<[f64; 2]>, [f64; 2]) = (None, [0.0; 2]);
-        for oe in edges {
+        let omitted = match purpose {
+            Purpose::Mesh(_) => retraced_sides(b, fi, edges),
+            Purpose::Display => Vec::new(),
+        };
+        for (i, oe) in edges.iter().enumerate() {
+            if omitted.binary_search(&i).is_ok() {
+                continue;
+            }
             let n = nodes
                 .get(oe.edge as usize)
                 .ok_or_else(|| fail(oe.edge, "no nodes".into()))?;
@@ -1297,6 +1306,39 @@ fn boundary(
         }
     }
     Ok(out)
+}
+
+/// Finds consecutive, exactly reversed uses of an open edge owned only by this face.
+/// Their identical pcurve has zero net contribution to the oriented trim. A solid
+/// mesh can omit the two uses without changing the region or leaving another face
+/// without a mate. A seam with different pcurves must keep both of its sides.
+fn retraced_sides(b: &brep::Brep, fi: usize, edges: &[brep::OrientedEdge]) -> Vec<usize> {
+    if edges.len() < 5 {
+        return Vec::new();
+    }
+    let mut omitted = Vec::new();
+    for (i, (a, c)) in edges.iter().zip(edges.iter().cycle().skip(1)).enumerate() {
+        if a.edge != c.edge || a.forward == c.forward || a.pcurve != c.pcurve {
+            continue;
+        }
+        let Some(edge) = b.edges.get(a.edge as usize) else {
+            continue;
+        };
+        if edge.vertices[0] != edge.vertices[1]
+            && a.pcurve.interval() == Some(edge.interval)
+            && edge.uses.len() == 2
+            && edge.uses.iter().all(|u| u.face as usize == fi)
+        {
+            omitted.push(i);
+            omitted.push((i + 1) % edges.len());
+        }
+    }
+    omitted.sort_unstable();
+    omitted.dedup();
+    if edges.len().saturating_sub(omitted.len()) < 3 {
+        return Vec::new();
+    }
+    omitted
 }
 
 /// A face's boundary loops, and for each loop node the edge segment that starts there: the

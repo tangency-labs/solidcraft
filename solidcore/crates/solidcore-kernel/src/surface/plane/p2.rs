@@ -296,6 +296,27 @@ impl Plane {
         Ok(off_plane)
     }
 
+    /// Translate the plane and its form without re-fitting its analytic axes.
+    ///
+    /// An exact-mating operation needs the same parameter directions before
+    /// and after movement. Transforming the spline and re-recognising a plane
+    /// can change those directions by rounding even for a pure translation.
+    ///
+    /// # Errors
+    /// Those of making and translating the plane's spline form.
+    pub fn offset_preserving_frame(&self, distance: f64) -> Result<Self> {
+        let movement = self.position.z_axis() * distance;
+        let mut transform = Axis2Placement::IDENTITY;
+        transform.translate(movement);
+        let mut offset = self.copy();
+        offset.base_with_nurb()?;
+        offset
+            .base
+            .transform_notifying(&transform, None, &mut |_| Ok(()))?;
+        offset.position.translate(movement);
+        Ok(offset)
+    }
+
     // ---- edits ------------------------------------------------------------------------
 
     /// Scales about the origin (optional, isotropic only) then rotates and moves the

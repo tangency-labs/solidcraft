@@ -307,6 +307,52 @@ fn a_ring_torus_from_a_revolution_keeps_its_tube_within_one_turn() {
     }
 }
 
+#[test]
+fn a_full_circle_keeps_its_axis_and_radius_in_the_adapter() {
+    let axis = [0.0, 0.0, 1.0];
+    let seam = 0.6131;
+    let profile = [crate::sweeps::Curve::Arc {
+        center: [0.0, 0.0, 0.0],
+        axis,
+        reference: [1.0, 0.0, 0.0],
+        radius: 5.0,
+        start: seam,
+        end: seam + std::f64::consts::TAU,
+    }];
+    let body = crate::Brep::extrude(&profile, axis, 60.0, 0.0, crate::sweeps::DraftCorner::default(), true).unwrap();
+    let (built, _) = body.to_native_ordered().unwrap();
+    let import_thread_cylinders = |record: &Record| {
+        let mut arrays = super::arrays(record, true).unwrap();
+        arrays.preserve_thread_cylinders = true;
+        crate::Brep::from_arrays(&arrays).unwrap().to_native_ordered().unwrap().0
+    };
+    let reopened = import_thread_cylinders(&built);
+    let cylinder = |body: &Record| {
+        body.faces
+            .iter()
+            .find_map(|face| match &face.surface {
+                Surface::Cylinder { frame, radius } => {
+                    let [x, y, _] = frame.origin;
+                    Some((x, y, *radius))
+                }
+                _ => None,
+            })
+            .expect("analytic cylinder wall")
+    };
+    assert_eq!([cylinder(&built), cylinder(&reopened)], [(0.0, 0.0, 5.0); 2]);
+
+    // A conflicting label must not override the cylinder drawn by the supplied form.
+    let mut conflicting = built;
+    for face in &mut conflicting.faces {
+        if let Surface::Cylinder { radius, .. } = &mut face.surface {
+            *radius = 5.125;
+        }
+    }
+    let recovered = import_thread_cylinders(&conflicting);
+    let (x, y, radius) = cylinder(&recovered);
+    assert!(x.hypot(y) < 1e-12 && (radius - 5.0).abs() < 1e-12, "the NURBS form still has radius 5");
+}
+
 /// A 6 mm wide patch of an extruded circle of radius 3000 whose trims straddle the knot where
 /// the profile's seam lies (u = 4 of a half circle in two quarter spans): the cylinder takes the
 /// patch's own range, 0.002 rad round and 7 high, on the circle exactly. Fitted on the patch's

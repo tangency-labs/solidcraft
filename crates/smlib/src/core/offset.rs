@@ -168,12 +168,20 @@ pub(crate) fn offset_faces(body: &Body, points: &[[f64; 3]], tolerance: f64, dis
     }
     const CALL: &str = "smlib_offset_faces";
     let picked = picked_faces(CALL, body, points, tolerance)?;
-    let w = working_copy(CALL, body)?;
-    let order = w.own_order();
-    // Closed: the input's orientation taken as given and the result tested by topology alone;
-    // SolidCraft checks the feature's body itself, so neither is proved here as well
+    offset_faces_indexed(body, &picked, distance)
+}
+
+/// Move faces already resolved in the operand's own order, keeping it through the copy.
+pub(crate) fn offset_faces_indexed(body: &Body, picked: &[usize], distance: f64) -> Result<Body> {
+    if picked.is_empty() || picked.len() > crate::MAX_POINTS || !distance_ok(distance) {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_offset_faces";
+    require_finished(CALL, body)?;
+    let (w, order) = ops_as(CALL, &[("brep", body)], offset_error, || body.copy_with_order(&body.own_order()))?;
+    // SolidCraft checks the resulting feature body. The kernel uses the closed-body contract here.
     ops_as(CALL, &[("brep", body)], offset_error, || {
-        solidcore_ops::offset::offset_faces_with(&w, &order, &picked, distance, solidcore_ops::Contract::Closed)
+        solidcore_ops::offset::offset_faces_with(&w, &order, picked, distance, solidcore_ops::Contract::Closed)
     })?;
     Ok(w)
 }

@@ -2130,6 +2130,28 @@ fn torus_of_arrays(k: &Kernel, f: &In<'_>, j: usize, nurbs: &BSplineSurface, fou
     Torus::from_label_unless_found_stands(k, p, major, minor, nurbs, found).map_err(sc("Torus::from_label_unless_found_stands"))
 }
 
+fn cylinder_parameters(f: &In<'_>, j: usize) -> Result<(Axis2Placement, f64)> {
+    let placement = placement(get3(f.r(FACE_CYLINDER_ORIGIN), j)?, get3(f.r(FACE_CYLINDER_AXIS), j)?, get3(f.r(FACE_CYLINDER_REF_DIRECTION), j)?)?;
+    Ok((placement, get(f.r(FACE_CYLINDER_RADIUS), j)?))
+}
+
+/// Keep a written cylinder's axis and radius when the kernel proves them on its NURBS form.
+/// Fitting the circle again moves its centre and radius by rounding, which separates the
+/// cylinders of one thread into different axes and radius groups.
+fn cylinder_on_written_form(k: &Kernel, f: &In<'_>, j: usize, form: &BSplineSurface) -> Result<Option<Surface>> {
+    let Ok((placement, radius)) = cylinder_parameters(f, j) else { return Ok(None) };
+    let label = match Cone::create_canonical_cylinder(k, &placement, radius) {
+        Ok(cylinder) => Surface::from(cylinder),
+        Err(e) if e.is_unported_or_cancelled() => return Err(sc("SmCylinder::CreateCanonical")(e)),
+        Err(_) => return Ok(None),
+    };
+    match solidcore_ops::face_surface::analytic_on_written_form(k, form.copy(), &label) {
+        Ok(kept) => Ok(kept),
+        Err(e) if e.is_unported_or_cancelled() => Err(sc("AnalyticSupport::build")(e)),
+        Err(_) => Ok(None),
+    }
+}
+
 /// `Placement`: X the reference direction, Y the axis cross it (`SetCanonical`).
 fn placement(origin: Point3, z: Vec3, x: Vec3) -> Result<Axis2Placement> {
     let mut p = Axis2Placement::default();
@@ -2408,12 +2430,18 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
         let mut surface: Surface = if form {
             // an analytic face with its NURBS form: that NURBS as the class the arrays name
             i_sphere += usize::from(ty == SURFACE_SPHERE_I);
+            let j_cyl = i_cyl;
             i_cyl += usize::from(ty == SURFACE_CYLINDER_I);
             i_cone += usize::from(ty == SURFACE_CONE_I);
             let j_torus = i_torus;
             i_torus += usize::from(ty == SURFACE_TORUS_I);
             let nurbs = bspline_surface_3d(f, &mut nurbs_cursor)?;
-            let found = analytic_of_nurbs(k, &nurbs, ty, xsect)?;
+            let written =
+                if ty == SURFACE_CYLINDER_I && f.0.preserve_thread_cylinders { cylinder_on_written_form(k, f, j_cyl, &nurbs)? } else { None };
+            let found = match written {
+                Some(cylinder) => Some(cylinder),
+                None => analytic_of_nurbs(k, &nurbs, ty, xsect)?,
+            };
             // a torus the form does not prove, or that was not found: the arrays' own, where
             // the kernel proves the form on it
             let found = if ty == SURFACE_TORUS_I {
@@ -2450,8 +2478,8 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
         } else if ty == SURFACE_CYLINDER_I {
             let j = i_cyl;
             i_cyl += 1;
-            let p = placement(get3(f.r(FACE_CYLINDER_ORIGIN), j)?, get3(f.r(FACE_CYLINDER_AXIS), j)?, get3(f.r(FACE_CYLINDER_REF_DIRECTION), j)?)?;
-            Surface::from(Cone::create_canonical_cylinder(k, &p, get(f.r(FACE_CYLINDER_RADIUS), j)?).map_err(sc("SmCylinder::CreateCanonical"))?)
+            let (placement, radius) = cylinder_parameters(f, j)?;
+            Surface::from(Cone::create_canonical_cylinder(k, &placement, radius).map_err(sc("SmCylinder::CreateCanonical"))?)
         } else if ty == SURFACE_CONE_I {
             let j = i_cone;
             i_cone += 1;

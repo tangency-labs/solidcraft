@@ -197,6 +197,7 @@ const ANSWERING: &[&str] = &[
     "shell",
     "shell_faces",
     "offset_faces",
+    "offset_faces_indexed",
     "transform_face",
     "thicken",
     "thicken_closed",
@@ -374,6 +375,8 @@ fn every_entry_point_answers() {
     says("shell_faces", a.shell_faces(&[0], 1.0));
     assert!(a.shell_faces(&[usize::MAX], 1.0).is_err());
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
+    assert!(a.offset_faces_indexed(&[0], 1.0).is_ok());
+    assert!(a.offset_faces_indexed(&[usize::MAX], 1.0).is_err());
     let lost_face = crate::PickedFace { index: usize::MAX, at: top[0], tolerance: 0.1 };
     assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());
     says("thicken", a.thicken(1.0, false));

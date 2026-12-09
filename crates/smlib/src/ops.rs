@@ -713,6 +713,16 @@ impl Brep {
         r
     }
 
+    /// Move the faces at `faces` in this body's face order, as in [`Brep::offset_faces`].
+    pub fn offset_faces_indexed(&self, faces: &[usize], distance: f64) -> Result<Brep> {
+        let r = core::offset::offset_faces_indexed(self.core(), faces, distance).map(Brep::made_core);
+        trace::made("offset_faces", &[self], &r, || {
+            let picked: Vec<_> = faces.iter().map(|face| json!({"index": face, "at": []})).collect();
+            json!({"faces": {"kind": "face", "picked": picked}, "distance": distance})
+        });
+        r
+    }
+
     /// Rotate the selected support about `axis` through `origin`, then translate it. The
     /// boolean is false if the support was unchanged; no retrim took place in that case.
     pub fn transform_face(&self, face: PickedFace, translate: [f64; 3], origin: [f64; 3], axis: [f64; 3], angle: f64) -> Result<(Brep, bool)> {

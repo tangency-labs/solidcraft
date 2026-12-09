@@ -268,6 +268,14 @@ pub(crate) fn smlib_operand_to_consume(body: &Body) -> Result<(std::sync::Arc<so
     operand_ordered(body, body.smlib_to_consume()?)
 }
 
+/// A disposable operand for a screw cut, numbered against the original stock record.
+pub(crate) fn smlib_screw_cut_operand(
+    body: &Body,
+) -> Result<Option<(std::sync::Arc<solidcraft_smlib::Brep>, Option<solidcraft_smlib::history::Order>)>> {
+    let shaft = body.smlib_import_for_screw_cut().map_err(|e| crate::smlib_error("SMLib", e))?;
+    shaft.map(|brep| operand_ordered(body, std::sync::Arc::new(brep))).transpose()
+}
+
 fn operand_ordered(
     body: &Body,
     brep: std::sync::Arc<solidcraft_smlib::Brep>,

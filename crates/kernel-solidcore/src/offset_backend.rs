@@ -428,11 +428,26 @@ fn shell_refusal_cause(failure: &SmError) -> String {
 /// moved `distance` along their outward normals. The moved faces are the faces themselves,
 /// moved (Modified).
 pub(crate) fn offset_faces(b: &Body, chosen: &[usize], distance: f64) -> Result<Body> {
-    let at = face_points("offset faces", b, chosen)?;
-    let tol = pick_tolerance(b);
-    let pts = points(&at);
-    let (r, h) = run("offset faces", b, None, |s| s.offset_faces(&pts, tol, distance))?;
-    Ok(moved_faces(r, h, b, chosen))
+    const NAME: &str = "offset faces";
+    b.require_brep(NAME)?;
+    let (sb, order) = smlib_body_ordered(b)?;
+    let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
+    let result = if let Some(order) = order.as_ref() {
+        // The caller already picked the exact faces. Generating new interior points can
+        // refuse a valid trimmed face and makes the kernel pick it a second time.
+        let picked = chosen
+            .iter()
+            .map(|&face| if order.faces.is_empty() { Some(face) } else { order.faces.iter().position(|&i| i == face) })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| KernelError::Failed(format!("{NAME}: cannot match the selected face order")))?;
+        tagged.offset_faces_indexed(&picked, distance)
+    } else {
+        let at = face_points(NAME, b, chosen)?;
+        tagged.offset_faces(&points(&at), pick_tolerance(b), distance)
+    }
+    .map_err(|e| refused(NAME, None, e))?;
+    let (body, history) = finish_run(NAME, b, &sb, order, result)?;
+    Ok(moved_faces(body, history, b, chosen))
 }
 
 fn moved_faces(r: Body, history: Option<History>, input: &Body, chosen: &[usize]) -> Body {

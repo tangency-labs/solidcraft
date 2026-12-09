@@ -148,7 +148,7 @@ use crate::topology::topology_traverser::face_edges;
 use crate::topology::trimming_tools::iso_curve_seam;
 use crate::topology::{loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
 
-use super::edgeuse::{CapNotifications, MarkSource};
+use super::edgeuse::{CapNotifications, MarkSource, ThreadCylinderSectionCache};
 use super::p2::OffsetNotifications;
 
 const OP: &str = "offset::offset_executive::p1";
@@ -259,11 +259,13 @@ pub struct OffsetExecutive {
     pub(super) vertex_to_faces: Relation<VertexId, FaceId>,
     pub(super) blend_to_faces: Relation<FaceId, FaceId>,
     extended_surfaces: BTreeMap<u64, Surface>,
+    pub(super) thread_cylinder_sections: [Option<ThreadCylinderSectionCache>; 2],
     /// Not upstream: how far each original face's surface must reach past the face for
     /// its neighbours' offsets to meet its own ([`super::reach::extension_reach`]), by the
     /// face and by each of its face uses, recorded as the face is offset.
     extension_reaches: BTreeMap<FaceId, f64>,
     thread_reach: Option<crate::offset::screw_reach::ThreadReach>,
+    rounded_thread_seam_joined: bool,
     faceuse_extension_reaches: BTreeMap<FaceuseId, f64>,
     /// Not upstream: the edge bounds the local operation's reaches have found, each edge's
     /// taken again from here for its other face ([`super::reach::EdgeBounds`]); forgotten
@@ -415,8 +417,10 @@ impl OffsetExecutive {
             vertex_to_faces: Relation::default(),
             blend_to_faces: Relation::default(),
             extended_surfaces: BTreeMap::new(),
+            thread_cylinder_sections: [None, None],
             extension_reaches: BTreeMap::new(),
             thread_reach: None,
+            rounded_thread_seam_joined: false,
             faceuse_extension_reaches: BTreeMap::new(),
             edge_bounds: super::reach::EdgeBounds::default(),
             covered_recesses: Vec::new(),
@@ -1066,8 +1070,17 @@ impl OffsetExecutive {
         Ok(())
     }
 
-    pub(crate) fn set_thread_reach(&mut self, reach: crate::offset::screw_reach::ThreadReach) {
+    pub(crate) fn set_thread_reach(
+        &mut self,
+        reach: crate::offset::screw_reach::ThreadReach,
+        rounded_seam_joined: bool,
+    ) {
         self.thread_reach = Some(reach);
+        self.rounded_thread_seam_joined = rounded_seam_joined;
+    }
+
+    pub(super) fn refined_rounded_thread_corners(&self) -> bool {
+        self.rounded_thread_seam_joined
     }
 
     pub(super) fn has_thread_reach(&self) -> bool {
@@ -2700,18 +2713,19 @@ impl OffsetExecutive {
             let run = |kernel: &mut Kernel,
                        result: &mut Brep,
                        edits: Option<&mut dyn StitchEditContext>|
-             -> Result<()> {
+             -> Result<bool> {
                 if create_offset_solid {
                     // Tol: StitchIntoShell() adds in the tols of the topology objects,
                     // so the Brep's tolerance should be plenty.
                     let stitch_tol_3d = result.tolerance();
                     stitch::stitch_into_shell_with(kernel, result, true, stitch_tol_3d, edits)?;
+                    Ok(false)
                 } else {
-                    stitch::stitch_into_solid_with(kernel, result, edits)?;
+                    let stitched = stitch::stitch_into_solid_with(kernel, result, edits)?;
+                    Ok(stitched.produces_a_solid)
                 }
-                Ok(())
             };
-            match notifications {
+            let solid = match notifications {
                 Some(n) => {
                     let key_of = n.result_key_of;
                     let curve_ref = n.result_curve_ref;
@@ -2728,12 +2742,17 @@ impl OffsetExecutive {
                             curve_identity: CurveIdentity::Legacy(curve_ref),
                         };
                         run(kernel, &mut result, Some(&mut edits))
-                    })??;
+                    })??
                 }
                 None => run(kernel, &mut result, None)?,
-            }
+            };
 
-            if bp1::regions(&result, None)?.len() > 1 {
+            let regions = bp1::regions(&result, None)?;
+            let has_exterior = solid
+                && regions.len() == 2
+                && result.infinite_region() == regions.first().copied()
+                && self.thread_reach.is_some();
+            if !has_exterior && regions.len() > 1 {
                 let old = result.editing_enabled();
                 result.set_editing_enabled(false);
                 let r = stitch::find_and_set_infinite_region(

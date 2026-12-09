@@ -241,6 +241,10 @@
 //! existing meaning.
 //!
 
+mod net_cells;
+mod thread_cap_rail;
+mod thread_corner;
+use thread_corner::ThreadCornerEnd;
 mod thread_separator;
 
 use crate::blend::fillet_section::interval::Ivl;
@@ -822,6 +826,27 @@ fn tangent_gap_samples<B>(
 /// on a miss is stored once and its handle returned again on later hits.
 /// [`OffsetExecutive::offset_edgeuse`] follows `GetOffsetEdgeuse`'s exactly-one rule.
 pub trait OffsetExecutive<O> {
+    /// The closed-form section for an offset screw and a cylinder extension.
+    /// The wall handle identifies its immutable extension within the operation.
+    fn thread_cylinder_section(
+        &mut self,
+        k: &Kernel,
+        (_wall_id, wall, wall_domain): (O, &Surface, &Extent2d),
+        (cylinder_source, cylinder_extension, cylinder_domain): (&Surface, &Surface, &Extent2d),
+        tolerance: f64,
+        wall_first: bool,
+    ) -> Result<Option<SurfaceIntersection>> {
+        wall.offset_screw_cylinder_section(
+            k,
+            wall_domain,
+            cylinder_source,
+            cylinder_extension,
+            cylinder_domain,
+            tolerance,
+            wall_first,
+        )
+    }
+
     /// A genuine boundary whose paired curves were successfully installed.
     fn has_mated_edgeuse(&self, original: O) -> bool {
         let _ = original;
@@ -854,6 +879,11 @@ pub trait OffsetExecutive<O> {
     }
     /// Whether the executive has certified an exact thread move.
     fn refines_thread_corners(&self) -> bool {
+        false
+    }
+
+    /// Whether a rounded thread's adjacent support charts were joined before offsetting.
+    fn refines_rounded_thread_corners(&self) -> bool {
         false
     }
     /// Not upstream: whether original edge use `original`'s edge keeps its geometry in a
@@ -1028,6 +1058,11 @@ pub trait OffsetExecutive<O> {
 ///   trimmed surface cache built on them reaches the face as upstream's does.
 #[allow(clippy::too_many_arguments)]
 pub trait OffsetBrep<O>: ProtoGeometry<O> {
+    /// Whether this handle names a new independent support made by this operation.
+    fn is_new_support(&self, _handle: O) -> bool {
+        false
+    }
+
     /// Prepares the surface cache when a numerical solve actually requests it.
     /// Backends with owning topology override this to build the real trimmed
     /// cache; the default retains the existing opaque-owner deferral.
@@ -1490,6 +1525,28 @@ fn surface_global_curve_intersect<O: ClassObject + SolutionObject>(
 ) -> Result<SolutionArray<O>> {
     let c = curve_of(geometry, curve)?.clone_for_evaluation()?;
     let s = surface_of(geometry, surface)?.clone_for_evaluation()?;
+
+    if geometry.is_new_support(surface)
+        && s.owner().is_none()
+        && s.face()?.is_none()
+        && !s.has_trim_cache()
+        && !s.trim_cache_in_use()
+        && s.kept_sweep()
+            .is_some_and(|sweep| sweep.normal_offset_source().is_some())
+        && !c.is_degenerate(k, EFF_ZERO, Some(interval))?
+    {
+        if let Some(result) = net_cells::solve(
+            k,
+            &s,
+            &c,
+            *domain,
+            *interval,
+            tol,
+            [Some(curve), Some(surface)],
+        )? {
+            return Ok(result);
+        }
+    }
     // `GlobalCurveIntersect` reaches the surface's cache through
     // `smsurf_GetSurfaceCache` where it needs it: its degenerate-curve point solve and
     // coincidence check read the cache before its `GetTree` (the fast-drop face test
@@ -5294,6 +5351,91 @@ impl OffsetGeometryCreation {
                 }
             } // end 2nd iteration branch
 
+            if executive.refines_thread_corners()
+                && !executive.is_kept_pinch(base_vertex)
+                && !brep.edge_is_closed(base_edge)?
+            {
+                let tolerance = brep.brep_tolerance(base_edge)?;
+                let split_end = Self::split_land_end(
+                    k,
+                    brep,
+                    executive,
+                    base_edge,
+                    base_vertex,
+                    curve_3d,
+                    tolerance,
+                )?;
+                let corner = if split_end.is_some() {
+                    split_end
+                } else {
+                    let corner = match Self::thread_round_end_parameter(
+                        k,
+                        brep,
+                        executive,
+                        base_edge,
+                        base_vertex,
+                        curve_3d,
+                        tolerance,
+                    )? {
+                        ThreadCornerEnd::Ordinary => None,
+                        ThreadCornerEnd::BranchMissesCorner => return Ok(None),
+                        ThreadCornerEnd::Parameter(parameter) => Some(parameter),
+                    };
+                    // Even an unsplit round ends where the offset flank meets its
+                    // tangent land circle. Only the rejoined chart needs the
+                    // original-turn and seam endpoint alternatives.
+                    if corner.is_some() || !executive.refines_rounded_thread_corners() {
+                        corner
+                    } else if let Some(parameter) = Self::thread_land_end_on_original_turn(
+                        k,
+                        brep,
+                        executive,
+                        [Some(base_edgeuse), other_base_edgeuse],
+                        base_vertex,
+                        curve_3d,
+                        tolerance,
+                    )? {
+                        Some(parameter)
+                    } else {
+                        match Self::thread_round_seam_end(
+                            k,
+                            brep,
+                            executive,
+                            [Some(base_edgeuse), other_base_edgeuse],
+                            base_vertex,
+                            curve_3d,
+                            tolerance,
+                        )? {
+                            ThreadCornerEnd::Ordinary => None,
+                            ThreadCornerEnd::BranchMissesCorner => return Ok(None),
+                            ThreadCornerEnd::Parameter(parameter) => Some(parameter),
+                        }
+                    }
+                };
+                if let Some(param) = corner {
+                    let same_tol = 10.0 * self.this_approx_tol_3d;
+                    let repeats_first = i == 1
+                        && is_first_point_again(
+                            k,
+                            curve_of(brep, curve_3d)?,
+                            trim_ivl.min(),
+                            param,
+                            same_tol,
+                            open_edge_ends_apart(brep, base_edge, same_tol)?,
+                        )?;
+                    if !repeats_first {
+                        trim_ivl.add_value(param);
+                        if let Some(end) = ends.get_mut(i) {
+                            *end = param;
+                        }
+                        if let Some(cut) = cuts.get_mut(i) {
+                            *cut = true;
+                        }
+                        continue;
+                    }
+                }
+            }
+
             // (not upstream, #24992) at a vertex where a moved face's boundary touches itself
             // and the walls of both sides meet the face's new surface at one point (two pins
             // touching along their sides, or overlapping by so little that the boolean made
@@ -7177,6 +7319,7 @@ impl OffsetGeometryCreation {
         // Let's first decide if edgeuse or radial UVTrimCurve is optimal TrimCurve to take.
         // We like ISO curves the best.
 
+        let mut shifted_rail_tolerance = None;
         // when Edgeuse is not lamina - pick the best UVTrimCurve on Edgeuse and RadialEdgeuse
         if !brep.edge_is_lamina(edge)? {
             let radial = brep
@@ -7212,7 +7355,21 @@ impl OffsetGeometryCreation {
             // let pUVCurve be the Edgeuse or RadialEdgeuse curve that's the most isoparameter like.
             // But: if we use the radial uv curve, then we have to have pOtherOffsetEdgeuse,
             // otherwise pExtSurf will not get created (see below). [B473]
-            if min_rad_uv < min_uv - EFF_ZERO && other_offset_edgeuse.is_some() {
+            let shifted_rail = if executive.refines_thread_corners() {
+                Self::shifted_thread_rail_uses_radial(
+                    brep,
+                    edge,
+                    [edgeuse, radial],
+                    [offset_edgeuse, other_offset_edgeuse],
+                )?
+            } else {
+                None
+            };
+            let default_radial = min_rad_uv < min_uv - EFF_ZERO && other_offset_edgeuse.is_some();
+            if shifted_rail.is_some() {
+                shifted_rail_tolerance = Some(brep.brep_tolerance(edge)?);
+            }
+            if shifted_rail.unwrap_or(default_radial) {
                 other_uv_curve = Some(uv_curve);
                 uv_curve = uv_rad;
                 use_rad_uv = true;
@@ -7371,7 +7528,7 @@ impl OffsetGeometryCreation {
                 &ext_domain,
                 &Curve::from(uv_curve_extended.clone()),
                 &ext_ivl,
-                edge_tol / 3.0,
+                thread_corner::rail_lift_tolerance(edge_tol, shifted_rail_tolerance),
                 false,
             )?
             .curve;
@@ -7801,25 +7958,32 @@ impl OffsetGeometryCreation {
             .edgeuse_edge(edgeuse)?
             .ok_or(dangling("edge use without edge"))?;
         let ssi_tol = brep.brep_tolerance(edge)? / 4.0;
-        let thread_cap = if executive.refines_thread_corners() {
+        let mut march_tol = ssi_tol;
+        if executive.refines_thread_corners() {
             let supports = [surface_of(brep, surf1)?, surface_of(brep, surf2)?];
-            supports
-                .iter()
-                .any(|surface| matches!(surface.kind(), SurfaceKind::Plane(_)))
-                && supports.iter().any(|surface| {
-                    surface
-                        .kept_sweep()
-                        .is_some_and(|sweep| sweep.normal_offset_source().is_some())
-                })
-        } else {
-            false
-        };
-        // A cap–flank rail can meet a land at a shallow angle. A fit
-        // within the usual surface tolerance can still displace that
-        // corner substantially along the rail. Reserve more of the error
-        // budget for the end trim. The edge tolerance and validity
-        // checks still apply to the result.
-        let march_tol = if thread_cap { ssi_tol / 64.0 } else { ssi_tol };
+            if supports.iter().any(|surface| {
+                surface
+                    .kept_sweep()
+                    .is_some_and(|sweep| sweep.normal_offset_source().is_some())
+            }) {
+                // The trim at a cap or a round may lie on a shallow intersection.
+                // Leave enough of the edge's tolerance for closing the end of the trim.
+                if supports
+                    .iter()
+                    .any(|surface| matches!(surface.kind(), SurfaceKind::Plane(_)))
+                {
+                    march_tol = ssi_tol / 64.0;
+                } else if supports.iter().filter_map(|s| s.procedural_blend()).any(|blend| {
+                    use crate::surface::procedural_blend::{exact::ExactClass, BlendRef};
+                    executive.refines_rounded_thread_corners()
+                        || matches!(blend, BlendRef::Exact { round, .. } if round.class() == ExactClass::Circle)
+                }) {
+                    // A circular round also meets the land and flank on an unsplit chart.
+                    // Leave room for all three edge ends to share the tangent-circle corner.
+                    march_tol = ssi_tol / 16.0;
+                }
+            }
+        }
         let deg20_rad = 20.0_f64.to_radians();
         let use_surface_edges = [true, true];
 
@@ -7827,24 +7991,52 @@ impl OffsetGeometryCreation {
         // both when the two faces share one surface (`SmSurfaceIntersector` records
         // `doing_self_intersection` from pointer identity, and the C++ call passes
         // the same surface pointer twice).
-        let s1 = surface_of(brep, ext_surface1)?.clone_for_evaluation()?;
-        let s2 = surface_of(brep, ext_surface2)?.clone_for_evaluation()?;
+        let extension1 = surface_of(brep, ext_surface1)?;
+        let extension2 = surface_of(brep, ext_surface2)?;
+        let s1 = extension1.clone_for_evaluation()?;
+        let s2 = extension2.clone_for_evaluation()?;
         let other = if ext_surface1 == ext_surface2 {
             &s1
         } else {
             &s2
         };
-        let mut ssi = s1.global_surface_intersect_with_context(
-            k,
-            [Some(ext_surface1), Some(ext_surface2)],
-            &mut OffsetSurfaceSolveContext(brep),
-            &domain1,
-            other,
-            &domain2,
-            use_surface_edges,
-            Some(march_tol),
-            Some(deg20_rad),
-        )?;
+        // The exact section uses the live wall definition. An evaluation copy of
+        // a screw carries only its label, which cannot certify a normal offset.
+        let section = if executive.refines_thread_corners() && ssi_tol == march_tol {
+            if extension1.kept_sweep().is_some() {
+                executive.thread_cylinder_section(
+                    k,
+                    (surf1, extension1, &domain1),
+                    (surface_of(brep, surf2)?, other, &domain2),
+                    ssi_tol,
+                    true,
+                )?
+            } else {
+                executive.thread_cylinder_section(
+                    k,
+                    (surf2, extension2, &domain2),
+                    (surface_of(brep, surf1)?, &s1, &domain1),
+                    ssi_tol,
+                    false,
+                )?
+            }
+        } else {
+            None
+        };
+        let mut ssi = match section {
+            Some(section) => section,
+            None => s1.global_surface_intersect_with_context(
+                k,
+                [Some(ext_surface1), Some(ext_surface2)],
+                &mut OffsetSurfaceSolveContext(brep),
+                &domain1,
+                other,
+                &domain2,
+                use_surface_edges,
+                Some(march_tol),
+                Some(deg20_rad),
+            )?,
+        };
         // Not upstream: an extension kept exactly keeps its analytic kind, so the
         // intersection may be an analytic special case's exact curve, over the whole
         // analytic surfaces and without UV curves, where upstream's fitted extensions give
@@ -8629,6 +8821,26 @@ impl OffsetGeometryCreation {
             // extended and trimmed along its old line.
             let tan_sec = !executive.crosses_at(original_edgeuse)
                 && brep.edgeuse_is_tangent_sector(k, original_edgeuse, tan_tol_deg)?;
+
+            if !lamina
+                && !executive.crosses_at(original_edgeuse)
+                && executive.refines_thread_corners()
+            {
+                if let (Some(other), Some(off), Some(radial)) =
+                    (other_original_edgeuse, offset_edgeuse, other_offset_edgeuse)
+                {
+                    if Self::transfer_cap_rail(
+                        k,
+                        brep,
+                        executive,
+                        orig_edge,
+                        [original_edgeuse, other],
+                        [off, radial],
+                    )? {
+                        return Ok(out);
+                    }
+                }
+            }
 
             // Not upstream (WR-530 addendum, fork
             // tangency-labs/smlib 5d428ae): a local operation that moved only one of two

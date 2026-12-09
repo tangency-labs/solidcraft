@@ -68,16 +68,51 @@ pub(super) fn same_motion(a: Option<&ScrewMotion>, b: Option<&ScrewMotion>) -> b
         if a.invariant_motion().is_some_and(|a| Some(a) == b.invariant_motion()))
 }
 
+/// Pick the motion from a moved flank. A second edited motion needs its own
+/// envelope and is not included in this single-thread certificate.
+pub(super) fn edited_motion<'a>(
+    body: &'a Brep,
+    moved: &[FaceId],
+) -> Result<Option<&'a ScrewMotion>> {
+    let mut motion = None;
+    for &id in moved {
+        let Some(next) = body
+            .face(id)?
+            .surface
+            .as_ref()
+            .and_then(Surface::kept_sweep)
+            .and_then(ProceduralSweep::screw)
+        else {
+            continue;
+        };
+        if let Some(first) = motion {
+            if !same_motion(Some(first), Some(next)) {
+                return Ok(None);
+            }
+        } else {
+            motion = Some(next);
+        }
+    }
+    Ok(motion)
+}
+
 pub(super) fn collect<'a>(
     k: &Kernel,
     body: &Brep,
     faces: &[FaceId],
     replacements: &'a [Surface],
+    motion: &ScrewMotion,
 ) -> Result<Option<Vec<Family<'a>>>> {
     let mut families: Vec<Family<'a>> = Vec::new();
     for (&id, new) in faces.iter().zip(replacements) {
-        let Some(new) = verified_screw_definition(k, new)? else {
+        if !same_motion(
+            new.kept_sweep().and_then(ProceduralSweep::screw),
+            Some(motion),
+        ) {
             continue;
+        }
+        let Some(new) = verified_screw_definition(k, new)? else {
+            return Ok(None);
         };
         let Some(old) = body.face(id)?.surface.as_ref() else {
             return Ok(None);
