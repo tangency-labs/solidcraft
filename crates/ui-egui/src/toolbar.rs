@@ -1292,11 +1292,9 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
         with_export_writer(app, format.as_deref().unwrap_or(&path), &mut params);
         // GLB only, and not read for the other formats.
         params["hierarchy"] = json!(app.preferences.glb_export_hierarchy);
-        // A refused export says why on the status line (`run` reports nothing by itself).
-        match app.run("file.export", params) {
-            Ok(result) => exported(app, &path, &result),
-            Err(e) => app.set_status(e, true),
-        }
+        // Written on the file worker. A refused export says why on the status line (`run`
+        // reports nothing by itself).
+        crate::file_load::export(app, &path, params, true);
     });
 }
 
@@ -5328,6 +5326,202 @@ mod header_report_tests {
         assert_eq!(h.app.session.doc.param("d1").unwrap().expr, "30 mm");
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.to_json(), before.0);
+    }
+
+    /// The perf-big robot (`perf_big_tests::robot`: components placed in components, a few hundred
+    /// bodies at 0.05, about 2,160 at 1.0), saved and opened: the assembly the export tests write.
+    fn opened_robot(scale: f64) -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let mut s = solidcraft_engine::Session::default();
+        for (id, p) in crate::perf_big_tests::robot(scale) {
+            s.execute(&id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+        }
+        let path = h.dir.join("robot.sc");
+        s.execute("file.save", &json!({"path": path.to_string_lossy(), "cache": true})).unwrap();
+        h.app.open_path_async(&path.to_string_lossy());
+        h.settle();
+        assert!(!h.app.session.doc.occurrences.is_empty(), "an assembly: its STEP file places its parts");
+        h
+    }
+
+    /// The Save dialog answers each of `files` in turn.
+    fn answers(h: &mut crate::scenario::Harness, files: &[&std::path::Path]) {
+        let queue = std::cell::RefCell::new(files.iter().map(|f| f.to_string_lossy().into_owned()).collect::<std::collections::VecDeque<_>>());
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(queue.borrow_mut().pop_front()))));
+    }
+
+    /// Frames until the export asked for runs on the file worker, held at the test's gate.
+    fn held_export(h: &mut crate::scenario::Harness, started: &std::sync::mpsc::Receiver<std::thread::ThreadId>) {
+        for _ in 0..20 {
+            if h.app.file_load.busy() && h.app.file_load.queued_requests().is_empty() {
+                break;
+            }
+            h.frame();
+        }
+        let worker = started.recv_timeout(std::time::Duration::from_secs(60)).expect("the export runs on the file worker");
+        assert_ne!(worker, std::thread::current().id());
+    }
+
+    /// File › Export as main ran it: `file.export` on the window, then its status line.
+    fn export_on_the_window(h: &mut crate::scenario::Harness, path: &str) {
+        let params = json!({"path": path, "hierarchy": h.app.preferences.glb_export_hierarchy});
+        match h.app.run("file.export", params) {
+            Ok(result) => exported(&mut h.app, path, &result),
+            Err(e) => h.app.set_status(e, true),
+        }
+    }
+
+    /// What an export left said: the status line, Messages and the design's last log line.
+    type Told = (Option<(String, bool)>, Vec<(String, bool)>, Option<String>);
+    fn told(h: &crate::scenario::Harness) -> Told {
+        let status = h.app.status.as_ref().map(|(text, _, error)| (text.clone(), *error));
+        (status, h.app.messages.iter().map(|m| (m.text.clone(), m.error)).collect(), h.app.session.log.last().cloned())
+    }
+
+    /// File › Export STEP of an assembly is written on the file worker (#29139): the window goes on
+    /// drawing while the worker is held, and the file is then the one main wrote on the window, byte
+    /// for byte, with the same status line, Messages and log line.
+    #[test]
+    fn file_menu_export_is_written_off_the_window_as_the_window_wrote_it() {
+        let mut h = opened_robot(0.05);
+        let file = h.dir.join("robot.step");
+        answers(&mut h, &[file.as_path()]);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        h.app.messages.clear();
+        export(&mut h.app, "step");
+        held_export(&mut h, &started);
+        h.frames(3);
+        assert!(h.app.file_load.busy() && !file.exists(), "the window draws while the file is still to be written");
+        release.send(()).unwrap();
+        h.settle();
+        let written = std::fs::read(&file).unwrap();
+        assert!(written.starts_with(b"ISO-10303-21;"));
+        let ours = told(&h);
+        assert!(ours.0.as_ref().is_some_and(|(line, error)| line.starts_with("Exported ") && !error), "{ours:?}");
+
+        h.app.messages.clear();
+        export_on_the_window(&mut h, &file.to_string_lossy());
+        h.settle();
+        assert_eq!(std::fs::read(&file).unwrap(), written, "the bytes main wrote on the window");
+        assert_eq!(told(&h), ours);
+    }
+
+    /// A second export asked for while the first is written waits its turn and is written after it;
+    /// one that fails says on the status line, in Messages and in the log what main said (#29139).
+    #[test]
+    fn a_second_export_waits_its_turn_and_a_failure_is_said_as_before() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4})).unwrap();
+        let (first, second) = (h.dir.join("a").join("part.step"), h.dir.join("b").join("part.step"));
+        for file in [&first, &second] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        }
+        let not_a_folder = h.dir.join("not-a-folder");
+        std::fs::write(&not_a_folder, b"a file").unwrap();
+        let refused = not_a_folder.join("part.step");
+        answers(&mut h, &[first.as_path(), second.as_path(), refused.as_path()]);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        export(&mut h.app, "step");
+        held_export(&mut h, &started);
+        export(&mut h.app, "step");
+        for _ in 0..20 {
+            if !h.app.file_load.queued_requests().is_empty() {
+                break;
+            }
+            h.frame();
+        }
+        assert_eq!(h.app.file_load.queued_requests().len(), 1, "the second waits for the first");
+        assert!(!first.exists() && !second.exists());
+        release.send(()).unwrap();
+        h.settle();
+        assert_eq!(std::fs::read(&first).unwrap(), std::fs::read(&second).unwrap(), "both written, one after the other");
+
+        h.app.messages.clear();
+        export(&mut h.app, "step");
+        h.frames(3);
+        h.settle();
+        let ours = told(&h);
+        assert!(ours.0.as_ref().is_some_and(|(_, error)| *error), "{ours:?}");
+        h.app.messages.clear();
+        export_on_the_window(&mut h, &refused.to_string_lossy());
+        assert_eq!(told(&h), ours);
+        assert!(!refused.exists());
+    }
+
+    /// The bench of #29139 (`--include-ignored`, `profiling` build): how long File › Export STEP of
+    /// the perf-big robot holds the window, main's path (`file.export` run on the window: the whole
+    /// export) against this one (the longest frame from the menu's pick until the file is said),
+    /// alternated, with the time until the file is said. Both files are compared byte for byte.
+    /// `SOLIDCRAFT_EXPORT_BENCH_SCALE` (1.0: about 2,160 bodies) and `SOLIDCRAFT_EXPORT_BENCH_ROUNDS` (3).
+    #[test]
+    #[ignore = "a benchmark: the window held by File › Export STEP, main against head"]
+    fn bench_file_menu_export_holds_the_window() {
+        fn median(mut v: Vec<f64>) -> f64 {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        }
+        let var = |name: &str, default: f64| solidcraft_engine::geom::env::var(name).and_then(|v| v.parse::<f64>().ok()).unwrap_or(default);
+        let (scale, rounds) = (var("EXPORT_BENCH_SCALE", 1.0), (var("EXPORT_BENCH_ROUNDS", 3.0) as usize).max(1));
+        let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
+        let began = std::time::Instant::now();
+        let mut h = opened_robot(scale);
+        let bodies = h.app.session.world_state().map(|w| w.bodies.len()).unwrap_or(0);
+        eprintln!("EXPORT_BENCH robot scale={scale} bodies={bodies} built_and_opened_ms={:.0}", ms(began));
+        let (main_file, head_file) = (h.dir.join("main").join("robot.step"), h.dir.join("head").join("robot.step"));
+        for file in [&main_file, &head_file] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        }
+        let chosen = head_file.to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+        // A frame with nothing to do, for scale: the longest of 20.
+        let mut idle: f64 = 0.0;
+        for _ in 0..20 {
+            let t = std::time::Instant::now();
+            h.frame();
+            idle = idle.max(ms(t));
+        }
+        let (mut main_held, mut head_held, mut head_total) = (Vec::new(), Vec::new(), Vec::new());
+        for round in 0..rounds {
+            let _ = std::fs::remove_file(&main_file);
+            let t = std::time::Instant::now();
+            export_on_the_window(&mut h, &main_file.to_string_lossy());
+            let main = ms(t);
+            assert!(main_file.is_file(), "main's export wrote its file");
+            h.settle();
+
+            let _ = std::fs::remove_file(&head_file);
+            let t = std::time::Instant::now();
+            export(&mut h.app, "step");
+            let (mut longest, mut frames) = (ms(t), 0);
+            loop {
+                if h.app.file_load.idle() && head_file.is_file() {
+                    break;
+                }
+                assert!(t.elapsed() < std::time::Duration::from_secs(900), "the export never finished");
+                let frame = std::time::Instant::now();
+                h.frame();
+                longest = longest.max(ms(frame));
+                frames += 1;
+            }
+            let total = ms(t);
+            assert_eq!(std::fs::read(&main_file).unwrap(), std::fs::read(&head_file).unwrap(), "the same file");
+            eprintln!("EXPORT_BENCH round={round} main_held_ms={main:.1} head_held_ms={longest:.1} head_total_ms={total:.1} frames={frames}");
+            main_held.push(main);
+            head_held.push(longest);
+            head_total.push(total);
+            h.settle();
+        }
+        eprintln!(
+            "EXPORT_BENCH median rounds={rounds} main_held_ms={:.1} (main's total too) head_held_ms={:.1} head_total_ms={:.1} idle_frame_ms={idle:.1}",
+            median(main_held),
+            median(head_held),
+            median(head_total)
+        );
     }
 }
 
