@@ -1248,6 +1248,21 @@ impl WorkCounters {
             .set(self.mass_closure_evaluations.get().saturating_add(1));
     }
 
+    /// Adds the mass-property evaluations `other` counted (a worker's, made beside the
+    /// caller's kernel) to this kernel's.
+    pub(crate) fn add_mass_evaluations_of(&self, other: &WorkCounters) {
+        self.mass_iso_evaluations.set(
+            self.mass_iso_evaluations
+                .get()
+                .saturating_add(other.mass_iso_evaluations.get()),
+        );
+        self.mass_closure_evaluations.set(
+            self.mass_closure_evaluations
+                .get()
+                .saturating_add(other.mass_closure_evaluations.get()),
+        );
+    }
+
     /// Counts `n` series coefficients a feet Taylor model computed.
     pub(crate) fn add_feet_tm_coefficients(&self, n: u64) {
         self.feet_tm_coefficients
@@ -1646,6 +1661,16 @@ impl CancelToken {
             (p.fuel && made >= p.from).then(|| (made, p.from.saturating_sub(1)))
         });
         own.or_else(|| self.also.as_deref().and_then(CancelToken::out_of_fuel))
+    }
+
+    /// Whether a poll of this token is counted or observed (a poll count or a fuel tank,
+    /// [`Self::after_polls`], [`Self::with_fuel`], or a proof observer), here or in a token
+    /// it was joined with: work polled on several threads at once would count its polls in
+    /// another order, so such work runs on one thread.
+    pub(crate) fn counts_polls(&self) -> bool {
+        self.polls.is_some()
+            || self.proof_observer.is_some()
+            || self.also.as_deref().is_some_and(CancelToken::counts_polls)
     }
 
     /// Not upstream: how many times this token has been polled since it was made or last
@@ -2135,6 +2160,58 @@ impl Kernel {
 }
 
 impl Kernel {
+    /// `work` started on a worker thread with its own view of this kernel
+    /// ([`Kernel::metadata_view`]: the shared memos, whose hits are what working them out
+    /// gives, and local records), as the setback search's attempts run
+    /// (`blend_setback::scale`). Its polls are this kernel's token's polls; dropping the
+    /// [`Beside`] unjoined also stops it at its next poll, and it finishes unread. Callers
+    /// keep their results the same whichever thread runs what, and run the work themselves
+    /// where [`Beside::join`] has none.
+    pub fn spawn_beside<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Kernel) -> T + Send + 'static,
+    ) -> Beside<T> {
+        /// The worker's stack, as the setback search's.
+        const STACK: usize = 16 << 20;
+        let stop = CancelToken::new();
+        let mut view = self.metadata_view(&self.context);
+        view.cancel = Some(match &self.cancel {
+            Some(token) => token.either(&stop),
+            None => stop.clone(),
+        });
+        let worker = std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || work(&view))
+            .ok();
+        Beside { worker, stop }
+    }
+}
+
+/// Work running beside the caller ([`Kernel::spawn_beside`]).
+#[derive(Debug)]
+pub struct Beside<T> {
+    worker: Option<std::thread::JoinHandle<T>>,
+    stop: CancelToken,
+}
+
+impl<T> Beside<T> {
+    /// The work's answer; `None` where its thread did not start or did not finish.
+    #[must_use]
+    pub fn join(mut self) -> Option<T> {
+        self.worker.take().and_then(|w| w.join().ok())
+    }
+}
+
+impl<T> Drop for Beside<T> {
+    /// Unjoined: the work is not wanted; it stops at its next poll.
+    fn drop(&mut self) {
+        if self.worker.is_some() {
+            self.stop.cancel();
+        }
+    }
+}
+
+impl Kernel {
     /// Whether this kernel skips the build-time proofs ("Certify geometry" off): the negation of
     /// [`Kernel::certify_geometry`].
     #[must_use]
@@ -2483,6 +2560,35 @@ mod tests {
         let cd = c.either(&d);
         assert!(cd.is_cancelled() && cd.is_cancelled());
         assert_eq!((c.polls(), d.polls()), (Some(2), Some(2)));
+    }
+
+    /// Work beside the caller answers through `join`, counts its polls on the caller's token,
+    /// and, dropped unjoined, stops at its next poll without the caller's token firing.
+    #[test]
+    fn work_beside_answers_counts_its_polls_and_stops_when_dropped() {
+        let mut k = Kernel::default();
+        assert_eq!(k.spawn_beside(|_| 7).join(), Some(7));
+
+        let counted = CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(counted.clone());
+        let polled = k.spawn_beside(|view| view.check_cancelled("kernel::test"));
+        assert_eq!(polled.join(), Some(Ok(())));
+        assert_eq!(counted.polls(), Some(1));
+
+        let (started, ready) = std::sync::mpsc::channel();
+        let (stopped, done) = std::sync::mpsc::channel();
+        let beside = k.spawn_beside(move |view| {
+            let _ = started.send(());
+            while view.check_cancelled("kernel::test").is_ok() {
+                std::thread::yield_now();
+            }
+            let _ = stopped.send(());
+        });
+        ready.recv().unwrap();
+        drop(beside);
+        done.recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        assert!(!k.is_cancelled());
     }
 
     #[test]

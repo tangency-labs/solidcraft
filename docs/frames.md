@@ -672,6 +672,28 @@ terminal frames. A continuous member consisting of one straight line retains bot
 (`path` for a face in another occurrence). Give the inset as `offset` (a length) or `ratio`, not
 both. **Edit Feature** reopens the dialog with the faces and values.
 
+## A member's own turn
+
+In **Edit Frame Member**, each line of the Path list has a small angle box and a ↻ button: the box
+is that member's own turn and ↻ turns it another 90°. A turn other than 0 shows in the accent
+colour. The command takes it as `turns`, by line or pair id, in degrees, and saves it in the
+feature, so it lasts through save, undo and edits.
+
+- The row's turn is **about the centre of the profile's box**, as Rotate Member turns a member: the
+  member stays where it is, and a channel turned 180° keeps its place with its open side flipped.
+- The group's **Angle** turns the profile **about the anchor** (the point on the line). The two
+  orientations add, but the pivots differ: with an anchor off the centre, a 90° row turn moves the
+  section off its line's corner.
+- The turn is applied before corners, crossings and fits, so members that butt, mitre or are
+  fitted against the turned member meet its real faces; Trim/Extend, Fit Ends to Earlier Frames and
+  the Endplate Connector see it turned. A Rotate step's turn adds to it.
+- Straight members only, as for Rotate Member: a turn on an arc, or on a continuous member other than one straight line,
+  is refused (not supported yet), and the dialog shows no box on arc rows or a continuous member's rows.
+
+```json
+{"command": "frame.member", "params": {"sketch": "Frame", "profile": {"kind": "channel", "height": 200, "width": 90, "web": 7, "flange": 14}, "anchor": "top_right", "turns": {"l1": 180, "l3": 180}}}
+```
+
 ## Rotate Member
 
 **Rotate Member** (WELDMENTS › MODIFY, `frame.rotate_member`) turns one member about its own line

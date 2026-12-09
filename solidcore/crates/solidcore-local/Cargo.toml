@@ -1,0 +1,14 @@
+[package]
+name = "solidcore-local"
+description = "solidcore's local constructions: the wedge a deleted round leaves, a chamfered vertex's cut, cut points along a profile edge"
+edition.workspace = true
+license.workspace = true
+# The kernel's crates are released together under one version.
+version = "1.0.1"
+rust-version.workspace = true
+
+[dependencies]
+solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel" }
+
+[lints]
+workspace = true

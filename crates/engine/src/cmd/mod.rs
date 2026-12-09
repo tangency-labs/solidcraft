@@ -158,6 +158,7 @@ pub(crate) use features::loft_connectors_form;
 pub(crate) use features::loft_handles;
 pub(crate) use features::loft_handles_of;
 pub(crate) use features::loft_leave_form;
+pub(crate) use features::mixed_picks as mixed_profile_picks;
 pub(crate) use features::move_matrix_params;
 pub(crate) use features::plane_name_problem;
 pub(crate) use features::profiles as feature_profiles;
@@ -165,6 +166,7 @@ pub use features::shown_scope;
 pub use features::shown_scope_for;
 pub use features::sketch_join_target;
 pub(crate) use features::sketch_key;
+pub(crate) use features::sketch_profiles as feature_sketch_profiles;
 pub(crate) use features::sweep_orientation;
 pub(crate) use features::transform_face_motion;
 pub(crate) use features::{rail_curves_form, rail_fit_form};
@@ -263,7 +265,7 @@ mod gears;
 mod generator;
 mod hole_callout;
 pub(crate) mod inspect;
-mod interference;
+pub(crate) mod interference;
 pub(crate) mod joints;
 mod libraries;
 mod limit_warnings;
@@ -677,7 +679,8 @@ impl CommandSpec {
     }
     /// Run inside another command: when it is allowed, its `run` (the caller's command owns the
     /// undo step and the evaluation).
-    pub(crate) fn run_nested(&self, s: &mut Session, p: &Value) -> Result<Value> {
+    #[doc(hidden)]
+    pub fn run_nested(&self, s: &mut Session, p: &Value) -> Result<Value> {
         s.run_nested_edit(self, p, false)
     }
     /// Rebuild/continue an existing operation without entering another edit mode.

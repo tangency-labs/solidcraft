@@ -1,6 +1,19 @@
 //! Geometry certificates for indexed triangle fixtures at their submitted precision.
 //! A certificate does not repair or change the submitted surface.
 
+/// Whether a perspective ray rectangle reaches the upper Z direction, including
+/// the finite slab witness's angular tolerance. The camera basis points backward.
+#[must_use]
+pub fn frustum_reaches_upper_z(
+    right: cad_values::Vec3,
+    up: cad_values::Vec3,
+    back: cad_values::Vec3,
+    horizontal: f64,
+    height: f64,
+) -> bool {
+    back.z <= right.z.abs() * horizontal + up.z.abs() * height + 1e-4
+}
+
 /// The low side of the selected Cartesian axis is the receiver front.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Axis3 {
