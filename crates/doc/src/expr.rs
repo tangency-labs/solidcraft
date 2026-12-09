@@ -1604,75 +1604,124 @@ fn eval_params_uncached(params: &[ParamDef], doc_len: f64) -> (BTreeMap<String, 
 
 fn eval_params_uncached_with(
     params: &[ParamDef],
-    done: BTreeMap<String, Value>,
-    errors: BTreeMap<String, String>,
+    mut done: BTreeMap<String, Value>,
+    mut errors: BTreeMap<String, String>,
     doc_len: f64,
 ) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
     let index: BTreeMap<&str, &ParamDef> = params.iter().map(|p| (p.name.as_str(), p)).collect();
-    struct Ctx<'a> {
-        index: BTreeMap<&'a str, &'a ParamDef>,
-        done: BTreeMap<String, Value>,
-        errors: BTreeMap<String, String>,
-        stack: Vec<String>,
-        doc_len: f64,
+    /// A parameter being worked out: the parameters its expression reads that are still to be
+    /// read, the one being read, and the values of the ones read.
+    struct Open<'a> {
+        def: &'a ParamDef,
+        reads: std::vec::IntoIter<String>,
+        reading: String,
+        vals: BTreeMap<String, Value>,
     }
-    fn visit(name: &str, cx: &mut Ctx) -> Result<Value, DocError> {
-        if let Some(v) = cx.done.get(name) {
-            return Ok(*v);
-        }
-        if let Some(e) = cx.errors.get(name) {
-            return Err(DocError::Expr(format!("`{name}` has an error: {e}")));
-        }
-        let Some(p) = cx.index.get(name).copied() else {
-            return Err(DocError::Expr(format!("unknown parameter `{name}`")));
-        };
-        if let Some(at) = cx.stack.iter().position(|s| s == name) {
-            let mut path: Vec<&str> = cx.stack.iter().skip(at).map(String::as_str).collect();
-            path.push(name);
-            return Err(DocError::Expr(format!("circular reference: {}", path.join(" → "))));
-        }
-        if cx.stack.len() > 512 {
-            return Err(DocError::Expr("parameters nested too deeply".into()));
-        }
-        cx.stack.push(name.to_string());
-        let mut vals: BTreeMap<String, Value> = BTreeMap::new();
-        let mut err = None;
-        for d in references(&p.expr) {
-            match visit(&d, cx) {
-                Ok(v) => {
-                    vals.insert(d, v);
-                }
-                Err(e) => {
-                    err = Some(e);
-                    break;
-                }
-            }
-        }
-        cx.stack.pop();
-        let r = match err {
-            Some(e) => Err(e),
-            // Most parameters are named feature inputs with a literal value ("10 mm"): those are
-            // worked out once (per thread) rather than parsed again on every evaluation.
-            None if vals.is_empty() => eval_constant(p, cx.doc_len),
-            None => eval_def(p, &|n| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))), cx.doc_len),
-        };
-        match &r {
-            Ok(v) => {
-                cx.done.insert(name.to_string(), *v);
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                cx.errors.insert(name.to_string(), msg.strip_prefix("expression: ").unwrap_or(&msg).to_string());
-            }
-        }
-        r
+    /// What a parameter does about the next one it reads.
+    enum Read<'a> {
+        Known(Result<Value, DocError>),
+        /// It is being worked out itself, at this place of the list: a loop.
+        Loop(usize),
+        Open(&'a ParamDef),
     }
-    let mut cx = Ctx { index, done, errors, stack: Vec::new(), doc_len };
+    fn start(def: &ParamDef) -> Open<'_> {
+        Open { def, reads: references(&def.expr).into_iter(), reading: String::new(), vals: BTreeMap::new() }
+    }
+    let message = |e: &DocError| {
+        let msg = e.to_string();
+        msg.strip_prefix("expression: ").unwrap_or(&msg).to_string()
+    };
+    // The parameters being worked out, each read by the one before it, and each one's place in
+    // that list by its name. A list rather than calls of a function, so a chain of parameters can
+    // be as long as the design holds whichever end of it is listed first (#23823): the calls
+    // stopped 512 deep with "parameters nested too deeply".
+    let mut open: Vec<Open> = Vec::new();
+    let mut place: BTreeMap<&str, usize> = BTreeMap::new();
     for p in params {
-        cx.stack.clear();
-        let _ = visit(&p.name, &mut cx);
+        if done.contains_key(&p.name) || errors.contains_key(&p.name) {
+            continue;
+        }
+        let Some(first) = index.get(p.name.as_str()).copied() else { continue };
+        place.insert(first.name.as_str(), 0);
+        open.push(start(first));
+        // What the parameter that the last of `open` reads came to, once it is known.
+        let mut read: Option<Result<Value, DocError>> = None;
+        while let Some(top) = open.last_mut() {
+            match read.take() {
+                Some(Ok(v)) => {
+                    top.vals.insert(std::mem::take(&mut top.reading), v);
+                }
+                // What it reads has an error, so it has that error too.
+                Some(Err(e)) => {
+                    errors.insert(top.def.name.clone(), message(&e));
+                    place.remove(top.def.name.as_str());
+                    open.pop();
+                    read = Some(Err(e));
+                    continue;
+                }
+                None => {}
+            }
+            let Some(name) = top.reads.next() else {
+                // Most parameters are named feature inputs with a literal value ("10 mm"): those
+                // are worked out once (per thread) rather than parsed again on every evaluation.
+                let r = if top.vals.is_empty() {
+                    eval_constant(top.def, doc_len)
+                } else {
+                    eval_def(top.def, &|n| top.vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))), doc_len)
+                };
+                match &r {
+                    Ok(v) => {
+                        done.insert(top.def.name.clone(), *v);
+                    }
+                    Err(e) => {
+                        errors.insert(top.def.name.clone(), message(e));
+                    }
+                }
+                place.remove(top.def.name.as_str());
+                open.pop();
+                read = Some(r);
+                continue;
+            };
+            let next = if let Some(v) = done.get(&name) {
+                Read::Known(Ok(*v))
+            } else if let Some(e) = errors.get(&name) {
+                Read::Known(Err(DocError::Expr(format!("`{name}` has an error: {e}"))))
+            } else if let Some(def) = index.get(name.as_str()).copied() {
+                place.get(name.as_str()).map_or(Read::Open(def), |at| Read::Loop(*at))
+            } else {
+                Read::Known(Err(DocError::Expr(format!("unknown parameter `{name}`"))))
+            };
+            top.reading = name;
+            match next {
+                Read::Known(r) => read = Some(r),
+                Read::Loop(at) => {
+                    let names: Vec<&str> = open.iter().skip(at).map(|o| o.def.name.as_str()).collect();
+                    read = Some(Err(circular(&names)));
+                }
+                Read::Open(def) => {
+                    place.insert(def.name.as_str(), open.len());
+                    open.push(start(def));
+                }
+            }
+        }
     }
-    (cx.done, cx.errors)
+    (done, errors)
+}
+
+/// The error of a loop of parameters: each of `names` reads the next, and the last reads the first.
+fn circular(names: &[&str]) -> DocError {
+    /// Most parameters of a loop that its error names one by one (`a → b → a`): as many as were
+    /// named when the evaluation stopped 512 parameters deep.
+    const MAX_NAMED: usize = 513;
+    let first = names.first().copied().unwrap_or_default();
+    // Every parameter of a loop keeps this message, so a longer loop names only its start: named
+    // whole, the messages of a loop of n parameters would hold n² names.
+    let path = if names.len() > MAX_NAMED {
+        format!("{} → … → {first} ({} parameters)", names.iter().take(3).copied().collect::<Vec<_>>().join(" → "), names.len())
+    } else {
+        names.iter().copied().chain([first]).collect::<Vec<_>>().join(" → ")
+    };
+    DocError::Expr(format!("circular reference: {path}"))
 }
 
 /// One parameter's value: its expression in its unit, with the values of the parameters it
@@ -2392,6 +2441,34 @@ mod tests {
         assert_eq!(references("2*width + sin(ang) + 3 mm + pi"), vec!["width".to_string(), "ang".to_string()]);
         let (_, e) = eval_params(&[def("s", "s", "mm")], 1.0);
         assert!(e["s"].contains("s → s"));
+    }
+
+    /// A chain of parameters comes to the same values whichever end of it is listed first, however
+    /// long it is (#23823): listed from the end that reads the rest, it stopped 512 parameters
+    /// deep with "parameters nested too deeply". A loop that long says so in a short message.
+    #[test]
+    fn a_long_chain_of_parameters_evaluates_whichever_end_is_listed_first() {
+        let n = 20_000_u32;
+        let chain: Vec<ParamDef> =
+            (0..n).map(|i| def(&format!("p{i}"), &if i + 1 < n { format!("p{} + 1 mm", i + 1) } else { "1 mm".to_string() }, "mm")).collect();
+        let (values, errors) = eval_params(&chain, 1.0);
+        assert_eq!(errors.iter().next(), None);
+        assert_eq!(values.get("p0").map(|v| v.v), Some(f64::from(n)));
+        let from_the_other_end: Vec<ParamDef> = chain.iter().rev().cloned().collect();
+        assert_eq!(eval_params(&from_the_other_end, 1.0), (values, errors));
+        let mut looped = chain;
+        if let Some(last) = looped.last_mut() {
+            last.expr = "p0".to_string();
+        }
+        let (values, errors) = eval_params(&looped, 1.0);
+        assert!(values.is_empty());
+        assert_eq!(errors.len(), looped.len());
+        assert_eq!(errors["p7"], format!("circular reference: p0 → p1 → p2 → … → p0 ({n} parameters)"));
+        // A loop as long as the old depth still names every parameter of it.
+        let short: Vec<ParamDef> = (0..513).map(|i| def(&format!("q{i}"), &format!("q{}", (i + 1) % 513), "mm")).collect();
+        let (_, errors) = eval_params(&short, 1.0);
+        let path: Vec<String> = (0..=513).map(|i| format!("q{}", i % 513)).collect();
+        assert_eq!(errors["q9"], format!("circular reference: {}", path.join(" → ")));
     }
 
     #[test]
