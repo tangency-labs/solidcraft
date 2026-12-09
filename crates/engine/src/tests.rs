@@ -8,6 +8,48 @@ use crate::*;
 #[cfg(test)]
 mod weld_tests {
     use super::*;
+    /// A spot weld's point keeps its source id through weld.create, a save and an undo (#24180); a
+    /// second weld with that id is refused and the design's welds stay as they were.
+    #[test]
+    fn weld_create_keeps_a_point_s_source_id_and_refuses_it_twice() {
+        let mut s = Session::default();
+        let spot = |id: &str, system: Option<&str>, x: f64| {
+            let mut source = json!({"id": id});
+            if let Some(system) = system {
+                source["system"] = json!(system);
+            }
+            json!({"weld_type":"spot","process":"21","size":{"d":5},"picks":{"point":[{"point":[x,0,2],"source":source}]}})
+        };
+        s.execute("weld.create", &spot("SP001", Some("BIW"), 0.)).unwrap();
+        s.execute("weld.create", &spot("SP001", None, 20.)).unwrap();
+        s.execute("weld.create", &spot("SP001", Some("Fixture"), 40.)).unwrap();
+        let ids = |s: &Session| s.doc.welds.iter().flat_map(|w| w.settings.sources().map(ToString::to_string)).collect::<Vec<_>>();
+        assert_eq!(ids(&s), ["`SP001` of `BIW`", "`SP001`", "`SP001` of `Fixture`"]);
+        let back = solidcraft_doc::format::read(&serde_json::to_string(&s.doc).unwrap()).unwrap();
+        assert_eq!(back.welds, s.doc.welds);
+        let before = s.doc.welds.clone();
+        for (again, why) in [
+            (spot("SP001", Some("BIW"), 60.), "`SP001` of `BIW` is already on a point of weld W1"),
+            (spot("SP001", None, 60.), "`SP001` is already on a point of weld W2"),
+        ] {
+            let error = s.execute("weld.create", &again).unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
+            assert_eq!(s.doc.welds, before);
+        }
+        for invalid in [
+            json!({"weld_type":"spot","picks":{"point":[{"point":[0,0,0],"source":{"id":""}}]}}),
+            json!({"weld_type":"spot","picks":{"point":[{"point":[0,0,0],"source":{"id":"A","path":"C:/x.csv"}}]}}),
+            json!({"weld_type":"spot","picks":{"point":[{"point":[0,0,0],"source":{"id":"A"}},{"point":[9,0,0],"source":{"id":"A"}}]}}),
+            json!({"weld_type":"stud","picks":{"point":[{"point":[0,0,0],"source":{"id":"A"}}]}}),
+        ] {
+            assert!(s.execute("weld.create", &invalid).is_err(), "{invalid}");
+            assert_eq!(s.doc.welds, before);
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(ids(&s), ["`SP001` of `BIW`", "`SP001`"]);
+        s.execute("weld.create", &spot("SP001", Some("Fixture"), 40.)).unwrap();
+        assert_eq!(s.doc.welds.len(), 3, "an id is free again once its weld is gone");
+    }
     #[test]
     fn weld_review_choices_evaluate_and_reject_hostile_values_atomically() {
         let mut s = Session::default();
@@ -846,6 +888,49 @@ fn fillet_the_edges_between_two_overlapping_cylinders() {
     run(&mut s, "timeline.redefine", json!({"feature": "Round", "command": "solid.fillet", "params": {"edges": [[q[0], q[1], 5]], "radius": 13}}));
     let (v, expect) = (volume(&mut s), (profile + round_gap(c1, r1, c2, r2, q, 13.0)) * 10.0);
     assert!(rel(v, expect) < 2e-4, "{v} vs {expect}");
+}
+
+/// #16613: a hook on a post of radius 34: an arc of radius 23 about (45, 0) from the post's
+/// circle round to it again, with an opening of radius 11 about the same centre, which touches the
+/// post's circle at (34, 0). Extruded 10 mm, the region between the arc, the post's circle and
+/// the opening failed (or filled the opening), unless the opening stood off the post. It is the
+/// arc's disc less its lens with the post (two circles' overlap in closed form) and the opening,
+/// alone or joined to the post as one closed body.
+#[test]
+fn a_hook_whose_opening_touches_the_post_extrudes_around_the_opening() {
+    let (post, arc, opening, d): (f64, f64, f64, f64) = (34.0, 23.0, 11.0, 45.0);
+    let lens = arc * arc * ((d * d + arc * arc - post * post) / (2.0 * d * arc)).acos()
+        + post * post * ((d * d + post * post - arc * arc) / (2.0 * d * post)).acos()
+        - 0.5 * ((-d + arc + post) * (d + arc - post) * (d - arc + post) * (d + arc + post)).sqrt();
+    let hook = 10.0 * (PI * arc * arc - lens - PI * opening * opening);
+    // where the arc meets the post's circle
+    let x = (d * d + post * post - arc * arc) / (2.0 * d);
+    let y = (post * post - x * x).sqrt();
+    for joined in [false, true] {
+        let mut s = Session::default();
+        if joined {
+            run(&mut s, "solid.cylinder", json!({"radius": post, "height": 10, "body_name": "Post"}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hook"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": post}));
+        run(&mut s, "sketch.circle.center", json!({"center": [d, 0], "radius": opening}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [d, 0], "start": [x, -y], "end": [x, y]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"sketch": "Hook", "profiles": [{"point": [62, 0]}], "exact_regions": true, "distance": 10});
+        if joined {
+            p["operation"] = json!("join");
+            p["targets"] = json!(["Post"]);
+        }
+        if let Err(e) = s.execute("solid.extrude", &p) {
+            panic!("joined {joined}: {e}");
+        }
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "joined {joined}: {m}");
+        assert_eq!(m["bodies"][0]["closed"], json!(true), "joined {joined}: {m}");
+        let want = hook + if joined { PI * post * post * 10.0 } else { 0.0 };
+        let v = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(v, want) < 1e-9, "joined {joined}: {v} vs {want}");
+    }
 }
 
 /// A bar 40 long, 16 wide and 10 tall whose far end is a half disc of radius 8 about (40, 8),
@@ -1829,8 +1914,9 @@ fn hostile_params_never_panic() {
                                                 | "file.export_urdf"
                                                 | "file.export_urdf_options"
                                         ))
+                                    || (id == "diagnostics.profile" && k == "trace")
                                 {
-                                    continue; // parameter, script, export and package files: covered by their own tests (no stray files)
+                                    continue; // parameter, script, export, package and trace files: covered by their own tests (no stray files)
                                 }
                                 let mut s = copy_with_history(&start);
                                 let p = json!({ k: v.clone() });
@@ -6368,6 +6454,56 @@ fn chamfer_sloped_basin_rim_recomputes() {
     assert!(rel(volume(&mut s), expected(2.0)) < 1e-8);
 }
 
+/// #15937: a disc of radius 60 and height 20 with a waist turned 3 mm deep into its side (a circle
+/// of radius 18 1/6 about r = 75 1/6, z = 10 revolved as a cut, which meets the side at z = 0 and
+/// z = 20), its top edge and then its bottom edge chamfered 0.5 mm, failed ("status 1001"). Each
+/// edge loses, by Pappus, the section between the top (or bottom), the waist's arc and the line
+/// joining the points 0.5 mm from the edge along each; the waist itself takes the circle's
+/// segment inside r = 60.
+#[test]
+fn a_chamfer_where_a_turned_waist_meets_the_end_of_a_disc_builds() {
+    let (cx, cz, rr) = (451.0 / 6.0, 10.0, 109.0 / 6.0);
+    let on_arc = |t: f64| [cx + rr * t.cos(), cz + rr * t.sin()];
+    // The swept volume of a closed (r, z) polygon: 2 pi times its area times its centroid's r.
+    let swept = |p: &[[f64; 2]]| {
+        let mr: f64 = p.iter().zip(p.iter().cycle().skip(1)).map(|(u, w)| (u[0] + w[0]) * (u[0] * w[1] - w[0] * u[1])).sum();
+        PI * mr.abs() / 3.0
+    };
+    let n = 20_000;
+    // The waist: the circle's arc from (60, 0) round through (57, 10) to (60, 20), closed by r = 60.
+    let (t0, t1) = ((-10.0f64).atan2(60.0 - cx), (10.0f64).atan2(60.0 - cx));
+    let t0 = if t0 < 0.0 { t0 + 2.0 * PI } else { t0 };
+    let waist: Vec<[f64; 2]> = (0..=n).map(|i| on_arc(t1 + (t0 - t1) * i as f64 / n as f64)).collect();
+    let base = PI * 3600.0 * 20.0 - swept(&waist);
+    // The top edge at (60, 20): 0.5 in along the top, and 0.5 (as a chord) down the arc.
+    let tb = t1 + 2.0 * (0.25 / rr).asin();
+    let mut top = vec![[60.0, 20.0], [59.5, 20.0]];
+    top.extend((0..=n).map(|i| on_arc(tb + (t1 - tb) * i as f64 / n as f64)));
+    let chamfer = swept(&top);
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Disc"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 60}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Disc", "distance": 20}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Waist"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [cx, -cz], "radius": rr}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Waist", "axis": "Z", "operation": "cut"}));
+    assert!(rel(volume(&mut s), base) < 1e-6, "{} vs {base}", volume(&mut s));
+    for (i, z) in [20, 0].into_iter().enumerate() {
+        if let Err(e) = s.execute("solid.chamfer", &json!({"edges": [[-60, 0, z]], "distance": ".5"})) {
+            panic!("the edge at z = {z}: {e}");
+        }
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "{m}");
+        assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+        assert_eq!(m["bodies"][0]["faces"].as_u64(), Some(4 + i as u64), "{m}");
+        let removed = base - volume(&mut s);
+        let want = chamfer * (i + 1) as f64;
+        assert!(rel(removed, want) < 1e-4, "the edge at z = {z}: removed {removed} vs {want}");
+    }
+}
+
 /// Chamfers with two distances or a distance and an angle.
 #[test]
 fn unequal_chamfers() {
@@ -6381,6 +6517,57 @@ fn unequal_chamfers() {
     let d2 = 3.0 * (30f64).to_radians().tan();
     assert!(rel(volume(&mut s), 24000.0 - 160.0 - 0.5 * 3.0 * d2 * 40.0) < 1e-6, "{}", volume(&mut s));
     assert!(s.execute("solid.chamfer", &json!({"edges": [[0, 15, 20]], "distance": 1, "distance2": 2, "angle": "30 deg"})).is_err());
+}
+
+/// #15772: a 70 x 48 x 45 block, its top long edges chamfered 4 mm, the chamfers' edges with the
+/// top rounded 2 mm and with the sides 5 mm, then the end face's outline (the two sides, the
+/// rounds, the chamfers and the top: nine edges) rounded 2 mm, which failed. Every face along
+/// the outline is square to the end face, so each round takes the spandrel
+/// `A = r² (1 - pi / 4)` swept along the outline, its centroid `c = r (10 - 3 pi) / (12 - 3 pi)`
+/// in from each face: on the four arcs, turning pi in all, it runs `c pi` shorter than the
+/// outline. A chamfer instead takes `r² / 2`, its centroid `r / 3` in.
+#[test]
+fn rounding_the_end_outline_of_a_block_with_rounded_chamfers_builds() {
+    let t = (PI / 8.0).tan();
+    // the end's outline: the sides up to the chamfers, the chamfers, the top; each 45 deg turn
+    // rounded at 5 (sides) or 2 (top), which shortens it by 2 rho tan 22.5 deg and adds rho pi / 4
+    let outline = 2.0 * 41.0 + 2.0 * 4.0 * 2f64.sqrt() + 40.0 - 2.0 * 2.0 * (5.0 + 2.0) * t + 2.0 * (5.0 + 2.0) * PI / 4.0;
+    // the block less the chamfers' prisms and the four rounds of 45 deg turns along its 70 mm
+    let base = 70.0 * 48.0 * 45.0 - 2.0 * 8.0 * 70.0 - 2.0 * 70.0 * (25.0 + 4.0) * (t - PI / 8.0);
+    let ends = json!([
+        [70.0, 0, 19.464466094067262],
+        [70, 0.380602337443566, 40.842349349959974],
+        [70, 2.4393398282201746, 43.43933982822018],
+        [70, 4.063060260016002, 44.84775906502257],
+        [70, 24, 45],
+        [70, 43.936939739983984, 44.847759065022586],
+        [70, 45.56066017177982, 43.43933982822018],
+        [70, 47.61939766255644, 40.84234934995996],
+        [70, 48, 19.464466094067255]
+    ]);
+    let r: f64 = 2.0;
+    let fillet = r * r * (1.0 - PI / 4.0) * (outline - r * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI) * PI);
+    let chamfer = r * r / 2.0 * (outline - r / 3.0 * PI);
+    for (command, removed) in [("solid.fillet", fillet), ("solid.chamfer", chamfer)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 70, "width": 48, "height": 45}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[35, 0, 45], [35, 48, 45]], "distance": "4 mm"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[35, 4, 45], [35, 44, 45]], "radius": "2 mm"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[35, 0, 41], [35, 48, 41]], "radius": "5 mm"}));
+        assert!(rel(volume(&mut s), base) < 1e-9, "{} vs {base}", volume(&mut s));
+        let size = if command == "solid.fillet" { "radius" } else { "distance" };
+        let mut p = json!({"edges": ends});
+        p[size] = json!("2 mm");
+        if let Err(e) = s.execute(command, &p) {
+            panic!("{command}: {e}");
+        }
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "{command}: {m}");
+        assert_eq!(m["bodies"][0]["closed"], json!(true), "{command}: {m}");
+        assert_eq!(m["bodies"][0]["faces"].as_u64(), Some(12 + 9), "{command}: {m}");
+        let v = volume(&mut s);
+        assert!(rel(base - v, removed) < 1e-6, "{command}: removed {} vs {removed}", base - v);
+    }
 }
 
 /// Unequal chamfers of a cylinder's circular rims: each cross-section is a right triangle
@@ -10293,6 +10480,38 @@ fn tapered_extrude_of_a_profile_mixing_lines_and_an_arc() {
     let (a0, p, k) = (7.4 * 9.2 + PI * 4.6 * 4.6 / 2.0, 2.0 * 7.4 + 9.2 + PI * 4.6, 2.0 + PI / 2.0);
     let expect = a0 * h + p * t * h * h / 2.0 + k * t * t * h.powi(3) / 3.0;
     assert!(rel(volume(&mut s), expect) < 1e-3, "{} vs {expect}", volume(&mut s));
+}
+
+/// #18978: a knob, a disc of radius 15 and 8 thick, with a decagon inscribed in its top's circle
+/// (a corner at 90 deg) sketched on its top, and the ten slivers between the circle and the
+/// decagon cut 10.2 mm into it with a taper of -1 deg, was refused ("tapered profiles where an
+/// arc meets another edge at a corner"). Inward, each sliver at depth `h` is the segment of the
+/// circle of radius `15 - h tan 1°` cut off by the chord moved in to `15 cos 18° + h tan 1°`
+/// from the centre: the cut takes ten of them through the knob's 8 mm.
+#[test]
+fn a_tapered_cut_of_slivers_between_an_arc_and_a_chord_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 15, "height": 8, "body_name": "Knob"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 8]}, "name": "Flats"}));
+    run(&mut s, "sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 15, "sides": 10, "angle": 90}));
+    run(&mut s, "sketch.finish", json!({}));
+    let slivers: Vec<Value> = (0..10).map(|k| (36.0 * k as f64).to_radians()).map(|a| json!({"point": [14.5 * a.cos(), 14.5 * a.sin()]})).collect();
+    let before = volume(&mut s);
+    let p = json!({"sketch": "Flats", "profiles": slivers, "distance": "-10.2 mm", "direction": "positive", "taper": "-1 deg", "exact_regions": true, "operation": "cut"});
+    if let Err(e) = s.execute("solid.extrude", &p) {
+        panic!("{e}");
+    }
+    let (t, d0) = (1f64.to_radians().tan(), 15.0 * 18f64.to_radians().cos());
+    let segment = |h: f64| {
+        let (r, d) = (15.0 - h * t, d0 + h * t);
+        r * r * (d / r).acos() - d * (r * r - d * d).sqrt()
+    };
+    let want = 10.0 * simpson(segment, 0.0, 8.0, 2000);
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+    let removed = before - volume(&mut s);
+    assert!(rel(removed, want) < 1e-6, "{removed} vs {want}");
 }
 
 /// #15679: a circle extruded 3 mm with an inward taper of 45° narrows by 3 mm over the 3 mm.

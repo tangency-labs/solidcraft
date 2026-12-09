@@ -2236,6 +2236,11 @@ pub struct Solution {
     /// the joints place that copy ([`placed`]).
     #[serde(skip)]
     pub placed: Vec<PlacedCopy>,
+    /// A loop that a held value moves was not followed to the end because the solve ran out of
+    /// work (`MAX_LOOP_WORK`, grown with the travel): its conflict says it can't stay closed, but
+    /// the loop may close all the way, so a drive reports the budget rather than a stop.
+    #[serde(skip)]
+    pub loop_work_ran_out: bool,
 }
 
 impl Solution {
@@ -2530,8 +2535,72 @@ const MAX_LOOPS: usize = 100;
 /// relations closes a loop with each one after the first, so a panel of parts has many small
 /// groups.
 const MAX_CLOSING: usize = 5_000;
-/// Residual evaluations one solve may spend on all its loops.
+/// Residual evaluations one solve may spend on all its loops, before what a held value's travel
+/// adds (`LoopWork::allow_travel`).
 const MAX_LOOP_WORK: usize = 200_000;
+/// Follow steps (`close_group_by`: no loop value moves more than 5° or a twentieth of the loops'
+/// size) that each further `MAX_LOOP_WORK` pays for: a half turn of a driven crank.
+const TRAVEL_STEPS_PER_WORK: f64 = 36.0;
+/// The most `MAX_LOOP_WORK`s one solve may spend however far its held values travel: the solve's
+/// own and fifteen half turns' more. A longer drive fails rather than running on.
+const MAX_LOOP_WORK_TRAVEL: usize = 16;
+/// Residual evaluations between two looks at whether the solve's watcher cancelled it.
+const CANCEL_CHECK_EVERY: usize = 1024;
+
+/// The residual evaluations one solve of the loops has spent, of the ones it may spend. The work
+/// a held value's path needs grows with how far it travels: a crank followed a full turn from
+/// where it is needs twice the follow steps of a half turn, so the budget grows with the travel
+/// (`allow_travel`), up to a cap. Running out is remembered (`ran_out`), so a drive can tell a
+/// loop that would not close from one that was not followed to the end.
+struct LoopWork {
+    spent: std::cell::Cell<usize>,
+    limit: std::cell::Cell<usize>,
+    ran_out: std::cell::Cell<bool>,
+    /// The solve's watcher cancelled it: no budget is left, however much was allowed.
+    cancelled: std::cell::Cell<bool>,
+}
+
+impl LoopWork {
+    fn new() -> Self {
+        Self {
+            spent: std::cell::Cell::new(0),
+            limit: std::cell::Cell::new(MAX_LOOP_WORK),
+            ran_out: std::cell::Cell::new(false),
+            cancelled: std::cell::Cell::new(false),
+        }
+    }
+
+    /// Spend one evaluation: false once the budget is gone. A watched solve that was cancelled
+    /// (`crate::progress::cancelled`, a Motion Study step solving beside the window) has no
+    /// budget left either: it stops at the next check rather than following the loops to the end.
+    fn spend(&self) -> bool {
+        self.spent.set(self.spent.get().saturating_add(1));
+        if self.spent.get().is_multiple_of(CANCEL_CHECK_EVERY) && crate::progress::cancelled() {
+            self.cancelled.set(true);
+        }
+        let ok = self.left();
+        if !ok {
+            self.ran_out.set(true);
+        }
+        ok
+    }
+
+    /// Whether there is budget left.
+    fn left(&self) -> bool {
+        !self.cancelled.get() && self.spent.get() <= self.limit.get()
+    }
+
+    /// Raise the budget for a path of `steps` follow steps: one `MAX_LOOP_WORK` for the solve and
+    /// one more for each `TRAVEL_STEPS_PER_WORK` of them, never past `MAX_LOOP_WORK_TRAVEL`.
+    fn allow_travel(&self, steps: f64) {
+        let mut units = 1;
+        // Counted up rather than cast: `steps` may be huge (a drive of millions of degrees).
+        while units < MAX_LOOP_WORK_TRAVEL && steps > (units - 1) as f64 * TRAVEL_STEPS_PER_WORK {
+            units += 1;
+        }
+        self.limit.set(self.limit.get().max(MAX_LOOP_WORK.saturating_mul(units)));
+    }
+}
 
 /// Held joint values by (joint, value index): the value each moves from.
 pub type Held = BTreeMap<(u64, usize), f64>;
@@ -2624,19 +2693,25 @@ fn held_moves(asm: &Assembly, held: &Held, touches: &BTreeSet<(u64, usize)>, val
 /// Returns the moved joints' new stored values (and updates `vals`), and the closing joints of
 /// the groups whose held values moved but which can't stay closed on the way (nothing in those
 /// moves; a group that can't close without moving is left to the conflict check).
-fn close_loops(tree: &Tree, closing: &[u64], asm: &Assembly, held: &Held, vals: &mut Values) -> (Values, BTreeSet<u64>) {
+/// The third value is whether a group got stuck because the solve ran out of work
+/// (`LoopWork`), not because its loops came apart.
+fn close_loops(tree: &Tree, closing: &[u64], asm: &Assembly, held: &Held, vals: &mut Values) -> (Values, BTreeSet<u64>, bool) {
     let (mut changed, mut stuck) = (BTreeMap::new(), BTreeSet::new());
     if closing.len() > MAX_CLOSING {
-        return (Values::new(), stuck);
+        return (Values::new(), stuck, false);
     }
     let linked = set_values(asm);
     let groups = loop_groups(tree, closing, asm, &linked);
-    let spent = std::cell::Cell::new(0usize);
+    let work = LoopWork::new();
+    let mut ran_out = false;
     for (group, around, touches) in groups.iter().filter(|(c, _, _)| c.len() <= MAX_LOOPS) {
         let moves = held_moves(asm, held, touches, vals);
-        match close_group(tree, group, around, &moves, asm, held, &linked, &spent, vals) {
+        match close_group(tree, group, around, &moves, asm, held, &linked, &work, vals) {
             Some(m) => changed.extend(m),
-            None if !moves.is_empty() => stuck.extend(group.iter().copied()),
+            None if !moves.is_empty() => {
+                ran_out |= work.ran_out.get();
+                stuck.extend(group.iter().copied());
+            }
             None => {}
         }
     }
@@ -2654,7 +2729,7 @@ fn close_loops(tree: &Tree, closing: &[u64], asm: &Assembly, held: &Held, vals: 
             *slot = v;
         }
     }
-    (moved, stuck)
+    (moved, stuck, ran_out)
 }
 
 /// A group of loops solved together: its closing joints, the joints around them, and the values
@@ -3419,13 +3494,13 @@ fn close_group(
     asm: &Assembly,
     held: &Held,
     linked: &BTreeSet<(u64, usize)>,
-    spent: &std::cell::Cell<usize>,
+    work: &LoopWork,
     vals: &mut Values,
 ) -> Option<BTreeMap<(u64, usize), f64>> {
     let scale = loop_scale(tree, around, vals);
     let vars = unknowns(tree, around, asm, linked, held);
     if vars.len() <= MAX_LOOP_VALUES {
-        return close_group_by(tree, closing, around, moves, asm, spent, vals, scale, vars);
+        return close_group_by(tree, closing, around, moves, asm, work, vals, scale, vars);
     }
     // Too many to move at once: only the loops that need to move, or none.
     let whole = vars.len() <= MAX_LOOP_VALUES_WHOLE;
@@ -3434,17 +3509,15 @@ fn close_group(
         // of the closed loops those values move. Where that can't follow a held value's motion,
         // the group is solved whole as below: in a ring of hinged parts (#18880) a hinge turned at
         // one place folds the ring at another, through values of loops that are closed and stay so.
-        Some(few) => match close_group_by(tree, closing, around, moves, asm, spent, vals, scale, few) {
-            None if whole && !moves.is_empty() && spent.get() <= MAX_LOOP_WORK => {
-                close_group_by(tree, closing, around, moves, asm, spent, vals, scale, vars)
-            }
+        Some(few) => match close_group_by(tree, closing, around, moves, asm, work, vals, scale, few) {
+            None if whole && !moves.is_empty() && work.left() => close_group_by(tree, closing, around, moves, asm, work, vals, scale, vars),
             done => done,
         },
         // The group cannot be narrowed: every loop of it runs through the value that moves (a
         // ring of links), or none of them needs to move. It is solved whole when it is small
         // enough to solve, so that closing such a ring moves the model instead of locking it up
         // (#18880).
-        None if whole => close_group_by(tree, closing, around, moves, asm, spent, vals, scale, vars),
+        None if whole => close_group_by(tree, closing, around, moves, asm, work, vals, scale, vars),
         None => Some(BTreeMap::new()),
     }
 }
@@ -3456,7 +3529,7 @@ fn close_group_by(
     around: &BTreeSet<u64>,
     moves: &[(u64, usize, f64, f64)],
     asm: &Assembly,
-    spent: &std::cell::Cell<usize>,
+    work: &LoopWork,
     vals: &mut Values,
     scale: f64,
     vars: Vec<(u64, usize)>,
@@ -3486,18 +3559,18 @@ fn close_group_by(
         v
     };
     // The values with the held ones `t` of the way along (and the unknowns at `x`).
-    let place = |work: &mut Values, x: &[f64], t: f64| {
+    let place = |into: &mut Values, x: &[f64], t: f64| {
         for (id, i, from, to) in moves {
-            if let Some(slot) = work.get_mut(id).and_then(|q| q.get_mut(*i)) {
+            if let Some(slot) = into.get_mut(id).and_then(|q| q.get_mut(*i)) {
                 *slot = from + (to - from) * t;
             }
         }
         for ((id, i), (v, (lo, hi))) in vars.iter().zip(values(x).iter().zip(&bounds)) {
-            if let Some(slot) = work.get_mut(id).and_then(|q| q.get_mut(*i)) {
+            if let Some(slot) = into.get_mut(id).and_then(|q| q.get_mut(*i)) {
                 *slot = v.max(*lo).min(*hi);
             }
         }
-        apply_links(asm, work);
+        apply_links(asm, into);
     };
     // Steps that move no value around the loops (links included) more than 5 degrees or a
     // twentieth of the loops' size.
@@ -3529,19 +3602,21 @@ fn close_group_by(
     let mut first = 1.0f64;
     if !moves.is_empty() {
         first = first.min(1.0 / stride(&effective(&x0, 0.0), &effective(&x0, 1.0)));
+        // A held value followed a long way (a crank turned a full turn from where it is) takes
+        // as many steps as its travel: the work it may spend grows with it.
+        work.allow_travel(1.0 / first);
     }
     let mut workspace = PlacementWorkspace::new(tree);
-    let mut work = vals.clone();
+    let mut placing = vals.clone();
     // How far each closing joint is from meeting with the held values `t` of the way along:
     // three points of B's joint frame, where the joint wants them against where the tree puts them.
     let mut gaps = |x: &[f64], t: f64| -> Option<Vec<f64>> {
-        spent.set(spent.get() + 1);
-        if spent.get() > MAX_LOOP_WORK {
+        if !work.spend() {
             return None;
         }
-        place(&mut work, x, t);
+        place(&mut placing, x, t);
         let mut out = Vec::with_capacity(closing.len() * 9);
-        closure_gaps(&mut workspace, closing, &work, scale, &mut out)?;
+        closure_gaps(&mut workspace, closing, &placing, scale, &mut out)?;
         out.iter().all(|v| v.is_finite()).then_some(out)
     };
     // Already closed, with no held value moving. (A moving one is followed all the way: a
@@ -3578,7 +3653,7 @@ fn close_group_by(
                 continue;
             }
             (x, t, dt, at) = (trial, t1, (dt * 2.0).min(first), next);
-        } else if spent.get() > MAX_LOOP_WORK {
+        } else if !work.left() {
             return None;
         } else {
             dt *= 0.5;
@@ -3594,7 +3669,7 @@ fn close_group_by(
         .filter(|((id, i), v)| tree.joints.get(id).is_some_and(|j| j.values.get(*i).is_none_or(|s| (s - *v).abs() > 1e-12)))
         .map(|(var, v)| (*var, *v))
         .collect();
-    *vals = work;
+    *vals = placing;
     Some(moved)
 }
 
@@ -3918,7 +3993,7 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
     let Built { mut tree, mut placed, closing, mut dof, afloat, pattern_placed } = build(doc, asm, st, &held_contents, &vals, &mut sol, start);
     let mut stuck = BTreeSet::new();
     if !closing.is_empty() {
-        (sol.values, stuck) = close_loops(&tree, &closing, asm, held, &mut vals);
+        (sol.values, stuck, sol.loop_work_ran_out) = close_loops(&tree, &closing, asm, held, &mut vals);
         if !sol.values.is_empty() {
             placed = tree.place(&vals);
             if !pattern_placed.is_empty() {
@@ -4604,7 +4679,7 @@ pub mod cam;
 
 #[path = "joints_placed.rs"]
 pub(crate) mod placed;
-pub use placed::{Inside, PlacedCopy, PlacedPose, both_datums, frame_snap};
+pub use placed::{Inside, PlacedCopy, PlacedPose, both_datums, frame_snap, occurrence_worlds};
 
 #[path = "joints_edge.rs"]
 pub(crate) mod edge;
