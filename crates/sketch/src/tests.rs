@@ -5632,3 +5632,131 @@ mod chain_adjacency {
         assert!(candidates * 200 < pairs, "{candidates} neighbours looked at, the old scan compared {pairs} pairs");
     }
 }
+
+/// #28843: an infinite construction line has no ends, so where its two defining points sit along
+/// it is no freedom of the drawing. A vertical infinite line through the origin is fully defined:
+/// none shown (`dof` still counts the two slides, so a constraint that ties a point removes a
+/// freedom), and the line counts as determined though its points may slide. On its own it shows
+/// the two freedoms of a line in the plane, its angle and offset, and vertical leaves its offset,
+/// which leaves the line undetermined. A segment keeps its four. A point whose slide a row reads
+/// (a distance to a free point) keeps that freedom; the line's other point's slide is none.
+#[test]
+fn an_infinite_lines_points_sliding_along_it_are_no_freedom() {
+    let infinite = |sk: &mut Sketch, a: Vec2, b: Vec2| {
+        let p = sk.add_point(a, None).unwrap();
+        let q = sk.add_point(b, None).unwrap();
+        let l = sk.add_line_pts(p, q, None).unwrap();
+        sk.curves[l].infinite = true;
+        sk.curves[l].construction = true;
+        (p, q, l)
+    };
+    // The report's sketch: vertical, through the origin.
+    let mut sk = Sketch::new();
+    let (p, q, l) = infinite(&mut sk, v(0.0, 20.65), v(0.0, -20.0));
+    sk.add_constraint(ConstraintKind::Vertical { l }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: 0, c: l }, None).unwrap();
+    let rep = crate::solve(&mut sk);
+    assert!(rep.ok() && (rep.shown_dof(), rep.dof, rep.sliding) == (0, 2, 2), "{rep:?}");
+    assert!(rep.curve_determined[l] && !rep.point_determined[p] && !rep.point_determined[q], "{rep:?}");
+    // Free, then vertical only.
+    let mut sk = Sketch::new();
+    let (_, _, l) = infinite(&mut sk, v(3.0, -10.0), v(4.0, 10.0));
+    assert_eq!(crate::solve(&mut sk).shown_dof(), 2);
+    sk.add_constraint(ConstraintKind::Vertical { l }, None).unwrap();
+    let rep = crate::solve(&mut sk);
+    assert_eq!((rep.shown_dof(), rep.dof), (1, 3), "{rep:?}");
+    assert!(!rep.curve_determined[l], "the offset is free: {rep:?}");
+    // A segment.
+    let mut sk = Sketch::new();
+    let a = sk.add_point(v(3.0, -10.0), None).unwrap();
+    let b = sk.add_point(v(4.0, 10.0), None).unwrap();
+    sk.add_line_pts(a, b, None).unwrap();
+    assert_eq!(crate::solve(&mut sk).shown_dof(), 4);
+    // A slanted line through the origin at a fixed angle: determined, its points sliding.
+    let mut sk = Sketch::new();
+    let (_, _, l) = infinite(&mut sk, v(-3.0, -5.196), v(3.0, 5.196));
+    sk.add_constraint(ConstraintKind::LineAngle { l, value: 60f64.to_radians() }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: 0, c: l }, None).unwrap();
+    let rep = crate::solve(&mut sk);
+    assert!(rep.ok() && rep.shown_dof() == 0 && rep.curve_determined[l], "{rep:?}");
+    // A point a row reads: the distance from it to a free point keeps its slide (with the free
+    // point's two freedoms less the one distance); the line's other point's slide is none.
+    let mut sk = Sketch::new();
+    let (p, _, l) = infinite(&mut sk, v(0.0, 5.0), v(0.0, -5.0));
+    sk.add_constraint(ConstraintKind::Vertical { l }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: 0, c: l }, None).unwrap();
+    let free = sk.add_point(v(7.0, 9.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::Distance { p, q: free, value: 10.0 }, None).unwrap();
+    let rep = crate::solve(&mut sk);
+    assert_eq!((rep.shown_dof(), rep.sliding), (2, 1), "p's slide and the free point on its circle: {rep:?}");
+}
+
+/// #28843: a slanted infinite line fixed by its angle and its distance from the origin shows no
+/// freedom and counts as determined, whatever the angle, the distance and where its two points
+/// sit along it: the rows' central differences are not exactly zero along a slanted slide, so
+/// the slide is judged to the rank analysis' own tolerance.
+#[test]
+fn a_slanted_infinite_line_fixed_by_angle_and_offset_shows_no_freedom_wherever_its_points_sit() {
+    for degrees in [7.0_f64, 23.0, 45.0, 60.0, 89.5, 133.0] {
+        for offset in [0.5, 20.0, 200.0] {
+            for spread in [0.7, 3.0, 40.0] {
+                let d = v(degrees.to_radians().cos(), degrees.to_radians().sin());
+                let foot = v(-d.y, d.x) * offset;
+                let mut sk = Sketch::new();
+                let a = sk.add_point(foot + d * spread, None).unwrap();
+                let b = sk.add_point(foot - d * (2.3 * spread), None).unwrap();
+                let l = sk.add_line_pts(a, b, None).unwrap();
+                sk.curves[l].infinite = true;
+                sk.curves[l].construction = true;
+                sk.add_constraint(ConstraintKind::LineAngle { l, value: degrees.to_radians() }, None).unwrap();
+                sk.add_constraint(ConstraintKind::PointLineDistance { p: 0, l, value: offset }, None).unwrap();
+                let rep = crate::solve(&mut sk);
+                let at = format!("{degrees} deg, offset {offset}, spread {spread}");
+                assert!(rep.ok() && rep.shown_dof() == 0 && rep.curve_determined[l], "{at}: {rep:?}");
+            }
+        }
+    }
+}
+
+/// #28843: freedoms that are not a slide stay. Two free infinite lines kept parallel have an
+/// angle and two offsets (3), and a free point at a distance from an infinite line's point ties
+/// that point, which then keeps its slide: the line's two freedoms, the point's slide and the
+/// free point's one (4).
+#[test]
+fn freedoms_that_are_not_a_slide_along_an_infinite_line_stay() {
+    let infinite = |sk: &mut Sketch, a: Vec2, b: Vec2| {
+        let p = sk.add_point(a, None).unwrap();
+        let q = sk.add_point(b, None).unwrap();
+        let l = sk.add_line_pts(p, q, None).unwrap();
+        sk.curves[l].infinite = true;
+        sk.curves[l].construction = true;
+        (p, l)
+    };
+    let mut sk = Sketch::new();
+    let (_, l) = infinite(&mut sk, v(1.0, 2.0), v(9.0, 7.0));
+    let (_, m) = infinite(&mut sk, v(-3.0, 8.0), v(5.0, 13.0));
+    sk.add_constraint(ConstraintKind::Parallel { a: l, b: m }, None).unwrap();
+    assert_eq!(crate::solve(&mut sk).shown_dof(), 3);
+    let mut sk = Sketch::new();
+    let (p, _) = infinite(&mut sk, v(1.0, 2.0), v(9.0, 7.0));
+    let x = sk.add_point(v(4.0, 12.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::Distance { p, q: x, value: 10.0 }, None).unwrap();
+    assert_eq!(crate::solve(&mut sk).shown_dof(), 4);
+    // The same with the free point square across the line from the tied point: the distance
+    // reads the point's slide only to second order there, and it still keeps it.
+    let mut sk = Sketch::new();
+    let d = v(0.8, 0.6);
+    let (p, _) = infinite(&mut sk, v(1.0, 2.0), v(1.0, 2.0) + d * 10.0);
+    let x = sk.add_point(v(1.0, 2.0) + v(-d.y, d.x) * 10.0, None).unwrap();
+    sk.add_constraint(ConstraintKind::Distance { p, q: x, value: 10.0 }, None).unwrap();
+    assert_eq!(crate::solve(&mut sk).shown_dof(), 4);
+    // A line through the origin still free to turn about it, with a point on it held at a height:
+    // its turn is its one freedom (the point slides along the line as it turns).
+    let mut sk = Sketch::new();
+    let (_, l) = infinite(&mut sk, v(-4.0, -3.0), v(8.0, 6.0));
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: 0, c: l }, None).unwrap();
+    let x = sk.add_point(v(20.0 / 3.0, 5.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: x, c: l }, None).unwrap();
+    sk.add_constraint(ConstraintKind::DistanceY { p: 0, q: x, value: 5.0 }, None).unwrap();
+    assert_eq!(crate::solve(&mut sk).shown_dof(), 1);
+}

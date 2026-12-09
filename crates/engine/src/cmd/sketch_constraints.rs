@@ -365,7 +365,7 @@ fn auto_constrain_finish(s: &mut Session, p: &Value) -> Result<Value> {
     if open && let Some(id) = id {
         let mut sk = sketch_store::read(&s.doc, id)?.clone();
         let rep = super::sketch::solve_current(&mut sk, &s.doc)?;
-        r["dof"] = Value::from(rep.dof);
+        r["dof"] = Value::from(rep.shown_dof());
         r["sketch"] = serde_json::to_value(super::sketch::solve_info(&rep)).unwrap_or(Value::Null);
     }
     s.active_sketch = None;
