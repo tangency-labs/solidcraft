@@ -434,7 +434,7 @@ fn mirror_auto_line_respects_manual_references_and_only_uses_the_active_sketch()
     assert_eq!(d.active, 0);
     h.step(&json!({"key": "Escape"})).unwrap();
     let line = Sel::SketchCurve { id: ids[0].clone(), sketch: None };
-    let axis = Sel::Axis { name: "X".into() };
+    let axis = Sel::Axis { name: "X".into(), feature: None };
     h.app.session.selection = vec![axis.clone(), line.clone()];
     h.step(&json!({"start": "sketch.mirror"})).unwrap();
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items, vec![axis]);
@@ -486,7 +486,7 @@ fn a_half_filled_window_is_an_error_instead_of_a_command() {
     // The AXES mask also takes an origin axis, which is no curve of this sketch.
     let mut origin_axis = mirror_inputs();
     origin_axis[0].items = vec![Sel::SketchCurve { id: ids[1].clone(), sketch: None }];
-    origin_axis[1].items = vec![Sel::Axis { name: "Z".into() }];
+    origin_axis[1].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
     assert!(commands(&h.app, &Mod::Mirror, &origin_axis, &serde_json::Map::new()).is_err());
     // The mirror line may itself be among the entities (a chain or profile picked in one action):
     // the command leaves the line in place and mirrors the rest.
@@ -537,7 +537,7 @@ fn moved(x: &str, y: &str, angle: &str) -> Mod {
 
 #[test]
 fn the_command_now_has_a_toolbar_placement_and_opens_a_window() {
-    let spec = solidcraft_engine::find_command("sketch.move").expect("sketch.move is registered");
+    let spec = solidcraft_engine_app::find_command("sketch.move").expect("sketch.move is registered");
     assert_eq!((spec.tab, spec.panel), ("SKETCH", "MODIFY"));
     assert_eq!(spec.icon, "sketch_move");
     assert_eq!(crate::icon_svg::resolve(spec.icon).master, "move", "reuse the finished Move drawing");
@@ -1117,7 +1117,7 @@ fn typed_counts_and_spacings_reach_the_command_with_the_second_direction() {
 fn a_picked_axis_becomes_an_in_plane_direction() {
     let (mut h, id) = open("sketch.pattern.rectangular");
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchCurve { id, sketch: None }];
-    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Axis { name: "Y".into() }];
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
     rect(&mut h, "3", "10", "1", "10");
     let d = h.app.dialog.clone().unwrap();
     let cmds = apply_commands(&h.app, &d).unwrap();
@@ -1167,7 +1167,7 @@ fn sketch_pattern_tools_are_promoted_together_and_open_from_the_toolbar() {
 fn an_axis_perpendicular_to_the_sketch_is_reported_not_silently_replaced() {
     let (mut h, id) = open("sketch.pattern.rectangular");
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchCurve { id, sketch: None }];
-    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Axis { name: "Z".into() }];
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
     rect(&mut h, "3", "10", "1", "10");
     let d = h.app.dialog.clone().unwrap();
     let e = apply_commands(&h.app, &d).unwrap_err();
@@ -1213,7 +1213,7 @@ fn the_spacing_gets_a_canvas_arrow_along_the_pattern_direction() {
     let d = h.app.dialog.clone().unwrap();
     let (_, dir) = crate::canvas::anchor(&h.app, &d).expect("an anchor on the picked curve");
     assert_eq!(dir, Some(cad_values::Vec3::X));
-    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Axis { name: "Y".into() }];
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
     let d = h.app.dialog.clone().unwrap();
     let (_, dir) = crate::canvas::anchor(&h.app, &d).expect("an anchor on the picked curve");
     assert_eq!(dir, Some(cad_values::Vec3::Y));
@@ -1345,8 +1345,8 @@ fn rectangular_pattern_distance_type_shows_its_fields_and_is_kept_when_editing()
 fn dragging_a_spacing_arrow_past_zero_gives_a_negative_spacing() {
     let (mut h, id) = open("sketch.pattern.rectangular");
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchCurve { id, sketch: None }];
-    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Axis { name: "X".into() }];
-    h.app.dialog.as_mut().unwrap().inputs[2].items = vec![Sel::Axis { name: "Y".into() }];
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Axis { name: "X".into(), feature: None }];
+    h.app.dialog.as_mut().unwrap().inputs[2].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
     rect(&mut h, "3", "20", "2", "10");
     // From above, so both arrows lie across the screen.
     h.step(&json!({"camera": {"yaw": 0.4, "pitch": 1.2}})).unwrap();
@@ -1530,6 +1530,32 @@ fn the_typed_count_and_total_angle_reach_the_command() {
 }
 
 #[test]
+fn the_total_angle_has_step_arrows() {
+    let (mut h, _) = open_circ();
+    circ(&mut h, "4", "90 deg");
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:Total angle up"}})).unwrap();
+    let d = h.app.dialog.clone().unwrap();
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["angle"], json!("100 deg"));
+    // No arrow writes an angle the sketch command refuses.
+    for (angle, arrow) in [("10 deg", "down"), ("-360 deg", "down"), ("360 deg", "up")] {
+        circ(&mut h, "4", angle);
+        h.frames(3);
+        h.step(&json!({"click":{"handle":format!("dialog:Total angle {arrow}")}})).ok();
+        let d = h.app.dialog.clone().unwrap();
+        assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["angle"], json!(angle));
+    }
+    // The solid pattern's field steps the same way.
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.dialog = None;
+    h.step(&json!({"start": "solid.pattern.circular"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:Total angle down"}})).unwrap();
+    let d = format!("{:?}", h.app.dialog.as_ref().unwrap().kind);
+    assert!(d.contains("350 deg"), "{d}");
+}
+
+#[test]
 fn circular_flip_and_center_buttons_apply_and_reopen_the_saved_placement() {
     use solidcraft_engine::sketch::{PatternAlignment, SketchPatternKind};
     let (mut h, _) = open_circ();
@@ -1634,7 +1660,7 @@ fn mirror_origin_axis_picks_use_the_same_reference_as_symmetry() {
             _ => [0, 0, 10],
         };
         h.step(&json!({"click":{"world":on_axis}})).unwrap();
-        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items, vec![Sel::Axis { name: name.into() }]);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items, vec![Sel::Axis { name: name.into(), feature: None }]);
         if plane == "XY" && name == "Y" {
             h.step(&json!({"shot":"mirror-origin-y-before"})).unwrap();
         }
@@ -1656,7 +1682,7 @@ fn mirror_origin_axis_picks_use_the_same_reference_as_symmetry() {
     h.app.run("sketch.line", json!({"points":[[10,3],[15,8]],"ids":["source"]})).unwrap();
     let mut inputs = mirror_inputs();
     inputs[0].items = vec![Sel::SketchCurve { id: "source".into(), sketch: None }];
-    inputs[1].items = vec![Sel::Axis { name: "Y".into() }];
+    inputs[1].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
     let cmds = commands(&h.app, &Mod::Mirror, &inputs, &serde_json::Map::new()).unwrap();
     assert_eq!(cmds[0].1["line"], json!({"axis":"Y"}));
     h.app.run(&cmds[0].0, cmds[0].1.clone()).unwrap();
@@ -1671,7 +1697,7 @@ fn mirror_sends_an_origin_axis_outside_the_sketch_plane_for_its_projection() {
     h.app.run("sketch.line", json!({"points":[[10,3],[15,8]],"ids":["source"]})).unwrap();
     let mut inputs = mirror_inputs();
     inputs[0].items = vec![Sel::SketchCurve { id: "source".into(), sketch: None }];
-    inputs[1].items = vec![Sel::Axis { name: "X".into() }];
+    inputs[1].items = vec![Sel::Axis { name: "X".into(), feature: None }];
     let cmds = commands(&h.app, &Mod::Mirror, &inputs, &serde_json::Map::new()).unwrap();
     assert_eq!(cmds[0].1, json!({"entities":["source"], "line":{"axis":"X"}}));
     let out = h.app.run(&cmds[0].0, cmds[0].1.clone()).unwrap();
@@ -2219,7 +2245,7 @@ fn rectangular_pattern_direction_picks_never_fall_into_entities() {
     h.step(&json!({"click": {"sketch": [0, 15]}})).unwrap();
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(d.inputs[0].items, vec![entity.clone()], "profile under origin axis must not be added to Entities");
-    assert_eq!(d.inputs[2].items, vec![Sel::Axis { name: "Y".into() }]);
+    assert_eq!(d.inputs[2].items, vec![Sel::Axis { name: "Y".into(), feature: None }]);
 
     // Explicitly activate Direction 2 and click the bottom sketch line right at the origin point:
     // Direction 2 updates to that line and Entities stays untouched.
