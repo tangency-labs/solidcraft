@@ -7143,6 +7143,42 @@ fn extrude_to_a_slanted_face_reaches_its_plane_and_stops_at_material_first() {
     assert!((lo - 2.5).abs() < 1e-6 && (hi - 40.0).abs() < 1e-6 && rel(v, 4050.0) < 1e-9, "{lo} {hi} {v}");
 }
 
+/// A cut To a curved face the profile does not lie over ends where it first meets that face's
+/// body, so it takes nothing from it, and says why: "removes no material" alone sent the reader
+/// to the profile, the direction and the distance, none of which was wrong (#25529). A plate,
+/// z 0 to 10, carries a dome of radius 8 about its top's middle. A circle 15 mm from the middle,
+/// drawn 30 mm up, lies over the plate and beside the dome: cut To the dome, it stops on the
+/// plate's top. The same circle over the dome ends on the dome and has nothing to explain, and
+/// with a Distance it cuts a hole 2 mm across through the plate's 10 mm.
+#[test]
+fn a_cut_to_a_face_beside_its_profile_says_why_it_removes_nothing() {
+    let domed = |x: f64, extent: Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "solid.sphere", json!({"radius": 8, "center": [0, 0, 10], "operation": "join", "targets": ["Plate"]}));
+        let before = volume(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 30, "name": "Above"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [x, 0], "radius": 1}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut params = json!({"sketch": "Above", "direction": "negative", "operation": "cut", "name": "Bore"});
+        for (k, v) in extent.as_object().into_iter().flatten() {
+            params[k] = v.clone();
+        }
+        run(&mut s, "solid.extrude", params);
+        let removed = before - volume(&mut s);
+        (removed, s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default())
+    };
+    let to_dome = json!({"to": [0, 0, 18]});
+    let (removed, said) = domed(15.0, to_dome.clone());
+    assert!(removed.abs() < 1e-6, "{removed}");
+    assert!(said.contains("the To face does not lie over the whole profile, so the cut ends where it first meets `Plate`"), "{said:?}");
+    assert!(said.contains("the cut removes no material"), "{said:?}");
+    let (removed, said) = domed(0.0, to_dome);
+    assert!(removed.abs() < 1e-6 && !said.contains("does not lie over the whole profile"), "{removed} {said:?}");
+    let (removed, said) = domed(15.0, json!({"distance": 40}));
+    assert!(rel(removed, std::f64::consts::PI * 10.0) < 1e-6 && said.is_empty(), "{removed} {said:?}");
+}
+
 /// A 20 mm block, z 0 to 10, with a slot 2 mm wide cut through it whose walls slant across X:
 /// x = 4 (y + 11) / 7 and 2 mm further along x, from the block's side at y -10 to y -4, where
 /// the slot ends. Its volume is 4000 - 6 * 2 * 10 = 3880 mm3. Ends in an open sketch on the

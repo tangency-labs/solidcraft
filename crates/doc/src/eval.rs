@@ -18134,6 +18134,8 @@ fn feature_tools_with_constructor(
                 (Some(_), Some(e)) => val(vals, e, Kind::Length)?,
                 _ => 0.0,
             };
+            // Set when the tools ended at the To face's body instead of on the face (`cut_stops_short`).
+            let mut at_body = false;
             // Reuse To Object's exact on-face section test at both translated ends.
             // Subtracting the two sections leaves the swept surface, with no planar cap.
             if let Some((bi, fi)) = curved_from.filter(|_| curved_level_because.is_none())
@@ -18349,6 +18351,7 @@ fn feature_tools_with_constructor(
                             extent.extend_to_face,
                             edge_end,
                             trim_operand,
+                            &mut at_body,
                         )?;
                     }
                     let second = side(a, b, taper2, &mut notes)?;
@@ -18463,7 +18466,9 @@ fn feature_tools_with_constructor(
                         extent.extend_to_face,
                         edge_end,
                         trim_operand,
+                        &mut at_body,
                     )?;
+                    cut_stops_short(*operation, at_body, &tb.name, warning);
                 }
                 return Ok(tools);
             }
@@ -18640,7 +18645,21 @@ fn feature_tools_with_constructor(
             {
                 let start = if hi > 0.0 { lo + off } else { hi + off };
                 let far = if hi > 0.0 { hi + off } else { lo + off };
-                tools = trim_to_curved_face(tools, tb, fi, p.0, to_offset, &ss.plane, start, far, extent.extend_to_face, edge_end, trim_operand)?;
+                tools = trim_to_curved_face(
+                    tools,
+                    tb,
+                    fi,
+                    p.0,
+                    to_offset,
+                    &ss.plane,
+                    start,
+                    far,
+                    extent.extend_to_face,
+                    edge_end,
+                    trim_operand,
+                    &mut at_body,
+                )?;
+                cut_stops_short(*operation, at_body, &tb.name, warning);
             }
             if let Some((s_lo, s_hi)) = side_two {
                 let mut second = Vec::new();
@@ -26044,7 +26063,8 @@ fn trim_to_body(
 /// at the face's surface extended past them ([`trim_to_offset_face`] with no offset), refused
 /// when a piece still runs out to `far`. `near` is a point on the face (the To pick). With `exact` (the
 /// face an edge pick stands for, not one the pick lies on) a section not wholly on the face is refused:
-/// the target's other faces were not picked.
+/// the target's other faces were not picked. `at_body` is set when the tools were trimmed to the
+/// target body and that is the result: they end where they first meet it, not on the face.
 #[allow(clippy::too_many_arguments)]
 fn trim_to_face(
     tools: Vec<Traced>,
@@ -26057,6 +26077,7 @@ fn trim_to_face(
     extend: bool,
     exact: bool,
     operand: fn(&ModelBody) -> Traced,
+    at_body: &mut bool,
 ) -> Result<Vec<Traced>> {
     if extend {
         return trim_to_extended_face(tools, target, face, plane, start, far);
@@ -26100,6 +26121,7 @@ fn trim_to_face(
             }
             return Ok(surfaced);
         }
+        *at_body = true;
         return Ok(trimmed);
     }
     if out.is_empty() {
@@ -26194,6 +26216,20 @@ fn trim_to_offset_face(
     Ok(out)
 }
 
+/// A cut whose To face does not lie over the whole profile had its tools trimmed to the body of
+/// that face (`at_body`, from [`trim_to_face`]): they end where they first meet it, so the cut takes
+/// nothing from that body, which the generic "removes no material" does not explain (#25529).
+fn cut_stops_short(operation: Operation, at_body: bool, target: &str, warning: &mut Option<String>) {
+    if at_body && operation == Operation::Cut {
+        append_warning(
+            warning,
+            format!(
+                "the To face does not lie over the whole profile, so the cut ends where it first meets `{target}` and takes nothing from it; turn on Extend To Face, pick a face the profile lies over, or use a Distance"
+            ),
+        );
+    }
+}
+
 /// Tools run from level `start` along `plane`'s normal out to `far`, through `target`, cut back
 /// to its curved To face `face` (`to` is the To pick): to the face itself ([`trim_to_face`]), or
 /// with a To offset to the face's offset surface ([`trim_to_offset_face`], #12617).
@@ -26210,9 +26246,10 @@ fn trim_to_curved_face(
     extend: bool,
     exact: bool,
     operand: fn(&ModelBody) -> Traced,
+    at_body: &mut bool,
 ) -> Result<Vec<Traced>> {
     if to_offset.abs() <= 1e-9 {
-        return trim_to_face(tools, target, face, to, plane, start, far, extend, exact, operand);
+        return trim_to_face(tools, target, face, to, plane, start, far, extend, exact, operand, at_body);
     }
     let n = plane.normal();
     let travel = if far > start { n } else { n * -1.0 };
@@ -26276,11 +26313,23 @@ fn tapered_reach(
             envelopes.extend(centered_extrude(&ss.plane, &outer, lo, hi, None, None, CapRoles::ByHeight, None)?);
         }
     }
-    let cut =
-        match trim_to_curved_face(envelopes, target, face, to, to_offset, &ss.plane, base, base + sign * through, false, false, ModelBody::traced) {
-            Err(_) if taper < 0.0 => return Ok(target_far + target.body.size() * 1e-3),
-            cut => cut?,
-        };
+    let cut = match trim_to_curved_face(
+        envelopes,
+        target,
+        face,
+        to,
+        to_offset,
+        &ss.plane,
+        base,
+        base + sign * through,
+        false,
+        false,
+        ModelBody::traced,
+        &mut false,
+    ) {
+        Err(_) if taper < 0.0 => return Ok(target_far + target.body.size() * 1e-3),
+        cut => cut?,
+    };
     let reach = cut.iter().map(|t| far_side(&t.body)).collect::<Result<Vec<_>>>()?.into_iter().fold(len, f64::max);
     Ok(reach + target.body.size() * 1e-3)
 }
