@@ -39,6 +39,7 @@ appearance.paste                  appearance only: colours and textures
 appearance.pick_up                appearance only: colours and textures
 appearance.replace                appearance only: colours and textures
 assemble.begin                    Assemble mode: no geometry, tested in crates/engine/src/cmd/component_drag_tests.rs
+assemble.cancel                   Assemble mode: no geometry, tested in crates/engine/src/cmd/mode_tests.rs
 assemble.finish                   Assemble mode: no geometry, tested in crates/engine/src/cmd/component_drag_tests.rs
 assembly.bom                      a bill of materials report
 assembly.bom.item.set             the bill of materials: its tests in crates/engine/src/cmd/bom_tests.rs
