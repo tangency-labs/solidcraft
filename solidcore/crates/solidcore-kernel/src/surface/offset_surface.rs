@@ -3810,7 +3810,11 @@ fn smooth_pole_limit(
         at(&m3, 0, 2)?.length() < tol
     };
     let buv = at(&m3, 1, 1)?;
-    let n1 = if u_degen { buv.cross(bv) } else { bu.cross(buv) };
+    let n1 = if u_degen {
+        buv.cross(bv)
+    } else {
+        bu.cross(buv)
+    };
     let n1_len = n1.length();
     if !(second_zero && n1_len >= tol && n0_len <= 10.0 * EFF_ZERO * n1_len * inward_span) {
         return Ok(None);

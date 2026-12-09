@@ -808,7 +808,11 @@ fn binomial(n: usize, k: usize) -> f64 {
 ///
 /// `InvalidInput` for missing partials; `Degenerate` where `N` vanishes (or is not a
 /// number).
-fn offset_partials(s: &[Vec<Vec3>], d: f64, (pu, pv): (usize, usize)) -> Result<Vec<Vec3>> {
+pub(crate) fn offset_partials(
+    s: &[Vec<Vec3>],
+    d: f64,
+    (pu, pv): (usize, usize),
+) -> Result<Vec<Vec3>> {
     let short = || SolidError::invalid_input(OP, "the base gave too few partials");
     let sd = |i: usize, j: usize| s.get(i).and_then(|r| r.get(j)).copied().ok_or_else(short);
     let at = |v: &[Vec3], p: usize, q: usize| v.get(p * (pv + 1) + q).copied().ok_or_else(short);

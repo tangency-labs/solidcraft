@@ -1195,8 +1195,15 @@ fn lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> 
     {
         return Ok(false);
     }
-    // (the certificate is of bicubic polynomial nets, as every certified sheet's is)
-    if net.is_rational() || net.degrees() != (3, 3) {
+    // (the certificate is of polynomial nets of the degrees a certified sheet has: bicubic, or
+    // a turned net's up to `MAX_NET_DEGREE` along its profile)
+    let certified_degree = |deg: usize| {
+        (crate::offset::construction::sheets::DEGREE
+            ..=crate::offset::construction::sheets::MAX_NET_DEGREE)
+            .contains(&deg)
+    };
+    let (p, q) = net.degrees();
+    if net.is_rational() || !certified_degree(p) || !certified_degree(q) {
         return Ok(false);
     }
     let part = crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(

@@ -96,8 +96,13 @@ pub const MAX_ROUNDS: usize = 14;
 pub const MAX_SPANS: usize = 2048;
 /// The most patches [`certify_regular`] examines.
 pub const MAX_REGULARITY_PATCHES: usize = 20_000;
-/// The degree of a certified offset in both directions.
-const DEGREE: usize = 3;
+/// The degree of a certified offset in both directions (a turned net's along its circles; along
+/// its profile at least this).
+pub const DEGREE: usize = 3;
+/// (#28775) The highest degree of a net in either direction: a turned net's along its profile,
+/// one more than the highest order of continuity it holds at a knot of it
+/// ([`revolution::MAX_ORDER`]).
+pub const MAX_NET_DEGREE: usize = revolution::MAX_ORDER + 1;
 
 /// `x > 0` (false for NaN).
 fn positive(x: f64) -> bool {
@@ -979,7 +984,8 @@ fn patch_evals(ps: &[Vec<Patch>]) -> Vec<Vec<PatchEval>> {
 /// offset point at every parameter.
 #[derive(Debug, Clone)]
 pub struct CertifiedOffset {
-    /// The bicubic B-spline `G`, over the base's parameter domain.
+    /// The B-spline `G`, over the base's parameter domain: bicubic, or (#28775) a turned net of
+    /// degree up to [`MAX_NET_DEGREE`] along its profile.
     pub surface: Nurb,
     /// The certified bound of `|G(u, v) - (S + d n)(u, v)|` over the domain.
     pub bound: f64,
@@ -1613,8 +1619,15 @@ fn patches_meet(
 
 /// The Greville abscissae of the knots `k` of degree [`DEGREE`].
 fn greville(k: &[f64]) -> Vec<f64> {
-    k.windows(DEGREE + 2)
-        .map(|w| w.iter().skip(1).take(DEGREE).sum::<f64>() / DEGREE as f64)
+    greville_of(k, DEGREE)
+}
+
+/// The Greville abscissae of the knots `k` of degree `deg`.
+fn greville_of(k: &[f64], deg: usize) -> Vec<f64> {
+    #[allow(clippy::cast_precision_loss)] // a degree
+    let scale = 1.0 / deg as f64;
+    k.windows(deg + 2)
+        .map(|w| w.iter().skip(1).take(deg).sum::<f64>() * scale)
         .collect()
 }
 
@@ -1623,41 +1636,42 @@ fn greville(k: &[f64]) -> Vec<f64> {
 /// banded, `|j - i| <= DEGREE`, and totally positive, so elimination needs no pivoting;
 /// de Boor, A Practical Guide to Splines, XIII).
 fn interpolate_1d(k: &[f64], params: &[f64], values: &[Vec3]) -> Result<Vec<Vec3>> {
-    interpolate_1d_held(k, params, values, &[])
+    interpolate_1d_held(DEGREE, k, params, values, &[])
 }
 
-/// [`interpolate_1d`] with the control points `held[i]` (where `Some`) given: their rows
+/// [`interpolate_1d`] of degree `deg` with the control points `held[i]` (where `Some`) given: their rows
 /// are the unit rows, in place of their abscissae's collocation. The other rows are a
 /// collocation matrix of the other control points at their own Greville abscissae, still
 /// totally positive, and a unit row has its one entry on the diagonal, so elimination
 /// still needs no pivoting.
 fn interpolate_1d_held(
+    deg: usize,
     k: &[f64],
     params: &[f64],
     values: &[Vec3],
     held: &[Option<Vec3>],
 ) -> Result<Vec<Vec3>> {
     let n = params.len();
-    if values.len() != n || k.len() != n + DEGREE + 1 || held.len() > n {
+    if values.len() != n || k.len() != n + deg + 1 || held.len() > n {
         return Err(invalid("interpolation sizes"));
     }
     let knots = KnotVector::from_slice(k)?;
-    let width = 2 * DEGREE + 1;
-    // row i holds columns i - DEGREE ..= i + DEGREE at offsets 0 ..= 2 DEGREE
+    let width = 2 * deg + 1;
+    // row i holds columns i - deg ..= i + deg at offsets 0 ..= 2 deg
     let mut band = vec![0.0; n * width];
     for (i, &t) in params.iter().enumerate() {
         if held.get(i).is_some_and(Option::is_some) {
             *band
-                .get_mut(i * width + DEGREE)
+                .get_mut(i * width + deg)
                 .ok_or_else(|| invalid("band"))? = 1.0;
             continue;
         }
-        let basis = knots.basis_eval(DEGREE, t, Side::Left)?;
-        for (jj, &b) in basis.values.iter().take(DEGREE + 1).enumerate() {
+        let basis = knots.basis_eval(deg, t, Side::Left)?;
+        for (jj, &b) in basis.values.iter().take(deg + 1).enumerate() {
             let col = (basis.span + jj)
-                .checked_sub(DEGREE)
+                .checked_sub(deg)
                 .ok_or_else(|| invalid("basis span"))?;
-            let off = (col + DEGREE)
+            let off = (col + deg)
                 .checked_sub(i)
                 .filter(|&o| o < width)
                 .ok_or_else(|| invalid("collocation outside its band"))?;
@@ -1667,7 +1681,7 @@ fn interpolate_1d_held(
         }
     }
     let at = |band: &[f64], r: usize, c: usize| -> f64 {
-        (c + DEGREE)
+        (c + deg)
             .checked_sub(r)
             .filter(|&o| o < width)
             .and_then(|o| band.get(r * width + o))
@@ -1685,14 +1699,14 @@ fn interpolate_1d_held(
             return Err(invalid("singular collocation"));
         }
         let pivot_row = rhs.get(c).copied().ok_or_else(|| invalid("rhs"))?;
-        for r in c + 1..n.min(c + DEGREE + 1) {
+        for r in c + 1..n.min(c + deg + 1) {
             let f = at(&band, r, c) / pivot;
             if f == 0.0 {
                 continue;
             }
-            for cc in c..n.min(c + DEGREE + 1) {
+            for cc in c..n.min(c + deg + 1) {
                 let v = at(&band, r, cc) - f * at(&band, c, cc);
-                if let Some(slot) = (cc + DEGREE)
+                if let Some(slot) = (cc + deg)
                     .checked_sub(r)
                     .filter(|&o| o < width)
                     .and_then(|o| band.get_mut(r * width + o))
@@ -1708,7 +1722,7 @@ fn interpolate_1d_held(
     let mut x = vec![Vec3::ZERO; n];
     for r in (0..n).rev() {
         let mut v = rhs.get(r).copied().ok_or_else(|| invalid("rhs"))?;
-        for c in r + 1..n.min(r + DEGREE + 1) {
+        for c in r + 1..n.min(r + deg + 1) {
             v -= x.get(c).copied().unwrap_or(Vec3::ZERO) * at(&band, r, c);
         }
         if let Some(slot) = x.get_mut(r) {
@@ -2328,8 +2342,15 @@ fn proof_threads(jobs: usize) -> usize {
 /// # Errors
 ///
 /// Those of [`patch_proof`].
-fn prove_patches(jobs: &[ProofJob<'_>], d: f64, tol: f64, b: &Binomials) -> Result<Vec<PatchProof>> {
-    judge_patches(jobs, |j| patch_proof(j.spatch, j.sub, j.gpatch, d, tol, b, j.mid))
+fn prove_patches(
+    jobs: &[ProofJob<'_>],
+    d: f64,
+    tol: f64,
+    b: &Binomials,
+) -> Result<Vec<PatchProof>> {
+    judge_patches(jobs, |j| {
+        patch_proof(j.spatch, j.sub, j.gpatch, d, tol, b, j.mid)
+    })
 }
 
 /// `judge` of every job, in the jobs' order, on [`proof_threads`] threads. `judge` must be a
@@ -2521,7 +2542,7 @@ fn polynomial_form(g: &Nurb) -> Result<std::borrow::Cow<'_, Nurb>> {
 ///
 /// # Errors
 ///
-/// `InvalidInput` for a net with a weight that is not positive, a net not bicubic, a non-finite or zero distance, or a
+/// `InvalidInput` for a net with a weight that is not positive, a net not of degree 3 to [`MAX_NET_DEGREE`] in each direction, a non-finite or zero distance, or a
 /// patch that crosses a breakpoint of the base; `Degenerate` where a normal vanishes; a
 /// cancel.
 pub(crate) fn offset_net_bound(
@@ -2600,14 +2621,22 @@ fn prove_offset_net_bound(
     }
     let g = polynomial_form(g)?;
     let g = g.as_ref();
-    if g.degrees() != (DEGREE, DEGREE) {
-        return Err(invalid("a net is a bicubic spline"));
+    // a net is bicubic, or (#28775) a turned net of degree up to `MAX_NET_DEGREE` along its
+    // profile, the degree its profile's continuity asks for
+    let (gp_deg, gq_deg) = g.degrees();
+    if ![gp_deg, gq_deg]
+        .iter()
+        .all(|deg| (DEGREE..=MAX_NET_DEGREE).contains(deg))
+    {
+        return Err(invalid(
+            "a net is a spline of degree 3 to 4 in each direction",
+        ));
     }
     let b = Binomials::new();
     let (ub, vb, ps) = patches(s)?;
     let gp = offset_patches(g)?;
-    let (gub, _) = breakpoints(g.u_knots(), DEGREE)?;
-    let (gvb, _) = breakpoints(g.v_knots(), DEGREE)?;
+    let (gub, _) = breakpoints(g.u_knots(), gp_deg)?;
+    let (gvb, _) = breakpoints(g.v_knots(), gq_deg)?;
     let mut worst: f64 = 0.0;
     for (iu, row) in gp.iter().enumerate() {
         let (Some(&a), Some(&bb)) = (gub.get(iu), gub.get(iu + 1)) else {
@@ -2905,12 +2934,19 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
                 };
                 let um = 0.5 * (a + bb);
                 let vm = 0.5 * (c + e);
-                let Some(spatch) = ps.get(span_of(&ub, um)).and_then(|r| r.get(span_of(&vb, vm)))
+                let Some(spatch) = ps
+                    .get(span_of(&ub, um))
+                    .and_then(|r| r.get(span_of(&vb, vm)))
                 else {
                     walk = Err(invalid("no base patch under an offset patch"));
                     break 'rows;
                 };
-                jobs.push(ProofJob { spatch, sub: [a, bb, c, e], gpatch, mid: (um, vm) });
+                jobs.push(ProofJob {
+                    spatch,
+                    sub: [a, bb, c, e],
+                    gpatch,
+                    mid: (um, vm),
+                });
             }
         }
         let (proofs, judged): (Vec<PatchProof>, Vec<Judged>) = match judge {
@@ -3455,7 +3491,11 @@ impl RegularityForms {
         let qu_x_qv = cross_bounded(&qu, &qv, b)?;
         // `Q_uu . (Q x Q_u)`, not zero at the apex of a cone
         let g = dot_bounded(&quu, &q_x_qu, b)?;
-        let pvv_b = add3_bounded(&scale3_bounded(&qv, -2.0), &mul3_bounded(&qvv, &l_fac, b)?, b)?;
+        let pvv_b = add3_bounded(
+            &scale3_bounded(&qv, -2.0),
+            &mul3_bounded(&qvv, &l_fac, b)?,
+            b,
+        )?;
         let (bu, av, n_tilde, w2, l_form, m_form, n_form) = if let Some(w) = w {
             let wu = w.deriv_u();
             let wv = w.deriv_v();
@@ -3466,15 +3506,29 @@ impl RegularityForms {
             let q_x_qv = cross_bounded(q, &qv, b)?;
             let bu = sub3_bounded(&mul3_bounded(&qu, w, b)?, &mul3_bounded(q, &wu, b)?, b)?;
             let bv = sub3_bounded(&mul3_bounded(&qv, w, b)?, &mul3_bounded(q, &wv, b)?, b)?;
-            let av = add3_bounded(&scale3_bounded(&mul3_bounded(q, w, b)?, -1.0), &mul3_bounded(&bv, &l_fac, b)?, b)?;
+            let av = add3_bounded(
+                &scale3_bounded(&mul3_bounded(q, w, b)?, -1.0),
+                &mul3_bounded(&bv, &l_fac, b)?,
+                b,
+            )?;
             let r = sub3_bounded(
-                &add3_bounded(&mul3_bounded(&qu_x_qv, w, b)?, &mul3_bounded(&q_x_qu, &wv, b)?, b)?,
+                &add3_bounded(
+                    &mul3_bounded(&qu_x_qv, w, b)?,
+                    &mul3_bounded(&q_x_qu, &wv, b)?,
+                    b,
+                )?,
                 &mul3_bounded(&q_x_qv, &wu, b)?,
                 b,
             )?;
-            let n_t = add3_bounded(&mul3_bounded(&q_x_qu, w, b)?, &mul3_bounded(&r, &l_fac, b)?, b)?;
+            let n_t = add3_bounded(
+                &mul3_bounded(&q_x_qu, w, b)?,
+                &mul3_bounded(&r, &l_fac, b)?,
+                b,
+            )?;
             let buu = sub3_bounded(&mul3_bounded(&quu, w, b)?, &mul3_bounded(q, &wuu, b)?, b)?;
-            let l_f = w2.mul(&g, b)?.add(&l_fac.mul(&dot_bounded(&buu, &r, b)?, b)?, b)?;
+            let l_f = w2
+                .mul(&g, b)?
+                .add(&l_fac.mul(&dot_bounded(&buu, &r, b)?, b)?, b)?;
             let buv = sub3_bounded(&mul3_bounded(&quv, w, b)?, &mul3_bounded(q, &wuv, b)?, b)?;
             let m_f = dot_bounded(&buv, &n_t, b)?.sub(&w.mul(&dot_bounded(&qu, &r, b)?, b)?, b)?;
             let bvv = sub3_bounded(
@@ -3500,14 +3554,20 @@ impl RegularityForms {
         let f1 = dot_bounded(&bu, &av, b)?;
         let g1 = dot_bounded(&av, &av, b)?;
         let h = l_fac
-            .mul(&e1.mul(&n_form, b)?.add_scaled(&f1.mul(&m_form, b)?, -2.0, b)?, b)?
+            .mul(
+                &e1.mul(&n_form, b)?
+                    .add_scaled(&f1.mul(&m_form, b)?, -2.0, b)?,
+                b,
+            )?
             .add(&g1.mul(&l_form, b)?, b)?;
         let k = l_form
             .mul(&n_form, b)?
             .sub(&l_fac.mul(&m_form.mul(&m_form, b)?, b)?, b)?;
-        let q0 = l_fac
-            .mul(&x2.mul(&x2, b)?, b)?
-            .add_scaled(&w2.mul(&k, b)?.scale(d_canon), d_canon, b)?;
+        let q0 = l_fac.mul(&x2.mul(&x2, b)?, b)?.add_scaled(
+            &w2.mul(&k, b)?.scale(d_canon),
+            d_canon,
+            b,
+        )?;
         let q1 = h.scale(d_canon);
         Ok(Some(Self {
             q0: side.unmap_v1_bounded(&q0),
@@ -5238,7 +5298,13 @@ mod tests {
             Nurb::new(rows, 3, 3, knots.clone(), knots).unwrap()
         };
         let s = square(0.0, &|_| NOW);
-        let tiny = |i: usize| if i % 2 == 0 { 2f64.powi(-600) } else { 2f64.powi(-599) };
+        let tiny = |i: usize| {
+            if i % 2 == 0 {
+                2f64.powi(-600)
+            } else {
+                2f64.powi(-599)
+            }
+        };
         for z in [1.0, 2.0] {
             match offset_net_bound(&k, &s, &square(z, &tiny), identity, 1.0) {
                 Ok(bound) => assert!(bound == f64::INFINITY, "z = {z}: bound {bound}"),
@@ -5700,7 +5766,11 @@ mod tests {
         let cone = Nurb::new(net, 2, 1, ku, kv).unwrap();
         let k = Kernel::default();
         for d in [0.5, 5.0, 50.0] {
-            assert_eq!(certify_regular(&k, &cone, d, None).unwrap(), Regularity::Regular, "d={d}");
+            assert_eq!(
+                certify_regular(&k, &cone, d, None).unwrap(),
+                Regularity::Regular,
+                "d={d}"
+            );
         }
         for d in [-0.5, -5.0] {
             assert!(
@@ -5890,7 +5960,14 @@ mod tests {
         let k = Kernel::default();
         let b = Binomials::new();
         let identity = [(0.0, 1.0), (0.0, 1.0)];
-        let profile = [(-10.0, 2.0), (-10.0, 4.0), (-5.0, 6.0), (5.0, 6.0), (10.0, 4.0), (10.0, 2.0)];
+        let profile = [
+            (-10.0, 2.0),
+            (-10.0, 4.0),
+            (-5.0, 6.0),
+            (5.0, 6.0),
+            (10.0, 4.0),
+            (10.0, 2.0),
+        ];
         let tol = 1e-6;
         for (angle, arcs) in [(2.0 * PI / 3.0, 2), (PI, 2), (2.0 * PI, 4)] {
             let s = turned(&profile, angle, arcs);
@@ -5901,8 +5978,14 @@ mod tests {
                 assert!(made.circle_joints && g.is_rational(), "{name}");
                 assert!(made.bound <= tol, "{name}: {}", made.bound);
                 let proved = offset_net_bound(&k, &s, g, identity, d).unwrap();
-                let taken = made.record_bound.unwrap_or_else(|| panic!("{name}: no record bound"));
-                assert_eq!(taken.to_bits(), proved.to_bits(), "{name}: {taken} vs {proved}");
+                let taken = made
+                    .record_bound
+                    .unwrap_or_else(|| panic!("{name}: no record bound"));
+                assert_eq!(
+                    taken.to_bits(),
+                    proved.to_bits(),
+                    "{name}: {taken} vs {proved}"
+                );
                 // every control circle a circle about the x axis: one x and one radius over
                 // its homogeneous points (the weights the circle's)
                 for j in 0..g.cpts()[0].len() {
@@ -5915,14 +5998,20 @@ mod tests {
                         })
                         .collect();
                     let (x0, _) = col[0];
-                    assert!(col.iter().all(|(x, _)| (x - x0).abs() <= 1e-12), "{name}: column {j} x");
+                    assert!(
+                        col.iter().all(|(x, _)| (x - x0).abs() <= 1e-12),
+                        "{name}: column {j} x"
+                    );
                 }
                 // no turn of the normal at the circles' joints
                 let (_, mults) = breakpoints(g.u_knots(), DEGREE).unwrap();
                 let (_, _, ps) = patches(g).unwrap();
                 for (at, &m) in (1..).zip(&mults) {
                     if m == DEGREE {
-                        assert!(joint_meets(&ps, true, at, 1.0, 1e-12, &b).unwrap(), "{name}: joint {at}");
+                        assert!(
+                            joint_meets(&ps, true, at, 1.0, 1e-12, &b).unwrap(),
+                            "{name}: joint {at}"
+                        );
                     }
                 }
             }
@@ -5936,18 +6025,32 @@ mod tests {
     fn an_offset_of_a_turned_smooth_pole_keeps_its_pole_on_the_axis() {
         use core::f64::consts::PI;
         let k = Kernel::default();
-        let profile = [(-10.0, 0.0), (-10.0, 4.0), (-5.0, 6.0), (5.0, 6.0), (10.0, 4.0), (10.0, 2.0)];
+        let profile = [
+            (-10.0, 0.0),
+            (-10.0, 4.0),
+            (-5.0, 6.0),
+            (5.0, 6.0),
+            (10.0, 4.0),
+            (10.0, 2.0),
+        ];
         for (angle, arcs) in [(PI / 2.0, 1), (PI, 2), (2.0 * PI, 4)] {
             let s = turned(&profile, angle, arcs);
             for d in [0.5, -0.5] {
                 let name = format!("turned {angle}, offset {d}");
                 let made = certified_offset(&k, &s, d, 1e-6).unwrap();
-                assert!(made.circle_joints && made.bound <= 1e-6, "{name}: {}", made.bound);
+                assert!(
+                    made.circle_joints && made.bound <= 1e-6,
+                    "{name}: {}",
+                    made.bound
+                );
                 let on_axis = Vec3::new(-10.0 - d, 0.0, 0.0);
                 for row in made.surface.cpts() {
                     let c = row[0];
                     let p = Vec3::new(c.x / c.w, c.y / c.w, c.z / c.w);
-                    assert!((p - on_axis).length() <= 1e-12, "{name}: {c:?} off the pole");
+                    assert!(
+                        (p - on_axis).length() <= 1e-12,
+                        "{name}: {c:?} off the pole"
+                    );
                 }
             }
         }
@@ -5960,17 +6063,32 @@ mod tests {
     fn a_turned_sharp_pole_is_regular_outward_and_folds_inward() {
         use core::f64::consts::PI;
         let k = Kernel::default();
-        let profile = [(-10.0, 0.0), (-8.0, 4.0), (-5.0, 6.0), (5.0, 6.0), (10.0, 4.0), (10.0, 2.0)];
+        let profile = [
+            (-10.0, 0.0),
+            (-8.0, 4.0),
+            (-5.0, 6.0),
+            (5.0, 6.0),
+            (10.0, 4.0),
+            (10.0, 2.0),
+        ];
         for (angle, arcs) in [(PI / 2.0, 1), (PI, 2), (2.0 * PI, 4)] {
             let s = turned(&profile, angle, arcs);
-            assert_eq!(certify_regular(&k, &s, 0.5, None).unwrap(), Regularity::Regular, "turned {angle}");
+            assert_eq!(
+                certify_regular(&k, &s, 0.5, None).unwrap(),
+                Regularity::Regular,
+                "turned {angle}"
+            );
             let folds = certify_regular(&k, &s, -0.5, None).unwrap();
             let Regularity::Folds { at: Some(at), .. } = folds else {
                 panic!("turned {angle}: {folds:?}");
             };
             // at the apex, where the inward offset crosses the axis: within d / sin a of it
             let apex = Vec3::new(-10.0, 0.0, 0.0);
-            assert!((Vec3::new(at[0], at[1], at[2]) - apex).length() < 0.5 * 5.0_f64.sqrt() / 2.0 + 1e-9, "turned {angle}: {at:?}");
+            assert!(
+                (Vec3::new(at[0], at[1], at[2]) - apex).length()
+                    < 0.5 * 5.0_f64.sqrt() / 2.0 + 1e-9,
+                "turned {angle}: {at:?}"
+            );
         }
     }
 
@@ -5987,7 +6105,15 @@ mod tests {
         use crate::nurbs::srf_adv::p2::eval_pt_normal_deriv;
         use core::f64::consts::PI;
         let k = Kernel::default();
-        let profile = [(-10.0, 2.0), (-8.0, 3.0), (-2.0, 5.0), (0.0, 6.0), (4.0, 8.0), (8.0, 6.0), (10.0, 2.0)];
+        let profile = [
+            (-10.0, 2.0),
+            (-8.0, 3.0),
+            (-2.0, 5.0),
+            (0.0, 6.0),
+            (4.0, 8.0),
+            (8.0, 6.0),
+            (10.0, 2.0),
+        ];
         let vk = [0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0];
         for (angle, arcs) in [(PI / 2.0, 1), (PI, 2)] {
             let s = turned_on(&profile, &vk, angle, arcs);
@@ -6011,10 +6137,157 @@ mod tests {
                     let (before, exact_before) = side(Side::Right);
                     let (after, exact_after) = side(Side::Left);
                     let turn = before.cross(after).length() / (before.length() * after.length());
-                    assert!(turn <= 1e-12 && before.dot(after) > 0.0, "{name}, u {u}: the net turns by {turn}");
+                    assert!(
+                        turn <= 1e-12 && before.dot(after) > 0.0,
+                        "{name}, u {u}: the net turns by {turn}"
+                    );
                     for (g, exact) in [(before, exact_before), (after, exact_after)] {
-                        assert!((g - exact).length() <= 1e-9 * exact.length(), "{name}, u {u}: {g:?} against {exact:?}");
+                        assert!(
+                            (g - exact).length() <= 1e-9 * exact.length(),
+                            "{name}, u {u}: {g:?} against {exact:?}"
+                        );
                     }
+                }
+            }
+        }
+    }
+
+    /// The one-sided jet of the net `g` along its v at `(u, v)` in the meridian plane through its
+    /// point (the x axis and the point's direction from it): its unit tangent, its curvature and
+    /// the curvature's derivative in arc length, on the span ending at `v` (`Side::Right`) or
+    /// starting there (`Side::Left`).
+    fn meridian_jet(g: &Nurb, u: f64, v: f64, side: crate::nurbs::knots::Side) -> (Vec3, f64, f64) {
+        use crate::nurbs::knots::Side;
+        let ufl = if u < 1.0 { Side::Left } else { Side::Right };
+        let sd = g.derivs(u, v, ufl, side, false, 0, 3).unwrap();
+        let p = sd[0][0];
+        let er = Vec3::new(0.0, p.y, p.z) * (1.0 / det::hypot(p.y, p.z));
+        let plane = |x: Vec3| (x.x, x.dot(er));
+        let [(a1, b1), (a2, b2), (a3, b3)] = [plane(sd[0][1]), plane(sd[0][2]), plane(sd[0][3])];
+        let v2 = a1 * a1 + b1 * b1;
+        let speed = v2.sqrt();
+        let kappa = (a1 * b2 - b1 * a2) / (v2 * speed);
+        let dkappa = (a1 * b3 - b1 * a3) / (v2 * speed) - 3.0 * kappa * (a1 * a2 + b1 * b2) / v2;
+        (
+            Vec3::new(a1, b1, 0.0) * (1.0 / speed),
+            kappa,
+            dkappa / speed,
+        )
+    }
+
+    /// #28777: at a simple knot of a cubic profile the profile is `C2`, so `G2`, and its offset
+    /// is `G2` too (the offset's curvature `k / (1 - d k)` is continuous where `k` is), though
+    /// only `C1` in the parameter. The turned net holds the offset's derivatives there up to the
+    /// second on each side, rebuilt on one jet: tangent and curvature agree across the knot, at
+    /// the generator and on a turn of it, and the net stays cubic along the profile.
+    #[test]
+    fn a_turned_net_is_curvature_continuous_where_its_cubic_profile_is() {
+        use crate::nurbs::knots::Side;
+        use core::f64::consts::PI;
+        let k = Kernel::default();
+        let profile = [
+            (-10.0, 2.0),
+            (-7.0, 4.0),
+            (-3.0, 6.0),
+            (2.0, 6.5),
+            (6.0, 5.0),
+            (10.0, 2.0),
+        ];
+        let vk = [0.0, 0.0, 0.0, 0.0, 0.35, 0.6, 1.0, 1.0, 1.0, 1.0];
+        for (angle, arcs) in [(PI / 2.0, 1), (PI, 2)] {
+            let s = turned_on(&profile, &vk, angle, arcs);
+            for d in [0.5, -0.5] {
+                let name = format!("turned {angle}, offset {d}");
+                let made = revolution::revolution_offset(&k, &s, d, 1e-6)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{name}: not built as a turn"));
+                assert!(made.bound <= 1e-6, "{name}: {}", made.bound);
+                assert_eq!(made.surface.degrees(), (3, 3), "{name}");
+                assert!(
+                    sampled_error(&s, &made.surface, d) <= made.bound * 1.000_001 + 1e-12,
+                    "{name}"
+                );
+                for knot in [0.35, 0.6] {
+                    for u in [0.0, 0.3] {
+                        let (tb, kb, _) = meridian_jet(&made.surface, u, knot, Side::Right);
+                        let (ta, ka, _) = meridian_jet(&made.surface, u, knot, Side::Left);
+                        assert!(
+                            (tb - ta).length() <= 1e-12,
+                            "{name}, knot {knot}, u {u}: {tb:?} against {ta:?}"
+                        );
+                        assert!(
+                            (kb - ka).abs() <= 1e-9 * kb.abs().max(1e-3),
+                            "{name}, knot {knot}, u {u}: {kb} against {ka}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// #28777: a quartic profile is `C3` at a simple knot, so `G3`, and so is its offset. The
+    /// net is quartic along the profile (cubic would carry only `C2` at its own knots) and holds
+    /// the offset's derivatives there up to the third, on one jet: tangent, curvature and its
+    /// derivative in arc length agree across the knot. A quintic profile, `G4` at a simple knot,
+    /// gets the same quartic net: `G4` is not built (its hold would take the base's fifth
+    /// derivatives, past the evaluation's), and the net is `G3` there.
+    #[test]
+    fn a_turned_net_keeps_third_order_continuity_where_its_profile_has_it() {
+        use crate::nurbs::knots::Side;
+        use core::f64::consts::PI;
+        let k = Kernel::default();
+        let quartic = [
+            (-10.0, 2.0),
+            (-7.0, 4.0),
+            (-3.0, 6.0),
+            (2.0, 6.5),
+            (6.0, 5.0),
+            (10.0, 2.0),
+        ];
+        let quartic_knots = [0.0, 0.0, 0.0, 0.0, 0.0, 0.45, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let quintic = [
+            (-10.0, 2.0),
+            (-8.0, 3.5),
+            (-4.0, 5.5),
+            (0.0, 6.5),
+            (4.0, 6.0),
+            (7.0, 4.5),
+            (10.0, 2.0),
+        ];
+        let quintic_knots = [
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.45, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+        ];
+        for (profile, vk) in [
+            (&quartic[..], &quartic_knots[..]),
+            (&quintic[..], &quintic_knots[..]),
+        ] {
+            let s = turned_on(profile, vk, PI, 2);
+            for d in [0.5, -0.5] {
+                let name = format!("degree {}, offset {d}", vk.len() - profile.len() - 1);
+                let made = revolution::revolution_offset(&k, &s, d, 1e-6)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{name}: not built as a turn"));
+                assert!(made.bound <= 1e-6, "{name}: {}", made.bound);
+                assert_eq!(made.surface.degrees(), (3, 4), "{name}");
+                assert!(
+                    sampled_error(&s, &made.surface, d) <= made.bound * 1.000_001 + 1e-12,
+                    "{name}"
+                );
+                for u in [0.0, 0.3] {
+                    let (tb, kb, sb) = meridian_jet(&made.surface, u, 0.45, Side::Right);
+                    let (ta, ka, sa) = meridian_jet(&made.surface, u, 0.45, Side::Left);
+                    assert!(
+                        (tb - ta).length() <= 1e-12,
+                        "{name}, u {u}: {tb:?} against {ta:?}"
+                    );
+                    assert!(
+                        (kb - ka).abs() <= 1e-9 * kb.abs().max(1e-3),
+                        "{name}, u {u}: {kb} against {ka}"
+                    );
+                    assert!(
+                        (sb - sa).abs() <= 1e-8 * sb.abs().max(1e-3),
+                        "{name}, u {u}: {sb} against {sa}"
+                    );
                 }
             }
         }
@@ -6030,9 +6303,19 @@ mod tests {
     fn a_turn_not_certified_in_the_budget_is_refused_not_fitted_otherwise() {
         use core::f64::consts::PI;
         let k = Kernel::default();
-        let profile = [(-10.0, 2.0), (-10.0, 4.0), (-5.0, 6.0), (5.0, 6.0), (10.0, 4.0), (10.0, 2.0)];
+        let profile = [
+            (-10.0, 2.0),
+            (-10.0, 4.0),
+            (-5.0, 6.0),
+            (5.0, 6.0),
+            (10.0, 4.0),
+            (10.0, 2.0),
+        ];
         let s = turned(&profile, PI, 2);
-        let budget = revolution::Budget { rounds: 1, spans: MAX_SPANS };
+        let budget = revolution::Budget {
+            rounds: 1,
+            spans: MAX_SPANS,
+        };
         let refused = revolution::revolution_offset_within(&k, &s, 0.5, 1e-30, budget);
         assert!(
             matches!(refused, Err(SolidError::NotConverged { iterations: 1, .. })),
@@ -6053,7 +6336,14 @@ mod tests {
     fn an_offset_of_a_turned_sharp_pole_turns_the_profiles_offset_off_the_axis() {
         use core::f64::consts::PI;
         let k = Kernel::default();
-        let profile = [(-10.0, 0.0), (-8.0, 4.0), (-5.0, 6.0), (5.0, 6.0), (10.0, 4.0), (10.0, 2.0)];
+        let profile = [
+            (-10.0, 0.0),
+            (-8.0, 4.0),
+            (-5.0, 6.0),
+            (5.0, 6.0),
+            (10.0, 4.0),
+            (10.0, 2.0),
+        ];
         let root5 = 5.0_f64.sqrt();
         for (angle, arcs) in [(PI / 2.0, 1), (PI, 2), (2.0 * PI, 4)] {
             let s = turned(&profile, angle, arcs);
@@ -6063,8 +6353,15 @@ mod tests {
                 let made = revolution::revolution_offset(&k, &s, d, 1e-6)
                     .unwrap()
                     .unwrap_or_else(|| panic!("{name}: not built as a turn"));
-                assert!(made.circle_joints && made.bound <= 1e-6, "{name}: {}", made.bound);
-                assert!(sampled_error(&s, &made.surface, d) <= made.bound * 1.000_001 + 1e-12, "{name}");
+                assert!(
+                    made.circle_joints && made.bound <= 1e-6,
+                    "{name}: {}",
+                    made.bound
+                );
+                assert!(
+                    sampled_error(&s, &made.surface, d) <= made.bound * 1.000_001 + 1e-12,
+                    "{name}"
+                );
                 let (gub, gvb, gp) = patches(&made.surface).unwrap();
                 // the pole row: the circle of the profile's offset at the pole
                 for i in 0..=16 {
@@ -6073,7 +6370,10 @@ mod tests {
                     let (a, bb) = local(patch.range, u, 0.0);
                     let p = net_point(patch, a, bb);
                     let r = det::hypot(p.y, p.z);
-                    assert!((p.x - (-10.0 - 2.0 * d / root5)).abs() <= 1e-12, "{name}: {p:?}");
+                    assert!(
+                        (p.x - (-10.0 - 2.0 * d / root5)).abs() <= 1e-12,
+                        "{name}: {p:?}"
+                    );
                     assert!((r - d.abs() / root5).abs() <= 1e-12, "{name}: {p:?}");
                 }
                 // off the pole, the error the profile's: one value round every circle
@@ -6088,7 +6388,10 @@ mod tests {
                     let first = gap(0.0);
                     for i in 1..=12 {
                         let at = gap(f64::from(i) * 0.0831);
-                        assert!((at - first).abs() <= 1e-12, "{name}: v {v}: {at} vs {first}");
+                        assert!(
+                            (at - first).abs() <= 1e-12,
+                            "{name}: v {v}: {at} vs {first}"
+                        );
                     }
                 }
             }
