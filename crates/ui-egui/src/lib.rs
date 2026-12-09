@@ -5662,8 +5662,12 @@ impl SolveApp {
             self.follow_view_frame();
         }
         self.step_view_animation(ctx);
+        // An agent's requests: a step of their own, which a frame stuck in them names (#29140).
+        frame_watch::step(self, "background ticks");
+        frame_watch::enters(self, "control jobs");
         self.poll_control_jobs(ctx);
         self.drain_control(ctx);
+        frame_watch::step(self, "control jobs");
         self.follow_view_request(true);
         self.return_from_extrude_view();
         self.return_from_feature_edit();
@@ -5727,6 +5731,9 @@ impl SolveApp {
         }
         let watch = self.design_watch;
         control::publish_design(self, watch);
+        if !fresh_input {
+            frame_watch::logic_only_ends(self);
+        }
     }
 
     /// Input for another viewport of the same app. Shared jobs are serviced by the root window.
@@ -6034,6 +6041,7 @@ impl SolveApp {
 
     /// Lay out the whole window.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        frame_watch::ui_begins(self);
         let host = self.view_windows.current_window();
         let opening_host = self.view_windows.opening_host(Some(host));
         plugins::tick(self, ui.ctx(), false);
@@ -6360,7 +6368,13 @@ impl SolveApp {
         true
     }
 
-    fn dispatch_control_request(&mut self, ctx: &egui::Context, mut req: ControlRequest, target: control_job::JobTarget) {
+    fn dispatch_control_request(&mut self, ctx: &egui::Context, req: ControlRequest, target: control_job::JobTarget) {
+        let was = frame_watch::request_begins(self, &req);
+        self.dispatch_control_request_now(ctx, req, target);
+        frame_watch::request_ends(self, was);
+    }
+
+    fn dispatch_control_request_now(&mut self, ctx: &egui::Context, mut req: ControlRequest, target: control_job::JobTarget) {
         if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
             return;
         }
@@ -6591,6 +6605,12 @@ impl SolveApp {
 
     /// Run a control request here, now, and reply (or queue the screenshot it asks for).
     pub(crate) fn run_control(&mut self, ctx: &egui::Context, req: ControlRequest) {
+        let was = frame_watch::request_begins(self, &req);
+        self.run_control_now(ctx, req);
+        frame_watch::request_ends(self, was);
+    }
+
+    fn run_control_now(&mut self, ctx: &egui::Context, req: ControlRequest) {
         if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
             return;
         }
