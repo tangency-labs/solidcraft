@@ -116,11 +116,8 @@ impl Document {
     /// name is left out.
     pub fn bend_faces(&self, model: &Model, body: &str) -> crate::Result<Vec<ModelFace>> {
         let state = model.state();
-        let sheet = state
-            .surface_sheets
-            .iter()
-            .find(|s| s.body == body)
-            .ok_or_else(|| crate::DocError::Invalid(format!("`{body}` is not a sheet metal body")))?;
+        let sheet =
+            state.surface_sheets.iter().find(|s| s.body == body).ok_or_else(|| crate::DocError::Invalid(crate::sheet::not_sheet_metal(body)))?;
         let mut faces = Vec::new();
         for bend in sheet.folded_bends()? {
             let Some(inner) = round_axis(bend.at, bend.axis, bend.info.radius) else { continue };
