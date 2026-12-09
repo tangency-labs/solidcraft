@@ -7208,64 +7208,66 @@ fn fitted_loft_insert(ym: f64) -> Body {
     boolean(prism, cut, BooleanOp::Subtract).unwrap().unwrap()
 }
 
-/// #21801: with `simple_coincidence_crossing_is_point` off, the union of #18064's bin with
-/// the fitted-loft insert failed with `NotSolid`: imprinting the vertex where the loft's
-/// section curve leaves the bin's floor arc at (4, 248) split the arc, and the vertex
-/// definition that split added to the same proto vertex was never imprinted, so the insert's
-/// bottom face was not split along the arc. With that imprinted, it failed with
-/// `RelateConflict`: the insert's bottom-face arc edge and its top-face section edge along the
-/// same arc had no certified coincidence bound (an ellipse against a B-spline).
+/// #21801: the union of #18064's bin with the fitted-loft insert failed with `NotSolid`:
+/// imprinting the vertex where the loft's section curve leaves the bin's floor arc at
+/// (4, 248) split the arc, and the vertex definition that split added to the same proto vertex
+/// was never imprinted, so the insert's bottom face was not split along the arc. With that
+/// imprinted, it failed with `RelateConflict`: the insert's bottom-face arc edge and its
+/// top-face section edge along the same arc had no certified coincidence bound (an ellipse
+/// against a B-spline).
 ///
-/// The union now gets through the imprint and the relations. It still refuses in
-/// `manifold_boolean`'s leak check (#21822: the bin's wall is classified against only one of
-/// the insert's two coincident edges); once #21822 is fixed this test requires the joined
-/// solid. The volume of that solid lies in a certified enclosure: the bin and the insert
+/// #21822: classifying the bin's wall against only the insert's bottom edge marks the wall
+/// as inside the insert. The union must keep the wall and produce one closed solid, with
+/// either body first. Its volume lies in a geometric enclosure: the bin and the insert
 /// share no volume except in the two pocket corners the insert covers, outside the rounds
 /// about (4, 4) and (4, 248), each of area 1.15^2 (1 - pi / 4), between z = 7 and the
 /// insert's top, at most z = 28; their sum is at most `share`.
 #[test]
-fn a_fitted_loft_insert_with_a_knife_on_the_floor_gets_through_imprint_and_relate() {
-    let no_crossing = solidcore::kernel::UpstreamFixes::NAMES
-        .iter()
-        .copied()
-        .filter(|n| *n != "simple_coincidence_crossing_is_point");
-    session::set_thread_fixes(no_crossing).unwrap();
-    let bin = pocketed_bin();
-    let insert = fitted_loft_insert(200.0);
-    let (vb, vi) = (volume(&bin), volume(&insert));
+fn a_fitted_loft_insert_with_a_knife_on_the_floor_joins_the_bin() {
+    all_fixes();
+    let (vb, vi) = (volume(&pocketed_bin()), volume(&fitted_loft_insert(200.0)));
     let share = 2.0 * 1.15 * 1.15 * (1.0 - PI / 4.0) * 21.0;
-    let _ = (session::take_failure_code(), session::take_failure_detail());
-    let joined = boolean(bin, insert, BooleanOp::Union);
-    let (code, detail) = (session::take_failure_code(), session::take_failure_detail());
-    match joined {
-        Ok(Some(r)) => {
-            let report = r.check(CheckLevel::All).unwrap();
-            assert!(report.is_valid(), "{}", report.text);
-            assert!(r.is_manifold_solid().unwrap());
-            let got = volume(&r);
-            // each of the three volumes is computed to `1e-8` relative accuracy (`volume`)
-            let slack = 1e-8 * (vb + vi + got);
-            assert!(
-                got >= vb + vi - share - slack && got <= vb + vi + slack,
-                "volume {got} outside [{}, {}]",
-                vb + vi - share,
-                vb + vi
-            );
-        }
-        Ok(None) => panic!("the union of two solids is empty"),
-        Err(e) => {
-            let code = code.unwrap_or_else(|| panic!("{e:?} without a failure code"));
-            assert_eq!(
-                code.operation, "boolean::merge::p4::manifold_boolean",
-                "{e:?} ({code}): refused before the leak check (#21822)"
-            );
-            // the leak check's own cause (`BooleanFailure::SolidLeaks`), not another refusal there
-            let detail = detail.unwrap_or_default();
-            assert!(
-                detail.contains("the solid it bounded merged into the outside"),
-                "{e:?}: {detail}"
-            );
-        }
+    for bin_first in [true, false] {
+        let (bin, insert) = (pocketed_bin(), fitted_loft_insert(200.0));
+        let (a, b) = if bin_first {
+            (bin, insert)
+        } else {
+            (insert, bin)
+        };
+        let joined = boolean(a, b, BooleanOp::Union)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "bin first {bin_first}: {error:?}: {:?}",
+                    session::take_failure_detail()
+                )
+            })
+            .expect("the bin and insert meet along the pocket floor");
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "bin first {bin_first}: {}", report.text);
+        assert!(joined.is_manifold_solid().unwrap(), "bin first {bin_first}");
+        assert_eq!(joined.solid_count().unwrap(), 1, "bin first {bin_first}");
+
+        // Both points are above the loft and within the unrounded pocket rectangle.
+        // Their squared distances from (4, 248) are 2 and 1.2325, on opposite sides of 1.15².
+        assert_eq!(
+            joined.classify_point([3.0, 249.0, 8.0]).unwrap(),
+            PointClass::Inside,
+            "bin first {bin_first}"
+        );
+        assert_eq!(
+            joined.classify_point([3.85, 249.1, 8.0]).unwrap(),
+            PointClass::Outside,
+            "bin first {bin_first}"
+        );
+        let got = volume(&joined);
+        // `volume` requests 1e-8 relative accuracy on each operand and the result.
+        let slack = 1e-8 * (vb + vi + got);
+        assert!(
+            got >= vb + vi - share - slack && got <= vb + vi + slack,
+            "bin first {bin_first}: volume {got} outside [{}, {}]",
+            vb + vi - share,
+            vb + vi
+        );
     }
 }
 
@@ -9850,5 +9852,95 @@ fn large_near_equal_crossing_cylinders_intersect_and_cut() {
     assert!(
         vol_r >= lo - 1.0 && vol_r <= hi + 1.0,
         "rotated intersect vol {vol_r} outside [{lo}, {hi}]"
+    );
+}
+
+/// solidcraft#28340: intersecting a plate whose cylindrical hole carries a coarse vertex
+/// sitting 0.001 mm inside the hole wall (within its own 0.002 mm vertex tolerance, as on an
+/// imported STEP thread crest) with a coaxial fine plug cylinder of the exact hole radius is
+/// empty (`Ok(None)`), not refused with `EmptyRefuted`.
+#[test]
+fn empty_boolean_respects_coarse_vertex_tolerance() {
+    all_fixes();
+    let make_plate_with_coarse_hole = || {
+        let block = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 4.0]).unwrap();
+        let bore = solidcore_ops::make_cylinder([5.0, 5.0, -1.0], 2.0, 6.0).unwrap();
+        let plate = boolean(block, bore, BooleanOp::Subtract).unwrap().unwrap();
+        {
+            let mut g = plate.lock();
+            let mut shifted = 0usize;
+            let ids: Vec<_> = g.vertex_list().to_vec();
+            for vid in ids {
+                let v = g.vertex_mut(vid).unwrap();
+                let dx = v.point.x - 5.0;
+                let dy = v.point.y - 5.0;
+                if (dx * dx + dy * dy - 4.0).abs() < 1e-3 {
+                    let scale = 1.999 / 2.0;
+                    v.point.x = 5.0 + dx * scale;
+                    v.point.y = 5.0 + dy * scale;
+                    shifted += 1;
+                }
+                if v.tolerance < 0.002 {
+                    v.tolerance = 0.002;
+                }
+            }
+            assert!(shifted >= 2, "expected hole-wall vertices, got {shifted}");
+            let eids: Vec<_> = g.edge_list().to_vec();
+            for eid in eids {
+                let e = g.edge_mut(eid).unwrap();
+                if e.tolerance < 0.002 {
+                    e.tolerance = 0.002;
+                }
+            }
+            let fids: Vec<_> = g.face_list().to_vec();
+            for fid in fids {
+                let f = g.face_mut(fid).unwrap();
+                if f.tolerance < 0.002 {
+                    f.tolerance = 0.002;
+                }
+            }
+            g.set_tolerance(0.002);
+        }
+        let check = plate.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "coarse plate must be valid: {check:?}");
+        plate
+    };
+    let make_plug = || solidcore_ops::make_cylinder([5.0, 5.0, -0.1], 2.0, 4.2).unwrap();
+
+    // Confirm the perturbed hole vertex lies strictly inside the fine plug at the plug's own
+    // tolerance (which is what made the old witness check refute the empty result).
+    {
+        let plate = make_plate_with_coarse_hole();
+        let plug = make_plug();
+        let g = plate.lock();
+        let inside_plug = g.vertex_list().iter().any(|&vid| {
+            let p = g.vertex(vid).unwrap().point;
+            plug.classify_point([p.x, p.y, p.z]).unwrap() == PointClass::Inside
+        });
+        assert!(
+            inside_plug,
+            "perturbed hole vertex should sit inside the fine plug at the plug's own tolerance"
+        );
+    }
+
+    // Both operand orders and intersect_copies must return Ok(None) (not EmptyRefuted).
+    assert!(boolean(
+        make_plate_with_coarse_hole(),
+        make_plug(),
+        BooleanOp::Intersect
+    )
+    .unwrap()
+    .is_none());
+    assert!(boolean(
+        make_plug(),
+        make_plate_with_coarse_hole(),
+        BooleanOp::Intersect
+    )
+    .unwrap()
+    .is_none());
+    assert!(
+        solidcore_ops::boolean::intersect_copies(&make_plate_with_coarse_hole(), &make_plug())
+            .unwrap()
+            .is_none()
     );
 }
