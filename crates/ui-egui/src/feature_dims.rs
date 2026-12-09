@@ -147,9 +147,9 @@ fn pos(p: [f64; 2]) -> Pos2 {
 }
 
 /// Where along the line through `base` in direction `dir` (unit length) the pointer ray `(o, d)`
-/// passes nearest, as the distance from `base` (`cad_geom::dimension::ray_on_line`).
+/// passes nearest, as the distance from `base`: the kernel's closest points of the two lines.
 fn along(o: Vec3, d: Vec3, base: Vec3, dir: Vec3) -> Option<f64> {
-    cad_geom::dimension::ray_on_line(arr(o), arr(d), arr(base), arr(dir))
+    solidcraft_kernel::lines::line_line_closest(arr(o), arr(d), arr(base), arr(dir)).map(|(_, s)| s)
 }
 
 /// `value` on the dimension step, or as it is when `free` or the step is not a step.

@@ -3,22 +3,6 @@
 
 use crate::vector::{EFF_ZERO_SQ, dot, non_negative_sqrt, scaled, sub, unit};
 
-/// Where along the line through `base` in direction `dir` (unit) a ray from `origin` in
-/// direction `ray` passes nearest, as the distance from `base`. `None` when the ray runs along
-/// the line or a value is not finite.
-#[must_use]
-pub fn ray_on_line(origin: [f64; 3], ray: [f64; 3], base: [f64; 3], dir: [f64; 3]) -> Option<f64> {
-    let w = sub(origin, base);
-    let (a, b, c) = (dot(ray, ray), dot(ray, dir), dot(dir, dir));
-    let (d, e) = (dot(ray, w), dot(dir, w));
-    let denom = a * c - b * b;
-    if !denom.is_finite() || denom.abs() < 1e-12 * a * c {
-        return None;
-    }
-    let t = (a * e - b * d) / denom;
-    t.is_finite().then_some(t)
-}
-
 /// The unit direction from `inner` out to `outer`, across the plane whose normal is `normal`
 /// (unit): the way a dimension line stands off a profile. `None` when the two are one point
 /// across that plane.
@@ -84,22 +68,6 @@ pub fn nearest_within(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_ray_finds_its_place_along_a_line() {
-        let t = ray_on_line(
-            [7.0, 0.0, 50.0],
-            [0.0, 0.0, -1.0],
-            [0.0; 3],
-            [1.0, 0.0, 0.0],
-        );
-        assert!(t.is_some_and(|t| (t - 7.0).abs() < 1e-9), "{t:?}");
-        assert_eq!(
-            ray_on_line([0.0; 3], [1.0, 0.0, 0.0], [0.0; 3], [1.0, 0.0, 0.0]),
-            None,
-            "along the line"
-        );
-    }
 
     #[test]
     fn outward_drops_the_normal() {

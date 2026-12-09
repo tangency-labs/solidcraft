@@ -121,6 +121,9 @@ pub use solidcraft_kernel_api::validation::Validation;
 /// solidcore adapter re-exports, so the stub build has them too.
 pub use solidcraft_kernel_api::{ChamferSide, Construction, Continuity, DraftCorner, ErrorCode, FilletTurn, RailFit, SweepOrientation, TrimKeep};
 pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
+/// Where lines meet: two lines' closest points, a line's plane crossing, by the kernel that runs
+/// the call.
+pub mod lines;
 /// Meshes fitted as solids and repaired, by the kernel that runs the call.
 pub mod mesh_fit;
 /// A morph's checks, answered by the kernel that runs the call.
