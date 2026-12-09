@@ -111,7 +111,6 @@ solidcore = { path = "solidcore/crates/solidcore" }
 solidcore-kernel = { path = "solidcore/crates/solidcore-kernel" }
 # Plain CAD values no kernel owns (points, planes, profiles): kernel-neutral, kept in the solidcore
 # subtree so its mirror builds on its own (docs/design/kernel-layer.md §3, "The neutral crate").
-cad-geom = { path = "solidcore/crates/cad-geom" }
 cad-values = { path = "solidcore/crates/cad-values" }
 cad-refusals = { path = "solidcore/crates/cad-refusals" }
 cad-mesh = { path = "solidcore/crates/cad-mesh" }
