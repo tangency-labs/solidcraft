@@ -175,6 +175,7 @@ pub mod render_start;
 pub mod render_surface_resources;
 pub mod render_ui;
 pub mod rotate_member;
+pub mod route;
 pub mod route_check;
 pub mod routes;
 pub mod save;

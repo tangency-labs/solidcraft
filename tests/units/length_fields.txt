@@ -603,6 +603,9 @@ parts.insert .at[] Point3
 parts.insert .picks[]<BorePick>.point Point3
 parts.insert .point Point3
 parts.seats .picks[]<BorePick>.point Point3
+pipe_route.move_point .at Point3
+pipe_route.move_point .delta Point3
+pipe_route.move_point .to Point3
 plastic.boss .diameter LengthExpr
 plastic.boss .fillet LengthExpr
 plastic.boss .height LengthExpr

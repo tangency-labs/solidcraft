@@ -101,6 +101,7 @@ mod dialogs_new_component;
 pub mod dialogs_package;
 pub mod dialogs_part_size;
 pub mod dialogs_parts;
+pub mod dialogs_pipe_route;
 pub mod dialogs_plastic;
 pub mod dialogs_pulley;
 pub mod dialogs_rotate_member;
@@ -3905,6 +3906,11 @@ impl SolveApp {
             }
             return;
         }
+        // Any pipe route command from the ribbon or the command search: the Pipe Route tool panel.
+        if id.starts_with("pipe_route.") {
+            dialogs_pipe_route::open(self);
+            return;
+        }
         // Inspect → Measure → Properties: the window, not a reply nobody sees (#8095).
         if matches!(id, "component.properties" | "occurrence.properties") {
             design_properties::open_selected(self);
@@ -7055,6 +7061,7 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "view.shots_strip",
 ];
 
-/// Command id prefixes `SolveApp::start` handles as a group (Settings profiles open Preferences
-/// on their page), so command search lists their commands too (#9734).
-const STARTED_BY_PREFIX: &[&str] = &["settings.profile."];
+/// Command id prefixes `SolveApp::start` handles as a group (pipe route commands open the Pipe
+/// Route tool panel, Settings profiles open Preferences on their page), so command search lists
+/// their commands too (#9734).
+const STARTED_BY_PREFIX: &[&str] = &["pipe_route.", "settings.profile."];

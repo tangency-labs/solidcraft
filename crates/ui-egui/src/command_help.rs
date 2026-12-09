@@ -181,6 +181,7 @@ pub const DOCUMENTED: &[&str] = &[
     "parts.insert",
     "parts.library",
     "parts.resize",
+    "pipe_route.create",
     "plastic.assign_rule",
     "plastic.boss",
     "plastic.lip",

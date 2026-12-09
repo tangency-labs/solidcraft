@@ -451,6 +451,13 @@ parameters.rename                 parameter bookkeeping; a value change that reb
 parameters.users                  parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parts.library                     a listing of the parts library
 parts.seats                       read-only bore seat frames from the current model
+pipe_route.create                 pipe routes build from the spec in crates/engine/src/cmd/route_tests.rs::create_builds_pipes_and_elbows_welded_and_held_and_keeps_the_route
+pipe_route.delete                 pipe routes in crates/engine/src/cmd/route_tests.rs::edit_changes_the_schedule_and_elbow_and_delete_removes_the_route
+pipe_route.edit                   pipe routes in crates/engine/src/cmd/route_tests.rs::edit_changes_the_schedule_and_elbow_and_delete_removes_the_route
+pipe_route.fittings               the size tables only; crates/engine/src/cmd/route_tests.rs::the_library_lists_every_size_with_its_fittings
+pipe_route.get                    reads a route back; crates/engine/src/cmd/route_tests.rs::a_renamed_route_keeps_its_component_name_in_the_list_and_after_an_edit
+pipe_route.list                   reads routes back; crates/engine/src/cmd/route_tests.rs::a_renamed_route_keeps_its_component_name_in_the_list_and_after_an_edit
+pipe_route.move_point             pipe routes in crates/engine/src/cmd/route_tests.rs::moving_a_point_rebuilds_the_route_with_the_new_cut_lengths
 plugin.check                      plugins: checks a package's manifest and component without running it, no geometry; crates/engine/src/plugin/tests.rs
 plugin.edit                       plugins: reads an existing plugin operation's stored values into its command form, no geometry; crates/engine/src/plugin/tests.rs
 plugin.grants                     plugins: lists the stored approvals, no geometry; apps/solidcraft-cli/tests/run_results.rs
