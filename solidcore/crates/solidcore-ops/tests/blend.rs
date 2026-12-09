@@ -2971,6 +2971,74 @@ fn a_chamfer_wider_than_the_round_its_edge_ends_on_runs_out_under_either_contrac
     }
 }
 
+/// A chamfer deeper than the flat face its edge ends on runs on past that face's far edge into
+/// the curved wall the face turns into tangentially, until it leaves the part: no wall is left
+/// standing where the edge ends. The part is half a ring (radii 6 and 11, 12 high, x <= 0) with
+/// a 3 x 5 tab on its end (x 0..3, y 6..11), whose top outer edge at x = 3 is chamfered 4. The
+/// tab's face at y = 6 is tangent to the inner wall at (0, 6). The chamfer takes the 4 x 4
+/// triangle along the tab's 5 (40), and of the inner wall's rim past y = 6, where the chamfer's
+/// plane z = 11 - x is below the top for x in -1..0, the sliver
+/// int_-1^0 (1 + x)(6 - sqrt(36 - x^2)) dx
+/// = 3 - (sqrt 35 / 2 + 18 asin(1/6)) - (35^1.5 - 216) / 3.
+#[test]
+fn a_chamfer_deeper_than_the_face_its_edge_ends_on_runs_on_into_the_wall_past_it() {
+    use solidcore::math::Point3;
+    use solidcore::topology::brep::mirror::transform_matrix;
+    all_fixes();
+    // the tab's end square to its sides, then turned 7.6e-6 rad about its corner on the inner
+    // wall as a sketch solved to its precision leaves it: the end face's plane then holds the
+    // contact point only to within that angle
+    for skew in [0.0f64, 7.6e-6] {
+        let arm = built(|k| {
+            let outer = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), 11.0, 12.0)?;
+            let inner = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), 6.0, 12.0)?;
+            let ring = boolean_difference(k, outer, inner)?;
+            let half = create_box(k, Point3::new(0.0, -12.0, 0.0), 12.0, 24.0, 12.0)?;
+            let half = boolean_difference(k, ring, half)?;
+            let tab = create_box(k, Point3::new(0.0, 6.0, 0.0), 4.0, 5.0, 12.0)?;
+            let mut end = create_box(k, Point3::new(-20.0, -20.0, -1.0), 23.0, 50.0, 14.0)?;
+            let (s, c) = skew.sin_cos();
+            let turn = [
+                [c, s, 0.0, 0.0],
+                [-s, c, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [
+                    3.0 - (3.0 * c - 6.0 * s),
+                    6.0 - (3.0 * s + 6.0 * c),
+                    0.0,
+                    1.0,
+                ],
+            ];
+            transform_matrix(k, &mut end, &turn, true)?;
+            let tab = boolean_intersection(k, tab, end)?;
+            boolean_union(k, half, tab)
+        });
+        // the turned end takes a 5 x 5 tan(skew) / 2 triangle along the 12 of the tab
+        let turned = 12.0 * 12.5 * skew.tan();
+        let before = PI * (121.0 - 36.0) / 2.0 * 12.0 + 180.0 - turned;
+        assert!(rel(volume(&arm), before) < 1e-9, "{}", volume(&arm));
+        let sliver = 3.0
+            - (35f64.sqrt() / 2.0 + 18.0 * (1.0f64 / 6.0).asin())
+            - (35f64.powf(1.5) - 216.0) / 3.0;
+        // where x < 0 the outer wall curves in before y = 11, so the 4 x 4 triangle along the
+        // tab's 5 misses int_-1^0 (1 + x)(11 - sqrt(121 - x^2)) dx of air there
+        let gap = 5.5
+            - (120f64.sqrt() / 2.0 + 60.5 * (1.0f64 / 11.0).asin())
+            - (120f64.powf(1.5) - 1331.0) / 3.0;
+        let capped = before - 40.0 + gap;
+        let e = nearest_edge(&arm, [3.0, 8.5, 12.0]);
+        blend(&arm, Blend::Chamfer, &[e], &[4.0], &[], Corners::Filled).unwrap();
+        let after = volume(&arm);
+        // turned, the chamfer's own volume moves by far less than the 0.007 of the sliver
+        let near = if skew == 0.0 { 1e-9 * after } else { 5e-4 };
+        assert!(
+            (after - (capped - sliver)).abs() < near,
+            "skew {skew}: {after} vs {} (the capped chamfer leaves {capped})",
+            capped - sliver,
+        );
+    }
+}
+
 /// #24691: on the slot whose rims run into the post's foot tangentially, the chamfers by sides
 /// (as the application builds them, the first distance along the face facing up) are built in
 /// two turns as the chamfer of one distance is. Every wedge is a right angle, so Two Distances
