@@ -1124,6 +1124,24 @@ fn collapse_sliver_with_env(
     Ok(Some(collapsed_other))
 }
 
+/// Runs `edit` on `b` and `env` as [`Brep::with_rollback_untouched`] runs it on `b`, keeping
+/// its changes only where `keep` accepts its result: otherwise `b`, `env`'s records and its
+/// attributes are given back as they came (a stop or an error part way included).
+fn with_env_rollback<T>(
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    edit: impl FnOnce(&mut Brep, &mut NotifyEnv<'_>) -> Result<T>,
+    keep: impl Fn(&Result<T>) -> bool,
+) -> Result<T> {
+    let (saved_records, saved_attributes) = (env.records.clone(), env.attributes.clone());
+    let r = b.with_rollback_untouched(|real| edit(real, env), &keep);
+    if !keep(&r) {
+        *env.records = saved_records;
+        *env.attributes = saved_attributes;
+    }
+    r
+}
+
 fn try_collapse_thin_two_edge_sliver(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1272,9 +1290,11 @@ fn try_collapse_thin_two_edge_sliver(
         )?;
         if accepted {
             // the replay is kept only when it completes as the probe did: a stop or an error
-            // part way leaves `b` as it came
-            let replayed = b.with_rollback_untouched(
-                |real| collapse_sliver_with_env(k, real, env, f, keep, gone, reversed),
+            // part way leaves `b`, its records and its attributes as they came
+            let replayed = with_env_rollback(
+                b,
+                env,
+                |real, env| collapse_sliver_with_env(k, real, env, f, keep, gone, reversed),
                 |r| matches!(r, Ok(Some(o)) if *o == other_face),
             )?;
             if replayed != Some(other_face) {
@@ -1367,4 +1387,65 @@ pub fn heal_near_singular_surfaces(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::attribute::{Attribute, Behavior, ObjectKey};
+
+    /// #25635 review: an edit that is not kept, a stop part way included, gives back the
+    /// caller's attributes and records with the B-rep; a kept one keeps all three.
+    #[test]
+    fn an_edit_not_kept_gives_back_its_attributes_with_the_brep() {
+        let face = ObjectKey(7);
+        let mut attributes = AttributeStore::default();
+        let h = attributes
+            .insert(Attribute::new(9, Behavior::Copy))
+            .unwrap();
+        attributes.add_attribute(face, h).unwrap();
+        let came = attributes.clone();
+        let mut records = NotifyRecords::new();
+        let mut b = Brep::default();
+        let tol = b.tolerance();
+        let key_of = |entity: EntityRef| b_key(entity);
+        for stop in [true, false] {
+            let mut env = NotifyEnv {
+                records: &mut records,
+                attributes: &mut attributes,
+                context: None,
+                key_of: &key_of,
+            };
+            let r = with_env_rollback(
+                &mut b,
+                &mut env,
+                |real, env| {
+                    env.attributes.clear_attributes(face)?;
+                    real.set_tolerance(2.0 * tol + 1.0);
+                    if stop {
+                        Err(SolidError::cancelled(OP))
+                    } else {
+                        Ok(())
+                    }
+                },
+                Result::is_ok,
+            );
+            if stop {
+                assert!(r.unwrap_err().is_cancelled());
+                assert_eq!(attributes, came, "the face's attributes are given back");
+                assert!(b.tolerance() == tol, "the B-rep is given back");
+            } else {
+                r.unwrap();
+                assert!(
+                    attributes.attributes(face).is_empty(),
+                    "the kept edit stays"
+                );
+                assert!(b.tolerance() > tol, "the kept edit stays");
+            }
+        }
+    }
+
+    fn b_key(entity: EntityRef) -> crate::geom::object::ObjectRef {
+        crate::topology::scheme_owner_identity(NamingScheme::Unknown, entity)
+    }
 }
