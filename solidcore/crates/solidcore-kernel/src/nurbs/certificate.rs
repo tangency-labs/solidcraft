@@ -605,16 +605,18 @@ pub fn span_bound(
     b: Node,
     tol: f64,
 ) -> Result<f64> {
-    Ok(bound_reaching(k, surf, patches, rail_curve, rail, p, a, b, tol)?.0)
+    let rail_at = |t| rail_curve.evaluate_point(k, t);
+    Ok(bound_reaching(k, surf, patches, &rail_at, rail, p, a, b, tol)?.0)
 }
 
-/// [`span_bound`], and how many of the surface's patches it translated about `p`.
+/// [`span_bound`], and how many of the surface's patches it translated about `p`; `rail_at` the
+/// rail curve's point at a parameter.
 #[allow(clippy::too_many_arguments)]
 fn bound_reaching(
     k: &Kernel,
     surf: &Surface,
     patches: &BezierPatches,
-    rail_curve: &crate::curve::curve::Curve,
+    rail_at: &dyn Fn(f64) -> Result<Point3>,
     rail: &RailSpans,
     p: Point3,
     a: Node,
@@ -680,10 +682,7 @@ fn bound_reaching(
             // it within the tolerance, so the piece's bound stands (the caller adds a station
             // there). The distance only steers, as the rail middle's below: an end that does not
             // evaluate is taken as on the rail, and the piece is halved as before.
-            let off = |uv: Point2, t: f64| match (
-                surf.evaluate_point(k, uv),
-                rail_curve.evaluate_point(k, t),
-            ) {
+            let off = |uv: Point2, t: f64| match (surf.evaluate_point(k, uv), rail_at(t)) {
                 (Ok(on_surface), Ok(on_rail)) => on_surface.distance(on_rail) > tol,
                 _ => false,
             };
@@ -695,7 +694,7 @@ fn bound_reaching(
             // projection fails). Where the rail's middle is itself farther than the tolerance
             // from the surface, no correspondence can bring the piece within it: halving would
             // only spend pieces, so the piece's bound stands (the caller adds a station there).
-            let q = rail_curve.evaluate_point(k, t_mid)?;
+            let q = rail_at(t_mid)?;
             let found = node_on(k, surf, q).ok();
             if found.is_some_and(|(_, d)| d > tol) {
                 worst = worst.max(bound);
@@ -2394,7 +2393,8 @@ mod halving_tests {
             uv: Point2::new(0.12, 0.5),
         };
         let patches = BezierPatches::of(&k, surf).unwrap();
-        bound_reaching(&k, surf, &patches, &rail_curve, &spans, start, a, b, 0.01).unwrap()
+        let rail_at = |t| rail_curve.evaluate_point(&k, t);
+        bound_reaching(&k, surf, &patches, &rail_at, &spans, start, a, b, 0.01).unwrap()
     }
 
     /// A span's correspondence runs between its nodes, here x from 5.5 to 12 on the plane in 64
