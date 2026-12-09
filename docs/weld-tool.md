@@ -140,8 +140,16 @@ Manufacturing data, all optional and saved only when set: `position` (ISO 6947
 main position `PA`–`PK`), `quality` (`ISO 5817`, `ISO 10042`, `ISO 13919-1` or
 `ISO 13919-2` with level `B`, `C` or `D`, e.g. `"ISO 5817-C"`), `wps`, `ndt`
 (`methods`: `VT`, `PT`, `MT`, `UT`, `RT` to an extent in per cent above 0 and at
-most 100, plus a `note`), `tail_text` and `filler` (designation). Texts are one
-plain line (WPS 64, filler 128, tail text and NDT note 256 bytes).
+most 100, plus a `note`), `tail_text`, `filler` (designation) and `treatment`
+(`preheat`, `pwht` for post-weld heat treatment, both in your own words, and
+`low_hydrogen: true`; at least one of them). Texts are one plain line (WPS and
+pre-heat 64, filler and post-weld heat treatment 128, tail text and NDT note 256
+bytes).
+
+A design can carry an execution class to EN 1090-2 for its welds as one
+weldment: `weld.execution_class` with `class` (`EXC1` to `EXC4`) sets it,
+`clear: true` removes it, and without either it is read. Only the class name is
+saved; the app derives no requirements from it.
 
 Welds are numbered W1, W2, … in creation order. A weld may carry a `label`
 (at most 16 bytes, unique, never `W<number>`) shown in place of its number;
