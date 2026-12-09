@@ -31,3 +31,19 @@ the interpolated midpoint. The CAD History transport still shows in
 this capture; the follow-up addresses that separate header. This
 short-study check does not qualify exact displayed poses at densely
 spaced keys in long studies.
+
+## Updated ribbon and export placement (integration preview)
+
+Native Linux captures from the local integrated preview at
+`9150ab505eb68539604d593e606b68e045c8d943`, using the same synthetic
+slider and a three-second Motion Study. The timeline is directly below the
+ribbon, and the export card stays below the navigation compass at both sizes.
+
+![Animation ribbon and timeline with Penumbra export settings at 1280 × 720](integrated-ribbon-penumbra-1280.png)
+
+![Animation ribbon and timeline with the CAD viewport in a compact 900 × 560 window](integrated-ribbon-cad-900.png)
+
+These images document the placement in the integrated preview, not the
+standalone workspace PR binary. Quick export presets and Penumbra MP4
+export are downstream changes; the workspace PR retains the existing CAD
+viewport export. No video export was run for these captures.

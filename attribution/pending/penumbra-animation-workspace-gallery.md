@@ -4,3 +4,5 @@
 | docs/penumbra/gallery/animation-workspace/linear-slide-workspace.mp4 | SolidCraft contributors (selun3) | Original application-window capture sequence of the synthetic slider-joint study, assembled as MP4 | MIT OR Apache-2.0 |
 | docs/penumbra/gallery/animation-workspace/timeline-ruler.png | SolidCraft contributors (selun3) | Original native screenshot of the Animation timeline ruler and its authored keys | MIT OR Apache-2.0 |
 | docs/penumbra/gallery/animation-workspace/workspace-picker.png | SolidCraft contributors (selun3) | Original native screenshot of the expanded workspace picker | MIT OR Apache-2.0 |
+| docs/penumbra/gallery/animation-workspace/integrated-ribbon-cad-900.png | SolidCraft contributors (selun3) | Original native capture of the integrated Animation workspace and synthetic slider study in a compact window | MIT OR Apache-2.0 |
+| docs/penumbra/gallery/animation-workspace/integrated-ribbon-penumbra-1280.png | SolidCraft contributors (selun3) | Original native capture of the integrated Animation workspace and synthetic slider study with the Penumbra settings shown | MIT OR Apache-2.0 |
