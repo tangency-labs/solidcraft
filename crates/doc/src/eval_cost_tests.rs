@@ -104,6 +104,9 @@ pub(crate) struct Counts {
     /// Parameter values a refingerprint worked out afresh, not taken from the evaluation
     /// ([`super::Model::refingerprint_from`]).
     pub refingerprint_values: usize,
+    /// Bodies whose edges a blend's pick was measured against ([`super::edge_within_reach`],
+    /// [`super::edge_through`]).
+    pub edge_searches: usize,
 }
 
 thread_local! {
@@ -157,6 +160,7 @@ thread_local! {
             held_states_read: 0,
             literal_reads: 0,
             refingerprint_values: 0,
+            edge_searches: 0,
         })
     };
 }
@@ -324,6 +328,7 @@ pub(crate) fn add(delta: Counts) {
         held_states_read,
         literal_reads,
         refingerprint_values,
+        edge_searches,
     } = delta;
     count(|c| {
         c.moved += moved;
@@ -374,6 +379,7 @@ pub(crate) fn add(delta: Counts) {
         c.held_states_read += held_states_read;
         c.literal_reads += literal_reads;
         c.refingerprint_values += refingerprint_values;
+        c.edge_searches += edge_searches;
     });
 }
 
