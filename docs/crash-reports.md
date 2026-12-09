@@ -199,7 +199,9 @@ Windows) still gets the startup step. Windows can also keep its own dumps of eve
   commands pay only a check of one atomic flag.
 
 Release builds keep line tables (`debug = "line-tables-only"`), so backtraces name the file
-and line. Stripping a binary (`strip`) removes them, and the function names too.
+and line. Stripping a binary (`strip`) removes them, and the function names too. The macOS, Linux
+and FreeBSD packages ship stripped, so their package scripts build without line tables
+(`CARGO_PROFILE_RELEASE_DEBUG=false`); Windows keeps them for `solidcraft.pdb`.
 
 The shipped app is stripped: on macOS its symbol table was 104 MB of each architecture inside
 SolidCraft.app, and on Linux and FreeBSD the packages strip it too. Those packages carry a symbol

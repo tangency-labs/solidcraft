@@ -208,6 +208,64 @@ pub struct ModelBody {
     _clone_counter: cost_tests::CountedBodyClone,
 }
 
+/// Show a face only when it resolves exactly on the original body, not the refused result.
+#[cfg(feature = "solidcore")]
+fn name_grazing_cut_face<'a>(error: kernel::KernelError, inputs: impl IntoIterator<Item = &'a ModelBody>) -> kernel::KernelError {
+    let kernel::KernelError::GrazingCut { target_id, face, .. } = &error else { return error };
+    let mut matches = inputs.into_iter().filter(|body| body.body.solid_id() == *target_id);
+    let Some(body) = matches.next() else { return error };
+    if matches.next().is_some() || !crate::naming::face_name_exact(body, *face) {
+        return error;
+    }
+    let names = crate::naming::face_names(body);
+    let Some(name) = names.get(*face).filter(|name| !name.is_empty()) else { return error };
+    if names.iter().filter(|other| *other == name).count() != 1 {
+        return error;
+    }
+    let note = format!(
+        "\nNear-tangent cut at face `{name}` of body `{}`: try moving or resizing the tool so it clears the face or cuts through it.",
+        body.name,
+    );
+    error.failed_and(&note)
+}
+
+#[cfg(not(feature = "solidcore"))]
+fn name_grazing_cut_face<'a>(error: kernel::KernelError, _inputs: impl IntoIterator<Item = &'a ModelBody>) -> kernel::KernelError {
+    error
+}
+
+#[cfg(all(test, feature = "solidcore"))]
+mod grazing_cut_face_tests {
+    use super::*;
+
+    #[test]
+    fn grazing_cut_does_not_name_an_ambiguous_face() {
+        let shape = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let mut body = ModelBody::new("Body1".into(), shape, 1);
+        let names = (0..body.body.face_count()).map(|i| format!("F1:wall:{i}")).collect::<Vec<_>>();
+        assert!(names.len() >= 2);
+        body.names = crate::naming::NameCell::known(Arc::new(names.clone()));
+        let refusal = || kernel::KernelError::GrazingCut { detail: "Bad CurveCusp".into(), target_id: body.body.solid_id(), face: 0 };
+        let named = name_grazing_cut_face(refusal(), [&body]).to_string();
+        assert!(named.contains("Bad CurveCusp"));
+        assert_eq!(named.matches("Near-tangent cut at face `F1:wall:0` of body `Body1`").count(), 1);
+
+        let mut ambiguous = body.clone();
+        let mut duplicated = names;
+        duplicated[1] = duplicated[0].clone();
+        ambiguous.names = crate::naming::NameCell::known(Arc::new(duplicated));
+        assert!(crate::naming::face_name_exact(&ambiguous, 0));
+
+        let original = refusal().to_string();
+        assert_eq!(name_grazing_cut_face(refusal(), [&ambiguous]).to_string(), original);
+        assert_eq!(name_grazing_cut_face(refusal(), [&body, &ambiguous]).to_string(), original);
+        assert_eq!(name_grazing_cut_face(refusal(), std::iter::empty::<&ModelBody>()).to_string(), original);
+        let kept = kept_refused_with_faces("Body1", refusal(), &[(ambiguous, false)]).to_string();
+        assert!(kept.contains(&original));
+        assert!(!kept.contains("Near-tangent cut at face"));
+    }
+}
+
 /// A cut remembered by a body: the recipe of the tools and the body's name (its faces are
 /// named after it) and what was left.
 #[derive(Clone, Debug)]
@@ -240,7 +298,9 @@ impl ModelBody {
         let mut left = Some(self.traced());
         for t in tools {
             left = match left {
-                Some(a) => kernel::boolean(&a.body, &t.body, bop)?.map(|r| Traced::step(r, &[&a, t])),
+                Some(a) => kernel::boolean(&a.body, &t.body, bop)
+                    .map_err(|e| name_grazing_cut_face(e, std::iter::once(self)))?
+                    .map(|r| Traced::step(r, &[&a, t])),
                 None => None,
             };
         }
@@ -4740,7 +4800,7 @@ fn check_kept(before: &ModelState, after: &ModelState) -> kernel::Result<()> {
             cost_tests::count(|c| c.reused_checks += 1);
             continue;
         }
-        check_feature_body(&b.body).map_err(|e| kept_refused(&b.name, &e, &replaced(before, after)))?;
+        check_feature_body(&b.body).map_err(|e| kept_refused_with_faces(&b.name, e, &replaced(before, after)))?;
     }
     Ok(())
 }
@@ -4748,9 +4808,9 @@ fn check_kept(before: &ModelState, after: &ModelState) -> kernel::Result<()> {
 /// [`check_kept`] of bodies whose checks were detached from them ([`kernel::detach_kept`]), by
 /// body name, in order: the first that fails is the feature's error, as there. `inputs` are the
 /// bodies the feature replaced ([`replaced`]), for that error.
-fn run_kept(checks: Vec<(String, kernel::KeptCheck)>, inputs: Vec<(String, Body, bool)>) -> kernel::Result<()> {
+fn run_kept(checks: Vec<(String, kernel::KeptCheck)>, inputs: Vec<(ModelBody, bool)>) -> kernel::Result<()> {
     for (name, check) in checks {
-        check.run().map_err(|e| kept_refused(&name, &e, &inputs))?;
+        check.run().map_err(|e| kept_refused_with_faces(&name, e, &inputs))?;
     }
     Ok(())
 }
@@ -4760,15 +4820,16 @@ fn run_kept(checks: Vec<(String, kernel::KeptCheck)>, inputs: Vec<(String, Body,
 /// feature used it up (no body of `after` has its name, as a join's tools), so that a refusal of
 /// one result is blamed on its own former self or on bodies it consumed, never on another body
 /// the same feature changed beside it.
-fn replaced(before: &ModelState, after: &ModelState) -> Vec<(String, Body, bool)> {
+fn replaced(before: &ModelState, after: &ModelState) -> Vec<(ModelBody, bool)> {
     let kept = ShapeIndex::new(&after.bodies);
     let after_names: std::collections::HashSet<&str> = after.bodies.iter().map(|b| b.name.as_str()).collect();
-    before
-        .bodies
-        .iter()
-        .filter(|old| !kept.contains(&old.body))
-        .map(|old| (old.name.clone(), old.body.clone(), !after_names.contains(old.name.as_str())))
-        .collect()
+    before.bodies.iter().filter(|old| !kept.contains(&old.body)).map(|old| (old.clone(), !after_names.contains(old.name.as_str()))).collect()
+}
+
+fn kept_refused_with_faces(name: &str, error: kernel::KernelError, inputs: &[(ModelBody, bool)]) -> kernel::KernelError {
+    let e = name_grazing_cut_face(error, inputs.iter().map(|(body, _)| body));
+    let before: Vec<_> = inputs.iter().map(|(b, used)| (b.name.clone(), b.body.clone(), *used)).collect();
+    kept_refused(name, &e, &before)
 }
 
 /// The feature's error when the check of body `name`, which it keeps, refused it (`e`): naming
@@ -7358,6 +7419,18 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             reads.sketch(doc, id);
         }
     };
+    // A cable's body reads its route (anchors, lengths, diameter), which lives beside the
+    // timeline, and every anchor's placement.
+    if let FeatureKind::CableBody { route } = &f.kind {
+        "cable route".hash(&mut h);
+        match doc.cable_routes.iter().find(|r| r.id == *route) {
+            Some(r) => {
+                serde_json::to_string(r).unwrap_or_default().hash(&mut h);
+                reads.paths.extend(r.anchors.iter().filter(|a| !a.occurrence.is_empty()).map(|a| a.occurrence.clone()));
+            }
+            None => "gone".hash(&mut h),
+        }
+    }
     match &f.kind {
         FeatureKind::Sweep { sketch, path_sketch, path, path_body, rails, .. } => {
             if path_body.is_none() {
@@ -7941,7 +8014,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
     }
     reads.paths.extend(datums);
     if reads.is_empty() && !copied {
-        return if has_captured_anchor {
+        return if has_captured_anchor || matches!(f.kind, FeatureKind::CableBody { .. }) {
             h.finish() | 1
         } else if has_captured_profile {
             h.finish()
@@ -9748,7 +9821,7 @@ impl Model {
                 // A parameter with an error fails the features using it, with that error.
                 let bad_param = param_names(f).into_iter().find_map(|n| perr.get(&n).map(|e| format!("parameter `{n}`: {e}")));
                 // The bodies whose check runs beside the features after this one.
-                let mut apart: Option<(Vec<(String, kernel::KeptCheck)>, Vec<(String, Body, bool)>)> = None;
+                let mut apart: Option<(Vec<(String, kernel::KeptCheck)>, Vec<(ModelBody, bool)>)> = None;
                 let refused = checks.refused(i);
                 let was_refused = refused.is_some();
                 // Capture the code only if the returned error matches the failed call.
@@ -11379,6 +11452,7 @@ pub fn select_profiles(ss: &SolvedSketch, sel: &ProfileSel) -> Result<Vec<Region
         | ProfileSel::WholeBoundaries { .. }
         | ProfileSel::TextRegions { .. }
         | ProfileSel::LinkedFaces { .. }
+        | ProfileSel::Mixed { .. }
         | ProfileSel::SidedCurves { .. } => crate::profile_selection_indices_lenient(ss, sel)?
             .0
             .into_iter()
@@ -11850,6 +11924,7 @@ pub fn feature_operation(f: &Feature) -> Option<Operation> {
         | FeatureKind::BoundaryFill { operation, .. }
         | FeatureKind::Thicken { operation, .. }
         | FeatureKind::SurfaceNetwork { operation, .. } => *operation,
+        FeatureKind::CableBody { .. } => Operation::NewBody,
         _ => return None,
     })
 }
@@ -13180,10 +13255,10 @@ fn unrecorded_touches(pieces: &[Body], touches: &[Vec<usize>]) -> Result<Vec<[us
 
 /// Which of `groups` (of positions in `mb`'s material regions) hold material of the body named
 /// as `mb` before the feature: a face of theirs came from one of its faces. `None` where the
-/// body's lineage is not known.
+/// body's lineage is not known or its record cannot be read.
 fn groups_from_body(mb: &ModelBody, groups: &[Vec<usize>]) -> Option<Vec<bool>> {
     let from = mb.lineage()?.faces_from_body(&mb.name);
-    let record = mb.body.record();
+    let record = mb.body.try_record().ok()?;
     let regions = record.material_regions();
     let holds = |k: usize| {
         let shells = regions.get(k).and_then(|&r| record.regions.get(r)).map(|r| r.shells.as_slice()).unwrap_or_default();
@@ -25470,6 +25545,8 @@ impl PickFrames {
     }
 }
 
+#[path = "eval_cable_body.rs"]
+mod cable_body;
 #[path = "model_cache.rs"]
 mod model_cache;
 #[path = "eval_more.rs"]
@@ -26034,7 +26111,8 @@ fn edge_pick(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) -> kernel:
         return kernel::points::EdgeEnd::NotEdge;
     }
     let reach = pick_reach(st, face);
-    kernel::points::edge_end(b.body.record(), [p.x, p.y, p.z], [n.x, n.y, n.z], reach).unwrap_or(kernel::points::EdgeEnd::NotEdge)
+    let Ok(record) = b.body.try_record() else { return kernel::points::EdgeEnd::NotEdge };
+    kernel::points::edge_end(record, [p.x, p.y, p.z], [n.x, n.y, n.z], reach).unwrap_or(kernel::points::EdgeEnd::NotEdge)
 }
 
 /// The body of `face` when that face is not a plane (with `n`: not a plane square to `n`), so To
@@ -27508,6 +27586,7 @@ fn eval_feature_kind(
         | FeatureKind::Align { .. }
         | FeatureKind::Remove { .. } => more::eval(doc, vals, f, st, warning),
         FeatureKind::Sketch { plane, sketch } => eval_sketch(doc, vals, f, plane, sketch, st, warning, crate::project::LostNames::Fail),
+        FeatureKind::CableBody { route } => apply_traced(doc, st, f, vec![cable_body::tool(doc, f, *route)?], Operation::NewBody, &[]),
         FeatureKind::Extrude { operation, targets, .. }
         | FeatureKind::Pipe { operation, targets, .. }
         | FeatureKind::Revolve { operation, targets, .. }
@@ -29926,9 +30005,32 @@ fn construction_state<'a>(doc: &Document, st: &'a ModelState, comp: u64) -> Resu
     if comp == 0 && !doc.occurrences.is_empty() {
         // Where the design has each body: what is built on it must not depend on the pose a
         // flexible subassembly stands in (`Document::placements_as_designed`).
-        return Ok(std::borrow::Cow::Owned(world_state_as_designed(doc, st)?));
+        return Ok(std::borrow::Cow::Owned(designed_world_reusing(doc, st)?));
     }
     state_in_frame(doc, st, comp)
+}
+
+/// [`world_state_as_designed`] for [`construction_state`], placing again only the bodies its last
+/// call in this evaluation did not place. Each root construction, Move turn and pattern on an edge
+/// of a design with components built the whole placed model afresh, one B-rep transform per placed
+/// body, though the bodies of the components rarely change between two of them (#28144).
+///
+/// The model is the one placing every body gives: a body is taken from the evaluator's
+/// [`FrameBodies`] only when it is the very same body (its shared mesh and data, colour, paint and
+/// split lines) under the very same matrix, bit for bit ([`PlacedBodies::taken`], as
+/// [`world_state_reusing`] does for the model shown), and placing a body reads nothing else; every
+/// other part of the model (names, frames, sketches, constructions, threads) is worked out again.
+/// A body that fails to be placed is never kept, so it fails again with the same error.
+fn designed_world_reusing(doc: &Document, st: &ModelState) -> Result<ModelState> {
+    let cache = st.frame_bodies.upgrade();
+    // Not held while the bodies are placed: copies of the evaluator may share the cache, and one
+    // that finds it taken places its bodies afresh.
+    let mut placed = cache.as_ref().map(|c| std::mem::take(&mut c.lock().unwrap_or_else(|e| e.into_inner()).designed)).unwrap_or_default();
+    let world = world_state_placed(doc, st, &mut placed, doc.placements_as_designed(), false);
+    if let Some(c) = &cache {
+        c.lock().unwrap_or_else(|e| e.into_inner()).designed = placed;
+    }
+    world
 }
 
 /// The line a Move's turn picked on the edge or round face `about` turns about now: where `about`
@@ -30690,6 +30792,9 @@ pub(crate) struct FrameBodies {
     pending: bool,
     /// Entries changed since the last superseded-form release sweep.
     dirty: bool,
+    /// The bodies the last [`construction_state`] of this evaluation placed where the design has
+    /// them ([`designed_world_reusing`]). An evaluation starts without them.
+    designed: PlacedBodies,
 }
 
 impl FrameBodies {
@@ -30699,10 +30804,11 @@ impl FrameBodies {
     /// An evaluation begins; its generation starts when it first moves a body.
     pub(crate) fn next_generation(&mut self) {
         self.pending = true;
+        self.designed = PlacedBodies::default();
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.now.by_source.is_empty() && self.before.by_source.is_empty()
+        self.now.by_source.is_empty() && self.before.by_source.is_empty() && self.designed.by_source.is_empty()
     }
 
     pub(crate) fn take_dirty(&mut self) -> bool {
@@ -30713,7 +30819,7 @@ impl FrameBodies {
     /// `keep_ids` (the model's active and rolled-back states).
     pub(crate) fn release_superseded(&self, keep_ids: &std::collections::HashSet<usize>) {
         self.before.release_superseded(keep_ids);
-        for (source, moved) in self.now.by_source.values() {
+        for (source, moved) in self.now.by_source.values().chain(self.designed.by_source.values()) {
             if !keep_ids.contains(&source.body.solid_id()) && !keep_ids.contains(&moved.body.solid_id()) {
                 moved.body.release_kernel_form();
             }
@@ -30724,6 +30830,7 @@ impl FrameBodies {
     pub(crate) fn release_kernel_forms(&self) {
         self.now.release_kernel_forms();
         self.before.release_kernel_forms();
+        self.designed.release_kernel_forms();
     }
 
     fn begin(&mut self) {
@@ -30909,6 +31016,8 @@ fn world_state_placed(
     // command in a design with placed components more than the copies.
     let reused: Vec<_> = jobs.iter().map(|(b, bm, name)| placed_before.taken(b, bm, name)).collect();
     let fresh: Vec<_> = jobs.iter().zip(&reused).filter(|(_, r)| r.is_none()).map(|(job, _)| job).collect();
+    #[cfg(test)]
+    cost_tests::construction_state::count_placed(fresh.len());
     let mut placed_fresh = kernel::map_on_threads(&fresh, 16, |(b, bm, name)| placed_before.placed(b, bm, name.clone())).into_iter();
     let mut moved = reused.into_iter().map(|r| match r {
         Some(placed) => Some(Ok(placed)),

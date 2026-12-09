@@ -1,5 +1,8 @@
-//! `delta: true` on `execute` and `call_command`: what one command did to the design, in a few
-//! lines, so an agent working one step at a time can check each step before the next.
+//! `delta: true` on `execute`, `call_command` and `batch`: what one command did to the design, in
+//! a few lines, so an agent working one step at a time can check each step before the next. In a
+//! batch every step that keeps an undo step gets its own delta, and step N's "after" is step
+//! N+1's "before", so a step costs one read of the design, not two. A server in step mode
+//! (`Options::step_mode`) adds it unless a call says `delta: false`.
 //!
 //! The design is read before and after the command through the same control methods the tools
 //! use, so it works headless and bridged to the app:
@@ -51,11 +54,12 @@ pub(crate) struct Snapshot {
     failures: Failures,
 }
 
-/// Whether `delta` was asked for. Anything but `true` or `false` is refused before the command
-/// runs, so a typo never builds a step that then goes unchecked.
-pub(crate) fn wanted(a: &Map<String, Value>) -> Result<bool, String> {
+/// Whether `delta` was asked for; `default` when the call does not say (true on a server in step
+/// mode). Anything but `true` or `false` is refused before the command runs, so a typo never
+/// builds a step that then goes unchecked.
+pub(crate) fn wanted(a: &Map<String, Value>, default: bool) -> Result<bool, String> {
     match a.get("delta") {
-        None | Some(Value::Null) => Ok(false),
+        None | Some(Value::Null) => Ok(default),
         Some(Value::Bool(on)) => Ok(*on),
         Some(_) => Err("delta: must be true or false".into()),
     }
@@ -230,7 +234,11 @@ fn reply_warnings(command: &str, reply: &Value) -> Vec<String> {
 
 /// The delta between `before` and the design as it is now, for a command whose reply is `reply`.
 pub(crate) fn delta(b: &mut dyn Backend, command: &str, before: &Snapshot, reply: &Value) -> Value {
-    let after = Snapshot::take(b);
+    between(command, before, &Snapshot::take(b), reply)
+}
+
+/// The delta from `before` to `after`, for `command` whose reply is `reply`.
+pub(crate) fn between(command: &str, before: &Snapshot, after: &Snapshot, reply: &Value) -> Value {
     let mut unavailable = Vec::new();
     let mut problems: Vec<String> = Vec::new();
     let mut warnings = reply_warnings(command, reply);
