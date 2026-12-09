@@ -2,7 +2,7 @@
 //! fallback is an extrude cap whose sketch loop changed (`Document::anchored_face_indices`).
 use crate::config::ConfigFaceTarget;
 use crate::{DocError, Document, EmbossFace, FeatureKind, Model, ModelBody, ModelState, PlaneRef, Result};
-use cad_values::Plane;
+use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use solidcraft_geom::prelude::*;
@@ -528,12 +528,17 @@ impl Document {
                 return Err(DocError::Invalid("attached plane nesting exceeds budget".into()));
             }
             match plane {
-                PlaneRef::Face { anchor: Some(anchor), name, at, plane: saved } => {
+                PlaneRef::Face { anchor: Some(anchor), name, at, plane: saved, centred } => {
                     let found = match doc.resolve_face_anchor_saved(anchor, author, state, Some(saved)) {
                         Ok(found) => found,
                         Err(error) => doc.old_cap_plane(anchor, name.as_deref(), *at, saved, state).ok_or(error)?,
                     };
-                    let (resolved, note) = found;
+                    let (mut resolved, note) = found;
+                    // The middle of the face as it is now, on the face's plane.
+                    if *centred && let Some(centre) = doc.face_anchor_centre(anchor, author, state) {
+                        let n = resolved.normal();
+                        resolved.origin = centre - n * (centre - resolved.origin).dot(n);
+                    }
                     *plane = PlaneRef::Custom { plane: resolved };
                     Ok(note)
                 }
@@ -559,6 +564,17 @@ pub enum FaceAttachmentStatus {
     Legacy { plane: Option<Plane> },
     Healthy { plane: Plane, target: ConfigFaceTarget, path: Vec<u64> },
     Lost { message: String, repair_plane: Option<Plane> },
+}
+
+/// The area centroid of faces `indices` of `body` together, in the body's own coordinates, from
+/// each face's exact surface and trim (`Body::face_centroid`). `None` when they have no area.
+pub fn face_centroid(body: &ModelBody, indices: &[usize]) -> Option<Vec3> {
+    let (area, moment) = indices
+        .iter()
+        .filter_map(|i| body.body.face_centroid(*i).ok().flatten())
+        .filter(|(a, c)| *a > 0.0 && c.is_finite())
+        .fold((0.0, Vec3::ZERO), |(a, m), (fa, c)| (a + fa, m + c * fa));
+    (area > 0.0).then(|| moment * (1.0 / area)).filter(|c| c.is_finite())
 }
 
 fn map_plane(matrix: &crate::Mat, plane: &Plane) -> Result<Plane> {
@@ -765,6 +781,16 @@ impl Document {
 
     pub fn resolve_face_anchor(&self, anchor: &FaceAnchor, author: u64, state: &ModelState) -> Result<Plane> {
         self.resolve_face_anchor_saved(anchor, author, state, None).map(|(plane, _)| plane)
+    }
+
+    /// The middle of the face an attachment holds, as `state` has it, in the author's frame: the
+    /// area centroid of its pieces together. `None` when the face or its area can't be found, so
+    /// the plane keeps the origin the attachment gives it.
+    pub fn face_anchor_centre(&self, anchor: &FaceAnchor, author: u64, state: &ModelState) -> Option<Vec3> {
+        let body = self.anchored_body(state, &anchor.target)?;
+        let (indices, _) = self.anchored_face_indices(state, body, &anchor.target).ok()?;
+        let centre = face_centroid(body, &indices)?;
+        Some(crate::apply_point(&anchor.source_to_author(self, author, body).ok()?, centre))
     }
 
     /// [`Document::resolve_face_anchor`] with the note of an attachment found by fallback
@@ -1135,7 +1161,7 @@ mod tests {
         let (doc, body, index, picked) = fixture();
         let anchor = doc.capture_face_anchor(&body, index, &picked, &[], 0, &[]).unwrap();
         let plane = PlaneRef::Offset {
-            base: Box::new(PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor.clone())) }),
+            base: Box::new(PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor.clone())), centred: false }),
             distance: "2".into(),
         };
         let mut state = ModelState::default();
@@ -1229,7 +1255,7 @@ mod tests {
             .add_feature(
                 FeatureKind::Sketch {
                     plane: PlaneRef::Offset {
-                        base: Box::new(PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: None }),
+                        base: Box::new(PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: None, centred: false }),
                         distance: "2".into(),
                     },
                     sketch: solidcraft_sketch::Sketch::new(),
@@ -1273,7 +1299,7 @@ mod tests {
         let sk = doc
             .add_feature(
                 FeatureKind::Sketch {
-                    plane: PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)) },
+                    plane: PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)), centred: false },
                     sketch,
                 },
                 None,

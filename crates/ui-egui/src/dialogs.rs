@@ -1960,6 +1960,15 @@ impl Dialog {
                 }
                 continue;
             }
+            // A sketch selected for Offset Plane stands for the plane it lies on.
+            if matches!(d.kind, Kind::OffsetPlane { .. })
+                && offset_base_sketch(s, sel).is_some()
+                && let Some(inp) = d.inputs.first_mut()
+                && inp.items.is_empty()
+            {
+                inp.items.push(sel.clone());
+                continue;
+            }
             // Planar-only inputs take planar faces only.
             let planar_ok = match sel {
                 Sel::Face { body, index, .. } if matches!(d.kind, Kind::Sketch) => sketch_plane_face(s, body, *index).is_some(),
@@ -2732,6 +2741,15 @@ impl Dialog {
         {
             return None;
         }
+        // Offset Plane's Plane: a curve of a sketch, not the one open, picks the sketch.
+        if matches!(self.kind, Kind::OffsetPlane { .. })
+            && self.active == 0
+            && let Hit::SketchCurve { sketch, .. } = h
+            && s.active_sketch != Some(*sketch)
+        {
+            let sel = Sel::Feature { id: *sketch };
+            return offset_base_sketch(s, &sel).map(|_| sel);
+        }
         // Features are also picked on the canvas: a face stands for the feature that made it.
         if inp.accept == selection::FEATURES {
             return match h {
@@ -2906,6 +2924,14 @@ impl Dialog {
         if self.refuse_sketch(s, id) {
             return true;
         }
+        // Offset Plane's Plane: the plane the sketch lies on.
+        if self.active == 0 && matches!(self.kind, Kind::OffsetPlane { .. }) && offset_base_sketch(s, &Sel::Feature { id }).is_some() {
+            if let Some(input) = self.inputs.first_mut() {
+                input.items.clear();
+            }
+            self.pick(s, Sel::Feature { id });
+            return true;
+        }
         if self.active != 0
             || !matches!(self.kind, Kind::Extrude { .. } | Kind::Revolve { .. } | Kind::Emboss { .. })
             || !self.inputs.first().is_some_and(|i| i.accept & PROFILES != 0)
@@ -3036,6 +3062,10 @@ impl Dialog {
         }
         if let Some(key) = stored_input_reference_key(self, self.active) {
             self.extra.remove(key);
+        }
+        // A plane picked again is a new pick: an older face plane no longer keeps its origin.
+        if self.active == 0 && matches!(self.kind, Kind::OffsetPlane { .. }) {
+            self.extra.remove("keep_origin");
         }
         if self.active == 1 {
             coil_diameter_from_pick(s, &mut self.kind, &sel);
@@ -9904,7 +9934,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     }
                 }
             };
-            match offset_through_point(d) {
+            let mut p = match offset_through_point(d) {
                 // A null `offset` keeps the descriptor's distance out: the plane goes through the point.
                 Some(point) => {
                     // Keep the saved reference until the point is cleared or replaced.
@@ -9912,11 +9942,18 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                         Some(saved) => saved.clone(),
                         None => construct_ref(app, point)?,
                     };
-                    ("construct.plane.offset", json!({"base": base, "through": through, "offset": null}))
+                    json!({"base": base, "through": through, "offset": null})
                 }
                 // A null `through` keeps a saved snap point (`extra`) out: the plane is at the distance.
-                None => ("construct.plane.offset", json!({"base": base, "through": null})),
+                None => json!({"base": base, "through": null}),
+            };
+            // An older face plane, its face still picked: its origin stays where it was.
+            if let Some(kept) = d.extra.get("keep_origin")
+                && sels(d, 0).first().and_then(|x| serde_json::to_value(x).ok()).as_ref() == Some(kept)
+            {
+                p["centred"] = json!(false);
             }
+            ("construct.plane.offset", p)
         }
         Kind::MeshConvert { tolerance, method, repair } => {
             need(0, "the mesh body")?;
@@ -11952,9 +11989,19 @@ fn angle_plane_from_line(app: &SolveApp, d: &Dialog, direction_only: bool) -> Re
 fn plane_arg(app: &SolveApp, sel: Option<&Sel>) -> Result<Value, String> {
     match sel {
         Some(Sel::Plane { name }) => Ok(json!(name)),
+        Some(sketch @ Sel::Feature { .. }) if offset_base_sketch(&app.session, sketch).is_some() => {
+            Ok(json!({"sketch": offset_base_sketch(&app.session, sketch)}))
+        }
         Some(face @ Sel::Face { .. }) => crate::sketch_attachment_ui::face_plane(app, face).ok_or("the picked face is no longer in the model".into()),
-        _ => Err("pick an origin or construction plane, or a planar face".into()),
+        _ => Err("pick an origin or construction plane, a planar face or a sketch".into()),
     }
+}
+
+/// The sketch an Offset Plane's Plane pick stands for: a sketch of the model picked whole (in the
+/// Browser, the History or on one of its curves), whose plane the new plane is parallel to.
+pub(crate) fn offset_base_sketch(s: &Session, sel: &Sel) -> Option<u64> {
+    let Sel::Feature { id } = sel else { return None };
+    s.doc.feature(*id).filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| f.id)
 }
 
 /// The point an Offset Plane dialog puts its plane through, when one is picked.
@@ -12094,6 +12141,10 @@ pub(crate) fn plane_sel(s: &Session, pl: &PlaneRef) -> Option<Sel> {
         // The point picked on the face: the plane's origin can lie off the face (#3567).
         PlaneRef::Face { at, .. } => face_sel(s, *at),
         PlaneRef::Flipped { base, .. } => plane_sel(s, base),
+        PlaneRef::Sketch { sketch } => match sketch.as_ref() {
+            solidcraft_engine::doc::construct::GeoRef::SketchPlane { sketch } => Some(Sel::Feature { id: *sketch }),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -12144,6 +12195,14 @@ fn refill_plane_input(s: &Session, d: &mut Dialog, component: u64, base: &PlaneR
 
 fn refill_offset_base(s: &Session, d: &mut Dialog, component: u64, base: &PlaneRef) {
     refill_plane_input(s, d, component, base, 0, "base");
+    // A face plane made before planes took the face's middle keeps its origin while the same
+    // face stays picked (`centred: false`), so an edit leaves it, and what is on it, in place.
+    if let PlaneRef::Face { centred: false, .. } = base
+        && let Some(face) = d.inputs.first().and_then(|i| i.items.first())
+        && let Ok(face) = serde_json::to_value(face)
+    {
+        d.extra.insert("keep_origin".into(), face);
+    }
 }
 
 pub(crate) fn op_index(o: &Operation) -> usize {

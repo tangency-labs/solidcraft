@@ -204,6 +204,13 @@ pub(crate) fn plane_description(doc: &solidcraft_engine::doc::Document, plane: &
             PlaneRef::Construction { feature, .. } => {
                 doc.feature(feature.0).map(|f| f.name.clone()).unwrap_or_else(|| tr!("sketch_panel.plane_fixed").to_owned())
             }
+            // A sketch's plane: the sketch, by name, as a construction plane is.
+            PlaneRef::Sketch { sketch } => match sketch.as_ref() {
+                solidcraft_engine::doc::construct::GeoRef::SketchPlane { sketch } => {
+                    doc.feature(*sketch).map(|f| f.name.clone()).unwrap_or_else(|| tr!("sketch_panel.plane_fixed").to_owned())
+                }
+                _ => tr!("sketch_panel.plane_fixed").to_owned(),
+            },
             PlaneRef::Offset { base: b, distance } => tr!("sketch_panel.plane_offset", plane = &base(b), distance = distance),
             PlaneRef::AtAngle { base: b, angle, .. } => tr!("sketch_panel.plane_angle", plane = &base(b), angle = angle),
             PlaneRef::Flipped { base: b, .. } => tr!("sketch_panel.plane_flipped", plane = &base(b)),

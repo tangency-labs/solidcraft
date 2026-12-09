@@ -1970,7 +1970,23 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             let b = ctx.doc.resolve_plane_in(ctx.vals, base, ctx.depth + 1, ctx.component, Some(ctx.st))?;
             Ok(kernel::datum::plane_through_point(&b, point(ctx, at)?)?)
         }
+        PlaneRef::Sketch { sketch } => match sketch.as_ref() {
+            GeoRef::SketchPlane { sketch } => sketch_centre_plane(ctx.st, *sketch),
+            _ => Err(bad("pick a sketch")),
+        },
         _ => ctx.doc.resolve_plane_in(ctx.vals, p, ctx.depth + 1, ctx.component, Some(ctx.st)),
+    }
+}
+
+/// The plane sketch `id` lies on as `st` has it, with its origin moved to the middle of its
+/// geometry: the centre of the box round its curves in the sketch's own axes, which keep their
+/// directions. A sketch with no curves keeps its own origin. What [`PlaneRef::Sketch`] resolves to.
+pub fn sketch_centre_plane(st: &ModelState, id: u64) -> Result<Plane> {
+    let ss = st.sketch(id).ok_or_else(|| DocError::Unknown(format!("sketch {id}")))?;
+    let middle = ss.sketch.bounds().map(|(lo, hi)| (lo + hi) * 0.5).filter(|c| c.x.is_finite() && c.y.is_finite());
+    match middle {
+        Some(c) => Plane::new(ss.plane.to_world(c), ss.plane.x, ss.plane.y).ok_or_else(|| bad("degenerate plane")),
+        None => Ok(ss.plane),
     }
 }
 
@@ -2145,7 +2161,7 @@ impl PlaneRef {
                 v.extend(reference.as_deref_mut());
                 v
             }
-            PlaneRef::AlongPath { path, .. } => vec![path.as_mut()],
+            PlaneRef::AlongPath { path, .. } | PlaneRef::Sketch { sketch: path } => vec![path.as_mut()],
             PlaneRef::ThroughPoint { base, point } => {
                 let mut refs = base.refs_mut();
                 refs.push(point.as_mut());

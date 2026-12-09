@@ -255,6 +255,67 @@ fn offset_plane_on_a_face_reopens_with_the_face() {
     assert!(matches!(plane, Some(solidcraft_engine::doc::construct::ConstructGeom::Plane(pl)) if (pl.origin.y + 10.0).abs() < 1e-9), "{plane:?}");
 }
 
+/// Offset Plane from a sketch: a sketch selected before the tool starts, or clicked in the
+/// Browser or History while its Plane waits, is the plane it is built on; the arrow sits at the
+/// middle of the sketch's geometry, and the plane comes out there.
+#[test]
+fn offset_plane_takes_a_sketch_as_its_plane() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Outline"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [100, 100], "p1": [140, 120]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Outline").unwrap().id;
+    h.app.session.selection = vec![Sel::Feature { id: sketch }];
+    h.app.start("construct.plane.offset");
+    h.frames(1);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, vec![Sel::Feature { id: sketch }]);
+    let (at, n) = crate::canvas::anchor(&h.app, d).unwrap();
+    assert!((at - Vec3::new(120.0, 110.0, 0.0)).len() < 1e-9 && n.is_some_and(|n| (n.z - 1.0).abs() < 1e-9), "{at:?} {n:?}");
+    let commands = apply_commands(&h.app, d).unwrap();
+    assert_eq!(commands[0].1["base"], json!({"sketch": sketch}));
+    // Cleared, then the sketch clicked in the Browser.
+    h.app.dialog.as_mut().unwrap().inputs[0].items.clear();
+    assert!(crate::browser::pick_sketch_into_dialog(&mut h.app, sketch));
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Feature { id: sketch }]);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let (id, _, pl) = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().next().expect("the plane");
+    assert!((pl.origin.x - 120.0).abs() < 1e-6 && (pl.origin.y - 110.0).abs() < 1e-6, "{pl:?}");
+    // It reopens with the sketch picked.
+    let reopened = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert_eq!(reopened.inputs[0].items, vec![Sel::Feature { id: sketch }]);
+}
+
+/// An Offset Plane on a face from a design saved before planes took the face's middle: editing it
+/// with its face still picked keeps its origin where it was (`centred: false`), so what is
+/// sketched on it stays put; a new face pick takes the face's middle.
+#[test]
+fn an_older_offset_plane_on_a_face_keeps_its_origin_when_edited() {
+    let mut app = app_with(json!([
+        {"command":"solid.box","params":{"length":40,"width":20,"height":10,"body_name":"Plate"}},
+        {"command":"construct.plane.offset","params":{"base":{"face":[30,15,10]},"offset":5,"centred":false,"name":"Old"}}
+    ]));
+    let old = app.session.doc.find_feature("Old").unwrap().clone();
+    let d = crate::dialogs::for_feature(&app, old.id, None).unwrap();
+    let (edit, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!(p["params"]["centred"], json!(false), "{p}");
+    app.session.execute(&edit, &p).unwrap();
+    let state = app.session.model.state();
+    let plane = state.construct.iter().find(|c| c.name == "Old").map(|c| c.geom.clone());
+    assert!(
+        matches!(plane, Some(solidcraft_engine::doc::construct::ConstructGeom::Plane(pl)) if pl.origin.len() < 15.0 + 1e-9 && (pl.origin.z - 15.0).abs() < 1e-9),
+        "{plane:?}"
+    );
+    // The face picked again: the edit takes its middle.
+    let mut d = crate::dialogs::for_feature(&app, old.id, None).unwrap();
+    let face = d.inputs[0].items[0].clone();
+    d.inputs[0].items.clear();
+    d.pick(&app.session, face);
+    let (_, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert!(p["params"].get("centred").is_none(), "{p}");
+}
+
 /// #15151: the preview used the design's YZ plane, but OK offset the active component's YZ.
 #[test]
 fn offset_plane_in_a_rotated_component_keeps_the_picked_world_plane() {

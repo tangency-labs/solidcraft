@@ -357,3 +357,114 @@ fn plane_at_angle_rejects_bad_face_picks_without_panicking() {
         assert_eq!(s.doc.features.len(), features, "{base}");
     }
 }
+
+fn near(a: Vec3, b: Vec3) -> bool {
+    (a - b).len() < 1e-6
+}
+
+/// Offset Plane from a sketch: parallel to the sketch's plane, with the sketch's axes and its
+/// origin at the middle of the sketch's geometry (the centre of the box round its curves), and it
+/// follows the sketch as its curves change. A sketch on a face follows the face.
+#[test]
+fn offset_plane_from_a_sketch_sits_over_the_middle_of_the_sketch() {
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 100], "p1": [140, 120]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "construct.plane.offset", json!({"base": {"sketch": sketch}, "offset": 5, "name": "OverSketch"}));
+    let over = plane(&s, "OverSketch");
+    assert!(near(over.origin, Vec3::new(120.0, 110.0, 5.0)), "{over:?}");
+    assert!(near(over.x, Vec3::X) && near(over.y, Vec3::Y), "{over:?}");
+    let FeatureKind::ConstructionPlane { plane: PlaneRef::Offset { base, .. } } = &s.doc.find_feature("OverSketch").unwrap().kind else {
+        panic!("offset plane")
+    };
+    assert!(matches!(base.as_ref(), PlaneRef::Sketch { .. }), "{base:?}");
+
+    // A line drawn out to x = 200 widens the sketch's box: the middle moves to x = 150.
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.line", json!({"points": [[140, 110], [200, 110]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(near(plane(&s, "OverSketch").origin, Vec3::new(150.0, 110.0, 5.0)), "{:?}", plane(&s, "OverSketch"));
+    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(near(plane(&reopened, "OverSketch").origin, Vec3::new(150.0, 110.0, 5.0)));
+
+    // By name too; a sketch on the top of a 40 x 20 x 10 box moves up with it.
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [30, 15, 10]}, "project_edges": false, "name": "OnTop"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 5], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "construct.plane.offset", json!({"base": {"sketch": "OnTop"}, "offset": 3, "name": "OverTop"}));
+    let top = plane(&s, "OverTop");
+    assert!((top.origin.z - 13.0).abs() < 1e-9 && (top.normal().z - 1.0).abs() < 1e-9, "{top:?}");
+    run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"height": "25"}}));
+    assert!((plane(&s, "OverTop").origin.z - 28.0).abs() < 1e-9, "{:?}", plane(&s, "OverTop"));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+
+    // Not a sketch, or no such sketch: refused, nothing added.
+    for base in [json!({"sketch": "Block"}), json!({"sketch": 9999}), json!({"sketch": true}), json!({"sketch": sketch, "offset": 1})] {
+        let features = s.doc.features.len();
+        assert!(s.execute("construct.plane.offset", &json!({"base": base, "offset": 5})).is_err(), "{base}");
+        assert_eq!(s.doc.features.len(), features, "{base}");
+    }
+}
+
+/// Offset Plane from a planar face: its origin is the middle of the face (its area centroid), not
+/// where the world origin falls on the face, and it follows the middle when the face is resized.
+#[test]
+fn offset_plane_from_a_face_sits_over_the_middle_of_the_face_and_follows_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "name": "Block"}));
+    run(&mut s, "construct.plane.offset", json!({"base": {"face": [30, 15, 10]}, "offset": 5, "name": "Above"}));
+    // The top face runs over [0, 40] x [0, 20]: its middle is (20, 10).
+    let above = plane(&s, "Above");
+    assert!(near(above.origin, Vec3::new(20.0, 10.0, 15.0)), "{above:?}");
+    assert!((above.normal().z - 1.0).abs() < 1e-9, "{above:?}");
+    // The side face x = 40 runs over y in [0, 20] and z in [0, 10]: its middle is (40, 10, 5).
+    run(&mut s, "construct.plane.offset", json!({"base": {"face": [40, 2, 2]}, "offset": 3, "name": "Side"}));
+    assert!(near(plane(&s, "Side").origin, Vec3::new(43.0, 10.0, 5.0)), "{:?}", plane(&s, "Side"));
+    // A fixed pick keeps the middle the face has now.
+    run(&mut s, "construct.plane.offset", json!({"base": {"face": [30, 15, 10], "fixed": true}, "offset": 1, "name": "Fixed"}));
+    assert!(near(plane(&s, "Fixed").origin, Vec3::new(20.0, 10.0, 11.0)), "{:?}", plane(&s, "Fixed"));
+
+    // Longer, wider and taller: the top's middle is now (30, 15) at z = 12.
+    run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"length": "60", "width": "30", "height": "12"}}));
+    assert!(near(plane(&s, "Above").origin, Vec3::new(30.0, 15.0, 17.0)), "{:?}", plane(&s, "Above"));
+    assert!(near(plane(&s, "Side").origin, Vec3::new(63.0, 15.0, 6.0)), "{:?}", plane(&s, "Side"));
+    assert!(near(plane(&s, "Fixed").origin, Vec3::new(20.0, 10.0, 11.0)), "{:?}", plane(&s, "Fixed"));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(near(plane(&reopened, "Above").origin, Vec3::new(30.0, 15.0, 17.0)));
+
+    // A 20 x 20 square cut from the corner at the origin leaves an L of 1400 mm²: its middle is
+    // ((1800·30 - 400·10) / 1400, (1800·15 - 400·10) / 1400) = (35.714…, 16.428…).
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 40, "corner": [0, 0, -1], "operation": "cut"}));
+    let l = plane(&s, "Above");
+    assert!(near(l.origin, Vec3::new(50_000.0 / 1400.0, 23_000.0 / 1400.0, 17.0)), "{l:?}");
+}
+
+/// A design saved before Offset Plane took the face's middle keeps its plane where it was saved,
+/// where the world origin falls on the face, through a rebuild, a save and an edit of the plane
+/// that keeps its face (`centred: false`, as the window sends it).
+#[test]
+fn an_older_offset_plane_from_a_face_keeps_its_origin() {
+    // As 0.59 saved a 40 x 20 x 10 box with a plane 5 mm over its top.
+    let saved = r#"{"features":[{"body_names":["Body1"],"corner":[0.0,0.0,0.0],"height":"10","id":1,"length":"40","name":"Block","operation":"new_body","param_names":["d1","d2","d3"],"suppressed":false,"type":"box","width":"20"},{"id":2,"name":"FromFace","param_names":["d4"],"plane":{"base":{"anchor":{"author_path":[],"component":0,"coordinates":[0.0,0.0],"path":[],"target":{"body":"Body1","certificate":{"axis":2,"high":true,"kind":"box"},"name":"F1:+z","origin_feature":1,"point":[0.0,0.0,10.0]},"x_axis":[1.0,0.0]},"at":[30.0,15.0,10.0],"name":"F1:+z","plane":{"origin":[0.0,0.0,10.0],"x_dir":[1.0,0.0,0.0],"y_dir":[0.0,1.0,0.0]},"type":"face"},"distance":"5","type":"offset"},"suppressed":false,"type":"construction_plane"}],"format":"solidcraft/84","name":"before","next_component_color_index":0,"next_id":3,"params":[],"reserved_body_names":["Body1"],"units":"mm"}"#;
+    let mut s = Session::new(Document::from_json(saved).unwrap());
+    assert!(near(plane(&s, "FromFace").origin, Vec3::new(0.0, 0.0, 15.0)), "{:?}", plane(&s, "FromFace"));
+    let json = s.doc.to_json();
+    assert!(!json.contains("centred"), "{json}");
+    run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"height": "12"}}));
+    assert!(near(plane(&s, "FromFace").origin, Vec3::new(0.0, 0.0, 17.0)), "{:?}", plane(&s, "FromFace"));
+    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(near(plane(&reopened, "FromFace").origin, Vec3::new(0.0, 0.0, 17.0)));
+    let edit = |centred: Value| {
+        json!({"feature": "FromFace", "command": "construct.plane.offset",
+            "params": {"base": {"face": [30, 15, 12]}, "offset": "6", "centred": centred}})
+    };
+    run(&mut s, "timeline.redefine", edit(json!(false)));
+    assert!(near(plane(&s, "FromFace").origin, Vec3::new(0.0, 0.0, 18.0)), "{:?}", plane(&s, "FromFace"));
+    assert!(s.execute("timeline.redefine", &edit(json!("no"))).is_err());
+    // Picked again without it: the plane takes the face's middle.
+    run(&mut s, "timeline.redefine", edit(Value::Null));
+    assert!(near(plane(&s, "FromFace").origin, Vec3::new(20.0, 10.0, 18.0)), "{:?}", plane(&s, "FromFace"));
+}
