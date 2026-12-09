@@ -2603,8 +2603,9 @@ fn loops_sharing_only_a_rigid_joint_are_solved_apart() {
     assert!(near(place(&s, "Arm", Vec3::new(10.0, 0.0, 0.0)), Vec3::new(0.0, 10.0, 0.0)), "{:?}", place(&s, "Arm", Vec3::new(10.0, 0.0, 0.0)));
 }
 
-/// Two links writing one value: whichever carries a driven dial's turn into the loop, the turn
-/// is followed (here dial A turns gear B, which turns the rocker, before dial D rewrites B).
+/// Two links writing one value (legacy or hand-edited design): whichever carries a driven dial's
+/// turn into the loop, the turn is followed (here dial A turns gear B, which turns the rocker,
+/// before dial D rewrites B).
 #[test]
 fn a_turn_carried_in_by_any_link_is_followed() {
     let (mut s, _, _) = four_bar();
@@ -2614,14 +2615,26 @@ fn a_turn_carried_in_by_any_link_is_followed() {
     }
     run(&mut s, "joint.motion_link", json!({"a": "A", "b": "B", "ratio": 1}));
     run(&mut s, "joint.motion_link", json!({"a": "B", "b": "Rocker", "ratio": 0.5}));
-    run(&mut s, "joint.motion_link", json!({"a": "D", "b": "B", "ratio": 1}));
+    // `joint.motion_link` refuses a second link onto B; inject one directly to cover legacy files.
+    let (d, b) = (joint(&s, "D"), joint(&s, "B"));
+    s.doc_mut().assembly.links.push(solidcraft_doc::joints::MotionLink {
+        a: d,
+        ia: 0,
+        b,
+        ib: 0,
+        ratio: 1.0,
+        offset: 0.0,
+        coupling: None,
+        lift: Vec::new(),
+        carried_cam: false,
+    });
     let r = run(&mut s, "joint.drive", json!({"joint": "A", "value": 720}));
     assert!(r["stopped_by_loop"].is_object(), "{r}");
 }
 
-/// Several links writing one value: every value a link chain starts from can move to close the
-/// loop, whichever of them the link order lets through (here dial A's, before dial B rewrites
-/// the gear).
+/// Several links writing one value (legacy or hand-edited design): every value a link chain starts
+/// from can move to close the loop, whichever of them the link order lets through (here dial A's,
+/// before dial B rewrites the gear).
 #[test]
 fn a_loop_value_moves_through_whichever_link_carries_it() {
     let (mut s, _, q0) = four_bar();
@@ -2631,7 +2644,19 @@ fn a_loop_value_moves_through_whichever_link_carries_it() {
     }
     run(&mut s, "joint.motion_link", json!({"a": "A", "b": "G", "ratio": 1}));
     run(&mut s, "joint.motion_link", json!({"a": "G", "b": "Rocker", "ratio": 1}));
-    run(&mut s, "joint.motion_link", json!({"a": "B", "b": "G", "ratio": 1}));
+    // `joint.motion_link` refuses a second link onto G; inject one directly to cover legacy files.
+    let (b, g) = (joint(&s, "B"), joint(&s, "G"));
+    s.doc_mut().assembly.links.push(solidcraft_doc::joints::MotionLink {
+        a: b,
+        ia: 0,
+        b: g,
+        ib: 0,
+        ratio: 1.0,
+        offset: 0.0,
+        coupling: None,
+        lift: Vec::new(),
+        carried_cam: false,
+    });
     let r = run(&mut s, "joint.drive", json!({"joint": "Crank", "value": 60}));
     assert!(r["stopped_by_loop"].is_null() && r["conflicts"].as_array().map(Vec::len) == Some(0), "{r}");
     assert!(near(place(&s, "Rocker", q0), rocker_pin(0.0, 60.0, q0)), "{:?}", place(&s, "Rocker", q0));
@@ -3326,6 +3351,71 @@ fn a_motion_link_can_replace_another_by_index() {
     let bad = json!({"a": "Car", "b": "Cart", "ratio": 1, "link": -1});
     assert!(s.execute("joint.motion_link", &bad).is_err(), "{bad}");
     assert_eq!(s.doc.assembly.links.len(), 2);
+}
+
+/// #29577: `joint.motion_link` enforces the same single-follower and acyclic-chain rules as
+/// `joint.rack_pinion`, `joint.gear`, `joint.screw`, and `joint.cam`. A second link onto the same
+/// driven value (whether from `joint.motion_link` or a coupling), a cycle, or a replacement that
+/// collides with another link is refused without modifying the assembly; distinct DOFs of one
+/// multi-DOF joint may still follow separate links.
+#[test]
+fn motion_link_refuses_duplicate_followers_and_cycles() {
+    let mut s = Session::default();
+    for (name, x) in [("Ground", 0.0), ("WheelA", 80.0), ("WheelB", 100.0), ("Bar", 120.0), ("Nut", 140.0)] {
+        part(&mut s, name, [x, 0.0, -5.0]);
+    }
+    let g = occ(&s, "Ground");
+    run(&mut s, "occurrence.ground", json!({"occurrence": g, "grounded": true}));
+    pin(&mut s, "revolute", "TurnA", "Ground", "WheelA", Vec3::new(80.0, 0.0, 0.0), Vec3::Z);
+    pin(&mut s, "revolute", "TurnB", "Ground", "WheelB", Vec3::new(100.0, 0.0, 0.0), Vec3::Z);
+    pin(&mut s, "slider", "Slide", "Ground", "Bar", Vec3::new(120.0, 0.0, 0.0), Vec3::X);
+    pin(&mut s, "cylindrical", "Cyl", "Ground", "Nut", Vec3::new(140.0, 0.0, 0.0), Vec3::Z);
+
+    let refused = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+
+    // First link onto Slide succeeds; second link onto Slide is refused by both motion_link and rack_pinion.
+    run(&mut s, "joint.motion_link", json!({"a": "TurnA", "b": "Slide", "ratio": 0.1}));
+    let err = refused(&mut s, "joint.motion_link", json!({"a": "TurnB", "b": "Slide", "ratio": 0.2}));
+    assert!(err.contains("Slide already follows a motion link"), "{err}");
+    let err = refused(&mut s, "joint.rack_pinion", json!({"a": "TurnB", "b": "Slide", "radius": 10}));
+    assert!(err.contains("Slide already follows a motion link"), "{err}");
+    assert_eq!(s.doc.assembly.links.len(), 1);
+
+    // Driving TurnA still moves Slide as the sole link specifies (90 deg * 0.1 = 9 mm).
+    run(&mut s, "joint.drive", json!({"joint": "TurnA", "value": 90}));
+    let l = run(&mut s, "joint.list", json!({}));
+    let slide = l["joints"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|j| j["name"] == "Slide")
+        .and_then(|j| j["values"][0]["value"].as_f64())
+        .unwrap_or(f64::NAN);
+    assert!((slide - 9.0).abs() < 1e-9, "{l}");
+
+    // Cycle refusal: TurnA -> Slide -> TurnB -> TurnA (and direct 2-cycle Slide -> TurnA).
+    let err = refused(&mut s, "joint.motion_link", json!({"a": "Slide", "b": "TurnA", "ratio": 10}));
+    assert!(err.contains("TurnA already drives Slide"), "{err}");
+    run(&mut s, "joint.motion_link", json!({"a": "Slide", "b": "TurnB", "ratio": 1}));
+    let err = refused(&mut s, "joint.motion_link", json!({"a": "TurnB", "b": "TurnA", "ratio": 1}));
+    assert!(err.contains("TurnA already drives TurnB"), "{err}");
+
+    // Replacing an existing link onto the same follower is allowed, while replacing link 0 so it
+    // duplicates link 1's follower or forms a cycle with link 1 is refused.
+    run(&mut s, "joint.motion_link", json!({"a": "TurnA", "b": "Slide", "ratio": 0.2, "link": 0}));
+    let err = refused(&mut s, "joint.motion_link", json!({"a": "TurnA", "b": "TurnB", "ratio": 1, "link": 0}));
+    assert!(err.contains("TurnB already follows a motion link"), "{err}");
+    let err = refused(&mut s, "joint.motion_link", json!({"a": "TurnB", "b": "Slide", "ratio": 1, "link": 0}));
+    assert!(err.contains("Slide already drives TurnB"), "{err}");
+    assert_eq!(s.doc.assembly.links.len(), 2);
+
+    // Distinct DOFs on a multi-DOF joint (Cyl ib=0 rotation and ib=1 slide) can each follow a link,
+    // while a second link onto the same DOF is refused.
+    run(&mut s, "joint.motion_link", json!({"a": "TurnA", "b": "Cyl", "ib": 0, "ratio": 1}));
+    run(&mut s, "joint.motion_link", json!({"a": "Slide", "b": "Cyl", "ib": 1, "ratio": 1}));
+    let err = refused(&mut s, "joint.motion_link", json!({"a": "TurnB", "b": "Cyl", "ib": 1, "ratio": 2}));
+    assert!(err.contains("Cyl already follows a motion link"), "{err}");
+    assert_eq!(s.doc.assembly.links.len(), 4);
 }
 
 /// A link between an angle and a distance takes its ratio in b's units per a's, like its offset:

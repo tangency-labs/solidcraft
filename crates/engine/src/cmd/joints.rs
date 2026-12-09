@@ -3059,32 +3059,21 @@ fn motion_link(s: &mut Session, p: &Value) -> Result<Value> {
         None => 0.0,
     };
     let ratio = ratio * ratio_scale(s, a, ia, b, ib);
-    if let Some(why) = super::component_link::linked_coupling_refusal(s, a, b) {
-        return Err(bad(cmd, why));
-    }
     let l = MotionLink { a, ia, b, ib, ratio, offset, coupling: None, lift: Vec::new(), carried_cam: false };
+    let replace = validate_motion_link_slot(s, p, cmd, &l)?;
     // Add the link, or put it in place of link `link`, as the coupling commands do. The offset is
     // the one typed, for a plain link keeps exactly what it was given, new or replacing.
-    let index = match p.get("link") {
+    let doc = s.doc_mut();
+    let index = match replace {
+        Some(i) => {
+            if let Some(slot) = doc.assembly.links.get_mut(i) {
+                *slot = l;
+            }
+            i
+        }
         None => {
-            let doc = s.doc_mut();
             doc.assembly.links.push(l);
             doc.assembly.links.len() - 1
-        }
-        Some(v) => {
-            let i = v
-                .as_u64()
-                .and_then(|i| usize::try_from(i).ok())
-                .filter(|i| *i < s.doc.assembly.links.len())
-                .ok_or_else(|| bad(cmd, "no such motion link"))?;
-            // The link replaced may be one a flexible occurrence has from its linked design.
-            if let Some(old) = s.doc.assembly.links.get(i)
-                && let Some(why) = super::component_link::linked_coupling_refusal(s, old.a, old.b)
-            {
-                return Err(bad(cmd, why));
-            }
-            s.doc_mut().assembly.links[i] = l;
-            i
         }
     };
     let sol = resolve(s);
@@ -3362,10 +3351,10 @@ fn cam_profile(s: &Session, p: &Value, cmd: &str) -> Result<CamProfile> {
     Ok(CamProfile::Edges { occurrence, picks, names })
 }
 
-/// Add a coupling's motion link, or put it in place of link `link`: its ratio worked out from its
-/// sizes, its offset leaving b where it is (the teeth mesh as they are now), for a new link and
-/// one put in place of another alike.
-fn couple(s: &mut Session, p: &Value, cmd: &str, mut l: MotionLink) -> Result<CouplingResult> {
+/// Validate adding or replacing a motion link (`link` index in `p`), enforcing the single-follower
+/// and acyclic-chain invariants shared by `joint.motion_link` and the coupling commands
+/// (`joint.gear`, `joint.rack_pinion`, `joint.screw`, `joint.cam`).
+fn validate_motion_link_slot(s: &Session, p: &Value, cmd: &str, l: &MotionLink) -> Result<Option<usize>> {
     let links = &s.doc.assembly.links;
     let replace = match p.get("link") {
         None => None,
@@ -3385,17 +3374,29 @@ fn couple(s: &mut Session, p: &Value, cmd: &str, mut l: MotionLink) -> Result<Co
     if others.iter().any(|k| (k.b, k.ib) == (l.b, l.ib)) {
         return Err(bad(cmd, format!("{} already follows a motion link: couple it the other way round (as a)", name(l.b))));
     }
-    // The values that set a's, back through the links: b among them would make a cycle.
-    let mut at = (l.a, l.ia);
-    for _ in 0..=others.len() {
+    // The values that set a's, back through every upstream link: b among them would make a cycle.
+    // Traverse all incoming edges so a legacy hand-edited design with multiple links into one
+    // value cannot hide a cycle behind the first match.
+    let mut visited = BTreeSet::from([(l.a, l.ia)]);
+    let mut stack = vec![(l.a, l.ia)];
+    while let Some(at) = stack.pop() {
         if at == (l.b, l.ib) {
             return Err(bad(cmd, format!("{} already drives {} through motion links", name(l.b), name(l.a))));
         }
-        match others.iter().find(|k| (k.b, k.ib) == at) {
-            Some(k) => at = (k.a, k.ia),
-            None => break,
+        for k in &others {
+            if (k.b, k.ib) == at && visited.insert((k.a, k.ia)) {
+                stack.push((k.a, k.ia));
+            }
         }
     }
+    Ok(replace)
+}
+
+/// Add a coupling's motion link, or put it in place of link `link`: its ratio worked out from its
+/// sizes, its offset leaving b where it is (the teeth mesh as they are now), for a new link and
+/// one put in place of another alike.
+fn couple(s: &mut Session, p: &Value, cmd: &str, mut l: MotionLink) -> Result<CouplingResult> {
+    let replace = validate_motion_link_slot(s, p, cmd, &l)?;
     (l.ratio, l.lift) =
         joints::coupling_values(&s.doc, &s.model.state(), &l).unwrap_or(Ok((l.ratio, Vec::new()))).map_err(|e| bad(cmd, e.to_string()))?;
     let vals = active_joint_values(&s.doc);
