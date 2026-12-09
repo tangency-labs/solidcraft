@@ -865,6 +865,115 @@ fn plane_tangent_lined_up_with_a_reference() {
     assert_eq!(construction_planes(&s).len(), count);
 }
 
+/// #26900: a point places a tangent plane: it touches the picked face, or a face joined smoothly
+/// to it, where the point is, and follows the point. On a 40 × 30 × 20 box whose upright edges
+/// are rounded (radius 5), a point along the top rim's whole chain takes the plane round every
+/// side, flat and round, touching the wall where the point is and facing out of it.
+#[test]
+fn plane_tangent_at_a_point_follows_it_round_a_smooth_side() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10], [40, 0, 10], [40, 30, 10], [0, 30, 10]], "radius": 5}));
+    run(&mut s, "parameters.add", json!({"name": "pos", "expression": "0.05", "unit": ""}));
+    run(&mut s, "construct.point.along_path", json!({"path": {"edge": [20, 0, 20]}, "t": "pos", "chain": true, "name": "P"}));
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [20, 0, 10]}, "point": {"construct_point": "P"}, "name": "T"}));
+    // The wall's outward normal at a point of the rim: square to a flat side, else away from the
+    // round's axis.
+    let wall = |p: Vec3| (p - Vec3::new(p.x.clamp(5.0, 35.0), p.y.clamp(5.0, 25.0), p.z)).normalized();
+    for i in 1..20 {
+        let t = f64::from(i) / 20.0;
+        run(&mut s, "parameters.change", json!({"name": "pos", "expression": format!("{t}")}));
+        let (p, pl) = (point(&s, "P"), plane(&s, "T"));
+        let n = wall(p).unwrap_or_else(|| panic!("at {t}: {p:?} is not on the rim"));
+        assert!(on_plane(&pl, p) && parallel(pl.normal(), n) && pl.normal().dot(n) > 0.0, "at {t}: {p:?} {pl:?}");
+    }
+}
+
+/// #26900: the plane touches the face the point is actually on, not the face that was picked.
+/// The picked face used to win whenever it fell inside `reach`, and `reach` was the display-mesh
+/// chord — 0.0539 mm on this box — so for a band past every flat-to-round seam the plane stayed
+/// pinned to the flat: its normal wrong by up to `2 * asin(reach / 2r)` and its origin stuck on
+/// the tangent line, then jumping in one step. That band was 0.617 degrees here and 36 on a
+/// 1200 mm plate with a 2 mm round. `reach` is now the body's own fit rather than the chord, so
+/// the flat is not a candidate at all for a point on the round, and this test fails again the
+/// moment it is widened back.
+#[test]
+fn a_tangent_plane_at_a_point_takes_the_face_the_point_is_on_not_the_picked_one() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10], [40, 0, 10], [40, 30, 10], [0, 30, 10]], "radius": 5}));
+    // The x = 40, y = 0 corner is a quarter round of radius 5 about (35, 5). At `deg` round it
+    // from the front wall, the surface point and its outward normal are both exact, and the
+    // distance back to the front wall as trimmed is 10 * sin(deg / 2).
+    for deg in [0.1_f64, 0.3, 0.6, 1.5, 5.0] {
+        let a = deg.to_radians();
+        let p = Vec3::new(35.0 + 5.0 * a.sin(), 5.0 - 5.0 * a.cos(), 10.0);
+        let n = Vec3::new(a.sin(), -a.cos(), 0.0);
+        let name = format!("T{deg}");
+        run(&mut s, "construct.plane.tangent", json!({"face": {"face": [20, 0, 10]}, "point": {"point": [p.x, p.y, p.z]}, "name": name}));
+        let pl = plane(&s, &name);
+        assert!(near(pl.origin, p), "at {deg} deg: touches {:?}, not the point {p:?}", pl.origin);
+        assert!(parallel(pl.normal(), n) && pl.normal().dot(n) > 0.0, "at {deg} deg: {:?} is not the round's normal {n:?}", pl.normal());
+    }
+}
+
+/// #26900: a point that is on no face at all is refused, not snapped to whichever face happens to
+/// fall inside the search radius. `reach` was the display-mesh chord tolerance — 1.204 mm on this
+/// 1204 mm part — so on anything thinner than that the search reached clean across it, and the
+/// doc comment's promise that the picked face keeps the plane "however near a face across a thin
+/// slot or rib lies" was false whenever the picked face itself fell outside `reach`. A point 1 mm
+/// above this 2 mm rib took the rib's own 0.2 mm top face, 90 degrees off the wall that was
+/// picked; a point inside the rib took the opposite wall, 180 degrees off it. A path point is read
+/// on its own exact curve (`path_at`, `kernel::datum::point_along_edge`), not on a drawn polyline,
+/// so it sits on its face to the body's own tolerance and the display chord was never the right
+/// slack to allow.
+#[test]
+fn a_tangent_plane_at_a_point_refuses_a_point_that_is_off_every_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 1200, "width": 2, "height": 100, "body_name": "Rib"}));
+    // Both top edges rounded, so the two walls are one tangent chain: wall, round, top, round, wall.
+    run(&mut s, "solid.fillet", json!({"edges": [[600, 0, 100], [600, 2, 100]], "radius": 0.9}));
+    for (p, why) in [
+        ([600.0, 1.0, 101.0], "a point 1 mm above the rib, nearest the rib's own top face"),
+        ([600.0, 1.6, 50.0], "a point inside the rib, nearest the opposite wall"),
+    ] {
+        let params = json!({"face": {"face": [600, 0, 50]}, "point": {"point": p}, "name": "T"});
+        let e = s.execute("construct.plane.tangent", &params).err().map(|e| e.to_string());
+        let e = e.unwrap_or_else(|| panic!("{why} should be refused"));
+        assert!(e.contains("not on the picked face"), "{why}: {e}");
+    }
+    // A point that really is on the picked wall still works, and takes that wall.
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [600, 0, 50]}, "point": {"point": [600, 0, 50]}, "name": "W"}));
+    let w = plane(&s, "W");
+    assert!(near(w.origin, Vec3::new(600.0, 0.0, 50.0)), "on the wall: {:?}", w.origin);
+    assert!(parallel(w.normal(), Vec3::new(0.0, -1.0, 0.0)), "on the wall: {:?}", w.normal());
+}
+
+/// #26900: a tangent plane placed by a point is refused, adding nothing, where the point has no
+/// face to touch (past a sharp edge of the picked face, off it, or gone), and with a reference.
+#[test]
+fn plane_tangent_at_a_point_off_its_faces_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    // The front face (y = 0) meets the top and the sides at sharp edges.
+    run(&mut s, "construct.point.along_path", json!({"path": {"edge": [20, 0, 20]}, "t": 0.5, "name": "Front"}));
+    run(&mut s, "construct.point.along_path", json!({"path": {"edge": [40, 15, 20]}, "t": 0.5, "name": "Right"}));
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [20, 0, 10]}, "point": {"construct_point": "Front"}, "name": "T"}));
+    let t = plane(&s, "T");
+    assert!(parallel(t.normal(), Vec3::Y) && on_plane(&t, Vec3::new(20.0, 0.0, 20.0)) && on_plane(&t, Vec3::new(0.0, 0.0, 0.0)), "{t:?}");
+    let count = construction_planes(&s).len();
+    let front = json!({"face": [20, 0, 10]});
+    for (p, why) in [
+        (json!({"face": front, "point": {"construct_point": "Right"}}), "a point past the front face's sharp edge"),
+        (json!({"face": front, "point": {"point": [20, -5, 10]}}), "a point off the face"),
+        (json!({"face": front, "point": {"construct_point": "Nowhere"}}), "a point that is not there"),
+        (json!({"face": front, "point": {"construct_point": "Front"}, "reference": {"plane": "XY"}}), "a point and a reference"),
+    ] {
+        assert!(s.execute("construct.plane.tangent", &p).is_err(), "{why}");
+    }
+    assert_eq!(construction_planes(&s).len(), count);
+}
+
 /// A tangent plane on a cylinder side saved as a piece of it still touches the side once an
 /// edit makes the side whole again and also moves it off the saved point. A post of diameter
 /// `d` (10 mm) has a round cut across its side: the cut and the cylinder's seam leave two pieces

@@ -7626,9 +7626,9 @@ fn plane_datum_paths(p: &PlaneRef, out: &mut Vec<Vec<u64>>) {
             geo_datum_paths(b, out);
             geo_datum_paths(c, out);
         }
-        PlaneRef::Tangent { face, reference, .. } => {
+        PlaneRef::Tangent { face, reference, point, .. } => {
             geo_datum_paths(face, out);
-            if let Some(r) = reference {
+            for r in [reference, point].into_iter().flatten() {
                 geo_datum_paths(r, out);
             }
         }
@@ -7681,9 +7681,9 @@ fn plane_construction_owners(doc: &Document, comp: u64, p: &PlaneRef, out: &mut 
             geo_construction_owners(doc, comp, b, out);
             geo_construction_owners(doc, comp, c, out);
         }
-        PlaneRef::Tangent { face, reference, .. } => {
+        PlaneRef::Tangent { face, reference, point, .. } => {
             geo_construction_owners(doc, comp, face, out);
-            if let Some(r) = reference {
+            for r in [reference, point].into_iter().flatten() {
                 geo_construction_owners(doc, comp, r, out);
             }
         }

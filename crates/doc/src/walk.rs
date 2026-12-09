@@ -590,9 +590,9 @@ impl PlaneRef {
                 b.walk_feature_refs(f, depth + 1);
                 c.walk_feature_refs(f, depth + 1);
             }
-            Self::Tangent { face, reference, .. } => {
+            Self::Tangent { face, reference, point, .. } => {
                 face.walk_feature_refs(f, depth + 1);
-                if let Some(r) = reference {
+                for r in [reference, point].into_iter().flatten() {
                     r.walk_feature_refs(f, depth + 1);
                 }
             }
@@ -635,9 +635,9 @@ impl PlaneRef {
                 b.walk_feature_refs_mut(f, depth + 1);
                 c.walk_feature_refs_mut(f, depth + 1);
             }
-            Self::Tangent { face, reference, .. } => {
+            Self::Tangent { face, reference, point, .. } => {
                 face.walk_feature_refs_mut(f, depth + 1);
-                if let Some(r) = reference {
+                for r in [reference, point].into_iter().flatten() {
                     r.walk_feature_refs_mut(f, depth + 1);
                 }
             }
