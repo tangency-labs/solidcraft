@@ -984,7 +984,8 @@ pub fn bead_body_with_notices(
 
 /// [`bead_body_with_notices`] with each edge's bead lying only within stretches of its edge
 /// (#24180 W20: a fillet weld round a tube on a tube stops where the angle between the faces
-/// passes its limit, [`stretches_within_angle`]): `within` is one entry per edge, or empty,
+/// passes its limit, or where its leg runs off its face before that, [`bead_stretches`]):
+/// `within` is one entry per edge, or empty,
 /// each the edge's stretches in order and not overlapping, each `[from, to]` fractions of the
 /// edge's length from the start of its interval, as a [`BeadSpan`]'s (`None`: the whole edge;
 /// a closed edge whose angle passes the limit twice has two). An edge's spans are the weld's
@@ -2645,41 +2646,77 @@ pub fn pair_angle(
     Ok(det::atan2(a.cross(b).length(), a.dot(b)))
 }
 
-/// Stations an edge is read at for the stretches where its faces' angle is within a limit
-/// ([`stretches_within_angle`]).
+/// Stations an edge is read at for the stretches a bead on it may run
+/// ([`bead_stretches`]).
 const ANGLE_STATIONS: u32 = 64;
 
-/// Halvings that place where the angle crosses the limit between two stations
-/// ([`stretches_within_angle`]): to `2^-26` of a station's step, under `1e-9` of the interval.
+/// Halvings that place a stretch's stop between two stations ([`bead_stretches`]): to
+/// `2^-26` of a station's step, under `1e-9` of the interval.
 const ANGLE_HALVINGS: u32 = 26;
 
-/// The stretches of `edge_id` of `target` where the angle between the two faces a bead on it
-/// lies between (`pair` when given, else the edge's two faces) is at most `max_angle`
-/// (radians), in order, each `[from, to]` fractions of the edge's length from the start of its
-/// interval, as a [`BeadSpan`]'s. The angle is read at each place as [`pair_angle`] reads it
-/// at the middle; a place where the two faces bound no inside corner (an outside or a tangent
-/// stretch) is past any limit. Round a tube on a tube the angle changes all the way round the
-/// joint, and reaches 180 degrees where two tubes of one diameter touch (#24180 W20). Each
-/// stretch's ends are within the limit. Only reads `target`.
+/// Why a fillet weld's bead stops short of its edge's end (#24180 W20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopCause {
+    /// The faces open past the weld's limit (135 degrees round a tube on a tube).
+    Angle,
+    /// A toe at the weld's legs runs off its face, the faces still within the limit.
+    LegOffFace,
+}
+
+/// Where a bead's stretch stops short of its edge's end, and why (#24180 W20).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BeadStop {
+    /// The angle (radians) between the faces at the stop, read on the stretch's side of it
+    /// as [`pair_angle`] reads it.
+    pub angle: f64,
+    /// Why the bead stops there.
+    pub cause: StopCause,
+}
+
+/// A stretch of an edge a bead may run on ([`bead_stretches`]), and its stops (#24180 W20).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BeadStretch {
+    /// `[from, to]` fractions of the edge's length from the start of its interval, as a
+    /// [`BeadSpan`]'s.
+    pub span: [f64; 2],
+    /// The stop at each end; none at an end of the edge itself.
+    pub stops: [Option<BeadStop>; 2],
+}
+
+/// The stretches of `edge_id` of `target` a fillet weld's bead may run on, in order: where the
+/// angle between the two faces a bead on it lies between (`pair` when given, else the edge's
+/// two faces) is at most `max_angle` (radians) and, with `legs` given, both toes at those legs
+/// (square ends) lie on their faces
+/// ([`crate::blend::foot_blend::FootBlend::toes_on_faces_at`]). The angle is read at each
+/// place as [`pair_angle`] reads it at the middle; a place where the two faces bound no inside
+/// corner (an outside or a tangent stretch) is past any limit. Round a tube on a tube the angle
+/// changes all the way round the joint, and reaches 180 degrees where two tubes of one diameter
+/// touch; and a toe can run off a short tube's face before that (#24180 W20). Each stretch's
+/// ends are within; each end between two stations is a [`BeadStop`], [`StopCause::LegOffFace`]
+/// where the angle just past it is still within the limit, else [`StopCause::Angle`]. Only
+/// reads `target` (the toes are classified on a copy of it).
 ///
-/// shortcut: read at [`ANGLE_STATIONS`]` + 1` evenly spaced stations, ends included, each
-/// crossing between two placed by [`ANGLE_HALVINGS`] halvings, so an excursion past the limit
-/// (or back within it) between two stations is missed; enclose the angle between stations if a
-/// joint whose angle turns that fast is ever met.
+/// shortcut: read at [`ANGLE_STATIONS`]` + 1` evenly spaced stations, ends included, each stop
+/// between two placed by [`ANGLE_HALVINGS`] halvings, so an excursion past the limit or off a
+/// face (or back) between two stations is missed; enclose the angle and the toes between
+/// stations if a joint whose angle or faces turn that fast is ever met.
 ///
 /// # Errors
 ///
-/// Native invalid input for a limit that is not finite, an edge with no curve or of no length;
-/// where no station bounds an inside corner, the pair's refusal at the first (faces that are not
-/// two of the edge, an outside edge); any other error of the pair's reading ([`bead_pair`]);
+/// Native invalid input for a limit that is not finite, an edge with no curve or of no length,
+/// a leg that is not finite and positive; where no station bounds an inside corner, the pair's
+/// refusal at the first (faces that are not two of the edge, an outside edge); any other error
+/// of the pair's reading ([`bead_pair`]); with `legs`, those of the foot blend
+/// ([`crate::blend::foot_blend::FootBlend::of_edge`]), of the copy and of the toes' check;
 /// those of the arc lengths.
-pub fn stretches_within_angle(
+pub fn bead_stretches(
     k: &Kernel,
     target: &Brep,
     edge_id: EdgeId,
     pair: Option<[FaceId; 2]>,
     max_angle: f64,
-) -> Result<Vec<[f64; 2]>> {
+    legs: Option<[f64; 2]>,
+) -> Result<Vec<BeadStretch>> {
     if !max_angle.is_finite() {
         return Err(SolidError::invalid_input(
             OP,
@@ -2695,60 +2732,87 @@ pub fn stretches_within_angle(
     if length.is_nan() || length <= 0.0 {
         return Err(SolidError::invalid_input(OP, "an edge of no length"));
     }
+    // the toes' check: the foot blend, and a copy of the part the toes are classified on
+    let mut toes = match legs {
+        Some(legs) => Some((
+            crate::blend::foot_blend::FootBlend::of_edge(k, target, edge_id, pair)?,
+            target.clone_standing_for_self()?,
+            legs,
+        )),
+        None => None,
+    };
     // the first refusal read, and whether any station bounds an inside corner
     let (mut refused, mut read) = (None, false);
-    let mut within = |t: f64| -> Result<bool> {
-        match bead_pair(k, target, edge_id, pair, t) {
+    // the angle at `t` (none past any limit) and whether the bead may run there
+    let mut look = |t: f64| -> Result<(Option<f64>, bool)> {
+        let angle = match bead_pair(k, target, edge_id, pair, t) {
             Ok([a, b]) => {
                 read = true;
                 let (a, b) = (a.into, b.into);
-                Ok(det::atan2(a.cross(b).length(), a.dot(b)) <= max_angle)
+                det::atan2(a.cross(b).length(), a.dot(b))
             }
             Err(e) if e.kind() == ErrorKind::InvalidInput => {
                 refused.get_or_insert(e);
-                Ok(false)
+                return Ok((None, false));
             }
-            Err(e) => Err(e),
-        }
+            Err(e) => return Err(e),
+        };
+        let inside = angle <= max_angle
+            && match toes.as_mut() {
+                Some((blend, copy, legs)) => blend.toes_on_faces_at(k, copy, *legs, t)?,
+                None => true,
+            };
+        Ok((Some(angle), inside))
     };
     // shortcut: sampled stations (see above), so an excursion between two is missed; enclose
-    // the angle between stations if a joint whose angle turns that fast is ever met
+    // the angle and the toes between stations if a joint that turns that fast is ever met
     let mut stations = Vec::new();
     for i in 0..=ANGLE_STATIONS {
         k.check_cancelled(OP)?;
         let t = interval.evaluate(f64::from(i) / f64::from(ANGLE_STATIONS));
-        stations.push((t, within(t)?));
+        stations.push((t, look(t)?.1));
     }
-    // the crossing between `out` (past the limit) and `inside` (within it), on the inside
-    let mut crossing = |mut out: f64, mut inside: f64| -> Result<f64> {
+    // the stop between `out` (where the bead may not run) and `inside`, on the inside
+    let mut crossing = |mut out: f64, mut inside: f64| -> Result<(f64, BeadStop)> {
+        let (mut angle, mut past) = (look(inside)?.0, look(out)?.0);
         for _ in 0..ANGLE_HALVINGS {
             let mid = 0.5 * (out + inside);
-            if within(mid)? {
-                inside = mid;
-            } else {
-                out = mid;
+            match look(mid)? {
+                (a, true) => (inside, angle) = (mid, a),
+                (a, false) => (out, past) = (mid, a),
             }
         }
-        Ok(inside)
+        let cause = if past.is_some_and(|a| a <= max_angle) {
+            StopCause::LegOffFace
+        } else {
+            StopCause::Angle
+        };
+        // the inside always has an angle: a place with none is out
+        let angle = angle.unwrap_or(f64::NAN);
+        Ok((inside, BeadStop { angle, cause }))
     };
     let mut found = Vec::new();
-    let mut start = None;
+    let mut start: Option<(f64, Option<BeadStop>)> = None;
     let mut before: Option<(f64, bool)> = None;
     for &(t, inside) in &stations {
         match (before, inside) {
-            (None, true) => start = Some(t),
-            (Some((p, false)), true) => start = Some(crossing(p, t)?),
+            (None, true) => start = Some((t, None)),
+            (Some((p, false)), true) => {
+                let (s, stop) = crossing(p, t)?;
+                start = Some((s, Some(stop)));
+            }
             (Some((p, true)), false) => {
-                if let Some(s) = start.take() {
-                    found.push([s, crossing(t, p)?]);
+                if let Some((s, first)) = start.take() {
+                    let (e, stop) = crossing(t, p)?;
+                    found.push(([s, e], [first, Some(stop)]));
                 }
             }
             _ => {}
         }
         before = Some((t, inside));
     }
-    if let Some(s) = start {
-        found.push([s, hi]);
+    if let Some((s, first)) = start {
+        found.push(([s, hi], [first, None]));
     }
     if !read {
         if let Some(e) = refused {
@@ -2768,8 +2832,33 @@ pub fn stretches_within_angle(
     };
     found
         .into_iter()
-        .map(|[s, e]| Ok([share(s)?, share(e)?]))
+        .map(|([s, e], stops)| {
+            Ok(BeadStretch {
+                span: [share(s)?, share(e)?],
+                stops,
+            })
+        })
         .collect()
+}
+
+/// The spans of [`bead_stretches`] with no legs: the stretches of `edge_id` of `target` where
+/// the angle between the two faces a bead on it lies between is at most `max_angle` (radians),
+/// each `[from, to]` fractions of the edge's length (#24180 W20). Only reads `target`.
+///
+/// # Errors
+///
+/// Those of [`bead_stretches`].
+pub fn stretches_within_angle(
+    k: &Kernel,
+    target: &Brep,
+    edge_id: EdgeId,
+    pair: Option<[FaceId; 2]>,
+    max_angle: f64,
+) -> Result<Vec<[f64; 2]>> {
+    Ok(bead_stretches(k, target, edge_id, pair, max_angle, None)?
+        .into_iter()
+        .map(|s| s.span)
+        .collect())
 }
 
 /// The joints between face `f` of `a` and face `g` of `b`, two parts it only reads: each edge of

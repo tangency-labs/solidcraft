@@ -2220,6 +2220,51 @@ impl FootBlend {
         self.toes_held(k, Toes::One(target), legs, within, ends, excused, false)
     }
 
+    /// Whether both toes at the legs `legs` lie on their faces of `target` at the leader's
+    /// parameter `t`, with square ends: the station's feet from the root's direction alone
+    /// ([`FootBlend::try_station`] with no station before it), each classified on its face as
+    /// [`FootBlend::toes_on_faces`] classifies them (a foot past a periodic support's seam
+    /// moved into the domain first; a toe off its face but on a face that continues its
+    /// surface past a split holds there, [`FootBlend::onward`]). A station where a support
+    /// gives no foot at its leg is off; a support with no face holds. `target` is left as it
+    /// came in.
+    ///
+    /// (not upstream, #24180 W20: a fillet weld round a tube on a tube stops where its leg
+    /// runs off its face, `solidcore_blend::blend::weld_bead::bead_stretches`.)
+    ///
+    /// # Errors
+    ///
+    /// Native invalid input for a leg that is not finite and positive; those of the station's
+    /// evaluation and of the classification.
+    pub fn toes_on_faces_at(
+        &self,
+        k: &Kernel,
+        target: &mut Brep,
+        legs: [f64; 2],
+        t: f64,
+    ) -> Result<bool> {
+        check_legs(legs)?;
+        let Ok(s) = self.try_station(k, t, legs, None)? else {
+            return Ok(false);
+        };
+        for (i, side) in self.sides.iter().enumerate() {
+            let (Some(face), Some(&uv), Some(&foot)) = (side.face, s.uv.get(i), s.feet.get(i))
+            else {
+                continue;
+            };
+            let domain = side.surface.natural_uv_domain_with_nurb(k)?;
+            let periods = periods_of(k, &side.surface, &domain)?;
+            if face_holds(k, target, face, wrapped(&domain, periods, uv))? {
+                continue;
+            }
+            let onward = self.onward(k, target, face, legs)?;
+            if !held_on_any(k, target, &onward, foot)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// [`FootBlend::toes_on_faces`] with each support's face on its own body (support `i`'s
     /// face a face of `targets[i]`, as [`FootBlend::of_faces`] makes them: two bodies, or the
     /// same one twice), and the strip
