@@ -1122,8 +1122,13 @@ mod tests {
         let mut s = Session::default();
         s.execute("solid.cylinder", &json!({"radius": 10, "height": 10})).unwrap();
         let curved = s.execute("canvas.decal", &json!({"path": png(10, 10), "face": [10, 0, 5], "width": 5})).unwrap_err().to_string();
+        assert!(curved.contains("Decal needs a flat face"), "{curved}");
         assert!(curved.contains("curved or is not an exact plane"), "{curved}");
+        assert!(!curved.contains("fixed plane"), "a decal takes no plane: {curved}");
         assert!(!curved.contains("no longer exists"), "{curved}");
+        // Insert Canvas does take a plane, so its refusal keeps the plane suggestion.
+        let canvas = s.execute("canvas.insert", &json!({"path": png(10, 10), "plane": {"face": [10, 0, 5]}, "width": 5})).unwrap_err().to_string();
+        assert!(canvas.contains("explicit fixed plane"), "{canvas}");
         let nowhere = s.execute("canvas.decal", &json!({"path": png(10, 10), "face": [100, 100, 100], "width": 5})).unwrap_err().to_string();
         assert!(nowhere.contains("no longer exists"), "{nowhere}");
         // The flat end of the same cylinder still takes a decal.
