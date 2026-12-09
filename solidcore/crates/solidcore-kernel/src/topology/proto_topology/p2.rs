@@ -3013,7 +3013,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let span_bound = max2(centre.distance(pt0), centre.distance(pt1)) + vd_tol + pe_tol;
         let chord_bound = end_dist + vd_tol + pe_tol;
         let mut hull = Vec::new();
-        let mut max_reach = 0.0_f64;
+        let mut max_cover = vd_tol;
         for &ed in eds {
             let d = self.ed_ref(ed)?;
             let ivl = d.xsect_interval();
@@ -3024,14 +3024,16 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             for (hp, err) in pts {
                 let r = centre.distance(hp) + err;
                 let from_ends = max2(pt0.distance(hp), pt1.distance(hp)) + err;
+                let needed = hp.distance(centre) * (1.0 + gamma(8)) + 2.0 * err;
                 if !r.is_finite()
                     || !from_ends.is_finite()
+                    || !needed.is_finite()
                     || r > span_bound
                     || from_ends > chord_bound
                 {
                     return Ok(None);
                 }
-                max_reach = max2(max_reach, r);
+                max_cover = max2(max_cover, needed);
                 hull.push((hp, err));
             }
         }
@@ -3040,11 +3042,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         }
         let limit = self.wide_vertex_limit();
         let ceiling = crate::topology::brep::validation::GROWTH_PAST_RATIO * limit;
-        let cover = crate::geom::tol::vertex_tol_covering_gap(max_reach, centre);
-        if !(cover.is_finite() && cover < ceiling) {
+        if !(max_cover.is_finite() && max_cover < ceiling) {
             return Ok(None);
         }
-        if self.growth_reaches_another(k, centre, vd_tol, centre, cover, Some(pv), &[vd0])? {
+        if self.growth_reaches_another(k, centre, vd_tol, centre, max_cover, Some(pv), &[vd0])? {
             return Ok(None);
         }
         Ok(Some(hull))
@@ -3296,7 +3297,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         if let Some(hull) = self.grazing_self_loop_absorbable(
                             k, &*brep, start, pe, vd0, &eds, pt0, pt1, pe_tol,
                         )? {
-                            self.vd_mut(vd0)?.absorb_hull(hull);
+                            let v0 = self.vd_mut(vd0)?;
+                            v0.absorb_hull(hull);
+                            let pos = v0.position();
+                            v0.set_position(k, pos)?;
                             self.proto_vertex_mut(start)
                                 .ok_or(dangling("proto vertex is deleted"))?
                                 .set_absorbed_proto_edge();
@@ -5173,6 +5177,14 @@ mod tests {
             }
             let pv_ref = m.proto_vertex(pv).unwrap();
             let pe_ref = m.proto_edge(pe).unwrap();
+            if absorbable {
+                let tol = m.vertex_def(vd).unwrap().tolerance(&k);
+                let half_span = p0.distance(Point3::new(0.0, 16.1, 12.5));
+                assert!(
+                    tol >= half_span,
+                    "absorbed grazing hull must be covered by vertex tolerance: tol={tol} half_span={half_span}"
+                );
+            }
             (
                 absorbable,
                 pe_ref.num_edge_definitions(),

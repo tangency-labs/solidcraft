@@ -10197,12 +10197,15 @@ fn cylinder_cut_tangent_to_shelled_spline_wall_across_seams() {
         volume(&out)
     };
 
+    let before_vol = volume(&make_shelled());
+    let full_cyl = PI * 1.9 * 1.9 * 12.5;
     let seams = [
         [1.0, 0.0, 0.0],
         [-1.0, 0.0, 0.0],
         [0.0, 1.0, 0.0],
         [0.0, -1.0, 0.0],
     ];
+    let mut recorded = Vec::new();
     for (name, base, refs) in [
         ("top_0_18", [0.0, 18.0, 12.5], seams.as_slice()),
         (
@@ -10224,6 +10227,11 @@ fn cylinder_cut_tangent_to_shelled_spline_wall_across_seams() {
         let mut first_vol: Option<f64> = None;
         for &reference in refs {
             let vol = cut_with(base, 1.9, reference);
+            let removed = before_vol - vol;
+            assert!(
+                removed > 0.25 * full_cyl && removed < 0.75 * full_cyl,
+                "{name} ref={reference:?}: removed {removed} outside plausible wall-notch range for full_cyl={full_cyl}"
+            );
             if let Some(v0) = first_vol {
                 assert!(
                     (vol - v0).abs() <= 1e-4,
@@ -10233,14 +10241,30 @@ fn cylinder_cut_tangent_to_shelled_spline_wall_across_seams() {
                 first_vol = Some(vol);
             }
         }
+        recorded.push((name, first_vol.unwrap()));
     }
-
-    // Monotonicity across wall-thickness tangency at `top_0_18` (`+X` seam).
-    let v_thin = cut_with([0.0, 18.0, 12.5], 1.899, [1.0, 0.0, 0.0]);
-    let v_exact = cut_with([0.0, 18.0, 12.5], 1.9, [1.0, 0.0, 0.0]);
-    let v_thick = cut_with([0.0, 18.0, 12.5], 1.901, [1.0, 0.0, 0.0]);
+    let vol_pos = recorded.iter().find(|&&(n, _)| n == "repro_pos").unwrap().1;
+    let vol_neg = recorded.iter().find(|&&(n, _)| n == "repro_neg").unwrap().1;
     assert!(
-        v_thin > v_exact && v_exact > v_thick,
-        "top_0_18 volumes must decrease monotonically across r=1.9: 1.899={v_thin}, 1.9={v_exact}, 1.901={v_thick}"
+        (vol_pos - vol_neg).abs() <= 1e-4,
+        "symmetric cuts repro_pos ({vol_pos}) and repro_neg ({vol_neg}) must match"
     );
+
+    // Monotonicity and continuity across wall-thickness tangency at `top_0_18` and `repro_pos`.
+    for (name, base) in [
+        ("top_0_18", [0.0, 18.0, 12.5]),
+        ("repro_pos", [30.073191071849813, 1.8963088922587372, 12.5]),
+    ] {
+        let v_thin = cut_with(base, 1.899, [1.0, 0.0, 0.0]);
+        let v_exact = cut_with(base, 1.9, [1.0, 0.0, 0.0]);
+        let v_thick = cut_with(base, 1.901, [1.0, 0.0, 0.0]);
+        assert!(
+            v_thin > v_exact && v_exact > v_thick,
+            "{name} volumes must decrease monotonically across r=1.9: 1.899={v_thin}, 1.9={v_exact}, 1.901={v_thick}"
+        );
+        assert!(
+            (v_thin - v_exact) < 0.2 && (v_exact - v_thick) < 0.2,
+            "{name} tangent cut must sit continuously between non-grazing neighbours: 1.899={v_thin}, 1.9={v_exact}, 1.901={v_thick}"
+        );
+    }
 }
