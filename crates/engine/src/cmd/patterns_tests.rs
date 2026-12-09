@@ -2761,6 +2761,62 @@ fn patterns_and_mirrors_of_patterns_and_mirrors() {
     }
 }
 
+/// #6508: a mirror or pattern that lists a pattern without the feature that pattern repeats
+/// copies only that pattern's copies (#395), and says so, naming what to add; the copies are as
+/// before. A 100 × 40 × 10 block (40000 mm³) with a 2 × 2 × 1 pocket (4 mm³) at (0, 15) on top.
+#[test]
+fn a_copy_of_a_pattern_without_its_source_says_what_to_add() {
+    let block = |count: u32, alignment: &str| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "center": [0, 0, 5]}));
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 1, "center": [0, 15, 9.5], "operation": "cut", "name": "Pocket"}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"features": ["Pocket"], "dir1": [1, 0, 0], "count1": count, "spacing1": 10, "alignment": alignment, "name": "Pat"}),
+        );
+        s
+    };
+    let check = |s: &mut Session, reply: &Value, warning: Option<&str>, want: f64, what: &str| {
+        for r in &s.model.results {
+            assert!(r.error.is_none(), "{what}: {}: {:?}", r.name, r.error);
+        }
+        let id = reply["feature"].as_u64().unwrap();
+        assert_eq!(s.model.result(id).unwrap().warning.as_deref(), warning, "{what}");
+        assert_eq!(reply["warning"].as_str(), warning, "{what}: {reply}");
+        assert_eq!(s.world_state().unwrap().bodies.len(), 1, "{what}");
+        let got = volume(s);
+        assert!((got - want).abs() < 1e-6, "{what}: {got} mm³, expected {want}");
+    };
+    // The issue's design: five pockets centred, mirrored across XZ. The mirror makes the four
+    // copies' images, not the pocket's: 9 pockets, as before.
+    let mut s = block(5, "center");
+    let reply = run(&mut s, "solid.mirror", json!({"features": ["Pat"], "plane": "XZ"}));
+    let note = "copies only the copies `Pat` made, not `Pocket` itself: add `Pocket` to mirror it too";
+    check(&mut s, &reply, Some(note), 40000.0 - 9.0 * 4.0, "mirror of the pattern");
+    // The pocket listed with it: all 10 pockets and nothing to say.
+    let mut s = block(5, "center");
+    let reply = run(&mut s, "solid.mirror", json!({"features": ["Pocket", "Pat"], "plane": "XZ"}));
+    check(&mut s, &reply, None, 40000.0 - 10.0 * 4.0, "mirror of the pocket and the pattern");
+    // A pattern of the pattern (three along x, two rows along −y) repeats the two copies only: 5
+    // pockets, not 6.
+    let mut s = block(3, "right");
+    let reply = run(&mut s, "solid.pattern.rectangular", json!({"features": ["Pat"], "dir1": [0, -1, 0], "count1": 2, "spacing1": 10}));
+    let note = "copies only the copies `Pat` made, not `Pocket` itself: add `Pocket` to repeat it too";
+    check(&mut s, &reply, Some(note), 40000.0 - 5.0 * 4.0, "pattern of the pattern");
+    // Two features left out are named in one note. A second pocket at (−40, 10) patterned with
+    // the first (two of each) and mirrored: 4 pockets and the images of the 2 copies.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "center": [0, 0, 5]}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 1, "center": [0, 15, 9.5], "operation": "cut", "name": "Pocket"}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 1, "center": [-40, 10, 9.5], "operation": "cut", "name": "Pocket2"}));
+    let pair = json!({"features": ["Pocket", "Pocket2"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 10, "name": "Pat"});
+    run(&mut s, "solid.pattern.rectangular", pair);
+    let reply = run(&mut s, "solid.mirror", json!({"features": ["Pat"], "plane": "XZ"}));
+    let note = "copies only the copies `Pat` made, not `Pocket` and `Pocket2` themselves: add them to mirror them too";
+    check(&mut s, &reply, Some(note), 40000.0 - 6.0 * 4.0, "mirror of a pattern of two pockets");
+}
+
 /// A gear's tooth extruded To Object up to the disc's top, patterned 6 times: after the disc is
 /// made twice as thick, every copy reaches the new top like the tooth itself, so the whole part
 /// doubles (#2121). The copies kept the 5 mm height of the face where it was picked.

@@ -23448,6 +23448,59 @@ fn warn_inactive_pattern_skips(doc: &Document, st: &ModelState, f: &Feature, war
     Ok(())
 }
 
+/// The note on pattern or mirror `f` of `features` that lists a pattern of features without that
+/// pattern's own sources (#6508): it copies only the copies that pattern made (#395), so the
+/// feature the pattern repeats is not copied with them unless it is listed too. A suppressed
+/// pattern, a pattern of bodies or components, and sketches and suppressed features among its
+/// sources (which it does not copy) are left out. A mirror listed stands only for its copy and
+/// gets no note. One note names every such pattern and source, the first few by name.
+fn warn_unlisted_pattern_sources(doc: &Document, f: &Feature, features: &[FeatureId], warning: &mut Option<String>) {
+    fn names(list: &[&str]) -> String {
+        const SHOWN: usize = 3;
+        let mut named: Vec<String> = list.iter().take(SHOWN).map(|n| format!("`{n}`")).collect();
+        if list.len() > SHOWN {
+            named.push(format!("{} more", list.len() - SHOWN));
+        }
+        match named.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => named.concat(),
+        }
+    }
+    let mut patterns: Vec<&str> = Vec::new();
+    let mut missing: Vec<&Feature> = Vec::new();
+    for g in features.iter().filter_map(|id| doc.feature(id.0)).filter(|g| !g.suppressed) {
+        let FeatureKind::Pattern { features: inner, bodies, components, .. } = &g.kind else { continue };
+        if !bodies.is_empty() || !components.is_empty() || doc.is_component_pattern(g.id) {
+            continue;
+        }
+        let mut omits = false;
+        for src in inner.iter().filter(|id| !features.contains(*id)).filter_map(|id| doc.feature(id.0)) {
+            if src.suppressed || matches!(src.kind, FeatureKind::Sketch { .. }) {
+                continue;
+            }
+            omits = true;
+            if !missing.iter().any(|x| x.id == src.id) {
+                missing.push(src);
+            }
+        }
+        if omits && !patterns.contains(&g.name.as_str()) {
+            patterns.push(&g.name);
+        }
+    }
+    if missing.is_empty() {
+        return;
+    }
+    missing.sort_by_key(|g| doc.features.iter().position(|x| x.id == g.id).unwrap_or(usize::MAX));
+    let sources: Vec<&str> = missing.iter().map(|g| g.name.as_str()).collect();
+    let verb = if matches!(f.kind, FeatureKind::Mirror { .. }) { "mirror" } else { "repeat" };
+    let made = names(&patterns);
+    let note = match sources.as_slice() {
+        [one] => format!("copies only the copies {made} made, not `{one}` itself: add `{one}` to {verb} it too"),
+        _ => format!("copies only the copies {made} made, not {} themselves: add them to {verb} them too", names(&sources)),
+    };
+    append_warning(warning, note);
+}
+
 impl PatternSlot {
     fn address(&self, depth: usize) -> PatternAddress {
         let mut steps = self.steps[depth..].to_vec();
@@ -28785,6 +28838,7 @@ fn eval_feature_kind(
                 } else {
                     replay(doc, vals, f, st, features, &mats, Some(pattern), history, warning, sources)?;
                 }
+                warn_unlisted_pattern_sources(doc, f, features, warning);
                 return if *join { join_pattern_copies(doc, st, f, features, bodies, before) } else { Ok(()) };
             }
             // Bodies: each copy is a new body named after its source. Unresolved/missing bodies
@@ -28799,7 +28853,9 @@ fn eval_feature_kind(
         FeatureKind::Mirror { features, plane, bodies, combine, placements } => {
             let m = mirror_copy(doc, vals, st, f, plane)?;
             if bodies.is_empty() {
-                return replay(doc, vals, f, st, features, &[m], None, history, warning, sources);
+                replay(doc, vals, f, st, features, &[m], None, history, warning, sources)?;
+                warn_unlisted_pattern_sources(doc, f, features, warning);
+                return Ok(());
             }
             let mut output = 0;
             // Copies evaluated on each frame a placement is dragged, which nothing cuts or joins:
