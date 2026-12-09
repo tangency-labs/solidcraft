@@ -286,6 +286,10 @@ fn internal_gears_say_which_pinions_are_too_big() {
         let (row, flagged) = internal_row(zr, largest, 0.0, 0.0, 0.0, 0.0);
         assert!(!flagged);
         row.check();
+        // The first above it already has tip interference (its overlap may be under what the
+        // probes resolve).
+        let (row, flagged) = internal_row(zr, largest + 1, 0.0, 0.0, 0.0, 0.0);
+        assert!(flagged, "{}", row.label);
         let (row, flagged) = internal_row(zr, largest + 3, 0.0, 0.0, 0.0, 0.0);
         row.show();
         assert!(flagged && row.overlaps(), "{}", row.label);
@@ -445,4 +449,21 @@ fn a_probe_with_no_flank_in_reach_is_lost_contact_not_a_zero_gap() {
     assert!(!out_of_reach(&[at(0.0, 0.05), at(0.0, 0.0), at(0.01, f64::INFINITY)]));
     // One probe found nothing within reach and no overlap: it used to read as a 0 mm gap.
     assert!(out_of_reach(&[at(0.0, 0.05), at(0.0, f64::INFINITY)]));
+    // A backlash wider than a quarter module: the check still reaches past the gap it allows,
+    // so a pair pulled apart is lost contact (it used to pass with flanks "0.000 mm apart"),
+    // and the pair in place still meshes.
+    use crate::mesh2d::{Verdict, check_mesh};
+    let mut p = plan(&Spec::defaults_for(Kind::Pair)).unwrap();
+    for m in &mut p.meshes {
+        m.slack = 0.3 * m.scale;
+    }
+    let r = check_mesh(&p);
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].verdict, Verdict::Ok, "{}", r[0].message);
+    let scale = p.meshes[0].scale;
+    let out = (p.preview[1].center - p.preview[0].center).norm() * (2.0 * scale);
+    p.preview[1].center = p.preview[1].center + out;
+    let r = check_mesh(&p);
+    assert_eq!(r[0].verdict, Verdict::NoContact, "{}", r[0].message);
+    assert!(!r[0].message.contains("0.000"), "{}", r[0].message);
 }

@@ -569,26 +569,30 @@ pub fn check_mesh(plan: &Plan) -> Vec<MeshResult> {
 fn check_mesh_2d(plan: &Plan) -> Vec<MeshResult> {
     let n = plan.preview.len();
     let pairs: Vec<&MeshPair> = plan.meshes.iter().filter(|m| m.a < n && m.b < n && m.a != m.b && m.scale > 0.0 && m.period > 0.0).collect();
-    // Each member once, at the scale of the first pair it is in; all at once.
-    let mut wanted: Vec<(usize, f64)> = Vec::new();
+    // Each member once, at the scale of the first pair it is in, its grid reaching (a cell of
+    // a quarter module) past the widest gap any of its pairs allows: a flank out of reach is
+    // then further off than the backlash allows; all at once.
+    let reach = |m: &MeshPair| (0.25 * m.scale).max(m.slack + 2.0 * CHECK_GAP * m.scale);
+    let mut wanted: Vec<(usize, f64, f64)> = Vec::new();
     for m in &pairs {
         for i in [m.a, m.b] {
-            if !wanted.iter().any(|w| w.0 == i) {
-                wanted.push((i, m.scale));
+            match wanted.iter_mut().find(|w| w.0 == i) {
+                Some(w) => w.2 = w.2.max(reach(m)),
+                None => wanted.push((i, m.scale, reach(m))),
             }
         }
     }
     let built = crate::par::map(wanted.len(), |k| {
-        let &(i, scale) = wanted.get(k)?;
+        let &(i, scale, cell) = wanted.get(k)?;
         let g = plan.preview.get(i)?;
         // Bores and lightening holes play no part, and cost time: only a member that
         // surrounds another keeps its holes (a ring's teeth are one).
         let surrounds = pairs.iter().any(|q| q.internal && q.b == i);
         let region = if surrounds { g.region.clone() } else { Region { outer: g.region.outer.clone(), holes: Vec::new() } };
-        Some(Member::build(&region, Motion::of(g), 0.25 * scale, 1e-4 * scale, 8))
+        Some(Member::build(&region, Motion::of(g), cell, 1e-4 * scale, 8))
     });
     let mut members: Vec<Option<Member>> = (0..n).map(|_| None).collect();
-    for ((i, _), m) in wanted.iter().zip(built) {
+    for ((i, _, _), m) in wanted.iter().zip(built) {
         if let Some(slot) = members.get_mut(*i) {
             *slot = m;
         }
@@ -608,10 +612,9 @@ fn check_mesh_2d(plan: &Plan) -> Vec<MeshResult> {
         .enumerate()
         .filter_map(|(k, &(m, _, _))| {
             let mine: Vec<Stat> = probes.get(k * CHECK_STEPS..(k + 1) * CHECK_STEPS)?.iter().flatten().copied().collect();
-            // (Only where the gap the backlash allows is within the grid's reach, a cell of a
-            // quarter module: a wider allowed gap can leave the flanks out of reach without
-            // losing contact.)
-            let lost = out_of_reach(&mine) && m.slack + CHECK_GAP * m.scale < 0.25 * m.scale;
+            // (The grid reaches past the gap the backlash allows, so no flank in reach is a
+            // wider gap than that, never one of 0.)
+            let lost = out_of_reach(&mine);
             let (first, rest) = mine.split_first()?;
             let mut s = *first;
             for p in rest {

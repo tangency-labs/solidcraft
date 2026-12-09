@@ -259,7 +259,7 @@ fn window_check_covers_3d_sets() {
 fn big_worm_wheels_loft_in_few_sections() {
     for z in [30, 120, 400] {
         let p = plan(&Spec { teeth: z, ..d(Kind::Worm) }).unwrap();
-        let n = p.facts.iter().find(|f| f.label == "wheel loft sections").map_or(0.0, |f| f.value);
+        let n = p.facts.iter().find(|f| f.label == "wheel loft sections").unwrap_or_else(|| panic!("z{z}: no wheel loft sections fact")).value;
         assert!(n <= 11.0, "z{z}: {n} sections");
     }
 }
@@ -271,8 +271,20 @@ fn window_check_passes_every_default_set() {
     use crate::mesh2d::{Verdict, check_mesh};
     let mut bad = Vec::new();
     for k in Kind::ALL.iter().copied() {
-        let Ok(p) = plan(&d(k)) else { continue };
-        for r in check_mesh(&p) {
+        let p = plan(&d(k)).unwrap_or_else(|e| panic!("{k:?} defaults don't plan: {e}"));
+        // The meshes each default has: none for a gear alone (or a spline's shaft and hub, an
+        // elliptical pair the check doesn't take).
+        let want = match k {
+            Kind::Pair | Kind::Bevel | Kind::SpiralBevel | Kind::Hypoid | Kind::CrossedHelical | Kind::Worm => 1,
+            Kind::Cycloidal | Kind::CycloidalDrive | Kind::FaceGear => 1,
+            Kind::Planetary => 6,
+            Kind::BevelPlanetary => 8,
+            Kind::Differential => 5,
+            _ => 0,
+        };
+        let results = check_mesh(&p);
+        assert_eq!(results.len(), want, "{k:?}: verdicts");
+        for r in results {
             eprintln!("{k:?}: {:?} {}", r.verdict, r.message);
             if r.verdict != Verdict::Ok {
                 bad.push(format!("{k:?}: {}", r.message));
@@ -333,13 +345,13 @@ fn the_farthest_point_per_row_is_that_of_every_material_point() {
             // Every row of the material points, with the same farthest point; a trimmed body
             // also has the finer rows taken again round its widest point and its ends.
             let trimmed = b.steps.iter().any(|st| matches!(st, crate::plan::Step::Revolve { op: crate::plan::Op::Intersect, .. }));
-            let mut matched = 0;
+            let mut matched = std::collections::BTreeSet::new();
             for q in rows {
                 let Some(&want) = all.get(&q[2].to_bits()) else {
                     assert!(trimmed, "{}: a row at z {} the material points don't have", b.name, q[2]);
                     continue;
                 };
-                matched += 1;
+                assert!(matched.insert(q[2].to_bits()), "{}: two rows at z {}", b.name, q[2]);
                 assert!(
                     (det::hypot(q[0], q[1]) - want).abs() <= 1e-12 * want.max(1.0),
                     "{} at z {}: {} against {want}",
@@ -348,7 +360,7 @@ fn the_farthest_point_per_row_is_that_of_every_material_point() {
                     det::hypot(q[0], q[1])
                 );
             }
-            assert_eq!(matched, all.len(), "{}: one point per z", b.name);
+            assert_eq!(matched.len(), all.len(), "{}: one point per z", b.name);
         }
     }
 }
@@ -375,6 +387,32 @@ fn loft_of_unlike_sections_is_empty() {
     let solid = Solid::new(&body, 0.1);
     assert!(!solid.contains([0.0, 0.0, 0.5]));
     assert!(solid.material_points(0.1).is_empty());
+}
+
+/// A group's trim takes away only from what the group made before it: a cylinder joined after
+/// the group's intersect keeps its whole surface, and the prism made before the intersect is
+/// still trimmed.
+#[test]
+fn a_groups_trim_keeps_what_is_joined_after_it() {
+    use crate::geom::V2;
+    use crate::mesh3d::Solid;
+    use crate::plan::{Body, Frame, Op, Step};
+    let cyl = |r: f64, op: Op| Step::Revolve { profile: vec![V2::new(0.0, 0.0), V2::new(r, 0.0), V2::new(r, 10.0), V2::new(0.0, 10.0)], op };
+    let body = Body {
+        name: "group".into(),
+        frame: Frame::at([0.0; 3]),
+        steps: vec![Step::Group { steps: vec![cyl(5.0, Op::New), cyl(3.0, Op::Intersect), cyl(6.0, Op::Join)], op: Op::New }],
+    };
+    let solid = Solid::new(&body, 0.3);
+    assert!(solid.contains([5.5, 0.0, 5.0]));
+    let reach = |p: &[f64; 3]| det::hypot(p[0], p[1]);
+    let pts = solid.material_points(0.5);
+    assert!(pts.iter().any(|p| (reach(p) - 6.0).abs() < 1e-9), "the joined cylinder's surface is kept");
+    assert!(!pts.iter().any(|p| (reach(p) - 5.0).abs() < 1e-9), "the first cylinder's surface is trimmed");
+    // (A row only the profiles' edges on the axis reach reads 0: those are inside, not trimmed.)
+    for p in solid.farthest_per_row(0.5).into_iter().filter(|p| reach(p) > 1e-9) {
+        assert!((reach(&p) - 6.0).abs() < 1e-9, "at z {}: {}", p[2], reach(&p));
+    }
 }
 
 /// A 3D mesh check of a plan with no two bodies says nothing meets (it used to panic).
