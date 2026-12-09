@@ -13791,12 +13791,29 @@ fn blend_edge_reach(size: f64) -> f64 {
     size * 0.05 + 1e-3
 }
 
+/// Whether `b` can have an edge within `reach` of `p`: false only when `p` is outside the body's
+/// outline box grown by `reach` and a twentieth of its diagonal. Every edge's points lie in that
+/// box, but for a circle or an ellipse the box takes 17 points of the arc, so it can miss up to
+/// about 1 % of its extent; the twentieth covers that. Anything not finite keeps the full search.
+fn edge_may_reach(b: &ModelBody, p: Vec3, reach: f64) -> bool {
+    let bb = b.outline_bounds();
+    if !p.is_finite() || bb.is_empty() || !bb.min.is_finite() || !bb.max.is_finite() {
+        return true;
+    }
+    bb.inflated(reach + bb.diagonal() * 0.05).contains(p)
+}
+
 /// How far `p` is from the nearest edge of `b`, when within [`blend_edge_reach`].
 fn edge_within_reach(b: &ModelBody, p: Vec3) -> Option<f64> {
     if b.body.is_mesh() {
         return None;
     }
     let size = b.body.size();
+    if !edge_may_reach(b, p, blend_edge_reach(size)) {
+        return None;
+    }
+    #[cfg(test)]
+    cost_tests::count(|c| c.edge_searches += 1);
     let (_, d) = b.body.nearest_edge(p, (size * 1e-3).max(1e-3)).ok()??;
     (d <= blend_edge_reach(size)).then_some(d)
 }
@@ -14110,8 +14127,14 @@ fn edge_through(b: &ModelBody, p: Vec3) -> Option<f64> {
         return None;
     }
     let size = b.body.size();
+    let reach = (size * 2e-3).max(1e-3);
+    if !edge_may_reach(b, p, reach) {
+        return None;
+    }
+    #[cfg(test)]
+    cost_tests::count(|c| c.edge_searches += 1);
     let (_, d) = b.body.nearest_edge(p, (size * 1e-3).max(1e-3)).ok()??;
-    (d <= (size * 2e-3).max(1e-3)).then_some(d)
+    (d <= reach).then_some(d)
 }
 
 /// Where one edge pick of a blend resolves at the body level.
@@ -32654,6 +32677,90 @@ mod blend_reference_hardening_tests {
         assert_eq!(edge_maker_ids("F5:blend(F2:side:l1|F2:top)|F4:top"), vec![2, 4, 5]);
         assert_eq!(edge_maker_ids("F2:side:l1@F7.1|F2:top@F7.1"), vec![2, 7]);
         assert_eq!(edge_maker_ids("F3:inner(F2:side:l1)|F3:inner(F2:top)"), vec![2, 3]);
+    }
+
+    /// The edge searches before #29324, on every body: the reference the box test must match.
+    fn edge_distance_unboxed(b: &ModelBody, p: Vec3, reach: fn(f64) -> f64) -> Option<f64> {
+        if b.body.is_mesh() {
+            return None;
+        }
+        let size = b.body.size();
+        let (_, d) = b.body.nearest_edge(p, (size * 1e-3).max(1e-3)).ok()??;
+        (d <= reach(size)).then_some(d)
+    }
+
+    fn through_reach(size: f64) -> f64 {
+        (size * 2e-3).max(1e-3)
+    }
+
+    /// #29324: a body whose box is out of reach is skipped, and the searches give what they gave
+    /// on every body: boxes and cylinders (some tilted, so their rims are not in the box's
+    /// planes), picks on, near and far from their edges, and points that are not finite.
+    #[test]
+    fn edge_searches_skip_bodies_out_of_reach_with_the_same_answers() {
+        let mut seed = 29324u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut st = ModelState::default();
+        for i in 0..24 {
+            let at = Vec3::new(rnd() * 300.0, rnd() * 300.0, rnd() * 60.0);
+            let s = 0.5 + rnd() * 40.0;
+            let body = if i % 2 == 0 {
+                kernel::box_solid(at, at + Vec3::new(s, s * (0.2 + rnd()), s * (0.2 + rnd()))).unwrap()
+            } else {
+                let axis = Vec3::new(rnd() - 0.5, rnd() - 0.5, 0.2 + rnd()).normalized().unwrap();
+                kernel::cylinder(at, axis, s * 0.5, s * (0.1 + rnd())).unwrap()
+            };
+            st.bodies.push(ModelBody::new(format!("B{i}"), body, i + 1));
+        }
+        let mut picks = vec![Vec3::new(f64::NAN, 0.0, 0.0), Vec3::new(f64::INFINITY, 1.0, 1.0)];
+        for _ in 0..300 {
+            let b = &st.bodies[(rnd() * st.bodies.len() as f64) as usize];
+            let lines = b.blend_edge_lines().unwrap();
+            let line = &lines[(rnd() * lines.len() as f64) as usize].points;
+            let on = line[(rnd() * line.len() as f64) as usize];
+            let dir = Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5).normalized().unwrap_or(Vec3::X);
+            // From a ten-thousandth of the body's size to thirty times it.
+            picks.push(on + dir * (b.body.size() * 10f64.powf(rnd() * 5.5 - 4.0)));
+        }
+        let bits = |d: Option<f64>| d.map(f64::to_bits);
+        for p in &picks {
+            let mut best: Option<(usize, f64)> = None;
+            for (i, b) in st.bodies.iter().enumerate() {
+                let near = edge_distance_unboxed(b, *p, blend_edge_reach);
+                assert_eq!(bits(edge_within_reach(b, *p)), bits(near), "within reach of {} at {p}", b.name);
+                assert_eq!(bits(edge_through(b, *p)), bits(edge_distance_unboxed(b, *p, through_reach)), "through {} at {p}", b.name);
+                if let Some(d) = near
+                    && best.is_none_or(|(_, bd)| d < bd)
+                {
+                    best = Some((i, d));
+                }
+            }
+            assert_eq!(blend_target(&st, &None, std::slice::from_ref(p)).ok(), best.map(|(i, _)| i), "at {p}");
+        }
+    }
+
+    /// #29324: a blend over edges of two bodies among 400 measures its picks against the edges
+    /// of those two bodies only, where it measured each pick against all 400 bodies for its
+    /// references and again for its names (1,600 searches).
+    #[test]
+    fn blend_picks_on_two_of_many_bodies_search_only_those_bodies() {
+        let mut st = ModelState::default();
+        for i in 0..400u32 {
+            let at = Vec3::new(f64::from(i % 20) * 20.0, f64::from(i / 20) * 20.0, 0.0);
+            st.bodies.push(ModelBody::new(format!("Cube {i}"), kernel::box_solid(at, at + Vec3::new(10.0, 10.0, 10.0)).unwrap(), u64::from(i) + 1));
+        }
+        let picks = [Vec3::new(5.0, 0.0, 10.0), Vec3::new(385.0, 380.0, 10.0)];
+        let counts = cost_tests::counted(|| {
+            let refs = edge_refs(&st, &None, &picks);
+            assert_eq!(refs.iter().map(|r| r.min).collect::<Vec<_>>(), vec![Vec3::ZERO, Vec3::new(380.0, 380.0, 0.0)]);
+            assert!(edge_names_for(&st, &None, &picks).iter().all(|n| !n.is_empty()));
+        });
+        assert_eq!(counts.edge_searches, 4, "{counts:?}");
     }
 }
 

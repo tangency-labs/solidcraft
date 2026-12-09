@@ -91,6 +91,9 @@ pub(crate) struct Counts {
     /// Prior feature states whose bodies `Model::evaluate` read to know which solids they hold
     /// before letting go of a superseded body's forms.
     pub held_states_read: usize,
+    /// Bodies whose edges a blend's pick was measured against ([`super::edge_within_reach`],
+    /// [`super::edge_through`]).
+    pub edge_searches: usize,
 }
 
 thread_local! {
@@ -139,6 +142,7 @@ thread_local! {
             release_states_scanned: 0,
             feature_maps: 0,
             held_states_read: 0,
+            edge_searches: 0,
         })
     };
 }
@@ -274,6 +278,7 @@ pub(crate) fn add(delta: Counts) {
         release_states_scanned,
         feature_maps,
         held_states_read,
+        edge_searches,
     } = delta;
     count(|c| {
         c.moved += moved;
@@ -319,6 +324,7 @@ pub(crate) fn add(delta: Counts) {
         c.release_states_scanned += release_states_scanned;
         c.feature_maps += feature_maps;
         c.held_states_read += held_states_read;
+        c.edge_searches += edge_searches;
     });
 }
 
