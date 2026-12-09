@@ -636,8 +636,24 @@ pub fn split_by_plane(body: &Body, plane: &solidcore_record::Plane) -> Result<Ve
 /// start cap on the positive side and its end cap on the negative side.
 pub fn half_space(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<(Option<Body>, Body)> {
     let _span = solidcraft_profile::span("kernel", "half_space");
+    half_space_with(body, plane, positive, half_box(body, plane, positive)?)
+}
+
+/// [`half_space`] with a box sized from the body alone: its square covers the body around the
+/// body's own centre and its depth reaches past the body's farthest point, so where the plane's
+/// origin sits does not matter. A box beyond the build limit is refused with
+/// [`KernelError::HalfSpaceOutOfRange`]. Revolve to a plane cuts with it; [`half_space`] keeps its
+/// box, so a split's result does not change.
+pub fn half_space_body_sized(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<(Option<Body>, Body)> {
+    let _span = solidcraft_profile::span("kernel", "half_space_body_sized");
+    half_space_with(body, plane, positive, body_sized_half_box(body, plane, positive)?)
+}
+
+/// The part of `body` on one side of `plane`, cut with `tool`, a box from [`half_box`] or
+/// [`body_sized_half_box`].
+fn half_space_with(body: &Body, plane: &solidcore_record::Plane, positive: bool, tool: Body) -> Result<(Option<Body>, Body)> {
     // The box's own construction roles describe no face of the design: the cut face has none.
-    let tool = half_box(body, plane, positive)?.with_face_sources(None);
+    let tool = tool.with_face_sources(None);
     // A body whose box lies wholly on one side needs no boolean: all of it, or none, is kept.
     if let Some(on_kept_side) = wholly_on_one_side(body, plane, positive)? {
         if !on_kept_side {
@@ -714,6 +730,16 @@ fn wholly_on_one_side(body: &Body, plane: &solidcore_record::Plane, positive: bo
 pub(crate) fn half_box(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<Body> {
     body.require_brep("split")?;
     let bb = body.exact_bounds()?;
+    let reach = (bb.diagonal() + plane.origin.dist(bb.center())) * 2.0 + body.size();
+    let c = plane.to_local(bb.center());
+    extrude_half_box(plane, c, reach, reach, positive)
+}
+
+/// A box covering everything of `body` on one side of a plane, its start cap in the plane, sized
+/// from the body alone (see [`half_space_body_sized`]).
+fn body_sized_half_box(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<Body> {
+    body.require_brep("split")?;
+    let bb = body.exact_bounds()?;
     let c = plane.to_local(bb.center());
     // In the plane the square only has to cover the body around its own centre; along the normal
     // the box has to reach past the body's farthest point. Neither depends on where the plane's
@@ -723,6 +749,11 @@ pub(crate) fn half_box(body: &Body, plane: &solidcore_record::Plane, positive: b
     if ![c.x.abs() + side, c.y.abs() + side, reach].iter().all(|&x| crate::build::build_parameter_in_range(x)) {
         return Err(KernelError::HalfSpaceOutOfRange);
     }
+    extrude_half_box(plane, c, side, reach, positive)
+}
+
+/// The square of half-width `side` about `c` in `plane`, extruded `reach` to one side.
+fn extrude_half_box(plane: &solidcore_record::Plane, c: solidcore_record::Vec2, side: f64, reach: f64, positive: bool) -> Result<Body> {
     let sq = solidcore_record::Region2 {
         outer: solidcore_record::Loop2::polygon(&[
             solidcore_record::Vec2::new(c.x - side, c.y - side),

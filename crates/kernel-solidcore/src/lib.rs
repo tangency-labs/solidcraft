@@ -517,6 +517,7 @@ pub use ops::BoolOp;
 pub use ops::apart;
 pub use ops::behind_planes;
 pub use ops::half_space;
+pub use ops::half_space_body_sized;
 pub use ops::intersect_prism;
 pub use ops::join_apart;
 pub use ops::overlapping_piece_pairs;

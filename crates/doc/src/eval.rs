@@ -26782,7 +26782,12 @@ fn level_on(plane: &Plane, centre: Vec3, face_plane: &Plane) -> Result<f64> {
 /// the cut: the part's faces of `input` keep their roles, and its face in the plane takes the
 /// role `cap`, as a cap of the extrude the part ends.
 fn half_space_traced(input: &Traced, plane: &Plane, positive: bool, cap: &str) -> Result<Option<Traced>> {
-    let (part, tool) = kernel::half_space(&input.body, plane, positive)?;
+    half_cut_traced(input, positive, cap, kernel::half_space(&input.body, plane, positive)?)
+}
+
+/// [`half_space_traced`] for a cut already made: `part` of `input` and the box `tool` it was cut
+/// with, on the `positive` side of the box's cap named `cap`.
+fn half_cut_traced(input: &Traced, positive: bool, cap: &str, (part, tool): (Option<Body>, Body)) -> Result<Option<Traced>> {
     let Some(part) = part else { return Ok(None) };
     // The box's cap in the plane: its start cap on the positive side, its end cap on the other.
     let cap = Some(cap.to_string());
@@ -26837,7 +26842,10 @@ fn revolve_to_plane(
         // start and far caps share a support plane, so the source cap identities tell them apart.
         let finish = |sweep, start_positive| -> Result<Traced> {
             let tool = build(sweep)?;
-            let trimmed = half_space_traced(&tool, target, start_positive, "end")?.ok_or_else(too_close)?;
+            // The box is sized from the revolved body alone, so a plane whose origin is far away
+            // still cuts it; a split keeps its own box (`kernel::half_space`).
+            let cut = kernel::half_space_body_sized(&tool.body, target, start_positive)?;
+            let trimmed = half_cut_traced(&tool, start_positive, "end", cut)?.ok_or_else(too_close)?;
             if !kernel::has_cap_at(&trimmed.body, target, 0.0, tool.body.size()) {
                 return Err(misses());
             }
@@ -32388,11 +32396,7 @@ fn split_by_plane_traced(input: &Traced, plane: &Plane) -> Result<Vec<Traced>> {
 
 /// The part of `input` on one side of a plane (`None` when nothing is there), with its history.
 fn half_traced(input: &Traced, plane: &Plane, positive: bool) -> Result<Option<Traced>> {
-    // A plane too far from the body to build the cutting box does not split it.
-    let (part, tool) = match kernel::half_space(&input.body, plane, positive) {
-        Err(kernel::KernelError::HalfSpaceOutOfRange) => return Err(DocError::Invalid("the plane does not split the body".into())),
-        other => other?,
-    };
+    let (part, tool) = kernel::half_space(&input.body, plane, positive)?;
     let Some(part) = part else { return Ok(None) };
     // The box's cap in the plane: its start cap on the positive side, its end cap on the other.
     let section = Some("section".to_string());
