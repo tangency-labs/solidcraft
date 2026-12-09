@@ -838,6 +838,7 @@ weld.delete                       removes a weld graphic record: crates/engine/s
 weld.export                       reads the saved weld records into a JSON or CSV list, nothing built: crates/engine/src/cmd/weld_export_tests.rs
 weld.size_up_to                   a fillet's size up to a picked edge, face or vertex, measured on the parts: crates/doc/src/weld_build_tests.rs and crates/engine/src/schema/weld.rs
 weld.status                       reads where each weld stands with its parts, nothing saved: crates/doc/src/weld_follow_tests.rs and crates/engine/src/schema/weld.rs
+weld.suppress                     turns welds off or on, a flag on the record, no geometry of its own: crates/engine/src/schema/weld.rs::tests::weld_suppress_turns_welds_off_and_on
 weld.symbol.place                 moves a weld symbol's 3D place, no geometry: crates/engine/src/schema/weld.rs::tests::weld_symbol_place
 window.options.use_as_default     copies pop-out presentation settings to preferences; no geometry
 

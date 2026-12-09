@@ -12,7 +12,7 @@ fn refused(s: &mut Session, p: Value) -> String {
 
 fn weld(s: &mut Session, id: u64, number: u32, settings: WeldSettings) {
     settings.validate().unwrap();
-    s.doc_mut().welds.push(WeldRecord { id, number, label: None, settings, symbol: None, symbol_place: None });
+    s.doc_mut().welds.push(WeldRecord { id, number, label: None, settings, symbol: None, symbol_place: None, suppressed: false });
 }
 
 /// A fillet on both sides of its joint, five 40 mm elements a side, with every manufacturing field

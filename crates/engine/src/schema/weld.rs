@@ -186,6 +186,69 @@ mod tests {
         let typo = json!({"weld":{"weld_type":"fillet","typo":true},"size":"z","target":{"point":[0,0,0]}});
         assert!(!conforms(&schema, &schema, &typo));
     }
+    /// W36: weld.suppress turns welds off and back on: a suppressed weld keeps its record and
+    /// builds no bead, weld.status says so, it is saved and read back, undo turns it back; welds
+    /// already so add no undo step; an unknown, repeated or missing weld changes nothing.
+    #[test]
+    fn weld_suppress_turns_welds_off_and_on() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        s.execute("solid.box", &json!({"length":42,"width":40,"height":8,"corner":[-30,-20,0],"operation":"new","body_name":"Base"})).unwrap();
+        s.execute("solid.box", &json!({"length":8,"width":40,"height":32,"corner":[-4,-20,8],"operation":"new","body_name":"Web"})).unwrap();
+        let state = s.model.state();
+        let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+        let side = web.face_hits_by_ray([20.0, 0.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
+        let top = base.face_hits_by_ray([8.0, 0.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
+        let weld = json!({"weld_type":"fillet","size":{"z":4},"picks":{"line":[
+            {"face":side.point,"body":"Web","index":side.face},
+            {"face":top.point,"body":"Base","index":top.face}
+        ]}});
+        let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+        let bodies = |s: &Session| s.world_state().unwrap().bodies.len();
+        assert_eq!(bodies(&s), 3, "the two parts and the bead");
+        let schema = serde_json::to_value(output_schema_for::<WeldSuppressed>()).unwrap();
+        assert_keys(input_schema_for::<WeldSuppressParams>(), &["ids", "suppressed"]);
+
+        let undo = s.undo.len();
+        let reply = s.execute("weld.suppress", &json!({"ids":[id],"suppressed":true})).unwrap();
+        assert!(conforms(&schema, &schema, &reply), "{reply}");
+        assert_eq!(reply, json!({"ids":[id],"suppressed":true,"changed":1}));
+        assert_eq!(s.undo.len(), undo + 1);
+        assert!(s.doc.welds[0].suppressed);
+        assert_eq!(bodies(&s), 2, "a suppressed weld adds no bead");
+        let status = s.execute("weld.status", &json!({})).unwrap();
+        assert_eq!(status["welds"][0]["status"], "suppressed", "{status}");
+        assert_eq!(status["welds"][0]["why"], "W1 is suppressed", "{status}");
+        // already off: nothing changes, no undo step
+        assert_eq!(s.execute("weld.suppress", &json!({"ids":[id],"suppressed":true})).unwrap()["changed"], 0);
+        assert_eq!(s.undo.len(), undo + 1);
+
+        // saved and read back; a weld that is on writes nothing
+        let saved: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        assert_eq!(saved["welds"][0]["suppressed"], true, "{saved}");
+        let read = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+        assert!(read.welds[0].suppressed);
+
+        let before = s.doc.clone();
+        for bad in [
+            json!({"ids":[],"suppressed":false}),
+            json!({"ids":[id, id],"suppressed":false}),
+            json!({"ids":[id, id + 1000],"suppressed":false}),
+            json!({"ids":[id]}),
+            json!({"ids":[id],"suppressed":false,"typo":1}),
+        ] {
+            assert!(matches!(s.execute("weld.suppress", &bad), Err(crate::EngineError::BadParams { .. })), "{bad}");
+            assert_eq!(s.doc, before, "{bad}");
+        }
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(!s.doc.welds[0].suppressed);
+        assert_eq!(bodies(&s), 3);
+        s.execute("weld.suppress", &json!({"ids":[id],"suppressed":true})).unwrap();
+        assert_eq!(s.execute("weld.suppress", &json!({"ids":[id],"suppressed":false})).unwrap()["changed"], 1);
+        assert_eq!(bodies(&s), 3, "on again, it builds again");
+        let saved: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        assert!(saved["welds"][0].get("suppressed").is_none(), "{saved}");
+    }
     /// T80: weld.status follows each weld onto its parts as they are now and says where it stands,
     /// saving nothing: built on the parts, suppressed with the web's feature, built again when it
     /// comes back; one weld by its identity; an unknown weld and an unknown key are refused.
@@ -510,6 +573,27 @@ pub struct WeldCreated {
 pub struct WeldDeleteParams {
     /// Weld identity returned by weld.create.
     pub id: u64,
+}
+/// Turn welds off or back on (#24180 W36): a suppressed weld keeps its record, number and
+/// symbol but builds no bead.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldSuppressParams {
+    /// The welds, by the identity weld.create returned, each once.
+    pub ids: Vec<u64>,
+    /// true turns them off, false back on.
+    pub suppressed: bool,
+}
+/// The welds as weld.suppress left them.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldSuppressed {
+    pub ids: Vec<u64>,
+    pub suppressed: bool,
+    /// How many of them changed; none changed adds no undo step.
+    pub changed: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 /// Identity of the removed graphic.
 #[derive(Debug, Serialize, JsonSchema)]

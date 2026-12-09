@@ -75,7 +75,8 @@ impl Beads {
         let mut taken: BTreeSet<String> = base.bodies.iter().map(|b| b.name.clone()).chain(base.reserved_body_names.iter().cloned()).collect();
         let mut bodies = base.bodies.clone();
         let mut built = BTreeMap::new();
-        for record in &doc.welds {
+        // A suppressed weld adds no bead (#24180 W36).
+        for record in doc.welds.iter().filter(|w| !w.suppressed) {
             let read = parts_read(record, base);
             let kept = self.built.remove(&record.id).filter(|b| b.settings == record.settings && same_parts(&b.parts, &read));
             let beads = match kept {

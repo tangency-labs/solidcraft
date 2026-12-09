@@ -123,6 +123,12 @@ pub fn follow_document(doc: &mut Document, state: &ModelState) -> Vec<DocumentWe
     let out = left_out(&doc.features, doc.marker);
     let mut followed = Vec::with_capacity(doc.welds.len());
     for record in &mut doc.welds {
+        // A weld turned off is neither followed nor built (#24180 W36): it keeps what it saved.
+        if record.suppressed {
+            let why = format!("{} is suppressed", record.label.clone().unwrap_or_else(|| format!("W{}", record.number)));
+            followed.push(DocumentWeld { id: record.id, status: WeldStatus::Suppressed(why), built: None, saved: false });
+            continue;
+        }
         let (f, lost) = follow(&record.settings, &parts);
         // only the pick that was lost says why: another pick's feature being left out does not
         let status = match (f.status, lost) {

@@ -27,6 +27,7 @@ mod weld_tests {
                 tail: None,
             }),
             symbol_place: None,
+            suppressed: false,
         }
     }
     #[test]
