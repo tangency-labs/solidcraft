@@ -999,6 +999,49 @@ fn a_joint_found_from_both_faces_or_at_one_station_is_found_once() {
     }
 }
 
+/// A gap in a joint is told from a part's end (#24180 W19). A web from y = 0 to 140 on a base from
+/// y = 0 to 100 with a slot through it under the web's foot (y from 30 to 50): the web's foot lies
+/// on the base from y = 0 to 30 and from 50 to 100, two joints cut short. The ends at the slot, at
+/// y = 30 and 50, face another stretch of the same edge: a gap. The end at y = 100 is where the
+/// base ends, and y = 0 is the web's own end, neither a gap.
+#[test]
+fn a_joint_cut_at_a_slot_tells_the_gap_from_the_part_s_end() {
+    use solidcore::blend::weld_bead::joints_found_between;
+    use solidcore::boolean::api_brep::boolean_difference;
+    let mut k = kernel();
+    let base = block(&mut k, [0.0; 3], [100.0, 100.0, 10.0]);
+    let slot = block(&mut k, [40.0, 30.0, -1.0], [20.0, 20.0, 12.0]);
+    let base = boolean_difference(&mut k, base, slot).unwrap();
+    let top = face_at(&k, &base, [20.0, 10.0, 10.0], [0.0, 10.0, 10.0]);
+    let web = block(&mut k, [45.0, 0.0, 10.0], [10.0, 140.0, 50.0]);
+    let side = face_at(&k, &web, [45.0, 70.0, 10.0], [45.0, 0.0, 35.0]);
+    for (name, found) in [
+        (
+            "web first",
+            joints_found_between(&k, &web, side, &base, top).unwrap(),
+        ),
+        (
+            "base first",
+            joints_found_between(&k, &base, top, &web, side).unwrap(),
+        ),
+    ] {
+        assert_eq!(found.len(), 2, "{name}: {found:?}");
+        for joint in &found {
+            let Some(cut) = joint.cut_short else {
+                panic!("{name}: cut short: {joint:?}");
+            };
+            let interval = joint.curve.natural_interval();
+            let ys = [interval.min(), interval.max()]
+                .map(|t| joint.curve.evaluate_point(&k, t).unwrap().y);
+            let at_slot = ys.map(|y| (y - 30.0).abs() < 1.0 || (y - 50.0).abs() < 1.0);
+            let at_base_end = ys.map(|y| (y - 100.0).abs() < 1.0);
+            assert_eq!(cut.gaps, at_slot, "{name}: {ys:?} {cut:?}");
+            let part_ends = [0, 1].map(|i| cut.ends[i] && !cut.gaps[i]);
+            assert_eq!(part_ends, at_base_end, "{name}: {ys:?} {cut:?}");
+        }
+    }
+}
+
 /// Joints of the two faces that overlap only in part are refused by `joints_between` in either
 /// order (#26408). A base ending at x = 45 and a web standing beyond it at x = 45, touching it
 /// along the line x = 45, z = 10: the base's top edge and the web's foot both lie on that line

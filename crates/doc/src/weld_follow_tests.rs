@@ -764,3 +764,33 @@ fn a_built_weld_s_beads_are_bodies_of_the_final_state() {
     model.lay_weld_beads(&doc);
     assert!(std::sync::Arc::ptr_eq(&model.state(), &model.results.last().unwrap().state));
 }
+
+#[test]
+fn a_built_weld_s_notices_are_kept_with_its_beads() {
+    // #24180 W19: a slot through the plate under the web's foot (y from -5 to 5) splits the
+    // fillet's joint; the evaluation keeps the weld's notices with its beads, so the panel reads
+    // them without building the weld again, and words the gap notice
+    let slot = json!({"id": 3, "name": "Slot", "type": "box", "corner": [-4.0, -5.0, -1.0],
+        "length": "16", "width": "10", "height": "10", "operation": "cut"});
+    let features = vec![boxed(1, [-30.0, -20.0, 0.0], [60.0, 40.0, 8.0]), slot, boxed(2, [0.0, -20.0, 8.0], [8.0, 40.0, 32.0])];
+    let mut doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), ..crate::Document::default() };
+    doc = crate::format::read(&doc.to_json()).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let st = model.state();
+    doc.welds = vec![WeldRecord { id: 7, number: 1, label: None, settings: fillet(&st, 0.0), symbol: None, symbol_place: None }];
+    assert_eq!(model.weld_notices(7), None, "not laid yet");
+    model.lay_weld_beads(&doc);
+    let notices = model.weld_notices(7).expect("laid");
+    let told: Vec<_> = notices.iter().filter_map(crate::weld_build::WeldNotice::told).collect();
+    let [gap] = told.as_slice() else { panic!("{notices:?}") };
+    assert_eq!(gap.code, "stops_at_gap");
+    let value = |name: &str| gap.values.iter().find(|(n, _)| *n == name).map(|&(_, v)| v);
+    assert_eq!(value("stretches"), Some(2.0));
+    assert!(value("length").is_some_and(|l| (l - 30.0).abs() < 1e-3), "{gap:?}");
+    // a weld that does not build keeps no notices
+    doc.welds[0].settings.size.insert("z".into(), 500.0);
+    model.lay_weld_beads(&doc);
+    assert_eq!(model.weld_notices(7), None);
+}

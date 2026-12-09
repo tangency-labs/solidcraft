@@ -3,7 +3,7 @@ use crate::weld_panel::WeldType;
 use crate::{
     SolveApp,
     dialogs::{Dialog, Kind},
-    weld_panel::{Face, Picks, WeldPanelEvent, WeldPanelState},
+    weld_panel::{Face, NoticeKind, Picks, WeldNotice, WeldPanelEvent, WeldPanelState},
 };
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
@@ -1022,8 +1022,16 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
         WeldPanelEvent::Done | WeldPanelEvent::NewBead => {
             let result = request(d).and_then(|p| app.run("weld.create", p));
             match result {
-                Ok(_) if event == WeldPanelEvent::Done => return false,
                 Ok(created) => {
+                    // what the builder said of the weld just made, from the beads the evaluation
+                    // laid: shown in the panel kept open, or on the status line when it closes
+                    let told = built_notices(app, created["id"].as_u64());
+                    if event == WeldPanelEvent::Done {
+                        if let Some(text) = told.iter().find_map(|n| n.text.clone()) {
+                            app.set_localized_status(text, false);
+                        }
+                        return false;
+                    }
                     if let Kind::Weld(state) = &mut d.kind {
                         if let Some(id) = created.get("id").and_then(Value::as_u64)
                             && !state.made.contains(&id)
@@ -1032,6 +1040,7 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
                         }
                         state.editing = None;
                         applied_again(app, state);
+                        state.panel.notices = told;
                     }
                     if let Some(input) = d.inputs.first_mut() {
                         input.items.clear();
@@ -1146,6 +1155,30 @@ pub(crate) fn symbol_window(app: &mut SolveApp, d: &mut Dialog, ctx: &egui::Cont
     if requested != crate::weld_panel::WeldPanelEvent::None {
         event(app, d, requested);
     }
+}
+
+/// The notices the weld panel words of weld `id`, as its beads were last laid (the model's
+/// `weld_notices`, #24180 W19): none when it is not built.
+pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> {
+    let Some(notices) = id.and_then(|id| app.session.model.weld_notices(id)) else {
+        return Vec::new();
+    };
+    notices
+        .iter()
+        .filter_map(|n| n.told())
+        .filter_map(|told| {
+            let value = |name: &str| told.values.iter().find(|(n, _)| *n == name).map(|&(_, v)| v);
+            match told.code {
+                "stops_at_gap" => {
+                    let (stretches, length) = (value("stretches")?, value("length")?);
+                    let (stretches, length) = (format!("{stretches:.0}"), format!("{length:.1}"));
+                    let text = tr!(app, "ui.weld.notice.stops_at_gap", stretches = &stretches, length = &length);
+                    Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.stops_at_gap", text: Some(text), action: None })
+                }
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn applied_again(app: &SolveApp, state: &mut WeldDialog) {
