@@ -2,8 +2,9 @@
 
 `solid.thread` puts a thread on a cylindrical face: cosmetic (an annotation, `model.threads`
 lists it) or modelled (the groove between the teeth cut into the body along a helix, SMLib's exact
-screw sweep). A tapped `solid.hole` carries the same thread in its wall. This page says what a
-thread is, where its numbers come from, and how its extent, runout and tip are decided.
+screw sweep). A tapped `solid.hole` carries the same thread in its wall, and `model.threads` lists
+a modelled tapped hole's thread as it lists a Thread's. This page says what a thread is, where its
+numbers come from, and how its extent, runout and tip are decided.
 
 Scaling a threaded body with `solid.scale` drops the thread records of the bodies it scales and
 warns whenever the scale moves or resizes the thread beyond the identity tolerance (a factor of 1,
