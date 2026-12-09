@@ -114,6 +114,8 @@ enum Cancel {
     Verify,
     /// A Thickness analysis measuring beside the window.
     Thickness,
+    /// A Motion Study step solving beside the window.
+    MotionStudy,
     /// Opening a feature's editor.
     FeatureEdit,
     /// An agent's command.
@@ -243,6 +245,16 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
             cancelling: m.job.progress.is_cancelled(),
             cancel: Some(Cancel::Thickness),
             ..Row::new(crate::thickness_job::key(m), command_name("inspect.thickness"))
+        });
+    }
+    // A Motion Study step solving: the step of how many, once it has taken long enough to show.
+    if let Some(solve) = crate::motion_study_job::solving(app).filter(|s| s.long()) {
+        rows.push(Row {
+            steps: Some((solve.step as usize, solve.total as usize)),
+            completed: true,
+            cancelling: solve.cancelling(),
+            cancel: Some(Cancel::MotionStudy),
+            ..Row::new(crate::motion_study_job::KEY.to_string(), command_name("motion.study"))
         });
     }
     if let Some(saving) = &app.saving {
@@ -508,6 +520,12 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         // when the analysis is run again.
         Cancel::Thickness => {
             if !crate::thickness_job::cancel(app) {
+                return Err(format!("no operation `{}` is under way", row.key));
+            }
+        }
+        // It stops at its next check: the pose that landed last stays shown.
+        Cancel::MotionStudy => {
+            if !crate::motion_study_job::cancel(app) {
                 return Err(format!("no operation `{}` is under way", row.key));
             }
         }

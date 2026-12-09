@@ -45,17 +45,16 @@ pub mod limits;
 pub mod math;
 pub mod topology;
 
+mod beside;
 pub mod blend;
 pub mod boolean;
 pub mod curve;
 pub mod develop;
 pub mod eval;
-pub mod gap_wedge;
 pub mod geom;
 pub mod heal;
 pub mod hlr;
 pub mod intersect;
-pub mod line_split;
 pub mod mass;
 pub mod nurbs;
 pub mod offset;
@@ -66,7 +65,6 @@ pub mod query;
 pub mod surface;
 pub mod sweep;
 pub mod threads;
-pub mod vertex_chamfer;
 
 pub use error::EntityRef;
 pub use error::Result;

@@ -1248,6 +1248,195 @@ impl WorkCounters {
             .set(self.mass_closure_evaluations.get().saturating_add(1));
     }
 
+    /// Adds every count `other` holds (a worker's, for work it did beside the caller's
+    /// kernel that the caller takes as its own) to this kernel's.
+    pub(crate) fn add_all_of(&self, other: &WorkCounters) {
+        // every counter, by name: a new counter must be added here to compile
+        let Self {
+            face_pairs,
+            ssi_leaf_pairs_apart,
+            ssi_apart_pieces,
+            ssi_starts_skipped,
+            ssi_starts_solved,
+            loops_classified,
+            wall_body_copies,
+            keep_feature_creases,
+            proto_edge_intersections,
+            shell_traversal_faces,
+            proto_vertex_point_solves,
+            merge_record_visits,
+            infinite_region_searches,
+            face_extreme_control_points,
+            feet_tm_coefficients,
+            mass_iso_evaluations,
+            mass_closure_evaluations,
+            coincident_curves_classified,
+            containment_edge_drops,
+            loop_walks,
+            loop_walk_edge_uses,
+            target_record_seedings,
+            classification_snapshots,
+            orient_boxes,
+            ball_certified_roots,
+            curved_edge_runs,
+            blends_recertified,
+            vertex_drops,
+            seam_tests,
+            line_scratch_boxes,
+            line_roots_added,
+            line_leaves_not_run,
+            line_leaves_finished,
+            line_leaves_at_limit,
+            line_roots_unshown,
+            line_exclusion_boxes,
+            line_exclusions_out_of_budget,
+            line_solves,
+            line_solves_at_limit,
+            line_searches_reused,
+            line_components,
+            line_strips,
+            line_strip_boxes,
+            line_strips_at_limit,
+            line_drop_enclosures,
+            line_boxes_dropped,
+            line_boxes_dropped_across,
+            contact_stretch_certifications,
+            uv_trim_builds,
+            trim_deviation_bounds,
+            split_face_classifications,
+            fillet_split_face_classifications,
+            face_intersections,
+            same_parameter_bisections,
+            fitted_trim_bisections,
+            cone_net_residuals,
+            cone_residual_pieces,
+            cone_residual_evaluations,
+            band_face_solves,
+            band_edge_solves,
+            band_pairs_sampled,
+            shells,
+            booleans,
+            apart_unions,
+            volume_sign_decisions,
+            move_trim_bisection_pieces,
+            trim_bisection_pieces,
+            moved_trims_proved,
+            edge_tight_box_solves,
+            fit_gap_calcs,
+            ball_sections,
+        } = self;
+        let add = |mine: &Cell<u64>, theirs: &Cell<u64>| {
+            mine.set(mine.get().saturating_add(theirs.get()));
+        };
+        add(face_pairs, &other.face_pairs);
+        add(ssi_leaf_pairs_apart, &other.ssi_leaf_pairs_apart);
+        add(ssi_apart_pieces, &other.ssi_apart_pieces);
+        add(ssi_starts_skipped, &other.ssi_starts_skipped);
+        add(ssi_starts_solved, &other.ssi_starts_solved);
+        add(loops_classified, &other.loops_classified);
+        add(wall_body_copies, &other.wall_body_copies);
+        add(keep_feature_creases, &other.keep_feature_creases);
+        add(proto_edge_intersections, &other.proto_edge_intersections);
+        add(shell_traversal_faces, &other.shell_traversal_faces);
+        add(proto_vertex_point_solves, &other.proto_vertex_point_solves);
+        add(merge_record_visits, &other.merge_record_visits);
+        add(infinite_region_searches, &other.infinite_region_searches);
+        add(
+            face_extreme_control_points,
+            &other.face_extreme_control_points,
+        );
+        add(feet_tm_coefficients, &other.feet_tm_coefficients);
+        add(mass_iso_evaluations, &other.mass_iso_evaluations);
+        add(mass_closure_evaluations, &other.mass_closure_evaluations);
+        add(
+            coincident_curves_classified,
+            &other.coincident_curves_classified,
+        );
+        add(containment_edge_drops, &other.containment_edge_drops);
+        add(loop_walks, &other.loop_walks);
+        add(loop_walk_edge_uses, &other.loop_walk_edge_uses);
+        add(target_record_seedings, &other.target_record_seedings);
+        add(classification_snapshots, &other.classification_snapshots);
+        add(orient_boxes, &other.orient_boxes);
+        add(ball_certified_roots, &other.ball_certified_roots);
+        add(curved_edge_runs, &other.curved_edge_runs);
+        add(blends_recertified, &other.blends_recertified);
+        add(vertex_drops, &other.vertex_drops);
+        add(seam_tests, &other.seam_tests);
+        add(line_scratch_boxes, &other.line_scratch_boxes);
+        add(line_roots_added, &other.line_roots_added);
+        add(line_leaves_not_run, &other.line_leaves_not_run);
+        add(line_leaves_finished, &other.line_leaves_finished);
+        add(line_leaves_at_limit, &other.line_leaves_at_limit);
+        add(line_roots_unshown, &other.line_roots_unshown);
+        add(line_exclusion_boxes, &other.line_exclusion_boxes);
+        add(
+            line_exclusions_out_of_budget,
+            &other.line_exclusions_out_of_budget,
+        );
+        add(line_solves, &other.line_solves);
+        add(line_solves_at_limit, &other.line_solves_at_limit);
+        add(line_searches_reused, &other.line_searches_reused);
+        add(line_components, &other.line_components);
+        add(line_strips, &other.line_strips);
+        add(line_strip_boxes, &other.line_strip_boxes);
+        add(line_strips_at_limit, &other.line_strips_at_limit);
+        add(line_drop_enclosures, &other.line_drop_enclosures);
+        add(line_boxes_dropped, &other.line_boxes_dropped);
+        add(line_boxes_dropped_across, &other.line_boxes_dropped_across);
+        add(
+            contact_stretch_certifications,
+            &other.contact_stretch_certifications,
+        );
+        add(uv_trim_builds, &other.uv_trim_builds);
+        add(trim_deviation_bounds, &other.trim_deviation_bounds);
+        add(
+            split_face_classifications,
+            &other.split_face_classifications,
+        );
+        add(
+            fillet_split_face_classifications,
+            &other.fillet_split_face_classifications,
+        );
+        add(face_intersections, &other.face_intersections);
+        add(same_parameter_bisections, &other.same_parameter_bisections);
+        add(fitted_trim_bisections, &other.fitted_trim_bisections);
+        add(cone_net_residuals, &other.cone_net_residuals);
+        add(cone_residual_pieces, &other.cone_residual_pieces);
+        add(cone_residual_evaluations, &other.cone_residual_evaluations);
+        add(band_face_solves, &other.band_face_solves);
+        add(band_edge_solves, &other.band_edge_solves);
+        add(band_pairs_sampled, &other.band_pairs_sampled);
+        add(shells, &other.shells);
+        add(booleans, &other.booleans);
+        add(apart_unions, &other.apart_unions);
+        add(volume_sign_decisions, &other.volume_sign_decisions);
+        add(
+            move_trim_bisection_pieces,
+            &other.move_trim_bisection_pieces,
+        );
+        add(trim_bisection_pieces, &other.trim_bisection_pieces);
+        add(moved_trims_proved, &other.moved_trims_proved);
+        add(edge_tight_box_solves, &other.edge_tight_box_solves);
+        add(fit_gap_calcs, &other.fit_gap_calcs);
+        add(ball_sections, &other.ball_sections);
+    }
+
+    /// Adds the mass-property evaluations `other` counted (a worker's, made beside the
+    /// caller's kernel) to this kernel's.
+    pub(crate) fn add_mass_evaluations_of(&self, other: &WorkCounters) {
+        self.mass_iso_evaluations.set(
+            self.mass_iso_evaluations
+                .get()
+                .saturating_add(other.mass_iso_evaluations.get()),
+        );
+        self.mass_closure_evaluations.set(
+            self.mass_closure_evaluations
+                .get()
+                .saturating_add(other.mass_closure_evaluations.get()),
+        );
+    }
+
     /// Counts `n` series coefficients a feet Taylor model computed.
     pub(crate) fn add_feet_tm_coefficients(&self, n: u64) {
         self.feet_tm_coefficients
@@ -1646,6 +1835,16 @@ impl CancelToken {
             (p.fuel && made >= p.from).then(|| (made, p.from.saturating_sub(1)))
         });
         own.or_else(|| self.also.as_deref().and_then(CancelToken::out_of_fuel))
+    }
+
+    /// Whether a poll of this token is counted or observed (a poll count or a fuel tank,
+    /// [`Self::after_polls`], [`Self::with_fuel`], or a proof observer), here or in a token
+    /// it was joined with: work polled on several threads at once would count its polls in
+    /// another order, so such work runs on one thread.
+    pub(crate) fn counts_polls(&self) -> bool {
+        self.polls.is_some()
+            || self.proof_observer.is_some()
+            || self.also.as_deref().is_some_and(CancelToken::counts_polls)
     }
 
     /// Not upstream: how many times this token has been polled since it was made or last
@@ -2135,6 +2334,58 @@ impl Kernel {
 }
 
 impl Kernel {
+    /// `work` started on a worker thread with its own view of this kernel
+    /// ([`Kernel::metadata_view`]: the shared memos, whose hits are what working them out
+    /// gives, and local records), as the setback search's attempts run
+    /// (`blend_setback::scale`). Its polls are this kernel's token's polls; dropping the
+    /// [`Beside`] unjoined also stops it at its next poll, and it finishes unread. Callers
+    /// keep their results the same whichever thread runs what, and run the work themselves
+    /// where [`Beside::join`] has none.
+    pub fn spawn_beside<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Kernel) -> T + Send + 'static,
+    ) -> Beside<T> {
+        /// The worker's stack, as the setback search's.
+        const STACK: usize = 16 << 20;
+        let stop = CancelToken::new();
+        let mut view = self.metadata_view(&self.context);
+        view.cancel = Some(match &self.cancel {
+            Some(token) => token.either(&stop),
+            None => stop.clone(),
+        });
+        let worker = std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || work(&view))
+            .ok();
+        Beside { worker, stop }
+    }
+}
+
+/// Work running beside the caller ([`Kernel::spawn_beside`]).
+#[derive(Debug)]
+pub struct Beside<T> {
+    worker: Option<std::thread::JoinHandle<T>>,
+    stop: CancelToken,
+}
+
+impl<T> Beside<T> {
+    /// The work's answer; `None` where its thread did not start or did not finish.
+    #[must_use]
+    pub fn join(mut self) -> Option<T> {
+        self.worker.take().and_then(|w| w.join().ok())
+    }
+}
+
+impl<T> Drop for Beside<T> {
+    /// Unjoined: the work is not wanted; it stops at its next poll.
+    fn drop(&mut self) {
+        if self.worker.is_some() {
+            self.stop.cancel();
+        }
+    }
+}
+
+impl Kernel {
     /// Whether this kernel skips the build-time proofs ("Certify geometry" off): the negation of
     /// [`Kernel::certify_geometry`].
     #[must_use]
@@ -2483,6 +2734,35 @@ mod tests {
         let cd = c.either(&d);
         assert!(cd.is_cancelled() && cd.is_cancelled());
         assert_eq!((c.polls(), d.polls()), (Some(2), Some(2)));
+    }
+
+    /// Work beside the caller answers through `join`, counts its polls on the caller's token,
+    /// and, dropped unjoined, stops at its next poll without the caller's token firing.
+    #[test]
+    fn work_beside_answers_counts_its_polls_and_stops_when_dropped() {
+        let mut k = Kernel::default();
+        assert_eq!(k.spawn_beside(|_| 7).join(), Some(7));
+
+        let counted = CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(counted.clone());
+        let polled = k.spawn_beside(|view| view.check_cancelled("kernel::test"));
+        assert_eq!(polled.join(), Some(Ok(())));
+        assert_eq!(counted.polls(), Some(1));
+
+        let (started, ready) = std::sync::mpsc::channel();
+        let (stopped, done) = std::sync::mpsc::channel();
+        let beside = k.spawn_beside(move |view| {
+            let _ = started.send(());
+            while view.check_cancelled("kernel::test").is_ok() {
+                std::thread::yield_now();
+            }
+            let _ = stopped.send(());
+        });
+        ready.recv().unwrap();
+        drop(beside);
+        done.recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        assert!(!k.is_cancelled());
     }
 
     #[test]
