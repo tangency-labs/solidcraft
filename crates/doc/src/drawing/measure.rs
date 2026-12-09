@@ -159,10 +159,11 @@ pub fn from_origin(basis: &Plane, origin: Vec3, targets: &[Vec3], direction: Lin
         (SetKind::Ordinate, LinearDirection::Horizontal | LinearDirection::Vertical) => LineCoords::turned(axis).unit,
         (_, LinearDirection::Aligned) => axis,
         (set, _) => {
-            let far = targets.iter().map(|t| shown(*t).dot(axis)).fold(0.0, |a: f64, b| if b.abs() > a.abs() { b } else { a });
+            let along: Vec<f64> = targets.iter().map(|t| shown(*t).dot(axis)).collect();
+            let far = along.iter().copied().fold(0.0, |a: f64, b| if b.abs() > a.abs() { b } else { a });
             require(far.abs() > EPS, "a set's targets all lie in line with its origin along the line")?;
             // An ordinate set along a direction keeps its last target on the positive side.
-            let toward = Some(shown(*last).dot(axis)).filter(|to_last| set == SetKind::Ordinate && to_last.abs() > EPS).unwrap_or(far);
+            let toward = along.last().copied().filter(|to_last| set == SetKind::Ordinate && to_last.abs() > EPS).unwrap_or(far);
             if toward < 0.0 { -axis } else { axis }
         }
     };
