@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>V-Carve</title>
+  <path d="M11.22 28L32 40L32 44L11.22 32Z" fill="#b8c3cf"/>
+  <path d="M52.78 28L32 40L32 44L52.78 32Z" fill="#8e9faf"/>
+  <path d="M32 16L52.78 28L32 40L11.22 28Z" fill="#e2e8ef"/>
+  <path d="M32 16L52.78 28L52.78 32L32 44L11.22 32L11.22 28Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M11.22 28L32 40L52.78 28" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 40L32 44" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M37.2 19L16.41 31L21.61 37.5L42.39 25.5Z" fill="#328bd3"/>
+  <path d="M37.2 19L16.41 31L21.61 37.5L42.39 25.5Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M47.59 25L26.8 37L21.61 37.5L42.39 25.5Z" fill="#236ead"/>
+  <path d="M47.59 25L26.8 37L21.61 37.5L42.39 25.5Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M42.39 25.5L21.61 37.5" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

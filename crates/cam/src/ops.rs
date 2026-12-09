@@ -11,7 +11,7 @@ use crate::check::verify;
 use crate::offset::{Shape, reversed};
 use crate::path::{MAX_MOVES, Move, Toolpath};
 use crate::piece::Piece;
-use crate::tool::Tool;
+use crate::tool::{Tool, ToolKind};
 use crate::{CamError, Result, invalid};
 
 /// Most depth passes of one operation.
@@ -549,4 +549,166 @@ pub fn drill(points: &[Vec2], tool: &Tool, params: &DrillParams, cut: &Cut) -> R
         b.retract()?;
     }
     b.finish()
+}
+
+/// The inputs of a V-carve operation.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VCarveParams {
+    /// The flat floor depth (mm); required and at most the tool's flute length.
+    pub depth_limit: f64,
+    /// Distance between the V rings (mm).
+    pub step: f64,
+    /// Chord error allowed on spline boundaries (mm).
+    pub tolerance: f64,
+    /// Steepest descent into each ring (radians); 0 plunges straight down.
+    pub ramp_angle: f64,
+}
+
+/// A V-carve toolpath and the warnings its cut leaves (see [`vcarve`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VCarveReport {
+    pub path: Toolpath,
+    pub warnings: Vec<String>,
+}
+
+/// The largest offset distance at which `shape` still has a loop (its inradius), to a small
+/// tolerance. `shape.offset(0)` is the boundary and is never empty.
+fn inradius(shape: &Shape) -> Result<f64> {
+    let mut hi = 1.0;
+    for _ in 0..64 {
+        if shape.offset(hi)?.is_empty() || hi > MAX_COORD {
+            break;
+        }
+        hi *= 2.0;
+    }
+    if shape.offset(hi)?.is_empty() {
+        let (mut lo, mut hi) = (0.0, hi);
+        for _ in 0..64 {
+            let mid = (lo + hi) * 0.5;
+            if shape.offset(mid)?.is_empty() {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        return Ok(lo);
+    }
+    Ok(hi)
+}
+
+/// V-carves the closed `regions` with a conical (V) bit.
+///
+/// The bit's cone touches the boundary at the surface when its centre is one tip radius inside,
+/// and a ring offset `s` from the boundary is cut at depth `(s − tip radius) · cot(half angle)`
+/// (right-cone geometry: the cone widens by `depth · tan(half angle)` past the tip). The ridge
+/// between opposite walls is the medial axis, which the deepest (inradius) ring approximates.
+pub fn vcarve(regions: &[Region2], tool: &Tool, params: &VCarveParams, cut: &Cut) -> Result<VCarveReport> {
+    tool.validate()?;
+    cut.validate()?;
+    if tool.kind != ToolKind::VBit {
+        return Err(CamError::Unsupported("v-carve needs a V bit".into()));
+    }
+    if !(params.depth_limit > 0.0) || !params.depth_limit.is_finite() {
+        return invalid("the depth limit must be above 0");
+    }
+    if !(params.depth_limit <= tool.flute_length + 1e-9) {
+        return invalid("the depth limit must be at most the tool's flute length");
+    }
+    let mut step = params.step;
+    if !(step > 0.0) || !step.is_finite() {
+        return invalid("the step must be above 0");
+    }
+    step = step.max(1e-3);
+    check_ramp(params.ramp_angle)?;
+
+    let angle = tool.included_angle.unwrap_or(90.0);
+    let tip_r = tool.tip_diameter.unwrap_or(0.0) * 0.5;
+    let half = (angle * 0.5).to_radians();
+    let tan_half = half.tan();
+    let s_max = tip_r + params.depth_limit * tan_half;
+
+    let shape = Shape::from_regions(regions, params.tolerance)?;
+    let mut warnings = Vec::new();
+
+    // The tip's radius is the least the cone reaches: a stroke narrower than the tip cannot be
+    // V-cut. A tip-radius offset that splits a loop reveals such a stroke.
+    let boundary_loops = shape.loops().len();
+    let mut rings: Vec<(f64, Vec<Vec<Piece>>)> = Vec::new();
+    let mut k = 0usize;
+    loop {
+        let s = tip_r + k as f64 * step;
+        if s > s_max + 1e-9 {
+            break;
+        }
+        let ring = shape.offset(s)?;
+        if ring.is_empty() {
+            break;
+        }
+        if k == 0 && ring.len() > boundary_loops {
+            warnings.push("the narrowest stroke is smaller than the tip, so the bit cannot V-cut it".into());
+        }
+        rings.push((s, ring));
+        k += 1;
+        if rings.len() > MAX_RINGS {
+            return Err(CamError::TooLarge(format!("the v-carve needs more than {MAX_RINGS} rings; use a larger step")));
+        }
+    }
+    if rings.is_empty() {
+        // The whole region is narrower than the tip: nothing can be V-cut.
+        warnings.push("the narrowest stroke is smaller than the tip, so the bit cannot V-cut it".into());
+        return Ok(VCarveReport { path: Builder::new(cut).finish()?, warnings });
+    }
+
+    // One final ring at the inradius minimises the residual ridge near the medial axis the
+    // stepped rings leave short of it.
+    let last_s = rings.last().map_or(tip_r, |(s, _)| *s);
+    let s_final = inradius(&shape)?;
+    if s_final > last_s + 1e-9 && s_final > tip_r {
+        let ring = shape.offset(s_final)?;
+        if !ring.is_empty() {
+            rings.push((s_final, ring));
+        }
+    }
+    // A middle wider than the bit reaches at the depth limit is left uncut; phase 2's clearance
+    // tool removes it. Report the uncut radius.
+    if !shape.offset(s_max)?.is_empty() && s_final > s_max + 1e-3 {
+        warnings.push(format!("the middle is wider than the bit reaches at the depth limit ({:.2} mm uncut)", s_final - s_max));
+    }
+
+    let top = cut.heights.top;
+    let mut b = Builder::new(cut);
+    let mut down: Option<Vec2> = None;
+    for (s, loops) in &rings {
+        let z = top - ((s - tip_r) / tan_half).clamp(0.0, params.depth_limit);
+        for lp in loops {
+            let lp = start_near(lp, down.unwrap_or_default());
+            let Some(first) = lp.first() else { continue };
+            let start = first.start();
+            match down {
+                Some(from) if link_is_clear(&shape, from, start, *s, tip_r) => b.cut_to(start, z)?,
+                _ => {
+                    b.travel_to(start)?;
+                    b.plunge_to(top)?;
+                    b.ramp_loop(&lp, z, params.ramp_angle)?;
+                }
+            }
+            b.cut_loop(&lp, z)?;
+            b.cut_to(start, z)?;
+            down = Some(start);
+        }
+    }
+    let path = b.finish()?;
+
+    // The cone must never cross the boundary: at every sample its widest point (at the surface)
+    // stays inside the region.
+    for (p, cutting) in path.points(params.tolerance) {
+        if cutting && p.z < top - 1e-9 {
+            let r = tip_r + (top - p.z) * tan_half;
+            if !shape.clear(Vec2::new(p.x, p.y), r) {
+                return Err(CamError::Unsafe("the V bit gouges the boundary".into()));
+            }
+        }
+    }
+
+    Ok(VCarveReport { path, warnings })
 }

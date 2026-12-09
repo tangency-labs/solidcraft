@@ -4,16 +4,18 @@
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcraft_cam::{self as cam, ContourParams, Cut, DrillParams, Feeds, Heights, PocketParams, Post, Side, Tool, ToolKind, Toolpath};
+use solidcraft_cam::{
+    self as cam, ContourParams, Cut, DrillParams, Feeds, Heights, PocketParams, Post, Side, Tool, ToolKind, Toolpath, VCarveParams,
+};
 use solidcraft_doc::Expr;
 use solidcraft_doc::expr::Kind;
-use solidcraft_doc::manufacture::{Anchor, BoxOf, CamGeometry, CamOperation, CamOperationKind, FaceRef, Setup, SetupOrigin, StockDef};
+use solidcraft_doc::manufacture::{Anchor, BoxOf, CamGeometry, CamOperation, CamOperationKind, FaceRef, InlayMode, Setup, SetupOrigin, StockDef};
 use solidcraft_doc::sketch::{LinkGeom, LinkKind};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, expr, num, req_expr, str_, vec3};
-use crate::schema::manufacture::{OpSetEnabledParams, OpSetEnabledResult};
+use crate::schema::manufacture::{OpSetEnabledParams, OpSetEnabledResult, VCarveParams as VCarveContract, VCarveResult};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session, toollib};
 
@@ -46,10 +48,12 @@ const SETUP_DOC: &str = "name?; axis?: +x|-x|+y|-y|+z|-z or [x, y, z], the direc
      the object: the stock's top at its lowest X and Y; default without `origin`: the world origin); post?: rs274|grbl|lnc|lnc_atc (default \
      rs274) → setup: id, name";
 
+const VCARVE_CONTRACT: TypedContract<crate::schema::cam::VCarveParams> = TypedContract::new();
+
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("cam.tool.define", "Define Tool", tool_define).icon("cam_tool")
         .params(
-            "number: 1–9999; kind: flat|ball|drill; diameter: expr; flute_length?: expr (default 3 × diameter); description?; flutes?: 1–100 \
+            "number: 1–9999; kind: flat|ball|drill|v; diameter: expr; flute_length?: expr (default 3 × diameter; a V bit derives the longest flute its cone allows); included_angle?: degrees (a V bit; default 90); tip_diameter?: mm (a V bit's flat tip; default 0); description?; flutes?: 1–100 \
              (default 2); spindle_rpm?, feed?, plunge_feed?: mm/min, stepdown?, stepover?: mm — the cutting data operations with this tool start \
              from (null clears one); chip_load?: mm per tooth, instead of feed: feed = spindle_rpm × flutes × chip_load (listings report it) — adds the tool to this design or replaces its tool of that number (cam.library.define: the machine's library)",
         ),
@@ -83,9 +87,15 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("cam.op.contour", "2D Contour", op_contour).at("MANUFACTURE", "MILLING").icon("cam_contour").params(op_doc!("side?: outside|inside|on (default outside: the profiles are the part); climb?: bool (default true); stock_to_leave?: expr; ramp_angle?: angle expr (default 3 deg; 0 plunges straight down)")),
     CommandSpec::new("cam.op.pocket", "2D Pocket", op_pocket).at("MANUFACTURE", "MILLING").icon("cam_pocket").params(op_doc!("stepover?: expr (default: the tool's own, else 40% of its diameter; at most the diameter); climb?: bool (default true); stock_to_leave?: expr; ramp_angle?: angle expr (default 3 deg; 0 plunges straight down); inner profiles are islands")),
     CommandSpec::new("cam.op.drill", "Drill", op_drill).at("MANUFACTURE", "DRILLING").icon("cam_drill").params(op_doc!("peck?: expr (depth per peck; default one pass); dwell?: seconds at the bottom; drills at the centre of each profile at the plunge feed")),
+    CommandSpec::new("cam.op.vcarve", "V-Carve", crate::checked!("cam.op.vcarve", op_vcarve))
+        .at("MANUFACTURE", "MILLING")
+        .icon("cam_vcarve")
+        .contract(&VCARVE_CONTRACT)
+        .output(output_schema_for::<VCarveResult>)
+        .params(op_doc!("depth_limit: expr (required; the flat floor depth, at most the flute length); step?: expr (default 0.2 mm; the distance between the V rings — stepdown is not used by the V rings)")),
     CommandSpec::new("cam.op.edit", "Edit Operation", op_edit).icon("edit").params(
         "op: id or name; setup?: id or name; then any input of the operation's own command to change it (name, tool, spindle_rpm, feed, \
-         plunge_feed, coolant, stepdown, sketch with profiles?, faces, boundary, limit, margin, stepover, side, climb, stock_to_leave, ramp_angle, peck, dwell); a height \
+         plunge_feed, coolant, stepdown, sketch with profiles?, faces, boundary, limit, margin, stepover, side, climb, stock_to_leave, ramp_angle, peck, dwell, depth_limit, step); a height \
          (top, bottom, retract, clearance) or peck given as null goes back to automatic → the operation's toolpath lengths and time",
     ),
     CommandSpec::new("cam.op.move", "Move Operation", op_move).icon("move")
@@ -183,13 +193,58 @@ fn tool_param(s: &Session, p: &Value, cmd: &str, was: Option<&Tool>) -> Result<T
         Some("flat" | "flat_endmill" | "endmill") => ToolKind::FlatEndmill,
         Some("ball" | "ball_endmill") => ToolKind::BallEndmill,
         Some("drill") => ToolKind::Drill,
-        _ => return Err(bad(cmd, "`kind` must be flat, ball or drill")),
+        Some("v" | "v_bit" | "vbit") => ToolKind::VBit,
+        _ => return Err(bad(cmd, "`kind` must be flat, ball, drill or v")),
     };
     let diameter = length(s, cmd, "diameter", &req_expr(cmd, p, "diameter")?)?;
-    // What is not named stays as the tool had it.
+    // A V bit's included angle and tip diameter; only a V bit has them.
+    let included_angle = match kind {
+        ToolKind::VBit => match p.get("included_angle") {
+            None | Some(Value::Null) => Some(was.and_then(|t| t.included_angle).unwrap_or(90.0)),
+            Some(_) => Some(
+                num(p, "included_angle")
+                    .filter(|v| *v > 1.0 && *v < 179.0)
+                    .ok_or_else(|| bad(cmd, "`included_angle` must be between 1 and 179 degrees"))?,
+            ),
+        },
+        _ => {
+            if p.get("included_angle").is_some_and(|v| !v.is_null()) {
+                return Err(bad(cmd, "only a V bit has an `included_angle`"));
+            }
+            None
+        }
+    };
+    let tip_diameter = match kind {
+        ToolKind::VBit => match p.get("tip_diameter") {
+            None | Some(Value::Null) => Some(was.and_then(|t| t.tip_diameter).unwrap_or(0.0)),
+            Some(_) => Some(
+                num(p, "tip_diameter")
+                    .filter(|v| *v >= 0.0 && *v < diameter)
+                    .ok_or_else(|| bad(cmd, "`tip_diameter` must be 0 or more and below the diameter"))?,
+            ),
+        },
+        _ => {
+            if p.get("tip_diameter").is_some_and(|v| !v.is_null()) {
+                return Err(bad(cmd, "only a V bit has a `tip_diameter`"));
+            }
+            None
+        }
+    };
+    // What is not named stays as the tool had it; a new V bit derives the longest flute its cone
+    // allows (diameter − tip) / (2 · tan(half angle)).
     let flute_length = match expr(p, "flute_length") {
         Some(e) => length(s, cmd, "flute_length", &e)?,
-        None => was.map_or(diameter * 3.0, |t| t.flute_length),
+        None => was.map_or_else(
+            || {
+                if kind == ToolKind::VBit {
+                    let tip = tip_diameter.unwrap_or(0.0);
+                    (diameter - tip) / (2.0 * (included_angle.unwrap_or(90.0) * 0.5).to_radians().tan())
+                } else {
+                    diameter * 3.0
+                }
+            },
+            |t| t.flute_length,
+        ),
     };
     let description: String = match p.get("description") {
         None => was.map(|t| t.description.clone()).unwrap_or_default(),
@@ -234,6 +289,8 @@ fn tool_param(s: &Session, p: &Value, cmd: &str, was: Option<&Tool>) -> Result<T
         plunge_feed: data("plunge_feed", was.and_then(|t| t.plunge_feed))?,
         stepdown: data("stepdown", was.and_then(|t| t.stepdown))?,
         stepover: data("stepover", was.and_then(|t| t.stepover))?,
+        included_angle,
+        tip_diameter,
     };
     tool.validate().map_err(|e| bad(cmd, e.to_string()))?;
     Ok(tool)
@@ -873,13 +930,23 @@ fn geometry(s: &Session, at: &Resolved, source: &CamGeometry) -> std::result::Re
 /// for drilling, the top (the face) and the bottom (the bottom of its body). Retract
 /// and clearance are 2 mm and 10 mm above the top (clearance above the whole body and the
 /// stock). Facing without a sketch or faces covers the stock, from its top to the part's.
+/// A worked-out toolpath and the warnings its cut leaves.
+struct BuildOut {
+    path: Toolpath,
+    warnings: Vec<String>,
+}
+
 pub(crate) fn build(s: &Session, setup: &Setup, op: &CamOperation) -> Result<Toolpath> {
+    Ok(build_with_warnings(s, setup, op)?.path)
+}
+
+fn build_with_warnings(s: &Session, setup: &Setup, op: &CamOperation) -> Result<BuildOut> {
     let at = resolve(s, setup).map_err(|e| EngineError::Other(format!("setup `{}`: {e}", setup.name)))?;
     build_in(s, &at, op)
 }
 
 /// [`build`] in a setup already worked out.
-fn build_in(s: &Session, at: &Resolved, op: &CamOperation) -> Result<Toolpath> {
+fn build_in(s: &Session, at: &Resolved, op: &CamOperation) -> Result<BuildOut> {
     let fail = |why: String| EngineError::Other(format!("operation `{}`: {why}", op.name));
     let tool = s.doc.manufacture.tool(op.tool).ok_or_else(|| fail(format!("there is no tool {} in the library", op.tool)))?;
     let len = |what: &str, e: &str| s.doc.eval(e, Kind::Length).map_err(|e| fail(format!("{what}: {e}")));
@@ -909,7 +976,21 @@ fn build_in(s: &Session, at: &Resolved, op: &CamOperation) -> Result<Toolpath> {
         None => auto.ok_or_else(|| fail(format!("`{what}` is required"))),
     };
     let top = height("top", &op.top, auto_top)?;
-    let bottom = height("bottom", &op.bottom, auto_bottom)?;
+    // A v-carve's flat floor is always `top − depth_limit`; an explicit `bottom` that disagrees
+    // is refused so the height ordering the path verifier checks stays true.
+    let bottom = match &op.kind {
+        CamOperationKind::VCarve { depth_limit, .. } => {
+            let wanted = top - len("depth_limit", depth_limit)?;
+            if let Some(e) = &op.bottom {
+                let given = len("bottom", e)?;
+                if (given - wanted).abs() > 1e-6 {
+                    return Err(fail("`bottom` must be top − depth_limit for a v-carve operation".into()));
+                }
+            }
+            wanted
+        }
+        _ => height("bottom", &op.bottom, auto_bottom)?,
+    };
     let heights = Heights {
         clearance: height("clearance", &op.clearance, Some(g.body_z.map_or(top, |(_, hi)| hi.max(top)).max(stock_top.unwrap_or(top)) + 10.0))?,
         retract: height("retract", &op.retract, Some(top + 2.0))?,
@@ -918,7 +999,7 @@ fn build_in(s: &Session, at: &Resolved, op: &CamOperation) -> Result<Toolpath> {
     };
     let cut = Cut { heights, feeds: Feeds { cut: op.cut_feed, plunge: op.plunge_feed }, stepdown: len("stepdown", &op.stepdown)? };
     let regions = &g.regions;
-    let path = match &op.kind {
+    let (path, warnings) = match &op.kind {
         CamOperationKind::Face { stepover, inside, margin } => {
             let (mut min, mut max) = (Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY));
             for p in regions.iter().flat_map(|r| r.outer.polyline(TOLERANCE)) {
@@ -931,6 +1012,8 @@ fn build_in(s: &Session, at: &Resolved, op: &CamOperation) -> Result<Toolpath> {
                 None => tool.radius(),
             };
             cam::face(min, max, tool, &cam::FaceParams { stepover: len("stepover", stepover)?, inside: *inside, margin }, &cut)
+                .map_err(|e| fail(e.to_string()))
+                .map(|path| (path, Vec::new()))
         }
         CamOperationKind::Contour { side, climb, stock_to_leave, ramp_angle } => {
             let params = ContourParams {
@@ -948,7 +1031,7 @@ fn build_in(s: &Session, at: &Resolved, op: &CamOperation) -> Result<Toolpath> {
             } else {
                 regions
             };
-            cam::contour(regions, tool, &params, &cut)
+            cam::contour(regions, tool, &params, &cut).map_err(|e| fail(e.to_string())).map(|path| (path, Vec::new()))
         }
         CamOperationKind::Pocket { stepover, climb, stock_to_leave, ramp_angle } => {
             let params = PocketParams {
@@ -958,7 +1041,7 @@ fn build_in(s: &Session, at: &Resolved, op: &CamOperation) -> Result<Toolpath> {
                 tolerance: TOLERANCE,
                 ramp_angle: angle(ramp_angle)?,
             };
-            cam::pocket(regions, tool, &params, &cut)
+            cam::pocket(regions, tool, &params, &cut).map_err(|e| fail(e.to_string())).map(|path| (path, Vec::new()))
         }
         CamOperationKind::Drill { peck, dwell } => {
             let peck = peck.as_ref().map(|e| len("peck", e)).transpose()?;
@@ -973,10 +1056,28 @@ fn build_in(s: &Session, at: &Resolved, op: &CamOperation) -> Result<Toolpath> {
             if points.is_empty() {
                 return Err(fail(format!("the picked faces have no round holes a {} mm drill can make", tool.diameter)));
             }
-            cam::drill(&points, tool, &DrillParams { peck, dwell: *dwell }, &cut)
+            cam::drill(&points, tool, &DrillParams { peck, dwell: *dwell }, &cut).map_err(|e| fail(e.to_string())).map(|path| (path, Vec::new()))
         }
-    };
-    path.map_err(|e| fail(e.to_string()))
+        CamOperationKind::VCarve { depth_limit, step, clearance_tool, clearance_stock, clearance_stepover, clearance_stepdown, inlay, gap } => {
+            // Phase 1 cuts only the V rings; the clearance tool and inlay arrive later.
+            if clearance_tool.is_some()
+                || clearance_stepover.is_some()
+                || clearance_stepdown.is_some()
+                || *inlay != InlayMode::None
+                || gap.is_some()
+                || (len("clearance_stock", clearance_stock)? - 0.0).abs() > 1e-9
+            {
+                return Err(fail("clearance roughing and inlay are not supported yet".into()));
+            }
+            let depth_limit = len("depth_limit", depth_limit)?;
+            let step = step.as_ref().map(|e| len("step", e)).transpose()?.unwrap_or(0.2);
+            let report =
+                cam::vcarve(regions, tool, &VCarveParams { depth_limit, step, tolerance: TOLERANCE, ramp_angle: 3.0_f64.to_radians() }, &cut)
+                    .map_err(|e| fail(e.to_string()))?;
+            Ok((report.path, report.warnings))
+        }
+    }?;
+    Ok(BuildOut { path, warnings })
 }
 
 /// The faces an operation is to cut, from `faces: [{body?, point}]`: each the face holding the point.
@@ -1180,6 +1281,25 @@ fn op_drill(s: &mut Session, p: &Value) -> Result<Value> {
     add_op(s, p, cmd, "Drill", |_| CamOperationKind::Drill { peck, dwell })
 }
 
+fn op_vcarve(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "cam.op.vcarve";
+    let depth_limit = req_expr(cmd, p, "depth_limit")?;
+    if length(s, cmd, "depth_limit", &depth_limit)? <= 0.0 {
+        return Err(bad(cmd, "`depth_limit` must be above 0"));
+    }
+    let step = expr(p, "step");
+    add_op(s, p, cmd, "V-Carve", |_| CamOperationKind::VCarve {
+        depth_limit,
+        step,
+        clearance_tool: None,
+        clearance_stock: mm(0.0),
+        clearance_stepover: None,
+        clearance_stepdown: None,
+        inlay: InlayMode::None,
+        gap: None,
+    })
+}
+
 fn op_position(setup: &Setup, k: &str) -> Option<usize> {
     setup.operations.iter().position(|o| o.id.to_string() == k).or_else(|| setup.operations.iter().position(|o| o.name.eq_ignore_ascii_case(k)))
 }
@@ -1260,7 +1380,7 @@ fn op_edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let unknown = |k: &str| bad(cmd, format!("a {} operation has no `{k}`", op.kind.label()));
     let mut kind = op.kind.clone();
-    for k in ["stepover", "side", "climb", "stock_to_leave", "ramp_angle", "peck", "dwell", "limit", "margin"] {
+    for k in ["stepover", "side", "climb", "stock_to_leave", "ramp_angle", "peck", "dwell", "limit", "margin", "depth_limit", "step"] {
         if !has(k) {
             continue;
         }
@@ -1285,6 +1405,10 @@ fn op_edit(s: &mut Session, p: &Value) -> Result<Value> {
             (CamOperationKind::Drill { peck, .. }, "peck") => *peck = optional(k)?,
             (CamOperationKind::Drill { dwell, .. }, "dwell") => {
                 *dwell = num(p, k).filter(|d| (0.0..=3600.0).contains(d)).ok_or_else(|| bad(cmd, "`dwell` must be 0 to 3600 seconds"))?
+            }
+            (CamOperationKind::VCarve { depth_limit, .. }, "depth_limit") => *depth_limit = checked(k, Kind::Length)?,
+            (CamOperationKind::VCarve { step, .. }, "step") => {
+                *step = if p.get(k).is_some_and(Value::is_null) { None } else { Some(checked(k, Kind::Length)?) }
             }
             _ => return Err(unknown(k)),
         }
@@ -1362,8 +1486,13 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
                     // The kind's own inputs (stepover, side…) beside its name.
                     v["inputs"] = v["kind"].take();
                     v["kind"] = json!(op.kind.label());
-                    match build(s, setup, op) {
-                        Ok(path) => v["toolpath"] = stats_json(&path),
+                    match build_with_warnings(s, setup, op) {
+                        Ok(out) => {
+                            v["toolpath"] = stats_json(&out.path);
+                            if !out.warnings.is_empty() {
+                                v["warnings"] = json!(out.warnings);
+                            }
+                        }
                         Err(e) => v["error"] = json!(e.to_string()),
                     }
                     v
@@ -1401,14 +1530,18 @@ fn toolpath(s: &mut Session, p: &Value) -> Result<Value> {
         if only.map_or(op.disabled, |o| o != i) {
             continue;
         }
-        let path = build_in(s, &at, op)?;
-        let mut v = stats_json(&path);
+        let built = build_in(s, &at, op)?;
+        let path = &built.path;
+        let mut v = stats_json(path);
         v["id"] = json!(op.id);
         v["name"] = json!(op.name);
         v["kind"] = json!(op.kind.label());
         v["tool"] = json!(op.tool);
         if op.disabled {
             v["disabled"] = json!(true);
+        }
+        if !built.warnings.is_empty() {
+            v["warnings"] = json!(built.warnings);
         }
         if with_points {
             let points = path.points(TOLERANCE);
@@ -1458,11 +1591,12 @@ fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
     let mut warnings: Vec<String> = Vec::new();
     let mut removed = 0.0;
     for op in setup.operations.iter().filter(|op| !op.disabled) {
-        let path = build_in(s, &at, op)?;
+        let built = build_in(s, &at, op)?;
+        let path = &built.path;
         let tool = s.doc.manufacture.tool(op.tool).ok_or_else(|| bad(cmd, format!("no tool {}", op.tool)))?;
-        let report = cam::simulate(&mut stock, &path, tool).map_err(cam_error)?;
+        let report = cam::simulate(&mut stock, path, tool).map_err(cam_error)?;
         removed += report.removed_volume;
-        let mut own = Vec::new();
+        let mut own: Vec<String> = built.warnings.clone();
         if report.rapid_collisions > 0 {
             own.push(format!("{} rapid move(s) run into material", report.rapid_collisions));
         }
@@ -1547,14 +1681,19 @@ fn post(s: &mut Session, p: &Value) -> Result<Value> {
     let mut program = cam::Program { name, operations: Vec::new() };
     let mut minutes = 0.0;
     let at = resolve(s, setup).map_err(|e| bad(cmd, e))?;
+    let mut all_warnings: Vec<String> = Vec::new();
     for (_, op) in setup.operations.iter().enumerate().filter(|(i, op)| !op.disabled && only.is_none_or(|o| o == *i)) {
-        let path = build_in(s, &at, op)?;
-        minutes += path.stats().cut_minutes;
+        let built = build_in(s, &at, op)?;
+        minutes += built.path.stats().cut_minutes;
+        all_warnings.extend(built.warnings.iter().map(|w| format!("{}: {w}", op.name)));
         let tool = s.doc.manufacture.tool(op.tool).cloned().ok_or_else(|| bad(cmd, format!("no tool {}", op.tool)))?;
-        program.operations.push(cam::Operation { name: op.name.clone(), tool, spindle_rpm: op.spindle_rpm, coolant: op.coolant, path });
+        program.operations.push(cam::Operation { name: op.name.clone(), tool, spindle_rpm: op.spindle_rpm, coolant: op.coolant, path: built.path });
     }
     let text = cam::emit(&program, &post).map_err(cam_error)?;
     let mut out = json!({"lines": text.lines().count(), "extension": post.extension, "post": post.name, "cut_minutes": minutes});
+    if !all_warnings.is_empty() {
+        out["warnings"] = json!(all_warnings);
+    }
     match str_(p, "path") {
         Some(path) => {
             solidcraft_io::vfs::write(path, text.as_bytes()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
