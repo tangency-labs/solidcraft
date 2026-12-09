@@ -87,16 +87,20 @@ pub enum LinkSource {
     SketchPoint { sketch: u64, point: String },
     /// The model origin.
     Origin,
-    /// A named construction point (#12075).
-    ConstructionPoint { name: String },
-    /// An origin axis (`X`, `Y`, `Z`).
+    /// A construction point, by feature id (#12075, #28953).
+    ConstructionPoint { feature: u64 },
+    /// A construction axis, by feature id (#28953).
+    ConstructionAxis { feature: u64 },
+    /// An origin axis (`X`, `Y`, `Z`) or a component origin's axis, by its datum key.
     Axis { name: String },
     /// One of the sketch's own axes (`x` or `y`): the line through the sketch origin along it,
     /// whatever plane the sketch is on (see [`sketch_axis_geom`]).
     SketchAxis { name: String },
-    /// An origin plane (`XY`, `XZ`, `YZ`) or a construction plane (by name): its trace on the
-    /// sketch plane.
+    /// An origin plane (`XY`, `XZ`, `YZ`) or a component origin's plane, by its datum key: its
+    /// trace on the sketch plane.
     Plane { name: String },
+    /// A construction plane, by feature id (#28953): its trace on the sketch plane.
+    ConstructionPlane { feature: u64 },
     /// A curve of a sketch projected onto a body face (through `at`): a 3D curve. It is projected
     /// along the normal of the sketch that holds the link, or along the normal of the curve's
     /// own sketch (`direction`, #6994).
@@ -201,8 +205,14 @@ impl TextExprs {
 }
 
 impl LinkSource {
-    /// Short description for messages and the browser.
+    /// Short description for messages and the browser. A construction feature is named by its
+    /// id; [`Self::describe_with`] names it as the design does.
     pub fn describe(&self) -> String {
+        self.describe_with(&|id| format!("#{id}"))
+    }
+
+    /// [`Self::describe`], with `feature` naming a construction feature from its id.
+    pub fn describe_with(&self, feature: &dyn Fn(u64) -> String) -> String {
         match self {
             LinkSource::Edge { body, .. } => of_body("edge", body),
             LinkSource::Face { body, .. } => of_body("face", body),
@@ -212,12 +222,14 @@ impl LinkSource {
             LinkSource::SketchCurve { curve, .. } => format!("sketch curve {curve}"),
             LinkSource::SketchPoint { point, .. } => format!("sketch point {point}"),
             LinkSource::Origin => "origin".into(),
-            LinkSource::ConstructionPoint { name } => format!("point {name}"),
+            LinkSource::ConstructionPoint { feature: id } => format!("point {}", feature(*id)),
+            LinkSource::ConstructionAxis { feature: id } => format!("{} axis", feature(*id)),
             LinkSource::Axis { name } => format!("{name} axis"),
             LinkSource::SketchAxis { name } => format!("sketch {name} axis"),
             LinkSource::Plane { name } => format!("{name} plane"),
+            LinkSource::ConstructionPlane { feature: id } => format!("{} plane", feature(*id)),
             LinkSource::OnSurface { curve, .. } => format!("{curve} on a face"),
-            LinkSource::Intersection { a, b } => format!("intersection of {} and {}", a.describe(), b.describe()),
+            LinkSource::Intersection { a, b } => format!("intersection of {} and {}", a.describe_with(feature), b.describe_with(feature)),
             LinkSource::Spun { body, .. } => of_body("spun profile", body),
             LinkSource::Iso { body, .. } => of_body("isoparametric curve", body),
             LinkSource::FaceOffset { body, distance, .. } => of_body(&format!("offset curve {distance} mm along a face"), body),
@@ -250,9 +262,11 @@ impl LinkSource {
             | LinkSource::SketchPoint { .. }
             | LinkSource::Origin
             | LinkSource::ConstructionPoint { .. }
+            | LinkSource::ConstructionAxis { .. }
             | LinkSource::Axis { .. }
             | LinkSource::SketchAxis { .. }
             | LinkSource::Plane { .. }
+            | LinkSource::ConstructionPlane { .. }
             | LinkSource::Text { .. } => Vec::new(),
         }
     }
@@ -1999,6 +2013,51 @@ impl Sketch {
             link.curve_edges = if keep { edges } else { Vec::new() };
         }
         Ok(update)
+    }
+
+    /// Link `id` made again from `geom`, a fresh reading of its source, with new points and
+    /// curves: for a reading [`Sketch::update_link_named`] cannot match to the held one, when
+    /// nothing in the sketch holds the link's entities (no constraint names them, no curve of the
+    /// sketch's own ends on them, no text runs along one, none was made construction, and the
+    /// sketch has no pattern, group, offset or 3D constraint that could), so nothing is lost. `names` as there. `Err` when something may hold
+    /// them, or for a face boundary whose loops cross or touch; the sketch is then as it was.
+    pub fn renew_unheld_link(&mut self, id: &str, geom: &[LinkGeom], names: &[String]) -> Result<LinkUpdate> {
+        let Some(link) = self.link(id) else {
+            return Err(SketchError::Unknown(id.into()));
+        };
+        let closed = closed_boundary(link) && link.omit_edges.is_empty();
+        let kind = link.kind;
+        let points = self.link_points(id);
+        let curves = self.link_curves(id);
+        let held = !self.patterns.is_empty()
+            || !self.groups.is_empty()
+            || !self.offsets.is_empty()
+            || !self.freeform_offsets.is_empty()
+            || !self.freeform_chain_offsets.is_empty()
+            || !self.wire_constraints.is_empty()
+            || self.curves.iter().filter(|c| c.link.as_deref() != Some(id)).any(|c| c.kind.point_ids().iter().any(|p| points.contains(p)))
+            // A curve made construction keeps that choice only through a matched rebuild.
+            || curves.iter().any(|c| self.curves.get(*c).is_some_and(|c| c.construction))
+            // A text laid along one of them would lose its path.
+            || self.links.iter().any(|other| {
+                matches!(&other.source, LinkSource::Text { style, .. }
+                    if style.path.as_ref().is_some_and(|path| curves.iter().any(|c| self.curves.get(*c).is_some_and(|c| &c.id == path))))
+            })
+            || self.constraints.iter().any(|k| {
+                let (ps, cs) = k.kind.indices();
+                ps.iter().any(|p| points.contains(p)) || cs.iter().any(|c| curves.contains(c))
+            });
+        if held {
+            return Err(SketchError::Invalid("the projection's curves are held by the sketch; last geometry retained".into()));
+        }
+        let lay = layout(geom, kind)?;
+        if closed && lay.lone.is_empty() && !flat(&lay.curves, &lay.pts) && !loops::valid(&lay.curves, &lay.pts) {
+            return Err(SketchError::Invalid("projected face boundaries cross, touch or have ambiguous topology; last geometry retained".into()));
+        }
+        self.rebuild_link(id, &lay, &points, &curves, None, &[], None)?;
+        self.set_link_curve_edges(id, geom, names);
+        self.set_link_lost(id, false);
+        Ok(LinkUpdate { rebuilt: true, dropped: Vec::new() })
     }
 
     /// When a link's `curve_edges` has unique persistent names for some edges and empty names for

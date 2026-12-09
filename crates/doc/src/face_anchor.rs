@@ -429,7 +429,13 @@ impl Document {
                 if renew(&mut target, "face appearance") {
                     face.name = Some(target.name);
                 }
-                face.certificate = target.certificate;
+                // A painted face (not strict, with no certificate) follows its face by name and
+                // by point, and stays so: it takes the new name only. A design file keeps a
+                // certificate on a strict appearance alone, and one on any other is refused when
+                // the file is read, so the design could no longer be saved.
+                if face.strict_name || face.certificate.is_some() {
+                    face.certificate = target.certificate;
+                }
             }
         }
         warnings.extend(flat_lost);
@@ -455,6 +461,11 @@ impl Document {
     /// plane when exactly that face is still there: the name finds the face, made by the extrude
     /// the certificate names, on a body whose certified face is nowhere else, a saved point lies on
     /// it, and it still lies in the saved plane. A moved or edited face stays lost.
+    ///
+    /// A box's face (a `box` certificate) and a cylinder's cap (a `cylinder_cap` one) are kept the
+    /// same way (#28794). A join merges such a face with a coplanar face beside it, and a draft or
+    /// an offset of a neighbouring face leaves the body without face sources: an image on the face
+    /// (a canvas or a decal, which looks for its face in the body as it is now) was no longer drawn.
     fn old_cap_plane(
         &self,
         anchor: &FaceAnchor,
@@ -465,7 +476,13 @@ impl Document {
     ) -> Option<(Plane, Option<String>)> {
         let target = &anchor.target;
         let certificate = target.certificate.as_ref()?;
-        if !matches!(certificate, crate::config::FaceCertificate::ExtrudeCap { .. } | crate::config::FaceCertificate::ExtrudeSide { .. }) {
+        if !matches!(
+            certificate,
+            crate::config::FaceCertificate::Box { .. }
+                | crate::config::FaceCertificate::CylinderCap { .. }
+                | crate::config::FaceCertificate::ExtrudeCap { .. }
+                | crate::config::FaceCertificate::ExtrudeSide { .. }
+        ) {
             return None;
         }
         if !anchor.path.is_empty() || !anchor.author_path.is_empty() || anchor.placement.is_some() {
@@ -473,7 +490,22 @@ impl Document {
         }
         let name = name.filter(|n| crate::persistent_name::made_by(crate::naming::strip_piece(n)) == Some(target.origin_feature))?;
         let body = state.body(&target.body)?;
-        let solid = self.feature(target.origin_feature).is_some_and(|f| matches!(f.kind, FeatureKind::Extrude { thin: None, .. }));
+        // The body is still in the component the attachment was made in. One made a component of
+        // its own stays lost, as an attachment that still has its mark does
+        // ([`FaceAnchor::source_to_author`]).
+        if self.model_body_component(body) != anchor.component {
+            return None;
+        }
+        // The feature the certificate names is still of the kind that makes such a face.
+        let solid = self.feature(target.origin_feature).is_some_and(|f| match certificate {
+            crate::config::FaceCertificate::Box { .. } => {
+                matches!(f.kind, FeatureKind::Box { operation: crate::Operation::NewBody | crate::Operation::Join, .. })
+            }
+            crate::config::FaceCertificate::CylinderCap { .. } => {
+                matches!(f.kind, FeatureKind::Cylinder { operation: crate::Operation::NewBody | crate::Operation::Join, .. })
+            }
+            _ => matches!(f.kind, FeatureKind::Extrude { thin: None, .. }),
+        });
         if !solid || body.body.is_mesh() || body.definition_name() != target.body || !at.is_finite() {
             return None;
         }
@@ -491,6 +523,13 @@ impl Document {
                 crate::config::FaceCertificate::ExtrudeSide { sketch, curve },
                 Some(solidcraft_kernel::FaceSource::CertifiedExtrudeSide { producer, sketch: from, curve: along, .. }),
             ) => *producer == target.origin_feature && from == sketch && along == curve,
+            (
+                crate::config::FaceCertificate::Box { axis, high },
+                Some(solidcraft_kernel::FaceSource::Box { producer: Some(producer), axis: along, high: end, .. }),
+            ) => *producer == target.origin_feature && along == axis && end == high,
+            (crate::config::FaceCertificate::CylinderCap { high }, Some(solidcraft_kernel::FaceSource::CylinderCap { producer, high: end, .. })) => {
+                *producer == target.origin_feature && end == high
+            }
             _ => false,
         };
         if state.bodies.iter().any(|other| other.body.face_sources().is_some_and(|sources| sources.iter().any(certified))) {
@@ -507,8 +546,10 @@ impl Document {
             return None;
         }
         let note = match certificate {
-            crate::config::FaceCertificate::ExtrudeSide { .. } => format!("the face this sketch sits on was found again by its name `{name}`"),
-            _ => format!("the face this sketch sits on was found again by its name `{name}`: its extrude-cap certificate no longer marks it"),
+            crate::config::FaceCertificate::ExtrudeCap { .. } => {
+                format!("the face this sketch sits on was found again by its name `{name}`: its extrude-cap certificate no longer marks it")
+            }
+            _ => format!("the face this sketch sits on was found again by its name `{name}`"),
         };
         Some((*saved, Some(note)))
     }

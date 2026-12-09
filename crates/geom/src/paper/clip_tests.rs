@@ -561,11 +561,27 @@ fn clips_are_part_of_the_scene() {
     assert!(scene.validate().is_err(), "validate checks them too");
 }
 
+/// A picture with its own clip stays while that window meets it, wherever its object's clip is:
+/// its own replaces the object's, as a detail view's window cuts its picture (#25425).
+#[test]
+fn a_picture_with_its_own_clip_stays_while_that_clip_meets_it() {
+    let own = rect(2.0, 2.0, 8.0, 8.0);
+    let picture = crate::paper::Picture { source: 1, rect: crate::Aabb2 { min: p(0.0, 0.0), max: p(10.0, 10.0) }, opacity: 1.0, clip: Some(own) };
+    let scene = Scene::new(p(420.0, 297.0), vec![Group { object: 1, kind: ObjectKind::View, items: vec![Item::Picture(picture)] }]);
+    // The object's clip misses the picture altogether.
+    let clipped = Scene { clips: vec![(1, rect(20.0, 0.0, 30.0, 10.0))], ..scene };
+    let on = clipped.prepare().unwrap().on_grid(crate::paper::grid::Grid::NANOMETRE).unwrap();
+    match on.groups.first().and_then(|g| g.items.first()) {
+        Some(crate::paper::grid::GridItem::Picture { clip: handed, .. }) => assert_eq!(*handed, Some(own)),
+        other => panic!("the picture, cut to its own clip: {other:?}"),
+    }
+}
+
 /// Pictures aren't cut here: one wholly outside its object's clip is dropped, and one meeting it is
 /// kept whole, with the clip handed on to its writer.
 #[test]
 fn a_picture_is_dropped_or_handed_on_with_the_clip_it_crosses() {
-    let picture = crate::paper::Picture { source: 1, rect: crate::Aabb2 { min: p(0.0, 0.0), max: p(10.0, 10.0) }, opacity: 1.0 };
+    let picture = crate::paper::Picture { source: 1, rect: crate::Aabb2 { min: p(0.0, 0.0), max: p(10.0, 10.0) }, opacity: 1.0, clip: None };
     let scene = Scene::new(p(420.0, 297.0), vec![Group { object: 1, kind: ObjectKind::View, items: vec![Item::Picture(picture)] }]);
     let circle = |x: f64, y: f64, radius: f64| Clip::Circle { center: p(x, y), radius };
     // The corners of the 10 mm square are 7.0711 mm from its middle; (13, 13) is 4.2426 mm from its
