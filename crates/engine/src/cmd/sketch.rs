@@ -2125,13 +2125,14 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
 /// The id a drawing command gives its geometry, checked against the names that geometry
 /// will carry: a curve's id goes into the name of the faces the curve makes
 /// (`F2:side:<id>`), and a name reads some characters as its own. An id holding one of
-/// them would split every name it lands in, so it is refused here (#5858).
+/// them would split every name it lands in, so it is refused here (#5858). So is an id a design
+/// file cannot keep ([`crate::schema::sketch_shapes::id_problem`], which says both).
 fn named_id(cmd: &str, id: Option<&str>) -> Result<Option<String>> {
     match id {
-        Some(i) if !solidcraft_doc::persistent_name::text_fits_name(i) => {
-            Err(bad(cmd, format!("the id `{i}` cannot be written into a name whole; give an id without `|`, `,`, `~`, `#`, `]`, `(` or `)`")))
-        }
-        Some(i) => Ok(Some(i.to_string())),
+        Some(i) => match crate::schema::sketch_shapes::id_problem(i) {
+            Some(why) => Err(bad(cmd, why)),
+            None => Ok(Some(i.to_string())),
+        },
         None => Ok(None),
     }
 }
