@@ -1659,6 +1659,24 @@ impl<O: ClassObject> CurveClassification<O> {
             None
         };
 
+        // Not upstream (#28719): the midpoint of each interval classified to that edge, taken
+        // before the merge can split it. When the classified curve is the edge's own curve, the
+        // split trims that curve in place to the piece the edge keeps, and an interval on the
+        // other piece then lies outside it: evaluated after the split, its midpoint would be
+        // clamped to the split point, which lies on both pieces, and the interval could be
+        // given the piece it does not run along.
+        let mut mids_on_old_edge: Vec<(usize, Point3)> = Vec::new();
+        if old_edge.is_some() {
+            let (k, geometry) = (a.kernel(), a.geometry());
+            let curve = cc_curve(self, geometry, OP_MERGE)?;
+            for i in 0..self.size() {
+                if self.at(i)?.mid.object() == old_edge {
+                    let mid_pnt = curve.evaluate_point(k, self.at(i)?.interval.evaluate(0.5))?;
+                    mids_on_old_edge.push((i, mid_pnt));
+                }
+            }
+        }
+
         // merge the point classification into its m_pObject's topology structure
         let src_zone_tol_3d = self.src_zone_tol_3d();
         let mut pc = *self.pc_at(loc)?;
@@ -1734,9 +1752,13 @@ impl<O: ClassObject> CurveClassification<O> {
 
                 // update CurveInterval.m_vMid PtClassification EDGE ptr
                 if self.at(i)?.mid.object() == old_edge {
-                    // evaluate interval midPoint position
-                    let curve = cc_curve(self, geometry, OP_MERGE)?;
-                    let mid_pnt = curve.evaluate_point(k, self.at(i)?.interval.evaluate(0.5))?;
+                    // the interval midPoint position, taken before the split (#28719)
+                    let Some(&(_, mid_pnt)) = mids_on_old_edge.iter().find(|(j, _)| *j == i) else {
+                        return Err(SolidError::invalid_input(
+                            OP_MERGE,
+                            "an interval classified to the split edge has no midpoint",
+                        ));
+                    };
 
                     // XSectTol3d(SrcCurve, pNewEdge)
                     let mut this_xsect_tol_3d = xsect_tol_3d_from_zones(
