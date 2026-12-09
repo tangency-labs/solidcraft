@@ -1412,7 +1412,7 @@ pub(crate) fn run_as_one(app: &mut SolveApp, steps: &[(&str, Value)]) -> Result<
     for (index, (command, params)) in steps.iter().enumerate() {
         if let Err(error) = app.run(command, params.clone()) {
             if index > 0 {
-                while !Arc::ptr_eq(&app.session.doc, &before) && app.session.undo.iter().any(|s| Arc::ptr_eq(&s.doc, &before)) {
+                while app.session.undo.iter().any(|s| Arc::ptr_eq(&s.doc, &before)) {
                     if app.run("edit.undo", json!({})).is_err() {
                         break;
                     }
