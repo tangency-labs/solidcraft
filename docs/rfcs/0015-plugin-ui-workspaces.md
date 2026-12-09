@@ -792,6 +792,27 @@ fn place(i: u32) -> ScSprite          // where sprite i is this frame
 fn overlay(px: ScSpritePixel) -> vec4<f32>   // its colour, inside that box only
 ```
 
+The host declares both types, as it declares `ScPixel` for a background. Flags are `u32`, 1 or 0.
+
+```wgsl
+struct ScSprite {
+    rect: vec4<f32>,  // the box: left, top, width, height, in points from the view's top left;
+                      // each side at most 256
+    show: u32,        // 1 to draw this sprite this frame, 0 to skip it
+    clicks: u32,      // 1 if this sprite takes clicks, 0 if not
+}
+
+struct ScSpritePixel {
+    uv: vec2<f32>,        // 0..1 across the box, from its top left
+    position: vec2<f32>,  // pixels from the box's top left
+    index: u32,           // which sprite this pixel belongs to, as `place(i)` was called
+}
+```
+
+`position` is in physical pixels and `uv` is its share of the box. One point is `sc.scale` pixels
+(the display's scaling), so a box `rect.z` points wide is `rect.z * sc.scale` pixels wide.
+`ScSprite.clicks` says whether the sprite can be clicked; `sc.clicks` counts the clicks the click target has had.
+
 ```json
 "capabilities": ["shaders@0.3"],
 "shaders": [
@@ -809,7 +830,7 @@ fn overlay(px: ScSpritePixel) -> vec4<f32>   // its colour, inside that box only
 | Memory | The `state` grid from `shaders@0.2` works the same way here, so a sprite can remember where it is, and `sc.clicks` lets the state step react to a click. |
 | Reduced motion | `sc.reduced_motion` is 1 when the operating system asks for reduced motion, else 0. Every shader kind gets it. The host does not freeze the shader for it: the shader reads the flag and stops moving, and a plugin can then drop its separate still version. |
 | Turning it on | One overlay at a time, with a switch under its plugin's card in Preferences › Plugins (`overlay_shader`, `"<plugin>/<shader>"`, empty by default). A plugin never turns itself on. Turning the plugin off or removing it stops the overlay at once. |
-| Fallback and limits | The same checks, per-pixel budget, device-loss handling and status line as amendment 1. `place` is budgeted the same way. |
+| Fallback and limits | The same checks as amendment 1, except that an overlay must define `place` and `overlay` instead of `background`. The per-pixel budget, device-loss handling and status line are the same. `place` is budgeted the same way. |
 | Not in 0.3 | Text, sprites that take keys, more than one click target, the pointer outside the view, sound, and the web build (plugins are desktop only today). |
 
 Why a shader again, and not data: a cat that walks, naps and turns is pixels by nature, as a
