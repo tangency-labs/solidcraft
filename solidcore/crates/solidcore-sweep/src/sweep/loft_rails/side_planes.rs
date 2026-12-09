@@ -11,8 +11,9 @@
 //! running in the plane says the side belongs to it (a symmetry plane, a flat the design is
 //! drawn on). A side in a plane no rail runs in is left to the stations' turn, as before (a rail
 //! over the far side of a half disc still sizes it about its middle). Planes whose normals are
-//! within [`ANGLE`] of each other are parallel: the same plane when they also meet within the
-//! tolerance, else two parallel planes. The kept planes run in one or two directions (parallel
+//! within [`ANGLE`] of each other are parallel: the same plane when they stay within the
+//! tolerance of each other over the whole loft (at every control point of its sections and
+//! rails), else two parallel planes, each checked by the move. The kept planes run in one or two directions (parallel
 //! planes count once); a loft whose planes run in three or more keeps none, as no one affine
 //! move that follows the rails keeps them in general. With three or more rails the stations are
 //! warped (`warp`) and keep none.
@@ -84,10 +85,17 @@ impl SidePlane {
         pts.iter().all(|p| self.height(*p).abs() <= tol)
     }
 
-    /// Whether `other` is the same plane: parallel ([`ANGLE`]) and through its point within
-    /// `tol`.
-    fn same(&self, other: &Self, tol: f64) -> bool {
-        parallel(self.normal, other.normal) && self.height(other.origin).abs() <= tol
+    /// Whether `other` is the same plane over the loft: parallel ([`ANGLE`]) and within `tol` of
+    /// it at every point of `extent` (the loft's control points). The two planes' separation is
+    /// affine in the point, so its largest value over the points' hull is at one of the points:
+    /// two planes through one line a hair apart in angle are two planes once they part by more
+    /// than `tol` anywhere over the loft, not one because they meet at a point.
+    fn same(&self, other: &Self, extent: &[Point3], tol: f64) -> bool {
+        let s = self.normal.dot(other.normal).signum();
+        parallel(self.normal, other.normal)
+            && extent
+                .iter()
+                .all(|x| (self.height(*x) - s * other.height(*x)).abs() <= tol)
     }
 }
 
@@ -150,17 +158,24 @@ pub fn side_planes(
         return Vec::new();
     }
     let tol = FLAT * size;
+    let extent: Vec<Point3> = columns
+        .iter()
+        .flatten()
+        .flatten()
+        .chain(rails.iter().flatten())
+        .copied()
+        .collect();
+    if !extent.iter().all(finite) {
+        return Vec::new();
+    }
     let mut planes: Vec<SidePlane> = Vec::new();
     for column in columns {
         let pts: Vec<Point3> = column.iter().flatten().copied().collect();
-        if !pts.iter().all(finite) {
-            return Vec::new();
-        }
         let Some(plane) = plane_through(&pts, tol) else {
             continue;
         };
         let kept = rails.iter().any(|r| plane.holds(r, tol));
-        if kept && !planes.iter().any(|p| p.same(&plane, tol)) {
+        if kept && !planes.iter().any(|p| p.same(&plane, &extent, tol)) {
             planes.push(plane);
         }
     }
@@ -537,7 +552,7 @@ mod tests {
     /// Which planes a loft keeps: a column in x = 0 with a rail in it; not with the rail
     /// 2e-9 of the size off it; nothing for a value not finite; a flat side split in two
     /// columns with 1e-10 of noise is one plane; two parallel sides each with a rail are both
-    /// kept; three directions, or two planes 1e-7 rad apart that do not meet, keep none.
+    /// kept; three directions keep none; two planes 2e-7 rad apart through one line are two.
     #[test]
     fn the_planes_a_loft_keeps() {
         let rail_in = |x: f64| vec![p(x, 0.0, 4.0), p(x, 10.0, 4.0)];
@@ -591,9 +606,71 @@ mod tests {
         );
         assert_eq!(
             two.len(),
-            1,
-            "two planes 2e-7 rad apart through one line are one: {two:?}"
+            2,
+            "two planes 2e-7 rad apart through one line part by 2e-6 over the loft: {two:?}"
         );
+    }
+
+    /// The planes x = 0 and x = 2e-7 y meet on the loft's z axis but part by 2e-6 at y = -10,
+    /// 200 times the tolerance: both are kept, not one for their angle and a shared point. A
+    /// rail on the z axis (in both) and one in x = 0 going from y = 10 to y = 20, so the
+    /// station at z = 5 has its guided point (0, 10, 5) go to (0, 15, 5). Stretched, the move
+    /// sizes y by 1.5 and keeps x, which would carry the second side's point (-2e-6, -10, 5)
+    /// to (-2e-6, -15, 5), 1e-6 off its plane: with both planes found that move is refused and
+    /// the station turns as before. Scaled, x is sized 1.5 too and both planes are kept.
+    #[test]
+    fn two_planes_through_one_line_a_hair_apart_are_both_kept_and_moved() {
+        let col = |x: f64, y: f64| {
+            vec![
+                vec![p(0.0, 0.0, 0.0), p(x, y, 0.0)],
+                vec![p(0.0, 0.0, 10.0), p(x, y, 10.0)],
+            ]
+        };
+        let rails = [
+            vec![p(0.0, 0.0, 0.0), p(0.0, 0.0, 10.0)],
+            vec![p(0.0, 10.0, 0.0), p(0.0, 20.0, 10.0)],
+        ];
+        let planes = side_planes(&[col(0.0, 10.0), col(-2e-6, -10.0)], &rails, SIZE);
+        assert_eq!(planes.len(), 2, "{planes:?}");
+        let off = |m: &super::Affine, x: Point3| {
+            let y = m.apply(x);
+            (y.x - 2e-7 * y.y).abs()
+        };
+        let side = p(-2e-6, -10.0, 5.0);
+        let pairs = [
+            (p(0.0, 0.0, 5.0), p(0.0, 0.0, 5.0)),
+            (p(0.0, 10.0, 5.0), p(0.0, 15.0, 5.0)),
+        ];
+        let middle = p(0.0, 0.0, 5.0);
+        let first_only = super::kept_map(
+            &pairs,
+            &planes[..1],
+            middle,
+            Vec3::Z,
+            RailFit::Stretch,
+            SIZE,
+        )
+        .unwrap();
+        assert!(
+            off(&first_only, side) > 9e-7,
+            "{:?}",
+            first_only.apply(side)
+        );
+        assert!(
+            super::kept_map(&pairs, &planes, middle, Vec3::Z, RailFit::Stretch, SIZE).is_none(),
+            "a move leaving the second side 1e-6 off its plane was taken"
+        );
+        let m = station_map(&pairs, &planes, middle, Vec3::Z, RailFit::Stretch, SIZE).unwrap();
+        let turn = turn_map(&pairs, middle, Vec3::Z, RailFit::Stretch, SIZE).unwrap();
+        for x in [side, p(1.0, 2.0, 3.0)] {
+            assert!(near(m.apply(x), turn.apply(x)), "{x:?}: not the turn");
+        }
+        let m = station_map(&pairs, &planes, middle, Vec3::Z, RailFit::Scale, SIZE).unwrap();
+        assert!(off(&m, side) <= 1e-12, "{:?}", m.apply(side));
+        assert!(m.apply(p(0.0, 3.0, 7.0)).x.abs() <= 1e-12);
+        for (g, r) in pairs {
+            assert!(near(m.apply(g), r), "{g:?} went to {:?}", m.apply(g));
+        }
     }
 
     /// Two planes 1e-7 rad apart that do not meet are one direction of planes: a station that

@@ -938,7 +938,9 @@ pub struct SurfaceLoftParams {
     /// How the rails reshape the sections. Default: scale. Used only with `rails`. A side whose
     /// edge lies in one plane in every section (within 1e-9 of the loft's size) stays in that
     /// plane when one of one or two rails lies in it: the sections are sized along and across the
-    /// plane instead of turned, and `rail_fit` only decides a way the rails do not set.
+    /// plane instead of turned. With one rail `rail_fit` still decides both ways (scale: the
+    /// rail's size both ways; stretch: each way its share of the stretch toward the rail); with
+    /// two rails each way is sized by the rails and `rail_fit` only decides a way they do not set.
     #[serde(default)]
     pub rail_fit: Option<RailFitParam>,
     /// Through planar sketch sections, the walls face out of the region closed sections bound,
