@@ -117,7 +117,7 @@ impl Names {
 /// are as stored, unchecked: for telling what the archive is, never for unpacking it.
 pub fn entry_names(reader: &mut dyn crate::vfs::ReadSeek) -> Result<Vec<String>, Error> {
     let archive = zip::ZipArchive::new(reader).map_err(|e| Error::NotAZip(e.to_string()))?;
-    Ok(archive.file_names().map(str::to_owned).collect())
+    archive.file_names().map(|name| name.map(|name| name.into_owned()).map_err(|e| Error::NotAZip(e.to_string()))).collect()
 }
 
 /// Every file of `zip`, after the checks above. Directory entries are checked and left out.
