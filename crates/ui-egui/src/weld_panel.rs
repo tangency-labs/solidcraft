@@ -226,6 +226,9 @@ pub struct WeldPanelState {
     /// The length of the weld's path (mm), as its preview's builder tells it; none before a
     /// preview, or where the builder does not tell it.
     pub path_length: Option<f64>,
+    /// The straight run From/To is laid along, from the end its start is measured from, as the
+    /// preview's builder tells it: the drag arrows for the start and the length stand on it.
+    pub path_run: Option<[[f64; 3]; 2]>,
     pub both_sides: bool,
     pub staggered: bool,
     pub ends: usize,
@@ -308,6 +311,7 @@ impl Default for WeldPanelState {
             extent_start: "0".into(),
             extent_length: "100".into(),
             path_length: None,
+            path_run: None,
             both_sides: false,
             staggered: false,
             ends: 0,

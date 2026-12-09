@@ -697,6 +697,15 @@ fn path_length(notices: &[WeldNotice]) -> Option<f64> {
     })
 }
 
+/// The run a weld's From/To is laid along, from the end its start is measured from (6a: the Weld
+/// panel's drag arrows stand on it).
+fn path_run(notices: &[WeldNotice]) -> Option<[[f64; 3]; 2]> {
+    notices.iter().find_map(|n| match n {
+        WeldNotice::PathRun { ends } => Some(*ends),
+        _ => None,
+    })
+}
+
 fn near2(got: [f64; 2], want: [f64; 2]) -> bool {
     (got[0] - want[0]).abs() < 1e-6 && (got[1] - want[1]).abs() < 1e-6
 }
@@ -704,7 +713,8 @@ fn near2(got: [f64; 2], want: [f64; 2]) -> bool {
 /// 6a: a fillet's From/To is one length from the end its saved start touches: 20 from 5 along the
 /// web's 40 foot (y -20 to 20) covers y -15 to 5 from the end at y = -20 and -5 to 15 from the end
 /// at y = 20, 20 of its triangle of 12.5 (legs 5). Running past the far end it stops there, with a
-/// notice; starting past it, it is refused.
+/// notice; starting past it, it is refused. The run it tells for the drag arrows starts at that
+/// end.
 #[test]
 fn a_fillet_s_from_to_covers_its_stretch_from_the_saved_start() {
     let [web, base] = web_on_base(false);
@@ -718,7 +728,12 @@ fn a_fillet_s_from_to_covers_its_stretch_from_the_saved_start() {
     };
     for (end, want) in [(-20.0, [-15.0, 5.0]), (20.0, [-5.0, 15.0])] {
         let built = build_weld(&settings(end, [5.0, 20.0]), &parts).unwrap_or_else(|e| panic!("{e}"));
-        assert!(matches!(built.notices.as_slice(), [WeldNotice::PathLength { length }] if (length - 40.0).abs() < 1e-6), "{:?}", built.notices);
+        assert!(
+            matches!(built.notices.as_slice(), [WeldNotice::PathLength { length }, WeldNotice::PathRun { ends }]
+                if (length - 40.0).abs() < 1e-6 && (ends[0][1] - end).abs() < 1e-6 && (ends[1][1] + end).abs() < 1e-6),
+            "from y = {end}: {:?}",
+            built.notices
+        );
         let volume: f64 = built.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
         assert!((volume - 12.5 * 20.0).abs() < 1e-6, "from y = {end}: {volume}");
         let got = reach_along(&built.bodies, 1);
@@ -729,7 +744,11 @@ fn a_fillet_s_from_to_covers_its_stretch_from_the_saved_start() {
     assert!(
         matches!(
             past.notices.as_slice(),
-            [WeldNotice::Fillet(crate::weld_fillet::FilletNotice::RowPastJoint { built: 1, saved: 1, .. }), WeldNotice::PathLength { .. }]
+            [
+                WeldNotice::Fillet(crate::weld_fillet::FilletNotice::RowPastJoint { built: 1, saved: 1, .. }),
+                WeldNotice::PathLength { .. },
+                WeldNotice::PathRun { .. }
+            ]
         ),
         "{:?}",
         past.notices
@@ -781,6 +800,10 @@ fn an_edge_weld_s_from_to_cuts_its_joint() {
     let want = if start[1] < 15.0 { [5.0, 15.0] } else { [15.0, 25.0] };
     let got = reach_along(&built.bodies, 1);
     assert!(near2(got, want), "start {start:?}: {got:?}, not {want:?}");
+    // the run told for the drag arrows starts at the saved start's end
+    let run = path_run(&built.notices).unwrap_or_else(|| panic!("no run told: {:?}", built.notices));
+    let from = if start[1] < 15.0 { [0.0, 30.0] } else { [30.0, 0.0] };
+    assert!(near2([run[0][1], run[1][1]], from), "start {start:?}: run {run:?}");
     let again = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
     assert!(near2(reach_along(&again.bodies, 1), want), "again: {:?}", reach_along(&again.bodies, 1));
 }

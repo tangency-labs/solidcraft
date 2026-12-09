@@ -63,20 +63,37 @@ pub fn build_weld_preview_noted(settings: &WeldSettings, world: &ModelState) -> 
         .map_err(|e| e.to_string())
 }
 
+/// A weld's preview ([`build_weld_preview_saving`]).
+#[derive(Default)]
+pub struct WeldPreview {
+    pub beads: Vec<Body>,
+    /// The builder's notices, as text.
+    pub notes: Vec<String>,
+    /// The length of the weld's path where its builder tells it (6a, the panel's Length section).
+    pub path_length: Option<f64>,
+    /// The straight run a From/To is laid along, from the end its start is measured from (6a,
+    /// the From/To drag arrows).
+    pub path_run: Option<[[f64; 3]; 2]>,
+}
+
 /// [`build_weld_preview_noted`], saving in `settings` the start its From/To or intermittent
-/// lengths chose afresh (a `start` pick, T345), for OK to place with the weld; with the length of
-/// the weld's path where its builder tells it (6a, for the panel's Length section).
-pub fn build_weld_preview_saving(settings: &mut WeldSettings, world: &ModelState) -> Result<(Vec<Body>, Vec<String>, Option<f64>), String> {
+/// lengths chose afresh (a `start` pick, T345), for OK to place with the weld; with what the
+/// builder tells of the weld's path.
+pub fn build_weld_preview_saving(settings: &mut WeldSettings, world: &ModelState) -> Result<WeldPreview, String> {
     use solidcraft_doc::weld_build::WeldNotice;
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     solidcraft_doc::weld_build::build_saving_start(settings, &parts)
-        .map(|built| {
-            let notes = built.notices.iter().filter_map(WeldNotice::text).collect();
-            let path = built.notices.iter().find_map(|n| match n {
+        .map(|built| WeldPreview {
+            notes: built.notices.iter().filter_map(WeldNotice::text).collect(),
+            path_length: built.notices.iter().find_map(|n| match n {
                 WeldNotice::PathLength { length } => Some(*length),
                 _ => None,
-            });
-            (built.bodies, notes, path)
+            }),
+            path_run: built.notices.iter().find_map(|n| match n {
+                WeldNotice::PathRun { ends } => Some(*ends),
+                _ => None,
+            }),
+            beads: built.bodies,
         })
         .map_err(|e| e.to_string())
 }

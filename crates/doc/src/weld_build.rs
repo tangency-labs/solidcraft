@@ -111,6 +111,11 @@ pub enum WeldNotice {
     PathLength {
         length: f64,
     },
+    /// The straight run a From/To is laid along, from the end its start is measured from: the
+    /// Weld panel's drag arrows stand on it (6a), so it has no text of its own.
+    PathRun {
+        ends: [[f64; 3]; 2],
+    },
     /// The size asked for does not fit the joint: the weld is built at `share` of it (0 to 1).
     SizeReduced {
         share: f64,
@@ -848,6 +853,9 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
             }
             let mut notices: Vec<WeldNotice> = f.notices.into_iter().map(WeldNotice::Fillet).collect();
             notices.extend(f.length.map(|length| WeldNotice::PathLength { length }));
+            if s.extent.is_some() {
+                notices.extend(f.run.map(|ends| WeldNotice::PathRun { ends }));
+            }
             if let Some(share) = shrunk {
                 notices.push(WeldNotice::SizeReduced { share });
             }
@@ -913,8 +921,11 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
             let [a, b] = joint.path;
             let mut told = Vec::new();
             let spans = crate::weld_fillet::row_spans(row, run_length(joint.path), 1, &mut told)?;
-            let (spans, chosen) = crate::weld_fillet::from_start(start, &pair, spans, [Vec3::from(a), Vec3::from(b)])?;
+            let (spans, chosen, run) = crate::weld_fillet::from_start(start, &pair, spans, [Vec3::from(a), Vec3::from(b)])?;
             let mut notices: Vec<WeldNotice> = told.into_iter().map(WeldNotice::Fillet).chain([path]).collect();
+            if s.extent.is_some() {
+                notices.push(WeldNotice::PathRun { ends: run.map(|p| [p.x, p.y, p.z]) });
+            }
             let mut bodies = Vec::new();
             for span in spans {
                 let f = fillet_weld_between(pair, &cut(joint, span), legs, &options, s, level)?;
@@ -959,9 +970,12 @@ fn extent_on(s: &WeldSettings, parts: &[(&str, &Body)], order: &[usize], ends: [
     let spans = crate::weld_fillet::row_spans(row, run, 1, &mut told)?;
     let start = picked(s, "start", parts)?.first().map(|p| (parts[p.part].1, p.index));
     let bodies: Vec<&Body> = order.iter().map(|&i| parts[i].1).collect();
-    let (spans, chosen) = crate::weld_fillet::from_start(start, &bodies, spans, [Vec3::from(ends[0]), Vec3::from(ends[1])])?;
+    let (spans, chosen, from) = crate::weld_fillet::from_start(start, &bodies, spans, [Vec3::from(ends[0]), Vec3::from(ends[1])])?;
     let span = spans.first().copied().unwrap_or([0.0, 1.0]);
-    let notices = if told.is_empty() { Vec::new() } else { vec![WeldNotice::ExtentPastEnd { length: run }] };
+    let mut notices = vec![WeldNotice::PathRun { ends: from.map(|p| [p.x, p.y, p.z]) }];
+    if !told.is_empty() {
+        notices.push(WeldNotice::ExtentPastEnd { length: run });
+    }
     Ok(Some(Extent { span, start: chosen.and_then(|st| start_pick(parts, order, st)), notices }))
 }
 

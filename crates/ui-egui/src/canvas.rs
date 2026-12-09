@@ -701,6 +701,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             painter.galley(rect.min + vec2(4.0, 4.0), galley, tk.text);
         }
     }
+    weld_extent_arrows(app, ui, painter, proj, &mut d);
     if let Some((base, dir)) = anchor(app, &d)
         && let Some(bs) = proj.to_screen(base)
     {
@@ -2352,6 +2353,49 @@ fn drag_arrow_looked(
     let line = ArrowLine { base, bs, n, l, signed, clear_px, look, max: None, head_on_value };
     let t = Tokens::get();
     drag_arrow_to(doc, ui, painter, proj, line, id, half_height, &[], decimals, value, [t.manipulator, t.accent]).map(|(ts, _, _)| ts)
+}
+
+/// The Weld panel's From/To arrows (6a), along the straight run its preview's builder told, from
+/// the end the start is measured from. The first ends where the weld starts and drags its start
+/// (its head on the value, so at 0 it stands before the run's end, not over the second arrow);
+/// the second, in the second arrow colour, runs on from there and drags its length.
+fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
+    let Kind::Weld(state) = &mut d.kind else { return };
+    let p = &mut state.panel;
+    let Some([a, b]) = p.path_run.filter(|_| p.extent && p.extent_built()) else { return };
+    let (a, b) = (Vec3::new(a[0], a[1], a[2]), Vec3::new(b[0], b[1], b[2]));
+    let Some(n) = (b - a).normalized() else { return };
+    let Some(bs) = proj.to_screen(a) else { return };
+    let doc = &app.session.doc;
+    let (half_height, decimals) = (app.cam.half_height(), app.preferences.length_decimals);
+    // an empty start is the run's end, as the panel saves it
+    let length_of =
+        |v: &str| crate::length_input::eval(doc, if v.trim().is_empty() { "0" } else { v }, ValueKind::Length).ok().filter(|v| v.is_finite());
+    if let Some(start) = length_of(&p.extent_start) {
+        let id = egui::Id::new("sc_weld_extent_start");
+        drag_arrow_looked(
+            doc,
+            ui,
+            painter,
+            proj,
+            (a, bs, n),
+            (start, true, 0.0, true),
+            id,
+            (half_height, decimals),
+            ArrowLook::Plain,
+            &mut p.extent_start,
+        );
+        // the weld starts on its path: a drag back past the run's end stops there
+        if length_of(&p.extent_start).is_some_and(|v| v < 0.0) {
+            p.extent_start = "0".into();
+        }
+    }
+    let base = a + n * length_of(&p.extent_start).unwrap_or(0.0).max(0.0);
+    if let (Some(length), Some(ls)) = (length_of(&p.extent_length), proj.to_screen(base)) {
+        let line = ArrowLine { base, bs: ls, n, l: length, signed: false, clear_px: 0.0, look: ArrowLook::Plain, max: None, head_on_value: false };
+        let id = egui::Id::new("sc_weld_extent_length");
+        drag_arrow_to(doc, ui, painter, proj, line, id, half_height, &[], decimals, &mut p.extent_length, second_inks());
+    }
 }
 
 /// Where a drag arrow stands: from `base` (on screen `bs`) along `n`, showing `l`; `signed` lets
