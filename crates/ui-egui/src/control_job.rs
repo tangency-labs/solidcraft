@@ -2787,13 +2787,22 @@ mod tests {
 
     /// #29136 measure (`--include-ignored`): how long the window is held by an agent's read
     /// (`document.selection`, sent after every MCP tool reply) that comes while SMLib checks the
-    /// user's last edit, a pattern of `n` x `n` holes through a plate. Before: `control::handle`
-    /// waits for the check on the window thread, as the frame that took the request did. Now:
-    /// the longest frame while the request waits held, and the time until it is answered.
+    /// user's last edit, a pattern of `n` x `n` holes through a plate. Both sides take the same
+    /// steps: the edit from the window, one frame drawn (its check goes on beside it), then the
+    /// read. Before: the frame that takes the read runs `control::handle`, which waits for the
+    /// check on the window thread (the call main's frame makes, unchanged here). Now: the read is
+    /// sent on the control channel; the longest frame until it is answered, and that time. A
+    /// third design measures what is left of the check at that point (`settle_feature_checks`).
+    /// One untimed design of each size first, then two rounds, the sides in alternate order.
     #[test]
     #[ignore = "measure: run with --include-ignored"]
     fn measure_window_held_by_an_agent_read_during_feature_checks() {
-        fn plate_with_its_last_check_running(n: u32) -> crate::scenario::Harness {
+        const SIZES: [u32; 2] = [40, 60];
+        fn ms(d: std::time::Duration) -> f64 {
+            d.as_secs_f64() * 1000.0
+        }
+        /// The plate edited from the window and one frame drawn after the edit; that frame's time.
+        fn edited_plate(n: u32) -> (crate::scenario::Harness, std::time::Duration) {
             let mut h = crate::scenario::Harness::new();
             h.app.home.open = false;
             h.app.apply_off_thread = Some(crate::dialogs::APPLY_AT_ONCE);
@@ -2809,54 +2818,80 @@ mod tests {
                     json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": n, "spacing1": 10, "dir2": [0, 1, 0], "count2": n, "spacing2": 10}),
                 )
                 .unwrap();
-            h
+            let started = std::time::Instant::now();
+            h.frames(1);
+            (h, started.elapsed())
         }
-        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
-        for round in 1..=2 {
-            for n in [12_u32, 20] {
-                // Before: the frame that takes the read runs `control::handle`, which waits.
-                let mut h = plate_with_its_last_check_running(n);
-                let running = h.app.session.model.checking_features();
-                let (read, _reply) = ControlRequest::new("document.selection", json!({}));
-                let started = std::time::Instant::now();
-                let _ = crate::control::handle(&mut h.app, &h.ctx, &read);
-                let before = started.elapsed();
-                drop(h);
-
-                // Now: the read is sent on the control channel and waits held.
-                let mut h = plate_with_its_last_check_running(n);
-                let started = std::time::Instant::now();
+        fn before(round: u32, n: u32) {
+            let (mut h, idle) = edited_plate(n);
+            let running = h.app.session.model.checking_features();
+            let (read, _reply) = ControlRequest::new("document.selection", json!({}));
+            let started = std::time::Instant::now();
+            let _ = crate::control::handle(&mut h.app, &h.ctx, &read);
+            let held = started.elapsed();
+            println!(
+                "I42_MEASURE round={round} holes={} side=before checks_running={running} idle_frame_ms={:.1} window_held_ms={:.1} answered_ms={:.1}",
+                n * n,
+                ms(idle),
+                ms(held),
+                ms(held)
+            );
+        }
+        fn now(round: u32, n: u32) {
+            let (mut h, idle) = edited_plate(n);
+            let running = h.app.session.model.checking_features();
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.app.control_rx = Some(rx);
+            let (read, reply) = ControlRequest::new("document.selection", json!({}));
+            let sent = std::time::Instant::now();
+            tx.send(read).unwrap();
+            let mut longest = std::time::Duration::ZERO;
+            let mut frames = 0_u32;
+            let answer = loop {
+                let frame = std::time::Instant::now();
                 h.frames(1);
-                let idle_frame = started.elapsed();
-                let running_now = h.app.session.model.checking_features();
-                let (tx, rx) = std::sync::mpsc::channel();
-                h.app.control_rx = Some(rx);
-                let (read, reply) = ControlRequest::new("document.selection", json!({}));
-                let sent = std::time::Instant::now();
-                tx.send(read).unwrap();
-                let mut longest = std::time::Duration::ZERO;
-                let mut frames = 0_u32;
-                let answer = loop {
-                    let frame = std::time::Instant::now();
-                    h.frames(1);
-                    longest = longest.max(frame.elapsed());
-                    frames += 1;
-                    if let Ok(v) = reply.try_recv() {
-                        break v;
-                    }
-                    std::thread::yield_now();
-                };
-                let answered = sent.elapsed();
-                assert_eq!(answer["ok"], true, "{answer}");
+                longest = longest.max(frame.elapsed());
+                frames += 1;
+                if let Ok(v) = reply.try_recv() {
+                    break v;
+                }
+                std::thread::yield_now();
+            };
+            let answered = sent.elapsed();
+            assert_eq!(answer["ok"], true, "{answer}");
+            println!(
+                "I42_MEASURE round={round} holes={} side=now checks_running={running} idle_frame_ms={:.1} window_held_ms={:.1} answered_ms={:.1} frames={frames}",
+                n * n,
+                ms(idle),
+                ms(longest),
+                ms(answered)
+            );
+        }
+        for n in SIZES {
+            let (mut h, _) = edited_plate(n);
+            h.app.session.settle_feature_checks(true);
+        }
+        for round in 1..=2 {
+            for n in SIZES {
+                let (mut h, idle) = edited_plate(n);
+                let running = h.app.session.model.checking_features();
+                let started = std::time::Instant::now();
+                h.app.session.settle_feature_checks(true);
+                let left = started.elapsed();
                 println!(
-                    "I42_MEASURE round={round} holes={} checks_running_before={running} checks_running_now={running_now} \
-                     before_window_held_ms={:.1} now_longest_frame_ms={:.1} now_idle_frame_ms={:.1} now_answered_ms={:.1} now_frames={frames}",
+                    "I42_CHECK round={round} holes={} checks_running={running} idle_frame_ms={:.1} check_left_after_the_frame_ms={:.1}",
                     n * n,
-                    ms(before),
-                    ms(longest),
-                    ms(idle_frame),
-                    ms(answered),
+                    ms(idle),
+                    ms(left)
                 );
+                drop(h);
+                if round == 1 {
+                    before(round, n);
+                    now(round, n);
+                } else {
+                    now(round, n);
+                    before(round, n);
+                }
             }
         }
     }
