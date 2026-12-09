@@ -1032,11 +1032,12 @@ pub fn rows(host: &mut impl ToolBody, k: &mut Mod, doc: &Document, two_parallel_
         Mod::PatternCirc { count, angle, alignment: a, reversed } => {
             let mut centered = *a == PatternAlignment::Center;
             let previous_center = centered;
+            let step = |text: &str, delta| crate::dialogs::angle_step(text, delta, 10.0, Some(360.0));
             let entered = render(
                 host,
                 [
                     quantity("quantity", "Quantity", count, 2, MAX_COPIES as i64, &evaluate),
-                    Field::expr("total_angle", "Total angle", angle, ""),
+                    Field::step("total_angle", "Total angle", angle, "", "10 deg", &step),
                     alignment("Alignment", &mut centered, reversed),
                     pattern_hint(),
                 ],
