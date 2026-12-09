@@ -208,6 +208,7 @@ pub(crate) mod model_gdt;
 pub(crate) mod model_notes;
 pub(crate) mod model_weld_symbols;
 pub(crate) mod motion;
+pub(crate) mod motion_study_job;
 pub mod occurrence_drag;
 pub mod occurrence_rotate;
 #[cfg(test)]
