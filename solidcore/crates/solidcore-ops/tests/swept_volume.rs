@@ -628,3 +628,75 @@ fn an_arc_of_a_box_is_refused_by_name() {
         "{r:?}"
     );
 }
+
+/// Screw-swept walls from `swept_volume` carry `Surface::Sweep` procedural definitions alongside
+/// their NURBS nets and build valid bodies without redundant healing on open-edge prisms
+/// (tangency-labs/solidcore#3392).
+#[test]
+fn screw_swept_volume_walls_keep_procedural_sweep_labels() {
+    use solidcore_ops::body::Contract;
+    use solidcore_ops::boolean::boolean_with;
+    use solidcore_record::brep::sweep::SweepMotion;
+    use solidcore_record::brep::Surface;
+
+    let rod = make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+    let bar = make_box([4.5, -8.0, -0.45], [7.5, 16.0, 0.9]).unwrap();
+    bar.transform(&affine::rotation([0.0; 3], [0.0, 0.0, 1.0], degrees(-180.0)).unwrap())
+        .unwrap();
+    bar.transform(&affine::translation([0.0, 0.0, -0.5]).unwrap())
+        .unwrap();
+
+    let swept = swept_volume(
+        &bar,
+        &Motion::Screw {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: degrees(360.0),
+            rise: 1.0,
+        },
+    )
+    .unwrap();
+    assert_eq!(swept.counts().unwrap(), [19, 45, 26]);
+
+    let (rec, _) = swept.to_record().unwrap();
+    let mut sweep_faces = 0usize;
+    let mut bare_splines = 0usize;
+    for face in &rec.faces {
+        match &face.surface {
+            Surface::Sweep { definition } => {
+                sweep_faces += 1;
+                assert!(face.nurbs.is_some(), "sweep face must keep its NURBS net");
+                let SweepMotion::Screw {
+                    axis, pitch, law, ..
+                } = &definition.motion;
+                assert!((axis[2] - 1.0).abs() <= 1e-12, "axis {axis:?}");
+                assert!((pitch - 1.0).abs() <= 1e-12, "pitch {pitch}");
+                assert!(law.is_none());
+            }
+            Surface::Spline { .. } | Surface::RationalSpline { .. } => {
+                bare_splines += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        sweep_faces + bare_splines,
+        11,
+        "expected 11 screw-wall faces"
+    );
+    assert!(
+        sweep_faces >= 6,
+        "expected procedural sweep labels on non-vertical screw walls, got {sweep_faces} sweep / {bare_splines} bare spline"
+    );
+
+    let threaded = boolean_with(rod, swept, BooleanOp::Subtract, Contract::Proved)
+        .unwrap()
+        .unwrap();
+    assert_eq!(threaded.counts().unwrap(), [8, 17, 11]);
+    matches(
+        "fine-thread 1 turn",
+        &threaded,
+        1_562.699_048_617_0,
+        782.714_548_565_3,
+    );
+}

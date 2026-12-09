@@ -1588,3 +1588,123 @@ fn issue_22576_every_trimmed_wall_reports_its_profile_curve() {
         }
     }
 }
+
+/// A coaxial cylinder whose radius stays strictly off a multi-turn screw wall's profile certifies
+/// disjointness directly from the profile and control grid without running general SSI starts,
+/// while an intersecting cylinder still produces the exact crossing helix with zero SSI starts.
+#[test]
+fn disjoint_coaxial_cylinder_intersection_uses_zero_ssi_starts() {
+    use solidcore::surface::cone::Cone;
+
+    let mut k = Kernel::default();
+    let (p, turns) = (1.5, 3.0);
+    let tol = p * 1e-4;
+    let m = m10_groove(p);
+    let b = screw_sweep_with(
+        &mut k,
+        &m.curves(),
+        O,
+        Z,
+        p,
+        turns,
+        None,
+        tol,
+        Walls::Joined,
+    )
+    .unwrap();
+    let flanks = walls(&b);
+    assert_eq!(flanks.len(), 2, "expected two joined flank walls");
+    let wall = &flanks[0];
+    let wall_dom = wall.natural_uv_domain_with_nurb(&k).unwrap();
+
+    // Disjoint cylinders strictly inside (r = 2.0, 4.15) and strictly outside (r = 5.10, 8.0) the
+    // groove profile's radial span [4.188, 5.075] — including radii whose boxes overlap the NURBS
+    // control polygon's bulge/chord: both surface orders must certify empty with 0 SSI work.
+    for radius in [2.0, 4.15, 5.10, 8.0] {
+        let cyl = Surface::from(Cone::new_cylinder_bounded(
+            Vec3::new(0.0, 0.0, -2.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            radius,
+            0.0,
+            360.0,
+            10.0,
+            false,
+            false,
+            false,
+        ));
+        let cyl_dom = cyl.natural_uv_domain_with_nurb(&k).unwrap();
+
+        for (first, d1, second, d2) in [
+            (wall, &wall_dom, &cyl, &cyl_dom),
+            (&cyl, &cyl_dom, wall, &wall_dom),
+        ] {
+            k.work_counters.reset();
+            let (out, status) = first.global_surface_intersect_with_partial(
+                &k,
+                d1,
+                second,
+                d2,
+                [true, true],
+                None,
+                None,
+            );
+            assert!(status.is_ok(), "radius {radius}: {status:?}");
+            assert!(
+                out.curves_3d.is_empty(),
+                "radius {radius}: expected empty intersection, got {} curves",
+                out.curves_3d.len()
+            );
+            assert_eq!(
+                k.work_counters.ssi_starts_solved(),
+                0,
+                "radius {radius}: disjoint coaxial cylinder should not invoke general SSI"
+            );
+            assert_eq!(
+                k.work_counters.line_scratch_boxes(),
+                0,
+                "radius {radius}: disjoint coaxial cylinder should not walk SSI boxes"
+            );
+        }
+    }
+
+    // Crossing cylinder at r = 4.5 (strictly inside [4.0, 5.0]) still returns the exact helix.
+    let cross_cyl = Surface::from(Cone::new_cylinder_bounded(
+        Vec3::new(0.0, 0.0, -2.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        4.5,
+        0.0,
+        360.0,
+        10.0,
+        false,
+        false,
+        false,
+    ));
+    let cross_dom = cross_cyl.natural_uv_domain_with_nurb(&k).unwrap();
+    k.work_counters.reset();
+    let (out, status) = wall.global_surface_intersect_with_partial(
+        &k,
+        &wall_dom,
+        &cross_cyl,
+        &cross_dom,
+        [true, true],
+        None,
+        None,
+    );
+    assert!(status.is_ok(), "{status:?}");
+    assert!(
+        !out.curves_3d.is_empty(),
+        "crossing cylinder at r=4.5 must intersect"
+    );
+    assert_eq!(k.work_counters.ssi_starts_solved(), 0);
+    for crv in &out.curves_3d {
+        let ivl = crv.natural_interval();
+        for i in 0..=8 {
+            let t = ivl.min() + ivl.length() * f64::from(i) / 8.0;
+            let pt = crv.evaluate_point(&k, t).unwrap();
+            let r = det::hypot(pt.x, pt.y);
+            assert!((r - 4.5).abs() <= 1e-5, "point radius {r} off 4.5");
+        }
+    }
+}
