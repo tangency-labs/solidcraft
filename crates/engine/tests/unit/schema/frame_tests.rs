@@ -67,6 +67,7 @@ fn schemas_and_the_key_check_agree() {
             "profile_sketch",
             "profiles",
             "sketch",
+            "turns",
             "up",
         ],
     );

@@ -57,7 +57,7 @@ fn load(p: &Path) -> Result<(Vec<Retained>, Bounds), Box<dyn Error>> {
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
     let mut tris = Vec::with_capacity((bytes.len() - 8) / 36);
-    for tri in bytes[8..].chunks_exact(36) {
+    for tri in bytes[8..].as_chunks::<36>().0 {
         let t: Retained = std::array::from_fn(|i| {
             std::array::from_fn(|j| {
                 let at = (i * 3 + j) * 4;
