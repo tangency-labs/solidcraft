@@ -799,10 +799,18 @@ fn check_form(command: &str, labels: &[&str]) {
 /// Draw the dialog's form three times, as the card does, with its header and footer.
 fn draw_form(h: &mut Harness, d: &mut Dialog, command: &str) {
     let spec = solidcraft_engine::find_command(command).unwrap();
-    for _ in 0..3 {
+    // Align folds Options (Bodies, Object Type, the axes) until the user opens it: click it open once.
+    let mut open_options = command == "solid.align";
+    for _ in 0..if open_options { 4 } else { 3 } {
         scenario::clear_handles();
+        let click = open_options.then(|| scenario::rect_of("dialog:section:Options")).flatten().map(|r| r.center());
+        let events = click.map_or_else(Vec::new, |pos| {
+            open_options = false;
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+        });
         let mut out = h.ctx.run_ui(
-            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 1600.0))), ..Default::default() },
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 1600.0))), events, ..Default::default() },
             |ui| {
                 ui.set_width(264.0);
                 ui_kit::scope(ui, |ui| {
@@ -1871,6 +1879,9 @@ fn align_components_mode_switches_and_aligns_only_selected_instance() {
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, picked);
     assert_eq!(h.app.dialog.as_ref().unwrap().active, 1);
 
+    // Object Type is under Options, which start folded.
+    h.step(&json!({"click":{"handle":"dialog:section:Options"}})).unwrap();
+    h.frames(2);
     // Switching Object Type to Bodies and back restores the preselected occurrence.
     mirror_object_type(&mut h, "Bodies");
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].label, "Bodies");
