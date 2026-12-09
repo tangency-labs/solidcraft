@@ -1235,9 +1235,11 @@ fn canonical(a: Vec3) -> Vec3 {
 /// `threaded`: a slot whose stretch sits within `touching` of a member's (`stretch_of`), or of a
 /// slot that joins. A bore far along the axis never reaches a slot's stretch, and a slot held by
 /// such a bore would lose the slots it should stack with. A slot under a slot under a round hole
-/// joins through the slot between whichever of the two the call lists first, so each pass tries
-/// the slots still out against what the last pass let in, until a pass lets none in. The slots
-/// join in the order they were given.
+/// joins through the slot between, whichever of the two the call lists first: the members'
+/// stretches and the slots' are cut into runs that sit within `touching`, the way a line's
+/// pieces are cut into stacks, and a slot joins when its run holds a member. That is one sort,
+/// so a long chain of slots costs no more a slot than a short one. The slots join in the order
+/// they were given.
 fn join_reached_slots(
     members: &mut Vec<usize>,
     threaded: &mut [bool],
@@ -1245,18 +1247,38 @@ fn join_reached_slots(
     stretch_of: impl Fn(usize) -> Option<(f64, f64)>,
     touching: f64,
 ) {
+    // Each stretch with the slot it is (its place in `taken`), or none for a member's. A
+    // stretch that is not a number is within `touching` of nothing.
+    let mut pieces: Vec<(f64, f64, Option<usize>)> = members.iter().filter_map(|&m| stretch_of(m)).map(|(t0, t1)| (t0, t1, None)).collect();
+    pieces.extend(taken.iter().enumerate().map(|(k, &(_, (t0, t1)))| (t0, t1, Some(k))));
+    pieces.retain(|p| !p.0.is_nan() && !p.1.is_nan());
+    pieces.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     let mut joined = vec![false; taken.len()];
-    let mut newly: Vec<(f64, f64)> = members.iter().filter_map(|&m| stretch_of(m)).collect();
-    while !newly.is_empty() {
-        let mut next = Vec::new();
-        for (&(_, st), j) in taken.iter().zip(joined.iter_mut()) {
-            if !*j && newly.iter().any(|&(m0, m1)| m0 <= st.1 + touching && st.0 <= m1 + touching) {
-                *j = true;
-                next.push(st);
+    // A run's slots join when a member's stretch was in it.
+    let mut close = |run: &mut Vec<usize>, held: bool| {
+        for k in run.drain(..) {
+            if let Some(j) = joined.get_mut(k) {
+                *j = held;
             }
         }
-        newly = next;
+    };
+    let mut run: Vec<usize> = Vec::new();
+    let mut held = false;
+    let mut reach = f64::NEG_INFINITY;
+    for (t0, t1, slot) in pieces {
+        if t0 <= reach + touching {
+            reach = reach.max(t1);
+        } else {
+            close(&mut run, held);
+            held = false;
+            reach = t1;
+        }
+        match slot {
+            Some(k) => run.push(k),
+            None => held = true,
+        }
     }
+    close(&mut run, held);
     for (&(s, _), _) in taken.iter().zip(&joined).filter(|&(_, &j)| j) {
         members.push(s);
         if let Some(x) = threaded.get_mut(s) {

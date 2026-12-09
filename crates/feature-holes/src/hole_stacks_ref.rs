@@ -182,8 +182,7 @@ pub(super) fn stacks_ref(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
                 taken.push((s, extent(sl, p, axis)));
             }
         }
-        // Which of them join is not the index's work: the same call as the indexed pass makes.
-        join_reached_slots(&mut members, &mut threaded, &taken, |m| bore(m).map(|b| extent(b, p, axis)), o.touching);
+        join_reached_slots_ref(&mut members, &mut threaded, &taken, |m| bore(m).map(|b| extent(b, p, axis)), o.touching);
         lines.push(Line { point: p, axis, members });
     }
     // Slots that no round hole runs through, on one centre line: the axis through the middle
@@ -332,4 +331,34 @@ pub(super) fn stacks_ref(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
         })
         .collect();
     Ok(Stacks { stacks: out, lone })
+}
+
+/// The slots of `taken` that join a line, let in pass by pass: each pass tries the slots still
+/// out against what the last pass let in (first the members' stretches), until a pass lets none
+/// in. The pass does the same with one sort ([`join_reached_slots`]).
+pub(super) fn join_reached_slots_ref(
+    members: &mut Vec<usize>,
+    threaded: &mut [bool],
+    taken: &[(usize, (f64, f64))],
+    stretch_of: impl Fn(usize) -> Option<(f64, f64)>,
+    touching: f64,
+) {
+    let mut joined = vec![false; taken.len()];
+    let mut newly: Vec<(f64, f64)> = members.iter().filter_map(|&m| stretch_of(m)).collect();
+    while !newly.is_empty() {
+        let mut next = Vec::new();
+        for (&(_, st), j) in taken.iter().zip(joined.iter_mut()) {
+            if !*j && newly.iter().any(|&(m0, m1)| m0 <= st.1 + touching && st.0 <= m1 + touching) {
+                *j = true;
+                next.push(st);
+            }
+        }
+        newly = next;
+    }
+    for (&(s, _), _) in taken.iter().zip(&joined).filter(|&(_, &j)| j) {
+        members.push(s);
+        if let Some(x) = threaded.get_mut(s) {
+            *x = true;
+        }
+    }
 }

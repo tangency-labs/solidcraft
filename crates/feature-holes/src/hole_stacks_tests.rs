@@ -696,6 +696,15 @@ fn a_slot_under_a_slot_under_a_round_hole_stacks_in_either_body_order() {
         assert!((s.stacks[0].grip - 6.0).abs() < 1e-9, "{s:?}");
         assert!(s.lone.is_empty(), "{s:?}");
     }
+    // 2,000 slotted plates under the round hole, the farthest listed first: each slot reaches
+    // the hole only through all the slots above it.
+    let plates: Vec<Vec<Bore>> =
+        std::iter::once(vec![hole([0.0, 0.0, 4000.0], [0.0, 2.0], 6.0)]).chain((0..2000).map(|k| vec![sl(2.0 * f64::from(k))])).collect();
+    let bodies: Vec<&[Bore]> = plates.iter().map(Vec::as_slice).collect();
+    let s = stacks(&bodies, &opts()).unwrap();
+    assert_eq!((s.stacks.len(), s.lone.len()), (1, 0));
+    assert_eq!(s.stacks[0].layers.len(), 2001);
+    assert!((s.stacks[0].grip - 4002.0).abs() < 1e-9, "{}", s.stacks[0].grip);
 }
 
 #[test]
@@ -713,8 +722,8 @@ mod parity {
     use solidcraft_math::prelude::*;
 
     use super::super::{
-        COAXIAL, MAX_CROSSES, NEAR, Wall, pair_walls, probe,
-        reference::{pair_walls_ref, stacks_ref},
+        COAXIAL, MAX_CROSSES, NEAR, Wall, join_reached_slots, pair_walls, probe,
+        reference::{join_reached_slots_ref, pair_walls_ref, stacks_ref},
     };
     use super::{Bore, Options, Slot, stacks};
 
@@ -999,6 +1008,44 @@ mod parity {
             let mut rng = Rng(7);
             same_stacks(&bodies(&mut rng, 3, 40, 40, 0.1, false), &Options { touching: 0.05, axis_tolerance: tol });
         }
+    }
+
+    #[test]
+    fn slots_join_a_line_by_one_sort_as_they_do_pass_by_pass() {
+        // Stretches scattered along a line, short against the gaps or long, so that some
+        // slots chain to a member's stretch through other slots and some reach none; a few
+        // that are not numbers or have no end.
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut chained = 0;
+        for case in 0..2000usize {
+            let (span, long) = (rng.pick(&[5.0, 40.0, 400.0]), rng.pick(&[0.5, 3.0, 30.0]));
+            let touching = rng.pick(&[0.0, 0.05, 1.0]);
+            let stretch = |rng: &mut Rng| {
+                let t0 = (rng.unit() * span * 4.0).round() / 4.0;
+                match rng.below(60) {
+                    0 => (f64::NAN, t0),
+                    1 => (t0, f64::INFINITY),
+                    2 => (f64::NEG_INFINITY, t0),
+                    _ => (t0, t0 + (rng.unit() * long * 4.0).round() / 4.0),
+                }
+            };
+            let stretches: Vec<(f64, f64)> = (0..rng.below(4)).map(|_| stretch(&mut rng)).collect();
+            let taken: Vec<(usize, (f64, f64))> = (0..rng.below(40)).map(|k| (stretches.len() + k, stretch(&mut rng))).collect();
+            let run = |ours: bool| {
+                let mut members: Vec<usize> = (0..stretches.len()).collect();
+                let mut threaded = vec![false; stretches.len() + taken.len()];
+                if ours {
+                    join_reached_slots(&mut members, &mut threaded, &taken, |m| stretches.get(m).copied(), touching);
+                } else {
+                    join_reached_slots_ref(&mut members, &mut threaded, &taken, |m| stretches.get(m).copied(), touching);
+                }
+                (members, threaded)
+            };
+            let (new, old) = (run(true), run(false));
+            assert_eq!(new, old, "case {case}: stretches {stretches:?}, slots {taken:?}, touching {touching}");
+            chained += usize::from(new.0.len() > stretches.len());
+        }
+        assert!(chained > 300, "only {chained} cases joined a slot");
     }
 
     /// `lines` lines of two round holes (one per body) at 1 mm, with `slots` slots each along one
