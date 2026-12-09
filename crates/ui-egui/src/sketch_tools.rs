@@ -1650,6 +1650,7 @@ pub fn tool_for(id: &str) -> Option<Tool> {
         spline_handles: Vec::new(),
         brush: Default::default(),
         dimension_orientation: Default::default(),
+        radial: None,
     })
 }
 
@@ -1842,7 +1843,7 @@ pub(crate) fn model_ref(app: &SolveApp, h: &Hit) -> Option<Value> {
             ss.sketch.wire_index(wire).and_then(|i| ss.sketch.wires.get(i)).filter(|w| w.pts.len() == 1)?;
             json!({"sketch": sketch, "point": wire})
         }
-        Hit::Axis { name } => json!({"axis": name}),
+        Hit::Axis { name, .. } => json!({"axis": name}),
         Hit::Plane { name, .. } => json!({"plane": name}),
         _ => return None,
     })
@@ -2068,7 +2069,7 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                         *point,
                     ))
                 }
-                Hit::Plane { name, point } if !decal && seen(name) => Some((json!(name), *point)),
+                Hit::Plane { name, point, .. } if !decal && seen(name) => Some((json!(name), *point)),
                 _ => None,
             });
             // Empty space while sketching: the sketch plane.
@@ -2180,7 +2181,12 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                     } else {
                         tool.picks.clear();
                         tool.point_picks.clear();
-                        let _ = app.run(cmd, json!({"curve": id, "at": at_val}));
+                        // A cut of a projected curve stays live: say so (#8979).
+                        if let Ok(done) = app.run(cmd, json!({"curve": id, "at": at_val}))
+                            && (done.pointer("/result/follows").or_else(|| done.get("follows"))).is_some_and(Value::is_string)
+                        {
+                            app.set_tool_hint(tr!(app, "sketch.hint.trim-follows").to_string());
+                        }
                     }
                 }
             }
@@ -2464,7 +2470,8 @@ fn run_points(app: &mut SolveApp, t: &Tool) -> bool {
 /// preselected pick included, and Horizontal and Vertical their first point (#23602). The
 /// construction line tools drop a lost reference curve, and a segment's start with it (#23702).
 /// The Dimension tool drops a lost pick and the line middles (`mid:<line>`) it snapped to on a lost
-/// line; a `mid:<line>` pick stands while its line does (#23903). An origin axis pick (`x`, `y` or
+/// line; a `mid:<line>` pick stands while its line does (#23903). A node of a drawn 3D curve
+/// (`<wire>.<index>`) stands for the tools that take one (#29210). An origin axis pick (`x`, `y` or
 /// a JSON reference) is kept. Run on every frame before the value
 /// boxes are decided, so 2-Tangent Circle's Radius box goes with the pair. After a drop the boxes
 /// start over and true is returned, for the caller to show the hint.
@@ -2484,6 +2491,8 @@ pub(crate) fn drop_gone_picks(app: &SolveApp, t: &mut Tool) -> bool {
     let stands = |id: &str| {
         ss.sketch.curve_index(id).is_some()
             || (ss.sketch.is_drawn_line(id) && crate::tools::takes_drawn_3d_line(t.cmd))
+            // A node of a drawn 3D curve, `<wire>.<index>`, for the tools that take one (#29210).
+            || (ss.sketch.wire_point(id).is_some() && crate::tools::takes_drawn_3d_point(t.cmd))
             || ss.sketch.resolve_point(id).is_some()
             || id.strip_prefix("mid:").is_some_and(|line| ss.sketch.curve_index(line).is_some())
             || matches!(id, "x" | "y")

@@ -172,15 +172,22 @@ pub(crate) fn presentation(app: &SolveApp) -> Option<crate::panel_runtime::Panel
 pub(crate) fn bar(app: &mut SolveApp, ui: &mut egui::Ui) {
     let k = app.viewport.assemble_snap;
     let top = ui.cursor().top();
+    // The same inset as the sketch palette's body, so the rows and checkboxes clear the panel's
+    // edges and rounded corners.
     let clicked = crate::ui_kit::scope(ui, |ui| {
-        crate::ui_kit::section(ui, "assemble_snap", tr!("ui.assemble_snap"), true, |ui| {
-            [
-                crate::ui_kit::checkbox_row(ui, "assemble_snap_centres", tr!("ui.assemble_snap_centres"), k.centres),
-                crate::ui_kit::checkbox_row(ui, "assemble_snap_middles", tr!("ui.assemble_snap_middles"), k.middles),
-                crate::ui_kit::checkbox_row(ui, "assemble_snap_corners", tr!("ui.assemble_snap_corners"), k.corners),
-                crate::ui_kit::checkbox_row(ui, "assemble_snap_axes", tr!("ui.assemble_snap_axes"), k.axes),
-            ]
-        })
+        egui::Frame::NONE
+            .inner_margin(crate::sketch_palette::body_inset())
+            .show(ui, |ui| {
+                crate::ui_kit::section(ui, "assemble_snap", tr!("ui.assemble_snap"), true, |ui| {
+                    [
+                        crate::ui_kit::checkbox_row(ui, "assemble_snap_centres", tr!("ui.assemble_snap_centres"), k.centres),
+                        crate::ui_kit::checkbox_row(ui, "assemble_snap_middles", tr!("ui.assemble_snap_middles"), k.middles),
+                        crate::ui_kit::checkbox_row(ui, "assemble_snap_corners", tr!("ui.assemble_snap_corners"), k.corners),
+                        crate::ui_kit::checkbox_row(ui, "assemble_snap_axes", tr!("ui.assemble_snap_axes"), k.axes),
+                    ]
+                })
+            })
+            .inner
     });
     // The section sizes to its own rows, not the column or a sketch's height left from before.
     crate::panel_runtime::report_content_extent(ui, top, ui.min_rect().bottom() - top, false);

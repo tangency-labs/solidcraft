@@ -223,8 +223,10 @@ Pull requests, merge groups and batches keep the rig's correctness checks (the c
 recorded for the same cases on its own rig run of the main commit the change is merged onto (every
 run on main keeps its `results.json`, 90 days): no build and no repeated run. When main has no
 finished run of that commit (a newer push cancelled it), a main run of a commit with the same kernel
-code and cases counts; failing that, main's last run before it is compared in report-only mode, and
-with none the check is left out with a warning.
+code and cases counts; failing that, main's last run before it is compared, and fails the same way
+(main's changes since passed this check in the merge queue, so a difference is the change's), and
+with none the check is left out with a warning. The base is fetched after the build, so a main run
+still going when the change's run starts has that long to finish.
 
 | A case fails when the change makes it | Measured |
 |---|---|

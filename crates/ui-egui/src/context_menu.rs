@@ -1277,9 +1277,9 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
     }
     if app.session.active_sketch.is_some() {
-        // A dimension being placed on a circle or arc: the one row that is about it, at the top of
-        // the sketch's usual menu (#26649).
-        if let Some(diameter) = crate::dim_view::placing_radial(app) {
+        // A dimension, circle or arc being placed: the one row that is about it, at the top of
+        // the sketch's usual menu (#26649, #26227).
+        if let Some(diameter) = crate::tools::placing_radial_switch(app) {
             let label =
                 if diameter { tr!(app, "ui.dimension_placement.switch_to_radius") } else { tr!(app, "ui.dimension_placement.switch_to_diameter") };
             v.insert(0, act("ui.togglePlacementDiameter", label, "dimension"));
@@ -1459,7 +1459,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         // A construction plane or axis under the pointer, or one picked, or a construction point
         // picked, has a row in its component's Construction folder (#15355).
         let picked = match sel {
-            [Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name }] => Some(name.as_str()),
+            [Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. }] => Some(name.as_str()),
             _ => None,
         };
         if let Some(id) = app.menu.plane.as_deref().or(app.menu.axis.as_deref()).or(picked).and_then(|name| construction_feature(app, name)) {
@@ -3147,7 +3147,11 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         }
         "ui.loftAddConnector" => crate::loft_handles::add_from_menu(app),
         "ui.togglePlacementDiameter" => {
-            crate::dim_view::toggle_radial_placement(app);
+            if !crate::dim_view::toggle_radial_placement(app)
+                && let Some(t) = app.tool.as_mut()
+            {
+                crate::sketch_dims::toggle_radial(t);
+            }
         }
         "ui.horizontalConstraint" | "ui.verticalConstraint" => {
             let selection = app.session.selection.clone();
@@ -3376,7 +3380,7 @@ pub fn toggle_visibility(app: &mut SolveApp) {
         .selection
         .iter()
         .filter_map(|s| match s {
-            Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name } => Some(name.clone()),
+            Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. } => Some(name.clone()),
             Sel::Vertex { body, .. } if body.is_empty() => Some("O".to_string()),
             Sel::Feature { id } => app.session.doc.feature(*id).filter(|f| f.kind.is_construction()).map(|f| f.name.clone()),
             _ => None,
@@ -3450,10 +3454,12 @@ pub fn rename_selection(app: &mut SolveApp, at: Pos2) -> bool {
             Ok(p) => RenameWhat::Component(p.component),
             Err(_) => return false,
         },
-        ([Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name }], [], []) => match app.session.doc.find_feature(name) {
-            Some(f) => RenameWhat::Feature(f.id),
-            None => return false,
-        },
+        ([Sel::Plane { name, feature } | Sel::Axis { name, feature } | Sel::ConstructionPoint { name, feature }], [], []) => {
+            match app.session.doc.find_feature(&Sel::pick_key(name, *feature)) {
+                Some(f) => RenameWhat::Feature(f.id),
+                None => return false,
+            }
+        }
         ([], [c], []) => RenameWhat::Component(*c),
         ([], [], [c]) => RenameWhat::Canvas(*c),
         _ => return false,
@@ -3657,11 +3663,11 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
     };
     // A right-click leaves a plane unselected, but the menu offers a sketch on it.
     app.menu.plane = under.as_ref().and_then(|sel| match sel {
-        Sel::Plane { name } => Some(name.clone()),
+        Sel::Plane { name, .. } => Some(name.clone()),
         _ => None,
     });
     app.menu.axis = match &under {
-        Some(Sel::Axis { name }) => Some(name.clone()),
+        Some(Sel::Axis { name, .. }) => Some(name.clone()),
         _ => None,
     };
     app.menu.ink_sketch = under.as_ref().and_then(|sel| crate::brush_3d::stroke_sketch(app, sel));
@@ -4298,6 +4304,7 @@ mod tests {
             "ui.updateView",
             "ui.folderVisible",
             "ui.groupContentsVisible",
+            "ui.sketchesFolderVisible",
             "ui.originAll",
             "ui.originPart",
             "ui.lookAt",
@@ -4894,7 +4901,11 @@ mod tests {
                 .map(|i| sk.curves[i].id.clone())
         }
         .expect("the box's edge along y = 0 is projected");
-        assert!(h.app.run("sketch.trim", json!({"curve":edge,"at":[cut.x,cut.y]})).is_err(), "a linked edge is not trimmed");
+        // Trim cuts a live copy of a projected edge and hides the edge itself (#8979); undo brings
+        // the edge back so Break Link below starts from the whole projection.
+        let live = h.app.run("sketch.trim", json!({"curve":edge,"at":[cut.x,cut.y]})).unwrap();
+        assert_eq!(live["result"]["follows"], json!(edge), "a linked edge is trimmed live: {live}");
+        h.app.run("edit.undo", json!({})).unwrap();
 
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 80.0;

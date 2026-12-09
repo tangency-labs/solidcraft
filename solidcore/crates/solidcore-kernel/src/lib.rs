@@ -49,7 +49,6 @@ mod beside;
 pub mod blend;
 pub mod boolean;
 pub mod curve;
-pub mod develop;
 pub mod eval;
 pub mod faceted_exchange;
 pub mod geom;

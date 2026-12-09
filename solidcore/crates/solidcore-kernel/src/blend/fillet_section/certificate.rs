@@ -206,7 +206,7 @@ const OP: &str = "blend::fillet_section::certificate";
 const TIGHTEN_STEPS: usize = 2;
 /// The finest level [`gn_certify_span`] cuts a span to: `2^SPAN_MAX_LEVEL` equal pieces
 /// (the fork's).
-pub(crate) const SPAN_MAX_LEVEL: u32 = 6;
+pub const SPAN_MAX_LEVEL: u32 = 6;
 const OP_CERTIFY_SPAN: &str = "blend::fillet_section::certificate::gn_certify_span";
 
 /// `SM_GN_TRY(a)`: a failed evaluation proves nothing, the enclosing function returns

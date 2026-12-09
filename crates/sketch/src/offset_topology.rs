@@ -628,6 +628,7 @@ impl Sketch {
                     spline_control_polygon_of: None,
                     differentiability: None,
                     fit_parameters: None,
+                    cut_from: None,
                 });
                 outputs.push(output);
             }
@@ -788,6 +789,7 @@ impl Sketch {
                         spline_control_polygon_of: None,
                         differentiability: None,
                         fit_parameters: None,
+                        cut_from: None,
                     });
                 }
                 outputs.push(role.output.clone());
