@@ -1728,12 +1728,18 @@ const NOT_EDITABLE: &[&str] = &["id", "type", "name", "suppressed", "param_names
 /// (#1134): each name in the merged definition resolves to the feature's id, refused when it
 /// finds no feature, as the commands that take names refuse it.
 fn resolve_feature_names(v: &mut Value, doc: &solidcraft_doc::Document, cmd: &str) -> Result<()> {
+    resolve_feature_names_in(v, None, doc, cmd)
+}
+
+fn resolve_feature_names_in(v: &mut Value, field: Option<&str>, doc: &solidcraft_doc::Document, cmd: &str) -> Result<()> {
     match v {
         Value::Object(o) => {
             if o.get("type").and_then(Value::as_str) == Some("construction") {
-                // Only a construction plane's name becomes an id: a revolve axis with the same
-                // shape names a construction axis, which is still keyed by name.
-                if let Some(name) = o.get("name").and_then(Value::as_str)
+                // Only a construction plane's name becomes an id: a revolve or circular-pattern
+                // axis (`axis` / `axis_ref`) has the same `{"type":"construction","name":...}`
+                // shape and is still keyed by name, so never rewrite axis fields to a plane id.
+                if !matches!(field, Some("axis" | "axis_ref"))
+                    && let Some(name) = o.get("name").and_then(Value::as_str)
                     && let Some(f) = doc.find_construction_plane(name)
                 {
                     o.remove("name");
@@ -1757,8 +1763,8 @@ fn resolve_feature_names(v: &mut Value, doc: &solidcraft_doc::Document, cmd: &st
                     }
                 }
             }
-            for (_, x) in o.iter_mut() {
-                resolve_feature_names(x, doc, cmd)?;
+            for (k, x) in o.iter_mut() {
+                resolve_feature_names_in(x, Some(k.as_str()), doc, cmd)?;
             }
             if let Some(Value::Array(seeds)) = o.get_mut("features") {
                 for s in seeds.iter_mut() {
@@ -1771,7 +1777,7 @@ fn resolve_feature_names(v: &mut Value, doc: &solidcraft_doc::Document, cmd: &st
             }
             Ok(())
         }
-        Value::Array(a) => a.iter_mut().try_for_each(|x| resolve_feature_names(x, doc, cmd)),
+        Value::Array(a) => a.iter_mut().try_for_each(|x| resolve_feature_names_in(x, None, doc, cmd)),
         _ => Ok(()),
     }
 }

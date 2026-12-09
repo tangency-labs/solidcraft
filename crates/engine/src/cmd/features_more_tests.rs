@@ -7746,4 +7746,15 @@ fn construction_plane_not_shadowed_by_case_folded_sketch() {
     run(&mut s, "sketch.finish", json!({}));
     let err_name = s.execute("construct.plane.offset", &json!({"base": "onlysketch", "offset": "5 mm"})).unwrap_err().to_string();
     assert!(err_name.contains("is not a construction plane"), "{err_name}");
+
+    // `timeline.edit` keeps a revolve's construction axis `R` as a name even when a plane `r` exists.
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 0, 0]}, "b": {"point": [0, 0, 10]}, "name": "R"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "4 mm", "name": "r"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "RevSk"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 0], "p1": [10, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "RevSk", "axis": "R", "angle": "180 deg", "operation": "new", "body_name": "RevBody"}));
+    let rev_id = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": rev_id, "set": {"angle": "90 deg"}}));
+    assert!(s.model.result(rev_id).is_some_and(|r| r.error.is_none()), "{:?}", s.model.result(rev_id));
 }
