@@ -3176,9 +3176,6 @@ fn plan_face(
     // The lenient fill is the constrained Delaunay alone: the caller names the face in the stats.
     // What limited the mesh path's shaping of the face, where it was shaped.
     let mut unshaped: Option<Vec<crate::ShapeLimit>> = None;
-    if compact {
-        stats.planar += 1;
-    }
     let (extra, triangles) = if let Purpose::Mesh(shape) = purpose
         && !compact
     {

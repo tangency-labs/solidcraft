@@ -1275,7 +1275,9 @@ fn a_box_with_compact_planar_faces_is_twelve_triangles() {
     let b = record(&make_box([0.0; 3], [20.0, 10.0, 5.0]).expect("box"));
     let size = (det::powi(20f64, 2) + det::powi(10f64, 2) + det::powi(5f64, 2)).sqrt();
     let spec = MeshSpec::chord(size * 2e-4);
-    let (plan, _) = crate::mesh_with_planar(&b, &spec, PlanarFaces::Compact, size, None).expect("compact");
+    let (plan, stats) = crate::mesh_with_planar(&b, &spec, PlanarFaces::Compact, size, None).expect("compact");
+    // each face is counted once, by the fill that meshed it (#29115 review: it was counted twice)
+    assert_eq!((stats.planar, stats.structured, stats.delaunay), (6, 0, 0));
     let (w, refused) = plan.welded().expect("welded");
     assert!(refused.is_empty(), "{refused:?}");
     assert_eq!((w.triangles.len(), w.positions.len()), (12, 8));
