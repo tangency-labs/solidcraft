@@ -5568,7 +5568,7 @@ mod tests {
         run(&mut s, "surface.loft", json!({"sections": [edge("A", 0.0), edge("B", 1.0), edge("C", 2.0)], "body_name": "Through"}));
         assert!((area(&s, "Through") - 20.0).abs() < 1e-6, "{}", area(&s, "Through"));
         let e = s.execute("surface.loft", &json!({"sections": [edge("A", 0.0), edge("B", 1.0)], "continuity": ["g1", "g0"]})).unwrap_err();
-        assert!(e.to_string().contains("lies in no face at the picked edges"), "{e}");
+        assert!(e.to_string().contains("lies in no face at the chain"), "{e}");
     }
 
     /// `surface.stitch` honours `body_name` (including after `surface.unstitch`), reports the
