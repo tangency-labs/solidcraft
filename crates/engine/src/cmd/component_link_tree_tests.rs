@@ -17,7 +17,10 @@ fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("solidcraft-link-tree-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    // macOS's temporary folder is under /var, a link to /private/var, and a design opened from
+    // it names its links by their real path; the folder's own real path keeps the two alike.
+    // (Windows' real path is a `\\?\` path, so only macOS.)
+    if cfg!(target_os = "macos") { dir.canonicalize().unwrap_or(dir) } else { dir }
 }
 
 fn open(path: &Path) -> Session {
