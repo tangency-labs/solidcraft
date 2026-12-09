@@ -3944,6 +3944,41 @@ mod tests {
         };
         assert_eq!(strict.entities()[0].geometry(), &expected);
     }
+
+    /// MTEXT holds the direction its lines run in as the vector 11/21 (DXF reference), which is
+    /// how a rotated one is written, by this crate's writer too. A sketch reads that direction.
+    #[test]
+    fn sketch_import_reads_mtext_direction_from_its_vector() {
+        let angle = |fields: &str| {
+            let text = format!("0\nSECTION\n2\nENTITIES\n0\nMTEXT\n10\n1\n20\n2\n40\n3\n1\nup\\Pwards\n{fields}0\nENDSEC\n0\nEOF\n");
+            match &read_dxf(&text).unwrap()[..] {
+                [Geom2::Text { text, angle, .. }] if text == "up\nwards" => angle.to_degrees(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!((angle("11\n0\n21\n1\n31\n0\n") - 90.0).abs() < 1e-9);
+        assert!((angle("11\n-1\n21\n0\n") - 180.0).abs() < 1e-9);
+        assert!((angle("11\n3\n21\n-3\n") + 45.0).abs() < 1e-9, "the vector's length does not matter");
+        assert_eq!(angle(""), 0.0);
+        assert_eq!(angle("11\n1\n21\n0\n"), 0.0);
+        // With a group 50 as well, the later of the two is the one that counts.
+        assert!((angle("50\n30\n11\n0\n21\n1\n") - 90.0).abs() < 1e-9);
+        assert!((angle("11\n0\n21\n1\n50\n30\n") - 30.0).abs() < 1e-9);
+        // TEXT's 11/21 is its second alignment point, never a direction.
+        let text = "0\nSECTION\n2\nENTITIES\n0\nTEXT\n10\n1\n20\n2\n40\n3\n1\nflat\n72\n1\n11\n1\n21\n9\n0\nENDSEC\n0\nEOF\n";
+        assert!(matches!(&read_dxf(text).unwrap()[..], [Geom2::Text { angle, .. }] if *angle == 0.0));
+        // What this crate writes for a turned text of two lines comes back turned.
+        let source = "0\nSECTION\n2\nENTITIES\n0\nMTEXT\n10\n1\n20\n2\n40\n3\n1\nup\\Pwards\n11\n0\n21\n1\n0\nENDSEC\n0\nEOF\n";
+        let bounds = |_: &DxfShape| crate::DxfGeometryBounds::new(Vec2::new(-20.0, -20.0), Vec2::new(20.0, 20.0));
+        let written = crate::write_dxf_file_with_text_bounds(&read_dxf_file(source).unwrap(), bounds).unwrap();
+        assert!(written.contains("\nMTEXT\n"), "{written}");
+        assert!(
+            matches!(&read_dxf(&written).unwrap()[..], [Geom2::Text { text, angle, .. }] if text == "up\nwards" && (angle.to_degrees() - 90.0).abs() < 1e-9),
+            "{:?}",
+            read_dxf(&written)
+        );
+    }
+
     #[test]
     fn sketch_profile_keeps_unresolved_source_layers_owned_without_invented_styles() {
         let text = "0\nSECTION\n2\nENTITIES\n0\nPOINT\n8\n漢 layer\n10\n1\n20\n2\n0\nCIRCLE\n8\nUNKNOWN\n10\n3\n20\n4\n40\n-5\n0\nENDSEC\n0\nEOF\n";
