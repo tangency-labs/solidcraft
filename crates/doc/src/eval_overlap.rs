@@ -107,6 +107,10 @@ struct CheckCancel {
     /// flash over the view after every edit).
     started: web_time::Instant,
     stop: kernel::Stop,
+    /// The token of the checks started since the last refusal ([`CheckCancel::pass`]), which a
+    /// refusal and the batch's stop both stop. The checks keep it alone, nested under no other,
+    /// so every token over them reaches it directly.
+    pass: Mutex<kernel::Stop>,
     done: AtomicUsize,
     total: AtomicUsize,
 }
@@ -120,6 +124,7 @@ impl CheckCancel {
             serial: NEXT_CHECK_RUN.fetch_add(1, Ordering::Relaxed),
             started: web_time::Instant::now(),
             stop: kernel::Stop::new(),
+            pass: Mutex::new(kernel::Stop::new()),
             done: AtomicUsize::new(0),
             total: AtomicUsize::new(0),
         }
@@ -142,6 +147,23 @@ impl CheckCancel {
 
     fn cancel(&self) {
         self.stop.stop();
+        self.pass.lock().unwrap_or_else(|e| e.into_inner()).stop();
+    }
+
+    /// The token of the checks starting now: stopped by a refusal of a check before them
+    /// ([`CheckCancel::refused`]) and by the batch's stop.
+    fn pass(&self) -> kernel::Stop {
+        self.pass.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// A check refused: the checks started since the last refusal are stopped, and those started
+    /// from now on take a new token (stopped at once if the batch already is).
+    fn refused(&self) {
+        let mut pass = self.pass.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *pass, kernel::Stop::new()).stop();
+        if self.cancelled() {
+            pass.stop();
+        }
     }
 
     fn cancelled(&self) -> bool {
@@ -204,10 +226,11 @@ impl Checks {
     /// The check of the bodies `after` adds to `before`, detached from them so it can run beside
     /// the features after it ([`kernel::detach_kept`]); `None` when it runs in line.
     pub fn detach(&self, before: &ModelState, after: &ModelState) -> Option<Vec<(String, kernel::KeptCheck)>> {
-        // The detached checks keep this token, so the window's Cancel stops them too (and the
-        // evaluation's own token still does).
+        // The detached checks keep this token, so the window's Cancel and a refusal of a check
+        // before them stop them too (and the evaluation's own token still does). One token, not
+        // two nested: a token made between them would go with this scope, and with it the link.
         self.on.then(|| {
-            self.cancel.stop.within(|| {
+            self.cancel.pass().within(|| {
                 let prior = super::ShapeIndex::new(&before.bodies);
                 after
                     .bodies
@@ -257,19 +280,21 @@ impl Checks {
         // Taken by whichever runs it: the thread, or this one when the thread cannot start.
         let shared = Arc::new(Mutex::new(Some(check)));
         let taken = shared.clone();
-        let stop = self.cancel.stop.clone();
+        let (stop, pass) = (self.cancel.stop.clone(), self.cancel.pass());
         let finished = self.cancel.clone();
         // The worker does not inherit this thread's rigor, and a kernel outside `with_rigor`
         // certifies. A fast feature's deferred check has to stay fast.
         let rigor = kernel::rigor::rigor();
         let started = kernel::kernel_thread("feature-check").spawn(move || {
             kernel::with_rigor(rigor, || {
-                stop.within(|| match taken.lock().ok().and_then(|mut c| c.take()) {
-                    Some(check) => {
-                        let _finished = Finished(finished.clone());
-                        check()
-                    }
-                    None => Ok(()),
+                stop.within(|| {
+                    pass.within(|| match taken.lock().ok().and_then(|mut c| c.take()) {
+                        Some(check) => {
+                            let _finished = Finished(finished.clone());
+                            check()
+                        }
+                        None => Ok(()),
+                    })
                 })
             })
         });
@@ -331,7 +356,9 @@ impl Checks {
             }
             if let Err(error) = passed {
                 // What came after it was evaluated on bodies the check refuses: none of it stands.
-                // The checks still running are left to end on their own.
+                // The checks still running, all of features after it, are dropped unjoined and
+                // stopped; the checks started from here on take a new token.
+                self.cancel.refused();
                 self.running.clear();
                 self.held.retain(|(i, _)| *i < r.index);
                 return Some(Settlement::Refused(Box::new(Refused {
@@ -840,5 +867,80 @@ mod tests {
     fn overlap_checks_are_capped_to_pool_size() {
         let c = Checks::new(kernel::Validation::EachFeature);
         assert!(c.most >= 1 && c.most <= MAX_OVERLAP_CHECKS, "most={} exceeds cap {}", c.most, MAX_OVERLAP_CHECKS);
+    }
+
+    /// A refusal stops the checks still running after it, whose results it drops (they used to
+    /// run to their end): one detached before the refusal is stopped, one detached after it runs.
+    /// The refusal and what is stored are as before.
+    #[test]
+    fn a_refusal_stops_the_checks_after_it() {
+        let (cache, kept) = (Mutex::new(EvalCache::default()), KeptSlot(None));
+        let body = kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(2.0, 2.0, 2.0)).unwrap();
+        let after = ModelState { bodies: vec![ModelBody::new("Part".into(), body, 1)], ..ModelState::default() };
+        let _scope = super::super::EvalValidationGuard::new(kernel::Validation::EachFeature);
+        let mut c = checks();
+        assert!(c.start(0, 100, 10, saved(), failure(), later(Err(KernelError::Failed("refused".into())))).is_ok());
+        // Feature 1's check, detached while feature 0's runs: it runs once the refusal is settled.
+        let detached = c.detach(&ModelState::default(), &after).unwrap();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (found, seen) = std::sync::mpsc::channel();
+        let check = move || {
+            let _ = wait.recv();
+            let r = super::super::run_kept(detached, Vec::new());
+            let _ = found.send(r.clone());
+            r
+        };
+        assert!(c.start(1, 101, 11, saved(), failure(), check).is_ok());
+        c.store(1, entry(11), &cache, &kept);
+        let Settlement::Refused(refused) = c.settle(true, &cache, &kept).expect("refused") else { panic!("refused") };
+        assert_eq!((refused.index, &refused.failure.error), (0, &KernelError::Failed("refused".into())));
+        assert!(!c.running() && cache.lock().unwrap().is_empty());
+        let _ = go.send(());
+        let stopped = seen.recv().unwrap();
+        assert!(stopped.as_ref().is_err_and(|e| e.to_string().contains("cancelled")), "{stopped:?}");
+        // The checks started after the refusal run to their end.
+        let again = c.detach(&ModelState::default(), &after).unwrap();
+        assert!(c.start(1, 101, 11, saved(), failure(), move || super::super::run_kept(again, Vec::new())).is_ok());
+        c.store(1, entry(11), &cache, &kept);
+        assert!(c.settle(true, &cache, &kept).is_none());
+        assert_eq!(cache.lock().unwrap().len(), 1);
+        assert!(!c.cancel.cancelled(), "a refusal does not cancel the batch");
+    }
+
+    /// A check detached under the evaluation's own token (`progress::watch`) still stops when the
+    /// window cancels the batch after `detach` returned, and when that token stops.
+    #[test]
+    fn a_check_detached_under_the_evaluations_token_stops_with_the_batch() {
+        let (cache, kept) = (Mutex::new(EvalCache::default()), KeptSlot(None));
+        let body = kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(2.0, 2.0, 2.0)).unwrap();
+        let after = ModelState { bodies: vec![ModelBody::new("Part".into(), body, 1)], ..ModelState::default() };
+        let _scope = super::super::EvalValidationGuard::new(kernel::Validation::EachFeature);
+        for by_batch in [true, false] {
+            let mut c = checks();
+            let evaluation = kernel::Stop::new();
+            let detached = evaluation.within(|| c.detach(&ModelState::default(), &after)).unwrap();
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let (found, seen) = std::sync::mpsc::channel();
+            let check = move || {
+                let _ = wait.recv();
+                let r = super::super::run_kept(detached, Vec::new());
+                let _ = found.send(r.clone());
+                r
+            };
+            assert!(c.start(0, 100, 10, saved(), failure(), check).is_ok());
+            if by_batch {
+                c.cancel.cancel();
+            } else {
+                evaluation.stop();
+            }
+            let _ = go.send(());
+            let r = seen.recv().unwrap();
+            assert!(r.as_ref().is_err_and(|e| e.to_string().contains("cancelled")), "by batch {by_batch}: {r:?}");
+            if by_batch {
+                assert!(matches!(c.settle(true, &cache, &kept), Some(Settlement::Cancelled { from: 0 })));
+            } else {
+                assert!(matches!(c.settle(true, &cache, &kept), Some(Settlement::Refused(_))));
+            }
+        }
     }
 }

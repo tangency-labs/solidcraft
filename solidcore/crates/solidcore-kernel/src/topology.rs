@@ -1395,7 +1395,8 @@ impl Brep {
     /// B-rep (not upstream): the same ids and geometry owners, but each face surface's
     /// top-level cache slot is its own ([`Surface::detach_for_edit`]), holding a copy of
     /// what this B-rep's holds ([`Surface::copy_cache_slot_of`]: its trimmed surface
-    /// cache), so that the trial starts from this B-rep's cache state and
+    /// cache, copied when the trial or this B-rep first uses the face's slot,
+    /// [`Surface::defer_cache_copy_of`]), so that the trial starts from this B-rep's cache state and
     /// no cache built on the edited copy reaches this B-rep's face surfaces. Nested
     /// surfaces (an offset's or a STEP surface's base) and the surfaces of edge curves
     /// still share their slots.
@@ -1435,7 +1436,7 @@ impl Brep {
                 copy.face(id)?.surface.as_ref(),
                 self.face(id)?.surface.as_ref(),
             ) {
-                surface.copy_cache_slot_of(original, Ok)?;
+                surface.defer_cache_copy_of(original)?;
             }
         }
         Ok(copy)

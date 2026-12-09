@@ -421,7 +421,7 @@ fn an_edge_hull_is_the_piece_of_curve_it_spans() {
         b
     };
     let holds = |c: &Curve, interval: [f64; 2], b: &solidcraft_geom::Aabb3| {
-        let e = solidcraft_kernel_services::brep::eval::CurveEval::new(c).unwrap();
+        let e = solidcore_ops::eval_curve::ExactCurve::read(c).unwrap();
         (0..=64).all(|i| b.inflated(1e-9).contains(e.point(interval[0] + (interval[1] - interval[0]) * f64::from(i) / 64.0).unwrap()))
     };
     // Half an ellipse 80 m by 200 mm, its minor vertex at the origin at t = 4.
