@@ -4850,3 +4850,75 @@ fn cutting_revolved_band_with_debossed_pocket_chamfer_meeting_rim() {
         assert!((m.centroid.z - 7.0).abs() < 1e-6, "chamfer={chamfer} Band centroid not centered at z = 7: {:?}", m.centroid);
     }
 }
+
+/// A triangle with sides 5 mm and corners rounded 0.3 mm, pointing down, debossed 0.2 mm into
+/// a solid cylinder of radius 30 and its floor edges chamfered 0.2 mm (the full depth), cut
+/// from a revolved band (radii 29 to 30, z 11 to 19) whose outer face lies on the cylinder's,
+/// keeping the cylinder. At the two top corners the chamfer's rim edge over the corner arc
+/// leaves the cylinder (by up to 6.7e-4 mm) from the point where the arc meets the top line;
+/// the band's outer face touches the chamfer there, within the tolerance for 0.5 µm of that
+/// edge only, and the cut failed: "boolean::merge::p2::make_faceuse: the radial sector search
+/// at a common edge found no face use of the other operand".
+#[test]
+fn a_band_cut_by_a_cylinder_with_a_full_depth_chamfered_rounded_triangle_pocket_builds() {
+    const R: f64 = 30.0;
+    const HEIGHT: f64 = 40.0;
+    const SIDE: f64 = 5.0;
+    const CORNER: f64 = 0.3;
+    const DEPTH: f64 = 0.2;
+    const TOP: f64 = 16.0;
+    let height = SIDE * 3f64.sqrt() / 2.0;
+    let corners = [[-SIDE / 2.0, TOP], [SIDE / 2.0, TOP], [0.0, TOP - height]];
+    // Each 60° corner is rounded by an arc tangent to its two sides CORNER·√3 from the corner,
+    // whose middle lies CORNER from the corner along the bisector (its centre is 2·CORNER away).
+    let toward = |from: [f64; 2], to: [f64; 2], d: f64| {
+        let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+        let l = dx.hypot(dy);
+        [from[0] + dx / l * d, from[1] + dy / l * d]
+    };
+    let centroid = [0.0, TOP - height / 3.0];
+    let tangent = CORNER * 3f64.sqrt();
+    let mut s = Session::default();
+    let mut steps = vec![
+        ("solid.cylinder", json!({"radius": R, "height": HEIGHT, "body_name": "Sleeve"})),
+        ("sketch.create", json!({"plane": {"origin": [0, R, 0], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]}})),
+    ];
+    for i in 0..3 {
+        let (c, prev, next) = (corners[i], corners[(i + 2) % 3], corners[(i + 1) % 3]);
+        let after = toward(c, next, tangent);
+        steps.push(("sketch.arc.three_point", json!({"start": toward(c, prev, tangent), "end": after, "through": toward(c, centroid, CORNER)})));
+        steps.push(("sketch.line", json!({"points": [after, toward(next, c, tangent)]})));
+    }
+    steps.extend([
+        ("sketch.finish", json!({})),
+        ("solid.emboss", json!({"profiles": "all", "face": [0, R, centroid[1]], "depth": DEPTH, "mode": "deboss", "targets": ["Sleeve"]})),
+        ("solid.chamfer", json!({"body": "Sleeve", "edges": [[0, R - DEPTH, TOP]], "distance": "0.2 mm", "tangent_chain": true})),
+        ("sketch.create", json!({"plane": "XZ"})),
+        ("sketch.line", json!({"points": [[R - 1.0, -11], [R, -11], [R, -19], [R - 1.0, -19]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.revolve", json!({"axis": "y", "angle": "360 deg", "operation": "new", "body_name": "Band", "profiles": [{"point": [R - 0.5, -15]}]})),
+        ("solid.combine", json!({"operation": "cut", "target": "Band", "tools": ["Sleeve"], "keep_tools": true})),
+    ]);
+    for (command, params) in steps {
+        let result = s.execute(command, &params);
+        assert!(result.is_ok(), "{command}: {result:?}");
+    }
+    let state = s.model.state();
+    for b in &state.bodies {
+        assert!(b.body.validity().is_empty(), "{}: {:?}", b.name, b.body.validity());
+    }
+    let (band, sleeve) = (volume(&s, "Band"), volume(&s, "Sleeve"));
+    // The band keeps exactly the pocket (z 11.67 to 16, inside the band), which the cylinder
+    // (kept) lost.
+    let cylinder = std::f64::consts::PI * R * R * HEIGHT;
+    assert!((band + sleeve - cylinder).abs() < 1e-6 * cylinder, "band {band} + sleeve {sleeve} vs cylinder {cylinder}");
+    // The outline wrapped onto the cylinder, DEPTH deep with radial walls: area / R * (R² - (R-DEPTH)²) / 2.
+    // Rounding a 60° corner takes CORNER² (√3 - π/3) off the triangle; the outline is 3 sides less
+    // 2·CORNER·√3 each, plus three arcs of 120°. A chamfer on the floor edges fills in less than
+    // DEPTH² / 2 times the outline's length at the rim.
+    let area = 3f64.sqrt() / 4.0 * SIDE * SIDE - 3.0 * CORNER * CORNER * (3f64.sqrt() - std::f64::consts::PI / 3.0);
+    let outline = 3.0 * (SIDE - 2.0 * tangent) + 2.0 * std::f64::consts::PI * CORNER;
+    let pocket = area / R * (R * R - (R - DEPTH).powi(2)) / 2.0;
+    let fill_bound = DEPTH * DEPTH / 2.0 * outline;
+    assert!(band < pocket && band > pocket - fill_bound, "band {band} outside ({}, {pocket})", pocket - fill_bound);
+}
