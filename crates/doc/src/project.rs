@@ -3223,8 +3223,9 @@ fn map_wires(r: &mut Resolved, m: &Mat) {
 /// attached to, `frame` as [`resolve_at`] takes it. Returns warnings for lost, moved or rebuilt
 /// links; lost links keep their last geometry, and frozen ones are left as they are. A link kept
 /// by a face or edge name that finds nothing fails the sketch ([`LostNames::Fail`]). `sketch_id`,
-/// the sketch's feature, lets a face link whose curves nothing names be made again from an
-/// outline it cannot be matched to, as evaluation does ([`sketch_curves_unnamed`]).
+/// the sketch's feature, lets a face link whose curves nothing outside the sketch names be read
+/// again from the piece of its face it was read at, or made again from an outline it cannot be
+/// matched to, as evaluation does ([`sketch_curves_unnamed`]).
 #[allow(clippy::too_many_arguments)]
 pub fn refresh_sketch_links(
     doc: &Document,
@@ -3479,8 +3480,14 @@ pub(crate) fn refresh_sketch_links_with(
                 // find its loops too changed to tell apart) is still the face its anchor finds.
                 let before = (l.auto_face && anchor.is_some()).then(|| sk.clone());
                 let mut updated = read_into(sk, &r, &mut warn, false);
+                // Both readings below make the link from another outline than the one it was
+                // matched to, so its curves may change: they are taken only while nothing outside
+                // the sketch names them (the features built from the sketch take the face its link
+                // outlines, and no sketch projects its curves). Otherwise the link keeps its last
+                // outline, as a profile picked by its curves needs.
                 if updated.is_err()
                     && let Some(before) = before
+                    && sketch_id.is_some_and(|id| sketch_curves_unnamed(doc, id))
                 {
                     // Read as several pieces (a cut split it, and each piece keeps its name and
                     // certificate): the face is the piece the link was read at, read alone.
@@ -3495,10 +3502,9 @@ pub(crate) fn refresh_sketch_links_with(
                         updated = read_into(sk, &piece, &mut warn, false);
                         r = piece;
                     }
-                    // One face, and nothing names the link's curves (no constraint or curve of the
-                    // sketch holds them, and the features built from the sketch take the face its
-                    // link outlines): the link is that face's outline, made again.
-                    if updated.is_err() && r.face_index.is_some() && sketch_id.is_some_and(|id| sketch_curves_unnamed(doc, id)) {
+                    // One face, and nothing in the sketch holds the link's curves either (no
+                    // constraint or curve of it): the link is that face's outline, made again.
+                    if updated.is_err() && r.face_index.is_some() {
                         sk.clone_from(&before);
                         updated = read_into(sk, &r, &mut warn, true);
                     }

@@ -1690,3 +1690,45 @@ fn editing_a_face_extrude_sketch_starts_from_the_projection_evaluation_made_agai
     };
     assert_eq!(stored, curves);
 }
+
+/// [`a_face_extrude_follows_the_picked_piece_when_a_slot_splits_its_face`]'s part with a later
+/// sketch that projects a curve of the face extrude's sketch. That curve is named outside the
+/// sketch, so when the slot splits the face the link is not read again from the picked piece,
+/// which could change its curves: it keeps its last outline, and the extrude says so.
+#[test]
+fn a_face_extrude_sketch_whose_curve_a_later_sketch_projects_keeps_its_outline_when_its_face_splits() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [-20, -20, 0], "body_name": "B"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 30, "width": 30, "height": 2, "center": [0, 0, 6], "operation": "join", "targets": ["B"], "name": "pad"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 1, "width": "w", "height": 1, "center": [13.5, 0, 6.5], "operation": "cut", "targets": ["B"], "name": "slot"}),
+    );
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"faces": [[0, 0, 7]], "face_body": "B", "operation": "cut", "direction": "negative", "distance": "0.5 mm", "targets": ["B"], "name": "C"}),
+    );
+    let sketch = s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Sketch { .. })).unwrap().id;
+    let (_, curves) = projected_ids(&s, sketch);
+    let name = s.doc.feature(sketch).unwrap().name.clone();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "project_edges": false}));
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": name, "curve": curves[0]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s.refresh();
+    let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone().or_else(|| r.warning.clone())).collect();
+    assert!(notes.is_empty(), "{notes:?}");
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "34 mm"}));
+    s.refresh();
+    assert!(s.model.state().sketch(sketch).unwrap().sketch.links.iter().any(|l| l.lost), "the sketch keeps its last outline");
+    let cut = s.doc.find_feature("C").unwrap().id;
+    let result = s.model.result(cut).unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert!(result.warning.as_deref().is_some_and(|w| w.contains("last outline")), "{:?}", result.warning);
+}
