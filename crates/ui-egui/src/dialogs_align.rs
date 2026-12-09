@@ -118,7 +118,7 @@ pub(crate) fn command(app: &SolveApp, d: &Dialog) -> Result<(&'static str, Value
             }
             (Some(Sel::Vertex { point, .. }), _) => p[key] = pt(*point),
             // A plane stays a plane, so the bodies follow it when it moves.
-            (Some(Sel::Plane { name }), _) => p[format!("{key}_plane")] = json!(name),
+            (Some(Sel::Plane { name, feature }), _) => p[format!("{key}_plane")] = json!(Sel::pick_key(name, *feature)),
             _ => return Err("pick faces, edges, vertices, planes or sketch points".into()),
         }
     }

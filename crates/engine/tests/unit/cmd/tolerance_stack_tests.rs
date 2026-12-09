@@ -14,7 +14,7 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 /// variance share percentages, and Monte Carlo convergence + determinism.
 #[test]
 fn pin_in_bore_with_hardcoat_anodize_matches_closed_form() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     // Bore: 10.050 (+0.030 / -0.000), sign +1, 2 coated surfaces × 0.0125 mm (±0.0025)
     //   dim midpoint = 10.065, dim half = 0.015, dim sigma = 0.005
     //   coat shift = -2 * 0.0125 = -0.025, coat half = 0.005, coat sigma = 0.005 / 3
@@ -95,7 +95,7 @@ fn pin_in_bore_with_hardcoat_anodize_matches_closed_form() {
 /// (`P(G < 0) = Φ(-1) = 0.15865525...`) verified for both analytical CDF and Monte Carlo.
 #[test]
 fn normal_sum_bind_probability_matches_exact_cdf() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     // Mean gap = 0.050 mm, two symmetric contributors with ±0.090 mm at 3σ (σ_i = 0.030 mm)
     // plus one with ±0.120 mm at 3σ (σ_i = 0.040 mm) => σ_total = sqrt(0.03² + 0.04²) = 0.050 mm.
     // Therefore z = (0 - 0.050) / 0.050 = -1.0 exactly, Φ(-1) = 0.15865525393145707.
@@ -122,7 +122,7 @@ fn normal_sum_bind_probability_matches_exact_cdf() {
 /// and `T/sqrt(6)`) and resolve linked user parameters from the open design.
 #[test]
 fn linked_design_parameters_and_non_normal_distributions() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "housing_id", "expression": "25.2 mm"}));
     run(&mut s, "parameters.add", json!({"name": "bearing_od", "expression": "25.0 mm"}));
 
@@ -155,7 +155,7 @@ fn linked_design_parameters_and_non_normal_distributions() {
 /// Coating with `add_to_dimension` increases a spacer's dimension before multiplying by `sign`.
 #[test]
 fn coating_add_to_dimension_opens_gap_on_positive_spacer() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let r = run(
         &mut s,
         "inspect.tolerance_stack",
@@ -181,7 +181,7 @@ fn coating_add_to_dimension_opens_gap_on_positive_spacer() {
 /// Hostile inputs are cleanly refused with `BadParams` and never panic.
 #[test]
 fn hostile_tolerance_stack_params_never_panic() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let too_many: Vec<Value> = (0..257).map(|_| json!({"nominal": 1.0})).collect();
     for bad in [
         json!({}),

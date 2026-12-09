@@ -42,6 +42,7 @@ fn fill(raw: &[[V3; 3]], occurrence: u32, ids: Option<&[f32]>, bond: Option<&sup
                 dielectric_f0: 0.,
                 passive_stage: false,
                 multiple_scattering: false,
+                caustic_receiver_front: false,
                 brush: [ids.map_or(0., |p| p[i]), 0., 0., 0.],
                 vertices: t,
                 color: [0.; 4],
