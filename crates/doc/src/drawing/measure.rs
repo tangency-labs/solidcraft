@@ -139,9 +139,10 @@ pub struct FromOrigin {
 /// - a baseline set's other lines run toward the target farthest from the origin along them, so the
 ///   targets' order doesn't change what it reads, and a target before the origin is refused: its
 ///   members are lengths;
-/// - an ordinate set's line is turned to run right, or up when it is upright, as its paper layout
-///   runs it ([`LineCoords::turned`]), and a target before the origin reads negative (#15539), one in
-///   line with it 0, never -0.
+/// - an ordinate set's horizontal line runs right and its vertical line up ([`LineCoords::turned`]);
+///   an aligned line, or one along a direction, runs from the origin toward the last target (toward
+///   the farthest when the last is in line with the origin), so a saved set of either reads what it
+///   read. A target before the origin reads negative (#15539), one in line with it 0, never -0.
 ///
 /// The farthest is the target farthest from the origin either way, its value that distance.
 pub fn from_origin(basis: &Plane, origin: Vec3, targets: &[Vec3], direction: LinearDirection, set: SetKind) -> Result<FromOrigin> {
@@ -155,12 +156,14 @@ pub fn from_origin(basis: &Plane, origin: Vec3, targets: &[Vec3], direction: Lin
     };
     let axis = axis(direction, shown(*last))?;
     let line = match (set, direction) {
-        (SetKind::Ordinate, _) => LineCoords::turned(axis).unit,
-        (SetKind::Baseline, LinearDirection::Aligned) => axis,
-        (SetKind::Baseline, _) => {
+        (SetKind::Ordinate, LinearDirection::Horizontal | LinearDirection::Vertical) => LineCoords::turned(axis).unit,
+        (_, LinearDirection::Aligned) => axis,
+        (set, _) => {
             let far = targets.iter().map(|t| shown(*t).dot(axis)).fold(0.0, |a: f64, b| if b.abs() > a.abs() { b } else { a });
             require(far.abs() > EPS, "a set's targets all lie in line with its origin along the line")?;
-            if far < 0.0 { -axis } else { axis }
+            // An ordinate set along a direction keeps its last target on the positive side.
+            let toward = Some(shown(*last).dot(axis)).filter(|to_last| set == SetKind::Ordinate && to_last.abs() > EPS).unwrap_or(far);
+            if toward < 0.0 { -axis } else { axis }
         }
     };
     let members = targets

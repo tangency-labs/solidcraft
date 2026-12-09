@@ -234,9 +234,10 @@ fn a_set_reads_each_target_from_its_origin() {
 }
 
 /// An ordinate set reads each target's distance with a sign (#15539): from the hole at x = 30, holes
-/// at 10, 30 and 60 read -20, 0 and 30, in any order, the farthest 30 away. Its line runs right, up,
-/// or along its direction turned so: a set wholly before its origin reads negative, one after it as
-/// a baseline set does. A target in line with the origin, or within noise of it, reads 0, never -0;
+/// at 10, 30 and 60 read -20, 0 and 30, in any order, the farthest 30 away. A horizontal line runs
+/// right and a vertical one up: a set wholly before its origin reads negative, one after it as a
+/// baseline set does. An aligned line, or one along a direction, runs toward the last target, so a
+/// saved leftward set of either keeps its positive numbers. A target in line with the origin, or within noise of it, reads 0, never -0;
 /// a set whose targets are all in line with its origin is refused, and so is a hostile point.
 #[test]
 fn an_ordinate_set_reads_targets_before_its_origin_as_negative() {
@@ -258,13 +259,21 @@ fn an_ordinate_set_reads_targets_before_its_origin_as_negative() {
         values(&from_origin(&front(), Vec3::ZERO, &after, Horizontal, Ordinate).unwrap()),
         values(&from_origin(&front(), Vec3::ZERO, &after, Horizontal, Baseline).unwrap())
     );
-    // Along a direction pointing left, the line still runs right; aligned runs to the last target, turned.
-    assert_eq!(
-        values(&from_origin(&front(), Vec3::ZERO, &[at(-10.0, 0.0), at(20.0, 0.0)], Along(Vec2::new(-2.0, 0.0)), Ordinate).unwrap()),
-        [-10.0, 20.0]
-    );
+    // Aligned, or along a direction, the last target's side is positive, whichever way it lies: a
+    // leftward set saved before reads +10 and +20 still, as a baseline set does.
+    for direction in [Aligned, Along(Vec2::new(2.0, 0.0)), Along(Vec2::new(-2.0, 0.0))] {
+        let leftward = [at(-10.0, 0.0), at(-20.0, 0.0)];
+        let set = from_origin(&front(), Vec3::ZERO, &leftward, direction, Ordinate).unwrap();
+        assert_eq!(values(&set), [10.0, 20.0], "{direction:?}");
+        assert_eq!(values(&set), values(&from_origin(&front(), Vec3::ZERO, &leftward, direction, Baseline).unwrap()), "{direction:?}");
+        let both = from_origin(&front(), Vec3::ZERO, &[at(-10.0, 0.0), at(20.0, 0.0)], direction, Ordinate).unwrap();
+        assert_eq!(values(&both), [-10.0, 20.0], "{direction:?}");
+    }
+    // A last target in line with the origin decides nothing: the farthest target does.
+    let in_line = from_origin(&front(), Vec3::ZERO, &[at(-10.0, 0.0), at(0.0, 5.0)], Along(Vec2::new(2.0, 0.0)), Ordinate).unwrap();
+    assert_eq!(values(&in_line), [10.0, 0.0]);
     let aligned = from_origin(&front(), Vec3::ZERO, &[at(3.0, 4.0), at(-6.0, -8.0)], Aligned, Ordinate).unwrap();
-    assert!(values(&aligned).iter().zip([5.0, -10.0]).all(|(v, w)| close(*v, w)), "{aligned:?}");
+    assert!(values(&aligned).iter().zip([-5.0, 10.0]).all(|(v, w)| close(*v, w)), "{aligned:?}");
     // At the origin, a hair either side of it, or a -0 coordinate: 0, with a plus sign.
     for in_line in [Vec3::ZERO, at(0.0, 5.0), at(-1e-12, 5.0), at(1e-12, 5.0), Vec3::new(-0.0, 3.0, -0.0)] {
         let set = from_origin(&front(), Vec3::ZERO, &[in_line, at(-20.0, 0.0)], Horizontal, Ordinate).unwrap();
