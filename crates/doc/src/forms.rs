@@ -805,18 +805,19 @@ mod tests {
     fn surface_rim_parameters_keep_exact_closed_seam_identity_and_refuse_unrelated_rewrites() {
         use solidcraft_kernel::api::Vec3;
         let body = crate::kernel::cylinder(Vec3::ZERO, Vec3::Z, 3.0, 2.0).unwrap();
-        let source = body.record().edges.iter().find(|edge| edge.vertices[0] == edge.vertices[1]).unwrap();
+        let topology = body.topology();
+        let seam = (0..topology.edge_count()).find(|&edge| topology.edge_vertices(edge).is_some_and(|[a, b]| a == b)).unwrap();
+        let source = &body.edge_exact(seam).unwrap();
         let [low, high] = source.interval;
         let middle = 0.5 * low + 0.5 * high;
-        let parameter = super::profile::quilt::rim_parameter;
+        let parameter = |source, value, interval| super::profile::quilt::rim_parameter(source, true, value, interval);
         assert_eq!(parameter(source, low, [middle, high]), Some(high));
         assert_eq!(parameter(source, high, [low, middle]), Some(low));
         assert_eq!(parameter(source, middle, [low, middle]), Some(middle));
         assert_eq!(parameter(source, middle, [middle + 0.25 * (high - low), high]), None, "interior parameters never wrap");
         assert_eq!(parameter(source, f64::from_bits(low.to_bits() + 1), [middle, high]), None, "near an endpoint is not that endpoint");
-        let mut open = source.clone();
-        open.vertices[1] = open.vertices[0] + 1;
-        assert_eq!(parameter(&open, low, [middle, high]), None, "an open edge does not establish a seam alias");
+        let open = super::profile::quilt::rim_parameter(source, false, low, [middle, high]);
+        assert_eq!(open, None, "an open edge does not establish a seam alias");
         assert_eq!(parameter(source, low, [middle, high - 0.01 * (high - low)]), None, "the other exact endpoint must belong to the known interval");
         assert_eq!(parameter(source, f64::NAN, [low, high]), None);
     }
@@ -1540,6 +1541,7 @@ mod tests {
     #[test]
     fn moved_circular_surface_quilt_retains_the_resized_source_rim_at_saved_tolerance() {
         use solidcraft_kernel::api::Vec3;
+        use solidcraft_kernel::api::eval::CurveEval as _;
         let mut doc = crate::Document::new("Moved circular Surface display");
         let source = doc
             .add_feature(
@@ -1617,8 +1619,8 @@ mod tests {
         };
         let origins = map(fit.patch.history().unwrap()).unwrap();
         let outer = fit.patch.record().edges.iter().position(|edge| edge.uses.len() == 1).unwrap();
-        let source_edge = &state.bodies[0].body.record().edges[origins[outer].unwrap()];
-        let patch_edge = &fit.patch.record().edges[outer];
+        let source_edge = &state.bodies[0].body.edge_exact(origins[outer].unwrap()).unwrap();
+        let patch_edge = &fit.patch.edge_exact(outer).unwrap();
         assert_ne!(source_edge.parameters(), patch_edge.parameters(), "the fixture must exercise actual native coefficient roundoff");
         let retained = super::profile::quilt::retained_parameters;
         assert!(retained(source_edge, patch_edge));
@@ -1631,7 +1633,7 @@ mod tests {
         ambiguous.edges[outer].origins.push(crate::kernel::history::EdgeOrigin::Edge { operand: 1, edge: 0 });
         assert!(map(&ambiguous).is_err(), "the known operation has exactly one operand");
         let mut rewritten = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { knots, .. } = rewritten.nurbs.as_mut().unwrap() else {
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { knots, .. } = rewritten.form.as_mut().unwrap() else {
             panic!("rational rim")
         };
         for knot in knots {
@@ -1640,33 +1642,33 @@ mod tests {
         for parameter in &mut rewritten.interval {
             *parameter *= 2.0;
         }
-        let original_curve = solidcraft_kernel::services::brep::eval::CurveEval::new(patch_edge.parameters()).unwrap();
-        let rewritten_curve = solidcraft_kernel::services::brep::eval::CurveEval::new(rewritten.parameters()).unwrap();
+        let original_curve = solidcraft_kernel::record_curve(patch_edge.parameters()).unwrap();
+        let rewritten_curve = solidcraft_kernel::record_curve(rewritten.parameters()).unwrap();
         for t in [0.17, 0.43, 0.81] {
             let parameter = patch_edge.interval[0] * (1.0 - t) + patch_edge.interval[1] * t;
             assert!(original_curve.point(parameter).unwrap().dist(rewritten_curve.point(2.0 * parameter).unwrap()) < 1e-12);
         }
         assert!(!retained(source_edge, &rewritten), "the identical physical rim with rewritten parameters requires an explicit map");
         let mut changed = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.form.as_mut().unwrap() else {
             panic!("rational rim")
         };
         homogeneous.reverse();
         assert!(!retained(source_edge, &changed), "reversed intrinsic orientation is refused");
         let mut changed = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.form.as_mut().unwrap() else {
             panic!("rational rim")
         };
         homogeneous[3][2] += 1e-6;
         assert!(!retained(source_edge, &changed), "a change far below fit tolerance is still not coefficient roundoff");
         let mut changed = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.form.as_mut().unwrap() else {
             panic!("rational rim")
         };
         homogeneous[3][2] = f64::NAN;
         assert!(!retained(source_edge, &changed));
         let mut changed = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.form.as_mut().unwrap() else {
             panic!("rational rim")
         };
         homogeneous[3][3] = f64::from_bits(homogeneous[3][3].to_bits() + 1);
