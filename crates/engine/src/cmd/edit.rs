@@ -2522,6 +2522,10 @@ pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("select.set", "too many items"));
     }
     let mut sel: Vec<Sel> = Vec::new();
+    // The world's body names, read at the first item that names a body and then looked up, not
+    // searched, per item (searching cost items × bodies). Nothing changes the session in the loop.
+    let world: std::cell::OnceCell<Arc<solidcraft_doc::ModelState>> = std::cell::OnceCell::new();
+    let names: std::cell::OnceCell<std::collections::HashSet<&str>> = std::cell::OnceCell::new();
     for it in items {
         let one = selection_item(s, it)?;
         match &one {
@@ -2531,10 +2535,20 @@ pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
             // A selection may not name a body that isn't there: left selected it would delete
             // nothing, or the next body to take that name (#9737).
             other => {
-                if let Some(name) = other.body_name()
-                    && s.world_state()?.body(name).is_none()
-                {
-                    return Err(bad("select.set", format!("no body `{name}`")));
+                if let Some(name) = other.body_name() {
+                    if world.get().is_none() {
+                        let _ = world.set(s.world_state()?);
+                    }
+                    let names = names.get_or_init(|| {
+                        #[cfg(test)]
+                        select_set_probes::count(|c| c.bodies_visited += world.get().map_or(0, |w| w.bodies.len() as u64));
+                        world.get().into_iter().flat_map(|w| w.bodies.iter().map(|b| b.name.as_str())).collect()
+                    });
+                    #[cfg(test)]
+                    select_set_probes::count(|c| c.bodies_visited += 1);
+                    if !names.contains(name) {
+                        return Err(bad("select.set", format!("no body `{name}`")));
+                    }
                 }
             }
         }
@@ -2562,13 +2576,89 @@ pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
     // Named items replace the whole-body scope (only once every item checked out, so a refused
     // select leaves the selection as it was).
     s.selection_all_bodies = false;
+    // An item already listed is not listed again: the listed items by hash, each new one compared
+    // (`==`) with those of its hash only, not with the whole list (items²).
+    let mut listed: std::collections::HashMap<u64, Vec<usize>> = std::collections::HashMap::new();
+    for (at, x) in s.selection.iter().enumerate() {
+        listed.entry(sel_hash(x)).or_default().push(at);
+    }
     for x in sel {
-        if !s.selection.contains(&x) {
+        let same_hash = listed.entry(sel_hash(&x)).or_default();
+        #[cfg(test)]
+        select_set_probes::count(|c| c.items_compared += same_hash.len() as u64);
+        if !same_hash.iter().any(|&at| s.selection.get(at) == Some(&x)) {
+            same_hash.push(s.selection.len());
             s.selection.push(x);
         }
     }
     s.refresh_display();
     reply("select.set", SelectSetResult { selected: s.selection.len(), param_warnings: Vec::new() })
+}
+
+/// A hash of a selection item that agrees with its `==`: equal items hash the same. A point's
+/// coordinates are hashed by their bits with `-0.0` as `0.0`, since the two are equal; a NaN is
+/// equal to nothing, so its hash does not matter. The hash only sorts items into buckets: `==`
+/// still decides whether two are the same.
+fn sel_hash(x: &Sel) -> u64 {
+    use std::hash::{Hash, Hasher};
+    fn point(p: &cad_values::Vec3, h: &mut impl Hasher) {
+        for v in [p.x, p.y, p.z] {
+            (if v == 0.0 { 0 } else { v.to_bits() }).hash(h);
+        }
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::mem::discriminant(x).hash(&mut h);
+    match x {
+        Sel::Occurrence { path } => path.hash(&mut h),
+        Sel::Body { name }
+        | Sel::Plane { name }
+        | Sel::ConstructionPoint { name }
+        | Sel::Axis { name }
+        | Sel::SketchPoint { id: name }
+        | Sel::SketchMidpoint { id: name }
+        | Sel::SketchConstraint { id: name } => name.hash(&mut h),
+        Sel::Edge { body, index, point: p } | Sel::Face { body, index, point: p } => {
+            (body, index).hash(&mut h);
+            point(p, &mut h);
+        }
+        Sel::Vertex { body, point: p } => {
+            body.hash(&mut h);
+            point(p, &mut h);
+        }
+        Sel::PointCloudPoint { cloud, index, point: p } => {
+            (cloud, index).hash(&mut h);
+            point(p, &mut h);
+        }
+        Sel::Feature { id } => id.hash(&mut h),
+        Sel::Drawing { drawing, object } => (drawing, object).hash(&mut h),
+        Sel::SketchCurve { id, sketch } => (id, sketch).hash(&mut h),
+        Sel::PlacedSketchPoint { sketch, id, path } => (sketch, id, path).hash(&mut h),
+        Sel::ExternalSketchCurve { sketch, id } | Sel::ExternalSketchPoint { sketch, id } => (sketch, id).hash(&mut h),
+        Sel::Profile { sketch, index } => (sketch, index).hash(&mut h),
+    }
+    h.finish()
+}
+
+/// What `select.set` checks, counted per thread to prove its cost in tests: bodies visited to
+/// check that a named body is there, and listed items compared with a new one.
+#[cfg(test)]
+pub(crate) mod select_set_probes {
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct Probes {
+        pub bodies_visited: u64,
+        pub items_compared: u64,
+    }
+    thread_local!(static PROBES: std::cell::Cell<Probes> = const { std::cell::Cell::new(Probes { bodies_visited: 0, items_compared: 0 }) });
+    pub(crate) fn count(f: impl FnOnce(&mut Probes)) {
+        PROBES.with(|p| {
+            let mut c = p.get();
+            f(&mut c);
+            p.set(c);
+        });
+    }
+    pub(crate) fn take() -> Probes {
+        PROBES.with(|p| p.replace(Probes::default()))
+    }
 }
 
 fn select_filter(_s: &mut Session, p: &Value) -> Result<Value> {
