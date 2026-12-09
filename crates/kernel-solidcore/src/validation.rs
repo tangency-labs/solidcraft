@@ -624,7 +624,12 @@ pub fn check_failure_of(check: &solidcraft_smlib::CheckReport) -> Option<CheckFa
     // "AssertValid skipped" says why the second half of the check did not run: not a test failed.
     for line in check.text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("AssertValid skipped")) {
         // The test's name ends where its values or its owner start.
-        let name = [line.find(" ("), line.find(" [owner"), line.find(" [edge")].into_iter().flatten().min().map_or(line, |end| line.get(..end).unwrap_or(line)).trim_end();
+        let name = [line.find(" ("), line.find(" [owner"), line.find(" [edge")]
+            .into_iter()
+            .flatten()
+            .min()
+            .map_or(line, |end| line.get(..end).unwrap_or(line))
+            .trim_end();
         let owner = line.rsplit_once("[owner ").and_then(|(_, rest)| rest.split_once(']')).map(|(owner, _)| owner.trim()).filter(|o| !o.is_empty());
         let edge = line.rsplit_once("[edge ").and_then(|(_, rest)| rest.split_once(']')).and_then(|(n, _)| n.trim().parse::<u32>().ok());
         let i = match tests.iter().position(|t| t.name == name) {

@@ -60,7 +60,11 @@ impl std::fmt::Display for CheckFailure {
         write!(f, "{} failed test{s}: ", self.failures)?;
         for (i, t) in self.tests.iter().enumerate() {
             let sep = if i == 0 { "" } else { "; " };
-            if t.times > 1 { write!(f, "{sep}{} (×{})", t.name, t.times)? } else { write!(f, "{sep}{}", t.name)? }
+            if t.times > 1 {
+                write!(f, "{sep}{} (×{})", t.name, t.times)?
+            } else {
+                write!(f, "{sep}{}", t.name)?
+            }
             if !t.edges.is_empty() {
                 let shown: Vec<String> = t.edges.iter().take(EDGES_SHOWN).map(u32::to_string).collect();
                 write!(f, " on edge{} {}", if t.edges.len() == 1 { "" } else { "s" }, shown.join(", "))?;
@@ -128,7 +132,13 @@ mod tests {
         CheckFailure {
             failures: 3,
             tests: vec![
-                FailedTest { name: "SmEdge::Test #7 Bad Edge Length".into(), number: Some(7), owners: vec!["SmEdge".into()], edges: Vec::new(), times: 2 },
+                FailedTest {
+                    name: "SmEdge::Test #7 Bad Edge Length".into(),
+                    number: Some(7),
+                    owners: vec!["SmEdge".into()],
+                    edges: Vec::new(),
+                    times: 2,
+                },
                 FailedTest { name: "SmLoop::Test #2 Bad Loop Orient".into(), number: Some(2), owners: Vec::new(), edges: Vec::new(), times: 1 },
             ],
         }
