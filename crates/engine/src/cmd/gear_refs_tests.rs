@@ -524,7 +524,9 @@ fn common(script: &str, sketch: &str, diameters: &[(&str, &str)], distance: Opti
     // The diameters changed together (one rebuild), as a set that stays possible.
     let changes: serde_json::Map<String, Value> = diameters.iter().map(|(ent, to)| (f.dim(sketch, &[ent], "diameter"), json!(to))).collect();
     let (d, to) = (f.dim(sketch, &[diameters[0].0], "diameter"), diameters[0].1);
-    let original = f.s.doc.param(&d).map(|p| p.expr.clone()).unwrap();
+    // The sizes as drawn, to go back to together (a planetary's are tied: one alone breaks it).
+    let originals: serde_json::Map<String, Value> =
+        changes.keys().map(|k| (k.clone(), json!(f.s.doc.param(k).map(|p| p.expr.clone()).unwrap()))).collect();
     run(&mut f.s, "parameters.change", json!({"changes": changes}));
     assert_eq!(whole(&mut f.s), before, "{sketch} {diameters:?}");
     undo(&mut f.s);
@@ -553,9 +555,10 @@ fn common(script: &str, sketch: &str, diameters: &[(&str, &str)], distance: Opti
     let saved = solidcraft_io::write_design_container(&f.s.doc).unwrap();
     let mut s = Session::new(solidcraft_io::read_design(&saved).unwrap());
     assert_eq!(whole(&mut s), before);
-    // Another size after reopening: the set follows it by itself, before any update is asked.
-    assert_ne!(original, to);
-    set_dim(&mut s, &d, &original);
+    // Other sizes after reopening (the ones drawn): the set follows them by itself, before any
+    // update is asked.
+    assert_ne!(originals.get(&d), Some(&json!(to)));
+    run(&mut s, "parameters.change", json!({"changes": originals}));
     assert_eq!(whole(&mut s), before);
     let rec = super::records(&s.doc).into_iter().find(|r| r.request.get("items").is_some()).unwrap();
     assert!(!super::sketch_link::sketch_changed(&s, &rec), "the reopened set followed its sketch by itself");
