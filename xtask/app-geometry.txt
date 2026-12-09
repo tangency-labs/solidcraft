@@ -1498,7 +1498,7 @@ crates/io/src/kicad_in.rs:stroke_region atan2=2,hypot=2
 crates/io/src/kicad_in.rs:trim_around_drills hypot=2
 crates/io/src/kicad_in.rs:weld_micro_edges components=4
 crates/io/src/lib.rs:export_stl_face_solids triangles=3
-crates/io/src/lib.rs:export_with_parts_noted triangles=1
+crates/io/src/lib.rs:export_with_parts_as_noted triangles=1
 crates/io/src/lib.rs:mass_properties triangles=1
 crates/io/src/lib.rs:mesh_import_feature_in_prepared triangles=1
 crates/io/src/lib.rs:mesh_text triangles=3
