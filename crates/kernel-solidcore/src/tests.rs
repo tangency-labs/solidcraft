@@ -90,6 +90,38 @@ fn join_a_cylinder_on_its_chamfered_top() {
     }
 }
 
+/// A thin tube (walls 4 to 5) with a bar joined across its top: the bar rests on the rim.
+fn tube_with_a_bar_on_top() -> Body {
+    let outer = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let bore = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 4.0, 12.0).unwrap();
+    let tube = boolean(&outer, &bore, BoolOp::Cut).unwrap().unwrap();
+    let bar = box_solid(Vec3::new(-4.3, -2.4, 10.0), Vec3::new(4.3, -0.8, 14.0)).unwrap();
+    boolean(&tube, &bar, BoolOp::Union).unwrap().unwrap()
+}
+
+/// T-5609: a chamfer of the tube's outer top rim narrower than the wall builds with the bar
+/// joined on the rim kept; one as wide as the wall (or wider) leaves the bar touching the tube
+/// along a line, and is refused naming why, never built with the bar taken away.
+#[test]
+fn chamfer_never_removes_a_joined_bar() {
+    let body = tube_with_a_bar_on_top();
+    let before = measure(&body).unwrap().volume;
+    let rim = [Vec3::new(0.0, 5.0, 10.0)];
+    for d in [0.5, 0.99] {
+        let b = chamfer_carrying_face(&body, &rim, d).unwrap_or_else(|e| panic!("{d}: {e}"));
+        let m = measure(&b).unwrap();
+        assert!((m.bbox.max.z - 14.0).abs() < 1e-6, "{d}: the bar is gone: {:?}", m.bbox);
+        assert!(b.contains(Vec3::new(0.0, -1.6, 12.0)), "{d}: the bar is gone");
+        // what a chamfer of the whole rim takes at most: its triangle d²/2 round the rim
+        let most = 0.5 * d * d * 2.0 * PI * 5.0;
+        assert!(m.volume < before && m.volume > before - most, "{d}: {} of {before}", m.volume);
+    }
+    for d in [1.0, 1.2] {
+        let e = chamfer_carrying_face(&body, &rim, d).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("would take off part of the body beyond its sheet"), "{d}: {e}");
+    }
+}
+
 #[test]
 fn box_fillet_cut_volume() {
     let b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
