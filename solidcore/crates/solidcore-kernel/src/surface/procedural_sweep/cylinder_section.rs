@@ -13,8 +13,9 @@
 //! The cases taken: a screw sweep (live, or its label) of at least a whole turn with no radial
 //! law (a law moves the profile off its radius as it turns), a cylinder whose axis is the
 //! screw's within a thousandth of `tolerance` over the wall's reach, whose face and surface go
-//! round the whole turn, and a profile of straight spans that crosses the radius inside them.
-//! Anything else is `None`, and the general intersection runs as before.
+//! round the whole turn, and a profile of straight spans that either crosses the radius inside
+//! them or stays strictly away from it (certified directly from the profile and the net's control
+//! grid). Anything else is `None`, and the general intersection runs as before.
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the work is bounded: the roots in
 //! closed form per profile span, [`SAMPLES`] evaluations and [`BISECTIONS`] steps per clip, and
@@ -122,9 +123,24 @@ pub(crate) fn intersect(
         return Ok(None);
     };
     let roots: Vec<f64> = ws.iter().map(|&w| (w - a[0]) / b[0]).collect();
-    // No crossing found: leave the pair to the general intersection rather than answer that
-    // there is none.
+    // No crossing found: certify directly from the profile and the net's control grid that every
+    // point of the wall stays strictly away from the cylinder's radius, and return empty without
+    // invoking general SSI.
     if roots.is_empty() {
+        let h_abs = h_lo.abs().max(h_hi.abs());
+        let off_len = off.length();
+        let origin_shift = (o - c_origin).length();
+        if profile_strictly_off_radius(
+            profile,
+            o,
+            k_axis,
+            radius,
+            (w_lo, w_hi),
+            (tolerance, off_len, tilt, origin_shift, h_abs),
+        )? && net_rows_match_profile_arcs(net, sweep, o, k_axis)?
+        {
+            return Ok(Some(SurfaceIntersection::default()));
+        }
         return Ok(None);
     }
     // The side the cylinder's natural normal faces: out of the axis (+1) or into it (-1).
@@ -614,4 +630,217 @@ fn seam_cuts(
         previous = current;
     }
     Ok(Some(cuts))
+}
+
+/// Whether a degree-1 non-rational profile over `[lo, hi]` stays strictly away from `radius`
+/// about `(origin, axis)` at every point of every active span, by a margin covering `tolerance`,
+/// axis offset/tilt over each span's radial reach and cylinder height `h_abs`, arc slack and
+/// floating-point rounding.
+fn profile_strictly_off_radius(
+    profile: &BSplineCurve,
+    origin: Point3,
+    axis: Vec3,
+    radius: f64,
+    w_bounds: (f64, f64),
+    err_terms: (f64, f64, f64, f64, f64),
+) -> Result<bool> {
+    let (lo, hi) = w_bounds;
+    let (tolerance, off_len, tilt, origin_shift, h_abs) = err_terms;
+    let c = profile.canonical()?;
+    if c.degree != 1
+        || c.control_points.len() != c.knots.len()
+        || !c.weights.iter().all(|&w| w == 1.0)
+        || !(lo < hi)
+    {
+        return Ok(false);
+    }
+    let radial = |v: Vec3| v - axis * v.dot(axis);
+    for (i, pair) in c.control_points.windows(2).enumerate() {
+        let [pa, pb] = *pair else {
+            continue;
+        };
+        let (Some(&k0), Some(&k1)) = (c.knots.get(i), c.knots.get(i + 1)) else {
+            return Ok(false);
+        };
+        if !(k1 > k0) || k1 < lo || k0 > hi {
+            continue;
+        }
+        let s_lo = ((lo.max(k0) - k0) / (k1 - k0)).clamp(0.0, 1.0);
+        let s_hi = ((hi.min(k1) - k0) / (k1 - k0)).clamp(0.0, 1.0);
+        if !(s_lo < s_hi) {
+            continue;
+        }
+        let a = radial(pa - origin);
+        let d = radial(pb - pa);
+        let ra = (a + d * s_lo).length();
+        let rb = (a + d * s_hi).length();
+        let mut r_min = ra.min(rb);
+        let r_max = ra.max(rb);
+        let dd = d.dot(d);
+        if dd > 0.0 {
+            let s_foot = -a.dot(d) / dd;
+            if s_foot > s_lo && s_foot < s_hi {
+                r_min = r_min.min((a + d * s_foot).length());
+            }
+        }
+        let margin = tolerance
+            + off_len
+            + tilt * (r_max + origin_shift + h_abs)
+            + 2.0 * ARC_SLACK * r_max.max(1.0)
+            + 64.0 * f64::EPSILON * (r_max + radius + h_abs + 1.0);
+        if !(r_max < radius - margin || r_min > radius + margin) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Certifies directly on `net`'s control grid that the wall is a degree-1 (in profile) by
+/// degree-2 (in turn) rational quadratic screw net whose profile rows all share the same arc
+/// weights per span and sweep every profile control point on the exact circular arc prescribed by
+/// `sweep.turn_at` about `(origin, axis)` (within [`ARC_SLACK`]). By linearity in the profile
+/// parameter and uniform row weights, the radial projection of `B(p, q)` equals the exact rigid
+/// rotation of the profile's radial projection at every `(p, q)`.
+pub(super) fn net_rows_match_profile_arcs(
+    net: &BSplineSurface,
+    sweep: &ProceduralSweep,
+    origin: Point3,
+    axis: Vec3,
+) -> Result<bool> {
+    use crate::math::det;
+    use crate::nurbs::math::{CPoint, NOW, NOZ};
+
+    let Some(nurb) = net.gw_nurb() else {
+        return Ok(false);
+    };
+    let (a_map, b_map, swapped) = sweep.definition_map();
+    let (p_deg, q_deg, n_prof, n_turn, prof_knots, turn_knots) = if swapped {
+        (
+            nurb.q(),
+            nurb.p(),
+            nurb.m(),
+            nurb.n(),
+            nurb.v_knots(),
+            nurb.u_knots(),
+        )
+    } else {
+        (
+            nurb.p(),
+            nurb.q(),
+            nurb.n(),
+            nurb.m(),
+            nurb.u_knots(),
+            nurb.v_knots(),
+        )
+    };
+    let n_turn_pts = n_turn + 1;
+    let n_prof_pts = n_prof + 1;
+    if p_deg != 1
+        || q_deg != 2
+        || n_turn_pts < 3
+        || n_turn_pts % 2 == 0
+        || turn_knots.len() != n_turn_pts + 3
+        || prof_knots.len() != n_prof_pts + 2
+    {
+        return Ok(false);
+    }
+    let n_spans = (n_turn_pts - 1) / 2;
+    let clamped_turn = turn_knots.first() == turn_knots.get(2)
+        && turn_knots.get(n_turn_pts) == turn_knots.get(n_turn_pts + 2);
+    let clamped_prof = prof_knots.first() == prof_knots.get(1)
+        && prof_knots.get(n_prof_pts) == prof_knots.get(n_prof_pts + 1);
+    if !clamped_turn || !clamped_prof {
+        return Ok(false);
+    }
+    for s in 1..n_spans {
+        if turn_knots.get(2 * s + 1) != turn_knots.get(2 * s + 2) {
+            return Ok(false);
+        }
+    }
+
+    let radial = |pt: Point3| -> Vec3 {
+        let q = pt - origin;
+        q - axis * q.dot(axis)
+    };
+    let mut prof_radials = Vec::new();
+    for i in 0..n_prof_pts {
+        let Some(&pk) = prof_knots.get(i + 1) else {
+            return Ok(false);
+        };
+        let prof_pt = sweep.profile().evaluate_point(a_map[0] + b_map[0] * pk)?;
+        let r0 = radial(prof_pt);
+        if !(r0.x.is_finite() && r0.y.is_finite() && r0.z.is_finite()) {
+            return Ok(false);
+        }
+        prof_radials.push(r0);
+    }
+
+    let cpt_euclid = |cp: CPoint| -> Option<(Point3, f64)> {
+        if cp.z == NOZ {
+            return None;
+        }
+        if cp.w == NOW {
+            Some((Point3::new(cp.x, cp.y, cp.z), 1.0))
+        } else if cp.w > 0.0 && cp.w.is_finite() {
+            Some((Point3::new(cp.x / cp.w, cp.y / cp.w, cp.z / cp.w), cp.w))
+        } else {
+            None
+        }
+    };
+    let rot = |v: Vec3, sin: f64, cos: f64| v * cos + axis.cross(v) * sin;
+
+    for s in 0..n_spans {
+        let (Some(&ka), Some(&kb)) = (turn_knots.get(2 * s + 2), turn_knots.get(2 * s + 3)) else {
+            return Ok(false);
+        };
+        let th_a = sweep.turn_at(a_map[1] + b_map[1] * ka).0;
+        let th_b = sweep.turn_at(a_map[1] + b_map[1] * kb).0;
+        let h = 0.5 * (th_b - th_a);
+        if !(h.abs() > 0.0 && h.abs() < std::f64::consts::FRAC_PI_2) {
+            return Ok(false);
+        }
+        let cos_h = det::cos(h);
+        if !(cos_h > 0.0) {
+            return Ok(false);
+        }
+        let inv_cos_h = 1.0 / cos_h;
+        let (sa, ca) = det::sin_cos(th_a);
+        let (sb, cb) = det::sin_cos(th_b);
+        let (sm, cm) = det::sin_cos(0.5 * (th_a + th_b));
+
+        let mut ref_w0: Option<f64> = None;
+        for (i, &r0) in prof_radials.iter().enumerate() {
+            let get = |j: usize| -> Result<Option<(Point3, f64)>> {
+                let cp = if swapped {
+                    nurb.cpt(j, i)?
+                } else {
+                    nurb.cpt(i, j)?
+                };
+                Ok(cpt_euclid(cp))
+            };
+            let (Some((p0, w0)), Some((p1, w1)), Some((p2, w2))) =
+                (get(2 * s)?, get(2 * s + 1)?, get(2 * s + 2)?)
+            else {
+                return Ok(false);
+            };
+            if !(w0 > 0.0 && w1 > 0.0 && w2 > 0.0) {
+                return Ok(false);
+            }
+            let w_base = *ref_w0.get_or_insert(w0);
+            let slack = ARC_SLACK * r0.length().max(1.0);
+            let e0 = rot(r0, sa, ca);
+            let e1 = rot(r0, sm, cm) * inv_cos_h;
+            let e2 = rot(r0, sb, cb);
+            let geom_ok = (radial(p0) - e0).length() <= slack
+                && (radial(p1) - e1).length() <= slack
+                && (radial(p2) - e2).length() <= slack;
+            let weights_ok = (w0 - w_base).abs() <= ARC_SLACK * w_base
+                && (w1 / w0 - cos_h).abs() <= ARC_SLACK
+                && (w2 / w0 - 1.0).abs() <= ARC_SLACK;
+            if !(geom_ok && weights_ok) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }

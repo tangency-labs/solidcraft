@@ -580,15 +580,58 @@ fn assemble(
         let t = source.interval;
         let unit = [0.0, 1.0];
         let wall = kernel::wall(motion, &along, t, record.tolerance).map_err(refused)?;
-        // a flat wall is the plane it lies in, its trims the kernel's
-        let (surface, domain) = match kernel::flat_wall(&wall, [t, unit]) {
+        // a flat wall is the plane it lies in, its trims the kernel's; a screw wall keeps its
+        // procedural definition alongside its net so kernel intersections use closed forms
+        let (surface, nurbs, domain) = match kernel::flat_wall(&wall, [t, unit]) {
             Some((plane, domain)) => {
                 flat.push(index(out.faces.len())?);
-                (plane, domain)
+                (
+                    solidcore_convert::record_surface(plane).map_err(invalid)?,
+                    None,
+                    domain,
+                )
             }
-            None => (wall, [t, unit]),
+            None => {
+                let net = solidcore_convert::record_surface(wall).map_err(invalid)?;
+                let sweep_def = kernel::screw_wall_spec(motion, &along, t, record.tolerance)
+                    .filter(|spec| {
+                        spec.stations.len() <= solidcore_record::brep::sweep::MAX_STATIONS
+                            && spec.half_angles.iter().all(|&h| {
+                                h > 0.0 && h <= solidcore_record::brep::sweep::MAX_HALF_ANGLE
+                            })
+                    })
+                    .and_then(|spec| {
+                        let profile = solidcore_convert::record_curve(spec.profile).ok()?;
+                        Some(solidcore_record::brep::sweep::SweepDefinition {
+                            profile,
+                            motion: solidcore_record::brep::sweep::SweepMotion::Screw {
+                                origin: spec.origin,
+                                axis: spec.axis,
+                                pitch: spec.pitch,
+                                law: None,
+                            },
+                            stations: spec.stations,
+                            half_angles: spec.half_angles,
+                            map: solidcore_record::brep::sweep::SweepMap {
+                                a: [0.0, 0.0],
+                                b: [1.0, spec.angle],
+                                swapped: false,
+                            },
+                            bound: spec.bound,
+                        })
+                    });
+                match sweep_def {
+                    Some(definition) => (
+                        Surface::Sweep {
+                            definition: Box::new(definition),
+                        },
+                        Some(net),
+                        [t, unit],
+                    ),
+                    None => (net, None, [t, unit]),
+                }
+            }
         };
-        let surface = solidcore_convert::record_surface(surface).map_err(invalid)?;
         let [start, end] = source.vertices;
         let edges = vec![
             OrientedEdge {
@@ -623,7 +666,7 @@ fn assemble(
         ));
         out.faces.push(Face {
             surface,
-            nurbs: None,
+            nurbs,
             domain,
             loops: vec![Loop::Edges { edges }],
         });
@@ -681,7 +724,18 @@ fn assemble(
         }
     }
     bare.sort_unstable();
-    let (body, _) = Body::from_record_bare(&part.brep, false, &bare)?;
+    // When every wall has its exact natural rectangular pcurves (no flat walls needing plane
+    // re-trimming) and every swept profile edge is open (distinct endpoints, so no seam loop),
+    // the assembled prism already satisfies the kernel's topology rules and skips redundant
+    // healing.
+    let all_open_edges = walled.iter().all(|&(e, _)| {
+        record
+            .edges
+            .get(e)
+            .is_some_and(|ed| ed.vertices[0] != ed.vertices[1])
+    });
+    let trusted = bare.is_empty() && all_open_edges;
+    let (body, _) = Body::from_record_bare(&part.brep, trusted, &bare)?;
     Ok(body)
 }
 
