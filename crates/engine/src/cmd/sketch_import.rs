@@ -679,7 +679,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     if group && made.is_none() {
         warnings.push("the drawing has no curves to make a group of; nothing was made a group".into());
     }
-    let info = report.map(|rep| SketchSolve { solved: rep.keeps_orientation(), dof: rep.dof });
+    let info = report.map(|rep| SketchSolve { solved: rep.keeps_orientation(), dof: rep.shown_dof() });
     // Text becomes sketch text.
     let id = sketch_store::active(s).ok_or_else(|| bad(cmd, "no sketch"))?;
     let n_text = add_texts(s, id, texts, angle)?;
@@ -866,7 +866,7 @@ fn insert_airfoil(s: &mut Session, p: &Value) -> Result<Value> {
         let (cs, _) = add_geometry(sk, &geom, &|q| q, 1.0, tol)?;
         Ok((ids_of(sk, &cs), Left::Unsolved))
     })?;
-    let info = report.map(|rep| SketchSolve { solved: rep.keeps_orientation(), dof: rep.dof });
+    let info = report.map(|rep| SketchSolve { solved: rep.keeps_orientation(), dof: rep.shown_dof() });
     reply(
         cmd,
         AirfoilInserted {
