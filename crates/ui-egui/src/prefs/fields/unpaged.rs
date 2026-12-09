@@ -121,6 +121,13 @@ macro_rules! unpaged_preferences {
             /// the arc's centre. Off (the default): the tool is as it always was, its point snaps on the curve and
             /// shows only the pointer's coordinates.
             sketch_arc_tangent_snap: bool = false;
+            /// While a sketch is edited, clicks, tool picks, snaps and Select Other in the view find only
+            /// that sketch's own curves, points and profiles, and an origin axis that is its own x or y
+            /// axis (#29459). Project, Intersect, Include 3D Geometry, Project To Surface, Intersection
+            /// Curve and Repair Link still pick in the model, and so do dialogs. Set in the Sketch
+            /// Palette and kept for the next sketch; no Preferences page shows or resets it. Off (the
+            /// default): picks are as they always were.
+            sketch_picks_inside_only: bool = false;
             /// While drawing, a sketch point snaps to a shown point-cloud sample near the cursor, projected
             /// straight onto the sketch plane (#14352). A drawing mode, set in the Sketch Palette beside
             /// Snap while a sketch is open and kept for the next sketch; no Preferences page shows or

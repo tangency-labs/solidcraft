@@ -6317,7 +6317,7 @@ pub(crate) fn pick_for_tool(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> 
     if let Some(hit) = &app.viewport.select_other.forced {
         return vec![hit.clone()];
     }
-    pick_hits(app, proj, pos, PickOptions::default()).unwrap_or_default()
+    scoped_hits(app, proj, pos, PickOptions::default()).unwrap_or_default()
 }
 
 /// Like [`pick_for_tool`], passing the active `tool` explicitly while `tools::on_click` has taken
@@ -6328,7 +6328,7 @@ pub(crate) fn pick_with_tool(app: &SolveApp, tool: Option<&crate::tools::Tool>, 
     if let Some(hit) = &app.viewport.select_other.forced {
         return vec![hit.clone()];
     }
-    pick_hits(app, proj, pos, PickOptions { tool, ..PickOptions::default() }).unwrap_or_default()
+    scoped_hits(app, proj, pos, PickOptions { tool, ..PickOptions::default() }).unwrap_or_default()
 }
 
 /// Like [`pick`], but also returns points of every visible sketch: only for the 3D drawing snap,
@@ -6341,7 +6341,7 @@ pub fn pick_3d(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
 /// vertex, edge, axis and profile near the cursor, and the nearest face of every body along the
 /// ray, instead of the nearest of each kind. Each kind is nearest first.
 pub fn pick_all(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
-    pick_hits(app, proj, pos, PickOptions { all: true, include_midpoints: true, ..PickOptions::default() }).unwrap_or_default()
+    scoped_hits(app, proj, pos, PickOptions { all: true, include_midpoints: true, ..PickOptions::default() }).unwrap_or_default()
 }
 
 /// See-through candidates in a small screen-space disk. The nine rays are fixed and bounded;
@@ -6363,7 +6363,7 @@ pub(crate) fn pick_through(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
             inner_faces: probe_inner_faces && x == 0.0 && y == 0.0,
             ..PickOptions::default()
         };
-        for hit in pick_hits(app, proj, pos + vec2(x, y), options).unwrap_or_default() {
+        for hit in scoped_hits(app, proj, pos + vec2(x, y), options).unwrap_or_default() {
             if !out.iter().any(|previous| same_target(previous, &hit)) {
                 out.push(hit);
             }
@@ -6382,7 +6382,7 @@ fn picks_with_feedback(app: &SolveApp, proj: &Proj, pos: Pos2, other_sketch_poin
     if crate::render_workspace::active(app) && !app.preferences.render_legacy_image_defaults && !proj.rect.contains(pos) {
         return Some(Vec::new());
     }
-    let mut hits = pick_hits(app, proj, pos, PickOptions { other_sketch_points, include_midpoints: true, feedback, ..PickOptions::default() })?;
+    let mut hits = scoped_hits(app, proj, pos, PickOptions { other_sketch_points, include_midpoints: true, feedback, ..PickOptions::default() })?;
     // A Single hole's face place snaps to the face's centre and its round edges' centres.
     crate::hole_place::snap_hits(app, proj, pos, &mut hits);
     Some(hits)
@@ -6544,6 +6544,13 @@ impl Iterator for BodyIndices {
             BodyIndices::Some(iter) => iter.next(),
         }
     }
+}
+
+/// [`pick_hits`], kept to the edited sketch when Pick only in this sketch is on (#29459): every
+/// pick goes through here, so clicks, tool picks, snaps, the hover and Select Other all follow it.
+fn scoped_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -> Option<Vec<Hit>> {
+    let tool = options.tool.or(app.tool.as_ref());
+    pick_hits(app, proj, pos, options).map(|hits| crate::sketch_pick_scope::keep_inside(app, tool, hits))
 }
 
 fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -> Option<Vec<Hit>> {

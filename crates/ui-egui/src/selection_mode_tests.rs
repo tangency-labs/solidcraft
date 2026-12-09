@@ -315,3 +315,70 @@ fn pick_filters_count_toggle_and_reset_without_changing_the_mode() {
     super::reset_filters(&mut app);
     assert_eq!((super::filters_off(&app), app.ui.lasso_select, app.ui.pick_mode), (0, false, PickMode::Bodies));
 }
+
+/// Pick only in this sketch (#29459): off, every pick is as before; on, a pick in the edited sketch
+/// keeps only its own curves, points and profiles and an origin axis that is its own x or y. Tools
+/// that reach into the model and dialogs other than the sketch's own still pick everything.
+#[test]
+fn pick_only_in_this_sketch_keeps_picks_to_the_edited_sketch() {
+    use crate::sketch_pick_scope::{applies, keep_inside};
+    use cad_values::Vec2;
+    let mut h = Harness::new();
+    stacked(&mut h);
+    let other = h.app.run("sketch.create", json!({"plane": "XZ"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [10, 10]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let own = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.frames(1);
+    assert_eq!(crate::sketch_view::active_sketch(&h.app), Some(own));
+    let curve = |sketch| Hit::SketchCurve { sketch, id: "l1".into(), straight: true, point: Vec3::ZERO, ink_frame: None };
+    let axis = |name: &str| Hit::Axis { name: name.into(), feature: None };
+    let top = face(&h, "Base", true);
+    let all = vec![
+        curve(own),
+        Hit::SketchPoint { sketch: own, id: "origin".into(), at: Vec2::ZERO },
+        Hit::Profile { sketch: own, index: 0 },
+        axis("X"),
+        axis("Z"),
+        Hit::Axis { name: "X".into(), feature: Some(1) },
+        curve(other),
+        top.clone(),
+        Hit::Edge { body: "Base".into(), index: 0, mid: Vec3::ZERO, point: Vec3::ZERO },
+        Hit::Vertex { body: "Base".into(), point: Vec3::ZERO },
+        Hit::Plane { name: "XZ".into(), point: Vec3::ZERO, feature: None },
+    ];
+    assert_eq!(keep_inside(&h.app, None, all.clone()), all, "off by default");
+    h.app.preferences.sketch_picks_inside_only = true;
+    assert_eq!(keep_inside(&h.app, None, all.clone()), all[..4].to_vec());
+
+    // A real pick over the box's top face finds the face only with the option off.
+    h.call("ui.view", json!({"view": "fit"}));
+    h.frames(2);
+    let at = h.at(&json!({"world": [30, 20, 20]})).unwrap();
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let pos = egui::pos2(at[0] as f32, at[1] as f32);
+    assert!(!crate::viewport::pick(&h.app, &proj, pos).iter().any(|hit| matches!(hit, Hit::Face { .. })));
+    h.app.preferences.sketch_picks_inside_only = false;
+    assert!(crate::viewport::pick(&h.app, &proj, pos).iter().any(|hit| matches!(hit, Hit::Face { .. })));
+    h.app.preferences.sketch_picks_inside_only = true;
+
+    // Drawing tools stay inside; tools and dialogs that take model geometry reach it.
+    h.app.start("sketch.line");
+    h.frames(1);
+    assert!(applies(&h.app, h.app.tool.as_ref()));
+    h.app.start("sketch.include_3d");
+    h.frames(1);
+    assert!(!applies(&h.app, h.app.tool.as_ref()));
+    h.app.tool = None;
+    h.app.start("sketch.project");
+    h.frames(1);
+    assert!(h.app.dialog.is_some());
+    assert!(!applies(&h.app, None));
+    h.app.dialog = None;
+
+    // In a sketch on the box's top face the model's X axis isn't the sketch's own.
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": {"face": [30, 20, 20]}, "project_edges": false})).unwrap();
+    h.frames(1);
+    assert_eq!(keep_inside(&h.app, None, vec![axis("X"), top]), Vec::<Hit>::new());
+}
