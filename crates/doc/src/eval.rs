@@ -17563,8 +17563,11 @@ fn revolve_extent_to_plane(
     target: &Plane,
     convention: crate::RevolveConvention,
 ) -> Result<(RevolveExtent, Vec3)> {
-    let halves = kernel::half_planes_about(origin, axis, target)
-        .map_err(|_| DocError::Invalid("the plane does not hold the axis, so it gives no end; pick a plane through the axis".into()))?;
+    let no_end = || DocError::Invalid("the plane does not hold the axis, so it gives no end; pick a plane through the axis".into());
+    // A unit axis: the legacy convention measures the turn with the axis's vector, and a line of
+    // the profile's sketch gives it at the line's length.
+    let axis = kernel::affine::directed_unit(axis.into()).map(Vec3::from).ok_or_else(no_end)?;
+    let halves = kernel::half_planes_about(origin, axis, target).map_err(|_| no_end())?;
     let [a, b] = halves.map(|half| {
         revolve_extent_with_convention(st, plane, regions, (origin, axis), (0.0, None), false, Some(half), convention).map(|extent| (extent, half))
     });
