@@ -61,13 +61,17 @@ pub(super) fn recognise(mut segments: Vec<(Vec2, Vec2)>, tolerance: f64) -> Vec<
 /// chain, so its arcs are found run by run (#29064).
 fn runs(mut chain: Chain, tolerance: f64, out: &mut Vec<DxfShape>) {
     // A closed chain may begin in the middle of an arc. It is turned to begin where its first arc
-    // ends, a point no arc runs through, so no arc is cut in two at the seam.
-    if chain.closed
-        && let Some((_, end)) = (0..chain.points.len()).find_map(|from| arc_from(&chain.points, from, tolerance))
-    {
+    // ends, a point no arc runs through, so no arc is cut in two at the seam. The first arc is
+    // looked for round the seam too (the points twice over): the chain may begin inside its only one.
+    if chain.closed {
         chain.points.pop();
-        let turn = end.min(chain.points.len());
-        chain.points.rotate_left(turn);
+        let around = chain.points.len();
+        let twice: Vec<Vec2> = chain.points.iter().chain(chain.points.iter()).copied().collect();
+        if let Some((_, end)) =
+            (0..around).find_map(|from| arc_from(twice.get(..=(from + around).min(twice.len().saturating_sub(1)))?, from, tolerance))
+        {
+            chain.points.rotate_left(end % around.max(1));
+        }
         if let Some(first) = chain.points.first().copied() {
             chain.points.push(first);
         }
@@ -89,15 +93,34 @@ fn runs(mut chain: Chain, tolerance: f64, out: &mut Vec<DxfShape>) {
     }
 }
 
-/// The longest arc that begins at point `from` of `points`, with the index of its last point.
+/// The longest arc that begins at point `from` of `points`, with the index of its last point. A
+/// run that is an arc stays one when it is cut short, so the end is found by doubling the run's
+/// length and then halving the gap, not by trying every length.
 fn arc_from(points: &[Vec2], from: usize, tolerance: f64) -> Option<(DxfShape, usize)> {
-    let mut end = from + MIN_OPEN;
-    let mut found = fit(points.get(from..=end)?, false, tolerance)?;
-    while let Some(longer) = points.get(from..=end + 1).and_then(|run| fit(run, false, tolerance)) {
-        found = longer;
-        end += 1;
+    let arc_to = |end: usize| points.get(from..=end).and_then(|run| fit(run, false, tolerance));
+    let last = points.len().checked_sub(1)?;
+    // `good` is the longest run known to be an arc, `bad` the shortest known not to be one.
+    let mut good = from + MIN_OPEN;
+    let mut found = arc_to(good)?;
+    let mut bad = last + 1;
+    while good < last {
+        let next = (from + 2 * (good - from)).min(last);
+        match arc_to(next) {
+            Some(longer) => (found, good) = (longer, next),
+            None => {
+                bad = next;
+                break;
+            }
+        }
     }
-    Some((found, end))
+    while bad - good > 1 {
+        let middle = good + (bad - good) / 2;
+        match arc_to(middle) {
+            Some(longer) => (found, good) = (longer, middle),
+            None => bad = middle,
+        }
+    }
+    Some((found, good))
 }
 
 /// Moves every point to the first point seen within `reach` of it, so near-coincident points of the

@@ -736,6 +736,20 @@ fn view_dxf_arcs_find_the_rounded_corners_of_an_outline_and_keep_its_edges_as_li
     let shapes = arcs::recognise(cut, 0.01);
     assert_eq!(shapes.len(), 2, "{shapes:?}");
     assert!(shapes.iter().any(|shape| matches!(shape, DxfShape::Arc { r, .. } if (r - 25.).abs() < 1e-6)), "{shapes:?}");
+    // A short arc closed by a line, the chain beginning halfway along the arc: too few of its
+    // chords lie on either side of the seam to be found there, so it is found round the seam.
+    let mut wedge = ring(Vec2::new(0., 0.), 5., 4, 0., std::f64::consts::FRAC_PI_3);
+    wedge.push((wedge[3].1, wedge[0].0));
+    wedge.rotate_left(2);
+    let shapes = arcs::recognise(wedge, 0.1);
+    assert_eq!(shapes.len(), 2, "{shapes:?}");
+    assert!(shapes.iter().any(|shape| matches!(shape, DxfShape::Arc { a0, a1, .. } if a0.abs() < 1e-6 && (a1 - 60.).abs() < 1e-6)), "{shapes:?}");
+    // A long arc before a straight run ends where the arc ends, to the chord.
+    let mut long = ring(Vec2::new(0., 0.), 500., 2999, 0., 3.);
+    long.push((long[2998].1, long[2998].1 + Vec2::new(-40., -300.)));
+    let shapes = arcs::recognise(long, 0.01);
+    assert_eq!(shapes.len(), 2, "{} shapes", shapes.len());
+    assert!(shapes.iter().any(|shape| matches!(shape, DxfShape::Arc { a0, a1, .. } if a0.abs() < 1e-6 && (a1 - 3_f64.to_degrees()).abs() < 1e-6)));
     // A polygon's sides are no arcs run by run either, and a slot's two half circles are two arcs.
     let hexagon = arcs::recognise(ring(Vec2::new(0., 0.), 10., 6, 0., std::f64::consts::TAU), 0.01);
     assert!(hexagon.iter().all(|shape| matches!(shape, DxfShape::Line(..))) && hexagon.len() == 6, "{hexagon:?}");
