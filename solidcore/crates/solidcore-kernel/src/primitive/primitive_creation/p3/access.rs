@@ -28,6 +28,12 @@ use crate::topology::brep::p8::FaceBuildEnv;
 use crate::topology::topology_traverser::Marks;
 use crate::topology::{Brep, BrepId, EdgeId, FaceId};
 
+/// The turn (degrees) of a skin's section curves across a knot below which the walls on either
+/// side are one: the kernel's own first-derivative tolerance ([`crate::math::EFF_ZERO_SQRT`], as
+/// an angle), rounding between spans of one curve and no more.
+pub(crate) const SKIN_CORNER_ANGLE_DEG: f64 =
+    crate::math::EFF_ZERO_SQRT * (180.0 / core::f64::consts::PI);
+
 /// Topology adapters used by primitive construction. Contexts, record ids and
 /// resolver identities are shared with `SweepAccess`; construction tails never
 /// replace upstream's topological edits with arena-only approximations.
@@ -154,6 +160,34 @@ pub trait PrimitiveAccess: SweepAccess {
                 Some(surface),
                 &domain,
                 ContinuityType::G1,
+                fenv,
+            )
+        })?;
+        faces.extend(made);
+        Ok(())
+    }
+    /// Not upstream: [`Self::surface_faces`] for a skin's wall, split at every knot where the
+    /// sections' curves turn by more than [`SKIN_CORNER_ANGLE_DEG`], not only where they turn by
+    /// more than upstream's half a degree. A polyline's vertex where the drawn lines turn by 0.3
+    /// degrees is a vertex of the section the walls join to its pair, not a place a wall carries on
+    /// (tangency-labs/solidcraft#29313); a spline's spans, which meet in one direction, stay one
+    /// wall.
+    fn skin_faces(
+        &mut self,
+        brep: BrepId,
+        surface: Surface,
+        domain: Extent2d,
+        faces: &mut Vec<FaceId>,
+    ) -> Result<()> {
+        faces.clear();
+        let made = with_face_env(self, brep, |kernel, model, fenv| {
+            crate::topology::brep::p8::create_faces_from_surface_within(
+                kernel,
+                model,
+                Some(surface),
+                &domain,
+                ContinuityType::G1,
+                Some(SKIN_CORNER_ANGLE_DEG),
                 fenv,
             )
         })?;
