@@ -709,6 +709,18 @@ impl View {
     pub fn shows_turn(&self) -> bool {
         self.rotation != 0.0 && !matches!(self.kind, ViewKind::Flat { .. })
     }
+
+    /// What its label calls it: its words and letter (`VIEW B`). A section is named by its cutting
+    /// line, so its letter reads twice about a dash (`B-B`, #26386): the words a made label carries
+    /// are not its name and read as none, and words of its own read before it. None without a label.
+    /// The sheet label and every list that names the view read this, so they agree (#28975).
+    pub fn called(&self) -> Option<String> {
+        let label = self.label.as_ref()?;
+        let section = matches!(self.kind, ViewKind::Section { .. });
+        let words = if section && label.words == VIEW_WORDS { "" } else { label.words.as_str() };
+        let named = if section { format!("{}-{}", label.letter, label.letter) } else { label.letter.clone() };
+        Some(if words.is_empty() { named } else { format!("{words} {named}") })
+    }
 }
 
 /// What occurrence paths a view may choose, saved or asked for: at most [`MAX_PATHS`] in each list
@@ -1251,10 +1263,7 @@ impl Drawing {
         let after = |words: &str, what: String| if words.is_empty() { what } else { format!("{words} {what}") };
         let scale = self.resolve_view(id).ok().map(|resolved| resolved.scale.value).filter(|scale| self.sheet_scale(view.sheet) != Some(*scale));
         let turn = view.shows_turn().then(|| format!("{}°", format!("{:.2}", view.rotation).trim_end_matches('0').trim_end_matches('.')));
-        let section = matches!(view.kind, ViewKind::Section { .. });
-        let words = if section && label.words == VIEW_WORDS { "" } else { label.words.as_str() };
-        let named = if section { format!("{}-{}", label.letter, label.letter) } else { label.letter.clone() };
-        let letter = label.show_letter.then(|| after(words, named));
+        let letter = label.show_letter.then(|| view.called()).flatten();
         let lines: Vec<String> = [
             match (letter, turn) {
                 (Some(letter), Some(turn)) => Some(format!("{letter} {turn}")),

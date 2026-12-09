@@ -1185,6 +1185,7 @@ fn a_sections_label_reads_its_letter_twice_about_a_dash() {
     assert_eq!(d.label_text(cut).as_deref(), Some("A-A"), "its scale is its sheet's, so nothing else reads");
     view_mut(&mut d, cut).label.as_mut().unwrap().words = "THROUGH THE HOLES".into();
     assert_eq!(d.label_text(cut).as_deref(), Some("THROUGH THE HOLES A-A"), "words of its own print before it");
+    assert_eq!(d.view(cut).unwrap().called().as_deref(), Some("THROUGH THE HOLES A-A"), "what a list calls it is what its label reads");
     view_mut(&mut d, cut).label.as_mut().unwrap().name = "BORE".into();
     assert_eq!(d.label_text(cut).as_deref(), Some("THROUGH THE HOLES A-A\nBORE"));
     view_mut(&mut d, cut).label.as_mut().unwrap().show_letter = false;
