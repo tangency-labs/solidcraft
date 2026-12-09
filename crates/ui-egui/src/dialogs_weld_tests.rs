@@ -140,7 +140,7 @@ fn weld_dialog_host_fills_available_tool_height_with_pinned_actions() {
 #[test]
 fn weld_params_save_type_sizes_names_optional_values_and_symbols() {
     crate::i18n::install();
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     let mut dialog = WeldDialog::default();
     for info in crate::weld_panel::TYPES {
         dialog.panel.pick_type(info.weld_type);

@@ -524,7 +524,7 @@ fn switching_from_a_sketch_to_a_feature_preserves_the_marker_through_cancel_and_
                 crate::dialogs::cancel(&mut h.app);
             }
             _ => {
-                let other = solidcraft_engine::Session::new(Default::default());
+                let other = solidcraft_engine_app::session_new(Default::default());
                 crate::documents::open_tab(&mut h.app, other).unwrap();
                 if next == "tab" {
                     h.frames(10);
@@ -1587,7 +1587,7 @@ fn plugin_package_for_worker_test(tag: &str) -> std::path::PathBuf {
 
 #[test]
 fn design_notifications_coalesce_a_burst_and_preserve_the_latest_token() {
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     let mut events = crate::plugin_events::State::default();
     let initial = session.design_token();
     events.observe(Some(initial), 0.0);
@@ -1634,7 +1634,7 @@ fn linked_file_notifications_retry_and_deliver_without_a_design_edit() {
         },
     );
     let source = root.join("part.sc");
-    let mut part = solidcraft_engine::Session::default();
+    let mut part = solidcraft_engine_app::session();
     part.execute("solid.box", &json!({"length":2,"width":3,"height":4})).unwrap();
     part.execute("file.save", &json!({"path":source})).unwrap();
     let inserted = h.app.session.execute("component.insert_design", &json!({"path":source,"name":"Bracket"})).unwrap();
@@ -1814,7 +1814,7 @@ fn design_notifications_observe_undo_redo_document_switch_and_close() {
         events.observe(Some(app.session.design_token()), time);
         assert_eq!(events.take_due(time + 0.11), Some(Some(app.session.design_token())), "{command}");
     }
-    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
     events.observe(Some(app.session.design_token()), 4.0);
     assert_eq!(events.take_due(4.11), Some(Some(app.session.design_token())));
     let active = app.docs.active;
@@ -2195,7 +2195,7 @@ fn plugin_inspections_reject_another_session_and_older_results() {
         assert_eq!(h.app.control_answering.len(), 1);
         h.app.apply_gate = None;
         let newer_root = if context == "tab" {
-            crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+            crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
             None
         } else {
             let newer_root = plugin_package_for_worker_test(&format!("inspect-new-{context}"));
@@ -2283,7 +2283,7 @@ fn stopping_a_plugin_at_the_window_warns_about_possible_file_writes() {
 
 #[test]
 fn cancelled_plugin_display_warmup_leaves_parallel_body_meshes_cold() {
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     for i in 0..17 {
         session.execute("solid.box", &json!({"length":1,"width":1,"height":1,"corner":[i*3,0,0]})).unwrap();
     }
@@ -2532,7 +2532,7 @@ fn form_cad_control_waiting_preparation_refuses_changed_sources_documents_and_pr
                 h.app.session.execute("form.prototype.set_vertices", &json!({"vertices":[0],"positions":[[p.x,p.y,p.z+1.0]]})).unwrap();
             }
             1 => {
-                h.app.session = solidcraft_engine::Session::default();
+                h.app.session = solidcraft_engine_app::session();
                 h.app
                     .session
                     .execute("form.prototype.create", &json!({"primitive":"face","dimensions":[8,8,1],"segments":[1,1,1],"levels":0}))
