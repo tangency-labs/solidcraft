@@ -378,7 +378,8 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             },
             Sel::Edge { .. } | Sel::Vertex { .. } => skip("edges and vertices are deleted with their body or face".into()),
             Sel::PointCloudPoint { .. } => skip("points belong to their point cloud".into()),
-            // In the sketch being edited, a profile stands for the curves around it (#7107);
+            // In the sketch being edited, a profile stands for the curves around it, but not those it
+            // shares with another region (#7107, #29415);
             // its holes are shapes of their own and stay. A letter's outline stands for its
             // whole text, so no counters are left behind.
             Sel::Profile { sketch, index } if s.active_sketch == Some(*sketch) => {
@@ -387,7 +388,13 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
                     skip("nothing around that profile can be deleted".into());
                     continue;
                 };
-                let outer = ss.profiles.get(*index).map(|pr| solidcraft_sketch::distinct_curves(&pr.outer_curves)).unwrap_or_default();
+                // A curve that also bounds another region stays with that region (#29415).
+                let shared = |id: &String| ss.profiles.iter().enumerate().any(|(i, other)| i != *index && other.outer_curves.contains(id));
+                let outer = ss
+                    .profiles
+                    .get(*index)
+                    .map(|pr| solidcraft_sketch::distinct_curves(&pr.outer_curves).into_iter().filter(|id| !shared(id)).collect::<Vec<_>>())
+                    .unwrap_or_default();
                 let before = entities.len();
                 for c in outer.iter().filter_map(|id| sk.curves.iter().find(|c| &c.id == id)) {
                     let text = c.link.as_ref().filter(|l| sk.link(l).is_some_and(|l| l.kind == solidcraft_sketch::LinkKind::Text));
@@ -1385,6 +1392,27 @@ mod tests {
         let err = s.execute("selection.delete", &item).unwrap_err().to_string();
         assert!(err.contains("a profile goes with its sketch"), "{err}");
         assert_eq!(curves(&s, sk), before);
+    }
+
+    /// A region of two overlapping rectangles goes with Delete while sketching (#29415): only the
+    /// lines that bound that region alone go; the lines it shares with the neighbouring region stay.
+    #[test]
+    fn a_profile_keeps_the_curves_it_shares_with_another_profile() {
+        let mut s = Session::default();
+        let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 10], "p1": [60, 30]}));
+        let index = {
+            let st = s.model.state();
+            solidcraft_sketch::profile_at_point(&st.sketch(sk).unwrap().profiles, cad_values::Vec2::new(5.0, 5.0)).unwrap()
+        };
+        let count = |s: &Session| s.model.state().sketch(sk).unwrap().sketch.curves.len();
+        assert_eq!(count(&s), 8);
+        run(&mut s, "selection.delete", json!({"items": [{"type": "profile", "sketch": sk, "index": index}]}));
+        // The left and bottom sides of the first rectangle bound only that region.
+        assert_eq!(count(&s), 6, "the lines shared with the overlap stay");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(count(&s), 8);
     }
 
     /// A picked letter goes with its whole text, counters too (an O's inside is a profile of
