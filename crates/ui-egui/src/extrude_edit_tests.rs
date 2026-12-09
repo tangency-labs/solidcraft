@@ -1018,6 +1018,83 @@ fn two_sides_second_arrow_takes_a_press_anywhere_on_its_line_like_the_first() {
     }
 }
 
+/// The base dot drags the extrude off the sketch: One Side becomes Two Sides with the dragged
+/// side as the offset (Distance 2, the other way from the first side), the first side's end and
+/// the dot staying where they are. Dragged back onto the sketch it is One Side again.
+#[test]
+fn dragging_the_base_dot_offsets_one_side_into_two_sides_and_back() {
+    let base = json!({"world":[5,5,0]});
+    for (params, one, two, off) in [
+        (json!({"distance":"10 mm"}), 0, crate::dialogs::TWO_SIDES, 3.0),
+        (json!({"distance":"10 mm","direction":"negative"}), 1, crate::dialogs::TWO_SIDES_REVERSED, -3.0),
+    ] {
+        let mut h = make(params.clone());
+        open(&mut h);
+        assert_eq!(dialog_sides(&h).0, one, "{params}");
+        // A middle drag that starts on the dot pans the view and leaves the sides alone.
+        let (cam, sides) = (h.app.cam, dialog_sides(&h));
+        h.step(&json!({"drag":[base, on_arrow(&h, off)], "button":"middle"})).unwrap();
+        h.frames(2);
+        assert_eq!(dialog_sides(&h), sides, "{params}: a middle drag on the dot changed the sides");
+        assert_ne!(h.app.cam, cam, "{params}: the middle drag pans the view");
+        h.step(&json!({"drag":[base, on_arrow(&h, off)]})).unwrap();
+        let (direction, distance, distance2) = dialog_sides(&h);
+        assert_eq!((direction, distance), (two, 10.0), "{params}: the dot's drag gives Two Sides and keeps Distance");
+        assert!((distance2 + 3.0).abs() < 1e-9, "{params}: Distance 2 is the 3 mm offset, toward the first side: {distance2}");
+        assert!(crate::scenario::handle_at("arrow2").is_some(), "{params}: the second arrow shows the offset");
+        // The dot stays on the sketch: a second drag from there sets the offset anew, and back
+        // onto the sketch the extrude is One Side again.
+        h.step(&json!({"drag":[base, on_arrow(&h, off * 2.0), base]})).unwrap();
+        assert_eq!(dialog_sides(&h).0, one, "{params}: dragged back onto the sketch, One Side");
+        h.step(&json!({"drag":[base, on_arrow(&h, off)]})).unwrap();
+        assert_eq!(dialog_sides(&h).0, two, "{params}");
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{params}: {:?}", h.app.session.log);
+        let bounds = h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds();
+        let (lo, hi) = if off > 0.0 { (3.0, 10.0) } else { (-10.0, -3.0) };
+        assert!((bounds.min.z - lo).abs() < 1e-7 && (bounds.max.z - hi).abs() < 1e-7, "{params}: {bounds:?}");
+    }
+    // An offset extrude (Distance -27 mm, Distance 2 15.5 mm): the dot sets the offset anew,
+    // and back onto the sketch it is One Side.
+    let mut h = make(json!({"distance":"-27 mm","distance2":"15.5 mm"}));
+    open(&mut h);
+    h.step(&json!({"drag":[base, on_arrow(&h, -10.0)]})).unwrap();
+    let (direction, distance, distance2) = dialog_sides(&h);
+    assert_eq!((direction, distance), (crate::dialogs::TWO_SIDES, -27.0));
+    assert!((distance2 - 10.0).abs() <= 0.5, "Distance 2 {distance2}");
+    h.step(&json!({"drag":[base, on_arrow(&h, -5.0), base]})).unwrap();
+    assert_eq!(dialog_sides(&h).0, 0, "dragged back onto the sketch, One Side");
+}
+
+/// A click on the base dot, without a drag, changes nothing: One Side stays One Side, and an
+/// offset Two Sides extrude keeps its offset.
+#[test]
+fn a_click_on_the_base_dot_keeps_the_sides() {
+    for params in [json!({"distance":"10 mm"}), json!({"distance":"-27 mm","distance2":"15.5 mm"})] {
+        let mut h = make(params.clone());
+        open(&mut h);
+        let before = dialog_sides(&h);
+        let at = h.at(&json!({"world":[5,5,0]})).unwrap();
+        let at = egui::pos2(at[0] as f32, at[1] as f32);
+        assert!(h.ctx.content_rect().contains(at), "{params}: the dot is in view at {at:?}");
+        h.app.synthetic.push(egui::Event::PointerMoved(at + egui::vec2(0.0, 3.0)));
+        h.frame();
+        for pressed in [true, false] {
+            h.app.synthetic.push(egui::Event::PointerButton {
+                pos: at + egui::vec2(0.0, 3.0),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: h.app.synthetic_mods,
+            });
+            h.frames(3);
+            if pressed {
+                assert!(h.ctx.is_being_dragged(egui::Id::unique("sc_base_dot")), "{params}: the press is the dot's");
+            }
+        }
+        assert_eq!(dialog_sides(&h), before, "{params}");
+    }
+}
+
 /// The texts painted in the main value box in the view, left to right.
 fn value_box_texts(h: &Harness) -> Vec<String> {
     fn walk(shape: &egui::Shape, area: egui::Rect, out: &mut Vec<(f32, String)>) {
@@ -2324,14 +2401,18 @@ fn extrude_body_name_row_shows_for_new_body_and_a_typed_name_is_sent() {
 /// OK keeps it: the extrude still follows the plane when it moves (#8527).
 #[test]
 fn edited_extrude_to_a_reference_shows_it_and_keeps_it() {
-    for (to, shown) in [
-        (json!({"plane":"Ceiling"}), solidcraft_engine::Sel::Plane { name: "Ceiling".into() }),
-        (json!({"construct_point":"Tip"}), solidcraft_engine::Sel::ConstructionPoint { name: "Tip".into() }),
-    ] {
+    for to in [json!({"plane":"Ceiling"}), json!({"construct_point":"Tip"})] {
         let mut h = crate::scenario::Harness::new();
         h.app.run("parameters.add", json!({"name":"H","expression":"25 mm"})).unwrap();
         h.app.run("construct.plane.offset", json!({"base":"XY","offset":"H","name":"Ceiling"})).unwrap();
         h.app.run("construct.point.vertex", json!({"point":{"point":[5,5,25]},"name":"Tip"})).unwrap();
+        // A plane is saved by its feature id, so it shows with it; a point is saved by its name.
+        let ceiling = h.app.session.doc.find_feature("Ceiling").unwrap().id;
+        let shown = if to.get("plane").is_some() {
+            solidcraft_engine::Sel::Plane { name: "Ceiling".into(), feature: Some(ceiling) }
+        } else {
+            solidcraft_engine::Sel::ConstructionPoint { name: "Tip".into(), feature: None }
+        };
         let mut h = make_in(h, json!({"to": to}));
         let stored = extent(&h).to_ref;
         assert!(stored.is_some());
@@ -2538,7 +2619,7 @@ fn other_feature_windows_take_a_name_as_the_feature_is_made() {
         let d = h.app.dialog.as_mut().unwrap_or_else(|| panic!("{command}: a window"));
         if command == "solid.mirror" {
             d.inputs[0].items = vec![solidcraft_engine::Sel::Body { name: "Body1".into() }];
-            d.inputs[1].items = vec![solidcraft_engine::Sel::Plane { name: "YZ".into() }];
+            d.inputs[1].items = vec![solidcraft_engine::Sel::Plane { name: "YZ".into(), feature: None }];
         }
         d.extra.insert("feature_edit_name".into(), json!("  Mine "));
         h.frames(2);

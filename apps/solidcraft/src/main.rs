@@ -1831,6 +1831,8 @@ fn cli_exit(code: std::process::ExitCode) -> ! {
 }
 
 fn main() -> eframe::Result {
+    // The command families that live in crates of their own, before the first command lookup.
+    solidcraft_engine_app::install();
     // The commit and build date, stamped in the CLI crate (its build_stamp.rs), not in the library
     // crates, so a new commit rebuilds only the programs.
     solidcraft_engine::io::set_source_commit(solidcraft_cli::COMMIT);

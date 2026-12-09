@@ -1995,7 +1995,7 @@ fn strict_refuses_wrong_types_the_handlers_ignore_in_the_rest() {
 /// the output types of joint.solve and joint.inspect.
 #[test]
 fn a_conflict_with_its_loop_matches_the_output_schemas() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     for (name, x) in [("A", 0), ("B", 20), ("C", 40)] {
         run("component.activate", json!({"component": "root"}));
