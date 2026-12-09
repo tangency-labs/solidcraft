@@ -326,10 +326,10 @@ fn ahead_for<I: Copy + Sync, T: Send>(
 
 /// [`calculate_tight_bounding_box`]'s edge pass worked out ahead, beside each other
 /// ([`ahead_for`]): for each of `edges` with a curve other than a line, whose loose box is
-/// not inside `vertex_box` (the box of the B-rep's vertices), its tight box with the work it
-/// counted. The pass then takes an edge's tight box from here where it would work it out
-/// itself (its loose box not inside the box so far, which holds `vertex_box`): the same query
-/// on the same B-rep, which it only reads, so the same box. An edge whose box fails, or is
+/// not inside `vertex_box` (the box of the B-rep's vertices) or the boxes worked out ahead
+/// so far ([`GrownBox`]), its tight box with the work it counted. The pass then takes an
+/// edge's tight box from here where it would work it out itself (its loose box not inside
+/// the box so far): the same query on the same B-rep, which it only reads, so the same box. An edge whose box fails, or is
 /// not worked out here, is left to the pass, which works it out (and fails there) as before.
 #[allow(clippy::type_complexity)] // each edge's box, as `qe::calculate_tight_bounding_box`'s
 fn edges_ahead(
@@ -344,19 +344,52 @@ fn edges_ahead(
             .and_then(|edge| edge.curve.as_ref())
             .is_some_and(|c| !matches!(c.kind(), crate::curve::curve::p2::CurveKind::Line(_)))
     };
+    let grown = GrownBox::new(*vertex_box);
     ahead_for(k, edges, curved, |wk, e| {
         let loose = qe::calculate_bounding_box(wk, b, e, NORMAL_BOX, false)
             .ok()?
             .normal
             .unwrap_or_default();
-        if loose.is_contained_by(vertex_box, 0.0) {
+        if grown.holds(&loose) {
             return None;
         }
         // (the loose box is the pass's own work: only the tight box's is counted here)
         wk.work_counters.reset();
         let tight = qe::calculate_tight_bounding_box(wk, b, e).ok()?;
+        if let Some(tight) = &tight {
+            grown.add(tight);
+        }
         Some((tight, taken_counts(wk)))
     })
+}
+
+/// The box the workers of [`edges_ahead`] and [`faces_ahead`] have seen grow: the pass's box
+/// as it starts, with every box they have worked out since. An item whose loose box lies in
+/// it is passed over: the pass will most likely find it inside its own box by then, and if
+/// not, it works the item out itself. So it decides only how much is worked out ahead, never
+/// an answer, and the order the workers take items in changes no result.
+struct GrownBox(std::sync::Mutex<Extent3d>);
+
+impl GrownBox {
+    fn new(start: Extent3d) -> Self {
+        Self(std::sync::Mutex::new(start))
+    }
+
+    fn holds(&self, b: &Extent3d) -> bool {
+        let grown = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        b.is_contained_by(&grown, 0.0)
+    }
+
+    fn add(&self, b: &Extent3d) {
+        let mut grown = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *grown = grown.union(b);
+    }
 }
 
 /// The counts `k` holds, taken from it (its counters left empty).
@@ -398,9 +431,9 @@ struct FaceAhead {
 /// ([`crate::query::face::p2::point_classify_prepared`]).
 ///
 /// Faces the pass passes over without solving are not worked out: one in the memo, one whose
-/// loose box is inside the box of the vertices and edges (the box only grows), and cone and
-/// sphere faces, which the pass bounds by their own points; nor analytic planes, which it
-/// bounds at little cost. A face whose work fails, or is not worked out here, is left to the
+/// loose box is inside the box of the vertices and edges, or of the faces worked out ahead
+/// so far ([`GrownBox`]), and cone and sphere faces, which the pass bounds by their own
+/// points; nor analytic planes, which it bounds at little cost. A face whose work fails, or is not worked out here, is left to the
 /// pass, which works it out (and fails there) as before.
 fn faces_ahead(
     k: &Kernel,
@@ -420,6 +453,7 @@ fn faces_ahead(
                 )
             })
     };
+    let grown = GrownBox::new(*inputs.brep_bbox);
     ahead_for(k, faces, curved, |wk, f| {
         let digest = inputs
             .memo_salt
@@ -435,7 +469,7 @@ fn faces_ahead(
         }
         let mut face_bbox =
             qf1::calculate_bounding_box_with_edges(wk, b, f, inputs.edge_boxes).ok()?;
-        if face_bbox.is_contained_by(inputs.brep_bbox, 0.0) {
+        if grown.holds(&face_bbox) {
             return None;
         }
         // (the work above is the pass's own: only the answers' work is counted)
@@ -454,6 +488,7 @@ fn faces_ahead(
             )
             .is_ok()
         {
+            grown.add(&face_bbox);
             ahead.tight = Some((face_bbox, taken_counts(wk)));
         }
         Some(ahead)
