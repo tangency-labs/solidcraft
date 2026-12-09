@@ -1272,8 +1272,9 @@ fn resolve_uncached(
                 _ => {
                     let (author, frame_mat) = frame.copied().unwrap_or((0, crate::IDENTITY));
                     // A construction axis of that name comes first, as at every other site that
-                    // takes a name or a Browser key (#29270).
-                    let feature = doc.features.iter().any(|f| f.name == *name && matches!(f.kind, crate::FeatureKind::ConstructionAxis { .. }));
+                    // takes a name or a Browser key (#29270), when the timeline has it before
+                    // this sketch: one added later leaves the key to the component's origin.
+                    let feature = st.construct.iter().any(|c| c.name == *name && matches!(c.geom, crate::construct::ConstructGeom::Axis { .. }));
                     match crate::construct::DatumRef::parse_key(name).filter(|_| !feature) {
                         // The origin axis of a component (#15086), where that component now stands,
                         // in the sketch's frame.
