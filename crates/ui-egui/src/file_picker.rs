@@ -280,21 +280,26 @@ impl SolveApp {
                 params["path"] = json!(path);
                 let result = app.run(&command, params);
                 if command == "parameters.export" {
-                    // An export that wrote no parameter says why: the design's parameters are all
-                    // dimensions, which export does not write (#28815).
-                    let message = match result {
-                        Ok(reply) => reply.get("note").and_then(Value::as_str).map(|_| {
-                            let n = reply["not_exported"].as_u64().unwrap_or(0);
-                            if n == 1 {
-                                tr!(app, "parameters.export.only_dimensions_one").to_string()
-                            } else {
-                                tr!(app, "parameters.export.only_dimensions_many", count = &n.to_string())
-                            }
-                        }),
-                        Err(e) => Some(e),
+                    // An export that wrote no parameter says why, as a hint since nothing failed:
+                    // the design's parameters are all dimensions, which export does not write
+                    // (#28815).
+                    let (error, notice) = match result {
+                        Ok(reply) => (
+                            None,
+                            reply.get("note").and_then(Value::as_str).map(|_| {
+                                let n = reply["not_exported"].as_u64().unwrap_or(0);
+                                if n == 1 {
+                                    tr!(app, "parameters.export.only_dimensions_one").to_string()
+                                } else {
+                                    tr!(app, "parameters.export.only_dimensions_many", count = &n.to_string())
+                                }
+                            }),
+                        ),
+                        Err(e) => (Some(e), None),
                     };
                     if let Some(dialog) = app.params.as_mut() {
-                        dialog.error = message;
+                        dialog.error = error;
+                        dialog.notice = notice;
                     }
                 }
             }
