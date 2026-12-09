@@ -30,7 +30,7 @@ use solidcraft_kernel::Body;
 use solidcraft_kernel::api::forms as form;
 use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::assemble::{AFace, AUse, Assembly, AssemblyError};
-use solidcraft_kernel::offset::{Surf, surf_of};
+use solidcraft_kernel::offset::Surf;
 use solidcraft_kernel::{KernelError, Result, guard};
 use solidcraft_math::numbered::{NumberedLoop, NumberedRegion};
 use solidcraft_math::prelude::*;
@@ -125,9 +125,9 @@ fn brep_face_count(body: &Body) -> Result<usize> {
 }
 
 /// The analytic surface face `face` of `body` lies on, with its outward side, from the body's
-/// exact surface and side ([`Body::face_exact`], [`Body::face_sense`]): what [`surf_of`] reads
+/// exact surface and side ([`Body::face_exact`], [`Body::face_sense`]): what [`solidcraft_kernel::offset::surf_of`] reads
 /// from the record, without the record.
-fn face_surf(body: &Body, face: usize) -> Option<Surf> {
+pub(crate) fn face_surf(body: &Body, face: usize) -> Option<Surf> {
     solidcraft_kernel::api::brep_values::surf_from(&body.face_exact(face)?.surface, body.face_sense(face)?)
 }
 
@@ -198,8 +198,8 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
         return Err(refuse("invalid sketch frame or selected point"));
     }
     guard("emboss", || {
-        let rec = record(body)?;
-        if face >= rec.faces.len() {
+        let faces = brep_face_count(body)?;
+        if face >= faces {
             return Err(refuse("selected face"));
         }
         // Profiles that share an edge are one profile (a cut or a join of touching prisms would
@@ -221,7 +221,7 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
         let (lo, hi) = if depth > 0.0 { (-overlap, d) } else { (-d, overlap) };
         let mut prisms = Vec::new();
         let mut prism_heights = None;
-        let slab = if let Some(Surf::Cylinder { o, a, r, convex }) = surf_of(&rec, face) {
+        let slab = if let Some(Surf::Cylinder { o, a, r, convex }) = face_surf(body, face) {
             // The prisms below reach at most the radius either side of the wall (further, they
             // would meet the ring's far side), so a deeper slab would be cut short.
             if d + overlap >= r {
@@ -235,10 +235,10 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
             // faces between its seams.
             let tol = (body.size() * 1e-7).max(1e-7);
             let on_cylinder = |f: usize| {
-                matches!(surf_of(&rec, f), Some(Surf::Cylinder { o: fo, a: fa, r: fr, convex: fc })
+                matches!(face_surf(body, f), Some(Surf::Cylinder { o: fo, a: fa, r: fr, convex: fc })
                     if fc == convex && (fr - r).abs() <= tol && fa.dot(a).abs() > 1.0 - 1e-8 && (fo - o - a * (fo - o).dot(a)).len() <= tol)
             };
-            let wall: Vec<usize> = (0..rec.faces.len()).filter(|f| *f == face || on_cylinder(*f)).collect();
+            let wall: Vec<usize> = (0..faces).filter(|f| *f == face || on_cylinder(*f)).collect();
             let heights = wall.iter().map(|f| face_axial_bounds(body, *f, o, a)).collect::<Result<Vec<_>>>()?;
             let (z_lo, z_hi) = match heights.iter().copied().collect::<Option<Vec<_>>>() {
                 Some(spans) => spans.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), (a, b)| (l.min(*a), h.max(*b))),
@@ -458,14 +458,14 @@ pub fn infer_cylinder_emboss(body: &Body, plane: &Plane, regions: &[Region2], de
         return Ok(None);
     }
     guard("cylinder emboss inference", || {
-        let rec = record(body)?;
+        let faces = brep_face_count(body)?;
         let tol = (body.size() * 1e-8).max(1e-8);
         let mut tangent = false;
-        for face in 0..rec.faces.len() {
+        for face in 0..faces {
             if face >= 50_000 {
                 return Err(fail("target search exceeds face work limit"));
             }
-            if let Some(Surf::Cylinder { o, a, r, convex }) = surf_of(&rec, face) {
+            if let Some(Surf::Cylinder { o, a, r, convex }) = face_surf(body, face) {
                 // The sketch plane touches this wall from either side: take the wall's frame
                 // as seen from the plane's side (the bore's form), then turn the tangent for
                 // an exterior wall so the wrap runs the same way round as the face.
@@ -538,12 +538,12 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
         return Err(fail("invalid sketch frame"));
     }
     guard("cylinder emboss", || {
-        let rec = record(body)?;
-        if rec.faces.len() > 50_000 || rec.edges.len() > 200_000 {
+        let faces = brep_face_count(body)?;
+        if faces > 50_000 || body.edge_count() > 200_000 {
             return Err(fail("target exceeds face work limit"));
         }
         let tol = (body.size() * 1e-8).max(1e-8);
-        let surfaces: Vec<Option<Surf>> = (0..rec.faces.len()).map(|f| surf_of(&rec, f)).collect();
+        let surfaces: Vec<Option<Surf>> = (0..faces).map(|f| face_surf(body, f)).collect();
         let mut candidates = Vec::new();
         let mut outlines: std::collections::HashMap<usize, Vec<WallLoop>> = std::collections::HashMap::new();
         // Why a wall's boundary could not be read, kept for the refusal that follows from it.
@@ -644,7 +644,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
         // A complete cylinder or coaxial sleeve is checked against its own walls; any other body
         // is bounded by the picked face, and the raised or sunk material is checked against the
         // whole body after the profiles are mapped.
-        let whole = if outline.is_some() { None } else { complete_wall(&rec, &surfaces, o, axis, r, outside, tol) };
+        let whole = if outline.is_some() { None } else { complete_wall(body, &surfaces, o, axis, r, outside, tol) };
         let (lo, hi) = match whole {
             Some(w) => (w.lo, w.hi),
             None => {
@@ -662,10 +662,14 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
         let s0 = (plane.origin - o).dot(tangent);
         let z0 = (plane.origin - o).dot(axis);
         let turned = match whole.and_then(|_| wall_segments(plane, regions, s0, z0, tangent, axis)) {
-            Some(segs) => turned_clear(body, &rec, fi, &flat::Axes { o, axis, radial, tangent, r }, (alo, ahi), &segs, tol)?,
+            Some(segs) => turned_clear(body, &surfaces, fi, &flat::Axes { o, axis, radial, tangent, r }, (alo, ahi), &segs, tol)?,
             None => None,
         };
-        let (rec, alo, ahi) = turned.unwrap_or((rec, alo, ahi));
+        // The record the result is assembled from: the turned body's, or the body's own.
+        let (rec, alo, ahi) = match turned {
+            Some(t) => t,
+            None => (record(body)?, alo, ahi),
+        };
         // A partial outside wall carries the wrap on onto the planes tangent to it (#5358).
         let flats = if whole.is_none() && outside && outline.is_none() {
             flat::tangent_flats(body, &surfaces, fi, &flat::Axes { o, axis, radial, tangent, r }, (alo, ahi), (lo, hi), tol)
@@ -973,8 +977,9 @@ struct WholeWall {
 /// radius `r`: one shell of at most 16 faces, every face that wall, a coaxial wall across the
 /// material, or one of two planar endcaps square to the axis. `None` for any other body (a
 /// partial wall).
-fn complete_wall(rec: &Brep, surfaces: &[Option<Surf>], o: Vec3, axis: Vec3, r: f64, outside: bool, tol: f64) -> Option<WholeWall> {
-    if rec.shells.len() != 1 || rec.faces.len() > 16 || rec.edges.len() > 256 {
+fn complete_wall(body: &Body, surfaces: &[Option<Surf>], o: Vec3, axis: Vec3, r: f64, outside: bool, tol: f64) -> Option<WholeWall> {
+    let topology = body.topology();
+    if topology.shell_count() != 1 || topology.face_count() > 16 || topology.edge_count() > 256 {
         return None;
     }
     let mut caps = Vec::new();
@@ -1018,17 +1023,18 @@ fn wall_segments(plane: &Plane, regions: &[Region2], s0: f64, z0: f64, tangent: 
 }
 
 /// For profile segments `segs` (wall coordinates) on a complete cylinder's wall face `face` of
-/// the record `rec`, whose angles are `angles` (from `axes.radial` towards `axes.tangent`): when
-/// a segment reaches the face's seam, as the wrap's own check finds it, and the profiles' span
-/// overlaps the face's angles and is narrower than the face, the body's record turned about the
-/// axis so the face's angles centre on the span, with the face's angles read again from it (on
-/// the span's turn). `None` when the profiles keep clear of the seam, lie off the face's angles
-/// or cannot fit between them, when a cylinder of the body is in more than one face, or when a
-/// face of the turned record is not that of `rec` to `tol` (a cap off square or a wall off the
-/// axis by more, or faces numbered afresh): the wrap then goes on, or refuses, as before.
+/// `body`, whose faces lie on `surfaces` and whose angles are `angles` (from `axes.radial` towards
+/// `axes.tangent`): when a segment reaches the face's seam, as the wrap's own check finds it, and
+/// the profiles' span overlaps the face's angles and is narrower than the face, the record of the
+/// body turned about the axis so the face's angles centre on the span, with the face's angles
+/// read again from the turned body (on the span's turn). `None` when the profiles keep clear of
+/// the seam, lie off the face's angles or cannot fit between them, when a cylinder of the body is
+/// in more than one face, or when a face of the turned body is not on its surface in `surfaces`
+/// to `tol` (a cap off square or a wall off the axis by more, or faces numbered afresh): the wrap
+/// then goes on, or refuses, as before.
 fn turned_clear(
     body: &Body,
-    rec: &Brep,
+    surfaces: &[Option<Surf>],
     face: usize,
     axes: &flat::Axes,
     angles: (f64, f64),
@@ -1044,8 +1050,9 @@ fn turned_clear(
     // The turn moves only seams where each cylinder of the body is one face. A cylinder in
     // several faces (a wall split along its axis) has edges of the design's own between them,
     // which the turn would carry round, and the other pieces with them.
-    let cylinders: Vec<(f64, bool)> = (0..rec.faces.len())
-        .filter_map(|f| match surf_of(rec, f) {
+    let cylinders: Vec<(f64, bool)> = surfaces
+        .iter()
+        .filter_map(|s| match *s {
             Some(Surf::Cylinder { r, convex, .. }) => Some((r, convex)),
             _ => None,
         })
@@ -1060,9 +1067,8 @@ fn turned_clear(
     let centre = 0.5 * (xlo + xhi) / r;
     // A turn about `radial × tangent` carries angles from `radial` towards `tangent`.
     let turned = solidcraft_kernel::transform(body, Vec3::ZERO, o, radial.cross(tangent), centre - 0.5 * (alo + ahi))?;
-    let moved = record(&turned)?;
     let size = body.size();
-    let same = |f: usize| match (surf_of(rec, f), surf_of(&moved, f)) {
+    let same = |f: usize| match (surfaces.get(f).copied().flatten(), face_surf(&turned, f)) {
         (Some(Surf::Plane { n, d }), Some(Surf::Plane { n: m, d: e })) => (n - m).len() * size + (d - e).abs() <= tol,
         (Some(Surf::Cylinder { o: p, a, r: s, convex }), Some(Surf::Cylinder { o: q, a: b, r: t, convex: c })) => {
             let off = (q - p) - a * (q - p).dot(a);
@@ -1070,12 +1076,12 @@ fn turned_clear(
         }
         _ => false,
     };
-    if moved.faces.len() != rec.faces.len() || !(0..rec.faces.len()).all(same) {
+    if brep_face_count(&turned)? != surfaces.len() || !(0..surfaces.len()).all(same) {
         return Ok(None);
     }
     let Some((lo, hi)) = wall_angles(&turned, face, o, axis, radial, tangent) else { return Ok(None) };
     let shift = std::f64::consts::TAU * ((centre - 0.5 * (lo + hi)) / std::f64::consts::TAU).round();
-    Ok(Some((moved, lo + shift, hi + shift)))
+    Ok(Some((record(&turned)?, lo + shift, hi + shift)))
 }
 
 /// `x` brought to (-pi, pi].
@@ -2529,6 +2535,7 @@ fn validate_profiles(regions: &[Region2], tol: f64) -> Result<()> {
 mod tests {
     use super::*;
     use solidcraft_geom::prelude::*;
+    use solidcraft_kernel::offset::surf_of;
     fn profile() -> Region2 {
         Region2 { outer: Loop2::polygon(&[Vec2::new(-2., 5.), Vec2::new(2., 5.), Vec2::new(2., 10.), Vec2::new(-2., 10.)]), holes: vec![] }
     }
