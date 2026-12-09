@@ -1370,6 +1370,9 @@ pub struct BlendCurveParams {
     /// g1 (the default), g2, g3 or g4.
     #[serde(default)]
     pub continuity: Option<BlendContinuity>,
+    /// Make the blend curve construction geometry, which is not part of a profile. Default: false.
+    #[serde(default)]
+    pub construction: Option<bool>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
