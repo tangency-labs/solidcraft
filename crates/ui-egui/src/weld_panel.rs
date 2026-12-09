@@ -290,10 +290,16 @@ impl WeldPanelState {
     pub fn first_height(&self) -> &str {
         Some(self.size.h1.trim()).filter(|v| !v.is_empty()).unwrap_or(HALF_HEIGHT)
     }
-    /// The second half's height: the one typed (the last used in this panel), else the first
-    /// half's.
+    /// The second half's height: the one typed (the last used in this panel), else
+    /// [`Self::second_height_default`].
     pub fn second_height(&self) -> &str {
-        Some(self.size.h2.trim()).filter(|v| !v.is_empty()).unwrap_or_else(|| self.first_height())
+        Some(self.size.h2.trim()).filter(|v| !v.is_empty()).unwrap_or_else(|| self.second_height_default())
+    }
+    /// The second half's height before one is typed: the first half's where that half has a
+    /// height (not flat), else [`HALF_HEIGHT`], so a flat first half's leftover draft is not
+    /// carried over.
+    pub fn second_height_default(&self) -> &str {
+        if self.face == Face::Flat { HALF_HEIGHT } else { self.first_height() }
     }
     pub fn pick_type(&mut self, weld_type: WeldType) {
         if self.weld_type == weld_type {

@@ -1019,6 +1019,29 @@ fn half_rows_of_a_concave_and_a_convex_half_bulge_both_ways() {
     }
 }
 
+/// A shallow half away from the origin keeps its corner: read off its half-chord's middle, not
+/// off a circle's centre billions of mm away, so `2 h / (1 - x^2)` off that middle to within
+/// rounding of the feet (the centre's form missed it by about 1e-5 mm at a 1e-10 mm sagitta).
+#[test]
+fn a_shallow_half_far_from_the_origin_keeps_its_corner() {
+    let f1 = Point3::new(1000.0, 2000.0, -500.0);
+    let f2 = f1 + Vec3::new(10.0, 0.0, 0.0);
+    for h in [1e-10, -1e-13, 1e-16] {
+        let (p, w) = half_rows(
+            f1,
+            f2,
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            [h, 0.0],
+        )
+        .unwrap();
+        let x = 2.0 * h / 5.0;
+        let want = f1 + Vec3::new(2.5, 2.0 * h / (1.0 - x * x), 0.0);
+        assert!((p[1] - want).length() <= 1e-12, "{h}: {:?} {want:?}", p[1]);
+        assert!((w[1] - 1.0).abs() <= 1e-15, "{h}: {w:?}");
+    }
+}
+
 /// A half stops short of a half circle: its piece's weight stays at least `MIN_HALF_WEIGHT`
 /// (0.05), so its sagitta at most `half_circle_bound`, `(l / 2) sqrt(0.95 / 1.05)`. On a 5 mm
 /// half-chord a half at the float below that bound is drawn, its weight at the floor; one a

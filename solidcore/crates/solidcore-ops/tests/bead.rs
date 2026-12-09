@@ -5,8 +5,8 @@
 
 use solidcore::surface::procedural_blend::bead::half_circle_bound;
 use solidcore_ops::bead::{
-    beads, between_angle, inside_corners, meet_angle, meet_read, pair_angle, weld_among, weld_body,
-    BeadFace, Between, End, Joint, Meet, Placed, Run, Size,
+    beads, between_angle, inside_corners, legs_and_throat, meet_angle, meet_read, pair_angle,
+    weld_among, weld_body, BeadFace, Between, End, Joint, Meet, Placed, Run, Size,
 };
 use solidcore_ops::boolean::imprint;
 use solidcore_ops::boolean::union_all;
@@ -1883,4 +1883,70 @@ fn two_half_beads_wrap_round_an_outside_corner_with_each_half_on_its_own_face() 
             "section {i}"
         );
     }
+}
+
+/// Sized by its throat, a concave half past its bound is refused with a fit that holds at the
+/// same throat (#29353): the half's dip grows the throat's legs, so the kernel's fit at the legs
+/// it built (about 0.79 for a 3 mm throat and a 1.2 deep half: legs about 5.4) shrinks the legs
+/// to about 4.9, where about 0.72 fits, and would be refused again. The named fit is below that,
+/// and a retry at it, still sized by the throat, builds, for either half.
+#[test]
+fn a_concave_half_sized_by_its_throat_is_refused_with_a_fit_at_that_throat() {
+    let t = tee(0.0);
+    let (e, order) = record_edge_at(&t, [45.0, 50.0, 10.0]);
+    let runs = [Run {
+        edge: e,
+        faces: None,
+        size: Size::Throat(3.0),
+    }];
+    let square = [End::Square; 2];
+    for (face, kind) in [
+        (BeadFace::Halves([-1.2, 0.0]), FitKind::SagittaFirstHalf),
+        (BeadFace::Halves([0.2, -1.2]), FitKind::SagittaSecondHalf),
+    ] {
+        let got = weld_body(&t, &order, &runs, face, &[], square);
+        let Err(Error::TooLarge {
+            size, kind: got, ..
+        }) = got
+        else {
+            panic!("{face:?}: {got:?}")
+        };
+        assert_eq!(got, kind, "{face:?}");
+        assert!(size > 0.0 && size < 0.75, "{face:?}: {size}");
+        let BeadFace::Halves([a, b]) = face else {
+            panic!("{face:?}")
+        };
+        let retry = match kind {
+            FitKind::SagittaFirstHalf => BeadFace::Halves([-size, b]),
+            _ => BeadFace::Halves([a, -size]),
+        };
+        weld_body(&t, &order, &runs, retry, &[], square).unwrap();
+    }
+}
+
+/// [`legs_and_throat`] gives no sizes for halves the build refuses between two planes (#29353),
+/// as for an arc past its bound: 5 mm legs at 90 degrees take a 2 mm convex half on neither
+/// side (its half circle's bound there is about 1.68), by legs or by the throat of those legs,
+/// and take a 1 mm one.
+#[test]
+fn legs_and_throat_gives_no_sizes_for_a_half_past_its_bound() {
+    let right = std::f64::consts::FRAC_PI_2;
+    let throat = 5.0 / std::f64::consts::SQRT_2;
+    for face in [BeadFace::Halves([2.0, 0.0]), BeadFace::Halves([0.0, 2.0])] {
+        assert_eq!(
+            legs_and_throat(Size::Legs([5.0; 2]), right, face),
+            None,
+            "{face:?}"
+        );
+        assert_eq!(
+            legs_and_throat(Size::Throat(throat), right, face),
+            None,
+            "{face:?}"
+        );
+    }
+    let (legs, a) =
+        legs_and_throat(Size::Legs([5.0; 2]), right, BeadFace::Halves([1.0, 0.0])).unwrap();
+    assert_eq!(legs, [5.0; 2]);
+    assert!((a - throat).abs() <= 1e-12, "{a}");
+    assert!(legs_and_throat(Size::Throat(throat), right, BeadFace::Halves([1.0, 0.0])).is_some());
 }

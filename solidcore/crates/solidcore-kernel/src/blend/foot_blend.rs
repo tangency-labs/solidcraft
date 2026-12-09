@@ -77,8 +77,8 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::surface::procedural_blend::bead::{
-    half_bound, half_sagitta_bound, overhang_bound, sagitta_bound, BeadFace, HALF_WEIGHT_ROUNDING,
-    MIN_HALF_WEIGHT,
+    half_bound, half_sagitta_bound, overhang_bound, planar_half_bound, sagitta_bound, BeadFace,
+    HALF_WEIGHT_ROUNDING, MIN_HALF_WEIGHT,
 };
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
@@ -1987,15 +1987,7 @@ impl FootBlend {
             let sagitta = part.sagitta;
             let bound = match part.half {
                 None => BeadDefinition { chamfer, sagitta }.bound(sagitta),
-                Some(i) => {
-                    let flat = BeadDefinition {
-                        chamfer,
-                        sagitta: 0.0,
-                    };
-                    let (half, [t1, t2]) = (flat.chord() / 2.0, flat.toe_angles());
-                    let (own, other) = if i == 0 { (t1, t2) } else { (t2, t1) };
-                    half_bound(half_sagitta_bound(half, own, sagitta), half, other, sagitta)
-                }
+                Some(i) => planar_half_bound(&chamfer, i, sagitta),
             };
             // the float below the open bound, as `BeadDefinition::new` names it
             let fit = if bound > 0.0 {
@@ -5575,8 +5567,8 @@ fn split_halves(net: &BSplineSurface) -> Result<([BSplineSurface; 2], BSplineCur
         }
     };
     let column = |j: usize| -> Result<(Vec<Point3>, Vec<f64>)> {
-        let mut points = Vec::with_capacity(count / ACROSS);
-        let mut weights = Vec::with_capacity(count / ACROSS);
+        let mut points = Vec::new();
+        let mut weights = Vec::new();
         for i in 0..count / ACROSS {
             let k = i * ACROSS + j;
             let (Some(&p), Some(w)) = (c.control_points.get(k), weight(k)) else {
@@ -5591,8 +5583,8 @@ fn split_halves(net: &BSplineSurface) -> Result<([BSplineSurface; 2], BSplineCur
     };
     let columns = (0..ACROSS).map(column).collect::<Result<Vec<_>>>()?;
     let half = |first: usize| -> Result<BSplineSurface> {
-        let mut points = Vec::with_capacity(3 * count / ACROSS);
-        let mut weights = Vec::with_capacity(3 * count / ACROSS);
+        let mut points = Vec::new();
+        let mut weights = Vec::new();
         for i in 0..count / ACROSS {
             for j in first..first + 3 {
                 let (Some(p), Some(w)) = (

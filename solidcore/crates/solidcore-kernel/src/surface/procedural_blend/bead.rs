@@ -357,9 +357,10 @@ pub fn half_bound(own: f64, half_chord: f64, other_toe: f64, sagitta: f64) -> f6
 /// meeting on the chord's middle `m`: control points `[f1, c1, m, c2, f2]` and weights `[1, w1,
 /// 1, w2, 1]`. Each piece is the exact arc over its half-chord at its own sagitta, on the side
 /// `convex` gives for a positive one ([`BeadArc::new`] for that half): its corner where the
-/// half-arc's end tangents meet, `radius / cos(turn / 2)` from the centre at the angle `turn /
-/// 2`, its weight `cos(turn / 2)`, as each piece of [`BeadArc::rows`] is. A half at 0 is the
-/// straight piece: its corner the half-chord's middle, its weight 1.
+/// half-arc's end tangents meet, `2 h / (1 - x^2)` off the half-chord's middle (`x = 2 |h| /
+/// l`, `l` the half-chord), its weight `(1 - x^2) / (1 + x^2)` (`cos(turn / 2)`), as each piece
+/// of [`BeadArc::rows`] is. A half at 0 is the straight piece: its corner the half-chord's
+/// middle, its weight 1.
 ///
 /// # Errors
 ///
@@ -382,21 +383,24 @@ pub fn half_rows(
     // the section's plane and its convex side, whether or not a half bends
     let c = (f2 - f1).unitize()?;
     let n = along.unitize()?;
-    (convex - c * convex.dot(c) - n * convex.dot(n)).unitize()?;
+    let toward = (convex - c * convex.dot(c) - n * convex.dot(n)).unitize()?;
     let m = f1 + (f2 - f1) * 0.5;
+    // with `x = 2 |h| / l` over the half-chord `l`, the end tangents leave the chord at
+    // `2 atan(x)`: they meet `2 h / (1 - x^2)` off the half-chord's middle, and the weight is
+    // `(1 - x^2) / (1 + x^2)`; read off the middle, not the circle's centre, so a shallow half's
+    // corner is not the difference of two large lengths (`arc_rows_at`'s form)
+    let half = chord / 2.0;
     let piece = |a: Point3, b: Point3, sagitta: f64| -> Result<(Point3, f64)> {
-        if sagitta == 0.0 {
-            return Ok((a + (b - a) * 0.5, 1.0));
-        }
-        let arc = BeadArc::new(a, b, along, convex, sagitta)?;
-        let (s, c) = det::sin_cos(arc.turn / 2.0);
-        if !(c.is_finite() && c >= MIN_HALF_WEIGHT - HALF_WEIGHT_ROUNDING) {
+        let x = 2.0 * sagitta / half;
+        let (under, over) = (1.0 - x * x, 1.0 + x * x);
+        let w = under / over;
+        if !(w.is_finite() && w >= MIN_HALF_WEIGHT - HALF_WEIGHT_ROUNDING) {
             return Err(SolidError::invalid_input(
                 OP,
                 "a bead's half stops short of a half circle (its piece's weight at least 0.05)",
             ));
         }
-        Ok((arc.centre + (arc.x * c + arc.y * s) * (arc.radius / c), c))
+        Ok((a + (b - a) * 0.5 + toward * (2.0 * sagitta / under), w))
     };
     let (c1, w1) = piece(f1, m, sagittas[0])?;
     let (c2, w2) = piece(m, f2, sagittas[1])?;
@@ -409,6 +413,22 @@ pub fn half_rows(
 #[must_use]
 pub fn half_sagitta_bound(half_chord: f64, toe: f64, sagitta: f64) -> f64 {
     sagitta_bound(half_chord, [toe, toe], sagitta)
+}
+
+/// The open bound on half `half`'s sagitta (0 the first, from foot 1; 1 the second) on the side
+/// of `sagitta`, for the bead of `chamfer`'s setbacks between two planes: [`half_bound`] at the
+/// flat bead's toes, the half's own toe for [`half_sagitta_bound`] and the other foot's for
+/// [`other_face_bound`] (the line to the root is the other face there). The closed form a bead
+/// on a straight edge between two planes is bounded by.
+#[must_use]
+pub fn planar_half_bound(chamfer: &ChamferDefinition, half: usize, sagitta: f64) -> f64 {
+    let flat = BeadDefinition {
+        chamfer: *chamfer,
+        sagitta: 0.0,
+    };
+    let (l, [t1, t2]) = (flat.chord() / 2.0, flat.toe_angles());
+    let (own, other) = if half == 0 { (t1, t2) } else { (t2, t1) };
+    half_bound(half_sagitta_bound(l, own, sagitta), l, other, sagitta)
 }
 
 /// The throat of the bead of `chamfer`'s setbacks with the face `face` (the distance from the
@@ -524,6 +544,70 @@ pub fn legs_for_throat(throat: f64, wedge: f64, face: BeadFace) -> Result<f64> {
         }
     }
     Ok(0.5 * (lo + hi))
+}
+
+/// The height a concave half `half` (0 or 1) of the face `halves` takes, refused with the fit
+/// `fit` (a magnitude) at the equal legs [`legs_for_throat`] gives each of `throats` (a throat and
+/// its wedge) for `halves`, once that fit is applied at the same throats: its dip grows each
+/// throat's legs, so a shallower half shrinks them and its bound with them. The bound taken as
+/// growing with the legs in proportion (exact between two planes, where it is a length of the
+/// section), it is the largest `h <= fit` with `h <= fit z(h) / z(halves)` on every throat (by
+/// bisection, at most 100 steps), times `1 - 1e-9` for the rounding of the bound read at other
+/// legs. `None` where no such `h` is above 0, or the legs are not found.
+#[must_use]
+pub fn half_fit_at_throats(
+    halves: [f64; 2],
+    half: usize,
+    fit: f64,
+    throats: &[(f64, f64)],
+) -> Option<f64> {
+    let with = |h: f64| {
+        let mut s = halves;
+        if let Some(s) = s.get_mut(half) {
+            *s = -h;
+        }
+        BeadFace::Halves(s)
+    };
+    let legs = |face: BeadFace| -> Option<Vec<f64>> {
+        throats
+            .iter()
+            .map(|&(a, wedge)| legs_for_throat(a, wedge, face).ok())
+            .collect()
+    };
+    let from = legs(BeadFace::Halves(halves))?;
+    // whether `h` is within the fit, grown or shrunk with every throat's legs
+    let within = |h: f64| -> bool {
+        let Some(to) = legs(with(h)) else {
+            return false;
+        };
+        let ratio = from
+            .iter()
+            .zip(&to)
+            .map(|(z0, z)| z / z0)
+            .fold(f64::INFINITY, f64::min);
+        ratio.is_finite() && ratio > 0.0 && h <= fit * ratio
+    };
+    if !(fit.is_finite() && fit > 0.0) {
+        return None;
+    }
+    let (mut lo, mut hi) = (0.0, fit);
+    if within(hi) {
+        lo = hi;
+    } else {
+        for _ in 0..100 {
+            let mid = 0.5 * (lo + hi);
+            if mid <= lo || mid >= hi {
+                break;
+            }
+            if within(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+    }
+    let h = lo * (1.0 - 1e-9);
+    (h > 0.0).then_some(h)
 }
 
 /// One section's arc: its circle's centre and radius, the unit axes `x` (from the centre to

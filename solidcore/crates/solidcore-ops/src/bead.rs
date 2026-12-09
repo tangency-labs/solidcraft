@@ -26,7 +26,7 @@ use solidcore::error::{FitMeasure, TargetEdge};
 /// its own sagitta ([`weld_body`], [`weld_among`], [`legs_and_throat`]): the kernel's.
 pub use solidcore::surface::procedural_blend::bead::BeadFace;
 use solidcore::surface::procedural_blend::bead::{
-    legs_for_throat, throat_of, BeadDefinition, BeadSpan,
+    half_fit_at_throats, legs_for_throat, planar_half_bound, throat_of, BeadDefinition, BeadSpan,
 };
 use solidcore::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 use solidcore::topology::FaceId;
@@ -284,6 +284,7 @@ pub fn weld_body(
     let (copy, mapped) = body.copy_with_order(order)?;
     with_body("weld_body", &copy, |k, b| {
         let (mut edges, mut sizes, mut pairs) = (Vec::new(), Vec::new(), Vec::new());
+        let mut throats = Vec::new();
         for r in runs {
             let Some(&e) = mapped.edges.get(r.edge) else {
                 return Ok(Err(Error::Argument));
@@ -296,7 +297,10 @@ pub fn weld_body(
                 None => None,
             };
             let legs = match r.size {
-                Size::Legs(legs) => legs,
+                Size::Legs(legs) => {
+                    throats.push(None);
+                    legs
+                }
                 Size::Throat(a) => {
                     let angle = match solidcore::blend::weld_bead::pair_angle(k, b, e, pair) {
                         Ok(angle) => angle,
@@ -306,6 +310,7 @@ pub fn weld_body(
                     if !ok(leg) {
                         return Ok(Err(Error::Argument));
                     }
+                    throats.push(Some((a, angle)));
                     [leg; 2]
                 }
             };
@@ -331,7 +336,22 @@ pub fn weld_body(
             ends.map(bead_end),
         ) {
             Ok(bead) => bead,
-            Err(e) => return refused(k, b, e).map(Err),
+            Err(e) => {
+                let fit = throat_fit(face, &sizes, &throats, &e, |face, sizes| {
+                    bead_body(
+                        k,
+                        b,
+                        &edges,
+                        sizes,
+                        face,
+                        &pairs,
+                        &along,
+                        ends.map(bead_end),
+                    )
+                    .map(drop)
+                });
+                return refused_at_throat(k, b, e, fit).map(Err);
+            }
         };
         Ok(finish_under(k, bead, Expect::SOLID, Contract::Closed)?
             .map(|(bead, proof)| Body::held(bead, proof)))
@@ -442,6 +462,7 @@ pub fn weld_among(
         let mut refs: Vec<&mut Brep> = guards.iter_mut().map(|g| &mut **g).collect();
         let mut placed = Vec::with_capacity(joints.len());
         let mut sizes = Vec::with_capacity(joints.len());
+        let mut throats = Vec::with_capacity(joints.len());
         for joint in joints {
             if let Placed::Meet(meet) = *joint {
                 let found = match meet_joints(k, &copies, &refs, &meet) {
@@ -451,10 +472,13 @@ pub fn weld_among(
                 let Some((first, _)) = found.first() else {
                     return first_refused(k, &refs, no_meeting());
                 };
-                let legs = match meet.size {
-                    Size::Legs(legs) => legs,
+                let (legs, throat) = match meet.size {
+                    Size::Legs(legs) => (legs, None),
                     Size::Throat(a) => match angle_of(k, &refs, first) {
-                        Ok(angle) => [legs_for_throat(a, angle, face).unwrap_or(f64::NAN); 2],
+                        Ok(angle) => (
+                            [legs_for_throat(a, angle, face).unwrap_or(f64::NAN); 2],
+                            Some((a, angle)),
+                        ),
                         Err(e) => return first_refused(k, &refs, e),
                     },
                 };
@@ -462,10 +486,11 @@ pub fn weld_among(
                     return Ok(Err(Error::Argument));
                 }
                 sizes.extend(found.iter().map(|_| ChamferSize::Distances(legs)));
+                throats.extend(found.iter().map(|_| throat));
                 placed.extend(found.into_iter().map(|(joint, _)| joint));
                 continue;
             }
-            let (bead_joint, size) = match *joint {
+            let (bead_joint, size, throat) = match *joint {
                 Placed::Run { part, run } => {
                     let (Some((_, mapped)), Some(b)) = (copies.get(part), refs.get(part)) else {
                         return Ok(Err(Error::Argument));
@@ -480,12 +505,15 @@ pub fn weld_among(
                         },
                         None => None,
                     };
-                    let size = match run.size {
-                        Size::Legs(legs) => Size::Legs(legs),
+                    let (size, throat) = match run.size {
+                        Size::Legs(legs) => (Size::Legs(legs), None),
                         Size::Throat(a) => {
                             match solidcore::blend::weld_bead::pair_angle(k, b, e, pair) {
-                                Ok(angle) => Size::Legs(
-                                    [legs_for_throat(a, angle, face).unwrap_or(f64::NAN); 2],
+                                Ok(angle) => (
+                                    Size::Legs(
+                                        [legs_for_throat(a, angle, face).unwrap_or(f64::NAN); 2],
+                                    ),
+                                    Some((a, angle)),
                                 ),
                                 Err(e) => return refused(k, b, e).map(Err),
                             }
@@ -498,6 +526,7 @@ pub fn weld_among(
                             pair,
                         },
                         size,
+                        throat,
                     )
                 }
                 Placed::Between(between) => {
@@ -505,16 +534,19 @@ pub fn weld_among(
                         Ok(j) => j,
                         Err(e) => return Ok(Err(e)),
                     };
-                    let size = match between.size {
-                        Size::Legs(legs) => Size::Legs(legs),
+                    let (size, throat) = match between.size {
+                        Size::Legs(legs) => (Size::Legs(legs), None),
                         Size::Throat(a) => match angle_of(k, &refs, &joint) {
-                            Ok(angle) => {
-                                Size::Legs([legs_for_throat(a, angle, face).unwrap_or(f64::NAN); 2])
-                            }
+                            Ok(angle) => (
+                                Size::Legs(
+                                    [legs_for_throat(a, angle, face).unwrap_or(f64::NAN); 2],
+                                ),
+                                Some((a, angle)),
+                            ),
                             Err(e) => return first_refused(k, &refs, e),
                         },
                     };
-                    (joint, size)
+                    (joint, size, throat)
                 }
                 Placed::Meet(_) => continue,
             };
@@ -526,6 +558,7 @@ pub fn weld_among(
             }
             placed.push(bead_joint);
             sizes.push(ChamferSize::Distances(legs));
+            throats.push(throat);
         }
         let mut along = Vec::new();
         for &[from, to] in spans {
@@ -544,7 +577,24 @@ pub fn weld_among(
             ends.map(bead_end),
         ) {
             Ok(bead) => bead,
-            Err(e) => return first_refused(k, &refs, e),
+            Err(e) => {
+                let fit = throat_fit(face, &sizes, &throats, &e, |face, sizes| {
+                    beads_among(
+                        k,
+                        &mut refs,
+                        &placed,
+                        sizes,
+                        face,
+                        &along,
+                        ends.map(bead_end),
+                    )
+                    .map(drop)
+                });
+                return match refs.first() {
+                    Some(b) => refused_at_throat(k, b, e, fit).map(Err),
+                    None => Ok(Err(Error::Argument)),
+                };
+            }
         };
         Ok(finish_under(k, bead, Expect::SOLID, Contract::Closed)?
             .map(|(bead, proof)| Body::held(bead, proof)))
@@ -909,7 +959,9 @@ fn angle_and_middle(
 /// sagitta `> 0` convex, `< 0` concave; or two halves, [`BeadFace`]), as the kernel builds the
 /// bead: a throat gives the kernel's equal legs for it, legs the kernel's throat of them. `None`
 /// where the kernel has no bead for them (an angle it cannot fill, a size or a sagitta that is
-/// not finite, a size that is not positive).
+/// not finite, a size that is not positive, an arc's sagitta past its bound at given legs, a
+/// half past its bound between two planes at its legs, [`planar_half_bound`]: the build refuses
+/// it there, and this has no body to read another joint's bound on).
 #[must_use]
 pub fn legs_and_throat(
     size: Size,
@@ -918,9 +970,19 @@ pub fn legs_and_throat(
 ) -> Option<([f64; 2], f64)> {
     let face = face.into();
     let positive = |l: f64| l.is_finite() && l > 0.0;
+    // each half below its bound between two planes at the legs, as the build bounds it there
+    let halves_fit = |legs: [f64; 2]| -> Option<()> {
+        let BeadFace::Halves(sagittas) = face else {
+            return Some(());
+        };
+        let chamfer = ChamferDefinition::new(ChamferSize::Distances(legs), angle).ok()?;
+        let fits = |(i, &s): (usize, &f64)| s.abs() < planar_half_bound(&chamfer, i, s);
+        sagittas.iter().enumerate().all(fits).then_some(())
+    };
     match size {
         Size::Throat(a) => {
             let leg = legs_for_throat(a, angle, face).ok()?;
+            halves_fit([leg; 2])?;
             (positive(a) && positive(leg)).then_some(([leg; 2], a))
         }
         Size::Legs(legs) => {
@@ -929,12 +991,138 @@ pub fn legs_and_throat(
                 BeadFace::Arc(sagitta) => BeadDefinition::new(chamfer, sagitta).ok()?.throat(),
                 BeadFace::Halves(_) => {
                     face.check().ok()?;
+                    halves_fit(legs)?;
                     throat_of(&chamfer, face)
                 }
             };
             positive(throat).then_some((legs, throat))
         }
     }
+}
+
+/// How many retries [`throat_fit`] builds at most.
+const THROAT_FIT_ROUNDS: usize = 4;
+
+/// The fit of a half refused on a bead sized by throats, as [`throat_fit`] found it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AtThroat {
+    /// The throats do not move the kernel's fit: it holds as named.
+    AsNamed,
+    /// The half's fit at the throats.
+    Fit(f64),
+    /// None was kept within [`THROAT_FIT_ROUNDS`]: no size is named.
+    Unsized,
+}
+
+/// A fit that holds at the same throats, for a concave half the kernel refused (`refused`) on a
+/// bead with the face `face`, its joints built at `sizes`, each sized by its throat where
+/// `throats` gives that throat and the joint's angle. A concave half's dip grows a throat's legs
+/// ([`legs_for_throat`]), so the fit the kernel names at the legs it built is too deep once it
+/// is applied at the same throat: the legs shrink with the dip, and the bound with them.
+///
+/// The kernel's [`half_fit_at_throats`] gives the half's height at the throats from the fit
+/// named; `build` retries at it, each joint at its legs for it. A refusal of the retry naming
+/// the same half's smaller fit starts the next round from that fit, up to
+/// [`THROAT_FIT_ROUNDS`]; a retry that builds, or is refused for anything else, keeps it.
+///
+/// [`AtThroat::AsNamed`] where the throats do not move the fit: no joint sized by its throat,
+/// an arc, a convex half, a refusal naming no half's fit.
+fn throat_fit(
+    face: BeadFace,
+    sizes: &[ChamferSize],
+    throats: &[Option<(f64, f64)>],
+    refused: &SolidError,
+    mut build: impl FnMut(BeadFace, &[ChamferSize]) -> solidcore::Result<()>,
+) -> AtThroat {
+    let half_of = |e: &SolidError| match e.fit().map(|f| f.measure) {
+        Some(FitMeasure::SagittaFirstHalf) => Some(0),
+        Some(FitMeasure::SagittaSecondHalf) => Some(1),
+        _ => None,
+    };
+    let (BeadFace::Halves(mut at), Some(half), Some(named)) =
+        (face, half_of(refused), refused.fit())
+    else {
+        return AtThroat::AsNamed;
+    };
+    let sized: Vec<(f64, f64)> = throats.iter().flatten().copied().collect();
+    if sized.is_empty() || at.get(half).is_none_or(|&s| s >= 0.0) {
+        return AtThroat::AsNamed;
+    }
+    // each joint's legs with a face: its own, or the equal legs for its throat
+    let legs_at = |face: BeadFace| -> Option<Vec<ChamferSize>> {
+        sizes
+            .iter()
+            .zip(throats)
+            .map(|(&size, throat)| match *throat {
+                None => Some(size),
+                Some((a, angle)) => legs_for_throat(a, angle, face)
+                    .ok()
+                    .filter(|z| z.is_finite() && *z > 0.0)
+                    .map(|z| ChamferSize::Distances([z; 2])),
+            })
+            .collect()
+    };
+    let mut fit = named.size;
+    for _ in 0..THROAT_FIT_ROUNDS {
+        let Some(h) = half_fit_at_throats(at, half, fit, &sized) else {
+            return AtThroat::Unsized;
+        };
+        let mut next = at;
+        if let Some(s) = next.get_mut(half) {
+            *s = h.copysign(*s);
+        }
+        let Some(sizes) = legs_at(BeadFace::Halves(next)) else {
+            return AtThroat::Unsized;
+        };
+        match build(BeadFace::Halves(next), &sizes) {
+            Err(e) if half_of(&e) == Some(half) => match e.fit() {
+                Some(f) if f.size > 0.0 && f.size < h => {
+                    fit = f.size;
+                    at = next;
+                }
+                _ => return AtThroat::Fit(h),
+            },
+            _ => return AtThroat::Fit(h),
+        }
+    }
+    AtThroat::Unsized
+}
+
+/// The kernel's refusal `e` of the beads on `b` as [`refused`] gives it, with the fit
+/// [`throat_fit`] found: its size where it kept one, no size named where it kept none, the
+/// kernel's where the throats do not move it.
+fn refused_at_throat(
+    k: &Kernel,
+    b: &Brep,
+    mut e: SolidError,
+    fit: AtThroat,
+) -> solidcore::Result<Error> {
+    if let (AtThroat::Fit(h), Some(mut kept)) = (fit, e.fit()) {
+        if let SolidError::Failed(f) = &mut e {
+            kept.size = h;
+            f.set_fit(kept);
+        }
+    }
+    Ok(match (fit, refused(k, b, e)?) {
+        (
+            AtThroat::Unsized,
+            Error::TooLarge {
+                kind,
+                at,
+                face,
+                why,
+                ..
+            },
+        ) => Error::TooLarge {
+            size: 0.0,
+            kind,
+            at,
+            face,
+            why,
+            builds: false,
+        },
+        (_, out) => out,
+    })
 }
 
 /// The kernel's refusal `e` of a weld among parts, as [`refused`] gives it on the first part

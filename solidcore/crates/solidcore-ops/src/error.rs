@@ -1681,6 +1681,11 @@ impl std::fmt::Display for Error {
                 }
                 _ => write!(f, "too large: the largest {kind:?} that fits is {size}"),
             },
+            // a half with no size named still names the half
+            Error::TooLarge {
+                kind: kind @ (FitKind::SagittaFirstHalf | FitKind::SagittaSecondHalf),
+                ..
+            } => write!(f, "too large: the {}", kind.word()),
             Error::TooLarge { .. } => write!(f, "too large"),
             Error::BlendNotCertified { halvings, stations } => write!(
                 f,

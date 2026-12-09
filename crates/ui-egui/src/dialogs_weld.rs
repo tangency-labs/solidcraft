@@ -60,11 +60,17 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
             size.insert(key.into(), json!(value));
         }
     }
-    // each half's height and the second half's face (W23): only while the switch is on, on a fillet
+    // each half's height and the second half's face (W23): only while the switch is on, on a
+    // fillet, and a height only for a half that is not flat (a flat half's draft is kept, unsent)
     let halves = p.different_halves && p.weld_type == crate::weld_panel::WeldType::Fillet;
     if halves {
-        size.insert("h".into(), json!(p.first_height()));
-        size.insert("h2".into(), json!(p.second_height()));
+        use crate::weld_panel::Face;
+        if p.face != Face::Flat {
+            size.insert("h".into(), json!(p.first_height()));
+        }
+        if p.face2 != Face::Flat {
+            size.insert("h2".into(), json!(p.second_height()));
+        }
     }
     let face = crate::weld_panel::symbol::face_name;
     let ends = ["square", "tapered", "rounded"].get(p.ends).copied();

@@ -504,7 +504,7 @@ fn angle_notices(weld: &FilletWeld, size: Size, face: BeadFace, angles: &[JointA
     };
     for (height, half) in heights.into_iter().filter(|&(h, _)| h > 0.0) {
         for &JointAngle { angle, joint, .. } in angles {
-            convexity(weld, size, height, half, angle, joint, notices);
+            convexity(weld, built_width(size, face, angle), height, half, joint, notices);
         }
         notices.dedup();
     }
@@ -685,10 +685,20 @@ fn is_tee(parts: &[&Body], bodies: [usize; 2], faces: [usize; 2], p: Vec3) -> bo
     bead::is_tee(parts, bodies, faces, [p.x, p.y, p.z], reach).unwrap_or(false)
 }
 
-/// The notice for a convex face (or its half `half`) of `height` past the standard on joint
-/// `joint`, its faces at `angle`.
-fn convexity(weld: &FilletWeld, size: Size, height: f64, half: Option<u8>, angle: f64, joint: usize, notices: &mut Vec<FilletNotice>) {
-    let (limit, source) = convexity_limit(weld.family, weld.level, face_width(size, angle));
+/// The width of the face the kernel builds for `size` with the face `face` at `angle` (radians):
+/// [`face_width`], but for halves with a concave one, whose dip a throat's legs grow by
+/// ([`bead::legs_and_throat`]): the width between the legs built.
+fn built_width(size: Size, face: BeadFace, angle: f64) -> f64 {
+    match (face, bead::legs_and_throat(size, angle, face)) {
+        (BeadFace::Halves(_), Some((legs, _))) if face.any_concave() => face_width(Size::Legs(legs), angle),
+        _ => face_width(size, angle),
+    }
+}
+
+/// The notice for a convex face (or its half `half`) of `height` past the standard for a face
+/// `width` wide on joint `joint`.
+fn convexity(weld: &FilletWeld, width: f64, height: f64, half: Option<u8>, joint: usize, notices: &mut Vec<FilletNotice>) {
+    let (limit, source) = convexity_limit(weld.family, weld.level, width);
     if height > limit {
         notices.push(FilletNotice::ConvexityPastStandard { joint, height, limit, source, half });
     }
@@ -1421,6 +1431,31 @@ mod tests {
         let (limit, source) = convexity_limit(Family::IsoAluminium, Level::C, 10.0);
         assert!((limit - 3.0).abs() < 1e-12 && source.starts_with("ISO 10042"), "{limit} {source}");
         assert!((convexity_limit(Family::IsoAluminium, Level::D, 10.0).0 - 4.5).abs() < 1e-12);
+    }
+
+    /// W23 (#29353): a convex half is held to the limit of the face the kernel builds. Sized by a
+    /// 3.9 mm throat at 90 degrees, a concave second half's dip grows the legs to about 5.86, so
+    /// the face is about 8.28 wide, past AWS's 8 mm band: 1.7 is within its 3.2 mm limit. With a
+    /// flat second half the face is 7.8 wide (the symmetric width, unchanged): limit 1.6, told.
+    #[test]
+    fn a_convex_half_is_held_to_the_width_a_concave_half_builds() {
+        let part = tee();
+        let mut w = weld(&part, vec![FilletPick::Edge([45.0, 50.0, 10.0])], FilletSize::Throat(3.9), FilletFace::Flat);
+        w.family = Family::Aws;
+        let joint = JointAngle { angle: std::f64::consts::FRAC_PI_2, joint: 1, tee: false };
+        let told = |face: BeadFace| {
+            let mut notices = Vec::new();
+            angle_notices(&w, Size::Throat(3.9), face, &[joint], &mut notices);
+            notices
+        };
+        assert!(told(BeadFace::Halves([1.7, -0.5])).is_empty(), "the face built is past 8 mm");
+        assert!(
+            matches!(told(BeadFace::Halves([1.7, 0.0])).as_slice(), [FilletNotice::ConvexityPastStandard { half: Some(1), limit, .. }] if (limit - 1.6).abs() < 1e-12),
+            "{:?}",
+            told(BeadFace::Halves([1.7, 0.0]))
+        );
+        // one arc keeps the width it always had, bit for bit
+        assert_eq!(built_width(Size::Throat(3.9), BeadFace::Arc(-0.5), joint.angle).to_bits(), face_width(Size::Throat(3.9), joint.angle).to_bits());
     }
 
     /// A web `web` thick and 40 high standing on the middle of a base `base` thick, 100 by 100,

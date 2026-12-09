@@ -1585,8 +1585,11 @@ pub struct FootRampRecord {
 /// shapes, the face's leg law at a shaped end, the fit
 /// tolerance and the motions its net took) and its net. A kind of its own, so no reader that
 /// predates it can read a bead as another kind. A face of two halves is fields added to it
-/// (`second_half`, `half`): a reader older than the halves would read a half's face as one arc
-/// over the whole chord, and recertifying that face against its net refuses it.
+/// (`second_half`, `half`): a reader older than the halves ignores them and reads a half's face
+/// as one arc over the whole chord at that half's sagitta. Recertifying a curved half's net
+/// against that arc refuses it; a flat half between two planes is not refused, since the whole
+/// chord lies in the same plane and the plane's check does not compare the half's extent with
+/// the chord's. Such a reader keeps that face with a whole-chord definition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FootBlendRecord {
     /// The supports S1, S2, by value (faces: NURBS forms with their kinds).
