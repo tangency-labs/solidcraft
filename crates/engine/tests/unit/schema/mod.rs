@@ -760,6 +760,19 @@ pub(crate) mod where_used {
     #[path = "where_used_tests.rs"]
     mod tests;
 }
+/// [`solidcraft_engine::schema::issues`], with every command family installed first (it looks the
+/// command up, and a test that checks parameters before making a session would see the lookup panic).
+#[allow(dead_code)]
+pub(crate) fn issues(id: &str, params: &serde_json::Value) -> Vec<Issue> {
+    solidcraft_engine_app::install();
+    solidcraft_engine::schema::issues(id, params)
+}
+
+/// A new session for the shared helpers (test_helpers.rs), with every command family installed.
+fn new_session() -> solidcraft_engine::Session {
+    crate::session()
+}
+
 /// The helpers the schema tests share, at the path the tests in src/ use them by.
 #[path = "../../../src/schema/test_helpers.rs"]
 pub(crate) mod tests;

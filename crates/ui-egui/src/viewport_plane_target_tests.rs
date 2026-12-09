@@ -62,7 +62,7 @@ fn create_sketch_picks_an_origin_plane_through_a_body() {
         let hits = crate::viewport::pick(&h.app, &proj, pos);
         let face = hits.iter().find_map(|x| if let Hit::Face { point, .. } = x { Some(*point) } else { None });
         let on_plane = hits.iter().find_map(|x| match x {
-            Hit::Plane { name, point } if name == plane => Some(*point),
+            Hit::Plane { name, point, .. } if name == plane => Some(*point),
             _ => None,
         });
         let (Some(face), Some(on_plane)) = (face, on_plane) else { panic!("{plane}: the box and the plane are under the pointer: {hits:?}") };
@@ -297,7 +297,7 @@ fn origin_axes_are_picked_at_the_size_they_are_drawn() {
         let p = proj.to_screen(Vec3::X * along).expect("in front of the eye");
         crate::viewport::pick(&h.app, &proj, p)
     };
-    assert!(hits_at(arm * 0.9).iter().any(|x| matches!(x, Hit::Axis { name } if name == "X")), "the drawn arm is picked");
+    assert!(hits_at(arm * 0.9).iter().any(|x| matches!(x, Hit::Axis { name, .. } if name == "X")), "the drawn arm is picked");
     assert!(!hits_at(arm * 4.0).iter().any(|x| matches!(x, Hit::Axis { .. })), "past the tip nothing is picked");
 }
 

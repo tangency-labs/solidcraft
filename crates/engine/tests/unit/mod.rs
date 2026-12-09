@@ -47,7 +47,7 @@ pub(crate) mod view_bounds_tests;
 /// these tests cannot name).
 #[allow(clippy::field_reassign_with_default)]
 pub(crate) fn session_with_doc(doc: std::sync::Arc<solidcraft_doc::Document>) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.doc = doc;
     s
 }
