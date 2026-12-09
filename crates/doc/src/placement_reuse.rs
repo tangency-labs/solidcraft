@@ -53,7 +53,8 @@ impl Model {
     /// [`Model::refingerprint`] for a shared document: a proof that held for the results before
     /// is kept for `doc`, since nothing was built differently (pinned body names, say). The
     /// first `keep` results keep their fingerprints: [`Model::pinned_prefix`] of the document
-    /// before the pins, or 0.
+    /// before the pins, or 0. Nothing built differently, nothing read differently: the parameter
+    /// values are those the evaluation just read, and are not worked out again.
     pub fn refingerprint_shared(&mut self, doc: &Arc<Document>, keep: usize) {
         let proven = !self.no_cache
             && self.primed.is_empty()
@@ -62,7 +63,14 @@ impl Model {
                 .as_ref()
                 .is_some_and(|inputs| inputs.state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &self.state_without_beads())))
             && !self.is_stale();
-        self.refingerprint_from(doc, keep);
+        let known = self.evaluated_values.clone();
+        #[cfg(test)]
+        if let Some(known) = &known {
+            // Worked out apart from the counts a test reads of this call.
+            let (afresh, _) = super::cost_tests::measure(|| super::evaluation_values(doc).0);
+            assert_eq!(**known, afresh, "refingerprint_shared: the parameters changed since the evaluation");
+        }
+        self.refingerprint_with(doc, keep, known);
         self.mark_fingerprinted(doc);
         if proven && self.placement_local && invertible_placements(doc) {
             self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state_without_beads()) });
