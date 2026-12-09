@@ -102,6 +102,22 @@ pub(super) fn read(parsed: ParsedDxf, input_bytes: usize) -> Result<DxfFile<DxfS
     Ok(file)
 }
 
+/// A text's angle in degrees. TEXT holds it in group 50. MTEXT holds the direction its lines run
+/// in as the vector 11/21, which is how a rotated one is written; with a group 50 as well, the
+/// later of the two in the record is the one that counts (DXF reference, MTEXT).
+fn text_angle_deg(entity: &Ent) -> f64 {
+    let rotation = entity.get(50);
+    let vector = match (entity.get(11), entity.get(21)) {
+        (Some(x), Some(y)) if entity.kind == "MTEXT" && (x != 0.0 || y != 0.0) => Vec2::new(x, y).angle().to_degrees(),
+        _ => return rotation.unwrap_or(0.0),
+    };
+    let position = |code| entity.f.iter().position(|(field, _)| *field == code);
+    match rotation {
+        Some(rotation) if position(50) > position(11) => rotation,
+        _ => vector,
+    }
+}
+
 fn owned_source(text: &str) -> Result<String> {
     let mut owned = String::new();
     owned.try_reserve_exact(text.len()).map_err(|_| IoError::Invalid("DXF source string allocation failed".into()))?;
@@ -248,7 +264,7 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                         let text = text.trim();
                         budget.charge(text.len(), 1)?;
                         budget.copied(text.len())?;
-                        DxfShape::Text { at: pt(x, y), height: height * k, angle_deg: entity.get(50).unwrap_or(0.0), text: paragraph_text(text)? }
+                        DxfShape::Text { at: pt(x, y), height: height * k, angle_deg: text_angle_deg(&entity), text: paragraph_text(text)? }
                     }
                     _ => omitted(&entity.kind)?,
                 },
