@@ -18623,26 +18623,43 @@ fn with_slivers(
     taken.then_some(tools)
 }
 
+/// Result of checking the host face of a loft end section when end continuity is above G0.
+enum LoftEndDraft {
+    /// Draft angle (0 for a sketch not on a body face or for straight walls square to the face).
+    Angle(f64),
+    /// The host face exists, but its neighbouring faces are not uniform straight or drafted walls.
+    UnsupportedWalls,
+    /// The sketch's host face could not be resolved on its body (for example, cut away earlier).
+    MissingFace(String),
+}
+
 /// The draft a loft end on the section drawn in sketch `sketch` leaves it with to meet the faces
 /// beside it the way its end continuity says (#20545): 0 for a sketch that is not on a body's
 /// face; on a face (a face section's sketch, attached to it), the one draft its walls all have
 /// (`kernel::walls_draft_to`: 0 for straight walls square to it, the angle of planes and cones
-/// drafted alike), and `None` when they have none, which no end above g0 follows exactly.
-fn loft_end_draft(doc: &Document, st: &ModelState, sketch: u64) -> Result<Option<f64>> {
+/// drafted alike), [`LoftEndDraft::UnsupportedWalls`] when they have none, and
+/// [`LoftEndDraft::MissingFace`] when the host face is no longer there on its body (#29700).
+fn loft_end_draft(doc: &Document, st: &ModelState, sketch: u64) -> LoftEndDraft {
     let Some(FeatureKind::Sketch { plane: PlaneRef::Face { anchor: Some(anchor), .. }, .. }) = doc.feature(sketch).map(|f| &f.kind) else {
-        return Ok(Some(0.0));
+        return LoftEndDraft::Angle(0.0);
     };
-    let Some(body) = doc.anchored_body(st, &anchor.target) else { return Ok(Some(0.0)) };
-    let (faces, _) = doc.anchored_face_indices(st, body, &anchor.target)?;
+    let Some(body) = doc.anchored_body(st, &anchor.target) else { return LoftEndDraft::Angle(0.0) };
+    let faces = match doc.anchored_face_indices(st, body, &anchor.target) {
+        Ok((faces, _)) if !faces.is_empty() => faces,
+        Ok(_) => {
+            return LoftEndDraft::MissingFace(format!("{} on `{}` no longer exists", doc.describe_face_target(&anchor.target), anchor.target.body));
+        }
+        Err(err) => return LoftEndDraft::MissingFace(err.to_string()),
+    };
     let mut draft = None;
     for face in &faces {
         match (kernel::walls_draft_to(&body.body, *face).flatten(), draft) {
-            (None, _) => return Ok(None),
-            (Some(a), Some(b)) if a != b => return Ok(None),
+            (None, _) => return LoftEndDraft::UnsupportedWalls,
+            (Some(a), Some(b)) if a != b => return LoftEndDraft::UnsupportedWalls,
             (Some(a), _) => draft = Some(a),
         }
     }
-    Ok(Some(draft.unwrap_or(0.0)))
+    LoftEndDraft::Angle(draft.unwrap_or(0.0))
 }
 
 /// The tool bodies a feature adds or removes (extrude, revolve, primitives), in the current state.
@@ -20131,10 +20148,18 @@ fn feature_tools_with_constructor(
                 }
                 let Some(sec) = at else { continue };
                 let which = if end == 0 { "first" } else { "last" };
-                let Some(a) = loft_end_draft(doc, st, sec.sketch.0)? else {
-                    return Err(DocError::Invalid(format!(
-                        "not supported yet: the loft's {which} section is a face whose neighbouring faces are not straight or drafted walls, so an end above g0 cannot follow them: set that end to g0"
-                    )));
+                let a = match loft_end_draft(doc, st, sec.sketch.0) {
+                    LoftEndDraft::Angle(a) => a,
+                    LoftEndDraft::UnsupportedWalls => {
+                        return Err(DocError::Invalid(format!(
+                            "not supported yet: the loft's {which} section is a face whose neighbouring faces are not straight or drafted walls, so an end above g0 cannot follow them: set that end to g0"
+                        )));
+                    }
+                    LoftEndDraft::MissingFace(reason) => {
+                        return Err(DocError::Invalid(format!(
+                            "the loft's {which} section is on a face that is no longer there ({reason}), so an end above g0 cannot follow it: set that end to g0"
+                        )));
+                    }
                 };
                 if a != 0.0 && secs.get(if end == 0 { 0 } else { secs.len().saturating_sub(1) }).is_some_and(|(_, r)| !r.holes.is_empty()) {
                     return Err(DocError::Invalid(format!(
@@ -34086,5 +34111,155 @@ mod blend_failing_edge_diagnostic_tests {
         let copied = retarget_repair_issue(&issue, "A", "B");
         assert_eq!(copied.part, "B");
         assert_eq!(copied.detail, "solid 'B': needs repair before it can be modelled: SMLib's check fails it: 2 failed tests");
+    }
+
+    #[test]
+    fn loft_continuity_explains_missing_host_face_and_suggests_g0() {
+        use solidcraft_sketch::Sketch;
+
+        let rect_sketch = |half: f64| {
+            let mut sk = Sketch::new();
+            let pts: Vec<_> = [(-half, -half), (half, -half), (half, half), (-half, half)]
+                .iter()
+                .map(|(x, y)| sk.add_point(Vec2::new(*x, *y), None).unwrap())
+                .collect();
+            for i in 0..4 {
+                sk.add_line_pts(pts[i], pts[(i + 1) % 4], None).unwrap();
+            }
+            sk
+        };
+
+        let mut doc = Document::new("test");
+        let xy = PlaneRef::Origin { name: "XY".into() };
+        let sk1 = doc.add_feature(FeatureKind::Sketch { plane: xy.clone(), sketch: rect_sketch(20.0) }, None).unwrap();
+        let extent10 = serde_json::from_value(serde_json::json!({"distance": "10"})).unwrap();
+        doc.add_feature(
+            FeatureKind::Extrude {
+                thin: None,
+                sketch: crate::SketchId(sk1),
+                profiles: crate::ProfileSel::All,
+                extent: extent10,
+                operation: crate::Operation::NewBody,
+                targets: Vec::new(),
+            },
+            Some("Extrude1".into()),
+        )
+        .unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let init_errors: Vec<_> = model.results.iter().filter_map(|r| r.error.as_ref().map(|e| (r.id, e.clone()))).collect();
+        assert!(init_errors.is_empty(), "{init_errors:?}");
+        let st = model.state();
+        let body = st.body("Body1").unwrap();
+        let top_idx = body
+            .body
+            .face_sources()
+            .unwrap()
+            .iter()
+            .position(|src| matches!(src, Some(kernel::FaceSource::CertifiedExtrudeCap { high: true, .. })))
+            .unwrap();
+        let picked = body.body.face_plane(top_idx).unwrap();
+        let anchor = doc.capture_face_anchor(body, top_idx, &picked, &[], 0, &[]).unwrap();
+
+        let sk2 = doc
+            .add_feature(
+                FeatureKind::Sketch {
+                    plane: PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)), centred: false },
+                    sketch: rect_sketch(8.0),
+                },
+                Some("Sketch2".into()),
+            )
+            .unwrap();
+        let sk3 = doc
+            .add_feature(
+                FeatureKind::Sketch {
+                    plane: PlaneRef::Offset { base: Box::new(xy.clone()), distance: crate::Expr::new("30") },
+                    sketch: rect_sketch(6.0),
+                },
+                Some("Sketch3".into()),
+            )
+            .unwrap();
+        // Cut away Extrude1's entire top cap while keeping Body1 intact.
+        let sk_cut = doc
+            .add_feature(
+                FeatureKind::Sketch { plane: PlaneRef::Offset { base: Box::new(xy), distance: crate::Expr::new("6") }, sketch: rect_sketch(25.0) },
+                None,
+            )
+            .unwrap();
+        let extent_cut = serde_json::from_value(serde_json::json!({"distance": "8"})).unwrap();
+        doc.add_feature(
+            FeatureKind::Extrude {
+                thin: None,
+                sketch: crate::SketchId(sk_cut),
+                profiles: crate::ProfileSel::All,
+                extent: extent_cut,
+                operation: crate::Operation::Cut,
+                targets: vec!["Body1".into()],
+            },
+            None,
+        )
+        .unwrap();
+
+        let loft_with = |sections: [u64; 2], continuity: [kernel::Continuity; 2]| {
+            let mut d = doc.clone();
+            d.add_feature(
+                FeatureKind::Loft {
+                    sections: sections
+                        .into_iter()
+                        .map(|s| crate::LoftSection {
+                            sketch: crate::SketchId(s),
+                            profiles: crate::ProfileSel::All,
+                            point: None,
+                            tip: crate::LoftTip::Pointed,
+                        })
+                        .collect(),
+                    rails: Vec::new(),
+                    rail_fit: crate::RailFit::default(),
+                    centerline: None,
+                    connectors: Vec::new(),
+                    leave: Default::default(),
+                    continuity,
+                    operation: crate::Operation::NewBody,
+                    targets: Vec::new(),
+                },
+                Some("LoftTest".into()),
+            )
+            .unwrap();
+            let mut m = Model::new();
+            m.evaluate(&d);
+            m.results.iter().filter_map(|r| r.error.as_ref().map(|e| (r.id, e.clone()))).collect::<Vec<_>>()
+        };
+
+        // Missing host face on the last section with G1/G2 names the last section and suggests g0.
+        for ends in [[kernel::Continuity::G1, kernel::Continuity::G1], [kernel::Continuity::G0, kernel::Continuity::G1]] {
+            let errors = loft_with([sk3, sk2], ends);
+            assert_eq!(errors.len(), 1, "{ends:?}: {errors:?}");
+            let msg = &errors[0].1;
+            assert!(
+                msg.contains("the loft's last section is on a face that is no longer there")
+                    && msg.contains("no longer exists")
+                    && msg.contains("set that end to g0"),
+                "{ends:?}: {msg}"
+            );
+        }
+
+        // Missing host face on the first section with G1/G2 names the first section and suggests g0.
+        for ends in [[kernel::Continuity::G1, kernel::Continuity::G0], [kernel::Continuity::G2, kernel::Continuity::G0]] {
+            let errors = loft_with([sk2, sk3], ends);
+            assert_eq!(errors.len(), 1, "{ends:?}: {errors:?}");
+            let msg = &errors[0].1;
+            assert!(
+                msg.contains("the loft's first section is on a face that is no longer there")
+                    && msg.contains("no longer exists")
+                    && msg.contains("set that end to g0"),
+                "{ends:?}: {msg}"
+            );
+        }
+
+        // Setting the missing-face end to G0 builds cleanly.
+        for ends in [[kernel::Continuity::G1, kernel::Continuity::G0], [kernel::Continuity::G0, kernel::Continuity::G0]] {
+            let errors = loft_with([sk3, sk2], ends);
+            assert!(errors.is_empty(), "{ends:?}: {errors:?}");
+        }
     }
 }
