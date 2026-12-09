@@ -67,7 +67,7 @@ use crate::geom::object::{BrepStore, FaceKey, ObjectRef, Shape, ShapeMember};
 use crate::geom::solution_array::{
     ObjectKind, Solution, SolutionArray, SolutionObject, SolutionType,
 };
-use crate::geom::tol::{context_xsect_tol_3d, SmallTopoType, ZONE_TOL_3D};
+use crate::geom::tol::{context_xsect_tol_3d, SmallTopoType};
 use crate::geom::tools::{self, EdgePick};
 use crate::heal::gap::GapFunction;
 use crate::intersect::point_class::{PointClassType, PointClassification};
@@ -900,16 +900,19 @@ pub fn face_bounding_box(k: &Kernel, brep: &Brep, face: FaceId, tight: bool) -> 
 }
 
 /// The loose box of `face` ([`face_bounding_box`]) grown by the face's tolerance, and at least
-/// [`ZONE_TOL_3D`], the zone tolerance the closest-point solve works to (not upstream). A point
-/// further than `r` from this box is further than `r` from the face by any distance
-/// [`closest_to_members`] measures to it, so the box can rule a face out of a nearest search.
+/// [`crate::geom::tol::ZONE_TOL_3D`], the zone tolerance the closest-point solve works to (not
+/// upstream). A point further than `r` from this box is further than `r` from the face by any
+/// distance [`closest_to_members`] measures to it, so the box can rule a face out of a nearest
+/// search.
 ///
 /// # Errors
 ///
 /// Those of [`face_bounding_box`]; [`SolidError::NotFound`] for a dangling id.
 pub fn face_reach_box(k: &Kernel, brep: &Brep, face: FaceId) -> Result<Extent3d> {
     let mut x = face_bounding_box(k, brep, face, false)?;
-    x.expand_absolute(crate::topology::face::tolerance(brep, face)?.max(ZONE_TOL_3D));
+    x.expand_absolute(
+        crate::topology::face::tolerance(brep, face)?.max(crate::geom::tol::ZONE_TOL_3D),
+    );
     Ok(x)
 }
 
