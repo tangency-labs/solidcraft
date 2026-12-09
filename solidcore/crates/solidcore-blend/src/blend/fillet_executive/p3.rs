@@ -3273,7 +3273,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         // The session may have diagnosed the off-face rail without finding a size.
         // Keep its sized refusals and let the support-face bound size the unsized ones.
         let trace = match stage.blend_failure() {
-            Some(BlendFailure::NoRoom(NoRoomReason::RailLeavesFace)) if stage.fit().is_none() => {
+            Some(BlendFailure::NoRoom(NoRoomReason::RailLeavesFace))
+                if stage.fit().is_none() && stage.none_builds().is_none() =>
+            {
                 stage.root_cause()
             }
             _ => stage,

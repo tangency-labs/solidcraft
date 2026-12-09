@@ -306,6 +306,7 @@ fn staged(body: &ProductMesh, axis: bool, light: [f64; 3]) -> ProductMesh {
     b
 }
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let args: Vec<_> = std::env::args_os().collect();
     let out = Path::new(args.get(3).ok_or("output folder")?);
     fs::create_dir(out)?;

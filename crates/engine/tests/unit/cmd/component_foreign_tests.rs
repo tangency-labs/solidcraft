@@ -17,7 +17,7 @@ fn volume(s: &mut Session, id: u64) -> f64 {
     run(s, "component.properties", json!({"component": id}))["total"]["volume_mm3"].as_f64().unwrap()
 }
 fn design(name: &str) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.doc_mut().name = name.into();
     s
 }

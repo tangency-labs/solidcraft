@@ -268,7 +268,7 @@ pub struct State {
     /// Keep the filter available through the release frame, after `area` is cleared.
     area_chips: bool,
     chip_rects: Vec<(AreaFilter, Rect)>,
-    chip_touch: Option<(egui::TouchDeviceId, egui::TouchId, AreaFilter, egui::InputState)>,
+    chip_touch: Option<(egui::TouchDeviceId, egui::TouchId, Option<AreaFilter>, egui::InputState)>,
     /// The current press belongs to Select Other (it opened or closed the list): the viewport
     /// doesn't also click, drag or box-select with it.
     held: bool,
@@ -340,24 +340,46 @@ pub(crate) fn area_accept(app: &SolveApp) -> Option<crate::selection::Accept> {
     })
 }
 
+/// No lift follows a lost contact. A new touch must be able to own the next chip.
+pub(crate) fn cancel_area_chip_touch(app: &mut SolveApp, raw: &mut egui::RawInput) {
+    area_chip_input_for_frame(app, raw, true);
+    app.viewport.select_other.chip_touch = None;
+}
+
 /// Reserve a contact that starts on a chip before Pencil mode or camera navigation sees it.
 /// Only a lift on the same chip counts; a slide or cancellation leaves the filter alone.
 pub(crate) fn area_chip_input(app: &mut SolveApp, raw: &mut egui::RawInput) {
+    area_chip_input_for_frame(app, raw, false);
+}
+
+fn area_chip_input_for_frame(app: &mut SolveApp, raw: &mut egui::RawInput, lost: bool) {
     if !app.viewport.select_other.area_chips && app.viewport.select_other.chip_touch.is_none() {
         return;
     }
     let mut picked = None;
-    let mut pointer_rects = Vec::new();
+    let mut pointer_positions = Vec::new();
     let time = raw.time;
+    let mut lost_contacts: Vec<_> = app.viewport.select_other.chip_touch.iter().map(|(device, id, _, _)| (*device, *id)).collect();
     raw.events.retain(|event| {
         let egui::Event::Touch { device_id, id, phase, pos, .. } = event else { return true };
         let s = &mut app.viewport.select_other;
+        if lost {
+            let contact = (*device_id, *id);
+            if *phase == egui::TouchPhase::Start && s.area_chips && s.chip_rects.iter().any(|(_, r)| r.contains(*pos)) {
+                lost_contacts.push(contact);
+            }
+            if lost_contacts.contains(&contact) {
+                pointer_positions.push(*pos);
+                return false;
+            }
+            return true;
+        }
         if *phase == egui::TouchPhase::Start
             && s.area_chips
             && s.chip_touch.is_none()
             && let Some((filter, _)) = s.chip_rects.iter().find(|(_, r)| r.contains(*pos))
         {
-            s.chip_touch = Some((*device_id, *id, *filter, egui::InputState::default()));
+            s.chip_touch = Some((*device_id, *id, Some(*filter), egui::InputState::default()));
         }
         let Some((device, contact, filter, input)) = s.chip_touch.as_mut() else { return true };
         if (*device, *contact) != (*device_id, *id) {
@@ -380,14 +402,15 @@ pub(crate) fn area_chip_input(app: &mut SolveApp, raw: &mut egui::RawInput) {
             1.0,
             egui::InputOptions { max_click_dist: TOUCH_HOLD_SLOP, ..Default::default() },
         );
-        pointer_rects.push(Rect::from_center_size(*pos, vec2(2.0, 2.0)));
+        pointer_positions.push(*pos);
         if *phase == egui::TouchPhase::End
             && s.area_chips
+            && let Some(filter) = *filter
             && input.pointer.could_any_button_be_click()
             && !input.pointer.is_decidedly_dragging()
-            && s.chip_rects.iter().any(|(f, r)| *f == *filter && r.contains(*pos))
+            && s.chip_rects.iter().any(|(f, r)| *f == filter && r.contains(*pos))
         {
-            picked = Some(*filter);
+            picked = Some(filter);
         }
         if matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel) {
             s.chip_touch = None;
@@ -397,8 +420,10 @@ pub(crate) fn area_chip_input(app: &mut SolveApp, raw: &mut egui::RawInput) {
     // Some backends also promote the second contact to pointer events. Keep the first
     // contact's motion and release, which are outside these chip contact positions.
     raw.events.retain(|e| match e {
-        egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => !pointer_rects.iter().any(|r| r.contains(*pos)),
-        egui::Event::PointerGone => pointer_rects.is_empty(),
+        egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => {
+            !pointer_positions.iter().any(|at| Rect::from_center_size(*at, vec2(2.0, 2.0)).contains(*pos))
+        }
+        egui::Event::PointerGone => pointer_positions.is_empty(),
         _ => true,
     });
     if let Some(filter) = picked {
@@ -410,6 +435,9 @@ pub(crate) fn show_area_chips(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(bx) = app.viewport.boxsel.as_ref().filter(|_| app.viewport.select_other.area_chips) else {
         app.viewport.select_other.area_chips = false;
         app.viewport.select_other.chip_rects.clear();
+        if let Some((_, _, filter, _)) = &mut app.viewport.select_other.chip_touch {
+            *filter = None;
+        }
         return;
     };
     let t = Tokens::get();
@@ -710,9 +738,9 @@ pub fn label(app: &SolveApp, sel: &Sel) -> String {
         Sel::Drawing { object, .. } => format!("Drawing object {object}"),
         Sel::Feature { id } => app.session.doc.feature(*id).map(|f| f.name.clone()).unwrap_or_else(|| format!("Feature {id}")),
         Sel::Profile { sketch, index } => format!("Profile {} · {}", index + 1, sketch_name(app, *sketch)),
-        Sel::Plane { name } if matches!(name.as_str(), "XY" | "XZ" | "YZ") => format!("{} Plane", app.preferences.origin_plane_names.label(name)),
-        Sel::Axis { name } if matches!(name.as_str(), "X" | "Y" | "Z") => format!("{name} Axis"),
-        Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name } => {
+        Sel::Plane { name, .. } if matches!(name.as_str(), "XY" | "XZ" | "YZ") => format!("{} Plane", app.preferences.origin_plane_names.label(name)),
+        Sel::Axis { name, .. } if matches!(name.as_str(), "X" | "Y" | "Z") => format!("{name} Axis"),
+        Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. } => {
             crate::dialogs::component_origin_label(&app.session, app.preferences.origin_plane_names, name).unwrap_or_else(|| name.clone())
         }
     }

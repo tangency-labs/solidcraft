@@ -75,6 +75,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::attributes;
+use super::meeting_index::MeetingIndex;
 use super::p1::{
     OffsetExecutive, OffsetOperation, EDGE_NO_VERTEX, NO_NEW_FACE, NO_OFFSET,
     OFFSET_FACE_NO_SURFACE,
@@ -472,7 +473,6 @@ fn meeting_planar_insets(
     operation: &'static str,
 ) -> Result<MeetingInsets> {
     use crate::intersect::point_class::PointClassType;
-    use crate::math::Point3;
     use crate::offset::wall_room::{shell_wall_room, WallRoom};
     use crate::query::api_queries::face_classify_uv;
     let none = MeetingInsets {
@@ -483,49 +483,23 @@ fn meeting_planar_insets(
         return Ok(none);
     }
     let tolerance = original.tolerance();
-    let planar: Vec<_> = planar_walls(kernel, original, open, operation)?
-        .into_iter()
-        .map(|w| (w.face, w.at, w.inward, w.extent, w.edges, w.offset))
-        .collect();
-    // a planar face sharing an edge with both `a` and `b` whose interior lies strictly between
-    // their planes (the cap of the protrusion they bound: its edges with both are convex)
-    let capped = |a: usize, b: usize, pa: Point3, ma: Vec3, gap: f64| {
-        let (Some((_, _, _, _, ea, _)), Some((_, _, _, _, eb, _))) = (planar.get(a), planar.get(b))
-        else {
-            return false;
-        };
-        planar.iter().any(|(_, pc, _, _, ec, _)| {
-            let depth = (*pc - pa).dot(ma);
-            depth > tolerance
-                && depth < gap - tolerance
-                && ec.iter().any(|e| ea.contains(e))
-                && ec.iter().any(|e| eb.contains(e))
-        })
-    };
+    let planar = planar_walls(kernel, original, open, operation)?;
+    // the pairs the opposite-normals, gap and cap tests keep, found without testing every
+    // pair (`MeetingIndex`: the same tests, on the pairs a pre-filter lets through)
+    let index = MeetingIndex::new(&planar, tolerance, wall);
     // every pair of faces whose offsets meet, with its gap, in face order
     let mut pairs = Vec::new();
-    for (i, &(a, pa, ma, ea, _, offset_a)) in planar.iter().enumerate() {
+    for (i, wa) in planar.iter().enumerate() {
         kernel.check_cancelled(operation)?;
-        if !offset_a {
+        if !wa.offset {
             continue;
         }
-        for (j, &(b, pb, mb, eb, _, offset_b)) in planar.iter().enumerate().skip(i + 1) {
-            if !offset_b {
+        for (j, gap) in index.pairs_with(i) {
+            let Some(wb) = planar.get(j) else {
                 continue;
-            }
-            // opposite to within the tolerance over both faces' extent
-            if (ma + mb).length() * ea.union(&eb).max_dimension() > tolerance {
-                continue;
-            }
-            let gap = (pb - pa).dot(ma);
-            // the two insets land on one plane: where they cross instead (a rib or floor
-            // thinner than two walls) the offset leaves that material solid and builds
-            if !(gap > tolerance && (gap - 2.0 * wall).abs() <= tolerance) {
-                continue;
-            }
-            if !capped(i, j, pa, ma, gap) {
-                continue;
-            }
+            };
+            let (a, pa, ma) = (wa.face, wa.at, wa.inward);
+            let (b, pb, mb) = (wb.face, wb.at, wb.inward);
             let mut overlap = false;
             for (from, normal, onto) in [(pa, ma, b), (pb, mb, a)] {
                 let Some(uv) = plane_uv(original, onto, from + normal * gap)? else {
@@ -640,18 +614,18 @@ fn plane_uv(b: &Brep, f: FaceId, p: crate::math::Point3) -> Result<Option<crate:
 }
 
 /// A planar face of a closed solid, as the inset refusals above and below read it.
-struct PlanarWall {
-    face: FaceId,
+pub(super) struct PlanarWall {
+    pub(super) face: FaceId,
     /// An interior point.
-    at: crate::math::Point3,
+    pub(super) at: crate::math::Point3,
     /// The unit normal into the material.
-    inward: Vec3,
+    pub(super) inward: Vec3,
     /// The face's box.
-    extent: crate::geom::extent3d::Extent3d,
+    pub(super) extent: crate::geom::extent3d::Extent3d,
     /// The face's edges.
-    edges: Vec<EdgeId>,
+    pub(super) edges: Vec<EdgeId>,
     /// Whether the face is offset (not open).
-    offset: bool,
+    pub(super) offset: bool,
 }
 
 /// Each planar face of `original` with an interior point and a unit normal into the material
