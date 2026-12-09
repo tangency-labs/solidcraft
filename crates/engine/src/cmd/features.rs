@@ -3035,15 +3035,25 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
     // Per pick: the body it was found on, where it was picked, and how far from that body's edge.
     let mut found: Vec<(usize, String, Vec3, Vec3, f64)> = Vec::new();
     let mut seen: Vec<Vec3> = Vec::new();
+    // Per body named by a `{body, index}` pick, its edges' midpoints, listed on its first such pick
+    // (where a failure to list them is still met) and kept for the rest.
+    let mut mids: std::collections::BTreeMap<&str, Vec<Vec3>> = std::collections::BTreeMap::new();
     for (entry, e) in a.iter().enumerate() {
         let pt = match edge_ref_form(e).map_err(|why| bad(cmd, why))? {
             EdgeRefForm::Point(pt) => pt,
             EdgeRefForm::Index { body, index } => {
                 let idx = index as usize;
                 let b = st.body(body).ok_or_else(|| bad(cmd, format!("no body `{body}`")))?;
-                let tol = (b.body.size() * 2e-3).max(1e-3);
-                let edges = b.body.edges(tol)?;
-                let mid = edges.get(idx).ok_or_else(|| bad(cmd, format!("{body} has no edge {idx}")))?.mid;
+                let listed = match mids.entry(body) {
+                    std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(v) => {
+                        let tol = (b.body.size() * 2e-3).max(1e-3);
+                        #[cfg(test)]
+                        fillet_connected_rounds_tests::EDGE_LISTS.with(|n| n.set(n.get() + 1));
+                        v.insert(b.body.edges(tol)?.into_iter().map(|edge| edge.mid).collect())
+                    }
+                };
+                let mid = *listed.get(idx).ok_or_else(|| bad(cmd, format!("{body} has no edge {idx}")))?;
                 if let Some(i) = st.bodies.iter().position(|m| m.name == b.name) {
                     found.push((agrees(i)?, b.name.clone(), mid, mid, 0.0));
                 }
