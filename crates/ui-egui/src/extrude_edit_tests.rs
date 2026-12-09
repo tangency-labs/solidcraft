@@ -1,5 +1,6 @@
 //! Exercise the actual feature editor, including frames rendered before OK.
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{Extent, FeatureKind};
 use solidcraft_engine::geom::MeshGeom;
@@ -549,8 +550,8 @@ fn adjacent_profiles_from_slanted_face_use_same_merged_centre_as_geometry() {
     h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[2,10]})).unwrap();
     h.app.run("sketch.rectangle.two_point", json!({"p0":[2,0],"p1":[10,10]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
-    let angle = 0.1f64.atan();
-    let point = [2.0 * angle.sin(), 0.0, 10.0 + 2.0 * angle.cos()];
+    let angle = 0.1f64.det_atan();
+    let point = [2.0 * angle.det_sin(), 0.0, 10.0 + 2.0 * angle.det_cos()];
     h.app.run("solid.extrude", json!({"sketch":"Adjacent","distance":10,"from":point,"name":"Depth","body_name":"Main","operation":"new"})).unwrap();
     let mesh = h.app.session.world_state().unwrap().body("Main").unwrap().mesh();
     let min_z = mesh.bounds().min.z;
@@ -558,13 +559,13 @@ fn adjacent_profiles_from_slanted_face_use_same_merged_centre_as_geometry() {
     // middle (x = 5, y = 5) is where a ray up through the solid first meets it.
     let (t, _) = mesh.raycast(cad_values::Vec3::new(5.0, 5.0, 0.0), cad_values::Vec3::new(0.0, 0.0, 1.0)).unwrap();
     let start_z = t;
-    assert!((start_z - (10.0 + 2.0 / angle.cos() - 5.0 * angle.tan())).abs() < 1e-6, "the start follows the face: {start_z}");
+    assert!((start_z - (10.0 + 2.0 / angle.det_cos() - 5.0 * angle.det_tan())).abs() < 1e-6, "the start follows the face: {start_z}");
     open(&mut h);
     let base = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().0;
     assert!((base.z - start_z).abs() < 1e-6, "displayed start {} geometry start {start_z}", base.z);
     // Averaging the two unmerged rectangle loops gives x=3.5; their internal
     // seam must not bias the reference ray used by the extent handle.
-    let unmerged_height = 10.0 + 2.0 / angle.cos() - 3.5 * angle.tan();
+    let unmerged_height = 10.0 + 2.0 / angle.det_cos() - 3.5 * angle.det_tan();
     assert!((base.z - unmerged_height).abs() > 0.01, "fixture must distinguish the raw-profile centre");
     h.step(&json!({"widget":"OK"})).unwrap();
     assert!((h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds().min.z - min_z).abs() < 1e-7);
@@ -580,8 +581,8 @@ fn an_old_extrude_kept_on_its_flat_start_shows_the_arrow_at_that_level() {
     h.app.run("sketch.create", json!({"plane":"XY","name":"Square"})).unwrap();
     h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
-    let angle = 0.1f64.atan();
-    let point = [2.0 * angle.sin(), 0.0, 10.0 + 2.0 * angle.cos()];
+    let angle = 0.1f64.det_atan();
+    let point = [2.0 * angle.det_sin(), 0.0, 10.0 + 2.0 * angle.det_cos()];
     h.app.run("solid.extrude", json!({"sketch":"Square","distance":10,"from":point,"name":"Depth","body_name":"Main","operation":"new"})).unwrap();
     h.app.run("timeline.edit", json!({"feature":"Depth","set":{"extent":{"from_level":true}}})).unwrap();
     let min_z = h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds().min.z;
@@ -675,7 +676,7 @@ fn symmetric_total_distance_preview_handle_drag_apply_and_reopen_agree() {
         open(&mut h);
         let expected_tip = h.at(&json!({"world":[5,5,cap]})).unwrap();
         let handle = h.at(&json!({"handle":"arrow"})).unwrap();
-        assert!((handle[0] - expected_tip[0]).hypot(handle[1] - expected_tip[1]) < 1.0, "{convention}: {handle:?} expected {expected_tip:?}");
+        assert!((handle[0] - expected_tip[0]).det_hypot(handle[1] - expected_tip[1]) < 1.0, "{convention}: {handle:?} expected {expected_tip:?}");
         h.step(&json!({"drag":[{"handle":"arrow"},{"world":[5,5,60]}]})).unwrap();
         let d = h.app.dialog.as_ref().unwrap();
         let crate::dialogs::Kind::Extrude { distance, .. } = &d.kind else { panic!("extrude") };
@@ -761,7 +762,7 @@ fn extrusion_arrow_tracks_the_current_drag_frame() {
         let world = base + normal.unwrap() * distance;
         let expected = h.at(&json!({"world":[world.x, world.y, world.z]})).unwrap();
         let drawn = h.at(&json!({"handle":"arrow"})).unwrap();
-        assert!((drawn[0] - expected[0]).hypot(drawn[1] - expected[1]) < 0.1, "arrow {drawn:?} trails current value {expected:?}");
+        assert!((drawn[0] - expected[0]).det_hypot(drawn[1] - expected[1]) < 0.1, "arrow {drawn:?} trails current value {expected:?}");
     }
 }
 
@@ -1667,7 +1668,7 @@ fn surface_extrude_dialog_has_the_drag_arrow_on_every_side() {
         h.frames(8);
         let tip = h.at(&json!({"world":[5,5,tip_z]})).unwrap();
         let handle = h.at(&json!({"handle":"arrow"})).unwrap_or_else(|_| panic!("{direction}: a surface extrude shows the drag arrow"));
-        assert!((handle[0] - tip[0]).hypot(handle[1] - tip[1]) < 1.0, "{direction}: {handle:?} expected {tip:?}");
+        assert!((handle[0] - tip[0]).det_hypot(handle[1] - tip[1]) < 1.0, "{direction}: {handle:?} expected {tip:?}");
         h.step(&json!({"drag":[{"handle":"arrow"},{"world":[5,5,if direction == "negative" { -30.0 } else { 30.0 }]}]})).unwrap();
         let Some(crate::dialogs::Dialog { kind: crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::Extrude { distance, .. }), .. }) =
             &h.app.dialog
@@ -1801,7 +1802,7 @@ fn surface_extrude_dialog_takes_a_taper_angle() {
     h.step(&json!({"widget":"OK"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
     assert_eq!(saved(&h).as_deref(), Some("1 deg"));
-    let want = 10.0 + 2.0 * 10.0 * 1f64.to_radians().tan();
+    let want = 10.0 + 2.0 * 10.0 * 1f64.to_radians().det_tan();
     assert!((width(&h) - want).abs() < 1e-6, "{} vs {want}", width(&h));
 
     h.step(&json!({"call":"ui.editFeature","params":{"feature":"Wall"}})).unwrap();

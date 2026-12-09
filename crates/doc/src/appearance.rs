@@ -783,6 +783,7 @@ pub(crate) fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// Only an appearance change is appearance-only: with any other field changed too, or with
     /// nothing changed, the model must be evaluated as usual.
@@ -1106,7 +1107,7 @@ mod tests {
         let pts: Vec<Vec2> = (0..sides)
             .map(|i| {
                 let angle = std::f64::consts::TAU * (i as f64) / (sides as f64);
-                Vec2::new(radius * angle.cos(), radius * angle.sin())
+                Vec2::new(radius * angle.det_cos(), radius * angle.det_sin())
             })
             .collect();
         let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
@@ -1441,6 +1442,7 @@ mod tests {
     mod starter_pack {
         use crate::appearance::Look;
         use crate::appearance_pack::*;
+        use cad_geom::det::DetMath;
         use std::collections::BTreeSet;
 
         #[test]
@@ -1502,7 +1504,7 @@ mod tests {
                 assert_eq!(preset.requirements, &[Requirement::Refraction, Requirement::CertifiedThinOrClosed]);
                 // Compatibility of illustrative values only: the real optics adapter must
                 // derive and admit these absorption values after geometry certification.
-                assert!(recipe.transmission_linear_rgb.iter().all(|t| (-t.ln() / recipe.reference_path_mm) <= 100.0));
+                assert!(recipe.transmission_linear_rgb.iter().all(|t| (-t.det_ln() / recipe.reference_path_mm) <= 100.0));
                 for channel in [0.0, -1.0, 1.01, f64::NAN, f64::INFINITY] {
                     let mut bad = recipe;
                     bad.transmission_linear_rgb[0] = channel;

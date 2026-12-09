@@ -6380,6 +6380,7 @@ dependencies = [
 name = "solidcraft-cadmpeg"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "cadmpeg-core",
  "cadmpeg-ir",
@@ -6399,6 +6400,7 @@ dependencies = [
 name = "solidcraft-cli"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "image",
  "log",
@@ -6503,6 +6505,7 @@ dependencies = [
 name = "solidcraft-dynamics"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "serde",
  "serde_json",
  "solidcraft-geom",
@@ -6600,6 +6603,7 @@ dependencies = [
 name = "solidcraft-exchange"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "serde",
  "serde_json",
@@ -6615,6 +6619,7 @@ dependencies = [
 name = "solidcraft-feature-cam"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "thiserror 2.0.21",
 ]
 
@@ -6622,6 +6627,7 @@ dependencies = [
 name = "solidcraft-feature-cell-grid"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "serde",
  "serde_json",
@@ -6636,6 +6642,7 @@ dependencies = [
 name = "solidcraft-feature-contact"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "solidcraft-kernel",
  "solidcraft-math",
@@ -6645,6 +6652,7 @@ dependencies = [
 name = "solidcraft-feature-drawing"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "solidcraft-geom",
  "solidcraft-kernel-api",
@@ -6656,6 +6664,7 @@ dependencies = [
 name = "solidcraft-feature-fabrication"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "serde",
  "solidcraft-feature-holes",
@@ -6669,6 +6678,7 @@ dependencies = [
 name = "solidcraft-feature-forms"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "serde",
  "serde_json",
@@ -6680,6 +6690,7 @@ dependencies = [
 name = "solidcraft-feature-frames"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "serde",
  "serde_json",
@@ -6693,6 +6704,7 @@ dependencies = [
 name = "solidcraft-feature-holes"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "serde",
  "serde_json",
@@ -6706,6 +6718,7 @@ dependencies = [
 name = "solidcraft-feature-mesh-fit"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "rayon",
  "serde",
@@ -6721,6 +6734,7 @@ dependencies = [
 name = "solidcraft-feature-plastic"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "solidcore-record",
  "solidcraft-feature-sheet-metal",
@@ -6757,6 +6771,7 @@ dependencies = [
 name = "solidcraft-feature-sheet-metal"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "serde",
  "serde_json",
@@ -6769,6 +6784,7 @@ dependencies = [
 name = "solidcraft-feature-weld"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "serde",
  "serde_json",
@@ -6853,6 +6869,7 @@ dependencies = [
 name = "solidcraft-io"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "cavalier_contours",
  "chardetng",
@@ -7009,6 +7026,7 @@ dependencies = [
 name = "solidcraft-mcp"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "image",
  "serde_json",
  "solidcraft-control",
@@ -7111,6 +7129,7 @@ dependencies = [
 name = "solidcraft-smlib"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "flate2",
  "log",
  "serde_json",
@@ -7151,6 +7170,7 @@ name = "solidcraft-ui-egui"
 version = "0.59.0"
 dependencies = [
  "arboard",
+ "cad-geom",
  "cad-values",
  "craft-plugin",
  "craft-plugin-wasm",

@@ -7,6 +7,7 @@
 //! the innermost loop containing it, so a circle inside a rectangle gives two profiles: the
 //! rectangle with a hole, and the disc.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::HashSet;
 use std::f64::consts::TAU;
@@ -964,7 +965,7 @@ fn curvature(s: &Seg2) -> f64 {
         Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
             let (d1, h) = (s.derivative(0.0), 1e-5);
             let d2 = (s.derivative(h) - d1) / h;
-            d1.cross(d2) / d1.len().powi(3).max(1e-300)
+            d1.cross(d2) / d1.len().det_powi(3).max(1e-300)
         }
     }
 }
@@ -1648,8 +1649,8 @@ fn seg_boxes(s: &Seg2, cell: f64, out: &mut Vec<solidcraft_geom::Aabb2>) {
             let r = radius.abs();
             let n = parts_for(r * sweep.abs(), cell);
             let step = sweep / n as f64;
-            let sag = r * (1.0 - (step.abs() * 0.5).cos()) + r * 1e-12;
-            let at = |t: f64| center + Vec2::new(t.cos(), t.sin()) * r;
+            let sag = r * (1.0 - (step.abs() * 0.5).det_cos()) + r * 1e-12;
+            let at = |t: f64| center + Vec2::new(t.det_cos(), t.det_sin()) * r;
             for k in 0..n {
                 let (t0, t1) = (start + step * k as f64, start + step * (k + 1) as f64);
                 out.push(hull(&[at(t0), at(t1)]).inflated(sag));
@@ -4111,6 +4112,7 @@ mod whole_boundary_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcraft_geom::Aabb2;
 
     /// The end joins' hasher is fixed (the same key hashes the same in every process), keys
@@ -4164,7 +4166,7 @@ mod tests {
         for k in 0..n {
             let at = |k: usize| {
                 let a = std::f64::consts::TAU * k as f64 / n as f64;
-                (100.0 * a.cos(), 100.0 * a.sin())
+                (100.0 * a.det_cos(), 100.0 * a.det_sin())
             };
             unique.push(line(at(k), at(k + 1)));
         }
@@ -4181,7 +4183,7 @@ mod tests {
         let n = 3000;
         let at = |k: usize| {
             let a = std::f64::consts::TAU * k as f64 / n as f64;
-            Vec2::new(100.0 * a.cos(), 100.0 * a.sin())
+            Vec2::new(100.0 * a.det_cos(), 100.0 * a.det_sin())
         };
         for k in 0..n {
             sk.add_line(at(k), at(k + 1), None, None, None).unwrap();
@@ -4279,7 +4281,7 @@ mod tests {
             cubic_lens(&mut sk, false);
             let original = find_profiles(&sk);
             assert_eq!(original.len(), 1);
-            let expected = 1353.0 / 20.0 * (25.4_f64 / 96.0).powi(2);
+            let expected = 1353.0 / 20.0 * (25.4_f64 / 96.0).det_powi(2);
             assert!((original[0].area - expected).abs() < 1e-12);
             let first_copy = sk.points.len();
             cubic_lens(&mut sk, reversed);
@@ -4492,7 +4494,7 @@ mod tests {
         let controls = (0..12)
             .map(|k| {
                 let a = std::f64::consts::TAU * f64::from(k) / 12.0;
-                sk.add_point(Vec2::new(30.0 * a.cos(), 10.0 * a.sin()), None).unwrap()
+                sk.add_point(Vec2::new(30.0 * a.det_cos(), 10.0 * a.det_sin()), None).unwrap()
             })
             .collect();
         let spline = sk
@@ -5160,14 +5162,14 @@ mod tests {
         sk.add_circle(Vec2::ZERO, 124.0, None, None).unwrap();
         sk.add_circle(Vec2::ZERO, 120.0, None, None).unwrap();
         for j in 0..40_u32 {
-            let (sin, cos) = (TAU * f64::from(j) / 40.0).sin_cos();
+            let (sin, cos) = (TAU * f64::from(j) / 40.0).det_sin_cos();
             let p = |x: f64, y: f64| Vec2::new(x * cos - y * sin, x * sin + y * cos);
             let c = [p(-3.0, 90.0), p(3.0, 90.0), p(3.0, 120.0), p(-3.0, 120.0)];
             for i in 0..4 {
                 sk.add_line(c[i], c[(i + 1) % 4], None, None, None).unwrap();
             }
         }
-        let sliver = 3.0 * 120.0 - (1.5 * (120.0f64 * 120.0 - 9.0).sqrt() + 7200.0 * (3.0f64 / 120.0).asin());
+        let sliver = 3.0 * 120.0 - (1.5 * (120.0f64 * 120.0 - 9.0).sqrt() + 7200.0 * (3.0f64 / 120.0).det_asin());
         let ring_area = std::f64::consts::PI * (124.0 * 124.0 - 120.0 * 120.0) - 80.0 * sliver;
         let tooth_area = 180.0 - 2.0 * sliver;
         // The areas are sums of exact segment terms, a few hundred roundings of numbers below
@@ -5835,7 +5837,7 @@ mod tests {
 
         fn ring(n: usize, r: f64, wave: f64) -> Vec<Vec2> {
             let at = |k: usize| k as f64 * TAU / n as f64;
-            (0..n).map(|k| Vec2::new(r * at(k).cos(), r * (1.0 + wave * (3.0 * at(k)).cos()) * at(k).sin())).collect()
+            (0..n).map(|k| Vec2::new(r * at(k).det_cos(), r * (1.0 + wave * (3.0 * at(k)).det_cos()) * at(k).det_sin())).collect()
         }
 
         /// The same profiles to the bit, with no more exact parts, on random sketches of fit splines,

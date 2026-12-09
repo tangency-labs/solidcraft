@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_geom::Vec3Geom;
 use solidcraft_kernel::measure;
@@ -716,7 +717,7 @@ fn parametric_plate_reevaluates() {
 fn an_outline_closed_by_point_on_curve_tangent_joints_extrudes() {
     let mut doc = Document::new("end plate");
     let mut sk = Sketch::new();
-    let knee = (50.0_f64.powi(2) - 11.125_f64.powi(2)).sqrt();
+    let knee = (50.0_f64.det_powi(2) - 11.125_f64.det_powi(2)).sqrt();
     let mut point = |x: f64, y: f64| sk.add_point(Vec2::new(x, y), None).unwrap();
     let corners = [(-14.0, 90.0), (14.0, 90.0), (14.0, 48.0), (knee, 11.125), (90.0, 11.125), (90.0, -11.125), (25.0, -11.125), (25.0, 0.0)];
     let [top_left, top_right, shoulder, knee_point, right_top, right_bottom, step_bottom, step_top] = corners.map(|(x, y)| point(x, y));
@@ -825,8 +826,8 @@ fn an_outline_closed_by_point_on_curve_tangent_joints_extrudes() {
         })
         .sum::<f64>()
         / 2.0;
-    let segment = |r: f64, sweep: f64| r * r / 2.0 * (sweep - sweep.sin());
-    let area = polygon + segment(50.0, 48.0_f64.atan2(14.0) - 11.125_f64.atan2(knee)) - segment(25.0, std::f64::consts::FRAC_PI_2);
+    let segment = |r: f64, sweep: f64| r * r / 2.0 * (sweep - sweep.det_sin());
+    let area = polygon + segment(50.0, 48.0_f64.det_atan2(14.0) - 11.125_f64.det_atan2(knee)) - segment(25.0, std::f64::consts::FRAC_PI_2);
     let volume = measure(&st.bodies[0].body).unwrap().volume;
     assert!(rel(volume, area * 10.0) < 1e-6, "{volume} vs {}", area * 10.0);
 }
@@ -7386,7 +7387,7 @@ fn driven_dimension_parameter_drives_downstream_feature_and_recomputes_on_geomet
     assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
     assert!(m.is_current(&doc));
     assert_eq!(m.last_recomputed, 2);
-    let expected_diag = (60.0_f64.powi(2) + 30.0_f64.powi(2)).sqrt();
+    let expected_diag = (60.0_f64.det_powi(2) + 30.0_f64.det_powi(2)).sqrt();
     assert!((m.state().driven_params().get("diag").unwrap().v - expected_diag).abs() < 1e-6);
     assert!(rel(measure(&m.state().bodies[0].body).unwrap().volume, 60.0 * 30.0 * (expected_diag / 2.0)) < 1e-6);
 
@@ -7659,7 +7660,7 @@ fn driven_dimension_parameter_drives_another_dimension_of_its_own_sketch() {
     doc.set_param("width", "60 mm", None, None).unwrap();
     m.evaluate(&doc);
     assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
-    let diag = (60.0_f64.powi(2) + 30.0_f64.powi(2)).sqrt();
+    let diag = (60.0_f64.det_powi(2) + 30.0_f64.det_powi(2)).sqrt();
     assert!((length(&m) - diag / 2.0).abs() < 1e-6, "{} != {}", length(&m), diag / 2.0);
 
     // Saved and opened again, it builds the same.

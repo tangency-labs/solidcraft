@@ -4,6 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::Value;
@@ -24,7 +25,7 @@ const C: f64 = 15.0 - R;
 
 /// ∫ √(R² − u²) du over the rail's height (u from −20 to 20).
 fn root_integral() -> f64 {
-    20.0 * (R * R - 400.0).sqrt() + R * R * (20.0 / R).asin()
+    20.0 * (R * R - 400.0).sqrt() + R * R * (20.0 / R).det_asin()
 }
 
 /// Circles `Base` (z = 0) and `Top` (z = 40) of radius 10, lines `Low` and `High` across them
@@ -339,7 +340,7 @@ fn a_loft_to_a_point_follows_three_or_four_rails() {
             .map(|k| {
                 let a = f64::from(k) * 2.0 * PI / f64::from(n);
                 let pts: Vec<[f64; 3]> =
-                    (0..=2).map(|i| f64::from(i) / 2.0).map(|f| [10.0 * (1.0 - f) * a.cos(), 10.0 * (1.0 - f) * a.sin(), 40.0 * f]).collect();
+                    (0..=2).map(|i| f64::from(i) / 2.0).map(|f| [10.0 * (1.0 - f) * a.det_cos(), 10.0 * (1.0 - f) * a.det_sin(), 40.0 * f]).collect();
                 let id = run(&mut s, "sketch.spline3d", json!({ "points": pts }))["curves"][0].as_str().unwrap().to_string();
                 json!({"sketch": "Rails3d", "curves": [id]})
             })
@@ -368,8 +369,8 @@ fn six_spline3d_rails_guide_a_solid_loft_and_seventeen_are_refused() {
         let pts: Vec<[f64; 3]> = (0..=16)
             .map(|i| {
                 let z = f64::from(i) * 2.5;
-                let r = 10.0 + 5.0 * (PI * z / 40.0).sin();
-                [r * a.cos(), r * a.sin(), z]
+                let r = 10.0 + 5.0 * (PI * z / 40.0).det_sin();
+                [r * a.det_cos(), r * a.det_sin(), z]
             })
             .collect();
         run(s, "sketch.spline3d", json!({ "points": pts }))["curves"][0].as_str().unwrap().to_string()
@@ -555,7 +556,7 @@ fn a_hull_through_one_spline_a_section_is_one_face() {
 #[test]
 fn a_loft_to_a_tilted_ellipse_along_two_rails_builds() {
     let mut s = crate::session();
-    let (c, sn) = (25f64.to_radians().cos(), 25f64.to_radians().sin());
+    let (c, sn) = (25f64.to_radians().det_cos(), 25f64.to_radians().det_sin());
     for (name, z, x_dir, half, minor) in
         [("E1", 0.0, [1.0, 0.0, 0.0], 35.0, 25.0), ("E2", 200.0, [1.0, 0.0, 0.0], 45.0, 55.0), ("E3", 204.0, [c, 0.0, sn], 50.0, 54.0)]
     {

@@ -8,6 +8,7 @@
 //! corners marked `round` are judged instead of passed through: whether their tangent arcs
 //! fit on the spans at each pose, and the centreline length with them rounded (part of #3719).
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_doc::routes::{CableRoute, RouteAnchor};
 use solidcraft_feature_route::shape::{Hold, SWEEP_ARC_TURN, Shape, ShapeAnchor, ShapeError, ShapeOptions, shape};
@@ -675,7 +676,7 @@ fn solved_interference(
                     continue;
                 }
             };
-            let threshold = 1e-9 * body.size().max(placed.size()).max(1.0).powi(3);
+            let threshold = 1e-9 * body.size().max(placed.size()).max(1.0).det_powi(3);
             match crate::cmd::interference::measure_overlap(
                 body,
                 &placed,
