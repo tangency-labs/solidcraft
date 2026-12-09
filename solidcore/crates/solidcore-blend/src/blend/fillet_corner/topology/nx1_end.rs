@@ -1321,6 +1321,10 @@ struct SquareEndPastSeam {
     end_face: FaceId,
     /// The side edge use on F (whose radial is on E).
     pick: EdgeuseId,
+    /// W.
+    wall: FaceId,
+    /// E's edge on W, the fourth edge at the vertex.
+    middle: EdgeId,
 }
 
 /// The [`SquareEndPastSeam`] at `vertex`, `None` wherever the corner is not that one.
@@ -1394,7 +1398,112 @@ fn square_end_past_seam(
     Ok(Some(SquareEndPastSeam {
         end_face: e_face,
         pick,
+        wall: w_face,
+        middle,
     }))
+}
+
+/// Not upstream: the End past a tangent seam ([`SquareEndPastSeam`]) of a chamfer (a linear
+/// section) whose end face E and wall W are planes runs on into E. The chamfer's face is
+/// continued past its rib along the blended edge's direction at the vertex (which lies in W,
+/// tangent to the rail's face across the seam) until it meets E: the cap is the triangle of
+/// that continuation between the rib, W and E. Its corner `on_edge` is where the line from
+/// the rail's end on the seam (`wall_end`) along that direction meets E, on E's edge on W;
+/// the cap's edges from there are straight, `on_wall` in W, `on_end_face` in E. So the
+/// earlier chamfer's face is met along one edge, with no step where the chamfer stops.
+#[derive(Debug, Clone, Copy)]
+pub struct RunsIntoEndFace {
+    /// E.
+    pub end_face: FaceId,
+    /// E's edge on W, which `on_edge` lies on.
+    pub middle: EdgeId,
+    /// The unit direction the chamfer runs on in, past the vertex.
+    pub outward: Vec3,
+    /// The rail's end on the seam.
+    pub wall_end: VertexId,
+    /// The cap's corner on `middle`.
+    pub on_edge: VertexId,
+    /// The cap's edge in W, between `wall_end` and `on_edge`.
+    pub on_wall: EdgeId,
+    /// The cap's edge in E, between `on_edge` and the other rail's end.
+    pub on_end_face: EdgeId,
+}
+
+impl FilletCorner {
+    /// Places this corner's [`RunsIntoEndFace`], if it has one, once the rails' ends are:
+    /// its corner on E's edge on W and its two straight edges.
+    ///
+    /// # Errors
+    /// [`SolidError::InvalidInput`] where E is not a plane, the run never meets it ahead, or
+    /// meets it off E's edge on W; those of the topology and curve operations.
+    pub(crate) fn place_run_into_end_face(
+        &self,
+        target: &Brep,
+        pseudo: &mut FilletBrep,
+    ) -> Result<()> {
+        let Some(run) = self.runs_into_end_face else {
+            return Ok(());
+        };
+        let from = pseudo.vertex_point(run.wall_end)?;
+        let surface = need(
+            target.face(run.end_face)?.surface.as_ref(),
+            "end face without surface",
+        )?;
+        let crate::surface::surface::p2::SurfaceKind::Plane(plane) = surface.kind() else {
+            return Err(invalid("the chamfer's end face is not a plane"));
+        };
+        let origin = plane.evaluate_point(crate::math::Point2::new(0.0, 0.0));
+        let normal = plane.evaluate_normal();
+        let along = normal.dot(run.outward);
+        if along.abs() <= EFF_ZERO {
+            return Err(invalid("the chamfer runs on parallel to its end face"));
+        }
+        let reach = normal.dot(origin - from) / along;
+        if reach.is_nan() || reach <= EFF_ZERO {
+            return Err(invalid("the chamfer never runs into its end face"));
+        }
+        let corner_point = from + run.outward * reach;
+        // on E's edge on W, between its ends
+        let (Some(a), Some(b)) = (
+            edge::start_vertex(target, run.middle)?,
+            edge::end_vertex(target, run.middle)?,
+        ) else {
+            return Err(invalid("the end face's edge on the wall without vertices"));
+        };
+        let (a, b) = (target.vertex(a)?.point, target.vertex(b)?.point);
+        let span = b - a;
+        let t = (corner_point - a).dot(span) / span.dot(span);
+        let off = (a + span * t).distance(corner_point);
+        if t.is_nan() || !(0.0..=1.0).contains(&t) || off > 1e-6 * span.length().max(1.0) {
+            return Err(invalid(
+                "the chamfer runs into its end face off that face's edge on the wall",
+            ));
+        }
+        pseudo.set_vertex_point(run.on_edge, corner_point)?;
+        pseudo
+            .fillet_vertex_mut(run.on_edge)?
+            .set_status(FilStatus::Processed);
+        for e in [run.on_wall, run.on_end_face] {
+            let (Some(s), Some(t)) = (
+                edge::start_vertex(pseudo.brep(), e)?,
+                edge::end_vertex(pseudo.brep(), e)?,
+            ) else {
+                return Err(invalid("the cap's edge without vertices"));
+            };
+            let line = crate::curve::line::Line::create_line_segment(
+                3,
+                pseudo.vertex_point(s)?,
+                pseudo.vertex_point(t)?,
+                None,
+            )?;
+            let curve = crate::curve::curve::Curve::from(line);
+            let ivl = curve.natural_interval();
+            crate::blend::fillet_geom::p4::set_edge_curve(pseudo.brep_mut(), e, Some(curve))?;
+            edge::set_interval(pseudo.brep_mut(), e, &ivl)?;
+            pseudo.fillet_edge_mut(e)?.set_status(FilStatus::Processed);
+        }
+        Ok(())
+    }
 }
 
 fn pseudo_edge(edge: EdgeId) -> FilletObject {
@@ -1521,6 +1630,7 @@ impl FilletCorner {
         } else {
             None
         };
+        let mut square_rail = 0;
         if let Some(se) = square_end {
             end_face = Some(se.end_face);
             extend_edge = eu1::edge(target, se.pick)?;
@@ -1529,6 +1639,7 @@ impl FilletCorner {
             // runs along that edge: not on its continuation, where it would be a second edge
             // over the side edge's own
             let rail = usize::from(se.pick == sides[1]);
+            square_rail = rail;
             if let Some(&fv) = self.vertices.get(rail) {
                 pseudo
                     .fillet_vertex_mut(fv)?
@@ -1961,6 +2072,58 @@ impl FilletCorner {
                     .copied()
                     .collect();
                 self.edges = rotated;
+            }
+
+            // Not upstream: a chamfer into a plane E past the seam in a plane W runs on into E
+            // (`RunsIntoEndFace`): the cap's corner leaves the vertex for E's edge on W, its
+            // edges from there run in W and E
+            if let Some(se) = square_end {
+                let linear = solver
+                    .base()
+                    .fillet_surface_generator()
+                    .map(crate::blend::fillet_solver::p1::FilletSurfaceGenerator::fillet_surface_generator_type)
+                    == Some(crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType::Linear);
+                let planar = |f: FaceId| -> Result<bool> {
+                    Ok(target.face(f)?.surface.as_ref().is_some_and(|s| {
+                        matches!(s.kind(), crate::surface::surface::p2::SurfaceKind::Plane(_))
+                    }))
+                };
+                let blended = need(
+                    eu1::edge(target, filleted)?,
+                    "filleted edge use without edge",
+                )?;
+                let into = tangent_leaving_vertex(k, target, blended, vertex)?;
+                if linear && planar(se.end_face)? && planar(se.wall)? {
+                    if let Ok(outward) = (-into).unitize() {
+                        // edge1 runs v2 -> v0 (rail 0's side), edge2 v1 -> v2 (rail 1's)
+                        let (on_end_face, on_wall, wall_end) = if square_rail == 0 {
+                            (edge1, edge2, v1)
+                        } else {
+                            (edge2, edge1, v0)
+                        };
+                        for (e, face) in [(on_end_face, se.end_face), (on_wall, se.wall)] {
+                            let fe = pseudo.fillet_edge_mut(e)?;
+                            fe.set_fillet_edge_type(FilletEdgeType::Precomputed);
+                            fe.set_original_edge(None);
+                            fe.set_original_face(Some(face));
+                        }
+                        let record = pseudo.fillet_vertex_mut(v2)?;
+                        record.set_point_class(
+                            PointClassType::Edge,
+                            Some(EntityRef::Edge(se.middle)),
+                        );
+                        record.set_fillet_vertex_type(FilletVertexType::Precomputed);
+                        self.runs_into_end_face = Some(RunsIntoEndFace {
+                            end_face: se.end_face,
+                            middle: se.middle,
+                            outward,
+                            wall_end,
+                            on_edge: v2,
+                            on_wall,
+                            on_end_face,
+                        });
+                    }
+                }
             }
 
             // When endFace connects to more than the filletSurface and 1 other Face,

@@ -2028,6 +2028,7 @@ impl FilletCorner {
     /// [`CornerInput::EdgeWithoutCurve`] (`SM_ERR_NULL_POINTER`) for a processed edge
     /// without curve; those of the squeeze.
     pub fn calc_corner_edge_geom(&mut self, env: &mut CornerEnv<'_>) -> Result<()> {
+        self.place_run_into_end_face(env.target, env.pseudo)?;
         if self.drop_end_rib_for_global_merge(env.k, env.target, env.pseudo)? {
             env.exec.do_global_merge = true;
         }

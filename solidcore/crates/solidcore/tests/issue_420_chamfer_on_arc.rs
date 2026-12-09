@@ -520,12 +520,16 @@ fn edge_near(k: &Kernel, b: &Brep, q: Point3) -> EdgeId {
 /// vertex of four edges: the arc, the tangent seam down the side, the first chamfer's top
 /// edge and its edge on the side wall. The blend corner took the top face (its own rail's
 /// face) as the end face there, found the rail's end off the part, and the chamfer failed
-/// ("failure to calculate intersection of fillet surface with side face"). The end is
-/// square, on the plane x = 3. The closed form: the D, `360 + 150 pi`, less the first
-/// chamfer, `3 * 3 / 2 * 10`, less the second, its triangle of legs 0.75 revolved half way
-/// round about its centroid at radius 4.75 (Pappus): `0.75^2 / 2 * 4.75 * pi`.
+/// ("failure to calculate intersection of fillet surface with side face"). The arc's
+/// chamfer now runs on past x = 3, straight along x in its own plane, until it meets the
+/// first chamfer's face: it meets that face along one edge, with no step at x = 3. The
+/// closed form: the D, `360 + 150 pi`, less the first chamfer, `3 * 3 / 2 * 10`, less the
+/// second, its triangle of legs 0.75 revolved half way round about its centroid at radius
+/// 4.75 (Pappus), `0.75^2 / 2 * 4.75 * pi`, less at each end the tetrahedron its run on
+/// takes from the corner, (3, 0.75, 12), (3, 0, 11.25), (2.25, 0, 11.25) and the corner
+/// (3, 0, 12): `0.75^3 / 6`.
 #[test]
-fn a_chamfer_on_an_arc_ends_square_on_a_chamfer_ending_at_its_tangent_point() {
+fn a_chamfer_on_an_arc_runs_into_a_chamfer_ending_at_its_tangent_point() {
     let mut k = Kernel {
         fixes: UpstreamFixes::all(),
         ..Kernel::default()
@@ -547,10 +551,8 @@ fn a_chamfer_on_an_arc_ends_square_on_a_chamfer_ending_at_its_tangent_point() {
     fillet_edges(&mut k, &mut b, &arc, 0.75, 0, 1, 0.0).unwrap();
     let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
     assert!(check.lines().is_empty(), "check_brep: {:?}", check.lines());
-    let want = 360.0 + 150.0 * PI - 45.0 - 0.75 * 0.75 / 2.0 * 4.75 * PI;
+    let run_on = 0.75_f64.powi(3) / 6.0;
+    let want = 360.0 + 150.0 * PI - 45.0 - 0.75 * 0.75 / 2.0 * 4.75 * PI - 2.0 * run_on;
     let got = volume(&k, &mut b);
-    assert!(
-        (got - want).abs() < 1e-3 * want,
-        "volume {got}, want {want}"
-    );
+    assert!((got - want).abs() < 1e-4, "volume {got}, want {want}");
 }
