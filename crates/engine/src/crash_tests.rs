@@ -61,6 +61,15 @@ fn child() {
         println!("DEVICE_LOST {id:?}");
         std::process::exit(0);
     }
+    // Up and running, a frame stuck a while that ended, then one that did not: the process is
+    // killed, as Windows ends a window closed while it is "Not Responding" (#29140).
+    if mode == "stuck" {
+        phase(RUNNING);
+        window_stuck(Some("after the step \"model scene\" (idle)"), 3001);
+        window_stuck(None, 3400);
+        window_stuck(Some("running engine.execute solid.fillet (in the step \"control jobs\", idle)"), 3012);
+        std::process::abort();
+    }
     // Up and running, then a second window's surface (the agent chat on its own), then dying.
     if mode == "late_surface" {
         startup_step("window surface");
@@ -292,6 +301,30 @@ fn child() {
         }
         "abort" => {
             let _ = s.execute("diagnostics.crash_test", &json!({"mode": "abort"}));
+        }
+        "scratch_abort" => {
+            let mut discarded = s.scratch();
+            discarded.execute("solid.box", &json!({"length": 40, "width": 50, "height": 60})).unwrap();
+            drop(discarded);
+            let live = read_live_journal(STATE.get().unwrap());
+            assert!(live.in_flight.is_none());
+            assert_eq!(live.replay, [json!({"command":"solid.box","params":{"length":10,"width":20,"height":30}})]);
+            let mut copy = s.scratch();
+            copy.execute("solid.box", &json!({"length": 70, "width": 80, "height": 90})).unwrap();
+            let feature = copy.doc.features.last().unwrap().id;
+            copy.execute("timeline.copy", &json!({"features": [feature]})).unwrap();
+            println!("COPY_FEATURE {feature}");
+            println!("SCRATCH_READY");
+            let _ = copy.execute("diagnostics.crash_test", &json!({"mode": "abort"}));
+        }
+        "copy_follow_up_abort" => {
+            let mut copy = s.scratch();
+            copy.run_copy_command("document.inspect", &json!({}), |session| -> crate::Result<()> {
+                session.execute("document.inspect", &json!({}))?;
+                println!("COPY_FOLLOW_UP_READY");
+                std::process::abort();
+            })
+            .unwrap();
         }
         // Back to the root between two components: only the session's active component changes.
         "components" => {
@@ -678,6 +711,24 @@ fn a_dead_session_says_what_its_copy_lacks() {
 }
 
 #[test]
+fn different_exit_codes_between_commands_keep_separate_reports() {
+    let d = fresh_dir("exit-codes");
+    fs::create_dir_all(&d).unwrap();
+    let journal = d.join("session.jsonl");
+    fs::write(&journal, r#"{"version":"9.9.9"}"#).unwrap();
+    // The same idle session context, once closed by End task, twice by an access violation.
+    for code in [1_i32, 0xC000_0005_u32.cast_signed(), 0xC000_0005_u32.cast_signed()] {
+        fs::write(journal.with_extension("exit.json"), json!({ "code": code }).to_string()).unwrap();
+        unclean_exit(&d, &build(), &journal);
+    }
+    let reports = list(&d);
+    assert_eq!(reports.len(), 2);
+    assert!(reports.iter().any(|s| s.count == 1 && s.message.contains("exit code 1)")));
+    assert!(reports.iter().any(|s| s.count == 2 && s.message.contains("exit code 0xC0000005")));
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
 fn an_abort_is_reported_at_the_next_start_with_a_replay() {
     let d = fresh_dir("abort");
     let (started, ok) = run_child(&d, "abort");
@@ -704,6 +755,71 @@ fn an_abort_is_reported_at_the_next_start_with_a_replay() {
     let (out, _) = run_child(&d, "none");
     assert!(out.contains("FRESH []"), "{out}");
     let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_scratch_abort_names_the_command_and_replays_its_copy() {
+    let dir = fresh_dir("scratch-abort");
+    let (started, ok) = run_child(&dir, "scratch_abort");
+    assert!(!ok && started.contains("SCRATCH_READY"), "{started}");
+    let (out, ok) = run_child(&dir, "none");
+    assert!(ok, "{out}");
+    let (summary, report) = only_report(&dir);
+    assert_eq!(summary.kind, "unclean_exit");
+    assert_eq!(report["command"], json!({"command": "diagnostics.crash_test"}));
+    assert!(summary.message.contains("while computing `diagnostics.crash_test` beside the window"), "{}", summary.message);
+    let replay: Value = serde_json::from_slice(&fs::read(report["replay_path"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(
+        replay["commands"],
+        json!([
+            {"command":"solid.box","params":{"length":10,"width":20,"height":30}},
+            {"command":"solid.box","params":{"length":70,"width":80,"height":90}},
+            {"command":"timeline.copy","params":{"features":[printed_seed(&started, "COPY_FEATURE ")]}},
+            {"command":"diagnostics.crash_test","params":{"mode":"abort"}},
+        ])
+    );
+    assert_eq!(replay["ids"], json!(printed_seed(&started, "BASE_IDS ")));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_copy_keeps_its_command_if_the_live_journal_rebases() {
+    let dir = fresh_dir("copy-rebase");
+    fs::create_dir_all(dir.join("sessions")).unwrap();
+    let path = dir.join("sessions/copy-rebase.jsonl");
+    // Both base records would yield valid, replayable prefixes. Only the generation changed.
+    let prefix = format!("{}\n{}\n", json!({"version":"9.9.9"}), json!({"base":"new","generation":101}));
+    let base = ComputeBase::Journal { generation: 100, bytes: prefix.len() as u64 };
+    fs::write(&path, format!("{prefix}{}\n", json!({"phase":"opening file","ms":50}))).unwrap();
+
+    let record = |id, thread| json!({"base":base,"commands":[],"running":{"command":id,"params":{"path":"private.sc"}},"thread":thread}).to_string();
+    fs::write(path.with_extension("compute-1"), record("file.export", "export")).unwrap();
+    fs::write(path.with_extension("compute-2"), record("doc.open", "file-load")).unwrap();
+    fs::write(path.with_extension("compute-3"), "{\"running\":").unwrap();
+    let mut named = read_journal(&path);
+    named.use_compute(&path, Some("export"));
+    assert_eq!(named.in_flight.unwrap()["command"], "file.export");
+
+    unclean_exit(&dir, &build(), &path);
+    let (summary, report) = only_report(&dir);
+    assert!(summary.message.contains("while computing `doc.open` beside the window"), "{}", summary.message);
+    assert_eq!(sig_of(&summary.id), Some(signature("unclean exit", "copy doc.open")));
+    assert_eq!(report["command"], json!({"command":"doc.open"}));
+    assert!(!summary.replayable);
+    assert!(report.get("replay_path").is_none());
+    assert!(!report.to_string().contains("private.sc"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_copy_command_is_still_named_during_its_follow_up_work() {
+    let dir = fresh_dir("copy-follow-up");
+    let (output, ok) = run_child(&dir, "copy_follow_up_abort");
+    assert!(!ok && output.contains("COPY_FOLLOW_UP_READY"), "{output}");
+    assert!(run_child(&dir, "none").1);
+    let (_, report) = only_report(&dir);
+    assert_eq!(report["command"], json!({"command":"document.inspect"}));
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -828,6 +944,7 @@ fn a_crash_signal_is_reported_with_its_thread_and_its_walk_up_the_stack() {
     assert_eq!(s.kind, "unclean_exit");
     assert!(s.message.contains("segmentation fault (SIGSEGV) in libAGXMetalG13X.dylib+0x1A2B3C during startup (device creation"), "{}", s.message);
     assert_eq!(v["native"]["signal"], "SIGSEGV");
+    assert_eq!(v["exit_status"], json!({ "signal": 11 }));
     let bt: Vec<&str> = v["backtrace"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
     assert_eq!(bt[0], "SIGSEGV segmentation fault (read of 0x0000000000000010 (SEGV_MAPERR))");
     assert_eq!(bt[2], "on thread 4242 (main)");
@@ -1089,6 +1206,14 @@ fn a_lost_graphics_device_met_inside_wgpu_is_not_a_crash() {
     assert!(!graphics_device_lost(submit, backend, releasing), "only the poll is survived");
     assert!(!graphics_device_lost(poll, "crates/window-gpu/src/painter.rs:790", releasing), "not inside wgpu");
     assert!(!graphics_device_lost("Error in Device::poll: Validation Error\n\nCaused by:\n  Out of memory\n", backend, releasing));
+    // wgpu-hal's Vulkan swap chain dropped with a frame still taken, on the thread that releases
+    // the lost device's surfaces and survives it (#28986); the same panic elsewhere is a crash.
+    let swapchain = r"C:\Users\u\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wgpu-hal-30.0.2\src\vulkan\swapchain\native.rs:400";
+    let taken = "Trying to destroy a SwapchainAcquireSemaphore that is still in use by a SurfaceTexture";
+    assert!(graphics_device_lost(taken, swapchain, releasing));
+    assert!(!graphics_device_lost(taken, swapchain, Some("main")), "a drop the thread doesn't survive");
+    assert!(!graphics_device_lost(taken, swapchain, None));
+    assert!(!graphics_device_lost(taken, "crates/window-gpu/src/painter.rs:779", releasing), "not inside wgpu-hal");
 }
 
 #[test]
@@ -1115,4 +1240,46 @@ fn without_install_nothing_is_recorded() {
     s.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1})).unwrap();
     assert!(!enabled());
     assert!(PENDING.with(|p| p.borrow().is_empty()));
+}
+
+/// A window closed while it was stuck in one frame (#29140): its journal ends in that frame, and
+/// the next start's report names what the window was doing. A frame that ended is not named.
+#[test]
+fn a_run_ended_while_its_window_was_stuck_says_what_it_was_doing() {
+    let d = fresh_dir("stuck");
+    let (_, ok) = run_child(&d, "stuck");
+    assert!(!ok, "the child was killed");
+    let (out, ok) = run_child(&d, "none");
+    assert!(ok, "{out}");
+    let (s, v) = only_report(&d);
+    assert_eq!(s.kind, "unclean_exit");
+    let what = "running engine.execute solid.fillet (in the step \"control jobs\", idle)";
+    assert!(s.message.ends_with(&format!("between commands, the window not responding (3.0 s in one frame, {what})")), "{}", s.message);
+    assert_eq!(v["window_stuck"], json!({"in": what, "ms": 3012}));
+    let _ = fs::remove_dir_all(&d);
+    // The frame ended before the run did; and a stuck frame is no idle close by an update.
+    let d = fresh_dir("unstuck");
+    fs::create_dir_all(&d).unwrap();
+    let journal = |name: &str, version: &str, more: &[&str]| {
+        let p = d.join(format!("{name}.jsonl"));
+        let mut lines = vec![format!(r#"{{"start":"2026-11-15T16:01:58Z","version":"{version}"}}"#), r#"{"base":"new"}"#.to_string()];
+        lines.extend(more.iter().map(|l| l.to_string()));
+        fs::write(&p, lines.join("\n")).unwrap();
+        p
+    };
+    let running = format!(r#"{{"phase":"{RUNNING}","ms":900}}"#);
+    let stuck = r#"{"stuck":"after the step \"model scene\" (idle)","ms":3001}"#;
+    unclean_exit(&d, &build(), &journal("ended", "9.9.9", &[running.as_str(), stuck, r#"{"stuck":null,"ms":3400}"#]));
+    let (s, v) = only_report(&d);
+    assert!(!s.message.contains("not responding"), "{}", s.message);
+    assert!(v.get("window_stuck").is_none(), "{v}");
+    let _ = fs::remove_dir_all(&d);
+    let d = fresh_dir("stuck-older");
+    fs::create_dir_all(&d).unwrap();
+    let p = d.join("older.jsonl");
+    fs::write(&p, [r#"{"start":"2026-11-15T16:01:58Z","version":"9.9.8"}"#, r#"{"base":"new"}"#, running.as_str(), stuck].join("\n")).unwrap();
+    unclean_exit(&d, &build(), &p);
+    let (s, _) = only_report(&d);
+    assert!(s.message.contains("the window not responding (3.0 s in one frame, after the step \"model scene\" (idle))"), "{}", s.message);
+    let _ = fs::remove_dir_all(&d);
 }
