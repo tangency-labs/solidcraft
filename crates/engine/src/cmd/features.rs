@@ -6065,7 +6065,7 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
         // dialog finds the tool again however the call gave it.
         let line = match line {
             Some(l) => l,
-            None if curves.is_empty() => return Err(bad(cmd, "`line` must name a curve of the sketch")),
+            None if curves.is_empty() => return Err(bad(cmd, "the sketch tool needs a curve: give `line` one, or `curves` a chain of them")),
             None => curves.remove(0),
         };
         if curves.len() + 1 > MAX_SPLIT_CURVES {

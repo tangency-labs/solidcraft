@@ -134,6 +134,19 @@ fn strict_keeps_todays_errors() {
     }
 }
 
+/// #28993: a sketch tool with neither `line` nor `curves` names both ways of giving one. The
+/// engine takes a whole chain in `curves`, so a refusal that names `line` alone hides it, and the
+/// dialog that reads this contract offers one curve because of it.
+#[test]
+fn a_sketch_tool_with_no_curve_names_both_line_and_curves() {
+    let (_, cuts, _, _) = design(ParamCheck::Off);
+    for p in [json!({"body": "B", "sketch": cuts}), json!({"body": "B", "sketch": cuts, "curves": []})] {
+        let e = design(ParamCheck::Off).0.execute("solid.split_body", &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("{p} should fail"));
+        assert!(e.contains("`line`"), "{p}: {e}");
+        assert!(e.contains("`curves`"), "{p}: {e}");
+    }
+}
+
 /// #13127: each contract takes what its input schema allows: each call's check finds no issue
 /// exactly when the call matches the schema. A call that gives no tool matches it; the handler
 /// refuses it.
