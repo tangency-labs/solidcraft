@@ -13824,6 +13824,35 @@ pub(crate) fn body_at(st: &ModelState, body: &Option<crate::BodyName>, points: &
         .ok_or_else(|| DocError::Invalid("there is no body".into()))
 }
 
+/// How far from a face of `b` a Shell pick may lie and still pick that face, by exact distance.
+fn shell_pick_reach(b: &ModelBody) -> f64 {
+    b.body.size() * 1e-3 + 1e-6
+}
+
+/// Shell's refusal when its picks lie on faces of more than one body, naming those bodies in
+/// model order (#29460). Shell hollows body `i` only, so a face of another body is a face it does
+/// not have, and the build's own error names that pick's point as if it had missed. `None` when
+/// the picks are all on one body, or when a pick lies on no body: that pick's own error is right.
+fn shell_picks_on_several_bodies(st: &ModelState, i: usize, picks: &[Vec3]) -> Option<DocError> {
+    let on = |b: &ModelBody, p: Vec3| !b.body.is_mesh() && matches!(b.body.face_within(p, shell_pick_reach(b)), Ok(Some(_)));
+    let shelled = st.bodies.get(i)?;
+    let mut hit = Vec::new();
+    for &p in picks {
+        let j = if on(shelled, p) { i } else { st.bodies.iter().position(|b| on(b, p))? };
+        if !hit.contains(&j) {
+            hit.push(j);
+        }
+    }
+    hit.sort_unstable();
+    let names: Vec<&str> = hit.iter().filter_map(|&j| st.bodies.get(j)).map(|b| b.name.as_str()).collect();
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => {
+            Some(DocError::Invalid(format!("the picked faces are on more than one body ({} and {last}): shell one body at a time", rest.join(", "))))
+        }
+        _ => None,
+    }
+}
+
 /// Distance from `p` to the nearest exact B-rep vertex of `b`, if within vertex-chamfer reach.
 fn nearest_vertex_dist(b: &ModelBody, p: Vec3) -> Option<f64> {
     let reach = (b.body.size() * 1e-3).max(1e-6);
@@ -28461,7 +28490,7 @@ fn eval_feature_kind(
             if face_count > 0 && picks.len() >= face_count {
                 // Match the shell's picking reach, using exact faces. Every authored pick must
                 // resolve; leave a bad pick to the normal selection error. Repeated picks count once.
-                let reach = mb.body.size() * 1e-3 + 1e-6;
+                let reach = shell_pick_reach(&mb);
                 let picked: Option<Vec<_>> = picks.iter().map(|p| mb.body.nearest_face(*p).filter(|(d, _)| *d < reach).map(|(_, f)| f)).collect();
                 if let Some(mut picked) = picked {
                     picked.sort_unstable();
@@ -28492,32 +28521,39 @@ fn eval_feature_kind(
             };
             let input = mb.traced();
             // The shell, and the operands of the operation that made it.
-            let (nb, operands) = match direction.as_str() {
-                "" | "inside" => (kernel::shell(&mb.body, &open, t)?, vec![input]),
-                "outside" | "both" => {
-                    // Walls grown out of the faces (or half out, half in): an offset body less a
-                    // cavity, the open faces pushed out of the way.
-                    if !(t > 1e-6) {
-                        return Err(DocError::Invalid("shell thickness must be positive".into()));
+            let build = || -> Result<_> {
+                Ok(match direction.as_str() {
+                    "" | "inside" => (kernel::shell(&mb.body, &open, t)?, vec![input]),
+                    "outside" | "both" => {
+                        // Walls grown out of the faces (or half out, half in): an offset body less a
+                        // cavity, the open faces pushed out of the way.
+                        if !(t > 1e-6) {
+                            return Err(DocError::Invalid("shell thickness must be positive".into()));
+                        }
+                        let (out, inn) = if direction == "outside" { (t, 0.0) } else { (t / 2.0, t / 2.0) };
+                        let samples = face_samples(&mb);
+                        let opened =
+                            |p: &Vec3| open.iter().any(|q| crate::appearance::face_index_at(&mb, *q) == crate::appearance::face_index_at(&mb, *p));
+                        let walls: Vec<Vec3> = samples.iter().filter(|p| !opened(p)).copied().collect();
+                        let outer = Traced::step(kernel::offset_faces(&mb.body, &walls, out)?, &[&input]);
+                        // The cavity's faces are the shell's inner walls, named after the faces they offset.
+                        let inner = mb.before_as(crate::lineage::Operand::Inner(mb.name.clone()));
+                        let cavity = if inn > 0.0 { Traced::step(kernel::offset_faces(&mb.body, &walls, -inn)?, &[&inner]) } else { inner };
+                        // The open faces pushed out of the way (none: the cavity stays sealed inside).
+                        let cavity = if open.is_empty() {
+                            cavity
+                        } else {
+                            Traced::step(kernel::offset_faces(&cavity.body, &open, 2.0 * t + 1.0)?, &[&cavity])
+                        };
+                        let cut = kernel::boolean(&outer.body, &cavity.body, BoolOp::Cut)?
+                            .ok_or_else(|| DocError::Invalid("the shell removed everything".into()))?;
+                        (cut, vec![outer, cavity])
                     }
-                    let (out, inn) = if direction == "outside" { (t, 0.0) } else { (t / 2.0, t / 2.0) };
-                    let samples = face_samples(&mb);
-                    let opened =
-                        |p: &Vec3| open.iter().any(|q| crate::appearance::face_index_at(&mb, *q) == crate::appearance::face_index_at(&mb, *p));
-                    let walls: Vec<Vec3> = samples.iter().filter(|p| !opened(p)).copied().collect();
-                    let outer = Traced::step(kernel::offset_faces(&mb.body, &walls, out)?, &[&input]);
-                    // The cavity's faces are the shell's inner walls, named after the faces they offset.
-                    let inner = mb.before_as(crate::lineage::Operand::Inner(mb.name.clone()));
-                    let cavity = if inn > 0.0 { Traced::step(kernel::offset_faces(&mb.body, &walls, -inn)?, &[&inner]) } else { inner };
-                    // The open faces pushed out of the way (none: the cavity stays sealed inside).
-                    let cavity =
-                        if open.is_empty() { cavity } else { Traced::step(kernel::offset_faces(&cavity.body, &open, 2.0 * t + 1.0)?, &[&cavity]) };
-                    let cut = kernel::boolean(&outer.body, &cavity.body, BoolOp::Cut)?
-                        .ok_or_else(|| DocError::Invalid("the shell removed everything".into()))?;
-                    (cut, vec![outer, cavity])
-                }
-                o => return Err(DocError::Invalid(format!("unknown shell direction `{o}` (inside, outside or both)"))),
+                    o => return Err(DocError::Invalid(format!("unknown shell direction `{o}` (inside, outside or both)"))),
+                })
             };
+            // Picks on faces of other bodies fail as picks the body has no face at: name the bodies.
+            let (nb, operands) = build().map_err(|e| shell_picks_on_several_bodies(st, i, &crate::plain(faces)).unwrap_or(e))?;
             // Certifying may join faces; their history stays over the same operands.
             let nb = Traced::step(nb.with_shell_certificate(f.id)?, &operands.iter().collect::<Vec<_>>());
             // The walls must read back as SMLib reads them for measuring and every step after
