@@ -840,17 +840,14 @@ fn sample_part(name: &'static str, part: usize) -> BTreeMap<String, bool> {
     requested
 }
 
-/// Split, surface and mesh bodies, their menus, part `part` of [`PANEL_PARTS`] of the windows
-/// on them, and (`part` 0) Home's recent designs.
-fn geometry_part(part: usize) -> BTreeMap<String, bool> {
-    icon_svg::audit::start();
-    let mut requested = BTreeMap::new();
+/// A design with split, surface and mesh bodies.
+fn geometry_design(requested: &mut BTreeMap<String, bool>) -> Harness {
     let mut geometry = harness();
     geometry.app.home.open = false;
     geometry.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Audit block"})).unwrap();
     geometry.app.run("solid.split_body", json!({"body":"Audit block","plane":{"origin":[5,0,0],"normal":[1,0,0]}})).unwrap();
     geometry.frames(3);
-    collect(&mut geometry, "Split feature history", &mut requested);
+    collect(&mut geometry, "Split feature history", requested);
     geometry.app.run("sketch.create", json!({"plane":"XY","name":"Wall profile"})).unwrap();
     geometry.app.run("sketch.line", json!({"points":[[20,0],[30,0]]})).unwrap();
     geometry.app.run("sketch.finish", json!({})).unwrap();
@@ -859,6 +856,15 @@ fn geometry_part(part: usize) -> BTreeMap<String, bool> {
     std::fs::write(&mesh, "o Audit mesh\nv 40 0 0\nv 50 0 0\nv 40 10 0\nv 40 0 10\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n").unwrap();
     geometry.app.run("file.insert_mesh", json!({"path":mesh})).unwrap();
     geometry.frames(3);
+    geometry
+}
+
+/// The split, surface and mesh bodies' menus and part `part` of [`PANEL_PARTS`] of the windows
+/// on them.
+fn geometry_part(part: usize) -> BTreeMap<String, bool> {
+    icon_svg::audit::start();
+    let mut requested = BTreeMap::new();
+    let mut geometry = geometry_design(&mut requested);
     let bodies = geometry.app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
     assert!(bodies.iter().any(|b| b == "Audit surface"));
     for name in bodies {
@@ -867,9 +873,15 @@ fn geometry_part(part: usize) -> BTreeMap<String, bool> {
         menu(&mut geometry, json!({"type":"viewport"}), &format!("solid/surface/mesh viewport {name}"), &mut requested);
     }
     panels(&mut geometry, &mut requested, part, PANEL_PARTS);
-    if part != 0 {
-        return requested;
-    }
+    requested
+}
+
+/// Home's recent designs and the File menu's Open Recent, the design saved: saving and Home's
+/// thumbnails take a few seconds of their own.
+fn recent_part() -> BTreeMap<String, bool> {
+    icon_svg::audit::start();
+    let mut requested = BTreeMap::new();
+    let mut geometry = geometry_design(&mut requested);
     // Home recent-file context menus have their own native popup dispatch.
     let path = geometry.dir.join("audit.solidcraft");
     geometry.app.run("file.save", json!({"path":path})).unwrap();
@@ -964,7 +976,7 @@ fn requested_menu_icons_have_artwork_and_match_manifest() {
         std::fs::remove_file(&evidence).unwrap();
     }
     // The longest first, so no thread is left with a long one at the end.
-    let mut parts: Vec<Part> = vec![Box::new(main_design_part), Box::new(menus_part)];
+    let mut parts: Vec<Part> = vec![Box::new(recent_part), Box::new(main_design_part), Box::new(menus_part)];
     for part in 0..PANEL_PARTS {
         parts.extend([
             Box::new(move || sample_part("Sheet Metal Bracket", part)) as Part,
