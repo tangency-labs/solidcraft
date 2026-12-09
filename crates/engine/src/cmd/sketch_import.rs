@@ -666,8 +666,13 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         if !to_fix.is_empty() && sk.constraints.len() + to_fix.len() > limit {
             return Err(bad(cmd, format!("fixing the drawing's points needs more than the sketch's {limit} constraints")));
         }
-        for q in &to_fix {
-            sk.add_constraint(ConstraintKind::Fix { p: *q }, None)?;
+        // A batch finds each Fix's id, and any Fix the sketch already has, without searching
+        // every constraint and id for each point.
+        if !to_fix.is_empty() {
+            let mut batch = sk.batch();
+            for q in &to_fix {
+                batch.add_constraint(ConstraintKind::Fix { p: *q }, None)?;
+            }
         }
         Ok(((ids, texts, to_fix.len(), made), Left::Unsolved))
     })?;
@@ -2115,6 +2120,28 @@ EOF
         s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
         let r = s.execute("sketch.insert_dxf", &json!({"text": RECT_DXF, "fixed": true})).unwrap();
         assert_eq!(r["fixed"], json!(4), "{r}");
+    }
+
+    /// #28858: `fixed` adds its Fix constraints through a batch, with the ids, order and reply
+    /// that adding them one at a time gives, after constraints the sketch already holds, with
+    /// and without a group.
+    #[test]
+    fn a_fixed_insert_adds_its_fixes_as_one_at_a_time_would() {
+        for group in [false, true] {
+            let insert = |fixed: bool| {
+                let mut s = Session::default();
+                s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+                s.execute("sketch.insert_dxf", &json!({"text": RECT_DXF, "fixed": true})).unwrap();
+                let r = s.execute("sketch.insert_dxf", &json!({"text": zigzag_dxf(40), "at": [50, 50], "group": group, "fixed": fixed})).unwrap();
+                (s.doc.sketch(s.active_sketch.unwrap()).unwrap().clone(), r)
+            };
+            let ((fixed, r), (mut one_by_one, _)) = (insert(true), insert(false));
+            let fixes: Vec<_> = fixed.constraints.iter().skip(one_by_one.constraints.len()).map(|c| c.kind.clone()).collect();
+            let ids: Vec<String> = fixes.into_iter().map(|k| one_by_one.add_constraint(k, None).unwrap()).collect();
+            assert_eq!(fixed.constraints, one_by_one.constraints, "group={group}");
+            assert_eq!(r["created"]["constraints"], json!(ids), "group={group}: {r}");
+            assert_eq!(r["fixed"], json!(if group { 2 } else { 41 }), "group={group}: {r}");
+        }
     }
 
     /// Simplify and group together: the simplified outline is the group, every curve a member.
