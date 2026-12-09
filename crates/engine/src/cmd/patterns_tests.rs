@@ -8508,3 +8508,51 @@ fn rectangular_pattern_zero_direction_gives_clear_error() {
         .to_string();
     assert!(err2.contains("second pattern direction must be non-zero and finite"), "{err2}");
 }
+
+/// #29369: a pattern of a component's first, root-level placement picked by its path
+/// (`occurrences`, as the assistant sends it) is a pattern of that component, as the Pattern
+/// dialog makes it: a named timeline feature, whose copy moves with its seed when a joint moves
+/// the seed. Any other picked placement is still placed once, and the reply says so.
+#[test]
+fn a_pattern_of_a_first_placement_is_a_feature_whose_copy_follows_its_seed() {
+    let mut s = Session::default();
+    let frame = run(&mut s, "component.create", json!({"name": "Frame"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 400, "width": 100, "height": 10, "body_name": "FrameBox"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let plate = run(&mut s, "component.create", json!({"name": "Plate", "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 250, "width": 80, "height": 10, "corner": [0, 10, 10], "body_name": "PlateBox"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let shaft = run(&mut s, "component.create", json!({"name": "Shaft", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 25, "height": 100, "base": [50, 50, 20], "axis": "Z", "body_name": "Rod"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let (shaft, component) = (shaft["occurrence"].as_u64().unwrap(), shaft["component"].as_u64().unwrap());
+    run(&mut s, "occurrence.ground", json!({"occurrence": frame, "grounded": true}));
+    let at = json!({"occurrence": 0, "point": [0, 0, 10], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": frame, "b": plate, "name": "Rail", "at": at}));
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": plate, "b": shaft, "name": "Mount"}));
+    let p = json!({"occurrences": [[shaft]], "dir1": [1, 0, 0], "count1": 2, "spacing1": 104, "name": "Shafts"});
+    let r = run(&mut s, "solid.pattern.rectangular", p);
+    let feature = r["feature"].as_u64().unwrap_or_else(|| panic!("a timeline feature: {r}"));
+    assert_eq!(s.doc.feature(feature).map(|f| f.name.as_str()), Some("Shafts"));
+    assert_eq!(r["occurrences"].as_array().map(Vec::len), Some(1), "{r}");
+    // Each body's lowest x: the frame, the plate, the seed's rod, the copy's rod 104 mm on.
+    let min_x = |s: &Session| -> Vec<f64> {
+        let mut xs: Vec<f64> = s.world_state().unwrap().bodies.iter().map(|b| b.body.exact_bounds().unwrap().min.x).collect();
+        xs.sort_by(f64::total_cmp);
+        xs
+    };
+    let before = min_x(&s);
+    assert_eq!(before.len(), 4, "{before:?}");
+    assert!((before[3] - before[2] - 104.0).abs() < 1e-6, "{before:?}");
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 50}));
+    let moved: Vec<f64> = min_x(&s).iter().zip(&before).map(|(a, b)| a - b).collect();
+    for (got, want) in moved.iter().zip([0.0, 50.0, 50.0, 50.0]) {
+        assert!((got - want).abs() < 1e-6, "the plate, the seed and its copy move 50 mm: {moved:?}");
+    }
+    // A later placement of the part is placed again once, with no feature, and the reply says so.
+    let second = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [0, 0, 200]}))["occurrence"].as_u64().unwrap();
+    let features = s.doc.features.len();
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"occurrences": [[second]], "dir1": [1, 0, 0], "count1": 2, "spacing1": 40}));
+    assert!(r.get("feature").is_none() && r["warning"].as_str().is_some_and(|w| w.contains("placed once")), "{r}");
+    assert_eq!((s.doc.features.len(), r["occurrences"].as_array().map(Vec::len)), (features, Some(1)));
+}
