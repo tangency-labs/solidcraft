@@ -151,6 +151,14 @@ pub(crate) fn resolve_choice_files(manifest: &mut Value, read: &mut impl FnMut(&
         if let Some(items) = value.get_mut("items") {
             visit(items, read, total, files)?;
         }
+        // Branches are schemas too: a choice file nested in one is read like any other.
+        for key in ["anyOf", "oneOf", "allOf"] {
+            if let Some(branches) = value.get_mut(key).and_then(Value::as_array_mut) {
+                for branch in branches {
+                    visit(branch, read, total, files)?;
+                }
+            }
+        }
         Ok(())
     }
     let mut files = Vec::new();

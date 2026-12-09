@@ -54,6 +54,9 @@ pub struct Report {
 pub fn check(entries: &[crate::Entry], mut read: impl FnMut(&str) -> Result<Vec<u8>, String>) -> Report {
     let mut report = Report::default();
     let mut seen = BTreeSet::new();
+    // Distinct swatch paths so far, counted as they come so the limit check stays linear.
+    let mut swatches = 0usize;
+    let mut limit_warned = false;
     let mut spent = 0usize;
     for entry in entries {
         for property in entry.input_schema.get("properties").and_then(Value::as_object).into_iter().flat_map(|p| p.values()) {
@@ -67,9 +70,16 @@ pub fn check(entries: &[crate::Entry], mut read: impl FnMut(&str) -> Result<Vec<
                     if !seen.insert((key, path)) {
                         continue;
                     }
-                    if key == KEY && seen.iter().filter(|(kind, _)| *kind == KEY).count() > MAX_SWATCHES {
-                        report.warnings.push(format!("{key}: at most {MAX_SWATCHES} distinct {what}s; remaining {what}s omitted"));
-                        continue;
+                    if key == KEY {
+                        swatches += 1;
+                        if swatches > MAX_SWATCHES {
+                            // One warning for all of them: one each buried the install dialog's controls.
+                            if !limit_warned {
+                                limit_warned = true;
+                                report.warnings.push(format!("{key}: at most {MAX_SWATCHES} distinct swatches; remaining swatches omitted"));
+                            }
+                            continue;
+                        }
                     }
                     let image = format_for(path).and_then(|_| read(path)).and_then(|bytes| decode_limited(path, &bytes, limits));
                     match image {
