@@ -962,7 +962,7 @@ impl ApiBackend {
         // The same MCP server an ACP agent would get.
         let mcp = match &ctx.bridge {
             Some(b) => {
-                let argv = vec![b.cli.to_string_lossy().into_owned(), "mcp".into(), "--connect".into(), format!("127.0.0.1:{}", b.port)];
+                let argv: Vec<String> = std::iter::once(b.cli.to_string_lossy().into_owned()).chain(b.mcp_args()).collect();
                 Some(AgentProcess::spawn(&argv, &ctx.cwd, &["SOLIDCRAFT_CONTROL_TOKEN"], || {})?)
             }
             None => None,
@@ -1984,7 +1984,8 @@ fn starts_a_turn(message: &Value) -> bool {
 }
 
 /// Whether a request's error (from [`http_error`]) says the conversation is too long for the
-/// model: a request too large (413), or a 400 that names the context window or a prompt too long.
+/// model: a request too large (413), or a 400 that names the context window, a prompt too long,
+/// or `max_tokens` needing to be at least 1.
 fn context_full(error: &str) -> bool {
     if error.starts_with("HTTP 413") {
         return true;
@@ -2000,6 +2001,8 @@ fn context_full(error: &str) -> bool {
             "prompt is too long",
             "too many tokens",
             "input is too long",
+            "max_tokens must be at least 1",
+            "max_completion_tokens must be at least 1",
         ]
         .iter()
         .any(|p| e.contains(p))
@@ -2128,6 +2131,8 @@ struct OpenAiStreamCall {
     id: String,
     name: String,
     arguments: String,
+    /// Gemini requires this opaque signature on the same call in the next request.
+    thought_signature: Option<String>,
 }
 
 /// Incremental SSE parser for OpenAI Chat Completions (`stream: true`).
@@ -2202,6 +2207,9 @@ impl OpenAiSse {
                     continue;
                 }
                 let entry = self.calls.entry(idx).or_default();
+                if let Some(signature) = tc.pointer("/extra_content/google/thought_signature").and_then(Value::as_str) {
+                    entry.thought_signature = Some(signature.to_owned());
+                }
                 if let Some(id) = tc.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                     entry.id = id.to_string();
                 }
@@ -2270,7 +2278,11 @@ impl OpenAiSse {
                 let id = if tc.id.is_empty() { format!("call-{i}") } else { tc.id };
                 let args_str = tc.arguments;
                 let arguments = tool_arguments(Some(&Value::String(args_str.clone())));
-                raw.push(json!({"id": id, "type": "function", "function": {"name": tc.name, "arguments": args_str}}));
+                let mut call = json!({"id": id, "type": "function", "function": {"name": tc.name, "arguments": args_str}});
+                if let Some(signature) = tc.thought_signature {
+                    call["extra_content"] = json!({"google": {"thought_signature": signature}});
+                }
+                raw.push(call);
                 calls.push(Call { id, name: tc.name, arguments });
             }
         }
@@ -3651,6 +3663,11 @@ mod tests {
         assert!(matches!(events.last(), Some(Event::TurnEnded { reason }) if reason == "error"), "{events:?}");
         assert!(context_full("HTTP 413: too large") && !context_full("HTTP 400 (unknown model)") && !context_full("HTTP 500 (context window)"));
         assert!(context_full("HTTP 400: input length and `max_tokens` exceed context limit: 198000 + 8192 > 200000"));
+        assert!(context_full("HTTP 400 (max_tokens must be at least 1)"));
+        assert!(context_full("HTTP 400 (max_tokens must be at least 1, got -42)"));
+        assert!(context_full("HTTP 400 (max_completion_tokens must be at least 1)"));
+        assert!(!context_full("HTTP 500 (max_tokens must be at least 1)"));
+        assert!(!context_full("HTTP 400 (max_tokens must be an integer)"));
         // A retry in the middle of a turn keeps that turn's reasoning: only finished turns lose it.
         let thinking = json!({"type": "thinking", "thinking": "plan", "signature": "s"});
         let mut history = vec![
@@ -5195,6 +5212,29 @@ mod tests {
         }
         let reply = parser.into_reply(&mut emit);
         (reply, emitted)
+    }
+
+    #[test]
+    fn streamed_gemini_tool_signature_reaches_the_next_chat_request() {
+        let signed = json!({"id":"c1","type":"function","function":{"name":"inspect_design","arguments":"{}"},
+            "extra_content":{"google":{"thought_signature":"test-signature"}}});
+        let unsigned = json!({"id":"c2","type":"function","function":{"name":"measure","arguments":"{}"}});
+        let mut first = signed.clone();
+        first["function"]["arguments"] = json!("{");
+        let chunk = |calls: Value| json!({"choices":[{"delta":{"tool_calls":calls}}]});
+        let sse = format!("data: {}\n\ndata: {}\n\n", chunk(json!([first, unsigned])), chunk(json!([{"index":0,"function":{"arguments":"}"}}])));
+        let reply = feed_sse(StreamKind::OpenAiChat, &sse).0.unwrap();
+        assert_eq!(reply.calls.len(), 2);
+        let messages = openai_chat_messages(
+            "",
+            &[
+                reply.assistant,
+                json!({"role":"tool","tool_call_id":"c1","content":"Untitled"}),
+                json!({"role":"tool","tool_call_id":"c2","content":"12 mm"}),
+            ],
+        );
+        let assistant = messages.iter().find(|m| m["role"] == "assistant").unwrap();
+        assert_eq!(assistant["tool_calls"], json!([signed, unsigned]));
     }
 
     #[test]

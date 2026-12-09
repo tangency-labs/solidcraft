@@ -20,8 +20,8 @@ use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::{DesignLink, Document, FeatureKind, ModelBody, ModelState};
 
 use super::{
@@ -1160,7 +1160,7 @@ pub(in crate::cmd) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
     if s.path.as_deref().is_some_and(|own| absolute(Path::new(own)) == file) {
         return Err(bad(CMD, "choose another file than this design's own"));
     }
-    let stem = file.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| sc.name.clone());
+    let stem = crate::cmd::file::import::file_stem_name(&file).unwrap_or_else(|| sc.name.clone());
     let (mut part, notices, last) = part_design(s, &sc, &stem, CMD)?;
     // The display opacity of the placements inside it goes along, from where the component was.
     let mut opacity = solidcraft_doc::display_opacity::DisplayOpacity::default();
@@ -1628,8 +1628,7 @@ fn bring_history(
     }
     t.refresh();
     let path = t.doc.first_path(comp);
-    let origin =
-        crate::cmd::component_clone::Source { doc: &part.doc, model: &part.model, pending_moves: part.uncaptured_moves(), other_design: true };
+    let origin = crate::cmd::component_clone::Source::other_design(&part);
     let (mut next, copy, copied) = crate::cmd::component_clone::build_into(&t, &origin, 0, comp, path).map_err(text)?;
     let new_ids: Vec<u64> = copy["features"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
     super::move_features_to(next.doc_mut(), &new_ids, at);

@@ -1007,11 +1007,11 @@ fn sketch_inspect_world_plane_follows_occurrence_context() {
         matches::<SketchInspected>("sketch.inspect", &inspected, false);
         assert_eq!(inspected["plane"], local, "the evaluated plane keeps its component-local frame");
         assert_eq!(inspected["world_plane"], json!({"origin": origin, "x_dir": x_dir, "y_dir": [0.0, 1.0, 0.0]}));
-        let plane: solidcore_record::Plane = serde_json::from_value(inspected["world_plane"].clone()).unwrap();
+        let plane: cad_values::Plane = serde_json::from_value(inspected["world_plane"].clone()).unwrap();
         assert_eq!(<[f64; 3]>::from(plane.normal()), normal);
         let point = inspected["points"].as_array().unwrap().iter().find(|p| p["id"] == "mount.center").unwrap();
         assert_eq!(point["world"], json!(center));
-        assert_eq!(<[f64; 3]>::from(plane.to_world(solidcore_record::Vec2::new(10.0, 20.0))), center);
+        assert_eq!(<[f64; 3]>::from(plane.to_world(cad_values::Vec2::new(10.0, 20.0))), center);
         let schema = output_schema_for::<SketchInspected>();
         let mut missing = inspected.clone();
         missing.as_object_mut().unwrap().remove("world_plane");
@@ -1188,7 +1188,7 @@ fn classify_points_reads_material_and_outward_normals_without_editing() {
     for (i, expected) in [(4, [0., -1., 0.]), (5, [0., 1., 0.])] {
         let row = &r["results"][i];
         let n = crate::params::vec3(&row["normal"]).unwrap();
-        let want = solidcore_record::Vec3::from(expected);
+        let want = cad_values::Vec3::from(expected);
         assert!((n - want).len() < 1e-9, "{row}");
         assert!((n.len() - 1.0).abs() < 1e-12, "{row}");
         assert!(faces["faces"].as_array().unwrap().iter().any(|f| f["name"] == row["face"]), "{row}");
@@ -1226,7 +1226,7 @@ fn classify_points_honours_tolerance_trim_and_face_selection() {
         let edge = run(&mut s, id, json!({"body":"Block", "points":[[0,0,5]], "face":face}));
         matches::<ClassifyPointsResult>(id, &edge, false);
         let normal = crate::params::vec3(&edge["results"][0]["normal"]).unwrap();
-        assert!((normal - solidcore_record::Vec3::from(expected)).len() < 1e-12, "{edge}");
+        assert!((normal - cad_values::Vec3::from(expected)).len() < 1e-12, "{edge}");
     }
     // The top plane extends over the hole; its trimmed face does not.
     assert!(s.execute(id, &json!({"body":"Block", "points":[[6,5,5]], "face":[2,2,10]})).is_err());
@@ -1301,7 +1301,7 @@ fn classify_points_handles_hollow_tube_boundary_grid_and_tolerance_band() {
     ] {
         let row = &r["results"][i];
         let n = crate::params::vec3(&row["normal"]).unwrap();
-        let want = solidcore_record::Vec3::from(expected);
+        let want = cad_values::Vec3::from(expected);
         assert!((n - want).len() < 1e-12, "point {i}: {row}");
     }
     // Selecting the matching inner face works for a point on it, including a vertex hit within

@@ -14,7 +14,7 @@
 //!   `drawing.inspect` reads the notes; the sheet scene sets what was measured ([`Laid::set`]),
 //!   without measuring again.
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_doc::Document;
 use solidcraft_doc::bom::{Mass, Tree};
 use solidcraft_doc::drawing::Drawing;
@@ -139,6 +139,7 @@ pub fn with_values<'c, R>(
 struct SheetValues<'a> {
     drawing: &'a Drawing,
     at: usize,
+    model_units: &'a str,
     design: Option<Option<&'a Session>>,
     id: Option<u64>,
     grams: Option<f64>,
@@ -170,7 +171,7 @@ impl<'a> SheetValues<'a> {
             (Some(Some(design)), Some(id)) if sheets => Some(sheet_metal(design, d, id)),
             _ => None,
         };
-        Self { drawing: d, at, design, id, grams, material, sheet }
+        Self { drawing: d, at, model_units: &s.doc.units, design, id, grams, material, sheet }
     }
 
     fn with<R>(&self, unit: MassUnit, answer: impl FnOnce(&Values) -> R) -> R {
@@ -181,7 +182,7 @@ impl<'a> SheetValues<'a> {
             (Some(None), _) => Documented::Gone,
             _ => Documented::Nothing,
         };
-        answer(&Values { drawing: self.drawing, sheet: self.at, component, answers: None })
+        answer(&Values { drawing: self.drawing, sheet: self.at, component, model_units: Some(self.model_units), answers: None })
     }
 }
 

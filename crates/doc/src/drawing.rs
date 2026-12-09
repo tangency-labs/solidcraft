@@ -55,9 +55,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile};

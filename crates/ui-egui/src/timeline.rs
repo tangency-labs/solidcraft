@@ -159,8 +159,7 @@ fn transport_view(app: &SolveApp) -> crate::timeline_fold::View {
     if side_history {
         return crate::timeline_fold::View::of(doc, None, app.tree.history_show_hidden);
     }
-    let within = crate::timeline_scope::shown(app).map(|c| crate::timeline_scope::components_within(app, c));
-    crate::timeline_fold::View::of(doc, within.as_ref(), app.tree.history_show_hidden)
+    crate::timeline_fold::component_view(app)
 }
 
 /// The History controls' menu: shows or hides the Play button, and — when the design marks any
@@ -187,10 +186,11 @@ pub(crate) fn transport_items(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
 /// components marked out of it, keeps the folders, which can hold features it does not show
 /// (#15969). The features are those the bar draws, not the stepping view ([`transport_view`]),
 /// which with `history_steps_component` off also lists the components marked out of the bar.
+/// A cut another component owns that the bar lists because it changed one of this component's
+/// bodies stays: it belongs to that component's history (#25288).
 pub(crate) fn clear_targets(app: &SolveApp) -> (Vec<u64>, Vec<u64>) {
     let doc = &app.session.doc;
-    let within = crate::timeline_scope::shown(app).map(|c| crate::timeline_scope::components_within(app, c));
-    let view = crate::timeline_fold::View::of(doc, within.as_ref(), app.tree.history_show_hidden);
+    let view = crate::timeline_fold::owned_view(app);
     match view.shown() {
         None => {
             let features = doc.features.iter().map(|f| f.id).collect();
@@ -357,6 +357,9 @@ impl TimelineKind {
             | FeatureKind::Coil { sketch: Some(sketch), .. } => Self::Profile(*sketch),
             // Sheet metal drawn from a sketch: the base flange's outline and the contour flange's chain.
             FeatureKind::SheetBase { sketch, .. } | FeatureKind::SheetContour { sketch, .. } => Self::Profile(*sketch),
+            // An edge flange made from a profile sketch (#3516): the sketch is where its outline
+            // is edited, so its menus offer Edit Profile Sketch as an extrude's do.
+            FeatureKind::SheetFlange { profile: Some(sketch), .. } => Self::Profile(*sketch),
             _ => Self::Other,
         }
     }
@@ -796,9 +799,8 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         v.push(Item::action("ui.deleteFeatures", &delete_label(targets.len()), "delete").with(json!({ "features": targets })));
     }
     let marker = doc.marker.unwrap_or(doc.features.len());
-    // The features the bar shows (`timeline_scope`), as it draws them.
-    let within = crate::timeline_scope::shown(app).map(|c| crate::timeline_scope::components_within(app, c));
-    let view = crate::timeline_fold::View::of(doc, within.as_ref(), app.tree.history_show_hidden);
+    // The features the bar shows (`timeline_scope`), less those another component owns (#25288).
+    let view = crate::timeline_fold::owned_view(app);
     if let Some((label, ids)) = after_marker(app, id, index, marker, view.shown()) {
         // Its own id, so `ui.menuPick` can tell it from Delete.
         v.push(Item::action("ui.deleteAfterMarker", &label, "delete").with(json!({ "features": ids })));
@@ -1046,6 +1048,50 @@ pub(crate) fn tick_feature_checks(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
+/// How long the window must go without input before a design that opened as another build's
+/// saved model is rebuilt beside it, and before the rebuild is taken (seconds).
+const OPEN_REBUILD_IDLE: f32 = 1.5;
+
+/// A design that opened as another build's saved model is the user's at once, while this build
+/// rebuilds it beside the window ([`solidcraft_engine::Session::settle_recheck`]): started once
+/// the window has been idle a moment (no input, no file being read or saved), so it never
+/// competes with what the user does first, and taken on an idle frame too. The running rebuild
+/// asks for no frames: it wakes the window once when it ends, and a body that came out
+/// differently is said on the status line with the feature that made it.
+pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
+    // Idle: no input of any kind (keys too, not only the pointer) and no file being read or
+    // written, for OPEN_REBUILD_IDLE since the last of them.
+    let (now, active) =
+        ctx.input(|i| (i.time, !i.events.is_empty() || i.pointer.any_down() || i.pointer.time_since_last_movement() < OPEN_REBUILD_IDLE));
+    let busy = active || app.file_load.busy() || app.saving.is_some();
+    let last = egui::Id::unique("sc_open_rebuild_last_activity");
+    if busy {
+        ctx.data_mut(|d| d.insert_temp(last, now));
+    }
+    // Stamped while nothing rebuilds too: the frame a file finished loading in is not idle.
+    if !app.session.rechecking() {
+        return;
+    }
+    let since = now - ctx.data(|d| d.get_temp::<f64>(last)).unwrap_or(f64::NEG_INFINITY);
+    if busy || since < f64::from(OPEN_REBUILD_IDLE) {
+        // Looked at again once the window could be idle.
+        ctx.request_repaint_after(std::time::Duration::from_secs_f32(OPEN_REBUILD_IDLE));
+        return;
+    }
+    app.session.begin_recheck();
+    let wake = ctx.clone();
+    app.session.on_recheck_end(std::sync::Arc::new(move || wake.request_repaint()));
+    let said = app.session.settle_recheck(false);
+    if !said.is_empty() {
+        app.set_status(said.join(" "), false);
+    }
+    if app.session.recheck_waiting() {
+        // A design edited while it rebuilt is rebuilt again from a later idle frame, which nothing
+        // else asks for.
+        ctx.request_repaint_after(std::time::Duration::from_secs_f32(OPEN_REBUILD_IDLE));
+    }
+}
+
 /// SMLib's check of an import's parts runs on after the design shows (#17697). When it ends,
 /// what it found joins the import's result, so its History chip warns, and a part to repair is
 /// said on the status line, once per import, in history order.
@@ -1168,6 +1214,11 @@ pub(crate) fn pick_feature_into_dialog(app: &mut SolveApp, id: u64, modifiers: e
             return true;
         }
         return app.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.accept & crate::selection::FEATURES != 0);
+    }
+    // A pattern or Mirror opened at Bodies (or Components) switches to Features when a feature is
+    // picked in History or Browser Features, instead of silently ignoring the pick (#28549).
+    if let Some(d) = app.dialog.as_mut() {
+        d.switch_pattern_to_features(&app.session, id);
     }
     let Some(d) = app.dialog.as_mut().filter(|d| d.active_input().is_some_and(|i| i.accept & crate::selection::FEATURES != 0)) else {
         return false;
@@ -2027,6 +2078,93 @@ mod tests {
         assert_eq!(names(View::of(doc, Some(&within), true)), ["CopyBox", "InnerBox"], "Copy owns CopyBox and InnerBox");
     }
 
+    /// Parts A and B, each with a box, and a cut `CutBoth` made while A was active that changes
+    /// both boxes (#25288). Returns the cut's id and A's id.
+    fn two_parts_one_cut(h: &mut Harness) -> (u64, u64) {
+        h.app.run("component.create", json!({ "name": "A" })).unwrap();
+        h.app.run("solid.box", json!({ "length": 10, "width": 10, "height": 10, "name": "BoxA", "body_name": "BoxA" })).unwrap();
+        h.app.run("component.activate", json!({ "component": "root" })).unwrap();
+        h.app.run("component.create", json!({ "name": "B" })).unwrap();
+        h.app
+            .run("solid.box", json!({ "corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "name": "BoxB", "body_name": "BoxB" }))
+            .unwrap();
+        h.app.run("component.activate", json!({ "component": "A" })).unwrap();
+        h.app
+            .run(
+                "solid.box",
+                json!({
+                    "corner": [-1, -1, 4],
+                    "length": 40,
+                    "width": 14,
+                    "height": 2,
+                    "operation": "cut",
+                    "targets": ["BoxA", "BoxB"],
+                    "name": "CutBoth"
+                }),
+            )
+            .unwrap();
+        let doc = &h.app.session.doc;
+        let cut = doc.features.iter().find(|f| f.name == "CutBoth").expect("the cut is a feature");
+        let a = doc.components.iter().find(|c| c.name == "A").expect("part A").id;
+        (cut.id, a)
+    }
+
+    /// A cut made while one component is active still shows in the other component's History
+    /// when that cut changed its body (#25288). The cut stays owned by the component that was
+    /// active.
+    #[test]
+    fn a_cut_that_changes_another_components_body_shows_in_that_components_history() {
+        let mut h = Harness::new();
+        let (cut_id, a) = two_parts_one_cut(&mut h);
+        let cut_owner = h.app.session.doc.feature(cut_id).map(|f| f.component);
+        assert_eq!(cut_owner, Some(a), "the cut stays on the component that was active");
+        let names = |app: &crate::SolveApp| {
+            let view = crate::timeline_fold::component_view(app);
+            view.indices(0, view.len()).iter().map(|i| app.session.doc.features[*i].name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&h.app), ["BoxA", "CutBoth"], "A's history lists the cut it owns");
+        h.app.run("component.activate", json!({ "component": "B" })).unwrap();
+        assert_eq!(names(&h.app), ["BoxB", "CutBoth"], "B's history lists the cut that changed BoxB");
+        let built = h.app.session.body_features();
+        assert!(built.get("BoxB").is_some_and(|ids| ids.contains(&cut_id)), "the cut did change BoxB");
+    }
+
+    /// Clearing B's History, or deleting after the marker in it, leaves A's cut in the design and
+    /// owned by A, though B's History lists it (#25288).
+    #[test]
+    fn clearing_a_components_history_keeps_another_components_cut() {
+        let mut h = Harness::new();
+        let (cut_id, a) = two_parts_one_cut(&mut h);
+        h.app.run("component.activate", json!({ "component": "B" })).unwrap();
+        h.app
+            .run("solid.box", json!({ "corner": [20, 20, 0], "length": 5, "width": 5, "height": 5, "name": "BoxB2", "body_name": "BoxB2" }))
+            .unwrap();
+        let id = |app: &crate::SolveApp, name: &str| app.session.doc.features.iter().find(|f| f.name == name).map(|f| f.id).expect("feature");
+        let (box_b, box_b2) = (id(&h.app, "BoxB"), id(&h.app, "BoxB2"));
+        let (features, groups) = crate::timeline::clear_targets(&h.app);
+        assert_eq!((features, groups), (vec![box_b, box_b2], vec![]), "Clear History on B deletes only B's own features");
+
+        // The marker before BoxB: Delete after marker on BoxB2 offers B's features, not A's cut.
+        h.app.run("timeline.roll_to", json!({ "position": 1 })).unwrap();
+        let offered =
+            crate::timeline::feature_items(&h.app, box_b2).into_iter().find(|item| item.id == "ui.deleteAfterMarker").and_then(|item| item.params);
+        assert_eq!(offered, Some(json!({ "features": [box_b, box_b2] })), "Delete after marker on B leaves A's cut");
+        h.app.run("timeline.roll_to", json!({ "position": 4 })).unwrap();
+
+        // Clear History asks first, naming A's cut, which works on BoxB too, and offers to delete
+        // only B's features; Delete there deletes those.
+        crate::timeline::clear_history(&mut h.app);
+        let asked = h.app.dialog.take().map(|dialog| dialog.kind);
+        let Some(crate::dialogs::Kind::ConfirmDelete { features, groups, with, fail }) = asked else {
+            panic!("Clear History asks before deleting a feature A's cut works on");
+        };
+        assert_eq!((features.as_slice(), with.as_slice(), fail.as_slice()), (&[box_b, box_b2][..], &[][..], &["CutBoth".to_string()][..]));
+        h.app.run("timeline.delete", crate::timeline::delete_params(&features, &groups)).unwrap();
+        let doc = &h.app.session.doc;
+        assert!(doc.feature(box_b).is_none() && doc.feature(box_b2).is_none(), "B's features are gone");
+        assert_eq!(doc.feature(cut_id).map(|f| f.component), Some(a), "A's cut is still in the design and still A's");
+    }
+
     #[test]
     fn history_status_translates_prefixes_and_both_diagnostics() {
         crate::i18n::install();
@@ -2170,7 +2308,7 @@ mod tests {
 
     #[test]
     fn construction_history_matches_the_tool_that_created_it() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_engine::doc::{
             FeatureKind, PlaneRef,
             construct::{AxisDef, GeoRef, PointDef},
@@ -3368,9 +3506,9 @@ mod tests {
             let names = solidcraft_engine::doc::naming::face_names(body);
             let index = names.iter().position(|name| solidcraft_engine::doc::persistent_name::made_by(name) == Some(hole)).unwrap();
             let plate = body.name.clone();
-            h.app.viewport.hover = Some(crate::viewport::Hit::Face { body: plate.clone(), index, point: solidcore_record::Vec3::ZERO });
+            h.app.viewport.hover = Some(crate::viewport::Hit::Face { body: plate.clone(), index, point: cad_values::Vec3::ZERO });
             assert_eq!(crate::timeline::hovered_feature(&h.app), Some(hole), "left={left}: hovering the hole's face finds the hole");
-            h.app.viewport.hover = Some(crate::viewport::Hit::Vertex { body: plate.clone(), point: solidcore_record::Vec3::ZERO });
+            h.app.viewport.hover = Some(crate::viewport::Hit::Vertex { body: plate.clone(), point: cad_values::Vec3::ZERO });
             assert_eq!(crate::timeline::hovered_feature(&h.app), Some(block), "left={left}: a vertex finds the feature that made its body");
             h.app.viewport.hover = None;
 
@@ -3400,7 +3538,7 @@ mod tests {
         let mut app = crate::SolveApp::new(solidcraft_engine::Session::new(doc), crate::Services::default());
         let world = crate::open_meshing::session_world(&app.session);
         let body = world.bodies.first().unwrap().name.clone();
-        let point = solidcore_record::Vec3::new(0.25, 0.25, 0.0);
+        let point = cad_values::Vec3::new(0.25, 0.25, 0.0);
         app.viewport.hover = Some(crate::viewport::Hit::Face { body: body.clone(), index: 0, point });
         assert_eq!(super::hovered_feature(&app), Some(imported));
         app.session.selection = vec![solidcraft_engine::Sel::Face { body, index: 0, point }];
@@ -4228,6 +4366,46 @@ mod tests {
             let names: Vec<_> = h.app.session.doc.features.iter().map(|feature| feature.name.as_str()).collect();
             assert_eq!(names, ["First", "Second"], "left={left}: crossing the marker keeps the order");
         }
+    }
+
+    /// #28536: a feature dragged to an end of a long history and held there scrolls it, so it can
+    /// be dropped where it was out of view.
+    #[test]
+    fn a_drag_held_at_an_end_of_the_history_scrolls_it() {
+        use crate::scenario::{handle_at, rect_of};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for i in 0..80 {
+            h.app.run("construct.plane.offset", json!({"base": "XY", "offset": i + 1, "name": format!("P{i}")})).unwrap();
+        }
+        h.settle();
+        // The bar starts at its end: the wheel brings it back to the start.
+        let marker = rect_of("history:marker").unwrap();
+        for _ in 0..4 {
+            h.frame_with(vec![
+                egui::Event::PointerMoved(egui::pos2(600.0, marker.center().y)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, 10000.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Default::default(),
+                },
+            ]);
+            h.frames(8);
+        }
+        let first = handle_at("timeline:P0").unwrap();
+        let start = egui::pos2(first.x, first.y);
+        let end = egui::pos2(h.ctx.content_rect().right() - 2.0, first.y);
+        let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.frame_with(vec![egui::Event::PointerMoved(start), button(true, start)]);
+        h.frame_with(vec![egui::Event::PointerMoved(start + egui::vec2(20.0, 0.0))]);
+        h.frame_with(vec![egui::Event::PointerMoved(end)]);
+        h.frames(240);
+        h.frame_with(vec![button(false, end)]);
+        h.settle();
+        let at = h.app.session.doc.features.iter().position(|f| f.name == "P0").unwrap();
+        assert_eq!(at, 79, "held at the end, the bar scrolls to its end and the drop lands there");
     }
 
     #[test]

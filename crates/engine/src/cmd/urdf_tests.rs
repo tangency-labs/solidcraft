@@ -80,7 +80,7 @@ fn close(a: &Mat, b: &Mat) -> bool {
 
 /// Every placement's link, composed at the design's current joint values, sits where SolidCraft
 /// places it.
-fn assert_fk(m: &UrdfModel, s: &Session, what: &str) {
+pub(super) fn assert_fk(m: &UrdfModel, s: &Session, what: &str) {
     let vals = joints::joint_values(&s.doc.assembly);
     let frames = m.link_frames(|j| j.source.and_then(|(id, k)| vals.get(&id)?.get(k).copied()).unwrap_or(0.0));
     let placements = s.doc.placements();
@@ -113,7 +113,7 @@ fn stl_volume(bytes: &[u8]) -> Option<f64> {
         for (k, p) in t.iter().enumerate() {
             let n = mesh.positions.len() as u32;
             tri[k] = *index.entry(p.map(f32::to_bits)).or_insert_with(|| {
-                mesh.positions.push(solidcore_record::Vec3::new(p[0] as f64, p[1] as f64, p[2] as f64));
+                mesh.positions.push(cad_values::Vec3::new(p[0] as f64, p[1] as f64, p[2] as f64));
                 n
             });
         }
@@ -470,7 +470,7 @@ fn urdf_inertial_is_mass_weighted() {
     }
     assert!(i.inertia[0][1].abs() < 1e-15);
     // The centre of mass is the cube's centre, in the link frame.
-    assert!(i.com.dist(solidcraft_doc::apply_point(&l.mesh_origin, solidcore_record::Vec3::new(105.0, 5.0, 5.0))) < 1e-9, "{:?}", i.com);
+    assert!(i.com.dist(solidcraft_doc::apply_point(&l.mesh_origin, cad_values::Vec3::new(105.0, 5.0, 5.0))) < 1e-9, "{:?}", i.com);
 }
 
 #[test]
@@ -1176,6 +1176,26 @@ fn curved_body_mass_is_independent_of_export_quality() {
 }
 
 #[test]
+fn a_cylinders_urdf_inertia_matches_its_solid_at_either_location() {
+    let (radius, height) = (10.0_f64, 30.0);
+    for base in [[0.0; 3], [100_000.0, -200_000.0, 50_000.0]] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": radius, "height": height, "base": base, "axis": [0, 0, 1], "body_name": "Shaft"}));
+        let link = inertial_of(&package(&s), "base_link");
+        let mass = std::f64::consts::PI * radius.powi(2) * height * s.doc.density("Shaft") * 1e-6;
+        // For a solid cylinder about its centre, in kg m².
+        let axial = mass * radius.powi(2) / 2.0 * 1e-6;
+        let transverse = mass * (3.0 * radius.powi(2) + height.powi(2)) / 12.0 * 1e-6;
+        let expected = [[transverse, 0.0, 0.0], [0.0, transverse, 0.0], [0.0, 0.0, axial]];
+        for (row, want) in link.inertia.iter().zip(expected) {
+            for (actual, want) in row.iter().zip(want) {
+                assert!((actual - want).abs() < axial * 1e-6, "base {base:?}: {actual} versus {want}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_mass_override_scales_inertia_and_keeps_the_centre() {
     let mut s = two_cubes();
     let before = inertial_of(&package(&s), "B");
@@ -1196,13 +1216,13 @@ fn a_full_override_replaces_all_three() {
     run(&mut s, "component.physical_override", json!({"component": "B", "mass": 3.0, "com": [21, 2, 3], "inertia": [1.0, 2.0, 3.0, 0.1, 0.2, 0.3]}));
     let i = inertial_of(&package(&s), "B");
     assert_eq!(i.mass, 3.0);
-    let off = i.com - solidcore_record::Vec3::new(21.0, 2.0, 3.0);
+    let off = i.com - cad_values::Vec3::new(21.0, 2.0, 3.0);
     assert!(off.dot(off) < 1e-18, "{:?}", i.com);
     assert_eq!(i.inertia, [[1.0, 0.1, 0.2], [0.1, 2.0, 0.3], [0.2, 0.3, 3.0]]);
 }
 
 /// A link's centre of mass (mm) and inertia, in world axes.
-fn world_inertial(p: &UrdfPackage, s: &Session, link: &str) -> (solidcore_record::Vec3, [[f64; 3]; 3]) {
+fn world_inertial(p: &UrdfPackage, s: &Session, link: &str) -> (cad_values::Vec3, [[f64; 3]; 3]) {
     let i = inertial_of(p, link);
     let f = frame_of(p, s, link);
     let com = solidcraft_doc::apply_point(&f, i.com);
@@ -1222,7 +1242,7 @@ fn world_inertial(p: &UrdfPackage, s: &Session, link: &str) -> (solidcore_record
 
 fn assert_world_inertial(p: &UrdfPackage, s: &Session, link: &str, com: [f64; 3], diagonal: [f64; 3]) {
     let (c, i) = world_inertial(p, s, link);
-    let off = c - solidcore_record::Vec3::new(com[0], com[1], com[2]);
+    let off = c - cad_values::Vec3::new(com[0], com[1], com[2]);
     assert!(off.dot(off) < 1e-16, "{link}: centre {c:?}, expected {com:?}");
     for k in 0..3 {
         assert!((i[k][k] - diagonal[k]).abs() < 1e-9, "{link}: {i:?}, expected {diagonal:?}");

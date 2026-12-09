@@ -869,8 +869,11 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
         return Ok(());
     }
     default_reuse_import(app, &mut request);
-    if !app.file_picker_busy() && app.file_load.idle() && reuse_open(app, &request).is_some() {
-        return Ok(());
+    if !app.file_picker_busy()
+        && app.file_load.idle()
+        && let Some(reused) = reuse_open(app, &request)
+    {
+        return if request.reply.is_some() { Ok(()) } else { reused };
     }
     if matches!(request.kind, Kind::Open | Kind::Insert) && !request.plugin_import {
         // After `reuse_open`: an already open tab is kept whatever the import preferences say,
@@ -992,10 +995,12 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
     let reused: Result<Option<(String, bool)>, String> = solidcraft_engine::io::vfs::scoped(request.scope.clone(), || {
         solidcraft_engine::io::vfs::check(&request.path).map_err(|e| e.to_string())?;
         // Let the command validate import-specific options, even for an existing tab. The
-        // caller's own `verify` is such an option; the Verify preference's automatic one is not.
-        let only_auto_verify =
-            request.auto_verify && request.options.len() == 1 && request.options.get("verify").and_then(Value::as_bool) == Some(true);
-        if !request.options.is_empty() && !only_auto_verify {
+        // caller's own `verify` is such an option; the Verify preference's automatic one and a
+        // boolean `read_only` flag do not block showing a clean design already open in a tab.
+        let only_reuse_safe = request.options.iter().all(|(key, value)| {
+            value.is_null() || (key == "verify" && request.auto_verify && value.as_bool() == Some(true)) || (key == "read_only" && value.is_boolean())
+        });
+        if !only_reuse_safe {
             return Ok(None);
         }
         // A drawing file whose design is open already opens on that design's tab.
@@ -1007,6 +1012,10 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
         } else {
             request.path.clone()
         };
+        let request_read_only = request.options.get("read_only").and_then(Value::as_bool) == Some(true);
+        if request_read_only && crate::documents::session_at(app, &design).is_some_and(Session::is_dirty) {
+            return Ok(None);
+        }
         let pending_edit = app.edit_in_place.pending_matches(&design);
         let reused = crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| crate::documents::reuse_path(app, &design))?;
         Ok(reused.then_some((design, pending_edit)))
@@ -1017,6 +1026,11 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
             if pending_edit && let Some(err) = app.edit_in_place.take_attach_error() {
                 request.answer(Err(err.clone()));
                 return Some(Err(err));
+            }
+            if request.options.get("read_only").and_then(Value::as_bool) == Some(true)
+                && let Some(s) = crate::documents::session_at_mut(app, &design)
+            {
+                s.read_only = true;
             }
             let on_active = crate::documents::tab_for_path(app, &design) == Some(app.docs.current_tab());
             // The session is already open; its saved file still gets the check the preference
@@ -1052,6 +1066,9 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
             let s = crate::documents::session_at(app, &design).unwrap_or(&app.session);
             let mut reply = json!({"path": s.path.clone().unwrap_or_else(|| request.path.clone()), "features": s.doc.features.len(),
                 "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name});
+            if s.read_only {
+                reply["read_only"] = json!(true);
+            }
             if let Some(joined) = drawing_file {
                 reply["drawing_file"] = joined;
             }
@@ -1339,7 +1356,7 @@ fn start(app: &mut SolveApp) {
     } else if insert || update || request.kind == Kind::ExportMesh {
         app.session.scratch()
     } else {
-        Session::default()
+        app.session.fresh_for_background_work()
     };
     // Save the positions shown by a motion preview, as the direct export does.
     if request.kind == Kind::ExportMesh {
@@ -1814,7 +1831,7 @@ fn partial_picture(world: &solidcraft_engine::doc::ModelState, stop: &dyn Fn() -
 
 #[cfg(not(target_arch = "wasm32"))]
 fn saved_picture(preview: solidcraft_engine::io::DesignPreview) -> Option<crate::ui_kit::PreviewImage> {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::geom::Mesh;
     use solidcraft_viewport::{Rgb, SceneMesh};
     let mut meshes = Vec::new();
@@ -1909,12 +1926,25 @@ fn compute(
     phase: &AtomicU8,
     progress: &Arc<Progress>,
 ) -> Job {
+    if progress.is_cancelled() {
+        return Err("file operation cancelled".into());
+    }
+    let result = session.run_copy_command(command, params, |session| compute_file(session, command, params, scope, export, phase, progress))?;
+    Ok(Made { session: session.finish_background_work(), result, thumbnail: thumbnail && !export })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compute_file(
+    session: &mut Session,
+    command: &str,
+    params: &Value,
+    scope: Option<solidcraft_engine::io::vfs::PathScope>,
+    export: bool,
+    phase: &AtomicU8,
+    progress: &Arc<Progress>,
+) -> Result<Value, LoadFailure> {
     let profile = solidcraft_engine::geom::env::var_os("PROFILE_OPEN").is_some();
     let began = std::time::Instant::now();
-    let cancelled = || Err("file operation cancelled".into());
-    if progress.is_cancelled() {
-        return cancelled();
-    }
     session.plugin_state.defer_user_settings();
     // The timeline's rebuild reports each feature and stops at the next one after Cancel. An
     // agent's scope is per thread, so it is set again here.
@@ -1924,15 +1954,15 @@ fn compute(
     if export {
         // A successful export has already published its complete file. A Cancel arriving
         // after that commit must not turn a completed save into a misleading cancellation.
-        return Ok(Made { session, result, thumbnail: false });
+        return Ok(result);
     }
     if progress.is_cancelled() {
-        return cancelled();
+        return Err("file operation cancelled".into());
     }
     let geometry_ms = began.elapsed().as_secs_f64() * 1000.0;
     let view_began = std::time::Instant::now();
     phase.store(1, Ordering::Relaxed);
-    let world = crate::open_meshing::session_world(&session);
+    let world = crate::open_meshing::session_world(session);
     let placement_ms = view_began.elapsed().as_secs_f64() * 1000.0;
     // The display meshes are made once the design is in the window, which shows its bodies as
     // they come ([`crate::open_meshing`]): framing, picking and drawing never mesh on the UI.
@@ -1950,7 +1980,7 @@ fn compute(
             began.elapsed().as_secs_f64() * 1000.0
         );
     }
-    Ok(Made { session, result, thumbnail })
+    Ok(result)
 }
 
 /// A sheet export's line on the card: the PNG's rows drawn so far, once its band loop reports them.
@@ -3409,7 +3439,7 @@ M30
     /// 10 × 20 × 30 mm box (6000 mm³) written as an IGES manifold solid.
     #[test]
     fn cadmpeg_import_preference_reads_step_and_iges_with_cadmpeg_into_records() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         assert!(!crate::prefs::Prefs::default().cadmpeg_import, "off by default");
         let dir = std::env::temp_dir().join(format!("solidcraft-cadmpeg-iges-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3655,15 +3685,68 @@ M30
     }
 
     #[test]
+    fn doc_open_with_read_only_reuses_already_open_tab() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-read-only-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("existing.sc").to_string_lossy().into_owned();
+        let mut part = Session::default();
+        part.execute("solid.box", &json!({"length": 3, "width": 4, "height": 5})).unwrap();
+        part.execute("file.save_as", &json!({"path": file})).unwrap();
+
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.session.path = Some(file.clone());
+        crate::documents::new_tab(&mut app);
+        assert_eq!((app.docs.count(), app.docs.active), (2, 1));
+
+        let (req, rx) = crate::control::ControlRequest::new(
+            "engine.execute",
+            json!({"command": "doc.open", "params": {"path": file, "new_tab": false, "read_only": true}}),
+        );
+        assert!(control(&mut app, req).is_none());
+        tick(&mut app, &egui::Context::default());
+        let reply = rx.try_recv().unwrap();
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["result"]["read_only"], true, "{reply}");
+        assert_eq!((app.docs.count(), app.docs.active), (2, 0), "must reuse clean open tab without creating a duplicate");
+        assert!(app.session.read_only, "reusing a clean open tab with read_only: true sets it read-only");
+        assert!(app.run("file.save", json!({})).is_err());
+
+        // When an already-open tab has unsaved edits, `read_only: true` opens a separate read-only tab instead of clobbering it.
+        let mut h = crate::scenario::Harness::new();
+        let dirty_file = h.dir.join("dirty.sc").to_string_lossy().into_owned();
+        h.app.run("solid.box", json!({"length": 3, "width": 4, "height": 5})).unwrap();
+        h.app.run("file.save_as", json!({"path": dirty_file})).unwrap();
+        h.app.run("solid.sphere", json!({"diameter": 2})).unwrap();
+        assert!(h.app.session.is_dirty());
+        crate::documents::new_tab(&mut h.app);
+        h.app.run("solid.box", json!({"length": 1, "width": 1, "height": 1})).unwrap();
+        assert_eq!((h.app.docs.count(), h.app.docs.active), (2, 1));
+
+        let (req_dirty, rx_dirty) = crate::control::ControlRequest::new(
+            "engine.execute",
+            json!({"command": "doc.open", "params": {"path": dirty_file, "new_tab": false, "read_only": true}}),
+        );
+        assert!(control(&mut h.app, req_dirty).is_none());
+        h.settle();
+        let reply_dirty = rx_dirty.try_recv().unwrap();
+        assert_eq!(reply_dirty["ok"], true, "{reply_dirty}");
+        assert_eq!(reply_dirty["result"]["read_only"], true, "{reply_dirty}");
+        assert_eq!(h.app.docs.count(), 3, "dirty open tab must not be reused for read_only open");
+        assert!(h.app.session.read_only, "separate tab opened as read-only");
+        assert_eq!(h.app.session.doc.features.len(), 1, "separate read-only tab loads saved state");
+        crate::documents::switch(&mut h.app, 0);
+        assert!(h.app.session.is_dirty() && !h.app.session.read_only, "dirty tab keeps its unsaved edits and writable state");
+        assert_eq!(h.app.session.doc.features.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn drawing_insert_and_drop_reuse_the_active_sketch_or_create_xy() {
         let mut h = crate::scenario::Harness::new();
         let dxf = solidcraft_engine::io::write_dxf(&[
-            solidcraft_engine::io::Geom2::Line(solidcore_record::Vec2::ZERO, solidcore_record::Vec2::new(10.0, 0.0)),
-            solidcraft_engine::io::Geom2::Arc {
-                c: solidcore_record::Vec2::ZERO,
-                a: solidcore_record::Vec2::new(5.0, 0.0),
-                b: solidcore_record::Vec2::new(0.0, 5.0),
-            },
+            solidcraft_engine::io::Geom2::Line(cad_values::Vec2::ZERO, cad_values::Vec2::new(10.0, 0.0)),
+            solidcraft_engine::io::Geom2::Arc { c: cad_values::Vec2::ZERO, a: cad_values::Vec2::new(5.0, 0.0), b: cad_values::Vec2::new(0.0, 5.0) },
         ]);
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0 L10 0 L10 10"/></svg>"#;
         for (file, text) in [("outline.DXF", dxf.as_str()), ("outline.SVG", svg)] {
@@ -3684,7 +3767,7 @@ M30
             wait(&mut h);
             assert_eq!(h.app.session.doc.features.len(), 2, "{:?}", h.app.status);
             let id = h.app.session.active_sketch.unwrap();
-            assert_eq!(h.app.session.model.state().sketch(id).unwrap().plane, solidcore_record::Plane::XY);
+            assert_eq!(h.app.session.model.state().sketch(id).unwrap().plane, cad_values::Plane::XY);
             assert_eq!(h.app.session.doc.sketch(id).unwrap().curves.len(), 2);
             h.app.cam.set_view(solidcraft_viewport::StandardView::Top);
             h.app.fit_view();
@@ -4387,7 +4470,8 @@ M30
         part.execute("solid.box", &serde_json::json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0]})).unwrap();
         part.execute("file.save", &serde_json::json!({"path": path, "cache": false})).unwrap();
         let mut whole = Session::default();
-        whole.execute("doc.open", &serde_json::json!({"path": path})).unwrap();
+        // Not keeping the model it evaluates (`reuse_import`), so the staged open below evaluates too.
+        whole.execute("doc.open", &serde_json::json!({"path": path, "reuse_import": false})).unwrap();
         let names = |s: &Session| s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
 
         let ctx = crate::fonts::test_context();

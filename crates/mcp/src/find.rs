@@ -17,6 +17,14 @@ const DOC_CHARS: usize = 400;
 const MAX_QUERY_CHARS: usize = 200;
 /// Most issues one refused `call_command` names.
 const MAX_ISSUES: usize = 5;
+/// Query words that ask for a picture of the design. The picture is the `screenshot` tool, not a
+/// command, so a search for one says so beside the commands it matches (`render.*` queues a
+/// render job that writes a file).
+const PICTURE_WORDS: &[&str] =
+    &["screenshot", "screenshots", "picture", "pictures", "image", "images", "render", "snapshot", "png", "photo", "preview"];
+/// What a search for a picture adds to its reply.
+const PICTURE_HINT: &str =
+    "to see the design, call the `screenshot` tool (no arguments needed): it returns a picture of the design as an image, with no window too";
 
 /// The lower-case words of `s`: its runs of ASCII letters and digits.
 fn words(s: &str) -> Vec<String> {
@@ -80,6 +88,9 @@ pub(crate) fn find_commands(specs: &[&CommandSpec], a: &Map<String, Value>) -> R
     let total = ranked.len();
     let matches: Vec<Value> = ranked.iter().take(limit).map(|(_, spec)| entry(spec, detail)).collect();
     let mut reply = json!({"matches": matches, "total": total});
+    if q.iter().any(|w| PICTURE_WORDS.contains(&w.as_str())) {
+        reply["screenshot"] = json!(PICTURE_HINT);
+    }
     if total == 0 {
         reply["hint"] = json!("no command matched: try other words (an id part such as \"extrude\", a label, a toolbar panel)");
     }
@@ -270,6 +281,19 @@ mod tests {
         assert!(none["hint"].is_string());
         assert!(find_commands(&specs(), json!({"query": " .. "}).as_object().unwrap()).is_err());
         assert!(find_commands(&specs(), json!({}).as_object().unwrap()).is_err());
+    }
+
+    /// A search for a picture points at the `screenshot` tool, which no command stands for; other
+    /// searches don't.
+    #[test]
+    fn a_search_for_a_picture_names_the_screenshot_tool() {
+        for query in ["screenshot", "render image", "show me a picture", "png snapshot"] {
+            let reply = find(json!({"query": query}));
+            assert_eq!(reply["screenshot"], PICTURE_HINT, "{query}: {reply}");
+        }
+        assert!(find(json!({"query": "fillet"})).get("screenshot").is_none());
+        // The matches are what they were: `render image` still finds the render commands.
+        assert_eq!(ids(&find(json!({"query": "render image"})))[0], "render.start");
     }
 
     #[test]

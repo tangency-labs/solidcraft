@@ -143,6 +143,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "drawing.scene",
     "drawing.view.snapshot",
     "model.mesh",
+    "model.edges",
+    "model.faces",
     "plugin.inspect",
     // Compiles the package's component to check it: tens of seconds for a large importer.
     "plugin.check",
@@ -164,8 +166,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "occurrence.properties",
 ];
 
-/// Exports and readings computing at once; more run here.
-const MAX_ANSWERING: usize = 4;
+/// Exports and readings computing at once; more run here (or wait when copy-read slots are full).
+pub(crate) const MAX_ANSWERING: usize = 4;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_FORM_VALIDATION_WAITING: usize = 256;
 
@@ -299,6 +301,35 @@ fn reading(req: &ControlRequest) -> Option<(&'static str, Value)> {
             spec_id(command).filter(|id| READ_ON_A_COPY.contains(id)).map(|id| (id, params))
         }
         _ => None,
+    }
+}
+
+/// A read-only command that can run on a copy right now for `session` (`drawing.scene` on an
+/// automatic drawing settles the live sheet cache, so deferred drawings stay on the window thread).
+pub(crate) fn copy_read_for(session: &solidcraft_engine::Session, req: &ControlRequest) -> Option<(&'static str, Value)> {
+    let (id, params) = reading(req)?;
+    if id == "drawing.scene" && !session.drawing("drawing.scene").is_ok_and(|d| d.updates == solidcraft_engine::doc::drawing::Updates::Automatic) {
+        return None;
+    }
+    Some((id, params))
+}
+
+fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str) -> solidcraft_engine::Session {
+    let mut copy = if id == "drawing.scene" { session.scratch_as_shown() } else { session.scratch() };
+    if matches!(id, "model.edges" | "model.faces") {
+        copy.pending_poses.clone_from(&session.pending_poses);
+        copy.drag_preview.clone_from(&session.drag_preview);
+    }
+    copy
+}
+
+fn requeue_held(held: &mut std::collections::VecDeque<ControlRequest>, req: ControlRequest) {
+    req.ticket.computing(false);
+    if req.ticket.wait_again() {
+        req.started.store(false, Ordering::Relaxed);
+        held.push_back(req);
+    } else {
+        let _ = req.reply.send(cancelled_reply(&req.method));
     }
 }
 
@@ -1134,6 +1165,19 @@ impl SolveApp {
         self.offload_control_into(ctx, req, JobTarget::App)
     }
 
+    /// Whether `req` should run on a copy off-thread, and `target`'s concurrent answering slots
+    /// are all busy, so it must wait in `held` instead of falling back onto the window thread.
+    pub(crate) fn copy_read_answering_full(&self, req: &ControlRequest, target: JobTarget) -> bool {
+        if self.apply_off_thread.is_none() {
+            return false;
+        }
+        let answering_len = match target {
+            JobTarget::App => self.control_answering.len(),
+            JobTarget::Chat => self.chat_jobs.answering.len(),
+        };
+        answering_len >= MAX_ANSWERING && copy_read_for(&self.session, req).is_some()
+    }
+
     pub(crate) fn offload_control_into(&mut self, ctx: &egui::Context, req: ControlRequest, target: JobTarget) -> Option<ControlRequest> {
         let req = crate::plugins::offload_control(self, ctx, req)?;
         crate::plugins::sync_policy(self);
@@ -1237,12 +1281,16 @@ impl SolveApp {
         // on the window thread, and the window, answering nothing meanwhile, was closed as not
         // responding (#4604, #20484). A deferred drawing's `drawing.scene` settles the live sheet
         // cache, so it stays on the window thread.
-        if answering_len < MAX_ANSWERING
-            && let Some((id, params)) = reading(&req)
-            && (id != "drawing.scene"
-                || self.session.drawing("drawing.scene").is_ok_and(|d| d.updates == solidcraft_engine::doc::drawing::Updates::Automatic))
-        {
-            return self.answer_on_a_copy_into(req, id, params, target);
+        if let Some((id, params)) = copy_read_for(&self.session, &req) {
+            if answering_len < MAX_ANSWERING {
+                return self.answer_on_a_copy_into(req, id, params, target);
+            }
+            let held = match target {
+                JobTarget::App => &mut self.control_held,
+                JobTarget::Chat => &mut self.chat_jobs.held,
+            };
+            requeue_held(held, req);
+            return None;
         }
         if !self.preferences.agent_off_thread {
             return Some(req);
@@ -1285,7 +1333,7 @@ impl SolveApp {
         // The request's own level (#9184) checks it on the copy, and the reply says so, as
         // `control::handle` does; a word that is no level is refused there.
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
-        let mut copy = if id == "drawing.scene" { self.session.scratch_as_shown() } else { self.session.scratch() };
+        let mut copy = copy_session_for_read(&self.session, id);
         if let Some(level) = level {
             copy.param_check = level;
         }
@@ -1346,6 +1394,7 @@ impl SolveApp {
         if len == 0 {
             return;
         }
+        let mut removed = false;
         let mut i = 0;
         loop {
             let list = match target {
@@ -1370,6 +1419,7 @@ impl SolveApp {
                 }
                 if let Some(reply) = job.poll() {
                     let job = list.remove(i);
+                    removed = true;
                     self.answered(job, reply);
                 } else {
                     i += 1;
@@ -1378,16 +1428,21 @@ impl SolveApp {
             }
             if list.get(i).is_some_and(|job| job.req.refuse_cancelled_chat()) {
                 list.remove(i);
+                removed = true;
                 continue;
             }
             let cancelled = list.get(i).is_some_and(|j| j.req.ticket.is_cancelled());
             match list.get(i).and_then(ControlJob::poll).or_else(|| cancelled.then_some(None)) {
                 Some(reply) => {
                     let job = list.remove(i);
+                    removed = true;
                     self.answered(job, reply);
                 }
                 None => i += 1,
             }
+        }
+        if removed {
+            ctx.request_repaint();
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
@@ -1642,6 +1697,7 @@ impl SolveApp {
         let start_page = self.home.open;
         let mut need_repaint = false;
         let mut need_poll_repaint = false;
+        let mut check_idle_release = false;
         let (saved_events, saved_recent_paths, revoked_plugins) = {
             let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, .. } = self;
             let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
@@ -1671,6 +1727,7 @@ impl SolveApp {
                     while i < slot.jobs.chat_jobs.answering.len() {
                         if slot.jobs.chat_jobs.answering.get(i).is_some_and(|job| job.req.refuse_cancelled_chat()) {
                             slot.jobs.chat_jobs.answering.remove(i);
+                            check_idle_release = true;
                             continue;
                         }
                         let cancelled = slot.jobs.chat_jobs.answering.get(i).is_some_and(|j| j.req.ticket.is_cancelled());
@@ -1679,6 +1736,7 @@ impl SolveApp {
                                 let job = slot.jobs.chat_jobs.answering.remove(i);
                                 answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply);
                                 need_repaint = true;
+                                check_idle_release = true;
                             }
                             None => i += 1,
                         }
@@ -1690,12 +1748,14 @@ impl SolveApp {
                 let Some(job) = &slot.jobs.chat_jobs.job else { continue };
                 if job.req.refuse_cancelled_chat() || crate::agent_chat::refuse_stale_review(&mut slot.session, &job.req) {
                     slot.jobs.chat_jobs.job = None;
+                    check_idle_release = true;
                     continue;
                 }
                 let left = matches!(&job.work, Work::Ahead { doc, .. } if !shows_design(&slot.session, doc));
                 if left {
                     if let Some(job) = slot.jobs.chat_jobs.job.take() {
                         let _ = job.req.reply.send(design_replaced(&job.label));
+                        check_idle_release = true;
                     }
                     continue;
                 }
@@ -1705,6 +1765,7 @@ impl SolveApp {
                 }
                 let Some(job) = slot.jobs.chat_jobs.job.take() else { continue };
                 need_repaint = true;
+                check_idle_release = true;
                 if let Work::Plugin { prepared, disabled, grants, limits, level, .. } = &job.work {
                     if !job.req.ticket.back() {
                         let _ = job.req.reply.send(stopped_reply(&job.label, true));
@@ -1810,6 +1871,9 @@ impl SolveApp {
             (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
         };
         self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins);
+        if check_idle_release {
+            crate::documents::release_idle_background_forms(self);
+        }
         if need_repaint {
             ctx.request_repaint();
         } else if need_poll_repaint {
@@ -1861,6 +1925,7 @@ impl SolveApp {
         #[cfg(test)]
         let apply_gate = self.apply_gate.clone();
         let mut need_repaint = false;
+        let mut check_idle_release = false;
         let (saved_events, saved_recent_paths, revoked_plugins) = {
             let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, .. } = self;
             let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
@@ -1892,9 +1957,16 @@ impl SolveApp {
                     while slot.jobs.chat_jobs.held.front().is_some_and(|r| crate::control::chat_turn_cancelled(r.chat_turn.as_deref())) {
                         if let Some(req) = slot.jobs.chat_jobs.held.pop_front() {
                             req.refuse_cancelled_chat();
+                            check_idle_release = true;
                         }
                     }
                     if slot.jobs.chat_jobs.job.is_some() {
+                        break;
+                    }
+                    if apply_off_thread.is_some()
+                        && slot.jobs.chat_jobs.answering.len() >= MAX_ANSWERING
+                        && slot.jobs.chat_jobs.held.front().is_some_and(|r| copy_read_for(&slot.session, r).is_some())
+                    {
                         break;
                     }
                     if let Some(front) = slot.jobs.chat_jobs.held.front()
@@ -1903,10 +1975,12 @@ impl SolveApp {
                     {
                         if let Some(req) = slot.jobs.chat_jobs.held.pop_front() {
                             let _ = req.reply.send(json!({"ok": false, "error": reason}));
+                            check_idle_release = true;
                         }
                         continue;
                     }
                     let Some(mut req) = slot.jobs.chat_jobs.held.pop_front() else { break };
+                    check_idle_release = true;
                     if req.refuse_cancelled_chat() || crate::agent_chat::refuse_stale_review(&mut slot.session, &req) {
                         continue;
                     }
@@ -1941,6 +2015,9 @@ impl SolveApp {
             (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
         };
         self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins);
+        if check_idle_release {
+            crate::documents::release_idle_background_forms(self);
+        }
         if need_repaint {
             ctx.request_repaint();
         }
@@ -2018,6 +2095,7 @@ impl SolveApp {
             (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
         };
         self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins);
+        crate::documents::release_background_forms_for_tab(self, tab_id);
         ctx.request_repaint();
     }
 
@@ -2178,7 +2256,7 @@ fn answer_on_a_copy_for(
 ) -> Option<ControlRequest> {
     let Ok(scope) = crate::control::request_scope_for_control(&slot.session, &req) else { return Some(req) };
     let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
-    let mut copy = if id == "drawing.scene" { slot.session.scratch_as_shown() } else { slot.session.scratch() };
+    let mut copy = copy_session_for_read(&slot.session, id);
     if let Some(level) = level {
         copy.param_check = level;
     }
@@ -2315,21 +2393,21 @@ fn offload_background_chat_control(
     if apply_off_thread.is_none() {
         return Some(req);
     }
-    if slot.jobs.chat_jobs.answering.len() < MAX_ANSWERING
-        && let Some((id, params)) = reading(&req)
-        && (id != "drawing.scene"
-            || slot.session.drawing("drawing.scene").is_ok_and(|d| d.updates == solidcraft_engine::doc::drawing::Updates::Automatic))
-    {
-        return answer_on_a_copy_for(
-            slot,
-            bg,
-            req,
-            id,
-            params,
-            apply_off_thread,
-            #[cfg(test)]
-            apply_gate,
-        );
+    if let Some((id, params)) = copy_read_for(&slot.session, &req) {
+        if slot.jobs.chat_jobs.answering.len() < MAX_ANSWERING {
+            return answer_on_a_copy_for(
+                slot,
+                bg,
+                req,
+                id,
+                params,
+                apply_off_thread,
+                #[cfg(test)]
+                apply_gate,
+            );
+        }
+        requeue_held(&mut slot.jobs.chat_jobs.held, req);
+        return None;
     }
     if !bg.preferences.agent_off_thread {
         return Some(req);
@@ -2421,5 +2499,200 @@ mod tests {
         let next = rows[0]["next"].as_array().unwrap();
         assert_eq!(next.len(), 2, "the export and the hole: {next:?}");
         assert!(next.iter().all(|n| n.as_str().is_some_and(|n| !n.is_empty())), "{next:?}");
+    }
+
+    #[test]
+    fn model_edges_and_model_faces_are_read_on_a_copy() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = false;
+        h.app.run("solid.sphere", json!({"diameter": 4})).unwrap();
+        let here_edges = h.app.run("model.edges", json!({"body": "Body1"})).unwrap();
+        let here_faces = h.app.run("model.faces", json!({"body": "Body1"})).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let (req_edges, reply_edges) = ControlRequest::new("engine.execute", json!({"command": "model.edges", "params": {"body": "Body1"}}));
+        let (req_faces, reply_faces) = ControlRequest::new("engine.execute", json!({"command": "model.faces", "params": {"body": "Body1"}}));
+        assert!(copy_read_for(&h.app.session, &req_edges).is_some());
+        assert!(copy_read_for(&h.app.session, &req_faces).is_some());
+        tx.send(req_edges).unwrap();
+        tx.send(req_faces).unwrap();
+        h.frames(1);
+        assert_eq!(h.app.control_answering.len(), 2, "both read a copy off the window thread");
+        let mut got_edges = None;
+        let mut got_faces = None;
+        for _ in 0..100 {
+            if got_edges.is_none() {
+                got_edges = reply_edges.try_recv().ok();
+            }
+            if got_faces.is_none() {
+                got_faces = reply_faces.try_recv().ok();
+            }
+            if got_edges.is_some() && got_faces.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.frames(1);
+        }
+        assert_eq!(got_edges.expect("edges reply")["result"], here_edges);
+        assert_eq!(got_faces.expect("faces reply")["result"], here_faces);
+    }
+
+    #[test]
+    fn copy_reads_wait_in_held_when_answering_slots_are_full() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.run("solid.sphere", json!({"diameter": 4})).unwrap();
+        let mut holders = Vec::new();
+        for _ in 0..MAX_ANSWERING {
+            let (dummy_req, _dummy_reply) = ControlRequest::new("engine.execute", json!({"command": "inspect.measure", "params": {}}));
+            let (worker, done) = std::sync::mpsc::channel();
+            holders.push(worker);
+            h.app.control_answering.push(ControlJob {
+                label: String::new(),
+                req: dummy_req,
+                work: Work::Answer { inspection: None },
+                done,
+                started: 0.0,
+                steps: None,
+            });
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command": "model.faces", "params": {"body": "Body1"}}));
+        tx.send(req).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.control_answering.len(), MAX_ANSWERING);
+        assert_eq!(h.app.control_held.len(), 1, "5th copy-read waits in held instead of running on window thread");
+        assert!(matches!(reply.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+
+        // Opening a file picker while answering slots are full still keeps the saturated read held.
+        h.app.services.pick_open = Some(Box::new(|_| Box::pin(std::future::pending())));
+        h.app.pick_open(|_, _| {});
+        assert!(h.app.file_picker_busy());
+        h.frames(2);
+        assert_eq!(h.app.control_held.len(), 1, "saturated copy-read stays held even while a file picker is open");
+        assert!(matches!(reply.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        h.app.file_picker = None;
+
+        let _ = holders.remove(0).send(Some(json!({"ok": true, "result": {}})));
+        let mut got = None;
+        for _ in 0..100 {
+            if let Ok(r) = reply.try_recv() {
+                got = Some(r);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.frames(1);
+        }
+        let got = got.expect("held copy-read dispatches once a slot clears");
+        assert_eq!(got["ok"], true, "{got}");
+        assert!(h.app.control_held.is_empty());
+        for w in holders {
+            let _ = w.send(Some(json!({"ok": true, "result": {}})));
+        }
+        h.frames(1);
+    }
+
+    #[test]
+    fn held_copy_reads_keep_their_document_across_tab_switches() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body"})).unwrap();
+        let doc_a = h.app.session.document_id.clone();
+
+        crate::documents::new_tab(&mut h.app);
+        h.app.run("solid.sphere", json!({"diameter": 6})).unwrap();
+        crate::documents::switch(&mut h.app, 0);
+        assert_eq!(h.app.session.document_id, doc_a);
+
+        let mut holders = Vec::new();
+        for _ in 0..MAX_ANSWERING {
+            let (dummy_req, _dummy_reply) = ControlRequest::new("engine.execute", json!({"command": "inspect.measure", "params": {}}));
+            let (worker, done) = std::sync::mpsc::channel();
+            holders.push(worker);
+            h.app.control_answering.push(ControlJob {
+                label: String::new(),
+                req: dummy_req,
+                work: Work::Answer { inspection: None },
+                done,
+                started: 0.0,
+                steps: None,
+            });
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"document": doc_a, "command": "model.faces", "params": {"body": "Body1"}}));
+        tx.send(req).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.control_held.len(), 1);
+
+        // Switch to Tab B (1-face sphere) before an answering slot frees; held request must still read Tab A (6-face box).
+        crate::documents::switch(&mut h.app, 1);
+        assert_ne!(h.app.session.document_id, doc_a);
+        let _ = holders.remove(0).send(Some(json!({"ok": true, "result": {}})));
+        let mut got = None;
+        for _ in 0..100 {
+            if let Ok(r) = reply.try_recv() {
+                got = Some(r);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.frames(1);
+        }
+        let got = got.expect("held copy-read resolves after tab switch");
+        assert_eq!(got["ok"], true, "{got}");
+        assert_eq!(got["result"]["faces"].as_array().map(Vec::len), Some(6), "must read Tab A's box faces, not Tab B's sphere: {got}");
+        for w in holders {
+            let _ = w.send(Some(json!({"ok": true, "result": {}})));
+        }
+        h.frames(1);
+    }
+
+    #[test]
+    fn model_edges_and_model_faces_copy_reads_reflect_drag_preview() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.run("component.create", json!({"name": "Slider"})).unwrap();
+        h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body"})).unwrap();
+        let occ = h.app.session.doc.occurrences[0].clone();
+        let mut moved = occ.transform;
+        moved[3][0] += 25.0;
+        h.app.session.drag_preview = Some(solidcraft_engine::DragPreview {
+            design: std::sync::Arc::clone(&h.app.session.doc),
+            moves: [(occ.id, moved)].into_iter().collect(),
+        });
+        let expected_edges = h.app.run("model.edges", json!({"body": "Body1"})).unwrap();
+        let expected_faces = h.app.run("model.faces", json!({"body": "Body1"})).unwrap();
+        assert!(expected_faces["faces"][0]["centroid"][0].as_f64().unwrap() >= 25.0, "preview shift applied: {expected_faces}");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let (req_edges, reply_edges) = ControlRequest::new("engine.execute", json!({"command": "model.edges", "params": {"body": "Body1"}}));
+        let (req_faces, reply_faces) = ControlRequest::new("engine.execute", json!({"command": "model.faces", "params": {"body": "Body1"}}));
+        tx.send(req_edges).unwrap();
+        tx.send(req_faces).unwrap();
+        h.frames(1);
+        let mut got_edges = None;
+        let mut got_faces = None;
+        for _ in 0..100 {
+            if got_edges.is_none() {
+                got_edges = reply_edges.try_recv().ok();
+            }
+            if got_faces.is_none() {
+                got_faces = reply_faces.try_recv().ok();
+            }
+            if got_edges.is_some() && got_faces.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.frames(1);
+        }
+        assert_eq!(got_edges.expect("edges")["result"], expected_edges);
+        assert_eq!(got_faces.expect("faces")["result"], expected_faces);
     }
 }

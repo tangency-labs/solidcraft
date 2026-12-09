@@ -20,14 +20,18 @@ macro_rules! planned {
     };
 }
 
+pub(crate) mod annotation;
+pub(crate) mod annotation_check;
+pub(crate) mod annotation_mode;
+pub(crate) mod assemble_mode;
 pub mod assembly_stability;
+mod bend_notes;
 mod board_import;
 mod board_layers;
 mod bom;
 pub(crate) mod browser;
+pub use browser::camera_of as named_view_camera;
 mod cam;
-#[cfg(test)]
-mod cam_tests;
 mod cell_grid;
 pub(crate) mod clearance;
 mod clipboard;
@@ -37,7 +41,8 @@ mod compare_picture;
 #[cfg(test)]
 mod compare_picture_tests;
 mod component;
-mod component_clone;
+pub(crate) use component::mirror::{MirrorAs, follow as follow_mirrors, mirror_as_form, mirror_symmetry_form};
+pub(crate) mod component_clone;
 mod component_clone_assembly;
 mod construct;
 mod construct_auto;
@@ -84,6 +89,9 @@ mod join_pieces;
 mod loft_handles;
 mod tab_slot;
 mod thread_engagement;
+pub use annotation::PlaneNow;
+pub use annotation::plane_now as annotation_plane_now;
+pub use annotation::view_plane as annotation_view_plane;
 pub(crate) use bom::SAME_AS_COMPONENT;
 pub(crate) use bom::occurrence_bom_type;
 pub(crate) use bom::record_item_numbers;
@@ -103,6 +111,8 @@ pub(crate) use construct::SketchPart;
 pub(crate) use construct::geo_form;
 pub(crate) use construct::is_model_axis;
 pub(crate) use construct::is_sketch_curve_ref;
+pub(crate) use construct::picked_axis;
+pub use construct::picked_axis_refs;
 pub(crate) use construct::picked_plane;
 pub use construct::picked_plane_refs;
 pub use construct_auto::construct_method;
@@ -112,10 +122,12 @@ pub use control_net::NetOverlay;
 pub use design_link::LinkProblem;
 pub use design_link::LinkState;
 pub use design_link::component_link_open_warning;
+pub use drawing_dimension::Outline as DrawingOutline;
+pub use drawing_dimension::outline as drawing_outline;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
 pub(crate) use drawing_note::alone_on_view as note_alone_on_view;
 pub(crate) use drawing_sketch::refuse_outside_drawing;
-pub use drawing_ui::pending_icon as drawing_pending_icon;
+pub use drawing_ui::{icon as drawing_icon, pending_icon as drawing_pending_icon};
 pub(crate) use edit::pick_mode;
 pub(crate) use face::FaceRefForm;
 pub(crate) use face::face_ref_form;
@@ -177,9 +189,9 @@ pub use file::staged_step_body_index;
 pub(crate) use file::up_form;
 pub(crate) use file::usable_path;
 pub use file::use_import_cache_dir;
-pub use file::use_step_import_store;
+pub use file::{use_step_import_store, wait_for_kept_designs};
 pub use frame::member_section_view;
-pub use frame_end_plate::{end_plate_refusal, end_plate_refusals};
+pub use frame_end_plate::{MemberEndFace, end_plate_refusal, end_plate_refusals, member_end_faces};
 pub use gears::gear_diameters;
 pub(crate) use inspect::color_param;
 pub use join_pieces::Addition;
@@ -212,6 +224,7 @@ pub use sketch_construction::construction_line_takes_length;
 pub use sketch_construction::construction_segment;
 pub use sketch_create::tangent_arc_preview;
 pub use sketch_create::tangent_arc_starts_at;
+pub use sketch_extend_freeform::{extend_conic_preview, extend_spline_preview};
 pub(crate) use sketch_group::close_unedited;
 pub use sketch_import::drawing_import_command;
 pub use sketch_modify::TrimHover;
@@ -248,8 +261,6 @@ mod free_occurrences;
 mod gear_profile;
 mod gears;
 mod generator;
-#[cfg(test)]
-mod generator_tests;
 mod hole_callout;
 pub(crate) mod inspect;
 mod interference;
@@ -257,6 +268,7 @@ pub(crate) mod joints;
 mod libraries;
 mod limit_warnings;
 mod machinability;
+mod markups;
 pub mod mass_properties;
 mod material_properties;
 mod materials;
@@ -270,7 +282,7 @@ pub(crate) mod motion;
 mod motion_simulate;
 mod named_selection;
 mod notes;
-mod open_saved_model;
+pub(crate) mod open_saved_model;
 mod parts;
 mod plugin;
 #[cfg(test)]
@@ -299,10 +311,6 @@ pub(crate) use measure_sel::shape_of;
 pub(crate) use measure_shape::Shape;
 pub(crate) use point_cloud::filters as point_cloud_filters;
 pub(crate) use script::step_params;
-#[cfg(test)]
-mod gears_tests;
-#[cfg(test)]
-mod kernel_heal_tests;
 mod package_flatten;
 mod panels;
 mod parameter_sweep;
@@ -338,7 +346,10 @@ pub(crate) use sheet::flange_edge;
 pub(crate) use sheet::flange_edge_list;
 pub(crate) use sheet::flange_position;
 pub(crate) use sheet::flange_type;
+pub(crate) use sheet::flat_hardware;
 pub(crate) use sheet::flat_reply;
+#[cfg(test)]
+pub(crate) use sheet::flats_worked_out;
 pub(crate) use sheet::fold_points;
 pub(crate) use sheet::fold_position;
 pub(crate) use sheet::fold_stays;
@@ -376,6 +387,7 @@ pub(crate) use sketch_create::MAX_TEXT_EDITS;
 mod sketch_divide;
 mod sketch_ends;
 mod sketch_equation;
+mod sketch_extend_freeform;
 mod sketch_freeform;
 mod sketch_import;
 mod sketch_inspect;
@@ -665,7 +677,8 @@ impl CommandSpec {
     }
     /// Run inside another command: when it is allowed, its `run` (the caller's command owns the
     /// undo step and the evaluation).
-    pub(crate) fn run_nested(&self, s: &mut Session, p: &Value) -> Result<Value> {
+    #[doc(hidden)]
+    pub fn run_nested(&self, s: &mut Session, p: &Value) -> Result<Value> {
         s.run_nested_edit(self, p, false)
     }
     /// Rebuild/continue an existing operation without entering another edit mode.
@@ -839,6 +852,12 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(browser::COMMANDS.iter());
     v.extend(remove_history::COMMANDS.iter());
     v.extend(notes::COMMANDS.iter());
+    v.extend(bend_notes::COMMANDS.iter());
+    v.extend(annotation::COMMANDS.iter());
+    v.extend(annotation_check::COMMANDS.iter());
+    v.extend(annotation_mode::COMMANDS.iter());
+    v.extend(assemble_mode::COMMANDS.iter());
+    v.extend(markups::COMMANDS.iter());
     v.extend(delete::COMMANDS.iter());
     v.extend(edit::COMMANDS.iter());
     v.extend(selection::COMMANDS.iter());

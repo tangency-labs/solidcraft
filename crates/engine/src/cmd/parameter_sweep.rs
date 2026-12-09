@@ -7,8 +7,8 @@
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 
 use super::CommandSpec;
 use crate::params::{bad, num, str_};
@@ -302,7 +302,3 @@ fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
     summary.values = results.len();
     serde_json::to_value(ParameterSweep { parameter: name, results, summary, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
 }
-
-#[cfg(test)]
-#[path = "parameter_sweep_tests.rs"]
-mod tests;

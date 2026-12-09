@@ -1,5 +1,5 @@
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
@@ -767,6 +767,55 @@ fn motion_study_plays_and_exports() {
     assert!(s.execute("motion.study", &json!({"keys": [{"joint": "Rail", "index": 3, "points": [[0, 1]]}]})).is_err());
     run(&mut s, "motion.delete", json!({"study": "Push"}));
     assert_eq!(run(&mut s, "motion.list", json!({}))["studies"].as_array().map(Vec::len), Some(0));
+}
+
+/// `motion.play` with `preview` only shows a step, as a joint drag shows its frames: the design and
+/// its history stay as they are, the step's moves are the drag preview over the world the first
+/// previewed step began on, and they are the moves a play without `preview` applies, which ends
+/// the preview.
+#[test]
+fn motion_play_preview_shows_a_step_without_changing_the_design() {
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 100, "keys": [{"joint": "Rail", "points": [[0, 10], [100, -5]]}]}));
+    let design = s.doc.clone();
+    let undo = s.undo.len();
+    let b = occ(&s, "B");
+    let r = run(&mut s, "motion.play", json!({"study": "Push", "step": 50, "preview": true}));
+    assert!(r["moved"] == true && r["positions"].as_array().is_some_and(Vec::is_empty), "{r}");
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &design) && s.undo.len() == undo, "a preview changes neither the design nor its history");
+    assert!(s.play_preview.as_ref().is_some_and(|p| std::sync::Arc::ptr_eq(&p.design, &design)));
+    let shown = s.drag_moves().get(&b).copied().expect("B is shown moved");
+    // A later step is shown over the same world, with the same design.
+    let world = s.play_preview.as_ref().map(|p| p.world.clone()).unwrap();
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 20, "preview": true}));
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &design) && s.undo.len() == undo);
+    assert!(s.play_preview.as_ref().is_some_and(|p| std::sync::Arc::ptr_eq(&p.world, &world)), "the steps share the world they began on");
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 50, "preview": true}));
+    // The step shown is the step a play applies; applying it ends the preview.
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 50}));
+    let applied = s.doc.occurrences.iter().find(|o| o.id == b).map(|o| o.transform).unwrap();
+    assert!(shown.iter().flatten().zip(applied.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-9), "{shown:?} vs {applied:?}");
+    assert!((b_x(&s) - 12.5).abs() < 1e-6, "{}", b_x(&s));
+    assert!(s.play_preview.is_none() && s.drag_moves().is_empty() && s.undo.len() == undo + 1, "applying a step ends the preview");
+}
+
+/// A part an exploded view shows apart keeps the view's shift in a previewed step, as it does in
+/// an applied one (#25873): B shown 50 mm up is previewed 50 mm up where the step puts it, not
+/// back on the rail, so applying the step moves nothing that was shown.
+#[test]
+fn motion_play_preview_keeps_an_exploded_views_shift() {
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 100, "keys": [{"joint": "Rail", "points": [[0, 10], [100, -5]]}]}));
+    run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": "B", "translate": [0, 0, 50]}]}));
+    run(&mut s, "explode.show", json!({"view": "Apart"}));
+    let b = occ(&s, "B");
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 50, "preview": true}));
+    let shown = s.drag_moves().get(&b).copied().expect("B is shown moved");
+    let design = s.doc.occurrences.iter().find(|o| o.id == b).map(|o| o.transform).unwrap();
+    assert!((shown[3][2] - design[3][2] - 50.0).abs() < 1e-9, "shown 50 mm over the design: {shown:?} vs {design:?}");
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 50}));
+    let applied = s.pending_moves.get(&b).copied().expect("the applied step keeps B shown apart");
+    assert!(shown.iter().flatten().zip(applied.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-9), "{shown:?} vs {applied:?}");
 }
 
 /// A placement's name in a motion CSV is one field, whatever it holds (#12728). A comma is kept in
@@ -3713,6 +3762,47 @@ fn route_check_reports_the_tubes_clearance_to_a_part() {
     assert!(s.execute("route.check", &json!({"anchors": [{"occurrence": "A", "point": [10, 0, 5]}, {"occurrence": "B", "point": [0, 30, 5]}], "against": ["Wall"], "joint": "Turn", "from": 0, "to": 360})).is_err());
 }
 
+/// A route's clearance to the parts it is given counts only those parts and the way down to them
+/// against the placement budget: a design placing a part 4225 times elsewhere refused it
+/// (#27045). The clearance is the one `route_check_reports_the_tubes_clearance_to_a_part` derives.
+#[test]
+fn route_check_clearance_is_not_refused_for_the_designs_other_placements() {
+    let mut s = arm();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Wall"}));
+    run(&mut s, "solid.box", json!({"corner": [50, -50, -50], "length": 10, "width": 100, "height": 100, "body_name": "Wall"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Wall:1", "grounded": true}));
+    // A 1 mm cube placed 65 × 65 times, well clear of the arm and the wall: 4225 placements.
+    run(&mut s, "component.create", json!({"name": "Peg", "grounded": true}));
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [500, 500, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"components": ["Peg"], "dir1": [1, 0, 0], "count1": 65, "spacing1": 2, "dir2": [0, 1, 0], "count2": 65, "spacing2": 2}),
+    );
+    assert!(s.doc.occurrences.len() > 4096, "{} placements", s.doc.occurrences.len());
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [{"occurrence": "A", "point": [10, 0, 5]}, {"occurrence": "B", "point": [0, 30, 5]}],
+            "od": 6,
+            "against": ["Wall"],
+            "joint": "Turn",
+            "from": 0,
+            "to": 360,
+            "samples": 5
+        }),
+    );
+    let clearance = &checked["clearance"];
+    let chord = 3.0 * (1.0 - (std::f64::consts::PI / 16.0).cos());
+    assert!((clearance["min_mm"].as_f64().unwrap_or(f64::NAN) - (20.0 - chord)).abs() < 1e-9, "{checked}");
+    assert_eq!(clearance["part"].as_str(), Some("Wall:1"), "{checked}");
+    assert!(clearance["stopped_at"].is_null(), "{checked}");
+}
+
 #[test]
 fn route_check_names_the_mesh_body_it_cannot_measure() {
     let mut s = arm();
@@ -4345,4 +4435,184 @@ fn shown_routes_draw_the_rounded_centreline_of_the_pose() {
     run(&mut s, "component.delete", json!({"component": "B"}));
     assert_eq!(s.shown_routes().len(), 1, "{:?}", s.shown_routes());
     assert_eq!(s.shown_routes()[0].0, "Route1");
+}
+
+/// A grounded base and a lid on a hinge along x through the origin, opening 0…120°: a cable
+/// crossing the hinge between a tie on the lid and a tie on the base (part of #3719).
+fn lid() -> Session {
+    let mut s = Session::default();
+    for name in ["Base", "Lid"] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name}));
+    }
+    run(&mut s, "component.activate", json!({"component": "Base"}));
+    run(&mut s, "solid.box", json!({"corner": [-40, -60, -16], "length": 80, "width": 57, "height": 6, "body_name": "Base plate"}));
+    run(&mut s, "component.activate", json!({"component": "Lid"}));
+    run(&mut s, "solid.box", json!({"corner": [-40, 3, 10], "length": 80, "width": 60, "height": 4, "body_name": "Lid plate"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "flip": true, "name": "Hinge", "limits": [[0, 120]], "a": {"occurrence": "Base", "point": [0, 0, 0], "z": [1, 0, 0]}, "b": {"occurrence": "Lid", "point": [0, 0, 0], "z": [1, 0, 0]}}),
+    );
+    s
+}
+
+/// The lid's cable across the hinge, its base tie turned back (`folded`) or in line, and
+/// the one run along the hinge axis.
+fn lid_cable(folded: bool) -> Value {
+    json!([
+        {"occurrence": "Lid", "point": [0, 30, 6], "direction": [0, -1, 0]},
+        {"occurrence": "Base", "point": [10, -25, -6], "direction": [0, if folded { 1 } else { -1 }, 0]}
+    ])
+}
+
+#[test]
+fn a_saved_cable_holds_its_lengths_directions_and_slides() {
+    let mut s = lid();
+    let anchors = json!([
+        {"occurrence": "Lid", "point": [0, 30, 6], "direction": [0, -2, 0]},
+        {"occurrence": "Base", "point": [0, -10, -6], "slides": true},
+        {"occurrence": "Base", "point": [30, -10, -6]}
+    ]);
+    // A cut length is shared out over the spans as laid: √(40² + 12²) + 30 = 71.76 mm apart, 8.04 spare.
+    let made = run(&mut s, "route.create", json!({"name": "Lid cable", "anchors": anchors, "cut_length": 79.8, "od": 4}));
+    let id = made["route"].as_u64().unwrap();
+    let listed = run(&mut s, "route.list", json!({}));
+    let route = &listed["routes"][0];
+    let lengths: Vec<f64> = route["lengths"].as_array().unwrap().iter().filter_map(Value::as_f64).collect();
+    let first = (40.0f64 * 40.0 + 12.0 * 12.0).sqrt();
+    let spare = 79.8 - first - 30.0;
+    let expected = [first + spare * first / (first + 30.0), 30.0 + spare * 30.0 / (first + 30.0)];
+    assert_eq!(lengths.len(), 2, "{listed}");
+    assert!(lengths.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-9), "{listed}");
+    assert_eq!(route["anchors"][0]["direction"], json!([0.0, -1.0, 0.0]), "{listed}");
+    assert_eq!(route["anchors"][1]["slides"], true, "{listed}");
+    assert!(route["anchors"][2]["direction"].is_null(), "{listed}");
+    // Saved and read back as they were.
+    let saved = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(saved.cable_routes, s.doc.cable_routes);
+    // The direction turns with its part.
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    let turned = run(&mut s, "route.list", json!({}));
+    let d: Vec<f64> = turned["routes"][0]["anchors"][0]["direction"].as_array().unwrap().iter().filter_map(Value::as_f64).collect();
+    assert!((d[0]).abs() < 1e-9 && (d[1]).abs() < 1e-9 && (d[2] + 1.0).abs() < 1e-9, "{turned}");
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 0}));
+    // Edits: keep the lengths, clear them, refuse what does not fit.
+    run(&mut s, "route.edit", json!({"route": id, "name": "Lid cable 2"}));
+    assert!(run(&mut s, "route.list", json!({}))["routes"][0]["lengths"].is_array());
+    let e = s
+        .execute(
+            "route.edit",
+            &json!({"route": id, "anchors": [{"occurrence": "Lid", "point": [0, 30, 6]}, {"occurrence": "Base", "point": [0, -10, -6]}]}),
+        )
+        .unwrap_err();
+    assert!(e.to_string().contains("one length a span"), "{e}");
+    // New anchors further apart than the kept lengths reach are refused; the same anchors
+    // again keep them.
+    let wide = json!([
+        {"occurrence": "Lid", "point": [0, 30, 6]},
+        {"occurrence": "Base", "point": [0, -40, -6], "slides": true},
+        {"occurrence": "Base", "point": [30, -40, -6]}
+    ]);
+    let e = s.execute("route.edit", &json!({"route": id, "anchors": wide})).unwrap_err().to_string();
+    assert!(e.contains("spans 0 to 1 hold") && e.contains("shorter than their anchors"), "{e}");
+    run(&mut s, "route.edit", json!({"route": id, "anchors": anchors}));
+    // Across a sliding anchor only the sum must reach: 40 mm is short of the first span's
+    // 41.8, and with 40 more for the second (30) the run reaches.
+    run(&mut s, "route.edit", json!({"route": id, "lengths": [40, 40]}));
+    let e = s.execute("route.edit", &json!({"route": id, "lengths": [40, 30]})).unwrap_err().to_string();
+    assert!(e.contains("spans 0 to 1 hold 70 mm"), "{e}");
+    run(&mut s, "route.edit", json!({"route": id, "lengths": null}));
+    assert!(run(&mut s, "route.list", json!({}))["routes"][0]["lengths"].is_null());
+    let refused = |s: &mut Session, params: Value, words: &str| {
+        let e = s.execute("route.create", &params).unwrap_err().to_string();
+        assert!(e.contains(words), "{e}");
+    };
+    let two = json!([{"occurrence": "Lid", "point": [0, 30, 6]}, {"occurrence": "Base", "point": [0, -10, -6]}]);
+    refused(&mut s, json!({"anchors": two, "lengths": [1.0]}), "shorter than its anchors are apart");
+    refused(&mut s, json!({"anchors": two, "lengths": [80.0, 1.0]}), "one length a span");
+    refused(&mut s, json!({"anchors": two, "lengths": [80.0], "cut_length": 80}), "not both");
+    refused(&mut s, json!({"anchors": two, "cut_length": 10}), "shorter than the anchors are apart");
+    refused(
+        &mut s,
+        json!({"anchors": [{"occurrence": "Lid", "point": [0, 30, 6], "slides": true}, {"occurrence": "Base", "point": [0, -10, -6]}]}),
+        "an end of the route",
+    );
+    refused(
+        &mut s,
+        json!({"anchors": [{"occurrence": "Lid", "point": [0, 30, 6]}, {"occurrence": "Base", "point": [0, -10, -6], "round": true, "radius": 5}, {"occurrence": "Base", "point": [30, -10, -6]}], "cut_length": 100}),
+        "passes through every anchor",
+    );
+    refused(
+        &mut s,
+        json!({"anchors": [{"occurrence": "Lid", "point": [0, 30, 6], "direction": [0, 0, 0]}, {"occurrence": "Base", "point": [0, -10, -6]}]}),
+        "`direction`",
+    );
+}
+
+/// The cable's shape along the motion. Its base tie turned back, the cable bends far tighter
+/// than R10 as it crosses the hinge, with 5 mm to spare over the anchors' longest distance
+/// (31.0…57.2 mm over the opening); run along the hinge axis instead, it keeps above R12. The
+/// straight-span report sees neither: two anchors have no corner to turn at.
+#[test]
+fn route_check_solves_the_cable_shape_along_the_motion() {
+    let mut s = lid();
+    let hinge = json!({"joint": "Hinge", "from": 0, "to": 120, "samples": 25, "radius": 10, "od": 4, "against": ["Base"]});
+    let check = |s: &mut Session, anchors: Value, lengths: f64| {
+        let mut p = hinge.clone();
+        p["anchors"] = anchors;
+        p["lengths"] = json!([lengths]);
+        run(s, "route.check", p)
+    };
+    let folded = check(&mut s, lid_cable(true), 62.2);
+    let shape = &folded["shape"];
+    let samples = shape["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 25, "{folded}");
+    assert!(samples.iter().all(|k| k["result"] == "solved"), "{folded}");
+    let tightest = shape["tightest"]["radius_mm"].as_f64().unwrap();
+    assert!(tightest > 0.5 && tightest < 2.5, "{folded}");
+    assert!(shape["poses_below_radius"].as_u64().is_some_and(|n| n > 0), "{folded}");
+    assert!(folded["turns"].as_array().is_some_and(Vec::is_empty), "{folded}");
+    let along = check(
+        &mut s,
+        json!([
+            {"occurrence": "Lid", "point": [-25, 4, 3], "direction": [1, 0, 0]},
+            {"occurrence": "Base", "point": [25, -4, -3], "direction": [1, 0, 0]}
+        ]),
+        56.0,
+    );
+    let tightest = along["shape"]["tightest"]["radius_mm"].as_f64().unwrap();
+    assert!(tightest > 12.0, "{along}");
+    assert_eq!(along["shape"]["poses_below_radius"].as_u64(), Some(0), "{along}");
+    assert_eq!(along["shape"].get("self_contact"), Some(&Value::Null), "{along}");
+    // Without lengths there is no shape, and the reply is as before.
+    let mut plain = hinge.clone();
+    plain["anchors"] = lid_cable(true);
+    assert!(run(&mut s, "route.check", plain).get("shape").is_none());
+}
+
+/// A cable too short for where the motion takes its anchors is reported pose by pose, with
+/// the shortfall, rather than drawn taut through the parts. Laid with the lid open (its ties
+/// 31.0 mm apart), 45 mm of cable cannot reach once the lid closes towards 57.2 mm.
+#[test]
+fn route_check_reports_where_a_cable_of_set_length_is_too_short() {
+    let mut s = lid();
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 120}));
+    let open = json!([
+        {"occurrence": "Lid", "point": [0.0, 30.0 * (-0.5) - 6.0 * 0.75f64.sqrt(), 30.0 * 0.75f64.sqrt() + 6.0 * (-0.5)]},
+        {"occurrence": "Base", "point": [10, -25, -6]}
+    ]);
+    let made = run(&mut s, "route.create", json!({"anchors": open, "lengths": [45.0]}));
+    let checked = run(&mut s, "route.check", json!({"route": made["route"], "joint": "Hinge", "from": 120, "to": 0, "samples": 13}));
+    let samples = checked["shape"]["samples"].as_array().unwrap();
+    assert_eq!(samples[0]["result"], "solved", "{checked}");
+    let short = samples.iter().find(|k| k["result"] == "too_short").expect("the lid closes past the cable's reach");
+    let at = short["sample"].as_u64().unwrap() as usize;
+    let reach = checked["lengths_mm"][at].as_f64().unwrap();
+    assert!((short["deficit_mm"].as_f64().unwrap() - (reach - 45.0)).abs() < 1e-9, "{checked}");
+    // A saved route reads its own lengths: the call cannot give others.
+    let e = s.execute("route.check", &json!({"route": made["route"], "lengths": [50.0], "joint": "Hinge", "from": 0, "to": 90})).unwrap_err();
+    assert!(e.to_string().contains("its own lengths"), "{e}");
 }

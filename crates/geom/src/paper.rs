@@ -65,7 +65,7 @@ use std::f64::consts::FRAC_PI_2;
 
 use crate::pixel_grid::{GridWindow, PixelGrid, PixelGridError};
 use crate::{Aabb2, EPS};
-use solidcore_record::{Region2, Seg2, Vec2};
+use cad_values::{Region2, Seg2, Vec2};
 
 pub mod annotate;
 pub mod clip;
@@ -163,6 +163,8 @@ pub enum ObjectKind {
     Sketch,
     /// A drawing-owned sketch fill, solid or expanded hatch marks.
     Fill,
+    /// A placed symbol's strokes and fills.
+    PlacedSymbol,
     /// A GD&T feature control frame, with its leader to what it controls.
     FeatureFrame,
     /// A GD&T datum feature: its boxed letters, with the leader to its filled triangle.
@@ -193,6 +195,7 @@ impl ObjectKind {
             ObjectKind::RevisionTag => "REVISION_TAG",
             ObjectKind::Sketch => "SKETCH",
             ObjectKind::Fill => "FILL",
+            ObjectKind::PlacedSymbol => "PLACED_SYMBOL",
             ObjectKind::FeatureFrame => "FEATURE_FRAME",
             ObjectKind::DatumFeature => "DATUM_FEATURE",
             ObjectKind::Provenance => "PROVENANCE",
@@ -222,7 +225,7 @@ impl ObjectKind {
             },
             ObjectKind::PartsList | ObjectKind::RevisionTable => 4,
             ObjectKind::Fill => 4,
-            ObjectKind::Sketch | ObjectKind::RevisionTag => 5,
+            ObjectKind::Sketch | ObjectKind::PlacedSymbol | ObjectKind::RevisionTag => 5,
             ObjectKind::TitleBlock | ObjectKind::Provenance => 6,
         }
     }

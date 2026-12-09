@@ -921,17 +921,3 @@ fn main_lines() -> BTreeMap<String, (String, Value)> {
         })
         .collect()
 }
-
-/// Prints the hash of each [`ROWS`] row's committed line: run on main's golden file.
-#[test]
-#[ignore = "makes ROWS' hashes from main's golden file"]
-fn record() {
-    let golden = crate::golden::read(&crate::golden::default_dir(), UNIT).unwrap();
-    for &(name, _, _) in ROWS {
-        let line = golden.get(name).unwrap_or_else(|| panic!("no line {name}"));
-        println!(
-            "{name} {:#x}",
-            fnv1a64(&serde_json::to_string(line).unwrap())
-        );
-    }
-}

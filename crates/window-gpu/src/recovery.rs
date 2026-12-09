@@ -252,6 +252,20 @@ mod tests {
         assert!(crate::painter::upload_buffers(&mut renderer, &device, &queue, &mut encoder, &primitives, &screen).is_none());
     }
 
+    /// #27752: the thread that releases a lost device polls it first. wgpu panics where that poll
+    /// fails with the device lost (Vulkan on Mesa), which ended the thread before it released the
+    /// rest, so no new device was made and the app closed. The panic is survived and the release
+    /// goes on. A driver's loss can't be made in a test (`destroy` loses the device inside wgpu,
+    /// whose poll then returns), so the poll panics as wgpu does.
+    #[test]
+    fn a_lost_device_whose_poll_panics_is_still_released() {
+        use crate::painter::survive_lost_poll;
+        assert!(survive_lost_poll(|| {}), "a poll that returns");
+        let lost = || panic!("Error in Device::poll: Validation Error\n\nCaused by:\n  Parent device is lost\n");
+        let survived = std::panic::catch_unwind(|| survive_lost_poll(lost));
+        assert_eq!(survived.ok(), Some(false), "the panic stays in the poll and the release goes on");
+    }
+
     /// #14544: a driver reset during a frame is met by a texture upload or the present, where
     /// wgpu-core unwraps the driver's `Lost` (`PendingWrites::activate`), which ended the app. The
     /// frame is skipped instead; any other panic still carries on. A driver reset can't be made in

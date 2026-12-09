@@ -363,18 +363,28 @@ pub type PanelLists = Vec<(&'static str, Vec<&'static CommandSpec>, usize)>;
 /// runs, so each tab's lists are worked out once: the toolbar asks for them every frame, and
 /// working them out matches every command against every section (about a millisecond a frame).
 pub fn panel_lists(tab: &str) -> PanelLists {
-    static LISTS: std::sync::Mutex<BTreeMap<String, PanelLists>> = std::sync::Mutex::new(BTreeMap::new());
-    let Ok(mut lists) = LISTS.lock() else { return panel_lists_of(tab) };
-    lists.entry(tab.to_string()).or_insert_with(|| panel_lists_of(tab)).clone()
+    shared_panel_lists(tab, false).as_ref().clone()
+}
+
+pub(crate) fn shared_panel_lists(tab: &str, legacy_surface: bool) -> std::sync::Arc<PanelLists> {
+    use std::sync::{Arc, LazyLock, Mutex};
+    if tab == "SURFACE" && legacy_surface {
+        static LEGACY: LazyLock<Arc<PanelLists>> = LazyLock::new(|| Arc::new(panel_lists_of_layout("SURFACE", true)));
+        return LEGACY.clone();
+    }
+    static LISTS: Mutex<BTreeMap<String, Arc<PanelLists>>> = Mutex::new(BTreeMap::new());
+    let Ok(mut lists) = LISTS.lock() else { return Arc::new(panel_lists_of(tab)) };
+    if let Some(panels) = lists.get(tab) {
+        return panels.clone();
+    }
+    let panels = Arc::new(panel_lists_of(tab));
+    lists.insert(tab.into(), panels.clone());
+    panels
 }
 
 /// The Surface layout is selectable without invalidating the other tabs' cached lists.
 pub(crate) fn panel_lists_for(app: &SolveApp, tab: &str) -> PanelLists {
-    if tab == "SURFACE" && app.preferences.legacy_surface_toolbar {
-        static LEGACY: std::sync::LazyLock<PanelLists> = std::sync::LazyLock::new(|| panel_lists_of_layout("SURFACE", true));
-        return LEGACY.clone();
-    }
-    panel_lists(tab)
+    shared_panel_lists(tab, app.preferences.legacy_surface_toolbar).as_ref().clone()
 }
 
 /// [`panel_lists`] worked out from the registry.

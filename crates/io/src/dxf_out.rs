@@ -18,7 +18,7 @@ use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 use std::fmt::Write as _;
 
-use solidcraft_kernel::api::record::{Loop2, MAX_BEZIER_DEGREE, Seg2, Vec2};
+use cad_values::{Loop2, MAX_BEZIER_DEGREE, Seg2, Vec2};
 
 use crate::{IoError, Result};
 
@@ -1803,7 +1803,7 @@ mod tests {
 
     use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
-    use solidcraft_kernel::api::record::{Loop2, Seg2};
+    use cad_values::{Loop2, Seg2};
 
     use super::*;
     use crate::dxf::{test_wire_entities as entities, test_wire_pairs as pairs, test_wire_table_records as table_records};
@@ -2316,7 +2316,7 @@ mod tests {
         assert!(degree_2(&conic(2.0), Some(vec![1.0, 2.0, 1.0])));
         assert!(degree_2(&conic(1.0 - 1e-9), Some(vec![1.0, 1.0 - 1e-9, 1.0])));
         // A quintic piece: six control points and twelve knots.
-        let mut q = [Vec2::ZERO; solidcraft_kernel::api::record::MAX_BEZIER_CTRL];
+        let mut q = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
         for (i, s) in q.iter_mut().enumerate() {
             *s = Vec2::new(i as f64, (i * i) as f64);
         }
@@ -2327,13 +2327,13 @@ mod tests {
 
     #[test]
     fn a_bezier_is_a_spline_of_its_own_degree_over_all_its_control_points() {
-        let mut q = [Vec2::ZERO; solidcraft_kernel::api::record::MAX_BEZIER_CTRL];
+        let mut q = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
         for (i, s) in q.iter_mut().enumerate() {
             *s = Vec2::new(i as f64, (i * i) as f64);
         }
         // Every degree a Bézier piece can have, up to a G4 blend's 9: n + 1 control points, all of
         // them, and 2(n + 1) clamped knots.
-        for n in 4..=solidcraft_kernel::api::record::MAX_BEZIER_DEGREE as u8 {
+        for n in 4..=cad_values::MAX_BEZIER_DEGREE as u8 {
             let k = usize::from(n) + 1;
             let DxfShape::Spline { degree, knots, ctrl, weights } = seg_shape(&Seg2::Bezier { n, p: q }) else { panic!("degree {n}") };
             assert_eq!((degree, knots.len(), weights), (n, 2 * k, None), "degree {n}");
@@ -2485,7 +2485,7 @@ mod tests {
         let Geom2::Spline { pts, control: true, degree: 3 } = &back[5] else { panic!("{:?}", back[5]) };
         assert!(pts.iter().zip(&cubic).all(|(a, b)| a.dist(*b) < 1e-9) && pts.len() == 4);
         // A degree-9 Bézier (a G4 blend) comes back at its own degree over all ten points.
-        let mut q = [Vec2::ZERO; solidcraft_kernel::api::record::MAX_BEZIER_CTRL];
+        let mut q = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
         for (i, s) in q.iter_mut().enumerate() {
             *s = Vec2::new(i as f64, (i % 3) as f64);
         }
@@ -3941,5 +3941,46 @@ mod tests {
         let mut file = DxfFile::new().unwrap();
         file.push(file.default_layer(), DxfShape::BulgedPolyline { vertices, closed: false }, None).unwrap();
         assert!(write_dxf_file(&file).unwrap_err().to_string().contains("distinct point"));
+    }
+
+    /// Each quarter of a turned ellipse away from the origin, either way round, is written as
+    /// an ELLIPSE (not a rational SPLINE) on that ellipse, and reads back as one.
+    #[test]
+    fn a_turned_ellipse_quarter_is_an_ellipse_entity() {
+        let (center, turn) = (Vec2::new(50.0, 30.0), 30f64.to_radians());
+        let u = Vec2::new(turn.cos(), turn.sin()) * 20.0;
+        let v = Vec2::new(-turn.sin(), turn.cos()) * 10.0;
+        let axes = [u, v, -u, -v];
+        let mut file = DxfFile::new().unwrap();
+        for i in 0..4 {
+            let quarter =
+                Seg2::Conic { a: center + axes[i], apex: center + axes[i] + axes[(i + 1) % 4], b: center + axes[(i + 1) % 4], w: FRAC_1_SQRT_2 };
+            for piece in [quarter, quarter.reversed()] {
+                let shape = seg_shape(&piece);
+                let DxfShape::Ellipse { c, major, ratio, t0, t1 } = shape else { panic!("quarter {i}: {shape:?}") };
+                assert!(c.dist(center) < 1e-12 && (major.len() - 20.0).abs() < 1e-12 && (ratio - 0.5).abs() < 1e-12, "{shape:?}");
+                let at = |t: f64| c + major * t.cos() + major.perp() * (ratio * t.sin());
+                // Counter-clockwise from t0 to t1: the quarter's own ends, in its turning order.
+                let (from, to) = if (piece.end() - piece.start()).cross(center - piece.start()) > 0.0 {
+                    (piece.start(), piece.end())
+                } else {
+                    (piece.end(), piece.start())
+                };
+                assert!(at(t0).dist(from) < 1e-12 && at(t1).dist(to) < 1e-12, "{shape:?} {piece:?}");
+            }
+            file.push(file.default_layer(), seg_shape(&quarter), None).unwrap();
+        }
+        let output = write_dxf_file(&file).unwrap();
+        assert_eq!(entities(&output).iter().filter(|(name, _)| name.as_str() == "ELLIPSE").count(), 4, "{output}");
+        let read = crate::read_dxf_file(&output).unwrap();
+        assert_eq!(read.entities().len(), 4);
+        for entity in read.entities() {
+            let (c, major, ratio) = match entity.geometry() {
+                DxfShape::Ellipse { c, major, ratio, .. } => (*c, major.len(), *ratio),
+                DxfShape::SourceEllipse { c, major_radius, ratio, .. } => (*c, *major_radius, *ratio),
+                other => panic!("read back as {other:?}"),
+            };
+            assert!(c.dist(center) < 1e-9 && (major - 20.0).abs() < 1e-9 && (ratio - 0.5).abs() < 1e-9, "{:?}", entity.geometry());
+        }
     }
 }

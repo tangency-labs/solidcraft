@@ -32,7 +32,7 @@ fn secondary_alignment_script_replays_persistent_axis_and_planar_references() {
     assert_eq!(t.doc.assembly.joints[0].a.snap, s.doc.assembly.joints[0].a.snap);
     let st = s.model.state();
     let a = s.doc.find_component("A").unwrap();
-    let face = solidcraft_doc::joints::face_name_at(&s.doc, &st, a, solidcore_record::Vec3::new(20.0, 10.0, 5.0), false).unwrap();
+    let face = solidcraft_doc::joints::face_name_at(&s.doc, &st, a, cad_values::Vec3::new(20.0, 10.0, 5.0), false).unwrap();
     run(&mut s, "joint.edit", json!({"joint":"Aligned","a_alignment":{"face":face,"reverse":true}}));
     let t = replay(&script(&mut s));
     assert_eq!(t.doc.assembly.joints[0].a.snap, s.doc.assembly.joints[0].a.snap);

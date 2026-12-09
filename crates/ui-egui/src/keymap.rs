@@ -631,6 +631,10 @@ pub fn command_for(app: &SolveApp, key: &str) -> Option<&'static str> {
 /// Sketch (on the selected plane or planar face, else on the plane picked next) and the tool
 /// starts in the new sketch.
 pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
+    // While Review is on, M marks (the review's own key); off, M is Move/Copy's as ever.
+    if !repeat && crate::review_pins::take_key(app, key) {
+        return;
+    }
     if keeps_old_show_hide(app, key) {
         app.start("ui.toggle_visibility");
     } else if let Some(id) = command_for(app, key) {
@@ -2621,6 +2625,41 @@ mod tests {
     /// can give it another key (the old one then does nothing, and the menus show the new one),
     /// another command takes its key only on request, and command search finds and starts it.
     /// Typing Shift+R into a field is text, not Repeat.
+    /// Undo took Create Sketch back, so Repeat's sketch tool has no sketch: it is greyed in the
+    /// menu and says why as guidance, not as a failure of the tool (#28162).
+    #[test]
+    fn repeat_does_not_run_a_sketch_tool_outside_a_sketch() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.sketch_tab_always = false;
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.start("sketch.polygon.inscribed");
+        h.frames(2);
+        let repeat = |h: &crate::scenario::Harness| crate::context_menu::radial_items(&h.app).into_iter().find(|i| i.id == "ui.repeat").unwrap();
+        assert!(repeat(&h).enabled, "in the sketch it repeats");
+        h.app.run("sketch.cancel", json!({})).unwrap();
+        h.frames(2);
+        assert!(h.app.session.active_sketch.is_none());
+        assert!(!repeat(&h).enabled, "no sketch: Repeat is greyed");
+        h.app.status = None;
+        assert!(!h.app.repeat_last());
+        let (message, _, error) = h.app.status.clone().expect("Repeat says why");
+        assert!(!error && message.contains("no sketch is being edited"), "{message} {error}");
+        assert!(h.app.tool.is_none() && h.app.dialog.is_none());
+        // On the ANNOTATE tab Dimension works without a sketch, so it still repeats.
+        let tab = std::mem::replace(&mut h.app.ui.tab, "ANNOTATE".into());
+        h.app.last_command = Some(("sketch.dimension".into(), "Dimension".into()));
+        assert_eq!(h.app.repeat_refusal(), None);
+        h.app.ui.tab = tab;
+        // A 3D sketch tool is refused the same way, and a face's menu keeps Repeat, greyed.
+        h.app.last_command = Some(("sketch.line3d".into(), "3D Line".into()));
+        assert!(h.app.repeat_refusal().is_some());
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("select.set", json!({"items": [{"type": "face", "body": "Body1", "index": 0, "point": [0, 0, 0]}]})).unwrap();
+        let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+        assert!(menu.iter().any(|i| i.id == "ui.repeat" && !i.enabled), "{:?}", menu.iter().map(|i| &i.label).collect::<Vec<_>>());
+    }
+
     #[test]
     fn repeat_last_command_is_a_command_with_a_key_that_can_change() {
         let mut h = crate::scenario::Harness::new();

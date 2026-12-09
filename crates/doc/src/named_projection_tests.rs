@@ -1,5 +1,5 @@
 use crate::{Document, ModelBody, ModelState, PlaneRef};
-use solidcore_record::{Plane, Vec2, Vec3};
+use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{LinkGeom, LinkKind, LinkSource, Sketch};
 use std::collections::BTreeMap;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 #[test]
 fn tilted_spline_projection_keeps_one_exact_curve() {
-    use solidcore_record::{Seg2, Vec2};
+    use cad_values::{Seg2, Vec2};
     use solidcraft_sketch::{CurveKind, LinkGeom, Nurbs};
 
     let from = Plane::XY.offset(9.);
@@ -1706,7 +1706,7 @@ fn model_plane_resolution_places_both_cached_and_uncached_construction_planes() 
 
 #[test]
 fn a_planar_pick_checks_face_trims_before_testing_plane_ambiguity() {
-    use solidcore_record::{Loop2, Region2, Seg2};
+    use cad_values::{Loop2, Region2, Seg2};
     // An L prism has an X=20 side only for Y>=10. Its supporting plane also
     // crosses the top's interior at (20,5,10), which belongs to the top alone.
     let points = [(0.0, 0.0), (40.0, 0.0), (40.0, 10.0), (20.0, 10.0), (20.0, 20.0), (0.0, 20.0), (0.0, 0.0)];

@@ -6,7 +6,7 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.57.0"
+version = "0.59.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -24,21 +24,31 @@ solidcraft-geom = { path = "crates/geom" }
 solidcraft-math = { path = "crates/math" }
 solidcraft-smlib = { path = "crates/smlib" }
 solidcraft-profile = { path = "crates/profile" }
-solidcraft-feature-sheet-metal = { path = "crates/feature-sheet-metal" }
+solidcraft-feature-sheet-metal = { path = "crates/feature-sheet-metal", default-features = false }
 solidcraft-feature-drawing = { path = "crates/feature-drawing" }
-solidcraft-feature-holes = { path = "crates/feature-holes" }
-solidcraft-feature-frames = { path = "crates/feature-frames" }
+solidcraft-feature-holes = { path = "crates/feature-holes", default-features = false }
+solidcraft-feature-frames = { path = "crates/feature-frames", default-features = false }
 solidcraft-feature-route = { path = "crates/feature-route" }
-solidcraft-feature-cell-grid = { path = "crates/feature-cell-grid" }
-solidcraft-feature-mesh-fit = { path = "crates/feature-mesh-fit" }
-solidcraft-feature-fabrication = { path = "crates/feature-fabrication" }
-solidcraft-feature-shaft-spline = { path = "crates/feature-shaft-spline" }
-solidcraft-feature-weld = { path = "crates/feature-weld" }
-solidcraft-feature-plastic = { path = "crates/feature-plastic" }
+solidcraft-feature-cell-grid = { path = "crates/feature-cell-grid", default-features = false }
+# Without its default `mesh-convert` (Convert Mesh's Standard method, which still needs
+# solidcore): solidcraft-doc's `mesh-convert` turns it on, and the app roots turn that on.
+solidcraft-feature-mesh-fit = { path = "crates/feature-mesh-fit", default-features = false, features = ["parallel"] }
+solidcraft-feature-fabrication = { path = "crates/feature-fabrication", default-features = false }
+solidcraft-feature-shaft-spline = { path = "crates/feature-shaft-spline", default-features = false }
+solidcraft-feature-weld = { path = "crates/feature-weld", default-features = false }
+solidcraft-feature-plastic = { path = "crates/feature-plastic", default-features = false }
 solidcraft-feature-cam = { path = "crates/feature-cam" }
-solidcraft-feature-contact = { path = "crates/feature-contact" }
-solidcraft-sketch = { path = "crates/sketch" }
-solidcraft-kernel = { path = "crates/kernel" }
+solidcraft-feature-forms = { path = "crates/feature-forms" }
+solidcraft-feature-contact = { path = "crates/feature-contact", default-features = false }
+solidcraft-sketch = { path = "crates/sketch", default-features = false }
+# The kernel router, and each crate that calls the kernel (the feature-*, sketch, io, exchange,
+# cadmpeg, doc, engine and mcp lines here), without their default `solidcore` feature: each app root
+# turns solidcore on in its own defaults, so the roots' `--no-default-features --features
+# kernel-stub` build has no solidcore crate in it (`cargo xtask kernel-stub`, docs/design/
+# kernel-layer.md §3). A crate's own build and tests take its defaults, solidcore included.
+solidcraft-kernel = { path = "crates/kernel", default-features = false }
+# solidcore's adapter behind the router (docs/design/kernel-layer.md §1, §12 step 10): only crates/kernel names it
+solidcraft-kernel-solidcore = { path = "crates/kernel-solidcore" }
 solidcraft-kernel-services = { path = "crates/kernel/services" }
 # The kernel interface: the trait a kernel's adapter implements (docs/design/kernel-layer.md)
 solidcraft-kernel-api = { path = "crates/kernel-api" }
@@ -47,20 +57,25 @@ solidcraft-kernel-probe = { path = "crates/kernel-probe" }
 solidcraft-render = { path = "crates/render" }
 solidcraft-dynamics = { path = "crates/dynamics" }
 solidcraft-gpu = { path = "crates/gpu" }
-solidcraft-doc = { path = "crates/doc" }
+# Without its default `mesh-convert`: only the app roots (and tests) turn it on, so the kernel stub
+# build (`cargo xtask kernel-stub`) can leave it out.
+solidcraft-doc = { path = "crates/doc", default-features = false }
 # Versioned file formats: the format tag, the version registry and its upgrade, a newer file told
 solidcraft-format = { path = "crates/format" }
-solidcraft-io = { path = "crates/io" }
+solidcraft-io = { path = "crates/io", default-features = false }
 # FreeCAD, Rhino, OpenUSD and IGES read through cadmpeg (RFC 0021)
-solidcraft-cadmpeg = { path = "crates/cadmpeg" }
-solidcraft-exchange = { path = "crates/exchange" }
+# Without its default `cadir` (exact shapes through solidcore-cadir): solidcraft-io's `cadir` turns
+# it on, and the app roots turn that on, so the kernel stub build can leave it out.
+solidcraft-cadmpeg = { path = "crates/cadmpeg", default-features = false }
+solidcraft-exchange = { path = "crates/exchange", default-features = false }
 # A saved design's picture and summary for file browsers, without the kernel (apps/solidcraft-quicklook)
 solidcraft-design-preview = { path = "crates/design-preview" }
 solidcraft-icon-svg = { path = "crates/icon-svg" }
-solidcraft-engine = { path = "crates/engine" }
+solidcraft-engine = { path = "crates/engine", default-features = false, features = ["plugins"] }
 # Without its default features, so an app built with `--no-default-features` leaves out what
 # they bring (usage statistics); each app turns them on in its own defaults.
 solidcraft-ui-egui = { path = "crates/ui-egui", default-features = false }
+solidcraft-ui-intent = { path = "crates/ui-intent" }
 solidcraft-ui-kit = { path = "crates/ui-kit" }
 # The app-neutral panel placement core: panels by id, dock, floating and window placement, saved layout values
 solidcraft-panel-layout = { path = "crates/panel-layout" }
@@ -77,7 +92,7 @@ solidcraft-viewport-egui = { path = "crates/viewport-egui" }
 solidcraft-viewport-gpu = { path = "crates/viewport-gpu" }
 solidcraft-window-gpu = { path = "crates/window-gpu" }
 solidcraft-space-mouse = { path = "crates/space-mouse" }
-solidcraft-mcp = { path = "crates/mcp" }
+solidcraft-mcp = { path = "crates/mcp", default-features = false }
 solidcraft-mcp-server = { path = "crates/mcp-server" }
 solidcraft-control = { path = "crates/control" }
 solidcraft-control-egui = { path = "crates/control-egui" }
@@ -93,6 +108,12 @@ solidcore-kernel = { path = "solidcore/crates/solidcore-kernel" }
 # Plain CAD values no kernel owns (points, planes, profiles): kernel-neutral, kept in the solidcore
 # subtree so its mirror builds on its own (docs/design/kernel-layer.md §3, "The neutral crate").
 cad-values = { path = "solidcore/crates/cad-values" }
+cad-refusals = { path = "solidcore/crates/cad-refusals" }
+cad-mesh = { path = "solidcore/crates/cad-mesh" }
+# The placement maths kernels and the app share (docs/design/kernel-layer.md §3): neutral, no kernel.
+cad-geom = { path = "solidcore/crates/cad-geom" }
+# The B-spline basis kernels and the app share (docs/design/kernel-layer.md §3): neutral, no kernel.
+cad-nurbs = { path = "solidcore/crates/cad-nurbs" }
 # Geometry as data (solidcore's layers §1, "Record"): the B-rep record, its structural validation
 # and the native body file. Vendored with solidcore, in the same subtree.
 solidcore-record = { path = "solidcore/crates/solidcore-record" }
@@ -244,6 +265,28 @@ debug = false
 [profile.dev.package.cavalier_contours]
 debug-assertions = false
 
+# cadmpeg (FreeCAD, Rhino and OpenUSD import; STEP and IGES export) at opt-level 1 in dev builds:
+# 332 CPU-s to compile instead of 517 at opt-level 2, and decoding the FreeCAD and Rhino fixtures
+# takes the same time (104 ms at 2, 101 ms at 1; opt-level 0 took 745 ms). At opt-level 1 the
+# registry reuses the codecs' generic code instead of compiling its own copy (80 s to 4 s).
+# Dev builds only: the `ci` profile keeps opt-level 2 below.
+[profile.dev.package.cadmpeg-ir]
+opt-level = 1
+[profile.dev.package.cadmpeg-registry]
+opt-level = 1
+[profile.dev.package.cadmpeg-codec-freecad]
+opt-level = 1
+[profile.dev.package.cadmpeg-codec-iges]
+opt-level = 1
+[profile.dev.package.cadmpeg-codec-rhino]
+opt-level = 1
+[profile.dev.package.cadmpeg-codec-step]
+opt-level = 1
+[profile.dev.package.cadmpeg-codec-usd]
+opt-level = 1
+[profile.dev.package.cadmpeg-measure]
+opt-level = 1
+
 [profile.dev]
 opt-level = 1
 debug = "line-tables-only"
@@ -263,6 +306,24 @@ opt-level = 2
 # No line tables for dependencies: they were over a third of the test archive every CI shard
 # downloads. Our own crates keep theirs, so a backtrace still names file:line in them.
 debug = false
+
+# The `ci` profile inherits dev's per-crate settings; CI keeps cadmpeg at opt-level 2, as before.
+[profile.ci.package.cadmpeg-ir]
+opt-level = 2
+[profile.ci.package.cadmpeg-registry]
+opt-level = 2
+[profile.ci.package.cadmpeg-codec-freecad]
+opt-level = 2
+[profile.ci.package.cadmpeg-codec-iges]
+opt-level = 2
+[profile.ci.package.cadmpeg-codec-rhino]
+opt-level = 2
+[profile.ci.package.cadmpeg-codec-step]
+opt-level = 2
+[profile.ci.package.cadmpeg-codec-usd]
+opt-level = 2
+[profile.ci.package.cadmpeg-measure]
+opt-level = 2
 
 [profile.release]
 opt-level = 3
@@ -303,6 +364,10 @@ opt-level = 3
 opt-level = 3
 [profile.web-release.package.solidcore-offset]
 opt-level = 3
+[profile.web-release.package.solidcore-deform]
+opt-level = 3
+[profile.web-release.package.solidcore-forms]
+opt-level = 3
 [profile.web-release.package.solidcore-cadir]
 opt-level = 3
 [profile.web-release.package.solidcore-convert]
@@ -317,10 +382,14 @@ opt-level = 3
 opt-level = 3
 [profile.web-release.package.solidcraft-kernel]
 opt-level = 3
+[profile.web-release.package.solidcraft-kernel-solidcore]
+opt-level = 3
 # The feature crates that hold geometry maths.
 [profile.web-release.package.solidcraft-feature-sheet-metal]
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-cam]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-forms]
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-cell-grid]
 opt-level = 3

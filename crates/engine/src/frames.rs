@@ -9,8 +9,8 @@
 //! Nothing changes while every placement is the identity (the common case, and every design
 //! without moved components).
 
+use cad_values::Vec3;
 use serde_json::{Map, Value};
-use solidcore_record::Vec3;
 use solidcraft_doc::{Mat, apply_point, apply_vector, is_identity, map_dir_expr, map_point_expr, map_vector_expr, mat_inverse};
 use solidcraft_geom::prelude::*;
 
@@ -74,6 +74,16 @@ const BOX_EDIT: &str = "solid.box (edit)";
 /// parsed and mapped as a whole, saved forms included, rather than key by key (#12022).
 const PICKED_PLANES: [&str; 4] =
     ["construct.plane.axis_point", "construct.plane.two_edges", "construct.plane.three_points", "construct.plane.perpendicular"];
+
+/// The construction axes (`cmd::picked_axis`), every one of them made of picks alone: an Edit
+/// Feature of an axis maps its references as a whole, as the picked planes do (#28024).
+const PICKED_AXES: [&str; 5] = [
+    "construct.axis.through_cylinder",
+    "construct.axis.normal_to_face",
+    "construct.axis.two_planes",
+    "construct.axis.two_points",
+    "construct.axis.edge",
+];
 
 /// The parameters each command takes in world coordinates.
 fn table(id: &str) -> &'static [(&'static str, K)] {
@@ -147,8 +157,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "sketch.create" | "sketch.redefine" => &[("plane", HerePlane)],
         // Its planes are sketched as `sketch.create`'s, and measured against the body first.
         "mesh.section_stack" => &[("plane", HerePlane)],
-        "canvas.decal" => &[("face", Here)],
-        "canvas.insert" => &[("plane", HerePlane), ("at", Here)],
+        // Exact face capture reads world picks in `sketch_face::capture_with` (#27739).
+        "canvas.decal" => &[("at", Make)],
+        "canvas.insert" => &[("plane", HerePlane), ("at", Make)],
         "sketch.project" | "sketch.intersect" | "sketch.include_3d" | "sketch.repair_link" => &[("refs", Here), ("ref", Here)],
         "sketch.project_to_surface" | "sketch.isoparametric_curve" => &[("face", Here)],
         "sketch.intersection_curve" => &[("a", Here), ("b", Here)],
@@ -603,7 +614,7 @@ impl Mapper<'_> {
             }
             // Not a plane: the command refuses it.
             Some(_) => return None,
-            None => match solidcore_record::Plane::named(&name) {
+            None => match cad_values::Plane::named(&name) {
                 Some(p) => {
                     if alike(&self.f.active, &target) {
                         return None;
@@ -1539,6 +1550,21 @@ fn map_local_with_input(
         }
         return Some(out);
     }
+    if PICKED_AXES.contains(&id) && placed(s) {
+        // An Edit Feature (`timeline.redefine`) of an axis, as of a picked plane: its references
+        // include tagged saved forms as well as pick wrappers, so the parsed definition is mapped
+        // once here. `timeline.redefine` runs with its picks already mapped, so nothing else would
+        // put them into the feature's own frame.
+        let def = crate::cmd::picked_axis(s, id, params).ok()??;
+        let mut kind = solidcraft_doc::FeatureKind::ConstructionAxis { def };
+        kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
+        let solidcraft_doc::FeatureKind::ConstructionAxis { def } = &kind else { return None };
+        let mut out = params.clone();
+        for (key, reference) in crate::cmd::picked_axis_refs(def).1 {
+            out[key] = serde_json::to_value(reference).ok()?;
+        }
+        return Some(out);
+    }
     let keys = table(id);
     if keys.is_empty() {
         return None;
@@ -1662,6 +1688,10 @@ fn map_local_with_input(
     for pass in [true, false] {
         for (k, kind) in keys {
             let Some(v) = obj.get(*k) else { continue };
+            // Exact face capture retains world coordinates and occurrence identity (#27739).
+            if id == "canvas.insert" && *k == "plane" && v.get("face").is_some() {
+                continue;
+            }
             let is_pick = matches!(kind, Pick | Picks | ToolPicks | Plane | Here | HerePlane);
             if is_pick != pass {
                 continue;

@@ -87,9 +87,10 @@ fn typed_causes_are_worded_from_their_numbers() {
     // the site and the fit, when known, follow the cause
     let sited = Failure::new("blend::op", BlendFailure::NoRoom(R::BallDoesNotFit))
         .or_at(crate::error::Site::edge(target_edge(4)))
-        .with_fit(crate::error::Fit::new(
+        .with_fit(crate::error::Fit::closed(
             2.5,
             crate::error::FitMeasure::Radius,
+            crate::error::Bound::AtMost,
             Some(target_edge(4)),
         ))
         .into_error();

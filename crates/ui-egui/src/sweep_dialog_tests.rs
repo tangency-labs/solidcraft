@@ -4,10 +4,10 @@ use crate::dialogs::Kind;
 use crate::dialogs_surface::Surf;
 use crate::scenario::Harness;
 use crate::viewport::Hit;
+use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{FeatureKind, PathEntry, SweepOrientation};
-use solidcraft_kernel::api::record::Vec3;
 
 /// A square `Q` on XY and a path `P` 40 up the Z axis; the square's sketch id.
 fn setup(h: &mut Harness) -> u64 {
@@ -564,4 +564,172 @@ fn sweep_join_joins_the_target_bodies_picked_in_the_dialog() {
             assert_eq!(bodies, 2, "the slab that was not picked stays apart");
         }
     }
+}
+
+#[test]
+fn a_sweep_from_the_dialog_can_make_a_new_component_and_reopens_on_it() {
+    use crate::dialogs_new_component::NEW_COMPONENT;
+    let mut h = Harness::new();
+    let sketch = setup(&mut h);
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.sweep"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
+    d.inputs[1].items = vec![Sel::SketchCurve { id: "up".into(), sketch: None }];
+    let Kind::Sweep { operation, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    *operation = NEW_COMPONENT;
+    d.op_auto.manual = true;
+    d.extra.insert("component_name".into(), json!(" Rod "));
+    h.frames(2);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    let component = h.app.session.doc.find_component("Rod").unwrap();
+    let feature = h.app.session.doc.features.last().unwrap();
+    assert!(matches!(feature.kind, FeatureKind::Sweep { .. }));
+    assert_eq!(feature.component, component);
+    assert_eq!(h.app.session.active_component, 0);
+    let name = feature.name.clone();
+
+    // Edited again, the window opens on New Component with the component's name.
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, Kind::Sweep { operation: NEW_COMPONENT, .. }), "{:?}", d.kind);
+    assert_eq!(d.extra.get("component_name").and_then(serde_json::Value::as_str), Some("Rod"));
+}
+
+#[test]
+fn a_box_from_the_dialog_can_make_a_new_component_and_coil_offers_it() {
+    use crate::dialogs_new_component::{NEW_COMPONENT, primitive_offers};
+    assert!(["solid.box", "solid.cylinder", "solid.sphere", "solid.torus", "solid.cone", "solid.coil"].into_iter().all(primitive_offers));
+    assert!(!primitive_offers("solid.wedge"), "Wedge has no window");
+    let mut h = Harness::new();
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.box"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    let Kind::Primitive { operation, fields, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    *operation = NEW_COMPONENT;
+    for (key, value) in fields.iter_mut() {
+        if matches!(*key, "length" | "width" | "height") {
+            *value = "10".into();
+        }
+    }
+    d.op_auto.manual = true;
+    d.extra.insert("component_name".into(), json!(" Block "));
+    h.frames(2);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    let component = h.app.session.doc.find_component("Block").unwrap();
+    let feature = h.app.session.doc.features.last().unwrap();
+    assert!(matches!(feature.kind, FeatureKind::Box { .. }));
+    assert_eq!(feature.component, component);
+    let name = feature.name.clone();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, Kind::Primitive { operation: NEW_COMPONENT, .. }), "{:?}", d.kind);
+    assert_eq!(d.extra.get("component_name").and_then(serde_json::Value::as_str), Some("Block"));
+}
+
+#[test]
+fn a_pipe_thicken_and_boundary_fill_reopen_on_new_component_and_keep_it_on_ok() {
+    use crate::dialogs_new_component::NEW_COMPONENT;
+    use crate::dialogs_surface::Surf;
+    let mut h = Harness::new();
+    let s = &mut h.app.session;
+    let mut run = |command: &str, params: serde_json::Value| s.execute(command, &params).unwrap();
+    // A pipe along a path, a thickened sheet and a boundary fill of two boxes, each in a component.
+    run("sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run("sketch.options", json!({"sketch_3d": true}));
+    let curve = run("sketch.line3d", json!({"points": [[2, 2, 0], [2, 2, 20]]}))["curves"][0].as_str().unwrap().to_string();
+    run("sketch.finish", json!({}));
+    run(
+        "solid.pipe",
+        json!({"path_sketch": "Path", "path": [curve], "diameter": 4, "name": "Tube", "operation": "new_component", "component_name": "Tube part"}),
+    );
+    run("sketch.create", json!({"plane": "XY", "name": "S"}));
+    run("sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["l1"]}));
+    run("sketch.finish", json!({}));
+    run("surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "Sheet"}));
+    run(
+        "surface.thicken",
+        json!({"bodies": ["Sheet"], "thickness": 2, "name": "Slab", "body_name": "Slab", "operation": "new_component", "component_name": "Slab part"}),
+    );
+    run("solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "A"}));
+    run("solid.box", json!({"corner": [10, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "B"}));
+    run(
+        "solid.boundary_fill",
+        json!({"tools": ["A", "B"], "cells": [[15, 10, 10]], "name": "Lens", "body_name": "Lens", "operation": "new_component", "component_name": "Lens part"}),
+    );
+    for (feature, name) in [("Tube", "Tube part"), ("Slab", "Slab part"), ("Lens", "Lens part")] {
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": feature}})).unwrap();
+        h.frames(8);
+        let d = h.app.dialog.as_ref().unwrap();
+        let chosen = match &d.kind {
+            Kind::Pipe { operation, .. } | Kind::BoundaryFill { operation, .. } | Kind::Surface(Surf::Thicken { operation, .. }) => *operation,
+            other => panic!("{feature}: {other:?}"),
+        };
+        assert_eq!(chosen, NEW_COMPONENT, "{feature}");
+        assert_eq!(d.extra.get("component_name").and_then(serde_json::Value::as_str), Some(name), "{feature}");
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{feature}: {:?}", h.app.session.log);
+        let component = h.app.session.doc.find_component(name).unwrap();
+        let f = h.app.session.doc.find_feature(feature).unwrap();
+        assert_eq!(f.component, component, "{feature} stays in its component after OK");
+        assert_eq!(h.app.session.doc.component_started_by(f.id), Some(component), "{feature}");
+    }
+}
+
+#[test]
+fn a_thicken_edited_from_new_component_back_to_new_body_leaves_its_component() {
+    use crate::dialogs_surface::Surf;
+    let mut h = Harness::new();
+    let s = &mut h.app.session;
+    let mut run = |command: &str, params: serde_json::Value| s.execute(command, &params).unwrap();
+    run("sketch.create", json!({"plane": "XY", "name": "S"}));
+    run("sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["l1"]}));
+    run("sketch.finish", json!({}));
+    run("surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "Sheet"}));
+    run(
+        "surface.thicken",
+        json!({"bodies": ["Sheet"], "thickness": 2, "name": "Slab", "body_name": "Slab", "operation": "new_component", "component_name": "Slab part"}),
+    );
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Slab"}})).unwrap();
+    h.frames(8);
+    let d = h.app.dialog.as_mut().unwrap();
+    let Kind::Surface(Surf::Thicken { operation, .. }) = &mut d.kind else { panic!("{:?}", d.kind) };
+    *operation = 0;
+    d.op_auto.manual = true;
+    h.frames(2);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    let f = h.app.session.doc.find_feature("Slab").unwrap();
+    assert_eq!(f.component, 0, "back in the parent component");
+    assert_eq!(h.app.session.doc.component_started_by(f.id), None);
+}
+
+#[test]
+fn a_coil_from_the_dialog_can_make_a_new_component_and_reopens_on_it() {
+    use crate::dialogs_new_component::NEW_COMPONENT;
+    let mut h = Harness::new();
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.coil"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    let Kind::Primitive { cmd: "solid.coil", operation, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    *operation = NEW_COMPONENT;
+    d.op_auto.manual = true;
+    d.extra.insert("component_name".into(), json!(" Spring "));
+    h.frames(2);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    let component = h.app.session.doc.find_component("Spring").unwrap();
+    let feature = h.app.session.doc.features.last().unwrap();
+    assert!(matches!(feature.kind, FeatureKind::Coil { .. }), "{:?}", feature.kind);
+    assert_eq!(feature.component, component);
+    let name = feature.name.clone();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, Kind::Primitive { cmd: "solid.coil", operation: NEW_COMPONENT, .. }), "{:?}", d.kind);
+    assert_eq!(d.extra.get("component_name").and_then(serde_json::Value::as_str), Some("Spring"));
 }

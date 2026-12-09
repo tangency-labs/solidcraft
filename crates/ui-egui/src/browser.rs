@@ -429,6 +429,9 @@ pub struct TreeState {
     /// Show components marked out of the History bar anyway (#10393). Held by the session; the
     /// History controls' menu carries the switch.
     pub history_show_hidden: bool,
+    /// Which features changed which bodies, for the History bar to list a cut on every part it
+    /// changed (#25288). Filled when that list is drawn.
+    pub(crate) touch: std::sync::Mutex<crate::timeline_scope::TouchCache>,
     /// The runs and folders opened and folded in the active design's History (`history_folds`).
     pub(crate) history_folds: crate::history_folds::Folds,
     /// Those of designs with a file, by file, kept between runs (`history_folds`).
@@ -585,12 +588,16 @@ impl TreeState {
 // ---------------------------------------------------------------------------------------------
 
 /// Is a sketch shown itself (its eye)? A hidden Sketches folder or component still keeps it out
-/// of the viewport (`solidcraft_engine::view::sketch_shown`).
+/// of the viewport (`solidcraft_engine::view::sketch_shown`). A used sketch the open dialog
+/// shows for its feature counts as shown, so one click on its eye hides it, and nothing is kept
+/// shown after the dialog closes.
 pub fn sketch_visible(app: &SolveApp, id: u64) -> bool {
     if app.session.visibility.hidden_sketches.contains(&id) {
         return false;
     }
-    app.session.visibility.shown_sketches.contains(&id) || !solidcraft_engine::view::sketch_consumed(&app.session, id)
+    app.session.feature_edit_sketch == Some(id)
+        || app.session.visibility.shown_sketches.contains(&id)
+        || !solidcraft_engine::view::sketch_consumed(&app.session, id)
 }
 
 pub fn set_sketch_visible(app: &mut SolveApp, id: u64, on: bool) {
@@ -804,7 +811,10 @@ pub fn group_items(app: &SolveApp, id: u64, scope: &str) -> Vec<Item> {
     }
     // A group inside this one, unless it is already as deep as groups go.
     if app.session.doc.group_level(id) < solidcraft_engine::doc::MAX_GROUP_NESTING {
-        v.push(Item::action("ui.newGroup", "New Group", "folder").with(json!({ "component": g.component, "folder": g.folder, "parent": id })));
+        v.push(
+            Item::action("ui.newGroup", "New Group", "folder")
+                .with(json!({ "component": g.component, "folder": g.folder, "parent": id, "path": scope_path(scope) })),
+        );
     }
     v.extend([
         Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "group": id })),
@@ -838,6 +848,9 @@ pub(crate) fn sketches_to_parts_item(sketches: Vec<String>) -> Item {
 
 /// The menu of a folder row (Bodies, Sketches, Construction).
 pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -> Vec<Item> {
+    if folder == "annotations" {
+        return crate::model_annotations::folder_items(app, component);
+    }
     if folder == "origin" {
         return vec![Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({"key":format!("{scope}/origin")}))];
     }
@@ -857,15 +870,18 @@ pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -
             v.push(sketches_to_parts_item(sketches));
         }
     }
-    v.push(Item::action("ui.newGroup", "New Group", "folder").with(json!({ "component": component, "folder": folder })));
+    let path = scope_path(scope);
+    v.push(Item::action("ui.newGroup", "New Group", "folder").with(json!({ "component": component, "folder": folder, "path": path })));
     if sel.len() > 1 {
-        v.push(Item::action("ui.groupSelected", "Group Selected", "folder").with(json!({ "component": component, "folder": folder, "items": sel })));
+        v.push(
+            Item::action("ui.groupSelected", "Group Selected", "folder")
+                .with(json!({ "component": component, "folder": folder, "items": sel, "path": path })),
+        );
     }
     v.push(Item::sep());
     v.push(Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/{folder}") })));
     v.push(Item::action("ui.showAll", "Show All", "eye"));
     if matches!(folder, "bodies" | "sketches" | "construction") {
-        let path = scope_path(scope);
         let fold_params =
             if path.is_empty() { json!({ "component": component, "folder": folder }) } else { json!({ "path": path, "folder": folder }) };
         v.push(Item::sep());
@@ -1050,16 +1066,27 @@ pub fn group_action(app: &mut SolveApp, action: &str, p: &Value) {
             let comp = p.get("component").and_then(Value::as_u64).unwrap_or(0);
             let items = p.get("items").cloned().unwrap_or(json!([]));
             let parent = p.get("parent").and_then(Value::as_u64);
+            // The placement whose menu it was (`path`): its rows fold under its own key, `o:<ids>`.
+            let path: Vec<u64> =
+                p.get("path").and_then(Value::as_array).map(|ids| ids.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
             if let Ok(r) = app.run("browser.group", json!({ "component": comp, "folder": folder, "items": items, "parent": parent }))
                 && let Some(g) = r.get("group").and_then(Value::as_u64)
             {
-                // The new group shows open, in its open folder and group.
+                // The new group shows open, in its open folder and group, under its placement's
+                // row and the placements above that one, which start closed (#27732).
                 let start_open = rows_start_open(app);
-                if let Some(parent) = parent {
-                    set_open(app, &format!("c{comp}/g{parent}"), start_open, true);
+                let placement_start_open = app.preferences.browser_components_open && start_open;
+                for depth in 1..=path.len() {
+                    if let Some(above) = path.get(..depth) {
+                        set_open(app, &occurrence_key(above), placement_start_open, true);
+                    }
                 }
-                set_open(app, &format!("c{comp}/{folder}"), start_open, true);
-                set_open(app, &format!("c{comp}/g{g}"), start_open, true);
+                let scope = if path.is_empty() { format!("c{comp}") } else { occurrence_key(&path) };
+                if let Some(parent) = parent {
+                    set_open(app, &format!("{scope}/g{parent}"), start_open, true);
+                }
+                set_open(app, &format!("{scope}/{folder}"), start_open, true);
+                set_open(app, &format!("{scope}/g{g}"), start_open, true);
             }
         }
         "ui.ungroup" => {
@@ -1335,7 +1362,7 @@ fn sel_of_key(k: &str) -> Option<Sel> {
     }
     if let Some(name) = k.strip_prefix("origin:") {
         return match name {
-            "O" => Some(Sel::Vertex { body: String::new(), point: solidcore_record::Vec3::ZERO }),
+            "O" => Some(Sel::Vertex { body: String::new(), point: cad_values::Vec3::ZERO }),
             "X" | "Y" | "Z" => Some(Sel::Axis { name: name.to_string() }),
             "XY" | "XZ" | "YZ" => Some(Sel::Plane { name: name.to_string() }),
             _ => None,
@@ -2353,6 +2380,9 @@ fn component_rows_inner(
     }
     if !render {
         features::rows(app, rows, id, &[], d, acts);
+        if let Some(menu) = crate::model_annotations::browser_rows(app, rows, id, d) {
+            acts.menu = Some(menu);
+        }
     }
     if id == 0 && !render {
         acts.hover_joint = crate::dialogs_assembly::browser_joints(app, rows, d);
@@ -2389,6 +2419,76 @@ fn occurrence_rows(app: &mut SolveApp, rows: &mut Rows<'_>, path: &[u64], depth:
     cache.occurrences.insert(path, placement);
 }
 
+/// What only paints a placement's row (#28118): its appearance in the Render workspace, its
+/// component's colour bar, and whether it was cut (a cut component has a dashed outline until
+/// Paste moves it).
+///
+/// They are worked out for a row `on_screen` only, so the rows of a long assembly scrolled out of
+/// view no longer each walk the components, the cut placements and, in Render, every body's look,
+/// at every frame. The rows drawn are the same: the panel takes an off-screen row's place without
+/// painting it (`tree_row` returns before it reads the swatch, the colour bar, the face count, the
+/// secondary text or the cut flag), and `on_screen` is the very test it makes, on the same rect:
+/// nothing is laid out between the two and a placement row has no subtitle to change its height.
+/// A search is the one reader of an off-screen row: it matches the secondary text, which is the
+/// appearance's name, so `searching` keeps the appearance. In Render the placement's bodies are
+/// still remembered for its hover, on screen or not, as they were.
+fn placement_paint(
+    app: &SolveApp,
+    path: &[u64],
+    component: u64,
+    hover_bodies: &mut Option<Vec<String>>,
+    on_screen: bool,
+    searching: bool,
+) -> (crate::render_workspace::scene::Decoration, Option<Color32>, bool) {
+    let appearance = if crate::render_workspace::active(app) {
+        let bodies = hover_bodies.get_or_insert_with(|| app.session.occurrence_bodies(path, true).unwrap_or_default());
+        if on_screen || searching {
+            #[cfg(test)]
+            count_placement_row(|work| work.decorated += 1);
+            crate::render_workspace::scene::decoration(app, bodies)
+        } else {
+            crate::render_workspace::scene::Decoration::default()
+        }
+    } else {
+        crate::render_workspace::scene::Decoration::default()
+    };
+    if !on_screen {
+        return (appearance, None, false);
+    }
+    #[cfg(test)]
+    count_placement_row(|work| work.painted += 1);
+    let colour_bar = component_colour_bar(app, component);
+    let cut = app.cut.placements.iter().any(|p| p.as_slice() == path);
+    (appearance, colour_bar, cut)
+}
+
+/// The placement rows emitted, and how many had their paint worked out (#28118), for tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlacementRowWork {
+    /// Placement rows emitted, on screen or not.
+    pub(crate) rows: usize,
+    /// Rows whose colour bar and cut outline were worked out.
+    pub(crate) painted: usize,
+    /// Rows whose Render appearance was worked out.
+    pub(crate) decorated: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PLACEMENT_ROW_WORK: std::cell::Cell<PlacementRowWork> =
+        const { std::cell::Cell::new(PlacementRowWork { rows: 0, painted: 0, decorated: 0 }) };
+}
+
+#[cfg(test)]
+fn count_placement_row(add: impl FnOnce(&mut PlacementRowWork)) {
+    PLACEMENT_ROW_WORK.with(|cell| {
+        let mut work = cell.get();
+        add(&mut work);
+        cell.set(work);
+    });
+}
+
 /// Draws the Browser row of one placement and acts on what was done to it (fold, eye, activate,
 /// select, drag, drop, menu), then, when it is open, the rows below it: its folders, features,
 /// joints and the placements inside it. `placement` is its cached row, which `occurrence_rows`
@@ -2418,8 +2518,6 @@ fn occurrence_rows_inner(
         && (app.session.selection.iter().any(|s| matches!(s, Sel::Occurrence { path: selected } if selected == path))
             || crate::dialogs_move::picked(app, &Sel::Occurrence { path: path.to_vec() }));
     let faded = crate::viewport::outside_work(app, crate::viewport::WorkItem::Placement(path));
-    // A cut component has a dashed outline until Paste moves it.
-    let cut = app.cut.placements.iter().any(|p| p.as_slice() == path);
     let link = app.tree.links.get(placement.component).cloned();
     // A placement a linked design made is locked where that design has it.
     let badges: &[&str] = match (placement.grounded, placement.kept) {
@@ -2430,13 +2528,10 @@ fn occurrence_rows_inner(
     };
     let emphasis = app.tree.search.hits().filter(|_| matches).and_then(|h| h.span(&placement.label));
     app.tree.remember(key);
-    let appearance = if crate::render_workspace::active(app) {
-        let bodies = placement.hover_bodies.get_or_insert_with(|| app.session.occurrence_bodies(path, true).unwrap_or_default());
-        crate::render_workspace::scene::decoration(app, bodies)
-    } else {
-        crate::render_workspace::scene::Decoration::default()
-    };
-    let colour_bar = component_colour_bar(app, placement.component);
+    #[cfg(test)]
+    count_placement_row(|work| work.rows += 1);
+    let (appearance, colour_bar, cut) =
+        placement_paint(app, path, placement.component, &mut placement.hover_bodies, on_screen, rows.searching().is_some());
     let row = Row {
         depth,
         fold: folds.then_some(open),
@@ -2812,7 +2907,7 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
             "plane" => Some(Sel::Plane { name: name.clone() }),
             "axis" => Some(Sel::Axis { name: name.clone() }),
             _ if component => Some(Sel::ConstructionPoint { name: name.clone() }),
-            _ => Some(Sel::Vertex { body: String::new(), point: solidcore_record::Vec3::ZERO }),
+            _ => Some(Sel::Vertex { body: String::new(), point: cad_values::Vec3::ZERO }),
         };
         let (selected, mark) = lit_row(lit(&thing));
         let item_key = if component { name.clone() } else { format!("origin:{name}") };
@@ -3021,6 +3116,17 @@ pub fn restore_view(app: &mut SolveApp, name: &str) {
     if app.run("view.apply", json!({ "view": name })).is_ok() {
         app.follow_view_request(true);
     }
+}
+
+/// Turn the camera to the saved view called `name`, by its own camera: `view.apply` reads a
+/// name as a standard view first, so a view saved as `Top` would restore the standard one. The
+/// camera is set as `view.apply` sets it (it refuses a camera that carries its own `up`).
+pub fn restore_saved_view(app: &mut SolveApp, name: &str) {
+    let frame = app.session.doc.view_frame;
+    let saved = app.session.doc.named_views.iter().find(|v| v.name == name);
+    let Some(camera) = saved.map(|v| solidcraft_engine::named_view_camera(v).in_frame(frame)) else { return };
+    app.session.camera = Some(camera);
+    app.follow_view_request(true);
 }
 
 /// Save the current camera as a named view.
@@ -3510,7 +3616,7 @@ fn pick_from_browser(app: &mut SolveApp, x: Sel) {
         return;
     }
     let hit = match &x {
-        Sel::Plane { name } => crate::viewport::Hit::Plane { name: name.clone(), point: solidcore_record::Vec3::ZERO },
+        Sel::Plane { name } => crate::viewport::Hit::Plane { name: name.clone(), point: cad_values::Vec3::ZERO },
         Sel::Axis { name } => crate::viewport::Hit::Axis { name: name.clone() },
         Sel::ConstructionPoint { name } => crate::viewport::Hit::ConstructionPoint { name: name.clone() },
         Sel::Vertex { body, point } if body.is_empty() => crate::viewport::Hit::Vertex { body: String::new(), point: *point },
@@ -4541,18 +4647,15 @@ fn apply_drop(app: &mut SolveApp, d: DropAction) {
 /// panels and the ribbon over the viewport cover them (#16846). A double-click on a value edits
 /// it in place without editing the sketch (`crate::dim_view::model_double_click`).
 pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
-    use solidcore_record::Vec2;
-    use solidcraft_engine::sketch::{DimFrame, chain_centres, default_text, dim_layout_reaching, dim_reach};
     crate::dim_view::set_model_drawn(Vec::new());
     let shown = &app.session.visibility.shown_dimensions;
     // Edit Dimensions' sketch is usually one a feature used up, so hidden: its dimensions show anyway.
     let edit = app.viewport.edit_dimensions.filter(|id| !shown.contains(id));
-    if shown.is_empty() && edit.is_none() {
+    let annotations = !app.session.doc.annotations.planes.is_empty();
+    if shown.is_empty() && edit.is_none() && !annotations {
         return;
     }
-    let rect = painter.clip_rect();
     let mut drawn = Vec::new();
-    let tk = Tokens::get();
     let st = crate::open_meshing::still_world(app);
     for id in shown
         .iter()
@@ -4562,66 +4665,140 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
         .filter(|id| app.session.active_sketch != Some(*id))
     {
         let Some(ss) = st.sketch(id) else { continue };
-        let sk = &ss.sketch;
-        let to = |p: Vec2| proj.to_screen(ss.plane.to_world(p));
-        // Unplaced dimensions sit away from the middle of the sketch.
-        let centres = chain_centres(sk);
-        let n = centres.len().max(1) as f64;
-        let middle = centres.iter().fold(Vec2::ZERO, |a, p| a + *p) * (1.0 / n);
-        let hidden = crate::sketch_group_canvas::hidden_set(sk);
-        for c in sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str())) {
-            let Some(frame) = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, &c.kind, c.text) else { continue };
-            let anchor = match frame {
-                DimFrame::Linear { p0, p1, .. } => (p0 + p1) * 0.5,
-                DimFrame::Radial { center, .. } | DimFrame::ArcLength { center, .. } | DimFrame::HalfAxis { center, .. } => center,
-                DimFrame::Angular { vertex, .. } => vertex,
-            };
-            let Some(px) = crate::dim_view::mm_per_pixel(to, anchor) else { continue };
-            let expr = c.param.as_ref().and_then(|p| app.session.doc.param(p)).map(|p| p.expr.as_str());
-            let col = if ss.report.failing.contains(&c.id) {
-                crate::viewport::Conflict::glyph_colour(app, &tk)
-            } else {
-                crate::prefs::dimension_colour(&app.preferences, c.driven)
-            };
-            let galley = painter.layout_no_wrap(
-                crate::dim_view::canvas_label(
-                    crate::dim_view::frame_label(
-                        &frame,
-                        &c.kind,
-                        expr,
-                        c.driven,
-                        &app.session.doc.units,
-                        app.preferences.length_decimals,
-                        app.preferences.angle_decimals,
-                    ),
-                    &app.session.doc.units,
-                    app.ui.dimension_hide_design_unit,
-                ),
-                FontId::proportional(tk.font_caption * crate::prefs::dimension_text_scale(&app.preferences)),
-                col,
-            );
-            let size = galley.size() + vec2(6.0, 2.0);
-            let half = Vec2::new(f64::from(size.x) * 0.5 * px, f64::from(size.y) * 0.5 * px);
-            let lay = dim_layout_reaching(&frame, c.text.or_else(|| default_text(&frame, middle, px, half)), px, half, dim_reach(sk, &c.kind));
-            for line in &lay.lines {
-                painter.add(egui::Shape::line(line.iter().filter_map(|q| to(*q)).collect(), Stroke::new(1.0, col)));
-            }
-            for (tip, dir) in &lay.arrows {
-                if let (Some(t), Some(back)) = (to(*tip), to(*tip - *dir * px)) {
-                    crate::icons::markers::dimension_arrow(painter, t, back, col);
-                }
-            }
-            let Some(tc) = to(lay.text) else { continue };
-            let r = Rect::from_center_size(tc, size);
-            painter.rect_filled(r, tk.radius_sm / 2, tk.viewport_top.gamma_multiply(0.85));
-            painter.galley(r.min + vec2(3.0, 1.0), galley, col);
-            if rect.contains(tc) {
-                let driven = c.driven.then(|| c.driven_param.clone()).flatten();
-                drawn.push(crate::dim_view::ModelDim { sketch: id, id: c.id.clone(), param: c.param.clone(), driven, text: r });
-            }
-        }
+        sketch_dims(app, painter, proj, id, &ss.sketch, &ss.plane, &ss.report.failing, false, &mut drawn);
+    }
+    // A model annotation plane's dimensions (RFC 0025) are sketch dimensions: drawn the same way.
+    if annotations {
+        crate::model_annotations::draw_dims(app, painter, proj, &mut drawn);
     }
     crate::dim_view::set_model_drawn(drawn);
+}
+
+/// The dimensions of sketch `id` (`sk`, on `plane`), drawn over the model as a finished sketch's
+/// shown dimensions are, each one's value box kept in `drawn` for clicks. A dimension with a
+/// tolerance shows it after its value. An annotation plane's (`annotation`) are driven because they
+/// measure the model, but they are the part's dimensions, so they read as normal ones: no
+/// parentheses, the normal dimension colour. Their text lies along the plane, never upside down,
+/// and they fade as the view turns the plane edge-on (RFC 0025, §5.3); a drag moves their text.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sketch_dims(
+    app: &SolveApp,
+    painter: &egui::Painter,
+    proj: &crate::viewport::Proj,
+    id: u64,
+    sk: &solidcraft_engine::sketch::Sketch,
+    plane: &cad_values::Plane,
+    failing: &[String],
+    annotation: bool,
+    drawn: &mut Vec<crate::dim_view::ModelDim>,
+) {
+    use cad_values::Vec2;
+    use solidcraft_engine::sketch::{DimFrame, chain_centres, default_text, dim_layout_reaching, dim_reach};
+    let rect = painter.clip_rect();
+    let tk = Tokens::get();
+    let to = |p: Vec2| proj.to_screen(plane.to_world(p));
+    // Unplaced dimensions sit away from the middle of the sketch.
+    let centres = chain_centres(sk);
+    let n = centres.len().max(1) as f64;
+    let middle = centres.iter().fold(Vec2::ZERO, |a, p| a + *p) * (1.0 / n);
+    let hidden = crate::sketch_group_canvas::hidden_set(sk);
+    let units = &app.session.doc.units;
+    let unit_scale = solidcraft_engine::doc::display_units::unit_scale(units).0;
+    let fade = if annotation { crate::model_annotations::edge_on_fade(proj, plane) } else { 1.0 };
+    if fade <= 0.0 {
+        return;
+    }
+    let doc = &app.session.doc;
+    let asme = doc.annotations.standard_in_use(doc.sketch_component(id), units) == solidcraft_engine::geom::gdt::Standard::AsmeY14_5_2018;
+    for c in sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str())) {
+        let Some(frame) = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, &c.kind, c.text) else { continue };
+        let anchor = match frame {
+            DimFrame::Linear { p0, p1, .. } => (p0 + p1) * 0.5,
+            DimFrame::Radial { center, .. } | DimFrame::ArcLength { center, .. } | DimFrame::HalfAxis { center, .. } => center,
+            DimFrame::Angular { vertex, .. } => vertex,
+        };
+        let Some(px) = crate::dim_view::mm_per_pixel(to, anchor) else { continue };
+        let expr = c.param.as_ref().and_then(|p| app.session.doc.param(p)).map(|p| p.expr.as_str());
+        // An auxiliary dimension reads in parentheses as a reference one does; an exact (basic) one
+        // is boxed below.
+        let reference = (c.driven && !annotation) || c.role == solidcraft_engine::sketch::DimensionRole::Auxiliary;
+        let basic = c.role == solidcraft_engine::sketch::DimensionRole::Exact;
+        let col = if failing.contains(&c.id) {
+            crate::viewport::Conflict::glyph_colour(app, &tk)
+        } else {
+            crate::prefs::dimension_colour(&app.preferences, reference)
+        }
+        .gamma_multiply(fade);
+        let angle = c.kind.is_angle();
+        let tolerance = c.tolerance.as_ref().map(|t| t.suffix(|v| if angle { v.to_degrees() } else { v * unit_scale })).unwrap_or_default();
+        let label =
+            crate::dim_view::frame_label(&frame, &c.kind, expr, reference, units, app.preferences.length_decimals, app.preferences.angle_decimals);
+        let galley = painter.layout_no_wrap(
+            crate::dim_view::count_prefix(c.count, asme)
+                + crate::dim_view::canvas_label(label, units, app.ui.dimension_hide_design_unit).as_str()
+                + tolerance.as_str(),
+            FontId::proportional(tk.font_caption * crate::prefs::dimension_text_scale(&app.preferences)),
+            col,
+        );
+        let size = galley.size() + vec2(6.0, 2.0);
+        let half = Vec2::new(f64::from(size.x) * 0.5 * px, f64::from(size.y) * 0.5 * px);
+        let lay = dim_layout_reaching(&frame, c.text.or_else(|| default_text(&frame, middle, px, half)), px, half, dim_reach(sk, &c.kind));
+        for line in &lay.lines {
+            painter.add(egui::Shape::line(line.iter().filter_map(|q| to(*q)).collect(), Stroke::new(1.0, col)));
+        }
+        for (tip, dir) in &lay.arrows {
+            if let (Some(t), Some(back)) = (to(*tip), to(*tip - *dir * px)) {
+                crate::icons::markers::dimension_arrow(painter, t, back, col);
+            }
+        }
+        let Some(tc) = to(lay.text) else { continue };
+        let back = tk.viewport_top.gamma_multiply(0.85 * fade);
+        let angle = if annotation { along_plane(to, lay.text, px) } else { 0.0 };
+        let r = if angle == 0.0 {
+            let r = Rect::from_center_size(tc, size);
+            painter.rect_filled(r, tk.radius_sm / 2, back);
+            if basic {
+                painter.rect_stroke(r, 0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
+            }
+            painter.galley(r.min + vec2(3.0, 1.0), galley, col);
+            r
+        } else {
+            let turn = egui::emath::Rot2::from_angle(angle);
+            let h = size * 0.5;
+            let corners: Vec<Pos2> =
+                [vec2(-h.x, -h.y), vec2(h.x, -h.y), vec2(h.x, h.y), vec2(-h.x, h.y)].into_iter().map(|v| tc + turn * v).collect();
+            let r = Rect::from_points(&corners);
+            painter.add(egui::Shape::convex_polygon(corners, back, if basic { Stroke::new(1.0, col) } else { Stroke::NONE }));
+            let mut text = egui::epaint::TextShape::new(tc + turn * vec2(3.0 - h.x, 1.0 - h.y), galley, col);
+            text.angle = angle;
+            painter.add(text);
+            r
+        };
+        if rect.contains(tc) {
+            let driven = c.driven.then(|| c.driven_param.clone()).flatten();
+            let on_plane = annotation.then(|| Box::new((*plane, lay.text)));
+            drawn.push(crate::dim_view::ModelDim { sketch: id, id: c.id.clone(), param: c.param.clone(), driven, text: r, on_plane });
+        }
+    }
+}
+
+/// The turn on screen that lays text along a plane's x direction at `at` (a point of the plane, `px`
+/// millimetres a pixel there), turned half round when that would read upside down. None (0) when
+/// the plane's x runs into the screen.
+fn along_plane(to: impl Fn(cad_values::Vec2) -> Option<Pos2>, at: cad_values::Vec2, px: f64) -> f32 {
+    let (Some(a), Some(b)) = (to(at), to(at + cad_values::Vec2::new(px * 20.0, 0.0))) else { return 0.0 };
+    let run = b - a;
+    if run.length() < 4.0 {
+        return 0.0;
+    }
+    let angle = run.angle();
+    if angle > std::f32::consts::FRAC_PI_2 {
+        angle - std::f32::consts::PI
+    } else if angle < -std::f32::consts::FRAC_PI_2 {
+        angle + std::f32::consts::PI
+    } else {
+        angle
+    }
 }
 
 /// The Capture Position question stands for saving.
@@ -4709,3 +4886,7 @@ mod section_browser_tests;
 #[cfg(test)]
 #[path = "browser_card_tests.rs"]
 mod card_tests;
+
+#[cfg(test)]
+#[path = "browser_placement_paint_tests.rs"]
+mod placement_paint_tests;

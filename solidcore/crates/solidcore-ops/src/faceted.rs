@@ -10,8 +10,13 @@
 
 use std::fmt::Write as _;
 
+use solidcore::eval::Frame;
 use solidcore::geom::assert_array::AssertReport;
+use solidcore::geom::extent2d::Extent2d;
+use solidcore::geom::tol::{context_xsect_tol_3d, SmallTopoType};
+use solidcore::kernel::Kernel;
 use solidcore::math::Point3;
+use solidcore::prism::profile;
 use solidcore::query::poly::{PolyBrep, PolyEdgeId};
 use solidcore::query::poly_properties::poly_brep_compute_volume;
 use solidcore::topology::brep::validation::reported_face;
@@ -20,6 +25,22 @@ use solidcore_record::brep::{Brep, Curve, Loop, Shell, Surface};
 
 use crate::error::Result;
 use crate::session;
+
+/// Bounds for the plane supporting a polygonal face. A transverse outer edge
+/// with distinct endpoint zones can establish a width within the kernel's seam
+/// tolerance. In that case pad the support while keeping the supplied trim bounds.
+#[must_use]
+pub fn plane_support_bounds(
+    k: &Kernel,
+    frame: &Frame,
+    trim: Extent2d,
+    outer: &[Point3],
+    endpoint_zone: f64,
+    coincidence_tol: f64,
+) -> Extent2d {
+    let seam_tol = context_xsect_tol_3d(k, None, SmallTopoType::NormalSize);
+    profile::plane_support_bounds(frame, trim, outer, seam_tol, endpoint_zone, coincidence_tol)
+}
 
 /// Describe a failed check on rebuilt facets and identify its face when available.
 #[must_use]

@@ -238,6 +238,31 @@ fn issue18543_the_top_loop_of_a_cylinder_with_a_notch_in_its_rim_is_rounded() {
     }
 }
 
+/// #15487: a 50 x 50 x 10 block with a 40 x 40 pocket 8 deep (floor at z = 2), its four upright
+/// pocket corners rounded 2 mm, then the floor's whole edge loop (four walls and the four corner
+/// arcs) rounded 3 mm, larger than the corners. It was refused; it builds one valid body. The R2
+/// corners add 4 · (1 − π/4) · 2² · 8; the R3 floor round adds (1 − π/4) · 3² along each wall's
+/// 36 mm straight run, and less than that along the four arcs (π mm of floor edge each), whose
+/// section turns about a centre inside the pocket.
+#[test]
+fn a_pocket_floor_round_larger_than_its_corner_rounds_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-25, -25, 0], "length": 50, "width": 50, "height": 10, "body_name": "Body1"}));
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, 2], "length": 40, "width": 40, "height": 9, "operation": "cut", "targets": ["Body1"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[-20, -20, 6], [20, -20, 6], [20, 20, 6], [-20, 20, 6]], "radius": 2}));
+    let section = |r: f64| (1.0 - std::f64::consts::FRAC_PI_4) * r * r;
+    let corners = valid_volume(&mut s, "Body1");
+    assert!((corners - (12200.0 + 4.0 * section(2.0) * 8.0)).abs() < 1e-6, "{corners}");
+    // The floor's edges: mid-wall points, and the middle of each corner arc (centre 2 in from
+    // both walls, so 2 − √2 in from each wall).
+    let (a, m) = (20.0 - 2.0 + std::f64::consts::SQRT_2, 20.0);
+    let floor = [[-m, 0.0], [0.0, m], [m, 0.0], [0.0, -m], [-a, -a], [a, -a], [a, a], [-a, a]].map(|[x, y]| json!([x, y, 2.0]));
+    run(&mut s, "solid.fillet", json!({"body": "Body1", "radius": "3 mm", "edges": floor}));
+    let added = valid_volume(&mut s, "Body1") - corners;
+    let (walls, arcs) = (4.0 * 36.0 * section(3.0), 4.0 * std::f64::consts::PI * section(3.0));
+    assert!(added > walls && added < walls + arcs, "{added}: walls {walls}, arcs at most {arcs}");
+}
+
 /// A 2 thick wall, 30 x 2 x 10: past 1 mm its two top edges' rounds overlap on the 2 wide top.
 fn wall() -> Session {
     let mut s = Session::default();
@@ -280,9 +305,10 @@ fn a_refused_fillet_carries_the_kernel_calls_code() {
 
 /// #22148: a failure's code carries its class into the timeline JSON. A can (a cylinder of radius
 /// 10, open at its top) shelled thicker than its radius is refused by the operations library
-/// itself, before the kernel builds anything ("the wall is too thick: it leaves no room inside
-/// the body", kind 0, `NoRoom`); solidcore classes only its own errors, so the class is
-/// `unclassed`, in the command's error and in the timeline JSON, in full and in short. (The
+/// itself, before the kernel builds anything ("the wall may be too thick: no room for a cavity
+/// could be shown inside the body", kind 0, `NoRoom`); solidcore classes only its own errors, so
+/// the class is `unclassed`, in the command's error and in the timeline JSON, in full and in
+/// short. (The
 /// kernel's classes reach the code through the same copy: `solidcraft_kernel::failure`'s tests.)
 #[test]
 fn a_failures_class_reaches_the_timeline_json() {

@@ -8,8 +8,8 @@
 //! gathered for display, measuring and export (`world_bodies`). Commands take world coordinates
 //! and the engine maps a new feature's geometry into the active component's frame.
 
+use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::{DocError, Document, FeatureKind, PlaneRef, Result};
@@ -18,6 +18,37 @@ use crate::{DocError, Document, FeatureKind, PlaneRef, Result};
 pub type Mat = [[f64; 4]; 4];
 
 pub const IDENTITY: Mat = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
+/// A [`Mat`] kept behind one shared pointer, the exact identity behind none: what a model body
+/// keeps of its frame (#27041). Every step of a timeline keeps its own copy of every body, so a
+/// 128-byte matrix inline in each was copied into every body of every step, and most bodies are
+/// in their definition's frame. It reads as the matrix it holds (`*m`, `&m` as `&Mat`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SharedMat(Option<std::sync::Arc<Mat>>);
+
+impl SharedMat {
+    /// The identity, which holds no matrix.
+    pub const IDENTITY: Self = Self(None);
+
+    /// `m`, holding nothing when it is exactly the identity.
+    #[must_use]
+    pub fn new(m: Mat) -> Self {
+        if m == IDENTITY { Self(None) } else { Self(Some(std::sync::Arc::new(m))) }
+    }
+}
+
+impl From<Mat> for SharedMat {
+    fn from(m: Mat) -> Self {
+        Self::new(m)
+    }
+}
+
+impl std::ops::Deref for SharedMat {
+    type Target = Mat;
+    fn deref(&self) -> &Mat {
+        self.0.as_deref().unwrap_or(&IDENTITY)
+    }
+}
 
 pub fn mat_mul(a: &Mat, b: &Mat) -> Mat {
     let mut r = [[0.0; 4]; 4];
@@ -1340,6 +1371,8 @@ impl Document {
         }
         let id = self.next_id.max(1);
         self.next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        #[cfg(test)]
+        VISITED.with(|v| v.set(v.get() + self.occurrences.len()));
         let cname = self.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_default();
         let next = self.occurrences.iter().filter(|o| o.component == component).count() + 1;
         // The numbers the names `{cname}:{k}` take, from one look through the names. No number
@@ -1442,6 +1475,132 @@ impl Document {
         Ok(())
     }
 }
+
+/// [`Document::add_occurrence`] for many in a row, with the same ids, names and errors. What each
+/// call looks for in the whole design (the components, what is placed in each, the names taken,
+/// how many occurrences a component has) is gathered once and kept up to date: [`Self::sync`]
+/// takes in what was pushed to the design meanwhile, [`Self::rename`] a name changed. Meanwhile
+/// components and occurrences are only pushed, names change only through [`Self::rename`], and the
+/// features stay as they are (they tell which occurrences are inactive).
+pub struct OccurrenceBatch {
+    /// How many occurrences and components were taken in.
+    seen_occurrences: usize,
+    seen_components: usize,
+    /// The occurrences of inactive component patterns, which place nothing.
+    inactive: std::collections::BTreeSet<u64>,
+    /// How many occurrences each component has, inactive ones included.
+    counts: std::collections::HashMap<u64, usize>,
+    /// The components the active occurrences place in each component, in document order.
+    children: std::collections::HashMap<u64, Vec<u64>>,
+    /// The name and parent of the first component with each id.
+    comps: std::collections::HashMap<u64, (String, u64)>,
+    /// How many occurrences have each name.
+    names: std::collections::HashMap<String, usize>,
+    /// Per component name, a number below which every `{name}:{k}` is taken.
+    free_from: std::collections::HashMap<String, usize>,
+}
+
+impl OccurrenceBatch {
+    pub fn new(doc: &Document) -> Self {
+        let mut batch = Self {
+            seen_occurrences: 0,
+            seen_components: 0,
+            inactive: doc.inactive_pattern_occurrences(),
+            counts: Default::default(),
+            children: Default::default(),
+            comps: Default::default(),
+            names: Default::default(),
+            free_from: Default::default(),
+        };
+        batch.sync(doc);
+        batch
+    }
+
+    /// Take in the components and occurrences pushed to `doc` since the last call.
+    pub fn sync(&mut self, doc: &Document) {
+        for c in doc.components.get(self.seen_components..).unwrap_or_default() {
+            self.comps.entry(c.id).or_insert_with(|| (c.name.clone(), c.parent));
+        }
+        for o in doc.occurrences.get(self.seen_occurrences..).unwrap_or_default() {
+            #[cfg(test)]
+            VISITED.with(|v| v.set(v.get() + 1));
+            *self.counts.entry(o.component).or_default() += 1;
+            if !self.inactive.contains(&o.id) {
+                self.children.entry(o.parent).or_default().push(o.component);
+            }
+            *self.names.entry(o.name.clone()).or_default() += 1;
+        }
+        (self.seen_occurrences, self.seen_components) = (doc.occurrences.len(), doc.components.len());
+    }
+
+    /// An occurrence taken in (see [`Self::sync`]) was renamed from `from` to `to`.
+    pub fn rename(&mut self, from: &str, to: &str) {
+        if let Some(n) = self.names.get_mut(from) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.names.remove(from);
+                // A number freed below where the search for a free one starts brings it back there.
+                let freed = from.rsplit_once(':').and_then(|(name, k)| decimal(k).map(|k| (name, k)));
+                if let Some((name, k)) = freed
+                    && let Some(f) = self.free_from.get_mut(name)
+                    && (1..*f).contains(&k)
+                {
+                    *f = k;
+                }
+            }
+        }
+        *self.names.entry(to.to_string()).or_default() += 1;
+    }
+
+    /// [`Document::add_occurrence`].
+    pub fn add(&mut self, doc: &mut Document, component: u64, parent: u64, transform: Mat) -> Result<u64> {
+        self.sync(doc);
+        let Some((cname, _)) = self.comps.get(&component).filter(|_| component != 0) else {
+            return Err(DocError::Unknown(format!("component {component}")));
+        };
+        let placed = &self.children;
+        if created_within(parent, component, |x| self.comps.get(&x).map(|c| c.1))
+            || (self.counts.contains_key(&parent) && placed_within(parent, component, move |x| placed.get(&x).into_iter().flatten().copied()))
+        {
+            return Err(DocError::Invalid("a component can't contain itself".into()));
+        }
+        if doc.occurrences.len() >= MAX_OCCURRENCES {
+            return Err(DocError::Invalid("too many occurrences".into()));
+        }
+        if !is_placement(&transform) {
+            return Err(DocError::Invalid("an occurrence's placement must be a rigid motion (no scaling or mirroring) within 1e9 mm".into()));
+        }
+        let id = doc.next_id.max(1);
+        doc.next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        let next = self.counts.get(&component).copied().unwrap_or(0) + 1;
+        let from = self.free_from.get(cname).copied().unwrap_or(1);
+        let k = occurrence_number(next, from, |k| self.names.contains_key(&format!("{cname}:{k}")));
+        if k != next {
+            self.free_from.insert(cname.clone(), k + 1);
+        }
+        let name = format!("{cname}:{k}");
+        doc.occurrences.push(crate::Occurrence {
+            id,
+            component,
+            parent,
+            name,
+            transform,
+            base_transform: None,
+            grounded: false,
+            expressed_moves: Vec::new(),
+            bom_type: None,
+        });
+        self.sync(doc);
+        Ok(id)
+    }
+}
+
+#[cfg(test)]
+thread_local!(pub(crate) static VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+#[cfg(test)]
+#[path = "occurrence_batch_tests.rs"]
+mod occurrence_batch_tests;
 
 /// The most occurrences a design holds.
 pub(crate) const MAX_OCCURRENCES: usize = 100_000;

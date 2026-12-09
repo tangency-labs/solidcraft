@@ -7,11 +7,15 @@ pub const MAX_WELDS: usize = 1000;
 pub const MAX_PICKS: usize = 256;
 pub const TYPES: &[&str] = &["fillet", "butt", "edge", "plug", "spot", "seam", "stud", "surfacing", "tack"];
 /// Pick groups. `backing` is the face of a backing strip a butt weld's root lies on (T50): one face
-/// pick, only with a backing root ([`BACKING_ROOTS`]).
-pub const PICK_KINDS: &[&str] = &["line", "groove", "point", "hole", "ring", "area", "backing"];
+/// pick, only with a backing root ([`BACKING_ROOTS`]). `start` is the face of a part at the end of
+/// the joint a fillet's intermittent lengths start from (T345): one face pick, saved by the weld.
+pub const PICK_KINDS: &[&str] = &["line", "groove", "point", "hole", "ring", "area", "backing", "start"];
 pub const SIZE_KEYS: &[&str] = &["a", "z", "z1", "z2", "h", "s", "d", "w", "t", "l", "e", "n"];
 pub const SYMBOL_STANDARDS: &[&str] = &["iso2553_2019_a", "iso2553_2019_b", "aws_a2_4_2020"];
 pub const GROOVES: &[&str] = &["square", "v", "bevel", "u", "j", "y", "hy", "x", "k"];
+/// Flare grooves (T350): a round beside a flat face, and two rounds side by side. The record
+/// accepts them; the panel does not list them yet (Q277).
+pub const FLARE_GROOVES: &[&str] = &["flare_bevel", "flare_v"];
 /// Butt roots: as welded, melt-through, a backing run, and a backing strip left in place or
 /// taken off after welding (ISO 2553:2019 supplementary symbols M and MR; T50).
 pub const ROOTS: &[&str] = &["as_welded", "melt_through", "backing_run", "backing_permanent", "backing_removable"];
@@ -30,7 +34,7 @@ pub fn size_keys(weld_type: &str) -> &'static [&'static str] {
     match weld_type {
         "fillet" => &["a", "z", "z1", "z2", "h", "s"],
         "butt" => &["h", "s"],
-        "edge" => &["w"],
+        "edge" => &["w", "h", "c"],
         "seam" => &["w", "l"],
         "plug" => &["h", "e"],
         "spot" | "stud" => &["d", "e"],
@@ -147,6 +151,8 @@ pub struct WeldSettings {
     pub both_sides: bool,
     pub staggered: bool,
     pub sharp_mitre: bool,
+    /// An edge weld's cap wrapped round its path's corners instead of following the material.
+    pub wrap_corners: bool,
     pub merge_crossing: bool,
     pub different_halves: bool,
     pub field_weld: bool,
@@ -165,6 +171,12 @@ pub struct WeldSettings {
     pub ends: String,
     pub process: Option<String>,
     pub spot_look: String,
+    /// A resistance seam's nugget depth (T353): the fraction, over 0 and under 1, of each of its
+    /// two sheets the nugget reaches into from the faying face; none: half
+    /// ([`crate::weld_seam::NUGGET_DEPTH`]). Drawn when `spot_look` shows the nugget. Left out of
+    /// the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nugget_depth: Option<f64>,
     pub reference_plane: String,
     pub density: Option<f64>,
     pub overlap: Option<f64>,
@@ -232,6 +244,7 @@ impl Default for WeldSettings {
             both_sides: false,
             staggered: false,
             sharp_mitre: false,
+            wrap_corners: false,
             merge_crossing: true,
             different_halves: false,
             field_weld: false,
@@ -244,6 +257,7 @@ impl Default for WeldSettings {
             ends: "square".into(),
             process: None,
             spot_look: "marks".into(),
+            nugget_depth: None,
             reference_plane: "sketch".into(),
             density: None,
             overlap: None,
@@ -338,7 +352,8 @@ impl WeldSettings {
         if !["flat", "convex", "concave"].contains(&self.face.as_str()) {
             return Err("unknown weld face".into());
         }
-        if self.size.is_empty()
+        // an edge weld needs no size: its cap spans the stack at its default face
+        if (self.size.is_empty() && self.weld_type != "edge")
             || self.size.len() > SIZE_KEYS.len()
             || self.size.iter().any(|(k, v)| !size_keys(&self.weld_type).contains(&k.as_str()) || !dimension(*v))
         {
@@ -355,7 +370,7 @@ impl WeldSettings {
         }
         for (name, value, allowed) in [
             ("symbol_standard", self.symbol_standard.as_str(), SYMBOL_STANDARDS),
-            ("groove", self.groove.as_str(), GROOVES),
+            ("groove", self.groove.as_str(), if FLARE_GROOVES.contains(&self.groove.as_str()) { FLARE_GROOVES } else { GROOVES }),
             ("penetration", self.penetration.as_str(), &["full", "partial"][..]),
             ("root", self.root.as_str(), ROOTS),
             ("tack_mode", self.tack_mode.as_str(), &["pitch", "count", "points"][..]),
@@ -374,6 +389,11 @@ impl WeldSettings {
                 || !matches!(backing.as_slice(), [p] if p.point.is_none() && p.edge.is_none() && p.index.is_some()))
         {
             return Err("a backing pick is one face of a butt weld with a backing strip root".into());
+        }
+        if let Some(start) = self.picks.get("start")
+            && !matches!(start.as_slice(), [p] if p.point.is_none() && p.edge.is_none() && p.index.is_some())
+        {
+            return Err("a start pick is one face".into());
         }
         if self.weld_type == "butt" && (self.penetration == "partial") != self.size.contains_key("s") {
             return Err("partial penetration requires s; full penetration omits s".into());
@@ -429,6 +449,11 @@ impl WeldSettings {
         if self.stretch.is_some_and(|[a, b]| !(a.is_finite() && b.is_finite() && 0.0 <= a && a < b && b <= 1.0)) {
             return Err("a stretch is a start and an end, 0 <= start < end <= 1".into());
         }
+        if let Some(f) = self.nugget_depth
+            && (self.weld_type != "seam" || !(f.is_finite() && f > 0. && f < 1.))
+        {
+            return Err("a nugget depth is a seam weld's, over 0 and under 1".into());
+        }
         if [self.density, self.overlap].into_iter().flatten().any(|v| !dimension(v)) {
             return Err("density and overlap must be finite and between 1e-6 and 100000".into());
         }
@@ -442,10 +467,11 @@ impl WeldSettings {
         Ok(())
     }
 
-    /// The tolerance band for `deviation` at a `joint` of these `sizes` in this weld's standard,
-    /// with the user's own silent band where set (Q135, Q190).
+    /// The tolerance band for `deviation` at a `joint` of these `sizes` in this weld's standard
+    /// (ISO 10042's rows when its quality names it), with the user's own silent band where set
+    /// (Q135, Q190).
     pub fn tolerance(&self, joint: Joint, deviation: Deviation, sizes: Sizes, level: Level) -> Option<Band> {
-        tolerance(Family::of(&self.symbol_standard), joint, deviation, sizes, level)
+        tolerance(Family::of_weld(&self.symbol_standard, self.quality.as_deref()), joint, deviation, sizes, level)
             .map(|b| b.with_override(self.tolerances.get(deviation.key()).copied()))
     }
 }
@@ -483,6 +509,10 @@ pub struct WeldRecord {
     pub label: Option<String>,
     pub settings: WeldSettings,
     pub symbol: Option<Weld>,
+    /// Where its symbol sits in the 3D view when the user moved it (T309,
+    /// [`crate::weld_symbol_place`]); none: the default place. Left out of the file when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_place: Option<crate::weld_symbol_place::Placement>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -494,6 +524,8 @@ struct WrittenRecord {
     settings: WeldSettings,
     #[serde(default)]
     symbol: Option<Weld>,
+    #[serde(default)]
+    symbol_place: Option<crate::weld_symbol_place::Placement>,
 }
 impl TryFrom<WrittenRecord> for WeldRecord {
     type Error = String;
@@ -506,7 +538,10 @@ impl TryFrom<WrittenRecord> for WeldRecord {
         if let Some(symbol) = &r.symbol {
             symbol.validate().map_err(|e| e.to_string())?;
         }
-        Ok(Self { id: r.id, number: r.number, label: r.label, settings: r.settings, symbol: r.symbol })
+        if let Some(place) = &r.symbol_place {
+            place.validate()?;
+        }
+        Ok(Self { id: r.id, number: r.number, label: r.label, settings: r.settings, symbol: r.symbol, symbol_place: r.symbol_place })
     }
 }
 impl WeldRecord {

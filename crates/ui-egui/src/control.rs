@@ -72,6 +72,7 @@ pub(crate) use solidcraft_control::{ControlRequest, ControlResponse, DOCUMENT_WA
 /// each frame's logic (which runs while the window is hidden too) and of its drawing, so a
 /// change made in either goes out in that frame.
 pub(crate) fn publish_design(app: &mut SolveApp, watch: &DocumentWatch) {
+    app.finish_module_replies();
     if !watch.subscribed() {
         app.open_designs_seen = None;
         return;
@@ -236,6 +237,7 @@ fn open_windows(app: &SolveApp) -> Vec<&'static str> {
         (app.crashes.open, "crashes"),
         (app.issue_report.draft.is_some(), "report"),
         (app.messages.open, "messages"),
+        (app.review.open, "view.review"),
     ]
     .into_iter()
     .filter_map(|(open, command)| open.then_some(command))
@@ -321,6 +323,7 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
             | "view.browser"
             | "view.timeline"
             | "view.parts_library"
+            | "view.review"
             | "view.ribbon_tabs_only"
             | "view.toolbar_reset_all"
             | "view.next_tab"
@@ -343,9 +346,14 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
         || SWITCHES_DESIGN.contains(&fit_id)
         || (OPENS_A_TAB.contains(&fit_id) && params.get("new_tab").and_then(Value::as_bool) == Some(true))
         || matches!(fit_id, "edit.undo" | "edit.restore_checkpoint" | "doc.open" | "doc.recover" | "sketch.finish");
+    // A previewed step (`motion.play` with `preview`) only shows a pose: it adds no body, so it
+    // never fits the view. It adds no undo step either, so the history stays short and the check
+    // below placed the world, the last step's shown moves included, before every step: about 50
+    // ms a step on a large assembly, most of the time a script playing a study live took.
+    let shows_only = fit_id == "motion.play" && params.get("preview").and_then(Value::as_bool) == Some(true);
     // Placement failure does not establish an empty model. Keep its camera and
     // let the existing placement diagnostic explain the unavailable world.
-    let was_empty = fit_command && history_may_fit && app.session.world_state().is_ok_and(|world| world.bodies.is_empty());
+    let was_empty = fit_command && !shows_only && history_may_fit && app.session.world_state().is_ok_and(|world| world.bodies.is_empty());
     app.docs.camera_recalled = false;
     let r = app.run(id, params);
     // Update Links in a part edited in place reads the assembly around it too, as its button does.
@@ -520,9 +528,19 @@ fn defers_to_next_edit(steps: &[Value], i: usize) -> bool {
     edit(i) && edit(i + 1)
 }
 
+/// The checkpoint and slice bounds of an active deferred `timeline.edit` run in [`batch_steps`].
+#[derive(Copy, Clone)]
+struct ActiveEditRun {
+    plan_idx: usize,
+    checkpoint: u64,
+    results_len: usize,
+    rows_len: usize,
+}
+
 /// The steps of [`batch`], checked. With `defer`, each run of edits evaluates the design once; a
-/// run that fails puts the design back to its checkpoint and runs the batch again step by step,
-/// so its reply names the step that failed as it did before.
+/// run that fails puts the design back to its checkpoint before the run and replays only that run
+/// step by step so earlier steps are not re-executed, then restores the batch checkpoint on error
+/// so the reply names the step that failed and rolls back the whole batch.
 fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
     let steps = &q.commands;
     let rollback = q.rollback;
@@ -538,27 +556,40 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
     // With `coalesce_parameters`, each run of plain parameter edits rebuilds once (#5822); a run
     // whose combined edit is refused goes step by step, so a refused edit is named by its step.
     let coalesce = q.coalesce_parameters;
-    for run in batch_params::plan(steps, coalesce) {
+    let plan = batch_params::plan(steps, coalesce);
+    let mut plan_idx = 0;
+    let mut defer_edits = defer;
+    let mut active_run: Option<ActiveEditRun> = None;
+    while let Some(run) = plan.get(plan_idx) {
         let singles = match run {
-            batch_params::BatchRun::Step(i) => vec![i],
+            batch_params::BatchRun::Step(i) => vec![*i],
             batch_params::BatchRun::Params { steps: indices, changes } => {
-                let (r, took) = timing::time(profile, || execute(app, "parameters.change", batch_params::combined_params(&changes)));
+                let (r, took) = timing::time(profile, || execute(app, "parameters.change", batch_params::combined_params(changes)));
                 match r {
                     Ok(v) => {
                         if timed {
                             rows.push(took.to_json(indices.first().copied().unwrap_or(0), "parameters.change"));
                         }
-                        results.extend(batch_params::step_results(steps, &indices, &v));
+                        results.extend(batch_params::step_results(steps, indices, &v));
+                        plan_idx += 1;
                         continue;
                     }
-                    Err(_) => indices,
+                    Err(_) => indices.clone(),
                 }
             }
         };
+        let mut replay_run = false;
         for i in singles {
             let Some(step) = steps.get(i) else { continue };
             // Only where a failure can be undone: the run is run again step by step then.
-            let deferring = defer && checkpoint.is_some() && defers_to_next_edit(steps, i);
+            let mut deferring = defer_edits && checkpoint.is_some() && defers_to_next_edit(steps, i);
+            if !after_deferred && deferring {
+                if let Some(rc) = app.run("edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) {
+                    active_run = Some(ActiveEditRun { plan_idx, checkpoint: rc, results_len: results.len(), rows_len: rows.len() });
+                } else {
+                    deferring = false;
+                }
+            }
             let in_run = deferring || after_deferred;
             after_deferred = deferring;
             app.session.set_defer_edit_refreshes(deferring);
@@ -571,17 +602,40 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
                 rows.push(took.to_json(i, command(step).unwrap_or_default()));
             }
             match r {
-                Ok(v) => results.push(v),
-                Err(_) if in_run && checkpoint.is_some_and(|id| app.run("edit.restore_checkpoint", json!({"checkpoint": id})).is_ok()) => {
-                    // Back at the checkpoint (`forget` alone drops it without restoring): run
-                    // again step by step from there, under a checkpoint of its own.
-                    if let Some(id) = checkpoint {
-                        let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
+                Ok(v) => {
+                    results.push(v);
+                    if in_run
+                        && !deferring
+                        && let Some(run) = active_run.take()
+                    {
+                        let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": run.checkpoint, "forget": true}));
                     }
-                    return batch_steps(app, q, false);
                 }
                 Err(e) => {
+                    if in_run
+                        && let Some(run) = active_run.take()
+                        && app.run("edit.restore_checkpoint", json!({"checkpoint": run.checkpoint})).is_ok()
+                    {
+                        results.truncate(run.results_len);
+                        rows.truncate(run.rows_len);
+                        after_deferred = false;
+                        defer_edits = false;
+                        plan_idx = run.plan_idx;
+                        replay_run = true;
+                        break;
+                    }
+                    if let Some(run) = active_run.take() {
+                        let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": run.checkpoint, "forget": true}));
+                    }
                     let restored = checkpoint.is_some_and(|id| app.run("edit.restore_checkpoint", json!({"checkpoint": id})).is_ok());
+                    if in_run && restored {
+                        // Back at the checkpoint (`forget` alone drops it without restoring): run
+                        // again step by step from there, under a checkpoint of its own.
+                        if let Some(id) = checkpoint {
+                            let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
+                        }
+                        return batch_steps(app, q, false);
+                    }
                     let failed = json!({"index": i, "command": command(step), "error": e});
                     // `rolled_back`: the design really is back at its checkpoint.
                     let reply = json!({"completed": i, "results": results, "failed": failed, "undone": if restored { i } else { 0 }, "rolled_back": restored});
@@ -589,6 +643,12 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
                 }
             }
         }
+        if !replay_run {
+            plan_idx += 1;
+        }
+    }
+    if let Some(run) = active_run.take() {
+        let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": run.checkpoint, "forget": true}));
     }
     if let Some(id) = checkpoint {
         let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
@@ -942,7 +1002,7 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         Ok(scope) => scope,
         Err(e) => return err(e),
     };
-    if req.method == "assistant.wait" {
+    if matches!(req.method.as_str(), "assistant.wait" | "ui.intent") {
         let mut p = req.params.clone();
         if let Some(o) = p.as_object_mut() {
             o.remove("allow_paths");
@@ -951,6 +1011,30 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
             o.remove("param_check");
         }
         let run = |app: &mut SolveApp, stored: Option<vfs::PathScope>| {
+            if req.method == "ui.intent" {
+                // A scoped caller is authorised against the active design only. An intent that
+                // switches or loads a design would let the rest of its batch run on another one.
+                if stored.is_some()
+                    && let Some(c) = app
+                        .intent_commands(&p)
+                        .iter()
+                        .find_map(|step| switches_design(step).or_else(|| LOADS_A_FILE.into_iter().find(|id| is_command(command(step), id))))
+                {
+                    return err(format!("ui.intent: an intent runs {c}, which changes the active design; send it through engine.execute"));
+                }
+                return match app.post_module_intents(ctx, &p, req.reply.clone()) {
+                    Ok(()) => {
+                        // A caller with folders is authorised against this design and scope only:
+                        // apply its intents now, inside them, rather than in a later frame where
+                        // another request may have switched designs. The reply still follows the frame.
+                        if stored.is_some() {
+                            app.apply_module_intents(ctx);
+                        }
+                        Outcome::Deferred
+                    }
+                    Err(e) => err(e),
+                };
+            }
             let q: params::AssistantWait = match params::parse(&p) {
                 Ok(q) => q,
                 Err(e) => return err(e),
@@ -1145,6 +1229,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         "mcp.options" => ok(json!({"compact": app.preferences.mcp_compact})),
         "ui.messages" => ok(crate::messages::control(app, p)),
         "ui.inspect" => ui_inspect(app),
+        "ui.describe" => with(p, |q| wrap(app.describe_modules(ctx, q))),
         "ui.file" => with(p, |q| ui_file(app, q)),
         "ui.documents" => {
             if p.get("ask").and_then(Value::as_bool) == Some(false) && p.get("action").and_then(Value::as_str) == Some("close") {
@@ -1391,11 +1476,11 @@ fn ui_selection(app: &SolveApp) -> Outcome {
 fn ui_palette(app: &mut SolveApp, p: &Value) -> Outcome {
     if p.get("open").and_then(Value::as_bool) == Some(false) {
         app.ui.palette_open = false;
-        app.sbox.text.clear();
+        app.sbox.set_query(String::new());
     } else {
         app.start("ui.palette");
         if let Some(query) = p.get("text").and_then(Value::as_str) {
-            app.sbox.text = query.chars().take(crate::shortcut_box::MAX_QUERY).collect();
+            app.sbox.set_query(crate::shortcut_box::bounded(query));
         }
     }
     ok(json!({"open": app.ui.palette_open, "text": app.sbox.text}))
@@ -1707,7 +1792,7 @@ fn ui_set(app: &mut SolveApp, p: &Value) -> Outcome {
             {
                 return err(error);
             }
-            u.ribbon_context = app.ui.ribbon_context.clone();
+            u.keep_session_only(&app.ui);
             app.ui = u;
             if !same_visibility(&v, &app.session.visibility) {
                 crate::control_joint_drive::discard(app);
@@ -1947,7 +2032,7 @@ fn ui_at(app: &mut SolveApp, at: params::At) -> Outcome {
             crate::viewport::origin_plane_target(app, &crate::viewport::projection(app, rect), &n)
         }
         At::Axis(n) => {
-            let size = crate::viewport::origin_axis_size_at(app, solidcore_record::Vec3::ZERO);
+            let size = crate::viewport::origin_axis_size_at(app, cad_values::Vec3::ZERO);
             crate::viewport::origin_axes(app).into_iter().find(|(name, _)| *name == n).map(|(_, d)| d * (size * 0.8))
         }
         At::Gizmo { name, by, turn } => crate::gizmo::handle_point(&name, by, turn),
@@ -1962,7 +2047,7 @@ fn ui_world_to_screen(app: &mut SolveApp, q: params::Points<[f64; 3]>) -> Outcom
     let Some(rect) = app.viewport.rect else { return err("no viewport") };
     let proj = crate::viewport::projection(app, rect);
     let pts: Vec<Value> =
-        q.points.iter().map(|&[x, y, z]| proj.to_screen(solidcore_record::Vec3::new(x, y, z)).map_or(Value::Null, |q| json!([q.x, q.y]))).collect();
+        q.points.iter().map(|&[x, y, z]| proj.to_screen(cad_values::Vec3::new(x, y, z)).map_or(Value::Null, |q| json!([q.x, q.y]))).collect();
     ok(json!(pts))
 }
 
@@ -1977,7 +2062,7 @@ fn ui_sketch_to_screen(app: &mut SolveApp, q: params::Points<[f64; 2]>) -> Outco
     let pts: Vec<Value> = q
         .points
         .iter()
-        .map(|&[x, y]| proj.to_screen(ss.plane.to_world(solidcore_record::Vec2::new(x, y))).map_or(Value::Null, |p| json!([p.x, p.y])))
+        .map(|&[x, y]| proj.to_screen(ss.plane.to_world(cad_values::Vec2::new(x, y))).map_or(Value::Null, |p| json!([p.x, p.y])))
         .collect();
     ok(json!(pts))
 }
@@ -2034,12 +2119,12 @@ fn ui_menu(app: &mut SolveApp, menu: params::Menu) -> Outcome {
             crate::context_menu::close(app);
             ok(json!({"open": false}))
         }
-        params::Menu::Open { at, target } => {
+        params::Menu::Open { at, target, pen } => {
             // A right-click opens a menu only on something that is there.
             if let Err(e) = crate::context_menu::check_target(app, &target) {
                 return err(e);
             }
-            crate::context_menu::request_open(app, at.0, target);
+            crate::context_menu::request_open(app, at.0, target, pen);
             ok(json!({"pending": true}))
         }
         params::Menu::Describe => ok(crate::context_menu::describe(app)),
@@ -2056,7 +2141,7 @@ fn ui_help(app: &mut SolveApp, ctx: &egui::Context, q: params::Help) -> Outcome 
         None => {}
     }
     ok(
-        json!({"diagnostics": crate::help::diagnostics(app), "version": crate::help::VERSION, "commit": crate::help::COMMIT, "built": crate::help::BUILD_DATE}),
+        json!({"diagnostics": crate::help::diagnostics(app), "version": crate::help::VERSION, "commit": crate::help::commit(), "built": crate::help::build_date()}),
     )
 }
 
@@ -2306,7 +2391,7 @@ pub(crate) fn post_background_saved(app: &mut SolveApp, events: Vec<BackgroundSa
 pub(crate) fn fit_background_camera(session: &solidcraft_engine::Session, cam: &mut Camera, fov: f64) {
     let bounds = solidcraft_engine::view::bounds(session).unwrap_or(solidcraft_engine::geom::Aabb3::EMPTY);
     if bounds.is_empty() {
-        cam.target = solidcore_record::Vec3::ZERO;
+        cam.target = cad_values::Vec3::ZERO;
         cam.distance = 150.0;
         return;
     }
@@ -2429,7 +2514,9 @@ fn dispatch_background(
                 return err(format!("{} `ui.help` with an item requires the design tab to be active", solidcraft_control::NOT_RUN));
             }
             let diagnostics = crate::help::diagnostics_for_session(bg.has_gpu, bg.help_gpu, bg.custom_titlebar, bg.policy, session);
-            ok(json!({"diagnostics": diagnostics, "version": crate::help::VERSION, "commit": crate::help::COMMIT, "built": crate::help::BUILD_DATE}))
+            ok(
+                json!({"diagnostics": diagnostics, "version": crate::help::VERSION, "commit": crate::help::commit(), "built": crate::help::build_date()}),
+            )
         }),
         "document.inspect" => wrap(session.execute("document.inspect", p).map_err(|e| e.to_string())),
         "document.revision" => wrap(session.execute("document.revision", p).map_err(|e| e.to_string())),
@@ -2824,6 +2911,259 @@ fn script_background(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    fn units_intent() -> Value {
+        json!({"node":"status/units","instance":{"module":"status","instance":0},"act":"activate","phase":"commit"})
+    }
+
+    fn describe_before_paint(h: &crate::scenario::Harness, all: bool) -> Value {
+        h.app.describe_modules(&h.ctx, crate::module_host::Describe { module: None, all }).unwrap()
+    }
+
+    #[test]
+    fn control_describe_status_visibility_and_translated_action() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.status_bar = true;
+        h.app.preferences.language = "de".into();
+        h.frame();
+        // Change the model between paints. Only an on-demand description can see this yet.
+        std::sync::Arc::make_mut(&mut h.app.session.doc).units = "in".into();
+        let visible = h.call("ui.describe", json!({"module":"status"}));
+        let view = &visible["result"];
+        assert_eq!(view["modules"].as_array().unwrap().len(), 1);
+        let status = &view["modules"][0];
+        assert_eq!(status["id"], "status");
+        assert_eq!(status["role"], "status_line");
+        assert_eq!(status["visible"], true);
+        assert_eq!(view["caps"]["inputs"], json!(["mouse", "keyboard"]));
+        let units = &status["root"]["kind"]["group"]["children"][0];
+        assert_eq!(units["id"], "status/units");
+        assert_eq!(units["kind"]["action"]["label"], json!({"user":"mm"}));
+        assert_eq!(units["kind"]["action"]["help"]["msg"]["id"], "status.units_tip");
+        {
+            let _language = solidcraft_ui_text::scope("de");
+            let tip = solidcraft_ui_text::tr_by_id("status.units_tip");
+            assert_ne!(tip, "status.units_tip");
+            assert_eq!(view["strings"]["status.units_tip"], tip);
+        }
+        h.app.home.open = true;
+        assert_eq!(describe_before_paint(&h, false)["modules"], json!([]));
+        assert_eq!(describe_before_paint(&h, true)["modules"][0]["visible"], false);
+        h.app.home.open = false;
+        h.app.preferences.status_bar = false;
+        // Hidden by a preference before any repaint: not reported as visible.
+        assert!(h.call("ui.describe", json!({"all":false}))["result"]["modules"].as_array().unwrap().iter().all(|m| m["id"] != "status"));
+        h.frame();
+        assert!(h.call("ui.describe", json!({"all":false}))["result"]["modules"].as_array().unwrap().iter().all(|m| m["id"] != "status"));
+        let hidden = h.call("ui.describe", json!({"all":true}));
+        let status = hidden["result"]["modules"].as_array().unwrap().iter().find(|module| module["id"] == "status").unwrap();
+        assert_eq!(status["visible"], false);
+        assert_eq!(status["root"]["kind"]["group"]["children"][0]["kind"]["action"]["label"], json!({"user":"in"}));
+    }
+
+    #[test]
+    fn control_describe_status_after_document_activation_before_paint() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("file.new", json!({"name":"A"})).unwrap();
+        let first = h.app.session.document_id.clone();
+        h.app.run("file.new", json!({"name":"B","new_tab":true})).unwrap();
+        std::sync::Arc::make_mut(&mut h.app.session.doc).units = "in".into();
+        h.app.home.open = false;
+        h.app.preferences.status_bar = true;
+        h.frame();
+        let units = "/modules/0/root/kind/group/children/0/kind/action/label/user";
+        let visible = h.call("ui.describe", json!({"module":"status"}));
+        assert_eq!(visible["result"].pointer(units), Some(&json!("in")));
+        h.app.run("document.activate", json!({"document_id":first})).unwrap();
+        assert_eq!(describe_before_paint(&h, false)["modules"], json!([]));
+        let all = describe_before_paint(&h, true);
+        let Some(status) = all["modules"].as_array().and_then(|m| m.iter().find(|m| m["id"] == "status")) else { panic!("no status module: {all}") };
+        let current = json!({"modules": [status]});
+        assert_eq!(current.pointer(units), Some(&json!("mm")));
+        assert_eq!(status["visible"], false);
+    }
+
+    #[test]
+    fn control_command_search_sets_query_and_starts_the_described_result() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.ribbon_reveal = true;
+        h.frame();
+        let describe = |h: &mut crate::scenario::Harness| h.call("ui.describe", json!({"module":"search"}))["result"]["modules"][0].clone();
+        let initial = describe(&mut h);
+        assert_eq!(initial["role"], "command_search");
+        let field = &initial["root"]["kind"]["group"]["children"][0];
+        assert_eq!(field["kind"]["value"]["ty"], "search");
+        let post = |h: &mut crate::scenario::Harness, node: &Value, act: Value| {
+            let reply = h.call_queued("ui.intent", json!({"instance":initial["instance"],"node":node,"act":act,"phase":"commit"})).0;
+            assert_eq!(reply["result"]["results"][0]["outcome"], "handled", "{reply}");
+        };
+        post(&mut h, &field["id"], json!({"set":{"search":"parameters.change"}}));
+        let current = describe(&mut h);
+        let children = &current["root"]["kind"]["group"]["children"];
+        assert_eq!(children[0]["kind"]["value"]["value"], json!({"search":"parameters.change"}));
+        let result = &children[1]["kind"]["collection"]["window"]["rows"][0]["actions"][0];
+        assert_eq!(result["kind"]["action"]["action"]["command"]["id"], "parameters.change");
+        post(&mut h, &result["id"], json!("activate"));
+        assert!(h.app.params.is_some());
+        assert!(!h.app.ui.palette_open);
+        assert_eq!(h.app.sbox.recent.first().map(String::as_str), Some("parameters.change"));
+        assert!(h.app.sbox.reveal.as_ref().is_some_and(|r| r.id == "parameters.change" && !r.preview));
+    }
+
+    #[test]
+    fn control_command_search_rejects_a_typed_result_after_its_parameters_change() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let instance = json!({"module":"search","instance":0});
+        let set = |length| json!({"node":"search/query","act":{"set":{"search":format!(r#"solid.box {{"length":{length},"height":5,"width":5}}"#)}},"instance":instance,"phase":"commit"});
+        h.call_queued("ui.intent", set(5));
+        let result = h.call("ui.describe", json!({"module":"search"}));
+        let row = &result["result"]["modules"][0]["root"]["kind"]["group"]["children"][1]["kind"]["collection"]["window"]["rows"][0];
+        let activate = json!({"node":row["actions"][0]["id"],"act":"activate","instance":instance,"phase":"commit"});
+        let before = h.app.session.doc.features.len();
+        let reply = h.call_queued("ui.intent", json!({"intents":[set(7),activate]})).0;
+        assert_eq!(reply["result"]["results"][1]["outcome"], "unroutable");
+        assert_eq!(h.app.session.doc.features.len(), before);
+    }
+
+    #[test]
+    fn control_command_search_checks_commands_introduced_by_a_scoped_batch() {
+        let mut h = crate::scenario::Harness::new();
+        let instance = json!({"module":"search","instance":0});
+        let reply = h.call(
+            "ui.intent",
+            json!({"allow_paths":[std::env::temp_dir()], "intents":[
+                {"node":"search/query","instance":instance,"act":{"set":{"search":"file.insert_step"}},"phase":"commit"},
+                {"node":"search/results/file.insert_step/run","instance":instance,"act":"activate","phase":"commit"}
+            ]}),
+        );
+        assert!(reply["error"].as_str().unwrap().contains("changes the active design"), "{reply}");
+        assert!(!h.app.ui.palette_open);
+    }
+
+    #[test]
+    fn control_status_intent_replies_after_units_menu_toggles() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.status_bar = true;
+        h.frame();
+        for open in [true, false] {
+            let (req, rx) = ControlRequest::new("ui.intent", units_intent());
+            assert!(matches!(handle(&mut h.app, &h.ctx, &req), Outcome::Deferred));
+            assert!(rx.try_recv().is_err());
+            assert_ne!(h.app.viewport.context_menu.is_some(), open);
+            h.frame();
+            let reply = rx.try_recv().unwrap();
+            assert_eq!(h.app.viewport.context_menu.is_some(), open);
+            assert_eq!(h.app.menu.target, crate::context_menu::Target::Units);
+            let description = h.call("ui.describe", json!({"module":"status"}));
+            assert_eq!(
+                reply,
+                json!({"ok":true,"result":{"frame":description["result"]["frame"],"results":[{"node":"status/units","outcome":"handled"}],"effects":[]}})
+            );
+            assert_eq!(description["result"]["modules"][0]["root"]["kind"]["group"]["children"][0]["kind"]["action"]["pressed"], open);
+        }
+    }
+
+    #[test]
+    fn control_scoped_intent_refuses_a_design_switch() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.frame();
+        let all = describe_before_paint(&h, true).to_string();
+        // Any catalog action that loads a file or switches designs will do.
+        let ids: Vec<String> = ["file.insert_step", "file.insert_mesh", "doc.open", "view.next_tab", "document.close"]
+            .iter()
+            .filter_map(|c| {
+                let needle = format!(r#""command":{{"id":"{c}""#);
+                let at = all.find(&needle)?;
+                let start = all[..at].rfind(r#""id":"catalog/"#)? + 6;
+                Some(all[start..start + all[start..].find('"')?].to_string())
+            })
+            .collect();
+        let Some(node) = ids.first() else { panic!("no design-changing catalog action") };
+        let intent = json!({"node":node,"instance":{"module":"catalog","instance":0},"act":"activate","phase":"commit",
+            "allow_paths":[std::env::temp_dir().to_string_lossy()]});
+        let reply = h.call("ui.intent", intent);
+        assert!(reply.to_string().contains("changes the active design"), "{reply}");
+    }
+
+    #[test]
+    fn control_scoped_intent_applies_inside_its_request() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.status_bar = true;
+        h.frame();
+        let folder = std::env::temp_dir();
+        let mut params = units_intent();
+        params["allow_paths"] = json!([folder.to_string_lossy()]);
+        let (req, rx) = ControlRequest::new("ui.intent", params);
+        assert!(matches!(handle(&mut h.app, &h.ctx, &req), Outcome::Deferred));
+        // Applied before any later request can switch designs; answered after the frame.
+        assert!(h.app.viewport.context_menu.is_some());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(h.call("ui.describe", json!({"module":"status"}))["result"]["modules"][0]["visible"], true);
+        h.frame();
+        let reply = rx.try_recv().unwrap();
+        assert_eq!(reply["result"]["results"], json!([{"node":"status/units","outcome":"handled"}]));
+    }
+
+    #[test]
+    fn control_status_batch_rejects_stale_unknown_and_malformed_input() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.status_bar = true;
+        h.frame();
+        let mut stale = units_intent();
+        stale["instance"]["instance"] = json!(17);
+        let mut unknown = units_intent();
+        unknown["node"] = json!("status/missing");
+        let reply = h.call_queued("ui.intent", json!({"intents":[stale,unknown]})).0;
+        assert_eq!(reply["result"]["results"], json!([{"node":"status/units","outcome":"stale"},{"node":"status/missing","outcome":"unroutable"}]));
+        assert_eq!(reply["result"]["effects"], json!([]));
+        assert!(h.app.viewport.context_menu.is_none());
+        for (field, bad) in [
+            ("act", json!("bogus")),
+            ("act", json!({"activate":null})),
+            ("act", json!({"select":[[],"replace"]})),
+            ("node", json!("//")),
+            ("instance", json!(false)),
+            ("phase", json!(null)),
+            ("extra", json!(0)),
+        ] {
+            let mut malformed = units_intent();
+            malformed[field] = bad;
+            let reply = h.call("ui.intent", json!({"intents":[units_intent(),malformed]}));
+            assert_eq!(reply["ok"], false, "{reply}");
+            assert!(reply["error"].as_str().unwrap().contains(field), "{reply}");
+            assert!(h.app.viewport.context_menu.is_none(), "malformed batch posted its first intent");
+        }
+    }
+
+    #[test]
+    fn control_status_intent_completes_on_minimized_and_headless_logic_ticks() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.status_bar = true;
+        let (tx, requests) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(requests);
+        for minimized in [Some(true), None] {
+            let (req, rx) = ControlRequest::new("ui.intent", units_intent());
+            tx.send(req).unwrap();
+            let mut raw = egui::RawInput::default();
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = minimized;
+            let _ = h.ctx.run_logic(&raw, |ctx| h.app.logic(ctx));
+            if minimized.is_none() {
+                assert!(rx.try_recv().is_err(), "give the presenter a frame to post its inputs");
+                let _ = h.ctx.run_logic(&raw, |ctx| h.app.logic(ctx));
+            }
+            assert_eq!(rx.try_recv().unwrap()["result"]["results"][0]["outcome"], "handled");
+            assert_eq!(h.app.viewport.context_menu.is_some(), minimized.is_some());
+            assert_eq!(h.app.menu.target, crate::context_menu::Target::Units);
+        }
+    }
+
     /// A noninteractive force cannot override a person's in-progress save question.
     #[test]
     fn noninteractive_close_and_quit_leave_existing_save_prompts_untouched() {
@@ -4674,6 +5014,30 @@ pub(crate) mod tests {
         drop(sub);
     }
 
+    /// #19886: a drawing created or opened over the control channel (MCP) is shown in Drawing,
+    /// as File › New Drawing shows it. The sheet view opens it (#20937), also while a sketch is
+    /// being edited: the sketch stays open in its own view.
+    #[test]
+    fn a_drawing_opened_over_control_is_shown_in_drawing() {
+        let mut h = crate::scenario::Harness::new();
+        let workspace = |h: &mut crate::scenario::Harness| h.call("ui.workspace", json!({}))["result"]["workspace"].clone();
+        h.call("engine.execute", json!({"command": "solid.box", "params": {"length": 40, "width": 20, "height": 3}}));
+        let created = h.call("engine.execute", json!({"command": "drawing.create", "params": {}}));
+        assert_eq!(created["ok"], true, "{created}");
+        assert_eq!(workspace(&mut h), "drawing", "drawing.create shows the drawing");
+        h.call("ui.workspace", json!({"workspace": "design"}));
+        let id = created["result"]["id"].clone();
+        let opened = h.call("engine.execute", json!({"command": "drawing.open", "params": {"drawing": id}}));
+        assert_eq!(opened["ok"], true, "{opened}");
+        assert_eq!(workspace(&mut h), "drawing", "drawing.open shows the drawing");
+        h.call("ui.workspace", json!({"workspace": "design"}));
+        h.call("engine.execute", json!({"command": "sketch.create", "params": {"plane": "XY"}}));
+        let opened = h.call("engine.execute", json!({"command": "drawing.open", "params": {"drawing": id}}));
+        assert_eq!(opened["ok"], true, "{opened}");
+        assert_eq!(workspace(&mut h), "drawing", "drawing.open shows the drawing during a sketch too");
+        assert!(h.app.session.active_sketch.is_some(), "the sketch is still being edited");
+    }
+
     /// #3750: the "Recover unsaved design?" prompt is `ui.inspect`'s `dialog`, and `ui.recover`
     /// answers it without clicking: Discard deletes the autosave and closes the prompt.
     #[test]
@@ -5051,6 +5415,139 @@ pub(crate) mod tests {
         assert_eq!(v["result"]["rolled_back"], true, "{v}");
         assert!(volume(&mut h).is_some_and(|v| (v - 5000.0).abs() < 1e-6), "rolled back: {:?}", volume(&mut h));
         assert!(!h.app.session.defers_edit_refresh());
+    }
+
+    /// #28253: a failing grouped `timeline.edit` run restores only to the checkpoint taken before
+    /// that run, so earlier steps `0..k` are not re-executed when isolating the failing step, while
+    /// still matching the exact failing index/error and rolling back the whole batch on failure.
+    #[test]
+    fn a_failing_grouped_edit_run_replays_from_its_run_checkpoint_without_rerunning_earlier_steps() {
+        let setup_two_boxes = |h: &mut crate::scenario::Harness| -> (u64, u64) {
+            let v = batch(
+                h,
+                json!({"commands": [
+                    {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "A"}},
+                    {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new_body", "body_name": "B"}},
+                ]}),
+            );
+            assert!(v["result"].get("failed").is_none(), "{v}");
+            let ids: Vec<u64> = h.app.session.doc.features.iter().map(|f| f.id).collect();
+            let [a, b] = ids[..] else { panic!("two boxes: {ids:?}") };
+            (a, b)
+        };
+        let volume = |h: &mut crate::scenario::Harness| {
+            h.call("engine.execute", json!({"command": "inspect.measure", "params": {}}))["result"]["total"]["volume_mm3"].as_f64()
+        };
+
+        for (ha, hb, expected_index) in [("25", "0", 3), ("0", "25", 2)] {
+            let mut h = crate::scenario::Harness::new();
+            let (a, b) = setup_two_boxes(&mut h);
+            let mut h_ungrouped = crate::scenario::Harness::new();
+            let (ua, ub) = setup_two_boxes(&mut h_ungrouped);
+            assert_eq!((ua, ub), (a, b));
+
+            let before = inspect(&mut h);
+            let req = json!({
+                "timings": true,
+                "commands": [
+                    {"command": "parameters.add", "params": {"name": "extra", "expression": "15 mm"}},
+                    {"command": "solid.sphere", "params": {"radius": 4, "center": [80, 0, 0], "body_name": "Extra"}},
+                    {"command": "timeline.edit", "params": {"feature": a, "set": {"height": ha}}},
+                    {"command": "timeline.edit", "params": {"feature": b, "set": {"height": hb}}},
+                ]
+            });
+
+            let log_start = h.app.session.log.len();
+            let v = batch(&mut h, req.clone());
+
+            let q_ungrouped = super::params::parse(&req).expect("batch params");
+            let Outcome::Done(v_ungrouped) = super::batch_steps(&mut h_ungrouped.app, &q_ungrouped, false) else {
+                panic!("a command batch cannot be a screenshot");
+            };
+
+            // (a) Earlier steps 0..2 executed exactly once (never re-executed on grouped-run failure).
+            let locale = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
+            let sphere_echo = tr!(locale, "ui.command_done", command = crate::agent_label::name_in(locale, "solid.sphere").as_str());
+            let param_echo = tr!(locale, "ui.command_done", command = crate::agent_label::name_in(locale, "parameters.add").as_str());
+            let log_tail = &h.app.session.log[log_start..];
+            assert_eq!(log_tail.iter().filter(|l| **l == param_echo).count(), 1, "step 0 ran once: {log_tail:?}");
+            assert_eq!(log_tail.iter().filter(|l| **l == sphere_echo).count(), 1, "step 1 ran once: {log_tail:?}");
+
+            // (b) Exact failing step index, command, error message, results, and timings match ungrouped execution.
+            let r = &v["result"];
+            let r_un = &v_ungrouped["result"];
+            assert_eq!(r["failed"]["index"], expected_index, "{v}");
+            assert_eq!(r["failed"], r_un["failed"], "grouped vs ungrouped failure: {v} vs {v_ungrouped}");
+            assert_eq!(r["completed"], r_un["completed"], "{v}");
+            let strip_volatile = |val: &serde_json::Value| -> serde_json::Value {
+                let mut cloned = val.clone();
+                if let Some(arr) = cloned.as_array_mut() {
+                    for item in arr {
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.remove("ms");
+                            obj.remove("recomputed");
+                            obj.remove("restored");
+                        }
+                    }
+                }
+                cloned
+            };
+            assert_eq!(strip_volatile(&r["results"]), strip_volatile(&r_un["results"]), "{v}");
+            assert_eq!(r["undone"], r_un["undone"], "{v}");
+            assert_eq!(r["rolled_back"], true, "{v}");
+            let timing_steps = |val: &serde_json::Value| -> Vec<(serde_json::Value, serde_json::Value)> {
+                val["timings"].as_array().unwrap().iter().map(|row| (row["index"].clone(), row["command"].clone())).collect()
+            };
+            assert_eq!(timing_steps(r), timing_steps(r_un), "{r}");
+
+            // (c) Full batch rollback restores state cleanly to before step 0.
+            let after = inspect(&mut h);
+            assert_eq!(after["undo"], before["undo"], "{after}");
+            assert_eq!(after["bodies"], before["bodies"], "{after}");
+            assert_eq!(without_timings(&after["timeline"]), without_timings(&before["timeline"]));
+            assert!(volume(&mut h).is_some_and(|vol| (vol - 2000.0).abs() < 1e-6), "rolled back volume: {:?}", volume(&mut h));
+            assert!(!h.app.session.defers_edit_refresh());
+        }
+    }
+
+    /// #28253: temporary run checkpoints are forgotten when each grouped run finishes so many
+    /// grouped runs in one batch never overflow the checkpoint limit or evict outer checkpoints.
+    #[test]
+    fn grouped_edit_runs_do_not_leak_or_evict_checkpoints_across_many_runs() {
+        let mut h = crate::scenario::Harness::new();
+        let v = batch(
+            &mut h,
+            json!({"commands": [
+                {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "A"}},
+                {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new_body", "body_name": "B"}},
+            ]}),
+        );
+        assert!(v["result"].get("failed").is_none(), "{v}");
+        let ids: Vec<u64> = h.app.session.doc.features.iter().map(|f| f.id).collect();
+        let [a, b] = ids[..] else { panic!("two boxes: {ids:?}") };
+
+        let outer_ckpt = h.app.run("edit.checkpoint", json!({})).expect("outer checkpoint")["checkpoint"].as_u64().unwrap();
+        let before = inspect(&mut h);
+
+        // 18 grouped edit runs (> MAX_CHECKPOINTS = 16) separated by `select.clear`, with the last run failing.
+        let mut commands = Vec::new();
+        for run in 0..18 {
+            let ha = (run + 11).to_string();
+            let hb = if run == 17 { "0".to_string() } else { (run + 12).to_string() };
+            commands.push(json!({"command": "timeline.edit", "params": {"feature": a, "set": {"height": ha}}}));
+            commands.push(json!({"command": "timeline.edit", "params": {"feature": b, "set": {"height": hb}}}));
+            commands.push(json!({"command": "select.clear", "params": {}}));
+        }
+        let fail_index = commands.len() - 2;
+        let v = batch(&mut h, json!({"commands": commands}));
+        assert_eq!(v["result"]["failed"]["index"], fail_index, "{v}");
+        assert_eq!(v["result"]["rolled_back"], true, "{v}");
+        let after = inspect(&mut h);
+        assert_eq!(after["bodies"], before["bodies"], "{after}");
+        assert_eq!(without_timings(&after["timeline"]), without_timings(&before["timeline"]));
+        // Outer checkpoint taken before the batch must still be intact (not evicted by run checkpoints).
+        let restored = h.app.run("edit.restore_checkpoint", json!({"checkpoint": outer_ckpt}));
+        assert!(restored.is_ok(), "outer checkpoint must not be evicted: {restored:?}");
     }
 
     /// `SOLIDCRAFT_AGENT_BACKGROUND_CHECKS` is off unless set to a yes.
@@ -6178,7 +6675,7 @@ pub(crate) mod tests {
         );
 
         // What is under the pointer is a selection-like item, not the viewport's Debug text.
-        h.app.viewport.hover = Some(crate::viewport::Hit::Face { body: "Body1".into(), index: 2, point: solidcore_record::Vec3::new(1.0, 2.0, 3.0) });
+        h.app.viewport.hover = Some(crate::viewport::Hit::Face { body: "Body1".into(), index: 2, point: cad_values::Vec3::new(1.0, 2.0, 3.0) });
         let hover = json!({"type": "face", "body": "Body1", "index": 2, "point": [1.0, 2.0, 3.0]});
         assert_eq!(h.call("ui.selection", json!({}))["result"]["hover"], hover);
     }
@@ -6329,9 +6826,7 @@ pub(crate) mod tests {
         let edge = h.app.session.execute("model.edges", &json!({"body": "Body1"})).expect("edges")["edges"][0].clone();
         let face_name = face["name"].as_str().expect("face name").to_string();
         let edge_name = edge["name"].as_str().expect("edge name").to_string();
-        let vec3 = |v: &Value| {
-            solidcraft_kernel::api::record::Vec3::new(v[0].as_f64().unwrap_or(0.0), v[1].as_f64().unwrap_or(0.0), v[2].as_f64().unwrap_or(0.0))
-        };
+        let vec3 = |v: &Value| cad_values::Vec3::new(v[0].as_f64().unwrap_or(0.0), v[1].as_f64().unwrap_or(0.0), v[2].as_f64().unwrap_or(0.0));
         let face_sel = Sel::Face { body: "Body1".into(), index: face["index"].as_u64().unwrap_or(0) as usize, point: vec3(&face["centroid"]) };
         let edge_sel = Sel::Edge { body: "Body1".into(), index: edge["index"].as_u64().unwrap_or(0) as usize, point: vec3(&edge["mid"]) };
         let body_sel = Sel::Body { name: "Body1".into() };

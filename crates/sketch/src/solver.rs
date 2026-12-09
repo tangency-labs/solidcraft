@@ -13,9 +13,10 @@
 //! the dense matrices: values the constructive seed placed stay constants for LM, and the rank
 //! analysis runs only on what remains.
 
+use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::{Seg2, Vec2};
+use solidcraft_kernel::curves::{CurveAt, CurveOrder};
 
 use crate::decompose::Budget;
 use crate::linalg::{Mat, Reduced, solve as lin_solve, solve_unless};
@@ -402,7 +403,9 @@ impl State<'_> {
                     let Some(hit) = solidcraft_kernel::curves::closest_point(&record, [q.x, q.y, 0.0], 1e-9).ok().flatten() else {
                         return f64::INFINITY;
                     };
-                    let Some((_, tangent)) = solidcraft_geom::brep::eval::CurveEval::new(&record).ok().and_then(|c| c.derivs(hit.parameter)) else {
+                    let Some(CurveAt::Velocity { first: tangent, .. }) =
+                        solidcraft_kernel::curves::curve_at(&record, hit.parameter, CurveOrder::Velocity).ok().flatten()
+                    else {
                         return f64::INFINITY;
                     };
                     let delta = q - Vec2::new(hit.point[0], hit.point[1]);
@@ -497,7 +500,7 @@ impl State<'_> {
                     let pieces = crate::nurbs::closed_control_beziers(&p, *degree).unwrap_or_default();
                     pieces.iter().filter_map(|span| solidcraft_geom::bezier(span)).collect()
                 } else if *control {
-                    let k = (*degree as usize).min(solidcraft_kernel::api::record::MAX_BEZIER_DEGREE).min(p.len().saturating_sub(1)).max(1);
+                    let k = (*degree as usize).min(cad_values::MAX_BEZIER_DEGREE).min(p.len().saturating_sub(1)).max(1);
                     crate::curves::bspline_beziers(&p, k).iter().filter_map(|span| solidcraft_geom::bezier(span)).collect()
                 } else if !handles.is_empty() {
                     let handles: Vec<Vec2> = handles.iter().map(|point| self.p(*point)).collect();
@@ -734,8 +737,9 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             out.extend([delta.x, delta.y]);
         }
         PatternRadius { a, b } => out.push(s.radius_of(a) - s.radius_of(b)),
-        // Offset distances drive derived geometry in refresh_offsets, never source DOFs.
-        OffsetDistance { .. } => {}
+        // Offset distances drive derived geometry in refresh_offsets, never source DOFs. A
+        // pattern's spacing drives its relations, or, driven, its block.
+        OffsetDistance { .. } | PatternSpacing { .. } => {}
         Coincident { p, q } => {
             let d = s.p(p) - s.p(q);
             out.extend([d.x, d.y]);
@@ -1017,6 +1021,7 @@ fn measure(s: &State, k: &ConstraintKind) -> Option<f64> {
             let d = s.sk.driven_offset(index)?.distance(&|p| s.p(p), &|c| s.round(c))?;
             if reverse { -d } else { d }
         }
+        PatternSpacing { ref pattern, second, .. } => s.sk.measured_spacing(pattern, second, &|i| s.p(i), &|l| s.line(l))?,
         _ => return None,
     })
 }
@@ -1085,6 +1090,8 @@ enum Block<'a> {
     /// An offset whose dimension is driven: its curves stay one offset of their sources, at a
     /// distance the solve finds.
     Offset(std::rc::Rc<crate::offset::DrivenOffset>),
+    /// A rectangular pattern with a driven spacing: its copies, at a spacing the solve finds.
+    Pattern(std::rc::Rc<crate::pattern::DrivenPattern>),
     User(usize, &'a ConstraintKind),
     TangentAt(usize, &'a ConstraintKind, usize),
 }
@@ -1098,6 +1105,7 @@ fn copy_block<'a>(b: &Block<'a>) -> Block<'a> {
         Block::FrameRadius { r, o, x, k, l0, f } => Block::FrameRadius { r: *r, o: *o, x: *x, k: *k, l0: *l0, f: *f },
         Block::Carried(m) => Block::Carried(*m),
         Block::Offset(o) => Block::Offset(o.clone()),
+        Block::Pattern(p) => Block::Pattern(p.clone()),
         Block::User(i, k) => Block::User(*i, k),
         Block::TangentAt(i, k, p) => Block::TangentAt(*i, k, *p),
     }
@@ -1128,6 +1136,7 @@ fn block_residuals(s: &State, b: &Block, out: &mut Vec<f64>) {
         }
         Block::Carried(_) => {}
         Block::Offset(o) => o.rows(&|p| s.p(p), &|c| s.round(c), out),
+        Block::Pattern(p) => p.rows(&|i| s.p(i), &|l| s.line(l), out),
         Block::User(_, k) => residuals(s, k, out),
         Block::TangentAt(_, k, p) => {
             let ConstraintKind::Tangent { a, b } = **k else { return };
@@ -1387,6 +1396,10 @@ fn block_refs(sk: &Sketch, b: &Block) -> Vec<Ref> {
             let (points, curves) = o.reads();
             points.into_iter().map(P).chain(curves.into_iter().map(C)).collect()
         }
+        Block::Pattern(p) => {
+            let (points, lines) = p.reads();
+            points.into_iter().map(P).chain(lines.into_iter().map(L)).collect()
+        }
         Block::User(_, k) => match **k {
             PatternPoint { p, q, center, directions, .. } => {
                 vec![P(p), P(q)].into_iter().chain(center.map(P)).chain(directions.into_iter().flatten().map(|(l, _)| L(l))).collect()
@@ -1417,7 +1430,7 @@ fn block_refs(sk: &Sketch, b: &Block) -> Vec<Ref> {
             Smooth { a, b } => vec![C(a), C(b)],
             Symmetric { p, q, l } => vec![P(p), P(q), L(l)],
             SymmetricLines { a, b, l } => vec![L(a), L(b), L(l)],
-            Fix { .. } | OffsetDistance { .. } | Pierce { .. } => vec![],
+            Fix { .. } | OffsetDistance { .. } | PatternSpacing { .. } | Pierce { .. } => vec![],
         },
         Block::TangentAt(_, k, p) => match **k {
             ConstraintKind::Tangent { a, b } if freeform(a) || freeform(b) => vec![P(*p), C(a), C(b)],
@@ -3202,11 +3215,17 @@ fn build_blocks<'a>(sk: &'a Sketch, lay: &Layout, on_curve: &[(usize, usize)]) -
             raw.push(Block::FrameRadius { r, o, x, k, l0, f: fi });
         }
     }
+    let mut copied = std::collections::HashSet::new();
+    for (pattern, relations) in sk.driven_patterns() {
+        copied.extend(relations);
+        raw.push(Block::Pattern(std::rc::Rc::new(pattern)));
+    }
     let held = sk.held_mask();
     let mut touch_index = None;
     for (i, c) in sk.constraints.iter().enumerate() {
         if c.driven
-            || matches!(c.kind, ConstraintKind::OffsetDistance { .. })
+            || copied.contains(&i)
+            || matches!(c.kind, ConstraintKind::OffsetDistance { .. } | ConstraintKind::PatternSpacing { .. })
             || sk.follows_its_source(&c.kind)
             || held.as_ref().is_some_and(|h| h.get(i).copied().unwrap_or(false))
         {
@@ -5238,6 +5257,7 @@ fn refresh_driven_dimensions(sk: &mut Sketch) {
             offset.distance = if *reverse { -*value } else { *value };
         }
     }
+    sk.keep_driven_spacings();
 }
 
 #[cfg(test)]
@@ -5345,6 +5365,9 @@ mod typed_dimension_tests {
             driven: false,
             driven_param: None,
             text: None,
+            tolerance: None,
+            role: Default::default(),
+            count: None,
         });
         let rep = solve(&mut sk);
         assert!(rep.ok(), "{rep:?}");

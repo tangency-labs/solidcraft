@@ -2,12 +2,12 @@
 
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::tool_form::{Control, Field};
+use cad_values::{Plane, Vec3};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::face_anchor::plane_face_anchor;
 use solidcraft_engine::doc::{EmbossFace, FaceAttachmentStatus, FeatureKind, PlaneRef, mat_inverse};
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_kernel::api::record::{Plane, Vec3};
 
 use crate::SolveApp;
 use crate::ui_kit;
@@ -56,6 +56,9 @@ pub struct Draft {
     pub error: Option<String>,
     pub author_path: Option<Vec<u64>>,
     pub flip: Flip,
+    /// `sketch.redefine`'s `offset` as typed: a length or expression along the new plane's
+    /// normal; empty puts the sketch on the plane itself (#28821).
+    pub offset: String,
     /// The plane or face picked in the view that the Plane field last took (#12540): a new pick
     /// fills the field, one that was already selected when the panel opened does not.
     taken: Option<Sel>,
@@ -70,7 +73,16 @@ impl Draft {
             _ if feature.component == app.session.active_component => app.session.active_occurrence_path.clone(),
             _ => None,
         });
-        Self { sketch, candidate: None, label: String::new(), error: None, author_path, flip: Flip::Auto, taken: picked_plane(app) }
+        Self {
+            sketch,
+            candidate: None,
+            label: String::new(),
+            error: None,
+            author_path,
+            flip: Flip::Auto,
+            offset: String::new(),
+            taken: picked_plane(app),
+        }
     }
 
     fn choose(&mut self, plane: Value, label: String) {
@@ -89,6 +101,10 @@ impl Draft {
             && let Some(flip) = self.flip.param()
         {
             params["flip"] = flip;
+        }
+        let offset = self.offset.trim();
+        if !offset.is_empty() {
+            params["offset"] = json!(offset);
         }
         Some(vec![("sketch.redefine".into(), params)])
     }
@@ -400,6 +416,11 @@ pub(crate) fn fields(app: &SolveApp, draft: &mut Draft, host: &mut impl ToolBody
                 draft.choose(json!(feature.name), feature.name.clone());
             }
         }
+    }
+    let before = draft.offset.clone();
+    host.show([Field::expr("redefine_offset", tr!("constrain.offset"), &mut draft.offset, "")]);
+    if draft.offset != before {
+        draft.error = None;
     }
     let on_face = draft.candidate.as_ref().is_some_and(is_face);
     let options =

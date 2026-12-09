@@ -19,12 +19,12 @@
 use std::collections::HashMap;
 use std::io::BufReader;
 
+use cad_values::Vec2;
 use gerber_parser::gerber_types::{
     ApertureBlock, AxisSelect, Command, CommentContent, CoordinateMode, CoordinateNumber, DCode, ExtendedCode, FunctionCode, GCode, ImageMirroring,
     ImagePolarity, ImageRotation, InterpolationMode, MCode, Operation, Polarity, QuadrantMode, StepAndRepeat, Unit,
 };
 use gerber_parser::{ContentError, GerberParserErrorWithContext};
-use solidcraft_kernel::api::record::Vec2;
 
 use crate::gerber_area::{self, Aperture, Item, Seg, Shape};
 use crate::sketch2d::{MAX_DRAWING_BYTES, MAX_ENTITIES};

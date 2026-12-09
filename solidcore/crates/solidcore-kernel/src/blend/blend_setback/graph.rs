@@ -35,8 +35,8 @@ use super::convexity::{patch_curvatures, sector_conditions, sector_rows, SectorC
 use super::qp::{dual_qp_rows_with_stats, dual_qp_source, QpOutcome, QpStats};
 use super::{
     affine_solutions, along_line, axpy, bern_elevate, bern_mul, binomial, corner_step, el, el_mut,
-    el_ref, monomials, over_patch, past_table, second, smax, tensor_elevate, Face, Fill,
-    FillOrders, FillStats, Hom, Net, Probe, Refusal, Round, Tensor, GW, GX, HOM_ZERO,
+    el_ref, monomials, over_patch, past_table, second_on, smax, tensor_elevate, Face, Fill,
+    FillOrders, FillStats, GaussBases, Hom, Net, Probe, Refusal, Round, Tensor, GW, HOM_ZERO,
 };
 use crate::error::blend::CornerStep;
 use crate::error::{Result, SolidError};
@@ -740,11 +740,16 @@ pub(super) fn graph_gk(
 
         // the energy, affine in y: its rows at y = 0 (e0) and their change per unknown (ae,
         // le x unknowns)
-        let energy_rows = |net: &Net| -> Result<Vec<f64>> {
+        // (the bases at the quadrature's points taken once per degree: the same values)
+        let mut bases = GaussBases::default();
+        let mut energy_rows = |net: &Net| -> Result<Vec<f64>> {
+            bases.ensure(net.p)?;
+            bases.ensure(net.q)?;
+            let (bu, bv) = (bases.at(net.p)?, bases.at(net.q)?);
             let mut rows = Vec::new();
-            for (&g1x, &g1w) in GX.iter().zip(&GW) {
-                for (&g2x, &g2w) in GX.iter().zip(&GW) {
-                    let r = second(net, g1x, g2x)?;
+            for (b1, &g1w) in bu.iter().zip(&GW) {
+                for (b2, &g2w) in bv.iter().zip(&GW) {
+                    let r = second_on(net, b1, b2)?;
                     let w = sqrt(g1w * g2w);
                     for c in 0..3 {
                         rows.push(w * r[0].component(c));
@@ -782,21 +787,32 @@ pub(super) fn graph_gk(
             }
         }
         // over y = yp + Zn t: B = AE Zn, c = E0 + AE yp; the energy |B t + c|^2
+        // (row slices, each sum in the order of its unknowns as before: the same values)
+        if ae.len() != le * unknowns
+            || yp.len() != unknowns
+            || zn.iter().any(|z| z.len() != unknowns)
+        {
+            return Err(past_table().into());
+        }
         let mut bm = vec![0.0; le * free];
         let mut cv = vec![0.0; le];
-        for i in 0..le {
-            let mut s = el(&e0, i)?;
-            for u in 0..unknowns {
-                s += el(&ae, i * unknowns + u)? * el(&yp, u)?;
+        for (((ae_i, bm_i), cv_i), &e0_i) in ae
+            .chunks_exact(unknowns)
+            .zip(bm.chunks_exact_mut(free))
+            .zip(cv.iter_mut())
+            .zip(&e0)
+        {
+            let mut s = e0_i;
+            for (&a, &y) in ae_i.iter().zip(&yp) {
+                s += a * y;
             }
-            *el_mut(&mut cv, i)? = s;
-            for f in 0..free {
+            *cv_i = s;
+            for (b, znf) in bm_i.iter_mut().zip(&zn) {
                 let mut t = 0.0;
-                let znf = el_ref(&zn, f)?;
-                for u in 0..unknowns {
-                    t += el(&ae, i * unknowns + u)? * el(znf, u)?;
+                for (&a, &z) in ae_i.iter().zip(znf) {
+                    t += a * z;
                 }
-                *el_mut(&mut bm, i * free + f)? = t;
+                *b = t;
             }
         }
         // the nets at t, their face points snapped exactly onto their planes
@@ -846,18 +862,27 @@ pub(super) fn graph_gk(
         let mut gm = vec![0.0; free * free];
         let mut gv = vec![0.0; free];
         let mut trace = 0.0;
+        // B's columns laid out contiguously, each sum over the rows in order as before
+        let mut bt = vec![0.0; le * free];
+        for (i, row) in bm.chunks_exact(free).enumerate() {
+            for (f, &x) in row.iter().enumerate() {
+                *el_mut(&mut bt, f * le + i)? = x;
+            }
+        }
         for a in 0..free {
+            let col_a = bt.get(a * le..(a + 1) * le).ok_or_else(past_table)?;
             for b in a..free {
+                let col_b = bt.get(b * le..(b + 1) * le).ok_or_else(past_table)?;
                 let mut s = 0.0;
-                for i in 0..le {
-                    s += el(&bm, i * free + a)? * el(&bm, i * free + b)?;
+                for (&x, &y) in col_a.iter().zip(col_b) {
+                    s += x * y;
                 }
                 *el_mut(&mut gm, b * free + a)? = 2.0 * s;
                 *el_mut(&mut gm, a * free + b)? = 2.0 * s;
             }
             let mut s = 0.0;
-            for i in 0..le {
-                s += el(&bm, i * free + a)? * el(&cv, i)?;
+            for (&x, &c) in col_a.iter().zip(&cv) {
+                s += x * c;
             }
             *el_mut(&mut gv, a)? = 2.0 * s;
             trace += el(&gm, a * free + a)?;
@@ -977,6 +1002,10 @@ pub(super) fn graph_gk(
         let plane_sides = sides_on_planes(&nets, n, &faces, cycle_face);
         if certified_convex(&nets, &plane_sides, e, GRAPH_DEPTH)?.is_err() {
             continue;
+        }
+        // only whether a degree certifies: this one does
+        if probe.as_ref().is_some_and(|p| p.certify_only) {
+            return Ok(Fill::default());
         }
         if d == 9 {
             top = nets;

@@ -20,13 +20,13 @@ use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use solidcore_record::brep::Brep;
-use solidcore_record::{Seg2, Vec2, Vec3};
+use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_doc::ModelState;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::CurveAccuracy;
 use solidcraft_geom::{Aabb2, EPS, Similarity2};
+use solidcraft_kernel::api::record::brep::Brep;
 use solidcraft_kernel::hlr::{self, HlrError, Source, Visibility};
 
 use super::lines::{LineRequest, Piece, ViewLine, continues, joined_sweep, on_arc, within};
@@ -923,7 +923,7 @@ fn prepare_body(
 type ViewBox = Option<([f64; 3], [f64; 3])>;
 
 /// `item`'s box on the view of `basis`, from its exact box (a mesh body's is its triangles').
-fn view_box(item: &Placed, basis: &solidcore_record::Plane) -> ViewBox {
+fn view_box(item: &Placed, basis: &cad_values::Plane) -> ViewBox {
     let b = item.body.body.exact_bounds().ok()?;
     let d = basis.y.cross(basis.x);
     let mut lo = [f64::INFINITY; 3];

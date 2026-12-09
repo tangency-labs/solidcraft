@@ -31,8 +31,8 @@
 
 use std::f64::consts::TAU;
 
-use solidcore_record::Vec3;
-use solidcore_record::brep::{Curve as RecordCurve, Surface};
+use cad_values::Vec3;
+use solidcraft_kernel::api::record::brep::{Curve as RecordCurve, Surface};
 use solidcraft_kernel::curves as curve;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, KernelError, affine};
@@ -225,7 +225,7 @@ pub fn stud_site_from_edge(
     settings: &WeldSettings,
     level: Level,
 ) -> Result<Stud> {
-    let Some(RecordCurve::Circle { frame, radius }) = stud.record().edges.get(edge).map(|e| &e.curve) else {
+    let Some(RecordCurve::Circle { frame, radius }) = stud.edge_exact(edge).map(|e| e.curve) else {
         return Err(StudRefusal::NotRound("edge"));
     };
     let axis = cross(frame.x_axis, frame.y_axis);
@@ -248,14 +248,14 @@ pub fn stud_site_from_side(
     settings: &WeldSettings,
     level: Level,
 ) -> Result<Stud> {
-    let Some(Surface::Cylinder { frame, radius }) = stud.record().faces.get(side).map(|f| &f.surface) else {
+    let Some(Surface::Cylinder { frame, radius }) = stud.face_exact(side).map(|f| f.surface) else {
         return Err(StudRefusal::NotRound("side face"));
     };
     let axis = cross(frame.x_axis, frame.y_axis);
     // the foot: the side face's round end nearest the face, where the stud really ends
     let mut foot: Option<(f64, [f64; 3])> = None;
     for e in stud.rim_edges(&[side])? {
-        let Some(RecordCurve::Circle { frame: end, .. }) = stud.record().edges.get(e).map(|e| &e.curve) else {
+        let Some(RecordCurve::Circle { frame: end, .. }) = stud.edge_exact(e).map(|e| e.curve) else {
             continue;
         };
         let Some(meet) = base.face_square_level(face, vec3(axis), vec3(end.origin))? else {

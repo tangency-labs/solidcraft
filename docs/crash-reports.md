@@ -170,10 +170,17 @@ Windows) still gets the startup step. Windows can also keep its own dumps of eve
 
 - **Before a crash:** the app keeps a journal of the top-level commands run on the design on
   screen (`crashes/sessions/*.jsonl`, at most 512 KB). Each command adds two small writes,
-  with no flush to disk. Previews and other scratch sessions are not recorded. Each autosave
-  restarts the journal from the autosaved design. A clean exit deletes it. The journal file
+  with no flush to disk. Each autosave restarts the journal from the autosaved design.
+  A clean exit deletes it. The journal file
   is locked while its app runs, so at the next start, a journal nobody holds belongs to an
   app that died.
+- **During work on a copy:** previews and other commands on copies keep a separate record while
+  a command runs. The report uses the command on the design on screen first. Otherwise, when
+  the journal could still record that command, it looks for the most recently recorded command
+  on a copy. A native crash record that names a thread narrows the search to that thread.
+  The command was active when the process stopped. The local replay holds the copy's parameters
+  when its starting design is known and the work did not use undo or redo. Dropped work on a copy
+  stays out of recovery.
 - **After an update:** a journal of another version whose app had started up, was between
   commands and left no native crash record is only logged, not reported: an update or an
   installer closing the app ends it that way. A journal that stopped recording at its size

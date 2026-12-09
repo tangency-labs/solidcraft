@@ -499,6 +499,16 @@ fn prepare_until(
                 surface = chart;
             }
         }
+        // A free-form patch that is a revolution (a revolved spline) is charted as one: its
+        // silhouettes are then traced along its profile, not on a grid (#27331). It stays
+        // free-form: drawn only when the options ask for free-form faces.
+        if matches!(analytic, Analytic::Other) {
+            if let S3::Nurbs(n) = &surface {
+                if let Some(rev) = n.revolution(1e-9) {
+                    surface = S3::Rev(Box::new(rev));
+                }
+            }
+        }
         *report
             .surfaces
             .entry(analytic_name(&analytic).to_string())
@@ -1479,6 +1489,23 @@ pub struct Silhouette {
     /// Points along it, from its start to its end: on the curve itself where `accuracy` is
     /// analytic, on its sampled approximation (within `accuracy`) otherwise.
     pub points: Vec<[f64; 2]>,
+    /// The silhouette as the exact spline it is, where it is one (a revolution's profile turned
+    /// onto its outline, seen square to the axis): in space, placed, `geometry` its image
+    /// between the parameters `range`. `None` otherwise.
+    pub spline: Option<SilhouetteSpline>,
+}
+
+/// An exact spline silhouette in space ([`Silhouette::spline`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SilhouetteSpline {
+    /// Its knots (clamped; the degree is their count less the points' less one).
+    pub knots: Vec<f64>,
+    /// Its homogeneous control points `[x w, y w, z w, w]`.
+    pub homogeneous: Vec<[f64; 4]>,
+    /// The parameters of the silhouette's ends on it.
+    pub range: [f64; 2],
+    /// The silhouette's ends, at `range`.
+    pub ends: [[f64; 3]; 2],
 }
 
 /// The silhouettes of `def`'s curved faces placed by `p` and seen in `view`, every one whole and
@@ -1582,7 +1609,43 @@ pub fn silhouettes_on(
         };
         let (geometry, accuracy) = piece_geometry(&track, &piece, placed, view);
         let accuracy = widened(accuracy, track.bound);
+        // An exact spline on an exact surface, placed in the scene: the local placement, then
+        // back from the body's centre.
+        let spline = match track.c3() {
+            // Clamped, as `SilhouetteSpline::knots` promises; another stays the curve it is
+            // traced as.
+            C3::Spline { knots, points, .. }
+                if track.acc == CurveAccuracy::Analytic
+                    && !(track.bound > 0.)
+                    && clamped(knots, points.len()) =>
+            {
+                points
+                    .iter()
+                    .map(|h| {
+                        let w = h[3];
+                        (w > 0.).then(|| {
+                            let q = placed.apply(Vec3::new(h[0] / w, h[1] / w, h[2] / w)) + origin;
+                            [q.x * w, q.y * w, q.z * w, w]
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .map(|homogeneous| {
+                        let end = |t: f64| {
+                            let q = placed.apply(track.c3().at(t)) + origin;
+                            [q.x, q.y, q.z]
+                        };
+                        SilhouetteSpline {
+                            knots: knots.clone(),
+                            homogeneous,
+                            range: track.range,
+                            ends: [end(track.range[0]), end(track.range[1])],
+                        }
+                    })
+            }
+            _ => None,
+        };
         out.push(Silhouette {
+            spline,
             face,
             geometry: geometry.into_iter().map(|g| shift_seg(g, shift)).collect(),
             accuracy,
@@ -2008,6 +2071,7 @@ fn classify_track(t: &Track, ctx: &Ctx, shadows: &ShadowIndex) -> Result<Vec<Pie
         }
         pieces = merged;
     }
+    let mut pieces = split_folded(pieces, c, p, view, &tiny, ctx)?;
     for piece in &mut pieces {
         let mut pts = vec![view.screen(p.apply(c.at(piece.t[0])))];
         pts.extend(
@@ -2030,6 +2094,98 @@ fn classify_track(t: &Track, ctx: &Ctx, shadows: &ShadowIndex) -> Result<Vec<Pie
             .fold(0., f64::max);
     }
     Ok(pieces)
+}
+
+/// Cuts the hidden pieces of an arc seen edge-on where it turns back on screen and where the
+/// other run has an end. Two parts of the line it folds onto are then either the same place or
+/// apart, so `cover` can drop the second of a pair. Other pieces are returned as they are, and
+/// a cut that would leave a part too small to see (`tiny`) is not made. The cuts are sorted
+/// once and each piece takes its range of them; cancellation is polled every 4096 pieces.
+fn split_folded(
+    pieces: Vec<Piece>,
+    c: &C3,
+    p: &Placement,
+    view: &View,
+    tiny: &dyn Fn([f64; 2]) -> bool,
+    ctx: &Ctx,
+) -> Result<Vec<Piece>, HlrError> {
+    let C3::Arc { x, y, r, .. } = c else {
+        return Ok(pieces);
+    };
+    // On screen: centre + U cos t + V sin t, a straight line when U and V are parallel.
+    // The rotation alone: a far translation would round the directions.
+    let [rx, ry, rz] = p.rotation;
+    let lin = |w: Vec3| view.screen(rx * w.x + ry * w.y + rz * w.z);
+    let (u, v) = (lin(*x * r[0]), lin(*y * r[1]));
+    let long = if det::hypot(u[0], u[1]) >= det::hypot(v[0], v[1]) {
+        u
+    } else {
+        v
+    };
+    let len = det::hypot(long[0], long[1]);
+    let cross = (u[0] * v[1] - u[1] * v[0]).abs();
+    if !(len > 0. && cross <= 1e-12 * len * len) {
+        return Ok(pieces);
+    }
+    // The turns are at base + k pi, and t and 2 base - t are one place.
+    let along = |w: [f64; 2]| (w[0] * long[0] + w[1] * long[1]) / len;
+    let base = det::atan2(along(v), along(u));
+    let (pi, tau) = (std::f64::consts::PI, std::f64::consts::TAU);
+    let hidden = |piece: &Piece| piece.visibility == Visibility::Hidden;
+    let mut marks = vec![(base, pi)];
+    for piece in pieces.iter().filter(|piece| hidden(piece)) {
+        marks.extend(piece.t.map(|t| (2. * base - t, tau)));
+    }
+    // Every cut of every hidden piece, from the start of the first: an arc is at most one turn,
+    // so three periods of any mark hold it.
+    let lo = pieces
+        .iter()
+        .filter(|piece| hidden(piece))
+        .map(|piece| piece.t[0])
+        .fold(f64::INFINITY, f64::min);
+    let mut all = Vec::new();
+    for (at, period) in &marks {
+        let first = ((lo - at) / period).ceil();
+        all.extend((0..3).map(|k| at + (first + f64::from(k)) * period));
+    }
+    all.retain(|t| t.is_finite());
+    all.sort_by(f64::total_cmp);
+    let mut out = Vec::new();
+    for (i, piece) in pieces.into_iter().enumerate() {
+        if i % 4096 == 4095 && ctx.cancelled() {
+            return Err(HlrError::Cancelled);
+        }
+        if !hidden(&piece) {
+            out.push(piece);
+            continue;
+        }
+        let [start, end] = piece.t;
+        let (a, b) = (
+            all.partition_point(|t| *t <= start),
+            all.partition_point(|t| *t < end),
+        );
+        let mut from = start;
+        for cut in all.get(a..b).unwrap_or_default().iter().copied() {
+            if tiny([from, cut]) || tiny([cut, end]) {
+                continue;
+            }
+            out.push(Piece {
+                t: [from, cut],
+                visibility: piece.visibility,
+                covered: false,
+                geometry: Vec::new(),
+                accuracy: piece.accuracy,
+                points: Vec::new(),
+                sag: 0.,
+            });
+            from = cut;
+        }
+        out.push(Piece {
+            t: [from, end],
+            ..piece
+        });
+    }
+    Ok(out)
 }
 
 /// The centre of the placed bodies' boxes, after checking the placements.
@@ -3522,13 +3678,14 @@ fn cover(lines: &mut [Line], tol: f64, step: f64, ctx: &Ctx) -> Result<(), HlrEr
         }
     }
     // Which coincident pieces hide a piece: visible ones hide hidden and uncertain pieces;
-    // a duplicate of a visible or hidden piece on an earlier line is dropped.
+    // a duplicate of a visible or hidden piece on an earlier line is dropped, and so is one of
+    // an earlier hidden piece of the same line (the way back of a circle seen edge-on).
     let hides = |key: (usize, usize), own: Visibility, other: (usize, usize), state: Visibility| {
         other != key
             && match (own, state) {
                 (Visibility::Hidden | Visibility::Uncertain, Visibility::Visible) => true,
-                (Visibility::Visible, Visibility::Visible)
-                | (Visibility::Hidden, Visibility::Hidden) => other.0 < key.0,
+                (Visibility::Visible, Visibility::Visible) => other.0 < key.0,
+                (Visibility::Hidden, Visibility::Hidden) => other < key,
                 _ => false,
             }
     };
@@ -4046,6 +4203,16 @@ fn slab(p: Vec3, d: Vec3, lo: Vec3, hi: Vec3) -> Option<[f64; 2]> {
         }
     }
     (t1 >= t0.max(0.)).then_some([t0.max(0.), t1])
+}
+
+/// Whether `knots` for `count` control points are clamped: the first and the last degree + 1
+/// knots each equal.
+fn clamped(knots: &[f64], count: usize) -> bool {
+    let Some(order) = knots.len().checked_sub(count).filter(|order| *order >= 2) else {
+        return false;
+    };
+    let equal = |k: Option<&[f64]>| k.is_some_and(|k| k.iter().all(|x| Some(x) == k.first()));
+    equal(knots.get(..order)) && equal(knots.get(knots.len() - order..))
 }
 
 #[cfg(test)]

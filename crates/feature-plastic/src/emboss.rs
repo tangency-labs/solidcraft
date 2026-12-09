@@ -17,19 +17,22 @@
 //! laid flat, exactly.
 mod chain;
 mod flat;
+mod scan;
+#[cfg(test)]
+mod scan_tests;
 mod strip;
 mod wall;
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcore_record::brep::history::Change;
 use solidcore_record::brep::{Brep, Curve, Curve2, Frame, Loop, Surface};
-use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
-use solidcraft_geom::brep::form;
-use solidcraft_kernel::assemble::{AFace, AUse, Assembly};
-use solidcraft_kernel::body::Body;
-use solidcraft_kernel::history::Change;
-use solidcraft_kernel::numbered::{NumberedLoop, NumberedRegion};
-use solidcraft_kernel::offset::{Surf, face_edges, surf_of};
+use solidcraft_kernel::Body;
+use solidcraft_kernel::api::brep_values::face_edges;
+use solidcraft_kernel::api::forms as form;
+use solidcraft_kernel::assemble::{AFace, AUse, Assembly, AssemblyError};
+use solidcraft_kernel::offset::{Surf, surf_of};
 use solidcraft_kernel::{KernelError, Result, guard};
+use solidcraft_math::numbered::{NumberedLoop, NumberedRegion};
 use solidcraft_math::prelude::*;
 
 fn fail(s: &str) -> KernelError {
@@ -38,9 +41,17 @@ fn fail(s: &str) -> KernelError {
 /// Why an emboss onto a picked face is refused when a profile lies off it, and what to do.
 const NOT_ON_FACE: &str = "a profile does not lie on the cylindrical face it is tangent to (it is off the face, or in a cut or hole of it)";
 const NOT_FITTING: &str = "the text is not fitting the selected target face. Either scale the face up or the text down";
+/// The start of every refusal of an emboss onto a picked face ([`refuse`]).
+const REFUSED: &str = "emboss: ";
 /// A refusal of an emboss onto a picked face.
 fn refuse(s: &str) -> KernelError {
-    KernelError::Invalid(format!("emboss: {s}"))
+    KernelError::Invalid(format!("{REFUSED}{s}"))
+}
+/// Whether `error`, an error's text, is an emboss refused by the face picked for it ([`refuse`]):
+/// the text is not fitting it, or does not meet it. A cylinder wrap's refusal is not one.
+#[must_use]
+pub fn refused_by_picked_face(error: &str) -> bool {
+    error.contains(&KernelError::Invalid(REFUSED.to_owned()).to_string())
 }
 fn angle(p: Vec3, o: Vec3, axis: Vec3, radial: Vec3, tangent: Vec3) -> f64 {
     wall::angle_about(p, o, axis, radial, tangent)
@@ -76,10 +87,10 @@ fn wall_angles(b: &Brep, face: usize, o: Vec3, axis: Vec3, radial: Vec3, tangent
         // The wall spans the angles of the arc's ends about the angle of its middle (a whole
         // turn, from the seam, for a wall in one piece). The ends are measured: `interval` is on
         // the circle's NURBS form where it has one, whose parameter is not the angle.
-        let c = CurveEval::new(&e.curve).ok()?;
+        let point = |t: f64| curve_point(&e.curve, t).ok().flatten();
         let [t0, t1] = solidcraft_kernel::curves::edge_curve_interval(e)?;
-        let (p0, p1) = (c.point(t0)?, c.point(t1)?);
-        let am = angle(c.point(0.5 * (t0 + t1))?, o, axis, radial, tangent);
+        let (p0, p1) = (point(t0)?, point(t1)?);
+        let am = angle(point(0.5 * (t0 + t1))?, o, axis, radial, tangent);
         if p0.dist(p1) <= 1e-9 * (1.0 + p0.len()) {
             return Some((am - std::f64::consts::PI, am + std::f64::consts::PI));
         }
@@ -94,8 +105,30 @@ fn wall_angles(b: &Brep, face: usize, o: Vec3, axis: Vec3, radial: Vec3, tangent
 }
 
 /// The body's record, for the queries below (a mesh body has none).
+/// The point of `curve` at the parameter `t`, from the kernel ([`solidcraft_kernel::curves::curve_at`]):
+/// `None` where it has none there, refused where the kernel cannot evaluate the curve.
+fn curve_point(curve: &Curve, t: f64) -> std::result::Result<Option<Vec3>, solidcraft_kernel::curves::CurveRefused> {
+    Ok(solidcraft_kernel::curves::curve_at(curve, t, solidcraft_kernel::curves::CurveOrder::Point)?.map(|a| a.point()))
+}
+
 fn record(body: &Body) -> Result<Brep> {
-    solidcraft_kernel::native::brep_record(body)
+    solidcraft_kernel::brep_record(body)
+}
+
+/// How many faces `body` has, read from its kernel rather than its record. A mesh body is
+/// refused as reading its record refuses it.
+fn brep_face_count(body: &Body) -> Result<usize> {
+    if body.is_mesh() {
+        return Err(KernelError::Invalid("native B-rep: mesh bodies are source blobs, not B-rep".into()));
+    }
+    Ok(body.face_count())
+}
+
+/// The analytic surface face `face` of `body` lies on, with its outward side, from the body's
+/// exact surface and side ([`Body::face_exact`], [`Body::face_sense`]): what [`surf_of`] reads
+/// from the record, without the record.
+fn face_surf(body: &Body, face: usize) -> Option<Surf> {
+    solidcraft_kernel::api::brep_values::surf_from(&body.face_exact(face)?.surface, body.face_sense(face)?)
 }
 
 /// Certify a tessellated pick and project it onto the cylinder used by emboss.
@@ -104,11 +137,10 @@ pub fn cylinder_emboss_anchor(body: &Body, face: usize, at: Vec3) -> Result<Vec3
         return Err(fail("invalid selected face point"));
     }
     guard("cylinder emboss anchor", || {
-        let rec = record(body)?;
-        if face >= rec.faces.len() {
+        if face >= brep_face_count(body)? {
             return Err(fail("selected face"));
         }
-        let Some(Surf::Cylinder { o, a, r, .. }) = surf_of(&rec, face) else {
+        let Some(Surf::Cylinder { o, a, r, .. }) = face_surf(body, face) else {
             return Err(fail("selected face is not a cylindrical wall"));
         };
         let w = at - o;
@@ -127,8 +159,7 @@ pub fn emboss_anchor(body: &Body, face: usize, at: Vec3) -> Result<Vec3> {
         return Err(refuse("invalid selected face point"));
     }
     guard("emboss anchor", || {
-        let rec = record(body)?;
-        if face >= rec.faces.len() {
+        if face >= brep_face_count(body)? {
             return Err(refuse("selected face"));
         }
         let near = (body.size() * 1e-3).max(1e-3);
@@ -138,7 +169,7 @@ pub fn emboss_anchor(body: &Body, face: usize, at: Vec3) -> Result<Vec3> {
             }
             Ok(c + w.normalized().ok_or_else(|| refuse("radial point"))? * r)
         };
-        match surf_of(&rec, face) {
+        match face_surf(body, face) {
             Some(Surf::Plane { n, d }) => {
                 let off = at.dot(n) - d;
                 if off.abs() > near {
@@ -174,7 +205,7 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
         // Profiles that share an edge are one profile (a cut or a join of touching prisms would
         // meet along coincident faces).
         let tol = (body.size() * 1e-7).max(1e-7);
-        let numbered: Vec<NumberedRegion> = solidcraft_kernel::numbered::number_regions(regions).iter().map(NumberedRegion::oriented).collect();
+        let numbered: Vec<NumberedRegion> = solidcraft_math::numbered::number_regions(regions).iter().map(NumberedRegion::oriented).collect();
         let (joined, touched) = join_touching(numbered, tol)?;
         let merged: Vec<Region2>;
         let regions = if touched {
@@ -484,11 +515,11 @@ pub fn has_cylinder_emboss_wall(body: &Body) -> Result<bool> {
         return Ok(false);
     }
     guard("cylinder emboss target", || {
-        let rec = record(body)?;
-        if rec.faces.len() > 50_000 {
+        let faces = brep_face_count(body)?;
+        if faces > 50_000 {
             return Err(fail("target search exceeds face work limit"));
         }
-        Ok((0..rec.faces.len()).any(|face| matches!(surf_of(&rec, face), Some(Surf::Cylinder { .. }))))
+        Ok((0..faces).any(|face| matches!(face_surf(body, face), Some(Surf::Cylinder { .. }))))
     })
 }
 
@@ -728,7 +759,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
             unoriented.push(region);
         }
         // A loop of one closed curve (a circle) is split in two, so each wall has two corners.
-        let oriented: Vec<NumberedRegion> = solidcraft_kernel::numbered::number_regions(&unoriented).iter().map(NumberedRegion::oriented).collect();
+        let oriented: Vec<NumberedRegion> = solidcraft_math::numbered::number_regions(&unoriented).iter().map(NumberedRegion::oriented).collect();
         // Profiles that share an edge are one profile.
         let numbered: Vec<NumberedRegion> = join_touching(oriented, tol)?.0.iter().map(|r| r.map_loops(split_single)).collect();
         let mapped: Vec<Region2> = numbered.iter().map(NumberedRegion::region).collect();
@@ -811,14 +842,13 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
             let rebuilt = chain::Chain::new(&wall, reached, rr, depth).build(&mut asm, &selected, fi, &numbered, body, touch)?;
             let mut history: Vec<_> = (0..rec.faces.len())
                 .filter(|i| !rebuilt.removed.contains(i))
-                .map(|i| solidcraft_kernel::record::from_face(0, i, Change::Kept))
+                .map(|i| solidcraft_kernel::api::history::from_face(0, i, Change::Kept))
                 .collect();
             for (f, h) in rebuilt.faces {
                 asm.face(f);
                 history.push(h);
             }
-            let finished = asm.finish()?;
-            let result = solidcraft_kernel::assemble::body_with_history(finished, &asm, body, history)?;
+            let result = solidcraft_kernel::assemble::body_with_history(&asm, body, history)?;
             if !result.validity().is_empty() {
                 return Err(fail("rebuilt cylinder is not a closed manifold"));
             }
@@ -850,7 +880,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 let lp = &numbered_loop.lp;
                 let (base, top, walls) = wall.wrapped_loop(&mut asm, lp, rr, selected.shell)?;
                 // One wall per segment, in order.
-                added_history.extend((0..walls.len()).map(|j| solidcraft_kernel::record::profile(numbered_loop.numbers(j))));
+                added_history.extend((0..walls.len()).map(|j| solidcraft_kernel::api::history::profile(numbered_loop.numbers(j))));
                 let hole = reversed(&base);
                 footprint.push(hole.clone());
                 if li == 0 {
@@ -872,7 +902,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 (None, None)
             };
             added.push(AFace { surface: wall.cylinder(rr), nurbs, natural_out: cap_out, loops: cap, shell: selected.shell, domain });
-            added_history.push(solidcraft_kernel::record::cap(true));
+            added_history.push(solidcraft_kernel::api::history::cap(true));
             swept_pieces.push((footprint, start..added.len()));
         }
         // The sector over every profile met the body: each profile's own solid, exactly as raised
@@ -902,8 +932,8 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
         // gathered: the other faces kept, the wall's pieces left around the footprints (split
         // when the profile's holes leave more than one), then the faces added.
         let pieces = if base_patches.len() > 1 { Change::Split } else { Change::Modified };
-        let mut history: Vec<_> = solidcraft_kernel::record::kept_except(rec.faces.len(), fi).collect();
-        history.extend(std::iter::repeat_n(solidcraft_kernel::record::from_face(0, fi, pieces), base_patches.len()));
+        let mut history: Vec<_> = solidcraft_kernel::api::history::kept_except(rec.faces.len(), fi).collect();
+        history.extend(std::iter::repeat_n(solidcraft_kernel::api::history::from_face(0, fi, pieces), base_patches.len()));
         history.extend(added_history);
         for (k, loops) in base_patches.into_iter().enumerate() {
             // The face's own parameter box only where it keeps its outer loop.
@@ -920,8 +950,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
         for f in added {
             asm.face(f);
         }
-        let finished = asm.finish()?;
-        let result = solidcraft_kernel::assemble::body_with_history(finished, &asm, body, history)?;
+        let result = solidcraft_kernel::assemble::body_with_history(&asm, body, history)?;
         if !result.validity().is_empty() {
             return Err(fail("rebuilt cylinder is not a closed manifold"));
         }
@@ -1227,14 +1256,15 @@ fn wall_outline(
                         Curve::Ellipse { frame, radii } => wave = Some(ellipse_on_wall(frame, *radii, o, axis, radial, tangent, r)?),
                         _ => {}
                     }
-                    let ev = CurveEval::new(&e.curve).map_err(|_| "edge curve".to_string())?;
+                    curve_point(&e.curve, 0.0).map_err(|_| "edge curve".to_string())?;
+                    let ev = |t: f64| curve_point(&e.curve, t).ok().flatten();
                     let [t0, t1] = solidcraft_kernel::curves::edge_curve_interval(e).ok_or("edge interval")?;
                     let n = 16;
                     let mut sum = 0.0;
-                    let mut prev = angle(ev.point(t0).ok_or("edge point")?, o, axis, radial, tangent);
+                    let mut prev = angle(ev(t0).ok_or("edge point")?, o, axis, radial, tangent);
                     for k in 1..=n {
                         let t = t0 + (t1 - t0) * f64::from(k) / f64::from(n);
-                        let a = angle(ev.point(t).ok_or("edge point")?, o, axis, radial, tangent);
+                        let a = angle(ev(t).ok_or("edge point")?, o, axis, radial, tangent);
                         sum += wrap_angle(a - prev);
                         prev = a;
                     }
@@ -1410,7 +1440,7 @@ fn swept(asm: &Assembly, selected: &AFace, footprint: Vec<Vec<AUse>>, faces: &[A
             f.loops = f.loops.iter().map(|l| reversed(l)).collect();
         }
     }
-    let solid = Body::from_record(a.finish()?.record)?;
+    let solid = solidcraft_kernel::assemble::body(&a)?;
     if !solid.validity().is_empty() {
         return Err(fail("a profile's solid is not closed"));
     }
@@ -1501,16 +1531,16 @@ impl OnForm {
         if breaks.windows(2).any(|w| ((w[1] - w[0]) - k).abs() > 1e-9 * k.abs().max(1.0)) {
             return None;
         }
-        let eval = SurfaceEval::new(nurbs).ok()?;
+        let point = |uv: [f64; 2]| solidcraft_kernel::evaluate::surface_at(nurbs, uv).ok().flatten();
         let mid = 0.5 * (v_lo + v_hi);
         let (fo, fx, fy) = (Vec3::from(frame.origin), Vec3::from(frame.x_axis), Vec3::from(frame.y_axis));
         let angle = |p: Vec3| (p - fo).dot(fy).atan2((p - fo).dot(fx));
-        let start = angle(eval.point([u0, mid])?);
-        let mut phi = (angle(eval.point([next, mid])?) - start).rem_euclid(std::f64::consts::TAU);
+        let start = angle(point([u0, mid])?);
+        let mut phi = (angle(point([next, mid])?) - start).rem_euclid(std::f64::consts::TAU);
         if (phi - QUARTER).abs() <= 1e-9 {
             phi = QUARTER;
         }
-        let (h_lo, h_hi) = ((eval.point([u0, v_lo])? - o).dot(axis), (eval.point([u0, v_hi])? - o).dot(axis));
+        let (h_lo, h_hi) = ((point([u0, v_lo])? - o).dot(axis), (point([u0, v_hi])? - o).dot(axis));
         let vk = (v_hi - v_lo) / (h_hi - h_lo);
         let v0 = v_lo - h_lo * vk;
         if !(phi > 1e-6 && phi <= QUARTER && k > 0.0 && vk.is_finite() && v0.is_finite()) {
@@ -1710,9 +1740,9 @@ impl Wrap {
     /// ([`Wrap::fitted`]).
     fn wrapped_loop(&self, asm: &mut Assembly, lp: &Loop2, rr: f64, shell: usize) -> Result<(Vec<AUse>, Vec<AUse>, Vec<AFace>)> {
         let corners: Vec<Vec2> = lp.segs.iter().map(Seg2::start).collect();
-        let base: Vec<u32> = corners.iter().map(|p| asm.vertex(self.at(*p, self.r))).collect::<Result<_>>()?;
-        let top: Vec<u32> = corners.iter().map(|p| asm.vertex(self.at(*p, rr))).collect::<Result<_>>()?;
-        let radial: Vec<u32> = base.iter().zip(&top).map(|(a, b)| asm.line(*a, *b)).collect::<Result<_>>()?;
+        let base: Vec<u32> = corners.iter().map(|p| asm.vertex(self.at(*p, self.r))).collect::<std::result::Result<_, AssemblyError>>()?;
+        let top: Vec<u32> = corners.iter().map(|p| asm.vertex(self.at(*p, rr))).collect::<std::result::Result<_, AssemblyError>>()?;
+        let radial: Vec<u32> = base.iter().zip(&top).map(|(a, b)| asm.line(*a, *b)).collect::<std::result::Result<_, AssemblyError>>()?;
         let n = corners.len();
         let (mut be, mut te, mut walls) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
         for (i, seg) in lp.segs.iter().enumerate() {
@@ -1778,7 +1808,6 @@ impl Wrap {
     fn check_wall_form(&self, selected: &AFace, seg: Option<&Seg2>) -> Result<()> {
         let refuse = || fail("the wall's surface form is not one of equal circular arcs");
         let (Some(on), Some(nurbs), Some(seg)) = (self.wall_form, selected.nurbs.as_ref(), seg) else { return Err(refuse()) };
-        let eval = SurfaceEval::new(nurbs).map_err(|_| refuse())?;
         let c = seg.start();
         let (mut u, v) = (on.u0 + on.k * on.param(on.delta + on.sigma * c.x / self.r), on.v0 + on.vk * c.y);
         // Onto the face's own turn of a form on the quarter grid (four quarters to a turn); a
@@ -1788,7 +1817,7 @@ impl Wrap {
         {
             u -= ((u - u0) / (4.0 * on.k)).floor() * 4.0 * on.k;
         }
-        let hit = eval.point([u, v]).ok_or_else(refuse)?;
+        let hit = solidcraft_kernel::evaluate::surface_at(nurbs, [u, v]).map_err(|_| refuse())?.ok_or_else(refuse)?;
         if hit.dist(self.at(c, self.r)) > self.fit {
             return Err(refuse());
         }
@@ -2114,6 +2143,8 @@ fn seg_box(seg: &Seg2) -> (Vec2, Vec2) {
 /// where they meet. Out of `budget` halvings it answers that they meet, which refuses the
 /// profile rather than build a body that crosses itself.
 fn segs_meet(s: Seg2, t: Seg2, tol: f64, budget: &mut usize) -> bool {
+    #[cfg(test)]
+    scan::count::bump(|c| c.segs_meet += 1);
     let ((sl, sh), (tl, th)) = (seg_box(&s), seg_box(&t));
     if sl.x > th.x + tol || tl.x > sh.x + tol || sl.y > th.y + tol || tl.y > sh.y + tol {
         return false;
@@ -2195,9 +2226,8 @@ fn face_axial_bounds(b: &Brep, face: usize, o: Vec3, axis: Vec3) -> Result<Optio
         let edge = b.edges.get(e as usize).ok_or_else(|| fail("edge"))?;
         match &edge.curve {
             Curve::Line { .. } => {
-                let c = CurveEval::new(edge.parameters()).map_err(|e| fail(&e.to_string()))?;
                 for t in edge.interval {
-                    let z = height(c.point(t).ok_or_else(|| fail("edge point"))?);
+                    let z = height(curve_point(edge.parameters(), t).map_err(|e| fail(&e.0))?.ok_or_else(|| fail("edge point"))?);
                     add(z, z)?;
                 }
             }
@@ -2302,7 +2332,7 @@ fn profile_interval_overlaps(plane: &Plane, regions: &[Region2], o: Vec3, axis: 
 /// dropped and what is left chained into outlines and holes. Regions that share nothing are
 /// returned as they are. Every piece keeps the profile segments it ran over.
 fn join_touching(regions: Vec<NumberedRegion>, tol: f64) -> Result<(Vec<NumberedRegion>, bool)> {
-    use solidcraft_kernel::numbered::NumberedLoop as NL;
+    use solidcraft_math::numbered::NumberedLoop as NL;
     let mut pieces: Vec<(Seg2, Vec<usize>)> = Vec::new();
     for lp in regions.iter().flat_map(NumberedRegion::loops) {
         pieces.extend(lp.lp.segs.iter().copied().zip(lp.from.iter().cloned()));
@@ -2312,6 +2342,8 @@ fn join_touching(regions: Vec<NumberedRegion>, tol: f64) -> Result<(Vec<Numbered
     }
     // A line is cut where another line along it starts or ends.
     let ends: Vec<Vec2> = pieces.iter().filter(|(s, _)| matches!(s, Seg2::Line { .. })).flat_map(|(s, _)| [s.start(), s.end()]).collect();
+    let finder = scan::Ends::new(&ends, tol);
+    let (mut near, mut picked): (Vec<usize>, Vec<Vec2>) = (Vec::new(), Vec::new());
     let mut cut: Vec<(Seg2, Vec<usize>)> = Vec::with_capacity(pieces.len());
     for (seg, from) in &pieces {
         let Seg2::Line { a, b } = *seg else {
@@ -2319,7 +2351,7 @@ fn join_touching(regions: Vec<NumberedRegion>, tol: f64) -> Result<(Vec<Numbered
             continue;
         };
         let d = b - a;
-        let ts = solidcraft_kernel::affine::points_along_segment(a, b, &ends, tol);
+        let ts = finder.along(a, b, tol, &mut near, &mut picked);
         let mut last = a;
         for t in ts.into_iter().chain(std::iter::once(1.0)) {
             let next = if t >= 1.0 { b } else { a + d * t };
@@ -2340,28 +2372,13 @@ fn join_touching(regions: Vec<NumberedRegion>, tol: f64) -> Result<(Vec<Numbered
             _ => false,
         },
     };
-    let mut gone = vec![false; cut.len()];
-    for i in 0..cut.len() {
-        for j in i + 1..cut.len() {
-            if gone[i] || gone[j] {
-                continue;
-            }
-            if let (Some((s, _)), Some((t, _))) = (cut.get(i), cut.get(j))
-                && same(s, t)
-                && let (Some(gi), Some(gj)) = (gone.get(i).copied(), gone.get(j).copied())
-                && !gi
-                && !gj
-            {
-                gone[i] = true;
-                gone[j] = true;
-            }
-        }
-    }
+    let gone = scan::cancel_pairs(&cut, tol, &same);
     if !gone.iter().any(|g| *g) {
         return Ok((regions, false));
     }
     let rest: Vec<(Seg2, Vec<usize>)> = cut.into_iter().zip(gone).filter_map(|(p, g)| (!g).then_some(p)).collect();
     let mut used = vec![false; rest.len()];
+    let starts = scan::Starts::new(rest.iter().map(|(s, _)| s.start()).collect(), tol);
     let mut loops: Vec<NL> = Vec::new();
     for k in 0..rest.len() {
         if used[k] {
@@ -2372,7 +2389,7 @@ fn join_touching(regions: Vec<NumberedRegion>, tol: f64) -> Result<(Vec<Numbered
         let (start, mut end) = (seg.start(), seg.end());
         let mut lp = NL { lp: Loop2 { segs: vec![*seg] }, from: vec![from.clone()] };
         while end.dist(start) > tol {
-            let next = (0..rest.len()).find(|j| !used[*j] && rest.get(*j).is_some_and(|(s, _)| s.start().dist(end) <= tol));
+            let next = starts.first_near(end, tol, &used, &mut near);
             let Some(j) = next else { return Err(fail("touching profiles do not close into outlines")) };
             used[j] = true;
             let Some((s, f)) = rest.get(j) else { continue };
@@ -2383,18 +2400,27 @@ fn join_touching(regions: Vec<NumberedRegion>, tol: f64) -> Result<(Vec<Numbered
                 return Err(fail("touching profiles are too detailed"));
             }
         }
-        loops.push(lp.merged_lines(solidcraft_kernel::build::continues_straight));
+        loops.push(lp.merged_lines(solidcraft_math::numbered::continues_straight));
     }
     let (outers, holes): (Vec<NL>, Vec<NL>) = loops.into_iter().partition(|l| l.lp.signed_area() > 0.0);
     let mut joined: Vec<NumberedRegion> = outers.into_iter().map(|outer| NumberedRegion { outer, holes: Vec::new() }).collect();
+    let outer_set = {
+        let outers: Vec<&Loop2> = joined.iter().map(|r| &r.outer.lp).collect();
+        scan::LoopSet::new(&outers, tol)
+    };
     for hole in holes {
         let probe = hole.lp.segs.first().map(|s| s.start()).ok_or_else(|| fail("empty hole"))?;
-        let owner = joined
-            .iter_mut()
-            .filter(|r| r.outer.lp.contains(probe))
-            .min_by(|a, b| a.outer.lp.signed_area().total_cmp(&b.outer.lp.signed_area()))
+        outer_set.holding(probe, &mut near);
+        let area = |k: usize| joined.get(k).map_or(0.0, |r| r.outer.lp.signed_area());
+        let owner = near
+            .iter()
+            .copied()
+            .filter(|&k| joined.get(k).is_some_and(|r| scan::loop_contains(&r.outer.lp, probe)))
+            .min_by(|&a, &b| area(a).total_cmp(&area(b)))
             .ok_or_else(|| fail("a hole of touching profiles lies outside them"))?;
-        owner.holes.push(hole);
+        if let Some(region) = joined.get_mut(owner) {
+            region.holes.push(hole);
+        }
     }
     Ok((joined, true))
 }
@@ -2410,59 +2436,80 @@ fn curve_controls(s: &Seg2) -> Option<(Vec<Vec2>, f64)> {
     }
 }
 
+/// Whether edges `a` and `b` (a loop's number, the edge's place in it and the segment) cross or
+/// come within `tol` of each other; two that meet end to end in a loop do not count.
+fn edge_pair_hit(loops: &[&Loop2], a: &(usize, usize, Seg2), b: &(usize, usize, Seg2), tol: f64) -> bool {
+    let ((l, i, s), (ll, j, t)) = (a, b);
+    let len = loops.get(*l).map(|lp| lp.segs.len()).unwrap_or(0);
+    if l == ll && ((*i + 1) % len == *j || (*j + 1) % len == *i) {
+        return false;
+    }
+    #[cfg(test)]
+    scan::count::bump(|c| c.edge_pairs += 1);
+    let (a, b, c, d) = (s.start(), s.end(), t.start(), t.end());
+    let ab = b - a;
+    let cd = d - c;
+    let cross = ab.cross(cd);
+    let intersects = match (s, t) {
+        (Seg2::Line { .. }, Seg2::Line { .. }) if cross.abs() > tol * tol => {
+            let u = (c - a).cross(cd) / cross;
+            let v = (c - a).cross(ab) / cross;
+            (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)
+        }
+        (Seg2::Line { .. }, Seg2::Line { .. }) => false,
+        // A curve's chord is not the curve: halve both until their boxes part or meet.
+        _ => {
+            #[cfg(test)]
+            scan::count::bump(|c| c.meet_entries += 1);
+            let mut budget = 20_000usize;
+            segs_meet(*s, *t, tol, &mut budget)
+        }
+    };
+    intersects
+        || [a, b].iter().any(|p| t.point_at(t.closest_param(*p)).dist(*p) < tol)
+        || [c, d].iter().any(|p| s.point_at(s.closest_param(*p)).dist(*p) < tol)
+}
+
 fn validate_profiles(regions: &[Region2], tol: f64) -> Result<()> {
     let loops: Vec<_> = regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).collect();
     let edges: Vec<_> = loops.iter().enumerate().flat_map(|(l, lp)| lp.segs.iter().enumerate().map(move |(i, s)| (l, i, *s))).collect();
-    for (k, (l, i, s)) in edges.iter().enumerate() {
-        for (ll, j, t) in edges.iter().skip(k + 1) {
-            let len = loops.get(*l).map(|lp| lp.segs.len()).unwrap_or(0);
-            if l == ll && ((*i + 1) % len == *j || (*j + 1) % len == *i) {
-                continue;
-            }
-            let (a, b, c, d) = (s.start(), s.end(), t.start(), t.end());
-            let ab = b - a;
-            let cd = d - c;
-            let cross = ab.cross(cd);
-            let intersects = match (s, t) {
-                (Seg2::Line { .. }, Seg2::Line { .. }) if cross.abs() > tol * tol => {
-                    let u = (c - a).cross(cd) / cross;
-                    let v = (c - a).cross(ab) / cross;
-                    (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)
-                }
-                (Seg2::Line { .. }, Seg2::Line { .. }) => false,
-                // A curve's chord is not the curve: halve both until their boxes part or meet.
-                _ => {
-                    let mut budget = 20_000usize;
-                    segs_meet(*s, *t, tol, &mut budget)
-                }
-            };
-            if intersects
-                || [a, b].iter().any(|p| t.point_at(t.closest_param(*p)).dist(*p) < tol)
-                || [c, d].iter().any(|p| s.point_at(s.closest_param(*p)).dist(*p) < tol)
-            {
-                return Err(fail("profile boundaries intersect or touch"));
-            }
-        }
+    // Only the pairs of edges that can come near each other are worked out ([`scan::any_edge_pair`]).
+    let segs: Vec<Seg2> = edges.iter().map(|(_, _, s)| *s).collect();
+    let touch = scan::any_edge_pair(&segs, tol, |k, m| match (edges.get(k), edges.get(m)) {
+        (Some(a), Some(b)) => edge_pair_hit(&loops, a, b, tol),
+        _ => false,
+    });
+    if touch {
+        return Err(fail("profile boundaries intersect or touch"));
     }
+    let outers: Vec<&Loop2> = regions.iter().map(|r| &r.outer).collect();
+    let region_set = scan::LoopSet::new(&outers, tol);
+    let mut near: Vec<usize> = Vec::new();
     for (i, r) in regions.iter().enumerate() {
         if r.area() <= tol * tol {
             return Err(fail("profile has no area"));
         }
+        let holes: Vec<&Loop2> = r.holes.iter().collect();
+        let hole_set = scan::LoopSet::new(&holes, tol);
         for (h, lp) in r.holes.iter().enumerate() {
-            if !r.outer.contains(lp.segs.first().ok_or_else(|| fail("empty hole"))?.start()) {
+            if !scan::loop_contains(&r.outer, lp.segs.first().ok_or_else(|| fail("empty hole"))?.start()) {
                 return Err(fail("hole outside profile"));
             }
-            for other in r.holes.iter().skip(h + 1) {
-                if lp.contains(other.segs.first().ok_or_else(|| fail("empty hole"))?.start())
-                    || other.contains(lp.segs.first().ok_or_else(|| fail("empty hole"))?.start())
+            hole_set.after(h, &mut near);
+            for &o in &near {
+                let Some(other) = r.holes.get(o) else { continue };
+                if scan::loop_contains(lp, other.segs.first().ok_or_else(|| fail("empty hole"))?.start())
+                    || scan::loop_contains(other, lp.segs.first().ok_or_else(|| fail("empty hole"))?.start())
                 {
                     return Err(fail("nested profile holes"));
                 }
             }
         }
-        for other in regions.iter().skip(i + 1) {
-            if r.contains(other.outer.segs.first().ok_or_else(|| fail("empty profile"))?.start())
-                || other.contains(r.outer.segs.first().ok_or_else(|| fail("empty profile"))?.start())
+        region_set.after(i, &mut near);
+        for &o in &near {
+            let Some(other) = regions.get(o) else { continue };
+            if scan::region_contains(r, other.outer.segs.first().ok_or_else(|| fail("empty profile"))?.start())
+                || scan::region_contains(other, r.outer.segs.first().ok_or_else(|| fail("empty profile"))?.start())
             {
                 return Err(fail("overlapping profiles"));
             }
@@ -2486,7 +2533,7 @@ mod tests {
     }
     /// A slab with one end round: a half cylinder of radius 10 about z, from y = 10 round by
     /// x = -10 to y = -10, carried on by the planes y = ±10 out to x = `length`, 20 tall.
-    pub(super) fn round_ended(length: f64) -> solidcraft_kernel::body::Body {
+    pub(super) fn round_ended(length: f64) -> solidcraft_kernel::Body {
         let half = std::f64::consts::FRAC_PI_2;
         let outline = Loop2 {
             segs: vec![
@@ -2529,7 +2576,7 @@ mod tests {
                 holes: vec![],
             };
             let numbered: Vec<NumberedRegion> =
-                solidcraft_kernel::numbered::number_regions(&[below, above]).iter().map(NumberedRegion::oriented).collect();
+                solidcraft_math::numbered::number_regions(&[below, above]).iter().map(NumberedRegion::oriented).collect();
             let (joined, touched) = join_touching(numbered, 1e-7).unwrap();
             assert!(touched, "{curve:?}");
             assert_eq!(joined.len(), 1, "{curve:?}");
@@ -2922,6 +2969,26 @@ mod tests {
         let rec = record(body).unwrap();
         (0..rec.faces.len()).find(|f| surf_of(&rec, *f).is_some_and(&which)).unwrap()
     }
+
+    #[test]
+    fn the_face_reads_give_the_surfaces_the_record_gives() {
+        // Planes, a bore (concave cylinder) and an outer wall (convex cylinder): the body's own
+        // face reads give each face the surface and side its record gives, face for face.
+        let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(40., 40., 40.)).unwrap();
+        let tool = solidcraft_kernel::cylinder(Vec3::new(20., 0., 40.), Vec3::Y, 15., 40.).unwrap();
+        let trough = solidcraft_kernel::boolean(&block, &tool, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+        let rod = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 20., 40.).unwrap();
+        for body in [&block, &trough, &rod] {
+            let rec = record(body).unwrap();
+            assert_eq!(brep_face_count(body).unwrap(), rec.faces.len());
+            for f in 0..rec.faces.len() {
+                assert_eq!(format!("{:?}", face_surf(body, f)), format!("{:?}", surf_of(&rec, f)), "face {f}");
+            }
+        }
+        assert!(has_cylinder_emboss_wall(&trough).unwrap() && has_cylinder_emboss_wall(&rod).unwrap());
+        assert!(!has_cylinder_emboss_wall(&block).unwrap());
+    }
+
     fn square(h: f64) -> Region2 {
         Region2 { outer: Loop2::polygon(&[Vec2::new(-h, -h), Vec2::new(h, -h), Vec2::new(h, h), Vec2::new(-h, h)]), holes: vec![] }
     }
@@ -3164,7 +3231,7 @@ mod tests {
                     let rec = record(&result).unwrap();
                     let fit = rec.tolerance * 0.25;
                     for e in rec.edges.iter().filter(|e| matches!(e.curve, Curve::Spline { .. })) {
-                        let c = CurveEval::new(&e.curve).unwrap();
+                        let c = solidcraft_kernel::services::brep::eval::CurveEval::new(&e.curve).unwrap();
                         let off = (0..=200)
                             .map(|i| c.point(i as f64 / 200.).unwrap())
                             .map(|p| ((p.x.hypot(p.y) - r).abs()).min((p.x.hypot(p.y) - rr).abs()))

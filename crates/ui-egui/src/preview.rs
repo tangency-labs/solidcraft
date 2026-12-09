@@ -27,8 +27,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::ModelState;
 use solidcraft_engine::doc::progress::Progress;
@@ -178,6 +178,9 @@ pub struct Built {
     pub flange_corners: Vec<[solidcraft_engine::doc::SheetEdgeName; 2]>,
     /// Current mesh faces for those source-rim pairs.
     pub flange_faces: Vec<FlangeCornerFaces>,
+    /// The plate bodies an Endplate Connector's report names, with their preview meshes: hovering
+    /// a Member Ends row lights its end's plate.
+    pub plates: Vec<(String, Arc<Mesh>)>,
     /// The reply of a previewed feature whose dialog reports on it (a Tab and Slot's
     /// `plate_joints`, `tabs`, `skipped`): the dialog's summary lines.
     pub report: Option<serde_json::Value>,
@@ -242,8 +245,10 @@ const LAYER_KEYS: u64 = 1 << 63;
 /// most this many kernel computations going beside the current one.
 const DETACHED: usize = 2;
 
-/// How long a joint pose for a slider value since moved past may keep computing (#14264). Past
-/// it, the pose is cancelled and the latest value starts, so only the latest keeps solving.
+/// How long a joint pose for a slider value since moved past may keep computing (#14264), and a
+/// loft for a connector or end arrow since dragged on. Past it, the job is cancelled and the
+/// latest value starts, so only the latest keeps computing: a loft the kernel takes seconds to
+/// refuse (walls that may fold) no longer holds the preview back while the drag goes on.
 const STALE_MOTION_MS: f64 = 500.0;
 
 /// How long a plugin dialog's inputs stay unchanged before its preview runs (#22297). A plugin
@@ -300,6 +305,15 @@ pub struct PreviewState {
     /// The running job is a joint pose (see [`motion_key`]): once obsolete, it gets
     /// [`STALE_MOTION_MS`].
     running_motion: bool,
+    /// The running job is a loft (see [`shapes_loft`]), its own body or the tool it joins, cuts
+    /// or intersects with: once obsolete, it gets [`STALE_MOTION_MS`] as a joint pose does.
+    running_loft: bool,
+    /// The key of the inputs last polled ([`PreviewState::answer`] says whether they built).
+    polled: Option<u64>,
+    /// The inputs whose refusal was dropped when the inputs moved on. [`PreviewState::shown_key`]
+    /// still names them, so the last shown result stays while the new inputs compute; a return
+    /// to them computes them again, so the refusal neither vanishes nor reads as built.
+    dropped_refusal: Option<u64>,
     /// The running job is a plugin dialog's preview: once obsolete, it is cancelled between the
     /// plugin's host calls instead of waited for (#22297).
     running_plugin: bool,
@@ -360,6 +374,8 @@ pub struct PreviewState {
     pub flange_corners: Vec<[solidcraft_engine::doc::SheetEdgeName; 2]>,
     pub flange_faces: Vec<FlangeCornerFaces>,
     pub hovered_corner: Option<usize>,
+    /// The plates of an Endplate Connector's preview (see [`Built::plates`]).
+    pub plates: Vec<(String, Arc<Mesh>)>,
     straight: crate::extrude_preview::StraightPreview,
     moving: crate::move_preview::MovePreview,
     /// PreviewReselect: Primary held - hide the preview and restore replaced bodies for picks.
@@ -414,6 +430,14 @@ impl PreviewState {
         self.evaluated.as_ref().filter(|e| e.cmds == cmds && e.revision == revision).map(|e| &e.model)
     }
 
+    /// What the preview of the inputs last polled came to: `None` while it computes them (or
+    /// none were polled), else whether they built, and why not. A result shown for inputs a drag
+    /// has since left is not their answer.
+    pub(crate) fn answer(&self) -> Option<Result<(), &str>> {
+        self.polled.filter(|k| self.shown_key == Some(*k))?;
+        Some(self.error.as_deref().map_or(Ok(()), Err))
+    }
+
     pub fn effective_replaced(&self) -> &[String] {
         if self.rolled_back { &[] } else { &self.replaced }
     }
@@ -423,6 +447,14 @@ impl PreviewState {
             return None;
         }
         self.flange_faces.get(self.hovered_corner?)
+    }
+
+    /// The preview mesh of the plate body `name`, while the preview shows without an error.
+    pub(crate) fn plate(&self, name: &str) -> Option<&Arc<Mesh>> {
+        if !self.active || self.rolled_back || self.error.is_some() {
+            return None;
+        }
+        self.plates.iter().find(|(n, _)| n == name).map(|(_, m)| m)
     }
 
     /// The key of the [`Layer`] scenes shown: a result for the same key leaves them out.
@@ -493,6 +525,7 @@ impl PreviewState {
         self.flange_corners.clear();
         self.flange_faces.clear();
         self.hovered_corner = None;
+        self.plates.clear();
         if self.active || !self.replaced.is_empty() {
             self.active = false;
             self.bounds = Aabb3::EMPTY;
@@ -513,6 +546,8 @@ impl PreviewState {
         self.fit = None;
         self.plugin_inputs = None;
         self.shown_key = None;
+        self.polled = None;
+        self.dropped_refusal = None;
         self.error = None;
         self.plugin_view = None;
         self.warning = None;
@@ -601,6 +636,7 @@ impl PreviewState {
     fn apply(&mut self, key: u64, job: Job) {
         self.note_fit(self.stream_now, &job);
         self.shown_key = Some(key);
+        self.dropped_refusal = None;
         self.ms = crate::now_ms() - self.started;
         match job {
             Ok(b) => {
@@ -628,6 +664,7 @@ impl PreviewState {
                 self.flange_corners = if self.error.is_none() { b.flange_corners } else { Vec::new() };
                 self.flange_faces = if self.error.is_none() { b.flange_faces } else { Vec::new() };
                 self.hovered_corner = None;
+                self.plates = b.plates;
                 match b.layer {
                     // The scenes of this key are up: only the motion changes, nothing is uploaded.
                     Some(Layer { key, scenes: None, motion }) if self.layer_shown() == Some(key) => self.layer = Some((key, motion)),
@@ -705,9 +742,15 @@ impl PreviewState {
 
     fn poll_at(&mut self, key: u64, stream_key: Option<u64>, now: f64) {
         self.stream_now = stream_key;
+        self.polled = Some(key);
+        if self.dropped_refusal == Some(key) && self.shown_key == Some(key) {
+            self.shown_key = None;
+        }
         if self.shown_key != Some(key) {
             self.sketches.clear();
-            self.error = None;
+            if self.error.take().is_some() {
+                self.dropped_refusal = self.shown_key;
+            }
             self.warning = None;
             self.grown = None;
             // A constraint's reply says how free its part is with the inputs it was for: with other
@@ -735,6 +778,7 @@ impl PreviewState {
                 self.running_stream_key = None;
                 self.running_tool = false;
                 self.running_motion = false;
+                self.running_loft = false;
                 self.running_plugin = false;
                 // A held slider, a dragged arrow or an animation may advance faster than the
                 // worker. Show completed joint/distance results from the same setup, and tools built for
@@ -764,7 +808,9 @@ impl PreviewState {
         let other_setup = !self.running_tool && stream_key.is_some() && self.running_stream_key.is_some() && self.running_stream_key != stream_key;
         // A joint pose for a value the slider has left, still running after `STALE_MOTION_MS`:
         // stop it and start the latest value (#14264).
-        let stale_motion = self.running_motion && stream_key.is_some() && now - self.started >= STALE_MOTION_MS;
+        // A loft counts with or without a stream: one that joins, cuts or intersects previews
+        // its tool alone, whose inputs have no setup.
+        let stale_motion = ((self.running_motion && stream_key.is_some()) || self.running_loft) && now - self.started >= STALE_MOTION_MS;
         // A size typed on within one setup (a radius "1" on the way to "10"): its result would
         // only be replaced, so the latest value starts now instead of after it (T-4536). Dragged
         // (a button held), each finished result still shows while the next computes.
@@ -792,6 +838,7 @@ impl PreviewState {
         self.running_tool = false;
         self.running_stream_key = None;
         self.running_motion = false;
+        self.running_loft = false;
         self.running_plugin = false;
     }
 
@@ -849,6 +896,15 @@ fn motion_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
     revision.hash(&mut h);
     format!("{colors:?}").hash(&mut h);
     Some(h.finish())
+}
+
+/// Whether `cmds` make or edit a loft, whose connectors and end arrows stream ([`stream_key`]).
+fn shapes_loft(cmds: &[(String, Value)]) -> bool {
+    cmds.iter().any(|(command, params)| {
+        let command =
+            if command == "timeline.redefine" { params.get("command").and_then(Value::as_str).unwrap_or_default() } else { command.as_str() };
+        matches!(command, "solid.loft" | "surface.loft")
+    })
 }
 
 /// Tool previews already stream in `poll`. New-body extrusions, face offsets, fillets and
@@ -1071,6 +1127,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         pv.started = now;
         pv.running_stream_key = stream_key;
         pv.running_motion = motion_key(&cmds, app.session.revision, colors).is_some();
+        pv.running_loft = shapes_loft(&cmds);
         let mut straight = std::mem::take(&mut app.preview.straight);
         let mut job = if joined.is_none() { straight.compute(app, &cmds, colors) } else { None };
         app.preview.straight = straight;
@@ -1164,7 +1221,7 @@ fn insert_preview_bounds(app: &mut SolveApp) {
             (mx + w / 2.0 - ax, my + h / 2.0 - ay),
             (mx - w / 2.0 - ax, my + h / 2.0 - ay),
         ] {
-            b.add(plane.to_world(crate::dialogs_insert_drawing::placed(solidcore_record::Vec2::new(x, y), p)));
+            b.add(plane.to_world(crate::dialogs_insert_drawing::placed(cad_values::Vec2::new(x, y), p)));
         }
         b
     };
@@ -1292,6 +1349,21 @@ fn flange_faces(after: &ModelState, sources: &[[solidcraft_engine::doc::SheetEdg
         .collect()
 }
 
+/// Whether a pattern or a mirror places components again: its copies are placements, which only
+/// the placed world shows (#22942, #8400).
+fn places_components(command: &str, params: &Value) -> bool {
+    let (command, params) = match command {
+        "timeline.redefine" => (params.get("command").and_then(Value::as_str).unwrap_or_default(), params.get("params").unwrap_or(&Value::Null)),
+        _ => (command, params),
+    };
+    matches!(command, "solid.pattern.rectangular" | "solid.pattern.circular" | "solid.pattern.path" | "solid.mirror")
+        && ["components", "occurrences"].iter().any(|key| match params.get(*key) {
+            Some(Value::Array(list)) => !list.is_empty(),
+            Some(Value::String(name)) => !name.is_empty(),
+            _ => false,
+        })
+}
+
 /// Evaluate the commands on the scratch session and build the preview scene.
 /// Features that add or remove a tool body (extrude, revolve, primitives with join, cut or
 /// intersect) show the tool itself: tinted for join, see-through red for cut. Other features
@@ -1317,7 +1389,7 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
         ) || matches!(
             if command == "timeline.redefine" { params.get("command").and_then(Value::as_str) } else { Some(command.as_str()) },
             Some("construct.plane.along_path" | "solid.transform_face")
-        )
+        ) || places_components(command, params)
     }) {
         let preview = s.preview_visible_world(cmds).map_err(|error| error.to_string())?;
         return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1399,7 +1471,18 @@ fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Colors, lit: &[S
     }
     b.report = report(cmds, &p.replies);
     b.evaluated = evaluated;
+    b.plates = plates(&p.after, b.report.as_ref());
     Ok(b)
+}
+
+/// The bodies a report's `ends` name (an Endplate Connector's plates), with their meshes in
+/// `after`.
+fn plates(after: &ModelState, report: Option<&Value>) -> Vec<(String, Arc<Mesh>)> {
+    let ends = report.and_then(|r| r.get("ends")).and_then(Value::as_array).into_iter().flatten();
+    ends.flat_map(|e| [e.get("body"), e.get("face_body")])
+        .filter_map(|name| after.body(name?.as_str()?))
+        .map(|b| (b.name.clone(), b.mesh()))
+        .collect()
 }
 
 /// The commands whose preview reply a dialog reports on ([`Built::report`]).
@@ -1585,6 +1668,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         placed: None,
         flange_corners: Vec::new(),
         flange_faces: Vec::new(),
+        plates: Vec::new(),
         report: None,
         layer: None,
         joints: Vec::new(),
@@ -1673,6 +1757,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         placed: None,
         flange_corners: Vec::new(),
         flange_faces: Vec::new(),
+        plates: Vec::new(),
         report: None,
         layer: None,
         joints: Vec::new(),
@@ -2095,6 +2180,7 @@ fn build_scene(
         placed: None,
         flange_corners: Vec::new(),
         flange_faces: Vec::new(),
+        plates: Vec::new(),
         report: None,
         layer: None,
         joints: Vec::new(),
@@ -2347,7 +2433,7 @@ pub(crate) fn paint_sketch(
     let sketch = &preview.sketch;
     // An Insert SVG/DXF drawing's preview is imported at the sketch's origin and put down where
     // the window has it, so its curves and its points move together and stay what OK adds.
-    let placed: Option<Box<dyn Fn(solidcore_record::Seg2) -> solidcore_record::Seg2>> =
+    let placed: Option<Box<dyn Fn(cad_values::Seg2) -> cad_values::Seg2>> =
         place.map(|p| Box::new(move |seg| crate::dialogs_insert_drawing::placed_seg(seg, p)) as Box<dyn Fn(_) -> _>);
     for index in &preview.curves {
         crate::tools::paint_curve_placed(&sketch.sketch, *index, &sketch.plane, painter, proj, stroke, budget, placed.as_deref());
@@ -2622,6 +2708,7 @@ mod tests {
             placed: None,
             flange_corners: Vec::new(),
             flange_faces: Vec::new(),
+            plates: Vec::new(),
             report: None,
             layer: None,
             joints: Vec::new(),
@@ -2857,8 +2944,9 @@ mod tests {
         assert!(pv.placed.is_none(), "other inputs drop the old reply");
     }
 
-    /// A pose for a value the slider has left gets 500 ms (#14264): before that it keeps running
-    /// (and shows when done); past it, it is cancelled and the latest value may start.
+    /// A pose for a value the slider has left gets 500 ms (#14264), and so does a loft for a
+    /// connector or end arrow dragged on (#16528): before that it keeps running (and shows when
+    /// done); past it, it is cancelled and the latest value may start.
     #[test]
     fn a_stale_joint_pose_is_cancelled_after_its_budget() {
         let start = |pv: &mut PreviewState| {
@@ -2886,6 +2974,22 @@ mod tests {
         let (_tx, progress) = start(&mut pv);
         pv.poll_at(1, Some(42), 1000.0 + 10.0 * STALE_MOTION_MS);
         assert!(pv.running.is_some() && !progress.is_cancelled());
+
+        // A loft for an end arrow dragged on: the same budget.
+        let mut pv = PreviewState::default();
+        let (_tx, progress) = start(&mut pv);
+        (pv.running_motion, pv.running_loft) = (false, true);
+        pv.poll_at(2, Some(42), 1000.0 + STALE_MOTION_MS - 1.0);
+        assert!(pv.running.is_some() && !progress.is_cancelled(), "within the budget the loft keeps running");
+        pv.poll_at(2, Some(42), 1000.0 + STALE_MOTION_MS);
+        assert!(pv.running.is_none() && progress.is_cancelled(), "past it the loft is left behind");
+        assert!(!pv.running_loft);
+        // A loft that joins or cuts previews its tool, whose inputs do not stream: the same.
+        let mut pv = PreviewState::default();
+        let (_tx, progress) = start(&mut pv);
+        (pv.running_motion, pv.running_loft, pv.running_stream_key, pv.running_tool) = (false, true, None, true);
+        pv.poll_at(2, None, 1000.0 + STALE_MOTION_MS);
+        assert!(pv.running.is_none() && progress.is_cancelled(), "a loft's tool is left behind too");
 
         // Other streamed previews (a fillet radius) keep waiting for their running job.
         let mut pv = PreviewState::default();
@@ -2929,6 +3033,21 @@ mod tests {
         let (_tx, progress) = start(&mut pv);
         pv.poll_at(2, Some(43), 1000.0);
         assert!(pv.running.is_none() && progress.is_cancelled());
+    }
+
+    /// A refusal cleared because the inputs moved on is not their answer when they come back
+    /// (#28187): the preview computes them again, so a loft handle dropped back on a refused
+    /// value is not taken as built, and the refusal shows again.
+    #[test]
+    fn a_return_to_refused_inputs_computes_them_again() {
+        let mut pv = PreviewState::default();
+        pv.poll_at(1, Some(42), 0.0);
+        pv.apply(1, Err("refused".into()));
+        assert_eq!(pv.answer(), Some(Err("refused")));
+        pv.poll_at(2, Some(42), 0.0);
+        pv.poll_at(1, Some(42), 0.0);
+        assert_eq!(pv.answer(), None, "not built, and not refused until computed again");
+        assert_ne!(pv.shown_key, Some(1), "the refused inputs are computed again");
     }
 
     /// A plugin preview for inputs since changed is cancelled at once (#22297): its result would
