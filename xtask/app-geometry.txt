@@ -1964,9 +1964,9 @@ crates/render/src/raytrace/image_caustics.rs:prepare_source_powers cross=1
 crates/render/src/raytrace/image_caustics.rs:resolve components=4,dot=2
 crates/render/src/raytrace/image_caustics.rs:sheet components=1,dot=8
 crates/render/src/raytrace/image_direct.rs:Context::pixel_one dot=3
-crates/render/src/raytrace/image_glass_lighting.rs:gather dot=1
-crates/render/src/raytrace/image_glass_lighting.rs:queue dot=1
-crates/render/src/raytrace/image_glass_lighting.rs:response dot=3
+crates/render/src/raytrace/image_glass_lighting/response.rs:gather dot=1
+crates/render/src/raytrace/image_glass_lighting/response.rs:response dot=3
+crates/render/src/raytrace/image_glass_lighting/shadow.rs:queue dot=1
 crates/render/src/raytrace/image_glass_model.rs:resume_sheet components=1,dot=4
 crates/render/src/raytrace/image_glass_model.rs:resume_surface dot=2
 crates/render/src/raytrace/image_glass_model.rs:sheet_step dot=3
