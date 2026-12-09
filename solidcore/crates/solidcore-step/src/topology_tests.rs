@@ -4788,7 +4788,11 @@ fn face_domain_sliver_at_a_natural_bound() {
 fn face_domain_floor_as_wide_as_the_natural_range() {
     let (n0, n1, tol) = (0.003, 0.023, 0.01);
     let knots = vec![n0, n0, n1, n1];
-    let patch = BSurface::Spline { u_knots: knots.clone(), v_knots: knots, points: vec![vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], vec![[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]] };
+    let patch = BSurface::Spline {
+        u_knots: knots.clone(),
+        v_knots: knots,
+        points: vec![vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], vec![[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]],
+    };
     // an interior sliver across u, the whole range across v
     let pcs = vec![vec![Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.010, n0], [0.0115, n1]] }]];
     let d = face_domain_with_min_span(&patch, &pcs, OPEN_DOMAIN_SPAN.max(2.0 * tol)).unwrap();

@@ -1115,7 +1115,8 @@ fn collapse_sliver_with_env(
     if reversed {
         edge::reverse_orientation(k, b, gone)?;
     }
-    let Some(collapsed_other) = collapse_two_edge_face_pair(k, b, env, f, keep, gone, TwoEdgeLoopArea::Skip)?
+    let Some(collapsed_other) =
+        collapse_two_edge_face_pair(k, b, env, f, keep, gone, TwoEdgeLoopArea::Skip)?
     else {
         return Ok(None);
     };
