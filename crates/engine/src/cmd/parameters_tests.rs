@@ -749,6 +749,27 @@ fn a_text_that_reads_like_a_built_one_exports_so_an_import_gives_it_back() {
     }
 }
 
+/// A text as typed with a space at an end, or in quotes itself, stays that text through
+/// `parameters.export` and `parameters.import`, CSV and JSON: the import takes one pair of quotes
+/// and the outer spaces off what it reads, so the export writes such a text quoted.
+#[test]
+fn a_text_with_its_own_quotes_or_a_space_at_an_end_exports_so_an_import_gives_it_back() {
+    let mut s = Session::default();
+    let typed = [("prefix", "'Part '"), ("dash", "' - '"), ("quoted", "'\"A\"'"), ("single", "'''tis'''"), ("formula", "' =x '")];
+    for (name, expression) in typed {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": expression, "unit": "text"}));
+    }
+    let texts = |s: &Session| typed.map(|(name, _)| s.doc.text_param(name).map(|p| (p.text.clone(), p.built)));
+    let before = texts(&s);
+    assert_eq!(before, ["Part ", " - ", "\"A\"", "'tis'", " =x "].map(|text| Some((text.to_string(), false))));
+    for format in ["csv", "json"] {
+        let text = run(&mut s, "parameters.export", json!({"format": format}))["text"].as_str().unwrap_or_default().to_string();
+        let mut t = Session::default();
+        run(&mut t, "parameters.import", json!({"text": text}));
+        assert_eq!(texts(&t), before, "{format}: {text}");
+    }
+}
+
 /// #26038: a text parameter typed as a words expression that reads a count (`"STRIP-" + k`) keeps
 /// the expression and follows the count. `parameters.add`, `parameters.change`, `parameters.list`
 /// and `expr.evaluate` show what it comes to now; a rename follows into it, deleting the count is
