@@ -5079,15 +5079,21 @@ impl Session {
         let previous_copies = if track_copy_appearances { self.snapshot_copy_bodies() } else { std::collections::HashMap::new() };
         // Undo, redo, a rolled-back batch or a cancelled sketch may have put back a design with an
         // older id counter: an edit starts past every id the session gave out (#28014), as part of
-        // the edit's own step, so a replay of the journal takes it the same way.
-        if outermost
+        // the edit's own step, so a replay of the journal takes it the same way. A command that
+        // then leaves the design as it found it gets the design back without the raise (below), so
+        // it changes nothing and keeps what can be redone. A weak handle, so an edit is not made to
+        // copy the design.
+        let raised = if outermost
             && live.is_none()
             && spec.undoable
             && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
             && self.doc.next_id < self.issued_ids
         {
             self.doc_mut().next_id = self.issued_ids;
-        }
+            Some(Arc::downgrade(&self.doc))
+        } else {
+            None
+        };
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match live {
             Some(run) => run(self, params),
             None => (spec.run)(self, params).map(|v| (v, None)),
@@ -5100,6 +5106,9 @@ impl Session {
                 Err(EngineError::Internal(spec.id.to_string(), msg))
             }
         };
+        if raised.and_then(|raised| raised.upgrade()).is_some_and(|raised| Arc::ptr_eq(&raised, &self.doc)) {
+            self.doc = before.doc.clone();
+        }
         // A virtual component holds nothing, whichever change tries to put something in it (opening
         // a design, which no undo step follows, reads it as it is).
         let r = match r {
