@@ -5,6 +5,7 @@ pub mod shape;
 
 use std::f64::consts::PI;
 
+use cad_geom::vector::{EFF_ZERO_SQ, angle_between};
 use cad_values::Vec3;
 use solidcraft_math::Vec3Geom;
 
@@ -180,7 +181,7 @@ pub fn rounded(poses: &[Vec<Vec3>], corners: &[(usize, f64)]) -> Option<Vec<Roun
         return None;
     }
     valid_corners(anchors, corners)?;
-    Some(poses.iter().enumerate().map(|(sample, pose)| RoundedSample { sample, outcome: rounded_pose(pose, corners, 0).0 }).collect())
+    Some(poses.iter().enumerate().map(|(sample, pose)| RoundedSample { sample, outcome: rounded_pose(pose, corners, false).0 }).collect())
 }
 
 fn valid_corners(anchors: usize, corners: &[(usize, f64)]) -> Option<()> {
@@ -224,9 +225,9 @@ impl ArcAt {
 }
 
 /// One pose's outcome: the setbacks each corner's arc takes off its spans, then whether any
-/// span is short of them; and where they all fit, the centreline the view draws (each bend
-/// tessellated to `steps` segments; `steps` 0 builds none).
-fn rounded_pose(pose: &[Vec3], corners: &[(usize, f64)], steps: usize) -> (RoundedOutcome, Option<Vec<Vec3>>) {
+/// span is short of them; and with `build`, each corner's arc by its anchor (none where the
+/// route turns by no angle), in the order the route runs.
+fn rounded_pose(pose: &[Vec3], corners: &[(usize, f64)], build: bool) -> (RoundedOutcome, Vec<Option<ArcAt>>) {
     let legs = spans_of(pose);
     // A leg this short has no direction the numbers can read at this pose's size: the pose's
     // points are placed to a point of at most this size, whose last bits its length lives in.
@@ -239,15 +240,15 @@ fn rounded_pose(pose: &[Vec3], corners: &[(usize, f64)], steps: usize) -> (Round
     let mut from_end = vec![(0.0, 0.0, 0.0); legs.len()];
     // Each corner's arc, by its anchor, in the order the route runs: what the centreline is
     // drawn from. A turn of no angle takes nothing and adds no arc, so it draws none.
-    let mut built: Vec<Option<ArcAt>> = if steps == 0 { Vec::new() } else { (0..pose.len()).map(|_| None).collect() };
+    let mut built: Vec<Option<ArcAt>> = if build { (0..pose.len()).map(|_| None).collect() } else { Vec::new() };
     let mut arcs = 0.0;
     for &(corner, r) in corners {
         let ((a, la), (b, lb)) = (legs[corner - 1], legs[corner]);
         if la == 0.0 || lb == 0.0 {
-            return (RoundedOutcome::Unrounded { corner, reason: Unrounded::Coincident }, None);
+            return (RoundedOutcome::Unrounded { corner, reason: Unrounded::Coincident }, Vec::new());
         }
         if la <= unreadable || lb <= unreadable {
-            return (RoundedOutcome::UnresolvedCorner { corner, reason: Unresolved::Coincident }, None);
+            return (RoundedOutcome::UnresolvedCorner { corner, reason: Unresolved::Coincident }, Vec::new());
         }
         // The turn's sine and cosine of the legs' unit directions: the raw legs' cross
         // product squares away to nothing long before its angle does, and the unit
@@ -257,10 +258,10 @@ fn rounded_pose(pose: &[Vec3], corners: &[(usize, f64)], steps: usize) -> (Round
         let cross = u.cross(v);
         let (sin, cos) = (cross.len(), u.dot(v));
         if sin == 0.0 && cos < 0.0 {
-            return (RoundedOutcome::Unrounded { corner, reason: Unrounded::FoldBack }, None);
+            return (RoundedOutcome::Unrounded { corner, reason: Unrounded::FoldBack }, Vec::new());
         }
         if cos < 0.0 && sin < 64.0 * f64::EPSILON {
-            return (RoundedOutcome::UnresolvedCorner { corner, reason: Unresolved::Reversal }, None);
+            return (RoundedOutcome::UnresolvedCorner { corner, reason: Unresolved::Reversal }, Vec::new());
         }
         // The half-angle tangent r · tan(θ/2), in the form that keeps its precision on each
         // side of a right angle; a turn of no angle takes nothing and adds no arc.
@@ -322,21 +323,7 @@ fn rounded_pose(pose: &[Vec3], corners: &[(usize, f64)], steps: usize) -> (Round
     } else {
         RoundedOutcome::Fits(length)
     };
-    if !matches!(outcome, RoundedOutcome::Fits(_)) || steps == 0 {
-        return (outcome, None);
-    }
-    // The centreline the view draws: each anchor the route passes through, each rounded
-    // corner its arc from where it leaves the incoming span, in the order the route runs.
-    let mut line = Vec::new();
-    for (&point, arc) in pose.iter().zip(built) {
-        if let Some(arc) = arc {
-            line.push(arc.from);
-            line.extend((1..=steps).map(|k| arc.point(k, steps)));
-        } else {
-            line.push(point);
-        }
-    }
-    (outcome, Some(line))
+    (outcome, built)
 }
 
 /// One pose's rounded centreline, as the ordered polyline the view draws: each anchor the
@@ -348,7 +335,77 @@ pub fn centreline(pose: &[Vec3], corners: &[(usize, f64)], steps: usize) -> Opti
         return None;
     }
     valid_corners(pose.len(), corners)?;
-    rounded_pose(pose, corners, steps).1.filter(|line| line.iter().all(|p| p.is_finite()))
+    let (outcome, built) = rounded_pose(pose, corners, true);
+    if !matches!(outcome, RoundedOutcome::Fits(_)) {
+        return None;
+    }
+    // Each anchor the route passes through, each rounded corner its arc from where it leaves
+    // the incoming span, in the order the route runs.
+    let mut line = Vec::new();
+    for (&point, arc) in pose.iter().zip(built) {
+        if let Some(arc) = arc {
+            line.push(arc.from);
+            line.extend((1..=steps).map(|k| arc.point(k, steps)));
+        } else {
+            line.push(point);
+        }
+    }
+    line.iter().all(|p| p.is_finite()).then_some(line)
+}
+
+/// Why a route's anchors cannot be laid as exact lines and arcs ([`laid_arcs`]).
+#[derive(Debug)]
+pub enum LaidError {
+    /// The anchors or corners are not usable.
+    Invalid,
+    /// The corners' arcs do not fit, or cannot be read, at the pose.
+    Rounding(RoundedOutcome),
+    /// The route turns at anchor `corner`, which it does not round: a sharp corner, which no
+    /// swept tube turns.
+    Sharp { corner: usize },
+}
+
+/// The route through `pose` as exact lines and circular arcs, tangent where they join: straight
+/// between anchors, and round at each corner `corners` marks (its anchor's place in the route
+/// and its bend radius), as [`centreline`] draws it. Anchors the route passes straight through,
+/// or that sit on their neighbour, join one line. A corner it turns without rounding, or arcs
+/// that do not fit, are refused ([`LaidError`]).
+pub fn laid_arcs(pose: &[Vec3], corners: &[(usize, f64)]) -> Result<Vec<shape::PathSpan>, LaidError> {
+    if pose.len() < 2 || pose.iter().any(|p| !p.is_finite()) || (!corners.is_empty() && valid_corners(pose.len(), corners).is_none()) {
+        return Err(LaidError::Invalid);
+    }
+    let (outcome, mut built) = if corners.is_empty() { (RoundedOutcome::Fits(0.0), Vec::new()) } else { rounded_pose(pose, corners, true) };
+    if !matches!(outcome, RoundedOutcome::Fits(_)) {
+        return Err(LaidError::Rounding(outcome));
+    }
+    built.resize_with(pose.len(), || None);
+    let mut out = Vec::new();
+    let mut from = pose[0];
+    let line_to = |out: &mut Vec<shape::PathSpan>, a: Vec3, b: Vec3| {
+        if (b - a).len() > 0.0 {
+            out.push(shape::PathSpan::Line { a, b });
+        }
+    };
+    for i in 1..pose.len() - 1 {
+        if let Some(arc) = built[i].take() {
+            line_to(&mut out, from, arc.from);
+            // The corner's arc: leaving where it meets the incoming span, along it, to where it meets
+            // the outgoing one.
+            out.push(cad_geom::arc_fit::arc_leaving(arc.from, arc.along, arc.to));
+            from = arc.to;
+            continue;
+        }
+        // Not rounded: the route must pass straight on (or the anchor sit on a neighbour).
+        let turn = angle_between((pose[i] - pose[i - 1]).into(), (pose[i + 1] - pose[i]).into(), EFF_ZERO_SQ);
+        if turn.is_some_and(|t| t > 1e-9) {
+            return Err(LaidError::Sharp { corner: i });
+        }
+    }
+    line_to(&mut out, from, pose[pose.len() - 1]);
+    if out.is_empty() {
+        return Err(LaidError::Invalid);
+    }
+    Ok(out)
 }
 /// The depth of a circular arc with chord `d` and arc length `length`. With a vanishing chord
 /// the arc tends to a circle, and its depth tends to the diameter.
@@ -714,6 +771,29 @@ mod tests {
         let straight = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 0.0)];
         let line = centreline(&straight, &[(1, 5.0)], 16).unwrap();
         assert_eq!(line, straight.to_vec());
+    }
+
+    /// The rounded route as exact pieces: a line to the arc, the R5 quarter circle about
+    /// (5, 5, 0), a line on; anchors passed straight through join one line; a corner turned
+    /// unrounded, or arcs that do not fit, are refused and named.
+    #[test]
+    fn the_route_lays_as_exact_lines_and_arcs() {
+        use super::{LaidError, laid_arcs, shape::PathSpan};
+        let pose = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 0.0)];
+        let pieces = laid_arcs(&pose, &[(1, 5.0)]).unwrap();
+        assert_eq!(pieces.len(), 3, "{pieces:?}");
+        assert_eq!(pieces[0], PathSpan::Line { a: Vec3::ZERO, b: Vec3::new(5.0, 0.0, 0.0) });
+        let PathSpan::Arc { a, center, axis, angle } = pieces[1] else { panic!("{pieces:?}") };
+        assert!(a.dist(Vec3::new(5.0, 0.0, 0.0)) < 1e-9 && center.dist(Vec3::new(5.0, 5.0, 0.0)) < 1e-9, "{pieces:?}");
+        assert!(axis.dist(Vec3::new(0.0, 0.0, 1.0)) < 1e-9 && (angle - PI / 2.0).abs() < 1e-12, "{pieces:?}");
+        let PathSpan::Line { a, b } = pieces[2] else { panic!("{pieces:?}") };
+        assert!(a.dist(Vec3::new(10.0, 5.0, 0.0)) < 1e-9 && b == pose[2], "{pieces:?}");
+        let straight = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 0.0)];
+        assert_eq!(laid_arcs(&straight, &[]).unwrap(), vec![PathSpan::Line { a: Vec3::ZERO, b: straight[3] }]);
+        assert!(matches!(laid_arcs(&pose, &[]), Err(LaidError::Sharp { corner: 1 })));
+        let tight = [Vec3::ZERO, Vec3::new(5.0, 0.0, 0.0), Vec3::new(5.0, 5.0, 0.0)];
+        assert!(matches!(laid_arcs(&tight, &[(1, 10.0)]), Err(LaidError::Rounding(RoundedOutcome::Short { .. }))));
+        assert!(matches!(laid_arcs(&[Vec3::ZERO], &[]), Err(LaidError::Invalid)));
     }
 
     #[test]
