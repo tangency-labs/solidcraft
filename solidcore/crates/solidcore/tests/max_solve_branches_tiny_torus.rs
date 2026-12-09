@@ -32,11 +32,20 @@ fn max_solve_branches_tiny_torus_booleans_finish() {
     // times rho from R - r to R + r, splitting at sqrt(2) a. The difference
     // keeps the rest of the box's exact volume.
     let overlap = 2.974_832_184_27e-13;
+    // Since R - r < sqrt(2) a < R + r, the two arcs on x = a and one on each
+    // y = +/-a meet at four vertices on the vertical box edges. The meridian
+    // at y = 0 is one loop edge separating two torus faces. The outer equator
+    // gives two seam edges, one splitting each y-plane arc. Their junction with
+    // the meridian gives the third seam vertex, so there are six cut arcs and
+    // three seam edges in both results.
+    // Intersection adds two chords and four planar faces. Difference keeps
+    // the six box faces and eight corners, and replaces two box edges with two
+    // segments each, leaving fourteen straight edges.
     let cases = [
-        ("intersection", true, overlap),
-        ("difference", false, 2e-12 - overlap),
+        ("intersection", true, overlap, (6, 11, 7)),
+        ("difference", false, 2e-12 - overlap, (8, 23, 15)),
     ];
-    for (name, intersect, expected) in cases {
+    for (name, intersect, expected_volume, expected_counts) in cases {
         let mut k = Kernel::default();
         let ambient_tolerances = k.tolerances;
         let b = create_box(&mut k, Point3::new(5e-5, -5e-5, -1e-4), 1e-4, 1e-4, 2e-4).unwrap();
@@ -51,10 +60,19 @@ fn max_solve_branches_tiny_torus_booleans_finish() {
         assert!(is_manifold_solid(&result).unwrap(), "{name} must be solid");
         let check = check_brep(&mut k, &mut result, CheckLevel::Level2).unwrap();
         assert!(check.is_valid(), "{name}: {:?}", check.lines());
+        assert_eq!(
+            (
+                result.faces().ids().count(),
+                result.edges().ids().count(),
+                result.vertices().ids().count(),
+            ),
+            expected_counts,
+            "{name}: face, edge and vertex counts"
+        );
         let volume = brep_volume_default(&k, &mut result, 1e-8).unwrap();
         assert!(
-            (volume - expected).abs() <= 1e-4 * expected,
-            "{name}: volume {volume:e}, expected {expected:e}"
+            (volume - expected_volume).abs() <= 1e-4 * expected_volume,
+            "{name}: volume {volume:e}, expected {expected_volume:e}"
         );
     }
 }
