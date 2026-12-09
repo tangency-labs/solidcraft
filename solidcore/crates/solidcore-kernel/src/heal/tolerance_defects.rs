@@ -4480,11 +4480,16 @@ fn fold_hairpin_keep_short(
     let Ok(unlink) = <[EdgeuseId; 4]>::try_from(unlink) else {
         return Ok(false);
     };
+    let keep_tolerance = edge::tolerance(b, keep)?;
     if !crate::topology::brep::p3::fold_two_edge_hairpin(
         k, b, env, face, loop_id, unlink, keep, gone,
     )? {
         return Ok(false);
     }
+    // The helper gives `keep` the larger of the two tolerances. `keep`'s curve is unchanged on
+    // `other_short`, and the planner certified it within `GAP_SHARE` of its own tolerance on
+    // `other_long` (`other_long_gap`): it keeps its tolerance, so the fold grows none.
+    b.edge_mut(keep)?.tolerance = keep_tolerance;
     for eu in [rd0, rd1] {
         eu1::delete_uv_trim_curve(b, eu)?;
     }

@@ -202,8 +202,7 @@ fn max_trim_end_distance(k: &Kernel, b: &Brep, v: VertexId, at: Point3) -> Resul
             let Some(surface) = b.face(f)?.surface.as_ref() else {
                 continue;
             };
-            let domain = trim.natural_interval();
-            for (here, t) in [(start, domain.min()), (end, domain.max())] {
+            for (here, t) in trim_end_params(trim, b.edge(e)?.interval, start, end) {
                 if here != Some(v) {
                     continue;
                 }
@@ -226,6 +225,29 @@ fn max_trim_end_distance(k: &Kernel, b: &Brep, v: VertexId, at: Point3) -> Resul
         }
     }
     Ok(Some(worst))
+}
+
+/// The parameters at which a trim ends at its edge's vertices: each natural end, and the
+/// edge's active end where it differs (a pcurve runs on the edge's interval but its spline may
+/// extend past it), paired with the vertex at that end, as [`trim_ends_within`] proves them.
+fn trim_end_params(
+    trim: &Curve,
+    active: Extent1d,
+    start: Option<VertexId>,
+    end: Option<VertexId>,
+) -> Vec<(Option<VertexId>, f64)> {
+    let domain = trim.natural_interval();
+    let mut out = Vec::with_capacity(4);
+    for (here, t, active_t) in [
+        (start, domain.min(), active.min()),
+        (end, domain.max(), active.max()),
+    ] {
+        out.push((here, t));
+        if active_t != t {
+            out.push((here, active_t));
+        }
+    }
+    out
 }
 
 fn reset_vertex_gap_caches(b: &mut Brep, v: VertexId) -> Result<()> {
@@ -863,8 +885,7 @@ fn try_heal_vertex(
                 let Some(f) = eu1::face(b, eu)? else {
                     continue;
                 };
-                let domain = trim.natural_interval();
-                for (here, t) in [(start, domain.min()), (end, domain.max())] {
+                for (here, t) in trim_end_params(trim, b.edge(e)?.interval, start, end) {
                     if here != Some(v) {
                         continue;
                     }
@@ -1810,6 +1831,7 @@ fn try_rebuild_loop_trims(
     }
 
     let restore_all = |b: &mut Brep,
+                       cache: &mut ClearanceCache,
                        trims: Vec<EdgeuseTrimSnapshot>,
                        edges: &BTreeMap<EdgeId, (f64, Extent1d)>,
                        verts: &BTreeMap<VertexId, f64>|
@@ -1819,6 +1841,9 @@ fn try_rebuild_loop_trims(
                 edge::set_interval(b, e, &ivl)?;
             }
             b.edge_mut(e)?.tolerance = tol;
+            // a box the trial cached over its own interval must not stand for the restored one
+            cache.forget_edge_box(e);
+            cache.invalidate_edge(b, e)?;
         }
         for snap in trims {
             snap.restore(b)?;
@@ -1926,11 +1951,11 @@ fn try_rebuild_loop_trims(
     match attempt {
         Ok(true) => Ok(edge_eus.len()),
         Ok(false) => {
-            restore_all(b, trim_snaps, &seen_edges, &seen_verts)?;
+            restore_all(b, cache, trim_snaps, &seen_edges, &seen_verts)?;
             Ok(0)
         }
         Err(err) => {
-            let _ = restore_all(b, trim_snaps, &seen_edges, &seen_verts);
+            let _ = restore_all(b, cache, trim_snaps, &seen_edges, &seen_verts);
             Err(err)
         }
     }
@@ -2435,6 +2460,97 @@ mod tests {
                 .chain(after.pointer_reports.reports().iter())
                 .filter(|r| !r.ok)
                 .collect::<Vec<_>>()
+        );
+    }
+
+    /// A pcurve that runs past its edge's interval, off its vertex only at the edge's active
+    /// start: the vertex grows to cover that end, not only the pcurve's natural ends.
+    #[test]
+    fn heals_trim_gap_at_the_active_end_of_a_longer_pcurve() {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::crv_basic::Curve as Nurbs;
+
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)
+                .unwrap();
+        let gap = 2.5e-4;
+        let (owner_eu, trim, f) = b
+            .edge_list()
+            .iter()
+            .flat_map(|&e| b.edge(e).unwrap().edgeuses.clone())
+            .find_map(|eu| {
+                let (Some(trim), Some(owner)) = eu1::uv_trim_curve(&b, eu).unwrap() else {
+                    return None;
+                };
+                let f = eu1::face(&b, owner).unwrap()?;
+                matches!(trim.kind(), CurveKind::BSpline(_)).then(|| (owner, trim.clone(), f))
+            })
+            .unwrap();
+        let e = eu1::edge(&b, owner_eu).unwrap().unwrap();
+        let active = b.edge(e).unwrap().interval;
+        let (a, c) = (active.min(), active.max());
+        let uv0 = trim.evaluate_point(&k, a).unwrap();
+        let uv1 = trim.evaluate_point(&k, c).unwrap();
+        let dom = b.face(f).unwrap().uv_domain;
+        let (cx, cy) = (
+            0.5 * (dom.min().x + dom.max().x),
+            0.5 * (dom.min().y + dom.max().y),
+        );
+        let (dx, dy) = (cx - uv0.x, cy - uv0.y);
+        let len = (dx * dx + dy * dy).sqrt();
+        let template = match trim.kind() {
+            CurveKind::BSpline(bs) => bs.nurb_ref().unwrap().cpts()[0],
+            other => panic!("expected BSpline trim curve, got {other:?}"),
+        };
+        let at = |x: f64, y: f64| {
+            let mut p = template;
+            let w = if p.w == crate::nurbs::math::NOW {
+                1.0
+            } else {
+                p.w
+            };
+            p.x = x * w;
+            p.y = y * w;
+            p
+        };
+        // natural ends on the vertices; the active start `gap` off its vertex, into the face
+        let nurb = Nurbs::new(
+            vec![
+                at(uv0.x, uv0.y),
+                at(uv0.x + gap * dx / len, uv0.y + gap * dy / len),
+                at(uv1.x, uv1.y),
+                at(uv1.x, uv1.y),
+            ],
+            1,
+            vec![a - 1.0, a - 1.0, a, c, c + 1.0, c + 1.0],
+        )
+        .unwrap();
+        let longer = Curve::from(crate::nurbs::b_spline_curve::BSplineCurve::from_nurb(
+            nurb, 2, false,
+        ));
+        eu1::set_uv_trim_curve(
+            &mut b,
+            owner_eu,
+            eu1::UvTrimCurveArg::New(Box::new(longer)),
+            0.0,
+            true,
+            None,
+        )
+        .unwrap();
+
+        let healed = edit_brep(&mut k, &mut b, |k, b, scope| {
+            heal_bad_gaps(k, b, scope.env, 0.2)
+        })
+        .unwrap();
+        let widest = healed
+            .grown_vertices
+            .iter()
+            .map(|g| g.certified_gap)
+            .fold(0.0, f64::max);
+        assert!(
+            widest >= gap * (1.0 - 1e-9),
+            "the vertex must be certified for the gap at the edge's active end: {healed:?}"
         );
     }
 

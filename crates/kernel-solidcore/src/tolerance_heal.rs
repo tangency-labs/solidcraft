@@ -830,8 +830,10 @@ fn promote_unskipped_assert_valid(
         let extra = n.saturating_sub(skipped_classes.get(&k).copied().unwrap_or(0));
         if extra > 0 {
             let entry = was.entry(k).or_insert(0);
-            *entry = if take_sum { (*entry).saturating_add(extra) } else { (*entry).max(extra) };
-            *failures = failures.saturating_add(extra);
+            let counted = *entry;
+            *entry = if take_sum { counted.saturating_add(extra) } else { counted.max(extra) };
+            // only what the class gained: a failure the baseline already counted is not added twice
+            *failures = failures.saturating_add(*entry - counted);
         }
     }
 }
@@ -942,6 +944,25 @@ fn kind(line: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::validation::FailedTest;
+
+    /// A Test #34 failure SMLib's own baseline already counts, exposed again by the unskipped
+    /// ops check, adds nothing to the baseline's total.
+    #[test]
+    fn an_unskipped_failure_already_counted_is_not_counted_twice() {
+        let line = "SmFace::Test #34 Coincident: partially coincident edges [owner SmFace]";
+        let mut was = BTreeMap::from([("SmFace::Test #34".to_string(), 1)]);
+        let mut failures = 2;
+        let before = solidcore_ops::check::CheckReport { failures: 1, text: "SmBrep::Test #0 Bad Gap [owner SmEdgeuse]\n".into() };
+        let unskipped = solidcore_ops::check::CheckReport { failures: 2, text: format!("SmBrep::Test #0 Bad Gap [owner SmEdgeuse]\n{line}\n") };
+        promote_unskipped_assert_valid(&mut was, &mut failures, &before, &unskipped, false);
+        assert_eq!(was.get("SmFace::Test #34"), Some(&1));
+        assert_eq!(failures, 2, "the #34 SMLib counted is not added again");
+        // a class SMLib's baseline did not see is still credited
+        let mut was = BTreeMap::new();
+        let mut failures = 2;
+        promote_unskipped_assert_valid(&mut was, &mut failures, &before, &unskipped, false);
+        assert_eq!((was.get("SmFace::Test #34"), failures), (Some(&1), 3));
+    }
 
     fn failed(tests: &[(&str, usize)]) -> CheckFailure {
         CheckFailure {

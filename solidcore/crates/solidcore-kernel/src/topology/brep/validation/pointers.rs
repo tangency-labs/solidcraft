@@ -1541,6 +1541,12 @@ impl ClearanceCache {
         Ok(())
     }
 
+    /// Forgets the raw box cached for edge `e`'s curve over its interval, after the interval
+    /// or the curve changes (a restored interval included); the next probe recomputes it.
+    pub(crate) fn forget_edge_box(&mut self, e: EdgeId) {
+        self.edge_raw.remove(&e);
+    }
+
     /// Invalidates cached loose face boxes incident to edge `e` (and its endpoints) after `e`
     /// grows or changes.
     pub(crate) fn invalidate_edge(&mut self, b: &Brep, e: EdgeId) -> Result<()> {

@@ -5051,11 +5051,40 @@ fn hairpin_fold_reports_the_far_piece_movement() {
     let healed = healed.unwrap_or_else(|| panic!("the hairpins must fold: {report:?}"));
     assert!(report.after.as_ref().unwrap().is_valid(), "{report:?}");
     assert!(healed.body.check(CheckLevel::All).unwrap().is_valid());
+    // the stored end moved by exactly this much (a difference of two doubles near 10)
+    let moved = (10.0 + shift) - 10.0;
     assert!(
-        report.largest_bound >= 0.9 * shift,
-        "the far piece moved {shift} mm, the bound says {}: {report:?}",
+        report.largest_bound >= moved,
+        "the far piece moved {moved} mm, the bound says {}: {report:?}",
         report.largest_bound
     );
+}
+
+#[test]
+fn hairpin_with_a_tighter_short_edge_folds_without_growing_a_tolerance() {
+    // The L-block hairpin whose short folded-back edges hold half the tolerance of the long
+    // side edges they fold onto: both hairpins fold, the heal keeps its result, and no edge
+    // ends up wider than any edge was.
+    let mut rec = hairpin_l_block();
+    let short = |p: &[f64; 3]| (p[0] - 5.0e-5).abs() < 1e-12 && (p[1] + 1.0e-7).abs() < 1e-12;
+    let corner = |p: &[f64; 3]| p[0].abs() < 1e-12 && p[1].abs() < 1e-12;
+    let mut halved = 0;
+    for e in &mut rec.edges {
+        if let Curve::Line { start, end } = &e.curve {
+            if (short(start) && corner(end)) || (corner(start) && short(end)) {
+                e.tolerance = 5.0e-6;
+                halved += 1;
+            }
+        }
+    }
+    assert_eq!(halved, 2, "the bottom and top short edges");
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    let healed = healed.unwrap_or_else(|| panic!("the hairpins must fold: {report:?}"));
+    assert_eq!(report.folded_hairpins, 2, "{report:?}");
+    assert!(report.after.as_ref().unwrap().is_valid(), "{report:?}");
+    let widest = rec.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+    assert!(healed.record.edges.iter().all(|e| e.tolerance <= widest));
 }
 
 #[test]
