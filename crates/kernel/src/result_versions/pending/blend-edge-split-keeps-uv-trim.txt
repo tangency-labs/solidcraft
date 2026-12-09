@@ -1,0 +1,1 @@
+blend: an edge split keeps the UV trim curve its split point lies on, so a fillet that splits an edge gives a slightly different result (#29335)
