@@ -114,6 +114,12 @@ pub enum WeldNotice {
     PicksSkipped {
         count: usize,
     },
+    /// A fillet's convex face asked `asked` high is too high for its narrow face (a sharp corner):
+    /// drawn `height` high, the most that fits (Q135).
+    FaceHeightReduced {
+        asked: f64,
+        height: f64,
+    },
 }
 
 impl WeldNotice {
@@ -137,6 +143,9 @@ impl WeldNotice {
                 "No penetration is drawn: the throat with penetration (s) has to be larger than the weld's throat ({throat:.1} mm). It is the throat plus the depth fused past the corner."
             )),
             Self::PicksSkipped { count } => Some(format!("{count} of the picks name no inside corner and were left out.")),
+            Self::FaceHeightReduced { asked, height } => Some(format!(
+                "A convex face {asked:.2} mm high does not fit on this narrow fillet: it is drawn {height:.2} mm high, the most that fits."
+            )),
             Self::PassesNotShown => Some("Passes are shown on straight grooves only for now.".to_owned()),
             Self::PlugGap { gap } => Some(format!("The part below lies {gap:.2} mm under the hole: the gap is not filled.")),
             Self::AllAround => Some("The picked edges close a loop: the weld runs all around and has no ends.".to_owned()),
@@ -673,7 +682,7 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
             }
         }
     }
-    let attempt_with = |picks: &[FilletPick], size: FilletSize, other_side: bool| {
+    let attempt_face = |picks: &[FilletPick], size: FilletSize, other_side: bool, face: FilletFace| {
         fillet_weld(&FilletWeld {
             part: parts[order[0]].1,
             others: order[1..].iter().map(|&i| parts[i].1).collect(),
@@ -687,6 +696,7 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
             level,
         })
     };
+    let attempt_with = |picks: &[FilletPick], size: FilletSize, other_side: bool| attempt_face(picks, size, other_side, face);
     use crate::weld_fillet::FilletRefusal as R;
     // (an edge between two separate parts is already named by the two faces meeting there:
     // `fillet_joints`)
@@ -715,6 +725,27 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
     // the joints made directly stand even where the rest make no bead
     if built.is_err() && !quick_bodies.is_empty() {
         return Ok(BuiltWeld { bodies: quick_bodies, notices: vec![WeldNotice::PicksSkipped { count: skipped + picks.len() }] });
+    }
+    // a convex face too high for a sharp corner's narrow face: the kernel names the highest crest
+    // that fits ("the largest Sagitta that fits is 0.1"); built a little under it, the user told
+    // (Q135)
+    let mut lowered = None;
+    let crest = match (&built, face) {
+        (Err(e), FilletFace::Convex { height: asked }) => e.to_string().split("Sagitta that fits is ").nth(1).and_then(|rest| {
+            let number: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+            number.parse::<f64>().ok().map(|fits| (fits, asked))
+        }),
+        _ => None,
+    };
+    if let Some((fits, asked)) = crest
+        && fits > 0.0
+        && fits < asked
+    {
+        let height = 0.98 * fits;
+        if let Ok(f) = attempt_face(&picks, size, other_side, FilletFace::Convex { height }) {
+            built = Ok(f);
+            lowered = Some(WeldNotice::FaceHeightReduced { asked, height });
+        }
     }
     // a size that does not fit: the user is told which size was used
     let mut shrunk = None;
@@ -758,6 +789,7 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
                 return Err(WeldBuildRefusal::Picks("this joint has no other side: nothing stands behind the part picked"));
             }
             let mut notices: Vec<WeldNotice> = f.notices.into_iter().map(WeldNotice::Fillet).collect();
+            notices.extend(lowered);
             if let Some(share) = shrunk {
                 notices.push(WeldNotice::SizeReduced { share });
             }
@@ -829,8 +861,21 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
                 }
             };
             let options = FillOptions { face: contour(s), second_face: None, depth: None };
-            let f = fillet_weld_between(pair, joint, legs, &options, s, level)?;
-            Ok(BuiltWeld { bodies: vec![f.body], notices: f.notices.into_iter().map(WeldNotice::FilletApart).collect() })
+            let mut reduced = Vec::new();
+            let f = match (fillet_weld_between(pair, joint, legs, &options, s, level), options.face) {
+                // a convex face too high for a sharp corner's narrow face: built at the height
+                // that fits, the user told (Q135)
+                (Err(crate::weld_fillet_apart::FilletRefusal::Fill { fit: Some(height), .. }), Contour::Convex { height: asked })
+                    if height > 0.0 && height < asked =>
+                {
+                    reduced.push(WeldNotice::FaceHeightReduced { asked, height });
+                    fillet_weld_between(pair, joint, legs, &FillOptions { face: Contour::Convex { height }, ..options }, s, level)?
+                }
+                (built, _) => built?,
+            };
+            let mut notices: Vec<WeldNotice> = f.notices.into_iter().map(WeldNotice::FilletApart).collect();
+            notices.extend(reduced);
+            Ok(BuiltWeld { bodies: vec![f.body], notices })
         }
         Err(e) => Err(e.into()),
     }
