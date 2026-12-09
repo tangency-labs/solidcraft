@@ -438,8 +438,10 @@ fn named_curve_identities(
 }
 
 /// The curves of a section that exact face names pair with held ones, wherever the faces moved to:
-/// a pair of the same kind of curve is the same curve, a line reversed when it now runs the other
-/// way. No geometry decides which curve is which, only that the pair is the same kind.
+/// a pair of the same kind of curve is the same curve. No geometry decides which curve is which,
+/// only that the pair is the same kind. A line's direction is witnessed when it runs exactly the
+/// same way or exactly the other way as it did ([`solidcraft_kernel::points::same_direction`]);
+/// a line that turned has no witness here (`None`), and the rebuild settles it from its ends.
 fn face_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(usize, usize)]) -> BTreeMap<usize, (usize, Option<bool>)> {
     names
         .iter()
@@ -448,7 +450,15 @@ fn face_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(u
             match (a, b) {
                 (LCurve::Line(a0, a1), LCurve::Line(b0, b1)) => {
                     let (was, now) = (*old.get(*a1)? - *old.get(*a0)?, *lay.pts.get(*b1)? - *lay.pts.get(*b0)?);
-                    Some((i, (j, Some(was.dot(now) < 0.0))))
+                    let (was, now) = ([was.x, was.y, 0.0], [now.x, now.y, 0.0]);
+                    let back = [-now[0], -now[1], 0.0];
+                    let same = |a: [f64; 3], b: [f64; 3]| solidcraft_kernel::points::same_direction(a, b);
+                    let reverse = match (same(was, now), same(was, back)) {
+                        (true, false) => Some(false),
+                        (false, true) => Some(true),
+                        _ => None,
+                    };
+                    Some((i, (j, reverse)))
                 }
                 (LCurve::Circle(..), LCurve::Circle(..)) | (LCurve::Ellipse(..), LCurve::Ellipse(..)) => Some((i, (j, Some(false)))),
                 (LCurve::Arc(..), LCurve::Arc(..)) | (LCurve::Conic(..), LCurve::Conic(..)) => Some((i, (j, Some(false)))),
@@ -462,13 +472,14 @@ fn face_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(u
 /// names pair (`identities`, from [`face_curve_identities`]): a point is where its paired curves
 /// put it when all of them that run through it agree, and no other point goes there. Where the
 /// curves through a point disagree (a corner between a face that moved and one that did not), the
-/// match by place stands, unless the point it found is another's by its faces.
+/// match by place stands, unless the point it found is another's by its faces. A line whose
+/// direction is not witnessed puts its ends nowhere: the match by place stands for them.
 fn face_points(map: &mut [Option<usize>], cur: &[LCurve], lay: &Layout, identities: &BTreeMap<usize, (usize, Option<bool>)>) {
     let mut seen: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     for (k, (j, reverse)) in identities {
         let pairs: Vec<(usize, usize)> = match (cur.get(*k), lay.curves.get(*j)) {
             (Some(LCurve::Line(a0, a1)), Some(LCurve::Line(b0, b1))) if *reverse == Some(true) => vec![(*a0, *b1), (*a1, *b0)],
-            (Some(LCurve::Line(a0, a1)), Some(LCurve::Line(b0, b1))) => vec![(*a0, *b0), (*a1, *b1)],
+            (Some(LCurve::Line(a0, a1)), Some(LCurve::Line(b0, b1))) if *reverse == Some(false) => vec![(*a0, *b0), (*a1, *b1)],
             (Some(LCurve::Circle(a, _)), Some(LCurve::Circle(b, _))) => vec![(*a, *b)],
             (Some(LCurve::Arc(a0, a1, a2)), Some(LCurve::Arc(b0, b1, b2))) => vec![(*a0, *b0), (*a1, *b1), (*a2, *b2)],
             _ => Vec::new(),
