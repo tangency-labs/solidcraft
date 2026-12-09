@@ -1034,6 +1034,64 @@ pub(super) fn tighten_wide_tolerances(k: &mut Kernel, b: &mut Brep) -> Result<(u
     Ok((tightened_edges, tightened_vertices))
 }
 
+/// The proved width edge `e`'s geometry needs, below `limit`: its trims' gap, twice its
+/// vertices' gaps and its curve's gap to its faces, each enclosed ([`other_needs`] without the
+/// body's and faces' tolerances, and the edge/face gap of [`tighten_wide_tolerances`]). `None`
+/// where any of them is not proved, or not below `limit`. Nothing is changed.
+///
+/// # Errors
+///
+/// Those of the enclosures (the kernel's unported and cancelled statuses).
+pub(super) fn certified_edge_width(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    limit: f64,
+) -> Result<Option<f64>> {
+    if !limit.is_finite() || limit <= 0.0 {
+        return Ok(None);
+    }
+    let Some((needed, _)) = geometric_needs(k, b, e, limit)? else {
+        return Ok(None);
+    };
+    let Some(gap) =
+        super::heal_data::p2::certified_edge_face_gap_capped(k, b, e, limit / 100.0, Some(needed))?
+    else {
+        return Ok(None);
+    };
+    let needed = needed.max(gap);
+    Ok((needed < limit).then_some(needed))
+}
+
+/// Whether `width` is proved wide enough for vertex `v`: twice its enclosed gap to its edges
+/// and faces, and its incident trims' ends ([`tighten_wide_tolerances`]'s vertex rule). The
+/// incident edges' tolerances are read as they stand.
+///
+/// # Errors
+///
+/// Those of the enclosures (the kernel's unported and cancelled statuses).
+pub(super) fn certified_vertex_width(
+    k: &Kernel,
+    b: &mut Brep,
+    v: VertexId,
+    width: f64,
+) -> Result<bool> {
+    if !width.is_finite() || width <= 0.0 {
+        return Ok(false);
+    }
+    let gaps = VertexGaps::read(k, b, v)?;
+    if gaps.missing_curve {
+        return Ok(false);
+    }
+    let Ok(bound) = gaps.bound(k, b, v)? else {
+        return Ok(false);
+    };
+    if (Ivl::from(2.0) * Ivl::from(bound)).hi > width {
+        return Ok(false);
+    }
+    trim_ends_within(k, b, v, width)
+}
+
 /// The width an edge needs without its edge/face gap and the bounds at its vertices that
 /// prove it ([`other_needs`]).
 type OtherNeeds = (f64, Vec<(VertexId, f64)>);
@@ -1043,6 +1101,18 @@ type OtherNeeds = (f64, Vec<(VertexId, f64)>);
 /// that gap is: an edge use without its trim, a trim whose gap is not enclosed, a vertex whose
 /// bound is not, or a width of `limit` or more.
 fn other_needs(k: &Kernel, b: &mut Brep, e: EdgeId, limit: f64) -> Result<Option<OtherNeeds>> {
+    let Some((mut needed, proved)) = geometric_needs(k, b, e, limit)? else {
+        return Ok(None);
+    };
+    needed = needed.max(b.tolerance());
+    for f in edge::faces(b, e, None)? {
+        needed = needed.max(b.face(f)?.tolerance);
+    }
+    Ok((needed < limit).then_some((needed, proved)))
+}
+
+/// [`other_needs`] from the geometry alone: the trims' gap and twice each vertex's gap.
+fn geometric_needs(k: &Kernel, b: &mut Brep, e: EdgeId, limit: f64) -> Result<Option<OtherNeeds>> {
     // A mated pair can store its common trim on either use.
     let mut all_trimmed = true;
     for &eu in &b.edge(e)?.edgeuses {
@@ -1056,10 +1126,7 @@ fn other_needs(k: &Kernel, b: &mut Brep, e: EdgeId, limit: f64) -> Result<Option
     let Some(trim_gap) = crate::query::api_queries::edge_trim_gap_bound(k, b, e, limit)? else {
         return Ok(None);
     };
-    let mut needed = b.tolerance().max(trim_gap);
-    for f in edge::faces(b, e, None)? {
-        needed = needed.max(b.face(f)?.tolerance);
-    }
+    let mut needed = trim_gap;
     let vertices = edge::vertices(b, e, None)?;
     let mut proved = Vec::new();
     for &v in vertices.iter().flatten() {

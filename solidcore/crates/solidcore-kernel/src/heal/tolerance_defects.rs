@@ -4077,11 +4077,13 @@ pub fn heal_short_edges_and_slivers(
     (healed.tightened_edges, healed.tightened_vertices) =
         super::bad_gaps::tighten_wide_tolerances(k, b)?;
     let prior_snap = healed.any_edit().then_some(initial_snap);
-    if super::partial_coincidence::tighten_oversized_tolerances_for_partial_and_loop(
-        k, b, prior_snap,
-    )?
-    .is_some()
+    if let Some((edges, vertices)) =
+        super::partial_coincidence::tighten_oversized_tolerances_for_partial_and_loop(
+            k, b, prior_snap,
+        )?
     {
+        healed.tightened_edges += edges;
+        healed.tightened_vertices += vertices;
         healed.tightened_tolerances = true;
     }
     Ok(healed)

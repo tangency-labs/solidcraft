@@ -198,8 +198,9 @@ fn summarise(healed: &Healed, report: &mut HealReport) {
     report.squeezed_edges = healed.squeezed.len();
     report.re_ended_edges = healed.squeezed.iter().map(|s| s.re_ended.len()).sum();
     report.collapsed_faces = healed.collapsed.len();
-    report.folded_hairpins = healed.folded_hairpins.len();
-    report.rebuilt_trims = healed.rebuilt_trims.len();
+    // (a pinched sliver vertex is merged only as part of a partial fold, counted there)
+    report.folded_hairpins = healed.folded_hairpins.len() + healed.partial_folded_hairpins;
+    report.rebuilt_trims = healed.rebuilt_trims.len() + healed.partial_rebuilt_trims;
     report.cut_pieces = healed.cut_pieces.len();
     report.largest_bound = healed
         .squeezed
