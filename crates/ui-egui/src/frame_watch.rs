@@ -187,8 +187,6 @@ fn to_journal(line: Line) {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) use stuck::Live;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use stuck::{Line, Watcher};
 
