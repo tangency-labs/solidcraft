@@ -807,7 +807,6 @@ pub use tolerance_heal::CurveCuspHeal;
 pub use tolerance_heal::GapRepair;
 pub use tolerance_heal::HealFailure;
 pub use tolerance_heal::HealPreferenceForTests;
-pub use tolerance_heal::SeamHeal;
 pub use tolerance_heal::ToleranceHeal;
 pub use tolerance_heal::heal_curve_cusps;
 pub use tolerance_heal::heal_preference_for_tests;
