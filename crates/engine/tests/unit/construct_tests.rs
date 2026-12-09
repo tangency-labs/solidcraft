@@ -123,6 +123,11 @@ fn renamed_construction_references_survive_edits_and_reopening() {
     run(&mut s, "timeline.edit", json!({"feature": "Fence", "set": {"plane.line": {"type": "axis", "name": "mast"}}}));
     assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "Brace"}))["definition"]["def"]["a"]["feature"], pin);
     assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "Fence"}))["definition"]["plane"]["line"]["feature"], spine);
+    // So may an edit of just the name: `plane.line.name` is read as the stored reference's.
+    run(&mut s, "timeline.edit", json!({"feature": "Brace", "set": {"def.a.name": "Peg"}}));
+    assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "Brace"}))["definition"]["def"]["a"]["feature"], pin);
+    run(&mut s, "timeline.edit", json!({"feature": "Fence", "set": {"plane.line.name": "Mast"}}));
+    assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "Fence"}))["definition"]["plane"]["line"]["feature"], spine);
     run(&mut s, "timeline.edit", json!({"feature": "Mast", "set": {"def.b": {"type": "plane", "plane": {"type": "origin", "name": "XY"}}}}));
     let saved = serde_json::to_vec(&*s.doc).unwrap();
     let mut reopened = Session::new(serde_json::from_slice(&saved).unwrap());

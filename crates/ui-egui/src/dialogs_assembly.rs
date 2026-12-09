@@ -3311,7 +3311,7 @@ fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Value, String>
             Ok(value)
         }
         Sel::ExternalSketchCurve { sketch, id } => feature_ref(*sketch, json!({"type":"sketch_line","sketch":sketch,"curve":id})),
-        Sel::Axis { name, .. } | Sel::Plane { name, .. } => {
+        Sel::Axis { name, feature } | Sel::Plane { name, feature } => {
             let axis = matches!(sel, Sel::Axis { .. });
             if let Some(datum) = solidcraft_engine::doc::construct::DatumRef::parse_key(name) {
                 let [occurrence] = datum.path.as_slice() else {
@@ -3334,11 +3334,18 @@ fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Value, String>
                 let reference = if axis { json!({"type":"origin_axis","axis":name}) } else { json!({"type":"origin_plane","plane":name}) };
                 return Ok(json!({"reference":reference,"occurrence":0}));
             }
-            let mut found = model.construct.iter().filter(|c| c.name == *name);
-            let construction = found.next().ok_or("alignment construction no longer exists")?;
-            if found.next().is_some() {
-                return Err("alignment construction name is ambiguous".into());
-            }
+            // The picked construction by its id (#28984); by its name, when it is the only one.
+            let construction = match feature {
+                Some(id) => model.construct.iter().find(|c| c.feature == *id).ok_or("alignment construction no longer exists")?,
+                None => {
+                    let mut found = model.construct.iter().filter(|c| c.name == *name);
+                    let construction = found.next().ok_or("alignment construction no longer exists")?;
+                    if found.next().is_some() {
+                        return Err("alignment construction name is ambiguous".into());
+                    }
+                    construction
+                }
+            };
             feature_ref(construction.feature, json!({"type":if axis { "construction" } else { "construction_plane" },"feature":construction.feature}))
         }
         _ => Err("select a planar face, cylindrical axis, exact edge, sketch line, axis or plane".into()),

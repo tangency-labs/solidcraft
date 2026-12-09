@@ -575,10 +575,14 @@ impl crate::Feature {
                         parameters.iter().filter(|(old, _)| old.as_str() != variable).map(|(o, n)| (o.clone(), n.clone())).collect();
                     *e = clone_expression(e, &others);
                 }
-                // A 3D constraint held to a construction plane holds the copy's (#28953).
+                // A 3D constraint held to a construction plane holds the copy's (#28953); one held
+                // to a face, the copy's face, by its body and its face's name together.
                 for constraint in &mut sketch.wire_constraints {
                     if let Some(solidcraft_sketch::PlaneOf::Model(plane)) = constraint.kind.plane_mut() {
                         remap_link(&mut plane.source, ids, bodies, 0);
+                        if let Some(n) = plane.face_name.as_mut() {
+                            *n = remap_topology(n, ids, bodies);
+                        }
                     }
                 }
                 for link in &mut sketch.links {
