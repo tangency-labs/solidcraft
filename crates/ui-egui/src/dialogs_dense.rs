@@ -923,6 +923,15 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         }
         Kind::InsertDesign(f) => crate::dialogs_insert_design::rows(host, f),
         Kind::Sketch => {
+            let mut offset = d.extra.get("offset").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| length_default(&app.session, "0"));
+            let before = offset.clone();
+            enter |= render(
+                host,
+                [Field::expr("offset", tr!("constrain.offset"), &mut offset, "").with_quantity(solidcraft_panel_layout::form::Quantity::Length)],
+            );
+            if offset != before {
+                d.extra.insert("offset".into(), json!(offset));
+            }
             let edge_on = edge_on_origin_planes(&app.cam);
             if !edge_on.is_empty() {
                 let text = tr!("sketch_panel.edge_on_hint", planes = &edge_on.join(", "));

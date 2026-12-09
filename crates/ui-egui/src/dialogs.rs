@@ -1270,11 +1270,18 @@ pub struct Refused {
     commands: Result<Vec<(String, Value)>, String>,
     picks: Vec<SelInput>,
     revision: u64,
+    /// Create Sketch starts directly, so its offset is not in `commands`.
+    sketch_offset: Option<Value>,
 }
 
 impl Refused {
     fn now(app: &SolveApp, d: &Dialog) -> Refused {
-        Refused { commands: apply_commands(app, d), picks: d.inputs.clone(), revision: app.session.revision }
+        Refused {
+            commands: apply_commands(app, d),
+            picks: d.inputs.clone(),
+            revision: app.session.revision,
+            sketch_offset: matches!(d.kind, Kind::Sketch).then(|| d.extra.get("offset").cloned()).flatten(),
+        }
     }
 }
 
@@ -7056,6 +7063,15 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // A plane picked for a new sketch starts it right away.
     let mut then_start = None;
+    let sketch_offset = if matches!(d.kind, Kind::Sketch) {
+        d.extra
+            .get("offset")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| crate::length_input::expression(&app.session.doc, text, ValueKind::Length))
+    } else {
+        None
+    };
     if matches!(d.kind, Kind::Sketch)
         && d.extra.remove("fixed_plane").and_then(|v| v.as_bool()).unwrap_or(false)
         && let Some(sel) = d.inputs.first().and_then(|i| i.items.first())
@@ -7064,6 +7080,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         plane["fixed"] = json!(true);
         let before = app.settled_cam();
         let mut params = json!({"plane":plane});
+        if let Some(offset) = &sketch_offset {
+            params["offset"] = json!(offset);
+        }
         if app.preferences.sketch_face_activates_part {
             params["activate_part"] = json!(true);
         }
@@ -7079,9 +7098,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if matches!(d.kind, Kind::Sketch)
         && !cancel
         && d.error.is_none()
+        && (!d.extra.contains_key("offset") || enter || !crate::ui_kit::editor_has_focus(ctx))
         && let Some(sel) = d.inputs.first().and_then(|i| i.items.first()).cloned()
     {
-        match start_sketch(app, &sel) {
+        match start_sketch_with_offset(app, &sel, None, sketch_offset.as_deref()) {
             Ok(()) => {
                 cancel = true;
                 then_start = d.then_start;
@@ -8145,6 +8165,10 @@ pub fn start_sketch(app: &mut SolveApp, sel: &Sel) -> Result<(), String> {
 
 /// A pen stroke belongs to the view it was pressed in, even before that view takes focus.
 pub(crate) fn start_sketch_in_view(app: &mut SolveApp, sel: &Sel, view: Option<u64>) -> Result<(), String> {
+    start_sketch_with_offset(app, sel, view, None)
+}
+
+fn start_sketch_with_offset(app: &mut SolveApp, sel: &Sel, view: Option<u64>, offset: Option<&str>) -> Result<(), String> {
     let mut params = match sel {
         Sel::Plane { name } => json!({ "plane": shown_origin_plane(app, name).unwrap_or_else(|| json!(name)) }),
         Sel::Face { .. } => json!({
@@ -8160,6 +8184,9 @@ pub(crate) fn start_sketch_in_view(app: &mut SolveApp, sel: &Sel, view: Option<u
     }
     if let Some(view) = view {
         params["view"] = json!(view);
+    }
+    if let Some(offset) = offset {
+        params["offset"] = json!(offset);
     }
     let before = app.settled_cam();
     app.run("sketch.create", params).map_err(|error| crate::friendly_error("sketch.create", &error))?;
