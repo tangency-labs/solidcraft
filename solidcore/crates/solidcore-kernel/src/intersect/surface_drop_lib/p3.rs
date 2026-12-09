@@ -115,7 +115,10 @@
 //!   split where the dropped curve crosses it ([`knot_line_crossing`]), before it is
 //!   tested; a span that ends on a line keeps the tangent of the side it came from; and
 //!   the next span's start there is dropped again looking forward, for the tangent of
-//!   the side it runs to. Upstream's spans share one tangent at every joint, so a span
+//!   the side it runs to. A crossing within `Test #15`'s pole tolerance of a span end is
+//!   not split off: the piece between them would be a span the check refuses as
+//!   `Bad Repeated CPts` (#29195), and the corner it turns sits that close to the span
+//!   end. Upstream's spans share one tangent at every joint, so a span
 //!   across a line, or ending a rounding error past one, turns the corner inside itself:
 //!   a notch a fraction of the tolerance deep whose radius of curvature is far below the
 //!   curve's. Where the two sides' tangents agree the joint is as upstream's.
@@ -167,7 +170,7 @@ use crate::geom::geom_utility::p1::line_point_distance;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::point_set::PointContainment;
 use crate::geom::solution_array::{SolutionArray, SolutionObject};
-use crate::geom::tol::{approx_tol3d, scaled_zero_of_curve};
+use crate::geom::tol::{approx_tol3d, scaled_zero_of_curve, ZONE_TOL_3D};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::surface_intersector::sphere_span;
@@ -1214,6 +1217,31 @@ fn knot_line_crossing(
         moved_before = Some(on_starts_side);
     }
     Ok(None)
+}
+
+/// Not upstream (#29195): whether the piece of the dropped curve a knot-line crossing at
+/// `crossing` would split off at a span end is no longer than the pole tolerance of
+/// `SmBSplineCurve::Test #15` (`ZONE_TOL_3D / 10`): a span of that length, flushed as a
+/// cubic Hermite, has its four control points within the tolerance of one another and is
+/// refused as `Bad Repeated CPts`. The piece is measured on the dropped curve between the
+/// crossing's and the span end's parameters: a restored end's `crv_pd` is not taken back
+/// from the span stack, and a sliver's control points lie in its chord's hull, so a chord
+/// within the tolerance keeps the whole polygon there.
+fn crossing_leaves_a_sliver(
+    k: &Kernel,
+    curve: &Curve,
+    start: &DropPt,
+    end: &DropPt,
+    crossing: &DropPt,
+) -> Result<bool> {
+    let pole_tol = ZONE_TOL_3D / 10.0;
+    let at_crossing = crossing.crv_pd[0];
+    for pt in [start, end] {
+        if at_crossing.distance(curve.evaluate_point(k, pt.t)?) <= pole_tol {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The outcome upstream stores for a failed `GetNextPoint` (see the module notes).
@@ -3134,6 +3162,21 @@ impl Surface {
                                 &end,
                                 line,
                             )?;
+                            // not upstream (#29195): a crossing within the check's pole
+                            // tolerance of a span end would leave the piece between them as
+                            // a span whose four cubic control points lie within
+                            // `SmBSplineCurve::Test #15`'s tolerance: the split is skipped,
+                            // the span keeps its whole range
+                            let crossing = match crossing {
+                                Some(crossing)
+                                    if !crossing_leaves_a_sliver(
+                                        k, curve, &start, &end, &crossing,
+                                    )? =>
+                                {
+                                    Some(crossing)
+                                }
+                                _ => None,
+                            };
                             if let Some(crossing) = crossing {
                                 if stack.len() >= MAX_SPAN_DEPTH {
                                     return Err(SolidError::NotConverged {
@@ -4501,6 +4544,17 @@ mod tests {
             Point3::new(1.6 + 0.05 * t, 0.2 + 0.5 * t, 1e-7),
             Point2::new(u, 0.2 + 0.5 * t),
         )
+    }
+
+    /// [`line_across_the_knot_line`] at a third of the speed, `(1.35 - 0.05 t, 0.2 +
+    /// 0.1 t, 1e-7)`, `t` in `[0, 3]`: its exact UV curve is `v = 0.2 + 0.1 t` and
+    /// `x - v / 2 = 1.25 - 0.1 t`, which is `1` at `t = 2.5`. The 3D speed is
+    /// `sqrt(0.05^2 + 0.1^2)`, so a `t` step of a few `1e-6` moves the line by well
+    /// under the pole tolerance.
+    fn slow_line_across_the_knot_line(t: f64) -> (Point3, Point2) {
+        let u = 1.25 - 0.1 * t;
+        let v = 0.2 + 0.1 * t;
+        (Point3::new(1.35 - 0.05 * t, v, 1e-7), Point2::new(u, v))
     }
 
     /// WR-753 in the drop: where the dropped curve crosses a `C0` knot line of the
@@ -5926,5 +5980,133 @@ mod tests {
         )
         .unwrap();
         assert_eq!(run_on, None);
+    }
+
+    /// #29195: an edge whose own knot lies within `Test #15`'s pole tolerance
+    /// (`ZONE_TOL_3D / 10`) of the surface's `C0` knot line it crosses is not split at
+    /// the crossing: the piece between the crossing and the knot would be flushed as a
+    /// cubic Hermite span whose four control points lie within the tolerance of one
+    /// another, which `SmBSplineCurve::Test #15` refuses as `Bad Repeated CPts`. The
+    /// span keeps its whole range, and the trim still follows the exact UV curve.
+    #[test]
+    fn a_crossing_within_the_pole_tolerance_of_a_knot_is_not_split_off() {
+        use crate::curve::curve::CurveKind;
+        use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+        let k = Kernel::default();
+        let surface = sheared_plane_with_a_c0_knot_line();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 2.0, 2.0);
+        let interval = Extent1d::from_min_max(0.0, 3.0);
+
+        // the line crosses the knot line at t = 2.5, and carries its own knot a
+        // `1e-6 mm` step past it: the 3D chord of the piece between the crossing and
+        // the knot is about `0.11 * delta`, under the pole tolerance
+        let delta = 2.0e-6;
+        let knot = 2.5 + delta;
+        let points: Vec<Point3> = [0.0, knot, 3.0]
+            .iter()
+            .map(|&t| slow_line_across_the_knot_line(t).0)
+            .collect();
+        let curve = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 1,
+                control_points: &points,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[2, 1, 2],
+                knots: &[0.0, knot, 3.0],
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+
+        let dropped = surface
+            .drop_curve::<NoObject>(&k, &domain, &curve, &interval, 1e-6, true, None, true)
+            .unwrap();
+        assert_eq!(dropped.uv_curves.len(), 1);
+        let CurveKind::BSpline(uv) = dropped.uv_curves[0].kind() else {
+            unreachable!()
+        };
+
+        // the crossing was not split off: no knot between the crossing at `2.5` and
+        // the curve's own knot at `2.5 + delta` (the drop, without the skip, ends the
+        // trace at the crossing)
+        let (knots, _) = uv.knots(None).unwrap();
+        assert!(
+            knots
+                .iter()
+                .all(|&kn| !((2.499_999..2.5 + delta).contains(&kn))),
+            "the crossing was split off: {knots:?}"
+        );
+
+        // and still follows the exact UV curve: mapped onto the surface, the trim runs
+        // along the line
+        let (p0, p3) = (
+            slow_line_across_the_knot_line(0.0).0,
+            slow_line_across_the_knot_line(3.0).0,
+        );
+        let dir = (p3 - p0).unitize_or_z();
+        for i in 0..=2000 {
+            let t = f64::from(i) * 1.5e-3;
+            let on_trim = surface
+                .evaluate_point(
+                    &k,
+                    Point2::new(
+                        uv.evaluate_point(t).unwrap().x,
+                        uv.evaluate_point(t).unwrap().y,
+                    ),
+                )
+                .unwrap();
+            let off = on_trim - p0;
+            let dist = (off - dir * (off.dot(dir))).length();
+            assert!(dist <= 1e-6, "at {t}: {on_trim:?} is {dist} off the line");
+        }
+    }
+
+    /// A crossing far from a span end is still split at, as upstream: the trace of the
+    /// same line with its knot a visible step past the knot line ends at the crossing.
+    #[test]
+    fn a_crossing_clear_of_a_span_end_is_split_at() {
+        use crate::curve::curve::CurveKind;
+        use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+        let k = Kernel::default();
+        let surface = sheared_plane_with_a_c0_knot_line();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 2.0, 2.0);
+        let interval = Extent1d::from_min_max(0.0, 3.0);
+
+        let delta = 0.1;
+        let knot = 2.5 + delta;
+        let points: Vec<Point3> = [0.0, knot, 3.0]
+            .iter()
+            .map(|&t| slow_line_across_the_knot_line(t).0)
+            .collect();
+        let curve = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 1,
+                control_points: &points,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[2, 1, 2],
+                knots: &[0.0, knot, 3.0],
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+
+        let dropped = surface
+            .drop_curve::<NoObject>(&k, &domain, &curve, &interval, 1e-6, true, None, true)
+            .unwrap();
+        let CurveKind::BSpline(uv) = dropped.uv_curves[0].kind() else {
+            unreachable!()
+        };
+        // the crossing at `2.5` was split at
+        let (knots, _) = uv.knots(None).unwrap();
+        assert!(
+            knots.iter().any(|&kn| (2.4999..2.5001).contains(&kn)),
+            "the crossing was not split at: {knots:?}"
+        );
     }
 }
