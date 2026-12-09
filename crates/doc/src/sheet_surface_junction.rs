@@ -17,6 +17,7 @@
 //!
 //! A relief that cannot be cut refuses, naming the segment the caller wrote; nothing is clamped.
 
+use cad_geom::junction::{flange_reach, junction_axis, junction_line, room_behind, slit_strip};
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_feature_sheet_metal::{Anchor, Cut, Development, Joint, JointKind, Sheet};
 use solidcraft_geom::prelude::*;
@@ -66,18 +67,17 @@ pub(crate) fn junction_of(sheet: &Sheet, dev: &Development, [ends, starts]: [usi
     // The one bend ends at the junction and the other starts there: the line across from the
     // panel they stand on toward their flanges.
     let (near_x, near_y) = (zx.near[1], zy.near[0]);
-    let n = (zx.far[1] - near_x).normalized()?;
+    let n = junction_axis(near_x, zx.far[1])?;
     // How far out along that line a flange reaches: its panel's farthest corner on it.
     let reach = |an: &Anchor, at: f64| -> Option<f64> {
         let place = dev.placements.get(an.panel).copied().flatten()?;
         let corner = an.origin + an.dir * at;
         let region = &sheet.panels.get(an.panel)?.region;
-        region.outer.segs.iter().map(Seg2::start).filter(|v| (*v - corner).dot(an.dir).abs() <= 1e-9).map(|v| place.point(v).dot(n)).reduce(f64::max)
+        flange_reach(region.outer.segs.iter().map(Seg2::start), corner, an.dir, |v| place.point(v), n)
     };
     let (far_x, far_y) = (reach(&bx, length)?, reach(&by, 0.0)?);
-    let (start, end) = (near_x.dot(n).min(near_y.dot(n)), far_x.min(far_y));
-    let along = near_x.dot(n);
-    Some(Junction { parent, origin: near_x + n * (start - along), n, reach: end - start, opposite: toward_x != toward_y, lengths: [length, other] })
+    let (origin, reach) = junction_line([near_x, near_y], [far_x, far_y], n);
+    Some(Junction { parent, origin, n, reach, opposite: toward_x != toward_y, lengths: [length, other] })
 }
 
 /// Where the flat `dev` of `sheet` is cut along the `junctions` of split edges (see
@@ -134,7 +134,6 @@ impl SurfaceSheet {
         // cutting short.
         let mut work = FlatWork::new();
         let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut work).map_err(|e| refuse(e.to_string()))?.geometry;
-        let inboard = |q: Vec2| (q - at.origin).dot(at.n);
         let holds_line = |r: &Region2| crate::sheet_surface_cuts::holds(&r.outer, at.origin - at.n * 1e-4);
         let of_parent = |(piece, _): &&(Piece, Region2)| *piece == Piece::Panel(at.parent);
         let mine: Vec<&(Piece, Region2)> = pieces.iter().filter(of_parent).collect();
@@ -142,7 +141,7 @@ impl SurfaceSheet {
         let Some((_, panel)) = panel else {
             return Err(refuse("the panel the junction's bends stand on has no material".into()));
         };
-        let room = -panel.outer.polyline(1e-3).iter().map(|q| inboard(*q)).fold(f64::MAX, f64::min);
+        let room = room_behind(&panel.outer.polyline(1e-3), at.origin, at.n);
         if depth > room + 1e-9 {
             return Err(refuse(format!("a depth of {depth:.3} mm is deeper than the material inboard of the junction ({room:.3} mm)")));
         }
@@ -186,12 +185,7 @@ impl SurfaceSheet {
         let strips: Vec<Region2> = probe
             .slits
             .iter()
-            .filter_map(|&[a, b]| {
-                let unit = (b - a).normalized()?;
-                let side = Vec2::new(-unit.y, unit.x) * (SLIT_STRIP / 2.0);
-                let tip = b + unit * SLIT_STRIP;
-                Some(Region2 { outer: Loop2::polygon(&[a + side, tip + side, tip - side, a - side]).ccw(), holes: Vec::new() })
-            })
+            .filter_map(|&[a, b]| Some(Region2 { outer: Loop2::polygon(&slit_strip(a, b, SLIT_STRIP)?).ccw(), holes: Vec::new() }))
             .collect();
         if strips.is_empty() {
             return Ok(probe.regions.len());

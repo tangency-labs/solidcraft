@@ -20,7 +20,7 @@ A sheet metal part is a flat sheet plus bends: base first, then flanges. Work th
 - **Rule:** `sheet.manage_rules {"name":"AL2","thickness":"2 mm","k_factor":0.5,"bend_radius":"1 mm","active":true}`. Ask the shop for K-factor or chart value, `unfold_method`; never invent it.
 - **Base:** a closed sketch profile, then `sheet.flange {"sketch":"Base"}`.
 - **Edge:** `sheet.flange {"type":"edge","edges":[...],"height":...,"angle":...}`; `{point, angle, height, segments}` gives one edge its own values.
-- **Segments:** stretches `{from, to}` tiling the stretch the sheet still has, each a bend with its own angle, height and side; opposite sides are cut in the flat; `relief` notches a junction.
+- **Segments:** stretches `{from, to}` tiling the stretch the sheet still has, each a bend with its own angle, height and side; junction cuts, `relief`: `reference.md`.
 - **Chains:** `then` bends the far edge again; refused with `segments`, naming the edge.
 - **Other:** `sheet.path_flange`, `sheet.hem`, `sheet.fold`, `sheet.convert`, `sheet.hardware` (press-in nuts, studs, standoffs).
 - Parameters, not numbers; edge picks are plain numbers.

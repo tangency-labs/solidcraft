@@ -21,6 +21,7 @@ pub mod exact;
 pub mod forms;
 pub mod frame;
 pub mod interval;
+pub mod junction;
 pub mod mass;
 pub mod path;
 pub mod planar;
