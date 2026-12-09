@@ -1663,7 +1663,7 @@ pub fn hint(id: &str) -> Option<String> {
     Some(
         match id {
             "sketch.project" => "Project: click edges, faces, vertices, other sketches' curves, axes or planes",
-            "sketch.repair_link" => "Repair Link: click the edge, face, vertex or sketch curve the projection should follow now",
+            "sketch.repair_link" => tr!("sketch.hint.edit_link"),
             "sketch.intersect" => "Intersect: click faces, edges or other sketches' curves to cut with the sketch plane",
             "sketch.include_3d" => "Include 3D Geometry: click edges, faces, vertices, or other sketches' curves and points",
             "sketch.fit_curves_to_section" => "Fit Curves to Mesh Section: click a body",
@@ -1762,7 +1762,7 @@ pub(crate) fn take_ended() -> bool {
 }
 
 /// Start Repair Link for `link` of the sketch being edited: the next model reference clicked
-/// becomes its source.
+/// becomes its source. Edit Link uses it for Include 3D Geometry, which has no dialog (#29459).
 pub(crate) fn start_repair(app: &mut SolveApp, link: &str) {
     REPAIR.with(|l| *l.borrow_mut() = Some(link.to_string()));
     app.start("sketch.repair_link");
@@ -2122,9 +2122,9 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                 }
                 "sketch.repair_link" => {
                     let Some(link) = REPAIR.with(|l| l.borrow().clone()) else { return };
-                    if app.run(cmd, json!({"link": link, "ref": r})).is_ok() {
+                    if let Ok(reply) = app.run(cmd, json!({"link": link, "ref": r})) {
                         REPAIR.with(|l| *l.borrow_mut() = None);
-                        app.set_status(tr!("sketch.projection_repaired"), false);
+                        app.set_status(crate::sketch_link_edit::status(&reply), false);
                         ENDED.with(|e| e.set(true));
                     }
                 }

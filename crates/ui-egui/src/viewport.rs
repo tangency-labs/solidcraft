@@ -8226,6 +8226,21 @@ fn double_click_group_member(app: &mut SolveApp) -> bool {
     true
 }
 
+/// A double-click on a projected curve or point of the sketch being edited opens Edit Link for its
+/// link (true: it was on one).
+fn double_click_link(app: &mut SolveApp) -> bool {
+    let Some(active) = crate::sketch_view::active_sketch(app) else { return false };
+    let Ok(sk) = app.session.doc.sketch(active) else { return false };
+    let link = match app.viewport.hover.clone() {
+        Some(Hit::SketchCurve { sketch, id, .. }) if sketch == active => sk.curves.iter().find(|c| c.id == id).and_then(|c| c.link.clone()),
+        Some(Hit::SketchPoint { sketch, id, .. }) if sketch == active => sk.points.iter().find(|p| p.id == id).and_then(|p| p.link.clone()),
+        _ => None,
+    };
+    let Some(link) = link.filter(|l| sk.link(l).is_some_and(crate::sketch_link_tree::listed)) else { return false };
+    crate::sketch_link_edit::open(app, Some(active), &link);
+    true
+}
+
 /// The sketch group whose glyph is under a left-click or a context-menu click (its id), when no
 /// sketch annotation is: it yields to midpoints and follows the pick filter as constraint glyphs do.
 pub(crate) fn sketch_group_glyph_at(app: &SolveApp, pos: Pos2, hit: Option<&Hit>) -> Option<String> {
@@ -12020,12 +12035,24 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && app.tool.is_none()
             && app.dialog.is_none()
             && double_click_group_member(app);
+        // Double-click a projected curve or point: Edit Link, as a face's double-click opens
+        // Edit Feature (#29459).
+        let link = resp.double_clicked()
+            && !pen_select
+            && !held
+            && !dim_edit
+            && !contents
+            && mods.is_none()
+            && app.tool.is_none()
+            && app.dialog.is_none()
+            && double_click_link(app);
         // Double-click a sketch curve: select the chain joined to it end to end.
         if resp.double_clicked()
             && !pen_select
             && !held
             && !dim_edit
             && !contents
+            && !link
             && app.tool.is_none()
             && app.dialog.is_none()
             && let Some(Hit::SketchCurve { sketch, id, .. }) = app.viewport.hover.clone()

@@ -1,7 +1,8 @@
 //! A sketch's projections (links to model geometry) are children of their sketch, beside its
 //! patterns: one row per link naming its source and the placement it reads, its status when it
-//! is not current, an eye that hides it, and a menu to update, freeze, remove or break it. The
-//! rows read the stored document and run commands.
+//! is not current, an eye that hides it, and a menu to edit, update, freeze, remove or break it.
+//! A double-click edits it (Edit Link, #29459), as a feature's row opens Edit Feature. The rows
+//! read the stored document and run commands.
 
 use serde_json::json;
 use solidcraft_engine::Sel;
@@ -101,7 +102,7 @@ fn source_label(app: &SolveApp, src: &LinkSource) -> String {
 
 /// What a link's row says: its source (its kind too when it is not a projection, which the
 /// icon already says) and the placement it reads.
-fn label(app: &SolveApp, link: &Link) -> String {
+pub(crate) fn label(app: &SolveApp, link: &Link) -> String {
     let what = source_label(app, &link.source);
     let mut label = match link.kind {
         LinkKind::Intersect => format!("{}: {what}", solidcraft_ui_text::tr_label("Intersect")),
@@ -118,7 +119,7 @@ fn label(app: &SolveApp, link: &Link) -> String {
 
 /// The link's state when it is not simply current: lost (as the model shows it), frozen, or
 /// waiting for an uncaptured move. An exploded view's placements are shown, not moves.
-fn status(app: &SolveApp, sketch: u64, link: &Link) -> Option<&'static str> {
+pub(crate) fn status(app: &SolveApp, sketch: u64, link: &Link) -> Option<&'static str> {
     let shown = app.session.model.result(sketch).and_then(|r| r.state.sketch(sketch)).and_then(|ss| ss.sketch.link(&link.id).map(|l| l.lost));
     if link.frozen {
         Some("Frozen")
@@ -182,11 +183,14 @@ fn row<'a>(entry: &'a Entry, depth: usize, dim: bool) -> Row<'a> {
     }
 }
 
-/// A projection row's events: the eye shows or hides it, a click selects its members while the
-/// sketch is edited (else the sketch), a secondary click opens its menu.
-fn act(app: &mut SolveApp, sketch: u64, entry: Entry, (eye, clicked, secondary): (bool, bool, Option<egui::Pos2>)) {
+/// A projection row's events: the eye shows or hides it, a double-click opens Edit Link, a click
+/// selects its members while the sketch is edited (else the sketch), a secondary click opens its
+/// menu.
+fn act(app: &mut SolveApp, sketch: u64, entry: Entry, (eye, double, clicked, secondary): (bool, bool, bool, Option<egui::Pos2>)) {
     if eye {
         let _ = app.run("sketch.link_visibility", json!({"sketch":sketch,"link":entry.link,"visible":entry.hidden}));
+    } else if double {
+        crate::sketch_link_edit::open(app, Some(sketch), &entry.link);
     } else if clicked {
         let items = if app.session.active_sketch == Some(sketch) { entry.members } else { vec![Sel::Feature { id: sketch }] };
         let _ = app.run("select.set", json!({"items":items}));
@@ -205,7 +209,7 @@ pub(crate) fn browser_rows(app: &mut SolveApp, rows: &mut Rows<'_>, sketch: u64,
         if let Some(rect) = hit.rect {
             crate::scenario::publish_handle(&format!("browser:sketch-link:{sketch}:{}", entry.link), rect.center());
         }
-        act(app, sketch, entry, (hit.eye, hit.clicked, hit.secondary));
+        act(app, sketch, entry, (hit.eye, hit.double, hit.clicked, hit.secondary));
     }
 }
 
@@ -216,7 +220,7 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, sketch: u64, depth: us
         if let Some(rect) = response.rect {
             crate::scenario::publish_handle(&format!("{scope}:sketch-link:{sketch}:{}", entry.link), rect.center());
         }
-        act(app, sketch, entry, (response.eye, response.clicked, response.secondary));
+        act(app, sketch, entry, (response.eye, response.double, response.clicked, response.secondary));
     }
 }
 
@@ -499,18 +503,13 @@ mod tests {
             h.app.edit_sketch(sketch);
             h.frames(3);
             let target = Target::SketchLink { sketch, link: face.clone() };
-            let repair =
-                crate::context_menu::items(&h.app, &target).into_iter().find(|i| i.id == "ui.repairLink").expect("a lost link offers Repair");
-            assert!(repair.enabled);
-            crate::context_menu::run_item(&mut h.app, &repair, egui::Pos2::ZERO);
-            assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.repair_link"));
+            let edit =
+                crate::context_menu::items(&h.app, &target).into_iter().find(|i| i.id == "ui.editSketchLink").expect("a lost link offers Edit Link");
+            assert!(edit.enabled);
+            crate::context_menu::run_item(&mut h.app, &edit, egui::Pos2::ZERO);
+            assert_editing(&h, &face, true);
             // A:1's top face, the same shape as the one that went.
-            h.settle();
-            h.app.cam.target = cad_values::Vec3::new(20.0, 20.0, 10.0);
-            h.app.cam.distance = 200.0;
-            let at = h.call("ui.at", json!({"world":[5,5,10]}))["result"].clone();
-            h.step(&json!({ "click": at })).unwrap();
-            h.frames(3);
+            pick_and_ok(&mut h, json!([5, 5, 10]));
             let sk = h.app.session.doc.sketch(sketch).unwrap();
             assert_eq!(status(&h.app, sketch, sk.link(&face).unwrap()), None, "{:?}", h.app.status);
             if another_copy {
@@ -522,7 +521,154 @@ mod tests {
             }
             let now: Vec<String> = sk.link_curves(&face).iter().map(|c| sk.curves[*c].id.clone()).collect();
             assert_eq!(now, ids, "repair keeps the projected curve identities");
-            assert!(h.app.tool.is_none(), "the tool ends once repaired");
+            assert!(h.app.dialog.is_none(), "the dialog closes once repaired");
         }
+    }
+
+    /// Edit Link's dialog is open on `link`: the Project dialog with one pick for the new source,
+    /// and a line saying what the link follows now or that its source is lost.
+    fn assert_editing(h: &Harness, link: &str, lost: bool) {
+        let d = h.app.dialog.as_ref().expect("Edit Link opens the dialog that made the link");
+        assert!(matches!(&d.kind, crate::dialogs::Kind::SketchProject { edit: Some(l), .. } if l == link), "{:?}", d.kind);
+        assert!(d.inputs.iter().all(|i| !i.multi && i.items.is_empty()), "one new source, nothing picked yet");
+        let (_, shown_lost) = crate::sketch_link_edit::source_text(&h.app, link).unwrap();
+        assert_eq!(shown_lost, lost);
+    }
+
+    /// Pick the model at `world` into the open dialog and press OK. The origin is hidden: the
+    /// Project dialog would take the XY plane behind the face.
+    fn pick_and_ok(h: &mut Harness, world: serde_json::Value) {
+        h.app.set_origin_shown(false);
+        h.settle();
+        h.app.cam.target = cad_values::Vec3::new(20.0, 20.0, 10.0);
+        h.app.cam.distance = 200.0;
+        let at = h.call("ui.at", json!({ "world": world }))["result"].clone();
+        h.step(&json!({ "click": at })).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.dialog.as_ref().map(|d| d.inputs[0].items.len()), Some(1), "the pick is the new source");
+        h.step(&json!({"widget": "OK"})).unwrap();
+        for _ in 0..200 {
+            if h.app.dialog.is_none() {
+                break;
+            }
+            h.frames(1);
+        }
+        h.frames(3);
+    }
+
+    /// Edit Link (#29459), as Edit Feature for a feature: a current projection's menu entry, a
+    /// double-click on its row and a double-click on one of its curves all open the Project dialog
+    /// again, the sketch first. Picking A:1's top face keeps the projected curves' ids. Picking an
+    /// edge instead can't keep a constraint on the face's hole, and the status says so.
+    #[test]
+    fn edit_link_gives_a_current_projection_a_new_source() {
+        use solidcraft_engine::sketch::CurveKind;
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum From {
+            Menu,
+            Row,
+            Curve,
+        }
+        for (from, to_edge) in [(From::Menu, false), (From::Row, false), (From::Curve, false), (From::Menu, true)] {
+            let (mut h, sketch, face, _, a2) = harness();
+            let component = h.app.session.doc.occurrences.iter().find(|o| o.id == a2).unwrap().component;
+            let a1 = h.app.session.doc.occurrences.iter().find(|o| o.component == component && o.id != a2).unwrap().id;
+            if to_edge {
+                h.app.edit_sketch(sketch);
+                let sk = h.app.session.doc.sketch(sketch).unwrap();
+                let rim =
+                    sk.link_curves(&face).into_iter().map(|c| &sk.curves[c]).find(|c| matches!(c.kind, CurveKind::Circle { .. })).unwrap().id.clone();
+                let own = h.app.run("sketch.circle.center", json!({"center":[126,26],"radius":2})).unwrap()["created"]["curves"][0]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                h.app.run("sketch.constraint.concentric", json!({"a":own,"b":rim})).unwrap();
+                h.app.finish_sketch();
+                h.frames(3);
+            }
+            let sk = h.app.session.doc.sketch(sketch).unwrap();
+            let ids: Vec<String> = sk.link_curves(&face).iter().map(|c| sk.curves[*c].id.clone()).collect();
+            assert_eq!(h.app.session.active_sketch, None);
+            match from {
+                From::Menu => {
+                    let target = Target::SketchLink { sketch, link: face.clone() };
+                    let item = crate::context_menu::items(&h.app, &target)
+                        .into_iter()
+                        .find(|i| i.id == "ui.editSketchLink")
+                        .expect("a current link offers Edit Link");
+                    assert_eq!(item.label, "ui.edit_link");
+                    assert!(item.enabled, "the menu opens the sketch itself");
+                    crate::context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+                }
+                From::Row => {
+                    let at = crate::scenario::handle_at(&format!("browser:sketch-link:{sketch}:{face}")).expect("the projection's row");
+                    h.call("ui.click", json!({"x":at.x,"y":at.y,"double":true}));
+                    h.frames(2);
+                }
+                From::Curve => {
+                    h.app.edit_sketch(sketch);
+                    h.settle();
+                    h.app.cam.target = cad_values::Vec3::new(120.0, 20.0, 20.0);
+                    h.app.cam.distance = 150.0;
+                    h.frames(2);
+                    // The hole's rim, which only the face's projection has.
+                    h.step(&json!({"click":{"world":[125, 20, 20]},"double":true})).unwrap();
+                    h.frames(2);
+                }
+            }
+            assert_eq!(h.app.session.active_sketch, Some(sketch), "{from:?}: the sketch opens");
+            assert!(h.app.dialog.is_some(), "{from:?}: Edit Link opens");
+            assert_editing(&h, &face, false);
+            // A:1's top face, the same shape; or its front top edge.
+            pick_and_ok(&mut h, if to_edge { json!([20, 0, 10]) } else { json!([5, 5, 10]) });
+            assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+            let sk = h.app.session.doc.sketch(sketch).unwrap();
+            let link = sk.link(&face).unwrap();
+            assert_eq!(status(&h.app, sketch, link), None, "{:?}", h.app.status);
+            assert_eq!(link.kind, solidcraft_engine::sketch::LinkKind::Project, "the link keeps its kind");
+            assert_eq!(link.placement.as_ref().unwrap().source, vec![a1], "it follows the picked A:1");
+            let said = h.app.status.as_ref().map(|s| s.0.clone());
+            if to_edge {
+                assert!(matches!(link.source, LinkSource::Edge { .. }), "{:?}", link.source);
+                assert_eq!(said.as_deref(), Some(tr!("sketch.link_source_changed_dropped", count = "1").as_str()));
+            } else {
+                let now: Vec<String> = sk.link_curves(&face).iter().map(|c| sk.curves[*c].id.clone()).collect();
+                assert_eq!(now, ids, "the projected curves keep their ids");
+                assert_eq!(said.as_deref(), Some(tr!("sketch.link_source_changed")));
+            }
+        }
+    }
+
+    /// Edit Link on included 3D geometry, which has no dialog, starts its pick in the model; OK on
+    /// the Project dialog with Construction switched on turns the link's curves to construction.
+    #[test]
+    fn edit_link_picks_included_geometry_and_keeps_the_dialog_switches() {
+        let (mut h, sketch, face, _, _) = harness();
+        h.app.edit_sketch(sketch);
+        let included = h.app.run("sketch.include_3d", json!({"refs":[{"edge":[20,40,10],"body":"Plate (A:1)"}]})).unwrap()["links"][0]["link"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        h.frames(3);
+        let target = Target::SketchLink { sketch, link: included.clone() };
+        let item = crate::context_menu::items(&h.app, &target)
+            .into_iter()
+            .find(|i| i.id == "ui.editSketchLink")
+            .expect("included geometry offers Edit Link");
+        crate::context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.repair_link"));
+        assert_eq!(crate::sketch_tools::hint("sketch.repair_link").as_deref(), Some(tr!("sketch.hint.edit_link")));
+        h.app.tool = None;
+
+        crate::sketch_link_edit::open(&mut h.app, Some(sketch), &face);
+        if let Some(crate::dialogs::Kind::SketchProject { construction, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            assert!(!*construction, "Construction shows the curves as they are");
+            *construction = true;
+        }
+        pick_and_ok(&mut h, json!([5, 5, 10]));
+        let sk = h.app.session.doc.sketch(sketch).unwrap();
+        assert!(sk.link_curves(&face).into_iter().all(|c| sk.curves[c].construction), "the curves are construction now");
+        assert!(sk.link(&face).is_some(), "Link stays on: the link stays");
     }
 }

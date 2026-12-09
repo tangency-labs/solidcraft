@@ -390,10 +390,15 @@ its menu offers:
 
 A projection whose source is gone keeps the last geometry it was stored with (Update
 References stores it) and says it is lost; it is never moved onto another copy of the part
-or a nearby edge. **Repair Link…** in a lost projection's menu (while its sketch is edited)
-starts a pick: the edge, face or vertex clicked next becomes its source
-(`sketch.repair_link {link, ref}`), keeping its curve ids and the constraints on them when the
-new geometry has the same shape. `sketch.references` lists every projection with its source,
+or a nearby edge. **Edit Link** gives a link a new source, whether it is lost or not, as Edit
+Feature does for a feature. It is in the link's menu in the Browser and in the menu of its
+selected curves. A double-click on the link's row does the same and opens the link's sketch
+first; so does a double-click on one of its curves while the sketch is edited. A projection or an intersection opens its Project or Intersect dialog
+again, with one pick for the new source and a line naming the source it follows now. Included 3D
+geometry has no dialog: the edge, face or vertex clicked next becomes its source. Either way
+`sketch.repair_link {link, ref}` runs: the link keeps its kind, its curve ids and the
+constraints on them when the new geometry has the same shape, and the status line says how many
+constraints couldn't be kept, when any. `sketch.references` lists every projection with its source,
 placements and status; `stale` means the model already shows the projection where its source
 is now and only the stored sketch is behind (editing the sketch or Update References stores it).
 Each entry also says `stale` (what it stores differs from what its source gives now, a frozen

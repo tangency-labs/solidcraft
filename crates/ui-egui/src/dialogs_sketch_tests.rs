@@ -266,7 +266,7 @@ fn intersect_dialog_filters_geometry_or_whole_bodies_and_controls_projection_lin
     h.frames(4);
 
     let d = h.app.dialog.as_ref().expect("Intersect opens an options dialog");
-    assert!(matches!(d.kind, Kind::SketchIntersect { bodies: true, projection_link: true, construction: false }));
+    assert!(matches!(d.kind, Kind::SketchIntersect { bodies: true, projection_link: true, construction: false, edit: None }));
     assert_eq!(d.inputs[0].accept, super::BODIES);
     assert_eq!(d.inputs[0].items, vec![Sel::Body { name: "Post".into() }]);
     assert!(scenario::rect_of("dialog:row:ui.sketch_intersect_geometry").is_some());
@@ -383,7 +383,7 @@ fn project_dialog_keeps_geometry_targets_and_can_project_whole_bodies_unlinked()
     h.frames(4);
 
     let d = h.app.dialog.as_ref().expect("Project opens an options dialog");
-    assert!(matches!(d.kind, Kind::SketchProject { bodies: true, projection_link: true, construction: false }));
+    assert!(matches!(d.kind, Kind::SketchProject { bodies: true, projection_link: true, construction: false, edit: None }));
     assert_eq!(d.inputs[0].accept, super::BODIES);
     assert_eq!(d.inputs[0].items, vec![Sel::Body { name: "Plate".into() }]);
     assert!(scenario::handle_at("dialog:Selection Filter").is_some());
@@ -1376,7 +1376,7 @@ fn project_dialog_has_construction_option_to_project_as_construction() {
     h.frames(4);
 
     let d = h.app.dialog.as_ref().expect("Project opens an options dialog");
-    assert!(matches!(d.kind, Kind::SketchProject { bodies: true, projection_link: true, construction: false }));
+    assert!(matches!(d.kind, Kind::SketchProject { bodies: true, projection_link: true, construction: false, edit: None }));
     assert!(scenario::rect_of("dialog:row:Construction").is_some(), "Construction row exists");
 
     // Toggle Construction on

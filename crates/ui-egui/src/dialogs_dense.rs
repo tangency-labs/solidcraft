@@ -946,11 +946,17 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 }
             }
         }
-        Kind::SketchIntersect { bodies, projection_link, construction } | Kind::SketchProject { bodies, projection_link, construction } => {
+        Kind::SketchIntersect { bodies, projection_link, construction, edit }
+        | Kind::SketchProject { bodies, projection_link, construction, edit } => {
             let Some(input) = d.inputs.first_mut() else { return enter };
             let project = project_tool;
             let mut selected = usize::from(*bodies);
+            // Edit Link (#29459): what the link follows now, or that its source is lost.
+            let source = edit.as_deref().and_then(|link| crate::sketch_link_edit::source_text(app, link));
             let mut fields = Vec::new();
+            if let Some((source, lost)) = &source {
+                fields.push(if *lost { Field::warning("edit_link_source", source) } else { Field::hint("edit_link_source", source) });
+            }
             fields.extend([
                 Field::segments("filter", tr!("ui.sketch_intersect_selection_filter"), &mut selected, &["Geometry", "Bodies"], &[]),
                 Field::toggle("projection_link", tr!("ui.sketch_intersect_projection_link"), projection_link),
@@ -972,6 +978,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     Box::new(if project && !*bodies { slot.chains() } else { slot })
                 });
                 std::mem::swap(input, alternate);
+                // Edit Link takes one new source.
+                input.multi &= edit.is_none();
             }
         }
         Kind::SketchModify(k) => {

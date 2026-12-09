@@ -2291,17 +2291,21 @@ fn sketch_link_items(app: &SolveApp, sketch: u64, link: &str) -> Vec<Item> {
         },
         cmd(app, "sketch.link_visibility", if l.hidden { "Show" } else { "Hide" }).with(json!({"sketch": sketch, "link": link, "visible": l.hidden})),
     ];
-    // A lost projection (as the model shows it) takes a new source, picked in the model.
-    let lost = app.session.model.result(sketch).and_then(|r| r.state.sketch(sketch)).and_then(|ss| ss.sketch.link(link).map(|l| l.lost));
-    if lost.unwrap_or(l.lost) {
-        v.insert(0, act("ui.repairLink", "Repair Link…", "project").with(json!({"link": link})).on(editing));
-    }
+    // Edit Link (#29459), as Edit Feature for a feature: a new source for a current or a lost
+    // link. Its sketch opens first.
+    v.insert(0, edit_link_item().with(json!({"sketch": sketch, "link": link})));
     // Line type and Break Link work on the sketch being edited.
     v.push(cmd(app, "sketch.construction", "Normal/Construction").with(json!({"curves": curves})).on(editing && !curves.is_empty()));
     v.push(Item::sep());
     v.push(cmd(app, "sketch.remove_link", "Remove Projection").with(one));
     v.push(cmd(app, "sketch.break_link", "Break Link").with(json!({"link": link})).on(editing));
     v
+}
+
+/// Edit Link (#29459): the dialog that made a projection or an intersection, or the pick of
+/// Include 3D Geometry, again, for a new source.
+fn edit_link_item() -> Item {
+    act("ui.editSketchLink", "ui.edit_link", "edit")
 }
 
 /// A group's row in the Browser: Group Properties opens its sketch if need be; the others work on the
@@ -2578,9 +2582,9 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         v.push(cmd(app, "sketch.update_references", "Update References").with(json!({"sketch": sid})));
         v.push(if frozen { cmd(app, "sketch.resume_link", "Resume Link") } else { cmd(app, "sketch.freeze_link", "Freeze Link") }.with(p.clone()));
         if let [link] = links.as_slice()
-            && ss.sketch.link(link).is_some_and(|l| l.lost)
+            && ss.sketch.link(link).is_some_and(crate::sketch_link_tree::listed)
         {
-            v.push(act("ui.repairLink", "Repair Link…", "project").with(json!({"link": link})));
+            v.push(edit_link_item().with(json!({"sketch": sid, "link": link})));
         }
         v.push(cmd(app, "sketch.link_visibility", "Hide Projection").with(json!({"links": links, "visible": false})));
         v.push(cmd(app, "sketch.remove_link", "Remove Projection").with(p));
