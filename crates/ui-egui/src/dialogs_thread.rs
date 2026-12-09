@@ -1594,8 +1594,9 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         chamfer_angle,
         chamfer_depth,
         steep_flank,
-        // Kept by the edit itself (`timeline.redefine`), not a dialog option.
+        // Kept by the edit itself (`timeline.redefine`), not dialog options.
         old_auto_size: _,
+        cone_tip: _,
         // Not a dialog option either, and dropped by the edit: the edited thread is made at the
         // thread's size.
         face_as_drawn: _,

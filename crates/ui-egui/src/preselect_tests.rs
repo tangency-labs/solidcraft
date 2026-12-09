@@ -4,9 +4,9 @@
 use crate::test_support::app_with_script as app_with;
 use cad_values::{Vec2, Vec3};
 use serde_json::json;
+use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_engine::{Sel, Session};
 
 #[test]
 fn material_selector_starts_with_the_assigned_material() {
@@ -37,6 +37,7 @@ fn material_body(name: &str) -> Sel {
 
 #[test]
 fn material_selector_mixed_and_empty_targets_require_an_explicit_choice() {
+    solidcraft_engine_app::install();
     let mut app = material_selector_fixture();
     let before = app.session.doc.to_json();
     for selected in [vec![], vec![material_body("Plate"), material_body("Block")]] {
@@ -49,6 +50,7 @@ fn material_selector_mixed_and_empty_targets_require_an_explicit_choice() {
 
 #[test]
 fn material_selector_follows_target_changes_until_a_material_is_chosen() {
+    solidcraft_engine_app::install();
     let mut app = material_selector_fixture();
     app.session.selection = vec![material_body("Plate")];
     let mut d = crate::dialogs::Dialog::for_command(&app, "material.assign").unwrap();
@@ -72,7 +74,7 @@ fn material_selector_supports_custom_materials_faces_and_default_without_editing
     let mut app = material_selector_fixture();
     app.run("material.create", json!({"name":"Synthetic material","density_g_cm3":0.8})).unwrap();
     app.run("material.assign", json!({"bodies":["Plate","Block"],"material":"Synthetic material"})).unwrap();
-    app.session = Session::new(solidcraft_engine::doc::Document::from_json(&app.session.doc.to_json()).unwrap());
+    app.session = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::from_json(&app.session.doc.to_json()).unwrap());
     for selection in [vec![material_body("Plate"), material_body("Block")], vec![Sel::Face { body: "Plate".into(), index: 0, point: Vec3::ZERO }]] {
         app.session.selection = selection;
         let before = app.session.doc.to_json();
@@ -182,7 +184,7 @@ fn feature_mirror_and_patterns_reopen_as_feature_replays_even_for_body_creators(
         app.session.execute(cmd, &params).unwrap();
         let feature = app.session.doc.features.last().unwrap().clone();
         // Exercise the save/reopen boundary as well as reopening the feature editor.
-        app.session = Session::new(solidcraft_engine::doc::Document::from_json(&app.session.doc.to_json()).unwrap());
+        app.session = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::from_json(&app.session.doc.to_json()).unwrap());
         let d = crate::dialogs::for_feature(&app, feature.id, None).unwrap();
         assert_eq!(d.inputs[0].accept, crate::selection::FEATURES, "{cmd}");
         assert_eq!(d.inputs[0].items, vec![Sel::Feature { id: app.session.doc.features[0].id }]);
@@ -207,7 +209,7 @@ fn a_body_mirror_reopens_with_its_bodies_and_operation() {
         let body = crate::open_meshing::session_world(&app.session).bodies[0].name.clone();
         app.session.execute("solid.mirror", &json!({"bodies":[body],"plane":"YZ","combine":combine})).unwrap();
         let feature = app.session.doc.features.last().unwrap().clone();
-        app.session = Session::new(solidcraft_engine::doc::Document::from_json(&app.session.doc.to_json()).unwrap());
+        app.session = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::from_json(&app.session.doc.to_json()).unwrap());
         if from_timeline {
             app.session.selection = vec![Sel::Feature { id: feature.id }];
         }
@@ -253,6 +255,75 @@ fn offset_plane_on_a_face_reopens_with_the_face() {
     let state = app.session.model.state();
     let plane = state.construct.iter().find(|c| c.name == "Side").map(|c| c.geom.clone());
     assert!(matches!(plane, Some(solidcraft_engine::doc::construct::ConstructGeom::Plane(pl)) if (pl.origin.y + 10.0).abs() < 1e-9), "{plane:?}");
+}
+
+/// Offset Plane from a sketch: a sketch selected before the tool starts, or clicked in the
+/// Browser or History while its Plane waits, is the plane it is built on; the arrow sits at the
+/// middle of the sketch's geometry, and the plane comes out there.
+#[test]
+fn offset_plane_takes_a_sketch_as_its_plane() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Outline"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [100, 100], "p1": [140, 120]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Outline").unwrap().id;
+    h.app.session.selection = vec![Sel::Feature { id: sketch }];
+    h.app.start("construct.plane.offset");
+    h.frames(1);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, vec![Sel::Feature { id: sketch }]);
+    let (at, n) = crate::canvas::anchor(&h.app, d).unwrap();
+    assert!((at - Vec3::new(120.0, 110.0, 0.0)).len() < 1e-9 && n.is_some_and(|n| (n.z - 1.0).abs() < 1e-9), "{at:?} {n:?}");
+    let commands = apply_commands(&h.app, d).unwrap();
+    assert_eq!(commands[0].1["base"], json!({"sketch": sketch}));
+    // Cleared and Plane made the active pick again, then the sketch clicked in the Browser.
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items.clear();
+    d.active = 0;
+    assert!(crate::browser::pick_sketch_into_dialog(&mut h.app, sketch));
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Feature { id: sketch }]);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let (id, _, pl) = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().next().expect("the plane");
+    assert!((pl.origin.x - 120.0).abs() < 1e-6 && (pl.origin.y - 110.0).abs() < 1e-6, "{pl:?}");
+    // It reopens with the sketch picked.
+    let reopened = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert_eq!(reopened.inputs[0].items, vec![Sel::Feature { id: sketch }]);
+    // A curve of the sketch selected first stands for the sketch too.
+    h.app.session.selection = vec![Sel::SketchCurve { id: "l1".into(), sketch: Some(sketch) }];
+    h.app.start("construct.plane.offset");
+    h.frames(1);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Feature { id: sketch }]);
+}
+
+/// An Offset Plane on a face from a design saved before planes took the face's middle: editing it
+/// with its face still picked keeps its origin where it was (`centred: false`), so what is
+/// sketched on it stays put; a new face pick takes the face's middle.
+#[test]
+fn an_older_offset_plane_on_a_face_keeps_its_origin_when_edited() {
+    let mut app = app_with(json!([
+        {"command":"solid.box","params":{"length":40,"width":20,"height":10,"body_name":"Plate"}},
+        {"command":"construct.plane.offset","params":{"base":{"face":[30,15,10]},"offset":5,"centred":false,"name":"Old"}}
+    ]));
+    let old = app.session.doc.find_feature("Old").unwrap().clone();
+    let d = crate::dialogs::for_feature(&app, old.id, None).unwrap();
+    let (edit, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!(p["params"]["centred"], json!(false), "{p}");
+    assert!(p["params"].get("keep_origin").is_none(), "{p}");
+    app.session.execute(&edit, &p).unwrap();
+    let state = app.session.model.state();
+    let plane = state.construct.iter().find(|c| c.name == "Old").map(|c| c.geom.clone());
+    assert!(
+        matches!(plane, Some(solidcraft_engine::doc::construct::ConstructGeom::Plane(pl)) if pl.origin.len() < 15.0 + 1e-9 && (pl.origin.z - 15.0).abs() < 1e-9),
+        "{plane:?}"
+    );
+    // The face picked again: the edit takes its middle.
+    let mut d = crate::dialogs::for_feature(&app, old.id, None).unwrap();
+    let face = d.inputs[0].items[0].clone();
+    d.inputs[0].items.clear();
+    d.pick(&app.session, face);
+    let (_, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert!(p["params"].get("centred").is_none(), "{p}");
 }
 
 /// #15151: the preview used the design's YZ plane, but OK offset the active component's YZ.
@@ -621,7 +692,7 @@ fn circular_body_pattern_direction_controls_preview_and_survive_reopening() {
 
     h.app.run(&command, params).unwrap();
     let feature = h.app.session.doc.features.last().unwrap().clone();
-    h.app.session = Session::new(solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap());
+    h.app.session = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap());
     h.app.session.selection = vec![Sel::Feature { id: feature.id }];
     let d = crate::dialogs::for_feature(&h.app, feature.id, None).unwrap();
     assert_eq!(d.inputs[0].accept, crate::selection::BODIES);
@@ -1650,6 +1721,7 @@ fn press_pull_dialog_is_titled_press_pull() {
 /// ribbon does not show Extrude pressed, and Repeat repeats a Press Pull (#14359).
 #[test]
 fn press_pull_leaves_press_pull_as_the_running_command() {
+    solidcraft_engine_app::install();
     let mut app = boxed();
     crate::keymap::press(&mut app, "Q", false);
     assert!(app.dialog.as_ref().is_some_and(|d| d.press_pull), "Q opens the Press Pull panel");
@@ -2761,7 +2833,7 @@ fn thread_choices_preserve_custom_saved_pairs_and_offer_large_fine_pitches() {
             // This test submits the edit command directly; finish the editor's rollback
             // before checking the complete saved design.
             reopened.marker = None;
-            let session = Session::new(reopened);
+            let session = solidcraft_engine_app::session_new(reopened);
             assert_eq!(session.world_state().unwrap().threads[0].designation, "M56x2");
         }
     }
@@ -4163,7 +4235,7 @@ fn split_body_by_a_planar_face_follows_edits_and_reopens_on_the_saved_body() {
             app.session.execute("parameters.change", &json!({"name":"tool_height","expression":"10 mm"})).unwrap();
             assert_volumes(&app, [4000.0, 4000.0]);
 
-            app.session = Session::new(solidcraft_engine::doc::Document::from_json(&app.session.doc.to_json()).unwrap());
+            app.session = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::from_json(&app.session.doc.to_json()).unwrap());
             app.session.param_check = solidcraft_engine::schema::ParamCheck::Strict;
             app.edit_feature(split);
             let d = app.dialog.as_ref().unwrap();
@@ -4238,7 +4310,7 @@ fn split_body_edit_keeps_the_side_names_of_saved_planes_and_surface_tools() {
             json!({"body":"Target","plane":{"origin":[-2,-2,6],"normal":[0,0,1]}})
         };
         let split = app.session.execute("solid.split_body", &params).unwrap()["feature"].as_u64().unwrap();
-        app.session = Session::new(solidcraft_engine::doc::Document::from_json(&app.session.doc.to_json()).unwrap());
+        app.session = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::from_json(&app.session.doc.to_json()).unwrap());
         app.session.param_check = solidcraft_engine::schema::ParamCheck::Strict;
         let volumes = |app: &SolveApp| {
             let state = app.session.model.state();
@@ -5820,6 +5892,46 @@ fn axis_edit_keeps_a_reference_no_chip_can_show() {
     assert_eq!(h.app.session.doc.to_json(), before, "OK unchanged keeps the saved references");
 }
 
+/// #28024: a right-click confirms a reopened axis whose saved references have no chip, as OK and
+/// Enter do. The references kept in the dialog's `extra` are the inputs' values, so no input asks
+/// for a pick and the right-click runs OK instead of moving between the two.
+#[test]
+fn a_right_click_confirms_an_axis_edit_whose_references_have_no_chip() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.right_click_confirms = true;
+    let made = h
+        .app
+        .run(
+            "construct.axis.two_planes",
+            json!({
+                "a": {"plane": {"origin": [0, 0, 0], "normal": [0, 0, 1]}},
+                "b": {"plane": {"origin": [0, 0, 0], "normal": [0, 1, 0]}},
+                "name": "Corner"
+            }),
+        )
+        .unwrap();
+    let before = h.app.session.doc.to_json();
+    h.app.edit_feature(made["feature"].as_u64().unwrap());
+    h.frames(2);
+    let d = h.app.dialog.as_ref().expect("the axis's form");
+    assert!(d.inputs.iter().all(|i| i.items.is_empty()), "neither saved plane has a chip: {:?}", d.inputs);
+    h.step(&json!({"click": {"world": [-30, -30, 0]}, "button": "right"})).unwrap();
+    for _ in 0..30 {
+        if h.app.dialog.is_none() {
+            break;
+        }
+        h.frames(1);
+    }
+    let left = h.app.dialog.as_ref().map(|d| (d.active, d.error.clone()));
+    assert!(h.app.dialog.is_none(), "the right-click ran OK: {left:?}");
+    // The documents are compared as JSON values, as the tests beside this one do: the engine
+    // writes a saved plane's directions back with the zero of the other sign, which is the same
+    // number.
+    let after: serde_json::Value = serde_json::from_str(&h.app.session.doc.to_json()).unwrap();
+    assert_eq!(after, serde_json::from_str::<serde_json::Value>(&before).unwrap(), "an unchanged edit keeps the saved references");
+}
+
 /// #11228: a plane through an axis and a snapped middle reopens to edit and keeps the snap.
 #[test]
 fn plane_through_axis_and_a_snapped_point_reopens_and_keeps_it() {
@@ -6036,7 +6148,7 @@ pub(crate) fn mesh_conversion_harness() -> crate::scenario::Harness {
     )
     .unwrap();
     let mut h = crate::scenario::Harness::new();
-    h.app.session = Session::new(doc);
+    h.app.session = solidcraft_engine_app::session_new(doc);
     h
 }
 
@@ -6130,7 +6242,7 @@ fn section_stack_takes_the_mesh_and_a_plane_and_sketches_each_section() {
     .unwrap();
     let mut h = crate::scenario::Harness::new();
     h.app.preferences.remember_dialog_values = true;
-    h.app.session = Session::new(doc);
+    h.app.session = solidcraft_engine_app::session_new(doc);
     h.app.session.selection = vec![Sel::Body { name: "Mesh".into() }];
     h.app.start("mesh.section_stack");
     h.frames(1);
@@ -6180,7 +6292,7 @@ fn mesh_conversion_direct_and_dialog_commands_use_source_bound_names() {
     let state = direct.app.session.model.state();
     assert!(solidcraft_engine::doc::naming::face_names(state.body("Mesh").unwrap()).iter().all(|name| name.contains(":mesh:")));
     let saved = direct.app.session.doc.to_json();
-    let cold = Session::new(solidcraft_engine::doc::Document::from_json(&saved).unwrap());
+    let cold = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::from_json(&saved).unwrap());
     assert_eq!(
         solidcraft_engine::doc::naming::face_names(cold.model.state().body("Mesh").unwrap()),
         solidcraft_engine::doc::naming::face_names(state.body("Mesh").unwrap())
@@ -6225,7 +6337,7 @@ fn failed_convert_mesh_submissions_keep_the_dialog_and_original_mesh() {
     .unwrap();
     doc.features.last_mut().unwrap().body_names = vec!["Mesh".into()];
     let mut h = crate::scenario::Harness::new();
-    h.app.session = Session::new(doc);
+    h.app.session = solidcraft_engine_app::session_new(doc);
     h.app.apply_off_thread = Some(std::time::Duration::ZERO);
     h.app.session.selection = vec![Sel::Body { name: "Mesh".into() }];
     let before = h.app.session.doc.to_json();
