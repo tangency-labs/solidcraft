@@ -1242,18 +1242,17 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // length: past it no full thread is left anywhere along the hole.
             if let (true, Some(_), Ok(drill), Ok((_, mouth))) =
                 (on.info.internal, on.thread.taper, on.thread.tap_drill(), on.thread.drill_range(None))
+                && 2.0 * on.cyl.radius > mouth + DRILL_SLACK
             {
-                if 2.0 * on.cyl.radius > mouth + DRILL_SLACK {
-                    let note = format!(
-                        "this {} mm hole is wider than a {} thread is tapped in (its tap drill is {} mm, {} mm at most); the thread is listed as asked",
-                        show_mm(2.0 * on.cyl.radius),
-                        on.info.designation,
-                        show_mm(drill),
-                        show_mm(mouth)
-                    );
-                    if !warning.as_ref().is_some_and(|w| w.contains(&note)) {
-                        super::append_warning(warning, note);
-                    }
+                let note = format!(
+                    "this {} mm hole is wider than a {} thread is tapped in (its tap drill is {} mm, {} mm at most); the thread is listed as asked",
+                    show_mm(2.0 * on.cyl.radius),
+                    on.info.designation,
+                    show_mm(drill),
+                    show_mm(mouth)
+                );
+                if !warning.as_ref().is_some_and(|w| w.contains(&note)) {
+                    super::append_warning(warning, note);
                 }
             }
             st.threads.push(on.info);
