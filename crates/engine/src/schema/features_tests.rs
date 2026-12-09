@@ -241,7 +241,7 @@ fn schemas_and_the_key_check_agree() {
         &["bodies", "body_features", "body_name", "body_names", "component", "margin", "margins", "name", "participants"],
     );
     assert_keys(input_schema_for::<ScaleParams>(), &["about", "bodies", "body_features", "factor", "factors", "name", "origin", "participants"]);
-    assert_keys(input_schema_for::<OffsetPlaneParams>(), &["base", "name", "offset", "participants", "through"]);
+    assert_keys(input_schema_for::<OffsetPlaneParams>(), &["base", "centred", "name", "offset", "participants", "through"]);
     assert_keys(
         input_schema_for::<PlaneAtAngleParams>(),
         &["angle", "axis", "base", "direction_only", "name", "participants", "pivot", "through_axis"],
@@ -330,6 +330,7 @@ fn combine_schema_and_the_key_check_agree() {
             "chamfer_angle",
             "chamfer_depth",
             "class",
+            "cone_tip",
             "continuous_flanks",
             "designation",
             "ease_in",

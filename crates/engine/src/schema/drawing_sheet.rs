@@ -144,7 +144,7 @@ pub struct SheetSettings {
     #[serde(default, deserialize_with = "text", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub name: Option<String>,
-    /// Its paper: `{"standard": "a3"}` (ISO A0 to A4, B and C sizes, US letter and the like) or
+    /// Its paper: `{"standard": "a3"}` (A0 to A5, GOST elongated formats such as `a2x3`, or a supported US size) or
     /// `{"custom": {"sides_mm": [w, h]}}`, each side above 0 and at most 5000 mm. Its border
     /// must lay out on it.
     #[serde(default, deserialize_with = "size", skip_serializing_if = "Option::is_none")]

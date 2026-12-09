@@ -97,7 +97,6 @@ solidcraft-sketch = { workspace = true }
 solidcraft-kernel = { workspace = true }
 cad-values = { workspace = true }
 cad-geom = { workspace = true }
-solidcraft-feature-cam = { workspace = true }
 solidcraft-doc = { workspace = true }
 solidcraft-dynamics = { workspace = true }
 solidcraft-io = { workspace = true }
@@ -127,6 +126,9 @@ log = { workspace = true }
 web-time = { workspace = true }
 
 [dev-dependencies]
+# Every command family (crates/engine-*), installed when a test binary loads (engine-app's
+# `test-support`), so no test has to call solidcraft_engine_app::install() itself.
+solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 # Convert Mesh's tests run its Standard method (the `mesh-convert` feature above).
 solidcraft-doc = { workspace = true, features = ["mesh-convert"] }
 # The tests' `json!`: the value serde_json::json! gives, compiled to far less code (the tests
