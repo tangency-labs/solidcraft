@@ -552,9 +552,38 @@ fn per_crate(listed: &[Line<'_>], dirs: &[&str]) -> BTreeMap<String, (usize, usi
     n
 }
 
+/// A site's name without its directories: its file and function (`weld_groove.rs:lerp`).
+fn site_name(site: &str) -> &str {
+    site.rsplit_once('/').map_or(site, |(_, name)| name)
+}
+
+/// Per crate: the lines of `listed` that moved in with their file from another crate. Each is a
+/// line `before` lacks whose site name ([`site_name`]) a line of `before` in another crate has; it
+/// brings that line's operations at most, and each line of `before` moves once.
+fn moved_in(listed: &[Line<'_>], before: &[Line<'_>], dirs: &[&str]) -> BTreeMap<String, (usize, usize)> {
+    let mut taken = BTreeSet::new();
+    let mut n: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for (site, ops) in listed {
+        if before.iter().any(|(b, _)| b == site) {
+            continue;
+        }
+        let krate = crate_of(site, dirs);
+        let from = before.iter().find(|(b, _)| site_name(b) == site_name(site) && crate_of(b, dirs) != krate && !taken.contains(b));
+        if let Some((b, was)) = from {
+            taken.insert(*b);
+            let e = n.entry(krate.to_owned()).or_default();
+            e.0 += 1;
+            e.1 += ops.values().sum::<usize>().min(was.values().sum());
+        }
+    }
+    n
+}
+
 /// The gate. A site in `found` that the base lacks and `list` does not name fails: this change
 /// added it. A listed site that uses an operation more than its line says fails. A crate whose
-/// lines or operations in `list` outnumber those in the base's ledger fails. A site the base
+/// lines or operations in `list` outnumber those in the base's ledger fails, unless the extra lines
+/// moved in with their files, site names unchanged ([`moved_in`]); then the lines and operations of
+/// all crates together must not outnumber the base's. A site the base
 /// already had that `list` does not name is reported, and a listed site that is not found or does
 /// less than its line says is a warning; neither fails. Without a base, the list is the base.
 fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str]) -> Result<String, String> {
@@ -600,14 +629,23 @@ fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str
     let now = per_crate(&listed, dirs);
     // A base ledger in the format before counts (`dot,cross`) gives no crate totals to hold to.
     if let Some(before) = base.list.and_then(|b| parse_list(b).ok()) {
+        let moved = moved_in(&listed, &before, dirs);
         let before = per_crate(&before, dirs);
         for (krate, (lines, ops)) in &now {
             let (was_lines, was_ops) = before.get(krate).copied().unwrap_or_default();
-            if *lines > was_lines || *ops > was_ops {
+            let (in_lines, in_ops) = moved.get(krate).copied().unwrap_or_default();
+            if *lines > was_lines + in_lines || *ops > was_ops + in_ops {
                 failures.push(format!(
-                    "GREW: {krate}'s lines in {LIST} went from {was_lines} lines and {was_ops} operations to {lines} and {ops}: a line may not move to another crate or be added"
+                    "GREW: {krate}'s lines in {LIST} went from {was_lines} lines and {was_ops} operations to {lines} and {ops}: a line may not move to another crate (unless with its file, its site name unchanged) or be added"
                 ));
             }
+        }
+        let total = |n: &BTreeMap<String, (usize, usize)>| n.values().fold((0, 0), |(l, o), (a, b)| (l + a, o + b));
+        let ((lines, ops), (was_lines, was_ops)) = (total(&now), total(&before));
+        if lines > was_lines || ops > was_ops {
+            failures.push(format!(
+                "GREW: all crates' lines in {LIST} went from {was_lines} lines and {was_ops} operations to {lines} and {ops}: a line that moves with its file leaves its old crate"
+            ));
         }
     }
     let by_crate = now.iter().map(|(c, (l, _))| format!("{} {l}", c.trim_start_matches("crates/"))).collect::<Vec<_>>().join(", ");
@@ -746,6 +784,39 @@ mod tests {
             grade(moved, &found(&["crates/ui-egui/src/b.rs:near", "crates/ui-egui/src/b.rs:tilt"]), at(&base(&BOTH), Some("a.rs:x dot\n")), &DIRS)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn a_line_that_moves_with_its_file_keeps_it() {
+        // a.rs moved from doc to ui-egui, its function's name and line unchanged
+        let moved = "crates/ui-egui/src/a.rs:tilt dot=1
+crates/ui-egui/src/b.rs:near dot=1
+";
+        let now = found(&["crates/ui-egui/src/a.rs:tilt", "crates/ui-egui/src/b.rs:near"]);
+        let ok = grade(moved, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap();
+        assert!(ok.contains("ui-egui 2"), "{ok}");
+        // a new site in the crate it moved to still fails
+        let added = "crates/ui-egui/src/a.rs:tilt dot=1
+crates/ui-egui/src/b.rs:near dot=1
+crates/ui-egui/src/c.rs:pick dot=1
+";
+        let now = found(&["crates/ui-egui/src/a.rs:tilt", "crates/ui-egui/src/b.rs:near", "crates/ui-egui/src/c.rs:pick"]);
+        let e = grade(added, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap_err();
+        assert!(e.contains("GREW: crates/ui-egui's lines") && e.contains("GREW: all crates'"), "{e}");
+        // so does a moved line that also stays behind, or that moves with more operations
+        let kept = "crates/doc/src/a.rs:tilt dot=1
+crates/ui-egui/src/a.rs:tilt dot=1
+crates/ui-egui/src/b.rs:near dot=1
+";
+        let now = found(&["crates/doc/src/a.rs:tilt", "crates/ui-egui/src/a.rs:tilt", "crates/ui-egui/src/b.rs:near"]);
+        let e = grade(kept, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap_err();
+        assert!(e.contains("GREW: all crates'"), "{e}");
+        let raised = "crates/ui-egui/src/a.rs:tilt dot=2
+crates/ui-egui/src/b.rs:near dot=1
+";
+        let now = found(&["crates/ui-egui/src/a.rs:tilt", "crates/ui-egui/src/b.rs:near"]);
+        let e = grade(raised, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap_err();
+        assert!(e.contains("GREW: crates/ui-egui's lines"), "{e}");
     }
 
     #[test]
