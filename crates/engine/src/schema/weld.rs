@@ -140,6 +140,46 @@ mod tests {
         let schema = serde_json::to_value(output_schema_for::<WeldDeleted>()).unwrap();
         assert!(conforms(&schema, &schema, &reply));
     }
+    /// W42 (#24180): the design's weld standard is set, read, kept when set again (no undo step),
+    /// taken by a new weld that names none while one that names its own keeps it, cleared, saved
+    /// only when set, and an unknown standard is refused, or dropped when read from a file.
+    #[test]
+    fn weld_standard_is_the_design_s_and_new_welds_take_it() {
+        let mut s = Session::default();
+        let saved = |s: &Session| serde_json::from_str::<serde_json::Value>(&s.doc.to_json()).unwrap();
+        let schema = serde_json::to_value(output_schema_for::<WeldDesignStandard>()).unwrap();
+        assert_keys(input_schema_for::<WeldDesignStandardParams>(), &["clear", "standard"]);
+        let r = s.execute("weld.standard", &json!({})).unwrap();
+        assert_eq!(r["standard"], json!(null), "{r}");
+        assert!(conforms(&schema, &schema, &r), "{r}");
+        s.execute("weld.create", &json!({"weld_type":"fillet"})).unwrap();
+        assert_eq!(s.doc.welds[0].settings.symbol_standard, "iso2553_2019_a", "no design standard: as before");
+        let r = s.execute("weld.standard", &json!({"standard":"aws_a2_4_2020"})).unwrap();
+        assert_eq!(r["standard"], "aws_a2_4_2020", "{r}");
+        assert!(conforms(&schema, &schema, &r), "{r}");
+        assert_eq!(saved(&s)["weld_standard"], "aws_a2_4_2020");
+        let back = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+        assert_eq!(back.weld_standard.as_deref(), Some("aws_a2_4_2020"), "read back");
+        s.execute("weld.create", &json!({"weld_type":"fillet"})).unwrap();
+        s.execute("weld.create", &json!({"weld_type":"fillet","symbol_standard":"iso2553_2019_b"})).unwrap();
+        let standards: Vec<&str> = s.doc.welds.iter().map(|w| w.settings.symbol_standard.as_str()).collect();
+        assert_eq!(standards, ["iso2553_2019_a", "aws_a2_4_2020", "iso2553_2019_b"], "the first weld keeps its own");
+        let undo = s.undo.len();
+        s.execute("weld.standard", &json!({"standard":"aws_a2_4_2020"})).unwrap();
+        s.execute("weld.standard", &json!({})).unwrap();
+        assert_eq!(s.undo.len(), undo, "setting the standard it has, or reading it, adds no undo step");
+        for wrong in [json!({"standard":"jis_z_3021"}), json!({"standard":"aws_a2_4_2020","clear":true}), json!({"name":"iso2553_2019_a"})] {
+            assert!(s.execute("weld.standard", &wrong).is_err(), "{wrong}");
+        }
+        let r = s.execute("weld.standard", &json!({"clear":true})).unwrap();
+        assert_eq!(r["standard"], json!(null), "{r}");
+        assert!(saved(&s).get("weld_standard").is_none(), "not saved while unset");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.weld_standard.as_deref(), Some("aws_a2_4_2020"), "undone");
+        let mut v = saved(&s);
+        v["weld_standard"] = json!("gost_2_312");
+        assert_eq!(solidcraft_doc::format::read(&v.to_string()).unwrap().weld_standard, None, "an unknown standard is dropped");
+    }
     /// T355: a fillet's leg up to a plate's edge is measured once, as a number; nothing is saved,
     /// and a pick off the joint's faces is refused in words.
     #[test]
@@ -515,6 +555,26 @@ pub struct WeldDeleteParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct WeldDeleted {
     pub deleted: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+/// Set, clear or read the design's weld symbol standard (#24180 W42).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldDesignStandardParams {
+    /// iso2553_2019_a, iso2553_2019_b or aws_a2_4_2020: the standard to set.
+    #[serde(default)]
+    pub standard: Option<String>,
+    /// True: remove the design's standard. Without standard or clear it is only read.
+    #[serde(default)]
+    pub clear: Option<bool>,
+}
+/// The design's weld symbol standard after the command.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldDesignStandard {
+    /// The standard, or null when the design has none.
+    pub standard: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

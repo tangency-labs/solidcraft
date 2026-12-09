@@ -3,8 +3,8 @@
 use super::CommandSpec;
 use crate::params::{bad, req_expr};
 use crate::schema::weld::{
-    WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind,
-    WeldStatusParams, WeldStatuses, WeldSymbolPlaceParams, WeldSymbolPlaced,
+    WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldDesignStandard, WeldDesignStandardParams, WeldSizeMeasured, WeldSizeUpToParams,
+    WeldStatusEntry, WeldStatusKind, WeldStatusParams, WeldStatuses, WeldSymbolPlaceParams, WeldSymbolPlaced,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -14,6 +14,7 @@ use solidcraft_doc::weld::{MAX_WELDS, WeldPick, WeldRecord, WeldSettings};
 use solidcraft_doc::weld_symbol_place::Placement;
 const CREATE: TypedContract<WeldCreateParams> = TypedContract::new();
 const DELETE: TypedContract<WeldDeleteParams> = TypedContract::new();
+const STANDARD: TypedContract<WeldDesignStandardParams> = TypedContract::new();
 const SIZE_UP_TO: TypedContract<WeldSizeUpToParams> = TypedContract::new();
 const STATUS: TypedContract<WeldStatusParams> = TypedContract::new();
 const SYMBOL_PLACE: TypedContract<WeldSymbolPlaceParams> = TypedContract::new();
@@ -23,6 +24,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("weld_type: fillet|butt|edge|plug|spot|seam|stud|surfacing|tack; size?: type-specific {a,z,z1,z2,h,s,d,w,t,l,e: length expr; n: positive integer}; picks?: grouped exact references; side?: arrow|other; process?: ISO 4063 text (135, 131-D, 522+15); position?: PA..PK; quality?: e.g. ISO 5817-C; wps?, tail_text?, filler?: text; ndt?: {methods: {VT|PT|MT|UT|RT: extent %}, note?}; density?, overlap?: optional expressions; spans?: {count,length_mm,pitch_mm}; symbol_standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020; groove?, penetration?, root?, tack_mode?: names; root_gap?: length; add_fillet?: bool; ends?, spot_look?, reference_plane?: names; nugget_depth?: seam nugget depth, fraction of each sheet (0..1, default 0.5); symbol?: settings symbol → id, number"),
     CommandSpec::new("weld.delete", "Delete Weld", crate::checked!("weld.delete", delete))
         .icon("delete").contract(&DELETE).output(output_schema_for::<WeldDeleted>).params("id: weld graphic identity → deleted"),
+    CommandSpec::new("weld.standard", "Weld Standard", crate::checked!("weld.standard", standard))
+        .icon("weld").contract(&STANDARD).output(output_schema_for::<WeldDesignStandard>)
+        .params("standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020, sets the design's weld symbol standard, which a new weld takes when it names none (existing welds keep theirs); clear?: true removes it (new welds then take the panel's preference); neither: reads it → standard (null when none)"),
     CommandSpec::new("weld.size_up_to", "Size Up To", crate::checked!("weld.size_up_to", size_up_to))
         .icon("weld").noundo().read_only().contract(&SIZE_UP_TO).output(output_schema_for::<WeldSizeMeasured>)
         .params("weld: weld.create's parameters (its line picks name the joint; its sizes are not read); size: z|a|z1|z2 (fillet); target: an edge, face or fixed point (a vertex) pick → value_mm, measured once, nothing saved"),
@@ -204,6 +208,12 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
         };
         raw.insert("size".into(), sizes);
     }
+    // A weld that names no standard takes the design's (W42).
+    if !raw.contains_key("symbol_standard")
+        && let Some(standard) = &s.doc.weld_standard
+    {
+        raw.insert("symbol_standard".into(), Value::String(standard.clone()));
+    }
     if !raw.contains_key("face") && raw.get("weld_type").and_then(Value::as_str).is_some_and(|t| matches!(t, "butt" | "plug")) {
         raw.insert("face".into(), serde_json::json!("flat"));
     }
@@ -255,6 +265,24 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let index = s.doc.welds.iter().position(|w| w.id == params.id).ok_or_else(|| bad(CMD, "weld graphic does not exist"))?;
     let record = s.doc_mut().welds.remove(index);
     serde_json::to_value(WeldDeleted { deleted: record.id, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+}
+/// The design's weld symbol standard (#24180 W42): set, cleared or read. Setting the standard it
+/// already has changes nothing (no undo step). Welds made before keep their own standard.
+fn standard(s: &mut Session, p: &Value) -> Result<Value> {
+    use solidcraft_doc::weld::SYMBOL_STANDARDS;
+    const CMD: &str = "weld.standard";
+    let params: WeldDesignStandardParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let standard = match (params.standard, params.clear.unwrap_or(false)) {
+        (Some(_), true) => return Err(bad(CMD, "give standard or clear, not both")),
+        (Some(name), false) if SYMBOL_STANDARDS.contains(&name.as_str()) => Some(name),
+        (Some(_), false) => return Err(bad(CMD, "standard must be iso2553_2019_a, iso2553_2019_b or aws_a2_4_2020")),
+        (None, true) => None,
+        (None, false) => s.doc.weld_standard.clone(),
+    };
+    if s.doc.weld_standard != standard {
+        s.doc_mut().weld_standard = standard.clone();
+    }
+    serde_json::to_value(WeldDesignStandard { standard, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
 fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "weld.symbol.place";

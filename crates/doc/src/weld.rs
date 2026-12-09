@@ -14,6 +14,12 @@ pub const TYPES: &[&str] = &["fillet", "butt", "edge", "plug", "spot", "seam", "
 pub const PICK_KINDS: &[&str] = &["line", "groove", "point", "hole", "ring", "area", "backing", "start"];
 pub const SIZE_KEYS: &[&str] = &["a", "z", "z1", "z2", "h", "s", "d", "w", "t", "l", "e", "n"];
 pub const SYMBOL_STANDARDS: &[&str] = &["iso2553_2019_a", "iso2553_2019_b", "aws_a2_4_2020"];
+/// A design's weld symbol standard, read leniently (#24180 W42): one of [`SYMBOL_STANDARDS`], else
+/// none, so a standard this build does not know drops the field rather than refusing the design.
+pub fn deserialize_design_standard<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.as_ref().and_then(serde_json::Value::as_str).filter(|s| SYMBOL_STANDARDS.contains(s)).map(str::to_owned))
+}
 pub const GROOVES: &[&str] = &["square", "v", "bevel", "u", "j", "y", "hy", "x", "k"];
 /// Flare grooves (T350): a round beside a flat face, and two rounds side by side. The record
 /// accepts them; the panel does not list them yet (Q277).
