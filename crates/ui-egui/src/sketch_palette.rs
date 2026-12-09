@@ -179,13 +179,19 @@ fn takes_drawing_line_type(id: &str) -> bool {
         )
 }
 
+/// Offset and Blend Curve make curves from curves already there. They follow Construction mode
+/// as the drawing tools do (#29333), but Centerline and Infinite are line types for lines drawn.
+fn follows_construction_mode(id: &str) -> bool {
+    matches!(id, "sketch.offset" | "sketch.blend_curve")
+}
+
 /// Curves a drawing command just made take the drawing line type.
 pub fn apply_mode(app: &mut SolveApp, id: &str, result: &Value) {
     if solidcraft_engine::cmd::construction_line_mode(id).is_some() {
         return;
     }
     let m = mode(app);
-    if m == 0 || !takes_drawing_line_type(id) {
+    if m == 0 || !(takes_drawing_line_type(id) || (m == 1 && follows_construction_mode(id))) {
         return;
     }
     // Drawing reports its curves as `curves`; Project and the other link commands report them per
@@ -1670,6 +1676,39 @@ mod tests {
         });
         assert_eq!(degree, Some(7), "{curves:?}");
         assert_eq!(h.app.ui.blend_curve_continuity, 3, "kept for the next blend curve");
+    }
+
+    /// #29333: in Construction mode, Offset and Blend Curve make construction curves, in the
+    /// command's own undo step; in Normal mode they make normal ones. Centerline mode leaves them
+    /// alone: it is a line type for lines drawn.
+    #[test]
+    fn offset_and_blend_curve_follow_construction_mode() {
+        for (mode_now, construction) in [(1, true), (0, false), (2, false)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            h.app.run("sketch.line", json!({"points":[[0,0],[60,0]],"ids":["base"]})).unwrap();
+            h.app.run("sketch.line", json!({"points":[[0,30],[60,30]],"ids":["keep"]})).unwrap();
+            set_mode(&mut h.app, mode_now);
+            let sid = h.app.session.active_sketch.unwrap();
+            for (command, params) in [
+                ("sketch.offset", json!({"curves":["base"],"distance":5,"chain":false})),
+                ("sketch.blend_curve", json!({"a":"base.end","b":"keep.end"})),
+            ] {
+                let history = h.app.session.undo.len();
+                let made = h.app.run(command, params).unwrap()["curves"].clone();
+                let made: Vec<String> = made.as_array().unwrap().iter().filter_map(|c| c.as_str().map(str::to_string)).collect();
+                assert!(!made.is_empty(), "{command}");
+                let state = h.app.session.model.state();
+                let sketch = &state.sketch(sid).unwrap().sketch;
+                for id in &made {
+                    let curve = &sketch.curves[sketch.curve_index(id).unwrap()];
+                    assert_eq!(curve.construction, construction, "mode {mode_now}, {command}: {id}");
+                    assert!(!curve.centerline, "mode {mode_now}, {command}: {id}");
+                }
+                assert_eq!(h.app.session.undo.len(), history + 1, "mode {mode_now}, {command}: one undo step");
+            }
+            set_mode(&mut h.app, 0);
+        }
     }
 
     /// #12323: while Control Point Spline runs, Feature Options has a Degree row. The tool draws
