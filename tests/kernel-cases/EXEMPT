@@ -142,6 +142,10 @@ drawing.balloon.edit              a drawing: its tests in crates/engine/src/cmd/
 drawing.balloon.inspect           a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.balloon.repair            a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.break.preview             read-only drawing preview: crates/engine/src/cmd/drawing_break_tests.rs and crates/ui-egui/src/broken_view_preview_tests.rs
+drawing.center_circle.add         paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
+drawing.center_circle.edit        paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
+drawing.center_circle.inspect     paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
+drawing.center_circle.remove      paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_line.add          paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_line.edit         paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_line.inspect      paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
@@ -150,6 +154,7 @@ drawing.center_mark.add          paper annotation: tested in crates/engine/src/c
 drawing.center_mark.edit         paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_mark.inspect      paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_mark.remove       paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
+drawing.center_marks.from_holes   paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.check                     a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.close                     a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.create                    a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
