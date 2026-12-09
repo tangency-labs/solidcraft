@@ -111,7 +111,9 @@ pub const CEILING: Limits = Limits {
 
 impl Limits {
     /// A part generator (docs/design/scripting.md, section 4): parameters in, a configuration
-    /// out. The values are #23175's, plus a 100 ms wall time.
+    /// out. The values are #23175's. The operation and host-call limits bound the work, so a
+    /// valid code gives the same answer on any machine; the wall time is only a backstop for a
+    /// host call that never returns, long enough that a busy machine never reaches it.
     pub fn generator() -> Limits {
         Limits {
             operations: 100_000,
@@ -126,7 +128,7 @@ impl Limits {
             value_depth: 16,
             output_bytes: 16 * 1024,
             host_calls: 10_000,
-            wall_ms: 100,
+            wall_ms: 5_000,
         }
     }
 
