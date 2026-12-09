@@ -590,7 +590,7 @@ fn scene_for_frame(app: &mut SolveApp, sheet: u64) -> solidcraft_engine::Result<
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     app.drawing_workspace.page.shown = None;
     let Ok(drawing) = app.session.drawing(drawing_scene::CMD).cloned() else {
-        if crate::drawing_workspace::placing_view(app) {
+        if crate::drawing_workspace::placing_view(app) || crate::drawing_workspace::placing_break(app) {
             crate::drawing_workspace::close_panel(app);
         }
         app.drawing_workspace.page = Page::default();
@@ -706,6 +706,18 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             crate::drawing_workspace::detail::on_sheet(app, &placement_painter, at, &view.objects, sheet, point, response.clicked());
         }
     }
+    let placing_break = owns_tools && crate::drawing_workspace::placing_break(app);
+    if placing_break {
+        crate::drawing_workspace::breaks::on_sheet(
+            app,
+            &placement_painter,
+            at,
+            &view,
+            sheet,
+            on_paper,
+            response.clicked() && !response.double_clicked(),
+        );
+    }
     let placing_note = owns_tools && crate::drawing_workspace::placing_note(app);
     if placing_note && let Some(point) = on_paper {
         crate::drawing_workspace::note::on_sheet(app, &placement_painter, at, point, sheet, response.clicked());
@@ -747,7 +759,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     {
         crate::drawing_workspace::edit_in_place(app, hit.object, pointer);
     }
-    let placing = placing || placing_note || placing_dimension || gdt_clicks || (owns_tools && crate::drawing_workspace::placing_detail(app));
+    let placing =
+        placing || placing_break || placing_note || placing_dimension || gdt_clicks || (owns_tools && crate::drawing_workspace::placing_detail(app));
     view_tools::Canvas {
         interactive: owns_tools,
         at,
