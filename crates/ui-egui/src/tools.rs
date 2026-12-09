@@ -150,6 +150,9 @@ pub struct Tool {
     /// Orientation mode chosen for the Sketch Dimension tool before placing (#26398): Auto follows
     /// the cursor; Aligned, Horizontal, or Vertical forces that constraint kind.
     pub dimension_orientation: crate::dim_view::DimensionOrientation,
+    /// A circle or arc tool's size box is a diameter (`Some(true)`) or a radius, as the placement
+    /// menu's switch left it; `None` keeps the tool's own.
+    pub radial: Option<bool>,
     /// True when the constraint/dimension tool was entered from a valid preselection: once that
     /// single operation commits, the tool unselects itself (`app.tool = None`).
     pub preselected: bool,
@@ -226,6 +229,7 @@ impl Tool {
             rotatable: crate::sketch_dims::last_rectangle_rotatable(),
             spline_degree: 3,
             dimension_orientation: Default::default(),
+            radial: None,
             preselected: false,
             finished: false,
             spline_handles: Vec::new(),
@@ -657,7 +661,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             // the model is projected before the command uses it. A foreign sketch's curve
             // never reaches the command as a bare id: ids repeat from one sketch to the
             // next, so that id would name one of the active sketch's own curves.
-            let entity = active_entity(app, &hits).map(|(id, _)| id).or_else(|| {
+            let entity = active_entity(app, &hits, tool.cmd).map(|(id, _)| id).or_else(|| {
                 hits.iter().find_map(|h| match h {
                     Hit::Axis { name, .. } => axis_pick(app, &tool, name),
                     _ => None,
@@ -1135,6 +1139,13 @@ pub(crate) fn takes_drawn_3d_line(cmd: &str) -> bool {
     matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular")
 }
 
+/// Whether the constraint `cmd` takes a node of a drawn 3D curve as a point operand: the wire
+/// solver holds such a point to another point, a line or a circle (`coincident_3d`), which only
+/// Coincident does. The other tools see the curve under the node.
+pub(crate) fn takes_drawn_3d_point(cmd: &str) -> bool {
+    matches!(cmd, "sketch.constraint.coincident")
+}
+
 pub(crate) fn curve_compatible_with_constraint(cmd: &str, sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -> bool {
     if sketch.is_some_and(|sk| sk.is_drawn_line(id)) {
         return takes_drawn_3d_line(cmd);
@@ -1403,9 +1414,19 @@ pub(crate) fn pick_axis_from_browser(app: &mut SolveApp, name: &str) -> bool {
 
 /// The active sketch's point (`false`) or curve (`true`) under the cursor. Other sketches'
 /// entities are not this sketch's: they are projected first ([`project_pick`]).
-fn active_entity(app: &SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
+fn active_entity(app: &SolveApp, hits: &[Hit], cmd: &str) -> Option<(String, bool)> {
     let active = app.session.active_sketch?;
     hits.iter().find_map(|h| match h {
+        // A node of a drawn 3D curve of this sketch is one of its points (#29210). The viewport
+        // names it `{wire}:{index}`; the commands read `{wire}.{index}`. Only a tool that takes
+        // a 3D point takes it: for every other tool the node stays the curve under it, as a 2D
+        // point does for the tools that take no point.
+        Hit::SketchPoint3d { sketch, id, .. } if *sketch == active && takes_drawn_3d_point(cmd) => {
+            let (wire, index) = id.rsplit_once(':')?;
+            let r = format!("{wire}.{index}");
+            let st = crate::open_meshing::session_world(&app.session);
+            st.sketch(active)?.sketch.wire_point(&r).map(|_| (r, false))
+        }
         Hit::SketchPoint { sketch, id, .. } if *sketch == active => Some((id.clone(), false)),
         Hit::SketchCurve { sketch, id, .. } if *sketch == active => Some((id.clone(), true)),
         _ => None,
@@ -1580,6 +1601,12 @@ pub fn undo_spline_point(app: &mut SolveApp) -> bool {
     t.pts.pop();
     crate::sketch_dims::reset(t);
     true
+}
+
+/// Whether a right-click now offers the radius/diameter switch: the Dimension tool on a circle or
+/// arc, or a circle or arc being drawn. `Some(true)`: the size shown is a diameter.
+pub(crate) fn placing_radial_switch(app: &SolveApp) -> Option<bool> {
+    crate::dim_view::placing_radial(app).or_else(|| app.tool.as_ref().and_then(crate::sketch_dims::radial_box))
 }
 
 /// Right click / Esc: end the current chain (line) or cancel the tool.

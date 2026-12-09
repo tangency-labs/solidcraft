@@ -118,6 +118,17 @@ final class SolidCraftUITests: XCTestCase {
         try tapSoftwareReturn()
         try assertCommittedDimension("25")
         attachScreenshot("Software Return committed 25 and kept the sketch open")
+        // Editing an existing value follows parameters.change, including its
+        // off-thread rebuild path, rather than creating another dimension.
+        try tapRibbonTool("Dimension")
+        let value = try waitForDimension("25")
+        coordinate(CGPoint(x: value.frame.midX, y: value.frame.midY)).doubleTap()
+        try showSystemKeyboardFromNumberPad()
+        try tapSoftwareKeys("27")
+        _ = try nativeDimensionValue("27")
+        try tapSoftwareReturn()
+        try assertCommittedDimension("27")
+        attachScreenshot("Software Return changed the existing dimension to 27 and kept the sketch open")
     }
 
     func test05CornerCancelDiscardsEditedDimensionWithoutLeavingTheSketch() throws {
@@ -837,14 +848,11 @@ final class SolidCraftUITests: XCTestCase {
         // minus sign in a negative numeric value.
         let measurement = NSRegularExpression.escapedPattern(for: value) + "(?:[.,]0+)?\\s*mm"
         let pattern = "^(?:[-—–]\\s+)?" + measurement + "(?:\\s+[-—–])?$"
-        var found: VisibleText?
-        try waitForState("Dimension annotation: \(value) mm") {
-            guard let rows = try? self.recognizeText(in: region) else { return false }
-            let matchesMeasurement: (VisibleText) -> Bool = {
-                self.normalizedText($0.value).range(of: pattern, options: .regularExpression) != nil
-            }
-            found = rows.first(where: matchesMeasurement)
-            if found != nil { return true }
+        let matchesMeasurement: (VisibleText) -> Bool = {
+            self.normalizedText($0.value).range(of: pattern, options: .regularExpression) != nil
+        }
+        func recognizedMeasurement(in rows: [VisibleText]) -> VisibleText? {
+            if let found = rows.first(where: matchesMeasurement) { return found }
             // Small CAD labels can lose an m or merge a leader with the value.
             // Re-read the complete numeric row at a larger raster size, including
             // ample space on both sides so a real minus sign is never cropped out.
@@ -853,16 +861,23 @@ final class SolidCraftUITests: XCTestCase {
             for row in rows where self.normalizedText(row.value).range(of: numericRow, options: .regularExpression) != nil {
                 let detail = row.frame.insetBy(dx: -max(24, row.frame.height * 3), dy: -6).intersection(region)
                 guard let refined = try? self.recognizeText(in: detail, magnification: 6, languageCorrection: false) else { continue }
-                found = refined.first(where: matchesMeasurement)
-                if found != nil { return true }
+                if let found = refined.first(where: matchesMeasurement) { return found }
             }
+            return nil
+        }
+        var found: VisibleText?
+        try waitForState("Dimension annotation: \(value) mm") {
+            guard let rows = try? self.recognizeText(in: region) else { return false }
+            found = recognizedMeasurement(in: rows)
+            if found != nil { return true }
             // Vision can omit a small dimension entirely when it downsamples a
             // tall portrait canvas. Read overlapping bands at their native scale;
             // neither the expected number nor the unit is supplied to OCR.
+            // Band rows need the same refinement when Vision drops a decimal point.
             for top in stride(from: region.minY, to: region.maxY, by: 160) {
                 let band = CGRect(x: region.minX, y: top, width: region.width, height: 200).intersection(region)
                 guard let rows = try? self.recognizeText(in: band) else { continue }
-                found = rows.first(where: matchesMeasurement)
+                found = recognizedMeasurement(in: rows)
                 if found != nil { return true }
             }
             return false
