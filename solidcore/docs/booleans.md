@@ -116,7 +116,10 @@ it already shares with A borders. In a difference, where the region found for an
 is none of those (`region_cannot_take_face`, `merge/p1.rs`), it was read wrong at a single edge,
 and the face's region is looked for again among the shared ones
 (`find_brep_region_of_other_face_with_void`). A union and an intersection leave that failure to
-the radial-sector recovery in `solidcore-ops`.
+the radial-sector recovery in `solidcore-ops`; there, `boolean` and each pair of `union_all` not
+proved apart unite with that lookup from the start (`boolean_union_constrained`). The lookup only
+prefers such a region: with none, the face keeps the region read at one edge. The one-by-one
+retry of `union_copies` still starts with the plain union.
 
 Between steps 2 and 3, `mark_common` (`merge/p4.rs`) closes intersection loops that end at a common
 vertex used by one common edge (`close_intersection_loop`) and, with more than one such vertex,
@@ -1190,6 +1193,7 @@ small error.
 | an imprint fails half way | both bodies are partly imprinted | the imprint's error is returned, not overwritten (`topology_intersector/p2.rs`) | |
 | union deletes a face between the outside and a solid | the solid merges into the infinite region | after post-processing, a union is refused with `SM_ERR` naming the face (`merge/p4.rs`) if the solid side of any such face (the uses of that solid's faces that stay) lies in no solid region, even when another solid region is left; when none of those uses is left, it is refused if no solid region is left | a leak whose solid's remaining face uses all end in solid regions is kept without a check that the union is right (no known input records one) |
 | result not a solid | an open or inward body from solid operands | ops refuses with `Error::NotSolid` under the closed contract, or `Error::NotSolidBecause` naming the test under the proved contract | |
+| a pairwise union builds a curve the check refuses | the union of two valid bodies builds a 2D curve that fails `SmBSplineCurve` Test #13 (Bad CurveCusp; #26689, the join of 14 coils) | `union_all` puts a solid result that a pair's boolean built through the validity check (pointers and `AssertValid`, no volume) under the closed contract too, and refuses it with `Error::NotSolidBecause`; `boolean` under the closed contract returns it | a kernel fix for the curve |
 | a join of many bodies fails one pairwise union | a pair the level scheme cannot classify (`compute_point_parameters` finds no single nearest point on a face's surface, `union_all`) refuses the whole join; the cause is unresolved, as for any pairing | the typed refusal (`Error::NotOneFoot`, its count carried) is retried on fresh copies one body at a time against the result so far, a mitigation that builds the join without classifying that pair; a pair that keeps failing fails the join, and any other failure keeps its own error (`core/boolean.rs`, `union_all_fifteen_chain` in `core/boolean_tests.rs`) | a kernel fix for the classification itself |
 | result empty | no faces left | ops returns `None` (`boolean`) or `Error::Empty` (`union_all`, `imprint`) | |
 

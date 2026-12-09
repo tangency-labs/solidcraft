@@ -29,8 +29,6 @@ pub(crate) use jobs::{
 };
 mod library;
 mod library_data;
-#[cfg(test)]
-mod light_union_tests;
 mod lights;
 mod optical_bindings;
 mod physical_library;

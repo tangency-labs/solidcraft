@@ -78,7 +78,9 @@ pub struct RenderQueueState {
     pub error: Option<String>,
 }
 
-pub(crate) struct Jobs {
+/// A session's render jobs. Public only for the engine's tests in tests/unit/.
+#[doc(hidden)]
+pub struct Jobs {
     owner: u64,
     serial: u64,
     generation: u64,
@@ -345,7 +347,8 @@ impl Jobs {
         Ok(())
     }
 
-    pub(crate) fn handle(&self, id: JobId) -> Result<JobHandle, JobError> {
+    #[doc(hidden)]
+    pub fn handle(&self, id: JobId) -> Result<JobHandle, JobError> {
         self.check_owner(id)?;
         self.live
             .iter()
@@ -374,7 +377,8 @@ impl Jobs {
     /// Snapshot existing status without collecting or evicting registry owners.
     /// Native queue polling uses this path; ordinary status/result APIs retain
     /// their existing explicit collection semantics.
-    pub(crate) fn peek_status(&self, id: JobId) -> Result<JobStatus, JobError> {
+    #[doc(hidden)]
+    pub fn peek_status(&self, id: JobId) -> Result<JobStatus, JobError> {
         self.check_owner(id)?;
         if let Some(handle) =
             self.live.iter().map(|job| &job.handle).chain(self.completed.iter().map(|result| &result.handle)).find(|handle| handle.id() == id)
@@ -388,7 +392,8 @@ impl Jobs {
             .ok_or_else(|| JobError::new(ErrorCode::UnknownJob, "render job is no longer retained"))
     }
 
-    pub(crate) fn status(&mut self, id: JobId) -> Result<JobStatus, JobError> {
+    #[doc(hidden)]
+    pub fn status(&mut self, id: JobId) -> Result<JobStatus, JobError> {
         self.check_owner(id)?;
         self.collect()?;
         if let Ok(handle) = self.handle(id) {
@@ -444,7 +449,8 @@ impl Jobs {
         Ok(())
     }
 
-    pub(crate) fn frame(&mut self, id: JobId) -> Result<Arc<RenderFrame>, JobError> {
+    #[doc(hidden)]
+    pub fn frame(&mut self, id: JobId) -> Result<Arc<RenderFrame>, JobError> {
         self.check_owner(id)?;
         self.collect()?;
         // A retained terminal status is still a known job, even when its
@@ -741,7 +747,8 @@ impl crate::Session {
     }
 }
 
-pub(crate) fn job_error(error: JobError) -> crate::EngineError {
+#[doc(hidden)]
+pub fn job_error(error: JobError) -> crate::EngineError {
     crate::EngineError::Other(error.to_string())
 }
 

@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use solidcraft_feature_weld::symbol_drawing::{MAX_DIMENSION_MM, MIN_DIMENSION_MM, Weld};
 use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_WELDS: usize = 1000;
+/// The longest id or system name a point's [`PickSource`] holds, in bytes.
+pub const MAX_SOURCE_BYTES: usize = 256;
 pub const MAX_PICKS: usize = 256;
 pub const TYPES: &[&str] = &["fillet", "butt", "edge", "plug", "spot", "seam", "stud", "surfacing", "tack"];
 /// Pick groups. `backing` is the face of a backing strip a butt weld's root lies on (T50): one face
@@ -84,6 +86,40 @@ pub struct WeldPick {
     /// the weld follows its parts; older designs and places on curved faces have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_edges: Option<FromEdges>,
+    /// The id a spot weld's point has in the system it came from (#24180), kept for good: on the
+    /// point, so spots that share one weld keep their own ids, and apart from the weld's label,
+    /// which the user may change. On a fixed point of a spot weld only. Older designs have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PickSource>,
+}
+/// Where a spot weld's point came from ([`WeldPick::source`]): its id there, and the system (the
+/// originating program or data set, as the user named it; never a file's path). The two together
+/// identify the spot: one id is used once in a system, and once among the points with no system.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PickSource {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+}
+impl PickSource {
+    pub fn validate(&self) -> Result<(), String> {
+        let text = |t: &str| !t.is_empty() && t.len() <= MAX_SOURCE_BYTES && t.trim() == t && !t.chars().any(char::is_control);
+        if !text(&self.id) || self.system.as_deref().is_some_and(|system| !text(system)) {
+            return Err(format!(
+                "a point's source id and system are 1 to {MAX_SOURCE_BYTES} bytes of text, with no control characters or spaces around them"
+            ));
+        }
+        Ok(())
+    }
+}
+impl std::fmt::Display for PickSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.system {
+            Some(system) => write!(f, "`{}` of `{system}`", self.id),
+            None => write!(f, "`{}`", self.id),
+        }
+    }
 }
 /// A place's distances in from two straight edges of its face ([`WeldPick::from_edges`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -109,6 +145,12 @@ impl WeldPick {
                 || self.face.is_none())
         {
             return Err("a place's edges need names 1 byte to 1 MiB long, finite distances and a face point".into());
+        }
+        if let Some(source) = &self.source {
+            source.validate()?;
+            if self.point.is_none() {
+                return Err("a source id belongs to a fixed point".into());
+            }
         }
         if self.point.is_some() {
             if self.body.is_some() || self.index.is_some() || self.name.is_some() {
@@ -345,6 +387,11 @@ impl WeldSettings {
         Ok(symbol)
     }
 
+    /// The source ids its points carry ([`WeldPick::source`]).
+    pub fn sources(&self) -> impl Iterator<Item = &PickSource> {
+        self.picks.values().flatten().filter_map(|pick| pick.source.as_ref())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !TYPES.contains(&self.weld_type.as_str()) {
             return Err("unknown weld type".into());
@@ -367,6 +414,13 @@ impl WeldSettings {
         }
         for pick in self.picks.values().flatten() {
             pick.validate()?;
+        }
+        if self.picks.iter().any(|(group, picks)| (group != "point" || self.weld_type != "spot") && picks.iter().any(|pick| pick.source.is_some())) {
+            return Err("a source id belongs to a spot weld's point".into());
+        }
+        let mut sources = BTreeSet::new();
+        if let Some(twice) = self.sources().find(|source| !sources.insert(*source)) {
+            return Err(format!("the source id {twice} is on two points"));
         }
         for (name, value, allowed) in [
             ("symbol_standard", self.symbol_standard.as_str(), SYMBOL_STANDARDS),
@@ -550,6 +604,15 @@ impl WeldRecord {
         self.label.clone().unwrap_or_else(|| format!("W{}", self.number))
     }
 }
+/// The weld among `welds` that already has a point with one of `settings`' source ids, and that
+/// id: a source id names one spot in the design, so a weld that repeats one is refused.
+pub fn source_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Option<(&'a WeldRecord, &'a PickSource)> {
+    let wanted: BTreeSet<&PickSource> = settings.sources().collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    welds.iter().find_map(|weld| weld.settings.sources().find(|source| wanted.contains(source)).map(|source| (weld, source)))
+}
 /// The number a new weld gets: one past the highest; None past the limit.
 pub fn next_number(welds: &[WeldRecord]) -> Option<u32> {
     welds.iter().map(|w| w.number).max().unwrap_or(0).checked_add(1).filter(|n| *n <= MAX_NUMBER)
@@ -593,11 +656,13 @@ pub(crate) fn deserialize_records<'de, D: serde::Deserializer<'de>>(d: D) -> Res
             let mut ids = BTreeSet::new();
             let mut numbers = BTreeSet::new();
             let mut labels = BTreeSet::new();
+            let mut sources = BTreeSet::new();
             while let Some(record) = seq.next_element::<WeldRecord>()? {
                 if records.len() >= MAX_WELDS
                     || !ids.insert(record.id)
                     || !numbers.insert(record.number)
                     || record.label.as_ref().is_some_and(|l| !labels.insert(l.clone()))
+                    || record.settings.sources().any(|source| !sources.insert(source.clone()))
                 {
                     return Err(serde::de::Error::custom("too many welds or repeated weld identity"));
                 }

@@ -63,6 +63,7 @@ pub(super) struct Triangle {
     pub(super) dielectric_f0: f32,
     pub(super) passive_stage: bool,
     pub(super) multiple_scattering: bool,
+    pub(super) caustic_receiver_front: bool,
     pub(super) brush: [f32; 4],
     pub(super) vertices: [V3; 3],
     pub(super) color: [f32; 4],
@@ -160,15 +161,13 @@ fn pack_triangles(len: usize, triangles: impl IntoIterator<Item = Triangle>) -> 
         words(&mut geom, t.color);
         words(&mut geom, t.brush);
         for (index, n) in t.normals.into_iter().enumerate() {
-            vec4(
-                &mut geom,
-                n,
-                match index {
-                    0 => t.dielectric_f0,
-                    1 => f32::from(u8::from(t.passive_stage)),
-                    _ => 0.0,
-                },
-            );
+            let metadata = match index {
+                0 => t.dielectric_f0,
+                1 => f32::from(u8::from(t.passive_stage)),
+                2 => f32::from(u8::from(t.caustic_receiver_front)),
+                _ => 0.0,
+            };
+            vec4(&mut geom, n, metadata);
         }
         words(&mut geom, t.optics_or_coat);
     }
@@ -325,7 +324,7 @@ pub(super) fn pack_lights(studio: Option<&Studio>) -> Result<Vec<u8>> {
                     }
                     (position, radiance, half_u, half_v, area)
                 }
-                Light::Punctual { .. } => unreachable!("already packed punctual emitter"),
+                Light::Punctual { .. } => return Err("punctual emitter reached the area light packing".into()),
             };
             if !bounded(pos) || !nonnegative(rgb) {
                 return Err("invalid light position, intensity or radiance".into());
@@ -506,7 +505,11 @@ impl Device {
         let mut result = Vec::new();
         result.try_reserve_exact(rays.len())?;
         for p in mapped.as_chunks::<32>().0 {
-            let word = |i: usize| u32::from_le_bytes(p[i * 4..(i + 1) * 4].try_into().unwrap());
+            let mut words = [0u32; 8];
+            for (w, b) in words.iter_mut().zip(p.as_chunks::<4>().0) {
+                *w = u32::from_le_bytes(*b);
+            }
+            let word = |i: usize| words[i];
             let point = [0, 1, 2].map(|i| f32::from_bits(word(i)));
             let ordinal = word(5);
             if word(6) != 0 || ordinal == 0 || point.into_iter().any(|v| !v.is_finite()) {
@@ -959,6 +962,7 @@ mod layout_tests {
             dielectric_f0: 0.0,
             passive_stage: false,
             multiple_scattering: false,
+            caustic_receiver_front: false,
             brush: [0.0; 4],
             vertices: [[x, 0.0, 0.0], [x, 1.0, 0.0], [x, 0.0, 1.0]],
             color: [0.2, 0.3, 0.4, 0.0],
@@ -966,6 +970,63 @@ mod layout_tests {
             optics_or_coat: [0.0; 4],
         }
     }
+    #[test]
+    fn certified_caustic_front_tag_survives_bvh_reorder_and_rounded_plane_mismatch() {
+        use cad_geom::mesh_qualification::{Axis3, certify_box_front};
+        let lo = [-6.0, -18.0, 40.0];
+        let hi = [122.0, -17.8, 168.0];
+        let corners: [[f64; 3]; 8] = std::array::from_fn(|m| {
+            std::array::from_fn(|axis| if m & (1 << axis) == 0 { lo[axis] + if axis == 1 { 1e-6 } else { 0.0 } } else { hi[axis] })
+        });
+        let mut faces =
+            [[0, 4, 6], [0, 6, 2], [1, 3, 7], [1, 7, 5], [0, 1, 5], [0, 5, 4], [2, 6, 7], [2, 7, 3], [0, 2, 3], [0, 3, 1], [4, 5, 7], [4, 7, 6]];
+        let origin_y = -1042.0 - 2_f64.powi(-14);
+        let packed_centre_y = (lo[1] - origin_y) as f32;
+        let packed_front_y = (corners[0][1] - origin_y) as f32;
+        assert_eq!(packed_front_y - packed_centre_y, f32::EPSILON * 1024.0);
+        let cache = LayoutCache::default();
+        for order in [false, true] {
+            if order {
+                faces.reverse();
+            }
+            let front = certify_box_front(corners, &faces, lo, hi, 2e-6, Axis3::Y).unwrap();
+            let records: Vec<_> = faces
+                .iter()
+                .enumerate()
+                .map(|(i, face)| {
+                    let mut t = tri(0);
+                    t.vertices = face.map(|idx| {
+                        let p = corners[idx as usize];
+                        [p[0] as f32, (p[1] - origin_y) as f32, p[2] as f32]
+                    });
+                    t.caustic_receiver_front = front.contains(&i);
+                    t
+                })
+                .collect();
+            let packed = pack(records.clone()).unwrap();
+            assert_eq!(cache.pack(records.clone(), true).unwrap(), packed);
+            assert_eq!(cache.pack(records.clone(), true).unwrap(), packed);
+            let mut no_receiver = records.clone();
+            for record in &mut no_receiver {
+                record.caustic_receiver_front = false;
+            }
+            let untagged = cache.pack(no_receiver.clone(), true).unwrap();
+            assert_eq!(untagged, pack(no_receiver).unwrap());
+            assert_eq!(untagged.1, packed.1);
+            assert!(untagged.0.as_chunks::<{ TRIANGLE_BYTES as usize }>().0.iter().all(|record| record[124..128] == [0; 4]));
+            assert_eq!(cache.pack(records, true).unwrap(), packed);
+            let mut tags = 0;
+            for record in packed.0.as_chunks::<{ TRIANGLE_BYTES as usize }>().0 {
+                let float = |at| f32::from_le_bytes(record[at..at + 4].try_into().unwrap());
+                let front_vertices = [4, 20, 36].into_iter().all(|at| float(at) == packed_front_y);
+                let tag = float(124); // Triangle.nc.w; 7 vec4s, then .w
+                assert_eq!(tag, f32::from(u8::from(front_vertices)));
+                tags += usize::from(tag == 1.0);
+            }
+            assert_eq!(tags, 2);
+        }
+    }
+
     #[test]
     fn exact_reuse_reapplies_the_permutation_to_fresh_appearance() {
         let cache = LayoutCache::default();

@@ -64,6 +64,7 @@ pub mod held;
 pub mod history;
 pub mod lines;
 pub mod look;
+pub mod mesh_fit;
 pub mod modelling;
 pub mod nets;
 pub mod planar;
@@ -99,9 +100,10 @@ pub use held::{
     HeldMorph, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, Imported, RadiusLaw, StoredBody, Validity,
 };
 pub use lines::Lines;
+pub use mesh_fit::{MeshFit, MeshFitError};
 pub use modelling::{
-    Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, Modelling, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool, SweptCurve,
-    Taper, TrimKeep,
+    Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletTurn, Modelling, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool,
+    SweptCurve, Taper, TrimKeep,
 };
 pub use nets::{ControlNets, FaceNet, NetCheck, NetRefused};
 pub use planar::{Planar, PlanarRefused};
@@ -212,6 +214,8 @@ pub enum OpKind {
     ControlNets,
     /// A body built face by face from a record taken apart ([`assembly`]).
     Assemble,
+    /// A source triangle mesh fitted as a solid, and a damaged one repaired ([`MeshFit`]).
+    MeshFit,
 }
 
 impl OpKind {
@@ -252,6 +256,7 @@ impl OpKind {
         OpKind::Profiles,
         OpKind::ControlNets,
         OpKind::Assemble,
+        OpKind::MeshFit,
     ];
 
     /// The operation's stable name, as the support matrix and route files spell it.
@@ -292,6 +297,7 @@ impl OpKind {
             OpKind::Profiles => "profiles",
             OpKind::ControlNets => "control_nets",
             OpKind::Assemble => "assemble",
+            OpKind::MeshFit => "mesh_fit",
         }
     }
 

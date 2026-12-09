@@ -18,6 +18,12 @@ use crate::Session;
 mod helpers;
 pub(crate) use helpers::*;
 
+/// A new session, for the shared helpers (test_helpers.rs): the lib tests run without the family
+/// crates, so a plain one.
+fn new_session() -> Session {
+    Session::default()
+}
+
 fn parse<T: DeserializeOwned>(v: Value) -> Option<T> {
     serde_json::from_value(v).ok()
 }
@@ -327,10 +333,23 @@ fn extrude_keywords() {
 
 #[test]
 fn profiles_match_features_profiles() {
-    for v in [json!("all"), json!("ALL"), json!(0), json!([0, 1]), json!([{"point": [1, 2]}]), json!([["l1", "l2"]]), json!([{"curves": ["l1"]}])] {
+    for v in [
+        json!("all"),
+        json!("ALL"),
+        json!(0),
+        json!([0, 1]),
+        json!([{"point": [1, 2]}]),
+        json!([["l1", "l2"]]),
+        json!([{"curves": ["l1"]}]),
+        // A list that mixes forms is read with the feature's sketch.
+        json!([0, {"point": [1, 2]}]),
+        json!([{"curves": ["l1"]}, {"point": [1, 2]}]),
+    ] {
         assert!(parse::<ProfilesParam>(v.clone()).is_some(), "{v}");
     }
-    for v in [json!("none"), json!([]), json!([true]), json!(null), json!(-1), json!([0, {"point": [1, 2]}])] {
+    for v in
+        [json!("none"), json!([]), json!([true]), json!(null), json!(-1), json!([0, {"point": "x"}]), json!([0, {"point": [1, 2], "curves": []}])]
+    {
         assert!(parse::<ProfilesParam>(v.clone()).is_none(), "{v}");
     }
     let c = TypedContract::<ExtrudeParams>::new();
@@ -710,6 +729,18 @@ fn the_profiles_schema_matches_the_contract() {
         json!([{"point": [1, 2], "curves": ["a"]}, {"curves": ["b"]}]),
         json!([{"point": [0, 0], "loops": [{"curves": ["l1"]}]}, {"curves": "l2"}]),
         json!({"type": "offset_boundaries", "associations": ["a"], "offset_boundaries": []}),
+        // Lists that mix forms.
+        json!([{"curves": ["l1"]}, {"point": [1, 2]}]),
+        json!([["l1"], 0, {"loops": [{"curves": ["l2"]}]}]),
+        json!([0, {"point": "x"}]),
+        json!([0, {"point": null}]),
+        json!([0, {"point": [1, 2], "curves": []}]),
+        json!([0, {"point": [1, 2], "loops": [{"curves": ["l1"]}]}]),
+        json!([0, {}]),
+        json!([0, -1]),
+        json!([0, "l1"]),
+        json!([0, [[]]]),
+        json!([{"point": [0, 0], "curves": ["l1"]}, {"point": [1, 2]}]),
     ] {
         assert_eq!(conforms(root, node, &v), accepted(&v), "{v}");
     }
@@ -1346,6 +1377,7 @@ fn step_and_component_link_schema_keys_and_replies() {
             "overwrite",
             "parent",
             "path",
+            "pmi",
             "reader",
             "split_folder",
             "split_to_files",

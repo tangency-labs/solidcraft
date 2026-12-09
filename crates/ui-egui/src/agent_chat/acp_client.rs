@@ -483,14 +483,15 @@ impl ChatBackend for AcpBackend {
         if restart.is_none() && proc.is_none() {
             return None;
         }
-        Some(std::thread::spawn(move || {
+        // No thread to stop it on (#26214): it is stopped here, and there is nothing to wait for.
+        crate::worker::spawn_or_run("agent shutdown", move || {
             if let Some(restart) = restart {
                 restart.stop(true);
             }
             if let Some(mut p) = proc {
                 p.shutdown(true);
             }
-        }))
+        })
     }
 }
 

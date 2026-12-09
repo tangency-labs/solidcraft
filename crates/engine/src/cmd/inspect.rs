@@ -740,7 +740,8 @@ fn geometry_defects(s: &Session) -> Vec<GeometryDefect> {
 
 impl Session {
     /// What `doc.info` says of this session's own design (a scratch copy names its source's file).
-    pub(crate) fn doc_info(&self) -> DocInfoResult {
+    #[doc(hidden)]
+    pub fn doc_info(&self) -> DocInfoResult {
         DocInfoResult {
             path: self.path.clone().or_else(|| self.source_path.clone()),
             read_only: self.read_only,
@@ -1167,7 +1168,8 @@ fn physical_material(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A colour parameter: `"#rrggbb"` or `[r, g, b]` (0–255).
-pub(crate) fn color_param(v: &Value) -> Option<[u8; 3]> {
+#[doc(hidden)]
+pub fn color_param(v: &Value) -> Option<[u8; 3]> {
     if let Some(t) = v.as_str() {
         let h = t.trim().trim_start_matches('#');
         if h.len() != 6 || !h.is_ascii() {
@@ -1434,10 +1436,6 @@ pub(super) fn look_json(l: &solidcraft_doc::appearance::Look) -> Value {
     }
     value
 }
-
-#[cfg(test)]
-#[path = "pbr_appearance_tests.rs"]
-mod pbr_tests;
 
 pub(super) fn attach_pbr(cmd: &str, params: &Value, look: &mut solidcraft_doc::appearance::Look) -> Result<()> {
     if let Some(value) = params.get("pbr") {
