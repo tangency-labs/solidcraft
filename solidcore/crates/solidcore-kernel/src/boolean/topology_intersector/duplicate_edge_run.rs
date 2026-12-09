@@ -438,7 +438,9 @@ fn run_within_edge<O: ClassObject>(
             return Ok(false);
         };
         let q = edge_curve.evaluate_point(k, range.clamp_value(near.parameter))?;
-        if (p - q).length() > tol {
+        // A NaN distance or tolerance refuses the merge rather than passing it.
+        let d = (p - q).length();
+        if d.is_nan() || tol.is_nan() || d > tol {
             return Ok(false);
         }
     }
