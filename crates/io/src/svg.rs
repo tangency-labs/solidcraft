@@ -262,7 +262,7 @@ impl Lengths<'_> {
     /// A length along no axis (a circle's radius): a percentage is of the viewport's diagonal
     /// over the square root of two.
     fn r(&self, k: &str) -> f64 {
-        self.read(k, self.viewport.width.zip(self.viewport.height).map(|(w, h)| w.hypot(h) / std::f64::consts::SQRT_2))
+        self.read(k, self.viewport.width.zip(self.viewport.height).map(|(w, h)| Vec2::new(w, h).len() / std::f64::consts::SQRT_2))
     }
     fn read(&self, k: &str, whole: Option<f64>) -> f64 {
         let Some(v) = attr(self.a, k) else { return 0.0 };
