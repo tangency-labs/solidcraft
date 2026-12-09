@@ -128,6 +128,14 @@ pub enum NotApplied {
     SameSlot,
     /// The joint's run goes round a bend: welds are made along straight runs only so far.
     RoundABend,
+    /// A fillet's joint shorter than the fillet's leg: a sliver of a run (a tube's rounded corner
+    /// beside a mitre, a 0.4 mm end of a cut run), where the bead would be a lump no longer than
+    /// it is wide, and whose faces are too narrow for the leg.
+    ShorterThanALeg,
+    /// An inside corner whose weld space is already inside one of the parts: an edge buried in
+    /// the other part, like a mitred tube wall's end lying against the next tube's wall in its
+    /// own plane (Test_Frame), where no bead can be laid.
+    InsideAPart,
 }
 
 /// The welds the current settings make on the picked joints (T265: weld all found joints).
@@ -179,6 +187,21 @@ pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &
             out.not_applied.push((i, NotApplied::RoundABend));
             continue;
         }
+        let [a, b] = picked.joint.path;
+        let run = [0, 1, 2].map(|k| b[k] - a[k]);
+        // shortcut: the leg at a right angle (a·√2 from a throat); an acute corner's leg is
+        // shorter, so a run a little longer than its own leg there is skipped too. Upgrade with the
+        // corner's angle if such joints are wanted
+        let leg = template.size.get("z").copied().or_else(|| template.size.get("a").map(|a| a * std::f64::consts::SQRT_2));
+        if template.weld_type == "fillet" && leg.is_some_and(|leg| dot(run, run).sqrt() < leg) {
+            out.not_applied.push((i, NotApplied::ShorterThanALeg));
+            continue;
+        }
+        let middle = [0, 1, 2].map(|k| 0.5 * (a[k] + b[k]));
+        if picked.joint.kind == JointKind::InsideCorner && in_a_part(picked, parts, middle, leg) {
+            out.not_applied.push((i, NotApplied::InsideAPart));
+            continue;
+        }
         let mut faces = picked.joint.faces;
         faces.sort_by_key(|f| f.part);
         let named = picked.parts.map(|at| parts.get(at).zip(names.get(at)));
@@ -191,7 +214,10 @@ pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &
             .iter()
             .map(|face| {
                 let (part, name) = if face.part == 0 { first } else { second };
-                let point = point_beside(part, face.face, &picked.joint, tol)?;
+                let beside = point_beside(part, face.face, &picked.joint, tol)?;
+                // set off the corner's line into its own face, where that stays on the face
+                let inset = into_face(part, face.face, beside, &picked.joint);
+                let point = part.point_lies_on_face(face.face, Vec3::from(inset), tol).ok().flatten().map_or(beside, Into::into);
                 Some(WeldPick {
                     point: None,
                     edge: None,
@@ -291,6 +317,58 @@ fn point_beside(part: &Body, face: usize, joint: &FoundJoint, tol: f64) -> Optio
         let dropped = part.point_lies_on_face(face, Vec3::from(p), reach).ok()??;
         part.point_lies_on_face(face, dropped, tol).ok()?.map(Into::into)
     })
+}
+
+/// How far into its own face an inside corner's pick is set off the corner's line (mm): clear of
+/// the other part's faces at the weld builder's reach (0.05 mm), within the narrowest face a leg
+/// lands on.
+const PICK_INSET: f64 = 0.5;
+
+/// `p`, a point on the line of inside corner `joint` lying on planar face `face` of `part`, moved
+/// [`PICK_INSET`] into that face, across the line toward the corner's air. On the line a point lies
+/// on both parts, and the weld builder finds each pick's part from its point alone: both picks on
+/// one part named that part's own outside edge (Test_Frame's tube ends sitting flat on a tube).
+/// `p` itself for a flush joint or a face that is not planar.
+fn into_face(part: &Body, face: usize, p: [f64; 3], joint: &FoundJoint) -> [f64; 3] {
+    let Some(plane) = part.planar_face(face).filter(|_| joint.kind == JointKind::InsideCorner) else {
+        return p;
+    };
+    let unit = |v: [f64; 3]| {
+        let l = dot(v, v).sqrt();
+        (l.is_finite() && l > 1e-9).then(|| v.map(|c| c / l))
+    };
+    let (x, y): ([f64; 3], [f64; 3]) = (plane.x.into(), plane.y.into());
+    let [a, b] = joint.path;
+    let (Some(n), Some(e)) = (unit([x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]]), unit([0, 1, 2].map(|k| b[k] - a[k])))
+    else {
+        return p;
+    };
+    // the air in the face's plane, square to the line: from the line into the face
+    let (along_n, along_e) = (dot(joint.air, n), dot(joint.air, e));
+    let Some(d) = unit([0, 1, 2].map(|k| joint.air[k] - along_n * n[k] - along_e * e[k])) else {
+        return p;
+    };
+    [0, 1, 2].map(|k| p[k] + PICK_INSET * d[k])
+}
+
+/// Whether the middle of the bead `picked`'s corner would hold lies inside either part: a
+/// right-angled fillet's centroid, `leg`·√2/3 from the corner's line along its air. A small
+/// overlap (a plate modelled 0.3 mm into its base) leaves that point in the open; an edge buried
+/// a wall deep does not. A point the kernel cannot classify counts as open: the build decides.
+fn in_a_part(picked: &PickedJoint, parts: &[&Body], middle: [f64; 3], leg: Option<f64>) -> bool {
+    // shortcut: a weld with no leg (a tack) looks 1 mm in; use the tack's own size if tacks on
+    // buried edges between 1 mm and a wall deep turn up
+    let depth = leg.map_or(1.0, |leg| leg * std::f64::consts::SQRT_2 / 3.0);
+    let at = [0, 1, 2].map(|k| middle[k] + depth * picked.joint.air[k]);
+    picked
+        .parts
+        .iter()
+        .filter_map(|&p| parts.get(p))
+        .any(|part| matches!(part.classify_point(at.into()), Ok(solidcraft_kernel::PointClass::Inside)))
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 /// The joints between `parts[0]` and `parts[1]`, as placed, no farther apart than `reach` mm.

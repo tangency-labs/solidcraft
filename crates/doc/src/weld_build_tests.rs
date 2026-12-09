@@ -274,6 +274,48 @@ fn an_edge_weld_round_a_flush_tab_takes_its_face_from_its_record() {
     assert!(crowned > convex + 1.0, "{crowned} against {convex}");
 }
 
+/// A fillet of throat 3 with `face` in the corner (90 - `lean`)° of a plate leaning `lean`° towards
+/// +x, its foot cut flat on the base (a sloped frame member coped to the tube under it): the weld,
+/// and its throat measured from the root along the corner's bisector to the bead's face.
+fn leaning_fillet(lean: f64, face_kind: &str) -> (super::BuiltWeld, f64) {
+    use solidcraft_kernel::{BoolOp, affine, boolean, transform_matrix};
+    let base = block([-30.0, -20.0, -8.0], [30.0, 20.0, 0.0]);
+    let turn = affine::rotation([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], lean.to_radians()).unwrap();
+    let leaning = transform_matrix(&block([-4.0, -20.0, -20.0], [4.0, 20.0, 60.0]), turn).unwrap();
+    let web = boolean(&leaning, &block([-60.0, -30.0, -40.0], [60.0, 30.0, 0.0]), BoolOp::Cut).unwrap().unwrap();
+    let (c, h) = (lean.to_radians().cos(), lean.to_radians().sin());
+    let (w, b) = ([4.0 * c + (10.0 + 4.0 * h) / c * h, 0.0, 10.0], [15.0, 0.0, 0.0]);
+    let line = vec![face("web", face_at(&web, [c, 0.0, -h], w), w), face("base", face_at(&base, UP, b), b)];
+    let s = saved("fillet", &[("a", 3.0), ("h", 1.0)], vec![("line", line)], |s| s.face = face_kind.into());
+    let weld = build_weld(&s, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"));
+    let root = [4.0 * c + 4.0 * h * h / c, 0.0, 0.0];
+    let half = (90.0 - lean).to_radians() / 2.0;
+    let dir = [half.cos(), 0.0, half.sin()];
+    let from = [root[0] - 0.5 * dir[0], 0.0, -0.5 * dir[2]];
+    let hits = weld.bodies.iter().flat_map(|b| b.face_hits_by_ray(from, dir).unwrap());
+    let throat = hits.map(|hit| hit.distance - 0.5).fold(f64::NAN, f64::max);
+    (weld, throat)
+}
+
+#[test]
+fn a_fillet_asked_by_its_throat_keeps_it_in_a_60_degree_corner_between_two_parts() {
+    let (_, throat) = leaning_fillet(30.0, "flat");
+    assert!((throat - 3.0).abs() < 0.02, "throat {throat} in the 60° corner");
+}
+
+#[test]
+fn a_convex_face_too_high_for_a_30_degree_corner_is_drawn_as_high_as_fits_with_a_notice() {
+    // the face is 2 · 3 · tan 15° = 1.61 wide: a 1 mm crest is past half a circle across it
+    let (weld, throat) = leaning_fillet(60.0, "convex");
+    let height = weld.notices.iter().find_map(|n| match n {
+        WeldNotice::FaceHeightReduced { asked, height } if *asked == 1.0 => Some(*height),
+        _ => None,
+    });
+    let height = height.unwrap_or_else(|| panic!("no notice: {:?}", weld.notices));
+    assert!(height > 0.0 && height < 0.81, "drawn {height} high");
+    assert!((throat - (3.0 + height)).abs() < 0.02, "throat {throat} with a crest {height} high");
+}
+
 #[test]
 fn a_butt_weld_between_two_plates_builds_from_its_record() {
     let build = |there: bool| {
