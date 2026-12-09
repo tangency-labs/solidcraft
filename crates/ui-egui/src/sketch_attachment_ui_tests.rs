@@ -531,7 +531,7 @@ fn redefine_panel_flip_turns_a_sketch_moved_onto_xz_upright() {
     let draft = h.app.tree.redefine_draft.as_mut().unwrap();
     draft.candidate = Some(json!({"face":[20,0,15],"body":"Body1","index":0,"path":[]}));
     draft.flip = Flip::Vertical;
-    assert!(draft.commands().unwrap()[0].1.get("flip").is_none());
+    assert!(draft.commands(&h.app.session.doc).unwrap()[0].1.get("flip").is_none());
 }
 
 /// #25157: every Flip choice shows whole in the dropdown at 1280x720, in each language the panel
@@ -708,7 +708,7 @@ fn redefine_panel_takes_a_plane_or_face_picked_in_the_view() {
     assert!(matches!(h.app.session.selection.first(), Some(solidcraft_engine::Sel::Plane { name }) if name == "XY"));
     let draft = h.app.tree.redefine_draft.as_ref().unwrap();
     assert_eq!(draft.label, "Top");
-    assert_eq!(draft.commands().unwrap()[0].1["plane"], "XY");
+    assert_eq!(draft.commands(&h.app.session.doc).unwrap()[0].1["plane"], "XY");
 
     h.app.session.selection.clear();
     h.frames(2);
@@ -750,4 +750,37 @@ fn redefine_panel_takes_repeated_explicit_plane_picks() {
     crate::viewport::select(&mut h.app, Some(solidcraft_engine::Sel::Plane { name: "YZ".into() }), false, false);
     h.frames(2);
     assert_eq!(crate::sketch_attachment_ui::commands(&h.app).unwrap()[0].1["plane"], "YZ", "a repeated pick replaces the panel button's candidate");
+}
+
+#[test]
+fn plane_redefinition_takes_an_offset_from_the_chosen_plane() {
+    use crate::scenario;
+    let mut h = Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[10,10],"p1":[30,20]})).unwrap();
+    h.app.finish_sketch();
+    crate::browser::redefine_sketch(&mut h.app, sketch);
+    h.frames(5);
+    assert!(scenario::rect_of("dialog:widget:Offset").is_some(), "the panel draws the Offset field");
+    h.step(&json!({"widget":"Use XZ plane"})).unwrap();
+    h.app.tree.redefine_draft.as_mut().unwrap().offset = " 10 mm ".into();
+    h.frames(3);
+    assert_eq!(
+        crate::sketch_attachment_ui::commands(&h.app).unwrap(),
+        vec![("sketch.redefine".into(), json!({"sketch":sketch,"plane":"XZ","offset":"10 mm"}))]
+    );
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    assert!(h.app.tree.redefine.is_none());
+    let on = h.app.session.doc.feature(sketch).map(|feature| format!("{:?}", feature.kind)).unwrap();
+    assert!(on.contains("Offset"), "{on}");
+
+    // In an inch design a bare number is inches.
+    h.app.run("document.units", json!({"units":"in"})).unwrap();
+    crate::browser::redefine_sketch(&mut h.app, sketch);
+    h.frames(3);
+    h.step(&json!({"widget":"Use XY plane"})).unwrap();
+    h.app.tree.redefine_draft.as_mut().unwrap().offset = "2".into();
+    let sent = crate::sketch_attachment_ui::commands(&h.app).unwrap()[0].1["offset"].as_str().unwrap().to_string();
+    let mm = h.app.session.doc.eval(&sent, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+    assert!((mm - 50.8).abs() < 1e-9, "{sent} is {mm} mm");
 }

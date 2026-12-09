@@ -1055,6 +1055,11 @@ fn model_hit(pos: Pos2) -> Option<ModelDim> {
     MODEL.with(|m| m.borrow().iter().rev().find(|x| x.text.expand(2.0).contains(pos)).cloned())
 }
 
+/// The annotation plane's dimension whose value text is under a screen position: (plane, id).
+pub(crate) fn plane_dimension_at(pos: Pos2) -> Option<(u64, String)> {
+    model_hit(pos).filter(|d| d.on_plane.is_some()).map(|d| (d.sketch, d.id))
+}
+
 /// Is a finished sketch's shown dimension value under a screen position?
 pub(crate) fn model_text_at(pos: Pos2) -> bool {
     model_hit(pos).is_some()

@@ -20,7 +20,7 @@ fn ids(v: &Value) -> Vec<String> {
 
 /// A new sketch with one rectangle of the given kind; returns its four side ids.
 fn rect(kind: &str) -> (Session, Vec<String>) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     let r = match kind {
         "center" => run(&mut s, "sketch.rectangle.center", json!({"center": [3, 2], "corner": [13, 9]})),
@@ -50,7 +50,7 @@ fn equal_rectangles_start_square_and_keep_one_size() {
         ("center", json!({"center": [3, 2], "corner": [13, 9]}), 400.0, 3),
         ("three_point", json!({"p0": [1, 2], "p1": [4, 6], "p2": [-1, 6]}), 25.0, 4),
     ] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": "XY"}));
         let mut params = params;
         params["equal"] = json!(true);
@@ -87,7 +87,7 @@ fn equal_rectangles_keep_their_size_when_the_rotatable_mode_releases_the_angle()
         ("sketch.rectangle.center", json!({"center": [3, 2], "corner": [13, 9]})),
     ] {
         for rotatable in [false, true] {
-            let mut s = Session::default();
+            let mut s = crate::session();
             run(&mut s, "sketch.create", json!({"plane": "XY"}));
             let mut params = params.clone();
             params["equal"] = json!(true);
@@ -137,7 +137,7 @@ fn equal_rectangles_keep_their_size_when_the_rotatable_mode_releases_the_angle()
 #[test]
 fn equal_three_point_rectangles_preserve_the_first_edge_and_the_side() {
     for (cursor, opposite) in [([-1, 6], [0.0, 9.0]), ([7, 1], [8.0, 3.0])] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": "XY"}));
         let r = run(&mut s, "sketch.rectangle.three_point", json!({"p0": [1, 2], "p1": [4, 6], "p2": cursor, "equal": true, "connect": false}));
         let sk = active(&s);
@@ -159,7 +159,7 @@ fn equal_rectangles_can_start_from_an_axis_aligned_cursor() {
         ("center", json!({"center": [0, 0], "corner": [0, -5]}), 100.0),
         ("three_point", json!({"p0": [1, 2], "p1": [4, 6], "p2": [4, 6]}), 25.0),
     ] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": "XY"}));
         let mut params = params;
         params["equal"] = json!(true);
@@ -173,7 +173,7 @@ fn equal_rectangles_can_start_from_an_axis_aligned_cursor() {
 #[test]
 fn equal_rectangles_preserve_parameter_corners_and_refuse_conflicting_ones_atomically() {
     for command in ["two_point", "center"] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": "XY"}));
         run(&mut s, "parameters.add", json!({"name": "W", "expression": "20 mm"}));
         let params = if command == "center" {
@@ -187,7 +187,7 @@ fn equal_rectangles_preserve_parameter_corners_and_refuse_conflicting_ones_atomi
         // A centre-to-corner span is half a side, an opposite-corner span the full side.
         let want = if command == "center" { 3600.0 } else { 900.0 };
         assert!(ok && near(area, want), "{command}: {area}");
-        let mut refused = Session::default();
+        let mut refused = crate::session();
         run(&mut refused, "sketch.create", json!({"plane": "XY"}));
         run(&mut refused, "parameters.add", json!({"name": "W", "expression": "20 mm"}));
         let mut conflicting = params;
@@ -209,7 +209,7 @@ fn dimensioned_equal_rectangles_need_only_one_typed_size() {
         ("rounded", json!({"p0": [1, 1], "p1": [21, 15], "radius": 2})),
     ] {
         for role in ["width", "height"] {
-            let mut s = Session::default();
+            let mut s = crate::session();
             run(&mut s, "sketch.create", json!({"plane": "XY"}));
             let mut params = params.clone();
             params["equal"] = json!(true);
@@ -322,7 +322,7 @@ fn a_rotatable_rectangle_turns_once_its_one_horizontal_is_deleted() {
         ("sketch.rectangle.two_point", json!({"p0": [1, 1], "p1": [21, 15], "rotatable": true})),
         ("sketch.rectangle.center", json!({"center": [3, 2], "corner": [13, 9], "rotatable": true})),
     ] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": "XY"}));
         let r = run(&mut s, cmd, params);
         let l = ids(&r["curves"]);
@@ -389,7 +389,7 @@ fn near(a: f64, b: f64) -> bool {
 }
 
 fn edge_rect(anchor: Value, corner: Value, direction: Value) -> (Session, Value) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     let r = run(&mut s, "sketch.rectangle.edge_center", json!({"anchor": anchor, "corner": corner, "direction": direction}));
     (s, r)
@@ -460,7 +460,7 @@ fn edge_center_rectangle_rotated_edges() {
 
 #[test]
 fn edge_center_rectangle_snaps_to_a_line_midpoint() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     let l = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 10]], "connect": false}));
     let line = ids(&l["curves"])[0].clone();
@@ -479,7 +479,7 @@ fn edge_center_rectangle_snaps_to_a_line_midpoint() {
 
 #[test]
 fn edge_center_rectangle_orientation_is_never_assumed() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     let before = active(&s).curves.len();
     for p in [
@@ -498,7 +498,7 @@ fn edge_center_rectangle_orientation_is_never_assumed() {
 /// A sketch on XY with two fixed lines: `base` along y = 0 (x 0 to 60) and `side` along x = 50
 /// (y -30 to 40).
 fn with_lines() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0]], "ids": ["base"]}));
     run(&mut s, "sketch.line", json!({"points": [[50, -30], [50, 40]], "ids": ["side"]}));
@@ -620,7 +620,7 @@ fn a_corner_snapped_to_the_model_is_tied_once_and_can_be_freed() {
     // to the origin as well, so one deletion frees it there too.
     for (vertex, p1) in [([60, 0, 10], [40, 15]), ([0, 0, 10], [20, 15])] {
         for connect in [true, false] {
-            let mut s = Session::default();
+            let mut s = crate::session();
             run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10}));
             run(&mut s, "sketch.create", json!({"plane": {"face": [30, 20, 10]}, "project_edges": false}));
             let r = run(&mut s, "sketch.rectangle.two_point", json!({"p0": {"vertex": vertex}, "p1": p1, "connect": connect}));
@@ -631,7 +631,7 @@ fn a_corner_snapped_to_the_model_is_tied_once_and_can_be_freed() {
             assert_eq!(healthy(&mut s, "freed from the vertex"), 4, "{vertex:?} connect {connect}");
         }
     }
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10}));
     run(&mut s, "sketch.create", json!({"plane": {"face": [30, 20, 10]}, "project_edges": false}));
     let r = run(&mut s, "sketch.rectangle.two_point", json!({"p0": {"on_edge": [20, 0, 10]}, "p1": [45, 25]}));
@@ -731,7 +731,7 @@ fn a_snapped_corner_agrees_with_a_corner_placed_by_parameters() {
 /// naming the sketch being edited takes the snap.
 #[test]
 fn a_snapped_corner_is_refused_for_a_sketch_that_is_not_being_edited() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let other = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Other"}))["sketch"].as_u64().unwrap();
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0]], "ids": ["base"]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -761,7 +761,7 @@ fn a_snapped_corner_is_refused_for_a_sketch_that_is_not_being_edited() {
 #[test]
 fn a_center_rectangle_centre_takes_a_vertex_a_midpoint_and_a_crossing() {
     for connect in [true, false] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10}));
         run(&mut s, "sketch.create", json!({"plane": {"face": [30, 20, 10]}, "project_edges": false}));
         let r = run(&mut s, "sketch.rectangle.center", json!({"center": {"vertex": [60, 0, 10]}, "corner": [50, 8], "connect": connect}));
@@ -805,7 +805,7 @@ fn locate_places_a_rectangle_with_a_held_corner() {
 /// corner is refused in the words every sheet snap is, with nothing drawn.
 #[test]
 fn a_sheet_sketch_draws_rectangles_from_coordinates_and_refuses_a_snap() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 5}));
     let drawing = run(&mut s, "drawing.create", json!({"name": "Sheet"}));
     run(&mut s, "drawing.sketch.create", json!({"owner": drawing["sheets"][0]["id"]}));
@@ -829,7 +829,7 @@ fn a_sheet_sketch_draws_rectangles_from_coordinates_and_refuses_a_snap() {
 /// its edge, and a typed corner is in the design's units, not the paper's millimetres.
 #[test]
 fn a_model_sketch_edited_with_a_drawing_open_takes_snaps_and_design_units() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10}));
     let other = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Other"}))["sketch"].as_u64().unwrap();
     run(&mut s, "sketch.finish", json!({}));
@@ -866,7 +866,7 @@ fn point_at(s: &mut Session, id: &str) -> [f64; 2] {
 /// the sketch after the snap made its point, so it may name that point too.
 #[test]
 fn a_snapped_corner_and_a_corner_over_another_point_go_together() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "W", "expression": "35 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0]], "ids": ["base"]}));

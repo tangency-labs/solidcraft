@@ -14,7 +14,7 @@
 
 use core::ops::{Add, Div, Mul, Sub};
 
-use cad_nurbs::next_up;
+use solidcore_numerics::next_up;
 
 /// The unit roundoff of `f64`, `2^-53` (half [`f64::EPSILON`]), for rounding to nearest.
 pub const UNIT: f64 = f64::EPSILON * 0.5;

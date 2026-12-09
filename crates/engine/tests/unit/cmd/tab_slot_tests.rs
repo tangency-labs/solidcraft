@@ -14,7 +14,7 @@ fn volume(s: &Session, name: &str) -> f64 {
 
 /// Fixture F (design 16): Bottom 160 x 100 x 6, Wall 120 x 6 x 60 standing on it.
 fn fixture_f() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 160, "width": 100, "height": 6, "body_name": "Bottom", "operation": "new"}));
     run(&mut s, "solid.box", json!({"corner": [20, 30, 6], "length": 120, "width": 6, "height": 60, "body_name": "Wall", "operation": "new"}));
     s
@@ -199,7 +199,7 @@ fn a_tab_slot_edit_is_checked_against_the_model_before_it() {
 
 #[test]
 fn a_tab_slot_near_point_lands_in_the_plates_component() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 160, "width": 100, "height": 6, "body_name": "Bottom", "operation": "new"}));
     run(&mut s, "solid.box", json!({"corner": [20, 30, 6], "length": 120, "width": 6, "height": 60, "body_name": "Wall", "operation": "new"}));
@@ -357,7 +357,7 @@ fn a_dogbone_relief_cuts_the_slot_corners_and_the_tab_roots() {
 /// exactly its added slab, 120 x 12 x 170.
 #[test]
 fn a_round_on_a_relieved_tab_plate_survives_a_length_change() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "L", "expression": "360"}));
     run(
         &mut s,
