@@ -239,6 +239,9 @@ struct StudyCopy {
     generation: u64,
     session: Arc<Session>,
     study: Value,
+    /// The pose the last step solved left, for a nearer step to start from
+    /// ([`solidcraft_engine::study_step_copy`]).
+    warm: Option<solidcraft_engine::WarmStart>,
 }
 
 impl std::fmt::Debug for StudyCopy {
@@ -757,9 +760,17 @@ fn moved(base: &BTreeMap<u64, Mat>, before: &Document, after: &Document) -> BTre
 /// design's own (`None`: the design's).
 pub(crate) type StudyPose = (BTreeMap<u64, Mat>, Option<Vec<PlacedPose>>);
 
-/// A scratch copy to play a step of the study on, and the study's id on it: a copy of the
-/// [`StudyCopy`] kept for the study's parameters of `generation`, made first when there is none.
-fn study_start(app: &SolveApp, params: &Value, generation: u64, copy: &mut Option<StudyCopy>) -> Result<(Session, Value), String> {
+/// A scratch copy to play `step` of the study on, the study's id on it, and the design of the
+/// [`StudyCopy`] it comes from: a copy of the one kept for the study's parameters of `generation`
+/// (made first when there is none), posed where the last step left it when that is the same pose
+/// and nearer ([`solidcraft_engine::study_step_copy`]).
+fn study_start(
+    app: &SolveApp,
+    params: &Value,
+    generation: u64,
+    step: u32,
+    copy: &mut Option<StudyCopy>,
+) -> Result<(Session, Value, Arc<Document>), String> {
     let s = &app.session;
     let model = s.model.state();
     let kept = copy
@@ -771,10 +782,29 @@ fn study_start(app: &SolveApp, params: &Value, generation: u64, copy: &mut Optio
             *copy = None;
             let mut sc = s.scratch();
             let study = scratch_study(&mut sc, params)?;
-            copy.insert(StudyCopy { design: s.doc.clone(), model, pending: s.pending_moves.clone(), generation, session: Arc::new(sc), study })
+            copy.insert(StudyCopy {
+                design: s.doc.clone(),
+                model,
+                pending: s.pending_moves.clone(),
+                generation,
+                session: Arc::new(sc),
+                study,
+                warm: None,
+            })
         }
     };
-    Ok((made.session.scratch(), made.study.clone()))
+    let sc = solidcraft_engine::study_step_copy(&made.session, &made.study, f64::from(step), made.warm.as_ref());
+    Ok((sc, made.study.clone(), made.session.doc.clone()))
+}
+
+/// The copy a step was played on and `motion.play`'s reply, for a later step to start from.
+pub(crate) type Played = (Session, Value);
+
+/// Keep where the step `step` that `played` solved left its copy, for a nearer step to start
+/// from, when the dialog's copy is still the one it was played from (`origin`).
+fn keep_warm(copy: &mut Option<StudyCopy>, origin: &Arc<Document>, step: u32, played: &Played) {
+    let Some(c) = copy.as_mut().filter(|c| Arc::ptr_eq(&c.session.doc, origin)) else { return };
+    c.warm = solidcraft_engine::warm_start_after(&c.session, &c.study, f64::from(step), &played.0, &played.1);
 }
 
 /// The study's pose at `step`, played on `sc` ([`study_start`]): the occurrence moves over `base`
@@ -782,11 +812,19 @@ fn study_start(app: &SolveApp, params: &Value, generation: u64, copy: &mut Optio
 /// flexible occurrences of linked subassemblies. Such a part is no occurrence of its own, so no
 /// move can show it; its pose can. No poses when they are the design's own, as in every design
 /// without a flexible occurrence. Needs no window: it runs beside it ([`crate::motion_study_job`]).
-pub(crate) fn play_pose(mut sc: Session, study: &Value, step: u32, design: &Document, base: &BTreeMap<u64, Mat>) -> Result<StudyPose, String> {
-    sc.execute("motion.play", &json!({"study": study, "step": step})).map_err(|e| e.to_string())?;
+/// The copy and the reply come back too, for the next step to start from ([`keep_warm`]).
+pub(crate) fn play_pose(
+    mut sc: Session,
+    study: &Value,
+    step: u32,
+    design: &Document,
+    base: &BTreeMap<u64, Mat>,
+) -> Result<(StudyPose, Played), String> {
+    let reply = sc.execute("motion.play", &json!({"study": study, "step": step})).map_err(|e| e.to_string())?;
     let shown = &sc.doc.assembly.poses;
     let poses = (shown != &design.assembly.poses).then(|| shown.clone());
-    Ok((moved(base, design, &sc.doc), poses))
+    let pose = (moved(base, design, &sc.doc), poses);
+    Ok((pose, (sc, reply)))
 }
 
 /// Show a step's pose: a frame of a drag when it has no poses of its own (no flexible
@@ -1324,7 +1362,8 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
             };
             crate::operations::ended(app, crate::motion_study_job::KEY, outcome);
             match answer {
-                Ok(pose) => {
+                Ok((pose, played)) => {
+                    keep_warm(&mut preview.copy, &job.origin, job.step, &played);
                     show_pose(app, saved, preview, pose);
                     *error = None;
                 }
@@ -1357,9 +1396,9 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
             let base = saved.as_ref().unwrap_or(&app.session.pending_moves).clone();
             // Making the study on its copy is quick; solving the step can take seconds on a
             // large mechanism, so it runs beside the window and lands on a later frame.
-            match params.and_then(|p| study_start(app, &p, generation, &mut preview.copy)) {
-                Ok((sc, id)) => {
-                    let job = crate::motion_study_job::Solve::start(sc, id, now, total, key, app.session.doc.clone(), base);
+            match params.and_then(|p| study_start(app, &p, generation, now, &mut preview.copy)) {
+                Ok((sc, id, origin)) => {
+                    let job = crate::motion_study_job::Solve::start(sc, id, now, total, key, origin, app.session.doc.clone(), base);
                     preview.solving = Some(Arc::new(job));
                     host.request_frame_after(std::time::Duration::ZERO);
                 }
@@ -2164,7 +2203,7 @@ mod tests {
 
     #[test]
     fn study_keys_by_joint_id() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         for (name, x) in [("A", 0), ("B", 30)] {
             s.execute("component.activate", &json!({"component": "root"})).unwrap();
             s.execute("component.create", &json!({ "name": name })).unwrap();
@@ -2194,7 +2233,7 @@ mod tests {
 
     #[test]
     fn the_dialog_makes_the_study_parameters_again_only_when_they_may_change() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         for (name, x) in [("A", 0), ("B", 30)] {
             s.execute("component.activate", &json!({"component": "root"})).unwrap();
             s.execute("component.create", &json!({ "name": name })).unwrap();
@@ -2282,7 +2321,7 @@ mod tests {
 
     #[test]
     fn study_tracks_keeps_parametric_expressions_through_round_trip() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         for (name, x) in [("A", 0), ("B", 30)] {
             s.execute("component.activate", &json!({"component": "root"})).unwrap();
             s.execute("component.create", &json!({ "name": name })).unwrap();

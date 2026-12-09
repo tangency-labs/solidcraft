@@ -192,6 +192,15 @@ pub enum Target {
     Annotation {
         id: u64,
     },
+    /// An annotation plane's row in the Browser (RFC 0025).
+    AnnotationPlane {
+        id: u64,
+    },
+    /// An annotation plane's dimension, at its text on the model (RFC 0025; #29110).
+    PlaneDimension {
+        plane: u64,
+        id: String,
+    },
 }
 
 /// A command entry: label, icon, shortcut and enablement come from the registry.
@@ -716,6 +725,14 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             Item::sep(),
             act("ui.deleteAnnotation", "Delete", "delete").key("Del").with(json!({ "annotation": id })),
         ],
+        Target::AnnotationPlane { id } => vec![
+            act("ui.annotateOnPlane", "Annotate", "drawing_gdt").with(json!({ "plane": id })),
+            Item::sep(),
+            act("ui.deleteAnnotationPlane", "Delete", "delete").with(json!({ "plane": id })),
+        ],
+        Target::PlaneDimension { plane, id } => {
+            vec![act("ui.deletePlaneDimension", "Delete", "delete").key("Del").with(json!({ "plane": plane, "dimension": id }))]
+        }
         Target::Note { id } => vec![
             act("ui.editNote", "Edit Note", "edit").with(json!({ "note": id })),
             act("ui.hideNote", "Hide", "eye").with(json!({ "note": id })),
@@ -775,7 +792,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::OriginPlane { name } => origin_plane_items(app, name),
         Target::OriginAxis { name } => origin_axis_items(app, name),
         Target::OriginPoint { name } => origin_point_items(app, name),
-        Target::Component { id } => component_items(app, *id),
+        Target::Component { id } => component_items(app, *id, None),
         Target::Occurrence { path } => occurrence_items(app, path),
         Target::Group { id, scope } => crate::browser::group_items(app, *id, scope),
         Target::Folder { component, folder, scope } => crate::browser::folder_items(app, *component, folder, scope),
@@ -1442,7 +1459,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         // A construction plane or axis under the pointer, or one picked, or a construction point
         // picked, has a row in its component's Construction folder (#15355).
         let picked = match sel {
-            [Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name }] => Some(name.as_str()),
+            [Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. }] => Some(name.as_str()),
             _ => None,
         };
         if let Some(id) = app.menu.plane.as_deref().or(app.menu.axis.as_deref()).or(picked).and_then(|name| construction_feature(app, name)) {
@@ -1863,8 +1880,9 @@ fn link_items(app: &SolveApp, index: usize) -> Vec<Item> {
 /// placement, and "Relink Source…" for it alone when the component is placed more than once.
 fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
     let Ok(placement) = app.session.occurrence_placement(path) else { return Vec::new() };
-    let mut entries = component_items(app, placement.component);
-    if app.session.occurrence_scope_count(path).is_ok_and(|n| n > 1) {
+    let mut entries = component_items(app, placement.component, Some(placement.occurrence));
+    let shared_child = app.session.occurrence_scope_count(path).is_ok_and(|n| n > 1);
+    if shared_child {
         entries.insert(0, Item::heading("Shared child: edits affect all copies of its parent"));
     }
     let bodies = app.session.occurrence_bodies(path, true).unwrap_or_default();
@@ -1881,6 +1899,7 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
             item.enabled = app.session.active_occurrence_path.as_deref() != Some(path);
         }
         "ui.editInPlace" => item.params = Some(json!({"component": placement.component, "path": path})),
+        "ui.changeConfiguration" => item.enabled = !shared_child,
         "ui.zoomTo" => {
             item.params = Some(json!({ "items": [Sel::Occurrence { path: path.to_vec() }] }));
             item.enabled = has_bodies;
@@ -2043,7 +2062,7 @@ fn group(label: &str, icon: &str, children: Vec<Item>) -> Item {
 
 /// The everyday actions stay on the menu; the placement, what concerns the component itself,
 /// export and organising the browser tree open in category flyouts.
-fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
+fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item> {
     let doc = &app.session.doc;
     let occ = doc.occurrence_of(id);
     let active = app.session.active_component == id;
@@ -2110,8 +2129,15 @@ fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if id == 0 {
         own.push(cmd(app, "component.from_bodies", "Create Components from Bodies").with(json!({ "bodies": names })).on(!bodies.is_empty()));
     }
-    if doc.links.get(&id).is_some_and(|link| link.is_design()) {
+    if let Some(link) = doc.links.get(&id).filter(|link| link.is_design()) {
         own.push(act("ui.relinkSource", "Relink Source (All Instances)…", "update").with(json!({"component": id})));
+        let configuration_target =
+            occurrence.or_else(|| occ.filter(|_| doc.occurrences.iter().filter(|o| o.component == id).take(2).count() == 1).map(|o| o.id));
+        if !link.path.is_empty()
+            && let Some(occurrence) = configuration_target
+        {
+            own.push(act("ui.changeConfiguration", "ui.change_link_configuration", "edit").with(json!({"component": id, "occurrence": occurrence})));
+        }
         own.push(cmd(app, "component.break_link", "Break Link").with(json!({ "component": id })));
         own.push(act("ui.relinkSourceNames", "Relink Source and Use Its Names…", "update").with(json!({"component": id})));
         // How the link keeps a design that has components: all in one, or as a subassembly
@@ -2864,6 +2890,25 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 crate::model_gdt::delete(app, id);
             }
         }
+        "ui.annotateOnPlane" => {
+            if let Some(plane) = id_of(&p, "plane") {
+                crate::model_gdt::annotate_on(app, plane);
+            }
+        }
+        "ui.deleteAnnotationPlane" => {
+            if let Some(plane) = id_of(&p, "plane")
+                && let Err(why) = app.run("annotation.plane.delete", json!({ "plane": plane }))
+            {
+                app.set_status(why, true);
+            }
+        }
+        "ui.deletePlaneDimension" => {
+            if let (Some(plane), Some(dimension)) = (id_of(&p, "plane"), p.get("dimension").and_then(|d| d.as_str()))
+                && let Err(why) = app.run("sketch.delete", json!({ "sketch": plane, "entities": [dimension] }))
+            {
+                app.set_status(why, true);
+            }
+        }
         "ui.appBarCustomize" | "ui.appBarReset" => app.start(&item.id),
         "ui.repeat" => {
             app.repeat_last();
@@ -3109,7 +3154,7 @@ pub fn toggle_visibility(app: &mut SolveApp) {
         .selection
         .iter()
         .filter_map(|s| match s {
-            Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name } => Some(name.clone()),
+            Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. } => Some(name.clone()),
             Sel::Vertex { body, .. } if body.is_empty() => Some("O".to_string()),
             Sel::Feature { id } => app.session.doc.feature(*id).filter(|f| f.kind.is_construction()).map(|f| f.name.clone()),
             _ => None,
@@ -3183,10 +3228,12 @@ pub fn rename_selection(app: &mut SolveApp, at: Pos2) -> bool {
             Ok(p) => RenameWhat::Component(p.component),
             Err(_) => return false,
         },
-        ([Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name }], [], []) => match app.session.doc.find_feature(name) {
-            Some(f) => RenameWhat::Feature(f.id),
-            None => return false,
-        },
+        ([Sel::Plane { name, feature } | Sel::Axis { name, feature } | Sel::ConstructionPoint { name, feature }], [], []) => {
+            match app.session.doc.find_feature(&Sel::pick_key(name, *feature)) {
+                Some(f) => RenameWhat::Feature(f.id),
+                None => return false,
+            }
+        }
         ([], [c], []) => RenameWhat::Component(*c),
         ([], [], [c]) => RenameWhat::Canvas(*c),
         _ => return false,
@@ -3363,6 +3410,13 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
     {
         return open_for(app, at, Target::Annotation { id });
     }
+    // And an annotation plane's dimension text: its menu deletes it (#29110).
+    if app.session.active_sketch.is_none()
+        && app.dialog.is_none()
+        && let Some((plane, id)) = crate::dim_view::plane_dimension_at(at)
+    {
+        return open_for(app, at, Target::PlaneDimension { plane, id });
+    }
     app.menu.opened = Some((at, held));
     app.menu.picked = None;
     let before = app.session.selection.clone();
@@ -3383,11 +3437,11 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
     };
     // A right-click leaves a plane unselected, but the menu offers a sketch on it.
     app.menu.plane = under.as_ref().and_then(|sel| match sel {
-        Sel::Plane { name } => Some(name.clone()),
+        Sel::Plane { name, .. } => Some(name.clone()),
         _ => None,
     });
     app.menu.axis = match &under {
-        Some(Sel::Axis { name }) => Some(name.clone()),
+        Some(Sel::Axis { name, .. }) => Some(name.clone()),
         _ => None,
     };
     app.menu.ink_sketch = under.as_ref().and_then(|sel| crate::brush_3d::stroke_sketch(app, sel));
@@ -3634,6 +3688,8 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::Annotation { id } => {
             doc.annotations.planes.iter().any(|p| p.frames.iter().any(|f| f.id == *id) || p.datums.iter().any(|d| d.id == *id))
         }
+        Target::AnnotationPlane { id } => doc.annotations.plane(*id).is_some(),
+        Target::PlaneDimension { plane, id } => doc.annotations.plane(*plane).is_some_and(|p| p.sketch.constraints.iter().any(|c| &c.id == id)),
         Target::SketchGroup { sketch, group } => doc.sketch(*sketch).is_ok_and(|sk| sk.groups.iter().any(|b| &b.id == group)),
         // Construction geometry, as the browser's Construction folder lists it.
         Target::Plane { id } => doc.feature(*id).is_some_and(|f| f.kind.is_construction()),
@@ -4022,6 +4078,7 @@ mod tests {
             "ui.updateView",
             "ui.folderVisible",
             "ui.groupContentsVisible",
+            "ui.sketchesFolderVisible",
             "ui.originAll",
             "ui.originPart",
             "ui.lookAt",

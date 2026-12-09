@@ -53,6 +53,8 @@ pub(crate) fn panel_shown(app: &SolveApp, tab: &str, panel: &str) -> bool {
     match (tab, panel) {
         ("MODEL", "ACTIVE COMPONENT") => app.session.active_component != 0,
         ("MODEL", "FINISH EDITING") => app.edit_in_place.active.is_some(),
+        // Finish and Cancel only while Annotate mode is open: with no tool run there is nothing to end (#28812).
+        ("ANNOTATE", "FINISH ANNOTATE") => app.session.annotating(),
         _ => true,
     }
 }
@@ -1290,11 +1292,9 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
         with_export_writer(app, format.as_deref().unwrap_or(&path), &mut params);
         // GLB only, and not read for the other formats.
         params["hierarchy"] = json!(app.preferences.glb_export_hierarchy);
-        // A refused export says why on the status line (`run` reports nothing by itself).
-        match app.run("file.export", params) {
-            Ok(result) => exported(app, &path, &result),
-            Err(e) => app.set_status(e, true),
-        }
+        // Written on the file worker. A refused export says why on the status line (`run`
+        // reports nothing by itself).
+        crate::file_load::export(app, &path, params, true);
     });
 }
 
@@ -3475,7 +3475,12 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if app.sketch_notices.focus_shortcut(ctx, app.session.uid, app.view_windows.current_window()) {
         return;
     }
-    if crate::view_windows::is_clean(app) && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    // Insert Design's options panel and configuration picker handle Escape before clean view.
+    if crate::view_windows::is_clean(app)
+        && app.insert_design_options.is_none()
+        && !matches!(app.dialog.as_ref().map(|dialog| &dialog.kind), Some(crate::dialogs::Kind::InsertDesign(_)))
+        && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
         let window = app.view_windows.current_window();
         drop(app.run("tab.window.clean", json!({"window": window, "on": false})));
         return;
@@ -4108,7 +4113,7 @@ mod header_report_tests {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.app.run("parameters.change", json!({"name":"width","expression":"10 mm"})).unwrap();
-        h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into() }];
+        h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }];
         h.step(&json!({"start":"parameters.change"})).unwrap();
         let before = (h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.selection.clone());
         h.step(&json!({"click":{"handle":"appbar:file"}})).unwrap();
@@ -4655,8 +4660,8 @@ mod header_report_tests {
             assert_eq!(all.iter().find(|item| item.id == id).unwrap().icon, "mesh_export");
         }
         assert_eq!(all.iter().find(|item| item.id == "file.insert_mesh").unwrap().icon, "mesh_import");
-        assert_eq!(solidcraft_engine::find_command("file.insert_mesh").unwrap().icon, "import", "other command surfaces keep their icon");
-        assert_eq!(solidcraft_engine::find_command("file.export_obj").unwrap().icon, "export", "OBJ's mesh accent is local to File");
+        assert_eq!(solidcraft_engine_app::find_command("file.insert_mesh").unwrap().icon, "import", "other command surfaces keep their icon");
+        assert_eq!(solidcraft_engine_app::find_command("file.export_obj").unwrap().icon, "export", "OBJ's mesh accent is local to File");
         for id in [
             "file.export_step",
             "file.export_view_dxf",
@@ -4857,7 +4862,7 @@ mod header_report_tests {
         assert_eq!(h.app.session.path.as_deref(), h.dir.join("Copy.sc").to_str(), "Ctrl+Shift+S must open Save As, not save over the current file");
         assert_eq!(std::fs::read(&source).unwrap(), bytes, "Save As keeps the file the design came from");
         // The File menu shows the shortcut of the command it runs.
-        let spec = solidcraft_engine::find_command("file.save_as").expect("file.save_as is a command");
+        let spec = solidcraft_engine_app::find_command("file.save_as").expect("file.save_as is a command");
         assert_eq!(spec.shortcut, Some("Ctrl+Shift+S"), "the File menu shows the shortcut of Save As");
         h.frames(3);
         h.step(&json!({"click":{"handle":"appbar:file"}})).unwrap();
@@ -4891,7 +4896,7 @@ mod header_report_tests {
         assert_eq!(h.app.session.uid, active_uid, "Ctrl+Alt+S must preserve the active tab");
         assert!(!h.app.session.is_dirty(), "active tab must be clean after Ctrl+Alt+S");
         assert!(h.app.docs.background().all(|s| !s.is_dirty()), "saved background tab must be clean after Ctrl+Alt+S");
-        let spec = solidcraft_engine::find_command("file.save_all").expect("file.save_all is a command");
+        let spec = solidcraft_engine_app::find_command("file.save_all").expect("file.save_all is a command");
         assert_eq!(spec.shortcut, Some("Ctrl+Alt+S"), "the File menu shows the shortcut of Save All");
         h.frames(3);
         h.step(&json!({"click":{"handle":"appbar:file"}})).unwrap();
@@ -5322,6 +5327,202 @@ mod header_report_tests {
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.to_json(), before.0);
     }
+
+    /// The perf-big robot (`perf_big_tests::robot`: components placed in components, a few hundred
+    /// bodies at 0.05, about 2,160 at 1.0), saved and opened: the assembly the export tests write.
+    fn opened_robot(scale: f64) -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let mut s = solidcraft_engine::Session::default();
+        for (id, p) in crate::perf_big_tests::robot(scale) {
+            s.execute(&id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+        }
+        let path = h.dir.join("robot.sc");
+        s.execute("file.save", &json!({"path": path.to_string_lossy(), "cache": true})).unwrap();
+        h.app.open_path_async(&path.to_string_lossy());
+        h.settle();
+        assert!(!h.app.session.doc.occurrences.is_empty(), "an assembly: its STEP file places its parts");
+        h
+    }
+
+    /// The Save dialog answers each of `files` in turn.
+    fn answers(h: &mut crate::scenario::Harness, files: &[&std::path::Path]) {
+        let queue = std::cell::RefCell::new(files.iter().map(|f| f.to_string_lossy().into_owned()).collect::<std::collections::VecDeque<_>>());
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(queue.borrow_mut().pop_front()))));
+    }
+
+    /// Frames until the export asked for runs on the file worker, held at the test's gate.
+    fn held_export(h: &mut crate::scenario::Harness, started: &std::sync::mpsc::Receiver<std::thread::ThreadId>) {
+        for _ in 0..20 {
+            if h.app.file_load.busy() && h.app.file_load.queued_requests().is_empty() {
+                break;
+            }
+            h.frame();
+        }
+        let worker = started.recv_timeout(std::time::Duration::from_secs(60)).expect("the export runs on the file worker");
+        assert_ne!(worker, std::thread::current().id());
+    }
+
+    /// File › Export as main ran it: `file.export` on the window, then its status line.
+    fn export_on_the_window(h: &mut crate::scenario::Harness, path: &str) {
+        let params = json!({"path": path, "hierarchy": h.app.preferences.glb_export_hierarchy});
+        match h.app.run("file.export", params) {
+            Ok(result) => exported(&mut h.app, path, &result),
+            Err(e) => h.app.set_status(e, true),
+        }
+    }
+
+    /// What an export left said: the status line, Messages and the design's last log line.
+    type Told = (Option<(String, bool)>, Vec<(String, bool)>, Option<String>);
+    fn told(h: &crate::scenario::Harness) -> Told {
+        let status = h.app.status.as_ref().map(|(text, _, error)| (text.clone(), *error));
+        (status, h.app.messages.iter().map(|m| (m.text.clone(), m.error)).collect(), h.app.session.log.last().cloned())
+    }
+
+    /// File › Export STEP of an assembly is written on the file worker (#29139): the window goes on
+    /// drawing while the worker is held, and the file is then the one main wrote on the window, byte
+    /// for byte, with the same status line, Messages and log line.
+    #[test]
+    fn file_menu_export_is_written_off_the_window_as_the_window_wrote_it() {
+        let mut h = opened_robot(0.05);
+        let file = h.dir.join("robot.step");
+        answers(&mut h, &[file.as_path()]);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        h.app.messages.clear();
+        export(&mut h.app, "step");
+        held_export(&mut h, &started);
+        h.frames(3);
+        assert!(h.app.file_load.busy() && !file.exists(), "the window draws while the file is still to be written");
+        release.send(()).unwrap();
+        h.settle();
+        let written = std::fs::read(&file).unwrap();
+        assert!(written.starts_with(b"ISO-10303-21;"));
+        let ours = told(&h);
+        assert!(ours.0.as_ref().is_some_and(|(line, error)| line.starts_with("Exported ") && !error), "{ours:?}");
+
+        h.app.messages.clear();
+        export_on_the_window(&mut h, &file.to_string_lossy());
+        h.settle();
+        assert_eq!(std::fs::read(&file).unwrap(), written, "the bytes main wrote on the window");
+        assert_eq!(told(&h), ours);
+    }
+
+    /// A second export asked for while the first is written waits its turn and is written after it;
+    /// one that fails says on the status line, in Messages and in the log what main said (#29139).
+    #[test]
+    fn a_second_export_waits_its_turn_and_a_failure_is_said_as_before() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4})).unwrap();
+        let (first, second) = (h.dir.join("a").join("part.step"), h.dir.join("b").join("part.step"));
+        for file in [&first, &second] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        }
+        let not_a_folder = h.dir.join("not-a-folder");
+        std::fs::write(&not_a_folder, b"a file").unwrap();
+        let refused = not_a_folder.join("part.step");
+        answers(&mut h, &[first.as_path(), second.as_path(), refused.as_path()]);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        export(&mut h.app, "step");
+        held_export(&mut h, &started);
+        export(&mut h.app, "step");
+        for _ in 0..20 {
+            if !h.app.file_load.queued_requests().is_empty() {
+                break;
+            }
+            h.frame();
+        }
+        assert_eq!(h.app.file_load.queued_requests().len(), 1, "the second waits for the first");
+        assert!(!first.exists() && !second.exists());
+        release.send(()).unwrap();
+        h.settle();
+        assert_eq!(std::fs::read(&first).unwrap(), std::fs::read(&second).unwrap(), "both written, one after the other");
+
+        h.app.messages.clear();
+        export(&mut h.app, "step");
+        h.frames(3);
+        h.settle();
+        let ours = told(&h);
+        assert!(ours.0.as_ref().is_some_and(|(_, error)| *error), "{ours:?}");
+        h.app.messages.clear();
+        export_on_the_window(&mut h, &refused.to_string_lossy());
+        assert_eq!(told(&h), ours);
+        assert!(!refused.exists());
+    }
+
+    /// The bench of #29139 (`--include-ignored`, `profiling` build): how long File › Export STEP of
+    /// the perf-big robot holds the window, main's path (`file.export` run on the window: the whole
+    /// export) against this one (the longest frame from the menu's pick until the file is said),
+    /// alternated, with the time until the file is said. Both files are compared byte for byte.
+    /// `SOLIDCRAFT_EXPORT_BENCH_SCALE` (1.0: about 2,160 bodies) and `SOLIDCRAFT_EXPORT_BENCH_ROUNDS` (3).
+    #[test]
+    #[ignore = "a benchmark: the window held by File › Export STEP, main against head"]
+    fn bench_file_menu_export_holds_the_window() {
+        fn median(mut v: Vec<f64>) -> f64 {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        }
+        let var = |name: &str, default: f64| solidcraft_engine::geom::env::var(name).and_then(|v| v.parse::<f64>().ok()).unwrap_or(default);
+        let (scale, rounds) = (var("EXPORT_BENCH_SCALE", 1.0), (var("EXPORT_BENCH_ROUNDS", 3.0) as usize).max(1));
+        let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
+        let began = std::time::Instant::now();
+        let mut h = opened_robot(scale);
+        let bodies = h.app.session.world_state().map(|w| w.bodies.len()).unwrap_or(0);
+        eprintln!("EXPORT_BENCH robot scale={scale} bodies={bodies} built_and_opened_ms={:.0}", ms(began));
+        let (main_file, head_file) = (h.dir.join("main").join("robot.step"), h.dir.join("head").join("robot.step"));
+        for file in [&main_file, &head_file] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        }
+        let chosen = head_file.to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+        // A frame with nothing to do, for scale: the longest of 20.
+        let mut idle: f64 = 0.0;
+        for _ in 0..20 {
+            let t = std::time::Instant::now();
+            h.frame();
+            idle = idle.max(ms(t));
+        }
+        let (mut main_held, mut head_held, mut head_total) = (Vec::new(), Vec::new(), Vec::new());
+        for round in 0..rounds {
+            let _ = std::fs::remove_file(&main_file);
+            let t = std::time::Instant::now();
+            export_on_the_window(&mut h, &main_file.to_string_lossy());
+            let main = ms(t);
+            assert!(main_file.is_file(), "main's export wrote its file");
+            h.settle();
+
+            let _ = std::fs::remove_file(&head_file);
+            let t = std::time::Instant::now();
+            export(&mut h.app, "step");
+            let (mut longest, mut frames) = (ms(t), 0);
+            loop {
+                if h.app.file_load.idle() && head_file.is_file() {
+                    break;
+                }
+                assert!(t.elapsed() < std::time::Duration::from_secs(900), "the export never finished");
+                let frame = std::time::Instant::now();
+                h.frame();
+                longest = longest.max(ms(frame));
+                frames += 1;
+            }
+            let total = ms(t);
+            assert_eq!(std::fs::read(&main_file).unwrap(), std::fs::read(&head_file).unwrap(), "the same file");
+            eprintln!("EXPORT_BENCH round={round} main_held_ms={main:.1} head_held_ms={longest:.1} head_total_ms={total:.1} frames={frames}");
+            main_held.push(main);
+            head_held.push(longest);
+            head_total.push(total);
+            h.settle();
+        }
+        eprintln!(
+            "EXPORT_BENCH median rounds={rounds} main_held_ms={:.1} (main's total too) head_held_ms={:.1} head_total_ms={:.1} idle_frame_ms={idle:.1}",
+            median(main_held),
+            median(head_held),
+            median(head_total)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5509,7 +5710,7 @@ mod dropdown_tests {
         let finish = crate::scenario::rect_of("button:sketch.finish").unwrap();
         let to = finish.center_top() + vec2(0.0, Tokens::get().space_4);
         let target_layer = h.ctx.layer_id_at(to).expect("the visible ribbon drop target has a layer");
-        let (commands, _) = crate::workspace::layout("SKETCH", "CREATE", &solidcraft_engine::command_specs()).unwrap();
+        let (commands, _) = crate::workspace::layout("SKETCH", "CREATE", &solidcraft_engine_app::command_specs()).unwrap();
         let definitions = command_menu_items(&h.app, "SKETCH", "CREATE", &commands);
         let family = definitions.iter().find(|item| item.enabled && !item.children.is_empty()).unwrap();
         let command = family.children.iter().find(|item| item.enabled && item.draggable && item.children.is_empty()).unwrap().id.clone();
@@ -5632,7 +5833,7 @@ mod dropdown_tests {
             h.app.preferences.ribbon_icon_grid = grid;
             h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
             h.frames(4);
-            let (commands, _) = crate::workspace::layout("SKETCH", "MODIFY", &solidcraft_engine::command_specs()).unwrap();
+            let (commands, _) = crate::workspace::layout("SKETCH", "MODIFY", &solidcraft_engine_app::command_specs()).unwrap();
             let items = command_menu_items(&h.app, "SKETCH", "MODIFY", &commands);
             let usable: Vec<_> = items.iter().filter(|item| item.enabled && !item.is_sep() && !item.is_heading()).collect();
             let at = usable.iter().position(|item| item.id == "sketch_chamfer_family").expect("Chamfer is a usable row");
@@ -5735,7 +5936,7 @@ mod dropdown_tests {
     fn sketch_create_family_rows_paint_the_first_variants_icons() {
         let mut h = crate::scenario::Harness::new();
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
-        let cmds: Vec<_> = solidcraft_engine::command_specs().into_iter().filter(|c| c.tab == "SKETCH" && c.panel == "CREATE").collect();
+        let cmds: Vec<_> = solidcraft_engine_app::command_specs().into_iter().filter(|c| c.tab == "SKETCH" && c.panel == "CREATE").collect();
         crate::icon_svg::audit::start();
         let mut output = h.ctx.run_ui(egui::RawInput::default(), |ui| {
             sketch_create_menu(&mut h.app, ui, &cmds, 200.0, &mut None, &mut None);
@@ -5744,7 +5945,7 @@ mod dropdown_tests {
         let requested = crate::icon_svg::audit::take();
         crate::icon_svg::audit::stop();
         for family in crate::sketch_families::FAMILIES {
-            let first = solidcraft_engine::find_command(family.commands[0]).unwrap();
+            let first = solidcraft_engine_app::find_command(family.commands[0]).unwrap();
             assert!(!first.icon.is_empty());
             assert!(requested.iter().any(|icon| icon.name == first.icon && !icon.placeholder), "{} must paint {}", family.label, first.icon);
         }
@@ -5860,7 +6061,7 @@ mod dropdown_tests {
                     "{heading} in grid={grid}, grouped={grouped}"
                 );
             }
-            let (cmds, _) = crate::workspace::layout("MODEL", "CONSTRUCT", &solidcraft_engine::command_specs()).unwrap();
+            let (cmds, _) = crate::workspace::layout("MODEL", "CONSTRUCT", &solidcraft_engine_app::command_specs()).unwrap();
             let prefix = "dropdown:";
             if !grouped {
                 let mut positions: Vec<_> = cmds.iter().map(|c| (c.id, crate::scenario::handle_at(&format!("{prefix}{}", c.id)).unwrap())).collect();
@@ -5885,7 +6086,7 @@ mod dropdown_tests {
     #[test]
     fn a_command_in_no_group_stays_apart_when_a_group_is_left_out() {
         let h = crate::scenario::Harness::new();
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let (commands, _) = crate::workspace::layout("MODEL", "MODIFY", &specs).unwrap();
         for commands in [commands.clone(), skip_on_ribbon(commands, &["sheet.convert"])] {
             let items = command_menu_items(&h.app, "MODEL", "MODIFY", &commands);
@@ -5966,7 +6167,7 @@ mod dropdown_tests {
             h.call("ui.resize", json!({"width":width,"height":1000}));
             h.app.preferences.ribbon_icon_grid = true;
             h.frames(4);
-            let specs = solidcraft_engine::command_specs();
+            let specs = solidcraft_engine_app::command_specs();
             for panel in ["CREATE", "MODIFY", "CONSTRUCT"] {
                 let Some(handle) = [format!("panel:MODEL:{panel}"), format!("collapsed:MODEL:{panel}")]
                     .into_iter()
@@ -6150,7 +6351,7 @@ mod dropdown_tests {
     #[test]
     fn sketch_create_defines_every_variant_in_shared_family_submenus() {
         let h = crate::scenario::Harness::new();
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let (commands, _) = crate::workspace::layout("SKETCH", "CREATE", &specs).unwrap();
         let items = command_menu_items(&h.app, "SKETCH", "CREATE", &commands);
         let ids = items.iter().flat_map(|item| std::iter::once(item).chain(item.children.iter())).map(|item| item.id.as_str()).collect::<Vec<_>>();
@@ -6197,7 +6398,7 @@ mod dropdown_tests {
             let folded = rows(&mut h, panel);
             assert!(folded.iter().any(|id| id == "dropdown:solid.extrude"), "grid {grid}: Extrude, off the ribbon, is listed: {folded:?}");
         }
-        let box_ = solidcraft_engine::find_command("solid.box").unwrap();
+        let box_ = solidcraft_engine_app::find_command("solid.box").unwrap();
         assert_eq!(skip_on_ribbon(vec![box_], &["solid.box"]).len(), 1, "a drop-down is never left empty");
     }
 
@@ -6234,7 +6435,7 @@ mod dropdown_tests {
                     });
                 }
                 let panel_name = panel.rsplit(':').next().unwrap();
-                let (commands, _) = crate::workspace::layout("MODEL", panel_name, &solidcraft_engine::command_specs()).unwrap();
+                let (commands, _) = crate::workspace::layout("MODEL", panel_name, &solidcraft_engine_app::command_specs()).unwrap();
                 let definitions = command_menu_items(&h.app, "MODEL", panel_name, &commands);
                 assert_eq!(
                     rules.len(),
@@ -6726,7 +6927,7 @@ mod dropdown_toggle_tests {
         h.frames(2);
         h.step(&json!({"move": {"handle": "dropdown:solid.shell"}})).unwrap();
         h.frames(40);
-        let command = solidcraft_engine::find_command("solid.shell").unwrap();
+        let command = solidcraft_engine_app::find_command("solid.shell").unwrap();
         let tip = super::command_items(&h.app, &[command]).remove(0).tip.expect("Shell has a shared command tooltip");
         assert!(tip.contains("Shift+J"), "the command tooltip names the rebound key");
         assert!(h.widget(&tip).is_some(), "the actual shared tooltip renders the rebound key and command help");
@@ -7456,7 +7657,7 @@ mod app_bar_tests {
         let before = (h.app.session.doc.to_json(), h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len());
         let row = crate::shortcut_box::search(&h.app, "Reset App Bar").into_iter().find(|row| row.0 == "ui.appBarReset").unwrap();
         assert_eq!(row.1, "Reset App Bar");
-        assert!(solidcraft_engine::find_command(row.0).unwrap().info(&h.app.session).enabled);
+        assert!(solidcraft_engine_app::find_command(row.0).unwrap().info(&h.app.session).enabled);
         h.app.toolbar_custom.apply_app_bar(custom.clone());
         h.app.session.param_check = solidcraft_engine::schema::ParamCheck::Strict;
         let invalid = h.call("engine.execute", json!({"command":"ui.appBarReset","params":{"reset":false}}));
@@ -8083,11 +8284,11 @@ mod ribbon_label_tests {
     fn a_ribbon_button_is_sized_from_the_label_it_draws() {
         let mut h = crate::scenario::Harness::new();
         h.call("ui.prefs", json!({"language": "es"}));
-        let ground = solidcraft_engine::find_command("occurrence.ground").unwrap();
+        let ground = solidcraft_engine_app::find_command("occurrence.ground").unwrap();
         assert_eq!(ribbon_size_label(&h.app, ground, None), "Fijar");
         assert_eq!(ribbon_size_label(&h.app, ground, None), h.app.tr_command(ground.id, crate::workspace::ribbon_button_label(ground)));
         let family = crate::sketch_families::family("sketch.construction_line").unwrap();
-        let first = solidcraft_engine::find_command(family.commands.first().unwrap()).unwrap();
+        let first = solidcraft_engine_app::find_command(family.commands.first().unwrap()).unwrap();
         assert_eq!(ribbon_size_label(&h.app, first, Some(family)), h.app.tr_label(crate::workspace::ribbon_family_label(family)));
     }
 
@@ -8098,7 +8299,7 @@ mod ribbon_label_tests {
         let mut h = crate::scenario::Harness::new();
         h.call("ui.prefs", json!({"language": "es"}));
         for (id, name) in [("occurrence.ground", "Fijar"), ("file.export", "Exportar")] {
-            let command = solidcraft_engine::find_command(id).unwrap();
+            let command = solidcraft_engine_app::find_command(id).unwrap();
             assert_eq!(ribbon_command_name(&h.app, command), name, "{id}");
             assert_eq!(ribbon_command_name(&h.app, command), ribbon_size_label(&h.app, command, None), "{id}");
         }
@@ -8232,7 +8433,7 @@ mod ribbon_label_tests {
         let mut two_lines = 0;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let painter = ui.painter().clone();
-            let specs = solidcraft_engine::command_specs();
+            let specs = solidcraft_engine_app::command_specs();
             for section in crate::workspace::SECTIONS {
                 let (commands, count) = crate::workspace::layout(section.tab, section.panel, &specs).unwrap();
                 for command in commands.iter().take(count) {
@@ -8264,7 +8465,7 @@ mod ribbon_label_tests {
         let ctx = crate::fonts::test_context();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let painter = ui.painter().clone();
-            let specs = solidcraft_engine::command_specs();
+            let specs = solidcraft_engine_app::command_specs();
             for section in crate::workspace::SECTIONS {
                 let (commands, count) = crate::workspace::layout(section.tab, section.panel, &specs).unwrap();
                 for command in commands.iter().take(count) {
@@ -8321,7 +8522,7 @@ mod ribbon_label_tests {
                 assert_eq!(ribbon::button_lines(&painter, label, width - ribbon::BUTTON_LABEL_PADDING), vec![label]);
                 assert!((BUTTON_MIN_WIDTH..=ribbon::BUTTON_MAX_WIDTH).contains(&width));
             }
-            let finish = solidcraft_engine::find_command("sketch.finish").unwrap();
+            let finish = solidcraft_engine_app::find_command("sketch.finish").unwrap();
             let label = crate::workspace::ribbon_button_label(finish);
             let width = ribbon::button_width(&painter, label);
             assert_eq!(ribbon::button_lines(&painter, label, width - ribbon::BUTTON_LABEL_PADDING), vec!["Finish", "Sketch"]);
@@ -8375,12 +8576,12 @@ mod ribbon_label_tests {
                 ("joint.origin", vec!["ジョイント", "原点"]),
                 ("joint.drive", vec!["ジョイントを", "駆動"]),
             ] {
-                let command = solidcraft_engine::find_command(id).unwrap();
+                let command = solidcraft_engine_app::find_command(id).unwrap();
                 let label = ja.label(crate::workspace::ribbon_button_label(command));
                 let width = ribbon::button_width(&painter, label) - ribbon::BUTTON_LABEL_PADDING;
                 assert_eq!(ribbon::button_lines(&painter, label, width), expected, "{id}");
             }
-            let comp = solidcraft_engine::find_command("component.create").unwrap();
+            let comp = solidcraft_engine_app::find_command("component.create").unwrap();
             assert_eq!(ja.label(comp.label), "新規コンポーネント");
         });
         output.textures_delta.clear();
@@ -8958,7 +9159,7 @@ mod command_start_tab_tests {
         let folder = std::env::temp_dir().join(format!("solidcraft-break-link-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let source = folder.join("part.solidcraft");
-        let mut part = solidcraft_engine::Session::default();
+        let mut part = solidcraft_engine_app::session();
         part.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
         part.execute("file.save", &json!({"path": source})).unwrap();
         let mut h = Harness::new();
@@ -9040,7 +9241,7 @@ mod command_start_tab_tests {
             let folder = std::env::temp_dir().join(format!("solidcraft-break-link-{name}-{}", std::process::id()));
             std::fs::create_dir_all(&folder).unwrap();
             let source = folder.join("part.solidcraft");
-            let mut part = solidcraft_engine::Session::default();
+            let mut part = solidcraft_engine_app::session();
             part.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
             part.execute("file.save", &json!({"path": source})).unwrap();
             let mut h = Harness::new();
@@ -9354,7 +9555,7 @@ mod persistent_ribbon_tests {
 
     fn assert_status_menu(h: &Harness, id: &str, selected: bool, toggled: Option<egui::accesskit::Toggled>) {
         assert!(scenario::rect_of(&format!("dropdown:{id}")).is_some());
-        let command = solidcraft_engine::find_command(id).unwrap();
+        let command = solidcraft_engine_app::find_command(id).unwrap();
         let items = command_items(&h.app, &[command]);
         assert_eq!(items[0].checked == Some(true), selected, "{id} checked state follows the effect and presentation preferences");
         assert_eq!(items[0].checked, toggled.map(|state| state == egui::accesskit::Toggled::True), "{id} retains the expected check semantics");
@@ -9423,7 +9624,7 @@ mod persistent_ribbon_tests {
         assert_status_menu(&h, "inspect.section", true, Some(egui::accesskit::Toggled::True));
         h.step(&json!({"move":{"handle":"dropdown:inspect.section"}})).unwrap();
         h.frames(100);
-        let command = solidcraft_engine::find_command("inspect.section").unwrap();
+        let command = solidcraft_engine_app::find_command("inspect.section").unwrap();
         let hint = persistent_hint(&h.app, command, true).unwrap();
         let mut drawn = Vec::new();
         for shape in &h.shapes {
@@ -9450,7 +9651,7 @@ mod persistent_ribbon_tests {
             assert_eq!(h.app.session.status_items(), before, "pointer down is not activation");
             h.frame_with(crate::test_support::pointer(at, false));
             assert_paint(&h, id, false);
-            let command = solidcraft_engine::find_command(id).unwrap();
+            let command = solidcraft_engine_app::find_command(id).unwrap();
             assert_eq!(command_items(&h.app, &[command])[0].checked, Some(false));
             assert_eq!(!h.app.session.section.is_empty(), id != "inspect.section");
             assert_eq!(h.app.session.analysis.is_some(), id != "inspect.zebra");
@@ -9471,7 +9672,7 @@ mod persistent_ribbon_tests {
         h.app.preferences.viewport_section_status = false;
         h.frame();
         assert_paint(&h, "inspect.section", false);
-        assert!(persistent_hint(&h.app, solidcraft_engine::find_command("inspect.section").unwrap(), true).is_none());
+        assert!(persistent_hint(&h.app, solidcraft_engine_app::find_command("inspect.section").unwrap(), true).is_none());
         assert!(!h.app.session.section.is_empty());
         h.app.preferences.viewport_section_status = true;
         h.app.preferences.persistent_ribbon_pressed = false;
@@ -9529,7 +9730,7 @@ mod persistent_ribbon_tests {
                 for c in PERSISTENT_COMMANDS {
                     assert_paint(&h, c, *c == id);
                 }
-                let c = solidcraft_engine::find_command(id).unwrap();
+                let c = solidcraft_engine_app::find_command(id).unwrap();
                 assert_eq!(
                     persistent_hint(&h.app, c, true),
                     Some(format!("Turn off {} · Esc", h.app.tr_label(crate::workspace::ribbon_button_label(c))))
@@ -9562,7 +9763,7 @@ mod persistent_ribbon_tests {
             assert_paint(&h, id, false);
         }
         assert_eq!(h.app.session.status_items(), before);
-        let label = h.app.tr_label(solidcraft_engine::find_command("inspect.zebra").unwrap().info(&h.app.session).label);
+        let label = h.app.tr_label(solidcraft_engine_app::find_command("inspect.zebra").unwrap().info(&h.app.session).label);
         let old_node = h
             .output
             .accesskit_update
@@ -9571,7 +9772,7 @@ mod persistent_ribbon_tests {
             .map(|(_, n)| n)
             .expect("old neutral accessible button label");
         assert_eq!(old_node.toggled(), None, "the old presentation makes no false inactive-effect announcement");
-        assert!(persistent_hint(&h.app, solidcraft_engine::find_command("inspect.zebra").unwrap(), true).is_none());
+        assert!(persistent_hint(&h.app, solidcraft_engine_app::find_command("inspect.zebra").unwrap(), true).is_none());
         h.app.preferences.persistent_ribbon_pressed = true;
         h.frame();
         assert_paint(&h, "inspect.zebra", true);
@@ -9579,7 +9780,7 @@ mod persistent_ribbon_tests {
         h.app.last_command = Some(("inspect.draft".into(), "Draft".into()));
         h.frame();
         assert_paint(&h, "inspect.draft", false);
-        assert!(persistent_hint(&h.app, solidcraft_engine::find_command("inspect.zebra").unwrap(), false).is_none());
+        assert!(persistent_hint(&h.app, solidcraft_engine_app::find_command("inspect.zebra").unwrap(), false).is_none());
     }
 
     #[test]
@@ -9633,7 +9834,7 @@ mod persistent_ribbon_tests {
         h.app.session.execute("inspect.zebra", &json!({})).unwrap();
         for language in ["en", "de", "ja"] {
             h.call("ui.prefs", json!({"language":language}));
-            let command = solidcraft_engine::find_command("inspect.zebra").unwrap();
+            let command = solidcraft_engine_app::find_command("inspect.zebra").unwrap();
             let name = h.app.tr_label(crate::workspace::ribbon_button_label(command));
             let expected = tr!(solidcraft_ui_text::Locale::for_language(language), "ui.viewport_status_clear_hint", name = name);
             assert_eq!(persistent_hint(&h.app, command, true), Some(expected.clone()));
@@ -9650,7 +9851,7 @@ mod persistent_ribbon_tests {
         h.frame_with(vec![egui::Event::PointerMoved(egui::Pos2::ZERO)]);
         h.frame_with(vec![egui::Event::PointerMoved(scenario::handle_at("button:inspect.zebra").unwrap())]);
         h.frames(100);
-        assert!(persistent_hint(&h.app, solidcraft_engine::find_command("inspect.zebra").unwrap(), true).is_none());
+        assert!(persistent_hint(&h.app, solidcraft_engine_app::find_command("inspect.zebra").unwrap(), true).is_none());
         assert_paint(&h, "inspect.zebra", false);
     }
 
