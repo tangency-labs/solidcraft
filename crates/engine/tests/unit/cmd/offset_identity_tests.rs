@@ -274,3 +274,32 @@ fn offsets_of_a_design_saved_before_closed_picks_joined_replay_as_saved() {
     assert_eq!(replays_as_saved(&reopened), unjoined);
     assert_eq!(names(&reopened), recorded);
 }
+
+#[test]
+fn breaking_an_offset_keeps_a_mixed_list_that_picks_its_loop() {
+    // The region inside the offset picked by its index beside a point in the band around it: the
+    // index is saved by the offset's roles inside the mixed list, and breaking the offset renames
+    // those curves there as it does in a list of one form.
+    let (mut session, sketch, _, association) = rounded_offset(2.);
+    let inner = solidcraft_sketch::profile_at_point(
+        &session.model.state().sketch(sketch).unwrap().profiles,
+        solidcraft_kernel::api::record::Vec2::new(0., 0.),
+    )
+    .unwrap();
+    let extrusion = run(&mut session, "solid.extrude", json!({"sketch":sketch,"profiles":[inner, {"point": [38.3, 0]}],"distance":2,"name":"Mixed"}))
+        ["feature"]
+        .as_u64()
+        .unwrap();
+    healthy(&session);
+    let before = volume(&session, extrusion);
+    assert!(
+        matches!(&session.doc.feature(extrusion).unwrap().kind, FeatureKind::Extrude { profiles: ProfileSel::Mixed { picks }, .. } if picks.len() == 2),
+        "saved as {:?}",
+        session.doc.feature(extrusion).map(|f| &f.kind)
+    );
+    run(&mut session, "sketch.edit", json!({"sketch":sketch,"restore_marker":false}));
+    run(&mut session, "sketch.offset.break", json!({"curve":association}));
+    run(&mut session, "sketch.finish", json!({}));
+    healthy(&session);
+    assert!((volume(&session, extrusion) - before).abs() < 1e-6, "{} != {before}", volume(&session, extrusion));
+}

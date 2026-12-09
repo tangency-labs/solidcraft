@@ -397,6 +397,8 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         return false;
     }
     match &f.kind {
+        // It reads its anchors' placements from the root.
+        FeatureKind::CableBody { route: _ } => false,
         FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _, body_index: _ }
         | FeatureKind::MeshImport { file: _, meshes: _ } => no_attachments(f),
         FeatureKind::Sketch { plane, sketch } => {
@@ -590,6 +592,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             position_in_component: _,
             face_as_drawn: _,
             far: _,
+            clearance: _,
         } => {
             no_edge_attachments(f)
                 && to.is_none()
@@ -845,6 +848,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             pairs,
             next_pair: _,
             groups: _,
+            turns: _,
         } => {
             let profile_ok = match profile {
                 crate::frame::MemberProfile::Library { profile: _ } => true,
@@ -1027,7 +1031,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         components,
         occurrences: _,
         assembly: _,
-        // Route centrelines read placements; no feature reads the routes.
+        // Route centrelines read placements; the one feature that reads a route (a cable's
+        // body) reads placements too, so `local_geometry` never accepts it.
         cable_routes: _,
         // Drawings draw the model; they feed none of it.
         drawings: _,

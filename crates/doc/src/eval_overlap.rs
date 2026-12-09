@@ -855,14 +855,14 @@ mod tests {
     /// same message.
     mod kept_side_by_side {
         use super::*;
-        use crate::eval::{KEPT_CHAIN, kept_refused, run_kept};
+        use crate::eval::{KEPT_CHAIN, kept_refused_with_faces, run_kept};
         use cad_values::Vec3;
         use kernel::Body;
 
         /// `run_kept` before #28622: the checks in order, the first that fails is the error.
-        fn in_order(checks: Vec<(String, kernel::KeptCheck)>, inputs: &[(String, Body, bool)]) -> kernel::Result<()> {
+        fn in_order(checks: Vec<(String, kernel::KeptCheck)>, inputs: &[(ModelBody, bool)]) -> kernel::Result<()> {
             for (name, check) in checks {
-                check.run().map_err(|e| kept_refused(&name, &e, inputs))?;
+                check.run().map_err(|e| kept_refused_with_faces(&name, e, inputs))?;
             }
             Ok(())
         }
@@ -880,12 +880,17 @@ mod tests {
             bodies.iter().map(|(name, body)| (name.to_string(), Body::clone(body))).collect()
         }
 
+        /// A body the feature replaced, as `replaced` gives it: used up or not.
+        fn input(name: &str, body: &Body, used_up: bool) -> (ModelBody, bool) {
+            (ModelBody::new(name.to_string(), body.clone(), 1), used_up)
+        }
+
         fn detached(bodies: &[(String, Body)]) -> Vec<(String, kernel::KeptCheck)> {
             bodies.iter().map(|(name, body)| (name.clone(), kernel::detach_kept(body))).collect()
         }
 
         /// Both ways on the same bodies, with `threads` side by side.
-        fn both(bodies: &[(String, Body)], inputs: &[(String, Body, bool)], threads: usize) -> (kernel::Result<()>, kernel::Result<()>) {
+        fn both(bodies: &[(String, Body)], inputs: &[(ModelBody, bool)], threads: usize) -> (kernel::Result<()>, kernel::Result<()>) {
             (in_order(detached(bodies), inputs), run_kept(detached(bodies), inputs.to_vec(), threads))
         }
 
@@ -897,14 +902,14 @@ mod tests {
                 seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 ((seed >> 33) % n) as usize
             };
+            let pick = |i: usize, failing: bool| if failing { bad.clone() } else { good(i) };
             let mut refused = 0;
             for case in 0..24 {
                 let n = next(10);
-                let bodies: Vec<(String, Body)> =
-                    (0..n).map(|i| (format!("Body{}", next(4)), if next(4) == 0 { bad.clone() } else { good(i) })).collect();
+                let bodies: Vec<(String, Body)> = (0..n).map(|i| (format!("Body{}", next(4)), pick(i, next(4) == 0))).collect();
                 // Inputs naming some of the bodies, some used up, some failing the check.
-                let inputs: Vec<(String, Body, bool)> =
-                    (0..next(4)).map(|i| (format!("Body{}", next(5)), if next(3) == 0 { bad.clone() } else { good(i) }, next(2) == 0)).collect();
+                let inputs: Vec<(ModelBody, bool)> =
+                    (0..next(4)).map(|i| input(&format!("Body{}", next(5)), &pick(i, next(3) == 0), next(2) == 0)).collect();
                 let threads = [1, 2, 3, 4, 8][next(5)];
                 let (want, got) = both(&bodies, &inputs, threads);
                 refused += usize::from(want.is_err());
@@ -930,7 +935,7 @@ mod tests {
                 named(&[("A", &a), ("A", &a), ("Bad", &bad), ("Bad", &bad)]),
                 named(&[("Same", &bad), ("Same", &bad)]),
             ];
-            let inputs = [("Bad".to_string(), bad.clone(), false), ("B".to_string(), b.clone(), true)];
+            let inputs = [input("Bad", &bad, false), input("B", &b, true)];
             for (k, bodies) in cases.iter().enumerate() {
                 for threads in [0, 1, 2, 3, 100] {
                     let (want, got) = both(bodies, &inputs, threads);
