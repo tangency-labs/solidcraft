@@ -7996,3 +7996,224 @@ fn pruning_model_params_keeps_those_the_words_of_a_sketch_text_use() {
     assert!(doc.param("in_label").is_some(), "a built text parameter's own words");
     assert!(doc.param("unused").is_none(), "a parameter nothing uses goes");
 }
+
+/// A normal-direction rib with default ("to the next face") depth on a shelled, rounded tub
+/// stops cleanly at the inner cavity surface instead of poking through the outer rounded walls
+/// (#29467), while an explicit depth keeps its requested depth.
+#[test]
+fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
+    let make_tub = || {
+        let mut doc = Document::new("rib-29467");
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: crate::point_expr(Vec3::new(-30.0, -20.0, -10.0)),
+                length: "60 mm".into(),
+                width: "40 mm".into(),
+                height: "20 mm".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("Tub"),
+        )
+        .unwrap();
+        // Fillet all four vertical edges and all four bottom edges by 15 mm.
+        let fillet_edges = vec![
+            crate::Position(Vec3::new(-30.0, -20.0, 0.0)),
+            crate::Position(Vec3::new(30.0, -20.0, 0.0)),
+            crate::Position(Vec3::new(30.0, 20.0, 0.0)),
+            crate::Position(Vec3::new(-30.0, 20.0, 0.0)),
+            crate::Position(Vec3::new(0.0, -20.0, -10.0)),
+            crate::Position(Vec3::new(0.0, 20.0, -10.0)),
+            crate::Position(Vec3::new(-30.0, 0.0, -10.0)),
+            crate::Position(Vec3::new(30.0, 0.0, -10.0)),
+        ];
+        doc.add_feature(
+            FeatureKind::Fillet {
+                faces: Vec::new(),
+                edges: fillet_edges,
+                radius: "15 mm".into(),
+                body: None,
+                style: Default::default(),
+                fit: Default::default(),
+                corner: Default::default(),
+                setbacks: Vec::new(),
+                turn: Default::default(),
+                tangent_chain: false,
+                edge_radii: Vec::new(),
+            },
+            Some("Round"),
+        )
+        .unwrap();
+        doc.add_feature(
+            FeatureKind::Shell {
+                faces: vec![crate::FacePick(Vec3::new(0.0, 0.0, 10.0))],
+                thickness: "2 mm".into(),
+                body: None,
+                direction: Default::default(),
+                tangent_chain: false,
+            },
+            Some("Hollow"),
+        )
+        .unwrap();
+        let mut sk = Sketch::new();
+        let a = sk.add_point(Vec2::new(-30.0, 0.0), None).unwrap();
+        let b = sk.add_point(Vec2::new(30.0, 0.0), None).unwrap();
+        sk.add_line_pts(a, b, Some("l1")).unwrap();
+        let sk_id = doc
+            .add_feature(
+                FeatureKind::Sketch {
+                    plane: PlaneRef::Placed { origin: crate::point_expr(Vec3::new(0.0, 0.0, 10.0)), x_dir: Vec3::X, y_dir: Vec3::Y },
+                    sketch: sk,
+                },
+                Some("RibSketch"),
+            )
+            .unwrap();
+        (doc, sk_id)
+    };
+
+    let (tub_doc, _) = make_tub();
+    let mut m_before = Model::new();
+    m_before.evaluate(&tub_doc);
+    assert!(m_before.results.iter().all(|r| r.error.is_none()), "{:?}", m_before.results);
+    let vol_before = solidcraft_kernel::measure(&m_before.state().bodies[0].body).unwrap().volume;
+
+    // Default depth (`None`, to the next face): fills the inner cavity and never pokes outside.
+    let (mut doc, sk_id) = make_tub();
+    doc.add_feature(
+        FeatureKind::Rib {
+            sketch: crate::SketchId(sk_id),
+            curves: vec!["l1".into()],
+            thickness: "2 mm".into(),
+            depth: None,
+            flip: false,
+            web: false,
+            normal: true,
+            extend: false,
+            whole_curves: true,
+        },
+        Some("Rib"),
+    )
+    .unwrap();
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+    let body = &m.state().bodies[0].body;
+    assert_eq!(body.lumps().unwrap().len(), 1);
+    assert!(solidcraft_kernel::validity(body).ok(), "{:?}", solidcraft_kernel::validity(body));
+
+    // Exact volume added across y ∈ [-1, 1] (cavity cross-section is uniform over |y| ≤ 1):
+    // 56 × 5 (upper walls) + 30 × 13 (center) + (π/2) × 13² (two inner R13 fillets), times 2 mm.
+    let want_delta = 2.0 * (56.0 * 5.0 + 30.0 * 13.0 + std::f64::consts::FRAC_PI_2 * 13.0 * 13.0);
+    let vol_after = solidcraft_kernel::measure(body).unwrap().volume;
+    assert!(((vol_after - vol_before) - want_delta).abs() < 0.05, "added volume {} != analytical cavity rib {want_delta}", vol_after - vol_before);
+
+    // Points under the outer R15 rounded walls (where the untrimmed plate poked out) stay outside.
+    let outside_pts = [
+        Vec3::new(-28.0, 0.0, -5.0),
+        Vec3::new(28.0, 0.0, -5.0),
+        Vec3::new(-25.0, 0.0, -7.0),
+        Vec3::new(25.0, 0.0, -7.0),
+        Vec3::new(-29.5, 0.0, -2.0),
+        Vec3::new(29.5, 0.0, -2.0),
+    ];
+    let out_classes = body.classify_points(&outside_pts).unwrap();
+    assert!(out_classes.iter().all(|&c| c == solidcraft_kernel::PointClass::Outside), "rib poked through outer surface: {out_classes:?}");
+    // Points inside the cavity rib stay inside.
+    let inside_pts = [
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 5.0),
+        Vec3::new(-20.0, 0.0, 5.0),
+        Vec3::new(20.0, 0.0, 5.0),
+        Vec3::new(-27.0, 0.0, 8.0),
+        Vec3::new(27.0, 0.0, 8.0),
+    ];
+    let in_classes = body.classify_points(&inside_pts).unwrap();
+    assert!(in_classes.iter().all(|&c| c == solidcraft_kernel::PointClass::Inside), "rib missing cavity material: {in_classes:?}");
+
+    // Legacy sampled-band path (`whole_curves: false`) trims outer overhangs the same way.
+    let (mut doc_legacy, sk_legacy) = make_tub();
+    doc_legacy
+        .add_feature(
+            FeatureKind::Rib {
+                sketch: crate::SketchId(sk_legacy),
+                curves: vec!["l1".into()],
+                thickness: "2 mm".into(),
+                depth: None,
+                flip: false,
+                web: false,
+                normal: true,
+                extend: false,
+                whole_curves: false,
+            },
+            Some("RibLegacy"),
+        )
+        .unwrap();
+    let mut m_legacy = Model::new();
+    m_legacy.evaluate(&doc_legacy);
+    assert!(m_legacy.results.iter().all(|r| r.error.is_none()), "{:?}", m_legacy.results);
+    let body_legacy = &m_legacy.state().bodies[0].body;
+    assert_eq!(body_legacy.lumps().unwrap().len(), 1);
+    let legacy_out = body_legacy.classify_points(&outside_pts).unwrap();
+    assert!(legacy_out.iter().all(|&c| c == solidcraft_kernel::PointClass::Outside), "legacy rib poked through outer surface: {legacy_out:?}");
+
+    // Crossing web (`web: true`, X and Y lines) fills both directions without outer protrusions.
+    let (mut doc_web, sk_web) = make_tub();
+    if let FeatureKind::Sketch { sketch, .. } = &mut doc_web.feature_mut(sk_web).unwrap().kind {
+        let c = sketch.add_point(Vec2::new(0.0, -20.0), None).unwrap();
+        let d = sketch.add_point(Vec2::new(0.0, 20.0), None).unwrap();
+        sketch.add_line_pts(c, d, Some("l2")).unwrap();
+    }
+    doc_web
+        .add_feature(
+            FeatureKind::Rib {
+                sketch: crate::SketchId(sk_web),
+                curves: vec!["l1".into(), "l2".into()],
+                thickness: "2 mm".into(),
+                depth: None,
+                flip: false,
+                web: true,
+                normal: true,
+                extend: false,
+                whole_curves: true,
+            },
+            Some("Web"),
+        )
+        .unwrap();
+    let mut m_web = Model::new();
+    m_web.evaluate(&doc_web);
+    assert!(m_web.results.iter().all(|r| r.error.is_none()), "{:?}", m_web.results);
+    let body_web = &m_web.state().bodies[0].body;
+    assert_eq!(body_web.lumps().unwrap().len(), 1);
+    assert!(solidcraft_kernel::validity(body_web).ok(), "{:?}", solidcraft_kernel::validity(body_web));
+    let web_outside = [Vec3::new(-28.0, 0.0, -5.0), Vec3::new(28.0, 0.0, -5.0), Vec3::new(0.0, -18.0, -5.0), Vec3::new(0.0, 18.0, -5.0)];
+    let web_out = body_web.classify_points(&web_outside).unwrap();
+    assert!(web_out.iter().all(|&c| c == solidcraft_kernel::PointClass::Outside), "web poked through outer surface: {web_out:?}");
+
+    // Explicit depth keeps its requested depth (`5 mm` down from z = 10 -> stops at z = 5).
+    let (mut doc_depth, sk_depth) = make_tub();
+    doc_depth
+        .add_feature(
+            FeatureKind::Rib {
+                sketch: crate::SketchId(sk_depth),
+                curves: vec!["l1".into()],
+                thickness: "2 mm".into(),
+                depth: Some("5 mm".into()),
+                flip: false,
+                web: false,
+                normal: true,
+                extend: false,
+                whole_curves: true,
+            },
+            Some("ShallowRib"),
+        )
+        .unwrap();
+    let mut m_depth = Model::new();
+    m_depth.evaluate(&doc_depth);
+    assert!(m_depth.results.iter().all(|r| r.error.is_none()), "{:?}", m_depth.results);
+    let body_depth = &m_depth.state().bodies[0].body;
+    assert_eq!(
+        body_depth.classify_points(&[Vec3::new(0.0, 0.0, 7.5), Vec3::new(0.0, 0.0, 0.0)]).unwrap(),
+        vec![solidcraft_kernel::PointClass::Inside, solidcraft_kernel::PointClass::Outside]
+    );
+}
