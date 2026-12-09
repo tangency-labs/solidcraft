@@ -779,22 +779,11 @@ fn check_once(
     ))
 }
 
-/// `SmBrep::AssertValid(pAList, eTestLevel, eWalkTree)`: the B-rep checks (base
-/// classes, `ValidatePointers` at level 0, the validate-only tolerance pass, Brep
-/// tests 0-21; not upstream's `ContainsCoincidentTopology`, see `brep`) and, with `walk`,
-/// `AssertValid` of every region, shell, face, loop, edge and vertex. Failed checks are appended to `reports`
-/// in native order. (not upstream, #21105) Where a face of `b` lacks its UV trim curves, it
-/// runs on a copy standing for `b`, as [`check_brep_with_keys`] does. `level` is `SM_LEVEL_0`..`SM_LEVEL_GIVEN` (0..4). `keys` gives the
-/// geometry owners' identities (as for [`validate_pointers`](super::validate_pointers)). Returns `false` when a
-/// check failed (at once when `ValidatePointers` does not succeed).
-///
-/// # Errors
-///
-/// [`crate::SolidError::InvalidInput`] for a level above 4 or broken topology links
-/// upstream would dereference; [`crate::SolidError::Unported`] from a check not yet
-/// ported; those of the geometric callees.
-/// [`check_brep_scoped`] running `AssertValid` even when `ValidatePointers` fails, so heal
-/// comparisons can see pre-existing entity validity defects that `ValidatePointers` otherwise hides.
+/// [`check_brep_scoped`] running `AssertValid` even when `ValidatePointers` fails a check, so
+/// heal comparisons can see pre-existing entity validity defects that `ValidatePointers`
+/// otherwise hides. Pointer validation still runs first: when it stops at a missing structural
+/// link (not [`PointerCheck::Passed`]), `AssertValid`, which would walk that link, does not run
+/// (`assert_valid` is `None`) and the pointer findings are the check.
 ///
 /// # Errors
 ///
@@ -832,17 +821,21 @@ pub fn check_brep_unskipped(
         &given,
     )?;
     let mut reports = AssertArray::new();
-    let av_ok = assert_valid_with(
-        k,
-        b,
-        Some(&mut reports),
-        level.code(),
-        true,
-        &keys,
-        scope,
-        false,
-        &given,
-    )?;
+    let av_ok = if pointers.is_passed() {
+        Some(assert_valid_with(
+            k,
+            b,
+            Some(&mut reports),
+            level.code(),
+            true,
+            &keys,
+            scope,
+            false,
+            &given,
+        )?)
+    } else {
+        None
+    };
     let repeated: Vec<usize> = (0..reports.len())
         .rev()
         .filter(|&i| {
@@ -857,16 +850,25 @@ pub fn check_brep_unskipped(
     Ok(BrepCheck {
         pointers,
         pointer_reports,
-        assert_valid: Some(av_ok),
+        assert_valid: av_ok,
         reports,
     })
 }
 
-/// `SmBrep::AssertValid` checking every entity of `b`.
+/// `SmBrep::AssertValid(pAList, eTestLevel, eWalkTree)`: the B-rep checks (base
+/// classes, `ValidatePointers` at level 0, the validate-only tolerance pass, Brep
+/// tests 0-21; not upstream's `ContainsCoincidentTopology`, see `brep`) and, with `walk`,
+/// `AssertValid` of every region, shell, face, loop, edge and vertex. Failed checks are appended to `reports`
+/// in native order. (not upstream, #21105) Where a face of `b` lacks its UV trim curves, it
+/// runs on a copy standing for `b`, as [`check_brep_with_keys`] does. `level` is `SM_LEVEL_0`..`SM_LEVEL_GIVEN` (0..4). `keys` gives the
+/// geometry owners' identities (as for [`validate_pointers`](super::validate_pointers)). Returns `false` when a
+/// check failed (at once when `ValidatePointers` does not succeed).
 ///
 /// # Errors
 ///
-/// As [`assert_valid_scoped`].
+/// [`crate::SolidError::InvalidInput`] for a level above 4 or broken topology links
+/// upstream would dereference; [`crate::SolidError::Unported`] from a check not yet
+/// ported; those of the geometric callees.
 pub fn assert_valid(
     k: &mut Kernel,
     b: &mut Brep,

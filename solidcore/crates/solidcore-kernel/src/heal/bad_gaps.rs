@@ -401,9 +401,17 @@ fn try_recenter_vertex(
     ) {
         Ok(true) => {
             for f in passing_before {
-                if !face_passes_test34(k, b, f)? {
-                    revert(b, cache)?;
-                    return Ok(None);
+                match face_passes_test34(k, b, f) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        revert(b, cache)?;
+                        return Ok(None);
+                    }
+                    Err(e) => {
+                        // e.g. cancelled: put the old point back before passing the error on
+                        revert(b, cache)?;
+                        return Err(e);
+                    }
                 }
             }
             Ok(Some(move_dist))
@@ -861,14 +869,25 @@ fn try_heal_vertex(
                         continue;
                     }
                     let pt = trim.evaluate_point(k, t)?;
-                    let uv = Point2::new(pt.x, pt.y);
-                    if !uv.x.is_finite() || !uv.y.is_finite() {
+                    if !pt.x.is_finite() || !pt.y.is_finite() {
                         refused_vertices.push((v, GapRefusal::MissingGeometry));
                         return Ok(());
                     }
-                    let Some(bound) = point_face_gap_bound(k, b, f, v_pt, uv)? else {
-                        refused_vertices.push((v, GapRefusal::UncertifiedSurface));
+                    let Some(surface) = b.face(f)?.surface.as_ref() else {
+                        refused_vertices.push((v, GapRefusal::MissingGeometry));
                         return Ok(());
+                    };
+                    // Enclosed at the trim end's own UV, as `trim_ends_within` proves it: a
+                    // bound at the face-domain point the UV clamps to would be another gap.
+                    let bound = match crate::surface::surface::exact_pieces::point_at_trim(
+                        k, v_pt, surface, trim, t,
+                    ) {
+                        Ok(d) => d,
+                        Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                        Err(_) => {
+                            refused_vertices.push((v, GapRefusal::UncertifiedSurface));
+                            return Ok(());
+                        }
                     };
                     if !bound.is_finite() {
                         refused_vertices.push((v, GapRefusal::UncertifiedSurface));
@@ -2141,7 +2160,12 @@ pub fn heal_bad_gaps(
                         &mut grown_edge_map,
                         &mut grown_vertex_map,
                     )? {
-                        Ok(snapped) => snapped_edges.push(snapped),
+                        Ok(snapped) => {
+                            snapped_edges.push(snapped);
+                            // The snap replaced this edge's curve: the boxes cached from the
+                            // old one must not clear the trim rebuild's tube proofs.
+                            clearance_cache = ClearanceCache::default();
+                        }
                         Err(reason) => {
                             snap_refusals.entry(e).or_insert(reason);
                         }

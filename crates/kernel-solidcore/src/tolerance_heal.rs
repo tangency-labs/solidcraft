@@ -141,6 +141,33 @@ pub struct ToleranceHeal {
 }
 
 impl ToleranceHeal {
+    /// This heal, run after `earlier` and a bad-gap repair between them whose faces came from
+    /// the faces `between` of the part `earlier` gave, as one heal: the actions of both, the
+    /// larger bound, the check before `earlier` and after this one, and each face traced back
+    /// through the repair and `earlier` to the part the first of them was given.
+    pub(crate) fn after(mut self, earlier: Option<ToleranceHeal>, between: &[usize]) -> ToleranceHeal {
+        let traced = |source: &[usize], through: &[usize]| source.iter().map(|&f| through.get(f).copied()).collect::<Option<Vec<_>>>();
+        let mut face_source = traced(&self.face_source, between);
+        if let Some(earlier) = earlier {
+            face_source = face_source.and_then(|s| traced(&s, &earlier.face_source));
+            self.tightened_edges += earlier.tightened_edges;
+            self.tightened_vertices += earlier.tightened_vertices;
+            self.squeezed_edges += earlier.squeezed_edges;
+            self.re_ended_edges += earlier.re_ended_edges;
+            self.collapsed_faces += earlier.collapsed_faces;
+            self.folded_hairpins += earlier.folded_hairpins;
+            self.rebuilt_trims += earlier.rebuilt_trims;
+            self.cut_pieces += earlier.cut_pieces;
+            self.largest_bound = self.largest_bound.max(earlier.largest_bound);
+            self.failed[0] = earlier.failed[0];
+        }
+        match face_source {
+            Some(s) => self.face_source = s,
+            None => log::debug!(target: "repair", "a heal's faces could not be traced through the bad-gap repair"),
+        }
+        self
+    }
+
     /// The heal in a line, for an import note or a repair report.
     pub fn summary(&self) -> String {
         let mut done = Vec::new();

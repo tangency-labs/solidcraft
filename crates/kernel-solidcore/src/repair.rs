@@ -227,7 +227,7 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     let gap_repaired = if body_step0.smlib().is_ok() && report.healed.as_ref().is_none_or(|h| h.check.is_some()) {
         let own = report.healed.as_ref().and_then(|h| h.check.as_ref());
         match crate::tolerance_heal::repair_bad_gaps(body_step0, opts.gap, own) {
-            Ok(crate::tolerance_heal::GapRepairOutcome::Healed(repaired, gap_report, _)) => Some((*repaired, gap_report)),
+            Ok(crate::tolerance_heal::GapRepairOutcome::Healed(repaired, gap_report, face_source)) => Some((*repaired, gap_report, face_source)),
             Ok(crate::tolerance_heal::GapRepairOutcome::Unchanged { refused }) => {
                 gap_refused = refused;
                 gap_unchanged = true;
@@ -249,9 +249,11 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     } else {
         None
     };
+    let mut gap_face_source = None;
     let body = match gap_repaired {
-        Some((repaired, gap_report)) => {
+        Some((repaired, gap_report, face_source)) => {
             report.gap_repaired = Some(gap_report);
+            gap_face_source = Some(face_source);
             std::borrow::Cow::Owned(repaired)
         }
         None => std::borrow::Cow::Borrowed(body_step0),
@@ -286,7 +288,10 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     let ran_post_gap_heal = post_gap_healed.is_some();
     let body = match post_gap_healed {
         Some((healed, heal)) => {
-            report.healed = Some(heal);
+            // One report for both heals: the first's actions and bound stay in it, and its
+            // faces are traced back through the bad-gap repair to the part the repair was given.
+            let between = gap_face_source.unwrap_or_default();
+            report.healed = Some(heal.after(report.healed.take(), &between));
             std::borrow::Cow::Owned(healed)
         }
         None => std::borrow::Cow::Borrowed(body_step0b),
@@ -440,8 +445,9 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         && let Some(post_check) = crate::validation::failing_check(&current)?
     {
         match crate::tolerance_heal::repair_bad_gaps(&current, opts.gap, Some(&post_check)) {
-            Ok(crate::tolerance_heal::GapRepairOutcome::Healed(repaired, post_gap, _)) => {
-                current = *repaired;
+            Ok(crate::tolerance_heal::GapRepairOutcome::Healed(repaired, post_gap, face_source)) => {
+                // the sewn body's history, carried across the repair as the stitch's own repair carries it
+                current = crate::surfaces::carry_gap_repair_history(&current, *repaired, &face_source);
                 merge_gap_report(&mut report.gap_repaired, Some(post_gap));
             }
             Ok(crate::tolerance_heal::GapRepairOutcome::Unchanged { .. }) => {}

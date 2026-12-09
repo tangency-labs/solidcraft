@@ -4911,11 +4911,9 @@ fn zero_length_uv_trim_on_valid_edge_rebuilds_cleanly() {
     no_tolerance_grew(&rec, &healed.record, 1e-12);
 }
 
-#[test]
-fn repair_bad_gaps_and_heal_tolerance_defects_unskip_assert_valid_and_fold_hairpin() {
-    // 7-vertex extruded L-block whose bottom-corner edge folds back 5e-5 mm at 1e-7 mm
-    // offset, producing SmFace::Test #34 on top and bottom planar faces, plus a 3e-4 mm
-    // displaced vertex that causes ValidatePointers to skip AssertValid initially.
+/// 7-vertex extruded L-block whose bottom-corner edge folds back 5e-5 mm at 1e-7 mm offset,
+/// producing `SmFace::Test #34` on the top and bottom planar faces.
+fn hairpin_l_block() -> Record {
     let footprint: [[f64; 2]; 7] = [
         [-2.0, -2.0],
         [5.0e-5, -2.0],
@@ -4946,7 +4944,7 @@ fn repair_bad_gaps_and_heal_tolerance_defects_unskip_assert_valid_and_fold_hairp
     for w in &walls {
         cycles.push(w);
     }
-    let mut rec = polyhedron(
+    polyhedron(
         &corners,
         &cycles,
         Tols {
@@ -4954,7 +4952,15 @@ fn repair_bad_gaps_and_heal_tolerance_defects_unskip_assert_valid_and_fold_hairp
             edge: 1.0e-5,
             vertex: 1.0e-5,
         },
-    );
+    )
+}
+
+#[test]
+fn repair_bad_gaps_and_heal_tolerance_defects_unskip_assert_valid_and_fold_hairpin() {
+    // 7-vertex extruded L-block whose bottom-corner edge folds back 5e-5 mm at 1e-7 mm
+    // offset, producing SmFace::Test #34 on top and bottom planar faces, plus a 3e-4 mm
+    // displaced vertex that causes ValidatePointers to skip AssertValid initially.
+    let mut rec = hairpin_l_block();
     // Displace a corner far from the hairpin so ValidatePointers fails and skips AssertValid.
     let v_far = rec
         .vertices
@@ -5016,6 +5022,39 @@ fn repair_bad_gaps_and_heal_tolerance_defects_unskip_assert_valid_and_fold_hairp
         final_chk.failures, 0,
         "expected 0 failures after hairpin fold: {}",
         final_chk.text
+    );
+}
+
+#[test]
+fn hairpin_fold_reports_the_far_piece_movement() {
+    // The L-block hairpin, with the long side edge's far end 4e-6 mm past its vertex (within
+    // the vertex tolerance, along the line so it stays on both of its planar faces). The fold
+    // replaces the far piece with a line ending on the vertex: that movement is in its bound.
+    let shift = 4.0e-6;
+    let mut rec = hairpin_l_block();
+    let mut moved = 0;
+    for e in &mut rec.edges {
+        let at = |p: &[f64; 3], x: f64| (p[0] - x).abs() < 1e-9 && p[1].abs() < 1e-9;
+        if let Curve::Line { start, end } = &mut e.curve {
+            if at(start, 0.0) && at(end, 10.0) {
+                end[0] += shift;
+                moved += 1;
+            } else if at(end, 0.0) && at(start, 10.0) {
+                start[0] += shift;
+                moved += 1;
+            }
+        }
+    }
+    assert_eq!(moved, 2, "the bottom and top long side edges");
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    let healed = healed.unwrap_or_else(|| panic!("the hairpins must fold: {report:?}"));
+    assert!(report.after.as_ref().unwrap().is_valid(), "{report:?}");
+    assert!(healed.body.check(CheckLevel::All).unwrap().is_valid());
+    assert!(
+        report.largest_bound >= 0.9 * shift,
+        "the far piece moved {shift} mm, the bound says {}: {report:?}",
+        report.largest_bound
     );
 }
 

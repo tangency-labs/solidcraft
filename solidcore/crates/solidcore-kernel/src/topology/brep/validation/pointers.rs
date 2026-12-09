@@ -1799,6 +1799,11 @@ fn tube_clears_with(
     let Some(box_a0) = tube_whole else {
         return Ok(false);
     };
+    // A child pair is dropped only when `>= radius` proves it separate, so a NaN radius
+    // could never drop one, but it could also never keep one: refuse it here.
+    if !(radius.is_finite() && radius >= 0.0) {
+        return Ok(false);
+    }
     if trimmed {
         if let Obstacle::Face {
             surface,
@@ -1851,7 +1856,7 @@ fn tube_clears_with(
                 let Some((box_h, lengths_h)) = tube.cell_box(k, &h, trimmed)? else {
                     return Ok(false);
                 };
-                if box_h.min_distance(&box_o) < radius {
+                if !proved_apart(box_h.min_distance(&box_o), radius) {
                     pairs.push(((h, box_h, lengths_h), (o, box_o, lengths_o)));
                 }
             }
@@ -1860,7 +1865,7 @@ fn tube_clears_with(
                 let Some((box_h, lengths_h)) = obstacle.cell_box(k, &h, trimmed)? else {
                     return Ok(false);
                 };
-                if box_a.min_distance(&box_h) < radius {
+                if !proved_apart(box_a.min_distance(&box_h), radius) {
                     pairs.push(((a, box_a, lengths_a), (h, box_h, lengths_h)));
                 }
             }
@@ -1869,6 +1874,11 @@ fn tube_clears_with(
         }
     }
     Ok(true)
+}
+
+/// Whether a box distance proves a pair separate; a NaN distance proves nothing.
+fn proved_apart(distance: f64, radius: f64) -> bool {
+    distance >= radius
 }
 
 fn extents2d_disjoint(a: &Extent2d, b: &Extent2d) -> bool {

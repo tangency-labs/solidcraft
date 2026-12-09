@@ -2039,6 +2039,16 @@ impl Body {
     }
 
     /// This body with no history: an operation whose history is not known.
+    /// This body with `history` carried over from the body it was repaired from (the same
+    /// operands, its entries remapped to this body's faces and edges), or with none when it does
+    /// not hold one entry per face and edge.
+    pub(crate) fn with_carried_history(mut self, history: Option<crate::history::History>) -> Self {
+        let counts = (self.face_count(), self.edge_count());
+        self.history = history.filter(|h| h.faces.len() == counts.0 && h.edges.len() == counts.1).map(std::sync::Arc::new);
+        self.rounds = None;
+        self
+    }
+
     pub(crate) fn without_history(mut self) -> Self {
         self.history = None;
         self.rounds = None;

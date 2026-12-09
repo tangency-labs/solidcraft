@@ -103,8 +103,7 @@ use crate::topology::edgeuse::p3 as eu3;
 use crate::topology::face::p2 as face2;
 use crate::topology::loopuse as lu1;
 use crate::topology::{
-    vertex, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, LoopEdge, LoopId, LoopuseStart,
-    NamingScheme, VertexId, VertexuseId,
+    vertex, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, LoopId, NamingScheme, VertexId, VertexuseId,
 };
 
 const OP: &str = "heal::tolerance_defects";
@@ -4222,7 +4221,6 @@ fn line_interior_param(
 struct HairpinFoldPlan {
     e_long: EdgeId,
     e_short: EdgeId,
-    other_long: FaceId,
     v_tip: VertexId,
     v_mid: VertexId,
     t_split: f64,
@@ -4356,6 +4354,19 @@ fn plan_line_hairpin(
     {
         return Ok(None);
     }
+    // The replacement moves the far piece too (its far end onto `v_far`, its other end onto
+    // `v_mid`): bound that movement against the piece it replaces, as the general planner does.
+    let Ok(far_moved) = bounds::curves(
+        c_long,
+        [t_split, t_long_far],
+        &c_far,
+        [far_mid_t, far_far_t],
+    ) else {
+        return Ok(None);
+    };
+    if !within(far_moved, tol_long) {
+        return Ok(None);
+    }
     let Some(far_bs) = curve_as_bspline(k, &c_far)? else {
         return Ok(None);
     };
@@ -4407,7 +4418,6 @@ fn plan_line_hairpin(
     Ok(Some(HairpinFoldPlan {
         e_long,
         e_short,
-        other_long,
         v_tip,
         v_mid,
         t_split,
@@ -4415,12 +4425,15 @@ fn plan_line_hairpin(
         far_gaps,
         other_long_trim,
         other_long_gap: g_short,
-        bound: coincident_bound,
+        bound: coincident_bound.max(far_moved),
     }))
 }
 
 /// Folds `(keep = e_short, gone = e_near)` on `face`, keeping `keep` on `(other_long, other_short)`
-/// without altering `keep`'s existing trims on `other_short`.
+/// without altering `keep`'s existing trims on `other_short`. The topology edit is
+/// [`crate::topology::brep::p3::fold_two_edge_hairpin`]'s; this installs the certified planar
+/// trim of `keep` on `other_long` afterwards. `Ok(false)` when the fold's radial or orientation
+/// checks refuse (the caller rolls the edit back).
 #[allow(clippy::too_many_arguments)]
 fn fold_hairpin_keep_short(
     k: &mut Kernel,
@@ -4428,7 +4441,6 @@ fn fold_hairpin_keep_short(
     env: &mut NotifyEnv<'_>,
     face: FaceId,
     loop_id: LoopId,
-    other_long: FaceId,
     keep: EdgeId,
     gone: EdgeId,
     other_long_trim: Curve,
@@ -4440,33 +4452,19 @@ fn fold_hairpin_keep_short(
     if edge::start_end_vertices(b, keep)? != edge::start_end_vertices(b, gone)? {
         edge::reverse_orientation(k, b, gone)?;
     }
-    let (Some((_, rest_keep)), Some((_, rest_drop))) = (
+    let (Some((_, [rk0, _])), Some((_, [rd0, rd1]))) = (
         other_face_uses(b, keep, face)?,
         other_face_uses(b, gone, face)?,
     ) else {
         return Ok(false);
     };
-    let [rk0, rk1] = rest_keep;
-    let [rd0, rd1] = rest_drop;
-    let rd_ori = eu1::orientation(b, rd0)?;
-    let primary = eu1::orientation(b, rk0)?;
-    let [dp0, dp1] = if rd_ori == primary {
-        [rd0, rd1]
+    // The use of `gone` on `other_long` that the fold pairs with `keep`'s primary use (as the
+    // helper picks it), which takes `keep`'s trim on `other_long`.
+    let dp0 = if eu1::orientation(b, rd0)? == eu1::orientation(b, rk0)? {
+        rd0
     } else {
-        [rd1, rd0]
+        rd1
     };
-    let (Some(r_keep), Some(r_drop)) = (eu1::radial(b, rk0)?, eu1::radial(b, dp0)?) else {
-        return Ok(false);
-    };
-    if eu1::orientation(b, dp0)? != primary
-        || eu1::orientation(b, rk1)? == primary
-        || eu1::orientation(b, dp1)? == primary
-        || eu1::face(b, r_keep)? != Some(face)
-        || eu1::face(b, r_drop)? != Some(face)
-        || eu1::faceuse(b, r_keep)? == eu1::faceuse(b, r_drop)?
-    {
-        return Ok(false);
-    }
     let (lu0, Some(lu1)) = lu1::loop_loopuses(b, loop_id)? else {
         return Ok(false);
     };
@@ -4479,58 +4477,17 @@ fn fold_hairpin_keep_short(
             unlink.push(eu);
         }
     }
-    if unlink.len() != 4 {
+    let Ok(unlink) = <[EdgeuseId; 4]>::try_from(unlink) else {
+        return Ok(false);
+    };
+    if !crate::topology::brep::p3::fold_two_edge_hairpin(
+        k, b, env, face, loop_id, unlink, keep, gone,
+    )? {
         return Ok(false);
     }
-    for &eu in &unlink {
-        b.edgeuse_mut(eu)?.uv_trim_curve = None;
-        let eu_cw = eu1::cw_edgeuse(b, eu)?.ok_or_else(|| invalid("edgeuse without cw"))?;
-        let eu_ccw = eu1::ccw_edgeuse(b, eu)?.ok_or_else(|| invalid("edgeuse without ccw"))?;
-        let lu = eu1::loopuse(b, eu)?.ok_or_else(|| invalid("edgeuse without loopuse"))?;
-        if b.loopuse(lu)?.start == LoopuseStart::Edgeuse(Some(eu)) {
-            b.loopuse_mut(lu)?.start = LoopuseStart::Edgeuse(Some(eu_cw));
-        }
-        b.edgeuse_mut(eu_cw)?.ccw = Some(eu_ccw);
-        b.edgeuse_mut(eu_ccw)?.cw = Some(eu_cw);
-        let vu = eu1::vertexuse(b, eu)?.ok_or_else(|| invalid("edgeuse without vertexuse"))?;
-        let v = vertexuse::vertex(b, vu)?.ok_or_else(|| invalid("vertexuse without vertex"))?;
-        let e = eu1::edge(b, eu)?.ok_or_else(|| invalid("edgeuse without edge"))?;
-        b.edge_mut(e)?.edgeuses.retain(|&x| x != eu);
-        b.vertex_mut(v)?.vertexuses.retain(|&x| x != vu);
-        b.remove_edgeuse_record(eu)?;
-        b.remove_vertexuse_record(vu)?;
-    }
-    let mut remaining_edges = Vec::new();
-    for eu in lu1::edgeuses(b, lu0, None, None)? {
-        let rec = b.edgeuse(eu)?;
-        remaining_edges.push(LoopEdge {
-            edge: rec
-                .edge
-                .ok_or_else(|| invalid("loop edgeuse without edge"))?,
-            forward: rec.orientation == OrientType::Same,
-        });
-    }
-    b.loop_mut(loop_id)?.edges = remaining_edges;
-
-    for eu in [dp0, dp1] {
-        b.edgeuse_mut(eu)?.edge = Some(keep);
+    for eu in [rd0, rd1] {
         eu1::delete_uv_trim_curve(b, eu)?;
     }
-    let tolerance = b.edge(keep)?.tolerance.max(b.edge(gone)?.tolerance);
-    {
-        let kept = b.edge_mut(keep)?;
-        kept.edgeuses = [rk0, rk1, dp0, dp1].into_iter().collect();
-        kept.tolerance = tolerance;
-    }
-    b.edge_mut(gone)?.edgeuses.clear();
-    for l in face2::loops(b, other_long, false, None)? {
-        for used in &mut b.loop_mut(l)?.edges {
-            if used.edge == gone {
-                used.edge = keep;
-            }
-        }
-    }
-    edge::destroy(k, b, gone, env)?;
     eu1::set_uv_trim_curve(
         b,
         dp0,
@@ -4540,6 +4497,50 @@ fn fold_hairpin_keep_short(
         None,
     )?;
     Ok(true)
+}
+
+/// Splits `plan.e_long` at `plan.t_split`, joins the split vertex into `plan.v_mid`, replaces the
+/// far piece with `plan.c_far` and folds the near piece onto `plan.e_short`. `Ok(false)` when the
+/// split or the fold refuses; the caller rolls back what was done before the refusal.
+fn apply_hairpin_plan(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    face: FaceId,
+    loop_id: LoopId,
+    plan: HairpinFoldPlan,
+) -> Result<bool> {
+    let split = make_vertex_split_edge_with_curve_identity(
+        k,
+        b,
+        plan.e_long,
+        plan.t_split,
+        env,
+        CurveIdentity::Actual(&crate::topology::brep::p9::issue_curve_identity),
+    )?;
+    let (true, Some(v_split), Some([e1, e2])) = (split.split, split.vertex, split.edges) else {
+        return Ok(false);
+    };
+    let e1_verts = edge::start_end_vertices(b, e1)?;
+    let (e_near, e_far) = if e1_verts.0 == Some(plan.v_tip) || e1_verts.1 == Some(plan.v_tip) {
+        (e1, e2)
+    } else {
+        (e2, e1)
+    };
+    join_vertex_fans(b, plan.v_mid, v_split)?;
+    edge::replace_3d_curve(b, e_far, Some(plan.c_far), env)?;
+    remake_trims(k, b, e_far, &plan.far_gaps)?;
+    fold_hairpin_keep_short(
+        k,
+        b,
+        env,
+        face,
+        loop_id,
+        plan.e_short,
+        e_near,
+        plan.other_long_trim,
+        plan.other_long_gap,
+    )
 }
 
 fn fold_short_coincident_hairpins(
@@ -4561,43 +4562,23 @@ fn fold_short_coincident_hairpins(
                 continue;
             };
             let (loop_id, plan) = plan;
-            let split = make_vertex_split_edge_with_curve_identity(
-                k,
-                b,
-                plan.e_long,
-                plan.t_split,
-                env,
-                CurveIdentity::Actual(&crate::topology::brep::p9::issue_curve_identity),
-            )?;
-            let (true, Some(v_split), Some([e1, e2])) = (split.split, split.vertex, split.edges)
-            else {
-                continue;
-            };
-            let e1_verts = edge::start_end_vertices(b, e1)?;
-            let (e_near, e_far) =
-                if e1_verts.0 == Some(plan.v_tip) || e1_verts.1 == Some(plan.v_tip) {
-                    (e1, e2)
-                } else {
-                    (e2, e1)
-                };
-            join_vertex_fans(b, plan.v_mid, v_split)?;
-            edge::replace_3d_curve(b, e_far, Some(plan.c_far), env)?;
-            remake_trims(k, b, e_far, &plan.far_gaps)?;
-            if !fold_hairpin_keep_short(
-                k,
-                b,
-                env,
-                f,
-                loop_id,
-                plan.other_long,
-                plan.e_short,
-                e_near,
-                plan.other_long_trim,
-                plan.other_long_gap,
-            )? {
-                return Err(invalid("certified hairpin fold failed radial unlink"));
+            let bound = plan.bound;
+            // The fold's own checks run after the split: a refusal puts the body (and the
+            // notification records) back as they were, so no candidate is half applied.
+            let saved_records = env.records.clone();
+            let saved_attributes = env.attributes.clone();
+            let folded = b.with_rollback(
+                |b| apply_hairpin_plan(k, b, env, f, loop_id, plan),
+                |r| matches!(r, Ok(true)),
+            );
+            if !matches!(folded, Ok(true)) {
+                *env.records = saved_records;
+                *env.attributes = saved_attributes;
             }
-            healed.folded_hairpins.push((f, plan.bound));
+            if !folded? {
+                continue;
+            }
+            healed.folded_hairpins.push((f, bound));
             folded_this_round = true;
             any = true;
         }

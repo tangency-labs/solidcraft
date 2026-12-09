@@ -1035,6 +1035,14 @@ pub(crate) fn stitch_no_worse(bodies: &[&Body], tol: f64, repair_gap: f64, exemp
     Ok((body.with_checked_history(h, &record::counts(bodies)), gap_repair))
 }
 
+/// `repaired`, a bad-gap repair of `before` whose faces came from `before`'s faces
+/// `face_source`, with `before`'s history carried across the repair as the stitch's own repair
+/// carries it ([`imp::remap_history_for_gap_repair`]), or with none when it cannot be mapped.
+pub(crate) fn carry_gap_repair_history(before: &Body, repaired: Body, face_source: &[usize]) -> Body {
+    let h = before.history().cloned().and_then(|h| imp::remap_history_for_gap_repair(h, before.record(), repaired.record(), face_source));
+    repaired.with_carried_history(h)
+}
+
 /// A surface body thickened into a solid: offset along the faces' normals by `thickness`
 /// (negative: against them), or by half each way when `symmetric`, by SMLib's thicken
 /// ([`crate::offset_backend::thicken`]). A closed single-shell sheet becomes a hollow two-shell
