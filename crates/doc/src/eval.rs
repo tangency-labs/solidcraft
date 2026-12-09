@@ -24781,10 +24781,10 @@ fn replay_planned(
                         for source_pick in &found {
                             let source_body = blend_target(before, &None, &[*source_pick])?;
                             let source = &before.bodies.get(source_body).ok_or_else(|| DocError::Invalid("missing blend source body".into()))?.body;
-                            if !source_boxes.contains_key(&source_body) {
-                                source_boxes.insert(source_body, source.edge_boxes()?);
-                            }
-                            let boxes = source_boxes.get(&source_body).map_or(&[][..], Vec::as_slice);
+                            let boxes = match source_boxes.entry(source_body) {
+                                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                                std::collections::hash_map::Entry::Vacant(e) => e.insert(source.edge_boxes()?),
+                            };
                             seed_picks.push(match nearest_edge_exact(source, boxes, *source_pick)? {
                                 Some((se, sd)) => Some((source, se, sd, kernel::edge_geometry(source, &[se])?)),
                                 None => None,
@@ -24802,10 +24802,10 @@ fn replay_planned(
                                 missing = true;
                                 continue;
                             };
-                            if !target_boxes.contains_key(ti) {
-                                target_boxes.insert(*ti, target.edge_boxes()?);
-                            }
-                            let boxes = target_boxes.get(ti).map_or(&[][..], Vec::as_slice);
+                            let boxes = match target_boxes.entry(*ti) {
+                                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                                std::collections::hash_map::Entry::Vacant(e) => e.insert(target.edge_boxes()?),
+                            };
                             let Some((ce, cd)) = nearest_edge_exact(target, boxes, copy_pick)? else {
                                 missing = true;
                                 continue;
