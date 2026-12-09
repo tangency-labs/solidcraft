@@ -673,6 +673,20 @@ fn root_viewport(a: &[(String, String)], px_mm: f64) -> Viewport {
     Viewport { width: px("width"), height: px("height") }
 }
 
+/// The viewport a nested `svg` element establishes for what it holds, in user units: its `viewBox`
+/// when it has one, else its `width` and `height`, a percentage of those being of the viewport the
+/// element itself stands in, and the whole of that viewport where it gives none (SVG 1.1 gives an
+/// unsized one 100% dimensions).
+fn nested_viewport(a: &[(String, String)], px_mm: f64, containing: Viewport) -> Viewport {
+    if let Some(vb) = attr(a, "viewBox").map(numbers).filter(|v| v.len() == 4)
+        && vb[2] > 0.0
+        && vb[3] > 0.0
+    {
+        return Viewport { width: Some(vb[2]), height: Some(vb[3]) };
+    }
+    instance_box(a, px_mm, Reference { size: Viewport::default(), containing })
+}
+
 /// The box a referenced element is drawn in, in user units: the size the reference gives, else the
 /// size the element declares, else the whole viewport the reference stands in (SVG 1.1 gives an
 /// unsized instance 100% dimensions).
@@ -814,6 +828,9 @@ impl SvgReader<'_> {
         let mut text_depth = 0;
         // The depth of the element whose contents are not drawn (#11039), while inside one.
         let mut skip_from: Option<usize> = None;
+        // The nested `svg` elements that are open: how deep each stands, and the viewport to go
+        // back to when it ends.
+        let mut nested: Vec<(usize, Viewport)> = Vec::new();
         // Whether the element being read is the one a reference points at.
         let mut first = true;
         loop {
@@ -825,6 +842,12 @@ impl SvgReader<'_> {
                     stack.pop();
                     if skip_from.is_some_and(|d| stack.len() <= d) {
                         skip_from = None;
+                    }
+                    // A nested `svg` that ends gives the viewport back to the one it stands in.
+                    if nested.last().is_some_and(|(d, _)| stack.len() <= *d)
+                        && let Some((_, outer)) = nested.pop()
+                    {
+                        containing = outer;
                     }
                     // The `text` element's own end ends its text, and so does the end of an
                     // element in it once there are characters.
@@ -916,7 +939,8 @@ impl SvgReader<'_> {
                 Some(s) => parent.mul(parse_transform(s)),
                 None => parent,
             };
-            if name == "svg" && depth == 0 && root.is_none() {
+            let is_root = name == "svg" && depth == 0 && root.is_none();
+            if is_root {
                 let (r, _) = root_transform(&a, self.px_mm);
                 root = Some(r);
                 tf = r;
@@ -1007,6 +1031,11 @@ impl SvgReader<'_> {
                 }
             }
             if !empty {
+                if name == "svg" && !is_root && !referenced {
+                    // A nested `svg` is a viewport of its own for what it holds.
+                    nested.push((stack.len(), containing));
+                    containing = nested_viewport(&a, self.px_mm, containing);
+                }
                 stack.push(tf);
                 if stack.len() > MAX_DEPTH {
                     return Err(IoError::Invalid("SVG nested too deeply".into()));
@@ -1686,6 +1715,13 @@ mod tests {
         // A radius in percent is of the viewport's diagonal over the square root of two.
         let g = read_svg(r#"<svg width="300mm" height="400mm" viewBox="0 0 300 400"><circle cx="50%" cy="50%" r="50%"/></svg>"#).unwrap();
         assert!(matches!(g[..], [Geom2::Circle(c, r)] if near(c, 150.0, -200.0) && (r - 250.0 / std::f64::consts::SQRT_2).abs() < 1e-9), "{g:?}");
+        // A nested `svg` is the viewport of what it holds; after it, the outer one counts again.
+        let g = sized(r#"<svg width="100" height="50"><line x1="0" y1="0" x2="100%" y2="100%"/></svg><line x1="0" y1="0" x2="100%" y2="100%"/>"#);
+        assert!(matches!(g[..], [Geom2::Line(_, b), Geom2::Line(_, d)] if near(b, 100.0, -50.0) && near(d, 200.0, -100.0)), "{g:?}");
+        // Its own size in percent is of the viewport it stands in, and one without a size has
+        // all of that.
+        let g = sized(r#"<svg width="25%" height="50%"><svg><line x1="0" y1="0" x2="100%" y2="100%"/></svg></svg>"#);
+        assert!(matches!(g[..], [Geom2::Line(_, b)] if near(b, 50.0, -50.0)), "{g:?}");
     }
 
     /// #15538: a reference that gives the element it points at a box of no size, or an element
