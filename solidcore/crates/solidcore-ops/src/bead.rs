@@ -16,9 +16,11 @@ use solidcore::blend::foot_blend::{foot_end, FootBlend};
 /// How two beads round an outside corner meet ([`beads_with`]): the kernel's.
 pub use solidcore::blend::weld_bead::OutsideCorner;
 use solidcore::blend::weld_bead::{
-    bead_body_with, bead_body_within, beads_among, joints_found_between,
-    span_lengths as span_lengths_on, stretches_within_angle, BeadEnd, BeadJoint,
+    bead_body_with, bead_body_within, bead_stretches, beads_among, joints_found_between,
+    span_lengths as span_lengths_on, BeadEnd, BeadJoint,
 };
+/// Where a bead builds along its edge and how it stops ([`run_stretches`]): the kernel's.
+pub use solidcore::blend::weld_bead::{BeadStop, BeadStretch, StopCause};
 use solidcore::curve::curve::Curve;
 use solidcore::curve::line::Line;
 use solidcore::error::{FitMeasure, TargetEdge};
@@ -264,7 +266,7 @@ pub fn weld_body(
 
 /// [`weld_body`] with each run's bead only within stretches of its edge (#24180 W20: a fillet
 /// weld round a tube on a tube stops where the angle between the faces passes its limit,
-/// [`pair_stretches_within`]): `within` is one per run, or empty; each the run's stretches,
+/// [`run_stretches`]): `within` is one per run, or empty; each the run's stretches,
 /// fractions of its edge's length as `spans` are (`None`: the whole edge). The weld's spans are
 /// cut to them, a span cut ending in `ends` as any span's end does; a run whose stretches hold
 /// none of the weld builds nothing.
@@ -316,19 +318,9 @@ pub fn weld_body_within(
                 },
                 None => None,
             };
-            let legs = match r.size {
-                Size::Legs(legs) => legs,
-                Size::Throat(a) => {
-                    let angle = match solidcore::blend::weld_bead::pair_angle(k, b, e, pair) {
-                        Ok(angle) => angle,
-                        Err(e) => return refused(k, b, e).map(Err),
-                    };
-                    let leg = equal_legs_for_throat(a, angle, sagitta);
-                    if !ok(leg) {
-                        return Ok(Err(Error::Argument));
-                    }
-                    [leg; 2]
-                }
+            let legs = match run_legs(k, b, e, pair, r.size, sagitta)? {
+                Ok(legs) => legs,
+                Err(e) => return Ok(Err(e)),
             };
             edges.push(e);
             sizes.push(ChamferSize::Distances(legs));
@@ -1129,35 +1121,75 @@ pub fn pair_angle_range(
     })?
 }
 
-/// The stretches of record edge `edge` of `body` where the angle between the two faces a bead
-/// on it lies between is at most `max_angle` (radians), in order, each `[from, to]` fractions of
-/// the edge's length from the start of its curve, as [`weld_body`]'s spans
-/// ([`solidcore::blend::weld_bead::stretches_within_angle`]); faces as [`pair_angle`]'s. A
-/// fillet weld round a tube on a tube stops where they end (#24180 W20).
+/// The legs of a bead of `size` on edge `e` of `b` between `pair`, profile `sagitta`, as
+/// [`weld_body`] builds it: a throat's equal legs at the angle at the middle of the edge
+/// ([`Size::Throat`]); [`Error::Argument`] for a throat whose legs are not finite, positive and
+/// at most [`MAX_SIZE`], the kernel's refusal of the angle as ops' ([`refused`]).
+fn run_legs(
+    k: &Kernel,
+    b: &Brep,
+    e: solidcore::topology::EdgeId,
+    pair: Option<[FaceId; 2]>,
+    size: Size,
+    sagitta: f64,
+) -> solidcore::Result<Result<[f64; 2]>> {
+    match size {
+        Size::Legs(legs) => Ok(Ok(legs)),
+        Size::Throat(a) => {
+            let angle = match solidcore::blend::weld_bead::pair_angle(k, b, e, pair) {
+                Ok(angle) => angle,
+                Err(e) => return refused(k, b, e).map(Err),
+            };
+            let leg = equal_legs_for_throat(a, angle, sagitta);
+            Ok(if leg.is_finite() && leg > 0.0 && leg <= MAX_SIZE {
+                Ok([leg; 2])
+            } else {
+                Err(Error::Argument)
+            })
+        }
+    }
+}
+
+/// The stretches of `run`'s edge of `body` a bead of the run's size and profile `sagitta`
+/// builds along when it stops where the angle between its faces passes `max_angle` (radians)
+/// or a toe runs off its face (#24180 W20: a fillet weld round a tube on a tube), in order,
+/// each with its ends as fractions of the edge's length from the start of its curve, as
+/// [`weld_body`]'s spans, and how each end stops ([`BeadStretch`],
+/// [`solidcore::blend::weld_bead::bead_stretches`]). The legs are [`weld_body`]'s.
 ///
 /// # Errors
-/// As [`pair_angle`]'s; [`Error::Argument`] for a limit that is not finite.
-pub fn pair_stretches_within(
+/// [`Error::Argument`] for a limit or a sagitta that is not finite, an index past the record and
+/// a size [`weld_body`] refuses; as [`pair_angle`]'s.
+pub fn run_stretches(
     body: &Body,
     order: &Order,
-    edge: usize,
-    faces: Option<[usize; 2]>,
+    run: &Run,
+    sagitta: f64,
     max_angle: f64,
-) -> Result<Vec<[f64; 2]>> {
-    if !max_angle.is_finite() {
+) -> Result<Vec<BeadStretch>> {
+    let ok = |l: f64| l.is_finite() && l > 0.0 && l <= MAX_SIZE;
+    let sized = match run.size {
+        Size::Legs(legs) => legs.into_iter().all(ok),
+        Size::Throat(a) => ok(a),
+    };
+    if !max_angle.is_finite() || !sagitta.is_finite() || !sized {
         return Err(Error::Argument);
     }
     let (copy, mapped) = body.copy_with_order(order)?;
-    let e = mapped.edges.get(edge).copied().ok_or(Error::Argument)?;
-    let pair = match faces {
+    let e = mapped.edges.get(run.edge).copied().ok_or(Error::Argument)?;
+    let pair = match run.faces {
         Some([f, g]) => match (mapped.faces.get(f), mapped.faces.get(g)) {
             (Some(&f), Some(&g)) => Some([f, g]),
             _ => return Err(Error::Argument),
         },
         None => None,
     };
-    with_body("pair_stretches_within", &copy, |k, b| {
-        Ok(match stretches_within_angle(k, b, e, pair, max_angle) {
+    with_body("run_stretches", &copy, |k, b| {
+        let legs = match run_legs(k, b, e, pair, run.size, sagitta)? {
+            Ok(legs) => legs,
+            Err(e) => return Ok(Err(e)),
+        };
+        Ok(match bead_stretches(k, b, e, pair, max_angle, Some(legs)) {
             Ok(found) => Ok(found),
             Err(e) => Err(refused(k, b, e)?),
         })
