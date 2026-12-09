@@ -932,6 +932,63 @@ pub(crate) fn background_screenshot_refusal() -> Value {
 }
 
 pub fn handle(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
+    as_agent_request(app, req, |app| handle_request(app, ctx, req))
+}
+
+/// [`handle`], except that an agent's `file.save` or `file.save_as` on the desktop is written on
+/// the `save` worker the window's own Save uses (`save_job`, #29137): `Outcome::Deferred`, and
+/// `save_job::tick` answers once the save is taken up. A save the window would not start there
+/// at once runs here, as [`handle`] runs it.
+pub(crate) fn handle_saving_off_thread(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
+    let Some(command) = save_off_thread(app, req) else { return handle(app, ctx, req) };
+    as_agent_request(
+        app,
+        req,
+        |app| if crate::save_job::start_control(app, command, req) { Outcome::Deferred } else { handle_request(app, ctx, req) },
+    )
+}
+
+/// The save command an agent's request runs, when the desktop writes it on the `save` worker:
+/// only where [`SolveApp::run`] would go straight to writing it, so every refusal and wait it has
+/// (a file operation under way, a design still rebuilding, a Form being edited) stays as it was.
+/// The agents' off-thread preference and a headless app (`apply_off_thread` unset) keep it here.
+fn save_off_thread(app: &SolveApp, req: &ControlRequest) -> Option<&'static str> {
+    if cfg!(target_arch = "wasm32")
+        || app.services.persist_design.is_some()
+        || app.apply_off_thread.is_none()
+        || !app.preferences.agent_off_thread
+        || !matches!(req.method.as_str(), "engine.execute" | "command")
+    {
+        return None;
+    }
+    let id = save_command(&req.params)?;
+    let session = &app.session;
+    let waits = app.file_load_holds()
+        || app.file_picker.is_some()
+        || app.saving.is_some()
+        || crate::edit_in_place::saving_finish_host(app)
+        || session.forms_prototype.is_some()
+        || session.provisional
+        || session.rechecking();
+    (!waits).then_some(id)
+}
+
+/// The reply to an agent's save written off the window thread, as `dispatch` and
+/// `dispatch_checked` give it for one written here.
+pub(crate) fn save_reply(result: Result<Value, String>, level: Option<ParamCheck>) -> Value {
+    let mut reply = match wrap(result) {
+        Outcome::Done(reply) => reply,
+        Outcome::Screenshot { .. } | Outcome::Deferred => Value::Null,
+    };
+    if let (Some(level), Value::Object(o)) = (level, &mut reply) {
+        o.insert("param_check".into(), json!(level.name()));
+    }
+    reply
+}
+
+/// Run `run` as an agent's request: counted as the agent's, with the feature checks settled
+/// first, within its chat turn.
+fn as_agent_request(app: &mut SolveApp, req: &ControlRequest, run: impl FnOnce(&mut SolveApp) -> Outcome) -> Outcome {
     // What a request does is an agent's action in usage statistics (`usage_stats`).
     #[cfg(feature = "usage-stats")]
     let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
@@ -941,7 +998,7 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> 
     // refuses a feature fails it as it does for a command from the window).
     if agent_background_checks() {
         app.session.settle_feature_checks(false);
-        return crate::agent_chat::with_tool_request(app, req.chat_turn.as_ref(), |app| handle_request(app, ctx, req));
+        return crate::agent_chat::with_tool_request(app, req.chat_turn.as_ref(), run);
     }
     // An agent's request reads and answers with every feature checked, as a script's does: the
     // checks the window left running end first, and its own evaluations wait for theirs.
@@ -952,7 +1009,7 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> 
     // Links such a model brings into the design are read again later within its folders.
     let brought_in =
         req.app_only.then(|| request_scope_for_control(&app.session, req).ok().flatten().map(|scope| (app.session.doc.clone(), scope))).flatten();
-    let out = crate::agent_chat::with_tool_request(app, req.chat_turn.as_ref(), |app| handle_request(app, ctx, req));
+    let out = crate::agent_chat::with_tool_request(app, req.chat_turn.as_ref(), run);
     if let Some((before, scope)) = brought_in {
         crate::linked_source::remember_links_brought_in(&before.links, &app.session.doc.links, &scope);
     }
