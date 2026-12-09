@@ -229,13 +229,12 @@ impl GapFace {
             // The segment's gap within `enough - slack` puts the line's within `enough`; past
             // `over + slack`, the line's past `over` (a cutoff that is not finite stays as it is,
             // one below the rounding is 0).
-            let shift = |x: f64, by: f64| {
+            let shift = |x: f64, up: bool| {
                 if slack > 0.0 && x.is_finite() {
-                    let x = Ivl::from(x) + Ivl::from(by);
-                    if by < 0.0 {
-                        x.lo.max(0.0)
+                    if up {
+                        (Ivl::from(x) + Ivl::from(slack)).hi
                     } else {
-                        x.hi
+                        (Ivl::from(x) - Ivl::from(slack)).lo.max(0.0)
                     }
                 } else {
                     x
@@ -248,7 +247,7 @@ impl GapFace {
                 &uv,
                 [edge.interval.min(), edge.interval.max()],
                 floor,
-                [shift(enough, -slack), shift(over, slack)],
+                [shift(enough, false), shift(over, true)],
                 None,
             )?;
             Ok(bound.map(|b| {
