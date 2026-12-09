@@ -90,6 +90,38 @@ fn join_a_cylinder_on_its_chamfered_top() {
     }
 }
 
+/// A thin tube (walls 4 to 5) with a bar joined across its top: the bar rests on the rim.
+fn tube_with_a_bar_on_top() -> Body {
+    let outer = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let bore = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 4.0, 12.0).unwrap();
+    let tube = boolean(&outer, &bore, BoolOp::Cut).unwrap().unwrap();
+    let bar = box_solid(Vec3::new(-4.3, -2.4, 10.0), Vec3::new(4.3, -0.8, 14.0)).unwrap();
+    boolean(&tube, &bar, BoolOp::Union).unwrap().unwrap()
+}
+
+/// T-5609: a chamfer of the tube's outer top rim narrower than the wall builds with the bar
+/// joined on the rim kept; one as wide as the wall (or wider) leaves the bar touching the tube
+/// along a line, and is refused naming why, never built with the bar taken away.
+#[test]
+fn chamfer_never_removes_a_joined_bar() {
+    let body = tube_with_a_bar_on_top();
+    let before = measure(&body).unwrap().volume;
+    let rim = [Vec3::new(0.0, 5.0, 10.0)];
+    for d in [0.5, 0.99] {
+        let b = chamfer_carrying_face(&body, &rim, d).unwrap_or_else(|e| panic!("{d}: {e}"));
+        let m = measure(&b).unwrap();
+        assert!((m.bbox.max.z - 14.0).abs() < 1e-6, "{d}: the bar is gone: {:?}", m.bbox);
+        assert!(b.contains(Vec3::new(0.0, -1.6, 12.0)), "{d}: the bar is gone");
+        // what a chamfer of the whole rim takes at most: its triangle d²/2 round the rim
+        let most = 0.5 * d * d * 2.0 * PI * 5.0;
+        assert!(m.volume < before && m.volume > before - most, "{d}: {} of {before}", m.volume);
+    }
+    for d in [1.0, 1.2] {
+        let e = chamfer_carrying_face(&body, &rim, d).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("would take off part of the body beyond its sheet"), "{d}: {e}");
+    }
+}
+
 #[test]
 fn box_fillet_cut_volume() {
     let b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
@@ -2880,6 +2912,46 @@ fn revolve_puts_a_corner_next_to_the_axis_on_it() {
     let quarter = |r: Region2| revolve(&Plane::XY, &[r], Vec2::ZERO, Vec2::Y, PI / 2.0).unwrap().pop().unwrap().outline_bounds();
     let (a, b) = (quarter(sliver), quarter(on_axis));
     assert!(a.min.dist(b.min) < 1e-9 && a.max.dist(b.max) < 1e-9, "{a:?} vs {b:?}");
+}
+
+/// #29324: a body whose outline box, grown as `Body::outline_may_reach` grows it, does not hold a
+/// pick has no edge within reach of it: on a box and on tilted cylinders (their rims are not in
+/// the box's planes), with picks from on an edge to far off; anything not finite keeps the search.
+#[test]
+fn outline_may_reach_never_rules_out_an_edge_within_reach() {
+    let mut seed = 29324u64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut bodies = vec![box_solid(Vec3::new(1.0, 2.0, 3.0), Vec3::new(11.0, 5.0, 4.0)).unwrap()];
+    for k in 0..6 {
+        let axis = Vec3::new(rnd() - 0.5, rnd() - 0.5, 0.1 + rnd()).normalized().unwrap();
+        bodies.push(cylinder(Vec3::new(rnd() * 50.0, rnd() * 50.0, 0.0), axis, 1.0 + f64::from(k) * 4.0, 0.5 + rnd() * 20.0).unwrap());
+    }
+    let (mut ruled_out, mut checked) = (0, 0);
+    for body in &bodies {
+        let size = body.size();
+        let (outline, tol, reach) = (body.outline_bounds(), (size * 1e-3).max(1e-3), size * 0.05 + 1e-3);
+        for _ in 0..400 {
+            let lines = body.edge_polylines(tol).unwrap();
+            let line = &lines[(rnd() * lines.len() as f64) as usize];
+            let dir = Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5).normalized().unwrap_or(Vec3::X);
+            let p = line[(rnd() * line.len() as f64) as usize] + dir * (size * 10f64.powf(rnd() * 3.0 - 2.0));
+            let (_, d) = body.nearest_edge(p, tol).unwrap().unwrap();
+            checked += 1;
+            if !Body::outline_may_reach(outline, p, reach) {
+                ruled_out += 1;
+                assert!(d > reach, "{p:?} is {d} from an edge, within {reach}, but outside {outline:?}");
+            }
+        }
+        assert!(Body::outline_may_reach(outline, Vec3::new(f64::NAN, 0.0, 0.0), reach));
+        assert!(Body::outline_may_reach(outline, Vec3::new(f64::INFINITY, 0.0, 0.0), reach));
+    }
+    assert!(ruled_out > checked / 4, "{ruled_out} of {checked} ruled out");
+    assert!(Body::outline_may_reach(solidcraft_geom::Aabb3::EMPTY, Vec3::new(1e300, 0.0, 0.0), 1.0));
 }
 
 /// Boolean identities on primitives the robustness runs found failing: cylinders tangent to box

@@ -2583,8 +2583,8 @@ fn bisect_core_with(
 /// The pieces worked out together are the one the bisection needs now, those next on its
 /// stack not yet worked out, and, while that is fewer than [`AHEAD_LEAST`], the halves of
 /// those (the pieces it reaches next where they do not close). Halves are only a guess: they
-/// are added while at least half of those worked out so far were taken, as a bisection that
-/// closes most of its pieces would only wait for halves it throws away. The first
+/// are added while at least a third of those worked out so far were taken, as a bisection
+/// that closes most of its pieces would only wait for halves it throws away. The first
 /// [`AHEAD_AFTER`] pieces are worked out one after another: most bisections end within them,
 /// and there handing pieces to the workers costs more than it saves.
 pub(crate) struct Ahead<'a> {
@@ -2677,9 +2677,10 @@ impl<'a> Ahead<'a> {
         }
         let needed = batch.len();
         let mut next = 0;
-        // (halves only while at least half the halves worked out ahead were taken: where the
-        // bisection closes most pieces, their halves are work thrown away that it waits for)
-        let guess = self.guesses < AHEAD_LEAST || 2 * self.guessed_taken >= self.guesses;
+        // (halves only while at least a third of the halves worked out ahead were taken:
+        // where the bisection closes most pieces, their halves are work thrown away that it
+        // waits for)
+        let guess = self.guesses < AHEAD_LEAST || 3 * self.guessed_taken >= self.guesses;
         while guess && batch.len() < AHEAD_LEAST {
             let Some(&(x, y, d)) = batch.get(next) else {
                 break;
