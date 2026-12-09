@@ -3628,6 +3628,7 @@ fn marking(p: Vec3) -> FeatureKind {
         chamfer_depth: None,
         steep_flank: Default::default(),
         continuous_flanks: false,
+        cone_tip: false,
         old_auto_size: false,
         face_as_drawn: false,
         series_from_designation: false,
