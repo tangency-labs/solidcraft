@@ -1964,6 +1964,31 @@ mod tests {
         reply.try_recv().expect("the save is answered")
     }
 
+    /// The entries of the `.sc` file at `path`, by name.
+    fn entries(path: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        use std::io::Read as _;
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(path).unwrap())).unwrap();
+        (0..zip.len())
+            .map(|i| {
+                let mut entry = zip.by_index(i).unwrap();
+                let name = entry.name().unwrap().into_owned();
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).unwrap();
+                (name, bytes)
+            })
+            .collect()
+    }
+
+    /// The entries two saves of the same design wrote differently, apart from the saved model's
+    /// manifest (`cache/model.json`), which two saves by the same path already write differently
+    /// (#28896). Both files have the same entries, and the design itself (`document.json`) is the same.
+    fn entries_differing(a: &std::path::Path, b: &std::path::Path) -> Vec<String> {
+        let (a, b) = (entries(a), entries(b));
+        assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>(), "the same entries");
+        assert!(a.get("document.json").is_some_and(|doc| Some(doc) == b.get("document.json")), "the same design");
+        a.iter().filter(|(name, bytes)| name.as_str() != "cache/model.json" && b.get(*name) != Some(*bytes)).map(|(name, _)| name.clone()).collect()
+    }
+
     /// A save's reply, status line (text, error) and last echo, and whether the design is unsaved.
     type Left = (Value, Option<(String, bool)>, Option<String>, bool);
 
@@ -1977,8 +2002,8 @@ mod tests {
     }
 
     /// #29137: an agent's save is written on the worker the window's own Save is written on, and
-    /// is taken up and answered as one written on the window thread: the same reply, file bytes,
-    /// document, echo and status line.
+    /// is taken up and answered as one written on the window thread: the same reply, file
+    /// entries, document, echo and status line.
     #[test]
     fn an_agents_save_is_written_on_the_save_worker_and_answered_as_on_the_window_thread() {
         let mut h = crate::scenario::Harness::new();
@@ -2006,7 +2031,7 @@ mod tests {
         assert_eq!(worker["param_check"], "warn", "{worker}");
         assert_eq!(worker_left, here_left);
         assert!(!worker_left.3, "saved");
-        assert_eq!(std::fs::read(&worker_file).unwrap(), std::fs::read(&here_file).unwrap(), "the same bytes");
+        assert_eq!(entries_differing(&worker_file, &here_file), Vec::<String>::new());
         assert!(h.app.home.recent.iter().any(|r| r.as_str() == worker_file.to_str().unwrap()), "{:?}", h.app.home.recent);
     }
 
@@ -2077,7 +2102,8 @@ mod tests {
     /// #29137, the maintainer's measure: how long an agent's `file.save` (MCP `save` with a path)
     /// holds the window on the benchmark's generated robot (`perf_big_tests::robot`, about 2,500
     /// bodies in nested components), and how long until its reply. "window thread" is the path
-    /// main runs, which the head still runs for a headless app; "save worker" is the head's.
+    /// main runs, which the head still runs for a headless app; "save worker" is the head's. Each
+    /// round compares the two files entry by entry.
     ///
     /// `cargo test --profile profiling -p solidcraft-ui-egui --lib save_job::tests::agent_save_holds_the_window -- --ignored --exact --nocapture --test-threads=1`
     #[test]
@@ -2091,6 +2117,7 @@ mod tests {
         }
         let bodies = h.app.session.world_state().unwrap().bodies.len();
         for round in 0..3 {
+            let mut files = Vec::new();
             for (label, off_thread) in [("window thread", false), ("save worker", true)] {
                 let path = h.dir.join(format!("robot-{round}-{}.sc", label.replace(' ', "-")));
                 h.app.apply_off_thread = off_thread.then_some(std::time::Duration::ZERO);
@@ -2105,7 +2132,16 @@ mod tests {
                 assert_eq!(reply["ok"], true, "{reply}");
                 let size = std::fs::metadata(&path).unwrap().len();
                 eprintln!("AGENT_SAVE bodies={bodies} round={round} path={label:?} held_ms={held:.1} total_ms={total:.1} bytes={size}");
+                files.push(path);
             }
+            let manifest = |path: &std::path::Path| entries(path).get("cache/model.json").map(Vec::len);
+            let differing = entries_differing(&files[0], &files[1]);
+            eprintln!(
+                "AGENT_SAVE_ENTRIES round={round} entries={} differing_besides_model_json={differing:?} model_json_bytes={:?}/{:?}",
+                entries(&files[0]).len(),
+                manifest(&files[0]),
+                manifest(&files[1])
+            );
         }
     }
 }
