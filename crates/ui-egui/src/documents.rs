@@ -347,6 +347,9 @@ pub struct Documents {
     /// switching tabs never hands one tab's parked chat to another tab's slot. Boxed so
     /// `Documents` / `SolveApp` does not double its inline stack footprint with a second `AgentChat`.
     parked_agent_chat: Option<Box<crate::agent_chat::AgentChat>>,
+    /// Recently active tab ids, oldest first and current last, so `document.close` returns to
+    /// the previously active tab instead of jumping to a neighbour.
+    recent_tabs: Vec<u64>,
 }
 
 /// A view of the shown design whose name is being typed: the view, the text and whether the
@@ -488,6 +491,14 @@ fn close_group_row(app: &mut SolveApp, i: usize) {
 }
 
 impl Documents {
+    fn note_recent_tab(&mut self, tab: u64) {
+        if tab == 0 {
+            return;
+        }
+        self.recent_tabs.retain(|&id| id != tab);
+        self.recent_tabs.push(tab);
+    }
+
     /// Whether a close, busy-assistant close, quit, batch-close, or grouped-save prompt is active.
     pub(crate) fn save_prompt_busy(&self) -> bool {
         self.closing.is_some() || self.closing_busy.is_some() || self.quitting.is_some() || self.batch.is_some() || self.group.is_some()
@@ -885,6 +896,8 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     let Some(incoming) = app.docs.slots.get_mut(i).and_then(Option::take) else {
         return;
     };
+    let prev_tab = app.docs.active_tab();
+    let incoming_tab = incoming.tab;
     crate::linked_source::note_unread(app);
     let fit = incoming.fit;
     let mut out = swap_in(app, incoming, false);
@@ -905,6 +918,8 @@ pub fn switch(app: &mut SolveApp, i: usize) {
         *s = Some(out);
     }
     app.docs.active = i;
+    app.docs.note_recent_tab(prev_tab);
+    app.docs.note_recent_tab(incoming_tab);
     // Closing several tabs, quitting, or a "save changes?" for this tab goes through them, and a
     // save then must not wait for a read: what they missed waits for their return.
     // An assembly reading its links for a part edited in place takes them all up once it is done.
@@ -3083,8 +3098,35 @@ pub fn prepare_open(app: &mut SolveApp) {
     }
 }
 
+fn resolve_then_activate(app: &SolveApp, closing_index: usize, then_activate: &str) -> Result<usize, String> {
+    if then_activate.len() > 128 {
+        return Err("document.close: no open design has that then_activate document_id (document.list names the open designs)".into());
+    }
+    let sessions = open_sessions(app);
+    let Some(idx) = sessions.iter().position(|s| s.document_id == then_activate) else {
+        return Err("document.close: no open design has that then_activate document_id (document.list names the open designs)".into());
+    };
+    if idx == closing_index {
+        return Err("document.close: then_activate cannot name the design being closed".into());
+    }
+    if sessions[idx].path.as_deref().is_some_and(|p| solidcraft_engine::io::vfs::check(p).is_err()) {
+        return Err("document.close: the target design is outside the folders this caller may use".into());
+    }
+    Ok(idx)
+}
+
+fn mru_next_tab(app: &SolveApp, closing_index: usize) -> usize {
+    app.docs
+        .recent_tabs
+        .iter()
+        .rev()
+        .filter_map(|&id| app.docs.tab_index(id))
+        .find(|&idx| idx != closing_index)
+        .unwrap_or_else(|| if closing_index + 1 < app.docs.count() { closing_index + 1 } else { closing_index - 1 })
+}
+
 /// Close only the specified clean background `tab_id` for control/MCP `document.close { document }`,
-/// without changing the active tab.
+/// without changing the active tab unless `then_activate` asks for another tab.
 pub(crate) fn close_clean_tab(app: &mut SolveApp, tab_id: u64, p: &Value) -> Result<Value, String> {
     use solidcraft_engine::schema::documents::{DocumentCloseParams, DocumentCloseResult};
     let request: DocumentCloseParams = read_params("document.close", p)?;
@@ -3094,6 +3136,13 @@ pub(crate) fn close_clean_tab(app: &mut SolveApp, tab_id: u64, p: &Value) -> Res
     if at == app.docs.active {
         return close_clean(app, p);
     }
+    let activate_after = match request.then_activate.as_deref() {
+        Some(target) => {
+            let target_idx = resolve_then_activate(app, at, target)?;
+            Some(tab_id_mut(app, target_idx))
+        }
+        None => None,
+    };
     let Some(slot) = app.docs.slot(at) else {
         return Err("document.close: background tab unavailable".into());
     };
@@ -3126,9 +3175,16 @@ pub(crate) fn close_clean_tab(app: &mut SolveApp, tab_id: u64, p: &Value) -> Res
     if app.docs.tab_open(tab_id) {
         return Err("the targeted design could not be closed".into());
     }
+    if let Some(target_tab) = activate_after
+        && let Some(new_idx) = app.docs.tab_index(target_tab)
+        && new_idx != app.docs.active
+    {
+        switch(app, new_idx);
+    }
     serde_json::to_value(DocumentCloseResult {
         closed_document_id: closed,
         document_id: app.session.document_id.clone(),
+        active_document_id: app.session.document_id.clone(),
         documents: app.docs.count(),
         param_warnings: Vec::new(),
     })
@@ -3149,20 +3205,28 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
         return Err("cannot close a design tab during an assistant turn unless shared session across tabs is enabled".into());
     }
     // Enforce the same folder scope as `document.activate`: a scoped caller cannot close an
-    // outside design or land on an outside neighbour tab by closing the current one.
+    // outside design or land on an outside neighbour/MRU tab by closing the current one.
     if let Some(path) = app.session.path.as_deref()
         && solidcraft_engine::io::vfs::check(path).is_err()
     {
         return Err("document.close: that design is outside the folders this caller may use".into());
     }
-    if app.docs.count() > 1 {
-        let next = if app.docs.active + 1 < app.docs.count() { app.docs.active + 1 } else { app.docs.active - 1 };
+    let next_override = if app.docs.count() > 1 {
+        let next = match request.then_activate.as_deref() {
+            Some(id) => resolve_then_activate(app, app.docs.active, id)?,
+            None => mru_next_tab(app, app.docs.active),
+        };
         if let Some(path) = open_sessions(app)[next].path.as_deref()
             && solidcraft_engine::io::vfs::check(path).is_err()
         {
             return Err("document.close: the next design is outside the folders this caller may use".into());
         }
-    }
+        Some(next)
+    } else if request.then_activate.is_some() {
+        return Err("document.close: no open design has that then_activate document_id (document.list names the open designs)".into());
+    } else {
+        None
+    };
     if app.file_picker_busy() || app.file_load.busy() || app.saving.is_some() || app.docs.save_prompt_busy() || app.docs.group.is_some() {
         return Err("finish the file operation or save prompt before closing a document".into());
     }
@@ -3179,13 +3243,14 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
         app.docs.busy_close_confirmed = Some(tab);
     }
     let closed = app.session.document_id.clone();
-    close(app, app.docs.active, false);
+    close_with_next(app, app.docs.active, false, next_override);
     if app.session.document_id == closed {
         return Err("the active design could not be closed".into());
     }
     serde_json::to_value(DocumentCloseResult {
         closed_document_id: closed,
         document_id: app.session.document_id.clone(),
+        active_document_id: app.session.document_id.clone(),
         documents: app.docs.count(),
         param_warnings: Vec::new(),
     })
@@ -3215,6 +3280,10 @@ pub(crate) fn tab_assistant_busy(app: &SolveApp, i: usize) -> bool {
 /// Close tab `i`: asks first when an assistant is busy on it or when it has unsaved changes
 /// (`force`: close anyway).
 pub fn close(app: &mut SolveApp, i: usize, force: bool) {
+    close_with_next(app, i, force, None);
+}
+
+fn close_with_next(app: &mut SolveApp, i: usize, force: bool, next_override: Option<usize>) {
     if app.docs.group.is_some() || app.file_picker_busy() || (!force && (app.docs.closing.is_some() || app.docs.closing_busy.is_some())) {
         return;
     }
@@ -3306,11 +3375,12 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
         crate::agent_chat::leave_document(app);
     }
     if i == app.docs.active {
-        // Show a neighbour first, then drop this one.
-        let next = if i + 1 < n { i + 1 } else { i - 1 };
+        // Show `next_override` (if given) or a neighbour first, then drop this one.
+        let next = next_override.filter(|&idx| idx < n && idx != i).unwrap_or_else(|| if i + 1 < n { i + 1 } else { i - 1 });
         switch(app, next);
     }
     if let Some(mut slot) = app.docs.slots.remove(i) {
+        app.docs.recent_tabs.retain(|&id| id != closing_tab);
         slot.agent_chat.disconnect_document(&mut slot.session, false);
         slot.jobs.chat_jobs.cancel_all();
         slot.session.stop_computing();
@@ -9191,6 +9261,94 @@ mod tests {
         close_clean(&mut a, &json!({})).unwrap();
         assert_eq!(a.docs.count(), 1);
         assert!(a.docs.closing_busy.is_none() && a.docs.busy_close_confirmed.is_none());
+    }
+
+    #[test]
+    fn document_close_returns_to_previously_active_mru_tab_instead_of_neighbour() {
+        let mut a = app();
+        a.session.doc_mut().name = "TabA".into();
+        a.session.mark_saved();
+        let id_a = a.session.document_id.clone();
+
+        let mut b = Session::default();
+        b.doc_mut().name = "TabB".into();
+        b.mark_saved();
+        open_tab(&mut a, b).unwrap();
+
+        let mut c = Session::default();
+        c.doc_mut().name = "TabC".into();
+        c.mark_saved();
+        open_tab(&mut a, c).unwrap();
+
+        // Return focus to TabA, then open TabD at the end of the strip (neighbour of TabD is TabC).
+        switch(&mut a, 0);
+        assert_eq!(a.session.document_id, id_a);
+
+        let mut d = Session::default();
+        d.doc_mut().name = "TabD".into();
+        d.mark_saved();
+        let id_d = d.document_id.clone();
+        open_tab(&mut a, d).unwrap();
+        assert_eq!(a.docs.count(), 4);
+        assert_eq!(a.session.document_id, id_d);
+
+        let reply = close_clean(&mut a, &json!({})).unwrap();
+        assert_eq!(reply["closed_document_id"], id_d, "{reply}");
+        assert_eq!(reply["document_id"], id_a, "{reply}");
+        assert_eq!(reply["active_document_id"], id_a, "{reply}");
+        assert_eq!(reply["documents"], 3, "{reply}");
+        assert_eq!(a.session.document_id, id_a);
+    }
+
+    #[test]
+    fn document_close_honors_then_activate_and_rejects_invalid_targets() {
+        let mut a = app();
+        a.session.doc_mut().name = "TabA".into();
+        a.session.mark_saved();
+        let id_a = a.session.document_id.clone();
+
+        let mut b = Session::default();
+        b.doc_mut().name = "TabB".into();
+        b.mark_saved();
+        let id_b = b.document_id.clone();
+        open_tab(&mut a, b).unwrap();
+
+        let mut c = Session::default();
+        c.doc_mut().name = "TabC".into();
+        c.mark_saved();
+        let id_c = c.document_id.clone();
+        open_tab(&mut a, c).unwrap();
+
+        switch(&mut a, 0);
+        switch(&mut a, 2);
+        assert_eq!(a.session.document_id, id_c);
+
+        for target in [id_c.as_str(), "no-such-doc"] {
+            let err = close_clean(&mut a, &json!({"then_activate": target})).unwrap_err();
+            assert!(!err.is_empty());
+            assert_eq!(a.docs.count(), 3);
+            assert_eq!(a.session.document_id, id_c);
+        }
+
+        let reply = close_clean(&mut a, &json!({"then_activate": id_b})).unwrap();
+        assert_eq!(reply["closed_document_id"], id_c, "{reply}");
+        assert_eq!(reply["document_id"], id_b, "{reply}");
+        assert_eq!(reply["active_document_id"], id_b, "{reply}");
+        assert_eq!(a.session.document_id, id_b);
+
+        // Background close with `then_activate` closes TabA and switches from TabD to TabB.
+        let mut d = Session::default();
+        d.doc_mut().name = "TabD".into();
+        d.mark_saved();
+        let id_d = d.document_id.clone();
+        open_tab(&mut a, d).unwrap();
+        assert_eq!(a.session.document_id, id_d);
+        let tab_a = a.docs.slot(0).expect("TabA slot").tab;
+        let bg = close_clean_tab(&mut a, tab_a, &json!({"then_activate": id_b})).unwrap();
+        assert_eq!(bg["closed_document_id"], id_a, "{bg}");
+        assert_eq!(bg["document_id"], id_b, "{bg}");
+        assert_eq!(bg["active_document_id"], id_b, "{bg}");
+        assert_eq!(a.session.document_id, id_b);
     }
 
     #[test]
