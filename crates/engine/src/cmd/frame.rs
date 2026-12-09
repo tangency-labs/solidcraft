@@ -1139,6 +1139,8 @@ fn multi_trim(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(FeatureKind::FrameMember { corners, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
         *corners = new_corners;
     }
+    // A gap is an input of the frame, named as when the frame is made with it.
+    s.doc_mut().name_feature_inputs(id);
     s.refresh();
     super::features::feature_reply(s, id, &before, true)
 }
