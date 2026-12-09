@@ -379,9 +379,6 @@ fn write_container(
     reuse: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     doc.render.validate().map_err(invalid)?;
-    if let Some(why) = doc.plugin_data.save_error() {
-        return Err(invalid(why));
-    }
     if doc.plugin_data.keys().filter(|key| solidcraft_doc::plugin_data::valid_key(key)).take(solidcraft_doc::plugin_data::MAX_FILES + 1).count()
         > solidcraft_doc::plugin_data::MAX_FILES
     {
@@ -516,6 +513,7 @@ fn write_container(
         }
     }
     solidcraft_doc::newer_file::restore(doc, &mut metadata);
+    doc.plugin_data.write_omissions(&mut metadata);
     let metadata = serde_json::to_vec(&metadata).map_err(invalid)?;
     writer.part("document.json", &metadata, true)?;
     // What a newer build's file holds beside the design goes back as it came.
@@ -5570,7 +5568,9 @@ mod tests {
         let from_json = Document::from_json(&older.to_string()).unwrap();
         assert_eq!(&*from_json.plugin_data, &*opened.plugin_data);
         assert!(from_json.plugin_data.warnings().iter().any(|warning| warning.contains("other-tool/broken.bin")));
-        assert!(write_design_container(&from_json).is_err(), "saving would lose the unread legacy value");
+        let copy = crate::read_design(&write_design_container(&from_json).unwrap()).unwrap();
+        assert_eq!(&*copy.plugin_data, &*opened.plugin_data, "a partial copy keeps all readable files");
+        assert_eq!(copy.plugin_data.warnings(), from_json.plugin_data.warnings(), "the unread legacy value stays named");
     }
 
     #[test]
@@ -5592,7 +5592,7 @@ mod tests {
     }
 
     #[test]
-    fn plugin_data_container_opens_excess_files_and_refuses_lossy_saves() {
+    fn plugin_data_container_opens_excess_files_and_keeps_omissions_in_copies() {
         let doc = Document::new("Too many opaque plugin files");
         let mut entries = parts(&write_design_container(&doc).unwrap());
         for i in 0..=solidcraft_doc::plugin_data::MAX_FILES {
@@ -5603,7 +5603,9 @@ mod tests {
         assert_eq!(opened.plugin_data.len(), solidcraft_doc::plugin_data::MAX_FILES);
         assert!(opened.plugin_data.warnings().iter().any(|warning| warning.contains("uninstalled-plugin/file-1024.bin")));
         for result in [write_design_container(&opened), write_design_container_as_is(&opened), write_recovery_container(&opened, None)] {
-            assert!(matches!(result, Err(IoError::Invalid(message)) if message.contains("plugin")));
+            let copy = crate::read_design(&result.unwrap()).unwrap();
+            assert_eq!(copy.plugin_data.len(), opened.plugin_data.len());
+            assert_eq!(copy.plugin_data.warnings(), opened.plugin_data.warnings());
         }
     }
 
@@ -5627,7 +5629,7 @@ mod tests {
     }
 
     #[test]
-    fn plugin_data_container_opens_with_unreadable_parts_and_blocks_lossy_saves() {
+    fn plugin_data_container_opens_with_unreadable_parts_and_keeps_loss_evidence() {
         let doc = Document::new("Unreadable opaque plugin file");
         let mut entries = parts(&write_design_container(&doc).unwrap());
         let name = "plugins/uninstalled-plugin/state.bin";
@@ -5651,10 +5653,9 @@ mod tests {
                 write_recovery_container(&copy, None),
                 crate::write_design(&copy),
             ] {
-                assert!(
-                    matches!(result, Err(IoError::Invalid(message)) if message.contains("uninstalled-plugin/state.bin")),
-                    "even an empty edited map must retain the save blocker"
-                );
+                let reopened = crate::read_design(&result.unwrap()).unwrap();
+                assert!(reopened.plugin_data.is_empty());
+                assert_eq!(reopened.plugin_data.warnings(), copy.plugin_data.warnings(), "edits cannot erase loss evidence");
             }
         }
     }
@@ -5680,7 +5681,8 @@ mod tests {
         assert_eq!(opened.plugin_data["uninstalled-plugin/file-0000.bin"].as_bytes(), b"replacement bytes");
         assert!(!opened.plugin_data.contains_key("uninstalled-plugin/invalid.bin"));
         assert!(opened.plugin_data.warnings().iter().any(|warning| warning.contains("uninstalled-plugin/invalid.bin")));
-        assert!(write_design_container(&opened).is_err(), "the undecodable value warns and blocks saving, but never opening");
+        let copied = crate::read_design(&write_design_container(&opened).unwrap()).unwrap();
+        assert_eq!(copied.plugin_data.warnings(), opened.plugin_data.warnings());
     }
 
     #[test]
@@ -5700,7 +5702,48 @@ mod tests {
         let warnings = opened.plugin_data.warnings();
         assert!(warnings.iter().any(|warning| warning.contains("uninstalled-plugin/file-1024.bin")));
         assert!(warnings.iter().any(|warning| warning.contains("uninstalled-plugin/from-container.bin")));
-        assert!(write_design_container(&opened).is_err());
+        let copied = crate::read_design(&write_design_container(&opened).unwrap()).unwrap();
+        assert_eq!(copied.plugin_data.warnings(), warnings);
+    }
+
+    #[test]
+    fn plugin_data_partial_copy_does_not_mistake_fallback_bytes_for_recovered_data() {
+        let mut raw: Value = serde_json::from_str(&Document::new("Fallback plugin bytes").to_json()).unwrap();
+        raw["plugin_data"] = json!({"tool/state.bin": "bGVnYWN5"});
+        let mut entries = parts(&write_design_container(&Document::new("Shell")).unwrap());
+        entries.insert("document.json".into(), serde_json::to_vec(&raw).unwrap());
+        let name = "plugins/tool/state.bin";
+        entries.insert(name.into(), b"newer authoritative state".to_vec());
+        let mut bytes = package(&entries);
+        let offset = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap().by_name(name).unwrap().data_start().unwrap() as usize;
+        bytes[offset] ^= 0xff;
+        let mut opened = crate::read_design(&bytes).unwrap();
+        assert_eq!(opened.plugin_data["tool/state.bin"].as_bytes(), b"legacy");
+        assert!(!opened.plugin_data.warnings().is_empty());
+        opened.plugin_data.protect_sources(["/original.sc".into()]);
+        for result in [write_design_container(&opened), write_recovery_container(&opened, None)] {
+            let copy = crate::read_design(&result.unwrap()).unwrap();
+            assert_eq!(copy.plugin_data["tool/state.bin"].as_bytes(), b"legacy");
+            assert_eq!(copy.plugin_data.warnings(), opened.plugin_data.warnings());
+            assert_eq!(copy.plugin_data.protected_sources().collect::<Vec<_>>(), vec!["/original.sc"]);
+        }
+    }
+
+    #[test]
+    fn plugin_data_new_damage_in_a_partial_copy_protects_both_sources() {
+        let mut doc = Document::new("Partial copy");
+        doc.plugin_data.read_omissions(json!({
+            "files": {"tool/state.bin": "the original authoritative part was unreadable"},
+            "source_paths": ["/original.sc"]
+        }));
+        doc.plugin_data.insert("tool/state.bin".into(), b"fallback bytes".to_vec().into());
+        let mut bytes = write_design_container(&doc).unwrap();
+        let offset = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap().by_name("plugins/tool/state.bin").unwrap().data_start().unwrap() as usize;
+        bytes[offset] ^= 0xff;
+        let mut copy = crate::read_design(&bytes).unwrap();
+        copy.plugin_data.protect_sources(["/copy.sc".into()]);
+        assert_eq!(copy.plugin_data.protected_sources().collect::<Vec<_>>(), vec!["/copy.sc", "/original.sc"]);
+        assert!(copy.plugin_data.save_error().is_some());
     }
 
     #[test]

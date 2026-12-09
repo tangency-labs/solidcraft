@@ -439,6 +439,36 @@ fn plugin_data_newer_json_opens_excess_files_with_loss_protection() {
 }
 
 #[test]
+fn plugin_data_omissions_json_roundtrip_and_malformed_records_never_block_open() {
+    let mut raw: serde_json::Value = serde_json::from_str(&Document::new("Partial work").to_json()).unwrap();
+    raw["plugin_data_omissions"] = serde_json::json!({
+        "files": {"tool/missing.bin": "bad checksum"},
+        "source_paths": ["/original.sc"]
+    });
+    for newer in [false, true] {
+        if newer {
+            raw["format"] = serde_json::json!(crate::format::format_string(crate::format::FORMAT + 1));
+        }
+        let doc = Document::from_json(&raw.to_string()).unwrap();
+        let copy = Document::from_json(&doc.to_json_checked().unwrap()).unwrap();
+        assert_eq!(copy.plugin_data.warnings(), doc.plugin_data.warnings());
+        assert_eq!(copy.plugin_data.protected_sources().collect::<Vec<_>>(), vec!["/original.sc"]);
+    }
+    for damaged in [
+        serde_json::json!(42),
+        serde_json::json!({"files": []}),
+        serde_json::json!({"files": {"tool/file.bin": 4}, "source_paths": [7]}),
+        serde_json::json!({"files": {"tool/file.bin": "unread"}, "source_paths": ["\0"]}),
+    ] {
+        raw["plugin_data_omissions"] = damaged;
+        let doc = Document::from_json(&raw.to_string()).unwrap();
+        assert_eq!(doc.name, "Partial work");
+        assert!(!doc.plugin_data.warnings().is_empty());
+        assert!(!Document::from_json(&doc.to_json_checked().unwrap()).unwrap().plugin_data.warnings().is_empty());
+    }
+}
+
+#[test]
 fn plugin_data_json_damage_warns_without_refusing_the_design() {
     let mut raw: serde_json::Value = serde_json::from_str(&Document::new("Readable design").to_json()).unwrap();
     for data in [serde_json::json!({"tool/good.bin": "a2VwdA==", "tool/broken.bin": "!", "tool/wrong.bin": 7}), serde_json::json!(42)] {

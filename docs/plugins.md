@@ -2014,11 +2014,19 @@ are ignored.
 SolidCraft loads up to 1024 valid, unique plugin files across all plugins. Missing plugins,
 excess files and unreadable supported data never prevent a design from opening. Readable files
 within the limit remain available, and warnings name supported files left out and the reasons.
-Saving is refused while supported data is missing, including recovery and as-is container writes,
-so a partial load cannot silently replace the original design. This protection survives undo,
-cloning and edits to the loaded files. When nothing is missing, readable files are saved back
-byte for byte even if the plugin is absent. Every container writer checks the file count once
-before writing, including designs without mesh imports.
+An incomplete design remains editable and autosaves normally. Use **Save As** to save your work
+to a different .sc file: it keeps all readable data and the warning, but cannot recreate the
+omitted files. SolidCraft refuses to overwrite the original source (including its filesystem
+aliases) while plugin data is missing. Recovery snapshots and partial copies record the omitted
+filenames, reasons and original source paths, so reopening or recovering them keeps this
+protection. It survives undo, cloning and edits to loaded files; saving the copy again is allowed.
+Keep the original to recover its unread data separately. Plain JSON still cannot carry loaded
+binary files; use a container for those.
+
+When nothing is missing, readable files are saved back byte for byte even if the plugin is absent.
+Every container writer checks the file count once before writing, including designs without mesh
+imports. Low-level byte encoders can make partial snapshots with omission evidence; file writers
+must check the recorded source paths before replacing a file.
 
 A command plugin keeps its own data there with the `storage@0.1` capability and a data format
 number. Its manifest lists the `storage.*` commands it calls, like any other command, and it

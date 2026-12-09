@@ -2518,9 +2518,6 @@ pub const JSON_CANT_CARRY: &str = "a .json design can't carry";
 /// that data is kept only in a container, as its own parts, never as text. Saving such a design as
 /// JSON is refused, naming what it holds, rather than leaving the data out.
 pub fn write_design(doc: &Document) -> Result<Vec<u8>> {
-    if let Some(why) = doc.plugin_data.save_error() {
-        return Err(IoError::Invalid(why));
-    }
     let binary = doc.binary_data();
     if !binary.is_empty() {
         return Err(IoError::Invalid(format!(
