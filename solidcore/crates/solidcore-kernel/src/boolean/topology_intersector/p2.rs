@@ -170,7 +170,9 @@ use super::coincident_strip::{
     crossing_inside_coincident_pair, seam_strip_contacts, strip_contacts,
 };
 use super::curved_strip::drop_strip_crossings;
-use super::duplicate_edge_run::{drop_duplicate_edge_runs, merge_runs_read_on_neighbour_edges};
+use super::duplicate_edge_run::{
+    drop_duplicate_edge_runs, drop_loose_edge_touches, merge_runs_read_on_neighbour_edges,
+};
 use super::p1::{
     add_unique, brep_make_edge_in_face, can_imprint, cc_insert_topology_intersections, contains,
     eval_curve_point, face_face_intersect_curves, find_common_elements, ignore_soft,
@@ -1956,6 +1958,11 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // the same pair is from end to end is a second copy of that edge, no event
         // (module docs of `duplicate_edge_run`).
         drop_duplicate_edge_runs(k, &*brep, &mut intersections)?;
+
+        // Not upstream: a curve that touches a face only along another face's edge and ends
+        // loose inside both is a touch, not a crossing, no event (module docs of
+        // `duplicate_edge_run`).
+        drop_loose_edge_touches(k, &*brep, &mut intersections)?;
 
         // Not upstream: the contact points the strip rule proves (module docs of
         // `coincident_strip`), declared before any proto vertex of a face pair is made.
