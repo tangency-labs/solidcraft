@@ -1133,6 +1133,95 @@ fn reference_line(sk: &mut Sketch, a: Vec2, b: Vec2) -> usize {
     sk.link_curves(&link)[0]
 }
 
+/// #28810: Sketch 6's right side, dragged onto projected edges that are straight conics.
+/// The outline around (80, 80) is one of the eight closed areas. It has to stay one after the
+/// side lies on those conics, including a hair off them (the overlap tolerance). A conic that
+/// actually bows off its chord still bounds the thin region under it.
+#[test]
+fn a_side_on_projected_straight_conics_keeps_the_outline() {
+    let probe = v(80.0, 80.0);
+    let open = issue_28810_sketch(None);
+    assert!(find_profiles(&open).iter().any(|p| p.area > 1.0 && p.contains(probe)), "the outline is missing before the drag");
+    for x in [96.0, 96.0 + 5e-6, 96.0 - 1e-6] {
+        let on_guide = issue_28810_sketch(Some(x));
+        let ps = find_profiles(&on_guide);
+        assert!(
+            ps.iter().any(|p| p.area > 1.0 && p.contains(probe)),
+            "side at x = {x}: the outline around (80, 80) disappeared ({})",
+            ps.iter().filter(|p| p.area > 1.0).count()
+        );
+    }
+
+    // Height 8e-6, the flat cubic's bow: the strip between the conic and its chord is a region.
+    let s = 8e-6;
+    let mut sk = Sketch::new();
+    let (a, b) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(10.0, 0.0), None).unwrap());
+    let apex = sk.add_point(v(5.0, s), None).unwrap();
+    sk.add_curve(CurveKind::Conic { a, b, apex, rho: 0.5 }, None).unwrap();
+    sk.add_line_pts(b, a, None).unwrap();
+    let ps = find_profiles(&sk);
+    assert_eq!(ps.len(), 1, "bowed conic: {:?}", ps.iter().map(|p| p.area).collect::<Vec<_>>());
+    // A rational quadratic at rho 0.5 reaches 1/2 of the apex height. Area is (2/3)*chord*that height.
+    assert!((ps[0].area - 2.0 / 3.0 * 10.0 * (s / 2.0)).abs() < 1e-9, "{}", ps[0].area);
+}
+
+/// Sketch 6 of #28810. `side_x` moves the right side onto the projected conics.
+fn issue_28810_sketch(side_x: Option<f64>) -> Sketch {
+    let mut xy = [
+        (94.261_817_958_559_1, 99.75620047360972),
+        (65.71120439569525, 135.2276132519692),
+        (69.18120075741885, 130.9164739128762),
+        (127.3923052212402, 177.7700559515196),
+        (73.07623493730576, 134.0515510630456),
+        (84.362_512_678_102_1, 120.0294280156036),
+        (57.09727341915589, 98.08388796412504),
+        (45.81099567824082, 112.1060110116835),
+        (78.09235837765966, 127.8194963752936),
+        (50.8271191187056, 105.8739563238076),
+        (65.71120439569526, 66.39144013348675),
+        (94.26181795855891, 66.39144013348675),
+        (96.00000000020866, 42.63932022526002),
+        (96.00000000004019, 66.66858199919234),
+        (96.00000000002659, 45.04821619181202),
+        (96.00000000023685, 87.4845057515612),
+        (96.00000000005379, 88.28894780657266),
+        (96.00000000041992, 65.00000000000003),
+        (96.00000000041992, 86.68006369654974),
+        (96.00000000041992, 65.00000000000001),
+        (96.00000000025092, 42.63932022520549),
+        (96.00000000041992, 44.87538820251668),
+    ];
+    if let Some(x) = side_x {
+        xy[0].0 = x;
+        xy[11].0 = x;
+    }
+    let mut sk = Sketch::new();
+    let mut id = vec![0usize];
+    for (x, y) in xy {
+        id.push(sk.add_point(v(x, y), None).unwrap());
+    }
+    let line = |sk: &mut Sketch, a: usize, b: usize, center: bool| {
+        let c = sk.add_line_pts(id[a], id[b], None).unwrap();
+        sk.curves[c].centerline = center;
+    };
+    line(&mut sk, 1, 2, false);
+    line(&mut sk, 3, 4, true);
+    line(&mut sk, 5, 6, false);
+    line(&mut sk, 6, 7, false);
+    line(&mut sk, 7, 8, false);
+    line(&mut sk, 8, 5, false);
+    line(&mut sk, 9, 10, false);
+    line(&mut sk, 11, 12, false);
+    line(&mut sk, 1, 12, false);
+    line(&mut sk, 11, 2, false);
+    for (a, apex, b, rho) in
+        [(13, 15, 14, 0.4186404614567351), (14, 17, 16, 0.4186404614567351), (16, 19, 18, 0.4186404614567351), (20, 22, 21, 0.4270509831238194)]
+    {
+        sk.add_curve(CurveKind::Conic { a: id[a], b: id[b], apex: id[apex], rho }, None).unwrap();
+    }
+    sk
+}
+
 /// #635: a side constrained onto a longer projected line lies on it only up to the solver's
 /// round-off. Where they overlap they are one edge of the drawing, so the rectangle is still a
 /// closed profile, and the curve that came first names that edge, as when the side lies on the
