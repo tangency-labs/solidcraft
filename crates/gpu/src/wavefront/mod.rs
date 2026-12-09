@@ -10,8 +10,10 @@ pub use bonded_support::{BondHit, BondedSupport, certify_bonded_support};
 mod optical_components;
 mod retained_separation;
 pub use closed_mesh::{OpticalShellAudit, audit_optical_shell};
+mod automatic;
 mod core;
 mod film;
+pub use automatic::automatic_host;
 mod hdr_environment;
 pub use film::{FilmPlan, render_linear_scanlines, tiled_final_host};
 mod preview_capture;
@@ -479,7 +481,8 @@ impl Workload {
             | Self::CrossingConductor => 24,
             Self::CombinedOpticalPlacement => 208_000,
             Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement => (closed_mesh::AUDIT_MAX_FACES + 512) as u64,
-            Self::LargeGeometry | Self::TiledFinal => LARGE_GEOMETRY_BENCHMARK_TRIANGLES,
+            Self::LargeGeometry => LARGE_GEOMETRY_BENCHMARK_TRIANGLES,
+            Self::TiledFinal => film::TILED_GEOMETRY_TRIANGLES,
             Self::LargeAtlas => ATLAS_BENCHMARK_TRIANGLES,
             Self::Combined => COMBINED_BENCHMARK_TRIANGLES,
             Self::ExtendedAuthored | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality => EXTENDED_AUTHORED_TRIANGLES,
@@ -1551,6 +1554,19 @@ fn camera_window(
     glass: &[OpticalVolume],
     film: [u32; 4],
 ) -> Result<Vec<u8>> {
+    camera_window_aspect(request, o, studio, sun, sun_rgb, glass, film, [film[0], film[1]])
+}
+
+fn camera_window_aspect(
+    request: &ImageRequest,
+    o: JobOptions,
+    studio: &Studio,
+    sun: V3,
+    sun_rgb: V3,
+    glass: &[OpticalVolume],
+    film: [u32; 4],
+    sensor: [u32; 2],
+) -> Result<Vec<u8>> {
     if glass.iter().any(|g| g.straight_shadow) && (!studio.lights.is_empty() || !sun_rgb.iter().any(|c| *c > 0.0)) {
         return Err(invalid("Penumbra straight-shadow compatibility is directional only; rectangular emitters need a non-overlapping estimator"));
     }
@@ -1570,7 +1586,7 @@ fn camera_window(
     let c = &request.camera;
     let (right, up, back) = c.basis();
     let half_vertical = if c.fov > 0.0 { (c.fov * 0.5).tan() } else { c.half_height() };
-    let half_horizontal = half_vertical * f64::from(film[0]) / f64::from(film[1]);
+    let half_horizontal = half_vertical * f64::from(sensor[0]) / f64::from(sensor[1]);
     if !(0.00001..=10_000.0).contains(&half_vertical) || !(0.00001..=10_000.0).contains(&half_horizontal) {
         return Err(invalid("camera projection outside experimental Render v2 limits"));
     }
@@ -1624,29 +1640,29 @@ fn camera_window(
         let [r, g_ext, blue, ior] = g.map_or([0.0; 4], |g| g.attenuation_ior);
         vec4(&mut b, [r, g_ext, blue], ior);
         let mut planes = g.and_then(|g| g.prism_planes).unwrap_or([[0.0; 4]; 5]);
-        if let Some(g) = g {
-            if let Some([lo, hi]) = g.ideal_opaque_box {
-                // Box-only descriptor; prism plane interpretation is unchanged.
-                planes[0] = [lo[0], lo[1], lo[2], f32::from(g.ideal_contact_mode)];
-                planes[1] = [hi[0], hi[1], hi[2], 0.0];
-                if let Some(occurrence) = g.crossing_opaque_occurrence {
-                    planes[4] = [occurrence as f32, 0.0, 0.0, 1.0];
+        if let Some(g) = g
+            && let Some([lo, hi]) = g.ideal_opaque_box
+        {
+            // Box-only descriptor; prism plane interpretation is unchanged.
+            planes[0] = [lo[0], lo[1], lo[2], f32::from(g.ideal_contact_mode)];
+            planes[1] = [hi[0], hi[1], hi[2], 0.0];
+            if let Some(occurrence) = g.crossing_opaque_occurrence {
+                planes[4] = [occurrence as f32, 0.0, 0.0, 1.0];
+            }
+            match g.ideal_contact_mode {
+                // Prescribed passive power fractions.
+                2 => planes[2] = [0.25, 0.5, 0.75, 0.0],
+                // Explicit synthetic absolute complex indices n+i*k, not
+                // a reconstruction from a material's existing RGB F0.
+                3 => {
+                    planes[2] = [0.20, 0.82, 1.35, 0.0];
+                    planes[3] = [3.1, 2.4, 1.9, 0.0];
                 }
-                match g.ideal_contact_mode {
-                    // Prescribed passive power fractions.
-                    2 => planes[2] = [0.25, 0.5, 0.75, 0.0],
-                    // Explicit synthetic absolute complex indices n+i*k, not
-                    // a reconstruction from a material's existing RGB F0.
-                    3 => {
-                        planes[2] = [0.20, 0.82, 1.35, 0.0];
-                        planes[3] = [3.1, 2.4, 1.9, 0.0];
-                    }
-                    4 => {
-                        let material = g.rough_bond_material.ok_or_else(|| scene_error("Penumbra rough bond has no explicit optical material"))?;
-                        [planes[2], planes[3]] = material.gpu_planes();
-                    }
-                    _ => {}
+                4 => {
+                    let material = g.rough_bond_material.ok_or_else(|| scene_error("Penumbra rough bond has no explicit optical material"))?;
+                    [planes[2], planes[3]] = material.gpu_planes();
                 }
+                _ => {}
             }
         }
         for [x, y, z, offset] in planes {
@@ -1990,7 +2006,15 @@ impl ImageExecutor for Executor {
         // Each buffer must fit independently even when the host lease fits.
         let binding_limit = self.gpu.geometry_binding_limit();
         if triangles * core::TRIANGLE_BYTES > binding_limit || 2 * triangles * core::NODE_BYTES > binding_limit {
-            return Err(JobError::new(ErrorCode::LimitExceeded, "Penumbra geometry buffers exceed the device binding envelope"));
+            return Err(JobError::new(
+                ErrorCode::LimitExceeded,
+                format!(
+                    "Penumbra geometry buffers exceed the device binding envelope: triangle upper bound {} B, node upper bound {} B, binding {} B",
+                    triangles * core::TRIANGLE_BYTES,
+                    2 * triangles * core::NODE_BYTES,
+                    binding_limit
+                ),
+            ));
         }
         let geometry_bytes = triangles * 164 + vertices * 48 + faces * 256;
         let pixel_scratch_bytes = pixels * 240;
@@ -2059,7 +2083,7 @@ impl ImageExecutor for Executor {
         if let Some(maps) = request.textures.as_deref() {
             textured::certify_dielectric_metallic(maps, scene, cancel)?;
         }
-        let (studio, d, rgb) = benchmark_lighting(image_lighting_options(o, &request), request.camera.target, &self.gpu)?;
+        let (studio, d, rgb) = benchmark_lighting(image_lighting_options(o, request), request.camera.target, &self.gpu)?;
         let mut glass = optical_volumes(scene, request, o, self.workload)?;
         let _ = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
         let mut geometry = lower_scene_profile(
