@@ -25,7 +25,8 @@
 //! continued (`on_the_held_pieces`'s reading, here at every line). A leaf not proved is
 //! halved, at most [`MAX_DEPTH`] times; a box's part on a leaf still open takes the direct
 //! enclosure ([`partials_on`]) where its range is asked for, and nothing where a Taylor form
-//! is.
+//! is. A box much narrower than its leaf halves the leaf first (`RowFace::sharpen`): the
+//! order-`MAX_S` term a box takes from its leaf scales with the leaf's width, not the box's.
 
 use core::array::from_fn;
 
@@ -57,6 +58,23 @@ const OVER: usize = MAX_S + 1;
 /// leaf is proved after one).
 pub const MAX_DEPTH: u32 = 6;
 
+/// How much wider than a box a leaf it is read on may be before the box halves it
+/// ([`RowFace::sharpen`]). A box's partials hold the term of order `MAX_S` from the leaf's
+/// range at the box's distance from the leaf's middle, up to the leaf's half width, not the
+/// box's: on a leaf at most this many times the box, that term shrinks with the box at
+/// order `MAX_S` as the box is cut, which a fixed leaf does not. The box's size is its
+/// wider side, s or t: a box narrow in s alone (a cell along a line of constant s) is cut
+/// along t, where a finer leaf does not narrow it.
+const SHARPEN: f64 = 4.0;
+
+/// The most halvings of a leaf, those for its proof and those a box asks for together.
+pub const MAX_SHARPEN: u32 = 16;
+
+/// A box no wider than this many ulps of its s, in s and in t, is a point up to the
+/// roundings that made it (a curve's point enclosed in intervals, the strips' ends): it
+/// halves no leaf, as a point does not.
+const ROUNDED_ULPS: f64 = 1024.0;
+
 /// A leaf's rows' coefficients: by row (`H0`, `H1`, `H2`), by component (x, y, z, and the
 /// weight), by order in s (normalized: the `i`-th derivative over `i!`).
 type Rows<const N: usize> = [[[Ivl; N]; 4]; 3];
@@ -83,6 +101,10 @@ struct Leaf {
     leader: usize,
     /// Its rows, `None` where they are not enclosed.
     rows: Option<Proved>,
+    /// The halvings from the part of the leader's piece it lies in.
+    depth: u32,
+    /// Not to be halved again: a half's rows were not enclosed.
+    firm: bool,
 }
 
 /// A round read by its rows: its definition and, by the net's piece along s, the leaves
@@ -122,6 +144,79 @@ impl<'a> RowFace<'a> {
             .and_then(Option::as_deref)
             .unwrap_or(&[]))
     }
+
+    /// The leaves of the net's piece `kk` that meet `s` halved while they are wider than
+    /// [`SHARPEN`] times `size` (a box's wider side; none for a point or a box of a few
+    /// roundings, [`ROUNDED_ULPS`]), both halves proved, at most [`MAX_SHARPEN`] halvings
+    /// deep; a leaf whose half is not proved is kept whole and not halved again.
+    fn sharpen(&mut self, k: &Kernel, net: &Nurbs, kk: usize, s: Ivl, size: f64) -> Result<()> {
+        let rounded = ROUNDED_ULPS * f64::EPSILON * cmax(1.0, cmax(s.lo.abs(), s.hi.abs()));
+        if size.is_nan() || size <= rounded {
+            return Ok(());
+        }
+        let limit = SHARPEN * size;
+        let mut i = first_meeting(self.leaves_of(k, net, kk)?, s);
+        let mut piece = None;
+        while let Some(leaf) = self
+            .leaves
+            .get(kk)
+            .and_then(Option::as_ref)
+            .and_then(|l| l.get(i))
+        {
+            if leaf.s.lo > s.hi {
+                break;
+            }
+            let (lo, hi, m) = (leaf.s.lo, leaf.s.hi, leaf.s.mid());
+            let halve = leaf.rows.is_some()
+                && !leaf.firm
+                && leaf.depth < MAX_SHARPEN
+                && hi - lo > limit
+                && lo < m
+                && m < hi;
+            if !halve {
+                i += 1;
+                continue;
+            }
+            let (leader, depth) = (leaf.leader, leaf.depth + 1);
+            if piece.is_none() {
+                piece = proving(def_piece_at(k, &mut self.def, net, kk))?;
+            }
+            let halves = match &piece {
+                Some(p) => (
+                    prove(k, &self.def, net, kk, p, Ivl::new(lo, m), leader)?,
+                    prove(k, &self.def, net, kk, p, Ivl::new(m, hi), leader)?,
+                ),
+                None => (None, None),
+            };
+            let Some(list) = self.leaves.get_mut(kk).and_then(Option::as_mut) else {
+                break;
+            };
+            let leaf = |lo: f64, hi: f64, rows| Leaf {
+                s: Ivl::new(lo, hi),
+                leader,
+                rows: Some(rows),
+                depth,
+                firm: false,
+            };
+            match (halves, list.get_mut(i)) {
+                ((Some(a), Some(b)), Some(slot)) => {
+                    *slot = leaf(lo, m, a);
+                    list.insert(i + 1, leaf(m, hi, b));
+                }
+                (_, Some(slot)) => {
+                    slot.firm = true;
+                    i += 1;
+                }
+                (_, None) => break,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The first of `leaves` (in ascending s, apart) that does not end below `s`.
+fn first_meeting(leaves: &[Leaf], s: Ivl) -> usize {
+    leaves.partition_point(|l| l.s.hi < s.lo)
 }
 
 /// The round's partials over the box `u x v` of its `(u, v)` in the net's piece `(ku, kv)`,
@@ -154,13 +249,18 @@ pub fn rows_partials(
     let (b, swapped) = (f.def.b, f.def.swapped);
     let (s, t) = st_of(&f.def, u.lo, u.hi, v.lo, v.hi)?;
     let point = s.lo == s.hi;
+    f.sharpen(k, net, kk, s, cmax(s.hi - s.lo, t.hi - t.lo))?;
+    let leaves = f.leaves_of(k, net, kk)?;
     let mut out: Option<Partials<Ivl>> = None;
     // the parts of s on a leaf not proved, with the leader's piece, enclosed directly below
     let mut open = Vec::new();
     let mut leader = None;
     let mut covered = s.lo;
     let mut whole = true;
-    for leaf in f.leaves_of(k, net, kk)? {
+    for leaf in leaves.iter().skip(first_meeting(leaves, s)) {
+        if leaf.s.lo > s.hi {
+            break;
+        }
         let (lo, hi) = (cmax(s.lo, leaf.s.lo), cmin(s.hi, leaf.s.hi));
         if !(lo < hi || (point && lo == hi)) {
             continue;
@@ -482,7 +582,13 @@ fn build_leaves(k: &Kernel, d: &mut GnDefFace<'_>, net: &Nurbs, kk: usize) -> Re
                 stack.push((Ivl::new(s.lo, m), depth + 1));
                 continue;
             }
-            out.push(Leaf { s, leader, rows });
+            out.push(Leaf {
+                s,
+                leader,
+                rows,
+                depth,
+                firm: false,
+            });
         }
     }
     Ok(out)
