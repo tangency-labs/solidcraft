@@ -709,6 +709,18 @@ impl View {
     pub fn shows_turn(&self) -> bool {
         self.rotation != 0.0 && !matches!(self.kind, ViewKind::Flat { .. })
     }
+
+    /// What its label calls it: its words and letter (`VIEW B`). A section is named by its cutting
+    /// line, so its letter reads twice about a dash (`B-B`, #26386): the words a made label carries
+    /// are not its name and read as none, and words of its own read before it. None without a label.
+    /// The sheet label and every list that names the view read this, so they agree (#28975).
+    pub fn called(&self) -> Option<String> {
+        let label = self.label.as_ref()?;
+        let section = matches!(self.kind, ViewKind::Section { .. });
+        let words = if section && label.words == VIEW_WORDS { "" } else { label.words.as_str() };
+        let named = if section { format!("{}-{}", label.letter, label.letter) } else { label.letter.clone() };
+        Some(if words.is_empty() { named } else { format!("{words} {named}") })
+    }
 }
 
 /// What occurrence paths a view may choose, saved or asked for: at most [`MAX_PATHS`] in each list
@@ -986,8 +998,9 @@ impl Drawing {
         }
         let resolved = self.resolve_view(view.id)?;
         view.break_map(resolved.scale.value)?;
-        require(resolved.visual_style.value == VisualStyle::Visible && resolved.reference_style.value == VisualStyle::Visible, || {
-            "not supported yet: broken views with hidden lines or shading".into()
+        let lines_only = |style: VisualStyle| matches!(style, VisualStyle::Visible | VisualStyle::VisibleHidden);
+        require(lines_only(resolved.visual_style.value) && lines_only(resolved.reference_style.value), || {
+            "not supported yet: broken views with shading".into()
         })?;
         require(resolved.overlays.value.is_empty(), || "not supported yet: overlays on a broken view".into())?;
         require(view.centre_marks.is_none(), || "not supported yet: automatic centre marks on a broken view".into())
@@ -1003,12 +1016,22 @@ impl Drawing {
                 && child.kind.parent().is_some_and(|id| broken.binary_search(&id).is_ok())
         });
         require(!marked_child, || "not supported yet: a section trace or detail marker on a broken parent view".into())?;
-        let linear = self
-            .dimensions
-            .iter()
-            .filter(|dimension| broken.binary_search(&dimension.view).is_ok())
-            .all(|dimension| matches!(dimension.kind, DimensionKind::Linear { .. } | DimensionKind::Length { .. }));
-        require(linear, || "not supported yet: a non-linear dimension on a broken view".into())?;
+        let linear = self.dimensions.iter().filter(|dimension| broken.binary_search(&dimension.view).is_ok()).all(|dimension| {
+            // Each of these is laid out between its anchors, which the break moves with the
+            // geometry; a shaft's length between its end faces and its diameter between its
+            // silhouettes are among them.
+            matches!(
+                dimension.kind,
+                DimensionKind::Linear { .. }
+                    | DimensionKind::Length { .. }
+                    | DimensionKind::Faces { .. }
+                    | DimensionKind::Silhouettes { .. }
+                    | DimensionKind::Cylinder { .. }
+            )
+        });
+        require(linear, || {
+            "not supported yet: a non-linear dimension (an angle, radial, sphere, cone, chain, baseline or ordinate one) on a broken view".into()
+        })?;
         let mut contents = self.with_contents(broken);
         contents.views.clear();
         contents.dimensions.clear();
@@ -1240,10 +1263,7 @@ impl Drawing {
         let after = |words: &str, what: String| if words.is_empty() { what } else { format!("{words} {what}") };
         let scale = self.resolve_view(id).ok().map(|resolved| resolved.scale.value).filter(|scale| self.sheet_scale(view.sheet) != Some(*scale));
         let turn = view.shows_turn().then(|| format!("{}°", format!("{:.2}", view.rotation).trim_end_matches('0').trim_end_matches('.')));
-        let section = matches!(view.kind, ViewKind::Section { .. });
-        let words = if section && label.words == VIEW_WORDS { "" } else { label.words.as_str() };
-        let named = if section { format!("{}-{}", label.letter, label.letter) } else { label.letter.clone() };
-        let letter = label.show_letter.then(|| after(words, named));
+        let letter = label.show_letter.then(|| view.called()).flatten();
         let lines: Vec<String> = [
             match (letter, turn) {
                 (Some(letter), Some(turn)) => Some(format!("{letter} {turn}")),

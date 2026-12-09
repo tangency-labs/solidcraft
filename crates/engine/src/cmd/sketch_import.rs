@@ -62,7 +62,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_DXF_CONTRACT)
         .output(output_schema_for::<ExportDxfResult>)
-        .params("sketch?: id|name (default active); path?: file to write (else the DXF text is returned); units?: \"design\" | \"in\" | \"inch\" | \"mm\" | \"cm\" | \"m\" | \"ft\" (default mm); layer?: profile layer name (default \"0\"); layers?: \"single\" | \"roles\" (default \"single\": all on `layer`; \"roles\": outer on \"OUTLINE\", holes on \"CUT\"); join?: bool (default false: R12 LINE/ARC; true: closed loops as LWPOLYLINE with arc bulges)"),
+        .params("sketch?: id|name (default active); path?: file to write (else the DXF text is returned); units?: \"design\" | \"in\" | \"inch\" | \"mm\" | \"cm\" | \"m\" | \"ft\" (default mm); layer?: profile layer name (default \"0\"); layers?: \"single\" | \"roles\" (default \"single\": all on `layer`; \"roles\": outer on \"OUTLINE\", holes on \"CUT\"); join?: bool (default false: R12 LINE/ARC; true: closed loops as LWPOLYLINE with arc bulges). Construction curves are left out; with a path, a sketch with nothing else to write is refused"),
     CommandSpec::new("sketch.export_svg", "Save As SVG", crate::checked!("sketch.export_svg", export_svg))
         .icon("svg")
         .noundo()
@@ -1153,6 +1153,10 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
     };
 
     if let Some(path) = str_(p, "path").filter(|x| !x.trim().is_empty()) {
+        // An empty file looks saved and then opens as nothing (#29037).
+        if entity_count == 0 {
+            return Err(bad(cmd, "the sketch has no curves to export (construction curves are left out), so no file was written"));
+        }
         solidcraft_io::vfs::write(path, text.as_bytes()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
         let exported = DxfExported::Written { path: path.to_string(), entities: entity_count };
         return reply(cmd, ExportDxfResult { exported, param_warnings: Vec::new() });
@@ -2553,6 +2557,21 @@ EOF
 
     /// `curves: exact` writes the spline as SPLINE and the ellipse as one ELLIPSE (the flat
     /// pattern's exact path), and they read back as those curves.
+    #[test]
+    fn export_dxf_refuses_to_write_a_file_with_no_curves() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 0], [40, 0]], "construction": true})).unwrap();
+        let path = std::env::temp_dir().join(format!("solidcraft-empty-{}.dxf", std::process::id()));
+        for params in [json!({"path": path}), json!({"path": path, "layers": "roles"})] {
+            let err = s.execute("sketch.export_dxf", &params).unwrap_err().to_string();
+            assert!(err.contains("no curves to export"), "{err}");
+            assert!(!path.exists(), "no file is written");
+        }
+        // Asked for the text, the count already says there is nothing in it.
+        assert_eq!(s.execute("sketch.export_dxf", &json!({})).unwrap()["entities"], 0);
+    }
+
     #[test]
     fn export_dxf_curves_exact_writes_spline_and_ellipse() {
         let mut s = dxf_curves_sketch();
