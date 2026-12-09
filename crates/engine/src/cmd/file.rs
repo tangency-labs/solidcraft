@@ -3101,7 +3101,7 @@ fn rename_design(s: &mut Session, from: &str, to: &str) {
         }
     }
     // Annotate mode's entry finds its place the same way.
-    if let Some(entry) = s.annotating.as_mut() {
+    if let Some(entry) = s.mode.as_mut() {
         follow(&mut entry.doc);
         if let Some(top) = entry.undo_top.as_mut() {
             follow(top);

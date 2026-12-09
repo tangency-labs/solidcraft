@@ -283,6 +283,7 @@ pub(crate) mod measure_sel;
 mod measure_shape;
 mod mesh;
 mod metadata;
+pub mod mode;
 mod model_selection;
 pub(crate) mod motion;
 mod motion_simulate;
@@ -673,7 +674,8 @@ impl CommandSpec {
                 Err("not available on a sheet sketch".into())
             }
             (Part::Drawing, false) => Err("open a drawing first (drawing.open, or drawing.create)".into()),
-            _ => (self.enabled)(s),
+            // A mode open (Assemble) refuses the commands its row blocks (`mode.rs`).
+            _ => mode::gate(s, self).and_then(|()| (self.enabled)(s)),
         }
     }
     /// [`CommandSpec::allowed`] for one call: a model sketch tool whose `sketch` parameter names

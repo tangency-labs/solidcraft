@@ -937,6 +937,12 @@ pub fn inner_undoable() -> bool {
 /// A command running inside another (its parameters are already in component frames).
 pub struct Nested;
 
+/// How many commands are running on this thread: 0 outside any, 1 inside a command asked for
+/// directly, more inside a command that command runs for itself.
+pub(crate) fn depth() -> u32 {
+    DEPTH.with(std::cell::Cell::get)
+}
+
 impl Nested {
     /// Enter command `id`; true when it is the outermost one.
     pub fn enter(id: &str) -> (Nested, bool) {
