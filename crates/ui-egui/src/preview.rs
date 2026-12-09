@@ -907,9 +907,9 @@ fn shapes_loft(cmds: &[(String, Value)]) -> bool {
     })
 }
 
-/// Tool previews already stream in `poll`. New-body extrusions, face offsets, fillets and
-/// chamfers instead build their full result; allow successful intermediate distances (a
-/// fillet's radii, a chamfer's distances and angle) only within the same setup. Preserve selections, feature identity, extent mode, revision and colours. The
+/// Tool previews already stream in `poll`. New-body extrusions, face offsets, fillets,
+/// chamfers and drafts instead build their full result; allow successful intermediate distances (a
+/// fillet's radii, a chamfer's distances and angle, a draft's angle) only within the same setup. Preserve selections, feature identity, extent mode, revision and colours. The
 /// exact job key still ensures the latest distance is computed and errors never go stale.
 fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option<u64> {
     if let Some(key) = motion_key(cmds, revision, colors) {
@@ -934,6 +934,9 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             // swap has its own setup, so the previous side's result is discarded.
             "solid.fillet" => &["radius", "radius2", "mid", "distance", "distance2"],
             "solid.chamfer" => &["distance", "distance2", "angle"],
+            // An angle typed on the way to another (1 on the way to 15) is dropped as soon as
+            // the next is typed, not waited for; other faces or another plane are a new setup.
+            "solid.draft" => &["angle"],
             // Every value is its own setup: a count, spacing or extent typed on the way to
             // another (a spacing of 1 on the way to 15 over an 80 mm extent makes 81 copies) is
             // left behind as soon as the next is typed, not waited for (#8523).
