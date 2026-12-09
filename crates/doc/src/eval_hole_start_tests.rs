@@ -8,11 +8,23 @@ use std::cell::Cell;
 
 thread_local! {
     static CLASSIFIED: Cell<usize> = const { Cell::new(0) };
+    static KERNEL_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Counts one classification of a target body for the mouth test.
 pub(super) fn count() {
     CLASSIFIED.with(|c| c.set(c.get() + 1));
+}
+
+/// Counts one call of the kernel's classification for a hole's start, of one point or of many.
+pub(super) fn count_class() {
+    KERNEL_CALLS.with(|c| c.set(c.get() + 1));
+}
+
+fn kernel_calls(run: impl FnOnce()) -> usize {
+    KERNEL_CALLS.with(|c| c.set(0));
+    run();
+    KERNEL_CALLS.with(Cell::get)
 }
 
 fn classified(run: impl FnOnce()) -> usize {
@@ -31,7 +43,7 @@ fn old_mouth_scan(st: &ModelState, f: &Feature, p: Vec3) -> bool {
 }
 
 fn new_mouth_scan(st: &ModelState, f: &Feature, p: Vec3) -> bool {
-    p.is_finite() && hole_targets(st, f).iter().any(|b| over_a_mouth_of(b, p))
+    p.is_finite() && hole_targets(st, f).iter().any(|b| over_a_mouth_of(b, p, || b.body.classify_point(p)))
 }
 
 fn feature(json: serde_json::Value) -> FeatureKind {
@@ -160,5 +172,153 @@ fn bench_hole_start_classifications() {
     for far in [0, 10, 50, 200] {
         let (old, new) = counts(far, Vec3::new(50.0, 50.0, 40.0));
         println!("| spot in the air, {far} distant bodies | {old} | {new} | x{:.0} |", old as f64 / new.max(1) as f64);
+    }
+}
+
+/// A hole's spots are classified against each body in one call, and a start's point once a body
+/// (#28828): the spots and starts are the old ones, bit for bit.
+mod classify_once {
+    use super::*;
+
+    fn bits(v: Vec3) -> [u64; 3] {
+        [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]
+    }
+
+    /// The old loop: each spot on its own, classified again in each body.
+    fn old_spots(st: &ModelState, points: &[Vec3], dir: Vec3, scope: &[String], from_inside: bool) -> Vec<[u64; 3]> {
+        points.iter().map(|&p| bits(hole_on_surface_in(st, p, dir, scope, from_inside))).collect()
+    }
+
+    fn new_spots(st: &ModelState, points: &[Vec3], dir: Vec3, scope: &[String], from_inside: bool) -> Vec<[u64; 3]> {
+        holes_on_surface(st, points, dir, scope, from_inside).into_iter().map(bits).collect()
+    }
+
+    /// The old start of a hole in no component on a model with no mesh: the mouth test and each
+    /// surface hit classify `p` again.
+    fn old_surface_start(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> (Vec3, bool) {
+        if new_mouth_scan(st, f, p) {
+            return (p, false);
+        }
+        let (anywhere, on_boundary) = hole_on_surface_hit(st, p, dir, &[], true);
+        if on_boundary || anywhere == p {
+            return (anywhere, false);
+        }
+        if let Some((q, planar)) = brep_face_start(st, p, dir) {
+            return (q, planar && ahead_of(p, dir, q));
+        }
+        let targets = hole_targets(st, f);
+        let scope: Vec<String> = targets.iter().map(|b| b.name.clone()).collect();
+        let at = if targets.len() == st.bodies.len() { anywhere } else { hole_on_surface(st, p, dir, &scope) };
+        (at, ahead_of(p, dir, at))
+    }
+
+    fn random_points(seed: u64, n: usize) -> Vec<Vec3> {
+        let mut rng = Lcg(seed);
+        (0..n).map(|_| Vec3::new(rng.unit() * 140.0 - 20.0, rng.unit() * 140.0 - 20.0, rng.unit() * 30.0 - 10.0)).collect()
+    }
+
+    #[test]
+    fn spots_land_where_they_did_at_random_and_edge_points() {
+        let (model, _, _) = plate_with_bore(3);
+        let st = model.state();
+        let tol = st.bodies.iter().find(|b| b.name == "Plate").unwrap().body.tolerance();
+        let mut points = random_points(0x28828, 120);
+        // On the top face, its tolerance above it and twice that, on the bottom face, on the
+        // bore's rim and in its air, over and in the far boxes, and the same spot twice.
+        points.extend([10.0, 10.0 + tol, 10.0 + 2.0 * tol, 0.0].map(|z| Vec3::new(20.0, 30.0, z)));
+        points.extend(
+            [(60.0, 50.0, 10.0), (50.0, 50.0, 5.0), (310.0, 10.0, 30.0), (335.0, 5.0, 10.0), (20.0, 30.0, 10.0)].map(|(x, y, z)| Vec3::new(x, y, z)),
+        );
+        let check = |points: &[Vec3]| {
+            for dir in [Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.6, 0.0, -0.8)] {
+                for scope in [Vec::new(), vec!["Plate".to_owned()]] {
+                    for from_inside in [true, false] {
+                        assert_eq!(
+                            old_spots(&st, points, dir, &scope, from_inside),
+                            new_spots(&st, points, dir, &scope, from_inside),
+                            "{dir:?} {scope:?}"
+                        );
+                    }
+                }
+            }
+        };
+        check(&points);
+        // A spot the kernel cannot classify fails the one call: each spot then asks on its own.
+        points.extend([Vec3::new(50.0, 20.0, f64::INFINITY), Vec3::new(f64::NAN, 20.0, 10.0)]);
+        check(&points);
+    }
+
+    #[test]
+    fn a_body_is_classified_once_for_all_the_spots() {
+        let (model, _, _) = plate_with_bore(3);
+        let st = model.state();
+        let points: Vec<Vec3> = (0..48).map(|k| Vec3::new(10.0 + 10.0 * (k % 8) as f64, 10.0 + 12.0 * (k / 8) as f64, 10.0)).collect();
+        let dir = Vec3::new(0.0, 0.0, -1.0);
+        let old = kernel_calls(|| {
+            old_spots(&st, &points, dir, &[], true);
+        });
+        let new = kernel_calls(|| {
+            new_spots(&st, &points, dir, &[], true);
+        });
+        assert_eq!((old, new), (48, 1));
+    }
+
+    #[test]
+    fn a_start_is_where_it_was_and_its_point_is_classified_once_a_body() {
+        let (model, doc, id) = plate_with_bore(3);
+        let st = model.state();
+        let f = doc.feature(id).unwrap();
+        let mut plate_only = f.clone();
+        plate_only.participants = vec!["Plate".to_owned()];
+        let dir = Vec3::new(0.0, 0.0, -1.0);
+        let mut points = random_points(0x5eed, 80);
+        points.extend(
+            [(20.0, 30.0, 10.0), (50.0, 50.0, 10.0), (60.0, 50.0, 10.0), (310.0, 10.0, 30.0), (50.0, 50.0, f64::INFINITY)]
+                .map(|(x, y, z)| Vec3::new(x, y, z)),
+        );
+        for g in [f, &plate_only] {
+            for &p in &points {
+                let (old, new) = (old_surface_start(&st, g, p, dir), hole_surface_start(&st, g, p, dir));
+                assert_eq!((bits(old.0), old.1), (bits(new.0), new.1), "{p:?}");
+            }
+        }
+        // A start on the plate's top face: the mouth test and the surface hit both ask the plate,
+        // which the kernel classified twice and now once.
+        let p = Vec3::new(20.0, 30.0, 10.0);
+        let mut mouth = 0;
+        let hit = kernel_calls(|| {
+            mouth = classified(|| {
+                let _ = old_surface_start(&st, f, p, dir);
+            });
+        });
+        let new = kernel_calls(|| {
+            let _ = hole_surface_start(&st, f, p, dir);
+        });
+        assert_eq!((mouth + hit, new), (2, 1));
+    }
+
+    #[test]
+    fn a_body_only_one_spot_asks_keeps_no_classes_and_its_spot_asks_alone() {
+        let (model, _, _) = plate_with_bore(4);
+        let st = model.state();
+        // One spot over each far box and one on the plate: each body has a single spot to classify.
+        let points: Vec<Vec3> = [(310.0, 10.0, 30.0), (340.0, 10.0, 30.0), (370.0, 10.0, 30.0), (400.0, 10.0, 30.0), (20.0, 30.0, 10.0)]
+            .map(|(x, y, z)| Vec3::new(x, y, z))
+            .into();
+        let dir = Vec3::new(0.0, 0.0, -1.0);
+        let eps = hole_surface_eps(&st);
+        for b in &st.bodies {
+            assert!(hole_points_classes(b, &points, 0, dir, eps).is_empty(), "{}", b.name);
+        }
+        for from_inside in [true, false] {
+            assert_eq!(old_spots(&st, &points, dir, &[], from_inside), new_spots(&st, &points, dir, &[], from_inside));
+        }
+        let old = kernel_calls(|| {
+            old_spots(&st, &points, dir, &[], true);
+        });
+        let new = kernel_calls(|| {
+            new_spots(&st, &points, dir, &[], true);
+        });
+        assert_eq!((old, new), (5, 5));
     }
 }

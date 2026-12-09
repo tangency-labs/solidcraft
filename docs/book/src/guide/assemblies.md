@@ -72,15 +72,19 @@ anything. A grounded part refuses Move until it is ungrounded, and `component.cr
 
 **Assemble mode: drag and spin parts into place.** Parts move loosely only in Assemble mode, so an
 assembly never moves when you didn't mean it to. Click **Assemble › Assemble Mode › Start**. Leave
-with **Finish** or Esc twice. Starting a sketch or Annotate mode also leaves it. Outside the mode, a
-drag on a free part draws a selection box, and Move, Align and Joints still place parts from
-anywhere. In the mode, a right drag on a free part spins it about its centre like a trackball, as
-one undo step.
+with **Finish** or Esc twice: everything you did in the mode becomes one undo step. **Cancel
+Assemble** (command search) leaves it and puts every part back where it was when the mode began;
+Undo brings the work back. Starting a sketch or Annotate mode also leaves it, keeping what you did.
+While the mode is open, commands that make or change geometry (Extrude, Fillet, construction
+planes, sheet metal, Forms) are greyed with "Finish Assemble first"; components, joints, positions,
+the view, drawings and rendering still work. Outside the mode, a drag on a free part draws a
+selection box, and Move, Align and Joints still place parts from anywhere. In the mode, a right
+drag on a free part spins it about its centre like a trackball.
 
 **Drag a part to put it somewhere else.** In Assemble mode, press the left button on a part and
 drag: the part follows the pointer, the point you grabbed moving in the plane through it that
 faces the view, and stays where you let go, with its position captured. The whole drag is one
-undo step, and Escape during the drag puts the part back. The drag moves the outermost placement
+step while the mode is open, and Escape during the drag puts the part back. The drag moves the outermost placement
 holding the part that is not grounded, whichever component is active: a part inside a free
 subassembly moves the whole subassembly, and a part inside a grounded one moves inside it. Moving a
 definition shared by several placements moves it in all of them, as Move does. A grounded part
