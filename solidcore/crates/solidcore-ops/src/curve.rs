@@ -970,17 +970,28 @@ pub fn point_at_arc_length(
 }
 
 /// `curve`'s arc length over `interval` (or its natural range when `None`) and the point
-/// halfway along it: [`arc_length`], then [`point_at_arc_length`] at half that length. `None`
-/// where either refuses, the length is not finite and positive, or the point is not finite.
+/// halfway along it, via [`solidcore::query::api_queries::curve_length_and_midpoint`]: what
+/// [`arc_length`], then [`point_at_arc_length`] at half that length give. `None` where either
+/// refuses, the length is not finite and positive, or the point is not finite.
 pub fn length_and_midpoint(curve: &Curve, interval: Option<[f64; 2]>) -> Option<(f64, [f64; 3])> {
-    let length = arc_length(curve, interval).ok()?;
-    if !(length.is_finite() && length > 0.0) {
-        return None;
-    }
-    let mid = point_at_arc_length(curve, interval, false, length * 0.5)
-        .ok()?
-        .point;
-    mid.iter().all(|c| c.is_finite()).then_some((length, mid))
+    let range = checked_interval(curve, interval).ok()?;
+    let record = solidcore_convert::curve(curve).ok()?;
+    let found =
+        run("curve::length_and_midpoint", |k| {
+            let made = match from_parameters(k, &record, range) {
+                Ok(made) => made,
+                Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
+                Err(e) => return Err(e),
+            };
+            Ok(solidcore::query::api_queries::curve_length_and_midpoint(
+                k,
+                &made.curve,
+                &made.interval,
+            )
+            .map_err(crate::error::status))
+        });
+    let (length, mid) = found.ok()?.ok()??;
+    Some((length, [mid.x, mid.y, mid.z]))
 }
 
 /// Measure `curve`'s total arc length over `interval` (or its natural range when `None`) and

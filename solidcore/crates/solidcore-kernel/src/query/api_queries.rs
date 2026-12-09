@@ -1811,6 +1811,25 @@ pub fn curve_point_at_arc_length(
     })
 }
 
+/// `curve`'s arc length over `interval` and the point halfway along it: [`curve_arc_length`],
+/// then [`curve_point_at_arc_length`] at half that length from the start. `Ok(None)` where the
+/// length is not finite and positive or the point is not finite.
+///
+/// # Errors
+/// Those of [`curve_arc_length`] and [`curve_point_at_arc_length`].
+pub fn curve_length_and_midpoint(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+) -> Result<Option<(f64, Point3)>> {
+    let length = curve_arc_length(k, curve, interval)?;
+    if !(length.is_finite() && length > 0.0) {
+        return Ok(None);
+    }
+    let mid = curve_point_at_arc_length(k, curve, interval, false, length * 0.5)?.point;
+    Ok((mid.x.is_finite() && mid.y.is_finite() && mid.z.is_finite()).then_some((length, mid)))
+}
+
 /// Measure `curve`'s total arc length over `interval` and sample it at each fraction in
 /// `fractions` (clamped to `[0, 1]`).
 ///
@@ -4135,6 +4154,77 @@ mod tests {
         // Invalid inputs are refused cleanly.
         assert!(curve_point_at_arc_length(&k, &line, &ivl, false, -1.0).is_err());
         assert!(curve_point_at_arc_length(&k, &line, &ivl, false, f64::NAN).is_err());
+    }
+
+    /// `curve_length_and_midpoint` gives, to the bit, what `curve_arc_length` and then
+    /// `curve_point_at_arc_length` at half that length give, each on a kernel of its own, on a
+    /// line, an arc, a polyline and a cubic B-spline; `None` for an interval of no length.
+    #[test]
+    fn curve_length_and_midpoint_is_the_two_queries_in_turn() {
+        let frame = crate::eval::Frame {
+            origin: [1.0, 2.0, 3.0],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        };
+        let cases = [
+            (
+                crate::eval::Curve::Line {
+                    start: [0.0, 0.0, 0.0],
+                    end: [40.0, 3.0, 1.0],
+                },
+                [0.0, 1.0],
+            ),
+            (
+                crate::eval::Curve::Circle { frame, radius: 4.0 },
+                [0.3, core::f64::consts::PI],
+            ),
+            (
+                crate::eval::Curve::Polyline {
+                    points: vec![[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [3.0, 4.0, 0.0]],
+                },
+                [0.0, 2.0],
+            ),
+            (
+                crate::eval::Curve::Spline {
+                    knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                    points: vec![
+                        [0.0, 0.0, 0.0],
+                        [10.0, 5.0, 0.0],
+                        [20.0, -3.0, 2.0],
+                        [30.0, 4.0, 1.0],
+                    ],
+                },
+                [0.0, 1.0],
+            ),
+        ];
+        let bits = |l: f64, p: Point3| (l.to_bits(), [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
+        for (case, (record, range)) in cases.iter().enumerate() {
+            let made = |k: &Kernel| {
+                crate::curve::from_parameters::from_parameters(k, record, *range).unwrap()
+            };
+            let (k1, k2, k3) = (Kernel::default(), Kernel::default(), Kernel::default());
+            let (m1, m2, m3) = (made(&k1), made(&k2), made(&k3));
+            let length = curve_arc_length(&k1, &m1.curve, &m1.interval).unwrap();
+            let mid = curve_point_at_arc_length(&k2, &m2.curve, &m2.interval, false, length * 0.5)
+                .unwrap()
+                .point;
+            let (l, p) = curve_length_and_midpoint(&k3, &m3.curve, &m3.interval)
+                .unwrap()
+                .unwrap();
+            assert_eq!(bits(l, p), bits(length, mid), "case {case}");
+        }
+        let k = Kernel::default();
+        let line = Curve::from(
+            crate::primitive::api_curves::create_line_segment(
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let none = Extent1d::from_min_max(0.5, 0.5);
+        assert!(curve_length_and_midpoint(&k, &line, &none)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
