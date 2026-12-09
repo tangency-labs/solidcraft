@@ -315,15 +315,18 @@ fn point_through_two_edges_accepts_preselected_axes() {
         let mut h = Harness::new();
         h.app.run("construct.axis.two_points", json!({"a":{"point":[0,0,20]},"b":{"point":[60,40,20]},"name":"DiagA"})).unwrap();
         h.app.run("construct.axis.two_points", json!({"a":{"point":[60,0,20]},"b":{"point":[0,40,20]},"name":"DiagB"})).unwrap();
-        let a = Sel::Axis { name: first.into() };
-        let b = Sel::Axis { name: second.into() };
+        // A construction axis as the view picks it, with its feature id (#28984); X and Y have none.
+        let feature = |name: &str| h.app.session.doc.find_feature(name).map(|f| f.id);
+        let (fa, fb) = (feature(first), feature(second));
+        let a = Sel::Axis { name: first.into(), feature: fa };
+        let b = Sel::Axis { name: second.into(), feature: fb };
         h.app.session.selection = vec![a.clone(), b.clone()];
         let d = Dialog::for_command(&h.app, "construct.point.two_edges").unwrap();
         assert_eq!(d.inputs[0].items, vec![a], "{first}, {second}: First edge takes axis");
         assert_eq!(d.inputs[1].items, vec![b], "{first}, {second}: Second edge takes axis");
         let commands = apply_commands(&h.app, &d).unwrap();
-        assert_eq!(commands[0].1["a"], json!({"axis": first}));
-        assert_eq!(commands[0].1["b"], json!({"axis": second}));
+        assert_eq!(commands[0].1["a"], json!({"axis": Sel::pick_key(first, fa)}));
+        assert_eq!(commands[0].1["b"], json!({"axis": Sel::pick_key(second, fb)}));
         for (command, params) in commands {
             h.app.run(&command, params).unwrap();
         }
@@ -341,12 +344,14 @@ fn point_through_two_edges_picks_construction_axes() {
         h.app.tree.collapsed.insert("c0/features".into());
         h.app.run("construct.axis.two_points", json!({"a":{"point":[0,0,20]},"b":{"point":[60,40,20]},"name":"DiagA"})).unwrap();
         h.app.run("construct.axis.two_points", json!({"a":{"point":[60,0,20]},"b":{"point":[0,40,20]},"name":"DiagB"})).unwrap();
-        h.app.session.selection = vec![Sel::Axis { name: "DiagA".into() }];
+        let feature = |name: &str| h.app.session.doc.find_feature(name).map(|f| f.id);
+        let (diag_a, diag_b) = (feature("DiagA"), feature("DiagB"));
+        h.app.session.selection = vec![Sel::Axis { name: "DiagA".into(), feature: diag_a }];
         h.app.start("construct.point.two_edges");
         h.frames(4);
-        let axis_b = Sel::Axis { name: "DiagB".into() };
+        let axis_b = Sel::Axis { name: "DiagB".into(), feature: diag_b };
         let d = h.app.dialog.as_ref().unwrap();
-        assert_eq!(d.candidate(&h.app.session, &Hit::Axis { name: "DiagB".into() }), Some(axis_b.clone()));
+        assert_eq!(d.candidate(&h.app.session, &Hit::Axis { name: "DiagB".into(), feature: diag_b }), Some(axis_b.clone()));
         assert!(fits(d.inputs[0].accept, &Sel::Edge { body: "Body1".into(), index: 0, point: Vec3::ZERO }));
         assert!(fits(d.inputs[0].accept, &Sel::SketchCurve { id: "l1".into(), sketch: None }));
         let target = if browser { json!({"handle":"row:DiagB"}) } else { json!({"world":[60,0,20]}) };

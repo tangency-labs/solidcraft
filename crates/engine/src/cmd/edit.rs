@@ -2626,13 +2626,10 @@ fn sel_hash(x: &Sel) -> u64 {
     std::mem::discriminant(x).hash(&mut h);
     match x {
         Sel::Occurrence { path } => path.hash(&mut h),
-        Sel::Body { name }
-        | Sel::Plane { name }
-        | Sel::ConstructionPoint { name }
-        | Sel::Axis { name }
-        | Sel::SketchPoint { id: name }
-        | Sel::SketchMidpoint { id: name }
-        | Sel::SketchConstraint { id: name } => name.hash(&mut h),
+        Sel::Plane { name, feature } | Sel::ConstructionPoint { name, feature } | Sel::Axis { name, feature } => (name, feature).hash(&mut h),
+        Sel::Body { name } | Sel::SketchPoint { id: name } | Sel::SketchMidpoint { id: name } | Sel::SketchConstraint { id: name } => {
+            name.hash(&mut h)
+        }
         Sel::Edge { body, index, point: p } | Sel::Face { body, index, point: p } => {
             (body, index).hash(&mut h);
             point(p, &mut h);
