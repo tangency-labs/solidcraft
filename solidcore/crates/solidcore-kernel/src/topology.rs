@@ -766,9 +766,10 @@ pub struct Brep {
 }
 
 /// [`Brep::mark_geometry_writes`]' log, if marked. Its `Debug` shows nothing of it: no
-/// result reads it, and a B-rep printed whole prints the same with or without one.
+/// result reads it, and a B-rep printed whole prints the same with or without one. Boxed, so
+/// a `Brep` grows by one pointer, not by the log.
 #[derive(Default)]
-pub(crate) struct GeometryWriteLog(Option<GeometryWrites>);
+pub(crate) struct GeometryWriteLog(Option<Box<GeometryWrites>>);
 
 impl core::fmt::Debug for GeometryWriteLog {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -2132,7 +2133,7 @@ impl Brep {
             edgeuses: WriteLog::new(self.edgeuses.stamp()),
             faces: WriteLog::new(self.faces.stamp()),
         };
-        *self.geometry_writes = GeometryWriteLog(Some(writes));
+        *self.geometry_writes = GeometryWriteLog(Some(Box::new(writes)));
     }
 
     /// The edges, edge uses and faces written since [`Brep::mark_geometry_writes`] for
