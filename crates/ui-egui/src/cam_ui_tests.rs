@@ -302,6 +302,79 @@ fn applying_a_different_selected_profile_or_sketch_changes_the_form() {
 }
 
 #[test]
+fn editing_applies_a_different_selected_profile_or_sketch() {
+    let mut h = lab();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Circles"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [8, 10], "radius": 4})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [32, 10], "radius": 4})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Other"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [52, 10], "radius": 4})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    define_tool(&mut h);
+    fill(&mut h, "cam.setup.create", |_| {});
+
+    let sketch = h.app.session.doc.features.iter().find(|f| f.name == "Circles").unwrap().id;
+    let other = h.app.session.doc.features.iter().find(|f| f.name == "Other").unwrap().id;
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 1 }];
+    fill(&mut h, "cam.op.contour", |f| {
+        let Form::Op(op) = f else { panic!("not an operation form") };
+        op.bottom = "-3 mm".into();
+        op.stepdown = "3 mm".into();
+    });
+
+    // Editing to another profile of the same sketch keeps the sketch and changes the indices.
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+    let listed = h.app.session.execute("cam.list", &json!({})).unwrap();
+    let setup = &listed["setups"][0];
+    let op = &setup["operations"][0];
+    let Some(Form::Op(edit)) = edit_form(&h.app, setup, op) else { panic!("no edit form") };
+    assert_eq!((edit.sketch.as_str(), edit.profiles.as_slice()), ("Circles", [1].as_slice()));
+    h.app.manufacture.form = Some(Form::Op(edit));
+    h.frames(2);
+    h.step(&json!({"widget": "Use selected profile(s)"})).unwrap();
+    let Some(Form::Op(form)) = h.app.manufacture.form.as_ref() else { panic!("no operation form") };
+    assert_eq!((form.sketch.as_str(), form.profiles.as_slice()), ("Circles", [0].as_slice()));
+    apply(&mut h.app);
+    assert_eq!(h.app.manufacture.error, None);
+    let listed = h.app.session.execute("cam.list", &json!({})).unwrap();
+    let op = &listed["setups"][0]["operations"][0];
+    assert_eq!(op["geometry"]["sketch"].as_u64(), Some(sketch));
+    assert_eq!(op["geometry"]["profiles"], json!({"type": "indices", "indices": [0]}));
+    let cut: Vec<_> = paths(&mut h.app).iter().flatten().filter(|p| p.1).map(|p| p.0).collect();
+    assert!(!cut.is_empty());
+    for point in &cut {
+        assert!((point.x - 8.0).hypot(point.y - 10.0) <= 7.05, "{point:?}");
+        assert!((point.x - 32.0).hypot(point.y - 10.0) > 16.9, "{point:?}");
+    }
+
+    // Editing to a profile of another sketch moves the operation to that sketch.
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch: other, index: 0 }];
+    let listed = h.app.session.execute("cam.list", &json!({})).unwrap();
+    let setup = &listed["setups"][0];
+    let op = &setup["operations"][0];
+    let Some(Form::Op(edit)) = edit_form(&h.app, setup, op) else { panic!("no edit form") };
+    assert_eq!((edit.sketch.as_str(), edit.profiles.as_slice()), ("Circles", [0].as_slice()));
+    h.app.manufacture.form = Some(Form::Op(edit));
+    h.frames(2);
+    h.step(&json!({"widget": "Use selected profile(s)"})).unwrap();
+    let Some(Form::Op(form)) = h.app.manufacture.form.as_ref() else { panic!("no operation form") };
+    assert_eq!((form.sketch.as_str(), form.profiles.as_slice()), ("Other", [0].as_slice()));
+    apply(&mut h.app);
+    assert_eq!(h.app.manufacture.error, None);
+    let listed = h.app.session.execute("cam.list", &json!({})).unwrap();
+    let op = &listed["setups"][0]["operations"][0];
+    assert_eq!(op["geometry"]["sketch"].as_u64(), Some(other));
+    assert_eq!(op["geometry"]["profiles"], json!({"type": "indices", "indices": [0]}));
+    let cut: Vec<_> = paths(&mut h.app).iter().flatten().filter(|p| p.1).map(|p| p.0).collect();
+    assert!(!cut.is_empty());
+    for point in &cut {
+        assert!((point.x - 52.0).hypot(point.y - 10.0) <= 7.05, "{point:?}");
+        assert!((point.x - 8.0).hypot(point.y - 10.0) > 16.9, "{point:?}");
+    }
+}
+
+#[test]
 fn changing_the_sketch_dropdown_clears_stale_indices_and_applies_all_profiles() {
     let mut h = lab();
     h.app.run("sketch.create", json!({"plane": "XY", "name": "Circles"})).unwrap();
