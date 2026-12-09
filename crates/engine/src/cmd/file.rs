@@ -8455,6 +8455,26 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(on_disk.contains("Largest file to open") && on_disk.contains(solidcraft_io::limits::how_to_raise()), "{on_disk}");
     }
 
+    /// A design with sketches and no bodies has no geometry to lose: saving it says nothing about
+    /// the model cache (T-4784).
+    #[test]
+    fn sketch_only_design_save_gives_no_cache_warning() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("solidcraft-cache-sketch-only-{}.sc", std::process::id()));
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"}))?;
+        s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [20, 10]}))?;
+        s.execute("sketch.finish", &json!({}))?;
+        assert!(s.model.state().bodies.is_empty() && s.model.results.iter().all(|r| r.error.is_none()));
+        let bytes = s.design_container(solidcraft_io::DesignCompression::Fast, false, false)?;
+        let reader = DesignContainerReader::new(Cursor::new(bytes.as_slice()))?;
+        assert_eq!(missing_save_cache(&s, true, None, Some(&reader)), None);
+        let saved = s.execute("file.save", &json!({"path": path}))?;
+        assert!(saved.get("cache_not_saved").is_none() && saved.get("warnings").is_none(), "{saved}");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.bak", path.display()));
+        Ok(())
+    }
+
     #[test]
     fn ink_only_design_does_not_need_a_model_cache() -> Result<()> {
         let mut s = Session::default();
