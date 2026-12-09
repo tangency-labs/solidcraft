@@ -205,37 +205,50 @@ pub fn sorted(mut entries: Vec<Entry>, sort: LibrarySort) -> Vec<Entry> {
     entries
 }
 
-/// How many folders deep a folder card's count looks, and how many directory entries it reads in all:
-/// a library on a network drive or with a huge tree does not stall its listing.
+/// How many folders deep a folder card's count looks, and how many folders it opens in all: a
+/// library on a network drive or with a huge tree does not stall its listing.
 const COUNT_DEPTH: usize = 6;
-const COUNT_READS: usize = MAX_ENTRIES * 5;
+const COUNT_FOLDERS: usize = MAX_ENTRIES;
 
 /// How many designs and parts a folder holds, the ones in its subfolders included (0 when it can't
 /// be read). A folder that holds only subfolders says how many parts they hold, so the card is
-/// worth opening (ticket 5546). Hidden entries are left out as in the listing; a linked folder is
-/// followed, to a limit of depth and entries read, so a link back up the tree ends.
+/// worth opening (ticket 5546). Entries the listing leaves out (a leading `.` or `~`) are left out
+/// here too, and a folder is told from a part by being a folder first (`assembly.step/` is a
+/// folder, as in [`list`]). A folder is counted once even when links lead to it again, so a link
+/// back up the tree adds nothing. A folder's own parts are counted before any subfolder is read, so
+/// the number never falls below what the folder holds directly; in a tree so large that the limits
+/// of depth and folders opened cut the walk short, the parts beyond them are not counted.
 fn parts_in(dir: &Path) -> usize {
-    fn walk(dir: &Path, depth: usize, reads: &mut usize) -> usize {
+    fn walk(dir: &Path, depth: usize, reads: &mut usize, seen: &mut std::collections::HashSet<PathBuf>) -> usize {
+        // The same folder reached again, through a link: its parts are already counted.
+        if !seen.insert(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())) {
+            return 0;
+        }
         let Ok(read) = std::fs::read_dir(dir) else { return 0 };
-        let mut count = 0;
-        for item in read.flatten() {
-            if *reads >= COUNT_READS {
-                break;
-            }
-            *reads += 1;
-            if item.file_name().to_string_lossy().starts_with('.') {
+        let (mut count, mut folders) = (0, Vec::new());
+        for item in read.flatten().take(MAX_ENTRIES) {
+            let name = item.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name.starts_with('~') {
                 continue;
             }
             let path = item.path();
-            if Kind::of(&path).is_some() {
+            let is_dir = item.file_type().map(|t| if t.is_symlink() { path.is_dir() } else { t.is_dir() }).unwrap_or(false);
+            if is_dir {
+                folders.push(path);
+            } else if Kind::of(&path).is_some() {
                 count += 1;
-            } else if depth < COUNT_DEPTH && item.file_type().map(|t| if t.is_symlink() { path.is_dir() } else { t.is_dir() }).unwrap_or(false) {
-                count += walk(&path, depth + 1, reads);
             }
+        }
+        for folder in folders {
+            if depth >= COUNT_DEPTH || *reads >= COUNT_FOLDERS {
+                break;
+            }
+            *reads += 1;
+            count += walk(&folder, depth + 1, reads, seen);
         }
         count
     }
-    walk(dir, 0, &mut 0)
+    walk(dir, 0, &mut 0, &mut std::collections::HashSet::new())
 }
 
 fn root(app: &SolveApp) -> Option<PathBuf> {
@@ -1182,6 +1195,26 @@ mod tests {
         assert_eq!(inner[0].count, 3, "dir1 counts its own two and the one in dir2");
         let deepest = list(&h.dir.join("part").join("dir1")).unwrap();
         assert_eq!(deepest.iter().find(|e| e.name == "dir2").unwrap().count, 1);
+    }
+
+    /// The count leaves out what the listing leaves out, treats `assembly.step/` as a folder, and
+    /// counts a folder once even when a link leads back to it.
+    #[test]
+    fn a_folder_card_count_follows_the_listing_rules() {
+        let h = crate::scenario::Harness::new();
+        let top = h.dir.join("top");
+        std::fs::create_dir_all(top.join("~cache")).unwrap();
+        std::fs::write(top.join("~cache").join("a.step"), "x").unwrap();
+        std::fs::create_dir_all(top.join("assembly.step")).unwrap();
+        std::fs::write(top.join("assembly.step").join("one.step"), "x").unwrap();
+        std::fs::write(top.join("assembly.step").join("two.step"), "x").unwrap();
+        std::fs::write(top.join("own.step"), "x").unwrap();
+        assert_eq!(parts_in(&top), 3, "own, and the two inside the folder named like a part; not the ~cache one");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&top, top.join("back")).unwrap();
+            assert_eq!(parts_in(&top), 3, "a link back to the folder adds nothing");
+        }
     }
 
     #[test]
