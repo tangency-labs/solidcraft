@@ -140,9 +140,9 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                         return;
                     }
                     // A refused line is drawn again, for the same view: sent as it is, it would
-                    // only be refused again.
+                    // only be refused again. The status names the tool, as the command's own does.
                     Err(error) => {
-                        app.set_status(error, true);
+                        app.set_status(crate::friendly_error("drawing.view.section", &error), true);
                         draft = Draft { sheet: draft.sheet, parent: draft.parent, ..Draft::default() };
                     }
                 }
@@ -262,7 +262,8 @@ mod tests {
         on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(150.0, 190.0), true);
         assert_eq!(h.app.session.undo.len(), undo, "the line is refused, nothing is made");
         let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
-        assert!(said.contains("cross"), "the status says why: {said}");
+        assert!(said.starts_with("Section View: ") && said.contains("cross"), "the status names the tool and says why: {said}");
+        assert!(!said.contains("invalid parameters"), "without the engine's prefix: {said}");
         let draft = h.app.drawing_workspace.section.unwrap_or_default();
         assert_eq!((draft.start, draft.end, draft.parent, draft.sheet), (None, None, Some(front), Some(sheet)), "back to the first click, for the same view");
         on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(110.0, 150.0), true);
