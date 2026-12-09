@@ -389,6 +389,18 @@ pub(super) fn against_bodies(s: &Session, occurrences: &[u64]) -> Result<Vec<Aga
         .collect())
 }
 
+/// A body's exact box where `frame` places it: its eight corners carried there, the least box
+/// around them. One implementation for the checks that prefilter pairs by exact boxes apart.
+pub(super) fn world_box(local: Aabb3, frame: &Mat) -> Aabb3 {
+    let mut world = Aabb3::EMPTY;
+    for c in 0..8 {
+        let pick = |bit: usize, lo: f64, hi: f64| if c & bit == 0 { lo } else { hi };
+        let corner = Vec3::new(pick(1, local.min.x, local.max.x), pick(2, local.min.y, local.max.y), pick(4, local.min.z, local.max.z));
+        world.add(solidcraft_doc::apply_point(frame, corner));
+    }
+    world
+}
+
 /// Where a body stands in the world of `doc`: the occurrences of its path, one after the other,
 /// then the body's offset.
 pub(super) fn path_frame(doc: &Document, path: &[u64], offset: &Mat) -> Result<Mat> {
@@ -843,15 +855,6 @@ impl ContactGeometry {
         max_booleans: usize,
     ) -> std::result::Result<f64, String> {
         let target = member_pair(a, b);
-        let world_box = |local: Aabb3, frame: &Mat| {
-            let mut world = Aabb3::EMPTY;
-            for c in 0..8 {
-                let pick = |bit: usize, lo: f64, hi: f64| if c & bit == 0 { lo } else { hi };
-                let corner = Vec3::new(pick(1, local.min.x, local.max.x), pick(2, local.min.y, local.max.y), pick(4, local.min.z, local.max.z));
-                world.add(apply_point(frame, corner));
-            }
-            world
-        };
         let mut total = 0.0;
         for (ia, ib, ma, mb) in &self.pairs {
             if member_pair(&ma.0, &mb.0) != target {

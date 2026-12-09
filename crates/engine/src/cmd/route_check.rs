@@ -559,15 +559,6 @@ fn solved_interference(
     deadline: Option<web_time::Instant>,
     cmd: &str,
 ) -> Result<RouteSolvedInterference> {
-    let world_box = |local: solidcraft_geom::Aabb3, frame: &solidcraft_doc::Mat| {
-        let mut world = solidcraft_geom::Aabb3::EMPTY;
-        for c in 0..8 {
-            let pick = |bit: usize, lo: f64, hi: f64| if c & bit == 0 { lo } else { hi };
-            let corner = Vec3::new(pick(1, local.min.x, local.max.x), pick(2, local.min.y, local.max.y), pick(4, local.min.z, local.max.z));
-            world.add(solidcraft_doc::apply_point(frame, corner));
-        }
-        world
-    };
     let apart = |a: &solidcraft_geom::Aabb3, b: &solidcraft_geom::Aabb3| {
         a.max.x < b.min.x || b.max.x < a.min.x || a.max.y < b.min.y || b.max.y < a.min.y || a.max.z < b.min.z || b.max.z < a.min.z
     };
@@ -583,25 +574,32 @@ fn solved_interference(
         };
         let requested = as_values(requested);
         let reached = as_values(reached);
+        // The budget is looked at before the body is built: past it, no pose pays for a sweep
+        // whose pairs cannot be queried anyway.
+        let budget_out = queries >= MAX_SOLVED_QUERIES || deadline.is_some_and(|d| web_time::Instant::now() >= d);
         // One swept body a pose: every part's verdict reads the same cable `shape` reports.
         let mut unbuilt = None;
-        let body = match solved {
-            Ok(shape) => match shape.arcs(SWEEP_ARC_TURN) {
-                Some(segs) => match solidcraft_doc::swept_cable_body(od / 2.0, &segs) {
-                    Ok(body) => Some(body),
-                    Err(e) => {
-                        unbuilt = Some(format!("the solved cable's body could not be built at this pose: {e}"));
+        let body = if budget_out {
+            None
+        } else {
+            match solved {
+                Ok(shape) => match shape.arcs(SWEEP_ARC_TURN) {
+                    Some(segs) => match solidcraft_doc::swept_cable_body(od / 2.0, &segs) {
+                        Ok(body) => Some(body),
+                        Err(e) => {
+                            unbuilt = Some(format!("the solved cable's body could not be built at this pose: {e}"));
+                            None
+                        }
+                    },
+                    None => {
+                        unbuilt = Some("the solved cable turns too sharply at this pose to sweep its body along".into());
                         None
                     }
                 },
-                None => {
-                    unbuilt = Some("the solved cable turns too sharply at this pose to sweep its body along".into());
+                Err(e) => {
+                    unbuilt = Some(unbuilt_reason(e));
                     None
                 }
-            },
-            Err(e) => {
-                unbuilt = Some(unbuilt_reason(e));
-                None
             }
         };
         let cable_box = match &body {
@@ -609,7 +607,20 @@ fn solved_interference(
             None => None,
         };
         let mut parts = Vec::with_capacity(targets.len());
-        if body.is_none() {
+        if body.is_none() && unbuilt.is_none() {
+            // The budget ran out before this pose: the shape solved, the check did not reach its
+            // body. Every part's pair is unchecked, with the reason.
+            for target in targets {
+                parts.push(RouteSolvedVerdict {
+                    part: target.name.clone(),
+                    body: target.body_name.clone(),
+                    result: RouteOverlap::Unchecked,
+                    reason: Some("the check's work or time budget ran out before this pose".into()),
+                    volume_mm3: None,
+                });
+            }
+            undecided += targets.len();
+        } else if body.is_none() {
             // No body stands: every part's pair at this pose is unchecked, and the reason says why.
             undecided += targets.len();
         }
@@ -627,7 +638,7 @@ fn solved_interference(
                 continue;
             };
             // Exact boxes apart: the bodies share nothing at all.
-            if cable_box.as_ref().is_some_and(|cable| apart(cable, &world_box(target.exact_box, frame))) {
+            if cable_box.as_ref().is_some_and(|cable| apart(cable, &super::contact_sweep::world_box(target.exact_box, frame))) {
                 parts.push(RouteSolvedVerdict {
                     part: target.name.clone(),
                     body: target.body_name.clone(),
@@ -694,17 +705,21 @@ fn solved_interference(
                     });
                     decided += 1;
                 }
-                // A sliver of shared volume under the app's noise floor, as `inspect.interference`
-                // takes it: not an overlap.
-                crate::cmd::interference::OverlapOutcome::Measured(_) => {
+                // A shared volume under the app's noise floor: real, but too small to count as
+                // an overlap — and not a certified separation either. The pair is left
+                // undecided, with what was measured.
+                crate::cmd::interference::OverlapOutcome::Measured(m) => {
                     parts.push(RouteSolvedVerdict {
                         part: target.name.clone(),
                         body: target.body_name.clone(),
-                        result: RouteOverlap::NoOverlap,
-                        reason: None,
-                        volume_mm3: None,
+                        result: RouteOverlap::Uncertain,
+                        reason: Some(format!(
+                            "the bodies share {:.1e} mm³, under the app's noise floor for their size: too small to count as an overlap, and not a certified separation",
+                            m.volume
+                        )),
+                        volume_mm3: Some(m.volume),
                     });
-                    decided += 1;
+                    undecided += 1;
                 }
                 crate::cmd::interference::OverlapOutcome::Unchecked { reason, .. } => {
                     parts.push(RouteSolvedVerdict {

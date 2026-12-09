@@ -440,7 +440,8 @@ pub struct RouteSolvedVerdict {
     /// Why the pair was left without a verdict, when it was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// The volume the two bodies share, in mm³, when an overlap was measured.
+    /// The volume the two bodies share, in mm³, when one was measured: an overlap, or the
+    /// sliver an `uncertain` verdict names.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub volume_mm3: Option<f64>,
 }
@@ -448,8 +449,10 @@ pub struct RouteSolvedVerdict {
 /// What the solved cable's body and a part's body come to at one pose. `no_overlap` is the
 /// bodies' interiors certified apart (pure contact counts: it says nothing about a positive
 /// gap); `overlap` is a shared volume above the app's noise floor, as `inspect.interference`
-/// takes it; `uncertain` is a pair the kernel could not decide; `unchecked` is a pair the check
-/// did not reach (a body that did not build, or its work or time budget ran out).
+/// takes it; `uncertain` is a pair the kernel could not decide, or a shared volume under that
+/// noise floor — real, but too small to count, and not a certified separation; `unchecked` is
+/// a pair the check did not reach (a body that did not build, or its work or time budget ran
+/// out).
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteOverlap {
