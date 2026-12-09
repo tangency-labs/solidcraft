@@ -6008,6 +6008,36 @@ fn a_kernel_offset_refusal_is_typed_for_a_caller_without_an_order() {
     }
 }
 
+/// solidcraft#29646: a kernel error an offset types into a bare status inside its call (a shell
+/// or a face move the kernel fails with no refusal of its own) leaves the kernel's own words for
+/// the caller to take, as a call failing with the kernel's error does; the shell said only
+/// "status 1001". A kernel error it types into a refusal of its own leaves none: the refusal
+/// says why.
+#[test]
+fn an_offset_typing_a_kernel_error_into_a_bare_status_keeps_the_kernels_words() {
+    all_fixes();
+    let kernel = solidcore::SolidError::sm_err("offset::the_routine");
+    let words = kernel.to_string();
+    drop(session::take_failure_detail());
+    let r: crate::Result<crate::Result<()>> =
+        run("shell", move |_| Ok(Err(super::status(kernel, &|_| None))));
+    let refused = r.unwrap().unwrap_err();
+    assert!(refused.is_generic_kernel_failure(), "{refused:?}");
+    assert_eq!(session::take_failure_detail(), Some(words));
+
+    let typed = solidcore::error::Failure::new(
+        "offset::the_routine",
+        solidcore::error::offset::OffsetFailure::SeamOpened {
+            face: solidcore::FaceId::from_index(0),
+        },
+    )
+    .into_error();
+    let r: crate::Result<crate::Result<()>> =
+        run("shell", move |_| Ok(Err(super::status(typed, &|_| None))));
+    assert!(!r.unwrap().unwrap_err().is_generic_kernel_failure());
+    assert_eq!(session::take_failure_detail(), None);
+}
+
 /// A built body that fails what its input did not names the input's entity the kernel's check
 /// names, by its index in the call's record order (#15035): an edge or vertex whose tolerance grew
 /// past its certificate's bound comes from record edge, vertex or face `i`, with both numbers (of

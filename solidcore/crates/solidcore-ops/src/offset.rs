@@ -59,7 +59,8 @@ const MAX_DISTANCE: f64 = 1e6;
 /// ([`typed`]); a face's surface the kernel refuses to extend as far as the faces beside it
 /// need, its `ExtendRefused` as it reaches the operation unwrapped, as
 /// [`OffsetRefusal::NotExtended`] (solidcraft#18802: [`crate::error::status`] gives it no type,
-/// so it read as a bare `SM_ERR`); else as [`crate::error::status`].
+/// so it read as a bare `SM_ERR`); else as [`crate::error::status`], the kernel's own words kept
+/// for the call's failure detail ([`crate::session::keep_words`]) where that is a bare status.
 fn status(e: SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>) -> Error {
     match typed(&e, index) {
         Some(r) => crate::session::noted(&e, r),
@@ -76,7 +77,12 @@ fn status(e: SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>) -> E
                 };
                 crate::session::noted(&e, r)
             }
-            e => kernel_status(e),
+            e => {
+                // typed here, inside the call, the kernel's words would never reach the caller,
+                // which then had only the status (solidcraft#29646)
+                crate::session::keep_words(&e);
+                kernel_status(e)
+            }
         },
     }
 }
