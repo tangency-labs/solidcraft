@@ -2211,6 +2211,29 @@ fn coincident_3d_accepts_a_model_vertex_and_the_whole_3d_line() {
     assert!(start.cross(direction).len() / direction.len() < 1e-7, "{start:?}, {direction:?}");
 }
 
+/// #29215: a corner included with Include 3D Geometry is a fixed 3D point, and a 3D line's end
+/// made coincident with it meets the corner itself, off the sketch plane, not its projection.
+#[test]
+fn a_3d_lines_end_meets_an_included_corner_where_it_is() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10}));
+    let sketch = sketch_3d_on_xy(&mut s);
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[1, 1, 12], [30, 2, 15]]}))["curves"][0].as_str().unwrap().to_string();
+    let link = run(&mut s, "sketch.include_3d", json!({"refs": [{"vertex": [40, 20, 10], "body": "Body1"}]}))["links"][0]["link"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let corner = {
+        let sk = s.doc.sketch(sketch).unwrap();
+        let wires = sk.link_wires(&link);
+        assert_eq!(wires.len(), 1, "the corner is one included 3D point");
+        sk.wires[wires[0]].id.clone()
+    };
+    let result = run(&mut s, "sketch.constraint.coincident", json!({"a": corner, "b": format!("{line}.start")}));
+    assert!(result["constraint"].is_string(), "{result}");
+    near(fit(&s, &line, 0), Vec3::new(40.0, 20.0, 10.0));
+}
+
 /// Parallel, Perpendicular and Collinear take a model edge picked with a drawn 3D line (#27810):
 /// the edge is included first, at its true height, and a refused pick leaves no included edge.
 #[test]
