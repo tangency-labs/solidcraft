@@ -381,24 +381,26 @@ fn reply(cmd: &str, r: impl serde::Serialize) -> Result<Value> {
 fn undo(s: &mut Session, _p: &Value) -> Result<Value> {
     let at = latest(&s.undo, s.history_part()).ok_or_else(|| nothing(s, "undo"))?;
     let prev = s.undo.get(at).cloned().ok_or_else(|| nothing(s, "undo"))?;
+    let steps = prev.steps;
     let now = go_to(s, prev, "edit.undo")?;
     s.undo.remove(at);
     let label = now.label.clone();
     s.redo.push(now);
     s.trim_step_evaluations();
-    reply("edit.undo", crate::schema::edit::UndoResult { undone: label, param_warnings: Vec::new() })
+    reply("edit.undo", crate::schema::edit::UndoResult { undone: label, undone_steps: (steps > 1).then_some(steps), param_warnings: Vec::new() })
 }
 
 fn redo(s: &mut Session, _p: &Value) -> Result<Value> {
     let at = latest(&s.redo, s.history_part()).ok_or_else(|| nothing(s, "redo"))?;
     let next = s.redo.get(at).cloned().ok_or_else(|| nothing(s, "redo"))?;
+    let steps = next.steps;
     let now = go_to(s, next, "edit.redo")?;
     s.redo.remove(at);
     let label = now.label.clone();
     s.undo.push(now);
     s.trim_undo_history();
     s.trim_step_evaluations();
-    reply("edit.redo", crate::schema::edit::RedoResult { redone: label, param_warnings: Vec::new() })
+    reply("edit.redo", crate::schema::edit::RedoResult { redone: label, redone_steps: (steps > 1).then_some(steps), param_warnings: Vec::new() })
 }
 
 const ASSISTANT_CONTRACT: crate::schema::TypedContract<crate::schema::edit::AssistantParams> = crate::schema::TypedContract::new();
@@ -478,8 +480,13 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     // undoing it again) takes the results it has.
     let was = Snapshot {
         part: snap.part,
+        steps: snap.steps,
         section: snap.section.as_ref().map(|_| s.section_state()),
-        evaluated: if snap.part.is_none() { s.model.kept_evaluation() } else { None },
+        evaluated: if snap.part.is_none() && s.keep_step_evaluations() && solidcraft_doc::step_evaluation_bytes() > 0 {
+            s.model.kept_evaluation()
+        } else {
+            None
+        },
         ..Snapshot::of(s, &snap.label)
     };
     // And the step's own, offered to the evaluation that takes the session there (`execute`
@@ -799,7 +806,7 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     doc.rename_feature_keys(&old, name);
     // The hidden list follows in `Session::refresh_from` (undo and redo too).
     for sel in &mut s.selection {
-        if let Sel::Plane { name: n } = sel
+        if let Sel::Plane { name: n, .. } = sel
             && *n == old
         {
             *n = name.to_string();
@@ -2282,7 +2289,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // Before the names: a point that keeps or loses its reference names a face or not.
-    keep_object_refs(&f, &mut nf, [sets_path(set, "extent.to_ref"), sets_path(set, "extent.from_ref")]);
+    keep_object_refs(&f, &mut nf, [sets_path(set, "extent.to_ref") || sets_path(set, "to_ref"), sets_path(set, "extent.from_ref")]);
     // New face points: their faces' names now. So are the points an edit sends even when they
     // equal the stored ones: that is how a broken reference is picked again (#16661), where
     // the stored name would be kept and fail the same way. An edit that sends no point (a new
@@ -2646,13 +2653,10 @@ fn sel_hash(x: &Sel) -> u64 {
     std::mem::discriminant(x).hash(&mut h);
     match x {
         Sel::Occurrence { path } => path.hash(&mut h),
-        Sel::Body { name }
-        | Sel::Plane { name }
-        | Sel::ConstructionPoint { name }
-        | Sel::Axis { name }
-        | Sel::SketchPoint { id: name }
-        | Sel::SketchMidpoint { id: name }
-        | Sel::SketchConstraint { id: name } => name.hash(&mut h),
+        Sel::Plane { name, feature } | Sel::ConstructionPoint { name, feature } | Sel::Axis { name, feature } => (name, feature).hash(&mut h),
+        Sel::Body { name } | Sel::SketchPoint { id: name } | Sel::SketchMidpoint { id: name } | Sel::SketchConstraint { id: name } => {
+            name.hash(&mut h)
+        }
         Sel::Edge { body, index, point: p } | Sel::Face { body, index, point: p } => {
             (body, index).hash(&mut h);
             point(p, &mut h);
@@ -3821,31 +3825,45 @@ fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String
     param_names
 }
 
-/// An extrude's To and From references (#8527) through an edit. The Extrude dialog reopens a
-/// reference as the point stored with it and sends that point back unchanged: the same point
-/// keeps the reference, so the extrude still follows it. Another point replaces it. An edit that
-/// gives a reference itself, or clears it, says what it is: `given` holds that for To and From.
-/// A point that keeps its reference names no face, so the name made for it goes. `new`'s names
-/// must already follow `new`'s picks as they are before the references come back.
+/// An extrude's To and From references, and a hole's To reference (#8527), through an edit. The
+/// Extrude and Hole dialogs reopen a reference as the point stored with it and send that point
+/// back unchanged: the same point keeps the reference, so the feature still follows it. Another
+/// point replaces it. An edit that gives a reference itself, or clears it, says what it is:
+/// `given` holds that for To and From. A point that keeps its reference names no face, so the
+/// name made for it goes. `new`'s names must already follow `new`'s picks as they are before the
+/// references come back.
 fn keep_object_refs(old: &Feature, new: &mut Feature, given: [bool; 2]) {
-    let (FeatureKind::Extrude { extent: a, .. }, FeatureKind::Extrude { extent: b, .. }) = (&old.kind, &mut new.kind) else { return };
     let same =
         |x: Option<solidcraft_doc::FacePick>, y: Option<solidcraft_doc::FacePick>| matches!((x, y), (Some(x), Some(y)) if x.0.dist(y.0) < 1e-6);
-    let named = b.named_picks();
-    if !given[0] {
-        b.to_ref = if same(a.to, b.to) { a.to_ref.clone() } else { None };
-    }
-    if !given[1] {
-        b.from_ref = if same(a.from, b.from) { a.from_ref.clone() } else { None };
-    }
-    let now = b.named_picks();
-    // The names follow the picks: To, then From. The From slot first, so the To slot stays put.
-    let from_at = usize::from(named[0]);
-    if named[1] && !now[1] && from_at < new.face_names.len() {
-        new.face_names.remove(from_at);
-    }
-    if named[0] && !now[0] && !new.face_names.is_empty() {
-        new.face_names.remove(0);
+    match (&old.kind, &mut new.kind) {
+        (FeatureKind::Extrude { extent: a, .. }, FeatureKind::Extrude { extent: b, .. }) => {
+            let named = b.named_picks();
+            if !given[0] {
+                b.to_ref = if same(a.to, b.to) { a.to_ref.clone() } else { None };
+            }
+            if !given[1] {
+                b.from_ref = if same(a.from, b.from) { a.from_ref.clone() } else { None };
+            }
+            let now = b.named_picks();
+            // The names follow the picks: To, then From. The From slot first, so the To slot stays put.
+            let from_at = usize::from(named[0]);
+            if named[1] && !now[1] && from_at < new.face_names.len() {
+                new.face_names.remove(from_at);
+            }
+            if named[0] && !now[0] && !new.face_names.is_empty() {
+                new.face_names.remove(0);
+            }
+        }
+        (FeatureKind::Hole { to: a, to_ref: was, .. }, FeatureKind::Hole { to: b, to_ref: is, points, .. }) if !given[0] => {
+            let named = is.is_none() && b.is_some();
+            *is = if same(*a, *b) { was.clone() } else { None };
+            // The names follow the picks: the position, when it is one, then To.
+            let to_at = usize::from(points.is_none());
+            if named && is.is_some() && to_at < new.face_names.len() {
+                new.face_names.remove(to_at);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -4046,6 +4064,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         };
         parameters.entry("convention").or_insert_with(|| json!(convention));
     }
+    // The Stitch dialog does not send this script option. Preserve it unless explicitly changed.
+    if let FeatureKind::Stitch { allow_open: true, .. } = &old.kind
+        && cid == "surface.stitch"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("allow_open").or_insert_with(|| json!(true));
+    }
     // The Surface Extrude window has no start offset to show or send, so an edit that names
     // none keeps the stored one instead of moving the walls back to the sketch plane. An edit
     // that names one still replaces it.
@@ -4214,11 +4239,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("grow").or_insert_with(|| json!(grow));
     }
-    if let FeatureKind::Thread { continuous_flanks, .. } = &old.kind
+    if let FeatureKind::Thread { continuous_flanks, cone_tip, .. } = &old.kind
         && cid == "solid.thread"
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("continuous_flanks").or_insert_with(|| json!(continuous_flanks));
+        // An older thread keeps its ends' ring cut, and so the names saved on its faces.
+        parameters.entry("cone_tip").or_insert_with(|| json!(cone_tip));
     }
     // A thread saved before holes were sized by their nominal diameter keeps the size it had
     // when it is edited without naming one. Its face kept as drawn (`face_as_drawn`, a Thread's
@@ -4261,6 +4288,30 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("from_position").or_insert_with(|| json!(true));
+    }
+    // The Hole dialog reopens a To reference as the point stored with it and sends that point
+    // back (#8527). The trial drills to the reference itself: a plane's stored point is its
+    // origin, which can lie behind the hole, so as a plain point it would be refused. A hole kept
+    // in its component's frame is shown where the component puts it; the point sent is read in
+    // that frame, as `hole_with` reads it.
+    let sent_to = |to: cad_values::Vec3, in_component: bool| {
+        if in_component && crate::frames::mapped() {
+            solidcraft_doc::mat_inverse(&s.active_component_frame()).map(|inverse| solidcraft_doc::apply_point(&inverse, to))
+        } else {
+            Some(to)
+        }
+    };
+    if let FeatureKind::Hole { to: Some(stored), to_ref: Some(r), position_in_component, .. } = &old.kind
+        && cid == "solid.hole"
+        && params
+            .get("to")
+            .and_then(crate::params::vec3)
+            .and_then(|to| sent_to(to, *position_in_component))
+            .is_some_and(|to| to.dist(stored.0) < 1e-6)
+        && let Ok(reference) = serde_json::to_value(&r.0)
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.insert("to".into(), reference);
     }
     // A hole saved before an explicit direction was kept still mirrors one that leaves its face.
     // A redefine that gives a different direction is the user's explicit direction: it is kept as
@@ -4617,6 +4668,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let given = match &new.kind {
         FeatureKind::Extrude { extent, .. } => [extent.to_ref.is_some(), extent.from_ref.is_some()],
+        FeatureKind::Hole { to_ref, .. } => [to_ref.is_some(), false],
         _ => [false; 2],
     };
     keep_object_refs(&old, &mut new, given);

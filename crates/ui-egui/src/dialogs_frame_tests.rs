@@ -1,14 +1,13 @@
 use crate::test_support::run_all;
 use cad_values::Vec3;
 use serde_json::json;
-use solidcraft_engine::Session;
 
 use super::*;
 use crate::Services;
 use crate::dialogs::{Dialog, apply_commands, for_feature as edit_dialog};
 
 fn app_with(cmds: &[(&str, Value)]) -> SolveApp {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     for (id, p) in cmds {
         s.execute(id, p).unwrap();
     }
@@ -544,7 +543,7 @@ fn vertex_construction_point_sketch_point_and_midpoint_picks_all_make_pairs() {
         &mut d,
         &[
             corner(0., 0., 0.),
-            Sel::ConstructionPoint { name: "Apex".into() },
+            Sel::ConstructionPoint { name: "Apex".into(), feature: None },
             Sel::SketchPoint { id: format!("{marks}:m1") },
             Sel::Vertex { body: "Box".into(), point: middle },
         ],
@@ -1464,7 +1463,7 @@ fn a_centreline_is_hovered_within_8_px_and_clicked_to_select() {
     assert_eq!(picked_tubes(&mut app), ["pair1"]);
     assert!(super::click_tube(&mut app, &centreline("pair1")));
     assert!(picked_tubes(&mut app).is_empty(), "a second click takes it out of the selection");
-    assert!(!super::click_tube(&mut app, &crate::viewport::Hit::Axis { name: "X".into() }), "only a centreline");
+    assert!(!super::click_tube(&mut app, &crate::viewport::Hit::Axis { name: "X".into(), feature: None }), "only a centreline");
     // A right-click on a centreline selects it and opens its menu: one item, Remove Tube.
     app.viewport.hover = Some(centreline("pair1"));
     assert!(super::open_menu(&mut app, middle));
@@ -3163,8 +3162,10 @@ fn trim_from_picked_members_and_targets() {
     let mut d = app.dialog.clone().unwrap();
     assert_eq!(d.inputs[0].items, [Sel::Body { name: "Rail".into() }], "the selected member is picked");
     assert!(apply_commands(&app, &d).is_err(), "nothing to trim to yet");
-    d.inputs[1].items =
-        vec![Sel::Face { body: "Post".into(), index: 0, point: cad_values::Vec3::new(22.5, 0.0, 0.0) }, Sel::Plane { name: "YZ".into() }];
+    d.inputs[1].items = vec![
+        Sel::Face { body: "Post".into(), index: 0, point: cad_values::Vec3::new(22.5, 0.0, 0.0) },
+        Sel::Plane { name: "YZ".into(), feature: None },
+    ];
     let t = trim(&mut d);
     t.end = 1;
     t.gap = "2 mm".into();
@@ -3234,7 +3235,7 @@ fn a_point_or_line_target_extends_the_member_to_it() {
     app.session.selection = vec![Sel::Body { name: "Rail".into() }];
     app.start("frame.trim");
     let mut d = app.dialog.clone().unwrap();
-    d.inputs[1].items = vec![Sel::ConstructionPoint { name: "Stop".into() }];
+    d.inputs[1].items = vec![Sel::ConstructionPoint { name: "Stop".into(), feature: None }];
     let c = apply_commands(&app, &d).unwrap();
     assert_eq!(c[0].1["to"], json!([{"point": {"construct_point": "Stop"}}]), "{}", c[0].1);
     d.inputs[1].items = vec![Sel::ExternalSketchCurve { sketch, id: "l1".into() }];
@@ -3257,14 +3258,14 @@ fn a_point_or_line_target_extends_the_member_to_it() {
     )
     .unwrap();
     let e = edit_dialog(&app, f, None).unwrap();
-    assert_eq!(e.inputs[1].items, [Sel::ConstructionPoint { name: "Stop".into() }]);
+    assert_eq!(e.inputs[1].items, [Sel::ConstructionPoint { name: "Stop".into(), feature: None }]);
 
     // A saved point goes back as the feature saved it, not as the pick that shows it: the
     // origin of the design here, a fixed point a snap leaves behind.
     let snap = json!({"type": "snap", "of": {"type": "edge", "at": [0, 0, 0]}, "kind": "middle", "at": [400, 30, 0]});
     let mut e = edit_dialog(&app, f, None).unwrap();
     let Kind::FrameTrim(t) = &mut e.kind else { panic!("not a trim") };
-    t.point_refs = vec![(Sel::ConstructionPoint { name: "Stop".into() }, snap.clone())];
+    t.point_refs = vec![(Sel::ConstructionPoint { name: "Stop".into(), feature: None }, snap.clone())];
     let c = apply_commands(&app, &e).unwrap();
     assert_eq!(c[0].1["params"]["to"], json!([{"point": snap}]), "{}", c[0].1);
 }
@@ -3465,11 +3466,11 @@ fn a_changed_member_face_target_follows_its_actual_face() {
 #[test]
 fn editing_a_trim_resolves_a_renamed_construction_plane_by_id() {
     let mut app = post_and_rail();
-    app.run("construct.plane.offset", json!({"base": "YZ", "offset": 150, "name": "Cut"})).unwrap();
+    let cut = app.run("construct.plane.offset", json!({"base": "YZ", "offset": 150, "name": "Cut"})).unwrap()["feature"].as_u64();
     let trim = app.run("frame.trim", json!({"members": ["Rail"], "to": {"plane": "Cut"}})).unwrap()["feature"].clone();
     app.run("timeline.rename", json!({"feature": "Cut", "name": "Renamed cut"})).unwrap();
     let d = edit_dialog(&app, trim.as_u64().unwrap(), None).unwrap();
-    assert_eq!(d.inputs[1].items, [Sel::Plane { name: "Renamed cut".into() }]);
+    assert_eq!(d.inputs[1].items, [Sel::Plane { name: "Renamed cut".into(), feature: cut }]);
     let c = apply_commands(&app, &d).unwrap();
     run_all(&mut app, c);
 
@@ -3630,7 +3631,7 @@ fn gusset_placement_icons_select_both_sides_and_center_with_exact_bounds() {
         let d = h.app.dialog.as_ref().unwrap();
         let commands = crate::dialogs::preview_commands(&h.app, d).unwrap();
         assert_eq!(commands[0].1["placement"], placement);
-        let mut preview = Session::new(solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap());
+        let mut preview = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap());
         let result = preview.execute(&commands[0].0, &commands[0].1).unwrap();
         let state = preview.model.state();
         let body = state.bodies.iter().find(|b| b.feature == result["feature"].as_u64().unwrap()).unwrap();

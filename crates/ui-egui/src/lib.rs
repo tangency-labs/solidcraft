@@ -297,8 +297,10 @@ mod blend_dialog_tests;
 #[cfg(test)]
 mod boundary_dialog_tests;
 pub(crate) mod display_lod;
+mod drawing_detail_tool_panel;
 pub mod drawing_jobs;
 pub mod drawing_sheet_page;
+mod drawing_tool_panel;
 pub mod drawing_workspace;
 pub(crate) mod edge_detail;
 #[cfg(test)]
@@ -421,6 +423,8 @@ mod sketch3d_frame_ui_tests;
 mod sketch_attachment_ui;
 #[cfg(test)]
 mod sketch_attachment_ui_tests;
+#[cfg(test)]
+mod sketch_cloud_snap_ui_tests;
 mod sketch_construction;
 mod sketch_cursor_readout;
 pub mod sketch_dims;
@@ -1102,6 +1106,9 @@ pub struct SolveApp {
     pub deferred: Option<deferred::Deferred>,
     /// Commands waiting their turn, each with its operation's serial ([`operations::serial`]).
     pub deferred_queue: Vec<(String, Value, u64)>,
+    /// Dimension values whose change computes off the window thread, their boxes waiting for the
+    /// outcome ([`dim_view::Waiting`], #29138).
+    pub(crate) dim_waiting: Vec<dim_view::Waiting>,
     /// Commands asked for while a tab showed its saved model during a rebuild, each with that
     /// tab: they run, in order, once the rebuilt design is in it ([`file_load::run_after_rebuild`]).
     pub(crate) rebuild_queue: Vec<(u64, String, Value)>,
@@ -1329,6 +1336,11 @@ pub struct SolveApp {
     /// Control requests that change the design, held while a file loads or an agent's design
     /// change computes.
     control_held: std::collections::VecDeque<ControlRequest>,
+    /// A request on the active design waits held for the SMLib checks the window's last refresh
+    /// left running ([`SolveApp::control_checks_wait`], #29136): nothing newer is taken off the
+    /// control channel until the held requests have had their turn, so they run in the order
+    /// they came, as when the window waited for the checks.
+    control_checks_waiting: bool,
     /// An agent's design change computing off the window thread ([`control_job`]).
     control_job: Option<control_job::ControlJob>,
     control_joint_drive: control_joint_drive::State,
@@ -1446,6 +1458,9 @@ impl SolveApp {
     }
 
     pub fn new(mut session: Session, services: Services) -> Self {
+        // The command families that live in crates of their own, before the first command lookup (every program and
+        // test that opens a window comes through here; a second call does nothing).
+        solidcraft_engine_app::install();
         session.model_focus = true;
         // Long work asked for on this thread is left to workers ([`thickness_job`]).
         solidcraft_engine::mark_window_thread();
@@ -1574,6 +1589,7 @@ impl SolveApp {
             op_check: op_auto::OpCheck::default(),
             deferred: None,
             deferred_queue: Vec::new(),
+            dim_waiting: Vec::new(),
             rebuild_queue: Vec::new(),
             start_after_roll: None,
             command_tab_before_start: None,
@@ -1682,6 +1698,7 @@ impl SolveApp {
             agent_chat: Default::default(),
             ai_connect: Default::default(),
             control_held: Default::default(),
+            control_checks_waiting: false,
             control_job: None,
             control_joint_drive: Default::default(),
             assistant_waits: Vec::new(),
@@ -2213,7 +2230,7 @@ impl SolveApp {
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         // The rules below name registered ids; a command spelled in another case is the same
         // command (the engine runs it), so it meets the same rules.
-        let id = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
+        let id = solidcraft_engine_app::find_command(id).map_or(id, |spec| spec.id);
         crate::sketch_view::sync(self)?;
         self.sketch_view_named = params.get("view").is_some_and(|view| !view.is_null());
         let finished_sketch = crate::sketch_view::prepare_edit(self, id, &params)?;
@@ -2231,6 +2248,7 @@ impl SolveApp {
             crate::sketch_view::prepare_sheet_start(self, id, &mut params)?;
         }
         crate::sketch_tools::projection_policy(self, id, &mut params);
+        crate::sketch_palette::construction_policy(self, id, &mut params);
         crate::plugins::sync_policy(self);
         if plugins::busy(self) && matches!(id.to_ascii_lowercase().as_str(), "plugin.install" | "plugin.remove") {
             return Err(plugins::busy_message(self));
@@ -2450,7 +2468,7 @@ impl SolveApp {
         }
         crate::sketch_view::consume_finishes(self);
         // The engine has no edit in place to start or finish; the window does, and says when it can't.
-        let r = match solidcraft_engine::find_command(id).map(|spec| spec.id) {
+        let r = match solidcraft_engine_app::find_command(id).map(|spec| spec.id) {
             // `queued`: it waits for the end of the agent's turn.
             Some("component.edit_in_place") => r.and_then(|v| edit_in_place::command_ran(self, &v).map(|queued| with_queued(v, queued))),
             Some("component.finish_edit") => r.and_then(|v| edit_in_place::finish_command(self).map(|queued| with_queued(v, queued))),
@@ -2517,7 +2535,7 @@ impl SolveApp {
                 forms_prototype::opened(self);
             }
             if v.get("form_restored").and_then(Value::as_bool) == Some(true)
-                && solidcraft_engine::find_command(id).is_some_and(|spec| spec.id == "edit.restore_checkpoint")
+                && solidcraft_engine_app::find_command(id).is_some_and(|spec| spec.id == "edit.restore_checkpoint")
             {
                 *self.forms_prototype = Default::default();
                 self.viewport.invalidate_view_uploads();
@@ -2901,7 +2919,7 @@ impl SolveApp {
     }
 
     fn finish_command_inner(&mut self, id: &str, r: &Result<Value, String>, notify_live_save: bool) {
-        let id = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
+        let id = solidcraft_engine_app::find_command(id).map_or(id, |spec| spec.id);
         issue_report::ticket::record_step(self, id, r);
         match r {
             Ok(v) => {
@@ -3054,7 +3072,7 @@ impl SolveApp {
     /// edited, and starting it would not open one first.
     pub(crate) fn repeat_refusal(&self) -> Option<String> {
         let (id, label) = self.last_command.as_ref()?;
-        let spec = solidcraft_engine::find_command(id)?;
+        let spec = solidcraft_engine_app::find_command(id)?;
         // On the ANNOTATE tab, Dimension dimensions the model: it needs no sketch.
         if workspace::starts_a_sketch(self, id) || (id == "sketch.dimension" && model_gdt::dimensions_on_a_plane(self)) {
             return None;
@@ -3286,7 +3304,7 @@ impl SolveApp {
         // A tool or dialog started, for usage statistics (`usage_stats`), even if it is cancelled.
         #[cfg(feature = "usage-stats")]
         if self.session.count_usage
-            && let Some(spec) = solidcraft_engine::find_command(id)
+            && let Some(spec) = solidcraft_engine_app::find_command(id)
         {
             solidcraft_engine::usage::note(solidcraft_engine::usage::Bucket::Tools, spec.id);
             // Timed from here until it is applied or cancelled (`usage_stats::tick`).
@@ -3506,7 +3524,7 @@ impl SolveApp {
         // Sketch, on the selected plane or planar face or else on the plane picked next, and then
         // the tool, as the tool's shortcut does outside a sketch (`keymap::press`).
         if workspace::starts_a_sketch(self, id)
-            && let Some(then) = solidcraft_engine::find_command(id).map(|c| c.id)
+            && let Some(then) = solidcraft_engine_app::find_command(id).map(|c| c.id)
         {
             self.start("sketch.create");
             if let Some(d) = self.dialog.as_mut().filter(|d| matches!(d.kind, dialogs::Kind::Sketch)) {
@@ -3523,7 +3541,7 @@ impl SolveApp {
         // A disabled command starts nothing, however it was reached. The toolbar greys its
         // button, but a shortcut, the command palette and the control channel all land here.
         // Its reason goes to the status line, so the refusal is never silent.
-        if let Some(info) = solidcraft_engine::find_command(id).map(|c| c.info(&self.session))
+        if let Some(info) = solidcraft_engine_app::find_command(id).map(|c| c.info(&self.session))
             && let Some(why) = info.disabled_reason
         {
             let label = self.tr_command(id, info.label).to_string();
@@ -3849,7 +3867,7 @@ impl SolveApp {
         if !section_edit && !sketch_tools::start_hook(self, id) {
             return;
         }
-        if remember_variant && solidcraft_engine::find_command(id).is_some_and(|c| c.info(&self.session).enabled) {
+        if remember_variant && solidcraft_engine_app::find_command(id).is_some_and(|c| c.info(&self.session).enabled) {
             self.preferences.sketch_variants.remember(id);
         }
         if id == "document.units" {
@@ -3949,7 +3967,7 @@ impl SolveApp {
             }
             // The panel is the Extrude one, but Press Pull is the command that runs: the ribbon
             // shows Press Pull as the running command, and Repeat repeats it (#14359).
-            if press_pull_panel && let Some(spec) = solidcraft_engine::find_command("solid.press_pull") {
+            if press_pull_panel && let Some(spec) = solidcraft_engine_app::find_command("solid.press_pull") {
                 self.last_command = Some((spec.id.to_string(), spec.label.to_string()));
             }
             return;
@@ -3966,7 +3984,7 @@ impl SolveApp {
         // The Annotate tab's tools enter Annotate mode first, as a sketch tool opens its sketch;
         // after an open editor is cancelled, so it puts its timeline back first.
         model_gdt::enter_mode_for(self, id);
-        let starts_edit = solidcraft_engine::find_command(id).is_some_and(|spec| self.session.command_starts_edit(spec, &Value::Null));
+        let starts_edit = solidcraft_engine_app::find_command(id).is_some_and(|spec| self.session.command_starts_edit(spec, &Value::Null));
         let previous_sketch = self.session.active_sketch.filter(|_| starts_edit);
         self.pre_command_cam = previous_sketch.is_some().then(|| self.settled_cam());
         if let (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus") = (previous_sketch, id) {
@@ -4030,7 +4048,7 @@ impl SolveApp {
 
     /// The rest of [`SolveApp::start`], once any sketch `id` ends is finished.
     pub(crate) fn start_interactive(&mut self, id: &str, finished_sketch: Option<u64>) {
-        if let Some(spec) = solidcraft_engine::find_command(id)
+        if let Some(spec) = solidcraft_engine_app::find_command(id)
             && self.interactive(id)
             && id != "sketch.create"
         {
@@ -4101,7 +4119,7 @@ impl SolveApp {
                 t.line_type = 3;
             }
             // A selection the constraint takes whole runs it at once (`CommandSpec::for_selection`).
-            if let Some(params) = solidcraft_engine::find_command(id).and_then(|c| c.for_selection(&self.session)) {
+            if let Some(params) = solidcraft_engine_app::find_command(id).and_then(|c| c.for_selection(&self.session)) {
                 if self.run(id, params).is_ok() {
                     let _ = self.session.execute("select.clear", &json!({}));
                     self.set_status("Constraint applied", false);
@@ -4124,8 +4142,10 @@ impl SolveApp {
             if tools::takes_axis_curve(id)
                 && let [first, second] = self.session.selection.as_slice()
                 && let Some((curve, s, axis, curve_first)) = match (first, second) {
-                    (solidcraft_engine::Sel::SketchCurve { id: c, sketch: s }, solidcraft_engine::Sel::Axis { name }) => Some((c, s, name, true)),
-                    (solidcraft_engine::Sel::Axis { name }, solidcraft_engine::Sel::SketchCurve { id: c, sketch: s }) => Some((c, s, name, false)),
+                    (solidcraft_engine::Sel::SketchCurve { id: c, sketch: s }, solidcraft_engine::Sel::Axis { name, .. }) => Some((c, s, name, true)),
+                    (solidcraft_engine::Sel::Axis { name, .. }, solidcraft_engine::Sel::SketchCurve { id: c, sketch: s }) => {
+                        Some((c, s, name, false))
+                    }
                     _ => None,
                 }
                 && s.is_none_or(|sid| Some(sid) == active)
@@ -5700,8 +5720,12 @@ impl SolveApp {
             self.follow_view_frame();
         }
         self.step_view_animation(ctx);
+        // An agent's requests: a step of their own, which a frame stuck in them names (#29140).
+        frame_watch::step(self, "background ticks");
+        frame_watch::enters(self, "control jobs");
         self.poll_control_jobs(ctx);
         self.drain_control(ctx);
+        frame_watch::step(self, "control jobs");
         self.follow_view_request(true);
         self.return_from_extrude_view();
         self.return_from_feature_edit();
@@ -5765,6 +5789,9 @@ impl SolveApp {
         }
         let watch = self.design_watch;
         control::publish_design(self, watch);
+        if !fresh_input {
+            frame_watch::logic_only_ends(self);
+        }
     }
 
     /// Input for another viewport of the same app. Shared jobs are serviced by the root window.
@@ -6072,6 +6099,7 @@ impl SolveApp {
 
     /// Lay out the whole window.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        frame_watch::ui_begins(self);
         let host = self.view_windows.current_window();
         let opening_host = self.view_windows.opening_host(Some(host));
         plugins::tick(self, ui.ctx(), false);
@@ -6367,6 +6395,40 @@ impl SolveApp {
             || self.agent.busy()
     }
 
+    /// A request on the active design would wait for the SMLib checks the window's last refresh
+    /// left running, on the window thread (`control::handle` reads and answers with every
+    /// feature checked): in the desktop app (which works off the window thread,
+    /// [`SolveApp::apply_off_thread`]), unless agents leave the checks running
+    /// (`SOLIDCRAFT_AGENT_BACKGROUND_CHECKS=1`), it waits held instead (`control_held`), and runs
+    /// on the frame that settles them (`timeline::tick_feature_checks`), with the same answer
+    /// (#29136). Headless use and tests wait in `control::handle`, as before.
+    fn control_checks_wait(&self) -> bool {
+        self.apply_off_thread.is_some() && !control::agent_background_checks() && self.session.model.checking_features()
+    }
+
+    /// Whether a request on the active design that would run now waits held for the checks
+    /// ([`SolveApp::control_checks_wait`]). Checks that end within [`dialogs::APPLY_AT_ONCE`] (the
+    /// time OK gives a feature before computing it off the window thread) are waited for here and
+    /// settled as a frame settles them, so the request runs in the frame it came, as before; the
+    /// window waits for them once, not again while requests are held for them.
+    fn control_checks_hold(&mut self) -> bool {
+        if !self.control_checks_wait() {
+            return false;
+        }
+        if self.control_checks_waiting || cfg!(target_arch = "wasm32") {
+            return true;
+        }
+        let deadline = std::time::Instant::now() + dialogs::APPLY_AT_ONCE;
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            self.session.settle_feature_checks(false);
+            if !self.control_checks_wait() {
+                return false;
+            }
+        }
+        true
+    }
+
     fn control_shot_waits(&self) -> bool {
         open_meshing::active(self)
             && (self.control_held.front().is_some_and(|r| r.method == "ui.screenshot")
@@ -6398,7 +6460,7 @@ impl SolveApp {
         }
         if matches!(req.method.as_str(), "engine.execute" | "command")
             && let Some(cmd) = req.params.get("command").or_else(|| req.params.get("id")).and_then(Value::as_str)
-            && let Some(id) = solidcraft_engine::find_command(cmd).map(|s| s.id)
+            && let Some(id) = solidcraft_engine_app::find_command(cmd).map(|s| s.id)
             && matches!(id, "document.list" | "document.activate" | "doc.open" | "file.new" | "view.next_tab" | "view.previous_tab")
         {
             return false;
@@ -6406,7 +6468,13 @@ impl SolveApp {
         true
     }
 
-    fn dispatch_control_request(&mut self, ctx: &egui::Context, mut req: ControlRequest, target: control_job::JobTarget) {
+    fn dispatch_control_request(&mut self, ctx: &egui::Context, req: ControlRequest, target: control_job::JobTarget) {
+        let was = frame_watch::request_begins(self, &req);
+        self.dispatch_control_request_now(ctx, req, target);
+        frame_watch::request_ends(self, was);
+    }
+
+    fn dispatch_control_request_now(&mut self, ctx: &egui::Context, mut req: ControlRequest, target: control_job::JobTarget) {
         if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
             return;
         }
@@ -6538,6 +6606,9 @@ impl SolveApp {
         control_joint_drive::poll(self, ctx);
         agent_chat::bridge::poll_waits(self, ctx);
         let has_background_chat = self.docs.background_mut().any(|slot| !slot.jobs.chat_jobs.held.is_empty());
+        if self.control_held.is_empty() && self.chat_jobs.held.is_empty() {
+            self.control_checks_waiting = false;
+        }
         // Held requests (and the agent chat's, which it hands over here) run even when the app
         // has no control channel of its own.
         if self.control_rx.is_none() && self.control_held.is_empty() && self.chat_jobs.held.is_empty() && !has_background_chat {
@@ -6545,6 +6616,11 @@ impl SolveApp {
         }
         let rx = self.control_rx.take();
         for _ in 0..PER_FRAME {
+            // Requests held for the checks run first, in the order they came: until then, newer
+            // ones stay on the channel, as they did while the window waited for the checks.
+            if self.control_checks_waiting {
+                break;
+            }
             let Some(mut req) = rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { break };
             if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
                 continue;
@@ -6578,6 +6654,13 @@ impl SolveApp {
                     let _ = req.reply.send(json!({"ok": false, "error": "a file operation is in progress"}));
                 }
                 continue;
+            }
+            // It would wait for the checks on this thread (`control::handle`): unless they end
+            // at once, it waits held, first in line, and runs on the frame that settles them (#29136).
+            if self.control_held.len() < MAX_HELD && self.control_checks_hold() {
+                self.control_held.push_front(req);
+                self.control_checks_waiting = true;
+                break;
             }
             documents::strip_document_param(&req.method, &mut req.params);
             self.dispatch_control_request(ctx, req, control_job::JobTarget::App);
@@ -6618,6 +6701,18 @@ impl SolveApp {
                 (None, Some(_)) => Some(control_job::JobTarget::Chat),
                 (None, None) => None,
             };
+            // The next in line would wait for the checks on this thread: it and the rest wait,
+            // held, for the frame that settles them (#29136).
+            let next_on_the_active_design = match next {
+                Some(control_job::JobTarget::App) => self.control_held.front(),
+                Some(control_job::JobTarget::Chat) => self.chat_jobs.held.front(),
+                None => None,
+            }
+            .is_some_and(|req| matches!(documents::resolve_request_tab(self, req), Ok(documents::RequestTab::Active)));
+            if next_on_the_active_design && self.control_checks_hold() {
+                self.control_checks_waiting = true;
+                break;
+            }
             match next {
                 Some(control_job::JobTarget::App) => {
                     if let Some(req) = self.control_held.pop_front() {
@@ -6632,11 +6727,21 @@ impl SolveApp {
                 None => break,
             }
         }
+        // The held requests have had their turn: the channel is read again from the next frame.
+        if !self.control_checks_wait() {
+            self.control_checks_waiting = false;
+        }
         self.drain_background_chat_jobs(ctx);
     }
 
     /// Run a control request here, now, and reply (or queue the screenshot it asks for).
     pub(crate) fn run_control(&mut self, ctx: &egui::Context, req: ControlRequest) {
+        let was = frame_watch::request_begins(self, &req);
+        self.run_control_now(ctx, req);
+        frame_watch::request_ends(self, was);
+    }
+
+    fn run_control_now(&mut self, ctx: &egui::Context, req: ControlRequest) {
         if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
             return;
         }
@@ -6653,7 +6758,7 @@ impl SolveApp {
             return;
         }
         let reply = req.reply.clone();
-        match control::handle(self, ctx, &req) {
+        match control::handle_saving_off_thread(self, ctx, &req) {
             control::Outcome::Done(v) => {
                 if self.preferences.plugin_grants != self.session.plugin_state.grants {
                     if let Err(e) = plugins::persist_grants(self) {
@@ -6824,7 +6929,7 @@ fn with_queued(mut result: Value, queued: bool) -> Value {
 
 /// A command's name as people see it (its label), for the status bar.
 pub fn command_label(id: &str) -> &str {
-    solidcraft_engine::find_command(id).map_or(id, |c| c.label)
+    solidcraft_engine_app::find_command(id).map_or(id, |c| c.label)
 }
 
 /// Format a file path for user-facing notices and labels.

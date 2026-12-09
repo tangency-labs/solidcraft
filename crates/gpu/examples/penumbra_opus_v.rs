@@ -554,6 +554,7 @@ fn check_whole_scene(session: &mut Session, out: &Path, host: R<ImageHost>) -> (
 }
 
 fn main() -> R<()> {
+    solidcraft_engine_app::install();
     let a: Vec<_> = std::env::args_os().collect();
     if !(a.len() == 4 || a.len() == 5) {
         return Err("usage: penumbra_opus_v render VEHICLE_JSON NEW_DIR | compose VEHICLE_JSON NEW_DIR OPUS_IV.sc".into());

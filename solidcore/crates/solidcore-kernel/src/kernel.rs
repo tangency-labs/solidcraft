@@ -250,6 +250,15 @@ impl Caches {
     }
 }
 
+/// How many counters [`WorkCounters`] holds.
+const COUNTERS: usize = 72;
+
+/// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
+/// counter that was not zero, by its place in the struct, with its count. Kept per answer
+/// worked out beside the caller (`crate::beside`), so it holds only what that work counted.
+#[derive(Debug, Default)]
+pub(crate) struct Counted(Vec<(u8, u64)>);
+
 /// Counts of the work done by the steps of a boolean, a blend or a tight box whose cost once
 /// grew with the square of the body's size, so a test can check how that work grows: the same
 /// on every machine, where a ratio of times is not (the SolidCraft fork's `SmWorkCounters`,
@@ -301,6 +310,7 @@ pub struct WorkCounters {
     line_solves: Cell<u64>,
     line_solves_at_limit: Cell<u64>,
     line_searches_reused: Cell<u64>,
+    edge_source_caches_built: Cell<u64>,
     line_components: Cell<u64>,
     line_strips: Cell<u64>,
     line_strip_boxes: Cell<u64>,
@@ -619,6 +629,15 @@ impl WorkCounters {
     #[must_use]
     pub fn line_searches_reused(&self) -> u64 {
         self.line_searches_reused.get()
+    }
+
+    /// Caches of the source curve that the edge loops of a curve classification built
+    /// (`CurveClassification::intersect_edges` and `intersect_edges_mut`): one for a loop
+    /// whose insertions left the curve as it was, one more after each insertion that
+    /// could have edited it. Not the fork's.
+    #[must_use]
+    pub fn edge_source_caches_built(&self) -> u64 {
+        self.edge_source_caches_built.get()
     }
 
     /// Components of what the certified passes of a solve kept (`certified_line`,
@@ -958,6 +977,7 @@ impl WorkCounters {
         self.line_solves.set(0);
         self.line_solves_at_limit.set(0);
         self.line_searches_reused.set(0);
+        self.edge_source_caches_built.set(0);
         self.line_components.set(0);
         self.line_strips.set(0);
         self.line_strip_boxes.set(0);
@@ -1248,9 +1268,8 @@ impl WorkCounters {
             .set(self.mass_closure_evaluations.get().saturating_add(1));
     }
 
-    /// Adds every count `other` holds (a worker's, for work it did beside the caller's
-    /// kernel that the caller takes as its own) to this kernel's.
-    pub(crate) fn add_all_of(&self, other: &WorkCounters) {
+    /// Every counter, in the order the struct declares them ([`Counted`] names them by it).
+    fn cells(&self) -> [&Cell<u64>; COUNTERS] {
         // every counter, by name: a new counter must be added here to compile
         let Self {
             face_pairs,
@@ -1293,6 +1312,7 @@ impl WorkCounters {
             line_solves,
             line_solves_at_limit,
             line_searches_reused,
+            edge_source_caches_built,
             line_components,
             line_strips,
             line_strip_boxes,
@@ -1325,116 +1345,105 @@ impl WorkCounters {
             fit_gap_calcs,
             ball_sections,
         } = self;
-        let add = |mine: &Cell<u64>, theirs: &Cell<u64>| {
-            mine.set(mine.get().saturating_add(theirs.get()));
-        };
-        add(face_pairs, &other.face_pairs);
-        add(ssi_leaf_pairs_apart, &other.ssi_leaf_pairs_apart);
-        add(ssi_apart_pieces, &other.ssi_apart_pieces);
-        add(ssi_starts_skipped, &other.ssi_starts_skipped);
-        add(ssi_starts_solved, &other.ssi_starts_solved);
-        add(loops_classified, &other.loops_classified);
-        add(wall_body_copies, &other.wall_body_copies);
-        add(keep_feature_creases, &other.keep_feature_creases);
-        add(proto_edge_intersections, &other.proto_edge_intersections);
-        add(shell_traversal_faces, &other.shell_traversal_faces);
-        add(proto_vertex_point_solves, &other.proto_vertex_point_solves);
-        add(merge_record_visits, &other.merge_record_visits);
-        add(infinite_region_searches, &other.infinite_region_searches);
-        add(
+        [
+            face_pairs,
+            ssi_leaf_pairs_apart,
+            ssi_apart_pieces,
+            ssi_starts_skipped,
+            ssi_starts_solved,
+            loops_classified,
+            wall_body_copies,
+            keep_feature_creases,
+            proto_edge_intersections,
+            shell_traversal_faces,
+            proto_vertex_point_solves,
+            merge_record_visits,
+            infinite_region_searches,
             face_extreme_control_points,
-            &other.face_extreme_control_points,
-        );
-        add(feet_tm_coefficients, &other.feet_tm_coefficients);
-        add(mass_iso_evaluations, &other.mass_iso_evaluations);
-        add(mass_closure_evaluations, &other.mass_closure_evaluations);
-        add(
+            feet_tm_coefficients,
+            mass_iso_evaluations,
+            mass_closure_evaluations,
             coincident_curves_classified,
-            &other.coincident_curves_classified,
-        );
-        add(containment_edge_drops, &other.containment_edge_drops);
-        add(loop_walks, &other.loop_walks);
-        add(loop_walk_edge_uses, &other.loop_walk_edge_uses);
-        add(target_record_seedings, &other.target_record_seedings);
-        add(classification_snapshots, &other.classification_snapshots);
-        add(orient_boxes, &other.orient_boxes);
-        add(ball_certified_roots, &other.ball_certified_roots);
-        add(curved_edge_runs, &other.curved_edge_runs);
-        add(blends_recertified, &other.blends_recertified);
-        add(vertex_drops, &other.vertex_drops);
-        add(seam_tests, &other.seam_tests);
-        add(line_scratch_boxes, &other.line_scratch_boxes);
-        add(line_roots_added, &other.line_roots_added);
-        add(line_leaves_not_run, &other.line_leaves_not_run);
-        add(line_leaves_finished, &other.line_leaves_finished);
-        add(line_leaves_at_limit, &other.line_leaves_at_limit);
-        add(line_roots_unshown, &other.line_roots_unshown);
-        add(line_exclusion_boxes, &other.line_exclusion_boxes);
-        add(
+            containment_edge_drops,
+            loop_walks,
+            loop_walk_edge_uses,
+            target_record_seedings,
+            classification_snapshots,
+            orient_boxes,
+            ball_certified_roots,
+            curved_edge_runs,
+            blends_recertified,
+            vertex_drops,
+            seam_tests,
+            line_scratch_boxes,
+            line_roots_added,
+            line_leaves_not_run,
+            line_leaves_finished,
+            line_leaves_at_limit,
+            line_roots_unshown,
+            line_exclusion_boxes,
             line_exclusions_out_of_budget,
-            &other.line_exclusions_out_of_budget,
-        );
-        add(line_solves, &other.line_solves);
-        add(line_solves_at_limit, &other.line_solves_at_limit);
-        add(line_searches_reused, &other.line_searches_reused);
-        add(line_components, &other.line_components);
-        add(line_strips, &other.line_strips);
-        add(line_strip_boxes, &other.line_strip_boxes);
-        add(line_strips_at_limit, &other.line_strips_at_limit);
-        add(line_drop_enclosures, &other.line_drop_enclosures);
-        add(line_boxes_dropped, &other.line_boxes_dropped);
-        add(line_boxes_dropped_across, &other.line_boxes_dropped_across);
-        add(
+            line_solves,
+            line_solves_at_limit,
+            line_searches_reused,
+            edge_source_caches_built,
+            line_components,
+            line_strips,
+            line_strip_boxes,
+            line_strips_at_limit,
+            line_drop_enclosures,
+            line_boxes_dropped,
+            line_boxes_dropped_across,
             contact_stretch_certifications,
-            &other.contact_stretch_certifications,
-        );
-        add(uv_trim_builds, &other.uv_trim_builds);
-        add(trim_deviation_bounds, &other.trim_deviation_bounds);
-        add(
+            uv_trim_builds,
+            trim_deviation_bounds,
             split_face_classifications,
-            &other.split_face_classifications,
-        );
-        add(
             fillet_split_face_classifications,
-            &other.fillet_split_face_classifications,
-        );
-        add(face_intersections, &other.face_intersections);
-        add(same_parameter_bisections, &other.same_parameter_bisections);
-        add(fitted_trim_bisections, &other.fitted_trim_bisections);
-        add(cone_net_residuals, &other.cone_net_residuals);
-        add(cone_residual_pieces, &other.cone_residual_pieces);
-        add(cone_residual_evaluations, &other.cone_residual_evaluations);
-        add(band_face_solves, &other.band_face_solves);
-        add(band_edge_solves, &other.band_edge_solves);
-        add(band_pairs_sampled, &other.band_pairs_sampled);
-        add(shells, &other.shells);
-        add(booleans, &other.booleans);
-        add(apart_unions, &other.apart_unions);
-        add(volume_sign_decisions, &other.volume_sign_decisions);
-        add(
+            face_intersections,
+            same_parameter_bisections,
+            fitted_trim_bisections,
+            cone_net_residuals,
+            cone_residual_pieces,
+            cone_residual_evaluations,
+            band_face_solves,
+            band_edge_solves,
+            band_pairs_sampled,
+            shells,
+            booleans,
+            apart_unions,
+            volume_sign_decisions,
             move_trim_bisection_pieces,
-            &other.move_trim_bisection_pieces,
-        );
-        add(trim_bisection_pieces, &other.trim_bisection_pieces);
-        add(moved_trims_proved, &other.moved_trims_proved);
-        add(edge_tight_box_solves, &other.edge_tight_box_solves);
-        add(fit_gap_calcs, &other.fit_gap_calcs);
-        add(ball_sections, &other.ball_sections);
+            trim_bisection_pieces,
+            moved_trims_proved,
+            edge_tight_box_solves,
+            fit_gap_calcs,
+            ball_sections,
+        ]
     }
 
-    /// Adds the mass-property evaluations `other` counted (a worker's, made beside the
-    /// caller's kernel) to this kernel's.
-    pub(crate) fn add_mass_evaluations_of(&self, other: &WorkCounters) {
-        self.mass_iso_evaluations.set(
-            self.mass_iso_evaluations
-                .get()
-                .saturating_add(other.mass_iso_evaluations.get()),
-        );
-        self.mass_closure_evaluations.set(
-            self.mass_closure_evaluations
-                .get()
-                .saturating_add(other.mass_closure_evaluations.get()),
-        );
+    /// The counts this kernel holds, taken from it (each counter left at zero): those that
+    /// are not zero, by counter, for work done beside the caller's kernel that the caller may
+    /// take as its own ([`Self::add_counted`]).
+    pub(crate) fn take_counted(&self) -> Counted {
+        let mut taken = Vec::new();
+        for (i, cell) in (0u8..).zip(self.cells()) {
+            let n = cell.replace(0);
+            if n != 0 {
+                taken.push((i, n));
+            }
+        }
+        Counted(taken)
+    }
+
+    /// Adds `counted` (taken by [`Self::take_counted`] from a worker's kernel) to this
+    /// kernel's counts.
+    pub(crate) fn add_counted(&self, counted: &Counted) {
+        let cells = self.cells();
+        for &(i, n) in &counted.0 {
+            if let Some(cell) = cells.get(usize::from(i)) {
+                cell.set(cell.get().saturating_add(n));
+            }
+        }
     }
 
     /// Counts `n` series coefficients a feet Taylor model computed.
@@ -1577,6 +1586,12 @@ impl WorkCounters {
     pub(crate) fn add_line_search_reused(&self) {
         self.line_searches_reused
             .set(self.line_searches_reused.get().saturating_add(1));
+    }
+
+    /// Counts one source curve cache an edge loop of a curve classification built.
+    pub(crate) fn add_edge_source_cache_built(&self) {
+        self.edge_source_caches_built
+            .set(self.edge_source_caches_built.get().saturating_add(1));
     }
 
     /// Counts one crossing the certified line pass added.

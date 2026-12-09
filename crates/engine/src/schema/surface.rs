@@ -115,6 +115,9 @@ pub struct StitchParams {
     /// How far apart two edges may be and still be sewn together. Default: 0, edges that meet.
     #[serde(default)]
     pub tolerance: Option<LengthExpr>,
+    /// Suppress the open-boundary warning when an open sheet is intended. Default: false.
+    #[serde(default)]
+    pub allow_open: bool,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

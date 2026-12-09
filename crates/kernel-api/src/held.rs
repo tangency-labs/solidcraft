@@ -655,6 +655,12 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// A thread's end chamfered on `body` ([`crate::EndChamfer`]), held by this kernel. `None`:
+    /// the router runs solidcore's.
+    fn chamfer_end(&self, _body: &dyn HeldBody, _end: &crate::EndChamfer) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// A round of the edge of `body` nearest `edge_at` whose radius follows `law` from the end
     /// nearest `start`, held by this kernel, with its history over `[body]`. One end's radius
     /// may be zero. `None`: the router runs solidcore's.

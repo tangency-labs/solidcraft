@@ -343,6 +343,60 @@ pub fn seg_polyline(s: &Seg2, tol: f64) -> Vec<Vec2> {
         .collect()
 }
 
+/// A box `(low, high)` round every point [`seg_point_at`] gives on the segment for `t` in 0…1,
+/// before round-off: a line's ends, an arc's whole circle, the control points of a cubic, of a
+/// Bézier (all its slots) and of a conic of weight >= 0 (each point is a mix of them with weights
+/// >= 0 that sum to 1). `None` when one of those is not finite, or for a conic of another weight.
+pub fn seg_hull(s: &Seg2) -> Option<(Vec2, Vec2)> {
+    let mut low = Vec2::new(f64::INFINITY, f64::INFINITY);
+    let mut high = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut add = |p: Vec2| {
+        if !p.is_finite() {
+            return None;
+        }
+        low = Vec2::new(low.x.min(p.x), low.y.min(p.y));
+        high = Vec2::new(high.x.max(p.x), high.y.max(p.y));
+        Some(())
+    };
+    match *s {
+        Seg2::Line { a, b } => [a, b].into_iter().try_for_each(&mut add)?,
+        Seg2::Arc { center, radius, .. } => {
+            let r = Vec2::new(radius.abs(), radius.abs());
+            [center - r, center + r]
+                .into_iter()
+                .try_for_each(&mut add)?;
+        }
+        Seg2::Cubic { p0, p1, p2, p3 } => [p0, p1, p2, p3].into_iter().try_for_each(&mut add)?,
+        Seg2::Conic { a, apex, b, w } if w >= 0.0 && w.is_finite() => {
+            [a, apex, b].into_iter().try_for_each(&mut add)?;
+        }
+        Seg2::Conic { .. } => return None,
+        Seg2::Bezier { p, .. } => p.into_iter().try_for_each(&mut add)?,
+    }
+    Some((low, high))
+}
+
+/// The box round the segments' [`seg_hull`]s, grown by `pad` and by 1e-9 of (1 + its largest
+/// coordinate) for the round-off of the points: every point [`seg_point_at`] computes on them
+/// for `t` in 0…1 lies in it at least `pad` from its sides. `None` for no segment, a segment
+/// without a hull, or a box that is not finite.
+pub fn segs_reach(segs: &[Seg2], pad: f64) -> Option<(Vec2, Vec2)> {
+    let mut low = Vec2::new(f64::INFINITY, f64::INFINITY);
+    let mut high = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for s in segs {
+        let (l, h) = seg_hull(s)?;
+        low = Vec2::new(low.x.min(l.x), low.y.min(l.y));
+        high = Vec2::new(high.x.max(h.x), high.y.max(h.y));
+    }
+    let extent = [low.x, low.y, high.x, high.y]
+        .into_iter()
+        .fold(0.0, |m: f64, v| m.max(v.abs()));
+    let d = pad + 1e-9 * (1.0 + extent);
+    let (low, high) = (low - Vec2::new(d, d), high + Vec2::new(d, d));
+    (low.x <= high.x && low.y <= high.y && low.is_finite() && high.is_finite())
+        .then_some((low, high))
+}
+
 /// The plane through `origin` with the given axes, re-orthonormalised; `None` if degenerate.
 pub fn plane_new(origin: Vec3, x: Vec3, y: Vec3) -> Option<Plane> {
     let x = unit3(x)?;
@@ -386,6 +440,96 @@ pub fn plane_turned_over(p: &Plane) -> Plane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every point `seg_point_at` computes, at 0…1 in 1/1000 steps, lies in `segs_reach` grown by
+    /// 0, for each kind of segment, a partial arc of a huge start angle and coordinates near 1e12;
+    /// a pad keeps that distance from the sides; no box for a point not finite, a conic of
+    /// negative weight, no segment or an overflow.
+    #[test]
+    fn segs_reach_holds_every_point_of_the_segments() {
+        let v = Vec2::new;
+        let mut p = [Vec2::ZERO; MAX_BEZIER_CTRL];
+        p[..5].copy_from_slice(&[
+            v(4.0, 0.0),
+            v(5.0, 2.0),
+            v(2.0, 4.0),
+            v(-1.0, 2.0),
+            v(0.0, 0.0),
+        ]);
+        let o = v(1e12, -3e11);
+        let segs = [
+            Seg2::Line {
+                a: v(0.1, 0.2),
+                b: v(4.3, -0.7),
+            },
+            Seg2::Line {
+                a: o,
+                b: o + v(0.3, 0.1),
+            },
+            Seg2::Arc {
+                center: v(2.0, 2.0),
+                radius: 2.0,
+                start: 0.3,
+                sweep: 1.0,
+            },
+            Seg2::Arc {
+                center: v(-5.0, 1.0),
+                radius: -1.5,
+                start: 1e15,
+                sweep: -0.4,
+            },
+            Seg2::Cubic {
+                p0: v(4.0, 0.0),
+                p1: v(5.0, 3.0),
+                p2: v(-1.0, 3.0),
+                p3: v(0.0, 0.0),
+            },
+            Seg2::Conic {
+                a: v(4.0, 0.0),
+                apex: v(2.0, 3.0),
+                b: v(0.0, 0.0),
+                w: 0.7,
+            },
+            Seg2::Conic {
+                a: o,
+                apex: o + v(1.0, 9.0),
+                b: o + v(2.0, 0.0),
+                w: 30.0,
+            },
+            Seg2::Bezier { n: 4, p },
+        ];
+        for s in &segs {
+            let (low, high) = segs_reach(std::slice::from_ref(s), 0.0).unwrap();
+            for i in 0..=1000 {
+                let q = seg_point_at(s, f64::from(i) / 1000.0);
+                assert!(
+                    q.x >= low.x && q.y >= low.y && q.x <= high.x && q.y <= high.y,
+                    "{s:?} {i}"
+                );
+            }
+        }
+        let (low, high) = segs_reach(&segs[..1], 0.5).unwrap();
+        assert!(low.x <= 0.1 - 0.5 && high.y >= 0.2 + 0.5);
+        let nan = Seg2::Line {
+            a: v(f64::NAN, 0.0),
+            b: v(1.0, 0.0),
+        };
+        let negative = Seg2::Conic {
+            a: v(4.0, 0.0),
+            apex: v(2.0, 3.0),
+            b: v(0.0, 0.0),
+            w: -0.5,
+        };
+        let huge = Seg2::Line {
+            a: v(f64::MAX, 0.0),
+            b: v(1.0, 0.0),
+        };
+        assert_eq!(segs_reach(&[segs[0], nan], 0.0), None);
+        assert_eq!(segs_reach(&[negative], 0.0), None);
+        assert_eq!(segs_reach(&[], 0.0), None);
+        assert_eq!(segs_reach(&[huge], 0.0), None);
+        assert_eq!(segs_reach(&segs[..1], f64::NAN), None);
+    }
 
     /// A plane at (1, 2, 3) with x along world y and y along world z: sketch (2, 5) is
     /// (1, 2 + 2, 3 + 5) = (1, 4, 8), and at weight 0.5 its homogeneous form is (0.5, 2, 4, 0.5).

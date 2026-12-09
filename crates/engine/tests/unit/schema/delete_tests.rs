@@ -125,9 +125,9 @@ fn the_schema_takes_every_selection_item() {
         Sel::ExternalSketchPoint { sketch: 2, id: "p1".into() },
         Sel::SketchConstraint { id: "k1".into() },
         Sel::Profile { sketch: 2, index: 0 },
-        Sel::Plane { name: "XY".into() },
-        Sel::ConstructionPoint { name: "P".into() },
-        Sel::Axis { name: "X".into() },
+        Sel::Plane { name: "XY".into(), feature: None },
+        Sel::ConstructionPoint { name: "P".into(), feature: None },
+        Sel::Axis { name: "X".into(), feature: None },
         Sel::Vertex { body: "B".into(), point },
     ];
     for item in all {
