@@ -162,6 +162,21 @@ impl WeldPick {
         Ok(())
     }
 }
+/// A weld's treatment, in the user's words: what the WPS or drawing asks for, not values the app
+/// picks or checks (#24180 W39).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WeldTreatment {
+    /// Pre-heat, e.g. `min 100 °C, interpass max 250 °C`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preheat: Option<String>,
+    /// Post-weld heat treatment, e.g. `stress relief 580 °C 2 h`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pwht: Option<String>,
+    /// Low-hydrogen consumables and practice required.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub low_hydrogen: bool,
+}
 /// Non-destructive testing: each method's extent in per cent of the weld, and a free note.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -244,6 +259,10 @@ pub struct WeldSettings {
     /// Filler metal designation, e.g. `ISO 14341-A G 3Si1`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filler: Option<String>,
+    /// Heat treatment and hydrogen control (#24180 W39): pre-heat, post-weld heat treatment, low
+    /// hydrogen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub treatment: Option<WeldTreatment>,
     /// This weld's process texture switched off (Q266); otherwise its process's look shows
     /// ([`crate::weld_process::look_of`]). Left out of the file when off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -310,6 +329,7 @@ impl Default for WeldSettings {
             ndt: None,
             tail_text: None,
             filler: None,
+            treatment: None,
             plain_texture: false,
             stretch: None,
             contact: None,
@@ -488,6 +508,13 @@ impl WeldSettings {
         }
         for (name, value, max) in [("wps", &self.wps, 64), ("tail_text", &self.tail_text, 256), ("filler", &self.filler, 128)] {
             plain(name, value.as_deref(), max)?;
+        }
+        if let Some(t) = &self.treatment {
+            plain("pre-heat", t.preheat.as_deref(), 64)?;
+            plain("post-weld heat treatment", t.pwht.as_deref(), 128)?;
+            if t.preheat.is_none() && t.pwht.is_none() && !t.low_hydrogen {
+                return Err("treatment needs a pre-heat, a post-weld heat treatment or low hydrogen".into());
+            }
         }
         if let Some(ndt) = &self.ndt {
             plain("ndt note", ndt.note.as_deref(), 256)?;

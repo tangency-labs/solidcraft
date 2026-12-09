@@ -118,6 +118,7 @@ mod tests {
                 "tack_mode",
                 "tail_text",
                 "tangent_chain",
+                "treatment",
                 "weld_type",
                 "wps",
                 "wrap_corners",
@@ -366,6 +367,9 @@ pub struct WeldCreateParams {
     /// Filler metal designation, one line of at most 128 bytes.
     #[serde(default)]
     pub filler: Option<String>,
+    /// Pre-heat, post-weld heat treatment and low hydrogen, as the WPS or drawing gives them.
+    #[serde(default)]
+    pub treatment: Option<WeldTreatmentParams>,
     /// Spot appearance: marks, ball, marks_ball, marks_pin, pin or dent.
     #[serde(default)]
     pub spot_look: Option<String>,
@@ -398,6 +402,21 @@ pub struct WeldNdtParams {
     /// One plain line of at most 256 bytes.
     #[serde(default)]
     pub note: Option<String>,
+}
+
+/// A weld's treatment; at least one field set.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldTreatmentParams {
+    /// Pre-heat, one plain line of at most 64 bytes, e.g. "min 100 °C".
+    #[serde(default)]
+    pub preheat: Option<String>,
+    /// Post-weld heat treatment, one plain line of at most 128 bytes.
+    #[serde(default)]
+    pub pwht: Option<String>,
+    /// Low-hydrogen consumables and practice required.
+    #[serde(default)]
+    pub low_hydrogen: bool,
 }
 
 /// Intermittent elements; dimensions accept length expressions in mm.
