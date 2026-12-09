@@ -122,10 +122,11 @@ thread_local! {
     static SURFACE_ALONG_CURVES: Cell<bool> = const { Cell::new(false) };
     /// The points that snap lined the cursor up with, and where it went (#7828).
     static LINED: RefCell<Option<(Vec2, Vec<Lined>)>> = const { RefCell::new(None) };
-    /// The drawing tool's points so far, whether it is the Line tool, and whether it is the
-    /// 3-Point Arc waiting for its third point, from the last hover: a click takes the tool out of
-    /// the app while it runs, and must place what the hover showed.
-    static TOOL: RefCell<(Vec<Vec2>, bool, bool)> = const { RefCell::new((Vec::new(), true, false)) };
+    /// The points so far of the tool whose click is running, whether it is the Line tool, and
+    /// whether it is the 3-Point Arc waiting for its third point: a click takes the tool out of
+    /// the app while it runs, and must place what the hover showed. None outside a click, so a
+    /// paste or a pick after the tool has ended takes no inference from its points (#29526).
+    static TOOL: RefCell<Option<(Vec<Vec2>, bool, bool)>> = const { RefCell::new(None) };
     /// The image file a Canvas or Decal tool places.
     static IMAGE: RefCell<Option<String>> = const { RefCell::new(None) };
     /// The link the Repair Link tool gives a new source.
@@ -871,6 +872,21 @@ pub(crate) fn is_entity_constraint_tool(cmd: &str) -> bool {
     matches!(cmd, "sketch.constraint.curvature" | "sketch.constrainer" | "sketch.constraint.polygon")
 }
 
+/// A tool's points, whether it is the Line tool, and whether it is the 3-Point Arc, as
+/// [`refine_snap`] reads them.
+fn tool_state(t: &Tool) -> (Vec<Vec2>, bool, bool) {
+    (t.pts.iter().map(|p| p.0).collect(), t.cmd == "sketch.line", t.cmd == "sketch.arc.three_point")
+}
+
+/// Run a tool's click: while it runs the tool is out of the app, and [`refine_snap`] takes the
+/// clicked tool's points from here. Outside it, no tool means no points (#29526).
+pub(crate) fn with_clicked_tool<R>(app: &mut SolveApp, f: impl FnOnce(&mut SolveApp) -> R) -> R {
+    let before = TOOL.with(|c| c.replace(app.tool.as_ref().map(tool_state)));
+    let out = f(app);
+    TOOL.with(|c| *c.borrow_mut() = before);
+    out
+}
+
 /// Snap a cursor point on the sketch plane to what is inferred while drawing: a crossing of
 /// two curves, a line's midpoint, or alignment (horizontal/vertical) with the previous point
 /// of the tool. None: nothing near, use the grid.
@@ -888,15 +904,12 @@ pub fn refine_snap(
     let (a, b) = (proj.to_screen(plane.to_world(lp))?, proj.to_screen(plane.to_world(lp + Vec2::X))?);
     let px = 1.0 / (a.distance(b) as f64).max(1e-9);
     let tol = 7.0 * px;
-    // The tool's points and kind (a click takes the tool out of the app while it runs, so the
-    // last hover's are kept: a rectangle's click takes no Line tool inference its hover didn't).
+    // The tool's points and kind (a click takes the tool out of the app while it runs, so it is
+    // the clicked tool's: a rectangle's click takes no Line tool inference its hover didn't). With
+    // no tool, none: a tool that has ended leaves nothing for a later paste or pick (#29526).
     let (own, line_tool, arc_tool) = match app.tool.as_ref() {
-        Some(t) => {
-            let own: (Vec<Vec2>, bool, bool) = (t.pts.iter().map(|p| p.0).collect(), t.cmd == "sketch.line", t.cmd == "sketch.arc.three_point");
-            TOOL.with(|c| *c.borrow_mut() = own.clone());
-            own
-        }
-        None => TOOL.with(|c| c.borrow().clone()),
+        Some(t) => tool_state(t),
+        None => TOOL.with(|c| c.borrow().clone()).unwrap_or_default(),
     };
     // The 3-Point Arc takes none of them, on hover or on click, when its tangent snap is on (#20719).
     let arc_snap = arc_tool && app.preferences.sketch_arc_tangent_snap;

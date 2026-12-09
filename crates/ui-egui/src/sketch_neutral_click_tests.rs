@@ -243,3 +243,53 @@ fn a_line_click_near_a_tangent_point_takes_the_tangent_point() {
         assert!(points.iter().any(|p| p.dist(tangent) < 1e-6), "align {align_points}: no point at {tangent:?}: {points:?}");
     }
 }
+
+/// #29526: a Line tool that ends with its chain waiting at (-20, -10) and no hover in between
+/// (the pointer left the view for the ribbon) leaves nothing behind for the snap. A later point
+/// taken with no tool, as a paste takes it, lands under the pointer near circle r 10 at (20, 10),
+/// not on the tangent point seen from the old line end.
+#[test]
+fn a_point_after_the_tool_ended_takes_no_inference_from_its_points_29526() {
+    use solidcraft_kernel::api::record::Vec2;
+    for align_points in [false, true] {
+        let (o, r, end) = (Vec2::new(20.0, 10.0), 10.0, Vec2::new(-20.0, -10.0));
+        let to_end = end - o;
+        let along = to_end.y.atan2(to_end.x) + (r / to_end.length()).acos();
+        let tangent = o + Vec2::new(along.cos(), along.sin()) * r;
+        let pointer = o + Vec2::new((along + 0.053).cos(), (along + 0.053).sin()) * r;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.sketch_align_points = align_points;
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [o.x, o.y], "radius": r})).unwrap();
+        h.call("ui.view", json!({"view": "top"}));
+        h.settle();
+        h.app.cam.distance = 120.0;
+        h.settle();
+        h.step(&json!({"start": "sketch.line"})).unwrap();
+        for at in [[-30.0, -10.0], [end.x, end.y]] {
+            h.step(&json!({"move": {"sketch": at}})).unwrap();
+            h.step(&json!({"click": {"sketch": at}})).unwrap();
+            h.frames(2);
+        }
+        let at = h.call("ui.at", json!({"sketch": [pointer.x, pointer.y]}))["result"].clone();
+        let at = egui::pos2(at[0].as_f64().unwrap() as f32, at[1].as_f64().unwrap() as f32);
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        // With the chain still waiting, the Line's hover takes the tangent point.
+        let (drawing, _) = crate::viewport::sketch_point_at(&h.app, &proj, at).unwrap();
+        assert!(drawing.dist(tangent) < 1e-6, "align {align_points}: the Line's hover shows the tangent point: {drawing:?}");
+        // The tool ends with no hover in between.
+        h.app.tool = None;
+        let (placed, _) = crate::viewport::sketch_point_at(&h.app, &proj, at).unwrap();
+        assert!(placed.dist(tangent) > 0.4, "align {align_points}: the ended Line's tangent point was taken: {placed:?}");
+        assert!(placed.dist(pointer) < 0.05, "align {align_points}: the point is under the pointer: {placed:?}, {pointer:?}");
+        // A Dimension click, whose hover runs no snap, takes the Dimension's own (no) points.
+        h.app.tool = crate::tools::Tool::for_command("sketch.dimension");
+        let (picked, _) = crate::sketch_tools::with_clicked_tool(&mut h.app, |app| {
+            app.tool.take();
+            crate::viewport::sketch_point_at(app, &proj, at)
+        })
+        .unwrap();
+        assert!(picked.dist(pointer) < 0.05, "align {align_points}: a Dimension click is under the pointer: {picked:?}, {pointer:?}");
+    }
+}
