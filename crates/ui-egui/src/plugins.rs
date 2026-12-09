@@ -13,6 +13,11 @@ use serde::Deserialize;
 use crate::SolveApp;
 use crate::ui_kit::BackingTooltipExt as _;
 
+#[cfg(test)]
+#[path = "plugins_policy_tests.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod policy_tests;
+
 /// Route namespaced entries through the existing approval gate and dedicated transaction worker.
 pub(crate) fn normalize_request(session: &solidcraft_engine::Session, method: &str, params: &mut serde_json::Value) -> Result<(), String> {
     fn normalize(session: &solidcraft_engine::Session, step: &mut serde_json::Value) -> Result<(), String> {
@@ -245,7 +250,7 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
     let path = dir.join("plugin.json");
     let meta = std::fs::symlink_metadata(&path).map_err(|_| "no plugin.json".to_string())?;
     if !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES {
-        return Err("plugin.json is missing or larger than 64 KiB".into());
+        return Err("plugin.json is missing or larger than 128 KiB".into());
     }
     let (parsed, approval) = read_package_listed(dir, folder)?;
     let of = |kind: solidcraft_engine::plugin::shader::ShaderKind| -> Vec<(String, String)> {
@@ -449,10 +454,32 @@ pub(crate) fn sync_policy(app: &mut SolveApp) {
 }
 /// Give `session` the plugin policy the preferences hold: the plugins turned off, the resource
 /// ceilings and the approvals. Unlike [`sync_policy`], it reads and writes no grant store.
+///
+/// It runs every frame, and on most frames the session already holds all of it: each copy is made
+/// only when it would change something. Ids compare byte for byte; grants too ([`same_grants`]).
 pub(crate) fn apply_policy(session: &mut solidcraft_engine::Session, preferences: &crate::prefs::Prefs) {
-    session.disabled_plugins.clone_from(&preferences.disabled_plugins);
+    if session.disabled_plugins != preferences.disabled_plugins {
+        #[cfg(test)]
+        policy_tests::count(preferences.disabled_plugins.len());
+        session.disabled_plugins.clone_from(&preferences.disabled_plugins);
+    }
     session.plugin_limits = host_limits(preferences);
-    session.plugin_state.grants.clone_from(&preferences.plugin_grants);
+    if !same_grants(&session.plugin_state.grants, &preferences.plugin_grants) {
+        #[cfg(test)]
+        policy_tests::count(preferences.plugin_grants.len());
+        session.plugin_state.grants.clone_from(&preferences.plugin_grants);
+    }
+}
+
+/// Whether `a` is a byte-for-byte copy of `b`. `==` on the maps compares their ids and every
+/// field of their grants exactly, except each folder: `Path` compares components, so `/a/b/`
+/// equals `/a/b`. Those are compared as bytes too, so a folder spelt another way is still copied.
+fn same_grants(
+    a: &std::collections::BTreeMap<String, solidcraft_engine::plugin::Grants>,
+    b: &std::collections::BTreeMap<String, solidcraft_engine::plugin::Grants>,
+) -> bool {
+    // Equal maps hold equal grants in the same order, each with as many folders in the same order.
+    a == b && a.values().zip(b.values()).all(|(x, y)| x.folders.iter().zip(&y.folders).all(|(f, g)| f.folder.as_os_str() == g.folder.as_os_str()))
 }
 /// Mirror successful install/remove command security state into persisted user preferences.
 /// This also covers commands from the control channel, without opening Preferences.
@@ -781,7 +808,7 @@ pub(crate) fn offload_control(
     if request.refuse_cancelled_chat() {
         return None;
     }
-    let scope = match crate::control::request_scope(app, &request.params) {
+    let scope = match crate::control::request_scope_for_control(&app.session, &request) {
         Ok(scope) => scope,
         Err(error) => {
             let _ = request.reply.send(serde_json::json!({"ok":false,"error":error}));
@@ -935,12 +962,19 @@ pub(crate) fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Pa
             if install.clicked() {
                 crate::plugin_install::start(app);
             }
-            let url = crate::ui_kit::icon_label_button(ui, tr!("plugin_install.url_menu"), "import", !busy(app), false);
-            crate::scenario::publish_target("prefs:plugins:install_url", url.rect);
-            if url.clicked() {
-                app.plugin_install.url = Some(String::new());
+            // The Mac App Store build installs plugins from a file only (issue #26091).
+            if crate::plugin_install::from_addresses() {
+                let url = crate::ui_kit::icon_label_button(ui, tr!("plugin_install.url_menu"), "import", !busy(app), false);
+                crate::scenario::publish_target("prefs:plugins:install_url", url.rect);
+                if url.clicked() {
+                    app.plugin_install.url = Some(String::new());
+                }
             }
         });
+        if !crate::plugin_install::from_addresses() {
+            let note = crate::ui_kit::text(ui, tr!("plugin_install.file_only"), crate::ui_kit::Text::Hint("plugins_file_only"));
+            crate::scenario::publish_rect("prefs:plugins:file_only", note.rect);
+        }
         ui.add_space(8.0);
         let t = solidcraft_theme::Tokens::get();
         let path = dir.display().to_string();
@@ -1982,6 +2016,59 @@ mod tests {
         assert!(!h.app.preferences.plugin_limits_expanded, "the controls can be folded again");
         assert!(h.app.prefs_window.plugin_limit_inputs.is_none(), "folding clears hidden draft edits");
         capture_page(&mut h.app, &dir, "plugins-get-started.png");
+    }
+
+    /// Every build but the Mac App Store one offers Install from URL… beside Install plugin…, and
+    /// no file-only note.
+    #[cfg(not(feature = "mas"))]
+    #[test]
+    fn install_from_url_sits_beside_install_plugin() {
+        assert!(crate::plugin_install::from_addresses());
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("no-plugins");
+        let ctx = crate::fonts::test_context();
+        for _ in 0..3 {
+            page_frame(&mut h.app, &ctx, &dir, vec![]);
+        }
+        let install = crate::scenario::rect_of("prefs:plugins:install").expect("Install plugin button");
+        let url = crate::scenario::rect_of("prefs:plugins:install_url").expect("Install from URL button");
+        assert!((install.top() - url.top()).abs() < 1.0 && install.right() <= url.left(), "{install:?} {url:?}");
+        assert!(crate::scenario::rect_of("prefs:plugins:file_only").is_none());
+        click_page(&mut h.app, &ctx, &dir, "prefs:plugins:install_url");
+        assert!(h.app.plugin_install.url.is_some(), "the URL form opens");
+    }
+
+    /// The Mac App Store build (`mas`, issue #26091) installs plugins from a file only: Install
+    /// plugin… stays, Install from URL… is left out for a short note, and a URL form opened any
+    /// other way closes without fetching anything (App Review guideline 2.5.2).
+    #[cfg(feature = "mas")]
+    #[test]
+    fn the_store_build_installs_plugins_from_a_file_only() {
+        crate::i18n::install();
+        assert!(!crate::plugin_install::from_addresses());
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("no-plugins");
+        let ctx = crate::fonts::test_context();
+        for _ in 0..3 {
+            page_frame(&mut h.app, &ctx, &dir, vec![]);
+        }
+        assert!(crate::scenario::rect_of("prefs:plugins:install").is_some(), "Install plugin… stays");
+        assert!(crate::scenario::rect_of("prefs:plugins:install_url").is_none(), "no Install from URL…");
+        assert!(crate::scenario::rect_of("prefs:plugins:file_only").is_some(), "the note says why");
+        assert_eq!(tr!("plugin_install.file_only"), "Install plugins from a file in this version.");
+        h.app.plugin_install.url = Some("https://github.com/maker/gears".into());
+        for _ in 0..3 {
+            let mut output = crate::test_support::frame(
+                &ctx,
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))), ..Default::default() },
+                |ui| crate::ui_kit::scope(ui, |ui| crate::plugin_install::show(&mut h.app, ui.ctx())),
+            );
+            output.textures_delta.clear();
+        }
+        assert!(crate::scenario::rect_of("prefs:plugins:url").is_none(), "no URL form");
+        assert!(h.app.plugin_install.url.is_none() && h.app.plugin_install.ask.is_none() && !busy(&h.app));
+        assert!(h.app.session.plugin_state.packages.is_empty());
+        capture_page(&mut h.app, &dir, "plugins-store-build.png");
     }
 
     #[test]

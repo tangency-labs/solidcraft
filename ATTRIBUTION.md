@@ -471,6 +471,10 @@ Original SolidCraft drawings, Open for owner review; no runtime assignments.
 | crates/look/icons/design/svg/flat/grid.svg | SolidCraft contributors | original icon master (64 grid) | SolidCraft Brand Licence (LICENSE-BRAND) |
 | crates/look/icons/design/svg/flat/ground_shadow.svg | SolidCraft contributors | original icon master (64 grid) | SolidCraft Brand Licence (LICENSE-BRAND) |
 | crates/look/icons/design/svg/flat/ambient_occlusion.svg | SolidCraft contributors | original icon master (64 grid) | SolidCraft Brand Licence (LICENSE-BRAND) |
+| crates/look/icons/design/svg/model/boolean_union.svg | SolidCraft contributors | original icon master (64 grid) | MIT OR Apache-2.0 |
+| crates/look/icons/design/svg/model/boolean_subtract.svg | SolidCraft contributors | original icon master (64 grid) | MIT OR Apache-2.0 |
+| crates/look/icons/design/svg/model/boolean_intersect.svg | SolidCraft contributors | original icon master (64 grid) | MIT OR Apache-2.0 |
+| crates/look/icons/design/svg/model/axis_center_pole.svg | SolidCraft contributors | original icon master (64 grid) | MIT OR Apache-2.0 |
 | crates/look/icons/design/svg/model/collision_auto.svg | SolidCraft contributors | original icon master (64 grid) | SolidCraft Brand Licence (LICENSE-BRAND) |
 | crates/look/icons/design/svg/model/placeholder.svg | SolidCraft contributors | two-tone modelling icon master (64 grid), original SolidCraft artwork | SolidCraft Brand Licence (LICENSE-BRAND) |
 | crates/look/icons/design/svg/model/plane.svg | SolidCraft contributors | two-tone modelling icon master (64 grid), original SolidCraft artwork | SolidCraft Brand Licence (LICENSE-BRAND) |
@@ -1304,7 +1308,7 @@ crates/engine/src/tests/gltf_import.rs); no third-party models are committed.
 
 | Crate | Used for | Licence |
 |---|---|---|
-| solidcore (https://github.com/tangency-labs/solidcore, vendored at solidcore/) | the Rust port of NVIDIA's SMLib: the B-rep kernel behind crates/smlib | Apache-2.0 (its NOTICE credits NVIDIA's USD BRep) |
+| solidcore (https://github.com/tangency-labs/solidcore, vendored at solidcore/) | the Rust port of NVIDIA's SMLib: the B-rep kernel behind crates/kernel | Apache-2.0 (its NOTICE credits NVIDIA's USD BRep) |
 
 Linked as a crate; no code from it is copied into SolidCraft. Its licence text and NOTICE go
 into THIRD-PARTY-LICENSES.txt when `main` regenerates it.

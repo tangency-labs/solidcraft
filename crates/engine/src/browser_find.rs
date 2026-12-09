@@ -1,6 +1,7 @@
 //! Finding things in the browser by name (#1413): every placement of a component, and the
-//! bodies, sketches, construction planes, axes and points, and joints, as the browser lists them. The browser's
-//! search field and the `browser.find` command both use it, so they always agree.
+//! bodies, sketches, construction planes, axes and points, joints, canvases, features and groups,
+//! as the browser lists them. The browser's search field and the `browser.find` command both use
+//! it, so they always agree.
 
 use std::collections::HashMap;
 
@@ -22,7 +23,7 @@ const MAX_NAME_CHARS: usize = 4096;
 /// Placement paths are at most this deep (as in [`Session::occurrence_placement`]).
 const MAX_DEPTH: usize = 64;
 
-/// What a match is; ordered as the browser lists them ([`Kind::ALL`]).
+/// What a match is; ordered as the kind filter lists them ([`Kind::ALL`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -32,10 +33,13 @@ pub enum Kind {
     Sketch,
     Construction,
     Joint,
+    Canvas,
+    Feature,
+    Group,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [Kind::Component, Kind::Body, Kind::Sketch, Kind::Construction, Kind::Joint];
+    pub const ALL: [Kind; 8] = [Kind::Component, Kind::Body, Kind::Sketch, Kind::Construction, Kind::Joint, Kind::Canvas, Kind::Feature, Kind::Group];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -44,6 +48,9 @@ impl Kind {
             Kind::Sketch => "sketch",
             Kind::Construction => "construction",
             Kind::Joint => "joint",
+            Kind::Canvas => "canvas",
+            Kind::Feature => "feature",
+            Kind::Group => "group",
         }
     }
 
@@ -158,21 +165,45 @@ pub struct Found {
     /// The name it is listed under.
     pub name: String,
     /// The browser's key for it: a body's name in its component, a sketch's or construction
-    /// feature's id, a placement's occurrence id, a joint's id.
+    /// feature's id, a placement's occurrence id, a joint's id, or a canvas's id.
     pub key: String,
     /// The placement it is listed in, or a component's own placement (empty: the design itself).
     pub path: Vec<u64>,
-    /// What `select.set` takes for it (none for a joint).
+    /// The browser groups it is listed inside, outermost first (omitted when in none).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<u64>,
+    /// What `select.set` takes for it (none for a joint or a canvas).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<serde_json::Map<String, serde_json::Value>>")]
     pub item: Option<Sel>,
 }
 
+/// The groups `found` is listed inside, outermost first. `held` maps its component's grouped
+/// items, by folder and key, to the group each is in.
+fn holding_groups(s: &Session, held: &HashMap<(&str, &str), u64>, found: &Found) -> Vec<u64> {
+    let folder = match found.kind {
+        Kind::Body => "bodies",
+        Kind::Sketch => "sketches",
+        Kind::Construction => "construction",
+        Kind::Group => "",
+        _ => return Vec::new(),
+    };
+    let holder = if found.kind == Kind::Group {
+        found.key.parse().ok().and_then(|id| s.doc.browser_group(id)).and_then(|g| g.parent)
+    } else {
+        held.get(&(folder, found.key.as_str())).copied()
+    };
+    let mut ids: Vec<u64> =
+        std::iter::successors(holder, |id| s.doc.browser_group(*id).and_then(|g| g.parent)).take(solidcraft_doc::MAX_GROUP_NESTING + 1).collect();
+    ids.reverse();
+    ids
+}
+
 /// What a search found.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, JsonSchema)]
 pub struct Search {
-    /// The matches in browser order (folders, then joints, then placements, each placement's
-    /// contents after it), at most 10000 (`MAX_LISTED`).
+    /// The matches in browser order (canvases, folders, then joints, then placements, each
+    /// placement's contents after it), at most 10000 (`MAX_LISTED`).
     pub found: Vec<Found>,
     /// Every match, listed or not.
     pub total: usize,
@@ -182,7 +213,7 @@ pub struct Search {
     /// browser's kind list shows them. Not part of `browser.find`'s reply.
     #[serde(skip)]
     #[schemars(skip)]
-    by_kind: [usize; 5],
+    by_kind: [usize; 8],
 }
 
 impl Search {
@@ -206,6 +237,9 @@ pub fn find(s: &Session, pattern: Option<&Pattern>, kinds: &[Kind]) -> Search {
 
 pub(crate) fn find_within(s: &Session, pattern: Option<&Pattern>, kinds: &[Kind], listed: usize, placements: usize) -> Search {
     let mut walk = Walk { s, pattern, kinds, max_listed: listed, placements_left: placements, out: Search::default() };
+    for c in &s.doc.canvases {
+        walk.hit(Kind::Canvas, &c.name, || (c.id.to_string(), None), &[]);
+    }
     walk.folders(0, &[], None);
     for j in &s.doc.assembly.joints {
         walk.hit(Kind::Joint, &j.name, || (j.id.to_string(), None), &[]);
@@ -217,11 +251,12 @@ pub(crate) fn find_within(s: &Session, pattern: Option<&Pattern>, kinds: &[Kind]
 /// What a construction feature (a plane, axis or point: `FeatureKind::is_construction`) selects.
 /// The browser's Construction rows and the search both use it, so a found item selects as its row does.
 pub fn construction_sel(f: &Feature) -> Sel {
-    let name = f.name.clone();
+    // With its id: another feature can share its name (#28984).
+    let (name, feature) = (f.name.clone(), Some(f.id));
     match f.kind {
-        FeatureKind::ConstructionPoint { .. } => Sel::ConstructionPoint { name },
-        FeatureKind::ConstructionAxis { .. } => Sel::Axis { name },
-        _ => Sel::Plane { name },
+        FeatureKind::ConstructionPoint { .. } => Sel::ConstructionPoint { name, feature },
+        FeatureKind::ConstructionAxis { .. } => Sel::Axis { name, feature },
+        _ => Sel::Plane { name, feature },
     }
 }
 
@@ -255,14 +290,15 @@ impl Walk<'_> {
         self.out.total += 1;
         if self.out.found.len() < self.max_listed {
             let (key, item) = rest();
-            self.out.found.push(Found { kind, name: name.to_string(), key, path: path.to_vec(), item });
+            self.out.found.push(Found { kind, name: name.to_string(), key, path: path.to_vec(), groups: Vec::new(), item });
         }
     }
 
-    /// A component's Bodies, Sketches and Construction folders, in the design itself or in one
+    /// A component's Bodies, Sketches, Construction and Features folders, in the design itself or in one
     /// placement of it (whose bodies have their own names in the world).
     fn folders(&mut self, component: u64, path: &[u64], placed: Option<&OccurrencePlacement>) {
         let s = self.s;
+        let first = self.out.found.len();
         // Bodies are walked whether they are asked for or not: every kind is counted (`Search::count`).
         let world: HashMap<&str, &str> = placed.map(|p| p.bodies.iter().map(|b| (b.source.as_str(), b.world.as_str())).collect()).unwrap_or_default();
         let state = s.model.state();
@@ -281,6 +317,29 @@ impl Walk<'_> {
             } else if f.kind.is_construction() {
                 self.hit(Kind::Construction, &f.name, || (f.id.to_string(), Some(construction_sel(f))), path);
             }
+        }
+        for f in s.doc.features.iter().take(before_marker).filter(|f| f.component == component) {
+            if !matches!(f.kind, FeatureKind::Sketch { .. }) && !f.kind.is_construction() {
+                self.hit(Kind::Feature, &f.name, || (f.id.to_string(), Some(Sel::Feature { id: f.id })), path);
+            }
+        }
+        for g in
+            s.doc.browser_groups.iter().filter(|g| g.component == component && matches!(g.folder.as_str(), "bodies" | "sketches" | "construction"))
+        {
+            self.hit(Kind::Group, &g.name, || (g.id.to_string(), None), path);
+        }
+        if first == self.out.found.len() {
+            return;
+        }
+        // Which group holds each item, read once however many items are listed.
+        let mut held: HashMap<(&str, &str), u64> = HashMap::new();
+        for g in s.doc.browser_groups.iter().filter(|g| g.component == component) {
+            for key in g.item_keys() {
+                held.entry((g.folder.as_str(), key)).or_insert(g.id);
+            }
+        }
+        for found in self.out.found.iter_mut().skip(first) {
+            found.groups = holding_groups(s, &held, found);
         }
     }
 

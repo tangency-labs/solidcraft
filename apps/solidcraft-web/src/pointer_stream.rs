@@ -71,7 +71,9 @@ pub fn phase(kind: &str) -> Option<Phase> {
         "pointerdown" => Phase::Down,
         "pointermove" => Phase::Move,
         "pointerup" => Phase::Up,
-        "pointercancel" => Phase::Cancel,
+        // A capture lost with a button still held (another element took it, or the browser let it
+        // go): the release won't come here. The one after every `pointerup` holds none.
+        "pointercancel" | "lostpointercapture" => Phase::Cancel,
         "pointerover" => Phase::Enter,
         "pointerleave" => Phase::Leave,
         _ => return None,
@@ -107,9 +109,19 @@ pub fn sample(p: &WebPointer, canvas: Canvas) -> Sample {
 }
 
 /// The stream's event for a browser event with its coalesced and predicted events; `None` for an
-/// event type the stream doesn't take or a position that is not usable.
+/// event type the stream doesn't take or a position that is not usable. An end without a usable
+/// position becomes a cancellation, so the contact ends without a tap.
 pub fn convert(p: &WebPointer, coalesced: &[WebPointer], predicted: &[WebPointer], canvas: Canvas, on_canvas: bool) -> Option<PointerEvent> {
-    let phase = phase(&p.kind)?;
+    if p.kind == "lostpointercapture" && p.buttons == 0 {
+        return None;
+    }
+    let mut phase = phase(&p.kind)?;
+    let mut own_sample = sample(p, canvas);
+    if own_sample.sanitized().is_none() && matches!(phase, Phase::Up | Phase::Cancel) {
+        // End the contact without inventing a tap at a made-up position.
+        phase = Phase::Cancel;
+        own_sample.pos = Pos2::ZERO;
+    }
     let button = (matches!(phase, Phase::Down | Phase::Up) && (0..=31).contains(&p.button)).then_some(p.button as u8);
     PointerEvent {
         source: source(p),
@@ -119,7 +131,7 @@ pub fn convert(p: &WebPointer, coalesced: &[WebPointer], predicted: &[WebPointer
         buttons: p.buttons,
         button,
         on_canvas,
-        sample: sample(p, canvas),
+        sample: own_sample,
         coalesced: coalesced.iter().take(solidcraft_ui_egui::input_sources::MAX_SAMPLES).map(|c| sample(c, canvas)).collect(),
         predicted: predicted.iter().take(solidcraft_ui_egui::input_sources::MAX_PREDICTED).map(|c| sample(c, canvas)).collect(),
     }
@@ -136,10 +148,15 @@ pub fn touch_source(touch_type: Option<&str>) -> Option<Source> {
 }
 
 /// Put an event in the frame; events off the canvas count only as a contact's end (the canvas
-/// captures mouse and pen contacts it started, so theirs arrive here anyway).
-pub fn note(frame: &mut PointerFrame, event: PointerEvent) {
+/// captures mouse and pen contacts it started, so theirs arrive here anyway). Returns whether
+/// accepted pen input needs a frame, even when the browser sends no compatibility mouse event.
+pub fn note(frame: &mut PointerFrame, event: PointerEvent) -> bool {
     if event.on_canvas || matches!(event.phase, Phase::Up | Phase::Cancel) {
+        let pen = event.is_pen();
         frame.push(event);
+        pen
+    } else {
+        false
     }
 }
 
@@ -206,7 +223,7 @@ mod web {
             // The listeners live as long as the page.
             on.forget();
         };
-        for name in ["pointerdown", "pointermove", "pointerup", "pointercancel", "pointerover", "pointerleave"] {
+        for name in ["pointerdown", "pointermove", "pointerup", "pointercancel", "lostpointercapture", "pointerover", "pointerleave"] {
             let (pending, canvas, ctx) = (pending.clone(), canvas.clone(), ctx.clone());
             listen(
                 name,
@@ -221,8 +238,12 @@ mod web {
                     } else {
                         (Vec::new(), Vec::new())
                     };
-                    if let Some(event) = super::convert(&p, &coalesced, &predicted, at, on_canvas) {
-                        super::note(&mut pending.borrow_mut(), event);
+                    if let Some(event) = super::convert(&p, &coalesced, &predicted, at, on_canvas)
+                        && super::note(&mut pending.borrow_mut(), event)
+                    {
+                        // eframe listens to compatibility mouse moves, not raw pen moves,
+                        // and cannot name every pen button. Do not wait for a tip tap.
+                        ctx.request_repaint();
                     }
                 }),
             );
@@ -295,6 +316,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hovering_pen_buttons_wake_a_frame_without_a_mouse_event() {
+        for kind in ["pointerdown", "pointermove"] {
+            for buttons in [2, 4, 32] {
+                let mut p = pointer(kind, "pen");
+                p.buttons = buttons;
+                p.button = match buttons {
+                    2 => 2,
+                    4 => 1,
+                    _ => 5,
+                };
+                p.pressure = 0.0;
+                let mut frame = PointerFrame::default();
+                assert!(note(&mut frame, convert(&p, &[], &[], CANVAS, true).unwrap()));
+                let mut pointers = solidcraft_ui_egui::input_sources::Pointers::default();
+                pointers.begin_frame(frame, &[]);
+                let caps = pointers.pen_caps();
+                assert!(caps.pen && caps.hover);
+                assert_eq!((caps.barrel, caps.side, caps.eraser), (buttons == 2, buttons == 4, buttons == 32));
+                assert!(!pointers.pen_reading().unwrap().touching());
+            }
+        }
+        let mut frame = PointerFrame::default();
+        assert!(!note(&mut frame, convert(&pointer("pointermove", "pen"), &[], &[], CANVAS, false).unwrap()));
+        assert!(frame.events.is_empty());
+        assert!(!note(&mut frame, convert(&pointer("pointermove", "mouse"), &[], &[], CANVAS, true).unwrap()));
+    }
+
     /// An Apple Pencil `pointermove` as Safari reports it: pressure, both tilts, the angles,
     /// coalesced samples, all kept and put in canvas points at the UI zoom.
     #[test]
@@ -365,10 +414,41 @@ mod tests {
             assert_eq!(convert(&pointer(kind, "pen"), &[], &[], CANVAS, true).map(|e| e.phase), Some(phase));
         }
         assert!(convert(&pointer("gotpointercapture", "pen"), &[], &[], CANVAS, true).is_none());
+        // A lost capture cancels a contact only while it still holds a button.
+        let mut lost = pointer("lostpointercapture", "pen");
+        lost.buttons = 0;
+        assert!(convert(&lost, &[], &[], CANVAS, true).is_none(), "the one after every pointerup");
+        lost.buttons = 4;
+        assert_eq!(convert(&lost, &[], &[], CANVAS, true).map(|e| e.phase), Some(Phase::Cancel));
         assert_eq!(touch_source(Some("stylus")), Some(Source::Pen));
         assert_eq!(touch_source(Some("direct")), Some(Source::Touch));
         assert_eq!(touch_source(Some("other")), None);
         assert_eq!(touch_source(None), None);
+    }
+
+    #[test]
+    fn an_end_with_no_position_cancels_the_contact() {
+        use solidcraft_ui_egui::input_sources::Pointers;
+        for kind in ["pointerup", "pointercancel"] {
+            for client in [(f64::NAN, 0.0), (0.0, f64::INFINITY), (1.0e300, 0.0)] {
+                let mut pointers = Pointers::default();
+                let mut frame = PointerFrame::default();
+                note(&mut frame, convert(&pointer("pointerdown", "pen"), &[], &[], CANVAS, true).unwrap());
+                pointers.begin_frame(frame, &[]);
+                assert!(pointers.pen_down());
+                let mut up = pointer(kind, "pen");
+                up.client = client;
+                up.buttons = 0;
+                let end = convert(&up, &[], &[], CANVAS, false).unwrap();
+                assert_eq!(end.phase, Phase::Cancel);
+                let mut frame = PointerFrame::default();
+                note(&mut frame, end);
+                let taps = pointers.begin_frame(frame, &[]);
+                assert!(!pointers.pen_down());
+                assert!(pointers.contacts().is_empty());
+                assert_eq!(taps.pen_release, None);
+            }
+        }
     }
 
     /// Hostile numbers: a position that is not a number drops the event, a zero or broken zoom

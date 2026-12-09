@@ -1,8 +1,8 @@
 //! Compact only certified coplanar evaluator cells in the live CAD preview.
 use super::{Definition, FittedSource, stitched_roots};
 use crate::kernel::{self, Body, history::FaceOrigin};
-use solidcore_record::brep::Surface;
 use solidcraft_geom::bspline::{HPoint, NurbsSurface};
+use solidcraft_kernel::api::record::brep::Surface;
 use std::collections::{BTreeMap, BTreeSet};
 
 const UNIT: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
@@ -84,7 +84,7 @@ pub(super) fn stitch(definition: &Definition, source: &FittedSource, tolerance: 
 }
 
 fn is_plane(body: &Body) -> bool {
-    matches!(body.record().faces.as_slice(), [face] if matches!(face.surface, Surface::Plane { .. }))
+    body.topology().face_count() == 1 && matches!(body.face_exact(0).map(|face| face.surface), Some(Surface::Plane { .. }))
 }
 
 /// Concatenate four cubic Bezier pieces, oriented in root UV. A degree-three

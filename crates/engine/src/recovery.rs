@@ -137,9 +137,54 @@ fn file(dir: &Path, id: &str, ext: &str) -> PathBuf {
     dir.join(format!("{id}.{ext}"))
 }
 
+/// Marker written into SolidCraft's own recovery lock files so startup cleanup never deletes
+/// unrelated `.lock` files in a shared or custom recovery folder (#25571).
+const LOCK_MARKER: &[u8] = b"solidcraft-recovery-lock\n";
+
+/// Whether `id` matches SolidCraft's own `<unix_secs>-<pid>-<seq>` recovery lock naming.
+fn is_recovery_lock_id(id: &str) -> bool {
+    let mut parts = id.split('-');
+    let Some(ts) = parts.next() else { return false };
+    let Some(pid) = parts.next() else { return false };
+    let Some(seq) = parts.next() else { return false };
+    parts.next().is_none() && [ts, pid, seq].into_iter().all(|part| !part.is_empty() && part.len() <= 20 && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Release a successful probe before returning, even if a starting child inherited the handle.
 fn lock_is_available(lock: File) -> bool {
     lock.try_lock().is_ok() && lock.unlock().is_ok()
+}
+
+/// Whether `p` is an unheld SolidCraft-owned recovery lock file with no matching `.json` entry.
+///
+/// Unrecognized `.lock` files (foreign names, unrecognized bytes, or symlinks) are left untouched
+/// so pointing `SOLIDCRAFT_RECOVERY_DIR` at a shared folder never deletes another tool's locks
+/// (#25571).
+fn is_stale_owned_lock(p: &Path) -> bool {
+    if p.extension().and_then(|x| x.to_str()) != Some("lock") {
+        return false;
+    }
+    let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if !is_recovery_lock_id(stem) || p.with_extension("json").exists() {
+        return false;
+    }
+    if !fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()) {
+        return false;
+    }
+    let Ok(lock) = File::open(p) else {
+        return false;
+    };
+    if lock.try_lock().is_err() {
+        return false;
+    }
+    let mut buf = Vec::with_capacity(LOCK_MARKER.len() + 1);
+    let owned = lock.metadata().is_ok_and(|m| m.is_file() && m.len() == LOCK_MARKER.len() as u64)
+        && (&lock).take(LOCK_MARKER.len() as u64 + 1).read_to_end(&mut buf).is_ok()
+        && buf == LOCK_MARKER;
+    let unlocked = lock.unlock().is_ok();
+    owned && unlocked
 }
 
 /// Entries left by apps that are no longer running, newest first.
@@ -586,10 +631,7 @@ impl Autosaver {
         // Locks of apps that ended with nothing to recover.
         for e in fs::read_dir(dir).into_iter().flatten().flatten() {
             let p = e.path();
-            if p.extension().and_then(|x| x.to_str()) == Some("lock")
-                && !p.with_extension("json").exists()
-                && File::open(&p).is_ok_and(lock_is_available)
-            {
+            if is_stale_owned_lock(&p) {
                 let _ = fs::remove_file(&p);
             }
         }
@@ -598,8 +640,9 @@ impl Autosaver {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id = format!("{}-{}-{seq}", unix_now(), std::process::id());
-        let lock = OpenOptions::new().create(true).truncate(false).write(true).open(file(dir, &id, "lock")).map_err(io)?;
+        let mut lock = OpenOptions::new().create(true).truncate(false).write(true).open(file(dir, &id, "lock")).map_err(io)?;
         lock.lock().map_err(io)?;
+        lock.set_len(0).and_then(|()| lock.write_all(LOCK_MARKER)).and_then(|()| lock.flush()).map_err(io)?;
         Ok(Autosaver {
             dir: dir.to_path_buf(),
             id,
@@ -1422,6 +1465,64 @@ mod tests {
         fs::write(d.join(REOPEN_MARKER), b"not json").unwrap();
         assert!(stuck_reopen(&d).is_empty());
         reopen_finished(&d, "/d/one.solidcraft");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// #25571: startup recovery cleanup removes only unheld SolidCraft-owned lock files and
+    /// leaves unrelated `.lock` files (including empty files, foreign payloads, and symlinks)
+    /// untouched.
+    #[test]
+    fn startup_cleanup_leaves_unrecognized_lock_files_untouched() {
+        let d = dir("foreign-locks");
+        fs::create_dir_all(&d).unwrap();
+
+        let foreign_text = d.join("other-tool.lock");
+        fs::write(&foreign_text, b"other-tool pid=42\n").unwrap();
+        let foreign_empty = d.join("empty-tool.lock");
+        fs::write(&foreign_empty, b"").unwrap();
+        let foreign_numeric = d.join("1700000000-42-0.lock");
+        fs::write(&foreign_numeric, b"foreign numeric lock").unwrap();
+        let foreign_numeric_empty = d.join("1700000000-42-1.lock");
+        fs::write(&foreign_numeric_empty, b"").unwrap();
+        let foreign_marked_name = d.join("not-a-recovery-id.lock");
+        fs::write(&foreign_marked_name, LOCK_MARKER).unwrap();
+
+        #[cfg(unix)]
+        let (symlink_target, symlink_lock) = {
+            let target = d.join("target.txt");
+            fs::write(&target, LOCK_MARKER).unwrap();
+            let link = d.join("1700000000-42-2.lock");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            (target, link)
+        };
+
+        // Keep one live session holding its lock, and simulate another session that exited
+        // without unsaved changes, leaving a stale owned lock behind.
+        let live = Autosaver::new(&d, Duration::ZERO).unwrap();
+        let live_lock = file(&d, &live.id, "lock");
+
+        let stale = Autosaver::new(&d, Duration::ZERO).unwrap();
+        let stale_lock = file(&d, &stale.id, "lock");
+        drop(stale);
+        assert!(stale_lock.is_file());
+
+        // Starting another Autosaver sweeps only the stale SolidCraft-owned lock.
+        let next = Autosaver::new(&d, Duration::ZERO).unwrap();
+        assert!(!stale_lock.exists(), "stale SolidCraft lock should be removed");
+        assert!(live_lock.is_file(), "live SolidCraft lock must remain");
+        assert_eq!(fs::read(&foreign_text).unwrap(), b"other-tool pid=42\n");
+        assert_eq!(fs::read(&foreign_empty).unwrap(), b"");
+        assert_eq!(fs::read(&foreign_numeric).unwrap(), b"foreign numeric lock");
+        assert_eq!(fs::read(&foreign_numeric_empty).unwrap(), b"");
+        assert_eq!(fs::read(&foreign_marked_name).unwrap(), LOCK_MARKER);
+        #[cfg(unix)]
+        {
+            assert!(fs::symlink_metadata(&symlink_lock).is_ok(), "symlink lock must remain");
+            assert_eq!(fs::read(&symlink_target).unwrap(), LOCK_MARKER);
+        }
+
+        next.discard();
+        live.discard();
         fs::remove_dir_all(&d).unwrap();
     }
 }

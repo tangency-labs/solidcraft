@@ -1,5 +1,5 @@
 use super::*;
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::drawing_view::NamedView;
 
 /// A small deterministic generator for seeded test data.

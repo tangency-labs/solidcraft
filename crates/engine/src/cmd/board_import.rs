@@ -1,4 +1,5 @@
-//! Insert PCB (Gerber): a printed circuit board built from its fabrication files (#12797).;
+//! Insert PCB: a printed circuit board in the active component, from its fabrication files
+//! (#12797) or from a KiCad board (#26309).;
 //!
 //! The board goes into a new component named after it, made in the active component, as the
 //! STEP and mesh imports do. Inside it, the board outline layer (Gerber) and the drill files
@@ -17,21 +18,31 @@
 //!
 //! Which holes are inside the board is decided on the exact outline (its lines and arcs), never
 //! on a polygon or mesh made from it.
+//!
+//! A KiCad board (`.kicad_pcb`, or a `.kicad_pro` standing for its board) is the other way in: the
+//! board is read as `doc.open` reads it, into a component of its own in the active component, and
+//! that component is linked to the board file with the options it was read with, so Update Links
+//! reads it again when it changes. That is the same component, with the same link, that opening
+//! the board as a design of its own makes; here it goes into the design you are working in, with
+//! no design of its own to hold it. The board's own options (`thickness`, `components`, `copper`,
+//! `silkscreen`, `holes`, `color`, `representation`) are `doc.open`'s, and only a board reads them.
 
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
 use solidcraft_io::{Drills, Geom2, GerberSet, MAX_DRAWING_BYTES, SetRole};
+use solidcraft_kernel::api::record::Vec2;
 
 use super::CommandSpec;
 use super::board_layers::{self, Finish, Layer};
 use super::sketch::{edit, ids_of};
 use super::sketch_import::{add_geometry, bounds_of};
 use crate::params::{bad, string_list};
-use crate::schema::board_import::{BoardImportResult, GerberFilesParams, GerberFilesResult, InsertGerberParams, SetFileInfo};
+use crate::schema::board_import::{
+    BoardImportResult, GerberFilesParams, GerberFilesResult, InsertGerberParams, KicadInserted, PcbInserted, SetFileInfo,
+};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -40,12 +51,12 @@ const CONTRACT: TypedContract<InsertGerberParams> = TypedContract::new();
 const FILES_CMD: &str = "file.gerber_files";
 const FILES_CONTRACT: TypedContract<GerberFilesParams> = TypedContract::new();
 
-pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("file.insert_gerber", "Insert PCB (Gerber)", crate::checked!("file.insert_gerber", insert_gerber)).begins_edit()
+pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("file.insert_gerber", "Insert PCB", crate::checked!("file.insert_gerber", insert_gerber)).begins_edit()
     .at("SOLID", "INSERT")
     .icon("import")
     .contract(&CONTRACT)
-    .output(output_schema_for::<BoardImportResult>)
-    .params("set?: a board's files as one: a zip, a folder, or any file in the board's folder; each file's layer is found from what it says (Gerber X2, Excellon), the job file (.gbrjob, which also gives thickness and finish) and its name, and outline, drills and layers then name files in the set to use instead; outline: path of the board outline Gerber (RS-274X) layer | outline_text: its text; drills?: path or [paths] of Excellon drill files (up to 16) and/or drills_text?: text or [texts]; thickness?: mm (default 1.6, more than 0, at most 20); name?: the new component's (default: the outline file's name without its extension, or Board); origin?: file (default: keep the files' coordinates) | corner (the lower-left corner of the box around the outline at the origin); layers?: {top_copper?, bottom_copper?, top_mask?, bottom_mask?, top_silk?, bottom_silk?: path of that Gerber layer} and/or layers_text?: the same keys with the layers' text; finish?: hasl (default) | enig, how bare copper looks → {component, component_name, sketch, feature, body, bodies, holes, slots, skipped, thickness, offset: [x, y] added to the files' coordinates, layer_sketches?: ids, prints?: names, warnings}: a new component in the active one, named after the board, holding a sketch Outline on XY with the outline (closed loops inside it are cut-outs) and every hole and slot wholly inside the board, and one extrude of the board by its thickness as the body Board; its properties pcb.outline, pcb.drills and pcb.thickness name the files and the thickness; a hole or slot outside the board or across its edge is skipped with a warning; gaps in the outline up to 0.05 mm are closed with a line and a warning, a wider gap is refused, naming it; each layer given is kept exactly as hidden sketches in the component (Top copper, Bottom mask...) and the board gets each side's printed look (solder mask, copper, finish, silkscreen) as an image on its face, Top print and Bottom print; component properties pcb.<layer> name the layer files. A sketch being edited is finished first. One undo step"),
+    .output(output_schema_for::<PcbInserted>)
+    .params("set?: a board's files as one: a zip, a folder, or any file in the board's folder; each file's layer is found from what it says (Gerber X2, Excellon), the job file (.gbrjob, which also gives thickness and finish) and its name, and outline, drills and layers then name files in the set to use instead; or a KiCad board (.kicad_pcb, or a .kicad_pro standing for its board), inserted as a component linked to the board file, with thickness?, components?, copper?, silkscreen?, holes?, color? and representation? as doc.open reads a board (ignored for a set of files); outline: path of the board outline Gerber (RS-274X) layer | outline_text: its text; drills?: path or [paths] of Excellon drill files (up to 16) and/or drills_text?: text or [texts]; thickness?: mm (default 1.6, more than 0, at most 20 for a set of files or 1000 for a KiCad board); name?: the new component's (default: the outline file's name without its extension, or Board); origin?: file (default: keep the files' coordinates) | corner (the lower-left corner of the box around the outline at the origin); layers?: {top_copper?, bottom_copper?, top_mask?, bottom_mask?, top_silk?, bottom_silk?: path of that Gerber layer} and/or layers_text?: the same keys with the layers' text; finish?: hasl (default) | enig, how bare copper looks → {component, component_name, sketch, feature, body, bodies, holes, slots, skipped, thickness, offset: [x, y] added to the files' coordinates, layer_sketches?: ids, prints?: names, warnings}, or, for a KiCad board, {component, component_name, occurrence, feature, name, bodies, created_bodies, board_path, board_solid?, subcomponents?, rigid_members?, warnings}: a new component in the active one, named after the board, holding a sketch Outline on XY with the outline (closed loops inside it are cut-outs) and every hole and slot wholly inside the board, and one extrude of the board by its thickness as the body Board; its properties pcb.outline, pcb.drills and pcb.thickness name the files and the thickness; a hole or slot outside the board or across its edge is skipped with a warning; gaps in the outline up to 0.05 mm are closed with a line and a warning, a wider gap is refused, naming it; each layer given is kept exactly as hidden sketches in the component (Top copper, Bottom mask...) and the board gets each side's printed look (solder mask, copper, finish, silkscreen) as an image on its face, Top print and Bottom print; component properties pcb.<layer> name the layer files. A sketch being edited is finished first. One undo step"),
     CommandSpec::new("file.gerber_files", "PCB Files", crate::checked!("file.gerber_files", gerber_files))
         .icon("import")
         .noundo()
@@ -83,6 +94,10 @@ fn set_name(set: &GerberSet) -> String {
 
 fn gerber_files(_s: &mut Session, p: &Value) -> Result<Value> {
     let path = text_key(p, "path")?.ok_or_else(|| bad(FILES_CMD, "give `path`: a zip, a folder, or a file in the board's folder"))?;
+    // A board holds no fabrication files to list: it is inserted as itself (#26309).
+    if solidcraft_io::is_kicad_path(path) {
+        return Err(bad(FILES_CMD, format!("{path} is a KiCad board, not a set of fabrication files: insert it with `{CMD}`")));
+    }
     let set = read_set(FILES_CMD, path)?;
     let reply = GerberFilesResult {
         source: set.source.clone(),
@@ -164,13 +179,18 @@ const SKETCH_NAME: &str = "Outline";
 const BODY_NAME: &str = "Board";
 
 fn insert_gerber(s: &mut Session, p: &Value) -> Result<Value> {
+    // A KiCad board is inserted as a component linked to it, as `doc.open` reads the same board
+    // into a design of its own (#26309): the board's own options, not a fabrication set's.
+    if let Some(path) = text_key(p, "set")?.filter(|path| solidcraft_io::is_kicad_path(path)) {
+        return insert_kicad(s, path, p);
+    }
     let thickness = match p.get("thickness") {
         None | Some(Value::Null) => None,
         Some(v) => v
             .as_f64()
             .filter(|t| t.is_finite() && *t > 0.0 && *t <= MAX_THICKNESS)
             .map(Some)
-            .ok_or_else(|| bad(CMD, "`thickness` must be a number of mm, more than 0 and at most 20"))?,
+            .ok_or_else(|| bad(CMD, crate::schema::board_import::THICKNESS_RANGE))?,
     };
     let origin = match p.get("origin") {
         None | Some(Value::Null) => Origin::File,
@@ -280,6 +300,43 @@ fn insert_gerber(s: &mut Session, p: &Value) -> Result<Value> {
         EngineError::Other(msg) if msg.starts_with("the board outline") => EngineError::Other(format!("{outline_name}: {msg}")),
         e => e,
     })?;
+    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// Insert the KiCad board at `path` into the active component, as a component of its own linked to
+/// the board file, read with `p`'s board options: exactly the component, with the same link, that
+/// `doc.open` makes when it opens the board into a design of its own (#26309).
+fn insert_kicad(s: &mut Session, path: &str, p: &Value) -> Result<Value> {
+    // The same words a set's thickness is refused in: the parameter check sees no route, so a
+    // board's out-of-range value must read the same with the check on and off (#26309).
+    if let Some(t) = p.get("thickness").and_then(Value::as_f64)
+        && !(t.is_finite() && t > 0.0 && t <= crate::schema::board_import::KICAD_THICKNESS_MAX)
+    {
+        return Err(bad(CMD, crate::schema::board_import::THICKNESS_RANGE));
+    }
+    // A sketch being edited is finished first, as a person would before inserting a board.
+    if s.active_sketch.is_some() {
+        run(s, "sketch.finish", &json!({}))?;
+    }
+    let name = match p.get("name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(n)) if n.chars().count() <= MAX_NAME => Some(n.trim()).filter(|n| !n.is_empty()),
+        Some(_) => return Err(bad(CMD, format!("`name` must be a name of at most {MAX_NAME} characters"))),
+    };
+    // A board's own keys only: its outline and drills come from the board file itself.
+    for key in ["outline", "outline_text", "drills", "drills_text", "layers", "layers_text", "origin", "finish"] {
+        if p.get(key).is_some_and(|v| !v.is_null()) {
+            return Err(bad(CMD, format!("`{key}` names a board's fabrication files, and a KiCad board is read from its own file")));
+        }
+    }
+    let options = super::file::kicad_options(p, CMD)?;
+    let r = super::file::add_kicad(s, path, name, &options, true)?;
+    // The board the person picked is the design's own link from now on: Update Links reads it
+    // again in this session, wherever it is.
+    if let Some(board) = r["board_path"].as_str() {
+        super::component_link::allow_linked_file(s, std::path::Path::new(board));
+    }
+    let reply: KicadInserted = super::file::reply_from(r, CMD)?;
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 

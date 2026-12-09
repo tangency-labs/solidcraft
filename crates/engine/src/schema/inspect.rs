@@ -40,6 +40,7 @@ fn command_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error
 pub struct DescribeResult {
     pub id: String,
     pub label: String,
+    pub state: crate::cmd::state::CommandState,
     /// The command's parameter documentation, as prose.
     pub params: String,
     /// The parameters' JSON Schema, or `null` when the command has no contract yet.
@@ -363,14 +364,14 @@ pub struct FaceCylinder {
 /// What `model.threads` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ModelThreads {
-    /// The cosmetic threads, in timeline order.
+    /// The threads, cosmetic and modelled, in timeline order.
     pub threads: Vec<ModelThread>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
 
-/// A cosmetic thread: on which cylinder, its size, and the threaded part of the axis.
+/// A thread: on which cylinder, its size, and the threaded part of the axis.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ModelThread {
     /// The id of the thread feature.
@@ -469,7 +470,7 @@ impl From<&solidcraft_doc::ThreadInfo> for ModelThread {
             },
             starts: t.starts,
             axis_point: t.axis_point.into(),
-            axis: solidcore_record::Vec3::from(t.axis).into(),
+            axis: cad_values::Vec3::from(t.axis).into(),
             start: t.start,
             end: t.end,
         }
@@ -761,6 +762,9 @@ pub struct TimelineEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<ErrorCodeReply>,
     pub warning: Option<String>,
+    /// An informational message when a hole's start moved to the first face.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// How long it took to evaluate (ms); `null` when it has no result.
     pub ms: Option<f64>,
 }
@@ -790,6 +794,9 @@ pub struct TimelineSummary {
     /// Present only when it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// An informational message when a hole's start moved to the first face.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// Present, and true, only when it is suppressed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suppressed: Option<bool>,
@@ -1253,10 +1260,10 @@ pub struct MeasuredItems {
     /// Two items: the closest distance, as `distance_mm`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min: Option<f64>,
-    /// Two items: `false` when the closest distance between edges, faces or vertices of a solid
-    /// or surface body is approximate, measured on the display mesh because the kernel's exact
-    /// solve gave no answer for them (`closest_note` says why). Absent where it is exact, and for
-    /// mesh bodies, whose triangles are their geometry.
+    /// Two items: `false` when the closest distance between edges, faces, vertices or whole
+    /// bodies of a solid or surface body is approximate, measured on the display mesh because
+    /// the kernel's exact solve gave no answer for them (`closest_note` says why). Absent where
+    /// it is exact, and for mesh bodies, whose triangles are their geometry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closest_exact: Option<bool>,
     /// Two items: why the closest distance is approximate (`closest_exact` false).
@@ -1364,6 +1371,7 @@ pub struct CommandEntry {
     pub params: String,
     /// Whether it can run in the session's state now.
     pub enabled: bool,
+    pub state: crate::cmd::state::CommandState,
     /// Why it can't; `null` when it can.
     pub disabled_reason: Option<String>,
     /// For a command that is planned and not built yet: what is planned.
@@ -1382,6 +1390,7 @@ impl From<crate::cmd::CommandInfo> for CommandEntry {
             shortcut: c.shortcut.map(Into::into),
             params: c.params.into(),
             enabled: c.enabled,
+            state: c.state,
             disabled_reason: c.disabled_reason,
             planned: c.planned.map(Into::into),
         }
@@ -1515,8 +1524,8 @@ pub struct SketchPlaneReply {
     pub y_dir: [f64; 3],
 }
 
-impl From<solidcore_record::Plane> for SketchPlaneReply {
-    fn from(plane: solidcore_record::Plane) -> Self {
+impl From<cad_values::Plane> for SketchPlaneReply {
+    fn from(plane: cad_values::Plane) -> Self {
         Self { origin: plane.origin.into(), x_dir: plane.x.into(), y_dir: plane.y.into() }
     }
 }

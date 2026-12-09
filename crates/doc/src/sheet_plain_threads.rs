@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use solidcraft_develop::Query;
+use solidcraft_feature_sheet_metal::Query;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::history::{Change, FaceOrigin, FaceProv, History};
 use solidcraft_kernel::{Body, BoolOp, CommonAxis, FaceSurface, PointClass, face_surface};
@@ -67,7 +67,7 @@ pub(crate) fn plain_threads(mb: &ModelBody) -> Option<(ModelBody, Lineage)> {
     };
     let mut plain = ModelBody::new(mb.name.clone(), body, mb.feature);
     plain.source_name = mb.source_name.clone();
-    plain.source_transform = mb.source_transform;
+    plain.source_transform = mb.source_transform.clone();
     plain.component = mb.component;
     plain.transferred = mb.transferred;
     plain.imported = mb.imported.clone();
@@ -89,7 +89,7 @@ pub fn plain_threaded_holes(b: &Body) -> Option<(Body, Vec<Option<usize>>)> {
     if holes.is_empty() {
         return None;
     }
-    let tol = b.record().tolerance;
+    let tol = b.tolerance();
     let volume = |x: &Body| solidcraft_kernel::measure_mass(x).ok().map(|m| m.volume);
     for h in &holes {
         if let Some(cut) = solidcraft_kernel::boolean(b, &h.tool(h.crest)?, BoolOp::Intersect).ok()?
@@ -144,7 +144,8 @@ fn single_origins(b: &Body) -> Option<Vec<Option<usize>>> {
 /// planes square to it at two levels, with no material on the axis between them or just past
 /// them.
 fn threaded_holes(b: &Body) -> Vec<ThreadedHole> {
-    let q = Query::new(b.record());
+    let Ok(record) = b.try_record() else { return Vec::new() };
+    let q = Query::new(record);
     let (count, edge_count) = (q.record().faces.len(), q.record().edges.len());
     let kinds: Vec<Option<FaceSurface>> = (0..count).map(|f| face_surface(b, f)).collect();
     if kinds.iter().all(Option::is_some) {
@@ -212,7 +213,7 @@ fn hole_of(b: &Body, kinds: &[Option<FaceSurface>], mut faces: Vec<usize>, rims:
     // A thread's flanks wind right round the axis and each leans along it; the crest is the
     // nearest they come to it, the root the farthest. A cone or cylinder reaching past them (an
     // entry chamfer, a countersink) is no part of the thread: the hole stays as it is.
-    let tol = b.record().tolerance;
+    let tol = b.tolerance();
     for &f in &flanks {
         if !(solidcraft_kernel::faces_about_axis(b, &[f], origin, axis).ok()?.lean > FLANK_LEAN) {
             return None;

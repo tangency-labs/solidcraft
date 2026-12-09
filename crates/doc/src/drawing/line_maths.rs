@@ -5,7 +5,7 @@
 //! [`measure`]'s.
 
 use super::measure::{self, LinearDirection};
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
 use super::dimension::MAX_SET_TARGETS;
@@ -30,13 +30,19 @@ impl LineCoords {
     /// The line a linear dimension measuring `direction` runs along on paper, `seen` being its
     /// first point to its last there: [`measure::axis`]'s direction, turned to run right,
     /// or up when it is upright, so a positive offset is above it or to its left whichever way round
-    /// its points are. A view's paper map only scales and shifts, so its plane's directions are
-    /// paper's. None when there is no direction (an aligned line whose ends meet).
+    /// its points are. On a view's own axes (before its turn, #13044) its paper map only scales and
+    /// shifts, so its plane's directions are paper's. None when there is no direction (an aligned
+    /// line whose ends meet).
     pub fn forward(direction: LinearDirection, seen: Vec2) -> Option<LineCoords> {
-        let dir = measure::axis(direction, seen).ok()?;
+        measure::axis(direction, seen).ok().map(LineCoords::turned)
+    }
+
+    /// The line along unit `dir`, turned to run right, or up when it is upright: the one turn every
+    /// line on paper takes, so an ordinate set's positive side is the way its line runs.
+    pub fn turned(dir: Vec2) -> LineCoords {
         let forward = if dir.x.abs() > 1e-9 { dir.x > 0.0 } else { dir.y > 0.0 };
         let unit = if forward { dir } else { -dir };
-        Some(LineCoords { unit, normal: unit.perp() })
+        LineCoords { unit, normal: unit.perp() }
     }
 
     /// How far `p` is along the line, from the paper's origin.

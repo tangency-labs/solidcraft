@@ -7,9 +7,9 @@
 use solidcraft_engine::geom::prelude::*;
 use std::cell::{Cell, RefCell};
 
+use cad_values::Vec2;
 use egui::Stroke;
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_engine::sketch::{ConstraintKind, CurveKind, Sketch};
 
 use crate::SolveApp;
@@ -591,7 +591,7 @@ mod tests {
     /// A centre rectangle 30 × 20 round `center`, as Center Rectangle draws it: the centre `p5`
     /// held at the middle of the diagonal `l5`.
     fn centre_rectangle(center: [f64; 2]) -> Sketch {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         let _ = s.execute("sketch.create", &json!({"plane": "XY"}));
         let corner = [center[0] + 15.0, center[1] + 10.0];
         let _ = s.execute("sketch.rectangle.center", &json!({"center": center, "corner": corner}));
@@ -682,10 +682,13 @@ mod tests {
         let run_once = |scale: f32, app: &mut SolveApp| {
             app.preferences.constraint_glyph_scale = scale;
             let ctx = crate::fonts::test_context();
-            ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
                 let painter = ui.ctx().layer_painter(egui::LayerId::background());
                 show(app, &painter, &proj);
-            })
+            });
+            // Nothing is painted: drop the frame's texture changes.
+            out.textures_delta.clear();
+            out
         };
 
         let out_1x = run_once(1.0, &mut h.app);

@@ -4,8 +4,8 @@
 //! Scale and Angle the window shows, and the entities are drawn where OK would put them. Scale and
 //! Angle work about the window's Center point when one is picked (#11718), else the box middle.
 
+use cad_values::{Plane, Vec2};
 use egui::{Pos2, Sense, Stroke, Vec2 as Screen, vec2};
-use solidcore_record::{Plane, Vec2};
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
@@ -240,7 +240,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, proj: &Proj) {
         return;
     }
     for (i, (rect, part, cursor)) in parts.into_iter().enumerate() {
-        let response = ui.interact(rect, egui::Id::unique(("sc_transform_handle", i)), Sense::drag()).on_hover_cursor(cursor);
+        let response = crate::motion::handle(ui, rect, egui::Id::unique(("sc_transform_handle", i)), Sense::drag()).on_hover_cursor(cursor);
         crate::scenario::publish_handle(&format!("transform:handle:{i}"), rect.center());
         if response.drag_started()
             && let Some(from) = response.interact_pointer_pos().and_then(|p| pointer_on_sketch(&plane, proj, p))

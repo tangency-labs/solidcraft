@@ -2,8 +2,8 @@
 //! on `file.insert_step` and `doc.open`.
 
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_bodies, step_export_products};
 
 use super::run;

@@ -129,7 +129,7 @@ const ANALYTIC_EXPORT: &str = "harness:analytic-geometry-export";
 /// The most samples of a `HaveTangentGaps` op.
 const MAX_SAMPLES: u64 = 1000;
 /// The hang guard's label of an `EdgeuseOffset` whose offset distance is beyond the
-/// shim's HANG-27 bound (`plan/upstream-issues.md`): upstream's rail approximation does
+/// shim's HANG-27 bound: upstream's rail approximation does
 /// not return in time there, so neither side runs the op (the case is rejected).
 const HANG_27: &str = "upstream:HANG-27";
 /// The shim's `MAX_EDGEUSE_OFFSET_DISTANCE` (HANG-27): a bound chosen for the fuzz
