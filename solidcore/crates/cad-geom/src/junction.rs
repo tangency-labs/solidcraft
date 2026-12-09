@@ -3,7 +3,7 @@
 
 use cad_values::Vec2;
 
-use crate::vec_geom::{Vec2Geom as _, EPS};
+use crate::vec_geom::{EPS, Vec2Geom as _};
 
 /// The unit direction of a junction line, from `near` (on a bend's tangent line, beside the
 /// panel the bends stand on) toward `far` (beside the flange). `None` where the two coincide.
