@@ -1377,6 +1377,37 @@ fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
     assert_eq!(h.app.session.undo.len(), steps + 1);
 }
 
+/// RFC 0025 §4.6: a sheet's bend notes are drawn at their bends with the bend's own text, and listed
+/// under Bend Notes in the root's Annotations folder; that group's eye hides them all, one undo step.
+#[test]
+fn a_bend_note_is_drawn_at_its_bend_with_its_text_and_its_eye_hides_it() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    for (id, p) in [
+        ("sheet.manage_rules", json!({"name": "Shop", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "active": true})),
+        ("sketch.create", json!({"plane": "XY", "name": "Base"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})),
+        ("sketch.finish", json!({})),
+        ("sheet.flange", json!({"sketch": "Base"})),
+        ("sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20, "angle": "90 deg"})),
+    ] {
+        h.app.run(id, p).unwrap();
+    }
+    let id = h.app.run("sheet.bend_notes.add", json!({})).unwrap()["notes"][0].as_u64().unwrap();
+    h.frames(3);
+    let rect = crate::model_bend_notes::drawn_rect(id).expect("the note is drawn");
+    assert!(rect.width() > 20.0 && rect.height() > 8.0, "{rect:?}");
+    assert!(crate::scenario::handle_at("row:Bend Notes").is_some(), "{:?}", crate::browser::drawn_rows());
+    assert!(crate::scenario::handle_at("row:B1 UP 90° R1").is_some(), "{:?}", crate::browser::drawn_rows());
+    let steps = h.app.session.undo.len();
+    click(&mut h, "eye:Bend Notes");
+    h.frames(2);
+    assert!(!crate::model_bend_notes::shown(&h.app), "the group's eye hides them");
+    assert!(crate::model_bend_notes::drawn_rect(id).is_none());
+    assert_eq!(h.app.session.undo.len(), steps + 1);
+}
+
 /// RFC 0025: what is lost reads lost, never vanishes. A plane whose construction plane is deleted
 /// keeps its annotations where they were, marked lost, and a hidden plane's lost annotation is
 /// still marked in the Browser.

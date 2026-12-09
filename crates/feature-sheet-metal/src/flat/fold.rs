@@ -169,6 +169,12 @@ pub fn same_axis(a: (Vec3, Vec3), b: (Vec3, Vec3), tol: f64) -> bool {
     a.1.cross(b.1).len() <= 1e-6 && (b.0 - a.0).cross(a.1).len() <= tol
 }
 
+/// Whether a plane with normal `normal` is seen along an axis running `way`: the two along each
+/// other, either sense, within `max_deg`. A bend seen so shows as its arc, as in a side view.
+pub fn plane_along_axis(normal: Vec3, way: Vec3, max_deg: f64) -> bool {
+    solidcraft_kernel::direction_cosine(normal.into(), way.into()).is_some_and(|c| c.abs() >= max_deg.to_radians().cos())
+}
+
 impl Fold {
     /// Where a point of panel `i`'s flat material goes, `depth` into the material.
     pub fn panel_point(&self, i: usize, p: Vec2, depth: f64) -> Option<Vec3> {
@@ -460,9 +466,9 @@ fn tangent(surface: &Surface, q: Vec2, dir: Vec2) -> Option<Vec3> {
 mod tests {
     use std::f64::consts::{FRAC_PI_6, PI};
 
-    use super::{embed, metric, tangent};
+    use super::{embed, metric, plane_along_axis, tangent};
     use crate::flat::Surface;
-    use cad_values::Vec2;
+    use cad_values::{Vec2, Vec3};
     use solidcraft_math::prelude::*;
 
     /// A surface's first fundamental form is its closed form, and its own points bear it out: a
@@ -503,5 +509,19 @@ mod tests {
             let d = apart(s, a, b);
             assert!((d - want).abs() < 1e-9, "{s:?} from {a:?} to {b:?}: {d}");
         }
+    }
+
+    /// A plane is seen along an axis when its normal is within the given angle of it, either
+    /// sense: normals 10° and 170° from the x axis are within 15° of it (cos 10° > cos 15°), one
+    /// 20° away is not, and a normal square to it never is.
+    #[test]
+    fn a_plane_is_seen_along_an_axis_within_the_angle() {
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let turned = |deg: f64| Vec3::new(deg.to_radians().cos(), deg.to_radians().sin(), 0.0);
+        assert!(plane_along_axis(turned(10.0), x, 15.0));
+        assert!(plane_along_axis(turned(170.0), x, 15.0));
+        assert!(!plane_along_axis(turned(20.0), x, 15.0));
+        assert!(!plane_along_axis(Vec3::new(0.0, 0.0, 1.0), x, 15.0));
+        assert!(!plane_along_axis(Vec3::new(0.0, 0.0, 0.0), x, 15.0), "no normal, no plane");
     }
 }

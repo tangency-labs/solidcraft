@@ -3816,6 +3816,22 @@ fn bend_notes_are_added_once_per_bend_and_read_their_text_from_the_bend() {
 }
 
 #[test]
+fn a_bend_note_lies_on_the_annotation_plane_that_sees_its_bend_end_on() {
+    // `shop_bend`'s bend runs along x. The top plane's normal (z) is square to it, so a note
+    // added with only that plane faces the screen; the right side's normal is x, along the bend,
+    // so with that plane too the note lies on it (within 15° of the axis, RFC 0025 §4.6).
+    let mut s = shop_bend(90.0, None);
+    run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}));
+    let id = run(&mut s, "sheet.bend_notes.add", json!({}))["notes"][0].as_u64().expect("a note");
+    assert_eq!(s.doc.bend_notes.iter().find(|n| n.id == id).map(|n| n.plane), Some(None));
+    run(&mut s, "bend_note.delete", json!({"id": id}));
+    let right = run(&mut s, "annotation.plane.add", json!({"on": {"view": "right"}}))["plane"].as_u64().expect("a plane");
+    let id = run(&mut s, "sheet.bend_notes.add", json!({}))["notes"][0].as_u64().expect("a note");
+    assert_eq!(s.doc.bend_notes.iter().find(|n| n.id == id).map(|n| n.plane), Some(Some(right)));
+    assert_eq!(run(&mut s, "bend_note.list", json!({}))["notes"][0]["plane"], right);
+}
+
+#[test]
 fn a_bend_note_moves_and_is_deleted_alone_and_is_kept_lost_when_its_bend_goes() {
     let mut s = shop_bend(90.0, None);
     let id = run(&mut s, "sheet.bend_notes.add", json!({}))["notes"][0].as_u64().expect("a note");

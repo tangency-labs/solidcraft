@@ -27,7 +27,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("drawing_note")
         .contract(&ADD)
         .output(output_schema_for::<BendNotesAdded>)
-        .params("body?: a sheet metal body (default: the last one) → body, notes: [id] (one per bend that has none yet, in the bend table's order; one undo step)"),
+        .params("body?: a sheet metal body (default: the last one) → body, notes: [id] (one per bend that has none yet, in the bend table's order, each on the first annotation plane whose normal is within 15° of its bend's axis; one undo step)"),
     CommandSpec::new("bend_note.place", "Move Bend Note", crate::checked!("bend_note.place", place))
         .icon("move")
         .contract(&PLACE)
@@ -64,14 +64,16 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     if faces.is_empty() {
         return Err(bad(CMD, format!("`{body}` has no bends")));
     }
-    let new: Vec<_> = faces.into_iter().filter(|f| !s.doc.bend_notes.iter().any(|n| n.face == *f)).collect();
+    let new: Vec<_> = faces.into_iter().filter(|(f, _)| !s.doc.bend_notes.iter().any(|n| n.face == *f)).collect();
     if s.doc.bend_notes.len() + new.len() > MAX_BEND_NOTES {
         return Err(bad(CMD, "too many bend notes"));
     }
     let mut ids = Vec::with_capacity(new.len());
-    for face in new {
+    for (face, way) in new {
+        // On an annotation plane that sees the bend end-on, when there is one.
+        let plane = s.doc.bend_note_plane(&s.model, 0, way);
         let id = s.doc_mut().allocate_id()?;
-        s.doc_mut().bend_notes.push(BendNote { id, component: 0, face, plane: None, at: None, hidden: false });
+        s.doc_mut().bend_notes.push(BendNote { id, component: 0, face, plane, at: None, hidden: false });
         ids.push(id);
     }
     serde_json::to_value(BendNotesAdded { body, notes: ids }).map_err(|e| bad(CMD, e.to_string()))

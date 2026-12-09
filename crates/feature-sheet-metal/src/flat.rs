@@ -110,7 +110,7 @@ pub use corner_tail::{
 };
 
 pub use flange_profile::{ProfileFrame, anchor_past_outer_sharp, edge_fractions, profile_frame, profile_tilt, shift_along};
-pub use fold::{Bent, Fold, fold, round_axis, same_axis};
+pub use fold::{Bent, Fold, fold, plane_along_axis, round_axis, same_axis};
 pub use holes::{Circle, note_beside, same_circle};
 pub use layout::{crossings, curve_through, develop};
 pub use meet::{overlap_across, rip_gap_limit, shared_edge_ways, zone_middle, zones_cross};

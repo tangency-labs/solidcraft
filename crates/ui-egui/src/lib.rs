@@ -208,6 +208,7 @@ pub(crate) mod mesh_lod;
 pub mod mesh_units;
 pub mod messages;
 pub(crate) mod model_annotations;
+pub(crate) mod model_bend_notes;
 pub(crate) mod model_gdt;
 pub(crate) mod model_notes;
 pub(crate) mod model_weld_symbols;
