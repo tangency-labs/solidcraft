@@ -10,6 +10,7 @@
 //! Pattern maths on plain values: a Pattern on Path whose spacing is a straight line turns these
 //! copies into placements.
 
+use crate::det;
 use crate::vec_geom::Vec3Geom as _;
 use cad_values::Vec3;
 
@@ -178,7 +179,7 @@ pub fn chord_copies(
         let station = starts.get(i).copied().unwrap_or(from);
         let turn = if orient {
             let dk = along(i)?;
-            d0.cross(dk).dot(normal).atan2(d0.dot(dk))
+            det::atan2(d0.cross(dk).dot(normal), d0.dot(dk))
         } else {
             0.0
         };
@@ -195,17 +196,18 @@ pub fn chord_copies(
 mod tests {
     use super::*;
 
+    #[allow(clippy::unnecessary_wraps)] // chord_copies takes a path that may end
     fn line(d: f64) -> Option<Vec3> {
         Some(Vec3::new(d, 0.0, 0.0))
     }
 
     /// A circle of radius `r` about the origin in the XY plane, from (r, 0, 0) anticlockwise.
     fn circle(r: f64) -> impl Fn(f64) -> Option<Vec3> {
-        move |d: f64| Some(Vec3::new(r * (d / r).cos(), r * (d / r).sin(), 0.0))
+        move |d: f64| Some(Vec3::new(r * det::cos(d / r), r * det::sin(d / r), 0.0))
     }
 
     fn circle_tangent(r: f64) -> impl Fn(f64) -> Option<Vec3> {
-        move |d: f64| Some(Vec3::new(-(d / r).sin(), (d / r).cos(), 0.0))
+        move |d: f64| Some(Vec3::new(-det::sin(d / r), det::cos(d / r), 0.0))
     }
 
     const Z: Vec3 = Vec3::new(0.0, 0.0, 1.0);
@@ -230,7 +232,7 @@ mod tests {
     fn a_bend_takes_twice_the_half_angle_arc_per_copy() {
         // Each chord of 6 on a circle of radius 10 spans 2 asin(0.3) of turn.
         let (r, step) = (10.0_f64, 6.0_f64);
-        let half = (step / (2.0 * r)).asin();
+        let half = det::asin(step / (2.0 * r));
         let copies =
             chord_copies(circle(r), circle_tangent(r), Z, true, 0.0, step, 4, None).unwrap();
         for (i, c) in copies.iter().enumerate() {
