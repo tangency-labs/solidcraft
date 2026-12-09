@@ -4,8 +4,11 @@
 //! - A new id is random, with the bits of a version 4 UUID: 122 random bits, the version digit 4
 //!   and the variant bits `10`. A numbered id from an older design has a version digit of 0, so a
 //!   new id never equals one.
-//! - A numbered id from an older design keeps its number ([`ObjectId::numbered`]). It is unique
-//!   only inside its own design.
+//! - A numbered id from an older design is read as itself ([`ObjectId::numbered`]), then
+//!   replaced by a GUID worked out from the design's id key and the number
+//!   ([`ObjectId::converted`]): a version 8 UUID from SHA-256. The key is random and saved in the
+//!   design, so a drawing, a linking design or a script that still holds the old number works
+//!   out the same GUID, with no table of old and new ids.
 //! - [`ObjectId::NIL`] (all bits 0) is no object: a design's root component, and a reference that
 //!   names nothing.
 //! - In a file an id is 26 characters of Crockford's base32, lowercase, as drawings write their
@@ -17,6 +20,7 @@ use std::str::FromStr;
 
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
 
 /// Crockford's base32 digits, lowercase: no i, l, o or u.
 const DIGITS: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
@@ -49,7 +53,29 @@ impl ObjectId {
     /// A new id from 128 random bits: the version and variant bits are set as a version 4 UUID
     /// sets them, and the other 122 bits are kept.
     pub const fn from_random_bits(bits: u128) -> ObjectId {
-        let versioned = (bits & !(0xf << VERSION_SHIFT)) | (0x4 << VERSION_SHIFT);
+        Self::with_version(bits, 4)
+    }
+
+    /// The GUID that replaces numbered id `number` in the design whose id key is `key`: the first
+    /// 128 bits of SHA-256 over a fixed label, the key and the number, with the bits of a version
+    /// 8 UUID. The same key and number always give the same GUID. 0, the root component and "no
+    /// feature", stays [`ObjectId::NIL`].
+    pub fn converted(key: ObjectId, number: u64) -> ObjectId {
+        if number == 0 {
+            return ObjectId::NIL;
+        }
+        let digest =
+            Sha256::new().chain_update(b"solidcraft numbered id:").chain_update(key.0.to_be_bytes()).chain_update(number.to_be_bytes()).finalize();
+        let mut first = [0u8; 16];
+        for (bit, byte) in first.iter_mut().zip(digest.iter()) {
+            *bit = *byte;
+        }
+        Self::with_version(u128::from_be_bytes(first), 8)
+    }
+
+    /// `bits` with the UUID version digit `version` and the variant bits `10`.
+    const fn with_version(bits: u128, version: u128) -> ObjectId {
+        let versioned = (bits & !(0xf << VERSION_SHIFT)) | (version << VERSION_SHIFT);
         ObjectId((versioned & !(0x3 << VARIANT_SHIFT)) | (0x2 << VARIANT_SHIFT))
     }
 
@@ -143,6 +169,10 @@ impl Visitor<'_> for IdVisitor {
 mod tests {
     use super::*;
 
+    /// Numbered id 7 converted with the key in `a_numbered_id_converts_to_the_same_guid_for_its_design`,
+    /// worked out apart from this code (Python's hashlib): UUID 8af61b3d-927d-87dd-bfd2-5228506d85f7.
+    const PINNED_SEVEN: &str = "4ayrdkv4kxgzevzmjj5186v1fq";
+
     /// Every boundary of the spelling: nil, 1, the last value of one digit and the first of two,
     /// the largest numbered id, the top digit alone, and the largest id.
     #[test]
@@ -223,6 +253,26 @@ mod tests {
         for bad in ["-1", "1.5", "\"\"", "\"7\"", "null", "[]", "true", "\"0000000000007\""] {
             assert!(serde_json::from_str::<ObjectId>(bad).is_err(), "{bad}");
         }
+    }
+
+    /// A numbered id becomes the same version 8 GUID for the same key every time, another for
+    /// another key or number, and 0 stays nil.
+    #[test]
+    fn a_numbered_id_converts_to_the_same_guid_for_its_design() {
+        let key = ObjectId::from_random_bits(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+        let other = ObjectId::from_random_bits(1);
+        let seven = ObjectId::converted(key, 7);
+        assert_eq!(seven, ObjectId::converted(key, 7));
+        assert_ne!(seven, ObjectId::converted(key, 8));
+        assert_ne!(seven, ObjectId::converted(other, 7));
+        assert_eq!(ObjectId::converted(key, 0), ObjectId::NIL);
+        let uuid = format!("{:032x}", seven.bits());
+        assert_eq!(&uuid[12..13], "8", "{uuid}");
+        assert!(matches!(&uuid[16..17], "8" | "9" | "a" | "b"), "{uuid}");
+        assert_eq!(seven.number(), None);
+        // Pinned, so a change to the label, the order or the bits shows here: it would break
+        // every drawing and link that still holds an old number.
+        assert_eq!(seven.encode(), PINNED_SEVEN);
     }
 
     /// A numbered id gives its number back; a new id has none.
