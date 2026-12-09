@@ -283,6 +283,7 @@ mod metadata;
 mod model_selection;
 pub(crate) mod motion;
 mod motion_simulate;
+pub mod motion_warm;
 mod named_selection;
 mod notes;
 pub(crate) mod open_saved_model;
