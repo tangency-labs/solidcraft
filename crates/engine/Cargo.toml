@@ -16,7 +16,7 @@ workspace = true
 default = ["plugins", "solidcore"]
 # solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
 # (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
-solidcore = ["solidcraft-kernel/solidcore"]
+solidcore = ["solidcraft-kernel/solidcore", "solidcraft-doc/solidcore"]
 # Convert Mesh's Standard method and its Repair option (solidcraft-doc's `mesh-convert`, which
 # still needs solidcore). Not a default: the app roots turn it on, so the kernel stub build can
 # leave it out; the engine's own tests turn it on through the dev-dependency below.
@@ -97,7 +97,6 @@ solidcraft-sketch = { workspace = true }
 solidcraft-kernel = { workspace = true }
 cad-values = { workspace = true }
 cad-geom = { workspace = true }
-solidcraft-feature-cam = { workspace = true }
 solidcraft-doc = { workspace = true }
 solidcraft-dynamics = { workspace = true }
 solidcraft-io = { workspace = true }
@@ -127,6 +126,9 @@ log = { workspace = true }
 web-time = { workspace = true }
 
 [dev-dependencies]
+# Every command family (crates/engine-*), installed when a test binary loads (engine-app's
+# `test-support`), so no test has to call solidcraft_engine_app::install() itself.
+solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 # Convert Mesh's tests run its Standard method (the `mesh-convert` feature above).
 solidcraft-doc = { workspace = true, features = ["mesh-convert"] }
 # The tests' `json!`: the value serde_json::json! gives, compiled to far less code (the tests
