@@ -102,6 +102,10 @@ pub enum NotApplied {
     WrongJoint,
     /// The joint names a part the call was given no name for.
     NoPartName,
+    /// A fillet's joint shorter than the fillet's leg: a sliver of a run (a tube's rounded corner
+    /// beside a mitre, a 0.4 mm end of a cut run), where the bead would be a lump no longer than
+    /// it is wide, and whose faces are too narrow for the leg.
+    ShorterThanALeg,
 }
 
 /// The welds the current settings make on the picked joints (T265: weld all found joints).
@@ -148,6 +152,15 @@ pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &
             continue;
         }
         let [a, b] = picked.joint.path;
+        let run = [0, 1, 2].map(|k| b[k] - a[k]);
+        // shortcut: the leg at a right angle (a·√2 from a throat); an acute corner's leg is
+        // shorter, so a run a little longer than its own leg there is skipped too. Upgrade with the
+        // corner's angle if such joints are wanted
+        let leg = template.size.get("z").copied().or_else(|| template.size.get("a").map(|a| a * std::f64::consts::SQRT_2));
+        if template.weld_type == "fillet" && leg.is_some_and(|leg| dot(run, run).sqrt() < leg) {
+            out.not_applied.push((i, NotApplied::ShorterThanALeg));
+            continue;
+        }
         let middle = [0, 1, 2].map(|k| 0.5 * (a[k] + b[k]));
         let mut faces = picked.joint.faces;
         faces.sort_by_key(|f| f.part);

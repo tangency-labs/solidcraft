@@ -217,7 +217,7 @@ pub fn build_weld(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Bu
     let level = level(s);
     let mut built = match s.weld_type.as_str() {
         "fillet" => fillet(s, parts, level)?,
-        "butt" => return butt(s, parts),
+        "butt" => return butt(s, parts).and_then(|built| butt_to_stretch(s, parts, built)),
         "spot" => spot(s, parts)?,
         "seam" => seam(s, parts)?,
         "plug" => plug(s, parts)?,
@@ -630,12 +630,11 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
         && let [a, b] = order[..]
     {
         let pair = [parts[a].1, parts[b].1];
-        let gone = || WeldBuildRefusal::Picks("the two parts no longer meet along the stretch of the joint this weld was made on");
         if matches!(size, FilletSize::Legs([z1, z2]) if z1 != z2) {
             return Err(WeldBuildRefusal::NotBuiltYet("unequal legs on a stretch of a joint"));
         }
-        let joint = crate::weld_joints::joint_of(s, pair, DEFAULT_REACH_MM)?.ok_or_else(gone)?;
-        return fillet_apart(s, pair, &joint, size, face, level, gone());
+        let joint = crate::weld_joints::joint_of(s, pair, DEFAULT_REACH_MM)?.ok_or(STRETCH_GONE)?;
+        return fillet_apart(s, pair, &joint, size, face, level, STRETCH_GONE);
     }
     // a straight corner of two flat faces, a round part standing on a flat one, a flat face
     // along a cylinder: the bead made directly as an exact prism or ring with its flat, convex
@@ -1606,6 +1605,42 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     butt_from(s, parts, s.side == "other", false)
 }
 
+/// The refusal of a weld made on the stretch of a joint (T241) whose parts no longer meet there.
+const STRETCH_GONE: WeldBuildRefusal = WeldBuildRefusal::Picks("the two parts no longer meet along the stretch of the joint this weld was made on");
+
+/// A butt weld `built` on the stretch of its joint left where another part stands on it (T241:
+/// weld all found joints): its bodies cut square to the joint at the stretch's ends, not through
+/// the other part. `built` itself for a weld on its whole joint.
+// shortcut: the groove is built whole and cut, so a stretch's ends are square; upgrade when the
+// groove builder takes a stretch (`groove_weld_over` counts mm from its own joint's start)
+fn butt_to_stretch(s: &WeldSettings, parts: &[(&str, &Body)], built: BuiltWeld) -> Result<BuiltWeld> {
+    use solidcraft_geom::PlaneGeom as _;
+    if s.stretch.is_none() {
+        return Ok(built);
+    }
+    let groove = picked(s, "groove", parts)?;
+    let [a, b] = named(&[&groove])[..] else {
+        return Err(STRETCH_GONE);
+    };
+    let joint = crate::weld_joints::joint_of(s, [parts[a].1, parts[b].1], DEFAULT_REACH_MM)?.ok_or(STRETCH_GONE)?;
+    let [p, q] = joint.path;
+    let d = vsub(q, p);
+    // each end's plane facing the other end: the side kept
+    let (Some(start), Some(end)) = (Plane::from_normal(Vec3::from(p), Vec3::from(d)), Plane::from_normal(Vec3::from(q), Vec3::from(vscale(d, -1.0)))) else {
+        return Err(STRETCH_GONE);
+    };
+    let mut bodies = Vec::new();
+    for body in &built.bodies {
+        if let Some(kept) = solidcraft_kernel::half_space(body, &start, true)?.0 {
+            bodies.extend(solidcraft_kernel::half_space(&kept, &end, true)?.0);
+        }
+    }
+    if bodies.is_empty() {
+        return Err(STRETCH_GONE);
+    }
+    Ok(BuiltWeld { bodies, notices: built.notices })
+}
+
 /// A butt weld's bead from the arrow side, or from the other side (`other_side`). With `through`
 /// (a weld on both sides) it is one bead from the arrow side through every groove face of each
 /// plate, closed on the other side by a second face like the first: only where the groove is
@@ -2557,6 +2592,12 @@ fn joints_between<'a>(
         return Err(WeldBuildRefusal::Picks(what));
     };
     let pair = [parts[a].1, parts[b].1];
+    // a weld on the stretch of its joint left where another part stands on it (T241: weld all
+    // found joints): that stretch, not the whole run through the other part
+    if s.stretch.is_some() {
+        let joint = crate::weld_joints::joint_of(s, pair, DEFAULT_REACH_MM)?.ok_or(STRETCH_GONE)?;
+        return Ok((pair, vec![joint]));
+    }
     let all: Vec<Picked> = line.into_iter().chain(area).collect();
     let joints = find_joints(pair, DEFAULT_REACH_MM)?;
     let mut found: Vec<FoundJoint> = Vec::new();
