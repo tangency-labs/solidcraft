@@ -7118,6 +7118,8 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             // Never given: a hole made or redefined now sets its modelled thread's wall to the
             // thread's size. Only the format note keeps an older design's as drilled.
             face_as_drawn: false,
+            // Never given: a hole made now is cut with continuous flanks.
+            half_turn_flanks: false,
             to: to.map(FacePick),
             to_ref,
             references,

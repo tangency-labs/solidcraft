@@ -201,6 +201,11 @@ drawn, with the basic groove (a hole as wide as the thread filled in to its mino
 saying so; a tapped hole cut from its drill). Editing such a thread drops the mark, and it is made
 at the thread's size; a thread made now never has it.
 
+A tapped hole's modelled thread is cut with continuous flanks, as a Thread's is: each flank is one
+face along the thread, not one per half turn. A hole saved before opens with its half-turn faces
+(`half_turn_flanks`, `crates/doc/src/format/pending/tapped-continuous-flanks.rs`), and an edit
+keeps them.
+
 With no class it cuts the service's **basic groove** of its side: the standard's basic profile
 of that side's member between its crest and its root, in an axial half-plane, with straight
 flanks at the form's angles and flat crests and roots, each tooth half a pitch wide at the pitch

@@ -646,6 +646,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             from_position: _,
             position_in_component: _,
             face_as_drawn: _,
+            half_turn_flanks: _,
             far: _,
             clearance: _,
         } => {

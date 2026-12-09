@@ -26325,7 +26325,10 @@ fn hole_threads(
     copy: bool,
     collect: Option<&mut TapBatch>,
 ) -> Result<usize> {
-    let FeatureKind::Hole { thread: Some(d), thread_depth, diameter, hand, thread_class, modeled, ease_out, .. } = &src.kind else { return Ok(0) };
+    let FeatureKind::Hole { thread: Some(d), thread_depth, diameter, hand, thread_class, modeled, ease_out, half_turn_flanks, .. } = &src.kind else {
+        return Ok(0);
+    };
+    let continuous_flanks = !*half_turn_flanks;
     // The size the thread comes to now: a text parameter or expression evaluated, a designation
     // as written.
     let evaluated = doc.eval_thread_designation(d, vals);
@@ -26442,7 +26445,7 @@ fn hole_threads(
             return Ok(0);
         }
         if !own.failed
-            && let Some(next) = thread::cut_apart_taps(st, &own.ons, false)?
+            && let Some(next) = thread::cut_apart_taps(st, &own.ons, continuous_flanks)?
         {
             *st = next;
             record_taps(st, id, &own.ons);
@@ -26458,7 +26461,7 @@ fn hole_threads(
         let done = plan(st, p, walls).and_then(|t| match t {
             Tapped::Cut(on) => on.into_iter().try_for_each(|o| {
                 let info = o.info.clone();
-                thread::cut(st, o, (crate::thread_forms::ThreadTip::None, None, None))?;
+                thread::cut_with_flanks(st, o, (crate::thread_forms::ThreadTip::None, None, None), continuous_flanks, false)?;
                 st.modelled_threads.entry(id).or_default().push(info);
                 Ok(())
             }),
@@ -26501,6 +26504,7 @@ fn hole_threads_copies(
     reaches: &[Vec<f64>],
 ) -> Result<usize> {
     let modeled = matches!(&src.kind, FeatureKind::Hole { modeled: true, .. });
+    let continuous_flanks = !matches!(&src.kind, FeatureKind::Hole { half_turn_flanks: true, .. });
     if modeled && axes.len() > 1 {
         let mut batch = TapBatch::default();
         for (on, reach) in axes.iter().zip(reaches) {
@@ -26509,7 +26513,7 @@ fn hole_threads_copies(
             }
         }
         if !batch.failed
-            && let Some(next) = thread::cut_apart_taps(st, &batch.ons, false)?
+            && let Some(next) = thread::cut_apart_taps(st, &batch.ons, continuous_flanks)?
         {
             *st = next;
             record_taps(st, id, &batch.ons);
