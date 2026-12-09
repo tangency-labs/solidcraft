@@ -230,7 +230,10 @@ impl RegionRows {
             DetailBoundary::Circle { centre, radius } => (true, centre, [radius, radius]),
             DetailBoundary::Rectangle { min, max } => (false, [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5], [max[0] - min[0], max[1] - min[1]]),
         };
-        RegionRows { circle, centre: centre.map(|v| v.to_string()), size: size.map(|v| v.to_string()) }
+        // As the break card shows its numbers: the shortest text that reads back as the value, so a
+        // region placed by clicks shows 18, not 18.00000599470451.
+        let text = |v: f64| egui::emath::format_with_decimals_in_range(v, 0..=6);
+        RegionRows { circle, centre: centre.map(text), size: size.map(text) }
     }
 
     /// The region as typed; none while a number doesn't read or the region isn't one
@@ -429,5 +432,17 @@ mod tests {
                 assert_eq!(rows.boundary(), None, "centre {axis} {typed:?}");
             }
         }
+    }
+
+    /// A region placed by clicks comes back from paper with float noise; its rows show the short
+    /// number it reads as, an exact value keeps its digits, and OK on the untouched card saves nothing.
+    #[test]
+    fn a_clicked_detail_region_shows_short_numbers_and_saves_nothing_untouched() {
+        let clicked = DetailBoundary::Circle { centre: [109.99999458675086, 30.00000179454267], radius: 18.00000599470451 };
+        let edit = DetailEdit::of(7, (clicked, false));
+        assert_eq!((edit.region.centre.clone(), edit.region.size.clone()), (["110", "30"].map(String::from), ["18", "18"].map(String::from)));
+        assert_eq!(edit.set(), None, "the untouched card saves nothing");
+        let exact = RegionRows::of(DetailBoundary::Rectangle { min: [-1.25, 0.0], max: [11.25, 4.5] });
+        assert_eq!((exact.centre, exact.size), (["5", "2.25"].map(String::from), ["12.5", "4.5"].map(String::from)));
     }
 }
