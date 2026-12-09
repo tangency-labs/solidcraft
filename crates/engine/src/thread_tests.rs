@@ -512,6 +512,29 @@ fn a_modelled_tapped_hole_sets_its_wall_to_the_threads_minor_diameter() {
     }
 }
 
+/// A modelled tapped hole's groove is cut with continuous flanks, as a Thread feature cuts one:
+/// the flank is one face along the whole thread, not one per half turn. An M8 tapped through a
+/// 20 mm plate has the faces, and the volume, of the same thread cut by the Thread command in a
+/// hole drilled to M8's minor diameter.
+#[test]
+fn a_modelled_tapped_hole_is_cut_with_continuous_flanks() {
+    let plate = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 20, "body_name": "Plate"}));
+        s
+    };
+    let mut tapped = plate();
+    run(&mut tapped, "solid.hole", json!({"position": [15, 15, 20], "direction": [0, 0, -1], "thread": "M8", "modeled": true}));
+    let mut threaded = plate();
+    run(&mut threaded, "solid.hole", json!({"position": [15, 15, 20], "direction": [0, 0, -1], "diameter": 6.6468}));
+    run(&mut threaded, "solid.thread", json!({"face": [18.3234, 15, 10], "designation": "M8", "modeled": true}));
+    let (tapped_faces, thread_faces) =
+        (tapped.model.state().body("Plate").unwrap().body.face_count(), threaded.model.state().body("Plate").unwrap().body.face_count());
+    assert!(tapped_faces <= thread_faces + 4, "the tapped hole has {tapped_faces} faces, the Thread command's {thread_faces}");
+    let (a, b) = (exact_volume(&tapped, "Plate"), exact_volume(&threaded, "Plate"));
+    assert!((a - b).abs() < 1e-3 * b, "{a} vs {b} mm3");
+}
+
 /// Modelled M4x0.7 threads with a face each turn, one Thread feature per hole through an 11 mm
 /// plate, all build, to the volume the same threads have with continuous flanks. Through 11 mm
 /// the first groove leaves a face SMLib finds no point inside, and setting a later hole's wall to
