@@ -17,12 +17,21 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use crate::vec::VecExt as _;
+use crate::det;
+use crate::hash::BitsMap;
+use crate::vec_geom::Vec3Geom as _;
+use cad_values::Vec3;
 use nearest::{Aabb3, Bvh, closest_on_triangle};
-use solidcore::math::det;
-use solidcore_record::Vec3;
 
 mod nearest;
+
+/// An empty `Vec` with room for `n` items, or `None` where that much cannot be reserved (where
+/// `Vec::with_capacity` would panic).
+fn with_room<T>(n: usize) -> Option<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve(n).ok()?;
+    Some(v)
+}
 
 /// Most triangles [`levels`] simplifies (more: no levels).
 pub const MAX_TRIANGLES: usize = 50_000_000;
@@ -117,8 +126,8 @@ impl<'a> Surface<'a> {
     fn new(positions: &'a [Vec3], source_vertices: Vec<u32>, welded: &[[u32; 3]]) -> Option<Self> {
         // Keep the original welded faces in their original order for the BVH and search seeds.
         // The vertices they used are still in the input, so each face needs only three indices.
-        let mut tris = crate::with_room(welded.len())?;
-        let mut boxes = crate::with_room(welded.len())?;
+        let mut tris = with_room(welded.len())?;
+        let mut boxes = with_room(welded.len())?;
         for &[a, b, c] in welded {
             let tri = [
                 *source_vertices.get(a as usize)?,
@@ -365,13 +374,13 @@ impl Collapser {
         order: WeldOrder,
     ) -> Option<(Collapser, Vec<u32>)> {
         // Weld corners at the same position.
-        let mut index = crate::hash::BitsMap::default();
+        let mut index = BitsMap::default();
         // Estimate unique corners from the faces: a closed triangular surface typically has
         // about one vertex per two faces, even if the source stores every corner separately.
         index
             .try_reserve(positions.len().min(triangles.len().div_ceil(2)))
             .ok()?;
-        let mut remap = crate::with_room(positions.len())?;
+        let mut remap = with_room(positions.len())?;
         let mut source_vertices = Vec::new();
         let mut weld = |source: u32, p: &Vec3| {
             if !p.is_finite() {
@@ -438,7 +447,7 @@ impl Collapser {
             }
         }
         if used < source_vertices.len() {
-            let mut kept = crate::with_room(used)?;
+            let mut kept = with_room(used)?;
             for (source, slot) in source_vertices.into_iter().zip(&mut remap) {
                 if slot.is_some() {
                     *slot = Some(u32::try_from(kept.len()).ok()?);
@@ -452,14 +461,14 @@ impl Collapser {
         }
         drop(remap);
         let n = source_vertices.len();
-        let mut pos = crate::with_room(n)?;
+        let mut pos = with_room(n)?;
         for &i in &source_vertices {
             let p = positions.get(i as usize)?;
             pos.push([p.x, p.y, p.z]);
         }
         let mut quadric = vec![Quadric::default(); n];
         let mut around: Vec<Vec<u32>> = vec![Vec::new(); n];
-        let mut sides: Vec<(u32, u32, u32)> = crate::with_room(tris.len().checked_mul(3)?)?;
+        let mut sides: Vec<(u32, u32, u32)> = with_room(tris.len().checked_mul(3)?)?;
         for (ti, t) in tris.iter().enumerate() {
             let ti = u32::try_from(ti).ok()?;
             let [a, b, c] = t.map(|i| pos.get(i as usize).copied().unwrap_or_default());
@@ -784,7 +793,7 @@ impl Level {
     /// a crease, and a sharp edge stays sharp. A triangle with an index out of range, a point
     /// not finite or no area is left out; a small triangle with an area is kept.
     #[must_use]
-    pub fn smoothed(&self) -> crate::Mesh {
+    pub fn smoothed(&self) -> cad_mesh::Mesh {
         // A vector's direction, however short (the general `normalized` cuts off at 1e-9).
         let unit = |v: Vec3| {
             let length = v.dot(v).sqrt();
@@ -866,7 +875,7 @@ impl Level {
             let zero = |x: f64| if x.abs() < 1e-9 { 0.0 } else { x };
             Vec3::new(zero(n.x), zero(n.y), zero(n.z))
         };
-        let mut out = crate::Mesh::default();
+        let mut out = cad_mesh::Mesh::default();
         for (i, tri) in tris.iter().enumerate() {
             let Some((points, _, own)) = tri else {
                 continue;

@@ -39,6 +39,7 @@ dependencies = [
 name = "cad-geom"
 version = "0.1.0"
 dependencies = [
+ "cad-mesh",
  "cad-nurbs",
  "cad-values",
  "serde",
@@ -606,6 +607,7 @@ dependencies = [
 name = "solidcore-tess"
 version = "0.1.0"
 dependencies = [
+ "cad-geom",
  "cad-mesh",
  "flate2",
  "rayon",
