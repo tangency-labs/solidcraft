@@ -2856,6 +2856,18 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
             crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, sel);
         } else if let Some(sp) = ss.sketch.resolve_point(id).and_then(|pi| ss.sketch.point(pi)).and_then(to) {
             crate::tools::highlight_point(painter, sp);
+        } else if let Ok(pick) = serde_json::from_str::<Value>(id)
+            && let Some(ext) = pick.get("sketch").and_then(Value::as_u64).and_then(|s| st.sketch(s))
+            && let Some(curve) = pick.get("curve").and_then(Value::as_str)
+        {
+            // A curve of another sketch (Project to Surface, Intersection Curve) is lit in that
+            // sketch's own plane (#15083).
+            if let Some(ci) = ext.sketch.curve_index(curve) {
+                crate::tools::highlight_curve(&ext.sketch, ci, &ext.plane, painter, proj, &mut display_budget);
+            } else if let Some(w) = ext.sketch.wire_index(curve).and_then(|wi| ext.sketch.wires.get(wi)) {
+                let sel = Stroke::new(3.5, solidcraft_theme::Tokens::view().sel_edge);
+                crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, sel);
+            }
         }
     }
 }
