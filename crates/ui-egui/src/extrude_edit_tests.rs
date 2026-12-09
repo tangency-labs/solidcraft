@@ -2771,3 +2771,20 @@ fn editing_an_extrude_moves_it_into_a_new_component_and_back() {
     assert_eq!(component_of(&h, "Main"), 0);
     assert!(!h.app.session.doc.components.iter().any(|c| c.id == component));
 }
+
+/// An extrude To Next opens with To Next chosen and keeps it on OK; choosing Distance takes it off.
+#[test]
+fn extent_type_to_next_is_kept_on_an_edit() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":2,"corner":[-5,-5,20],"body_name":"Lid"})).unwrap();
+    let mut h = make_in(h, json!({"to_next":true}));
+    assert!(extent(&h).to_next);
+    open(&mut h);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.extra.get("to_next"), Some(&json!(true)));
+    let (_, p) = crate::dialogs::apply_commands(&h.app, d).unwrap().remove(0);
+    assert_eq!(p["params"].get("to_next"), Some(&json!(true)), "{p}");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    assert!(extent(&h).to_next, "OK keeps To Next");
+}

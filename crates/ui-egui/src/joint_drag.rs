@@ -537,7 +537,7 @@ mod tests {
     use crate::test_support::play;
 
     fn run(h: &mut Harness, id: &str, p: Value) -> Value {
-        h.app.run(id, p.clone()).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+        crate::test_support::run_around_assemble(&mut h.app, id, p.clone()).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
     }
 
     fn screen(h: &mut Harness, p: Vec3) -> egui::Pos2 {

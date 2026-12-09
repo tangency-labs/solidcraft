@@ -5885,14 +5885,16 @@ fn cached_evaluation_matches_from_scratch() {
     assert_eq!(vols(&a), vols(&b));
     same(&s, "built");
     let hits = |s: &Session| s.model.cache.lock().map(|c| c.hits).unwrap_or(0);
+    // The sample's sketch and its cut are both called Holes: the sketch by its id (#11258).
+    let holes = s.doc.features.iter().find(|f| f.name == "Holes" && matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })).unwrap().id;
     for (step, (id, p)) in [
         ("parameters.change", json!({"name": "width", "expression": "90 mm"})),
         ("parameters.change", json!({"name": "width", "expression": "80 mm"})),
         ("parameters.change", json!({"name": "thickness", "expression": "10 mm"})),
         ("edit.undo", json!({})),
         ("edit.redo", json!({})),
-        ("timeline.suppress", json!({"feature": "Holes", "suppressed": true})),
-        ("timeline.suppress", json!({"feature": "Holes", "suppressed": false})),
+        ("timeline.suppress", json!({"feature": holes, "suppressed": true})),
+        ("timeline.suppress", json!({"feature": holes, "suppressed": false})),
         ("timeline.roll_to", json!({"position": 6})),
         ("timeline.roll_to", json!({})),
         ("edit.undo", json!({})),

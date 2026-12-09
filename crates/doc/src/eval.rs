@@ -7423,7 +7423,9 @@ fn reads_none_of(f: &Feature, st: &ModelState, moved: &[(u64, Vec<ModelBody>)], 
         FeatureKind::Mirror { features, bodies, plane, .. } if features.is_empty() && placement_reuse::local_plane(plane, 0) => {
             bodies.iter().map(|b| b.0.clone()).collect()
         }
-        FeatureKind::Extrude { extent, .. } if extent.to.is_some() || extent.from.is_some() || extent.to2.is_some() => return false,
+        FeatureKind::Extrude { extent, .. } if extent.to.is_some() || extent.from.is_some() || extent.to2.is_some() || extent.to_next => {
+            return false;
+        }
         FeatureKind::Revolve { to: Some(_), .. } | FeatureKind::Revolve { axis: AxisRef::Model { .. }, .. } => return false,
         FeatureKind::Form { definition, .. } if definition.profile.is_some() || definition.matching.is_some() || definition.pipe.is_some() => {
             return false;
@@ -8122,7 +8124,8 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         }
         // A surface extrude To Next runs into whichever body is in its way, respecting any pinned
         // placements captured when it was created.
-        FeatureKind::SurfaceExtrude { to_next: true, extent, .. } => {
+        FeatureKind::SurfaceExtrude { to_next: true, extent, .. }
+        | FeatureKind::Extrude { extent: extent @ crate::Extent { to_next: true, .. }, .. } => {
             if hash_pinned_components(doc, f.component, st, &extent.picked_placements, &mut reads, &mut h) {
                 has_captured_anchor = true;
             } else {
@@ -14036,17 +14039,26 @@ fn hole_on_surface_in(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String], fro
 /// [`hole_start`] keeps the snapped boundary point without falling through to display-mesh
 /// probing.
 fn hole_on_surface_hit(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String], from_inside: bool) -> (Vec3, bool) {
-    let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
-    let eps = size * 1e-6;
+    hole_on_surface_hit_by(st, p, dir, scope, from_inside, |_, b| hole_point_class(b, p))
+}
+
+/// [`hole_on_surface_hit`], with `class` saying where `p` lies against each body it asks about
+/// (given with its index in `st.bodies`), so a caller that already has the answer reuses it.
+fn hole_on_surface_hit_by(
+    st: &ModelState,
+    p: Vec3,
+    dir: Vec3,
+    scope: &[String],
+    from_inside: bool,
+    mut class: impl FnMut(usize, &ModelBody) -> kernel::Result<kernel::PointClass>,
+) -> (Vec3, bool) {
+    let eps = hole_surface_eps(st);
     let mut best: Option<Vec3> = None;
-    for b in st.bodies.iter().filter(|b| in_hole_scope(scope, b)) {
-        // The ray runs along the line through `p`: a body whose exact box that line misses has
-        // nothing for it to meet (in an assembly of hundreds of parts, most of them).
-        let pad = (eps * 8.0).max(b.body.tolerance() * 4.0);
-        if b.body.exact_bounds().is_ok_and(|bb| !line_meets_box(p, dir, &bb.inflated(pad))) {
+    for (i, b) in st.bodies.iter().enumerate().filter(|(_, b)| in_hole_scope(scope, b)) {
+        if hole_axis_misses(b, p, dir, eps) {
             continue;
         }
-        let inside = match b.body.classify_point(p) {
+        let inside = match class(i, b) {
             // Within the body's boundary tolerance of a face: snap along the drill axis onto the
             // exact surface so a sub-tolerance offset off a curved face does not leave a
             // countersink rim slicing a microscopic sliver of that face.
@@ -14067,6 +14079,69 @@ fn hole_on_surface_hit(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String], fr
         }
     }
     (best.unwrap_or(p), false)
+}
+
+/// The model's scale for [`hole_axis_misses`]: a millionth of the size of its largest body (taken
+/// as 1 mm at least).
+fn hole_surface_eps(st: &ModelState) -> f64 {
+    st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max) * 1e-6
+}
+
+/// Whether the line through `p` along `dir` misses the exact box of `b`: a ray along it has
+/// nothing there to meet (in an assembly of hundreds of parts, most of them).
+fn hole_axis_misses(b: &ModelBody, p: Vec3, dir: Vec3, eps: f64) -> bool {
+    let pad = (eps * 8.0).max(b.body.tolerance() * 4.0);
+    b.body.exact_bounds().is_ok_and(|bb| !line_meets_box(p, dir, &bb.inflated(pad)))
+}
+
+/// Where `p` lies against `b`, as the kernel says.
+fn hole_point_class(b: &ModelBody, p: Vec3) -> kernel::Result<kernel::PointClass> {
+    #[cfg(test)]
+    hole_start_tests::count_class();
+    b.body.classify_point(p)
+}
+
+/// [`hole_on_surface_in`] for each of `points`, in order. A body is classified against all the
+/// points whose axis meets it in one [`kernel::Body::classify_points`] call, made when a point
+/// first asks it, where each point made its own call (#28828). The same classes from the same
+/// kernel, so the same starts; a body that call fails for answers a point at a time, as before.
+fn holes_on_surface(st: &ModelState, points: &[Vec3], dir: Vec3, scope: &[String], from_inside: bool) -> Vec<Vec3> {
+    let eps = hole_surface_eps(st);
+    let mut known: Vec<Option<Vec<Option<kernel::PointClass>>>> = st.bodies.iter().map(|_| None).collect();
+    let mut on = Vec::new();
+    for (k, &p) in points.iter().enumerate() {
+        let class = |i: usize, b: &ModelBody| {
+            let kept = known.get_mut(i).and_then(|slot| slot.get_or_insert_with(|| hole_points_classes(b, points, k, dir, eps)).get_mut(k)?.take());
+            kept.map_or_else(|| hole_point_class(b, p), Ok)
+        };
+        on.push(hole_on_surface_hit_by(st, p, dir, scope, from_inside, class).0);
+    }
+    on
+}
+
+/// The classes of `points` from `first` on against `b`, by index in `points`, for those whose
+/// axis meets it, in one call. Empty when no call is made or it fails: for a mesh, a body another
+/// kernel holds (it answers one point at a time), a body only one point asks, or a failed call;
+/// each point then asks on its own.
+fn hole_points_classes(b: &ModelBody, points: &[Vec3], first: usize, dir: Vec3, eps: f64) -> Vec<Option<kernel::PointClass>> {
+    if b.body.is_mesh() || b.body.held_body().is_some() {
+        return Vec::new();
+    }
+    let (asked, at): (Vec<usize>, Vec<Vec3>) =
+        points.iter().copied().enumerate().skip(first).filter(|&(_, p)| !hole_axis_misses(b, p, dir, eps)).unzip();
+    if at.len() < 2 {
+        return Vec::new();
+    }
+    #[cfg(test)]
+    hole_start_tests::count_class();
+    let Ok(found) = b.body.classify_points(&at) else { return Vec::new() };
+    let mut classes: Vec<Option<kernel::PointClass>> = points.iter().map(|_| None).collect();
+    for (k, c) in asked.into_iter().zip(found) {
+        if let Some(slot) = classes.get_mut(k) {
+            *slot = Some(c);
+        }
+    }
+    classes
 }
 
 /// Where the drill axis through `p` along `dir` meets the exact surface of the boundary face of
@@ -16190,8 +16265,9 @@ const CURVATURE_ROUNDING: f64 = 1e-9;
 
 /// Whether `p` is in the air over a mouth of `b` ([`over_a_mouth`]). A point beyond the body's
 /// exact box grown by [`mouth_reach`] is over none, so it is not classified. A box that is empty
-/// or not finite, or a body whose box is not known, is asked as before.
-fn over_a_mouth_of(b: &ModelBody, p: Vec3) -> bool {
+/// or not finite, or a body whose box is not known, is asked as before; `class` says where `p`
+/// lies against `b`.
+fn over_a_mouth_of(b: &ModelBody, p: Vec3, class: impl FnOnce() -> kernel::Result<kernel::PointClass>) -> bool {
     if let Ok(bb) = b.body.exact_bounds()
         && !bb.is_empty()
         && bb.min.is_finite()
@@ -16202,7 +16278,7 @@ fn over_a_mouth_of(b: &ModelBody, p: Vec3) -> bool {
     }
     #[cfg(test)]
     hole_start_tests::count();
-    matches!(b.body.classify_point(p), Ok(kernel::PointClass::Outside)) && over_a_mouth(&b.body, p)
+    matches!(class(), Ok(kernel::PointClass::Outside)) && over_a_mouth(&b.body, p)
 }
 
 /// How far from the exact box of `b` a point over one of its mouths may lie. [`over_a_mouth`]
@@ -16227,12 +16303,19 @@ fn hole_surface_start(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> (Vec3
     if !scope.is_empty() && st.bodies.iter().any(|b| b.body.is_mesh()) && on_a_brep_face(st, p, scope) {
         return (p, false);
     }
+    // A body is asked where `p` lies once: the mouth test and the surface hits read the same
+    // answer (#28828).
+    let mut known: Vec<Option<kernel::Result<kernel::PointClass>>> = st.bodies.iter().map(|_| None).collect();
+    let mut class = |i: usize, b: &ModelBody| match known.get_mut(i) {
+        Some(slot) => slot.get_or_insert_with(|| hole_point_class(b, p)).clone(),
+        None => hole_point_class(b, p),
+    };
     // A start in the plane of a flat face, inside its outer loop, is on that face even over an
     // opening in it (a pocket's mouth): it starts there, not on the floor below (#23613).
-    if p.is_finite() && hole_targets(st, f).iter().any(|b| over_a_mouth_of(b, p)) {
+    if p.is_finite() && st.bodies.iter().enumerate().any(|(i, b)| is_hole_target(f, b) && over_a_mouth_of(b, p, || class(i, b))) {
         return (p, false);
     }
-    let (anywhere, on_boundary) = hole_on_surface_hit(st, p, dir, &[], true);
+    let (anywhere, on_boundary) = hole_on_surface_hit_by(st, p, dir, &[], true, &mut class);
     // `hole_on_surface_hit` marks `on_boundary` when `p` lies on a body's boundary (already
     // snapped along `dir` onto that face's exact surface), and hands `p` itself back when it meets
     // no body at all. Neither is a move to a face ahead: the snap is a correction of where the
@@ -16251,7 +16334,7 @@ fn hole_surface_start(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> (Vec3
         anywhere
     } else {
         let scope: Vec<String> = targets.iter().map(|b| b.name.clone()).collect();
-        hole_on_surface(st, p, dir, &scope)
+        hole_on_surface_hit_by(st, p, dir, &scope, true, &mut class).0
     };
     (at, ahead_of(p, dir, at))
 }
@@ -16439,8 +16522,9 @@ pub(crate) fn hole_spots<'a>(
         return Err(DocError::Invalid("a hole needs 1…10000 points".into()));
     }
     let from_inside = hole_from_inside(doc, f);
-    for spot in &mut spots {
-        spot.at = hole_on_surface_in(st, spot.at, dir, hole_scope(f), from_inside);
+    let given: Vec<Vec3> = spots.iter().map(|spot| spot.at).collect();
+    for (spot, at) in spots.iter_mut().zip(holes_on_surface(st, &given, dir, hole_scope(f), from_inside)) {
+        spot.at = at;
     }
     Ok((spots, dir, StartReport::default()))
 }
@@ -18570,7 +18654,7 @@ fn feature_tools_with_constructor(
             // middle of the profiles. The points are in this feature's component frame, so the
             // model is seen from there: a target in another, moved component where it is shown.
             let n = ss.plane.normal();
-            let tst = if extent.to.is_some() || extent.from.is_some() || extent.to2.is_some() {
+            let tst = if extent.to.is_some() || extent.from.is_some() || extent.to2.is_some() || extent.to_next {
                 state_in_frame_pinned_to(doc, st, f.component, &extent.picked_placements)?
             } else {
                 std::borrow::Cow::Borrowed(st)
@@ -18656,6 +18740,17 @@ fn feature_tools_with_constructor(
                 Some(tp) => val(vals, tp, Kind::Angle)? != 0.0,
                 None => false,
             };
+            // To Next: each profile region runs on until it first meets a solid body's material,
+            // or, where it starts inside it, until it leaves it.
+            if extent.to_next {
+                let curved_from = from_face.is_some_and(|(bi, fi)| {
+                    tst.bodies.get(bi).is_some_and(|t| !matches!(kernel::face_surface(&t.body, fi), Some(kernel::FaceSurface::Plane { .. }) | None))
+                });
+                let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
+                let toward = if extent.direction == crate::Direction::Negative { -1.0 } else { 1.0 };
+                let ends = ToNextEnds { slanted_from: slanted_from.is_some() || curved_from, tapered, thin: thin.is_some() };
+                return extrude_to_next(&tst, &ss, &regions, start, toward, *operation, extent, &ends, trim_operand, to_body);
+            }
             // The plane To Object ends on, when it is flat: a face's plane, square to the
             // extrusion or at a slant to it (but not within 5 degrees of running along it), or
             // the plane parallel to the sketch through a point or an edge (#18825).
@@ -23257,19 +23352,18 @@ fn frame_to_frame(p0: Vec3, r0: &crate::Mat, pk: Vec3, rk: &crate::Mat) -> crate
 /// The bodies a hole cuts: those its feature names, else its component's and its own (as
 /// `apply_traced` picks a cut's targets).
 fn hole_targets<'a>(st: &'a ModelState, f: &Feature) -> Vec<&'a ModelBody> {
-    let all = f.participants.len() == 1 && f.participants.first().is_some_and(|t| t == "*");
-    st.bodies
-        .iter()
-        .filter(|b| {
-            if all {
-                !b.envelope
-            } else if f.participants.is_empty() {
-                b.in_default_scope(f)
-            } else {
-                f.participants.contains(&b.name)
-            }
-        })
-        .collect()
+    st.bodies.iter().filter(|b| is_hole_target(f, b)).collect()
+}
+
+/// Whether hole `f` cuts body `b` ([`hole_targets`]).
+fn is_hole_target(f: &Feature, b: &ModelBody) -> bool {
+    if f.participants.len() == 1 && f.participants.first().is_some_and(|t| t == "*") {
+        !b.envelope
+    } else if f.participants.is_empty() {
+        b.in_default_scope(f)
+    } else {
+        f.participants.contains(&b.name)
+    }
 }
 
 /// Whether every face of `mb`, as the feature that made it traces them, came from `mb` as it was
@@ -26195,6 +26289,7 @@ mod cable_body;
 mod model_cache;
 #[path = "eval_more.rs"]
 mod more;
+pub use cable_body::swept_cable_body;
 pub use model_cache::{PendingChecks, SavedModel};
 #[path = "eval_ancestry.rs"]
 mod ancestry;
@@ -26822,6 +26917,127 @@ fn meets_footprint(st: &ModelState, (bi, fi): (usize, usize), plane: &Plane, reg
 /// The body at `p` when the face there is not planar.
 fn curved_target_any(st: &ModelState, p: Vec3) -> Option<usize> {
     curved_face(st, face_at(st, p, None), None)
+}
+
+/// What else an extrude To Next was asked to do, each refused with it.
+struct ToNextEnds {
+    slanted_from: bool,
+    tapered: bool,
+    thin: bool,
+}
+
+/// The bodies a To Next runs into, by their place in `st`: every solid body, as a surface
+/// extrude To Next takes. A component's envelope only stands in for its contents and a mesh body
+/// has no faces to end on: neither stops anything.
+fn to_next_bodies(st: &ModelState) -> Vec<usize> {
+    st.bodies.iter().enumerate().filter(|(_, b)| !b.envelope && !b.body.is_mesh()).map(|(i, _)| i).collect()
+}
+
+/// An extrude To Next ([`crate::Extent::to_next`]) of `regions` from the level `start`, one way
+/// (`toward`: 1 along the sketch normal, -1 against it): each region's prism, run past every body
+/// of `st` and cut where it first meets their material, or, where it starts inside, where it
+/// leaves it ([`kernel::extrude_to_next`]). The bodies it ends on go in `to_body` for a Join.
+#[allow(clippy::too_many_arguments)]
+fn extrude_to_next(
+    st: &ModelState,
+    ss: &SolvedSketch,
+    regions: &[Region2],
+    start: f64,
+    toward: f64,
+    operation: Operation,
+    extent: &crate::Extent,
+    ends: &ToNextEnds,
+    operand: fn(&ModelBody) -> Traced,
+    to_body: &mut Vec<String>,
+) -> Result<Vec<Traced>> {
+    let with = if extent.to.is_some() || extent.to2.is_some() {
+        Some("To Object")
+    } else if extent.through_all || extent.through_all2 {
+        Some("Through All")
+    } else if extent.direction == crate::Direction::Symmetric || extent.distance2.is_some() {
+        Some("two sides or a symmetric extrude")
+    } else if ends.tapered {
+        Some("a taper")
+    } else if ends.thin {
+        Some("a thin wall")
+    } else if ends.slanted_from {
+        Some("From Object on a slanted or curved face")
+    } else {
+        None
+    };
+    if let Some(with) = with {
+        return Err(DocError::Invalid(format!("not supported yet: To Next with {with}")));
+    }
+    let picked = to_next_bodies(st);
+    if picked.is_empty() {
+        return Err(DocError::Invalid("To Next needs a solid body in the extrude's way, and the model has none; use a Distance".into()));
+    }
+    let bodies: Vec<&ModelBody> = picked.iter().filter_map(|&i| st.bodies.get(i)).collect();
+    let kernel_bodies: Vec<&kernel::Body> = bodies.iter().map(|b| &b.body).collect();
+    let operands: Vec<Traced> = bodies.iter().map(|b| operand(b)).collect();
+    // Past every body, so a part that meets none still runs out to the far end.
+    let far = start + toward * through_all_distance(st, &ss.plane, start, &[])?;
+    extrude_within_reach([start, far])?;
+    let along = ss.plane.normal() * toward;
+    let face_name = |k: usize, face: usize| -> String {
+        let Some(b) = bodies.get(k) else { return format!("face {face}") };
+        match crate::naming::face_names(b).get(face).filter(|n| !n.is_empty()) {
+            Some(name) => format!("face {name} of {}", b.name),
+            None => format!("face {} of {}", face + 1, b.name),
+        }
+    };
+    let mut out = Vec::new();
+    for (r, region) in regions.iter().enumerate() {
+        let which = if regions.len() > 1 { format!("profile region {}", r + 1) } else { "the profile".to_string() };
+        for tool in centered_extrude(&ss.plane, region, start, far, Some(ss), None, CapRoles::ByHeight, None)? {
+            let refused = |why: String| Err(DocError::Invalid(why));
+            match kernel::extrude_to_next(&tool.body, &kernel_bodies, along)? {
+                kernel::ToNextEnd::Stopped { body, hit, inside } => {
+                    if operation == Operation::Cut && !inside {
+                        return refused(format!(
+                            "{which} starts outside the bodies, so a Cut To Next stops at the first face it meets and cuts nothing; use Through All or To Object"
+                        ));
+                    }
+                    let inputs: Vec<&Traced> = std::iter::once(&tool).chain(operands.iter()).collect();
+                    out.push(Traced::step(*body, &inputs));
+                    if !extent.to_body_apart {
+                        for b in hit.iter().filter_map(|&k| bodies.get(k)) {
+                            if !to_body.contains(&b.name) {
+                                to_body.push(b.name.clone());
+                            }
+                        }
+                    }
+                }
+                kernel::ToNextEnd::Missed { near } => {
+                    return refused(format!(
+                        "part of {which} meets no body To Next (it runs on past ({:.3}, {:.3}, {:.3})); use Through All or To Object",
+                        near.x, near.y, near.z
+                    ));
+                }
+                kernel::ToNextEnd::NoBody => {
+                    return refused(format!("{which} meets no body To Next; use Through All or To Object"));
+                }
+                kernel::ToNextEnd::RunsOnPast { body, face } => {
+                    return refused(format!(
+                        "part of {which} runs on past the side of {}, which covers only part of it, so it has no next face there; split the profile, or use To Object",
+                        face_name(body, face)
+                    ));
+                }
+                kernel::ToNextEnd::Unproved { body, face } => {
+                    return refused(format!(
+                        "not supported yet: To Next past {}, whose surface is not proved to face the profile all over; use To Object",
+                        face_name(body, face)
+                    ));
+                }
+                kernel::ToNextEnd::Mixed => {
+                    return refused(format!(
+                        "{which} starts partly inside a body and partly outside; split the profile where it crosses the body's face, or use To Object"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Tools run through `target`, cut back to its surface: each tool less the body, keeping the

@@ -668,6 +668,7 @@ fn plate_doc() -> (Document, u64) {
                 from_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                to_next: false,
             },
             operation: Operation::NewBody,
             targets: vec![],
@@ -790,6 +791,7 @@ fn an_outline_closed_by_point_on_curve_tangent_joints_extrudes() {
                 from_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                to_next: false,
             },
             operation: Operation::NewBody,
             targets: vec![],
@@ -2500,6 +2502,7 @@ fn box_fillet_cut_timeline() {
                 from_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                to_next: false,
             },
             operation: Operation::Cut,
             targets: vec![],
@@ -3561,6 +3564,43 @@ fn a_second_sketch_cannot_take_an_existing_sketch_name() {
     assert!(doc.add_feature(plane("XY"), Some("Angled X")).is_err());
 }
 
+/// #11258: a feature name belongs to the component that holds the feature. Two components may
+/// hold features with the same name, and a name the same component holds is refused.
+#[test]
+fn a_feature_name_is_unique_inside_its_component() {
+    let plane = || FeatureKind::ConstructionPlane { plane: PlaneRef::Origin { name: "XY".into() } };
+    let mut doc = Document::new("names");
+    let left = doc.add_component(Some("Left"), 0).unwrap();
+    let right = doc.add_component(Some("Right"), 0).unwrap();
+    let mid = doc.add_feature_in(plane(), Some("Mid"), left).unwrap();
+    // The same name in another component is free.
+    let other = doc.add_feature_in(plane(), Some("Mid"), right).unwrap();
+    assert_eq!(doc.feature(mid).unwrap().name, "Mid");
+    assert_eq!(doc.feature(other).unwrap().name, "Mid");
+    // The name is found in the component that asks for it.
+    assert_eq!(doc.resolve_feature_name_in("Mid", left).unwrap().id, mid);
+    assert_eq!(doc.resolve_feature_name_in("Mid", right).unwrap().id, other);
+    // In another letter case too, the asking component's own feature is found.
+    assert_eq!(doc.resolve_feature_name_in("mid", left).unwrap().id, mid);
+    assert_eq!(doc.seed_feature_in("Mid", left).unwrap().id, mid);
+    // From a component that holds neither, the name is refused, in any letter case: it lists
+    // both features' ids rather than taking the first.
+    for name in ["Mid", "mid"] {
+        let error = doc.resolve_feature_name_in(name, 0).unwrap_err().to_string();
+        assert!(error.contains(&format!("the features {mid}, {other} have that name")), "{error}");
+        assert!(doc.seed_feature_in(name, 0).is_err());
+    }
+    // A number written as text is the id when no feature has that name.
+    assert_eq!(doc.resolve_feature_name_in(&other.to_string(), left).unwrap().id, other);
+    // Inside the component that holds it, the name is refused.
+    let error = doc.add_feature_in(plane(), Some("Mid"), right).unwrap_err().to_string();
+    assert!(error.contains("another feature is called `Mid`"), "{error}");
+    // A plane's name is the component's: another kind of feature may not take it there.
+    let sketch = || FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: Sketch::new() };
+    let error = doc.add_feature_in(sketch(), Some("Mid"), right).unwrap_err().to_string();
+    assert!(error.contains("another feature is called `Mid`"), "{error}");
+}
+
 #[test]
 fn empty_boolean_targets_name_overlapping_component() {
     for (operation, offset) in [(Operation::Cut, 0.0), (Operation::Intersect, 0.0), (Operation::Cut, 40.0)] {
@@ -3797,6 +3837,7 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
                 from_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                to_next: false,
             },
             operation: Operation::NewBody,
             targets: vec![],
@@ -4343,6 +4384,7 @@ fn an_extruded_ellipse_or_spline_is_one_wall_named_by_its_curve() {
             from_ref: None,
             extend_to_face: false,
             to_snapped_face: false,
+            to_next: false,
         },
         operation: Operation::NewBody,
         targets: vec![],
@@ -6595,6 +6637,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                     from_ref: None,
                     extend_to_face: false,
                     to_snapped_face: false,
+                    to_next: false,
                 },
                 operation: Operation::NewBody,
                 targets: Vec::new(),
@@ -6955,6 +6998,7 @@ fn extrude_start_offset_caps_are_named_consistently_across_rotations() {
                         from_ref: None,
                         extend_to_face: false,
                         to_snapped_face: false,
+                        to_next: false,
                     },
                     operation: Operation::NewBody,
                     targets: vec![],

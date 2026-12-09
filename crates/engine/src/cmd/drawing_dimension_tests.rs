@@ -4014,6 +4014,31 @@ fn a_line_dragged_through_a_sheet_point_passes_through_it() {
     assert_eq!((s.undo.len(), s.drawing("test").unwrap().to_json().unwrap()), (steps + 2, bytes), "nothing changed: no undo step");
 }
 
+/// A set's line dragged through a sheet point runs through it past what the set measures (the box's
+/// front, from y 135 to 165). A baseline from the bottom left corner to the right corners: through
+/// (200, 190), offset 25 and its nearest line there; through (200, 120), offset -15 and its nearest
+/// line there. An ordinate from the top left corner to the bottom right: every leader ends at the point's
+/// height, above the view or below it.
+#[test]
+fn a_sets_line_is_dragged_through_a_sheet_point() {
+    let (mut s, view) = front_view();
+    let baseline = add(&mut s, view, json!({"baseline": {"origin": [0, 0, 0], "targets": [[80, 0, 0], [80, 0, 30]], "direction": "horizontal"}}));
+    for (y, offset, above) in [(190.0, 25.0, true), (120.0, -15.0, false)] {
+        let (changed, read) = drag_to(&mut s, &baseline, json!({"line_through_mm": [200, y]}));
+        assert_eq!(changed, json!(["offset_mm"]), "{y}: {read}");
+        assert!((read["record"]["offset_mm"].as_f64().unwrap() - offset).abs() < 1e-9, "{y}: {read}");
+        let heights = layout_lines(&read, "dimension_lines").into_iter().flatten().map(|p| p.y);
+        let nearest = if above { heights.fold(f64::INFINITY, f64::min) } else { heights.fold(f64::NEG_INFINITY, f64::max) };
+        assert!((nearest - y).abs() < 1e-9, "{y}: {read}");
+    }
+    let ordinate = add(&mut s, view, json!({"ordinate": {"origin": [0, 0, 30], "targets": [[80, 0, 0]], "direction": "horizontal"}}));
+    for y in [190.0, 120.0] {
+        let (_, read) = drag_to(&mut s, &ordinate, json!({"line_through_mm": [200, y]}));
+        let leaders = layout_lines(&read, "extension_lines");
+        assert!(leaders.len() == 2 && leaders.iter().all(|l| l.last().is_some_and(|end| (end.y - y).abs() < 1e-9)), "{y}: {read}");
+    }
+}
+
 /// Each kind's line goes through the point it is dragged through. A length, below the box; a chain
 /// up the box's front and right side, slanting from first to last, all its members' lines; the
 /// distance between the box's side faces (seen edge-on at x 160 and 240, from y 135 to 165), above
@@ -4164,10 +4189,10 @@ fn a_drag_that_cant_place_is_refused_and_changes_nothing() {
     refuses(
         &mut s,
         &[
-            (&chain, json!({"text_to_mm": [200, 190]}), "a chain's texts sit on its members"),
+            (&chain, json!({"text_to_mm": [200, 190]}), "a chain's or a set's texts sit on their members"),
             (&faces, json!({"line_through_mm": [200, 150]}), "runs beyond their ends"),
-            (&set, json!({"line_through_mm": [200, 120]}), "not supported yet: dragging a baseline or ordinate set"),
-            (&set, json!({"text_to_mm": [200, 120]}), "not supported yet: dragging a baseline or ordinate set"),
+            (&set, json!({"line_through_mm": [200, 150]}), "outside what it measures"),
+            (&set, json!({"text_to_mm": [200, 120]}), "a chain's or a set's texts sit on their members"),
             (&length, json!({"text_to_mm": [200, 190], "text": "centred"}), "a drag sets `offset_mm` and `text` itself"),
             (&length, json!({"line_through_mm": [200, 190], "offset_mm": 5}), "a drag sets `offset_mm` and `text` itself"),
             (&length, json!({"text_to_mm": [200, 190], "line_through_mm": [200, 190]}), "a drag each"),
@@ -4176,8 +4201,8 @@ fn a_drag_that_cant_place_is_refused_and_changes_nothing() {
         ],
     );
     let ordinate = json!({"ordinate": {"origin": [0, 0, 0], "targets": [[80, 0, 0]], "direction": "horizontal"}});
-    let why = refused(&mut s, json!({"view": ids::encode(view), "kind": ordinate, "line_through_mm": [200, 120]}));
-    assert!(why.contains("not supported yet: dragging a baseline or ordinate set"), "{why}");
+    let why = refused(&mut s, json!({"view": ids::encode(view), "kind": ordinate, "line_through_mm": [200, 150]}));
+    assert!(why.contains("outside what it measures"), "{why}");
     crate::drawing_scene::tests::not_drawable_yet(&mut s, view);
     refuses(&mut s, &[(&length, json!({"line_through_mm": [200, 190]}), "its view isn't drawn")]);
 

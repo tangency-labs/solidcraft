@@ -936,6 +936,12 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
         }
         HorizontalPoints { p, q } => out.push(s.p(q).y - s.p(p).y),
         VerticalPoints { p, q } => out.push(s.p(q).x - s.p(p).x),
+        // A line normal to a circle or arc (#29416): its line runs through the centre.
+        Perpendicular { a, b } if !(s.is_line(a) && s.is_line(b)) => {
+            let (l, c) = if s.is_line(a) { (a, b) } else { (b, a) };
+            let (p0, p1) = s.line(l);
+            out.push(line_dist(s.round(c).0, p0, p1));
+        }
         Parallel { a, b } | Perpendicular { a, b } => {
             let (a0, a1) = s.line(a);
             let (b0, b1) = s.line(b);
@@ -1582,6 +1588,10 @@ fn block_refs(sk: &Sketch, b: &Block) -> Vec<Ref> {
             Horizontal { l } | Vertical { l } | Length { l, .. } | LineAngle { l, .. } => vec![L(l)],
             // Another kind reads a constant value, whatever its points: as good as any.
             ArcSweep { c, .. } | Radius { c, .. } | Diameter { c, .. } | ArcLength { c, .. } => vec![C(c)],
+            Perpendicular { a, b } if !(line(a) && line(b)) => {
+                let (l, c) = if line(a) { (a, b) } else { (b, a) };
+                vec![L(l), R(c)]
+            }
             Parallel { a, b } | Perpendicular { a, b } | Collinear { a, b } | Angle { a, b, .. } => vec![L(a), L(b)],
             Equal { a, b } if line(a) => vec![L(a), L(b)],
             // Two ellipses compare their centres, major-axis ends and minor radii.
