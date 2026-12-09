@@ -16,18 +16,18 @@ const HEIGHT: u32 = 7;
 fn scene(reverse: bool) -> ProductScene {
     let lo = [-6.0, -18.0 + 1e-6, 40.0];
     let hi = [122.0, -17.8, 168.0];
-    let mut m = Mesh::default();
-    m.positions = (0..8)
+    let positions = (0..8)
         .map(|mask| {
             let at = |axis: usize| if mask & (1 << axis) == 0 { lo[axis] } else { hi[axis] };
             Vec3::new(at(0), at(1), at(2))
         })
         .collect();
-    m.triangles =
+    let mut triangles =
         vec![[0, 4, 6], [0, 6, 2], [1, 3, 7], [1, 7, 5], [0, 1, 5], [0, 5, 4], [2, 6, 7], [2, 7, 3], [0, 2, 3], [0, 3, 1], [4, 5, 7], [4, 7, 6]];
     if reverse {
-        m.triangles.reverse();
+        triangles.reverse();
     }
+    let m = Mesh { positions, triangles, ..Default::default() };
     let bounds = m.bounds();
     ProductScene {
         bounds,

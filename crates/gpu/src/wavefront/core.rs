@@ -998,10 +998,10 @@ mod layout_tests {
             let untagged = cache.pack(no_receiver.clone(), true).unwrap();
             assert_eq!(untagged, pack(no_receiver).unwrap());
             assert_eq!(untagged.1, packed.1);
-            assert!(untagged.0.chunks_exact(TRIANGLE_BYTES as usize).all(|record| record[124..128] == [0; 4]));
+            assert!(untagged.0.as_chunks::<{ TRIANGLE_BYTES as usize }>().0.iter().all(|record| record[124..128] == [0; 4]));
             assert_eq!(cache.pack(records, true).unwrap(), packed);
             let mut tags = 0;
-            for record in packed.0.chunks_exact(TRIANGLE_BYTES as usize) {
+            for record in packed.0.as_chunks::<{ TRIANGLE_BYTES as usize }>().0 {
                 let float = |at| f32::from_le_bytes(record[at..at + 4].try_into().unwrap());
                 let front_vertices = [4, 20, 36].into_iter().all(|at| float(at) == packed_front_y);
                 let tag = float(124); // Triangle.nc.w; 7 vec4s, then .w
