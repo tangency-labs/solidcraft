@@ -2675,8 +2675,14 @@ mod tests {
         let block = "0~SECTION~2~BLOCKS~0~BLOCK~2~B~10~0~20~0~0~ARC~10~0~20~0~40~1.5~50~0~51~360~0~ENDBLK~0~ENDSEC~";
         let inserted = read_dxf(&format!("{block}0~SECTION~2~ENTITIES~0~INSERT~2~B~10~4~20~2~0~ENDSEC~0~EOF~").replace('~', "\n")).unwrap();
         assert_eq!(inserted, circle);
-        // An arc short of a whole turn stays an arc.
-        assert!(matches!(read("0~ARC~10~4~20~2~40~1.5~50~0~51~359~").as_slice(), [Geom2::Arc { .. }]));
+        // A full turn converted from radians, written a hair short of 360, is one too.
+        assert_eq!(read("0~ARC~10~4~20~2~40~1.5~50~0~51~359.99999999999994~"), circle);
+        // An arc short of a whole turn stays an arc, and so does a very short one across a whole
+        // angle, with the Z axis reversed or not: the turn is judged on the file's own angles.
+        for arc in ["50~0~51~359~", "50~359.9999999999~51~0.0000000001~", "50~179.9999999999~51~180.0000000001~230~-1~"] {
+            let read = read(&format!("0~ARC~10~4~20~2~40~1.5~{arc}"));
+            assert!(matches!(read.as_slice(), [Geom2::Arc { .. }]), "{arc}: {read:?}");
+        }
     }
 
     #[test]
