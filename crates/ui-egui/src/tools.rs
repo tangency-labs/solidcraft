@@ -538,6 +538,8 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
         return;
     }
     let Some(mut tool) = app.tool.take() else { return };
+    // Its picks still count it as the running tool for Pick only in this sketch (#29459).
+    let _held = crate::sketch_pick_scope::hold(tool.cmd);
     // In a 3D sketch the drawing tools take points off the plane.
     if crate::sketch3d::on_click(app, &mut tool, proj, pos) {
         app.tool = Some(tool);
