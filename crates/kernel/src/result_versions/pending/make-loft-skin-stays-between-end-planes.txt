@@ -1,0 +1,1 @@
+make: a loft through parallel sections whose chord-length skin goes behind an end plane, and whose plane-distance skin swings farther out, leaves that end toward its neighbouring section, through its sections exactly, and stays between its end planes (#15863)

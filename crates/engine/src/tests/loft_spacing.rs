@@ -139,9 +139,10 @@ fn a_loft_returning_to_its_start_plane_has_mass_properties() {
 /// next (#15863). With that loop centred on the others the loft builds. Moved 3 mm or more off
 /// their centre line, it used to build a closed body of the wrong shape: its surface swung out
 /// far past every section (to z = -3.2 and y = 21.7 for 4 mm) and its volume fell by a fifth,
-/// to the same 13122.84 mm³ for every such offset. Moved off centre, the loft now either stays
-/// within its sections, near the centred loft's volume, or is refused; it never builds a body
-/// past them.
+/// to the same 13122.84 mm³ for every such offset. Later its skin dipped 12 µm behind the first
+/// section's plane and the check refused it (an edge 7.6 µm off its faces). Moved off centre,
+/// the loft now builds within its sections, ending exactly on the first and last sections'
+/// planes, near the centred loft's volume.
 #[test]
 fn a_small_end_section_moved_off_centre_never_builds_a_body_past_its_sections() {
     // (x of the plane, half-width along y, half-height along z, centre z)
@@ -177,18 +178,14 @@ fn a_small_end_section_moved_off_centre_never_builds_a_body_past_its_sections() 
     let want = volume(&mut centred);
     for first_centre in [17.0, 16.0, 15.0] {
         let (mut moved, built) = loft(first_centre);
-        match built {
-            Ok(_) => {}
-            // the one refusal expected: the kernel check finds the skin off its edges (today
-            // at centre 17, where the chord-length skin dips behind its first plane)
-            Err(crate::EngineError::Other(e)) if e.contains("check refuses the result") && e.contains("Bad Gap") => continue,
-            Err(e) => panic!("centre {first_centre}: refused for another reason: {e:?}"),
-        }
+        built.unwrap_or_else(|e| panic!("centre {first_centre}: {e:?}"));
         let (lo, hi) = bounds(&mut moved, "Body");
         assert!(
             lo[1] > -20.0 - 0.05 && hi[1] < 20.0 + 0.05 && lo[2] > 8.0 - 0.05 && hi[2] < 32.0 + 0.05,
             "centre {first_centre}: from {lo:?} to {hi:?}"
         );
+        // the skin ends on the first and last sections' planes
+        assert!((lo[0] + 30.0).abs() < 1e-9 && hi[0].abs() < 1e-9, "centre {first_centre}: x from {} to {}", lo[0], hi[0]);
         let got = volume(&mut moved);
         assert!(rel(got, want) < 1e-2, "centre {first_centre}: {got} vs {want}");
     }

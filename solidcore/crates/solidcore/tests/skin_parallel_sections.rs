@@ -31,13 +31,15 @@ use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
 use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
-use solidcore::nurbs::b_spline_surface::SurfParamType;
+use solidcore::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
+use solidcore::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
 use solidcore::nurbs::crv_fit::p1::ParamMethod;
 use solidcore::primitive::api_primitives::create_box;
 use solidcore::query::api_queries::{brep_bounding_box, brep_material_census};
 use solidcore::surface::surface::SurfaceKind;
 use solidcore::sweep::api_surfaces::create_skin_primitive;
 use solidcore::topology::brep::p1::shells;
+use solidcore::topology::brep::validation::{check_brep, CheckLevel};
 use solidcore::topology::Brep;
 use solidcore::Kernel;
 
@@ -208,6 +210,369 @@ fn a_three_circle_loft_stays_above_its_first_section() {
         &[(0.0, 20.0), (1.0, 30.0), (2.0, 31.0)],
         2,
         24724.0 * std::f64::consts::PI / 15.0,
+    );
+}
+
+/// (x of the plane, half-width along y, half-height along z) of the six sections of
+/// SolidCraft #15863: elliptic loops whose centres are at z = 20 but the first's.
+const OFF_CENTRE: [(f64, f64, f64); 6] = [
+    (-30.0, 2.5, 1.25),
+    (-29.5, 7.0, 3.5),
+    (-27.8, 12.0, 6.0),
+    (-24.5, 16.0, 8.0),
+    (-15.0, 19.0, 10.0),
+    (0.0, 20.0, 12.0),
+];
+
+/// (x of the plane, half-width along y, half-height along z, z of the centre) of an elliptic
+/// section.
+type Loop = (f64, f64, f64, f64);
+
+/// The sections of SolidCraft #15863, the first centred on z = `first_centre`, the others on
+/// z = 20.
+fn issue_loops(first_centre: f64) -> Vec<Loop> {
+    OFF_CENTRE
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, a, b))| (x, a, b, if i == 0 { first_centre } else { 20.0 }))
+        .collect()
+}
+
+/// The sections of SolidCraft #15863 as [`loop_sections`] makes them.
+fn off_centre_sections(first_centre: f64) -> Vec<BSplineCurve> {
+    loop_sections(&issue_loops(first_centre))
+}
+
+/// Each loop a closed cubic through 12 points of its ellipse in its plane x = const.
+fn loop_sections(loops: &[Loop]) -> Vec<BSplineCurve> {
+    loops
+        .iter()
+        .map(|&(x, a, b, c)| {
+            let mut pts: Vec<Point3> = (0..12)
+                .map(|j| {
+                    let t = std::f64::consts::PI * f64::from(j) / 6.0;
+                    Point3::new(x, a * det::sin(t), c - b * det::cos(t))
+                })
+                .collect();
+            pts.extend(pts.first().copied());
+            BSplineCurve::interpolate_points(
+                &pts,
+                None,
+                3,
+                None,
+                None,
+                true,
+                ParamMethod::ChordLength,
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+/// The capped cubic skin through `sections`.
+fn off_centre_loft(k: &mut Kernel, sections: &[BSplineCurve]) -> Brep {
+    let curves: Vec<Curve> = sections.iter().cloned().map(Curve::from).collect();
+    let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+    create_skin_primitive(k, &vec![1; curves.len()], &refs, 3, true)
+        .unwrap()
+        .brep
+}
+
+/// The B-spline side faces' surfaces of `b`.
+fn side_surfaces(b: &Brep) -> Vec<solidcore::surface::surface::Surface> {
+    b.face_list()
+        .iter()
+        .filter_map(|&f| b.face(f).unwrap().surface.clone())
+        .filter(|s| matches!(s.kind(), SurfaceKind::BSpline(_)))
+        .collect()
+}
+
+/// (z of the first section's centre, the loft's volume) for the small end section moved off
+/// centre, measured with the first end leaving toward the second section: regression values of
+/// this skin, held to 1e-9. [`trapezoid_volume`] brackets them independently. The same loft
+/// centred (z = 20) is 15994.549541622666 mm³, and 16024.320305173522 mm³ with the first
+/// section centred on z = 17.
+const OFF_CENTRE_VOLUMES: [(f64, f64); 2] = [(16.0, 16086.54146782245), (15.0, 16102.087545523524)];
+
+/// The trapezoid rule over the loops' ellipse areas, π a b, between their planes: an estimate
+/// of the loft's volume that does not come from the skin. The skin's sections are cubics
+/// through 12 points of each ellipse and its area between the planes is not linear, so the
+/// skin's volume is held within 2 % of it (the centred loft is 1.2 % below it).
+fn trapezoid_volume(loops: &[Loop]) -> f64 {
+    loops
+        .windows(2)
+        .map(|w| {
+            let ((x0, a0, b0, _), (x1, a1, b1, _)) = (w[0], w[1]);
+            std::f64::consts::PI * (a0 * b0 + a1 * b1) / 2.0 * (x1 - x0).abs()
+        })
+        .sum()
+}
+
+/// A small end section half a millimetre before the next and 4 or 5 mm off its centre line
+/// (SolidCraft #15863, 4 mm). Its chord-length skin dips behind the first plane, and the check
+/// refused the loft (an edge 7.6 µm off its faces); its plane-distance skin swings many
+/// millimetres past every section. With its first end leaving toward the second section, on
+/// sections made compatible on the union of their knots, the skin stays between the end
+/// planes: no interior control point is behind either, so the skin ends on its first and last
+/// sections' planes. It passes through every section and the check accepts it.
+#[test]
+fn a_small_end_section_off_centre_keeps_the_skin_between_its_end_planes() {
+    for (first_centre, want) in OFF_CENTRE_VOLUMES {
+        let what = format!("centre {first_centre}");
+        let v = issue_loft_stays_between_its_end_planes(&what, &issue_loops(first_centre));
+        assert!(
+            (v - want).abs() <= 1e-9 * want,
+            "{what}: volume {v}, not {want}"
+        );
+    }
+}
+
+/// The same lofts with their sections in the other order: the small section is the last, so
+/// its end is the one that leaves toward its neighbour, and the last plane is below the first
+/// along the first's normal. The chord-length parameters and the natural cubic interpolant are
+/// symmetric under reversal, so the wall is the same surface and its volume the same as in
+/// that order.
+#[test]
+fn a_small_last_section_off_centre_keeps_the_skin_between_its_end_planes() {
+    for (first_centre, want) in OFF_CENTRE_VOLUMES {
+        let what = format!("reversed, centre {first_centre}");
+        let mut loops = issue_loops(first_centre);
+        loops.reverse();
+        let v = issue_loft_stays_between_its_end_planes(&what, &loops);
+        assert!(
+            (v - want).abs() <= 1e-9 * want,
+            "{what}: volume {v}, not {want} as in the other order"
+        );
+    }
+}
+
+/// The volume of [`small_sections_off_centre_at_both_ends_keep_the_skin_between_its_end_planes`]'s
+/// loft, a regression value of this skin.
+const BOTH_ENDS_VOLUME: f64 = 33252.99180980205;
+
+/// Small off-centre sections at both ends: the issue's sections (the first centred on z = 16)
+/// and their mirror image through x = 0, the large section shared. Both ends' chord-length
+/// skins dip behind their planes, so both leave toward their neighbours. The list read
+/// backwards is the loft's mirror image, so it builds the same volume. (The area of this loft
+/// is not near linear between the sections around its widest one: it is 2.7 % above the
+/// trapezoid estimate, which is not held here.)
+#[test]
+fn small_sections_off_centre_at_both_ends_keep_the_skin_between_its_end_planes() {
+    let half = issue_loops(16.0);
+    let mut loops = half.clone();
+    loops.extend(half.iter().rev().skip(1).map(|&(x, a, b, c)| (-x, a, b, c)));
+    let v = loft_stays_between_its_end_planes("both ends", &loops);
+    assert!(
+        (v - BOTH_ENDS_VOLUME).abs() <= 1e-9 * BOTH_ENDS_VOLUME,
+        "both ends: volume {v}, not {BOTH_ENDS_VOLUME}"
+    );
+    loops.reverse();
+    let mirrored = loft_stays_between_its_end_planes("both ends, read backwards", &loops);
+    assert!(
+        (mirrored - v).abs() <= 1e-9 * v,
+        "both ends: volume {mirrored} read backwards, {v} forwards"
+    );
+}
+
+/// The volume of [`a_small_end_section_off_centre_on_nearly_equal_knots_is_one_wall`]'s loft,
+/// a regression value of this skin.
+const NEARLY_EQUAL_KNOTS_VOLUME: f64 = 16085.094828242276;
+
+/// The issue's sections (the first centred on z = 16) with the second ellipse's height changed
+/// by a millionth. The second, third and fourth are 2:1 ellipses, so their chord-length knots
+/// agree to rounding; with the change, the second's differ slightly from the others', and the
+/// union of all the sections' knots keeps those very short spans. The skin is still one wall
+/// between its end planes.
+#[test]
+fn a_small_end_section_off_centre_on_nearly_equal_knots_is_one_wall() {
+    let mut loops = issue_loops(16.0);
+    loops[1].2 *= 1.0 + 1e-6;
+    let v = issue_loft_stays_between_its_end_planes("nearly equal knots", &loops);
+    assert!(
+        (v - NEARLY_EQUAL_KNOTS_VOLUME).abs() <= 1e-9 * NEARLY_EQUAL_KNOTS_VOLUME,
+        "nearly equal knots: volume {v}, not {NEARLY_EQUAL_KNOTS_VOLUME}"
+    );
+}
+
+/// The checks shared by the lofts above, `what` naming the case: one wall and two caps, every
+/// control point of the wall between the end planes, the bounding box ending on them to 1e-9,
+/// every section on the wall to 1e-9 and the check clean. Returns the volume.
+fn loft_stays_between_its_end_planes(what: &str, loops: &[Loop]) -> f64 {
+    let mut k = Kernel::default();
+    let sections = loop_sections(loops);
+    let mut b = off_centre_loft(&mut k, &sections);
+    let (first_x, last_x) = (loops[0].0, loops[loops.len() - 1].0);
+    let (low, high) = (first_x.min(last_x), first_x.max(last_x));
+    assert_eq!(b.face_list().len(), 3, "{what}: one wall and two caps");
+    // the sections' coordinates' rounding: a few ulps of the largest
+    let slack = 64.0 * f64::EPSILON * 32.0;
+    let sides = side_surfaces(&b);
+    assert_eq!(sides.len(), 1);
+    let wall = &sides[0];
+    let SurfaceKind::BSpline(bs) = wall.kind() else {
+        unreachable!()
+    };
+    let (_, _, cps) = bs.control_points().unwrap();
+    for p in cps {
+        let p = p.to_euclid();
+        assert!(
+            p.x >= low - slack && p.x <= high + slack,
+            "{what}: a control point at x = {} leaves the slab [{low}, {high}]",
+            p.x
+        );
+    }
+    let bounds = brep_bounding_box(&k, &b, true).unwrap();
+    assert!(
+        (bounds.min().x - low).abs() <= 1e-9 && (bounds.max().x - high).abs() <= 1e-9,
+        "{what}: x from {} to {}",
+        bounds.min().x,
+        bounds.max().x
+    );
+    // Every section is a U isoparameter of the wall: its control points share one x, so the
+    // wall's x depends on U alone (checked at two V where each section is found); at the U
+    // where it is the section's plane, each point of the section is a point of the wall's
+    // isoparameter, near the same fraction of its domain (the wall runs along it at its own
+    // speed): the nearest within a 48th of the domain is found by ternary search on the squared
+    // distance, which is unimodal there.
+    let domain = wall.natural_uv_domain_with_nurb(&k).unwrap();
+    let (u0, u1) = (domain.min().x, domain.max().x);
+    let (v0, v1) = (domain.min().y, domain.max().y);
+    let x_at = |u: f64, v: f64| {
+        wall.evaluate_point(&k, solidcore::math::Point2::new(u, v))
+            .unwrap()
+            .x
+    };
+    let rising = x_at(u1, v0) > x_at(u0, v0);
+    let last = sections.len() - 1;
+    for (i, (section, &(x, _, _, _))) in sections.iter().zip(loops).enumerate() {
+        // the end sections are the wall's ends, the others found by bisection on x along U
+        let u = match i {
+            0 => u0,
+            i if i == last => u1,
+            _ => {
+                let (mut lo, mut hi) = (u0, u1);
+                for _ in 0..200 {
+                    let mid = lo.midpoint(hi);
+                    if (x_at(mid, v0) < x) == rising {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                lo.midpoint(hi)
+            }
+        };
+        for v in [v0, v0.midpoint(v1)] {
+            let off = (x_at(u, v) - x).abs();
+            assert!(
+                off <= 1e-9,
+                "{what}: section {i} at x = {x}: the wall's isoparameter is {off} off its plane at v {v}"
+            );
+        }
+        let range = section.natural_interval();
+        for j in 0..=48 {
+            let f = f64::from(j) / 48.0;
+            let on_section = section
+                .evaluate_point(range.min() + (range.max() - range.min()) * f)
+                .unwrap();
+            let gap = |v: f64| {
+                let p = wall
+                    .evaluate_point(&k, solidcore::math::Point2::new(u, v))
+                    .unwrap();
+                let d = p - on_section;
+                d.dot(d)
+            };
+            let width = (v1 - v0) / 48.0;
+            let seed = v0 + (v1 - v0) * f;
+            let (mut a, mut b) = ((seed - width).max(v0), (seed + width).min(v1));
+            for _ in 0..300 {
+                let (l, r) = (a + (b - a) / 3.0, b - (b - a) / 3.0);
+                if gap(l) <= gap(r) {
+                    b = r;
+                } else {
+                    a = l;
+                }
+            }
+            let away = det::sqrt(gap(a.midpoint(b)));
+            assert!(
+                away <= 1e-9,
+                "{what}: section at x = {x}, fraction {f}: the wall is {away} away"
+            );
+        }
+    }
+    b.refresh_cached_topology();
+    let lines = check_brep(&mut k, &mut b, CheckLevel::Level2)
+        .unwrap()
+        .lines();
+    assert!(lines.is_empty(), "{what}: check_brep: {lines:?}");
+    volume(&k, &mut b)
+}
+
+/// [`loft_stays_between_its_end_planes`] for the issue's one-sided lofts, whose volume is also
+/// held within 2 % of [`trapezoid_volume`].
+fn issue_loft_stays_between_its_end_planes(what: &str, loops: &[Loop]) -> f64 {
+    let v = loft_stays_between_its_end_planes(what, loops);
+    let estimate = trapezoid_volume(loops);
+    assert!(
+        (v - estimate).abs() <= 0.02 * estimate,
+        "{what}: volume {v}, the trapezoid estimate {estimate}"
+    );
+    v
+}
+
+/// The same loft with its small end section centred on the others, or 3 mm off centre: its
+/// chord-length skin stays between its end planes and is built as before, bit for bit, the
+/// chord-length skin of its sections, and the check accepts it.
+#[test]
+fn a_small_end_section_near_centre_keeps_its_chord_length_skin() {
+    for (first_centre, want) in [(20.0, 15994.549541622666), (17.0, 16024.320305173522)] {
+        chord_length_skin_is_kept(first_centre, want);
+    }
+}
+
+/// The checks of [`a_small_end_section_near_centre_keeps_its_chord_length_skin`] for the first
+/// section centred on z = `first_centre`, whose loft's volume is `want`.
+fn chord_length_skin_is_kept(first_centre: f64, want: f64) {
+    let mut k = Kernel::default();
+    let sections = off_centre_sections(first_centre);
+    let mut b = off_centre_loft(&mut k, &sections);
+    b.refresh_cached_topology();
+    let lines = check_brep(&mut k, &mut b, CheckLevel::Level2)
+        .unwrap()
+        .lines();
+    assert!(
+        lines.is_empty(),
+        "centre {first_centre}: check_brep: {lines:?}"
+    );
+    let v = volume(&k, &mut b);
+    assert!(
+        (v - want).abs() <= 1e-9 * want,
+        "centre {first_centre}: volume {v}, not {want}"
+    );
+    let estimate = trapezoid_volume(&issue_loops(first_centre));
+    assert!(
+        (v - estimate).abs() <= 0.02 * estimate,
+        "centre {first_centre}: volume {v}, the trapezoid estimate {estimate}"
+    );
+    let sides = side_surfaces(&b);
+    assert_eq!(sides.len(), 1);
+    let SurfaceKind::BSpline(built) = sides[0].kind() else {
+        unreachable!()
+    };
+    let chord = BSplineSurface::create_skinned_surface(
+        &k,
+        &sections,
+        SkinnedSurfaceOptions {
+            degree: 3,
+            deriv_surfs: Some([None, None]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        built.control_points().unwrap(),
+        chord.control_points().unwrap(),
+        "centre {first_centre}"
     );
 }
 

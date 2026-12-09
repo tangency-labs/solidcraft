@@ -38,7 +38,13 @@
 //! skin's control points leave the slab between the first and last planes and the
 //! plane-distance skin bounds the departure more tightly. Subdivision can prove the
 //! plane-distance skin stays in the slab and reaches less far than a chord-length skin
-//! that actually leaves it, even when the unrefined control nets suggest otherwise.
+//! that actually leaves it, even when the unrefined control nets suggest otherwise. Where the
+//! plane-distance skin reaches farther out and the ends are free, each skin leaves the end
+//! sections whose planes it went behind toward their neighbours
+//! (`skinned_surface_with_chord_ends`, SolidCraft #15863) where no interior control point of
+//! that skin is behind either cap's plane, it reaches out of the sections' box no farther than
+//! the chord-length skin leaves the box and the slab together, and it splits into no more
+//! faces: upstream's chord-length skin dips behind its end plane and crosses its own cap.
 //! Not upstream (#15263): turning planar sections carry their winding along the
 //! centroid travel and align their cyclic seams by exact curve evaluations before
 //! joining. Parallel sections with coherent winding retain their correspondence.
@@ -88,7 +94,7 @@ use crate::surface::surface::{
 };
 use crate::sweep::skin_ends::{
     end_tangents_of, leave_regular, leaves_of, skinned_surface_leaving,
-    skinned_surface_with_end_tangents, SkinEnd,
+    skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd,
 };
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
@@ -420,7 +426,9 @@ fn side_surface(a: &impl PrimitiveAccess, face: FaceRef) -> Result<&Surface> {
 /// exact but can swing its other coordinates far out: a small section half a millimetre
 /// before the next and a few millimetres off its centre line (#15863) took the skin many
 /// millimetres past every section, where the chord-length skin dips a few hundredths behind
-/// its first plane.
+/// its first plane, crossing its own cap. There a skin whose ends left behind leave toward
+/// their neighbouring sections is taken where it stays in the slab
+/// ([`SectionPlanes::behind`]).
 struct SectionPlanes {
     origin: Point3,
     unit: Vec3,
@@ -529,6 +537,17 @@ impl SectionPlanes {
     /// planes or outside the box `within` (its least and greatest corners), the farthest of
     /// them: 0 when every point is inside both, infinite for a point that is not finite.
     fn reach(&self, surface: &BSplineSurface, within: (Point3, Point3)) -> Result<f64> {
+        let (slab, sideways) = self.reach_apart(surface, within)?;
+        Ok(slab.max(sideways))
+    }
+
+    /// [`Self::reach`] in its two parts: how far a control point lies outside the slab, and
+    /// how far one lies outside the box `within` (both infinite for a point that is not finite).
+    fn reach_apart(
+        &self,
+        surface: &BSplineSurface,
+        within: (Point3, Point3),
+    ) -> Result<(f64, f64)> {
         let (low, high) = if self.last > 0.0 {
             (0.0, self.last)
         } else {
@@ -537,17 +556,22 @@ impl SectionPlanes {
         let (lo, hi) = within;
         let out = |v: f64, a: f64, b: f64| (a - v).max(v - b).max(0.0);
         let (_, _, points) = surface.control_points()?;
-        Ok(points.into_iter().fold(0.0_f64, |far, p| {
-            let p = p.to_euclid();
-            if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
-                return f64::INFINITY;
-            }
-            let h = self.unit.dot(p - self.origin);
-            far.max(out(h, low, high))
-                .max(out(p.x, lo.x, hi.x))
-                .max(out(p.y, lo.y, hi.y))
-                .max(out(p.z, lo.z, hi.z))
-        }))
+        Ok(points
+            .into_iter()
+            .fold((0.0_f64, 0.0_f64), |(slab, sideways), p| {
+                let p = p.to_euclid();
+                if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+                    return (f64::INFINITY, f64::INFINITY);
+                }
+                let h = self.unit.dot(p - self.origin);
+                (
+                    slab.max(out(h, low, high)),
+                    sideways
+                        .max(out(p.x, lo.x, hi.x))
+                        .max(out(p.y, lo.y, hi.y))
+                        .max(out(p.z, lo.z, hi.z)),
+                )
+            }))
     }
 
     /// Bounds for how far `point` lies beyond either actual end plane. The intervals include
@@ -645,6 +669,36 @@ impl SectionPlanes {
     /// on the planes at their Greville abscissae's heights and the skin in the slab).
     fn params(&self) -> &[f64] {
         &self.params
+    }
+
+    /// Which of the two end caps' planes some control point of `surface` between its first
+    /// and last rows across the sections lies behind: its signed distance from the cap's own
+    /// plane (`end_planes`, a permitted tilt included), along the cap's outward normal, is
+    /// positive (both, for a weight that is not positive or a distance that is not a number).
+    /// The comparison takes no tolerance; the distance is computed in floating point. Those two
+    /// rows are the end sections' own control points, in their planes: with neither, the skin,
+    /// in the hull of its control points, reaches no farther behind either end plane than its
+    /// end sections do.
+    fn behind(&self, surface: &BSplineSurface) -> Result<[bool; 2]> {
+        let net = surface.control_point_net()?;
+        if net.weights.iter().any(|&w| w.is_nan() || w <= 0.0) {
+            return Ok([true, true]);
+        }
+        let last_row = net.u_count.saturating_sub(1);
+        let mut behind = [false, false];
+        for &p in net
+            .points
+            .chunks(net.v_count.max(1))
+            .enumerate()
+            .filter(|&(u, _)| u > 0 && u < last_row)
+            .flat_map(|(_, row)| row)
+        {
+            for (out, &(origin, normal)) in behind.iter_mut().zip(&self.end_planes) {
+                let beyond = normal.dot(p - origin);
+                *out |= beyond.is_nan() || beyond > 0.0;
+            }
+        }
+        Ok(behind)
     }
 }
 
@@ -1084,10 +1138,19 @@ impl PrimitiveCreation {
         }
         // Not upstream: sections on parallel planes whose chord-length skin leaves the slab
         // between the first and last planes are skinned at their planes' distances, every
-        // layer alike, where that skin reaches less far out (`SectionPlanes`).
+        // layer alike, where that skin reaches less far out (`SectionPlanes`). Where it reaches
+        // farther and the ends are free, each layer is skinned with the ends left behind leaving
+        // toward their neighbouring sections (`skinned_surface_with_chord_ends`, #15863), where
+        // no such skin's interior control point is behind either cap's plane, its net leaves
+        // the sections' box no farther than the chord-length net leaves the box and the slab
+        // together, and it splits into no more faces. Its sections are made compatible on the
+        // union of their knots, so its ends are its end sections exactly and meet the caps'
+        // planes there.
         // A failure of the check or of the second build keeps the chord-length skins, as
         // upstream builds them; only cancellation and unported calls stop the loft.
-        let replanned = (|| -> Result<Option<(Vec<_>, Vec<f64>)>> {
+        // (an end the caller conditions keeps its condition, on upstream's compatible sections)
+        let free_ends = end_tangents.iter().all(Option::is_none) && leaves.is_none();
+        let replanned = (|| -> Result<Replanned<_>> {
             let Some(planes) = SectionPlanes::of(&*a, faces)? else {
                 return Ok(None);
             };
@@ -1131,14 +1194,57 @@ impl PrimitiveCreation {
                         (lo, hi),
                         tol,
                     )?);
-            Ok(closer.then(|| (again, planes.params().to_vec())))
+            if closer {
+                return Ok(Some((again, Some(planes.params().to_vec()))));
+            }
+            if !free_ends {
+                return Ok(None);
+            }
+            // The ends some layer's chord-length skin leaves behind: only those leave toward
+            // their neighbours, every layer alike.
+            let mut left = [false, false];
+            for (s, _) in &surfaces {
+                let [first, last] = planes.behind(s)?;
+                left = [left[0] || first, left[1] || last];
+            }
+            if left == [false, false] {
+                return Ok(None);
+            }
+            let mut chord_ends = Vec::new();
+            for curves in &layer_curves {
+                chord_ends.push(skinned_surface_with_chord_ends(
+                    curves, left, degree, approx_tol, None, want_maps,
+                )?);
+            }
+            // The chord-length skins' departures from the slab (the dip) and from the
+            // sections' box, and the G1 breaks the faces are split at.
+            let k = a.kernel(brep)?;
+            let (mut dip, mut sideways, mut chord_breaks) = (0.0_f64, 0.0_f64, 0_usize);
+            for (s, _) in &surfaces {
+                let (slab, out) = planes.reach_apart(s, (lo, hi))?;
+                dip = dip.max(slab);
+                sideways = sideways.max(out);
+                chord_breaks = chord_breaks.saturating_add(g1_breaks(k, s)?);
+            }
+            let (mut ends, mut ends_breaks) = (0.0_f64, 0_usize);
+            for (s, _) in &chord_ends {
+                if planes.behind(s)? != [false, false] {
+                    return Ok(None);
+                }
+                ends = ends.max(planes.reach(s, (lo, hi))?);
+                ends_breaks = ends_breaks.saturating_add(g1_breaks(k, s)?);
+            }
+            Ok(
+                chord_ends_fit(ends, dip, sideways, [ends_breaks, chord_breaks])
+                    .then_some((chord_ends, None)),
+            )
         })();
         // The parameters the skins were made at: chord-length ones (`None`) or the planes'.
         let mut made_at: Option<Vec<f64>> = None;
         match replanned {
             Ok(Some((again, params))) => {
                 surfaces = again;
-                made_at = Some(params);
+                made_at = params;
             }
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Ok(None) | Err(_) => {}
@@ -1799,6 +1905,36 @@ fn profile_motions(
 /// The 3D curves of one cap's loops, as `planar_faces` takes them.
 type CapCurves = Vec<Option<Curve>>;
 
+/// The skins, one per layer, a loft through parallel sections is built from instead of its
+/// chord-length ones, and the parameters they were made at (`None`: the chord-length ones).
+type Replanned<S> = Option<(Vec<S>, Option<Vec<f64>>)>;
+
+/// Whether a loft takes its chord-ends skins (#15863) over its chord-length ones, which go
+/// behind an end plane. The chord-ends nets reach out of the slab and the sections' box by
+/// `ends` (finite); the chord-length nets leave the slab by `dip` and the box by `sideways`.
+/// The chord-ends skins are taken where they reach no farther than `dip + sideways`: the dip
+/// is the fault being removed, so the new skin may move sideways as far as the old one left
+/// the sections' region in both ways. They must also split at no more G1 breaks than the
+/// chord-length skins (`breaks`: the chord-ends', then the chord-length ones'): the union of
+/// the sections' knots can leave spans short enough for the G1 test to split at (#948's
+/// sections).
+fn chord_ends_fit(ends: f64, dip: f64, sideways: f64, breaks: [usize; 2]) -> bool {
+    let [ends_breaks, chord_breaks] = breaks;
+    ends.is_finite() && ends <= dip + sideways && ends_breaks <= chord_breaks
+}
+
+/// How many interior knots, in both directions, `surface` is at most G1 at: where
+/// `create_faces_from_surface` splits it into faces.
+fn g1_breaks(k: &crate::kernel::Kernel, surface: &BSplineSurface) -> Result<usize> {
+    use crate::geom::geom_utility::p2::ContinuityType;
+    let (u, v) = Surface::from(surface.clone()).find_knots_by_max_continuity(
+        k,
+        ContinuityType::G1,
+        false,
+    )?;
+    Ok(u.len().saturating_add(v.len()))
+}
+
 /// The cap curves of a curve sweep (not upstream, WR-404, #411): the iso curves at the
 /// sweep's start and end of each composite's side faces that reach them. A path that
 /// is not G1 splits every swept surface into one face per piece, so upstream's first
@@ -2356,6 +2492,27 @@ mod tests {
             trim: None,
         })
         .unwrap()
+    }
+
+    /// The chord-ends skin is taken where it reaches out no farther than the chord-length
+    /// skin's dip and sideways excess together, ties included, and not where it reaches
+    /// farther, splits into more faces, or is not finite.
+    #[test]
+    fn chord_ends_skin_is_taken_where_it_reaches_no_farther_and_splits_no_more() {
+        // Both nets half a millimetre outside the box, the chord-length one also 12 µm behind
+        // its plane: the chord-ends net one micrometre farther sideways is still taken (the
+        // old rule, ends < max(dip, sideways), refused it).
+        assert!(chord_ends_fit(0.500_001, 12e-6, 0.5, [0, 0]));
+        // Only the dip: the chord-ends net reaching as far as it, a tie, is taken.
+        assert!(chord_ends_fit(12e-6, 12e-6, 0.0, [0, 0]));
+        // A 40 mm swing is not.
+        assert!(!chord_ends_fit(40.0, 12e-6, 0.5, [0, 0]));
+        // More G1 breaks (faces) than the chord-length skin: not taken.
+        assert!(!chord_ends_fit(0.0, 12e-6, 0.0, [3, 0]));
+        assert!(chord_ends_fit(0.0, 12e-6, 0.0, [2, 2]));
+        // A net that is not finite: not taken, even beside a chord-length net that is not.
+        assert!(!chord_ends_fit(f64::INFINITY, f64::INFINITY, 0.0, [0, 0]));
+        assert!(!chord_ends_fit(f64::NAN, 12e-6, 0.0, [0, 0]));
     }
 
     /// The near-singular refusal is for a closed path only: a path returns to its start

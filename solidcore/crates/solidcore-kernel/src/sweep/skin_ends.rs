@@ -79,7 +79,9 @@ use crate::nurbs::b_spline_surface_n_lib::p1::create_nlib_curve;
 use crate::nurbs::crv_basic::{cross_bound_deriv_crv_non_rat_srf, Boundary, Curve};
 use crate::nurbs::crv_fit::p1::{DataDir, ParamMethod};
 use crate::nurbs::crv_fit::p2::{calc_matrix, MatrixEnds};
-use crate::nurbs::crv_tool::p2::{make_compatible_knot_tol_mapped, KnotMap};
+use crate::nurbs::crv_tool::p2::{
+    make_compatible_knot_tol_mapped, make_compatible_knots_mapped, KnotMap,
+};
 use crate::nurbs::geom::dist_pt_pt;
 use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{CPoint, MatrixType, RealMatrix, MODEL_TOL, NOW};
@@ -410,12 +412,27 @@ pub(crate) fn skinned_surface_leaving(
 /// of a section goes through exactly the steps that section does (each step a linear map of
 /// a curve's homogeneous control points given its knots), so it stays on the section's
 /// compatible knots, the same linear image of the new control points ([`drafted_rider`]).
+///
+/// With `exact` the curves are made compatible on the union of their knots, so each stays the
+/// curve it was (not upstream, SolidCraft #15863); without it as upstream's
+/// `N_CrvsMakeCompatibleKnotTol` makes them, which moves distinct knots of different sections
+/// within a thousandth of the range to one value and keeps the control points: every such
+/// section changes shape (by 33 µm on the six ellipses of #15863), and the skin passes through
+/// the changed sections. The union keeps short spans that upstream's tolerance merges.
 fn prepared(
     cur: &mut [Curve],
     params: Option<&[f64]>,
     maps: Option<&mut [Option<KnotMap>]>,
     riders: &mut Vec<Curve>,
+    exact: bool,
 ) -> Result<Vec<f64>> {
+    let compatible = |all: &mut [Curve], maps: Option<&mut [Option<KnotMap>]>| {
+        if exact {
+            make_compatible_knots_mapped(all, maps)
+        } else {
+            make_compatible_knot_tol_mapped(all, 0.0, maps)
+        }
+    };
     let bad = |reason: &'static str| SolidError::invalid_input(OP, reason);
     let sections = cur.len();
     let mut all: Vec<Curve> = cur.iter().cloned().chain(std::mem::take(riders)).collect();
@@ -435,7 +452,7 @@ fn prepared(
         }
     }
     if all.len() == sections {
-        make_compatible_knot_tol_mapped(&mut all, 0.0, maps)?;
+        compatible(&mut all, maps)?;
     } else {
         // (the riders map nowhere: the maps are the sections')
         let mut every: Option<Vec<Option<KnotMap>>> = maps.as_ref().map(|m| {
@@ -444,7 +461,7 @@ fn prepared(
                 .chain(std::iter::repeat_n(None, all.len() - sections))
                 .collect()
         });
-        make_compatible_knot_tol_mapped(&mut all, 0.0, every.as_deref_mut())?;
+        compatible(&mut all, every.as_deref_mut())?;
         if let (Some(maps), Some(every)) = (maps, every) {
             for (to, from) in maps.iter_mut().zip(every) {
                 *to = from;
@@ -470,6 +487,94 @@ fn prepared(
         return Err(bad("one skinning parameter for each section"));
     }
     Ok(ts)
+}
+
+/// The skin through B-spline `cross_sections` whose first and last ends, as `ends` asks, leave
+/// toward their neighbouring sections (the chord end condition, not upstream: SolidCraft
+/// #15863), the others free: at the first section each control point's derivative across it is
+/// the step to the same control point of the second section over their parameters' step, at
+/// the last the step from the one before, homogeneous. The sections are made compatible on the
+/// union of their knots ([`prepared`] exactly), so the skin passes through each section as it
+/// was and its ends are its end sections; at `section_params` or, with `None`, the chord-length
+/// parameters; `degree`, `approx_tol` and `want_maps` as
+/// [`skinned_surface_with_end_tangents`] takes them.
+///
+/// The free skin's ends follow its interpolant, which on sections that step far sideways for a
+/// small step along their normal can leave an end section backwards; here such an end leaves
+/// along the straight step to its neighbour, which moves on from the end section's plane
+/// wherever the neighbour lies beyond it.
+///
+/// # Errors
+///
+/// `InvalidInput` for fewer than two sections, neither end asked for, sections with no
+/// parameter step between an end and its neighbour, and a derivative that is not finite; those
+/// of the curves' conversion, [`prepared`] and [`skin_through_fields`].
+pub(crate) fn skinned_surface_with_chord_ends(
+    cross_sections: &[BSplineCurve],
+    ends: [bool; 2],
+    degree: usize,
+    approx_tol: f64,
+    section_params: Option<&[f64]>,
+    want_maps: bool,
+) -> Result<(BSplineSurface, Option<Vec<Option<KnotMap>>>)> {
+    let bad = |reason: &'static str| SolidError::invalid_input(OP, reason);
+    let mut curves: Vec<Curve> = cross_sections
+        .iter()
+        .map(create_nlib_curve)
+        .collect::<Result<_>>()?;
+    let mut maps: Option<Vec<Option<KnotMap>>> = want_maps.then(|| {
+        curves
+            .iter()
+            .map(|c| Some(KnotMap::identity(c.knots())))
+            .collect()
+    });
+    let ts = prepared(
+        &mut curves,
+        section_params,
+        maps.as_deref_mut(),
+        &mut Vec::new(),
+        true,
+    )?;
+    let k = curves
+        .len()
+        .checked_sub(1)
+        .filter(|k| *k >= 1)
+        .ok_or_else(|| bad("a skin with an end condition needs two sections"))?;
+    // The step from section `from` to section `to`, control point by control point, over
+    // their parameters' step.
+    let chord = |from: usize, to: usize| -> Result<Vec<CPoint>> {
+        let (Some(a), Some(b), Some(ta), Some(tb)) =
+            (curves.get(from), curves.get(to), ts.get(from), ts.get(to))
+        else {
+            return Err(bad("an end section"));
+        };
+        let dt = tb - ta;
+        if !(dt > 0.0 && dt.is_finite()) {
+            return Err(bad("no parameter step between an end section and the next"));
+        }
+        if a.cpts().len() != b.cpts().len() {
+            return Err(bad("the sections are not compatible"));
+        }
+        a.cpts()
+            .iter()
+            .zip(b.cpts())
+            .map(|(p, q)| {
+                let d = CPoint::diff(*q, *p).scale(1.0 / dt);
+                if [d.x, d.y, d.z].iter().all(|c| c.is_finite()) && (d.w == NOW || d.w.is_finite())
+                {
+                    Ok(d)
+                } else {
+                    Err(bad("an end derivative that is not a finite number"))
+                }
+            })
+            .collect()
+    };
+    let fields = [
+        ends[0].then(|| chord(0, 1)).transpose()?,
+        ends[1].then(|| chord(k.saturating_sub(1), k)).transpose()?,
+    ];
+    let skin = skin_through_fields(&curves, fields, degree, approx_tol, Direction::U, &ts)?;
+    Ok((BSplineSurface::from_gw_nurb(&skin), maps))
 }
 
 /// The skin through the compatible sections `cur[0..=k]` at the parameters `ts` that crosses
@@ -655,7 +760,7 @@ pub(crate) fn skin_with_end_tangents(
             riders.push(drafted_rider(section, unit, angle * toward)?);
         }
     }
-    let ts = prepared(cur, params, maps, &mut riders)?;
+    let ts = prepared(cur, params, maps, &mut riders, false)?;
 
     // The derivative field of an end: each control point's own derivative, homogeneous (the
     // section's point moved by it, less the point: the weight does not change across the end).
@@ -1037,7 +1142,7 @@ pub(crate) fn skin_leaving(
         .checked_sub(1)
         .filter(|k| *k >= 1)
         .ok_or_else(|| SolidError::invalid_input(OP_LEAVE, "a loft end needs two sections"))?;
-    let ts = prepared(cur, params, maps, &mut Vec::new())?;
+    let ts = prepared(cur, params, maps, &mut Vec::new(), false)?;
     let not_today = || SolidError::PortInvariant {
         operation: OP_LEAVE,
         reason: "today's skin is a skin through the compatible sections, in u",
