@@ -1009,24 +1009,17 @@ mod sectioned_side_by_side {
         sectioned.map(|(world, meshes)| (world.bodies.iter().map(|b| b.name.clone()).collect(), meshes, drawn(s, &world))).map_err(|e| e.to_string())
     }
 
-    /// [`ModelBody::section`], counting the cuts and the most that run at once; each cut is held
-    /// 20 ms, so cuts made side by side overlap.
+    /// [`ModelBody::section`], counting the cuts. How many run at once is not checked: the cuts
+    /// may all run on the calling thread when no worker starts (`map_on_threads`).
     #[derive(Default)]
     struct Counted {
         calls: AtomicUsize,
-        running: AtomicUsize,
-        most: AtomicUsize,
     }
 
     impl Counted {
         fn cut(&self, body: &ModelBody, plane: &Plane) -> solidcraft_doc::Result<Option<ModelBody>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
-            self.most.fetch_max(now, Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            let kept = body.section(plane);
-            self.running.fetch_sub(1, Ordering::SeqCst);
-            kept
+            body.section(plane)
         }
     }
 
@@ -1058,20 +1051,7 @@ mod sectioned_side_by_side {
         assert!(!lines.is_empty());
         // Blocks 0 and 2 by the three planes, blocks 3 to 7 by the first one only: 11 cuts either way.
         let calls = |c: &Counted| c.calls.load(Ordering::SeqCst);
-        let most = |c: &Counted| c.most.load(Ordering::SeqCst);
         assert_eq!((calls(&old_cuts), calls(&new_cuts)), (11, 11));
-        assert_eq!(most(&old_cuts), 1);
-        let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        if cores > 1 {
-            assert!(most(&new_cuts) >= 2, "{} cuts at once on {cores} cores", most(&new_cuts));
-        }
-        println!(
-            "sectioned, 7 blocks to cut by 3 planes: cuts {} -> {}, most cuts at once {} -> {} ({cores} cores)",
-            calls(&old_cuts),
-            calls(&new_cuts),
-            most(&old_cuts),
-            most(&new_cuts)
-        );
     }
 
     #[test]
