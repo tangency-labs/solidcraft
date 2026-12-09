@@ -145,6 +145,21 @@ pub fn sides_kept_along_chains(
     edges: &[EdgeId],
     leans: &[[(FaceId, f64); 2]],
 ) -> Result<Vec<FaceId>> {
+    sides_kept_along_chains_tied(k, b, edges, leans).map(|(first, _)| first)
+}
+
+/// [`sides_kept_along_chains`], with whether each edge's face was set by a tie: no edge whose
+/// leans differ by more than [`SIDES_LEAN_APART`] set it, through its tangent chain, so the
+/// faces' order did (kept across the faces tied edges share, #25844).
+///
+/// # Errors
+/// As [`sides_kept_along_chains`].
+pub fn sides_kept_along_chains_tied(
+    k: &Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
+    leans: &[[(FaceId, f64); 2]],
+) -> Result<(Vec<FaceId>, Vec<bool>)> {
     if edges.len() != leans.len() {
         return Err(invalid("one pair of leaning faces per edge"));
     }
@@ -263,7 +278,8 @@ pub fn sides_kept_along_chains(
             }
         }
     }
-    Ok(first)
+    let tied = from_apart.iter().map(|a| !a).collect();
+    Ok((first, tied))
 }
 
 /// Whether edge `g` (ends `other`) runs on from edge `e` (ends `at`) at a vertex they share,

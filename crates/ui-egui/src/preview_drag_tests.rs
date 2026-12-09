@@ -136,6 +136,14 @@ fn distance_stream_keeps_feature_selection_and_extent_context() {
     let other_edge = vec![("solid.fillet".into(), json!({"edges":[[0,5,10]],"radius":1}))];
     assert_ne!(stream_key(&fillet(1), 7, colors()), stream_key(&other_edge, 7, colors()), "other edges are another setup");
     assert!(stream_key(&[("solid.shell".into(), json!({"thickness":1}))], 7, colors()).is_none());
+    let draft = |angle| vec![("solid.draft".into(), json!({"faces":[[5,0,5]],"neutral":"XY","angle":angle}))];
+    assert!(stream_key(&draft(1), 7, colors()).is_some(), "a Draft angle streams");
+    assert_eq!(stream_key(&draft(1), 7, colors()), stream_key(&draft(15), 7, colors()), "a typed-over angle is dropped, not waited for");
+    for (field, value) in [("faces", json!([[0, 5, 5]])), ("neutral", json!("XZ")), ("pull", json!([0, 0, -1]))] {
+        let mut changed = draft(1);
+        changed[0].1[field] = value;
+        assert_ne!(stream_key(&draft(1), 7, colors()), stream_key(&changed, 7, colors()), "changed {field} is another setup");
+    }
     let mut mixed = old;
     mixed.push(("select.clear".into(), json!({})));
     assert!(stream_key(&mixed, 7, colors()).is_none());

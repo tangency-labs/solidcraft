@@ -25,7 +25,8 @@
 //!
 //! Some calls kernel-api has no method for yet are plain forwards to solidcore's adapter, whose
 //! version stays the one implementation: the closest point on a body, [`point_closest`]; the cap
-//! check after a split, [`splitface::has_cap_at`]; joining pieces, [`ops::join_pieces`].
+//! check after a split, [`splitface::has_cap_at`]; joining pieces, [`ops::join_pieces`]; the rigid
+//! transform, [`transform`]; the offset of faces picked by index, [`surfaces::offset_faces`].
 //!
 //! solidcore comes with the `solidcore` feature, on by default. Without it (the stub build that
 //! `cargo xtask kernel-stub` reads, §3 "The acceptance test") the router has no kernel: no
@@ -134,6 +135,8 @@ pub mod nets;
 #[cfg(feature = "solidcore")]
 pub mod ops;
 #[cfg(feature = "solidcore")]
+pub use ops::transform;
+#[cfg(feature = "solidcore")]
 pub mod planar;
 pub mod points;
 pub mod probe;
@@ -171,6 +174,8 @@ mod surface_ops;
 pub use surface_ops::{
     blend_between, copy_faces, extend, morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces, stitch, unstitch,
 };
+#[cfg(feature = "solidcore")]
+pub mod surfaces;
 #[cfg(feature = "solidcore")]
 pub mod tessellate;
 #[cfg(feature = "solidcore")]

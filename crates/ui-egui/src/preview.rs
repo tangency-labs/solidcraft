@@ -907,9 +907,9 @@ fn shapes_loft(cmds: &[(String, Value)]) -> bool {
     })
 }
 
-/// Tool previews already stream in `poll`. New-body extrusions, face offsets, fillets and
-/// chamfers instead build their full result; allow successful intermediate distances (a
-/// fillet's radii, a chamfer's distances and angle) only within the same setup. Preserve selections, feature identity, extent mode, revision and colours. The
+/// Tool previews already stream in `poll`. New-body extrusions, face offsets, fillets,
+/// chamfers and drafts instead build their full result; allow successful intermediate distances (a
+/// fillet's radii, a chamfer's distances and angle, a draft's angle) only within the same setup. Preserve selections, feature identity, extent mode, revision and colours. The
 /// exact job key still ensures the latest distance is computed and errors never go stale.
 fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option<u64> {
     if let Some(key) = motion_key(cmds, revision, colors) {
@@ -934,6 +934,9 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             // swap has its own setup, so the previous side's result is discarded.
             "solid.fillet" => &["radius", "radius2", "mid", "distance", "distance2"],
             "solid.chamfer" => &["distance", "distance2", "angle"],
+            // An angle typed on the way to another (1 on the way to 15) is dropped as soon as
+            // the next is typed, not waited for; other faces or another plane are a new setup.
+            "solid.draft" => &["angle"],
             // Every value is its own setup: a count, spacing or extent typed on the way to
             // another (a spacing of 1 on the way to 15 over an 80 mm extent makes 81 copies) is
             // left behind as soon as the next is typed, not waited for (#8523).
@@ -3446,7 +3449,7 @@ mod tests {
         let pick = |h: &mut Harness, plane: &str| {
             let d = h.app.dialog.as_mut().unwrap();
             d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
-            d.inputs[1].items = vec![Sel::Plane { name: plane.into() }];
+            d.inputs[1].items = vec![Sel::Plane { name: plane.into(), feature: None }];
         };
         // The operation once the preview of the current picks is in and has set it.
         let operation = |h: &mut Harness| {
@@ -3490,7 +3493,7 @@ mod tests {
         let ok_now = |h: &mut Harness, plane: &str| {
             let mut d = h.app.dialog.take().unwrap();
             d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
-            d.inputs[1].items = vec![Sel::Plane { name: plane.into() }];
+            d.inputs[1].items = vec![Sel::Plane { name: plane.into(), feature: None }];
             decide_mirror_operation(&mut h.app, &mut d);
             h.app.dialog = Some(d);
         };
@@ -3500,7 +3503,7 @@ mod tests {
         assert_eq!(combine(&h), Some(false), "apart: New Body");
         // About the face again, New Body picked by hand before any preview: OK keeps it.
         let mut d = h.app.dialog.take().unwrap();
-        d.inputs[1].items = vec![Sel::Plane { name: "Face".into() }];
+        d.inputs[1].items = vec![Sel::Plane { name: "Face".into(), feature: None }];
         d.extra.insert("combine".into(), json!(false));
         mirror_operation_picked(&mut h.app, &d);
         decide_mirror_operation(&mut h.app, &mut d);

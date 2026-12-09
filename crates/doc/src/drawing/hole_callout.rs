@@ -593,7 +593,7 @@ fn measure(
         _ => None,
     };
     // The depth from the start face: as given, or to the To Object.
-    let depth = match crate::eval::hole_depth_to(before, &at, dir, &to.map(Vec3::from), depth)? {
+    let depth = match crate::eval::hole_depth_to(before, &at, dir, crate::eval::hole_to_at(doc, vals, before, f)?.as_ref(), depth)? {
         Some(d) if to.is_none() => Some(length(&crate::eval::hole_depth_shifted(vals, &d, shift, "depth")?, "depth")?),
         Some(d) => Some(length(&d, "depth")?),
         None => None,
