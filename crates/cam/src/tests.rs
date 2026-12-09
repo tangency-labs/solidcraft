@@ -45,6 +45,22 @@ fn cut(top: f64, bottom: f64, stepdown: f64) -> Cut {
     Cut { heights: Heights { clearance: 10.0, retract: 2.0, top, bottom }, feeds: Feeds { cut: 600.0, plunge: 200.0 }, stepdown }
 }
 
+/// A V bit with the longest flute its cone allows at the chosen angle and tip.
+fn v_tool(d: f64, angle: f64, tip: f64) -> Tool {
+    let mut t = Tool::new(1, ToolKind::VBit, d, (d - tip) / (2.0 * (angle * 0.5).to_radians().tan()));
+    t.included_angle = Some(angle);
+    t.tip_diameter = Some(tip);
+    t
+}
+
+fn v_params(depth: f64, step: f64) -> VCarveParams {
+    VCarveParams { depth_limit: depth, step, tolerance: 0.01, ramp_angle: 0.0 }
+}
+
+fn v_cut(depth: f64) -> Cut {
+    Cut { heights: Heights { clearance: 10.0, retract: 2.0, top: 0.0, bottom: -depth }, feeds: Feeds { cut: 600.0, plunge: 200.0 }, stepdown: 1.0 }
+}
+
 fn cutting_points(path: &Toolpath, below: f64) -> Vec<Vec3> {
     path.points(0.005).into_iter().filter(|(p, cutting)| *cutting && p.z < below).map(|(p, _)| p).collect()
 }
@@ -753,4 +769,114 @@ fn reader_reports_what_it_cannot_read() {
     }
     assert_eq!(parse("%\n(a comment) ; another\nN10 g0 x1 y2 (inline) z3\n").unwrap(), vec![Move::Rapid { to: Vec3::new(1.0, 2.0, 3.0) }]);
     assert_eq!(parse("G20 G0 X1 Y0 Z0\nG1 X2 F10").unwrap().last(), Some(&Move::Feed { to: Vec3::new(50.8, 0.0, 0.0), feed: 254.0 }));
+}
+
+#[test]
+fn v_bit_tools_validate_their_angle_and_tip() {
+    // A valid V bit: 6 mm, 90°, sharp tip, the longest flute its cone allows (3 mm).
+    assert!(v_tool(6.0, 90.0, 0.0).validate().is_ok());
+    assert!(v_tool(6.0, 60.0, 1.0).validate().is_ok());
+    // The angle must stay between 1 and 179 degrees.
+    for angle in [0.0, 1.0, 179.0, 180.0, f64::NAN, f64::INFINITY] {
+        let mut t = v_tool(6.0, 90.0, 0.0);
+        t.included_angle = Some(angle);
+        assert!(t.validate().is_err(), "angle {angle}");
+    }
+    // The tip must be 0 or more and below the diameter.
+    for tip in [-1.0, 6.0, f64::NAN] {
+        let mut t = v_tool(6.0, 90.0, 0.0);
+        t.tip_diameter = Some(tip);
+        assert!(t.validate().is_err(), "tip {tip}");
+    }
+    // The cone must stay inside the cutting diameter over the flutes.
+    let mut t = v_tool(6.0, 90.0, 0.0);
+    t.flute_length = 4.0; // would need the cone to widen to 8 mm
+    assert!(t.validate().is_err());
+    // Only a V bit has an angle and a tip.
+    let mut flat = tool(6.0);
+    flat.included_angle = Some(90.0);
+    assert!(flat.validate().is_err());
+    let mut flat = tool(6.0);
+    flat.tip_diameter = Some(1.0);
+    assert!(flat.validate().is_err());
+}
+
+#[test]
+fn vcarve_depth_follows_the_distance_to_the_boundary() {
+    // 90°: the depth equals the distance from the boundary (the 6 mm square's centre is 3 mm in).
+    let path = vcarve(&[rect(0.0, 0.0, 6.0, 6.0)], &v_tool(6.0, 90.0, 0.0), &v_params(3.0, 0.5), &v_cut(3.0)).unwrap();
+    close(path.path.stats().lowest_z.unwrap(), -3.0, 0.02);
+    // 60°: the centre (5 mm in) is 5 · cot 30° ≈ 8.66 mm deep, i.e. 0.866 · width.
+    let path = vcarve(&[rect(0.0, 0.0, 10.0, 10.0)], &v_tool(10.0, 60.0, 0.0), &v_params(8.66, 0.5), &v_cut(8.66)).unwrap();
+    close(path.path.stats().lowest_z.unwrap(), -8.66, 0.05);
+    // A 2 mm tip lifts the whole cut by the tip radius (90°: depth = distance − 1).
+    let path = vcarve(&[rect(0.0, 0.0, 6.0, 6.0)], &v_tool(6.0, 90.0, 2.0), &v_params(2.0, 0.5), &v_cut(2.0)).unwrap();
+    close(path.path.stats().lowest_z.unwrap(), -2.0, 0.02);
+    assert!(path.warnings.is_empty());
+}
+
+#[test]
+fn vcarve_clamps_to_the_depth_limit_and_warns_about_the_wide_middle() {
+    // A 20 mm square, but the 6 mm 90° bit only reaches 3 mm at the depth limit: the middle
+    // (inradius 10) is 7 mm wider than the bit can cut.
+    let report = vcarve(&[rect(0.0, 0.0, 20.0, 20.0)], &v_tool(6.0, 90.0, 0.0), &v_params(3.0, 0.5), &v_cut(3.0)).unwrap();
+    close(report.path.stats().lowest_z.unwrap(), -3.0, 0.02);
+    assert_eq!(report.warnings, vec!["the middle is wider than the bit reaches at the depth limit (7.00 mm uncut)".to_string()]);
+}
+
+#[test]
+fn vcarve_warns_when_a_stroke_is_narrower_than_the_tip() {
+    // A 3 mm strip cannot be V-cut by a 4 mm tip.
+    let report = vcarve(&[rect(0.0, 0.0, 3.0, 20.0)], &v_tool(6.0, 90.0, 4.0), &v_params(1.0, 0.2), &v_cut(1.0)).unwrap();
+    assert_eq!(report.warnings, vec!["the narrowest stroke is smaller than the tip, so the bit cannot V-cut it".to_string()]);
+    assert!(report.path.moves.is_empty());
+}
+
+#[test]
+fn vcarve_final_ring_reaches_the_medial_axis() {
+    // A 7 mm square's inradius is 3.5, not a multiple of the 1 mm step: the final ring still
+    // reaches 3.5 mm in, so the deepest cut is the full inradius.
+    let report = vcarve(&[rect(0.0, 0.0, 7.0, 7.0)], &v_tool(8.0, 90.0, 0.0), &v_params(4.0, 1.0), &v_cut(4.0)).unwrap();
+    close(report.path.stats().lowest_z.unwrap(), -3.5, 0.1);
+}
+
+#[test]
+fn vcarve_hostile_params_are_errors_never_panics() {
+    let region = [rect(0.0, 0.0, 40.0, 30.0)];
+    for &depth in &[0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(vcarve(&region, &v_tool(6.0, 90.0, 0.0), &v_params(depth, 0.2), &v_cut(5.0)).is_err(), "depth {depth}");
+    }
+    // Depth beyond the flute length is refused.
+    assert!(vcarve(&region, &v_tool(6.0, 90.0, 0.0), &v_params(4.0, 0.2), &v_cut(5.0)).is_err());
+    for &step in &[0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(vcarve(&region, &v_tool(6.0, 90.0, 0.0), &v_params(2.0, step), &v_cut(3.0)).is_err(), "step {step}");
+    }
+    // A flat tool is not a V bit.
+    assert!(vcarve(&region, &tool(6.0), &v_params(2.0, 0.2), &v_cut(3.0)).is_err());
+    // A tiny step makes more than MAX_RINGS rings: refused as too large.
+    assert!(vcarve(&region, &v_tool(6.0, 90.0, 0.0), &v_params(2.0, 1e-9), &v_cut(3.0)).is_err());
+}
+
+#[test]
+fn v_bit_simulation_removes_a_cone_and_a_groove() {
+    let block = || HeightField::block(Vec3::new(-10.0, -10.0, -20.0), Vec3::new(10.0, 10.0, 0.0), 0.05).unwrap();
+    let t = v_tool(6.0, 90.0, 0.0);
+    // Straight down 2 mm: a cone of base radius 2 and height 2.
+    let down = Toolpath { moves: vec![Move::Rapid { to: Vec3::new(0.0, 0.0, 5.0) }, Move::Feed { to: Vec3::new(0.0, 0.0, -2.0), feed: 100.0 }] };
+    let mut stock = block();
+    let cone = simulate(&mut stock, &down, &t).unwrap().removed_volume;
+    close(cone, PI * 4.0 * 2.0 / 3.0, 0.2);
+    // A straight groove 2 mm deep across the block: a V whose cross-section is a right triangle.
+    let groove = Toolpath {
+        moves: vec![
+            Move::Rapid { to: Vec3::new(-4.0, 0.0, 5.0) },
+            Move::Feed { to: Vec3::new(-4.0, 0.0, -2.0), feed: 100.0 },
+            Move::Feed { to: Vec3::new(4.0, 0.0, -2.0), feed: 100.0 },
+        ],
+    };
+    let mut stock = block();
+    let swept = simulate(&mut stock, &groove, &t).unwrap().removed_volume;
+    // The entry plunge leaves a cone (π·2²·2/3), then the 8 mm pass sweeps the V triangle
+    // (base 4, height 2, area 4) along its length.
+    close(swept, PI * 4.0 * 2.0 / 3.0 + 8.0 * 4.0, 0.5);
 }

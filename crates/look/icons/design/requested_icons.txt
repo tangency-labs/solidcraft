@@ -54,6 +54,7 @@ cam_pocket	false
 cam_post	false
 cam_setup	false
 cam_tool	false
+cam_vcarve	false
 camera	false
 canvas	false
 capture	false

@@ -180,10 +180,47 @@ pub enum CamOperationKind {
         #[serde(default)]
         dwell: f64,
     },
+    /// V-carves the profiles with a conical bit: successive inward offsets at a depth that
+    /// follows the distance to the boundary, down to a flat floor.
+    VCarve {
+        /// The flat floor depth (a length expression), required.
+        depth_limit: Expr,
+        /// Distance between the V rings (a length expression); left out: 0.2 mm.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<Expr>,
+        /// Phase 2: the flat clearance tool number.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clearance_tool: Option<u32>,
+        /// Phase 2: the stock the clearance tool leaves for the V bit.
+        #[serde(default = "zero")]
+        clearance_stock: Expr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clearance_stepover: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clearance_stepdown: Option<Expr>,
+        #[serde(default)]
+        inlay: InlayMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap: Option<Expr>,
+    },
 }
 
 fn default_ramp() -> String {
     "3 deg".into()
+}
+
+fn zero() -> Expr {
+    "0 mm".into()
+}
+
+/// How a V-carve operation cuts its profile pair (phase 3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InlayMode {
+    #[default]
+    None,
+    Female,
+    Male,
 }
 
 impl CamOperationKind {
@@ -193,6 +230,7 @@ impl CamOperationKind {
             CamOperationKind::Contour { .. } => "contour",
             CamOperationKind::Pocket { .. } => "pocket",
             CamOperationKind::Drill { .. } => "drill",
+            CamOperationKind::VCarve { .. } => "v-carve",
         }
     }
 }

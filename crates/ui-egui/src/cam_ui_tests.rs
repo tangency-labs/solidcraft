@@ -766,11 +766,44 @@ fn tool_library_is_the_machine_s_and_fills_operation_forms() {
 }
 
 #[test]
+fn v_tool_form_and_vcarve_form_build_the_right_command() {
+    let mut h = sketched();
+    h.app.run("cam.tool.define", json!({"number": 1, "kind": "v", "diameter": 6, "included_angle": 90})).unwrap();
+
+    // A V tool's form shows and sends its included angle and tip diameter.
+    let tool = json!({"number": 1, "kind": "v_bit", "diameter": 6, "flute_length": 3, "included_angle": 90, "tip_diameter": 0});
+    let form = tool_form(&tool, false).unwrap();
+    let Form::Tool(t) = &form else { panic!("not a tool form") };
+    assert_eq!(t.kind, 3);
+    assert_eq!((t.included_angle.as_str(), t.tip_diameter.as_str()), ("90", "0"));
+    let (id, p) = command(&form).unwrap();
+    assert_eq!(id, "cam.tool.define");
+    assert_eq!(p["kind"], "v");
+    assert_eq!(p["included_angle"], 90.0);
+    assert_eq!(p["tip_diameter"], 0.0);
+
+    // A v-carve form sends depth_limit and step, and never the phase 2-3 fields.
+    h.app.start("cam.op.vcarve");
+    let form = h.app.manufacture.form.clone().expect("v-carve form");
+    let Form::Op(op) = &form else { panic!("not an operation form") };
+    assert_eq!(op.kind, OpKind::VCarve);
+    let mut op = op.as_ref().clone();
+    op.tool = "1".into();
+    op.depth_limit = "3 mm".into();
+    let (id, p) = command(&Form::Op(Box::new(op))).unwrap();
+    assert_eq!(id, "cam.op.vcarve");
+    assert_eq!(p["depth_limit"], "3 mm");
+    for key in ["clearance_tool", "clearance_stock", "clearance_stepover", "clearance_stepdown", "inlay", "gap"] {
+        assert!(!p.as_object().unwrap().contains_key(key), "{key}");
+    }
+}
+
+#[test]
 fn manufacture_tab_shows_every_cam_command_with_a_drawn_icon() {
     assert!(crate::toolbar::TABS.contains(&"MANUFACTURE"));
     let specs = solidcraft_engine::command_specs();
     let on_tab: Vec<_> = specs.iter().filter(|c| c.tab == "MANUFACTURE").collect();
-    assert_eq!(on_tab.len(), 10, "cam.op.edit and the removals are reached from the window");
+    assert_eq!(on_tab.len(), 11, "cam.op.edit and the removals are reached from the window");
     for c in on_tab {
         assert!(crate::toolbar::panels("MANUFACTURE").contains(&c.panel), "{}: panel {}", c.id, c.panel);
         assert!(c.icon.starts_with("cam_"), "{}", c.id);
