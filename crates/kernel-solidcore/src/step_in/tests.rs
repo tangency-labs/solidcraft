@@ -1,6 +1,6 @@
+use crate::services::tess::EvaluateMesh as _;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::tess::EvaluateMesh as _;
 
 use super::*;
 use crate::{BoolOp, boolean, box_solid, cylinder, extrude, fillet, measure, revolve, sphere, step_export, torus};
@@ -10736,5 +10736,125 @@ fn a_closed_spline_tube_split_on_or_near_its_seam_imports_closed_at_its_volume()
         let volume = measure(&body.body).unwrap().volume;
         assert!(rel(volume, expected) < 1e-6, "{bottom} {top}: {volume} against {expected}: {:?}", imported.warnings);
         assert_face_domains_hold_their_trims(&body.body);
+    }
+}
+
+/// A kept import decodes its B-reps on threads (#28643): what comes back, and the first error of a
+/// damaged entry, are those of the serial decode it replaced (`store::decode_serial`).
+mod kept_decode_on_threads {
+    use super::*;
+
+    /// Kept bytes of twelve separate solids, and of an assembly placing one part twice (a shared
+    /// display) whose check healed a part.
+    fn kept_entries() -> Vec<Vec<u8>> {
+        let solids: Vec<crate::Body> = (0..12)
+            .map(|i| {
+                let x = 30.0 * f64::from(i);
+                match i % 2 {
+                    0 => box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 10.0 + f64::from(i), 8.0, 5.0)).unwrap(),
+                    _ => cylinder(Vec3::new(x, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 3.0 + f64::from(i) / 4.0, 9.0).unwrap(),
+                }
+            })
+            .collect();
+        let separate = step_import(&step_export(&solids.iter().collect::<Vec<_>>(), "kept").unwrap()).unwrap();
+        let mut placed = step_import(&two_instance_assembly()).unwrap();
+        let healed = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 5.0, 6.0)).unwrap();
+        let heal = HealedBody { index: 1, body: healed, face_origin: vec![11; 6], face_source: vec![0, 1, 2, 3, 4, 5] };
+        placed.report.checks = ImportChecks::ended_for_tests(Vec::new(), vec![heal]);
+        [separate, placed].iter().map(|imp| crate::step_in::store::encode(imp).unwrap()).collect()
+    }
+
+    /// A decode's result to compare: the import, each body's and healed part's measure and
+    /// encoding, what the check found; or the error.
+    fn outcome(decoded: Result<StepImport>) -> std::result::Result<serde_json::Value, String> {
+        use sha2::Digest as _;
+        let imp = decoded.map_err(|e| e.to_string())?;
+        let brep = |b: &crate::Body| format!("{:x} {:?}", sha2::Sha256::digest(crate::encode_native_body(b).unwrap()), b.cached_measure_bits());
+        let heals = imp.report.checks.heals();
+        let healed = heals.as_deref().map_or(&[][..], ImportHeals::bodies);
+        let healed: Vec<_> = healed.iter().map(|h| (h.index, &h.face_origin, &h.face_source, brep(&h.body))).collect();
+        let bodies: Vec<String> = imp.bodies.iter().map(|b| brep(&b.body)).collect();
+        Ok(serde_json::json!([import_fingerprint(&imp), bodies, healed, format!("{:?}", imp.report.checks.issues())]))
+    }
+
+    /// `bytes` damaged from `seed`: B-reps zeroed or with a byte flipped, share or healed part
+    /// indices out of range, then bytes cut off or added at the end.
+    fn damaged(bytes: &[u8], seed: u64) -> Vec<u8> {
+        let mut state = seed;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+        let mut record: serde_json::Value = serde_json::from_slice(&bytes[16..16 + len]).unwrap();
+        let mut tail = bytes[16 + len..].to_vec();
+        // Each B-rep's length, in the order of the tail: bodies, healed parts, shares.
+        let lengths = |r: &serde_json::Value, key: &str, field: Option<&str>| -> Vec<usize> {
+            let items = r.pointer(key).and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            items.iter().map(|v| field.map_or(v, |f| &v[f]).as_u64().unwrap() as usize).collect()
+        };
+        let mut sizes = lengths(&record, "/bodies", Some("bytes"));
+        sizes.extend(lengths(&record, "/check/healed", Some("bytes")));
+        sizes.extend(lengths(&record, "/shares", None));
+        let bodies = record["bodies"].as_array().unwrap().len();
+        let identity = serde_json::json!([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+        for _ in 0..1 + next(3) {
+            match next(5) {
+                0 | 1 => {
+                    let k = next(sizes.len());
+                    let start: usize = sizes[..k].iter().sum();
+                    let brep = &mut tail[start..start + sizes[k]];
+                    if next(2) == 0 {
+                        brep.fill(0);
+                    } else {
+                        let at = next(brep.len());
+                        brep[at] ^= 0x5a;
+                    }
+                }
+                2 => record["bodies"][next(bodies)]["share"] = serde_json::json!([7, identity]),
+                3 if record["check"]["healed"].is_array() => record["check"]["healed"][0]["index"] = serde_json::json!(99),
+                _ => {}
+            }
+        }
+        match next(4) {
+            0 => tail.truncate(tail.len() - 1 - next(tail.len() / 2)),
+            1 => tail.push(0),
+            _ => {}
+        }
+        let json = serde_json::to_vec(&record).unwrap();
+        [&bytes[..8], &(json.len() as u64).to_le_bytes()[..], &json[..], &tail[..]].concat()
+    }
+
+    #[test]
+    fn a_kept_import_decoded_on_threads_is_the_serial_decode_to_the_bit() {
+        use std::sync::atomic::Ordering;
+        let entries = kept_entries();
+        let helpers_before = crate::step_in::store::DECODED_ON_HELPERS.load(Ordering::Relaxed);
+        for bytes in &entries {
+            let serial = outcome(crate::step_in::store::decode_serial(bytes));
+            assert!(serial.is_ok(), "{serial:?}");
+            assert_eq!(outcome(crate::step_in::store::decode(bytes)), serial);
+        }
+        // Damaged entries (fixed seeds): the same import, or the same first error.
+        let mut errors = std::collections::HashSet::new();
+        for seed in 1..=120u64 {
+            let bytes = damaged(&entries[(seed % 2) as usize], seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let serial = outcome(crate::step_in::store::decode_serial(&bytes));
+            assert_eq!(outcome(crate::step_in::store::decode(&bytes)), serial, "seed {seed}");
+            errors.extend(serial.err());
+        }
+        assert!(errors.len() >= 4, "the damage reaches several checks: {errors:?}");
+        // The twelve solids are spread over threads where there are several.
+        if std::thread::available_parallelism().map_or(1, usize::from) > 1 {
+            for _ in 0..50 {
+                if crate::step_in::store::DECODED_ON_HELPERS.load(Ordering::Relaxed) > helpers_before {
+                    break;
+                }
+                crate::step_in::store::decode(&entries[0]).unwrap();
+            }
+            assert!(crate::step_in::store::DECODED_ON_HELPERS.load(Ordering::Relaxed) > helpers_before, "no B-rep was decoded on a helper thread");
+        }
     }
 }

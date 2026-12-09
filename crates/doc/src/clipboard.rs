@@ -319,6 +319,11 @@ fn remap_plane(
                 remap_geo(g, ids, bodies, depth + 1, placements)?;
             }
         }
+        PlaneRef::Sketch { sketch } => {
+            if let Some(new) = ids.get(&sketch.0) {
+                sketch.0 = *new;
+            }
+        }
         PlaneRef::Face { name, anchor, .. } => {
             if let Some(name) = name {
                 *name = remap_topology(name, ids, bodies);

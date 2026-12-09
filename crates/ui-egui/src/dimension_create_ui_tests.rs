@@ -83,7 +83,7 @@ fn dimensioning_another_sketchs_curve_projects_it() {
     h.app.run("sketch.line", json!({"points":[[20,20],[60,40]],"infer":false})).unwrap();
     h.call("ui.view", json!({"view":"top"}));
     h.app.cam.distance = 120.0;
-    h.app.cam.target = solidcore_record::Vec3::new(15.0, 10.0, 0.0);
+    h.app.cam.target = cad_values::Vec3::new(15.0, 10.0, 0.0);
     h.settle();
     h.step(&json!({"start":"sketch.dimension"})).unwrap();
     // An off-midpoint line pick measures its angle to the next line. A midpoint pick
@@ -3451,6 +3451,26 @@ fn hovering_a_dimension_names_its_parameter() {
     h.step(&json!({"move":{"world":[0,-30,0]}})).unwrap();
     h.frames(2);
     assert_eq!(crate::dim_view::hover_tip(), None, "off the dimension the tip is gone");
+}
+
+/// #29314: a named driven dimension shows its name on hover as a driving one does, with what it
+/// measures; an unnamed one shows no tip.
+#[test]
+fn hovering_a_named_driven_dimension_names_it() {
+    let mut h = line([20., 0.]);
+    let r = h.app.run("sketch.dimension", json!({"entities":["l1"],"driven":true,"text_at":[10,8]})).unwrap();
+    let id = r["created"]["dimensions"][0].as_str().expect("the dimension's id").to_owned();
+    h.settle();
+    h.step(&json!({"move":{"dimension":id}})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::hover_tip(), None, "an unnamed driven dimension has no name to show");
+    h.app.run("sketch.toggle_driven", json!({"constraint": id, "driven": true, "name": "span"})).unwrap();
+    h.settle();
+    h.step(&json!({"move":{"world":[0,-30,0]}})).unwrap();
+    h.step(&json!({"move":{"dimension":id}})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::hover_tip().as_deref(), Some("Parameter span = 20 mm"));
+    assert!(crate::scenario::rect_of("sketch:dimension_tip").is_some(), "the tip is drawn");
 }
 
 /// A real right-click on the view at `at` (sketch coordinates), through the same input path a

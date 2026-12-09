@@ -3,6 +3,7 @@ mod core {
 }
 mod certificate {
     use super::core::V3;
+    #[cfg(test)]
     use robust::{Coord3D, orient3d};
     use solidcraft_geom::Vec3Geom;
     use solidcraft_kernel_api::Vec3;
@@ -103,6 +104,7 @@ mod certificate {
 
     /// Plane identity only excludes a numerically re-hit interface after a bounce.
     /// It does not replace/interpolate any triangle or weld near-coplanar facets.
+    #[cfg(test)]
     pub(super) fn plane_ids(input: &[[V3; 3]]) -> Vec<f32> {
         let point = |p: V3| Coord3D { x: f64::from(p[0]), y: f64::from(p[1]), z: f64::from(p[2]) };
         let mut planes: Vec<[Coord3D<f64>; 3]> = Vec::new();

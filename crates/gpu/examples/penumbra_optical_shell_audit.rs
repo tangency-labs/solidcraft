@@ -51,7 +51,9 @@ fn load(path: &Path) -> Result<Vec<Triangle>, Box<dyn Error>> {
         return Err("invalid audit input".into());
     }
     let tris = bytes[8..]
-        .chunks_exact(36)
+        .as_chunks::<36>()
+        .0
+        .iter()
         .map(|t| {
             std::array::from_fn(|i| {
                 std::array::from_fn(|j| {
@@ -96,7 +98,9 @@ fn witness64(path: &Path) -> Result<(), Box<dyn Error>> {
         return Err("invalid original witness header".into());
     }
     let tris = bytes[8..]
-        .chunks_exact(72)
+        .as_chunks::<72>()
+        .0
+        .iter()
         .map(|t| {
             std::array::from_fn(|i| {
                 let q = |j: usize| {
@@ -117,10 +121,10 @@ fn witness64(path: &Path) -> Result<(), Box<dyn Error>> {
         }
     }
     println!("original_f64_bruteforce {:?} ({})", contact, tris.len());
-    if let Some([a, b]) = contact {
-        if let Some(length) = crossing_length(tris[a], tris[b]) {
-            println!("clipped_crossing_length_mm {length:.12}");
-        }
+    if let Some([a, b]) = contact
+        && let Some(length) = crossing_length(tris[a], tris[b])
+    {
+        println!("clipped_crossing_length_mm {length:.12}");
     }
     Ok(())
 }
@@ -189,7 +193,9 @@ fn pair(paths: [&Path; 2], packed: bool, classify_all: bool) -> Result<(), Box<d
             return Err("invalid world pair payload".into());
         }
         Ok(b[8..]
-            .chunks_exact(72)
+            .as_chunks::<72>()
+            .0
+            .iter()
             .map(|t| {
                 std::array::from_fn(|i| {
                     let at = |j| {

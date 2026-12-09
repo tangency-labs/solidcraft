@@ -17,7 +17,7 @@ fn lid() -> (Harness, u64) {
     }
     let [x, _] = h.at(&json!({"world":[0,0,10]})).unwrap();
     assert!(x > fit[0], "zoomed out: the box's corner moved toward the middle ({fit:?} -> {x})");
-    h.app.session.selection = vec![Sel::Plane { name: "Lid".into() }];
+    h.app.session.selection = vec![Sel::Plane { name: "Lid".into(), feature: None }];
     h.frames(3);
     (h, id)
 }
@@ -35,7 +35,7 @@ fn dragging_a_planes_corner_resizes_it() {
     assert!((e[2] - 60.0).abs() < 0.5 && (e[3] - 50.0).abs() < 0.5, "{e:?}");
     assert!(e[0] < 0.0 && e[1] < 0.0, "the opposite corner stays: {e:?}");
     assert_eq!(h.app.session.undo.len(), undo + 1);
-    assert_eq!(h.app.session.selection, vec![Sel::Plane { name: "Lid".into() }], "the plane stays selected");
+    assert_eq!(h.app.session.selection, vec![Sel::Plane { name: "Lid".into(), feature: None }], "the plane stays selected");
     let [ex, ey] = h.at(&json!({"handle":"plane_size_-1_0"})).unwrap();
     let [tx, _] = h.at(&json!({"world":[5,0,10]})).unwrap();
     h.call("ui.drag", json!({"x0":ex,"y0":ey,"x1":tx,"y1":ey,"steps":8}));

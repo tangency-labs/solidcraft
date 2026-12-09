@@ -6,13 +6,19 @@ use super::hdr;
 use crate::{SolveApp, ui_kit};
 
 pub(super) fn validate_progressive_image(app: &SolveApp) -> Result<(), String> {
+    let draft = &app.render_workspace.view.draft;
+    validate_image_size(app, draft.width, draft.height)
+}
+
+/// Whether the workspace's chosen method renders a `width` × `height` image of the draft, as
+/// the Render button checks it; an aspect button sizes the shot with it (#28842).
+pub(super) fn validate_image_size(app: &SolveApp, width: u32, height: u32) -> Result<(), String> {
     let view = &app.render_workspace.view;
     if view.method == super::ImageMethod::GpuRaytrace {
         return Ok(());
     }
     // A size refusal is shown translated, naming the profile that can render it (#8941). Both CPU
     // methods stop here, before the English refusals of the render and document crates.
-    let (width, height) = (view.draft.width, view.draft.height);
     let size = (u64::from(width), u64::from(height));
     let camera_sampling = if view.method == super::ImageMethod::CpuRaytrace {
         solidcraft_engine::render::job::cpu_camera_sampling(view.raytrace.progressive, view.studio.adaptive, view.raytrace.budget)
