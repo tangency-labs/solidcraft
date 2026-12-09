@@ -18,10 +18,11 @@
 //! clearing is represented by a private copy for a lifted 2D source. Concrete
 //! curve-on-surface dispatch is preserved; [`CurveClassification::intersect_edges`]
 //! inserts through a read-only adapter (its mutable edits defer) and
-//! [`CurveClassification::intersect_edges_mut`] through a mutable one; so does
-//! [`CurveClassification::intersect_ts_bound`], and a caller that holds the face's B-rep
-//! mutably solves each edge use with [`CurveClassification::ts_bound_edgeuse_hits`] and
-//! inserts with [`CurveClassification::insert_edgeuse_hits_mut`]. Each target
+//! [`CurveClassification::intersect_edges_mut`] through a mutable one.
+//! [`CurveClassification::intersect_ts_bound`] also inserts through a read-only
+//! adapter; a caller that holds the face's B-rep mutably solves each edge use with
+//! [`CurveClassification::ts_bound_edgeuse_hits`] and inserts with
+//! [`CurveClassification::insert_edgeuse_hits_mut`]. Each target
 //! edge's curve cache is built at that edge's live zone tolerance, as upstream's
 //! `SmTol::GetApproxTol3d(&m_crCurve)` reads it from the curve's owning edge; the
 //! classification curve's cache has no owner in reach through the caller's geometry and
@@ -1080,7 +1081,8 @@ impl<O: ClassObject> CurveClassification<O> {
     /// cache's leaf nodes that meet the source curve's UV box, each once, in the order
     /// upstream visits (marks) them. The caller claims the context mark when there are
     /// nodes ([`CachedVisits::no_nodes`] is false), then intersects them with
-    /// [`Self::ts_bound_vertex`] and [`Self::ts_bound_edgeuse`].
+    /// [`Self::ts_bound_vertex`] and [`Self::ts_bound_edgeuse`] (or, holding the B-rep
+    /// mutably, [`Self::ts_bound_edgeuse_hits`] and [`Self::insert_edgeuse_hits_mut`]).
     ///
     /// # Errors
     /// Missing geometry or cache records; a source curve whose curve cache cannot be
@@ -1256,9 +1258,11 @@ impl<O: ClassObject> CurveClassification<O> {
     }
 
     /// `sm_InsertSolutions` of [`Self::ts_bound_edgeuse_hits`] through a mutable adapter
-    /// ([`insert_solutions_mut`]): an edge-end vertex whose tolerance is below its edge's
-    /// is raised to the edge's (`SmVertex::SetTolerance`, when
-    /// [`Self::ok_to_set_tolerance`]), as upstream's `IntersectTSBound` does.
+    /// ([`insert_solutions_mut`]), with upstream's edits that the read-only adapter
+    /// defers: an edge-end vertex whose tolerance is below its edge's is raised to the
+    /// edge's (`SmVertex::SetTolerance`, when [`Self::ok_to_set_tolerance`]), and a hit
+    /// with large gaps is refined onto the surfaces, rewriting the curves through it
+    /// (`sm_RefineCCIToSurfaces`), as upstream's `IntersectTSBound` does.
     ///
     /// # Errors
     /// As [`insert_solutions_mut`].
@@ -1423,7 +1427,8 @@ impl<O: ClassObject> CurveClassification<O> {
                 ..CurveIntersectOptions::default()
             },
         )?;
-        if !solutions.is_empty() {
+        let met = !solutions.is_empty();
+        if met {
             cull_or_refine_cci_in_3d(
                 k,
                 surface,
@@ -1436,7 +1441,7 @@ impl<O: ClassObject> CurveClassification<O> {
             )?;
         }
         Ok(EdgeuseHits {
-            solutions: (!solutions.is_empty()).then(|| {
+            solutions: met.then(|| {
                 solutions
                     .as_slice()
                     .iter()
@@ -1454,7 +1459,9 @@ impl<O: ClassObject> CurveClassification<O> {
 #[derive(Debug, Clone)]
 pub struct EdgeuseHits<O> {
     /// The solutions, culled or refined in 3D and named by the source and the trim
-    /// curve; `None` when the trim curve met nothing (nothing is inserted).
+    /// curve; `None` when the trim curve met nothing in 2D (nothing is inserted).
+    /// When the 3D cull removes every hit the list is empty but still inserted, as
+    /// upstream calls `sm_InsertSolutions` after the cull either way.
     solutions: Option<Vec<Solution<O>>>,
     /// The edge use's edge, the insertion's target.
     edge: O,
