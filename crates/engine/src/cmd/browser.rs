@@ -89,7 +89,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("folder")
         .contract(&GROUP_CONTRACT)
         .output(output_schema_for::<BrowserGroupMade>)
-        .params("folder?: bodies|sketches|construction; component?: id (default 0); parent?: group id (the new group nests in it, taking its component and folder; at most 8 levels); name?; items?: [keys] (they leave other groups)"),
+        .params("folder?: bodies|sketches|construction|components; component?: id (default 0); parent?: group id (the new group nests in it, taking its component and folder; at most 8 levels); name?; items?: [keys] (they leave other groups; for `components`, the ids of the components placed in it)"),
     CommandSpec::new("browser.ungroup", "Ungroup", crate::checked!("browser.ungroup", ungroup))
         .icon("folder")
         .contract(&UNGROUP_CONTRACT)
@@ -283,12 +283,26 @@ pub static COMMANDS: &[CommandSpec] = &[
 ];
 
 const FOLDERS: [&str; 3] = ["bodies", "sketches", "construction"];
+const GROUP_FOLDERS: [&str; 4] = ["bodies", "sketches", "construction", "components"];
 
 fn folder_of(p: &Value, cmd: &str) -> Result<String> {
     match str_(p, "folder") {
-        Some(f) if FOLDERS.contains(&f) => Ok(f.to_string()),
-        _ => Err(bad(cmd, "`folder` must be bodies, sketches or construction")),
+        Some(f) if GROUP_FOLDERS.contains(&f) => Ok(f.to_string()),
+        _ => Err(bad(cmd, "`folder` must be bodies, sketches, construction or components")),
     }
+}
+
+fn check_component_items(s: &Session, component: u64, items: &[BrowserEntry], cmd: &str) -> Result<()> {
+    for e in items {
+        if let BrowserEntry::Item(k) = e {
+            let placed =
+                k.parse::<u64>().ok().is_some_and(|o| o.to_string() == *k && s.doc.occurrences.iter().any(|x| x.id == o && x.parent == component));
+            if !placed {
+                return Err(bad(cmd, "the `components` folder takes the ids of the components placed in it"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn component_of(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
@@ -392,6 +406,9 @@ fn take_out(d: &mut solidcraft_doc::Document, component: u64, folder: &str, gone
 /// Refuse a key that names nothing in a component's folder: stored, it would show nowhere while
 /// the command reports success (#28547). A key the folder's lists already hold stays movable.
 fn known_items(s: &Session, component: u64, folder: &str, items: &[BrowserEntry], cmd: &str) -> Result<()> {
+    if folder == "components" {
+        return check_component_items(s, component, items, cmd);
+    }
     let mut known: std::collections::HashSet<String> = match folder {
         "bodies" => s.model.state().bodies.iter().filter(|b| s.doc.model_body_component(b) == component).map(|b| b.name.clone()).collect(),
         _ => s
@@ -500,6 +517,9 @@ fn move_items(s: &mut Session, p: &Value) -> Result<Value> {
     if items.is_empty() {
         return Err(bad(cmd, "`items` must list item keys or group ids"));
     }
+    if folder == "components" {
+        check_component_items(s, component, &items, cmd)?;
+    }
     let to = optional_group(s, p, "group", cmd)?;
     if let Some(g) = to
         && !s.doc.browser_groups.iter().any(|x| x.id == g && x.component == component && x.folder == folder)
@@ -561,7 +581,10 @@ fn order(s: &mut Session, p: &Value) -> Result<Value> {
         match e {
             // Sub-components, by placement id, all of them placed in this component.
             BrowserEntry::Item(k) if components => {
-                let placed = k.parse::<u64>().ok().is_some_and(|o| s.doc.occurrences.iter().any(|x| x.id == o && x.parent == component));
+                let placed = k
+                    .parse::<u64>()
+                    .ok()
+                    .is_some_and(|o| o.to_string() == *k && s.doc.occurrences.iter().any(|x| x.id == o && x.parent == component));
                 if !placed {
                     return Err(bad(cmd, "the `components` folder is ordered by the ids of the components placed in it"));
                 }
@@ -569,7 +592,7 @@ fn order(s: &mut Session, p: &Value) -> Result<Value> {
             BrowserEntry::Item(_) => {}
             BrowserEntry::Group(id) => match s.doc.browser_group(*id) {
                 None => return Err(no_group(cmd, *id)),
-                Some(g) if components || g.component != component || g.folder != folder || g.parent.is_some() => {
+                Some(g) if g.component != component || g.folder != folder || g.parent.is_some() => {
                     return Err(bad(cmd, format!("group {id} is not a top-level group of this folder")));
                 }
                 Some(_) => {}
@@ -595,6 +618,8 @@ enum Shown {
     Origin(String),
     /// An assembly joint's glyph, by joint id.
     Joint(u64),
+    /// A component placement, by occurrence path.
+    Occurrence(Vec<u64>),
 }
 
 /// One key of `items`: a number is a feature id, as the Browser sends a sketch's eye; text is a
@@ -810,8 +835,29 @@ fn isolate_bodies(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
     )
 }
 
-/// The tree keys of the Bodies folders and groups (with the groups they are in) that hold the
-/// bodies named `world` in some placement.
+/// Tree keys of every `"components"` browser group (and its ancestor groups) holding any
+/// occurrence along `path`.
+fn component_groups_holding_path(s: &Session, path: &[u64], keys: &mut BTreeSet<String>) {
+    if s.visibility.hidden_folders.is_empty() || !s.doc.browser_groups.iter().any(|g| g.folder == "components") {
+        return;
+    }
+    for (depth, &occ_id) in path.iter().enumerate() {
+        let Some(parent_comp) = s.doc.occurrences.iter().find(|o| o.id == occ_id).map(|o| o.parent) else { continue };
+        let Some(parent_path) = path.get(..depth) else { continue };
+        let scope = Session::folder_scope(parent_path);
+        let item = occ_id.to_string();
+        for g in s.doc.browser_groups.iter().filter(|g| g.component == parent_comp && g.folder == "components" && g.has_item(&item)) {
+            for id in
+                std::iter::successors(Some(g.id), |id| s.doc.browser_group(*id).and_then(|g| g.parent)).take(solidcraft_doc::MAX_GROUP_NESTING + 1)
+            {
+                keys.insert(format!("{scope}/g{id}"));
+            }
+        }
+    }
+}
+
+/// The tree keys of the Bodies folders and groups (and any component groups along the placement's
+/// path, with the groups they are in) that hold the bodies named `world` in some placement.
 fn folders_holding(s: &Session, world: &[String]) -> std::collections::BTreeSet<String> {
     let mut keys = std::collections::BTreeSet::new();
     if s.visibility.hidden_folders.is_empty() {
@@ -835,6 +881,7 @@ fn folders_holding(s: &Session, world: &[String]) -> std::collections::BTreeSet<
                     keys.insert(format!("{scope}/g{id}"));
                 }
             }
+            component_groups_holding_path(s, &path, &mut keys);
         }
     }
     keys
@@ -1089,10 +1136,15 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
             }
+            let mut shown_folders = BTreeSet::new();
+            for path in &paths {
+                component_groups_holding_path(s, path, &mut shown_folders);
+            }
             let mut root_bodies: Vec<String> =
                 s.model.state().bodies.iter().filter(|b| s.doc.model_body_component(b) == 0).map(|b| b.name.clone()).collect();
             root_bodies.extend(ancestor_bodies);
             remember_before_isolate(s);
+            s.visibility.hidden_folders.retain(|k| !shown_folders.contains(k));
             s.visibility.hidden_occurrences = hidden;
             s.visibility.hidden_bodies = root_bodies;
             s.refresh_display();
@@ -1176,7 +1228,13 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             s.visibility.hidden_folders.clear();
             s.visibility.before_isolate = None;
         } else {
-            let groups: Vec<String> = s.doc.browser_groups.iter().filter(|g| g.folder == f).map(|g| format!("/g{}", g.id)).collect();
+            let groups: Vec<String> = s
+                .doc
+                .browser_groups
+                .iter()
+                .filter(|g| g.folder == f || (f == "bodies" && g.folder == "components"))
+                .map(|g| format!("/g{}", g.id))
+                .collect();
             let own = format!("/{f}");
             s.visibility.hidden_folders.retain(|k| !k.ends_with(&own) && !groups.iter().any(|g| k.ends_with(g.as_str())));
         }
@@ -1241,6 +1299,13 @@ fn set_items_visible(s: &mut Session, items: &[Shown], visible: bool) {
                     v.hidden_joints.retain(|x| x != id);
                 } else if !v.hidden_joints.contains(id) {
                     v.hidden_joints.push(*id);
+                }
+            }
+            Shown::Occurrence(path) => {
+                if visible {
+                    v.hidden_occurrences.retain(|p| p != path);
+                } else if !v.hidden_occurrences.contains(path) {
+                    v.hidden_occurrences.push(path.clone());
                 }
             }
         }
@@ -1329,6 +1394,11 @@ fn group_contents(s: &Session, keys: &[String], cmd: &str) -> Result<(Vec<String
                         .ok()
                         .filter(|id| s.doc.feature(*id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. })))
                         .map(Shown::Sketch),
+                    "components" => item.parse::<u64>().ok().and_then(|occ_id| {
+                        let mut child_path = path.clone();
+                        child_path.push(occ_id);
+                        s.occurrence_placement(&child_path).is_ok().then_some(Shown::Occurrence(child_path))
+                    }),
                     _ => item
                         .parse::<u64>()
                         .ok()
@@ -1636,14 +1706,21 @@ fn collect_folder_keys(s: &Session, prefix: &str, component: u64, folder: &str, 
     }
 }
 
-fn collect_group_keys(s: &Session, prefix: &str, component: u64, id: u64, keys: &mut FoldKeys) {
+fn collect_group_keys(s: &Session, prefix: &str, component: u64, id: u64, keys: &mut FoldKeys, cmd: &str) -> Result<()> {
     let mut sketch_ids = BTreeSet::new();
+    let mut occurrence_ids = BTreeSet::new();
     for g in s.doc.browser_groups.iter().filter(|g| g.component == component && s.doc.group_within(g.id, id)) {
         keys.open.insert(format!("{prefix}/g{}", g.id));
         if g.folder == "sketches" {
             for key in g.item_keys() {
                 if let Ok(fid) = key.parse::<u64>() {
                     sketch_ids.insert(fid);
+                }
+            }
+        } else if g.folder == "components" {
+            for key in g.item_keys() {
+                if let Ok(oid) = key.parse::<u64>() {
+                    occurrence_ids.insert(oid);
                 }
             }
         }
@@ -1659,6 +1736,27 @@ fn collect_group_keys(s: &Session, prefix: &str, component: u64, id: u64, keys: 
             }
         }
     }
+    if !occurrence_ids.is_empty() {
+        let base_path: Option<Vec<u64>> = if prefix == "c0" {
+            Some(Vec::new())
+        } else {
+            prefix.strip_prefix("o:").and_then(|ids| ids.split('/').map(|id| id.parse::<u64>().ok()).collect())
+        };
+        if let Some(base) = base_path {
+            for oid in occurrence_ids {
+                if base.contains(&oid) || base.len() >= 64 {
+                    continue;
+                }
+                let mut child = Vec::with_capacity(base.len() + 1);
+                child.extend_from_slice(&base);
+                child.push(oid);
+                if s.occurrence_placement(&child).is_ok() {
+                    walk_fold(s, &child, false, keys, cmd)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn has_native_features(s: &Session, component: u64) -> bool {
@@ -1752,7 +1850,7 @@ fn fold_tree(s: &mut Session, p: &Value, open: bool, cmd: &str) -> Result<Value>
         FoldScope::Tree => walk_fold(s, &[], true, &mut keys, cmd)?,
         FoldScope::Occurrence(path) => walk_fold(s, path, false, &mut keys, cmd)?,
         FoldScope::Folder { prefix, component, folder } => collect_folder_keys(s, prefix, *component, folder, &mut keys),
-        FoldScope::Group { prefix, component, id } => collect_group_keys(s, prefix, *component, *id, &mut keys),
+        FoldScope::Group { prefix, component, id } => collect_group_keys(s, prefix, *component, *id, &mut keys, cmd)?,
     }
     if !open {
         // Collapse All folds what is under the clicked row; the row itself stays open.
@@ -6842,5 +6940,100 @@ mod tests {
             let (a, b) = (volume(&mut off), volume(&mut on));
             assert!((a - b).abs() < 1e-6 * a, "the same round either way: {a} vs {b}");
         });
+    }
+
+    /// #28059: `browser.group`, `browser.move`, `browser.order`, `browser.visibility`,
+    /// `browser.expand_all`/`collapse_all`, and `browser.ungroup` support `folder: "components"`
+    /// without altering occurrence paths, joints, or `assembly.bom`.
+    #[test]
+    fn component_groups_nest_order_visibility_isolate_and_bom() {
+        let mut s = Session::default();
+        let make_part = |s: &mut Session, name: &str, x: f64| -> (u64, u64) {
+            let made = run(s, "component.create", json!({"name": name}));
+            let comp = made["component"].as_u64().unwrap();
+            let occ = made["occurrence"].as_u64().unwrap();
+            run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": format!("{name}_Body")}));
+            run(s, "component.activate", json!({"component": 0}));
+            (comp, occ)
+        };
+        let (_pc, p) = make_part(&mut s, "ScrewA", 0.0);
+        let (_qc, q) = make_part(&mut s, "ScrewB", 20.0);
+        let (_rc, r) = make_part(&mut s, "Bracket", 40.0);
+        let bom_before = run(&mut s, "assembly.bom", json!({}))["rows"].clone();
+
+        // Refuses unknown, non-child, or non-canonical occurrence ids without mutating the document.
+        refused(&mut s, "browser.group", json!({"folder": "components", "items": ["999999"]}));
+        refused(&mut s, "browser.group", json!({"folder": "components", "items": [format!("0{p}")]}));
+        refused(&mut s, "browser.group", json!({"folder": "components", "items": [format!("+{p}")]}));
+        refused(&mut s, "browser.move", json!({"folder": "components", "items": [format!("0{p}")]}));
+        refused(&mut s, "browser.order", json!({"folder": "components", "order": [format!("0{p}")]}));
+
+        let hw = run(&mut s, "browser.group", json!({"folder": "components", "name": "Hardware"}))["group"].as_u64().unwrap();
+        let fast = run(&mut s, "browser.group", json!({"parent": hw, "name": "Fasteners", "items": [p.to_string(), q.to_string()]}))["group"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(s.doc.browser_group(fast).unwrap().folder, "components");
+        assert_eq!(s.doc.browser_group(fast).unwrap().parent, Some(hw));
+        assert_eq!(run(&mut s, "assembly.bom", json!({}))["rows"], bom_before, "grouping components does not change BOM");
+
+        // Ordering top-level `components` accepts top-level component groups alongside placements.
+        run(&mut s, "browser.order", json!({"folder": "components", "order": [r.to_string(), hw]}));
+        assert_eq!(s.doc.ordered_entries(0, "components", None), [BrowserEntry::item(&r.to_string()), BrowserEntry::Group(hw)]);
+
+        // Move `r` into `Hardware`, then back out.
+        run(&mut s, "browser.move", json!({"folder": "components", "items": [r.to_string()], "group": hw}));
+        assert!(s.doc.browser_group(hw).unwrap().has_item(&r.to_string()));
+        run(&mut s, "browser.move", json!({"folder": "components", "items": [r.to_string()]}));
+        assert!(!s.doc.browser_group(hw).unwrap().has_item(&r.to_string()));
+
+        // Hiding the Hardware group hides `p` and `q` (and their bodies) without touching `hidden_occurrences`.
+        let hw_key = format!("c0/g{hw}");
+        let fast_key = format!("c0/g{fast}");
+        run(&mut s, "browser.visibility", json!({"tree_folders": [hw_key.clone()], "visible": false}));
+        assert!(s.visibility.hidden_occurrences.is_empty());
+        assert!(!s.occurrence_visible(&[p]) && !s.occurrence_visible(&[q]) && s.occurrence_visible(&[r]));
+        assert!(!s.body_visible("ScrewA_Body") && !s.body_visible("ScrewB_Body") && s.body_visible("Bracket_Body"));
+
+        // Isolating a body inside the hidden component group reveals the group chain, and Unisolate restores it.
+        run(&mut s, "browser.visibility", json!({"items": ["ScrewA_Body"], "visible": true, "isolate": true}));
+        assert!(s.body_visible("ScrewA_Body") && !s.body_visible("ScrewB_Body") && !s.body_visible("Bracket_Body"));
+        run(&mut s, "browser.visibility", json!({"visible": true, "unisolate": true}));
+        assert!(!s.body_visible("ScrewA_Body") && s.body_visible("Bracket_Body"));
+
+        // Isolating a placement inside the hidden component group also reveals it.
+        run(&mut s, "browser.visibility", json!({"paths": [[p]], "visible": true, "isolate": true}));
+        assert!(s.occurrence_visible(&[p]) && s.body_visible("ScrewA_Body") && !s.occurrence_visible(&[q]) && !s.occurrence_visible(&[r]));
+        run(&mut s, "browser.visibility", json!({"visible": true, "unisolate": true}));
+        assert!(!s.occurrence_visible(&[p]) && s.occurrence_visible(&[r]));
+
+        // Show All Bodies (`folder: "bodies"`) clears hidden component groups too.
+        run(&mut s, "browser.visibility", json!({"folder": "bodies", "visible": true}));
+        assert!(s.occurrence_visible(&[p]) && s.body_visible("ScrewA_Body"));
+
+        // `contents: true` hides the group, nested subgroup, and all occurrences inside in one step.
+        run(&mut s, "browser.visibility", json!({"tree_folders": [hw_key.clone()], "contents": true, "visible": false}));
+        assert!(s.folder_hidden(&hw_key) && s.folder_hidden(&fast_key));
+        assert!(s.occurrence_hidden(&[p]) && s.occurrence_hidden(&[q]) && !s.occurrence_hidden(&[r]));
+        run(&mut s, "browser.visibility", json!({"tree_folders": [hw_key.clone()], "contents": true, "visible": true}));
+        assert!(!s.folder_hidden(&hw_key) && !s.folder_hidden(&fast_key) && !s.occurrence_hidden(&[p]) && !s.occurrence_hidden(&[q]));
+
+        // Expand/collapse on a component group includes nested subgroups and child placements.
+        let exp = run(&mut s, "browser.expand_all", json!({"group": hw}));
+        let open_keys = strs(&exp, "open_by_default");
+        assert!(open_keys.contains(&hw_key) && open_keys.contains(&fast_key), "{open_keys:?}");
+        assert!(open_keys.contains(&format!("o:{p}")) && open_keys.contains(&format!("o:{q}")), "{open_keys:?}");
+
+        // Save/reload round-trip preserves component groups and order.
+        let saved = s.doc.to_json();
+        let reloaded = solidcraft_doc::Document::from_json(&saved).unwrap();
+        assert_eq!(reloaded.browser_groups, s.doc.browser_groups);
+        assert_eq!(reloaded.browser_order, s.doc.browser_order);
+
+        // Ungroup lifts placements into the parent group without re-evaluating the model.
+        let evals = s.evaluations;
+        run(&mut s, "browser.ungroup", json!({"group": fast}));
+        assert_eq!(s.evaluations, evals, "ungrouping components does not evaluate the model");
+        assert!(s.doc.browser_group(hw).unwrap().has_item(&p.to_string()));
+        assert!(s.doc.browser_group(hw).unwrap().has_item(&q.to_string()));
     }
 }

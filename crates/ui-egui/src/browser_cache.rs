@@ -23,8 +23,126 @@ pub(super) struct Node {
     pub kept: bool,
     pub first: bool,
     pub children: Vec<Vec<u64>>,
+    pub component_rows: Vec<ComponentRow>,
+    pub component_top_order: Vec<solidcraft_engine::doc::BrowserEntry>,
     pub hover_bodies: Option<Vec<String>>,
     pub folders: [Option<Folder>; 3],
+}
+
+/// A row in a component's placed children: a placement path, or a `"components"` browser group.
+pub(super) enum ComponentRow {
+    Placement(Vec<u64>),
+    Group(ComponentGroup),
+}
+
+impl ComponentRow {
+    pub fn count(&self) -> usize {
+        match self {
+            ComponentRow::Placement(_) => 1,
+            ComponentRow::Group(g) => g.count,
+        }
+    }
+}
+
+pub(super) struct ComponentGroup {
+    pub id: u64,
+    pub key: String,
+    pub label: String,
+    /// How many placements it holds, groups inside it included.
+    pub count: usize,
+    pub rows: Vec<ComponentRow>,
+}
+
+fn collect_placements<'a>(rows: &'a [ComponentRow], out: &mut Vec<&'a [u64]>) {
+    for r in rows {
+        match r {
+            ComponentRow::Placement(p) => out.push(p.as_slice()),
+            ComponentRow::Group(g) => collect_placements(&g.rows, out),
+        }
+    }
+}
+
+impl ComponentGroup {
+    pub fn placements(&self) -> Vec<&[u64]> {
+        let mut all = Vec::new();
+        collect_placements(&self.rows, &mut all);
+        all
+    }
+
+    pub fn any_placement(&self, test: &impl Fn(&[u64]) -> bool) -> bool {
+        self.rows.iter().any(|r| match r {
+            ComponentRow::Placement(p) => test(p),
+            ComponentRow::Group(g) => g.any_placement(test),
+        })
+    }
+
+    pub fn any_group(&self, test: &impl Fn(u64) -> bool) -> bool {
+        self.rows.iter().any(|r| match r {
+            ComponentRow::Placement(_) => false,
+            ComponentRow::Group(g) => test(g.id) || g.any_group(test),
+        })
+    }
+}
+
+fn arrange_components(
+    doc: &Document,
+    comp: u64,
+    prefix: &str,
+    children: &[Vec<u64>],
+) -> (Vec<ComponentRow>, Vec<solidcraft_engine::doc::BrowserEntry>) {
+    use solidcraft_engine::doc::BrowserEntry;
+    let mut index: HashMap<String, usize> = HashMap::with_capacity(children.len());
+    for (i, path) in children.iter().enumerate() {
+        if let Some(id) = path.last() {
+            index.entry(id.to_string()).or_insert(i);
+        }
+    }
+    let mut pool: Vec<Option<Vec<u64>>> = children.iter().cloned().map(Some).collect();
+    let mut take = |key: &str| index.get(key).and_then(|i| pool.get_mut(*i)?.take()).map(ComponentRow::Placement);
+    fn build(
+        doc: &Document,
+        comp: u64,
+        prefix: &str,
+        id: u64,
+        left: usize,
+        take: &mut dyn FnMut(&str) -> Option<ComponentRow>,
+    ) -> Option<ComponentGroup> {
+        let g = doc.browser_group(id)?;
+        let mut rows = Vec::new();
+        for e in doc.ordered_entries(comp, "components", Some(id)) {
+            match e {
+                BrowserEntry::Item(k) => rows.extend(take(&k)),
+                BrowserEntry::Group(c) if left > 0 => rows.extend(build(doc, comp, prefix, c, left - 1, take).map(ComponentRow::Group)),
+                BrowserEntry::Group(_) => {}
+            }
+        }
+        let count = rows.iter().map(ComponentRow::count).sum();
+        Some(ComponentGroup { id, key: format!("{prefix}/g{id}"), label: g.name.clone(), count, rows })
+    }
+    let order = doc.ordered_entries(comp, "components", None);
+    // Groups first, so a placement inside a group is never also listed loose.
+    let mut groups: HashMap<u64, ComponentGroup> = HashMap::new();
+    for e in &order {
+        if let BrowserEntry::Group(id) = e {
+            groups.extend(build(doc, comp, prefix, *id, solidcraft_engine::doc::MAX_GROUP_NESTING, &mut take).map(|g| (*id, g)));
+        }
+    }
+    let mut rows = Vec::new();
+    for e in order {
+        match e {
+            BrowserEntry::Group(id) => rows.extend(groups.remove(&id).map(ComponentRow::Group)),
+            BrowserEntry::Item(k) => rows.extend(take(&k)),
+        }
+    }
+    rows.extend(pool.into_iter().flatten().map(ComponentRow::Placement));
+    let top_order = rows
+        .iter()
+        .filter_map(|r| match r {
+            ComponentRow::Placement(p) => p.last().map(|id| BrowserEntry::item(&id.to_string())),
+            ComponentRow::Group(g) => Some(BrowserEntry::Group(g.id)),
+        })
+        .collect();
+    (rows, top_order)
 }
 
 /// A row of a folder or group: an item, or a group with its own rows.
@@ -163,10 +281,14 @@ impl Cache {
         for (i, occurrence) in app.session.doc.occurrences.iter().enumerate() {
             self.ids.insert(occurrence.id, i);
         }
+        let root_children = self.children(app, 0, &[], solidcraft_engine::doc::MAX_PLACEMENTS);
+        let (component_rows, component_top_order) = arrange_components(&app.session.doc, 0, "c0", &root_children);
         self.root = Node {
             name: component_name(app, 0),
             key: "c0".into(),
-            children: self.children(app, 0, &[], solidcraft_engine::doc::MAX_PLACEMENTS),
+            children: root_children,
+            component_rows,
+            component_top_order,
             ..Default::default()
         };
         self.scheduled = self.root.children.len();
@@ -261,6 +383,8 @@ impl Cache {
         }
         let children = self.children(app, component, path, solidcraft_engine::doc::MAX_PLACEMENTS.saturating_sub(self.scheduled));
         self.scheduled += children.len();
+        let key = occurrence_key(path);
+        let (component_rows, component_top_order) = arrange_components(&doc, component, &key, &children);
         Some((
             path.to_vec(),
             Node {
@@ -268,12 +392,14 @@ impl Cache {
                 occurrence: occurrence.id,
                 name: occurrence.name.clone(),
                 label: crate::dialogs_part_size::browser_label(app, component, &occurrence.name),
-                key: occurrence_key(path),
+                key,
                 tooltip,
                 grounded: occurrence.grounded,
                 kept: keeper.is_some(),
                 first,
                 children,
+                component_rows,
+                component_top_order,
                 hover_bodies: None,
                 folders: Default::default(),
             },
