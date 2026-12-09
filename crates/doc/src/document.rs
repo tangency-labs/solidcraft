@@ -1865,6 +1865,11 @@ pub enum FeatureKind {
         /// their half-turn faces and groove-before-chamfer order for saved references.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         continuous_flanks: bool,
+        /// Chamfered ends (`tip`) cut as a Chamfer of the threaded rim cuts them, by its cone
+        /// (`solidcraft_kernel::chamfer_end`). Missing in older designs: they keep the ring their
+        /// thread cut its ends with, and so their faces and the names saved on them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cone_tip: bool,
         /// A point near the end of the face the thread starts at; `None`: the face's only free
         /// end (no material past it), or the end the pick at `face` lies near.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3498,6 +3503,9 @@ pub enum FeatureKind {
         #[serde(default = "zero_expr")]
         #[walk(length = "Tolerance")]
         tolerance: Expr,
+        /// Whether an open sheet is the intended result; does not change what gets sewn.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_open: bool,
         /// Source-scoped refined Form seam. Ordinary Stitch has no seam record.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         form_seam: Option<Box<crate::forms::RefinedWeldSeam>>,

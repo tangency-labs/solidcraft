@@ -2464,10 +2464,24 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     // curve by the part of the exact curve it stands for, so that the turn at a corner sees the
     // curve's own tangent and bend (a chord of a spline that leaves a corner along an arc, on
     // the arc's outside, starts off on its inside).
-    let course = |h: usize| -> Option<Seg2> {
+    let course_of = |h: usize| -> Option<Seg2> {
         let (seg, _, _) = half(h)?;
         let Some((ci, k, _, _)) = edges.get(h / 2).and_then(|e| e.tag) else { return Some(seg) };
+        #[cfg(test)]
+        tests::island_course::SPLITS.with(|n| n.set(n.get() + 1));
         Some(exact.get(&ci).and_then(|ex| ex.get(k)).and_then(|ex| exact_between(ex, seg.start(), seg.end(), tol)).unwrap_or(seg))
+    };
+    // The walk asks for a half-edge's course when it takes it, at its twin, and at each corner
+    // it turns past it. It depends only on the edge, which no pass changes: worked out once.
+    let courses: Vec<std::cell::OnceCell<Option<Seg2>>> = vec![std::cell::OnceCell::new(); edges.len() * 2];
+    let course = |h: usize| -> Option<Seg2> {
+        #[cfg(test)]
+        {
+            if !tests::island_course::MEMO.with(std::cell::Cell::get) {
+                return course_of(h);
+            }
+        }
+        courses.get(h).and_then(|c| *c.get_or_init(|| course_of(h)))
     };
     let curve_end_index = if alive.iter().any(|&a| a) { CurveEndIndex::new(&curve_ends, tol) } else { CurveEndIndex::new(&[], tol) };
     let mut pass = 0;
@@ -5543,5 +5557,98 @@ mod tests {
         println!(
             "perf_stress_text_counters_and_open_chain: A(1500 text rings/counters)={elapsed_a_ms:.2} ms, B(rect + 2000-seg open chain)={elapsed_b_ms:.2} ms"
         );
+    }
+
+    /// #28650: the walk's courses, worked out once per half-edge.
+    pub(super) mod island_course {
+        use super::*;
+        use std::cell::Cell;
+
+        thread_local! {
+            /// Exact parts `island_loops` worked out for the courses of chords on this thread.
+            pub(crate) static SPLITS: Cell<usize> = const { Cell::new(0) };
+            /// Off: each course is worked out again wherever the walk asks for it, as before.
+            pub(crate) static MEMO: Cell<bool> = const { Cell::new(true) };
+        }
+
+        /// The uncached search of `sk` (its `Debug` text: every float to the bit) and the exact parts
+        /// it worked out, with the courses kept, or worked out at every ask as the old code did.
+        fn searched(sk: &Sketch, max_edges: usize, memo: bool) -> (String, usize) {
+            MEMO.with(|m| m.set(memo));
+            SPLITS.with(|n| n.set(0));
+            let found = search(sk, max_edges, true, false);
+            MEMO.with(|m| m.set(true));
+            (format!("{found:?}"), SPLITS.with(Cell::get))
+        }
+
+        fn fit(sk: &mut Sketch, at: &[Vec2], periodic: bool) {
+            let mut pts: Vec<usize> = at.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+            if periodic {
+                pts.push(pts[0]);
+            }
+            sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic, nurbs: None, handles: Vec::new() }, None).unwrap();
+        }
+
+        fn ring(n: usize, r: f64, wave: f64) -> Vec<Vec2> {
+            let at = |k: usize| k as f64 * TAU / n as f64;
+            (0..n).map(|k| Vec2::new(r * at(k).cos(), r * (1.0 + wave * (3.0 * at(k)).cos()) * at(k).sin())).collect()
+        }
+
+        /// The same profiles to the bit, with no more exact parts, on random sketches of fit splines,
+        /// a line and a circle crossing (fixed seed), a spline drawn twice, a spline through points of
+        /// a circle (slivers between the two), each also cut short by a small edge budget.
+        #[test]
+        fn island_courses_worked_out_once_give_the_same_profiles() {
+            let mut seed = 28_650_u64;
+            let mut rnd = move || {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (seed >> 11) as f64 / (1_u64 << 53) as f64 * 20.0
+            };
+            let mut sketches = Vec::new();
+            for i in 0..12_usize {
+                let mut sk = Sketch::new();
+                for s in 0..3_usize {
+                    let at: Vec<Vec2> = (0..5).map(|_| Vec2::new(rnd(), rnd())).collect();
+                    fit(&mut sk, &at, (i + s).is_multiple_of(3));
+                }
+                sk.add_line(Vec2::new(rnd(), rnd()), Vec2::new(rnd(), rnd()), None, None, None).unwrap();
+                sk.add_circle(Vec2::new(rnd(), rnd()), 2.0 + rnd() / 4.0, None, None).unwrap();
+                sketches.push(sk);
+            }
+            let mut twice = Sketch::new();
+            fit(&mut twice, &ring(8, 10.0, 0.0), true);
+            fit(&mut twice, &ring(8, 10.0, 0.0), true);
+            twice.add_line(Vec2::new(-12.0, 0.5), Vec2::new(12.0, 0.5), None, None, None).unwrap();
+            sketches.push(twice);
+            let mut on_circle = Sketch::new();
+            fit(&mut on_circle, &ring(8, 10.0, 0.0), true);
+            on_circle.add_circle(Vec2::ZERO, 10.0, None, None).unwrap();
+            sketches.push(on_circle);
+            let mut with_profiles = 0;
+            for sk in &sketches {
+                for max_edges in [MAX_EDGES, 40] {
+                    let (new, new_splits) = searched(sk, max_edges, true);
+                    let (old, old_splits) = searched(sk, max_edges, false);
+                    assert_eq!(new, old);
+                    assert!(new_splits <= old_splits, "new {new_splits}, old {old_splits}");
+                    with_profiles += usize::from(!new.contains("profiles: []"));
+                }
+            }
+            assert!(with_profiles > 10, "{with_profiles} searches found profiles");
+        }
+
+        /// A wavy ring of fit points sampled into chords, cut by a line: the walk asked for each
+        /// chord's course three times (taken, at its twin, turned past), now it is worked out once.
+        #[test]
+        fn island_courses_are_worked_out_once_per_half_edge() {
+            let mut sk = Sketch::new();
+            fit(&mut sk, &ring(12, 50.0, 0.2), true);
+            sk.add_line(Vec2::new(-60.0, 1.0), Vec2::new(60.0, 1.0), None, None, None).unwrap();
+            let (new, new_splits) = searched(&sk, MAX_EDGES, true);
+            let (old, old_splits) = searched(&sk, MAX_EDGES, false);
+            assert_eq!(new, old);
+            println!("island course splits: old {old_splits}, new {new_splits}");
+            assert!(new_splits > 100 && old_splits >= 3 * new_splits, "old {old_splits}, new {new_splits}");
+        }
     }
 }

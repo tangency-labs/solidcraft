@@ -755,9 +755,9 @@ name = "cad-geom"
 version = "0.1.0"
 dependencies = [
  "cad-mesh",
- "cad-nurbs",
  "cad-values",
  "serde",
+ "solidcore-numerics",
 ]
 
 [[package]]
@@ -766,13 +766,6 @@ version = "0.1.0"
 dependencies = [
  "cad-values",
  "serde",
-]
-
-[[package]]
-name = "cad-nurbs"
-version = "0.1.0"
-dependencies = [
- "solidcore-numerics",
 ]
 
 [[package]]
@@ -6202,10 +6195,11 @@ name = "solidcore-kernel"
 version = "1.0.1"
 dependencies = [
  "cad-geom",
- "cad-nurbs",
  "cad-refusals",
+ "rayon",
  "serde",
  "solidcore-failure",
+ "solidcore-nurbs",
  "spade",
  "thiserror 2.0.21",
 ]
@@ -6230,6 +6224,13 @@ name = "solidcore-numerics"
 version = "0.1.0"
 
 [[package]]
+name = "solidcore-nurbs"
+version = "0.1.0"
+dependencies = [
+ "solidcore-numerics",
+]
+
+[[package]]
 name = "solidcore-offset"
 version = "1.0.1"
 dependencies = [
@@ -6243,12 +6244,12 @@ name = "solidcore-ops"
 version = "0.1.0"
 dependencies = [
  "cad-geom",
- "cad-nurbs",
  "cad-refusals",
  "serde",
  "solidcore",
  "solidcore-convert",
  "solidcore-failure",
+ "solidcore-nurbs",
  "solidcore-record",
 ]
 
@@ -6785,10 +6786,10 @@ version = "0.59.0"
 dependencies = [
  "cad-geom",
  "cad-mesh",
- "cad-nurbs",
  "cad-values",
  "serde",
  "serde_json",
+ "solidcore-nurbs",
  "solidcore-record",
  "solidcraft-kernel-api",
  "solidcraft-kernel-services",
