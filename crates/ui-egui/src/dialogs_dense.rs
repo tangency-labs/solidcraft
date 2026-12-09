@@ -13,6 +13,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Material { .. } => Some("material.assign"),
         Kind::Appearance(_) => Some("appearance.assign"),
         Kind::Motion(k) => Some(match k {
+            crate::dialogs_motion::Mo::ContactSet { edit: true, .. } => "contact.edit",
             crate::dialogs_motion::Mo::ContactSet { .. } => "contact.create",
             crate::dialogs_motion::Mo::MotionStudy { .. } => "motion.study",
             crate::dialogs_motion::Mo::Explode { .. } => "explode.create",
