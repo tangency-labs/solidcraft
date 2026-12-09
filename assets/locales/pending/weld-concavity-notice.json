@@ -1,0 +1,23 @@
+{
+  "en": {
+    "ui.weld.notice.concavity_past_standard": "The concave face takes the throat to {throat} mm, under the weld's {size} mm: outside {source}."
+  },
+  "ar": {
+    "ui.weld.notice.concavity_past_standard": "يُنقص الوجه المقعّر سُمك الحلق إلى {throat} مم، أقل من {size} مم للدرزة: خارج {source}."
+  },
+  "de": {
+    "ui.weld.notice.concavity_past_standard": "Die hohle Nahtoberfläche verringert die Nahtdicke auf {throat} mm, unter die {size} mm der Naht: außerhalb von {source}."
+  },
+  "he": {
+    "ui.weld.notice.concavity_past_standard": "הפנים הקעורים מקטינים את עובי הגרון ל-{throat} מ\"מ, מתחת ל-{size} מ\"מ של הריתוך: מחוץ ל-{source}."
+  },
+  "ja": {
+    "ui.weld.notice.concavity_past_standard": "へこみ形状の表面によりのど厚が {throat} mm となり、溶接の {size} mm を下回ります: {source} の範囲外です。"
+  },
+  "vi": {
+    "ui.weld.notice.concavity_past_standard": "Mặt lõm làm chiều dày cổ mối hàn giảm còn {throat} mm, dưới {size} mm của mối hàn: nằm ngoài {source}."
+  },
+  "zh": {
+    "ui.weld.notice.concavity_past_standard": "凹形焊缝表面使焊喉厚度降至 {throat} mm，低于焊缝的 {size} mm：超出 {source}。"
+  }
+}

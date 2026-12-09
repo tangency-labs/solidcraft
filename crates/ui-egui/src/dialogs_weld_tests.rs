@@ -340,3 +340,27 @@ fn a_hole_under_the_toe_is_worded_for_the_panel() {
     let text = notice.text.as_deref().unwrap_or_default();
     assert!(text.contains("Base") && text.contains("built over it"), "{text}");
 }
+
+/// #24180 W21: the panel words a concave face that takes the throat below the size as a warning:
+/// legs 4.5, concave 0.5, the throat 2.7 under 3.2, with the band's source.
+#[test]
+fn a_concave_face_short_of_the_throat_is_worded_for_the_panel() {
+    let mut app = app();
+    let s = &mut app.session;
+    s.execute("solid.box", &json!({"length":60,"width":40,"height":8,"corner":[-30,-20,0],"operation":"new","body_name":"Base"})).unwrap();
+    s.execute("solid.box", &json!({"length":8,"width":40,"height":32,"corner":[-4,-20,8],"operation":"new","body_name":"Web"})).unwrap();
+    let state = s.model.state();
+    let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+    let side = web.face_hits_by_ray([20.0, -15.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
+    let top = base.face_hits_by_ray([18.0, -15.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
+    let weld = json!({"weld_type":"fillet","size":{"z":4.5,"h":0.5},"face":"concave","picks":{"line":[
+        {"face":side.point,"body":"Web","index":side.face},
+        {"face":top.point,"body":"Base","index":top.face}
+    ]}});
+    let id = app.run("weld.create", weld).unwrap()["id"].as_u64();
+    let told = built_notices(&app, id);
+    let [notice] = told.as_slice() else { panic!("{told:?}") };
+    assert_eq!((notice.kind, notice.message), (NoticeKind::Warn, "ui.weld.notice.concavity_past_standard"));
+    let text = notice.text.as_deref().unwrap_or_default();
+    assert!(text.contains("2.7") && text.contains("3.2") && text.contains("ISO 5817"), "{text}");
+}

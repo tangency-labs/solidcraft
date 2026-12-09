@@ -174,6 +174,12 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
                     let text = tr!(app, "ui.weld.notice.hole_under_toe", part = part);
                     Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.hole_under_toe", text: Some(text), action: None })
                 }
+                "concavity_past_standard" => {
+                    let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
+                    let (throat, size) = (format!("{:.1}", value("throat")?), format!("{:.1}", value("size")?));
+                    let text = tr!(app, "ui.weld.notice.concavity_past_standard", throat = &throat, size = &size, source = source);
+                    Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.concavity_past_standard", text: Some(text), action: None })
+                }
                 _ => None,
             }
         })

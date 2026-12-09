@@ -239,6 +239,30 @@ fn a_fillet_over_a_hole_under_its_toe_names_the_part() {
     assert_eq!(hole.values, [("joint", 1.0)]);
 }
 
+/// #24180 W21: a concave fillet given by its legs that takes the throat below their own is told
+/// for the panel, with the throat built, the size and the band's source: legs 4.5 at 90°, concave
+/// 0.5, build the throat 4.5 / sqrt 2 - 0.5 = 2.68 under 3.18.
+#[test]
+fn a_concave_fillet_short_of_its_throat_is_told_for_the_panel() {
+    let web = block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]);
+    let base = block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]);
+    let (w, b) = ([-4.0, -15.0, 20.0], [-15.0, -15.0, 8.0]);
+    let line = vec![face("Web", face_at(&web, [1.0, 0.0, 0.0], w), w), face("Base", face_at(&base, UP, b), b)];
+    let s = saved("fillet", &[("z", 4.5), ("h", 0.5)], vec![("line", line)], |s| {
+        s.face = "concave".into();
+        s.size_by_leg = true;
+    });
+    let got = build_weld(&s, &[("Web", &web), ("Base", &base)]).unwrap();
+    let told: Vec<_> = got.notices.iter().filter_map(WeldNotice::told).collect();
+    let [short] = told.as_slice() else { panic!("{:?}", got.notices) };
+    assert_eq!(short.code, "concavity_past_standard");
+    let value = |name: &str| short.values.iter().find(|(n, _)| *n == name).map(|&(_, v)| v);
+    assert_eq!(value("joint"), Some(1.0));
+    assert!(value("throat").is_some_and(|t| (t - (4.5 / 2.0_f64.sqrt() - 0.5)).abs() < 1e-6), "{short:?}");
+    assert!(value("size").is_some_and(|z| (z - 4.5 / 2.0_f64.sqrt()).abs() < 1e-6), "{short:?}");
+    assert!(short.words.iter().any(|(n, w)| *n == "source" && w.contains("ISO 5817")), "{short:?}");
+}
+
 #[test]
 fn a_fillet_between_two_parts_builds_from_its_record() {
     let build = |there: bool| {
