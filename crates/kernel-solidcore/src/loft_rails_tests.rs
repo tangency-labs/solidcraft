@@ -723,6 +723,63 @@ fn two_rails_to_the_apex_of_a_pyramid() {
     assert!(close(volume(&b), 4000.0, 1e-4), "volume {}", volume(&b));
 }
 
+/// A rail up the side of a loft to the point 30 mm above the origin, from `(x, y)` on the base at
+/// z = 0, `r(t)` of the way out at t = z / 30 (1 at the base, 0 at the apex).
+fn to_apex_from(x: f64, y: f64, r: impl Fn(f64) -> f64) -> Vec<Vec3> {
+    (0..=60).map(|i| f64::from(i) / 60.0).map(|t| Vec3::new(x * r(t), y * r(t), 30.0 * t)).collect()
+}
+
+/// Straight rails up all four corners of a square of half side 10 to the point 30 mm up: the
+/// pyramid, 20² · 30 / 3 = 4000, as with two (#20985: more than two rails were refused).
+#[test]
+fn four_rails_to_the_apex_of_a_pyramid() {
+    let apex = Vec3::new(0.0, 0.0, 30.0);
+    let rails: Vec<Vec<Vec3>> =
+        [(10.0, 10.0), (-10.0, 10.0), (-10.0, -10.0), (10.0, -10.0)].iter().map(|&(x, y)| to_apex_from(x, y, |t| 1.0 - t)).collect();
+    let b = crate::loft_to_point_with_rails(&at(0.0), &square(10.0), apex, &rails, RailFit::Scale).unwrap();
+    assert!(close(volume(&b), 4000.0, 1e-4), "volume {}", volume(&b));
+    let worst = rails.iter().flatten().map(|p| off(&b, *p)).fold(0.0, f64::max);
+    assert!(worst < 1e-3, "a rail is {worst} mm off the loft");
+}
+
+/// Three straight rails a third of a turn apart up a cone of radius 20 and height 30: the cone,
+/// π r² h / 3 = 4000π.
+#[test]
+fn three_rails_up_a_cone_leave_the_cone() {
+    let apex = Vec3::new(0.0, 0.0, 30.0);
+    let rails: Vec<Vec<Vec3>> =
+        (0..3).map(|i| 2.0 * PI * f64::from(i) / 3.0).map(|a| to_apex_from(20.0 * a.cos(), 20.0 * a.sin(), |t| 1.0 - t)).collect();
+    let b = crate::loft_to_point_with_rails(&at(0.0), &circle(20.0), apex, &rails, RailFit::Scale).unwrap();
+    let want = 4000.0 * PI;
+    assert!(close(volume(&b), want, 1e-4), "volume {} vs {want}", volume(&b));
+    let worst = rails.iter().flatten().map(|p| off(&b, *p)).fold(0.0, f64::max);
+    assert!(worst < 1e-3, "a rail is {worst} mm off the loft");
+}
+
+/// Four rails curving in up the corners of a square of half side 10, each 1 − t² of the way out
+/// at t = z / 30: each station is the square of half side 10 (1 − t²), so the volume is
+/// 12000 ∫₀¹ (1 − t²)² dt = 6400.
+#[test]
+fn four_curved_rails_to_the_apex_shape_every_station() {
+    let apex = Vec3::new(0.0, 0.0, 30.0);
+    let rails: Vec<Vec<Vec3>> =
+        [(10.0, 10.0), (-10.0, 10.0), (-10.0, -10.0), (10.0, -10.0)].iter().map(|&(x, y)| to_apex_from(x, y, |t| 1.0 - t * t)).collect();
+    let b = crate::loft_to_point_with_rails(&at(0.0), &square(10.0), apex, &rails, RailFit::Scale).unwrap();
+    assert!(close(volume(&b), 6400.0, 1e-3), "volume {}", volume(&b));
+    let worst = rails.iter().flatten().map(|p| off(&b, *p)).fold(0.0, f64::max);
+    assert!(worst < 1e-2, "a rail is {worst} mm off the loft");
+}
+
+/// Three rails of which two start at the same corner of the base cannot be told apart there:
+/// refused, naming why.
+#[test]
+fn three_rails_two_from_one_point_are_refused() {
+    let apex = Vec3::new(0.0, 0.0, 30.0);
+    let rails: Vec<Vec<Vec3>> = [(10.0, 10.0), (10.0, 10.0), (-10.0, -10.0)].iter().map(|&(x, y)| to_apex_from(x, y, |t| 1.0 - t)).collect();
+    let e = crate::loft_to_point_with_rails(&at(0.0), &square(10.0), apex, &rails, RailFit::Scale).unwrap_err();
+    assert!(e.to_string().contains("meet a section at the same point"), "{e}");
+}
+
 /// A rail that ends beside the apex does not reach the point the loft goes to: refused.
 #[test]
 fn a_rail_that_misses_the_apex_is_refused() {

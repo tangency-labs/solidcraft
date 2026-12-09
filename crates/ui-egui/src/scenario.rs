@@ -362,6 +362,8 @@ impl Harness {
             || crate::pattern_skip::busy(&self.app)
             || !crate::drawing_jobs::idle(&self.app)
             || crate::drawing_workspace::drawing_settings::looking(&self.app)
+            // A step solving, unless the study plays on (a looping study never ends).
+            || (crate::motion_study_job::solving(&self.app).is_some() && !crate::dialogs_motion::playing(&self.app))
     }
 
     pub fn frames(&mut self, n: usize) {

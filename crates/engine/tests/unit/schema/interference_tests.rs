@@ -4,7 +4,6 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use super::{InterferenceParams, InterferenceResult};
-use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
@@ -88,7 +87,7 @@ fn keys(v: &Value) -> BTreeSet<&str> {
 /// pairs, with a time budget given.
 #[test]
 fn interference_replies_with_its_schema() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for p in [
         json!({"radius": 5, "height": 10, "base": [0, 0, 0], "body_name": "C1"}),
         json!({"radius": 5, "height": 10, "base": [7, 0, 0], "operation": "new", "body_name": "C2"}),
