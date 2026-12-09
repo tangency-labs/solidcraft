@@ -1,0 +1,1 @@
+offset: an offset or shell on a part that came in failing only warning-level curve tests keeps those warnings on what it never touched and builds, instead of being refused (solidcore#3653)

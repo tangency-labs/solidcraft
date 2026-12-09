@@ -7272,6 +7272,9 @@ fn the_heal_of_an_imported_part_reuses_the_imports_check_of_it() {
 
     solidcraft_profile::set_enabled(true);
     for workers in [1, 2] {
+        // The same part read again: a body keeps the check of its record once made (#3653), and
+        // the checks above were made on `part`'s.
+        let part = hair_step_with_a_lifted_corner();
         let mark = solidcraft_profile::mark();
         let (issues, heals) = heal_run(&part, &[IDENTITY], workers);
         let rep = mark.report();
@@ -10211,6 +10214,23 @@ fn a_kept_import_reads_back_as_the_checked_import() {
     // Bytes cut short, or of another format, are no import.
     assert!(super::store::decode(&bytes[..bytes.len() - 1]).is_err());
     assert!(super::store::decode(b"SCSTEPI0").is_err());
+}
+
+/// solidcore#3653: what the import found of a part's record (SMLib's check of it, and the heals
+/// tried on it that kept nothing) is kept with the import and comes back with it, so Repair Part
+/// on a kept import takes it instead of running the same check and heals again.
+#[test]
+fn a_kept_import_comes_back_knowing_its_parts_check_and_heals() {
+    let read = step_import(&lifted_bezier_block(2e-3)).unwrap();
+    let _ = read.report.checks.wait();
+    let body = &read.bodies[0].body;
+    let check = crate::validation::known_check(body).expect("the import checked the part");
+    assert!(check.failures > 0, "the lifted block fails the check");
+    let kept = super::store::decode(&super::store::encode(&read).unwrap()).unwrap();
+    let back = &kept.bodies[0].body;
+    assert_eq!(crate::validation::known_check(back), Some(check));
+    assert_eq!(crate::validation::tried(back), crate::validation::tried(body));
+    assert_eq!(crate::validation::failing_check(back).unwrap(), crate::validation::failing_check(body).unwrap());
 }
 
 /// What an import's check found and healed is kept with it, and comes back as the check's run,
