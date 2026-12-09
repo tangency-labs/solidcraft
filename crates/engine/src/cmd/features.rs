@@ -5958,6 +5958,9 @@ fn plane_offset(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // A sketch: the plane it lies on, centred on its geometry, found again as the sketch changes.
     if let Some(sketch) = p.get("base").and_then(|b| b.get("sketch")) {
+        if p.get("base").and_then(Value::as_object).is_some_and(|b| b.len() > 1) {
+            return Err(bad(cmd, "a sketch base is {\"sketch\": id or name} alone"));
+        }
         let sketch = sketch_id(s, Some(sketch), cmd, "base.sketch")?;
         let base = PlaneRef::Sketch { sketch: Box::new(solidcraft_doc::construct::GeoRef::SketchPlane { sketch }) };
         return add_feature(s, p, FeatureKind::ConstructionPlane { plane: offset(base) });

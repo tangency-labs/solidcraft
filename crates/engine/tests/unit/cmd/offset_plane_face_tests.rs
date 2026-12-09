@@ -434,10 +434,17 @@ fn offset_plane_from_a_face_sits_over_the_middle_of_the_face_and_follows_it() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
     assert!(near(plane(&reopened, "Above").origin, Vec3::new(30.0, 15.0, 17.0)));
+}
 
-    // A 20 x 20 square cut from the corner at the origin leaves an L of 1400 mm²: its middle is
-    // ((1800·30 - 400·10) / 1400, (1800·15 - 400·10) / 1400) = (35.714…, 16.428…).
-    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 40, "corner": [0, 0, -1], "operation": "cut"}));
+/// The middle of a face that is not a rectangle is its area centroid: a 20 x 20 square cut from
+/// the corner of a 60 x 30 top leaves an L of 1400 mm², whose middle is
+/// ((1800·30 - 400·10) / 1400, (1800·15 - 400·10) / 1400) = (35.714…, 16.428…).
+#[test]
+fn offset_plane_from_an_l_shaped_face_sits_over_its_area_centroid() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 12, "name": "Block", "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 40, "corner": [0, 0, -1], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "construct.plane.offset", json!({"base": {"face": [50, 25, 12]}, "offset": 5, "name": "Above"}));
     let l = plane(&s, "Above");
     assert!(near(l.origin, Vec3::new(50_000.0 / 1400.0, 23_000.0 / 1400.0, 17.0)), "{l:?}");
 }
