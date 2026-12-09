@@ -6665,6 +6665,12 @@ pub struct Document {
     /// Physical material per body (by body name); others use the default.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub materials: std::collections::BTreeMap<String, String>,
+    /// The physical material the file a body was imported from gave it (by body name; #25169), as
+    /// the import assigned it in [`Self::materials`]. While a body's material is still that one, a
+    /// colour from the same file shows over the material's look; a material assigned since then
+    /// shows its look, as on any body ([`Self::material_from_file`]).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub file_materials: std::collections::BTreeMap<String, String>,
     /// The flat face per body (by body name) that a slicer export lays on the print bed.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub print_faces: std::collections::BTreeMap<String, crate::config::ConfigFaceTarget>,
@@ -7130,6 +7136,7 @@ impl Document {
             body_components: Default::default(),
             body_offsets: Default::default(),
             materials: Default::default(),
+            file_materials: Default::default(),
             collision_shapes: Default::default(),
             edgeless_bodies: Default::default(),
             triangle_edge_bodies: Default::default(),
@@ -7177,6 +7184,9 @@ impl Document {
         }
         if let Some(m) = self.materials.remove(old) {
             self.materials.insert(new.to_string(), m);
+        }
+        if let Some(m) = self.file_materials.remove(old) {
+            self.file_materials.insert(new.to_string(), m);
         }
         if let Some(shape) = self.collision_shapes.remove(old) {
             self.collision_shapes.insert(new.to_string(), shape);
@@ -7466,14 +7476,16 @@ impl Document {
     }
 
     /// The colour a body is shown and exported in (sRGB as 0–1 fractions): its appearance,
-    /// else its component's, else its material's look, else the colour it was imported with.
+    /// else its component's, else its material's look, else the colour it has from its file
+    /// (#25169: `model_body_look` leaves out a material from the same file as that colour, so the
+    /// file colour shows over it).
     /// (Faces may have their own: `face_looks`.)
     pub fn body_color(&self, b: &crate::ModelBody) -> Option<[f32; 3]> {
         self.model_body_look(b).map(|l| l.rgb()).or_else(|| b.body.color()).or_else(|| b.imported.as_ref().and_then(|i| i.color))
     }
 
-    /// The model with each body carrying the colour, opacity and face colours it is shown with
-    /// (for export).
+    /// The model with each body carrying the colour, opacity and face colours it is shown with,
+    /// and its physical material when that is not the default (for export).
     pub fn painted(&self, state: &crate::ModelState) -> crate::ModelState {
         self.painted_with_faces(state, true)
     }
@@ -7510,6 +7522,19 @@ impl Document {
             let paint = solidcraft_kernel::Paint { opacity, faces, name, layer };
             if c != b.body.color() || b.body.paint() != Some(&paint) {
                 b.body = b.body.clone().with_color(c).with_paint(Some(paint));
+            }
+            // Its physical material, unless it is the default, goes as a STEP material property, so
+            // it comes back on import and another program can weigh the part (#25169). A body with
+            // an assignment (or a copy's inherited one) under its own name has that; a placed copy
+            // of a component's body, named for its placement, has its definition body's, as the
+            // look above does.
+            let key = if self.resolved_body_material(&b.name).is_some() { b.name.as_str() } else { b.definition_name() };
+            let material = self.body_material(key);
+            let material = (material != DEFAULT_MATERIAL)
+                .then(|| self.material_density(&material).map(|density| solidcraft_kernel::PhysicalMaterial { name: material, density }))
+                .flatten();
+            if b.body.material() != material.as_ref() {
+                b.body = b.body.clone().with_material(material);
             }
         }
         st
@@ -7591,15 +7616,36 @@ impl Document {
     /// An explicit entry in [`Self::materials`] for `body` (including [`DEFAULT_MATERIAL`])
     /// always takes precedence over any seed body's material.
     pub fn resolved_body_material(&self, body: &str) -> Option<&str> {
-        if let Some(m) = self.materials.get(body) {
-            return Some(m.as_str());
+        self.resolved_material_entry(body).map(|(_, material)| material)
+    }
+
+    /// [`Self::resolved_body_material`] with the body whose entry in [`Self::materials`] it is:
+    /// `body` itself, or the copy seed it inherits from (the first, of unanimous seeds).
+    fn resolved_material_entry(&self, body: &str) -> Option<(&str, &str)> {
+        if let Some((key, m)) = self.materials.get_key_value(body) {
+            return Some((key.as_str(), m.as_str()));
         }
         let mut visited: Vec<&str> = Vec::new();
         let mut budget = self.features.len().saturating_mul(8).max(64);
         self.resolved_inherited_material(body, body, &mut visited, &mut budget)
     }
 
-    fn resolved_inherited_material<'a>(&'a self, current: &str, root: &str, visited: &mut Vec<&'a str>, budget: &mut usize) -> Option<&'a str> {
+    /// Whether body `body`'s material is still the one the file it was imported from gave it
+    /// ([`Self::file_materials`]), its own or, for a copy, its seed's: then a colour the body has
+    /// from that file shows over the material's look (#25169). A material assigned since the
+    /// import is not, and a body with no material from a file has none.
+    pub fn material_from_file(&self, body: &str) -> bool {
+        self.resolved_material_entry(body)
+            .is_some_and(|(key, material)| self.file_materials.get(key).is_some_and(|from_file| from_file.eq_ignore_ascii_case(material)))
+    }
+
+    fn resolved_inherited_material<'a>(
+        &'a self,
+        current: &str,
+        root: &str,
+        visited: &mut Vec<&'a str>,
+        budget: &mut usize,
+    ) -> Option<(&'a str, &'a str)> {
         if *budget == 0 || visited.len() >= self.features.len() {
             return None;
         }
@@ -7608,12 +7654,12 @@ impl Document {
             CopyMaterialSources::None => None,
             CopyMaterialSources::Single(seed) => self.resolve_seed_material(seed, root, visited, budget),
             CopyMaterialSources::Unanimous(seeds) => {
-                let mut unanimous: Option<&'a str> = None;
+                let mut unanimous: Option<(&'a str, &'a str)> = None;
                 for seed in seeds {
                     let mat = self.resolve_seed_material(seed.0.as_str(), root, visited, budget)?;
                     match unanimous {
                         None => unanimous = Some(mat),
-                        Some(first) if !mat.eq_ignore_ascii_case(first) => return None,
+                        Some(first) if !mat.1.eq_ignore_ascii_case(first.1) => return None,
                         Some(_) => {}
                     }
                 }
@@ -7622,12 +7668,12 @@ impl Document {
         }
     }
 
-    fn resolve_seed_material<'a>(&'a self, seed: &'a str, root: &str, visited: &mut Vec<&'a str>, budget: &mut usize) -> Option<&'a str> {
+    fn resolve_seed_material<'a>(&'a self, seed: &'a str, root: &str, visited: &mut Vec<&'a str>, budget: &mut usize) -> Option<(&'a str, &'a str)> {
         if seed == root || visited.contains(&seed) {
             return None;
         }
-        if let Some(m) = self.materials.get(seed) {
-            return Some(m.as_str());
+        if let Some((key, m)) = self.materials.get_key_value(seed) {
+            return Some((key.as_str(), m.as_str()));
         }
         visited.push(seed);
         let result = self.resolved_inherited_material(seed, root, visited, budget);

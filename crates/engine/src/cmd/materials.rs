@@ -309,6 +309,11 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if name != old.name {
         move_uses(s, &old.name, &name);
+        // Renamed, a material a file gave a body is still the file's (#25169); a material deleted
+        // for another is not, so that one's look shows.
+        for m in s.doc_mut().file_materials.values_mut().filter(|m| m.eq_ignore_ascii_case(&old.name)) {
+            *m = name.clone();
+        }
     }
     out.bodies = Some(uses(s, &name).0);
     reply(cmd, out)

@@ -21,6 +21,7 @@ pub struct NativeGuides {
     pub edges: Vec<NativeGuide>,
 }
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)] // Native holds a whole body; the guides are built once per edit
 pub enum SelectionGuides {
     Subdivision(Vec<EdgeCurve>),
     /// Boxed: a body and its routes are much larger than the other guides.
