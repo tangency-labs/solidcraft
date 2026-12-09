@@ -229,3 +229,24 @@ fn a_thin_extrude_of_a_picked_area_walls_only_its_outline_and_reopens_with_the_a
     assert_eq!(h.app.session.doc.find_feature(&f.name).unwrap().kind, f.kind);
     assert!((volume(&h) - 160.0 * 2.0 * 10.0).abs() < 1e-6, "{}", volume(&h));
 }
+
+/// A wall along the outline of every area of its sketch (`profiles: "all"`) keeps "all" when it
+/// is edited and OK'd unchanged, as a solid extrude of every area does: an area drawn later
+/// still gets a wall (#29484).
+#[test]
+fn an_outline_wall_of_every_area_stays_every_area_when_edited() {
+    let mut h = Harness::new();
+    rectangle(&mut h);
+    h.app.run("solid.extrude", json!({"sketch":"Base","thin":true,"profiles":"all","thickness":"2 mm","distance":"10 mm","name":"Wall"})).unwrap();
+    h.frames(4);
+    let before = h.app.session.doc.find_feature("Wall").unwrap().kind.clone();
+    assert!(
+        matches!(&before, FeatureKind::Extrude { profiles: solidcraft_engine::doc::ProfileSel::All, thin: Some(t), .. } if t.outline),
+        "{before:?}"
+    );
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":"Wall"}})).unwrap();
+    h.frames(8);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert_eq!(h.app.session.doc.find_feature("Wall").unwrap().kind, before);
+}

@@ -9145,18 +9145,19 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
         let (cmd, mut params) = cmds.into_iter().next().ok_or("nothing to apply")?;
         if let Some(feature) = app.session.doc.feature(id) {
             let original_all = match &feature.kind {
-                FeatureKind::Extrude { sketch, profiles: ProfileSel::All, thin: None, .. }
-                | FeatureKind::Revolve { sketch, profiles: ProfileSel::All, .. }
+                FeatureKind::Extrude { sketch, profiles: ProfileSel::All, thin, .. } if thin.as_ref().is_none_or(|t| t.outline) => Some(*sketch),
+                FeatureKind::Revolve { sketch, profiles: ProfileSel::All, .. }
                 | FeatureKind::Emboss { sketch, profiles: ProfileSel::All, .. }
                 | FeatureKind::Coil { sketch: Some(sketch), profiles: ProfileSel::All, .. }
                 | FeatureKind::SheetTab { sketch, profiles: ProfileSel::All, .. } => Some(*sketch),
                 _ => None,
             };
-            // A thin extrude follows curves and takes no profiles: an extrude of every profile
-            // turned thin in its editor keeps only the curves the dialog sends.
-            let thin_now = params.get("thin").and_then(Value::as_bool).unwrap_or(false);
+            // A thin extrude along curves takes no profiles: an extrude of every profile turned
+            // thin along curves in its editor keeps only the curves the dialog sends. One along
+            // the areas' outline takes them, and keeps "all" as a solid one does (#29484).
+            let along_curves = params.get("thin").and_then(Value::as_bool).unwrap_or(false) && params.get("profiles").is_none();
             if let Some(sketch) = original_all
-                && !thin_now
+                && !along_curves
                 && !d.profile_selection_changed
                 && let Some(ss) = crate::open_meshing::session_world(&app.session).sketch(sketch.0)
             {
