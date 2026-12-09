@@ -59,6 +59,51 @@ fn two_overlapping_boxes() {
     assert!(near(volume(&i), 1.0), "{}", volume(&i));
 }
 
+/// A coarse operand can carry a wide tolerance on an edge well away from the join.
+/// Both of its adjacent surfaces are planes and the edge is their exact intersection.
+#[test]
+fn a_union_keeps_a_carried_edge_within_the_results_tolerance_limit() {
+    use solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO;
+
+    all_fixes();
+    let fine = make_box([0.0, 0.0, 0.0], [2.0, 2.0, 2.0]).unwrap();
+    let fine_tolerance = fine.to_record().unwrap().0.tolerance;
+    let (mut coarse, _) = make_box([1.0, 1.0, 1.0], [2.0, 2.0, 2.0])
+        .unwrap()
+        .to_record()
+        .unwrap();
+    coarse.tolerance = 4.0 * fine_tolerance;
+    for edge in &mut coarse.edges {
+        edge.tolerance = coarse.tolerance;
+    }
+    for vertex in &mut coarse.vertices {
+        vertex.tolerance = coarse.tolerance;
+    }
+    let wide = 2.0 * LARGE_SMALL_SIZE_RATIO * fine_tolerance;
+    let edge = coarse
+        .edges
+        .iter_mut()
+        .find(|edge| {
+            edge.vertices
+                .iter()
+                .all(|&v| coarse.vertices[v as usize].point[0] == 3.0)
+        })
+        .unwrap();
+    edge.tolerance = wide;
+    for v in edge.vertices {
+        coarse.vertices[v as usize].tolerance = wide;
+    }
+    let (coarse, _) = Body::from_record(&coarse, true).unwrap();
+    assert!(coarse.check(CheckLevel::All).unwrap().is_valid());
+
+    let joined = boolean(fine, coarse, BooleanOp::Union).unwrap().unwrap();
+    // The overlap is a unit cube. Both boxes keep all six faces. Two original
+    // corners are interior and six vertices lie on the intersection, so V = 20.
+    // The boundary has one shell of genus zero, so E = V + F - 2 = 30.
+    one_valid_solid_of_volume(&joined, [12, 30, 20], 2.0 * 8.0 - 1.0, 1e-10);
+    assert_eq!(joined.to_record().unwrap().0.tolerance, fine_tolerance);
+}
+
 /// The public repro in solidcraft#20408 joins two swept parts along their matching collars.
 #[test]
 fn a_union_of_overlapping_collars_keeps_both_input_bodies() {
