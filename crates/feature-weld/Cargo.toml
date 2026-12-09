@@ -21,8 +21,7 @@ solidcraft-geom = { workspace = true }
 cad-geom = { workspace = true }
 # weld_stake: a stake path's crossings, as sheet metal routes them
 solidcraft-feature-sheet-metal = { workspace = true }
-
-[dev-dependencies]
+# weld: the lenient execution-class reader
 serde_json = { workspace = true }
 
 [features]
