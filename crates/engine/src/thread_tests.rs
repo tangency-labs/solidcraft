@@ -5662,32 +5662,44 @@ fn scale_and_sketch_inserts_refuse_a_point_that_is_not_numbers() {
 }
 
 /// A cosmetic taper thread in a hole drilled at the pipe's outside diameter is listed as asked but
-/// says what the hole should be: a 1/2-14 NPT is tapped in a hole near its 17.473 mm tap drill,
-/// not 21.336 mm (0.840 in). A hole near the drill, and a modelled thread (which sets its face to
+/// says what the hole should be: a 1/2-14 NPT is tapped in a hole near its 17.473 mm tap drill
+/// (18.321 mm at the mouth at most), not 21.336 mm (0.840 in). A hole within the drills the
+/// library accepts, whatever the thread's length, and a modelled thread (which sets its face to
 /// the drill), say nothing.
 #[test]
 fn a_cosmetic_taper_thread_in_a_pipe_od_hole_names_its_tap_drill() {
-    let hole_in_plate = |diameter: f64| {
+    let hole_in_plate = |diameter: f64, depth: f64| {
         let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 20, "body_name": "Part"}));
-        run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": diameter / 2.0, "height": 22, "body_name": "Bore"}));
+        run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": depth, "body_name": "Part"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": diameter / 2.0, "height": depth + 2.0, "body_name": "Bore"}));
         run(&mut s, "solid.combine", json!({"target": "Part", "tools": ["Bore"], "operation": "cut"}));
         s
     };
-    let thread = |s: &mut Session, r: f64, modeled: bool| {
-        let id = run(
-            s,
-            "solid.thread",
-            json!({"face": [r, 0.0, 10.0], "designation": "1/2-14 NPT", "modeled": modeled, "from": [r, 0, 20], "length": 12}),
-        )["feature"]
-            .as_u64()
-            .unwrap();
+    let thread = |s: &mut Session, designation: &str, r: f64, depth: f64, modeled: bool, length: Option<f64>| {
+        let mut params = json!({"face": [r, 0.0, depth / 2.0], "designation": designation, "modeled": modeled, "from": [r, 0, depth]});
+        if let Some(length) = length {
+            params["length"] = json!(length);
+        }
+        let id = run(s, "solid.thread", params)["feature"].as_u64().unwrap();
         s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default()
     };
-    let mut wide = hole_in_plate(21.336);
-    let warning = thread(&mut wide, 21.336 / 2.0, false);
-    assert!(warning.contains("17.473") && warning.contains("1/2-14 NPT"), "{warning:?}");
+    let npt = "1/2-14 NPT";
+    let mut wide = hole_in_plate(21.336, 20.0);
+    let warning = thread(&mut wide, npt, 21.336 / 2.0, 20.0, false, Some(12.0));
+    assert!(warning.contains("17.473") && warning.contains("18.321") && warning.contains(npt), "{warning:?}");
     assert_eq!(wide.model.state().threads.len(), 1, "the cosmetic thread is still listed");
-    let mut drilled = hole_in_plate(17.5);
-    assert_eq!(thread(&mut drilled, 17.5 / 2.0, false), "");
+    let mut drilled = hole_in_plate(17.5, 20.0);
+    assert_eq!(thread(&mut drilled, npt, 17.5 / 2.0, 20.0, false, Some(12.0)), "");
+    // A modelled thread sets its face to the drill: nothing to say about the tap drill.
+    let mut modelled = hole_in_plate(21.336, 20.0);
+    assert!(!thread(&mut modelled, npt, 21.336 / 2.0, 20.0, true, Some(12.0)).contains("tap drill"));
+    // The 23/32 in shop drill (18.256 mm) is a drill the library accepts, on a thread shorter than
+    // the standard length too: the bound does not follow this thread's length.
+    let mut shop = hole_in_plate(18.256, 20.0);
+    assert_eq!(thread(&mut shop, npt, 18.256 / 2.0, 20.0, false, Some(8.0)), "");
+    // A thread over a deep plate's whole face (no length) in a pipe-OD hole still warns: the bound
+    // does not grow with the thread.
+    let mut deep = hole_in_plate(21.336, 70.0);
+    let warning = thread(&mut deep, npt, 21.336 / 2.0, 70.0, false, None);
+    assert!(warning.contains("18.321"), "{warning:?}");
 }

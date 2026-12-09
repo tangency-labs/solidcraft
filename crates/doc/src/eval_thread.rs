@@ -239,6 +239,10 @@ struct FaceSize {
 /// left as it is ([`sized_face`]), well under any tolerance class's band.
 const AT_SIZE: f64 = 1e-6;
 
+/// How far a cosmetic taper thread's hole may be over the thread's largest tap drill before the
+/// thread is said not to be tapped there (mm): a drill-size rounding, not a different hole.
+const DRILL_SLACK: f64 = 0.05;
+
 /// The free-end test of a face's two ends (`side` 0 at its start, 1 at its end), each made
 /// once. The groove's one-pitch overrun past a free end reaches 1.5 pitches past it. An end is
 /// closed when, within that reach, material lies outside the face's cylinder (inside it, for a
@@ -1233,20 +1237,23 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 cut_tip(st, &on, (*tip, angle, depth), *cone_tip)?;
             }
             // A taper thread is tapped in a hole near its drill, not at the pipe's outside diameter
-            // as a pipe is threaded: say so, the thread stays as asked.
-            if let (true, Some(taper), Ok(drill)) = (on.info.internal, on.thread.taper, on.thread.tap_drill()) {
-                let widest = drill + taper * (on.info.end - on.info.start).abs();
-                if 2.0 * on.cyl.radius > widest + 0.05 {
+            // as a pipe is threaded: say so, the thread stays as asked. The bound is the thread's
+            // minor diameter at the hole's mouth (the library's largest drill), whatever the thread's
+            // length: past it no full thread is left anywhere along the hole.
+            if let (true, Some(_), Ok(drill), Ok((_, mouth))) =
+                (on.info.internal, on.thread.taper, on.thread.tap_drill(), on.thread.drill_range(None))
+            {
+                if 2.0 * on.cyl.radius > mouth + DRILL_SLACK {
                     let note = format!(
-                        "this {} mm hole is wider than a {} thread is tapped in (its tap drill is {} mm); the thread is listed as asked",
+                        "this {} mm hole is wider than a {} thread is tapped in (its tap drill is {} mm, {} mm at most); the thread is listed as asked",
                         show_mm(2.0 * on.cyl.radius),
                         on.info.designation,
-                        show_mm(drill)
+                        show_mm(drill),
+                        show_mm(mouth)
                     );
-                    *warning = Some(match warning.take() {
-                        Some(w) => format!("{w}; {note}"),
-                        None => note,
-                    });
+                    if !warning.as_ref().is_some_and(|w| w.contains(&note)) {
+                        super::append_warning(warning, note);
+                    }
                 }
             }
             st.threads.push(on.info);
