@@ -3393,6 +3393,15 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // before #26197, rebuild once.
         "loft-section-frame-26197".hash(&mut h);
     }
+    // A sketch on a face makes its projection again from an outline it cannot be matched to only
+    // while nothing outside it names its curves, which features after it decide
+    // ([`crate::project::sketch_curves_unnamed`]): a sketch that may do so is another result.
+    if let FeatureKind::Sketch { sketch, .. } = &f.kind
+        && sketch.links.iter().any(|l| l.auto_face)
+        && crate::project::sketch_curves_unnamed(doc, f.id)
+    {
+        "sketch-curves-unnamed".hash(&mut h);
+    }
     let owned;
     let names: &[String] = match &cached {
         Some(entry) => &entry.2,

@@ -1606,3 +1606,87 @@ fn a_face_extrude_follows_its_face_when_the_outline_cannot_be_matched() {
     clean(&mut s);
     assert!((volume(&s) - at(20., 20.)).abs() < 1e-6, "{}", volume(&s));
 }
+
+/// [`a_face_extrude_follows_its_face_when_the_outline_cannot_be_matched`]'s part at pad size
+/// `size`, with the id of the face extrude's sketch.
+fn trimmed_pad(size: &str) -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "s", "expression": size}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [-20, -20, 0], "body_name": "B"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": "s", "width": "s", "height": 2, "center": [0, 0, 6], "operation": "join", "targets": ["B"], "name": "pad"}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 5, "height": 2, "base": [0, 0, 5], "axis": "Z", "operation": "cut", "targets": ["B"], "name": "hole"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 13, "width": 50, "height": 3, "corner": [12, -25, 4.5], "operation": "cut", "targets": ["B"], "name": "trim"}),
+    );
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"faces": [[-7, 0, 7]], "face_body": "B", "operation": "cut", "direction": "negative", "distance": "0.5 mm", "targets": ["B"], "name": "C"}),
+    );
+    let sketch = s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Sketch { .. })).unwrap().id;
+    (s, sketch)
+}
+
+/// The ids of the points and curves of `sketch`'s projection as the evaluated model has them.
+fn projected_ids(s: &Session, sketch: u64) -> (Vec<String>, Vec<String>) {
+    let st = s.model.state();
+    let sk = &st.sketch(sketch).unwrap().sketch;
+    (
+        sk.points.iter().filter(|p| p.link.is_some()).map(|p| p.id.clone()).collect(),
+        sk.curves.iter().filter(|c| c.link.is_some()).map(|c| c.id.clone()).collect(),
+    )
+}
+
+/// Whether a face extrude's sketch may make its projection again depends on the features after
+/// it: one that projects a curve of it names that curve. Its result then follows, warm or cold.
+#[test]
+fn a_face_extrude_sketch_whose_curve_a_later_sketch_projects_is_evaluated_alike_warm_and_cold() {
+    let (mut s, sketch) = trimmed_pad("20 mm");
+    run(&mut s, "parameters.change", json!({"name": "s", "expression": "30 mm"}));
+    s.refresh();
+    let (_, curves) = projected_ids(&s, sketch);
+    let name = s.doc.feature(sketch).unwrap().name.clone();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "project_edges": false}));
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": name, "curve": curves[0]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s.refresh();
+    let mut cold = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    cold.refresh();
+    let warning = |s: &Session| s.model.result(sketch).and_then(|r| r.warning.clone());
+    let volume = |s: &Session| -> f64 { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum() };
+    assert_eq!(warning(&s), warning(&cold));
+    assert!((volume(&s) - volume(&cold)).abs() < 1e-6, "{} vs {}", volume(&s), volume(&cold));
+}
+
+/// Editing the sketch of [`a_face_extrude_follows_its_face_when_the_outline_cannot_be_matched`]
+/// starts from its projection as evaluation made it again: a command names its new points, and
+/// Finish keeps them.
+#[test]
+fn editing_a_face_extrude_sketch_starts_from_the_projection_evaluation_made_again() {
+    let (mut s, sketch) = trimmed_pad("20 mm");
+    run(&mut s, "parameters.change", json!({"name": "s", "expression": "30 mm"}));
+    s.refresh();
+    let (points, curves) = projected_ids(&s, sketch);
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.line", json!({"points": [points[0], [-30, -30]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s.refresh();
+    let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone().or_else(|| r.warning.clone())).collect();
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(projected_ids(&s, sketch).1, curves);
+    let stored = match &s.doc.feature(sketch).unwrap().kind {
+        FeatureKind::Sketch { sketch, .. } => sketch.curves.iter().filter(|c| c.link.is_some()).map(|c| c.id.clone()).collect::<Vec<_>>(),
+        _ => panic!("not a sketch"),
+    };
+    assert_eq!(stored, curves);
+}
