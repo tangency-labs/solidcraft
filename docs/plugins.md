@@ -432,11 +432,24 @@ A button in the Model tab's **Plugins** group shows the first of these that is s
 An item in another tab, or in the File or Help menu, shows that slot's `label`, else the entry's
 `label`, else the entry's name.
 
-Rows in the Plugins menu and the entry's dialog use the entry's schema `title` first, then the
-slot labels, the entry's `label` and the names above.
-Labels are trimmed; an empty one counts as not set. The command id stays `<plugin-id>.<entry>`
-whatever the label. To keep an entry out of the Model tab's Plugins group, for example because it
-has a button in another tab, set `"model_group": false` on the entry or on its `ribbon` slot.
+Rows in the Plugins menu and the entry's dialog show the first of these that is set: the entry's
+schema `title`; the `menu` slot's `label`; the entry's `label`; the `menu` slot's `name`; the
+`ribbon` slot's `label`; the `ribbon` slot's `name`, when it is not a tab's name; the plugin's name,
+for a plugin with one entry; the entry's name. So an entry with an unlabelled `menu` slot named
+`File` and a `ribbon` slot labelled `Quick save` reads **File** in the Plugins menu and **Quick
+save** on its button: give the `menu` slot a `label` too.
+
+A slot's `label`, when given, must have some text (at most 80 characters, on one line): leave it
+out rather than give it empty. An empty entry `label` counts as not set, and labels are trimmed.
+The command id stays `<plugin-id>.<entry>` whatever the label.
+
+To keep an entry's own button out of the Model tab's Plugins group, for example because it has a
+button in another tab, set `"model_group": false` on the entry. Setting it on the entry's `ribbon`
+slot works too, unless the entry sets `model_group` itself: the entry's value wins. `model_group`
+changes neither of these: an entry in one of the plugin's
+[`ribbon_groups`](#grouping-ribbon-buttons) stays in that group's drop-down, and an entry the user
+pinned to the ribbon keeps its button.
+
 Pair a label with an [icon](#icons-and-pictures), and put several entries behind one button with
 [`ribbon_groups`](#grouping-ribbon-buttons).
 
