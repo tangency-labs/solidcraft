@@ -822,19 +822,30 @@ fn profile_nurbs(profile: &Curve, range: Option<[f64; 2]>) -> Option<(Vec<f64>, 
     }
 }
 
-/// A revolution's frame: the origin and unit axis, x the radial direction of the profile's
-/// first control point off the axis (angle zero), y = axis × x.
+/// A revolution's frame: a point of the axis and the unit axis, x the radial direction of the
+/// profile's first control point off the axis (angle zero), y = axis × x.
+///
+/// Not upstream (#27204): the frame's point is the axis point nearest the profile's first
+/// control point, not the record's origin, and x is made square to the axis a second time.
+/// A record's origin is the foot of the world origin on the axis, which for a part placed far
+/// out lies far along the axis from the profile (206 000 mm for a ball moved to
+/// (1e5, -2e5, 5e4)): there the radial part of a control point's offset carries the rounding
+/// of the whole offset, x leans along the axis by about 1e-12, and every ring is pushed off the
+/// axis by that lean times the distance along it, leaving the poles a small circle.
 fn revolution_frame(
     h: &[[f64; 4]],
     origin: [f64; 3],
     axis: [f64; 3],
 ) -> Option<(Vec3, Vec3, Vec3, Vec3)> {
     let (o, k) = (v3(origin), v3(axis).normalized()?);
+    let point = |h: &[f64; 4]| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+    let along = h.first().map_or(0.0, |h| (point(h) - o).dot(k));
+    let o = if along.is_finite() { o + k * along } else { o };
     let x = h.iter().find_map(|h| {
-        let d = Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]) - o;
+        let d = point(h) - o;
         let r = d - k * d.dot(k);
         if r.len() > 1e-12 * (1.0 + d.len()) {
-            r.normalized()
+            (r - k * r.dot(k)).normalized()
         } else {
             None
         }

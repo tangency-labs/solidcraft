@@ -9790,6 +9790,127 @@ fn a_stretched_torus_turned_off_its_seam_keeps_its_volume_and_area() {
     }
 }
 
+/// A ball of radius `r` stretched 1.25 times along z, turned by `turn` (rows) and moved by
+/// `shift`, as SolidCraft writes it: one closed rational B-spline face (9 × 5 net, u round
+/// the axis from the meridian through +x, v from the south pole to the north), one vertex at
+/// each pole and one seam edge between them along the u = 0 meridian.
+fn moved_ball_file(r: f64, turn: [[f64; 3]; 3], shift: [f64; 3]) -> String {
+    let s2 = std::f64::consts::FRAC_1_SQRT_2;
+    let round = [
+        (1.0, 0.0, 1.0),
+        (1.0, 1.0, s2),
+        (0.0, 1.0, 1.0),
+        (-1.0, 1.0, s2),
+        (-1.0, 0.0, 1.0),
+        (-1.0, -1.0, s2),
+        (0.0, -1.0, 1.0),
+        (1.0, -1.0, s2),
+        (1.0, 0.0, 1.0),
+    ];
+    let meridian = [(0.0, -1.0, 1.0), (1.0, -1.0, s2), (1.0, 0.0, 1.0), (1.0, 1.0, s2), (0.0, 1.0, 1.0)];
+    let at = |p: [f64; 3]| {
+        let mut q = [0.0; 3];
+        for (i, row) in turn.iter().enumerate() {
+            q[i] = row[0] * p[0] + row[1] * p[1] + row[2] * p[2] + shift[i];
+        }
+        q
+    };
+    let mut lines = Vec::<String>::new();
+    let mut point = |q: [f64; 3]| {
+        lines.push(format!("CARTESIAN_POINT('',({:.17},{:.17},{:.17}))", q[0], q[1], q[2]));
+        lines.len()
+    };
+    let south = point(at([0.0, 0.0, -1.25 * r]));
+    let north = point(at([0.0, 0.0, 1.25 * r]));
+    let mut ids = vec![vec![0usize; 5]; 9];
+    for (i, &(cx, cy, _)) in round.iter().enumerate().take(8) {
+        for (j, &(ax, az, _)) in meridian.iter().enumerate() {
+            ids[i][j] = match j {
+                0 => south,
+                4 => north,
+                _ => point(at([r * ax * cx, r * ax * cy, 1.25 * r * az])),
+            };
+        }
+    }
+    ids[8] = ids[0].clone();
+    let refs = |row: &[usize]| row.iter().map(|k| format!("#{k}")).collect::<Vec<_>>().join(",");
+    let weights = |wu: f64| meridian.iter().map(|&(_, _, wv)| format!("{:.17}", wu * wv)).collect::<Vec<_>>().join(",");
+    let net = ids.iter().map(|row| format!("({})", refs(row))).collect::<Vec<_>>().join(",");
+    let net_w = round.iter().map(|&(_, _, wu)| format!("({})", weights(wu))).collect::<Vec<_>>().join(",");
+    let meridian_row = ids[0].clone();
+    let mut add = |s: String| -> usize {
+        lines.push(s);
+        lines.len()
+    };
+    let surface = add(format!(
+        "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({net}),.UNSPECIFIED.,.U.,.U.,.U.)B_SPLINE_SURFACE_WITH_KNOTS((3,2,2,2,3),(3,2,3),(0.,0.25,0.5,0.75,1.),(0.,0.5,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({net_w}))REPRESENTATION_ITEM('')SURFACE())"
+    ));
+    let (v_south, v_north) = (add(format!("VERTEX_POINT('',#{south})")), add(format!("VERTEX_POINT('',#{north})")));
+    let curve = add(format!(
+        "(BOUNDED_CURVE()B_SPLINE_CURVE(2,({}),.UNSPECIFIED.,.F.,.U.)B_SPLINE_CURVE_WITH_KNOTS((3,2,3),(0.,0.5,1.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({}))REPRESENTATION_ITEM(''))",
+        refs(&meridian_row),
+        weights(1.0)
+    ));
+    let ctx2 = add("(GEOMETRIC_REPRESENTATION_CONTEXT(2)PARAMETRIC_REPRESENTATION_CONTEXT()REPRESENTATION_CONTEXT('2D SPACE',''))".into());
+    let mut pcurve = |u: f64| -> usize {
+        let a = add(format!("CARTESIAN_POINT('',({u:.1},0.))"));
+        let b = add(format!("CARTESIAN_POINT('',({u:.1},1.))"));
+        let line = add(format!("B_SPLINE_CURVE_WITH_KNOTS('',1,(#{a},#{b}),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.)"));
+        let rep = add(format!("DEFINITIONAL_REPRESENTATION('',(#{line}),#{ctx2})"));
+        add(format!("PCURVE('',#{surface},#{rep})"))
+    };
+    let (p0, p1) = (pcurve(0.0), pcurve(1.0));
+    let seam = add(format!("SEAM_CURVE('',#{curve},(#{p0},#{p1}),.CURVE_3D.)"));
+    let edge = add(format!("EDGE_CURVE('',#{v_south},#{v_north},#{seam},.T.)"));
+    let back = add(format!("ORIENTED_EDGE('',*,*,#{edge},.F.)"));
+    let ahead = add(format!("ORIENTED_EDGE('',*,*,#{edge},.T.)"));
+    let edge_loop = add(format!("EDGE_LOOP('',(#{back},#{ahead}))"));
+    let bound = add(format!("FACE_OUTER_BOUND('',#{edge_loop},.T.)"));
+    let face = add(format!("ADVANCED_FACE('',(#{bound}),#{surface},.T.)"));
+    let shell = add(format!("CLOSED_SHELL('',(#{face}))"));
+    let solid = add(format!("MANIFOLD_SOLID_BREP('ball',#{shell})"));
+    let u1 = add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))".into());
+    let u2 = add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))".into());
+    let u3 = add("(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.))".into());
+    let unc = add(format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(4.E-5),#{u1},'distance_accuracy_value','confusion accuracy')"));
+    let ctx = add(format!(
+        "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{unc}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{u1},#{u2},#{u3}))REPRESENTATION_CONTEXT('c','3D'))"
+    ));
+    add(format!("ADVANCED_BREP_SHAPE_REPRESENTATION('ball',(#{solid}),#{ctx})"));
+    let body: String = lines.iter().enumerate().map(|(i, s)| format!("#{}={s};\n", i + 1)).collect();
+    format!(
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('t'),'2;1');\nFILE_NAME('t.step','2026-01-01T00:00:00',(''),(''),'','','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n{body}ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+}
+
+/// #27204: a ball of radius 10 stretched 1.25 times along z, turned and moved to
+/// (1e5, -2e5, 5e4), reads back whole with the volume and area it has, as it does unmoved: the
+/// prolate spheroid of semi-axes a = 10 and c = 12.5 has volume 4/3 π a² c = 5000π/3 and area
+/// 2π a² (1 + c / (a e) · asin e) with e = √(1 − a²/c²) = 0.6. Before, the revolution's frame was
+/// built 206 000 mm along the axis from the ball, its x axis leaned along the axis by about
+/// 1e-12, and the whole surface moved about 3e-7 mm towards the axis: both readings fell by
+/// about 5e-8 of themselves, and the poles opened into small circles that SMLib's pole check
+/// reported as close to singular.
+#[test]
+fn a_stretched_ball_moved_far_out_keeps_its_volume_and_area() {
+    use std::f64::consts::PI;
+    let (a, c) = (10.0_f64, 12.5_f64);
+    let e = (1.0 - (a / c).powi(2)).sqrt();
+    let volume = 4.0 / 3.0 * PI * a * a * c;
+    let area = 2.0 * PI * a * a * (1.0 + c / (a * e) * e.asin());
+    let turn = [[0.6, -0.224, 0.768], [0.8, 0.168, -0.576], [0.0, 0.96, 0.28]];
+    for (name, shift) in [("turned", [0.0; 3]), ("turned and moved far out", [1.0e5, -2.0e5, 5.0e4])] {
+        let imported = step_import(&moved_ball_file(a, turn, shift)).unwrap();
+        assert_eq!(imported.bodies.len(), 1, "{name}: {:?}", imported.warnings);
+        let body = &imported.bodies[0];
+        assert!(body.closed && body.refused.is_none(), "{name}: {:?}", imported.warnings);
+        assert!(!imported.warnings.iter().any(|w| w.contains("singular")), "{name}: {:?}", imported.warnings);
+        let m = measure(&body.body).unwrap();
+        assert!(rel(m.volume, volume) < 1e-9, "{name}: volume {} against {volume}", m.volume);
+        assert!(rel(m.area, area) < 1e-9, "{name}: area {} against {area}", m.area);
+    }
+}
+
 /// Oracle `77-fillet-variable-linear`: a linear variable fillet (2 → 5 mm along a 40 mm box edge)
 /// exports as a rational B-spline surface whose exact support is a tilted cone trimmed obliquely by
 /// the `x = 0` and `x = 40` end planes. Re-importing it recognises the cone cleanly with zero
