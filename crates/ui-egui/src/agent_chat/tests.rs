@@ -5549,7 +5549,7 @@ fn a_huge_selection_is_counted_not_dropped_silently() {
         Sel::Face { body: "Nope".into(), index: usize::MAX, point: cad_values::Vec3::new(f64::NAN, f64::INFINITY, 0.0) },
         Sel::Edge { body: "Nope".into(), index: 7, point: cad_values::Vec3::new(0.0, 0.0, 0.0) },
         Sel::Feature { id: u64::MAX },
-        Sel::Plane { name: "XY".into() },
+        Sel::Plane { name: "XY".into(), feature: None },
         Sel::SketchCurve { id: "c1".into(), sketch: None },
     ];
     let described = context::describe(&mut session, &odd);
