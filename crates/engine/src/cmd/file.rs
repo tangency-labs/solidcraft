@@ -3277,10 +3277,10 @@ fn missing_save_cache(
     } else if s.model.state().bodies.is_empty() {
         if let Some(reason) = first_error() {
             reason
-        } else if s.model.state().sketches.iter().any(|sketch| sketch.sketch.wires.iter().any(|wire| wire.ink_diameter.is_some())) {
-            return None;
         } else {
-            "there are no evaluated bodies to cache".into()
+            // No bodies and no failing feature (sketches only, or ink): no geometry to lose, and
+            // reopening rebuilds nothing slow, so there is nothing to tell the user (T-4784).
+            return None;
         }
     } else if let Some(refusal) = solidcraft_io::take_last_cache_refusal() {
         refusal
