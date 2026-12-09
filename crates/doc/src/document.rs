@@ -765,7 +765,7 @@ pub struct Extent {
     pub to_snapped_face: bool,
     /// To Next: each part of the profile runs on until it first meets a solid body's material,
     /// or, where it starts inside it, until it leaves it, instead of `distance`. Off in every
-    /// design saved before it (`format/pending/extrude-to-next.rs`).
+    /// design saved before it (`format/v85/extrude-to-next.rs`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub to_next: bool,
 }

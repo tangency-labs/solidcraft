@@ -1,1 +1,0 @@
-exchange: a STEP vertex on its face, at an edge whose curve ends off that face, takes the least tolerance the check takes for its gap from the curve's end (#29152)

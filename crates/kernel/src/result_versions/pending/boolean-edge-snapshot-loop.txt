@@ -1,1 +1,0 @@
-boolean: snapshots an edge's curve before splitting it while closing an intersection loop (#28719)
