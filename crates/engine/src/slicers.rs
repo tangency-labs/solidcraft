@@ -771,12 +771,14 @@ const MAX_PLIST_BYTES: u64 = 256 * 1024;
 /// or neither value has a version in it.
 fn bundle_version(app: &Path) -> Option<String> {
     use std::io::Read as _;
-    // A link to a pipe or a device says it is empty and never ends: only a file is read, and no
-    // more of it than a property list may take.
-    let file = std::fs::File::open(app.join("Contents/Info.plist")).ok()?;
-    if !file.metadata().ok()?.is_file() {
+    // A link to a pipe or a device says it is empty and never ends, and opening a pipe waits for a
+    // writer: only a file is opened (the link followed), and no more of it is read than a property
+    // list may take.
+    let plist = app.join("Contents/Info.plist");
+    if !std::fs::metadata(&plist).ok()?.is_file() {
         return None;
     }
+    let file = std::fs::File::open(plist).ok()?;
     let mut text = String::new();
     file.take(MAX_PLIST_BYTES + 1).read_to_string(&mut text).ok()?;
     if text.len() as u64 > MAX_PLIST_BYTES {
@@ -1900,7 +1902,7 @@ mod tests {
     }
 
     /// An `Info.plist` larger than a property list may be is not read, and one that is not a file
-    /// (a folder, or on Unix a pipe that would never end) gives no version.
+    /// (a folder, or on Unix a pipe nothing writes to) gives no version at once.
     #[test]
     fn an_info_plist_too_large_or_not_a_file_gives_no_version() {
         let root = scratch("plist-limits");
@@ -1914,24 +1916,17 @@ mod tests {
         let folder = root.join("Folder.app");
         std::fs::create_dir_all(folder.join("Contents/Info.plist")).unwrap();
         assert_eq!(bundle_version(&folder), None);
+        // A pipe with nothing writing to it: opening it would wait for ever, so it is never opened.
         #[cfg(unix)]
         {
             let pipe = root.join("Pipe.app/Contents/Info.plist");
             std::fs::create_dir_all(pipe.parent().unwrap()).unwrap();
-            let made = std::process::Command::new("mkfifo").arg(&pipe).status().unwrap();
-            assert!(made.success());
-            // Opening a pipe for reading waits for a writer: one that writes forever stands in for a device.
-            let writer = std::thread::spawn({
-                let pipe = pipe.clone();
-                move || {
-                    use std::io::Write as _;
-                    if let Ok(mut w) = std::fs::OpenOptions::new().write(true).open(&pipe) {
-                        while w.write_all(&[b' '; 4096]).is_ok() {}
-                    }
-                }
-            });
-            assert_eq!(bundle_version(&root.join("Pipe.app")), None);
-            writer.join().unwrap();
+            assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let app = root.join("Pipe.app");
+            std::thread::spawn(move || tx.send(bundle_version(&app)));
+            // Only a guard: a hang fails the test instead of stopping it.
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(None), "the pipe was opened");
         }
         std::fs::remove_dir_all(root).unwrap();
     }
