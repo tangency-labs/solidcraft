@@ -810,7 +810,11 @@ fn draw_form(h: &mut Harness, d: &mut Dialog, command: &str) {
             vec![egui::Event::PointerMoved(pos), button(true), button(false)]
         });
         let mut out = h.ctx.run_ui(
-            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 1600.0))), events, ..Default::default() },
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 1600.0))),
+                events,
+                ..Default::default()
+            },
             |ui| {
                 ui.set_width(264.0);
                 ui_kit::scope(ui, |ui| {
