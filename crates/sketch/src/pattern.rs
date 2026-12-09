@@ -829,7 +829,7 @@ fn rotate(c: Vec2, ang: f64) -> impl Fn(Vec2) -> Vec2 {
 }
 
 /// Each id's first index, as `position` finds it.
-fn first_index<'a>(ids: impl Iterator<Item = &'a str>) -> std::collections::HashMap<&'a str, usize> {
+pub(crate) fn first_index<'a>(ids: impl Iterator<Item = &'a str>) -> std::collections::HashMap<&'a str, usize> {
     let mut map = std::collections::HashMap::new();
     for (i, id) in ids.enumerate() {
         map.entry(id).or_insert(i);
