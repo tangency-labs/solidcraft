@@ -7947,8 +7947,10 @@ fn cube_with_a_top_edge_dipping_at_a_corner(dip: f64, lift: f64, uncertainty: f6
 /// reached only what the file states, so the record check refused the vertex (SmBrep tests #0
 /// and #2, Edge/Vertex gap), and so did the first feature on the imported part (#29152: the
 /// 14 x 9 x 5 box, an edge dipping 1.8568221e-6 mm at a vertex written 7e-13 mm above its face,
-/// the file stating 5e-7 mm). The corner (10, 10, 10) lies `dip + lift` off the dipping edge's
-/// end, which needs a record tolerance past four times that; its cover is at most
+/// the file stating 5e-7 mm). The corner (10, 10, 10) lies off the dipping edge's end by its
+/// distance from that edge's LINE, `(dip + lift) 10 / sqrt(100 + dip^2)`, which needs a record
+/// tolerance past four times that. It takes the least the check takes (twice
+/// `geom::tol::vertex_tol_covering_gap`), no more, so it stays well inside
 /// `CHECKED_GAP_FACTOR` x `VERTEX_GAP_MARGIN` (6) times the edge's gap at that end, `dip`. The
 /// dipping edge's other end, (0, 10, 10), takes the raised edge's tolerance; the six corners off
 /// that edge lie on their curves' ends (`lift` off for the edges written to the corner, which
@@ -7961,8 +7963,12 @@ fn a_vertex_on_its_faces_off_its_edges_end_covers_its_gap_from_that_end() {
         assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
         let (corner, others): (Vec<_>, Vec<_>) = s.brep.vertices.iter().partition(|v| v.point[0] > 5.0 && v.point[1] > 5.0 && v.point[2] > 5.0);
         assert_eq!((corner.len(), others.len()), (1, 7));
-        assert!(corner[0].tolerance > CHECKED_GAP_FACTOR * (dip + lift), "{dip}: {:?}", corner[0]);
-        assert!(corner[0].tolerance <= CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * dip * (1.0 + 1e-9), "{dip}: {:?}", corner[0]);
+        let gap = (dip + lift) * 10.0 / (100.0 + dip * dip).sqrt();
+        let [x, y, z] = corner[0].point;
+        let least = 2.0 * solidcore::geom::tol::vertex_tol_covering_gap(dip + lift, solidcore::geom::vector3d::Vec3::new(x, y, z));
+        assert!(corner[0].tolerance > CHECKED_GAP_FACTOR * gap, "{dip}: {:?}", corner[0]);
+        assert!(corner[0].tolerance <= least * (1.0 + 1e-9), "{dip}: {:?} past {least}", corner[0]);
+        assert!(least < CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * dip, "{dip}: {least}");
         let off_the_edge: Vec<_> = others.iter().filter(|v| !(v.point[0] < 5.0 && v.point[1] > 5.0 && v.point[2] > 5.0)).collect();
         assert_eq!(off_the_edge.len(), 6);
         for v in off_the_edge {
