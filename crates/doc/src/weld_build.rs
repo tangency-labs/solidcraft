@@ -1004,22 +1004,36 @@ fn on_stack<T>(
 
 /// A resistance spot's site.
 enum SpotOn {
-    /// Flush and square, or on curved sheets: [`spot_site_curved`]'s.
-    Flush(SpotSite),
-    /// On flat sheets with something off (W24): [`spot_site_as_found`]'s.
+    /// Where the sheets touch along the spot's line (flush, a face tilted, or curved):
+    /// [`spot_site_curved`]'s, built exactly on the faces, with the tilts told.
+    Exact { site: SpotSite, notices: Vec<SpotNotice> },
+    /// On flat sheets apart or pressed together (W24): [`spot_site_as_found`]'s.
     Found(SpotFound),
+}
+
+/// Whether `notices` put a sheet past the stack's second apart from or pressed into the one
+/// before it: on sheets found by the spot's line (not picked), that sheet is another part, not
+/// one of the stack.
+fn apart_past_second(notices: &[SpotNotice]) -> bool {
+    notices.iter().any(|n| matches!(*n, SpotNotice::Gap { sheet, .. } | SpotNotice::Overlap { sheet, .. } if sheet >= 2))
 }
 
 /// The site of a resistance spot of `d` at `at` on face `face` of the first of `sheets`: as found
 /// (#24180 W24) on flat sheets, where the agreed rule is that inside the zone tolerance the joint
-/// counts as flush, beyond it the spot builds with a notice; on curved sheets
-/// [`spot_site_curved`]'s, a gap or an overlap there refused with the size measured and the fix.
+/// counts as flush, beyond it the spot builds with a notice: where the sheets touch (a face tilted
+/// at most) on [`spot_site_curved`]'s site, built exactly on the faces, else fitted across the
+/// gaps; on curved sheets [`spot_site_curved`]'s, a gap or an overlap there refused with the size
+/// measured and the fix.
 fn resistance_spot_site(sheets: &[&Body], face: usize, at: [f64; 3], d: f64) -> Result<SpotOn> {
     match spot_site_as_found(sheets, 0, face, at, d) {
-        Ok(found) if found.notices.is_empty() => Ok(SpotOn::Flush(spot_site_curved(sheets, 0, face, at, d)?)),
-        Ok(found) => Ok(SpotOn::Found(found)),
+        // touching, square or tilted: the curved site builds on the faces exactly
+        Ok(found) => match spot_site_curved(sheets, 0, face, at, d) {
+            Ok(site) => Ok(SpotOn::Exact { site, notices: found.notices }),
+            Err(SpotRefusal::SheetsApart { .. } | SpotRefusal::SheetsOverlap { .. }) => Ok(SpotOn::Found(found)),
+            Err(e) => Err(e.into()),
+        },
         Err(SpotRefusal::FaceNotFlat { .. }) => match spot_site_curved(sheets, 0, face, at, d) {
-            Ok(site) => Ok(SpotOn::Flush(site)),
+            Ok(site) => Ok(SpotOn::Exact { site, notices: Vec::new() }),
             Err(refused @ (SpotRefusal::SheetsApart { .. } | SpotRefusal::SheetsOverlap { .. })) => {
                 Err(apart_on_curved(sheets, 0, face, at, d)?.unwrap_or(refused).into())
             }
@@ -1081,13 +1095,23 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     match heat(s)? {
         Heat::Resistance => {
             for &(face, at) in &places {
-                // as found (W24) on flat sheets, else on curved ones
-                let (on, order) = on_stack(top, face, &named_sheets, picked_below, at, parts, |sheets| resistance_spot_site(sheets, face, at, d))?;
+                // as found (W24) on flat sheets, else on curved ones; on sheets found (not picked),
+                // one apart past the second is not of the stack
+                let (on, order) = on_stack(top, face, &named_sheets, picked_below, at, parts, |sheets| {
+                    let on = resistance_spot_site(sheets, face, at, d)?;
+                    match &on {
+                        SpotOn::Found(found) if !picked_below && apart_past_second(&found.notices) => {
+                            Err(WeldBuildRefusal::Picks("a sheet found under the spot lies apart from the stack"))
+                        }
+                        _ => Ok(on),
+                    }
+                })?;
                 let sheets: Vec<&Body> = order.iter().map(|&i| parts[i].1).collect();
                 match on {
-                    SpotOn::Flush(site) => {
+                    SpotOn::Exact { site, notices } => {
                         let style = spot_look(s).style().within(d, site.room);
                         built.bodies.extend(spot_weld_on(&sheets, &site, d, style)?.into_iter().map(|x| x.body));
+                        built.notices.extend(notices.iter().map(|&n| fit_up(n, None, &order, parts)));
                     }
                     SpotOn::Found(found) => {
                         let style = spot_look(s).style().within(d, found.site.room);
@@ -1117,10 +1141,18 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
                 return Err(WeldBuildRefusal::Picks("a projection weld's projections are picked on one face"));
             }
             let projections = places.iter().map(|&(_, at)| Projection { at, shape: ProjectionShape::Round { d1: d } }).collect::<Vec<_>>();
-            let order = spot_stack(top, face, &named_sheets, first, parts)?;
-            let sheets: Vec<&Body> = order.iter().map(|&i| parts[i].1).collect();
+            let mut order = spot_stack(top, face, &named_sheets, first, parts)?;
             // the dimple on the picked face, the first sheet's outer face; as found (W24)
-            let found = projection_weld_as_found(&sheets, 0, face, &projections, Some(SpotSide::Lower))?;
+            let weld = |order: &[usize]| {
+                let sheets: Vec<&Body> = order.iter().map(|&i| parts[i].1).collect();
+                projection_weld_as_found(&sheets, 0, face, &projections, Some(SpotSide::Lower))
+            };
+            let mut found = weld(&order)?;
+            // on sheets found (not picked), one apart past the second is not of the stack
+            if !picked_below && order.len() > 2 && apart_past_second(&found.notices.iter().map(|n| n.notice).collect::<Vec<_>>()) {
+                order.truncate(2);
+                found = weld(&order)?;
+            }
             built.bodies.extend(found.pieces.into_iter().flatten().map(|x| x.body));
             built.notices.extend(found.notices.iter().map(|n| fit_up(n.notice, Some(n.projection), &order, parts)));
         }

@@ -539,6 +539,69 @@ fn resistance_welds_on_sheets_apart_build_and_tell_the_gap() {
     }
 }
 
+/// W24 wiring review: a spot and a projection weld from one click on the upper sheet's top, no sheet
+/// below named, over a bracket 3.5 below the flush pair (found by the spot's line too): the bracket
+/// lies apart from the stack, so it is not one of it. Each builds on the two sheets as without
+/// the bracket, a ball look included (a ball takes two sheets), and tells nothing.
+#[test]
+fn a_part_found_apart_under_a_one_click_spot_is_not_of_its_stack() {
+    let [lower, upper] = sheets(false);
+    let bracket = block([-20.0, -20.0, -6.0], [20.0, 20.0, -5.0]);
+    let top = face_at(&upper, UP, [0.0, 0.0, 2.5]);
+    for (process, look, size) in [(None, "marks_ball", 5.0), (None, "marks", 5.0), (Some("23"), "marks", 4.0)] {
+        let points = [[2.0, 3.0, 2.5], [-8.0, -6.0, 2.5]];
+        let picks = points.iter().map(|&p| face("upper", top, p)).collect();
+        let s = saved("spot", &[("d", size)], vec![("point", picks)], |s| {
+            s.process = process.map(Into::into);
+            s.spot_look = look.into();
+        });
+        let with =
+            build_weld(&s, &[("lower", &lower), ("upper", &upper), ("bracket", &bracket)]).unwrap_or_else(|e| panic!("{process:?} {look}: {e}"));
+        assert!(with.notices.is_empty(), "{process:?} {look}: {:?}", with.notices);
+        let without = built(&s, &[("lower", &lower), ("upper", &upper)]);
+        assert_eq!(with.bodies.len(), without.len(), "{process:?} {look}");
+        for (a, b) in with.bodies.iter().zip(&without) {
+            let (va, vb) = (a.volume_at(1e-9).unwrap(), b.volume_at(1e-9).unwrap());
+            assert!((va - vb).abs() <= 1e-6 * vb, "{process:?} {look}: {va} against {vb}");
+        }
+    }
+}
+
+/// W24 wiring review: a spot under an upper sheet tilted 5° about y through the spot (touching
+/// it there), picked on the lower sheet's underside, is built exactly on the faces (the curved
+/// site's bodies, the pin cut by the tilted face) and tells both of the upper sheet's faces
+/// tilted by 5°.
+#[test]
+fn a_spot_under_a_tilted_sheet_touching_it_is_exact_and_tells_the_tilt() {
+    let lower = sheet(0.0, 1.5);
+    let tilted = solidcraft_kernel::transform_matrix(
+        &sheet(1.5, 1.0),
+        solidcraft_kernel::affine::rotation([0.0, 0.0, 1.5], [0.0, 1.0, 0.0], 5f64.to_radians()).unwrap(),
+    )
+    .unwrap();
+    let under = face_at(&lower, [0.0, 0.0, -1.0], [0.0; 3]);
+    let s =
+        saved("spot", &[("d", 5.0)], vec![("point", vec![face("lower", under, [0.0; 3])]), ("area", vec![face("upper", 0, [0.0, 0.0, 1.5])])], |s| {
+            s.spot_look = "marks_pin".into()
+        });
+    let got = build_weld(&s, &[("lower", &lower), ("upper", &tilted)]).unwrap();
+    assert_eq!(got.notices.len(), 2, "{:?}", got.notices);
+    for n in &got.notices {
+        let WeldNotice::FitUp { part, notice: SpotNotice::Tilted { angle, .. }, .. } = n else {
+            panic!("{n:?}");
+        };
+        assert!(part == "upper" && (angle - 5f64.to_radians()).abs() < 1e-9, "{n:?}");
+    }
+    let site = crate::weld_spot::spot_site_curved(&[&lower, &tilted], 0, under, [0.0; 3], 5.0).unwrap();
+    let style = crate::weld_spot::SpotLook::MarksThinPin.style().within(5.0, site.room);
+    let want = crate::weld_spot::spot_weld_on(&[&lower, &tilted], &site, 5.0, style).unwrap();
+    assert_eq!(got.bodies.len(), want.len());
+    for (a, b) in got.bodies.iter().zip(&want) {
+        let (va, vb) = (a.volume_at(1e-9).unwrap(), b.body.volume_at(1e-9).unwrap());
+        assert!((va - vb).abs() <= 1e-6 * vb, "{va} against {vb}");
+    }
+}
+
 #[test]
 fn a_fusion_spot_builds_from_its_record() {
     let build = |there| on_sheets("spot", Some("521"), &[("d", 3.0)], "point", &[[2.0, 3.0, 2.5]], there);
