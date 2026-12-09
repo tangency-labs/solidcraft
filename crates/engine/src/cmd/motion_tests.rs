@@ -4624,7 +4624,7 @@ fn route_check_reports_where_a_cable_of_set_length_is_too_short() {
 /// its least-bending shape is the R20 quarter circle about (−10, 30, 12), whose midpoint is
 /// (√200 − 10, 30 − √200, 12). A grounded 1 mm cube centred exactly there is reserved space the
 /// solved cable's centreline passes through, while the anchor polyline's chord misses it.
-fn r20_hinge() -> Session {
+fn r20_hinge(cube_off_arc: f64) -> Session {
     let mut s = Session::default();
     for name in ["A", "B"] {
         run(&mut s, "component.activate", json!({"component": "root"}));
@@ -4657,7 +4657,11 @@ fn r20_hinge() -> Session {
     );
     run(&mut s, "component.create", json!({"name": "Reserved block", "activate": true, "grounded": true}));
     let mid = 200.0f64.sqrt();
-    run(&mut s, "solid.box", json!({"center": [mid - 10.0, 30.0 - mid, 12.0], "length": 1, "width": 1, "height": 1, "body_name": "Reserved block"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"center": [mid - 10.0 + cube_off_arc, 30.0 - mid, 12.0], "length": 1, "width": 1, "height": 1, "body_name": "Reserved block"}),
+    );
     run(&mut s, "component.activate", json!({"component": "root"}));
     s
 }
@@ -4667,7 +4671,7 @@ fn r20_hinge() -> Session {
 /// about what it measured (#3719).
 #[test]
 fn route_check_reports_where_the_solved_cable_overlaps_a_part() {
-    let mut s = r20_hinge();
+    let mut s = r20_hinge(0.0);
     let solved = run(
         &mut s,
         "route.check",
@@ -4707,7 +4711,7 @@ fn route_check_reports_where_the_solved_cable_overlaps_a_part() {
 /// the shortfall, counts them undecided, and never reads their absence as clear.
 #[test]
 fn solved_interference_marks_poses_where_no_cable_body_stands() {
-    let mut s = r20_hinge();
+    let mut s = r20_hinge(0.0);
     let checked = run(
         &mut s,
         "route.check",
@@ -4725,12 +4729,34 @@ fn solved_interference_marks_poses_where_no_cable_body_stands() {
     assert_eq!(si["undecided"].as_u64(), Some(3), "{checked}");
 }
 
+/// A part the cable stands clear of while their boxes still overlap: the verdict comes from the
+/// kernel's certified check, not the boxes-apart shortcut. The cube moved 2.5 mm along the arc
+/// from its midpoint sits inside the cable's box at every pose, while its nearest corner stays
+/// ≈1.8 mm from the centreline — past the cable's 1 mm radius, so nothing is shared.
+#[test]
+fn solved_interference_certifies_a_part_apart_where_their_boxes_still_overlap() {
+    let mut s = r20_hinge(2.5);
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hinge cable", "od": 2, "solved_against": ["Reserved block:1"], "joint": "Turn", "from": 0, "to": -10, "samples": 11}),
+    );
+    let si = &checked["solved_interference"];
+    assert_eq!(si["decided"].as_u64(), Some(11), "{checked}");
+    assert_eq!(si["undecided"].as_u64(), Some(0), "{checked}");
+    let samples = si["samples"].as_array().unwrap();
+    assert!(
+        samples.iter().all(|s| s["parts"][0]["result"] == "no_overlap" && s["parts"][0].get("volume_mm3").is_none() && s["unbuilt"].is_null()),
+        "{checked}"
+    );
+}
+
 /// A motion the mechanism stops short of is checked where it actually stopped: the stopped
 /// pose reports the joint's held value, not the one it asked for, and the poses past the stop
 /// are absent, never guessed.
 #[test]
 fn solved_interference_reports_the_pose_the_motion_actually_reached() {
-    let mut s = r20_hinge();
+    let mut s = r20_hinge(0.0);
     run(&mut s, "component.create", json!({"name": "Bumper", "activate": true, "grounded": true}));
     run(&mut s, "solid.box", json!({"corner": [6.0, 25.0, 4.0], "length": 2.0, "width": 4.0, "height": 2.0, "body_name": "Bumper"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
@@ -4765,7 +4791,7 @@ fn solved_interference_reports_the_pose_the_motion_actually_reached() {
 /// reply never turns an unanswered pair into a clear one, and the poses it did check stand.
 #[test]
 fn solved_interference_leaves_pairs_unchecked_when_its_budget_runs_out() {
-    let mut s = r20_hinge();
+    let mut s = r20_hinge(0.0);
     let checked = run(
         &mut s,
         "route.check",
@@ -4789,7 +4815,7 @@ fn solved_interference_leaves_pairs_unchecked_when_its_budget_runs_out() {
 /// nothing to check against.
 #[test]
 fn solved_against_is_refused_where_it_cannot_run() {
-    let mut s = r20_hinge();
+    let mut s = r20_hinge(0.0);
     let both = s
         .execute(
             "route.check",
