@@ -13,9 +13,10 @@ use crate::math::det;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use super::extrude::{
-    extrude_region, half_planes_about, level_on_plane, plane_gap, plane_rise,
-    symmetric_offset_intervals, symmetric_offset_probe_points, HOLDS_AXIS,
+    extrude_region, level_on_plane, plane_gap, plane_rise, symmetric_offset_intervals,
+    symmetric_offset_probe_points,
 };
+use super::extrude::{half_planes_about, HOLDS_AXIS};
 use super::extrude::{plane_raised, slab_sides};
 use super::measure::{equivalent, section};
 use super::placement::LoopPlacement;
