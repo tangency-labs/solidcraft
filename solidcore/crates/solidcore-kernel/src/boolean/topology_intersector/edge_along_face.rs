@@ -43,15 +43,17 @@
 //! kernel tells from E's direction: it has a corner there and is imprinted as before (the
 //! bead's two ends, where the fitted path turns the edge 0.5° into the cylinder).
 //!
-//! **All or nothing.** The decision is taken once for E and G, over all of G's curves in
-//! E's faces, after every pair is classified. Raising E for some grazing intervals and
+//! **All or nothing.** The decision is taken once for E, over the curves of every face of
+//! the other operand in E's faces, after every pair is classified: E has one tolerance, so
+//! a raise accepted for one face G would also cover the pieces another face leaves beside
+//! E. Raising E for some grazing intervals and
 //! leaving another one's sliver beside it would leave that sliver inside E's raised tube,
 //! where it is one more pair of sides within tolerance of each other (measured: raising E
 //! for a single interval of the issue's bead at radius 20.975, which builds without the
 //! rule, made that join fail). So when an interval grazes E and is not part of the chain
 //! (its bound is `LIMIT` body tolerances or more, or its other end turns away from E: a
 //! curve that leaves E for the inside of the face, as where two swept collars meet in
-//! #20408's join), nothing changes for E and G, and the curves are imprinted as before.
+//! #20408's join), nothing changes for E, and the curves are imprinted as before.
 //! Nothing changes either when no interval of the chain both leaves E and returns to it
 //! (both its ends on E): a single piece that runs beside E from inside the face to E's
 //! vertex is a curve arriving at the edge, not an edge weaving about the face (the rounded
@@ -67,7 +69,8 @@
 //! nets 4e-5 off their screw surfaces) have edges of each operand weaving about faces of
 //! the other; with the rule applied to both, one of the two cuts built a body 0.03 mm^3
 //! (5e-4) off its closed form, where it is refused by name without the rule. That cut
-//! stays refused (#23885).
+//! stays refused (#23885). A chain piece cut by a fitted face stops the rule for E like a
+//! grazing piece that is no part of the chain.
 //!
 //! **What it leaves alone.** An edge whose curve is a line or a conic is exact, not an
 //! approximation of where it should lie: a cut that takes a thin strip off a straight or a
@@ -143,8 +146,8 @@ fn side_classes<O>(pair: &FacePairIntersection<O>, second: bool) -> &[CurveClass
 /// parameters on the edge its two ends drop onto.
 type Run = (usize, usize, usize, [f64; 2]);
 
-/// For each open B-spline edge of either operand and each face of the other whose curves
-/// inside the edge's faces all lie within one certified distance of the edge, under
+/// For each open B-spline edge of either operand whose grazing curves from the other
+/// operand's faces, all of them exact, lie within one certified distance of the edge, under
 /// [`LIMIT`] body tolerances: raises the edge's tolerance to that distance and classifies
 /// those intervals as on the edge (module docs). Returns the number of intervals
 /// classified.
@@ -157,10 +160,11 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
     brep: &mut impl IntersectorBrepP2<O>,
     intersections: &mut [FacePairIntersection<O>],
 ) -> Result<usize> {
-    // the pairs that cut a face of each open B-spline edge, by the edge's operand, the
-    // edge and the other operand's face, with the handle the edge was first listed under
+    // the pairs that cut a face of each open B-spline edge, by the edge's operand and the
+    // edge, with the handle the edge was first listed under; each pair with whether the
+    // other operand's face is exact
     let mut spline: BTreeMap<(bool, EdgeId), bool> = BTreeMap::new();
-    let mut pairs_of: BTreeMap<(bool, EdgeId, O), (O, Vec<usize>)> = BTreeMap::new();
+    let mut pairs_of: BTreeMap<(bool, EdgeId), (O, Vec<(usize, bool)>)> = BTreeMap::new();
     for (pi, pair) in intersections.iter().enumerate() {
         if pair.2 {
             continue;
@@ -189,9 +193,6 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
                 },
                 _ => false,
             };
-            if !exact {
-                continue;
-            }
             for e in brep.face_edges(face)? {
                 let Some((eb, id)) = edge_of(&*brep, e) else {
                     continue;
@@ -207,17 +208,17 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
                 };
                 if is_spline {
                     pairs_of
-                        .entry((second, id, other))
+                        .entry((second, id))
                         .or_insert_with(|| (e, Vec::new()))
                         .1
-                        .push(pi);
+                        .push((pi, exact));
                 }
             }
         }
     }
 
     let mut merged = 0_usize;
-    for ((second, _, _other), (e, pairs)) in pairs_of {
+    for ((second, _), (e, pairs)) in pairs_of {
         k.check_cancelled(OP)?;
         let Some((eb, id)) = edge_of(&*brep, e) else {
             continue;
@@ -248,7 +249,7 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
         let mut gap = 0.0_f64;
         let mut any_returns = false;
         let mut all_near = true;
-        'pairs: for &pi in &pairs {
+        'pairs: for &(pi, exact) in &pairs {
             let Some(pair) = intersections.get(pi) else {
                 continue;
             };
@@ -271,11 +272,13 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
                     let tangent = cc.interval_tangent_to_edge(k, &*brep, ll, e, params)?;
                     let grazes = (touches[0] && tangent[0]) || (touches[1] && tangent[1]);
                     // written so that a NaN bound is not near
-                    if g < limit && tangent == [true, true] {
+                    if exact && g < limit && tangent == [true, true] {
                         any_returns |= touches == [true, true];
                         gap = gap.max(g);
                         runs.push((pi, kk, ll, params));
-                    } else if grazes {
+                    } else if grazes || (g < limit && tangent == [true, true]) {
+                        // a piece that grazes the edge and is no part of the chain, or a
+                        // piece of a chain cut by a fitted face
                         all_near = false;
                         break 'pairs;
                     }
