@@ -680,7 +680,9 @@ fn a_tooth_chamfer_leaves_a_note_where_it_does_not_go() {
     tooth_chamfer(&worm, &mut sp, ToothChamfer { size: 0.2, faces: ChamferFaces::Both }).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(sp.plan.bodies, before, "a worm pair is left plain");
     assert!(sp.notes.iter().any(|n| n == "tooth chamfer not applied to Gear A: worm"), "{:?}", sp.notes);
-    // A compound of two layers, face to face: three of its four ends chamfered.
+    // A compound of two layers 20 mm apart. Each face is 0.9 of the spacing (18 mm), so a 2 mm
+    // gap holding only the shaft separates them: no end lies inside the other layer, and all four
+    // ends are chamfered.
     let compound = vec![item(
         "E",
         ItemKind::Compound,
@@ -692,8 +694,7 @@ fn a_tooth_chamfer_leaves_a_note_where_it_does_not_go() {
     let before = count(&sp);
     let m = sp.gears.iter().map(|x| x.module).fold(f64::INFINITY, f64::min);
     tooth_chamfer(&compound, &mut sp, ToothChamfer { size: 0.3 * m, faces: ChamferFaces::Both }).unwrap_or_else(|e| panic!("{e}"));
-    eprintln!("compound ends chamfered: {}", count(&sp) - before);
-    assert_eq!(count(&sp) - before, 3, "each layer's free ends");
+    assert_eq!(count(&sp) - before, 4, "each layer's free ends");
 }
 
 /// Crossed helical items build two helical gears whose helix angles add up to the shaft angle

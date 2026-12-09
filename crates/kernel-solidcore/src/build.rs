@@ -1295,7 +1295,7 @@ fn corresponding(sections: &[(Plane, Loop2)], starts: bool) -> bool {
     let Some((p0, l0)) = sections.first() else { return false };
     let m = l0.segs.len();
     let normal = p0.normal();
-    let winding = |p: &Plane, l: &Loop2| l.is_ccw() == (cad_geom::vector::dot(p.normal().into(), normal.into()) > 0.0);
+    let winding = |p: &Plane, l: &Loop2| l.is_ccw() == (p.normal().dot(normal) > 0.0);
     let first = winding(p0, l0);
     if m < 2 || sections.iter().any(|(p, l)| l.segs.len() != m || winding(p, l) != first || l.segs.iter().any(|s| !(s.length() > 0.0))) {
         return false;
@@ -1310,7 +1310,7 @@ fn corresponding(sections: &[(Plane, Loop2)], starts: bool) -> bool {
     let mut before = dirs(p0, l0);
     for (p, l) in &sections[1..] {
         let here = dirs(p, l);
-        let fit = |k: usize| -> f64 { before.iter().enumerate().map(|(i, d)| cad_geom::vector::dot((*d).into(), here[(i + k) % m].into())).sum() };
+        let fit = |k: usize| -> f64 { before.iter().enumerate().map(|(i, d)| d.dot(here[(i + k) % m])).sum() };
         let own = fit(0);
         if (1..m).any(|k| fit(k) > own + 1e-9 * own.abs()) {
             return false;
