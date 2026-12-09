@@ -814,16 +814,24 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
     summarise(enforce(md, pass, mode.as_deref()))
 }
 
-/// The verdict `enforced`, also appended to the GitHub job summary when there is one: after
+/// The verdict `enforced`, also added to the GitHub job summary when there is one: after
 /// [`enforce`], so the summary has the mode's note that says why a finding does not block.
 fn summarise(enforced: Result<String, String>) -> Result<String, String> {
     if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
-        use std::io::Write as _;
-        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(summary) {
-            let _ = writeln!(file, "{}", enforced.as_ref().unwrap_or_else(|md| md));
-        }
+        let existing = std::fs::read_to_string(&summary).unwrap_or_default();
+        let _ = std::fs::write(&summary, summary_with(&existing, enforced.as_ref().unwrap_or_else(|md| md)));
     }
     enforced
+}
+
+/// The job summary `existing` with the area report `report` added. The workflows run one area
+/// after another in one step, each adding to the same summary: a mode's note that heads a later
+/// area's report goes to the top of the summary instead (once), so the reason a finding does not
+/// block is the first thing it says, above the reports of areas that passed before it.
+fn summary_with(existing: &str, report: &str) -> String {
+    let Some(rest) = report.strip_prefix(WARN_NOTE) else { return format!("{existing}{report}\n") };
+    let note = if existing.contains(WARN_NOTE) { String::new() } else { format!("{WARN_NOTE}\n\n") };
+    format!("{note}{existing}{}\n", rest.trim_start_matches('\n'))
 }
 
 /// The result-number check alone (`--versions-only`, pull requests and merge groups): each case's
@@ -2428,5 +2436,21 @@ echo 'RESULT'
         let mut none = String::new();
         assert!(unknown_acceptances(&mut none, &[], true));
         assert!(none.is_empty());
+    }
+
+    /// The mode's note starts the job summary when an area that passed reported before the area
+    /// whose finding it explains (review of #28191): the workflows run their areas one after another
+    /// into one summary. The note is put there once, and every report keeps its place below it.
+    #[test]
+    fn the_mode_note_starts_the_summary_above_earlier_areas() {
+        let first = summary_with("", "area a: passed");
+        let second = summary_with(&first, &format!("{WARN_NOTE}\n\narea b: slower"));
+        assert!(second.starts_with(WARN_NOTE), "{second}");
+        assert!(second.find("area a").unwrap() < second.find("area b").unwrap(), "{second}");
+        let third = summary_with(&second, &format!("{WARN_NOTE}\n\narea c: slower"));
+        assert_eq!(third.matches(WARN_NOTE).count(), 1, "{third}");
+        assert!(third.ends_with("area b: slower\narea c: slower\n"), "{third}");
+        // a run whose first area has the note reads as before
+        assert_eq!(summary_with("", &format!("{WARN_NOTE}\n\narea a")), format!("{WARN_NOTE}\n\narea a\n"));
     }
 }
