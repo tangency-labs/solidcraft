@@ -179,6 +179,20 @@ pub fn set_thread_fixes<'a>(
     Ok(())
 }
 
+/// Runs `f` with this thread's calls on exactly the fixes `fixes` ([`set_thread_fixes`] for a
+/// scope), putting back the thread's own setting after it, also when `f` panics: for a thread
+/// that work inside a call starts, whose calls run with that call's fixes.
+pub(crate) fn with_thread_fixes<R>(fixes: UpstreamFixes, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<UpstreamFixes>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            THREAD_FIXES.with(|f| f.set(self.0));
+        }
+    }
+    let _restore = Restore(THREAD_FIXES.with(|f| f.replace(Some(fixes))));
+    f()
+}
+
 /// Runs `f` with this thread's calls on "Certify geometry" `on` (solidcore's
 /// `Kernel::certify_geometry`), restoring the thread's own setting afterwards, also when `f`
 /// panics. A thread outside it certifies (every proof, as before the setting): the application

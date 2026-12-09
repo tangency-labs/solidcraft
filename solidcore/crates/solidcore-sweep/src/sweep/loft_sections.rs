@@ -3196,13 +3196,18 @@ fn checked_points(
     }
     let at = |x: usize, si: usize| places.get(x).and_then(|r| r.get(si)).copied();
     let near = |a: (f64, f64), b: (f64, f64)| {
+        #[cfg(test)]
+        count_checked(|c| c.near += 1);
         let d = (a.0 - b.0).abs();
         d.min(a.1 - d) < MIN_EDGE
     };
-    // Connectors come first in `labels`.
+    // Connectors come first in `labels`. Only the pairs that come within the tolerance on some
+    // section can meet on one (the rest neither coincide nor are the same), and they are tried
+    // in the order they always were.
     let mut same: Vec<Option<usize>> = vec![None; connectors.len()];
-    for c in 0..connectors.len() {
-        for d in 0..c {
+    let candidates = meeting_candidates(&places, connectors.len(), count);
+    for (c, earlier) in candidates.iter().enumerate() {
+        for &d in earlier {
             if same.get(d).copied().flatten().is_some() {
                 continue;
             }
@@ -3234,8 +3239,15 @@ fn checked_points(
             None => false,
         })
         .collect();
+    // Every section with the live points round it in one and the same order, well apart: every
+    // triple comes round the same way on all of them, and nothing is left to find.
+    if same_cyclic_order(&places, &live, count) {
+        return Ok(same);
+    }
     // Which way round three points come on a section: `None` where two of them meet.
     let turn = |x: usize, y: usize, z: usize, si: usize| -> Option<bool> {
+        #[cfg(test)]
+        count_checked(|c| c.turns += 1);
         let ((px, l), (py, _), (pz, _)) = (at(x, si)?, at(y, si)?, at(z, si)?);
         let (ry, rz) = ((py - px).rem_euclid(l), (pz - px).rem_euclid(l));
         (ry >= MIN_EDGE && rz >= MIN_EDGE && (ry - rz).abs() >= MIN_EDGE).then_some(ry < rz)
@@ -3267,6 +3279,159 @@ fn checked_points(
         }
     }
     Ok(same)
+}
+
+/// For each connector, the earlier connectors that come within [`MIN_EDGE`] of it (round the
+/// loop) on at least one section, in increasing order: a superset of those `checked_points`
+/// finds meeting on a section, ranked section by section instead of tried pair by pair. Every
+/// earlier connector where the places are not usable, or there is no section.
+fn meeting_candidates(
+    places: &[Vec<(f64, f64)>],
+    connectors: usize,
+    count: usize,
+) -> Vec<Vec<usize>> {
+    let all = || -> Vec<Vec<usize>> { (0..connectors).map(|c| (0..c).collect()).collect() };
+    if count == 0 {
+        return all();
+    }
+    let mut out: Vec<Vec<usize>> = vec![Vec::new(); connectors];
+    for si in 0..count {
+        let mut ranked: Vec<(f64, usize)> = Vec::new();
+        let mut total = 0.0;
+        for c in 0..connectors {
+            let Some(&(p, l)) = places.get(c).and_then(|r| r.get(si)) else {
+                return all();
+            };
+            if !(p.is_finite() && l.is_finite() && l > 0.0) {
+                return all();
+            }
+            total = l;
+            ranked.push((p, c));
+        }
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Wider than the tolerance, for what the rounding of the distances may move.
+        let reach = 2.0 * MIN_EDGE + total * 1e-9;
+        for (i, &(pi, ci)) in ranked.iter().enumerate() {
+            let mut meet = |cj: usize| {
+                if let Some(row) = out.get_mut(ci.max(cj)) {
+                    row.push(ci.min(cj));
+                }
+            };
+            for &(pj, cj) in ranked.iter().skip(i + 1) {
+                if pj - pi >= reach {
+                    break;
+                }
+                meet(cj);
+            }
+            // Round the end of the loop.
+            for &(pj, cj) in ranked.iter().skip(i + 1).rev() {
+                if pj - pi <= total - reach {
+                    break;
+                }
+                meet(cj);
+            }
+        }
+    }
+    for row in &mut out {
+        row.sort_unstable();
+        row.dedup();
+    }
+    out
+}
+
+/// Whether, on every section, the `live` points come round in the same order as on the first,
+/// each at least twice the tolerance (and a margin for rounding) from the next round the loop:
+/// then no two of them meet on any section and every three come round the same way on all.
+/// `false` when that cannot be told, and the triples must be tried one by one.
+fn same_cyclic_order(places: &[Vec<(f64, f64)>], live: &[usize], count: usize) -> bool {
+    if live.len() < 3 {
+        return true;
+    }
+    let mut first_order: Vec<usize> = Vec::new();
+    for si in 0..count {
+        #[cfg(test)]
+        count_checked(|c| c.ranked += live.len() as u64);
+        let mut ranked: Vec<(f64, usize)> = Vec::new();
+        let mut total = 0.0;
+        for (k, &x) in live.iter().enumerate() {
+            let Some(&(p, l)) = places.get(x).and_then(|r| r.get(si)) else {
+                return false;
+            };
+            if !(p.is_finite() && l.is_finite() && l > 0.0) {
+                return false;
+            }
+            total = l;
+            ranked.push((p, k));
+        }
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let gap = 2.0 * MIN_EDGE + total * 1e-9;
+        // From the last point round to the first. The span is taken off the length, rather than
+        // the first point added to it, so that a length near the largest float cannot overflow.
+        let wrap_gap = match (ranked.first(), ranked.last()) {
+            (Some(a), Some(b)) => total - (b.0 - a.0),
+            _ => return false,
+        };
+        let spaced = ranked
+            .windows(2)
+            .all(|w| matches!(w, [a, b] if b.0 - a.0 >= gap));
+        if !(wrap_gap >= gap) || !spaced {
+            return false;
+        }
+        // The order round the loop, started at the first live point.
+        let order: Vec<usize> = ranked.iter().map(|r| r.1).collect();
+        let Some(at_first) = order.iter().position(|&k| k == 0) else {
+            return false;
+        };
+        let turned = rotated(&order, at_first);
+        if si == 0 {
+            first_order = turned;
+        } else if turned != first_order {
+            return false;
+        }
+    }
+    #[cfg(test)]
+    count_checked(|c| c.same_order += 1);
+    true
+}
+
+#[cfg(test)]
+#[path = "loft_sections/checked_points_reference.rs"]
+mod checked_points_reference;
+
+/// What the order checks of [`checked_points`] did, for the tests to count.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CheckedCounts {
+    /// Tests of two connectors for meeting on a section.
+    near: u64,
+    /// Tests of three points for which way round they come on a section.
+    turns: u64,
+    /// Live points ranked round a section.
+    ranked: u64,
+    /// Times three or more live points were found in the same order round every section, and
+    /// the triples were not tried.
+    same_order: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CHECKED_COUNTS: std::cell::Cell<CheckedCounts> = const {
+        std::cell::Cell::new(CheckedCounts {
+            near: 0,
+            turns: 0,
+            ranked: 0,
+            same_order: 0,
+        })
+    };
+}
+
+#[cfg(test)]
+fn count_checked(f: impl FnOnce(&mut CheckedCounts)) {
+    CHECKED_COUNTS.with(|c| {
+        let mut v = c.get();
+        f(&mut v);
+        c.set(v);
+    });
 }
 
 /// The given loop of section `section` (its segments as given) with each connector's point a

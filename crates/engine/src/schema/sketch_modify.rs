@@ -769,6 +769,10 @@ pub struct OffsetParams {
     #[serde(default)]
     #[schemars(schema_with = "instances_schema")]
     pub instances: Option<Value>,
+    /// Make the offset curves construction geometry, which is not part of a profile. Default:
+    /// false.
+    #[serde(default)]
+    pub construction: Option<bool>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
@@ -823,8 +827,9 @@ impl OffsetParams {
         };
         let distance2 = length(p, "distance2")?;
         let instances = Self::instances(p)?;
+        let construction = flag(p, "construction")?;
         let sketch = sketch_of(p)?;
-        Ok(OffsetParams { curves, distance, side, chain, flip, direction, symmetric, distance2, instances, sketch })
+        Ok(OffsetParams { curves, distance, side, chain, flip, direction, symmetric, distance2, instances, construction, sketch })
     }
 
     /// `instances`, as `offset_instances` reads it before it looks at the design: a number is a
@@ -1529,6 +1534,10 @@ pub enum TrimOutcome {
         /// Single-line offsets whose linked extents the trim released.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         offset_released: Vec<String>,
+        /// The projected curve the kept piece follows when the model changes: the trim cut a live
+        /// copy of it and the curve itself stays, hidden, in its link.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        follows: Option<String>,
     },
 }
 
@@ -1541,6 +1550,14 @@ impl TrimOutcome {
             | TrimOutcome::Trimmed { offset_released, .. } => {
                 *offset_released = ids;
             }
+        }
+        self
+    }
+
+    /// The outcome with the projected curve the kept piece follows.
+    pub fn following(mut self, source: Option<String>) -> Self {
+        if let TrimOutcome::Trimmed { follows, .. } = &mut self {
+            *follows = source;
         }
         self
     }
@@ -1593,6 +1610,9 @@ pub struct BreakResult {
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Created>,
+    /// The projected curve the pieces follow when the model changes (it stays, hidden, in its link).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1606,6 +1626,10 @@ pub struct ExtendResult {
     pub moved: String,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// The projected curve the extended copy follows when the model changes (it stays, hidden, in
+    /// its link).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
