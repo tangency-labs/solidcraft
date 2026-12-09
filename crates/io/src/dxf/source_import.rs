@@ -108,7 +108,7 @@ pub(super) fn read(parsed: ParsedDxf, input_bytes: usize) -> Result<DxfFile<DxfS
 fn text_angle_deg(entity: &Ent) -> f64 {
     let rotation = entity.get(50);
     let vector = match (entity.get(11), entity.get(21)) {
-        (Some(x), Some(y)) if entity.kind == "MTEXT" && (x != 0.0 || y != 0.0) => y.atan2(x).to_degrees(),
+        (Some(x), Some(y)) if entity.kind == "MTEXT" && (x != 0.0 || y != 0.0) => Vec2::new(x, y).angle().to_degrees(),
         _ => return rotation.unwrap_or(0.0),
     };
     let position = |code| entity.f.iter().position(|(field, _)| *field == code);
