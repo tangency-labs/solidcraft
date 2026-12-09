@@ -1,0 +1,26 @@
+{
+  "en": {
+    "view_gizmo.axes": "World axes"
+  },
+  "ar": {
+    "view_gizmo.axes": "محاور العالم"
+  },
+  "de": {
+    "view_gizmo.axes": "Weltachsen"
+  },
+  "he": {
+    "view_gizmo.axes": "צירי העולם"
+  },
+  "ja": {
+    "view_gizmo.axes": "ワールド座標軸"
+  },
+  "ko": {
+    "view_gizmo.axes": "월드 축"
+  },
+  "vi": {
+    "view_gizmo.axes": "Trục thế giới"
+  },
+  "zh": {
+    "view_gizmo.axes": "世界坐标轴"
+  }
+}

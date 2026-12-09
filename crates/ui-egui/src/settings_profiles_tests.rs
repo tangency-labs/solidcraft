@@ -1171,7 +1171,7 @@ fn a_profile_carries_the_view_navigators_body_and_one_without_leaves_it_alone() 
     h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
     let body = h.app.session.world_state().unwrap().bodies[0].name.clone();
     // Not the defaults, so the profile has something to carry.
-    run(&mut h, "view.navigator", json!({"style": "custom", "body": body, "texture": "themed", "arrows": false, "home": false}));
+    run(&mut h, "view.navigator", json!({"style": "custom", "body": body, "texture": "themed", "arrows": false, "home": false, "axes": false}));
     run(&mut h, "settings.profile.save", json!({"name": "Gizmo"}));
     let exported = capture(&h.app, "Gizmo");
     assert!(exported["view_gizmo"]["v"].is_array(), "the body is carried in the profile as plain numbers: {}", exported["view_gizmo"]);
@@ -1181,10 +1181,16 @@ fn a_profile_carries_the_view_navigators_body_and_one_without_leaves_it_alone() 
     let mut other = Harness::new();
     run(&mut other, "settings.profile.save", json!({"name": "Plain"}));
     assert_eq!(run(&mut other, "settings.profile.import", json!({"profile": exported})), json!({"name": "Gizmo"}));
-    assert!(other.app.preferences.navigator_arrows && other.app.preferences.navigator_home, "before the profile: the defaults");
+    assert!(
+        other.app.preferences.navigator_arrows && other.app.preferences.navigator_home && other.app.preferences.navigator_axes,
+        "before the profile: the defaults"
+    );
     run(&mut other, "settings.profile.apply", json!({"name": "Gizmo"}));
     let shape = other.app.view_gizmo.shape.as_ref().expect("the profile brings the body along");
-    assert!(!other.app.preferences.navigator_arrows && !other.app.preferences.navigator_home, "and the arrows and Home");
+    assert!(
+        !other.app.preferences.navigator_arrows && !other.app.preferences.navigator_home && !other.app.preferences.navigator_axes,
+        "and the arrows, Home and the world axes"
+    );
     assert_eq!(shape.name, body);
     assert_eq!(shape.mesh.triangles.len(), h.app.view_gizmo.shape.as_ref().unwrap().mesh.triangles.len());
     assert_eq!(other.app.preferences.navigator_style, crate::prefs::NavigatorStyle::Custom);
@@ -1199,7 +1205,7 @@ fn a_profile_carries_the_view_navigators_body_and_one_without_leaves_it_alone() 
     broken["view_gizmo"] = json!({"name": "x", "v": "not base64!"});
     let checked = sanitize(&broken).unwrap();
     assert!(checked.get("view_gizmo").is_none());
-    broken["view_navigator"] = json!({"texture": "glossy", "arrows": "yes", "home": true, "extra": 1});
+    broken["view_navigator"] = json!({"texture": "glossy", "arrows": "yes", "home": true, "axes": "no", "extra": 1});
     assert_eq!(sanitize(&broken).unwrap()["view_navigator"], json!({"home": true}), "only what this version reads");
     assert_eq!(checked["preferences"]["navigator_style"], "custom");
 }
