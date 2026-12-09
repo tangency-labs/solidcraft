@@ -77,6 +77,7 @@ pub(crate) fn three_views_of(mut s: Session) -> (Session, [u64; 3]) {
             settings,
             reference_shown_percent: 0.0,
             centre_marks: None,
+            breaks: None,
             label: None,
             rotation: 0.0,
         })]);
@@ -4282,6 +4283,7 @@ fn section_of(
         settings: ViewOverrides::default(),
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     };
@@ -5541,6 +5543,46 @@ fn a_flat_view_inspects_as_flat() {
     assert_eq!((at["kind"].as_str(), at["why"].as_str()), (Some("none"), Some(refusal)));
 }
 
+/// View `id`'s text on its sheet, drawn at once: each run's text, where its baseline starts and its
+/// direction (radians).
+fn flat_texts(s: &Session, id: u64) -> Vec<(String, Vec2, f64)> {
+    let d = s.drawing("test").unwrap();
+    let built = crate::drawing_scene::build(s, d, d.view(id).unwrap().sheet).unwrap();
+    let items = built.scene.groups.iter().filter(|g| g.object == id).flat_map(|g| &g.items);
+    let text = |item: &solidcraft_geom::paper::Item| match item {
+        solidcraft_geom::paper::Item::Text(run) => Some((run.text.clone(), run.origin, run.angle)),
+        _ => None,
+    };
+    items.filter_map(text).collect()
+}
+
+/// RFC 0025 §4.6: once the model has a note on a bend, a flat view writes the bend's note along its
+/// bend line, as the flat DXF does; without one it writes nothing. The plate's one bend line runs
+/// along x, so its note reads left to right (angle 0), centred on the line's middle, its baseline
+/// half the 3.5 mm text height above the line. Deleting the note takes it off the view again.
+#[test]
+fn a_flat_view_writes_a_bend_note_along_its_bend_line() {
+    let mut s = sheet_plate();
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "body": "Plate", "scale": "1:1"}));
+    assert_eq!(flat_texts(&s, id), Vec::new(), "no notes in the model: no text on the view");
+    let added = in_the_model(&mut s, "sheet.bend_notes.add", json!({"body": "Plate"}));
+    let note = added["notes"][0].as_u64().expect("a note");
+    let texts = flat_texts(&s, id);
+    let written: String = texts.iter().map(|(text, ..)| text.as_str()).collect();
+    assert_eq!(written, "B1 UP 90° R1", "{texts:?}");
+    let (strokes, _) = flat_strokes(&s, id);
+    let bend: Vec<_> = strokes.iter().filter(|(_, dashes)| dashes.is_some()).flat_map(|(path, _)| path.iter().copied()).collect();
+    let line = line_box(bend.iter());
+    assert!(line.size().y.abs() < 1e-6, "the bend line runs along x: {line:?}");
+    let (_, start, angle) = texts[0].clone();
+    assert!(angle.abs() < 1e-9, "along the bend line, read from below: {angle}");
+    let above = start.y - line.center().y;
+    assert!((above - 1.75).abs() < 1e-6, "its baseline half the text height above the line: {above}");
+    assert!(start.x < line.center().x && start.x > line.min.x, "it starts left of the middle, on the line: {start:?} {line:?}");
+    in_the_model(&mut s, "bend_note.delete", json!({"id": note}));
+    assert_eq!(flat_texts(&s, id), Vec::new(), "the note deleted: its text is gone");
+}
+
 /// A flat view saved with its design and opened again in a new session keeps its body and turn, and
 /// draws the same lines.
 #[test]
@@ -6645,6 +6687,7 @@ fn a_view_with_an_auxiliary_view_isnt_turned() {
         settings,
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     })]);

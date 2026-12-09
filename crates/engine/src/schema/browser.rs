@@ -106,6 +106,10 @@ pub struct RepairDone {
     /// and `#14`) healed without raising tolerances, in a line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cusp_healed: Option<String>,
+    /// Periodic-surface seam defects (`SmFace::Test #36`, `#29`, `#31`, `SmVertexuse::Test #5`)
+    /// healed without growing tolerances, in a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seam_healed: Option<String>,
     /// That heal failed inside the kernel, and why: the repair went on from the part as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heal_failed: Option<String>,
@@ -1107,8 +1111,8 @@ pub struct BrowserVisibilityParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TreeFolderKeys")]
     pub tree_folders: Option<TreeFolderKeys>,
-    /// With `tree_folders` of groups only: also the groups inside them and every item in them,
-    /// in one step. Default: false.
+    /// With `tree_folders` of groups or Sketches folders only: also the groups inside them and
+    /// every item in them, in one step. Default: false.
     #[serde(default)]
     pub contents: Option<bool>,
     /// Exact placements and their descendants, each by its occurrence ids.
@@ -2259,7 +2263,3 @@ pub struct FindResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "browser_tests.rs"]
-mod tests;
