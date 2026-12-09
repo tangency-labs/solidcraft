@@ -904,6 +904,7 @@ fn crate_sources() -> &'static [(String, String)] {
         let forms = solidcore.join("../solidcore-forms");
         let offset = solidcore.join("../solidcore-offset");
         let deform = solidcore.join("../solidcore-deform");
+        let threads = solidcore.join("../solidcore-threads");
         let local = solidcore.join("../solidcore-local");
         let meshfit = solidcore.join("../solidcore-meshfit");
         let mut out = Vec::new();
@@ -912,6 +913,7 @@ fn crate_sources() -> &'static [(String, String)] {
             ("solidcore-blend", &*blend, 100),
             ("solidcore-deform", &*deform, 3),
             ("solidcore-forms", &*forms, 10),
+            ("solidcore-threads", &*threads, 20),
             ("solidcore-local", &*local, 3),
             ("solidcore-meshfit", &*meshfit, 10),
             ("solidcore-offset", &*offset, 18),
