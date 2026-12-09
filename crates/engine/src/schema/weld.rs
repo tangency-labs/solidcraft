@@ -637,7 +637,7 @@ pub struct WeldStatusEntry {
 /// split into pieces. failed: its picks are found but it does not build there. suppressed: a part,
 /// face or edge it was picked on is made by a suppressed or rolled back feature. weld.status only
 /// reports this: it builds each weld on a copy of the design and keeps no shape.
-#[derive(Debug, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WeldStatusKind {
     Built,
@@ -675,6 +675,14 @@ pub struct WeldExportParams {
     pub process: Option<Vec<String>>,
     /// Only welds of these types (fillet, butt, edge, plug, spot, seam, stud, surfacing, tack).
     pub weld_type: Option<Vec<String>>,
+    /// Fill each weld's `status` and `status_reason` as weld.status gives them: each weld is found
+    /// again on its parts as they are now and built on a copy of the design, which takes longer.
+    /// Left out: those columns stay empty and nothing is built.
+    #[serde(default)]
+    pub with_status: bool,
+    /// Only welds whose weld.status is one of these (built, no_longer_fits, lost, ambiguous,
+    /// failed, suppressed); fills the status columns as `with_status` does.
+    pub statuses: Option<Vec<WeldStatusKind>>,
 }
 /// What a weld export wrote.
 #[derive(Debug, Serialize, JsonSchema)]
