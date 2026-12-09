@@ -586,6 +586,9 @@ pub struct AgentChat {
     /// Only while dispatching this conversation's own admitted tool request. Window state:
     /// creating/opening a design may carry the conversation, but a person's tab switch may not.
     pub(crate) following_document: bool,
+    /// Active tool turn currently dispatching on `SolveApp`, including when the turn belongs to a
+    /// parked background conversation rather than the visible tab's `AgentChat`.
+    pub(crate) active_tool_turn: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub items: Vec<Item>,
     /// Transcript items evicted from the front of [`Self::items`] when it passed [`MAX_ITEMS`], so
     /// external cursors (`assistant.read` / `assistant.wait`) keep monotonic indices and detect
@@ -897,6 +900,7 @@ impl AgentChat {
         std::mem::swap(self, other);
         std::mem::swap(&mut self.open, &mut other.open);
         std::mem::swap(&mut self.following_document, &mut other.following_document);
+        std::mem::swap(&mut self.active_tool_turn, &mut other.active_tool_turn);
         std::mem::swap(&mut self.settings, &mut other.settings);
         std::mem::swap(&mut self.control_starter, &mut other.control_starter);
         std::mem::swap(&mut self.models_cache, &mut other.models_cache);
@@ -2180,6 +2184,30 @@ pub(crate) fn with_tool_request_on<T>(
     result
 }
 
+fn turn_belongs_to_any_chat(app: &SolveApp, active: &Arc<std::sync::atomic::AtomicBool>) -> bool {
+    if !active.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    app.agent_chat.turn.as_ref().is_some_and(|turn| Arc::ptr_eq(active, &turn.active))
+        || app.docs.background_slots().any(|slot| slot.agent_chat.turn.as_ref().is_some_and(|turn| Arc::ptr_eq(active, &turn.active)))
+}
+
+/// The live Assistant turn currently executing a request on `SolveApp`, whether owned by the active
+/// tab or a parked background conversation.
+pub(crate) fn dispatching_turn(app: &SolveApp) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+    app.agent_chat.active_tool_turn.clone().or_else(|| app.agent_chat.following_document.then(|| app.agent_chat.active_turn()).flatten())
+}
+
+/// Current `target_tab` for `turn` across active and background conversations.
+pub(crate) fn turn_target_tab(app: &SolveApp, turn: &Arc<std::sync::atomic::AtomicBool>) -> Option<u64> {
+    if app.agent_chat.active_turn().is_some_and(|active| Arc::ptr_eq(&active, turn)) {
+        return Some(app.agent_chat.target_tab().unwrap_or_else(|| app.docs.current_tab()));
+    }
+    app.docs.background_slots().find_map(|slot| {
+        slot.agent_chat.active_turn().is_some_and(|active| Arc::ptr_eq(&active, turn)).then(|| slot.agent_chat.target_tab().unwrap_or(slot.tab))
+    })
+}
+
 /// Mark the origin only for this synchronous dispatch. Deferred work carries the same trusted
 /// turn flag and enters here when it applies; JSON parameters cannot opt into continuation.
 pub(crate) fn with_tool_request<T>(
@@ -2190,6 +2218,7 @@ pub(crate) fn with_tool_request<T>(
     let own = active.is_some_and(|active| {
         active.load(std::sync::atomic::Ordering::Relaxed) && app.agent_chat.turn.as_ref().is_some_and(|turn| Arc::ptr_eq(active, &turn.active))
     });
+    let any_turn = active.filter(|active| turn_belongs_to_any_chat(app, active)).cloned();
     // A batch may replace the design and then roll back to its checkpoint. Keep the turn's
     // original undo boundary when that happens, including edits made before the batch.
     let before = app
@@ -2198,9 +2227,11 @@ pub(crate) fn with_tool_request<T>(
         .as_ref()
         .filter(|_| own)
         .map(|t| (app.session.doc.clone(), app.session.document_id.clone(), t.start.clone(), t.start_undo.clone()));
+    let previous_turn = std::mem::replace(&mut app.agent_chat.active_tool_turn, any_turn);
     let previous = std::mem::replace(&mut app.agent_chat.following_document, own);
     let result = run(app);
     app.agent_chat.following_document = previous;
+    app.agent_chat.active_tool_turn = previous_turn;
     if let Some((doc, document, start, start_undo)) = before
         && let Some(turn) = app.agent_chat.turn.as_mut()
         && active.is_some_and(|active| Arc::ptr_eq(active, &turn.active))
@@ -4602,7 +4633,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
             }
             continue;
         }
-        let SolveApp { docs, preferences, policy, agent_chat, chat_jobs, .. } = app;
+        let SolveApp { docs, preferences, policy, agent_chat, control_held, chat_jobs, .. } = app;
         let Some(slot) = docs.slot_mut(idx) else { continue };
         take_loaded_on(&mut slot.agent_chat, ctx);
         if poll_background_events(&mut slot.agent_chat, &mut slot.session, &slot.cam, preferences, policy, &entries, viewport_dark, show_grid) {
@@ -4621,7 +4652,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
             preferences,
             policy,
             &mut slot.jobs.chat_jobs.held,
-            None,
+            (!preferences.agent_follow_opened_tabs).then_some(control_held),
             Some(&mut chat_jobs.held),
             false,
         );
