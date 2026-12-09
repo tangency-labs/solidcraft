@@ -4019,7 +4019,7 @@ fn horizontal_and_vertical_take_the_selection_without_a_mode() {
 fn symmetry_takes_two_points_and_an_origin_axis_from_the_selection() {
     use crate::Sel;
     let spec = crate::find_command("sketch.constraint.symmetry").unwrap();
-    let axis = |name: &str| Sel::Axis { name: name.into() };
+    let axis = |name: &str| Sel::Axis { name: name.into(), feature: None };
     let point = |id: &str| Sel::SketchPoint { id: id.into() };
     let mut s = new_sketch();
     run(&mut s, "sketch.point", json!({"point": [10, 5], "id": "p"}));

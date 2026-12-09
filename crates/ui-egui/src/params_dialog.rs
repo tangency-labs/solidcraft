@@ -262,6 +262,20 @@ pub(super) fn is_unnamed_key(key: &str) -> bool {
     key.starts_with("unnamed:")
 }
 
+/// What driven dimension `kind` measures, as (unit, expression) in the design's unit, or
+/// degrees for an angle; nothing while it measures no finite value.
+pub(crate) fn driven_expression(
+    doc: &solidcraft_engine::doc::Document,
+    kind: &solidcraft_engine::sketch::ConstraintKind,
+) -> Option<(String, String)> {
+    let measured = kind.value().filter(|v| v.is_finite())?;
+    Some(if kind.is_angle() {
+        ("deg".to_owned(), format!("{} deg", (measured.to_degrees() * 1e6).round() / 1e6))
+    } else {
+        doc.design_length(measured)
+    })
+}
+
 /// One read-only row for each driven dimension that has no name yet, so it can be found in the
 /// window and given one (#25214). Their measure and group read as a named one's do.
 fn unnamed_driven_rows(doc: &solidcraft_engine::doc::Document, component_of: &std::collections::HashMap<&str, u64>) -> Vec<Row> {
@@ -269,12 +283,7 @@ fn unnamed_driven_rows(doc: &solidcraft_engine::doc::Document, component_of: &st
     for f in &doc.features {
         let solidcraft_engine::doc::FeatureKind::Sketch { sketch, .. } = &f.kind else { continue };
         for c in sketch.constraints.iter().filter(|c| c.driven && c.driven_param.is_none() && c.kind.is_dimension()) {
-            let Some(measured) = c.kind.value().filter(|v| v.is_finite()) else { continue };
-            let (unit, expression) = if c.kind.is_angle() {
-                ("deg".to_owned(), format!("{} deg", (measured.to_degrees() * 1e6).round() / 1e6))
-            } else {
-                doc.design_length(measured)
-            };
+            let Some((unit, expression)) = driven_expression(doc, &c.kind) else { continue };
             let value = expression.split_whitespace().next().and_then(|n| n.parse::<f64>().ok());
             rows.push(Row {
                 name: unnamed_key(f.id, &c.id),
@@ -2859,7 +2868,7 @@ mod tests {
         let mut h = escape_dialog();
         h.app.run("parameters.change", json!({"name":"width","expression":"12 mm"})).unwrap();
         h.app.run("edit.undo", json!({})).unwrap();
-        h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into() }];
+        h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }];
         h.step(&json!({"click":{"handle":"params:title"}})).unwrap();
         assert!(!h.app.session.undo.is_empty() && !h.app.session.redo.is_empty());
         let before = escape_state(&h);
