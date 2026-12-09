@@ -754,6 +754,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 name = "cad-geom"
 version = "0.1.0"
 dependencies = [
+ "cad-mesh",
  "cad-nurbs",
  "cad-values",
  "serde",
@@ -6142,6 +6143,7 @@ dependencies = [
  "solidcore-deform",
  "solidcore-forms",
  "solidcore-kernel",
+ "solidcore-local",
  "solidcore-meshfit",
  "solidcore-numerics",
  "solidcore-offset",
@@ -6205,6 +6207,13 @@ dependencies = [
  "solidcore-failure",
  "spade",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcore-local"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
 ]
 
 [[package]]
@@ -6272,6 +6281,7 @@ dependencies = [
 name = "solidcore-tess"
 version = "0.1.0"
 dependencies = [
+ "cad-geom",
  "cad-mesh",
  "rayon",
  "serde",

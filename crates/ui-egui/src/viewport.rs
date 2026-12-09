@@ -26968,6 +26968,40 @@ mod grid_plane_tests {
         }
     }
 
+    /// Running `view.grid` while editing a sketch toggles only that sketch's Sketch Grid option,
+    /// leaving the viewport's global Grid switch unchanged for outside the sketch (#28838).
+    #[test]
+    fn the_view_grid_command_toggles_only_the_open_sketchs_grid() {
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let grid = |app: &SolveApp| !build_sketch_scene(app, &projection(app, rect)).under.is_empty();
+        for switch in [false, true] {
+            let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+            app.ui.show_grid = switch;
+            app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            assert!(grid(&app) && app.grid_shown() && crate::control::window_guides(&app).grid, "switch {switch}: the sketch's grid shows");
+
+            app.run("view.grid", json!({})).unwrap();
+            assert!(!grid(&app) && !app.grid_shown() && !crate::control::window_guides(&app).grid, "switch {switch}: view.grid turned the grid off");
+            assert!(active_view(&app).hide_grid, "switch {switch}");
+            assert_eq!(app.ui.show_grid, switch, "switch {switch}: global switch unchanged");
+
+            let undo_len = app.session.undo.len();
+            app.run("view.grid", json!({"on": false})).unwrap();
+            assert_eq!(app.session.undo.len(), undo_len, "switch {switch}: explicit off is idempotent");
+            assert!(!grid(&app) && !app.grid_shown(), "switch {switch}");
+
+            app.run("view.grid", json!({})).unwrap();
+            assert!(grid(&app) && app.grid_shown() && crate::control::window_guides(&app).grid, "switch {switch}: on again");
+            assert_eq!(app.ui.show_grid, switch, "switch {switch}: global switch still unchanged");
+
+            app.run("view.grid", json!({"on": false})).unwrap();
+            app.run("sketch.finish", json!({})).unwrap();
+            assert_eq!(app.ui.show_grid, switch, "outside the sketch the global switch is preserved");
+            assert_eq!(app.grid_shown(), switch, "outside the sketch grid_shown follows the switch");
+            assert_eq!(grid(&app), switch, "outside the sketch the switch decides");
+        }
+    }
+
     #[test]
     fn imported_scene_projection_toggle_keeps_front_components_in_clip_range() {
         use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
