@@ -2896,8 +2896,12 @@ pub(crate) fn poll(app: &mut SolveApp) {
             },
         };
         if value.get("ok") != Some(&Value::Bool(true)) {
-            let error = value.get("error").and_then(Value::as_str).unwrap_or_else(|| tr!("ui.plugin_no_result"));
-            app.set_status(tr!("ui.plugin_dialog_failed", error = error), true);
+            if let Some(reason) = panel_refusal_reason(&value) {
+                app.set_localized_status(reason, false);
+            } else {
+                let error = value.get("error").and_then(Value::as_str).unwrap_or_else(|| tr!("ui.plugin_no_result"));
+                app.set_status(tr!("ui.plugin_dialog_failed", error = error), true);
+            }
             continue;
         }
         // A requested form can hold picks from the action's own design: it opens once that design
@@ -2928,6 +2932,39 @@ pub(crate) fn poll(app: &mut SolveApp) {
         }
         poll_dialog(app, id);
     }
+}
+
+/// A normal refusal (`invalid-input` or `unsupported`) from a plugin panel action's entry:
+/// its reason is shown as a plain message, not as a failure offering a bug report (#29069).
+/// Host-internal wire and package fields stay real failures.
+fn panel_refusal_reason(reply: &Value) -> Option<String> {
+    let plugin_error = reply.get("plugin_error")?;
+    let kind = plugin_error.get("kind").and_then(Value::as_str)?;
+    match kind {
+        "invalid_input" => {
+            if plugin_error.get("field").and_then(Value::as_str).is_some_and(is_host_wire_field) {
+                return None;
+            }
+        }
+        "unsupported" => {}
+        _ => return None,
+    }
+    let reason = plugin_error
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .or_else(|| reply.get("error").and_then(Value::as_str).map(str::trim).filter(|reason| !reason.is_empty()))
+        .unwrap_or_else(|| tr!("ui.plugin_no_result"));
+    Some(reason.to_owned())
+}
+
+/// Host-detected package and wire fields whose `invalid-input` errors indicate a broken plugin
+/// protocol exchange rather than a normal user-facing refusal.
+fn is_host_wire_field(field: &str) -> bool {
+    matches!(field, "component" | "stack_bytes" | "approval" | "result" | "ui" | "ui_event" | "form" | "progress")
+        || field.starts_with("ui.")
+        || field.starts_with("user-storage")
 }
 
 fn poll_dialog(app: &mut SolveApp, id: u64) {

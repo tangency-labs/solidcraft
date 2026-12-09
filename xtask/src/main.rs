@@ -282,8 +282,9 @@ commands:
                   mesh-decisions, app-geometry, maths-copies, ui-text-ids, clippy -D warnings, then the tests with the wasm
                   check alongside, then web-offline-test when Chrome is installed; and, when the
                   branch (against the merge-base with REF, default origin/main) changes their
-                  paths, i18n --check, kernel-cases --coverage, plugin-examples and the
-                  design-format pending check (xtask/src/ci.rs, PATH_GATES). Prints what it runs
+                  paths, i18n --check, kernel-cases --coverage, plugin-examples, the
+                  design-format pending check and the kernel result pending check
+                  (xtask/src/ci.rs, PATH_GATES). Prints what it runs
                   and skips and why; --all runs everything (stops at the first failing step)
 ";
 

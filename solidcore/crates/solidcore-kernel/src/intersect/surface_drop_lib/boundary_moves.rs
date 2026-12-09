@@ -45,7 +45,11 @@
 //! 3. otherwise the polygon is made collinear through the knot again, C1 with the knots'
 //!    spacing (`(B - K) h_prev = (K - A) h_next` in that coordinate), by moving one
 //!    neighbour onto the line through the knot and the other neighbour: the one of the two
-//!    choices that stays in the domain and fits the budget, the smaller bound first;
+//!    choices that stays in the domain and fits the budget, the smaller bound first, and
+//!    neither where it would make the polygon turn more through the knot than it does
+//!    (tangency-labs/solidcraft#26766: a polygon that is collinear there with legs not in
+//!    the knots' ratio, as a trim that took a short end span out of the 3D curve leaves
+//!    it, is G1 as it is, and spacing one coordinate by the knots bends it);
 //! 4. otherwise neither neighbour moves for the collinearity;
 //! 5. every control point still outside the domain is clamped into it, so the curve (in the
 //!    convex hull of its control points) lies in the domain, as upstream's moves left it;
@@ -1150,6 +1154,23 @@ fn span_of(poly: &[Point3], s: usize) -> Option<[Point3; 4]> {
     }
 }
 
+/// The turn of the UV polygon through the knot point `k_pt`, from its leg `a_pt -> k_pt`
+/// to its leg `k_pt -> b_pt`, as `(|cross|, dot)` of the two legs: the turn's sine and
+/// cosine times the legs' lengths. A leg of no length gives `(0, 0)`.
+fn turn_through(a_pt: Point3, k_pt: Point3, b_pt: Point3) -> (f64, f64) {
+    let (ax, ay) = (k_pt.x - a_pt.x, k_pt.y - a_pt.y);
+    let (bx, by) = (b_pt.x - k_pt.x, b_pt.y - k_pt.y);
+    ((ax * by - ay * bx).abs(), ax * bx + ay * by)
+}
+
+/// Whether the turn `new` is a larger angle than the turn `old` (each as
+/// [`turn_through`] gives it, an angle in `[0, pi]`): the sign of the sine of their
+/// difference, `sin(new) cos(old) - cos(new) sin(old)`, which the legs' lengths scale by
+/// a positive number. A turn with a leg of no length is no larger and no smaller.
+fn turns_more(new: (f64, f64), old: (f64, f64)) -> bool {
+    new.0 * old.1 - new.1 * old.0 > 0.0
+}
+
 /// The moves of the neighbours of interior knot point `ii` across one boundary (module
 /// docs, steps 2 to 4), each tried against the span as traced (`traced`).
 #[allow(clippy::too_many_arguments)] // one knot's geometry, the domain and the bound
@@ -1230,12 +1251,21 @@ fn fix_interior(
     let inside = |c: f64| c.is_finite() && l <= c && c <= h;
     let new_b = kc + (kc - a) * (h_next / h_prev);
     let new_a = kc - (b - kc) * (h_prev / h_next);
-    let move_b = if inside(new_b) && inside(a) {
+    // the spacing is the polygon's own only where it is C1 at the knot: a move that would
+    // make it turn more through the knot than it does is not one towards collinearity
+    let now = turn_through(a_pt, k_pt, b_pt);
+    let move_b = if inside(new_b)
+        && inside(a)
+        && !turns_more(turn_through(a_pt, k_pt, with_coord(b_pt, axis, new_b)), now)
+    {
         fits(old_next, with(next_span, 1, new_b))?
     } else {
         None
     };
-    let move_a = if inside(new_a) && inside(b) {
+    let move_a = if inside(new_a)
+        && inside(b)
+        && !turns_more(turn_through(with_coord(a_pt, axis, new_a), k_pt, b_pt), now)
+    {
         fits(old_prev, with(prev_span, 2, new_a))?
     } else {
         None
@@ -1255,6 +1285,7 @@ fn fix_interior(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det;
     use crate::nurbs::b_spline_surface::p1::BSplineSurface;
     use crate::nurbs::math::CPoint;
 
@@ -1354,6 +1385,64 @@ mod tests {
             // the along coordinate is untouched
             assert_eq!(unmap(side, p[4]).0, 0.501);
         }
+    }
+
+    /// tangency-labs/solidcraft#26766: a polygon that runs straight through a knot on the
+    /// boundary, its legs there not in the knots' ratio (a trim took a short end span out of
+    /// the 3D curve and gave its length to the next span, whose leg at the knot stayed), is
+    /// G1 as traced. Spacing a neighbour's across coordinate by the knots would turn the
+    /// polygon at the knot by more than the validity check's 1 degree: nothing moves, on
+    /// every side.
+    #[test]
+    fn a_straight_run_with_legs_off_the_knots_ratio_is_not_bent_on_every_side() {
+        for side in 0..4 {
+            let b = plane(1.0, 1.0, 1e-5);
+            // one line of slope 0.1 down to the knot, 5e-7 from the boundary, and on: legs
+            // of 37e-6 and 4.67e-6 along (ratio 0.126), knot spans in the ratio 0.185
+            let (hp, hn) = (1.111e-4, 2.05e-5);
+            let slope = 0.1;
+            let (da, db) = (37.0e-6, 4.67e-6);
+            let knot = (0.5, 5e-7);
+            let mut p = poly(
+                side,
+                (knot.0 - da, knot.1 + da * slope),
+                knot,
+                (knot.0 + db, knot.1 - db * slope),
+            );
+            let traced = p.clone();
+            // the knots' spacing asks for the previous neighbour here (the next one's
+            // place by it is outside the domain): a turn of 0.032 rad, 1.8 degrees
+            let spaced = db * slope * (hp / hn);
+            let turn = (slope - spaced / da).abs();
+            assert!(turn > 1.5_f64.to_radians(), "side {side}: {turn} rad");
+            let _ = fix(&mut p, &[0.0, hp, hp + hn], &b);
+            assert_eq!(p, traced, "side {side}: a straight run was bent");
+            assert!(!b.refused(), "side {side}");
+        }
+    }
+
+    /// The turn of a polygon through a knot is compared without its legs' lengths.
+    #[test]
+    fn a_larger_turn_is_told_from_a_smaller_one() {
+        let k = Point3::new(0.0, 0.0, 0.0);
+        let a = Point3::new(-1.0, 0.0, 0.0);
+        let at = |deg: f64, len: f64| {
+            let r = deg.to_radians();
+            Point3::new(len * det::cos(r), len * det::sin(r), 0.0)
+        };
+        for (more, less) in [(10.0, 5.0), (95.0, 85.0), (170.0, 100.0), (5.0, 0.0)] {
+            let (big, small) = (
+                turn_through(a, k, at(more, 3.0)),
+                turn_through(a, k, at(less, 0.2)),
+            );
+            assert!(turns_more(big, small), "{more} against {less}");
+            assert!(!turns_more(small, big), "{less} against {more}");
+        }
+        let same = turn_through(a, k, at(30.0, 1.0));
+        assert!(!turns_more(same, same));
+        // a leg of no length turns by no angle that can be compared
+        assert!(!turns_more(turn_through(a, k, k), same));
+        assert!(!turns_more(same, turn_through(a, k, k)));
     }
 
     /// Where neither choice fits the budget, nothing moves.

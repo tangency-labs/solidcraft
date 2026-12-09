@@ -10,8 +10,7 @@ use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
 use super::features::{
-    add_face_feature, add_feature, axis_expr_param, check_expr, feature_sketch, length_operands, plane_param, point_param, profiles,
-    typed_length_unit,
+    add_face_feature, add_feature, axis_expr_param, check_expr, feature_sketch, length_operands, plane_param, point_param, typed_length_unit,
 };
 use crate::params::{bad, bool_, expr, expr_problem, req_expr, str_, string_list, vec3};
 use crate::schema::align::AlignParams;
@@ -109,7 +108,10 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`profiles` needs `sketch`"));
     }
     let sketch = if profile_mode { Some(solidcraft_doc::SketchId(super::features::sketch_id(s, p.get("sketch"), cmd, "sketch")?)) } else { None };
-    let profiles = if profile_mode { super::features::profiles(p, cmd)? } else { solidcraft_doc::ProfileSel::All };
+    let profiles = match sketch {
+        Some(SketchId(id)) => super::features::sketch_profiles(s, p, id, cmd)?,
+        None => solidcraft_doc::ProfileSel::All,
+    };
     let base = point_param(s, p, "base", cmd)?.unwrap_or_else(|| solidcraft_doc::point_expr(Vec3::ZERO));
     let reference = p.get("axis").is_some_and(|v| {
         super::features::axis_dir_form(v).is_err()
@@ -290,7 +292,7 @@ fn dome(s: &mut Session, p: &Value) -> Result<Value> {
 fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.emboss";
     let sketch = feature_sketch(s, p, cmd)?;
-    let profiles = profiles(p, cmd)?;
+    let profiles = super::features::sketch_profiles(s, p, sketch, cmd)?;
     let depth = req_expr(cmd, p, "depth")?;
     check_expr(s, &depth, Kind::Length, cmd, "depth")?;
     // #20386: where the profiles go, apart from where the sketch has them.

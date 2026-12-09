@@ -2,7 +2,7 @@
 //! Every expected value is derived by hand from the fixture's geometry.
 
 use cad_values::Vec3;
-use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Face, Frame, Loop, OrientedEdge, OrientedFace, Shell, Surface};
+use solidcraft_kernel::api::record::brep::{Brep, Curve, Curve2, Edge, Face, Frame, Loop, OrientedEdge, OrientedFace, Shell, Surface};
 
 use super::{Bore, Options, Slot, bores, stacks};
 

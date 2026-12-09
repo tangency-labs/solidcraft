@@ -631,6 +631,7 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
                     index: Some(st.face),
                     name: None,
                     from_edges: None,
+                    source: None,
                 })
             });
             Ok((BuiltWeld { bodies: vec![f.body], notices: f.notices.into_iter().map(WeldNotice::Fillet).collect() }, start))

@@ -49,7 +49,7 @@ fn scratch_sheet(s: &mut Session) {
 
 #[test]
 fn offset_curve_on_the_scratch_sheet_is_the_unrolled_offset() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     scratch_sheet(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Marks"}));
     let r = run(&mut s, "surface.offset_curve", json!({"face": [20, 8, 15], "from": {"edge": [0, 0, 15]}, "distance": 10}));
@@ -76,7 +76,7 @@ fn offset_curve_on_the_scratch_sheet_is_the_unrolled_offset() {
 
 #[test]
 fn offset_curve_on_a_plate_from_an_edge_and_from_a_sketch_line() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rect"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -102,7 +102,7 @@ fn offset_curve_on_a_plate_from_an_edge_and_from_a_sketch_line() {
 
 #[test]
 fn offset_curve_in_an_earlier_sketch_reports_the_model_before_it() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rect"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -123,7 +123,7 @@ fn offset_curve_in_an_earlier_sketch_reports_the_model_before_it() {
 
 #[test]
 fn offset_curve_up_a_cylinder_is_its_circle() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 6, "height": 20}));
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     let rim = [6.0 * 2f64.cos(), 6.0 * 2f64.sin()];
@@ -143,7 +143,7 @@ fn offset_curve_up_a_cylinder_is_its_circle() {
 
 #[test]
 fn offset_curve_refusals() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     scratch_sheet(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Off"}));
     let off = run(&mut s, "sketch.line", json!({"points": [[10, -10], [30, -10]]}))["curves"][0].as_str().unwrap().to_string();

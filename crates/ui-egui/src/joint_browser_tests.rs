@@ -1137,12 +1137,78 @@ fn the_annotations_folder_menu_hides_one_kind_at_a_time() {
     let proj = crate::viewport::projection(&h.app, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
     let shown: Vec<_> = crate::model_annotations::placed(&h.app)
         .iter()
-        .filter(|p| crate::model_annotations::hit(&h.app, &proj, crate::model_annotations::screen_rect(p, &proj).unwrap().center()).is_some())
+        .filter(|p| crate::model_annotations::hit(&h.app, &proj, crate::model_annotations::screen_rect(&h.app, p, &proj).unwrap().center()).is_some())
         .map(|p| p.kind)
         .collect();
     assert_eq!(shown, [crate::model_annotations::Kind::Datum], "the frame is left out, the datum stays");
     h.app.run("edit.undo", json!({})).unwrap();
     assert!(!h.app.session.folder_hidden("c0/annotations/frames"));
+}
+
+/// A frame's and datum's box is sized on screen, never in model space: zooming out on a small part
+/// leaves it as big as it was, it never shrinks below the readable size, it grows with a big view
+/// and with the UI scale, and a click finds it where it is drawn.
+#[test]
+fn model_annotations_keep_a_readable_size_on_screen_at_any_zoom() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Small"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [20, 0, 5]}, "at": [-60, -40]})).unwrap();
+    h.app
+        .run(
+            "annotation.frame.add",
+            json!({"plane": plane, "controls": {"face": [20, 0, 5]}, "at": [80, 40], "characteristic": "flatness", "tolerance_mm": 0.02}),
+        )
+        .unwrap();
+    h.frames(3);
+    let view = |w: f32, ht: f32| egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, ht));
+    let rects = |h: &Harness, proj: &crate::viewport::Proj| {
+        crate::model_annotations::placed(&h.app)
+            .iter()
+            .map(|p| (p.id, crate::model_annotations::screen_rect(&h.app, p, proj).expect("in front of the camera")))
+            .collect::<Vec<_>>()
+    };
+    let sizes =
+        |h: &Harness, rect: egui::Rect| rects(h, &crate::viewport::projection(&h.app, rect)).iter().map(|(_, r)| r.size()).collect::<Vec<_>>();
+    let small = view(1280.0, 720.0);
+    // A click finds each where it is drawn, its panel margin included.
+    let proj = crate::viewport::projection(&h.app, small);
+    for (id, r) in rects(&h, &proj) {
+        for at in [r.center(), r.left_top() + egui::vec2(-2.0, -2.0)] {
+            assert_eq!(crate::model_annotations::hit(&h.app, &proj, at).map(|(hit, _)| hit), Some(id), "a click at {at:?} on {r:?}");
+        }
+    }
+    let near = sizes(&h, small);
+    assert_eq!(near.len(), 2);
+    // The text is at least 16 points high: the datum box (about twice the text) is well over it.
+    assert!(near.iter().all(|s| s.y >= 24.0), "readable in a small window: {near:?}");
+    h.app.cam.distance *= 20.0;
+    h.app.cam_anim = None;
+    let far = sizes(&h, small);
+    assert_eq!(near, far, "zooming out leaves the boxes as big on screen");
+    let big = sizes(&h, view(4000.0, 2340.0));
+    assert!(big.iter().zip(&near).all(|(b, n)| b.y > n.y * 3.0), "a big view draws them bigger: {big:?} vs {near:?}");
+    h.app.preferences.ui_scale = 2.0;
+    let scaled = sizes(&h, view(4000.0, 2340.0));
+    assert!(scaled.iter().zip(&big).all(|(s, b)| s.y > b.y * 1.5), "they follow the UI scale: {scaled:?} vs {big:?}");
+}
+
+/// The size of a model annotation's paper mm on screen: a floor that follows the UI scale (it is in
+/// points), the view's share above it, and nothing silly from a bad scale or an empty view.
+#[test]
+fn model_annotation_scale_has_a_floor_and_grows_with_the_view() {
+    use crate::model_annotations::pixels_per_mm;
+    let view = |ht: f32| egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, ht));
+    let floor = pixels_per_mm(view(400.0), 1.0);
+    // 16 points of text on a 3.5 mm paper layout.
+    assert!((floor - 16.0 / 3.5).abs() < 1e-4, "{floor}");
+    assert_eq!(pixels_per_mm(view(0.0), 1.0), floor);
+    assert_eq!(pixels_per_mm(view(400.0), f32::NAN), floor);
+    // 2.5 % of a 2000-point view: 50 points of text.
+    assert!((pixels_per_mm(view(2000.0), 1.0) - 50.0 / 3.5).abs() < 1e-3);
+    assert!((pixels_per_mm(view(1000.0), 2.0) - 50.0 / 3.5).abs() < 1e-3, "the UI scale counts as a bigger view");
+    assert!(pixels_per_mm(view(f32::INFINITY), 1.0).is_finite());
 }
 
 /// RFC 0025 §5.2: notes sit in the root's Annotations folder, after the planes. A hidden note keeps
@@ -1166,6 +1232,61 @@ fn notes_sit_in_the_annotations_folder_and_a_hidden_note_comes_back_from_its_row
     click(&mut h, "eye:Notes");
     assert!(!crate::model_annotations::note_shown(&h.app, &h.app.session.doc.notes[0]), "the Notes eye hides them all");
     assert!(!h.app.session.doc.notes[0].hidden, "each note keeps its own");
+}
+
+/// #29110: an annotation is deleted from its own menu. A right-click on a datum's or note's row in
+/// the Annotations folder, on a plane dimension's text in the view, or on a plane's row opens that
+/// one's menu, and its Delete removes it, one undo step each.
+#[test]
+fn a_right_click_on_an_annotation_opens_its_menu_and_delete_removes_it() {
+    fn right_click(h: &mut Harness, at: egui::Pos2) {
+        h.step(&json!({"click": [at.x, at.y], "button": "right"})).unwrap();
+        h.frames(2);
+    }
+    fn delete(h: &mut Harness, id: &str) {
+        let steps = h.app.session.undo.len();
+        let r = crate::scenario::rect_of(&format!("menu:{id}")).unwrap_or_else(|| panic!("no {id} in {:?}", h.app.menu.target));
+        h.step(&json!({"click": [r.center().x, r.center().y]})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.undo.len(), steps + 1, "{id}: one undo step");
+    }
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let datum = h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let entities = json!([{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [0, 0, 30], "body": "Box"}]);
+    h.app.run("sketch.dimension", json!({"sketch": plane, "entities": entities, "type": "vertical", "text_at": [-20, 15]})).unwrap();
+    let note = h.app.run("note.add", json!({"anchor": [40, 20, 30], "text": "Deburr"})).unwrap()["note"].as_u64().unwrap();
+    h.frames(3);
+
+    let row = |name: &str| crate::scenario::handle_at(&format!("row:{name}")).unwrap_or_else(|| panic!("no row {name}"));
+    right_click(&mut h, row("[A]"));
+    assert_eq!(h.app.menu.target, Target::Annotation { id: datum });
+    delete(&mut h, "ui.deleteAnnotation");
+    assert!(h.app.session.doc.annotations.planes[0].datums.is_empty(), "the datum is gone");
+
+    right_click(&mut h, row("Deburr"));
+    assert_eq!(h.app.menu.target, Target::Note { id: note });
+    delete(&mut h, "ui.deleteNote");
+    assert!(h.app.session.doc.notes.is_empty(), "the note is gone");
+
+    let (dim_plane, id, text) = crate::dim_view::model_drawn().into_iter().next().expect("the plane dimension is drawn");
+    assert_eq!(dim_plane, plane);
+    right_click(&mut h, text);
+    assert_eq!(h.app.menu.target, Target::PlaneDimension { plane, id });
+    delete(&mut h, "ui.deletePlaneDimension");
+    assert!(h.app.session.doc.annotations.planes[0].sketch.constraints.iter().all(|c| !c.kind.is_dimension()), "the dimension is gone");
+
+    right_click(&mut h, row("Front"));
+    assert_eq!(h.app.menu.target, Target::AnnotationPlane { id: plane });
+    delete(&mut h, "ui.deleteAnnotationPlane");
+    assert!(h.app.session.doc.annotations.planes.is_empty(), "the plane is gone");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.annotations.planes.len(), 1, "undo brings the plane back");
 }
 
 /// RFC 0025 §4.1: a note written in Annotate mode lies on the mode's plane: it is listed under the
