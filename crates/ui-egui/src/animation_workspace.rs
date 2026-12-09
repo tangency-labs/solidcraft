@@ -369,21 +369,26 @@ fn show_viewport_export(app: &mut SolveApp, ui: &mut egui::Ui, id: egui::Id, vie
     card.is_some_and(|card| card.inner)
 }
 
-pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
-    // The full-domain viewport is painted below the app bar before the
-    // ribbon. Start the timeline beneath the measured ribbon, not under it.
-    let domain = ui.available_rect_before_wrap();
-    let top = app
-        .shell
-        .cards
+/// Join the timeline to the bottom of the measured command ribbon. Only
+/// intersecting ribbon cards at the top of this view can shift its second band.
+fn timeline_ribbon_bottom(domain: egui::Rect, cards: &[egui::Rect]) -> f32 {
+    cards
         .iter()
         .filter(|card| {
             card.left() < domain.right() && card.right() > domain.left() && card.top() <= domain.top() + 16.0 && card.bottom() > domain.top()
         })
         .map(|card| card.bottom())
-        .fold(domain.top(), f32::max);
+        .fold(domain.top(), f32::max)
+        .min(domain.top() + domain.height() / 2.0)
+}
+
+pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
+    // The full-domain viewport is painted below the app bar before the ribbon.
+    // Extend its lower edge with the timeline rather than floating a separate bar.
+    let domain = ui.available_rect_before_wrap();
+    let top = timeline_ribbon_bottom(domain, &app.shell.cards);
     if top > domain.top() {
-        ui.add_space((top - domain.top() + 8.0).min(domain.height() / 2.0));
+        ui.add_space(top - domain.top());
     }
     let sources = &app.session.doc.assembly;
     let clips: Vec<_> = sources
@@ -408,16 +413,21 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let row = if rtl { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
     let row = row.with_main_wrap(true);
     let chrome = ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Chrome)
-        .edge_frame(t.panel)
-        .inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_8 as i8));
+        .edge_frame(t.toolbar)
+        .inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_4 as i8));
     let bounds = timeline_bounds(ui.available_rect_before_wrap(), &crate::shell::left_panels(app), t.space_8);
     let mut controls = ui.new_child(egui::UiBuilder::new().id_salt("animation_timeline").max_rect(bounds));
     controls.set_clip_rect(controls.clip_rect().intersect(bounds));
+    let timeline_label = tr!(app, "animation.workspace.timeline");
     let steps = chrome
         .show(&mut controls, |ui| {
-            ui.spacing_mut().item_spacing.x = t.space_8;
+            ui.spacing_mut().item_spacing = egui::vec2(t.space_8, t.space_4);
             let row_width = ui.available_width().max(0.0);
             ui.allocate_ui_with_layout(egui::vec2(row_width, t.control_height), row, |ui| {
+                let heading = ui.add(
+                    egui::Label::new(egui::RichText::new(timeline_label.to_uppercase()).strong().size(t.font_caption).color(t.form_dim)).truncate(),
+                );
+                crate::scenario::publish_rect(&format!("dialog:heading:{timeline_label}"), heading.rect);
                 let selected_text = state
                     .selected
                     .and_then(|id| clips.iter().find(|(clip, _)| *clip == id))
@@ -484,8 +494,6 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 Some(Clip::Exploded(_)) => vec![&EXPLODED_KEYS[..2]],
                 None => Vec::new(),
             };
-            let timeline_label = tr!(app, "animation.workspace.timeline");
-            ui_kit::section_heading(ui, timeline_label);
             ui.allocate_ui_with_layout(egui::vec2(row_width, t.control_height), row, |ui| {
                 let interactive = idle && state.selected.is_some();
                 let labels = ui_kit::PlayLabels { play: tr!(app, "ui.point_cloud_play"), stop: tr!(app, "ui.point_cloud_pause") };
@@ -532,8 +540,12 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             steps
         })
         .inner;
-    crate::scenario::publish_rect("animation:timeline:band", controls.min_rect());
-    ui.advance_cursor_after_rect(controls.min_rect());
+    let band = controls.min_rect();
+    // A light seam separates the two functional rows without a gutter.
+    let edge = crate::ui_kit::Container::for_layout(app.ui.layout, crate::ui_kit::Surface::Chrome).edge_frame(t.toolbar);
+    ui.painter().hline(band.x_range(), band.top(), edge.stroke);
+    crate::scenario::publish_rect("animation:timeline:band", band);
+    ui.advance_cursor_after_rect(band);
     let target = state.selected.filter(|_| idle && app.dialog.is_none()).map(|clip| {
         let (index, last) = frame_at(state.cursor, steps);
         PoseKey { owner, revision: app.session.revision, clip, back: state.back, index, last }
@@ -595,6 +607,20 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animation_timeline_joins_the_measured_ribbon_without_a_gap() {
+        let r = |x0, y0, x1, y1| egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
+        for (width, height) in [(1280.0, 720.0), (900.0, 560.0)] {
+            let domain = r(0.0, 40.0, width, height);
+            let ribbon = r(96.0, 40.0, width - 8.0, 154.0);
+            let browser = r(8.0, 166.0, 257.0, 408.0);
+            assert_eq!(timeline_ribbon_bottom(domain, &[ribbon, browser]), ribbon.bottom());
+            assert_eq!(timeline_ribbon_bottom(domain, &[browser]), domain.top());
+            let tile = r(0.0, 200.0, width, height);
+            assert_eq!(timeline_ribbon_bottom(tile, &[ribbon]), tile.top());
+        }
+    }
 
     #[test]
     fn public_animation_layout_clears_the_browser_and_places_cad_export_below_the_compass() {
