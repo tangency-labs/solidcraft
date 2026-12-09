@@ -1010,14 +1010,16 @@ pub fn list_row_inked(ui: &mut Ui, key: &str, text: &str, color: egui::Color32) 
         .filter(|(_, tail)| tail.starts_with("Feature") || tail.starts_with("missing"));
 
     if let Some((head, tail)) = split
-        && ui.painter().layout_no_wrap(text.to_owned(), font.clone(), color).size().x > text_width
+        && ui.painter().layout_no_wrap(text.to_owned(), font.clone(), color).rect.width() > text_width
     {
         let indent = t.space_12 + 2.0;
         let sub_width = (text_width - indent).max(1.0);
         let head_galley = ui.painter().layout(head.to_owned(), font.clone(), color, text_width);
         let tail_galley = ui.painter().layout(tail.to_owned(), font, color, sub_width);
+        let head_h = head_galley.rect.height();
+        let tail_h = tail_galley.rect.height();
         let gap = 2.0_f32;
-        let content_h = head_galley.size().y + gap + tail_galley.size().y;
+        let content_h = head_h + gap + tail_h;
         let height = row_height().max(content_h + t.space_8);
         let (rect, row) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
         let remove = egui::Rect::from_min_max(
@@ -1026,15 +1028,15 @@ pub fn list_row_inked(ui: &mut Ui, key: &str, text: &str, color: egui::Color32) 
         );
         let y0 = rect.top() + ((height - content_h) * 0.5).max(t.space_8 * 0.5);
         ui.painter().galley(egui::pos2(rect.left(), y0), head_galley.clone(), color);
-        let sub_y = y0 + head_galley.size().y + gap;
+        let sub_y = y0 + head_h + gap;
         ui.painter().galley(egui::pos2(rect.left() + indent, sub_y), tail_galley.clone(), color);
         let branch_color = if color == t.form_ink { t.text_dim } else { color.gamma_multiply(0.75) };
         let stroke = egui::Stroke::new(1.0, branch_color);
         let x_stem = rect.left() + 4.0;
-        let y_top = y0 + head_galley.size().y - 1.0;
-        let y_mid = sub_y + (tail_galley.rows.first().map_or(tail_galley.size().y, |r| r.height()) * 0.5);
-        ui.painter().line_segment([egui::pos2(x_stem, y_top), egui::pos2(x_stem, y_mid)], stroke);
-        ui.painter().line_segment([egui::pos2(x_stem, y_mid), egui::pos2(rect.left() + indent - 3.0, y_mid)], stroke);
+        let y_top = y0 + head_h - 1.0;
+        let y_mid = sub_y + (tail_galley.rows.first().map_or(tail_h, |r| r.height()) * 0.5);
+        ui.painter().vline(x_stem, y_top..=y_mid, stroke);
+        ui.painter().hline(x_stem..=(rect.left() + indent - 3.0), y_mid, stroke);
         let response = ui.push_id(key, |ui| super::icon_button_at(ui, remove, "close", "Remove")).inner;
         solidcraft_ui_registry::publish_rect(&format!("dialog:list:{key}"), rect);
         solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:remove"), remove.center());
