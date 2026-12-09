@@ -14,3 +14,4 @@ pub use solidcore_meshfit::mesh_reconstruction;
 pub use solidcore_numerics as numerics;
 pub use solidcore_offset::{offset, topology};
 pub use solidcore_sweep::{prism, sweep};
+pub use solidcore_threads::threads;

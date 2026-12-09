@@ -1869,6 +1869,20 @@ fn take_cleared_hole_direction(mut set: Value, kind: &FeatureKind, cmd: &str) ->
     }
 }
 
+/// A clearance hole's `clearance` records the bolt it was sized for (#17948): an edit of it alone
+/// would leave the hole and its recess at the old bolt's sizes. A new bolt goes through
+/// `timeline.redefine`, which sizes them again; `timeline.edit` changes the hole's own numbers, and
+/// `clearance: null` takes the record away (as a thread given to the hole does).
+fn refuse_hole_clearance_edit(set: &Value, kind: &FeatureKind, cmd: &str) -> Result<()> {
+    if matches!(kind, FeatureKind::Hole { .. }) && set.get("clearance").is_some_and(|c| !c.is_null()) {
+        return Err(bad(
+            cmd,
+            "`clearance` is the bolt the hole was sized for: give a new size with `timeline.redefine` (`solid.hole`'s `clearance`, `fit` and `head`), which sizes the hole and its recess again; `timeline.edit` changes the hole's `diameter` and `hole` sizes",
+        ));
+    }
+    Ok(())
+}
+
 /// A hole made with length expressions keeps them in `at`; its `position` is the point they
 /// evaluate to. `solid.hole` calls both `position`, so an expression given as `position` here goes
 /// to `at`, where it is read and followed (#19632). Numbers alone stay in `position`.
@@ -1939,6 +1953,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let before = serde_json::to_value(&f).map_err(|e| EngineError::Other(e.to_string()))?;
     let set = expand_dotted(set, Some(&before), cmd, 0)?;
     let (set, clear_direction) = take_cleared_hole_direction(set, &f.kind, cmd)?;
+    refuse_hole_clearance_edit(&set, &f.kind, cmd)?;
     let set = hole_position_expressions(set, &f.kind);
     let mut set = numbers_as_expressions(command_profiles(s, &set, &before, cmd)?, &before);
     // A Frame Member's corner entry may give a Flip, input only: saved as an order below, as `frame.member` saves it.
@@ -2049,6 +2064,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         if !keeps {
             *saved_drill_for = None;
         }
+    }
+    // A tapped hole is the thread's: a thread given to a clearance hole ends its record (#17948).
+    if let FeatureKind::Hole { thread: Some(_), clearance, .. } = &mut nf.kind {
+        *clearance = None;
     }
     solidcraft_doc::normalise_box_turn(&mut nf.kind).map_err(|e| bad(cmd, e.to_string()))?;
 
@@ -2262,6 +2281,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             nf.keep_pattern_names_with_sources(old);
         }
     }
+    // Before the names: a point that keeps or loses its reference names a face or not.
+    keep_object_refs(&f, &mut nf, [sets_path(set, "extent.to_ref"), sets_path(set, "extent.from_ref")]);
     // New face points: their faces' names now. So are the points an edit sends even when they
     // equal the stored ones: that is how a broken reference is picked again (#16661), where
     // the stored name would be kept and fail the same way. An edit that sends no point (a new
@@ -2315,7 +2336,6 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     // A one-sided extrude made symmetric remembers the way it went, so what was picked on its
     // start cap is still found on the cap facing the same way.
     solidcraft_doc::keep_one_sided_direction(&s.model, &f, &mut nf);
-    keep_object_refs(&f, &mut nf, [sets_path(set, "extent.to_ref"), sets_path(set, "extent.from_ref")]);
     let copy_sources = super::features::copy_sources_of(&nf.kind);
     let previous_copy_sources: std::collections::HashMap<String, String> = if copy_sources.is_some() {
         super::features::copy_sources_of(&f.kind)
@@ -3805,15 +3825,27 @@ fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String
 /// reference as the point stored with it and sends that point back unchanged: the same point
 /// keeps the reference, so the extrude still follows it. Another point replaces it. An edit that
 /// gives a reference itself, or clears it, says what it is: `given` holds that for To and From.
+/// A point that keeps its reference names no face, so the name made for it goes. `new`'s names
+/// must already follow `new`'s picks as they are before the references come back.
 fn keep_object_refs(old: &Feature, new: &mut Feature, given: [bool; 2]) {
     let (FeatureKind::Extrude { extent: a, .. }, FeatureKind::Extrude { extent: b, .. }) = (&old.kind, &mut new.kind) else { return };
     let same =
         |x: Option<solidcraft_doc::FacePick>, y: Option<solidcraft_doc::FacePick>| matches!((x, y), (Some(x), Some(y)) if x.0.dist(y.0) < 1e-6);
+    let named = b.named_picks();
     if !given[0] {
         b.to_ref = if same(a.to, b.to) { a.to_ref.clone() } else { None };
     }
     if !given[1] {
         b.from_ref = if same(a.from, b.from) { a.from_ref.clone() } else { None };
+    }
+    let now = b.named_picks();
+    // The names follow the picks: To, then From. The From slot first, so the To slot stays put.
+    let from_at = usize::from(named[0]);
+    if named[1] && !now[1] && from_at < new.face_names.len() {
+        new.face_names.remove(from_at);
+    }
+    if named[0] && !now[0] && !new.face_names.is_empty() {
+        new.face_names.remove(0);
     }
 }
 
