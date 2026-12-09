@@ -1664,6 +1664,7 @@
   "cmd.file_insert_gerber": "Insert PCB",
   "cmd.file_insert_mesh": "Insert Mesh",
   "cmd.file_insert_step": "Insert STEP",
+  "cmd.file_list": "List Folder",
   "cmd.file_move": "Move Design File",
   "cmd.file_open_in_easyprint": "Open with EasyPrint",
   "cmd.file_save_mesh": "Save As Mesh",

@@ -9456,12 +9456,14 @@ Shape { geometry Box { size 2 2 2 } }",
             let linked_missing = allowed.join("Deleted").join("Nested").join("cycle.sc");
             let linked_dir = linked_missing.parent().unwrap().to_path_buf();
             std::fs::create_dir_all(&linked_dir).unwrap();
-            std::fs::write(&linked_missing, solidcraft_io::write_design(&Document::new("CyclePart")).unwrap()).unwrap();
+            let mut part = Session::default();
+            part.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+            part.execute("file.save", &json!({"path": linked_missing})).unwrap();
             let mut asm = Session::default();
             asm.execute("component.insert_design", &json!({"path": linked_missing})).unwrap();
             std::fs::remove_dir_all(allowed.join("Deleted")).unwrap();
             let err = asm.execute("file.save_as", &json!({"path": linked_missing, "create_folders": true})).unwrap_err().to_string();
-            assert!(err.contains("circular") || err.contains("cycle") || err.contains("itself"), "{err}");
+            assert!(err.contains("link cycle"), "{err}");
             assert!(!allowed.join("Deleted").exists(), "cycle refusal must not create folders");
         });
     }

@@ -169,15 +169,13 @@ mod imp {
         }
         let canonical = std::fs::canonicalize(dir)?;
         let mut out = Vec::new();
-        let mut examined = 0usize;
         let mut truncated = false;
-        for entry in std::fs::read_dir(dir)? {
+        for (examined, entry) in std::fs::read_dir(dir)?.enumerate() {
             let entry = entry?;
             if examined >= max_scan {
                 truncated = true;
                 break;
             }
-            examined += 1;
             let ft = entry.file_type()?;
             let kind = if ft.is_dir() {
                 DirEntryKind::Folder
