@@ -115,6 +115,9 @@ pub struct StitchParams {
     /// How far apart two edges may be and still be sewn together. Default: 0, edges that meet.
     #[serde(default)]
     pub tolerance: Option<LengthExpr>,
+    /// Suppress the open-boundary warning when an open sheet is intended. Default: false.
+    #[serde(default)]
+    pub allow_open: bool,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -971,7 +974,7 @@ fn patch_word() -> Value {
 
 /// The words a patch's `continuity` may be, as the handler spells them out when it is neither.
 fn patch_continuity_words() -> String {
-    let levels = solidcraft_kernel::solidcore_levels(Construction::Patch);
+    let levels = solidcraft_kernel::continuity_levels(Construction::Patch);
     solidcraft_kernel::Continuity::words(levels.lowest, levels.highest)
 }
 

@@ -50,7 +50,7 @@ fn assert_two_through_holes(session: &Session, stage: &str) {
 #[test]
 fn bracket_example_cuts_two_through_holes_and_reopens() {
     let script: Value = serde_json::from_str(include_str!("../../../examples/bracket.json")).unwrap();
-    let mut session = Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.run_script(&script).unwrap();
     assert_two_through_holes(&session, "script");
 
@@ -58,6 +58,6 @@ fn bracket_example_cuts_two_through_holes_and_reopens() {
     let saved = io::write_design_container(&session.doc).unwrap();
     let document = io::read_design(&saved).unwrap();
     assert_eq!(document.features, session.doc.features, "saving preserves the example's feature parameters");
-    let reopened = Session::new(document);
+    let reopened = solidcraft_engine_app::session_new(document);
     assert_two_through_holes(&reopened, "reopened");
 }

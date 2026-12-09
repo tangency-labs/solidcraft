@@ -104,6 +104,7 @@ fn direction(h: f64) -> R<JobOptions> {
        "lighting":{"environment":[0,0,0],"directional_lights":[{"direction":[a.sin(),0.,a.cos()],"color":[1.,1.,1.],"intensity":1.}]}}))?)
 }
 fn main() -> R<()> {
+    solidcraft_engine_app::install();
     let a = std::env::args_os().collect::<Vec<_>>();
     if a.len() != 2 {
         return Err("usage: penumbra_polymer_finishes NEW_OUT".into());
