@@ -1249,7 +1249,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     show_mm(2.0 * on.cyl.radius),
                     on.info.designation,
                     show_mm(drill),
-                    show_mm(mouth)
+                    show_mm((mouth * 1000.0).round() / 1000.0)
                 );
                 if !warning.as_ref().is_some_and(|w| w.contains(&note)) {
                     super::append_warning(warning, note);
