@@ -775,6 +775,14 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                         _ => {}
                     }
                 }
+                // Delete and Remove take every selected body, as the Del key and Modify > Remove
+                // do (#29449). With a locked one among them, the row keeps them for its own body.
+                if !selected.iter().any(|b| app.session.visibility.locked_bodies.contains(b)) {
+                    let items: Vec<Sel> = selected.iter().map(|b| Sel::Body { name: b.clone() }).collect();
+                    for item in v.iter_mut().filter(|i| i.id == "ui.delete" || i.id == "solid.remove") {
+                        item.params = Some(if item.id == "ui.delete" { json!({ "items": items }) } else { json!({ "bodies": selected }) });
+                    }
+                }
                 // Remove N Tubes, when the selection is all members of this Frame Member.
                 // With a locked one among them, the row keeps Remove Tube for its own tube.
                 if let Some(item) = v.iter_mut().find(|i| i.id == "frame.remove_member")
@@ -1929,7 +1937,12 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
         "occurrence.copy" => item.params = Some(json!({"occurrence": placement.occurrence, "translate": [10,10,0]})),
         "ui.paste" | "ui.pasteNew" => item.params = Some(json!({"component": placement.component, "path": path})),
         "component.create" => item.params = Some(json!({"parent": placement.component, "parent_path": path})),
-        "ui.delete" => item.params = Some(json!({"occurrences": [placement.occurrence]})),
+        // Every selected placement goes, as the Del key takes them (#29449).
+        "ui.delete" => {
+            let occurrences: Vec<u64> =
+                selected_paths.iter().filter_map(|p| app.session.occurrence_placement(p).ok()).map(|p| p.occurrence).collect();
+            item.params = Some(json!({ "occurrences": occurrences }));
+        }
         "ui.hide" | "ui.show" => {
             item.id = "browser.visibility".into();
             item.params = Some(json!({"visible": show_selected, "paths": selected_paths}));

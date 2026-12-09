@@ -2912,6 +2912,66 @@ fn a_browser_move_cannot_include_a_locked_sibling() {
     assert!(can_move("Other"));
 }
 
+/// #29449: Delete and Remove on a selected browser body take every selected body, as the Del key
+/// does; a row outside the selection, or a selection with a locked body, keeps the row's own.
+#[test]
+fn browser_delete_and_remove_take_every_selected_body() {
+    let body_items = |names: &[&str]| json!(names.iter().map(|name| json!({"type": "body", "name": name})).collect::<Vec<_>>());
+    for (clicked, locked, expected) in [("Two", None, vec!["One", "Two"]), ("Other", None, vec!["Other"]), ("Two", Some("One"), vec!["Two"])] {
+        let mut app = appearance_selection_app(); // One and Two are selected.
+        if let Some(name) = locked {
+            app.session.visibility.locked_bodies.push(name.into());
+        }
+        let menu = context_menu::items(&app, &Target::Body { name: clicked.into() });
+        let delete = find(&menu, "Delete");
+        assert_eq!(delete.params.as_ref().unwrap()["items"], body_items(&expected), "Delete on {clicked}, locked {locked:?}");
+        let remove = find(&menu, "Remove");
+        assert_eq!(remove.params.as_ref().unwrap()["bodies"], json!(expected), "Remove on {clicked}, locked {locked:?}");
+        assert!(delete.enabled && remove.enabled);
+    }
+
+    // Remove makes one step that removes both, and one Undo brings both back.
+    let mut app = appearance_selection_app();
+    let before = app.session.undo.len();
+    act(&mut app, &Target::Body { name: "Two".into() }, "Remove");
+    let shown = |app: &SolveApp| {
+        let world = crate::open_meshing::session_world(&app.session);
+        ["One", "Two", "Other"].into_iter().filter(|name| world.body(name).is_some()).collect::<Vec<_>>()
+    };
+    assert_eq!(shown(&app), ["Other"], "{:?}", app.status);
+    assert_eq!(app.session.undo.len(), before + 1, "one undo step");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(shown(&app), ["One", "Two", "Other"]);
+}
+
+/// #29449: Delete on a selected placement's row deletes every selected placement; a row outside
+/// the selection deletes only its own.
+#[test]
+fn browser_delete_takes_every_selected_placement() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    for (name, x) in [("Base", 0), ("Lid", 25), ("Pin", 50)] {
+        app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new_body","body_name":name})).unwrap();
+        app.run("component.from_bodies", json!({"bodies":[name]})).unwrap();
+    }
+    let ids: Vec<u64> = app.session.doc.components.iter().map(|c| c.id).collect();
+    let paths: Vec<Vec<u64>> = ids.iter().map(|id| app.session.doc.first_path(*id)).collect();
+    let occurrence = |app: &SolveApp, id: u64| app.session.doc.occurrence_of(id).map(|o| o.id);
+    let all: Vec<u64> = ids.iter().filter_map(|id| occurrence(&app, *id)).collect();
+    assert_eq!(all.len(), 3);
+    app.run("select.set", json!({"items": paths[..2].iter().map(|path| json!({"type":"occurrence","path":path})).collect::<Vec<_>>()})).unwrap();
+
+    let outside = find(&context_menu::items(&app, &Target::Occurrence { path: paths[2].clone() }), "Delete");
+    assert_eq!(outside.params.as_ref().unwrap()["occurrences"], json!([all[2]]));
+    let delete = find(&context_menu::items(&app, &Target::Occurrence { path: paths[1].clone() }), "Delete");
+    let params = delete.params.clone().unwrap();
+    assert_eq!(params["occurrences"], json!(all[..2]));
+    // What the menu's Delete runs once its check has passed.
+    app.run("selection.delete", params).unwrap();
+    assert_eq!(occurrence(&app, ids[0]), None);
+    assert_eq!(occurrence(&app, ids[1]), None);
+    assert_eq!(occurrence(&app, ids[2]), Some(all[2]));
+}
+
 /// #12334: Save As Mesh and Send to Slicer on a selected browser row open their dialog with every
 /// selected body; a row outside the selection, or a lone selected one, opens it with that row only.
 #[test]
