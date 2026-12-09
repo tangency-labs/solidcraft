@@ -1455,14 +1455,23 @@ pub(crate) const RENDER_JOBS: [&str; 2] = ["render.start", "render.cancel"];
 
 /// Plugin workspaces draw a separate, manifest-owned ribbon.
 pub(crate) fn builtin_ribbon_tabs(app: &SolveApp) -> Vec<&'static str> {
-    if crate::plugin_workspaces::active_id(app).is_some() { Vec::new() } else { crate::workspace::visible_tabs(app) }
+    if crate::plugin_workspaces::active_id(app).is_some() {
+        Vec::new()
+    } else if animation_owns_ribbon(app) {
+        vec!["ANIMATION"]
+    } else {
+        crate::workspace::visible_tabs(app)
+    }
 }
 
 /// Returns `Some(already shown)` when a tab was clicked.
 fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool> {
     let t = Tokens::get();
     let ids = builtin_ribbon_tabs(app);
-    let labels: Vec<String> = ids.iter().map(|tab| ribbon_label(app, tab)).collect();
+    let labels: Vec<String> = ids
+        .iter()
+        .map(|tab| if *tab == "ANIMATION" { tr!(app, "tab_strip.workspace_animation").to_owned() } else { ribbon_label(app, tab) })
+        .collect();
     let render = crate::render_workspace::active(app);
     // The application bar may hold the search field instead ([`HeaderLayout`]): the tabs then
     // run to the row's end.
@@ -1490,8 +1499,8 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
             active: &app.ui.tab,
             // A plus after the last tab opens the toolbar's menu, so tabs can be shown or hidden
             // without knowing about the right-click; it stays when every tab is hidden. The
-            // Render workspace's one tab can't be hidden.
-            add: (!render).then_some(add_tip.as_str()),
+            // Render and Animation workspaces have a fixed tab.
+            add: (!render && !animation_owns_ribbon(app)).then_some(add_tip.as_str()),
             menu_open_from: &|rect| crate::context_menu::open_from(app, rect, &crate::context_menu::Target::Toolbar),
             search_width: if in_ribbon {
                 crate::ui_kit::CommandSearch::closed_width(ui.ctx(), crate::keymap::display_for(app, "ui.palette").as_deref())
@@ -1543,10 +1552,14 @@ pub(crate) fn shell_cards(app: &SolveApp, available: Rect) -> crate::ui_kit::Car
     }
 }
 
+fn animation_owns_ribbon(app: &SolveApp) -> bool {
+    crate::animation_workspace::active(app) && crate::plugin_workspaces::active_id(app).is_none()
+}
+
 /// The ribbon is folded to its tab row (`ribbon_tabs_only`, #10112). The Render workspace keeps
-/// its own stage bar whole; Animation only needs the workspace switcher above its own controls.
+/// its own stage bar whole, and Animation keeps its workspace commands visible.
 pub(crate) fn tabs_only(app: &SolveApp) -> bool {
-    crate::animation_workspace::active(app) || (app.preferences.ribbon_tabs_only && !crate::render_workspace::active(app))
+    app.preferences.ribbon_tabs_only && !crate::render_workspace::active(app) && !animation_owns_ribbon(app)
 }
 
 /// The height the ribbon keeps from the view: the tab row alone while it is folded, whose panels
@@ -1646,7 +1659,7 @@ pub fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui) {
     let floating = Container::for_layout(layout, Surface::Panel).floating();
     let use_card_bounds = floating || crate::render_workspace::active(app);
     let folded = tabs_only(app);
-    if !folded || crate::animation_workspace::active(app) {
+    if !folded {
         app.ui.ribbon_open = false;
     }
     let available = ui.available_rect_before_wrap();
@@ -2172,6 +2185,101 @@ pub(crate) fn button_icon(id: &str, icon: &'static str) -> &'static str {
     if id == "sketch.finish" { "finish" } else { icon }
 }
 
+/// Animation's authoring actions are ordinary ribbon buttons. Transport and
+/// clip selection stay next to the timeline, not duplicated in the ribbon.
+fn animation_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
+    let title = tr!(app, "tab_strip.workspace_animation").to_owned();
+    let edit = tr!(app, "animation.workspace.edit_keys").to_owned();
+    let explode = tr!(app, "cmd.explode_create").to_owned();
+    let actions = [("motion.study", edit.as_str(), "animation_edit_keys"), ("explode.create", explode.as_str(), "explode")];
+    let enabled = crate::animation_workspace::actions_enabled(app);
+    let labels = app.preferences.ribbon_labels;
+    let ctx = ui.ctx().clone();
+    let menu = ui.scope_id().with(("sc_animation_ribbon_menu", app.session.uid, app.docs.views.active().id));
+    let open = ui_kit::Menu::is_open(&ctx, menu);
+    let items = || {
+        actions
+            .iter()
+            .map(|&(id, label, icon)| {
+                let mut item = ui_kit::Item::action(id, label, icon);
+                item.enabled = enabled;
+                item
+            })
+            .collect::<Vec<_>>()
+    };
+    let row = ribbon::Row {
+        groups: vec![ribbon::Group {
+            key: "animation",
+            name: &title,
+            label: &title,
+            tip: &title,
+            buttons: actions
+                .iter()
+                .map(|&(id, label, icon)| ribbon::Button {
+                    id,
+                    run: id,
+                    label,
+                    name: label,
+                    icon,
+                    size: if labels {
+                        ribbon::ButtonSize { width: ribbon::button_width(ui.painter(), label), min_width: ribbon::BUTTON_MIN_WIDTH }
+                    } else {
+                        ribbon::ButtonSize { width: 40.0, min_width: 40.0 }
+                    },
+                    enabled,
+                    planned: false,
+                    pressed: false,
+                    exit: false,
+                    split: None,
+                    app_paints: false,
+                    covers: &[],
+                })
+                .collect(),
+            cells: Vec::new(),
+            commands: actions.iter().map(|entry| entry.0).collect(),
+            icon: Some("ws_animate"),
+            enabled,
+            open,
+            running: None,
+            more: items(),
+        }],
+        labels,
+        small_icons: false,
+        accent: crate::workspace::tab_accent(&Tokens::get(), "ANIMATION"),
+        exit: false,
+        reveal: None,
+        more_tip: solidcraft_ui_text::tr_label("More toolbar panels"),
+        handles: RIBBON_HANDLES,
+    };
+    let out = ribbon::show(ui, &row, rect, &mut |_| None);
+    for drawn in &out.buttons {
+        let _ = drawn.response.clone().backing_on_hover_text(actions[drawn.index].1);
+    }
+    let mut run = out.menu_picked.into_iter().map(|item| item.id).next();
+    let mut toggle = false;
+    for action in out.actions {
+        match action {
+            ribbon::Action::Run { id, .. } => run = Some(id),
+            ribbon::Action::Section { .. } | ribbon::Action::Open { .. } => toggle = true,
+            _ => {}
+        }
+    }
+    if open && toggle {
+        ui_kit::Menu::dismiss(&ctx, menu);
+    } else if let Some(group) = out.groups.first().filter(|_| open || toggle)
+        && let Some(picked) = ui_kit::Menu::popup(&ctx, menu, ui_kit::MenuAnchor::Rect(group.label), &items(), toggle).picked
+    {
+        run = Some(picked.id);
+    }
+    if enabled {
+        match run.as_deref() {
+            Some("motion.study") => crate::animation_workspace::edit_keys_from_ribbon(app),
+            Some("explode.create") => app.start("explode.create"),
+            _ => {}
+        }
+    }
+}
+
 /// One pass of the ribbon in `shape`. Returns `Some(already shown)` when a tab was clicked.
 fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) -> Option<bool> {
     let t = Tokens::get();
@@ -2212,7 +2320,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             name: if let Some((name, _)) = plugin_workspace.as_ref() {
                 name
             } else if animation {
-                tr!(app, "tab_strip.workspace_animation")
+                app.tr_label("Animation")
             } else if render {
                 tr!(app, "ui.render")
             } else if drawing {
@@ -2261,6 +2369,10 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
         let tab_click = ribbon_tabs(app, ui, Rect::from_min_max(pos2(ribbon_left, r.top()), pos2(r.right(), r.top() + TAB_ROW_HEIGHT)));
         if folded {
             crate::scenario::publish_rect("ribbon:folded", r);
+            return tab_click;
+        }
+        if animation {
+            animation_ribbon(app, ui, Rect::from_min_max(pos2(ribbon_left, r.top() + TAB_ROW_HEIGHT), r.max));
             return tab_click;
         }
         // Panels.
