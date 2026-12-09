@@ -4,8 +4,8 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
 use solidcore_ops::bead::{
-    beads, between_angle, inside_corners, meet_angle, meet_read, pair_angle, weld_among, weld_body,
-    Between, End, Joint, Meet, Placed, Run, Size,
+    beads, between_angle, inside_corners, meet_angle, meet_read, pair_angle, weld_among,
+    weld_among_within, weld_body, Between, End, Joint, Meet, Placed, Run, Size, StopCause,
 };
 use solidcore_ops::boolean::imprint;
 use solidcore_ops::boolean::union_all;
@@ -1690,4 +1690,71 @@ fn a_weld_between_two_parts_runs_on_across_a_split_curved_face() {
             "{name}: a part changed"
         );
     }
+}
+
+/// A main tube of diameter 40 along z and a branch of 38 along x as two parts, the branch cut
+/// by the main so its end is the saddle on the main's side (#24180 W20, the usual weldment),
+/// welded round where the branch's side meets the main's ([`Meet`]) with 2 mm legs: the faces
+/// open from 90 degrees to `180 - acos(19 / 20)` = 161.81 at the sides. Asked to stop past 135
+/// degrees ([`weld_among_within`]), the bead stops four times on the one joint round the saddle,
+/// each stop on the one placed joint, inside its joint, the angle's, at 135 degrees within 1e-9
+/// rad; the bead is a sound solid and neither tube changes. With no stops asked it is
+/// [`weld_among`]'s: the same refusal or the same volume. (Two tubes of one diameter touch, and
+/// the kernel finds no joint between them as two parts yet.)
+#[test]
+fn a_weld_round_a_branch_tube_on_a_main_tube_stops_where_the_faces_open_past_135_degrees() {
+    // a quarter turn about y: the cylinder's z axis along x
+    let along_x = [
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let main = || solidcore_ops::make_cylinder([0.0, 0.0, -60.0], 20.0, 120.0).unwrap();
+    let bar = solidcore_ops::make_cylinder([0.0; 3], 19.0, 60.0).unwrap();
+    bar.transform(&along_x).unwrap();
+    let branch =
+        solidcore_ops::boolean::boolean(bar, main(), solidcore_ops::boolean::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+    let main = main();
+    let (side, branch_order) = record_face_at(&branch, [40.0, 0.0, 19.0]);
+    let (round, main_order) = record_face_at(&main, [-20.0, 0.0, 30.0]);
+    let before = [branch.to_smb(false).unwrap(), main.to_smb(false).unwrap()];
+    let parts = [(&branch, &branch_order), (&main, &main_order)];
+    let joints = [Placed::Meet(Meet {
+        parts: [0, 1],
+        faces: [side, round],
+        size: Size::Legs([2.0; 2]),
+    })];
+    let limit = 3.0 * std::f64::consts::FRAC_PI_4;
+    let ends = [End::Square; 2];
+    let (bead, stops) = weld_among_within(&parts, &joints, 0.0, &[], ends, &[Some(limit)])
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    bead.check_solid().unwrap();
+    assert_eq!(stops.len(), 4, "{stops:?}");
+    for s in &stops {
+        assert_eq!(s.placed, 0, "{s:?}");
+        assert!(s.at.is_some_and(|at| 0.0 < at && at < 1.0), "{s:?}");
+        assert_eq!(s.stop.cause, StopCause::Angle, "{s:?}");
+        assert!(
+            s.stop.angle <= limit && limit - s.stop.angle < 1e-9,
+            "{s:?}"
+        );
+    }
+    let plain = weld_among(&parts, &joints, 0.0, &[], ends);
+    let unasked = weld_among_within(&parts, &joints, 0.0, &[], ends, &[]);
+    match (plain, unasked) {
+        (Ok(a), Ok((b, told))) => {
+            assert!(told.is_empty(), "{told:?}");
+            assert_eq!(a.volume(1e-9).unwrap(), b.volume(1e-9).unwrap());
+        }
+        (Err(a), Err(b)) => assert_eq!(format!("{a:?}"), format!("{b:?}")),
+        (a, b) => panic!("{a:?} against {b:?}"),
+    }
+    assert_eq!(
+        [branch.to_smb(false).unwrap(), main.to_smb(false).unwrap()],
+        before,
+        "a tube changed"
+    );
 }
