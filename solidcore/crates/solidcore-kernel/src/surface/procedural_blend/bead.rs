@@ -24,7 +24,8 @@
 //!
 //! A face may instead be two arcs meeting on the chord's middle point ([`BeadFace::Halves`]),
 //! each over its own half-chord at its own sagitta ([`half_rows`]) and bounded by the same law
-//! at its own toe ([`half_sagitta_bound`]).
+//! at its own toe ([`half_sagitta_bound`]), by the other face's line ([`other_face_bound`]) and
+//! by the half circle one piece can turn ([`half_bound`]).
 //!
 //! A bead need not run the whole edge: its spans ([`BeadSpan`]) say where along the edge it
 //! runs, each from one fraction of the edge's length to another, closed at both ends by the
@@ -280,6 +281,59 @@ impl BeadFace {
             ))
         }
     }
+}
+
+impl From<f64> for BeadFace {
+    /// One arc at the sagitta (what a bead's lone `sagitta` has always been).
+    fn from(sagitta: f64) -> Self {
+        Self::Arc(sagitta)
+    }
+}
+
+/// `(1 + sqrt 2)^2 = 3 + 2 sqrt 2`, the factor in [`other_face_bound`].
+const OTHER_FACE: f64 = 5.828_427_124_746_19;
+
+/// The open bound on one half's sagitta over `half_chord` that keeps it on the bead's side of
+/// the other face's line: the line through the root and the other foot, which meets the chord at
+/// that foot at the angle `other_toe` (half `i` runs from foot `i` to the chord's middle, foot
+/// `j` lies past the middle on the chord). A concave half dips towards the root, towards that
+/// line; the circle through its ends first reaches the line on the half's own arc at
+/// `|h| = (1 + sqrt 2)^2 (l / 2) tan(gamma / 2)`, `l` the half-chord and `gamma` the angle
+/// (the larger root of `h^2 - 3 l tan(gamma / 2) h + (l / 2)^2 tan^2(gamma / 2) = 0`, the
+/// circle tangent to the line; at the smaller root the circle touches it off the half's arc).
+/// A convex half bulges away from the root, towards the line's part beyond the other foot,
+/// which meets the chord there at `pi - gamma`: the same law at that angle. It is above the
+/// half circle for a concave half where `gamma` is over about 19.5 degrees, and for a convex
+/// one where it is under about 160.5 ([`half_bound`] takes the least).
+#[must_use]
+pub fn other_face_bound(half_chord: f64, other_toe: f64, sagitta: f64) -> f64 {
+    let angle = if sagitta < 0.0 {
+        other_toe
+    } else {
+        PI - other_toe
+    };
+    OTHER_FACE * half_chord / 2.0 * det::tan(angle / 2.0)
+}
+
+/// The open bound on one half's sagitta: the least of `own` (the bound at its own toe, as the
+/// caller's law reads it: [`half_sagitta_bound`] between two planes), the other face's
+/// ([`other_face_bound`], `other_toe` the angle at the other foot between the chord and the
+/// line to the root) and the half circle, half the half-chord (one rational quadratic piece
+/// turns under a half circle, [`half_rows`]). NaN where any of them is.
+#[must_use]
+pub fn half_bound(own: f64, half_chord: f64, other_toe: f64, sagitta: f64) -> f64 {
+    let bounds = [
+        own,
+        other_face_bound(half_chord, other_toe, sagitta),
+        half_chord / 2.0,
+    ];
+    bounds.into_iter().fold(f64::INFINITY, |least, b| {
+        if least.is_nan() || b.is_nan() {
+            f64::NAN
+        } else {
+            least.min(b)
+        }
+    })
 }
 
 /// The face of two halves from foot `f1` to foot `f2` as two rational quadratic Bezier pieces

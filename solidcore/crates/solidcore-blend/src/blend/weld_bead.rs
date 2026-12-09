@@ -88,7 +88,7 @@ use crate::nurbs::knots::Side;
 use crate::primitive::api_curves::create_line_segment;
 use crate::surface::plane::Plane;
 pub use crate::surface::procedural_blend::bead::BeadSpan;
-use crate::surface::procedural_blend::bead::{BeadArc, BeadDefinition};
+use crate::surface::procedural_blend::bead::{BeadArc, BeadDefinition, BeadFace};
 use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 use crate::surface::procedural_blend::exact::ExactRound;
 use crate::surface::surface::p2::SurfaceKind;
@@ -1824,7 +1824,7 @@ fn beads_together(
         }
         let weld = BeadWeld {
             legs,
-            sagitta,
+            face: BeadFace::Arc(sagitta),
             spans: params.clone(),
             ends,
             tol,
@@ -2412,7 +2412,7 @@ fn smallest_sagitta_fit(
         };
         let size = joint.blend(k, parts).and_then(|blend| {
             let params = span_parameters(k, &blend, spans)?;
-            blend.sagitta_that_fits(k, legs, sagitta, &params)
+            blend.sagitta_that_fits(k, legs, sagitta, FitMeasure::Sagitta, &params)
         });
         let size = match size {
             Ok(size) => size,
