@@ -1,13 +1,14 @@
 //! Edges on faces and flush edges between boxes: a T, a lap and a butt joint, each found where it
 //! is with its faces, run and gap checked by hand; a gap, an overlap and the reach; the order of
 //! the bodies changing nothing but the order of the fields; a narrow face and a narrow hole on a
-//! long edge; a plate leaning on its edge; faces at two heights not flush; a pair at the edge of
+//! long edge; a hole with spline edges under an edge; a plate leaning on its edge; faces at two heights not flush; a pair at the edge of
 //! the reach found in neither order; faces meeting at an angle on one edge not flush; each
 //! contact's air direction, and a third part standing on a corner or lying over a butt joint
 //! cutting its run; a run passing a body closer than the tolerance asked but clear of it kept
 //! whole; an air direction of any finite size; a blocker thinner than the tolerance cutting the
 //! run and one beside it leaving it whole; a thin blocker in the corner of large parts; the gap
-//! at a cut end.
+//! at a cut end; every contact of a lap in order, and a box corner's two corners each once; two
+//! bodies cutting a run in turn.
 
 #![allow(
     clippy::unwrap_used,
@@ -17,7 +18,7 @@
 )]
 
 use super::*;
-use crate::body::{make_box, make_sphere};
+use crate::body::{make_box, make_cylinder, make_sphere, make_torus};
 use crate::boolean::{boolean, BooleanOp};
 use solidcore::query::edge_contacts::FacePlane;
 use solidcore::Point3;
@@ -193,6 +194,44 @@ fn a_narrow_hole_under_an_edge_splits_its_run_in_two() {
     assert_eq!(long.len(), 4, "{found:?}");
     for (got, want) in long.into_iter().zip([19.1, 19.1, 20.3, 20.3]) {
         close(got, want);
+    }
+}
+
+#[test]
+fn a_hole_with_spline_edges_under_an_edge_splits_its_run() {
+    // A torus about the x axis, radii 10 and 4, cut out of a base whose top is z 2: the plane
+    // parallel to the torus's axis cuts it in curves no circle or ellipse is, which the kernel
+    // holds as splines (a coped tube's edges are such). The plate's foot edges at x ±1 cross the
+    // hole where (√(y² + 4) − 10)² + 1 ≤ 16: |y| from 5.791402 to 13.728062. Crossing the
+    // spline edges with the plane reads their tolerance: they are found, cut there.
+    let base = make_box([-15.0, -20.0, -10.0], [30.0, 40.0, 12.0]).unwrap();
+    let torus = make_torus([0.0, 0.0, 0.0], 10.0, 4.0).unwrap();
+    torus
+        .transform(&[
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+    let base = boolean(base, torus, BooleanOp::Subtract).unwrap().unwrap();
+    let plate = make_box([-1.0, -18.0, 2.0], [2.0, 36.0, 30.0]).unwrap();
+    let found = on_faces(&plate, &base, REACH);
+    let lengths = sorted_lengths(found.iter().map(|j| j.run));
+    let (inner, outer) = (5.791_402, 13.728_062);
+    let want = [
+        2.0,
+        2.0,
+        18.0 - outer,
+        18.0 - outer,
+        18.0 - outer,
+        18.0 - outer,
+        2.0 * inner,
+        2.0 * inner,
+    ];
+    assert_eq!(lengths.len(), want.len(), "{found:?}");
+    for (got, want) in lengths.into_iter().zip(want) {
+        assert!((got - want).abs() < 1e-3, "{got} against {want}");
     }
 }
 
@@ -506,4 +545,176 @@ fn a_cut_end_takes_the_run_s_gap_along_it() {
             close(g, 1.0 + 2.0 * (p[0] + 60.0) / 120.0);
         }
     }
+}
+
+fn contacts_of(a: &Body, b: &Body) -> Vec<Contact> {
+    contacts((a, &order(a)), (b, &order(b)), REACH, TOL).unwrap()
+}
+
+#[test]
+fn a_lap_s_contacts_are_its_corners_each_way_then_its_flush_sides() {
+    use ContactKind::{Flush, InsideCorner};
+    let lower = make_box([0.0, 0.0, 0.0], [60.0, 40.0, 3.0]).unwrap();
+    let upper = make_box([40.0, 0.0, 3.0], [60.0, 40.0, 3.0]).unwrap();
+    let found = contacts_of(&lower, &upper);
+    let kinds: Vec<ContactKind> = found.iter().map(|c| c.kind).collect();
+    assert_eq!(
+        kinds,
+        [InsideCorner, InsideCorner, Flush, Flush],
+        "{found:?}"
+    );
+    // The lower plate's edge under the upper one first, then the upper plate's edge on it.
+    let (up, down) = (
+        on_faces(&lower, &upper, REACH),
+        on_faces(&upper, &lower, REACH),
+    );
+    assert_eq!(found[0].faces, [(1, up[0].face), (0, up[0].rising)]);
+    assert_eq!((found[0].edge, found[0].run), ((0, up[0].edge), up[0].run));
+    assert_eq!(found[1].faces, [(0, down[0].face), (1, down[0].rising)]);
+    assert_eq!(
+        (found[1].edge, found[1].run),
+        ((1, down[0].edge), down[0].run)
+    );
+    for (c, j) in found[2..].iter().zip(flush(&lower, &upper, REACH)) {
+        assert_eq!(c.faces, [(0, j.flush[0]), (1, j.flush[1])]);
+        assert_eq!((c.edge, c.run, c.gap), ((0, j.edges[0]), j.run, j.gap));
+    }
+}
+
+#[test]
+fn plates_edge_to_edge_give_each_corner_once() {
+    // A box corner's bottom and a wall on its edge: the inside and the outside corner lie along
+    // the one line, each found from an edge of each plate, and each is given once.
+    let bottom = make_box([0.0, 0.0, -10.0], [100.0, 100.0, 10.0]).unwrap();
+    let wall = make_box([-10.0, 0.0, 0.0], [10.0, 100.0, 100.0]).unwrap();
+    let found = contacts_of(&bottom, &wall);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found.iter().all(|c| c.kind == ContactKind::InsideCorner));
+    let pair = |c: &Contact| {
+        let mut f = c.faces;
+        f.sort_unstable();
+        f
+    };
+    assert_ne!(pair(&found[0]), pair(&found[1]));
+    for c in &found {
+        close(length(c.run), 100.0);
+    }
+}
+
+#[test]
+fn each_body_among_several_cuts_what_the_ones_before_left_open() {
+    // The wall's front corner, 120 long, cut by the plate at x -5..5 and a block at x 20..30.
+    let (_, _, plate) = wall_and_plate();
+    let block = make_box([20.0, 10.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+    let front = front_corner();
+    let others = [&plate, &block];
+    let open = open_stretches_among(&others, front.run, front.gap, front.air, TOL).unwrap();
+    let x = xs(&open);
+    assert_eq!(x.len(), 3, "{open:?}");
+    for (got, want) in x.iter().zip([[-60.0, -5.0], [5.0, 20.0], [30.0, 60.0]]) {
+        close(got[0], want[0]);
+        close(got[1], want[1]);
+    }
+    // Each stretch's t is along the whole run, not the piece it was cut from.
+    let [a, b] = front.run;
+    for o in &open {
+        for (p, t) in o.run.iter().zip(o.t) {
+            for ((&q, s), e) in p.iter().zip(a).zip(b) {
+                close(q, s + t * (e - s));
+            }
+        }
+    }
+    let whole = open_stretches_among(&[], front.run, front.gap, front.air, TOL).unwrap();
+    assert_eq!(whole.len(), 1);
+    assert_eq!((whole[0].t, whole[0].run), ([0.0, 1.0], front.run));
+}
+
+#[test]
+fn open_stretches_among_no_bodies_refuses_what_is_not_finite() {
+    let front = front_corner();
+    let (run, gap, air) = (front.run, front.gap, front.air);
+    let bad_point = [[f64::NAN, run[0][1], run[0][2]], run[1]];
+    let far_point = [run[0], [f64::INFINITY, run[1][1], run[1][2]]];
+    for (run, tol) in [(run, f64::NAN), (bad_point, TOL), (far_point, TOL)] {
+        assert!(matches!(
+            open_stretches_among(&[], run, gap, air, tol),
+            Err(Error::Argument)
+        ));
+    }
+}
+
+/// A quarter of a ring about the z axis, radii `inner` to `outer`, z 0 to 20, in x, y >= 0: a
+/// flange's bend seen from above.
+fn quarter_ring(inner: f64, outer: f64) -> Body {
+    let ring = boolean(
+        make_cylinder([0.0, 0.0, 0.0], outer, 20.0).unwrap(),
+        make_cylinder([0.0, 0.0, -1.0], inner, 22.0).unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let quarter = make_box([0.0, 0.0, -1.0], [30.0, 30.0, 22.0]).unwrap();
+    boolean(ring, quarter, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn bends_side_by_side_meet_flush_round_their_arcs_top_and_bottom() {
+    // Radii 10 to 13 inside 14 to 17: a 1 mm gap between the bends, flush at z 20 and z 0.
+    let inside = quarter_ring(10.0, 13.0);
+    let outside = quarter_ring(14.0, 17.0);
+    for (a, b, radius) in [(&inside, &outside, 13.0), (&outside, &inside, 14.0)] {
+        let arcs: Vec<Contact> = contacts_of(a, b)
+            .into_iter()
+            .filter(|c| c.arc.is_some())
+            .collect();
+        assert_eq!(arcs.len(), 2, "{arcs:?}");
+        let mut heights = Vec::new();
+        for c in &arcs {
+            assert_eq!(c.kind, ContactKind::Flush);
+            let arc = c.arc.unwrap();
+            close(arc.radius, radius);
+            close(arc.sweep, std::f64::consts::FRAC_PI_2);
+            for (got, want) in arc.centre.iter().zip([0.0, 0.0]) {
+                close(*got, want);
+            }
+            close(c.gap[0], 1.0);
+            close(c.gap[1], 1.0);
+            // Both ends on the circle, at the flush faces' height, the air straight out of them.
+            for p in c.run {
+                // Squared (ops takes no roots): within 1e-6 of the radius is within 2r·1e-6 here.
+                let off = p[0] * p[0] + p[1] * p[1] - radius * radius;
+                assert!(
+                    off.abs() < 2.0 * radius * 1e-6,
+                    "{p:?} off the circle of radius {radius}"
+                );
+                close(p[2], arc.centre[2]);
+            }
+            close(c.air[2].abs(), 1.0);
+            close(arc.axis[2].abs(), 1.0);
+            // The run turns from its start to its end about the axis by the right-hand rule: a
+            // quarter turn from +x to +y about +z, or from +y to +x about -z.
+            let [p, q] = c.run.map(|p| [p[0] - arc.centre[0], p[1] - arc.centre[1]]);
+            let turn = (p[0] * q[1] - p[1] * q[0]) * arc.axis[2];
+            assert!(
+                (turn - radius * radius).abs() < 1e-4 * radius * radius,
+                "{:?} turns {turn} about {:?}",
+                c.run,
+                arc.axis
+            );
+            heights.push(arc.centre[2]);
+        }
+        heights.sort_by(f64::total_cmp);
+        close(heights[0], 0.0);
+        close(heights[1], 20.0);
+    }
+}
+
+#[test]
+fn bends_farther_apart_than_the_reach_are_not_flush() {
+    // 13 to 20: 7 mm across, past the 5 mm reach; 10 inside 23 faces no inside of the other.
+    let a = quarter_ring(10.0, 13.0);
+    let far = quarter_ring(20.0, 23.0);
+    assert!(contacts_of(&a, &far).iter().all(|c| c.arc.is_none()));
 }

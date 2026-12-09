@@ -1852,6 +1852,39 @@ fn breaks(knots: &[f64]) -> Vec<f64> {
     b
 }
 
+/// The spine's piece over the net's span `[w0, w1]` (through `map`), cut from the one of the
+/// spine's segments `segs` (between its breakpoints `spine_breaks`) that holds it and oriented
+/// as the net runs. `None` for a span that runs over a joint of the spine's segments, or off
+/// the spine.
+fn spine_piece(
+    segs: &[CurveSegment],
+    spine_breaks: &[f64],
+    map: &LeaderMap,
+    w0: f64,
+    w1: f64,
+) -> Option<CurveSegment> {
+    // the rounding of placing a span on the spine: of a + b w and of the spine's knots
+    let span_tol = |s: f64| 8.0 * f64::EPSILON * (map.a.abs() + (map.b * s).abs() + s.abs());
+    let (s0, s1) = (map.a + map.b * w0, map.a + map.b * w1);
+    let mid = 0.5 * (s0 + s1);
+    let m = spine_breaks.windows(2).position(|w| match w {
+        [ka, kb] => *ka <= mid && mid <= *kb,
+        _ => false,
+    })?;
+    let (&ka, &kb, seg) = (spine_breaks.get(m)?, spine_breaks.get(m + 1)?, segs.get(m)?);
+    let local = |s: f64| -> Option<f64> {
+        let t = (s - ka) / (kb - ka);
+        let slack = span_tol(s) / (kb - ka);
+        (t >= -slack && t <= 1.0 + slack).then(|| t.clamp(0.0, 1.0))
+    };
+    let (t0, t1) = (local(s0)?, local(s1)?);
+    Some(if t0 == 0.0 && t1 == 1.0 {
+        seg.clone()
+    } else {
+        sub_segment(seg, t0, t1)
+    })
+}
+
 /// Whether `form` lies on the canal surface of `spine` of radius `radius`: on each of the
 /// net's Bezier patches, the spine's piece over the patch's span (through `map`, within one
 /// of the spine's segments, cut from it and oriented as the net runs) gives `(Y, V)`, and
@@ -1882,8 +1915,6 @@ fn lies_on_canal(
         .map_or_else(Vec::new, |n| breaks(n.knots()));
     let (ub, vb) = (breaks(nurb.u_knots()), breaks(nurb.v_knots()));
     let along = if map.along_v { &vb } else { &ub };
-    // the rounding of placing a span on the spine: of a + b w and of the spine's knots
-    let span_tol = |s: f64| 8.0 * f64::EPSILON * (map.a.abs() + (map.b * s).abs() + s.abs());
     let patches = decompose_to_bez(nurb)?;
     for (i, row) in patches.iter().enumerate() {
         for (j, patch) in row.iter().enumerate() {
@@ -1891,31 +1922,8 @@ fn lies_on_canal(
             let (Some(&w0), Some(&w1)) = (along.get(k_at), along.get(k_at + 1)) else {
                 return Ok(false);
             };
-            let (s0, s1) = (map.a + map.b * w0, map.a + map.b * w1);
-            let mid = 0.5 * (s0 + s1);
-            let Some(m) = spine_breaks.windows(2).position(|w| match w {
-                [ka, kb] => *ka <= mid && mid <= *kb,
-                _ => false,
-            }) else {
+            let Some(piece) = spine_piece(&segs, &spine_breaks, map, w0, w1) else {
                 return Ok(false);
-            };
-            let (Some(&ka), Some(&kb), Some(seg)) =
-                (spine_breaks.get(m), spine_breaks.get(m + 1), segs.get(m))
-            else {
-                return Ok(false);
-            };
-            let local = |s: f64| -> Option<f64> {
-                let t = (s - ka) / (kb - ka);
-                let slack = span_tol(s) / (kb - ka);
-                (t >= -slack && t <= 1.0 + slack).then(|| t.clamp(0.0, 1.0))
-            };
-            let (Some(t0), Some(t1)) = (local(s0), local(s1)) else {
-                return Ok(false);
-            };
-            let piece = if t0 == 0.0 && t1 == 1.0 {
-                seg.clone()
-            } else {
-                sub_segment(seg, t0, t1)
             };
             let (y, v) = if map.along_v {
                 let turn = |c: &BPoly| BPoly {
@@ -1973,6 +1981,162 @@ fn lies_on_canal(
         }
     }
     Ok(true)
+}
+
+/// The canal surface of radius `moved` about `spine`, as a net in the parameters of `form`, a
+/// net on the canal surface of radius `radius` about it ([`lies_on_canal`]): each point of the
+/// net moved along its own radius, `c + (moved / radius) (S - c)`, `c` the spine's point at
+/// the net's parameter (through `map`). A canal surface's normal lies along that radius, so
+/// this is the net's offset by `moved - radius` away from the spine, exactly, at every
+/// parameter. With the net's homogeneous `(X, W)` and the spine's `(Y, V)` over one span
+/// (both about the spine's first point) it is `(lambda X V + (1 - lambda) W Y, W V)`,
+/// `lambda = moved / radius`: products of Bernstein polynomials and no division, of the
+/// net's degree plus the spine's along the spine and the net's own across it. The result
+/// keeps the net's breakpoints along the spine (each interior one at the raised degree's
+/// multiplicity: the net's lines and the spine's pieces join there) and its knots across.
+///
+/// `None` where the net is not paired with the spine span by span (a span that runs over a
+/// joint of the spine's segments, or off the spine: [`lies_on_canal`] is false there too), or
+/// where the raised degree passes [`MAX_DEGREE`].
+///
+/// # Errors
+///
+/// `SM_ERR` without NURB data; those of the Bezier decompositions and of the net's
+/// construction.
+pub fn canal_of_radius(
+    form: &BSplineSurface,
+    spine: &BSplineCurve,
+    map: &LeaderMap,
+    radius: f64,
+    moved: f64,
+) -> Result<Option<crate::nurbs::srf_basic::Surface>> {
+    use crate::nurbs::crv_basic::Curve as NurbCurve;
+    use crate::nurbs::math::CPoint;
+    let nurb = form.gw_nurb().ok_or_else(|| {
+        Failure::new(OP_EXACT, SurfaceFailure::NoNurb)
+            .with_status(SM_ERR)
+            .into_error()
+    })?;
+    let (segs, o) = curve_segments(spine)?;
+    // `curve_segments` above has returned `CurveWithoutNurb` for a spine without its NURB
+    let spine_breaks = spine
+        .nurb
+        .as_ref()
+        .map_or_else(Vec::new, |n| breaks(n.knots()));
+    let (p, q) = nurb.degrees();
+    // along the spine: the net's v (its rows are the lines) or its u (its columns are)
+    let (degree, knots, lines, points) = if map.along_v {
+        (q, nurb.v_knots(), nurb.n() + 1, nurb.m() + 1)
+    } else {
+        (p, nurb.u_knots(), nurb.m() + 1, nurb.n() + 1)
+    };
+    let along = breaks(knots);
+    // the spine's piece over each of the net's spans
+    let mut pieces: Vec<CurveSegment> = Vec::new();
+    for span in along.windows(2) {
+        let [w0, w1] = span else {
+            return Ok(None);
+        };
+        let Some(piece) = spine_piece(&segs, &spine_breaks, map, *w0, *w1) else {
+            return Ok(None);
+        };
+        pieces.push(piece);
+    }
+    let Some(spine_degree) = pieces.first().map(|(_, v)| v.p) else {
+        return Ok(None);
+    };
+    let raised = degree + spine_degree;
+    if raised > MAX_DEGREE || pieces.iter().any(|(_, v)| v.p != spine_degree) {
+        return Ok(None);
+    }
+    let lambda = moved / radius;
+    let w_of = |w: f64| if w == NOW { 1.0 } else { w };
+    let poly = |c: Vec<f64>| BPoly { p: degree, q: 0, c };
+    let mut moved_lines: Vec<Vec<CPoint>> = Vec::new();
+    for line in 0..lines {
+        let mut cpts = Vec::new();
+        for at in 0..points {
+            cpts.push(if map.along_v {
+                nurb.cpt(line, at)?
+            } else {
+                nurb.cpt(at, line)?
+            });
+        }
+        let beziers = NurbCurve::new(cpts, degree, knots.to_vec())?.decompose_bez()?;
+        if beziers.len() != pieces.len() {
+            return Ok(None);
+        }
+        let mut moved_line: Vec<CPoint> = Vec::new();
+        for (bezier, (y, v)) in beziers.iter().zip(&pieces) {
+            let mut x = [Vec::new(), Vec::new(), Vec::new()];
+            let mut w = Vec::new();
+            for c in bezier.cpts() {
+                let wi = w_of(c.w);
+                let xw = Vec3::new(c.x, c.y, c.z) - o * wi;
+                x[0].push(xw.x);
+                x[1].push(xw.y);
+                x[2].push(xw.z);
+                w.push(wi);
+            }
+            let ws = poly(w);
+            let wv = ws.mul(v);
+            let [x0, x1, x2] = x.map(poly);
+            let [y0, y1, y2] = y;
+            let along_radius =
+                |xi: &BPoly, yi: &BPoly| xi.mul(v).combine(lambda, &ws.mul(yi), 1.0 - lambda);
+            let xs = [
+                along_radius(&x0, y0),
+                along_radius(&x1, y1),
+                along_radius(&x2, y2),
+            ];
+            // a segment's first point is the last of the segment before it
+            let first = usize::from(!moved_line.is_empty());
+            for i in first..=raised {
+                let wi = wv.at(i, 0);
+                moved_line.push(CPoint::new(
+                    xs[0].at(i, 0) + o.x * wi,
+                    xs[1].at(i, 0) + o.y * wi,
+                    xs[2].at(i, 0) + o.z * wi,
+                    wi,
+                ));
+            }
+        }
+        moved_lines.push(moved_line);
+    }
+    let mut raised_knots: Vec<f64> = Vec::new();
+    for (i, &b) in along.iter().enumerate() {
+        let ends = i == 0 || i + 1 == along.len();
+        raised_knots.extend(core::iter::repeat_n(b, raised + usize::from(ends)));
+    }
+    if map.along_v {
+        return Ok(Some(crate::nurbs::srf_basic::Surface::new(
+            moved_lines,
+            p,
+            raised,
+            nurb.u_knots().to_vec(),
+            raised_knots,
+        )?));
+    }
+    // the lines are the net's columns: its rows are their points in turn
+    let rows = moved_lines.first().map_or(0, Vec::len);
+    let mut net: Vec<Vec<CPoint>> = Vec::new();
+    for i in 0..rows {
+        let mut row = Vec::new();
+        for line in &moved_lines {
+            let Some(&c) = line.get(i) else {
+                return Ok(None);
+            };
+            row.push(c);
+        }
+        net.push(row);
+    }
+    Ok(Some(crate::nurbs::srf_basic::Surface::new(
+        net,
+        raised,
+        q,
+        raised_knots,
+        nurb.v_knots().to_vec(),
+    )?))
 }
 
 const OP_BUILD: &str = "surface::implicit::AnalyticSupport::build";
@@ -2563,7 +2727,15 @@ fn on_axis_from(
         Some(form) => sweep_about(&placement, rev.swap_uv, form)?.ok_or_else(not_form)?,
         None => (d.u_min(), d.u_max()),
     };
-    rev.anal_uv_domain = Extent2d::from_bounds(u0, lo, u1, hi);
+    // A sweep measured about the stored axis can cross +360 degrees. Use
+    // the equivalent interval one turn earlier, preserving its span and
+    // meridians. Keep u0 for the generator's quarter-turn correction below.
+    let (sweep_lo, sweep_hi) = if about_axis.is_some() && u1 > 360.0 {
+        (u0 - 360.0, u1 - 360.0)
+    } else {
+        (u0, u1)
+    };
+    rev.anal_uv_domain = Extent2d::from_bounds(sweep_lo, lo, sweep_hi, hi);
     rev.position = placement;
     // the generator stood on the first meridian: `cone_conventions_on` reads its cone with x
     // there and the sweep from `d.u_min()` = 0. That meridian stands at `u0` in the support's
@@ -4742,6 +4914,76 @@ mod tests {
         assert_eq!(worst, 96, "the deepest chain, at (10, 10)");
     }
 
+    /// A drafted cylinder whose cone support starts the face at a different meridian.
+    #[test]
+    fn offset_seam_keeps_the_drafted_cone_sweep_and_step_points() {
+        let k = Kernel::default();
+        let placement = Axis2Placement::IDENTITY;
+        let radius = 5.0_f64;
+        let height = 8.0_f64;
+        let angle_deg = -1.0_f64;
+        let slope = det::tan(angle_deg.to_radians());
+        let support = AnalyticSupport::Cone {
+            placement,
+            base_radius: radius,
+            semi_angle_deg: angle_deg,
+        };
+
+        for (start, span, expected_min, expected_max) in [
+            (0.0_f64, 270.0, 0.0, 270.0),
+            (90.0, 270.0, 90.0, 360.0),
+            (90.0, 315.0, -270.0, 45.0),
+        ] {
+            let (x, y) = if start == 0.0 {
+                (placement.x_axis(), placement.y_axis())
+            } else {
+                (placement.y_axis(), -placement.x_axis())
+            };
+            let mut cylinder = Cone::new_cylinder_bounded(
+                placement.origin(),
+                x,
+                y,
+                radius,
+                0.0,
+                span,
+                height,
+                false,
+                false,
+                false,
+            );
+            cylinder.make_nurb(&k).unwrap();
+            let drafted = cylinder.lean_cylinder(&k, slope, 0.0).unwrap();
+            let form = drafted.rev.base().copy();
+            let (raw_min, raw_max) = sweep_about(&placement, drafted.rev.swap_uv, &form)
+                .unwrap()
+                .expect("recover cone meridians");
+            assert!((raw_min - start).abs() < 1e-8);
+            assert!((raw_max - (start + span)).abs() < 1e-8);
+            let placed = support.place_on(&k, &form).expect("place drafted cone");
+            assert_eq!(AnalyticSupport::of(&placed), Some(support));
+            let SurfaceKind::Cone(cone) = placed.kind() else {
+                panic!("expected analytic cone");
+            };
+            let angles = cone.rev.anal_uv_domain;
+            assert!(
+                (angles.u_min() - expected_min).abs() < 1e-8
+                    && (angles.u_max() - expected_max).abs() < 1e-8,
+                "CONE DOMAIN: {start} + {span} returned {angles:?}"
+            );
+            let domain = form.natural_uv_domain();
+            for u in [0.1, 0.3, 0.6, 0.9] {
+                for v in [0.2, 0.7] {
+                    let uv = domain.evaluate(u, v);
+                    let step = placed.convert_uv_from_nurbs_to_step(&k, uv).unwrap();
+                    let actual = placed.evaluate_step_point(&k, step).unwrap();
+                    let expected = form.evaluate_point(uv).unwrap();
+                    assert!((actual - expected).length() < 1e-9);
+                }
+            }
+            eprintln!("CONE PASS: {start} + {span} retained label, span, and STEP points");
+        }
+    }
+
     /// #25712: a near-semicircular cylinder whose `reparam_mult_knots` placed unequal interior
     /// double knots builds as a drafted cone via `exact_form_converter`, round-trips its label,
     /// and both a turned support frame (#2588) and a Moebius-reparametrised span are still
@@ -4909,6 +5151,51 @@ mod tests {
                 turned.place_on(&k, &form).is_err(),
                 "sweep ({start_deg}, {end_deg}): turned frame must be refused by place_on"
             );
+        }
+    }
+
+    #[test]
+    fn offset_seam_uses_an_equivalent_cylinder_angle_interval() {
+        let k = Kernel::default();
+        let origin = Point3::new(4.0, -3.0, 2.0);
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        let support = AnalyticSupport::Cylinder {
+            placement: Axis2Placement::new(origin, x, y),
+            radius: 10.0,
+        };
+        for (x0, y0, span) in [
+            (x, y, 360.0),
+            (y, -x, 360.0),
+            (-x, -y, 360.0),
+            (-x, -y, 270.0),
+            (-x, -y, 180.0),
+            (-y, x, 360.0),
+        ] {
+            for swap in [false, true] {
+                let mut cylinder = Cone::new_cylinder_bounded(
+                    origin, x0, y0, 10.0, 0.0, span, 15.0, swap, false, false,
+                );
+                cylinder.make_nurb(&k).unwrap();
+                let form = cylinder.rev.base().copy();
+                let placed = support.place_on(&k, &form).unwrap();
+                assert_eq!(AnalyticSupport::of(&placed), Some(support));
+                let SurfaceKind::Cone(c) = placed.kind() else {
+                    panic!("expected a cylindrical surface");
+                };
+                let d = c.rev.anal_uv_domain;
+                assert!(d.u_min() >= -360.0 && d.u_max() <= 360.0, "{d:?}");
+                assert!((d.u_max() - d.u_min() - span).abs() < 1e-8, "{d:?}");
+                let d = form.natural_uv_domain();
+                for u in [0.1, 0.3, 0.6, 0.9] {
+                    for v in [0.2, 0.7] {
+                        let uv = d.evaluate(u, v);
+                        let step = placed.convert_uv_from_nurbs_to_step(&k, uv).unwrap();
+                        let p = placed.evaluate_step_point(&k, step).unwrap();
+                        assert!((p - form.evaluate_point(uv).unwrap()).length() < 1e-9);
+                    }
+                }
+            }
         }
     }
 }

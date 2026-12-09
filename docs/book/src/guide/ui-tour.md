@@ -99,11 +99,11 @@ view.
   off: scroll zooms like the wheel); mouse wheels zoom and the thumb wheel pans sideways.
   On Linux, pinch needs the native Wayland window system
   (see [Troubleshooting](troubleshooting.md)).
-  In the web app, turn on **Pencil mode** in **Preferences › Sketch** to work with a pen such as
-  Apple Pencil and your fingers. A pen tap adds an item to the selection or removes it. A pen
-  double-tap selects the item's whole body, or its whole sketch. A pen tap on empty space clears
-  the selection. Fingers in the view only move the view, and a finger double-tap on a flat face
-  starts a sketch on it. Buttons and panels take finger taps as usual.
+  In the web app, a pen tap adds an item to the selection or removes it. A pen double-tap
+  selects the item's whole body, or its whole sketch. A pen tap on empty space clears the
+  selection. These pen gestures work with **Pencil mode** on or off. Turn on **Pencil mode**
+  in **Preferences › Pen & Touch** to use fingers to move the view. A finger double-tap on a
+  flat face starts a sketch on it. Buttons and panels take finger taps as usual.
   To zoom with vertical two-finger scroll while holding a key, choose the key in Navigation › Zoom with two-finger scroll while holding (Cmd on macOS or Ctrl on Windows/Linux, Alt, or Control). It is off until you choose one.
   With the **Fusion (Middle pan, Shift orbit)** preset and two-finger pan enabled, hold **Shift**
   while scrolling with two fingers to orbit freely instead of panning. No click is needed. Releasing Shift returns
@@ -136,6 +136,16 @@ view.
   preset turned it off.
   With this preset, right-drag orbits, middle-drag or Ctrl+right-drag (Cmd also works on macOS)
   pans, and the wheel zooms. **Free orbit** remains a separate preference.
+
+  **CATIA (Middle pan, two-button orbit)** navigation holds the middle button for everything: on
+  its own it pans; with the left or right button held too it turns the view; letting that button
+  go while the middle one stays down zooms (drag up to zoom in), and pressing it again turns the
+  view again. The drag changes between turning and zooming without being let go of. A middle
+  click brings the point under the pointer to the middle of the view, and orbits turn about that
+  point until Home, Fit or a standard view; zooming and panning keep it. Each view keeps its own
+  point, unless the views' orientations are linked: then they share it. A middle double-click
+  fits. A left or right click pressed while the middle button is held is part of the gesture: it
+  selects nothing and opens no menu, whichever button is let go first.
 
   **Mouse gestures** (Preferences › Navigation, off by default) work with **SolidWorks (Middle orbit, Shift zoom)**
   only (the wheel orbits, Ctrl + wheel pans) and take over the right button, which then no longer

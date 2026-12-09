@@ -314,6 +314,18 @@ impl CacheFace<EntityRef> for BrepCacheFace<'_> {
         })
     }
 
+    fn edgeuse_uv_trim_memo(
+        &self,
+        edgeuse: EntityRef,
+    ) -> Result<Option<crate::surface::trim_srf_cache::TrimCurveMemo>> {
+        let EntityRef::Edgeuse(eu) = edgeuse else {
+            return Err(cache_face_entity("not an edge use"));
+        };
+        Ok(eu1::uv_trim_curve(self.b, eu)?
+            .0
+            .map(crate::surface::trim_srf_cache::TrimCurveMemo::of))
+    }
+
     fn vertexuse_uv_point(&mut self, k: &Kernel, vertexuse: EntityRef) -> Result<Point2> {
         let EntityRef::Vertexuse(vu) = vertexuse else {
             return Err(cache_face_entity("not a vertex use"));
@@ -406,6 +418,12 @@ impl FaceSurfaceCache {
             Surface::store_trim_cache(self.cache);
         }
     }
+
+    fn discard(self) {
+        if self.kept {
+            self.cache.base().surface().delete_trim_cache();
+        }
+    }
 }
 
 /// `smsurf_GetSurfaceCache(pFace->GetSurface())` (through
@@ -446,6 +464,52 @@ pub fn face_surface_cache(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<FaceSur
     // `GetFace()` is NULL while the owner is cleared
     let cleared = b.is_surface_owner_cleared(f);
     surface_cache_of_face(k, b, f, &surface, cleared)
+}
+
+/// [`face_surface_cache`] where it reuses the trimmed cache face `f`'s surface keeps as it
+/// is, which writes nothing to `b`: that cache, taken out of the slot as
+/// [`face_surface_cache`] takes it (the same steps: its surface adopts the face surface's
+/// owner, `kept`), else `None` with the slot untouched (no cache kept, one in use, or one
+/// the lookup deletes and makes again: a face modified while the B-rep is not edited).
+/// Not upstream: lets a query on a B-rep lent copy on write
+/// ([`crate::topology::BrepEdit`]) ask for the write only where the lookup makes one.
+///
+/// # Errors
+///
+/// `SM_ERR_NULL_POINTER` for a face without surface (as [`face_surface_cache`]); those of
+/// the surface copies.
+pub fn stored_face_surface_cache(b: &Brep, f: FaceId) -> Result<Option<FaceSurfaceCache>> {
+    let face_surface = b
+        .face(f)?
+        .surface
+        .as_ref()
+        .ok_or_else(|| SolidError::query(OP_CACHE_FACE, QueryFailure::FaceWithoutSurface))?;
+    let cleared = b.is_surface_owner_cleared(f);
+    let editing = b.editing_enabled();
+    // `surface_cache_of_face`'s test for reusing the stored cache as it is
+    if !face_surface
+        .stored_trim_cache_is(|cache| !(cache.base().face_was_modified && !cleared && !editing))
+    {
+        return Ok(None);
+    }
+    // from here `surface_cache_of_face`'s steps for a stored cache it reuses
+    let surface = face_surface.clone_for_evaluation()?;
+    let mut standalone = surface.clone_for_evaluation()?;
+    if cleared {
+        let _ = standalone.set_owner(None::<crate::geom::object::ObjectRef>);
+    }
+    let TrimCacheSlot::Stored(mut cache) = surface.take_trim_cache() else {
+        return Ok(None);
+    };
+    cache
+        .base_mut()
+        .surface_mut()
+        .adopt_owner_of(if cleared { &standalone } else { &surface });
+    Ok(Some(FaceSurfaceCache {
+        cache: *cache,
+        trimmed: true,
+        kept: true,
+    }))
 }
 
 /// [`face_surface_cache`] of `surface`, a surface whose owner is face `f`: the face's
@@ -492,10 +556,66 @@ pub fn solve_surface_cache_of_face<O: Copy + PartialEq>(
     map: impl Fn(EntityRef) -> Result<O>,
 ) -> Result<Option<SurfaceCache<O>>> {
     read_surface_cache_of_face(k, b, f, owner, surface, true, |cache| {
-        let mut copy = cache.map_handles(&map)?;
-        copy.base_mut().set_surface_handle(handle);
-        Ok(copy.into_base())
+        map_solve_cache(cache.base(), handle, map)
     })
+}
+
+/// The tree the trimmed cache of face `f`'s own surface keeps, bound to the face and
+/// handed out as a copy in a solve's handle space (`map`, with the solve's surface
+/// `handle`), when that tree is built and [`face_cache_tree`] would not build it again.
+/// `None` otherwise (no trimmed cache, or no usable tree yet): the caller builds its own.
+/// The lookup makes the kept cache when the surface has none, as
+/// [`owned_surface_cache`] does.
+///
+/// # Errors
+///
+/// Those of [`owned_surface_cache`], of the face binding and of `map`.
+pub(crate) fn kept_face_tree<O: Copy + PartialEq>(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    handle: O,
+    map: impl Fn(EntityRef) -> Result<O>,
+) -> Result<Option<SurfaceCache<O>>> {
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let Some(owner) = surface.face()? else {
+        return Ok(None);
+    };
+    let surface = surface.clone_for_evaluation()?;
+    let mut lease = owned_surface_cache(k, b, f, &surface)?;
+    if !lease.trimmed || tree_needs_build(lease.cache.base())? {
+        lease.release();
+        return Ok(None);
+    }
+    let read = (|| {
+        let tolerance = BrepCacheFace { b: &mut *b, f }.zone_tol_3d(k, EntityRef::Face(f))?;
+        lease
+            .cache
+            .bind_face(owner, EntityRef::Face(f), tolerance)?;
+        map_solve_cache(lease.cache.base(), Some(handle), map)
+    })();
+    lease.release();
+    read.map(Some)
+}
+
+fn map_solve_cache<O: Copy + PartialEq>(
+    base: &SurfaceCache<EntityRef>,
+    handle: Option<O>,
+    map: impl Fn(EntityRef) -> Result<O>,
+) -> Result<SurfaceCache<O>> {
+    let mut copy = base.map_handles_with_surface(&map, |entity| {
+        // The kept tree uses the face's entity for its own surface. The
+        // solver names the surface and its owning face separately.
+        if Some(entity) == base.surface_handle() {
+            Ok(handle)
+        } else {
+            map(entity).map(Some)
+        }
+    })?;
+    copy.set_surface_handle(handle);
+    Ok(copy)
 }
 
 /// [`solve_surface_cache_of_face`] without the solve's `GetTree`, for a reader of the
@@ -563,10 +683,17 @@ fn read_surface_cache_of_face<T>(
             created?;
             refreshed?;
         }
-        read(&lease.cache)
+        Ok(())
     })();
+    if let Err(error) = built {
+        // A failed build can leave an allocated tree with unfinished nodes.
+        // Drop the lease instead of publishing any part of that build.
+        lease.discard();
+        return Err(error);
+    }
+    let result = read(&lease.cache);
     lease.release();
-    built.map(Some)
+    result.map(Some)
 }
 
 fn surface_cache_of_face(
@@ -681,15 +808,19 @@ pub fn face_cache_tree(
     f: FaceId,
     cache: &mut TrimSrfCache<EntityRef>,
 ) -> Result<()> {
-    let base = cache.base();
-    if base.tree().is_none()
-        || (!base.have_t_surface_cache
-            && base.surface().face()?.is_some()
-            && base.face_containment_done != FaceContainment::UnderConstruction)
-    {
+    if tree_needs_build(cache.base())? {
         cache.build_tree_with_face(k, &mut BrepCacheFace { b, f })?;
     }
     Ok(())
+}
+
+/// Whether [`face_cache_tree`] builds the tree of `base`: it has none, or its surface
+/// belongs to a face whose boundary is not in the tree yet and no build is under way.
+fn tree_needs_build(base: &SurfaceCache<EntityRef>) -> Result<bool> {
+    Ok(base.tree().is_none()
+        || (!base.have_t_surface_cache
+            && base.surface().face()?.is_some()
+            && base.face_containment_done != FaceContainment::UnderConstruction))
 }
 
 // ---- co-ported topology access ----------------------------------------------------------
@@ -843,7 +974,7 @@ pub fn point_classify(
 ) -> Result<()> {
     point_classify_with_topology(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         f,
         uv,
         pc,
@@ -907,7 +1038,7 @@ pub(crate) fn point_classify_requested(
 
 pub(crate) fn point_classify_live(
     k: &Kernel,
-    b: &mut Brep,
+    b: crate::topology::BrepEdit<'_>,
     f: FaceId,
     uv: Point2,
     pc: &mut PointClassification<EntityRef>,
@@ -988,7 +1119,7 @@ pub(crate) fn point_classify_indexed(
 ) -> Result<()> {
     point_classify_with_topology(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         f,
         uv,
         pc,
@@ -1097,7 +1228,7 @@ fn classify_by_trim_cache(
                     unit: "surface.surface_cache_p1",
                 });
             }
-            QueryTopology::Mutable(b) if own => face_cache_tree(k, b, f, tsc)?,
+            QueryTopology::Mutable(b) if own => face_cache_tree(k, b.edit()?, f, tsc)?,
             QueryTopology::Mutable(_) => tsc.build_tree(k)?,
         }
     }
@@ -2687,16 +2818,95 @@ fn intersect_ts_bound<O: ClassObject>(
             };
             match cc.ts_bound_cached_visits(k, &geometry, &boundary)? {
                 // no up-to-date trimmed cache: every vertex use and edge use of the face
-                None => return cc.intersect_ts_bound(k, &geometry, &boundary, do_check_3d),
+                None => None,
                 // no work - curve is outside of the domain of the surface
                 Some(visits) if visits.no_nodes => return Ok(()),
-                Some(visits) => visits,
+                Some(visits) => Some(visits),
             }
         };
-        cached_ts_bound(k, objects, made_trims, cc, face, visits, do_check_3d)
+        if let Some(visits) = visits {
+            return cached_ts_bound(k, objects, made_trims, cc, face, visits, do_check_3d);
+        }
+        // no up-to-date trimmed cache: every vertex use and edge use of the face
+        for lp in loops {
+            for vertex in lp.vertices {
+                ts_bound_vertex(k, &*objects, made_trims, cc, face, vertex, do_check_3d)?;
+            }
+            for edgeuse in lp.edges {
+                ts_bound_edgeuse(k, objects, made_trims, cc, face, edgeuse, false)?;
+            }
+        }
+        Ok(())
     });
     lease.release();
     result
+}
+
+/// One vertex use of `IntersectTSBound` ([`CurveClassification::ts_bound_vertex`]), read
+/// on the face's B-rep.
+fn ts_bound_vertex<O: ClassObject>(
+    k: &Kernel,
+    objects: &impl CurveOnClassifyBrep<O>,
+    made_trims: &[(O, Curve)],
+    cc: &mut CurveClassification<O>,
+    face: FaceId,
+    vertex: BoundaryVertex<O>,
+    do_check_3d: bool,
+) -> Result<()> {
+    let surface = objects
+        .classify_surface(face)?
+        .ok_or_else(|| SolidError::query(OP_CURVE, QueryFailure::FaceWithoutSurface))?;
+    cc.ts_bound_vertex(
+        k,
+        &WithMadeTrimCurves {
+            inner: objects,
+            trims: made_trims,
+        },
+        surface,
+        vertex,
+        do_check_3d,
+    )
+}
+
+/// One edge use of `IntersectTSBound`: its hits with the classification curve are found
+/// reading the face's B-rep ([`CurveClassification::ts_bound_edgeuse_hits`]; `cached`:
+/// the up-to-date trimmed cache branch) and inserted through it
+/// ([`CurveClassification::insert_edgeuse_hits_mut`]), so the insertion's edits are made
+/// there as upstream makes them on the face's B-rep: an edge-end vertex whose tolerance
+/// is below its edge's is raised to it (`SmVertex::SetTolerance`), and a hit with large
+/// gaps is refined onto the surfaces (`sm_RefineCCIToSurfaces`).
+fn ts_bound_edgeuse<O: ClassObject>(
+    k: &Kernel,
+    objects: &mut impl CurveOnClassifyBrep<O>,
+    made_trims: &[(O, Curve)],
+    cc: &mut CurveClassification<O>,
+    face: FaceId,
+    edgeuse: BoundaryEdgeuse<O>,
+    cached: bool,
+) -> Result<()> {
+    let hits = {
+        let surface = objects
+            .classify_surface(face)?
+            .ok_or_else(|| SolidError::query(OP_CURVE, QueryFailure::FaceWithoutSurface))?;
+        cc.ts_bound_edgeuse_hits(
+            k,
+            &WithMadeTrimCurves {
+                inner: &*objects,
+                trims: made_trims,
+            },
+            surface,
+            edgeuse,
+            cached,
+        )?
+    };
+    cc.insert_edgeuse_hits_mut(
+        k,
+        &mut WithMadeTrimCurves {
+            inner: &mut *objects,
+            trims: made_trims,
+        },
+        hits,
+    )
 }
 
 /// The traversals of `IntersectTSBound`'s up-to-date trimmed cache branch, under its
@@ -2731,19 +2941,7 @@ fn cached_ts_bound<O: ClassObject>(
     // increment the mark on the context by 1
     let _mark_lock = k.context.claim_mark(crate::geom::context::ALL_MARKS);
     for vertex in visits.vertices {
-        let surface = objects
-            .classify_surface(face)?
-            .ok_or_else(|| SolidError::query(OP_CURVE, QueryFailure::FaceWithoutSurface))?;
-        cc.ts_bound_vertex(
-            k,
-            &WithMadeTrimCurves {
-                inner: &*objects,
-                trims: made_trims.as_slice(),
-            },
-            surface,
-            vertex,
-            do_check_3d,
-        )?;
+        ts_bound_vertex(k, &*objects, made_trims, cc, face, vertex, do_check_3d)?;
     }
     for mut edgeuse in visits.edgeuses {
         let &(_, eu, edge) = ids
@@ -2778,18 +2976,7 @@ fn cached_ts_bound<O: ClassObject>(
         }
         // SmTol::GetZoneTol3d(pE) as it is now
         edgeuse.edge = boundary_edge(k, objects, face, edge, false, false)?;
-        let surface = objects
-            .classify_surface(face)?
-            .ok_or_else(|| SolidError::query(OP_CURVE, QueryFailure::FaceWithoutSurface))?;
-        cc.ts_bound_edgeuse(
-            k,
-            &WithMadeTrimCurves {
-                inner: &*objects,
-                trims: made_trims.as_slice(),
-            },
-            surface,
-            edgeuse,
-        )?;
+        ts_bound_edgeuse(k, objects, made_trims, cc, face, edgeuse, true)?;
     }
     Ok(())
 }

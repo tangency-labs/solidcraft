@@ -3,9 +3,9 @@
 
 use std::cell::RefCell;
 
+use cad_values::{Plane, Vec2, Vec3};
 use egui::{CursorIcon, Painter, Pos2, Rect, Stroke, StrokeKind, vec2};
 use serde_json::json;
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_theme::Tokens;
@@ -57,11 +57,12 @@ fn target(app: &SolveApp) -> Option<(u64, String, Plane)> {
     if app.dialog.is_some() || app.tool.is_some() || app.session.active_sketch.is_some() {
         return None;
     }
-    let [Sel::Plane { name }] = app.session.selection.as_slice() else { return None };
+    let [Sel::Plane { name, feature }] = app.session.selection.as_slice() else { return None };
     if !app.session.construction_visible(name) {
         return None;
     }
-    solidcraft_engine::view::construction_planes(&app.session).into_iter().find(|(_, n, _)| n == name)
+    // The picked plane by its id when the pick carries one: another can share its name (#28984).
+    solidcraft_engine::view::construction_planes(&app.session).into_iter().find(|(f, n, _)| feature.map_or(n == name, |id| *f == id))
 }
 
 fn handle_at(e: [f64; 4], (sx, sy): Side) -> Vec2 {
@@ -209,7 +210,7 @@ mod tests {
         let drag = |one_frame: bool| {
             let mut h = crate::scenario::Harness::new();
             h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Lid"})).unwrap();
-            h.app.session.selection = vec![Sel::Plane { name: "Lid".into() }];
+            h.app.session.selection = vec![Sel::Plane { name: "Lid".into(), feature: None }];
             h.frames(3);
             let at = h.at(&json!({"handle": "plane_size_1_0"})).unwrap();
             let pos = |dx: f64| egui::pos2((at[0] + dx) as f32, at[1] as f32);

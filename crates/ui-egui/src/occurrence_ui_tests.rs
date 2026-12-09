@@ -76,7 +76,7 @@ fn new_component_has_its_own_origin_folder() {
 #[test]
 fn hovering_a_parts_hidden_origin_rows_shows_them_where_the_part_is() {
     use crate::viewport::HoveredOrigin;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut h = Harness::new();
     let created = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
     let occurrence = created["occurrence"].as_u64().unwrap();
@@ -124,7 +124,7 @@ fn hovering_a_parts_hidden_origin_rows_shows_them_where_the_part_is() {
 /// drawn with (#7313).
 #[test]
 fn component_origin_plane_can_start_a_sketch_after_the_component_moves() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::geom::prelude::*;
     let mut h = Harness::new();
     let created = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
@@ -188,9 +188,9 @@ fn opening_a_sketch_keeps_a_disabled_component_origin_hidden() {
     assert!(!crate::viewport::construction_points(&h.app).iter().any(|(n, _)| n.starts_with(&hidden_prefix)));
     // The preview lights the shown plane, and refuses the disabled one (selected, or hovered as
     // its browser row).
-    h.app.session.selection = vec![Sel::Plane { name: hidden_plane.clone() }];
+    h.app.session.selection = vec![Sel::Plane { name: hidden_plane.clone(), feature: None }];
     assert!(crate::viewport::previewed_sketch_plane(&h.app).is_none(), "a disabled origin plane does not preview");
-    h.app.session.selection = vec![Sel::Plane { name: shown_plane.clone() }];
+    h.app.session.selection = vec![Sel::Plane { name: shown_plane.clone(), feature: None }];
     assert!(crate::viewport::previewed_sketch_plane(&h.app).is_some(), "the shown origin plane previews");
     h.app.session.selection.clear();
     // Starting the sketch on the hidden plane (its browser row stays a way in) does not turn the
@@ -206,7 +206,7 @@ fn opening_a_sketch_keeps_a_disabled_component_origin_hidden() {
 /// its point stays pickable while the scene draws it as the design's dot.
 #[test]
 fn component_origin_datums_are_drawn_like_the_design_origin() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::geom::prelude::*;
     let mut h = Harness::new();
     let created = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
@@ -250,7 +250,7 @@ fn component_origin_picks_label_the_placement() {
     // Anything else labels itself (`select_other::label` falls back to the name).
     assert_eq!(label("no/such/key"), None);
     assert_eq!(
-        crate::select_other::label(&h.app, &Sel::Axis { name: solidcraft_engine::origins::key(&[occurrence], "Y") }),
+        crate::select_other::label(&h.app, &Sel::Axis { name: solidcraft_engine::origins::key(&[occurrence], "Y"), feature: None }),
         format!("{placement} · {}", names.label("Y"))
     );
 }
@@ -260,7 +260,7 @@ fn component_origin_picks_label_the_placement() {
 /// kept that side, so the plane read flipped next to the design's (#7313).
 #[test]
 fn component_origin_xz_square_spans_the_placements_own_z() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::geom::Vec3Geom;
     let mut h = Harness::new();
     let occurrence = h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
@@ -550,9 +550,8 @@ fn move_copy_on_a_component_moves_on_from_its_pending_move_and_keeps_the_others(
     h.app.run("occurrence.move", json!({"occurrence":first,"translate":[0,10,0],"capture":false})).unwrap();
     h.app.run("occurrence.move", json!({"occurrence":second,"translate":[5,0,0],"capture":false})).unwrap();
     let first_pending = h.app.session.pending_moves[&first];
-    let x = |h: &Harness| {
-        solidcraft_engine::doc::apply_point(&h.app.session.occurrence_placement(&[second]).unwrap().world, solidcore_record::Vec3::ZERO).x
-    };
+    let x =
+        |h: &Harness| solidcraft_engine::doc::apply_point(&h.app.session.occurrence_placement(&[second]).unwrap().world, cad_values::Vec3::ZERO).x;
     let items = context_menu::items(&h.app, &Target::Occurrence { path: vec![second] });
     let movement = items.iter().find(|i| i.id == "ui.moveOccurrence").unwrap();
     context_menu::run_item(&mut h.app, movement, egui::Pos2::ZERO);
@@ -1105,7 +1104,7 @@ fn dragging_a_sketch_onto_a_part_moves_it_when_another_is_named_like_its_id() {
 /// without the feature the same key is the datum at the placement.
 #[test]
 fn resolver_order_is_feature_first_at_every_site() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::geom::prelude::*;
     let mut h = Harness::new();
     h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
@@ -1125,14 +1124,14 @@ fn resolver_order_is_feature_first_at_every_site() {
     h.app.run("construct.plane.offset", json!({"base":"XY","offset":"2 mm","name":plane_key})).unwrap();
     // A feature first: the axis where the feature is now (the root origin), the plane the feature
     // makes - not the placement's datum of the same key.
-    assert_eq!(crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key }), Some((Vec3::ZERO, Vec3::X)));
+    assert_eq!(crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key, feature: None }), Some((Vec3::ZERO, Vec3::X)));
     let pl = crate::dialogs::plane_by_name(&h.app.session, &plane_key).unwrap();
     assert!(pl.origin.dist(Vec3::new(0., 0., 2.)) < 1e-8, "{pl:?}");
     // Without the feature, the same key is the component origin's, at the placement.
     let pl = crate::dialogs::plane_by_name(&h.app.session, &solidcraft_engine::origins::key(&[occurrence], "XZ")).unwrap();
     assert!(pl.origin.dist(Vec3::new(100., 0., 0.)) < 1e-8, "{pl:?}");
     assert_eq!(
-        crate::dialogs::axis_of(&h.app, &Sel::Axis { name: solidcraft_engine::origins::key(&[occurrence], "Y") }),
+        crate::dialogs::axis_of(&h.app, &Sel::Axis { name: solidcraft_engine::origins::key(&[occurrence], "Y"), feature: None }),
         Some((Vec3::new(100., 0., 0.), Vec3::Y))
     );
 }
@@ -1145,7 +1144,7 @@ fn resolver_order_is_feature_first_at_every_site() {
 /// folder is shown, and dark once it is hidden, under either spelling.
 #[test]
 fn case_only_name_collisions_keep_the_feature_first() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::geom::prelude::*;
     let mut h = Harness::new();
     h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
@@ -1170,10 +1169,14 @@ fn case_only_name_collisions_keep_the_feature_first() {
     assert_eq!(crate::viewport::component_origin_item(&h.app, &axis_key), None, "{axis_key}: the case-variant feature keeps construction styling");
     assert_eq!(crate::dialogs::component_origin_label(&h.app.session, names, &plane_key), None, "{plane_key}: the chip keeps the feature's name");
     assert!(crate::dialogs::plane_by_name(&h.app.session, &plane_key).is_none(), "{plane_key}: the datum does not shadow the feature");
-    assert_eq!(crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key.clone() }), None, "{axis_key}: the datum does not shadow the feature");
+    assert_eq!(
+        crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key.clone(), feature: None }),
+        None,
+        "{axis_key}: the datum does not shadow the feature"
+    );
     let pl = crate::dialogs::plane_by_name(&h.app.session, &plane_key.to_ascii_lowercase()).unwrap();
     assert!(pl.origin.dist(Vec3::new(0., 0., 2.)) < 1e-8, "{pl:?}");
-    assert_eq!(crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key.to_ascii_lowercase() }), Some((Vec3::ZERO, Vec3::X)));
+    assert_eq!(crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key.to_ascii_lowercase(), feature: None }), Some((Vec3::ZERO, Vec3::X)));
     // A key no feature collides with is the datum at the placement, under either spelling.
     let pl = crate::dialogs::plane_by_name(&h.app.session, &free_key).unwrap();
     assert!(pl.origin.dist(Vec3::new(100., 0., 0.)) < 1e-8, "{pl:?}");
@@ -1191,7 +1194,7 @@ fn case_only_name_collisions_keep_the_feature_first() {
     );
     let pl = crate::dialogs::plane_by_name(&h.app.session, &plane_key.to_ascii_lowercase()).unwrap();
     assert!(pl.origin.dist(Vec3::new(0., 0., 2.)) < 1e-8, "{pl:?}");
-    assert_eq!(crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key.to_ascii_lowercase() }), Some((Vec3::ZERO, Vec3::X)));
+    assert_eq!(crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key.to_ascii_lowercase(), feature: None }), Some((Vec3::ZERO, Vec3::X)));
 }
 
 /// A construction feature keeps its own label and styling when its name shares a datum key's

@@ -45,10 +45,12 @@ fn schemas_and_the_key_check_agree() {
             "body_name",
             "body_names",
             "center",
+            "component_name",
             "corner",
             "height",
             "length",
             "name",
+            "new_component",
             "operation",
             "participants",
             "targets",
@@ -63,6 +65,7 @@ fn schemas_and_the_key_check_agree() {
             "body",
             "body_name",
             "body_names",
+            "component_name",
             "convention",
             "curves",
             "direction",
@@ -77,6 +80,7 @@ fn schemas_and_the_key_check_agree() {
             "fixed",
             "from",
             "name",
+            "new_component",
             "operation",
             "participants",
             "profiles",
@@ -98,6 +102,7 @@ fn schemas_and_the_key_check_agree() {
             "to_offset",
             "to_offset2",
             "touching",
+            "whole_curves",
         ],
     );
     assert_keys(
@@ -110,6 +115,7 @@ fn schemas_and_the_key_check_agree() {
             "body",
             "body_name",
             "body_names",
+            "component_name",
             "convention",
             "direction",
             "exact_regions",
@@ -117,7 +123,9 @@ fn schemas_and_the_key_check_agree() {
             "face_body",
             "fixed",
             "join_profile_arcs",
+            "join_profile_curves",
             "name",
+            "new_component",
             "operation",
             "participants",
             "profiles",
@@ -136,9 +144,11 @@ fn schemas_and_the_key_check_agree() {
             "base",
             "body_name",
             "body_names",
+            "component_name",
             "diameter",
             "height",
             "name",
+            "new_component",
             "operation",
             "participants",
             "radius",
@@ -148,11 +158,37 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<SphereParams>(),
-        &["all_bodies_touched", "body_name", "body_names", "center", "diameter", "name", "operation", "participants", "radius", "targets"],
+        &[
+            "all_bodies_touched",
+            "body_name",
+            "body_names",
+            "center",
+            "component_name",
+            "diameter",
+            "name",
+            "new_component",
+            "operation",
+            "participants",
+            "radius",
+            "targets",
+        ],
     );
     assert_keys(
         input_schema_for::<TorusParams>(),
-        &["all_bodies_touched", "body_name", "body_names", "center", "major", "minor", "name", "operation", "participants", "targets"],
+        &[
+            "all_bodies_touched",
+            "body_name",
+            "body_names",
+            "center",
+            "component_name",
+            "major",
+            "minor",
+            "name",
+            "new_component",
+            "operation",
+            "participants",
+            "targets",
+        ],
     );
     assert_keys(
         input_schema_for::<ConeParams>(),
@@ -162,9 +198,11 @@ fn schemas_and_the_key_check_agree() {
             "base",
             "body_name",
             "body_names",
+            "component_name",
             "diameter",
             "height",
             "name",
+            "new_component",
             "operation",
             "participants",
             "radius",
@@ -180,8 +218,10 @@ fn schemas_and_the_key_check_agree() {
             "all_bodies_touched",
             "body_name",
             "body_names",
+            "component_name",
             "diameter",
             "name",
+            "new_component",
             "operation",
             "participants",
             "path",
@@ -197,14 +237,29 @@ fn schemas_and_the_key_check_agree() {
         &["bodies", "body_name", "body_names", "component", "margin", "margins", "name", "participants"],
     );
     assert_keys(input_schema_for::<ScaleParams>(), &["about", "bodies", "factor", "factors", "name", "origin", "participants"]);
-    assert_keys(input_schema_for::<OffsetPlaneParams>(), &["base", "name", "offset", "participants", "through"]);
+    assert_keys(input_schema_for::<OffsetPlaneParams>(), &["base", "centred", "name", "offset", "participants", "through"]);
     assert_keys(
         input_schema_for::<PlaneAtAngleParams>(),
         &["angle", "axis", "base", "direction_only", "name", "participants", "pivot", "through_axis"],
     );
     assert_keys(
         input_schema_for::<MirrorParams>(),
-        &["bodies", "body_name", "body_names", "combine", "features", "name", "participants", "placements", "plane", "touching"],
+        &[
+            "as",
+            "bodies",
+            "body_name",
+            "body_names",
+            "combine",
+            "components",
+            "features",
+            "follow",
+            "name",
+            "participants",
+            "placements",
+            "plane",
+            "symmetry",
+            "touching",
+        ],
     );
     assert_keys(
         input_schema_for::<FilletParams>(),
@@ -270,6 +325,7 @@ fn combine_schema_and_the_key_check_agree() {
             "chamfer_angle",
             "chamfer_depth",
             "class",
+            "cone_tip",
             "continuous_flanks",
             "designation",
             "ease_in",
@@ -535,6 +591,12 @@ fn plane_at_angle_check_takes_one_line_without_a_base() {
         (json!({"axis": {"sketch": 1}, "angle": 30}), false),
         (json!({"axis": {"sketch": 1, "point": "p1"}, "angle": 30}), false),
         (json!({"axis": {"sketch": true, "curve": "l1"}, "angle": 30}), false),
+        // Read as the form that comes first: a sketch point, a vertex or a saved reference.
+        (json!({"axis": {"sketch": 1, "curve": "l1", "point": "p1"}, "angle": 30}), false),
+        (json!({"axis": {"sketch": 1, "curve": "l1", "vertex": [1, 2, 3]}, "angle": 30}), false),
+        (json!({"axis": {"type": "sketch_point", "sketch": 1, "curve": "l1", "point": "p1"}, "angle": 30}), false),
+        // Not a point's id, so the curve is read.
+        (json!({"axis": {"sketch": 1, "curve": "l1", "point": null}, "angle": 30}), true),
         (json!({"axis": {"sketch": 1, "curve": "l1"}}), false),
         (json!({"angle": 30}), false),
     ] {
@@ -588,11 +650,13 @@ fn sweep_schemas_and_the_key_check_agree() {
         "body",
         "body_name",
         "body_names",
+        "component_name",
         "exact_regions",
         "face",
         "face_body",
         "fixed",
         "name",
+        "new_component",
         "operation",
         "participants",
         "path",
@@ -603,6 +667,7 @@ fn sweep_schemas_and_the_key_check_agree() {
         "sketch",
         "targets",
         "touching",
+        "whole_curves",
     ];
     solid.extend(shape);
     solid.sort_unstable();
@@ -621,6 +686,7 @@ fn sweep_schemas_and_the_key_check_agree() {
         "profiles",
         "sketch",
         "stays_surface",
+        "whole_curves",
     ];
     surface.extend(shape);
     surface.sort_unstable();
@@ -1008,6 +1074,7 @@ fn feature_result_serializes_like_the_old_reply() {
             warning: warning.clone(),
             ms,
             param_warnings: vec![],
+            component: None,
             notice: None,
             note: None,
         };

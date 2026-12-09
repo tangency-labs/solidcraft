@@ -173,7 +173,7 @@ fn dragging_a_conic_after_the_tool_sets_rho_and_its_apex_stays_separately_dragga
         .expect("the three clicks created a conic");
     assert!((rho - 0.5).abs() < 1e-6, "default rho {rho}");
     let apex_before = sk.point(apex_idx).expect("apex point resolves");
-    assert!(apex_before.dist(solidcraft_kernel::api::record::Vec2::new(20.0, 20.0)) < 1e-6);
+    assert!(apex_before.dist(cad_values::Vec2::new(20.0, 20.0)) < 1e-6);
 
     // Grabbed on the curve itself, at its default-rho midpoint (20, 10): the chord's midpoint
     // is (20, 0), the apex (20, 20), so (20, 14) is 0.7 of the way from one to the other.
@@ -229,8 +229,11 @@ fn home_tab_and_file_recent_open_designs() {
         {"widget":"Open Recent"}
     ]))
     .unwrap();
+    // The Open Recent row reads "recent.solidcraft — <folder>", with the folder shortened to `~/…`
+    // inside the home folder (where Windows keeps its temp folder). Find the row by its file name:
+    // no row shows the full path.
     h.run(&json!([
-        {"widget":path},
+        {"widget":"recent.solidcraft"},
         {"until":{"file_busy":false}},
         {"expect":{"home":false,"bodies":1,"documents":1}}
     ]))

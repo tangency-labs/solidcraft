@@ -8,7 +8,7 @@ fn tool(h: &Harness) -> Option<&str> {
     h.app.tool.as_ref().map(|t| t.cmd)
 }
 
-fn normal(h: &Harness) -> solidcore_record::Vec3 {
+fn normal(h: &Harness) -> cad_values::Vec3 {
     let active = h.app.session.active_sketch;
     h.app.session.world_state().unwrap().sketches.iter().find(|s| Some(s.feature) == active).map(|s| s.plane.normal()).unwrap_or_default()
 }
@@ -88,6 +88,31 @@ fn spline_undo_removes_pending_points_before_sketch_history() {
     }
 }
 
+/// A second click on the same spot used to be taken, and finishing the spline then refused it
+/// all: "consecutive points must differ" (#26644).
+#[test]
+fn spline_tools_ignore_a_second_click_on_the_same_point() {
+    for cmd in ["sketch.spline.fit_point", "sketch.spline.control_point"] {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[-20,-20],"p1":[-10,-10]})).unwrap();
+        h.settle();
+        h.step(&json!({"start":cmd})).unwrap();
+        for point in [[2, 2, 0], [8, 2, 0], [8, 2, 0], [9, 7, 0], [3, 8, 0]] {
+            h.step(&json!({"click":{"world":point}})).unwrap();
+        }
+        assert_eq!(h.app.tool.as_ref().unwrap().pts.len(), 4, "{cmd}");
+        let curves = |h: &Harness| {
+            let sketch = h.app.session.active_sketch.unwrap();
+            h.app.session.model.state().sketch(sketch).unwrap().sketch.curves.len()
+        };
+        let before = curves(&h);
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.settle();
+        assert!(curves(&h) > before, "{cmd}: {:?}", h.app.status);
+    }
+}
+
 #[test]
 fn spline_backspace_removes_pending_points_and_keeps_the_tool_ready() {
     let mut h = Harness::new();
@@ -118,7 +143,7 @@ fn sketch_keys_outside_a_sketch_sketch_on_the_selected_plane_and_start_their_too
         [("C", "sketch.circle.center"), ("L", "sketch.line"), ("R", "sketch.rectangle.two_point"), ("D", "sketch.dimension"), ("P", "sketch.project")]
     {
         let mut h = Harness::new();
-        h.app.session.selection = vec![Sel::Plane { name: "XZ".into() }];
+        h.app.session.selection = vec![Sel::Plane { name: "XZ".into(), feature: None }];
         press(&mut h, key);
         assert!(h.app.session.active_sketch.is_some(), "{key}: no sketch opened");
         assert_eq!(h.app.session.world_state().unwrap().sketches.len(), 1, "{key}");
@@ -638,7 +663,7 @@ fn the_kept_sketch_tab_sits_after_model_and_its_tools_start_a_sketch() {
     assert!(!info(&h, "sketch.dimension").enabled && !info(&h, "sketch.trim").enabled && !info(&h, "sketch.finish").enabled);
 
     // A plane selected first: the sketch opens on it and the tool is out.
-    h.app.session.selection = vec![Sel::Plane { name: "XZ".into() }];
+    h.app.session.selection = vec![Sel::Plane { name: "XZ".into(), feature: None }];
     h.settle();
     h.step(&json!({"click":{"handle":"tab:SKETCH"}})).unwrap();
     h.step(&json!({"click":{"handle":"button:sketch.line"}})).unwrap();
