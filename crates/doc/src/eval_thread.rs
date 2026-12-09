@@ -751,10 +751,13 @@ fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, 
         return None;
     }
     spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Only merge overlapping spans or zero-width seams within the body's own tolerance so thin
+    // solid webs between separate coaxial bores are still tested by `gap_clear`.
+    let touch_tol = body.tolerance().max(1e-6);
     let mut merged: Vec<(f64, f64, usize)> = Vec::new();
     for (x0, x1) in spans {
         if let Some(last) = merged.last_mut()
-            && x0 <= last.1 + gap_tol
+            && x0 <= last.1 + touch_tol
         {
             last.1 = last.1.max(x1);
             last.2 += 1;
@@ -772,12 +775,14 @@ fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, 
     // inside the bore cylinder across the gap (e.g. a cross hole or relief groove is clear; solid
     // between two separate coaxial holes or a narrower pilot bore blocks it, #29561). For an
     // external shaft, the gap must be clear outside the shaft radius (no collar or shoulder) and
-    // still contain solid shaft core (so two separate studs facing across empty air do not bridge).
+    // a single continuous solid core lump must span all the way across the gap (so detached studs
+    // with stepped tips facing across an air gap do not bridge).
     let gap_clear = |g0: f64, g1: f64| -> bool {
         let span = g1 - g0;
-        let ea = (tol * 10.0).min(0.25 * span);
+        let ea = touch_tol.min(0.25 * span);
         let (a0, a1) = (g0 + ea, g1 - ea);
-        if !(a1 > a0) {
+        let gap_len = a1 - a0;
+        if !(gap_len > 0.0) {
             return true;
         }
         let er = (cyl.radius * 1e-3).max(tol * 10.0).min(cyl.radius * 0.25);
@@ -787,9 +792,23 @@ fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, 
         } else {
             let band = (cyl.radius * 0.25).max(0.5);
             let r_core = cyl.radius - er;
-            r_core > 0.0
-                && matches!(kernel::material_in_ring(body, cyl, cyl.radius + er, cyl.radius + band, (a0, a1)), Ok(false))
-                && matches!(kernel::material_in_ring(body, cyl, 0.0, r_core, (a0, a1)), Ok(true))
+            if !(r_core > 0.0 && matches!(kernel::material_in_ring(body, cyl, cyl.radius + er, cyl.radius + band, (a0, a1)), Ok(false))) {
+                return false;
+            }
+            let base = cyl.axis_point + *cyl.axis * a0;
+            let Some(cap_plane) = Plane::from_normal(base, *cyl.axis) else {
+                return false;
+            };
+            let Ok(core) = kernel::cylinder(base, *cyl.axis, r_core, gap_len) else {
+                return false;
+            };
+            let Ok(Some(inter)) = kernel::boolean(body, &core, BoolOp::Intersect) else {
+                return false;
+            };
+            let Ok(lumps) = inter.lumps() else {
+                return false;
+            };
+            lumps.iter().any(|lump| kernel::has_cap_at(lump, &cap_plane, 0.0, gap_len) && kernel::has_cap_at(lump, &cap_plane, gap_len, gap_len))
         }
     };
     let (mut first, mut last) = (picked_idx, picked_idx);
@@ -2465,5 +2484,29 @@ mod tests {
         let stud_on = thread_on(&st_frame, 2, Vec3::new(4.0, 0.0, 6.0), &cosmetic_m8).unwrap();
         let (lo, hi) = z_span(&stud_on);
         assert!(lo.abs() < 1e-6 && (hi - 12.0).abs() < 1e-6, "detached coaxial studs must not bridge across air, got {lo}..{hi}");
+
+        // 6. Detached coaxial studs with reduced-radius tips (r = 3 at z = 12..18 and 22..28) still
+        //    have an air gap at z = 18..22 and must not bridge.
+        let bot_tip = kernel::cylinder(Vec3::new(0.0, 0.0, 12.0), z, 3.0, 6.0).unwrap();
+        let top_tip = kernel::cylinder(Vec3::new(0.0, 0.0, 22.0), z, 3.0, 6.0).unwrap();
+        let tipped = kernel::boolean(&st_frame.bodies[0].body, &bot_tip, BoolOp::Union).unwrap().unwrap();
+        let tipped = kernel::boolean(&tipped, &top_tip, BoolOp::Union).unwrap().unwrap();
+        let mut st_tipped = ModelState::default();
+        st_tipped.bodies.push(ModelBody::new("Frame".into(), tipped, 1));
+        let tipped_on = thread_on(&st_tipped, 2, Vec3::new(4.0, 0.0, 6.0), &cosmetic_m8).unwrap();
+        let (lo, hi) = z_span(&tipped_on);
+        assert!(lo.abs() < 1e-6 && (hi - 12.0).abs() < 1e-6, "detached studs with stepped tips must not bridge, got {lo}..{hi}");
+
+        // 7. Thin solid web (0.005 mm, narrower than tol * 100) between two coaxial bores must
+        //    still stop the thread inside its own bore.
+        let low_bore = kernel::cylinder(Vec3::new(0.0, 0.0, -5.0), z, 4.0, 45.0).unwrap();
+        let high_bore = kernel::cylinder(Vec3::new(0.0, 0.0, 40.005), z, 4.0, 45.0).unwrap();
+        let thin_web = kernel::boolean(&box_body, &low_bore, BoolOp::Cut).unwrap().unwrap();
+        let thin_web = kernel::boolean(&thin_web, &high_bore, BoolOp::Cut).unwrap().unwrap();
+        let mut st_web = ModelState::default();
+        st_web.bodies.push(ModelBody::new("Part".into(), thin_web, 1));
+        let web_on = thread_on(&st_web, 2, Vec3::new(4.0, 0.0, 20.0), &cosmetic_m8).unwrap();
+        let (lo, hi) = z_span(&web_on);
+        assert!(lo.abs() < 1e-6 && (hi - 40.0).abs() < 1e-6, "0.005 mm solid web must not bridge, got {lo}..{hi}");
     }
 }
