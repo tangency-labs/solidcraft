@@ -20,6 +20,7 @@ use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use cad_geom::conic::edge_on;
 use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_doc::ModelState;
 use solidcraft_geom::drawing_view::ViewFrame;
@@ -967,7 +968,8 @@ fn in_front(reference: &[bool], hide_model: bool, boxes: &[ViewBox], drawn: &mut
 }
 
 /// A piece's `geometry` (on the view's plane) on paper, as lines and arcs, with its accuracy there.
-/// A conic that is a circular arc becomes that arc, and arcs of one circle join; another conic (a
+/// A conic that is a circular arc becomes that arc, and arcs of one circle join; a conic seen edge-on
+/// (a shaft's end circle in a side view) is the line it covers ([`edge_on`], #29148); another conic (a
 /// circle seen at an angle) is cut into chords within `chord` on paper, a proven bound. Anything else
 /// is chords of its polyline, sampled, as is geometry already `chorded` by [`clipped`].
 fn on_paper(geometry: &[Seg2], accuracy: CurveAccuracy, frame: &ViewFrame, chord: f64, chorded: bool) -> (Vec<Seg2>, CurveAccuracy) {
@@ -976,8 +978,8 @@ fn on_paper(geometry: &[Seg2], accuracy: CurveAccuracy, frame: &ViewFrame, chord
     for seg in geometry {
         match frame.seg_to_paper(seg) {
             seg @ (Seg2::Line { .. } | Seg2::Arc { .. }) => joined(&mut path, seg),
-            Seg2::Conic { a, apex, b, w } => match circular(a, apex, b, w) {
-                Some(arc) => joined(&mut path, arc),
+            Seg2::Conic { a, apex, b, w } => match circular(a, apex, b, w).or_else(|| edge_on(a, apex, b, w).map(|[a, b]| Seg2::Line { a, b })) {
+                Some(seg) => joined(&mut path, seg),
                 None => {
                     flattened = true;
                     proven &= chords(Seg2::Conic { a, apex, b, w }, chord, 0, &mut path);

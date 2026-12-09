@@ -16,6 +16,7 @@ pub mod affine;
 pub mod bezier;
 pub mod box2;
 pub mod chain;
+pub mod conic;
 pub mod constraint;
 pub mod cylinder;
 pub mod det;

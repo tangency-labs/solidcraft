@@ -1537,8 +1537,9 @@ fn draw(
         fonts: Vec::new(),
     };
     let styles = Styles::from(&view.view);
-    if view.breaks.is_some() && (styles.display != VisualStyle::Visible || styles.reference != VisualStyle::Visible) {
-        return none(Status::Failed("not supported yet: broken views draw visible solid edges only".into()));
+    let lines_only = |style: VisualStyle| matches!(style, VisualStyle::Visible | VisualStyle::VisibleHidden);
+    if view.breaks.is_some() && !(lines_only(styles.display) && lines_only(styles.reference)) {
+        return none(Status::Failed("not supported yet: broken views draw lines only, not shading".into()));
     }
     let not_drawable = crate::drawing_view::not_cut_yet(view).or_else(|| crate::drawing_view::not_detailed_yet(view));
     if let Some(why) = not_drawable.or_else(|| crate::drawing_view::not_drawable_apart(view)) {
@@ -1847,7 +1848,8 @@ fn cut_to_window(group: &Group, drew: &[Option<usize>], window: &Shape) -> std::
 
 const BREAK_REQUIRES_EXACT_LINES: &str = "not supported yet: a broken view contains a stroke without exact line or circular-arc geometry";
 
-/// Shorten straight strokes and translate wholly retained arcs, preserving source indices.
+/// Shorten straight strokes, solid or dashed, and translate wholly retained arcs, preserving source
+/// indices. The break marks span the solid outline only.
 fn cut_to_breaks(
     group: &Group,
     drew: &[Option<usize>],
@@ -1862,9 +1864,12 @@ fn cut_to_breaks(
     let mut retained = Vec::new();
     let mut source_segments = 0usize;
     for (at, item) in group.items.iter().enumerate() {
-        let Item::Stroke { path, closed, width_mm, pattern: None } = item else {
-            return Err("not supported yet: a broken view must contain only solid line or circular-arc strokes".into());
+        let Item::Stroke { path, closed, width_mm, pattern } = item else {
+            return Err("not supported yet: a broken view must contain only line or circular-arc strokes".into());
         };
+        // A hidden (dashed) line is cut like any other, but only the outline's solid strokes say
+        // where the break lines cross it.
+        let solid = pattern.is_none();
         source_segments = source_segments.saturating_add(path.len());
         if source_segments > MAX_SEGMENTS {
             return Err("a broken view has more than 20,000 source segments".into());
@@ -1875,7 +1880,9 @@ fn cut_to_breaks(
                     .map_err(|e| e.to_string())?
                     .into_iter()
                     .map(|[a, b]| {
-                        retained.push([a, b]);
+                        if solid {
+                            retained.push([a, b]);
+                        }
                         Seg2::Line { a, b }
                     })
                     .collect(),
@@ -1886,7 +1893,7 @@ fn cut_to_breaks(
                     return Err("a broken view has more than 20,000 retained segments".into());
                 }
                 let closed = *closed && path.len() == 1 && matches!(part, Seg2::Arc { .. });
-                items.push(Item::Stroke { path: vec![part], closed, width_mm: *width_mm, pattern: None });
+                items.push(Item::Stroke { path: vec![part], closed, width_mm: *width_mm, pattern: pattern.clone() });
                 owners.push(drew.get(at).copied().flatten());
             }
         }

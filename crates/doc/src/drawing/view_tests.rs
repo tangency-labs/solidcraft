@@ -1885,13 +1885,20 @@ fn broken_view_static_limits_keep_future_edits_explicit() {
     assert!(drawing.validate().unwrap_err().to_string().contains("other than a base view"));
     view_mut(&mut drawing, right).breaks = None;
     view_mut(&mut drawing, base).breaks = Some(parallel_breaks());
-    for style in VisualStyle::ALL.into_iter().filter(|style| *style != VisualStyle::Visible) {
+    // Hidden lines are cut like visible ones (#29148); shading has no break-aware picture yet.
+    for style in VisualStyle::ALL {
         view_mut(&mut drawing, base).settings.visual_style = Some(style);
-        assert!(drawing.validate().unwrap_err().to_string().contains("hidden lines or shading"));
+        if matches!(style, VisualStyle::Visible | VisualStyle::VisibleHidden) {
+            drawing.validate().unwrap();
+        } else {
+            assert!(drawing.validate().unwrap_err().to_string().contains("shading"), "{style:?}");
+        }
     }
     view_mut(&mut drawing, base).settings.visual_style = None;
     view_mut(&mut drawing, base).settings.reference_style = Some(VisualStyle::VisibleHidden);
-    assert!(drawing.validate().unwrap_err().to_string().contains("hidden lines or shading"));
+    drawing.validate().unwrap();
+    view_mut(&mut drawing, base).settings.reference_style = Some(VisualStyle::Shaded);
+    assert!(drawing.validate().unwrap_err().to_string().contains("shading"));
     view_mut(&mut drawing, base).settings.reference_style = None;
     view_mut(&mut drawing, base).rotation = 90.0;
     assert!(drawing.validate().unwrap_err().to_string().contains("turned view"));
