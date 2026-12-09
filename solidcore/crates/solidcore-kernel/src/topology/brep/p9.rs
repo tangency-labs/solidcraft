@@ -975,7 +975,7 @@ fn split_uv_trim(k: &Kernel, b: &mut Brep, input: SplitUvInput) -> Result<()> {
         orientation,
         for_tessellation,
     } = input;
-    let split = crate::topology::brep::p1::make_vertex_split_uv_trim_curve(
+    let split = crate::topology::brep::p1::make_vertex_split_uv_trim_curve_keeping(
         k,
         b,
         original,
@@ -3375,6 +3375,117 @@ mod tests {
             "{raises:?}"
         );
         assert_eq!(fit_tolerance(&k, &mut b, new_edge).unwrap(), fit);
+    }
+
+    /// #29335: an edge split keeps a UV trim curve whose parameter is not the edge's at the
+    /// split point, split where the split point lies on it. A trim fitted on import (and, on an
+    /// imported hole pattern, every hole's rim) is such a curve; upstream drops it and the next
+    /// caller that needs it builds it again from the 3D curve, 46 ms a hole there. Here each use
+    /// of a box edge gets its own trim as a straight line in UV with uneven speed (a quadratic
+    /// whose middle control point sits at a fifth of the way), so at the edge's middle parameter
+    /// the trim is at 35 % of the edge, far off the split point. Every piece must be kept, and
+    /// each must still run between its own edge's two vertices on its face.
+    #[test]
+    fn an_edge_split_keeps_a_trim_curve_parameterised_unlike_its_edge() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::CPoint;
+        use crate::topology::edgeuse::{p1 as eu1, p3 as eu3};
+        use crate::topology::face::p2 as face2;
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0)
+                .unwrap();
+        b.set_editing_enabled(true);
+        let edge = b.edge_list()[0];
+        let interval = b.edge(edge).unwrap().interval;
+        for eu in b.edge(edge).unwrap().edgeuses.clone() {
+            eu3::get_or_create_uv_trim_curve(&k, &mut b, eu, false, false, true).unwrap();
+            let Some(trim) = eu1::uv_trim_curve(&b, eu).unwrap().0.cloned() else {
+                continue; // the mate's use shares its pair's curve
+            };
+            let (p0, p1) = (
+                trim.evaluate_point(&k, interval.min()).unwrap(),
+                trim.evaluate_point(&k, interval.max()).unwrap(),
+            );
+            let mid = p0 + (p1 - p0) * 0.2;
+            let pw = [p0, mid, p1]
+                .iter()
+                .map(|p| CPoint::new(p.x, p.y, 0.0, 1.0))
+                .collect();
+            let nurb = NlCurve::new(pw, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+            let mut uneven = Curve::from(BSplineCurve::from_nurb(nurb, 2, false));
+            uneven.edit_parameterization(&k, &interval).unwrap();
+            eu1::set_uv_trim_curve(
+                &mut b,
+                eu,
+                eu1::UvTrimCurveArg::New(Box::new(uneven)),
+                0.0,
+                false,
+                None,
+            )
+            .unwrap();
+        }
+        let trimmed = |b: &Brep, edges: &[EdgeId]| {
+            edges
+                .iter()
+                .flat_map(|&e| b.edge(e).unwrap().edgeuses.clone())
+                .filter(|&u| b.edgeuse(u).unwrap().uv_trim_curve.is_some())
+                .count()
+        };
+        let before = trimmed(&b, &[edge]);
+        assert_eq!(
+            before, 2,
+            "one trim curve for each mate pair of the edge's four uses"
+        );
+
+        let (first, second, _) = crate::heal::stitch::p1::make_vertex_split_edge(
+            &mut k,
+            &mut b,
+            edge,
+            (interval.min() + interval.max()) * 0.5,
+        )
+        .unwrap();
+        let new_edge = [first, second]
+            .into_iter()
+            .flatten()
+            .find(|&c| c != edge)
+            .unwrap();
+        // each kept curve became two pieces, one on each edge
+        assert_eq!(
+            trimmed(&b, &[edge, new_edge]),
+            before * 2,
+            "a trim curve was dropped by the split"
+        );
+        for e in [edge, new_edge] {
+            let ends = b
+                .edge(e)
+                .unwrap()
+                .vertices
+                .map(|v| vertex::point(&b, v).unwrap());
+            for eu in b.edge(e).unwrap().edgeuses.clone() {
+                let Some(trim) = eu1::uv_trim_curve(&b, eu).unwrap().0.cloned() else {
+                    continue;
+                };
+                let face = eu1::face(&b, eu).unwrap().unwrap();
+                let surface = face2::surface(&b, face).unwrap().unwrap().clone();
+                let ivl = trim.natural_interval();
+                for t in [ivl.min(), ivl.max()] {
+                    let uv = trim.evaluate_point(&k, t).unwrap();
+                    let p = surface
+                        .evaluate_point(&k, crate::math::Point2::new(uv.x, uv.y))
+                        .unwrap();
+                    let off = ends
+                        .iter()
+                        .map(|q| p.distance(*q))
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(
+                        off < 1e-6,
+                        "a kept piece of {e:?} ends {off} from its vertices"
+                    );
+                }
+            }
+        }
     }
 
     /// A UV trim curve that cannot be split does not leave the edge split half done

@@ -2776,6 +2776,69 @@ pub fn make_vertex_split_uv_trim_curve(
     orient: OrientType,
     for_tesselation: bool,
 ) -> Result<()> {
+    split_uv_trim_curve(
+        k,
+        b,
+        eu_orig,
+        eu_new,
+        split_pnt,
+        edge_split_parameter,
+        scaled_zero,
+        orient,
+        for_tesselation,
+        false,
+    )
+}
+
+/// [`make_vertex_split_uv_trim_curve`] for the B-rep's own edge split (not upstream,
+/// #29335): where the trim curve's parameter is not the edge's at the split point, the
+/// split point is projected onto the trim curve, as the tessellation path does, and the
+/// curve is kept and split there when its point at the projected parameter is within the
+/// same hundredth of the edge tolerance that a curve split at the edge parameter must
+/// meet, inside its ends. Upstream drops the curve instead, and the next caller that needs
+/// it builds it again from the 3D curve: on an imported hole pattern that rebuild was 46 ms
+/// per hole, nearly all of the seam completion's time.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_vertex_split_uv_trim_curve_keeping(
+    k: &Kernel,
+    b: &mut Brep,
+    eu_orig: EdgeuseId,
+    eu_new: EdgeuseId,
+    split_pnt: Point3,
+    edge_split_parameter: f64,
+    scaled_zero: f64,
+    orient: OrientType,
+    for_tesselation: bool,
+) -> Result<()> {
+    split_uv_trim_curve(
+        k,
+        b,
+        eu_orig,
+        eu_new,
+        split_pnt,
+        edge_split_parameter,
+        scaled_zero,
+        orient,
+        for_tesselation,
+        true,
+    )
+}
+
+/// The body of [`make_vertex_split_uv_trim_curve`]; `keep_on_curve` is
+/// [`make_vertex_split_uv_trim_curve_keeping`]'s projection.
+#[allow(clippy::too_many_arguments)]
+fn split_uv_trim_curve(
+    k: &Kernel,
+    b: &mut Brep,
+    eu_orig: EdgeuseId,
+    eu_new: EdgeuseId,
+    split_pnt: Point3,
+    edge_split_parameter: f64,
+    scaled_zero: f64,
+    orient: OrientType,
+    for_tesselation: bool,
+    keep_on_curve: bool,
+) -> Result<()> {
     let Some(uv_trim_curve) = eu1::uv_trim_curve_pointer(b, eu_orig)?.cloned() else {
         return Ok(());
     };
@@ -2826,9 +2889,10 @@ pub fn make_vertex_split_uv_trim_curve(
     let mut edge_split_parameter_uv = edge_split_parameter;
     let p3d = lift(edge_split_parameter_uv)?;
 
-    if p3d.distance(split_pnt) > edge::tolerance(b, edge_to_split)? / 100.0 {
+    let split_tolerance = edge::tolerance(b, edge_to_split)? / 100.0;
+    if p3d.distance(split_pnt) > split_tolerance {
         let mut reuse_trim_curve = false;
-        if for_tesselation {
+        if for_tesselation || keep_on_curve {
             let uv_3d_curve = Curve::from(CrvOnSurf::new(
                 k,
                 new_uv_curve.clone_for_evaluation()?,
@@ -2855,8 +2919,16 @@ pub fn make_vertex_split_uv_trim_curve(
                 && edge_split_parameter_uv > ivl1.min() + scaled_zero
                 && edge_split_parameter_uv < ivl1.max() - scaled_zero
             {
-                edge_split_parameter_uv = sol.start.param(0)?;
-                reuse_trim_curve = true;
+                let t = sol.start.param(0)?;
+                // (keep_on_curve: the projected point must meet the split's own test)
+                if for_tesselation
+                    || (t > ivl1.min() + scaled_zero
+                        && t < ivl1.max() - scaled_zero
+                        && lift(t)?.distance(split_pnt) <= split_tolerance)
+                {
+                    edge_split_parameter_uv = t;
+                    reuse_trim_curve = true;
+                }
             }
         }
 
