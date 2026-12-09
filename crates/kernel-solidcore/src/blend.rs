@@ -1048,16 +1048,24 @@ fn first_directions(body: &Body, edges: &[Vec3], flip: bool, normals: bool) -> O
     if picked.len() != edges.len() {
         return None;
     }
+    // Two picks of one edge are one edge: each repeat takes its first pick's direction, as SMLib
+    // takes it (`solidcraft_smlib::Brep::chamfer_sides_firsts`).
+    let mut once: Vec<usize> = Vec::with_capacity(picked.len());
+    for &e in &picked {
+        if !once.contains(&e) {
+            once.push(e);
+        }
+    }
     let form = body.ops_body()?;
     let (ops, order) = &*form;
-    let faces = |dir: [f64; 3]| solidcore_ops::chamfer_first_faces_ordered(ops, order, &picked, dir).ok();
+    let faces = |dir: [f64; 3]| solidcore_ops::chamfer_first_faces_ordered(ops, order, &once, dir).ok();
     let unflipped = faces([0.0, 0.0, 1.0])?;
     if !normals && !unflipped.iter().any(|&(_, tied)| tied) {
         return None;
     }
     let flipped = if flip { Some(faces([0.0, 0.0, -1.0])?) } else { None };
-    let mut firsts = Vec::with_capacity(picked.len());
-    for (i, (&e, &(face, tied))) in picked.iter().zip(&unflipped).enumerate() {
+    let mut firsts = Vec::with_capacity(once.len());
+    for (i, (&e, &(face, tied))) in once.iter().zip(&unflipped).enumerate() {
         if !(tied || normals) {
             firsts.push(up);
             continue;
@@ -1076,7 +1084,7 @@ fn first_directions(body: &Body, edges: &[Vec3], flip: bool, normals: bool) -> O
             None => return None,
         }
     }
-    Some(firsts)
+    picked.iter().map(|e| once.iter().position(|g| g == e).and_then(|i| firsts.get(i).copied())).collect()
 }
 
 /// [`chamfer`], and where SMLib refuses the equal chamfer of a single edge as too large or fails
@@ -1168,7 +1176,8 @@ fn second_face_first(l0: f64, l1: f64) -> Option<bool> {
 /// face leaning clearly more along up takes it (the other with `flip`), as SMLib decides it
 /// ([`second_face_first`]). Where they lean exactly alike the first of them in the body's order
 /// takes it, as SMLib gives it on `body` itself, and with `flip` the second: `flip` swaps the
-/// two distances there too ([`first_directions`]).
+/// two distances there too. The face is [`first_directions`]'s, as for edges filled past the
+/// rim.
 ///
 /// `None` where the edge, its faces or the choice cannot be told (a mesh body, an edge not
 /// between two faces, leans that rounding decides), and where its normal does not single the
@@ -1182,8 +1191,12 @@ fn first_face_normal(body: &Body, pick: Vec3, flip: bool) -> Option<Vec3> {
     if f0 == f1 {
         return None;
     }
-    let second = second_face_first(l0, l1)? != flip;
-    face_singled_out(ops, order, *e, if second { f1 } else { f0 })
+    second_face_first(l0, l1)?;
+    // the same rule as the edges filled past the rim
+    match first_directions(body, &[pick], flip, true)?.as_slice() {
+        [n] => Some(*n),
+        _ => None,
+    }
 }
 
 /// The outward unit normal of `face`, one of the two faces of the edge `e` (both in `order`), at
@@ -1984,7 +1997,7 @@ mod tests {
     /// or 0.5 and 0.3 (past the rims, carried on and clipped at the rod), and with `flip` on the
     /// other face. Which face took it is read off the floor: a point 0.15 (fitting) or 0.4 (past
     /// the rims) out along it, just above it, is filled only where the floor took the larger
-    /// distance.
+    /// distance. The edge picked twice takes it as the edge picked once.
     #[test]
     fn a_two_distance_chamfer_of_a_slots_floor_keeps_its_tied_face_past_the_rim_and_flip_swaps_it() {
         let (big, w, h, length) = (10.0_f64, 2.0_f64, 9.5_f64, 20.0);
@@ -1999,10 +2012,19 @@ mod tests {
                 let cell = crate::box_solid(Vec3::new(x - 0.004, y - 0.002, 9.9), Vec3::new(x + 0.004, y + 0.002, 10.1)).unwrap();
                 crate::boolean(b, &cell, crate::BoolOp::Intersect).unwrap().is_some_and(|c| crate::measure(&c).unwrap().volume > 1e-7)
             };
-            for (picked, sides) in [(&picks[..1], &[-1.0][..]), (&picks[1..], &[1.0][..]), (&picks[..], &[-1.0, 1.0][..])] {
+            // one edge picked twice is that edge once
+            let twice = [Vec3::new(sx * h, -w, 5.0), Vec3::new(sx * h, -w, 15.0)];
+            let mut alone = None;
+            for (picked, sides) in [(&picks[..1], &[-1.0][..]), (&picks[1..], &[1.0][..]), (&picks[..], &[-1.0, 1.0][..]), (&twice[..], &[-1.0][..])]
+            {
                 // the face each edge gives the first distance with these picks, on the body itself
                 let fitting = chamfer_sides(&body, picked, 0.1, ChamferSide::Distance(0.2), false).unwrap();
                 let floor_first: Vec<bool> = sides.iter().map(|&sy| !floor_long(&fitting, sy, 0.15)).collect();
+                if picked.len() == 1 && sides == [-1.0] {
+                    alone = Some(floor_first.clone());
+                } else if picked == twice {
+                    assert_eq!(alone.as_ref(), Some(&floor_first), "slot facing {sx}: the edge picked twice");
+                }
                 for flip in [false, true] {
                     for (d1, d2, at) in [(0.1, 0.2, 0.15), (0.2, 0.1, 0.15), (0.3, 0.5, 0.4), (0.5, 0.3, 0.4)] {
                         let side = ChamferSide::Distance(d2);
