@@ -45,6 +45,7 @@ pub mod limits;
 pub mod math;
 pub mod topology;
 
+mod beside;
 pub mod blend;
 pub mod boolean;
 pub mod curve;

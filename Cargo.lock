@@ -6144,6 +6144,7 @@ dependencies = [
  "solidcore-forms",
  "solidcore-kernel",
  "solidcore-local",
+ "solidcore-meshfit",
  "solidcore-numerics",
  "solidcore-offset",
  "solidcore-sweep",
@@ -6216,6 +6217,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-meshfit"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
+ "spade",
+]
+
+[[package]]
 name = "solidcore-numerics"
 version = "0.1.0"
 
@@ -6238,6 +6247,7 @@ dependencies = [
  "serde",
  "solidcore",
  "solidcore-convert",
+ "solidcore-failure",
  "solidcore-record",
 ]
 
@@ -6456,11 +6466,13 @@ dependencies = [
  "solidcraft-feature-holes",
  "solidcraft-feature-mesh-fit",
  "solidcraft-feature-plastic",
+ "solidcraft-feature-route",
  "solidcraft-feature-shaft-spline",
  "solidcraft-feature-sheet-metal",
  "solidcraft-feature-weld",
  "solidcraft-format",
  "solidcraft-geom",
+ "solidcraft-image-orientation",
  "solidcraft-kernel",
  "solidcraft-profile",
  "solidcraft-render",
@@ -6629,7 +6641,6 @@ version = "0.59.0"
 dependencies = [
  "cad-values",
  "serde",
- "solidcore-record",
  "solidcraft-feature-holes",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
@@ -6668,7 +6679,6 @@ dependencies = [
  "cad-values",
  "serde",
  "serde_json",
- "solidcore-record",
  "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-math",
@@ -6682,14 +6692,11 @@ dependencies = [
  "cad-values",
  "rayon",
  "serde",
- "solidcore",
- "solidcore-convert",
  "solidcore-ops",
  "solidcore-record",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
  "solidcraft-math",
- "spade",
  "thiserror 2.0.21",
 ]
 
@@ -6710,6 +6717,7 @@ dependencies = [
 name = "solidcraft-feature-route"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "solidcraft-math",
 ]
@@ -6816,6 +6824,14 @@ name = "solidcraft-icon-svg"
 version = "0.59.0"
 dependencies = [
  "tiny-skia",
+]
+
+[[package]]
+name = "solidcraft-image-orientation"
+version = "0.59.0"
+dependencies = [
+ "image",
+ "png",
 ]
 
 [[package]]
@@ -7049,6 +7065,7 @@ dependencies = [
  "sha2 0.10.9",
  "solidcraft-color",
  "solidcraft-geom",
+ "solidcraft-image-orientation",
  "solidcraft-kernel-api",
  "solidcraft-viewport",
  "sysinfo",
@@ -7155,6 +7172,7 @@ dependencies = [
  "solidcraft-gpu",
  "solidcraft-io",
  "solidcraft-kernel",
+ "solidcraft-kernel-api",
  "solidcraft-look",
  "solidcraft-panel-layout",
  "solidcraft-space-mouse",

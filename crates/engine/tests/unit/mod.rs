@@ -23,11 +23,17 @@ pub(crate) mod generator {
 }
 pub(crate) mod hole_face_tests;
 pub(crate) mod hole_matrix_tests;
+pub(crate) mod hole_reference_tests;
 pub(crate) mod large_assembly_tests;
 pub(crate) mod loft_sheet_tests;
 pub(crate) mod measure_surface_tests;
 pub(crate) mod midsurface_samples_tests;
 pub(crate) mod naming_history_tests;
+pub(crate) mod panels {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::panels::*;
+    mod tests;
+}
 pub(crate) mod pattern_suppress_tests;
 pub(crate) mod profile_curves_tests;
 pub(crate) mod profile_fallback_tests;

@@ -11,6 +11,13 @@ pub(crate) mod align {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod appearance {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::appearance::*;
+    #[path = "appearance_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod assembly_stability {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::assembly_stability::*;
@@ -32,10 +39,24 @@ pub(crate) mod bom {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod browser {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::browser::*;
+    #[path = "browser_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod cam {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::cam::*;
     #[path = "cam_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod canvas {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::canvas::*;
+    #[path = "canvas_tests.rs"]
     mod tests;
 }
 #[path = "."]
@@ -87,11 +108,26 @@ pub(crate) mod control_net {
     #[path = "control_net_tests.rs"]
     mod tests;
 }
+mod coverage_tests;
+#[path = "."]
+pub(crate) mod delete {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::delete::*;
+    #[path = "delete_tests.rs"]
+    mod tests;
+}
 #[path = "."]
 pub(crate) mod dogbone {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::dogbone::*;
     #[path = "dogbone_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod drawing {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::drawing::*;
+    #[path = "drawing_tests.rs"]
     mod tests;
 }
 #[path = "."]
@@ -148,6 +184,13 @@ pub(crate) mod drawing_view {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::drawing_view::*;
     #[path = "drawing_view_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod face_edits {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::face_edits::*;
+    #[path = "face_edits_tests.rs"]
     mod tests;
 }
 #[path = "."]
@@ -270,6 +313,13 @@ pub(crate) mod materials {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod mesh {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::mesh::*;
+    #[path = "mesh_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod metadata {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::metadata::*;
@@ -386,6 +436,13 @@ pub(crate) mod render_info {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::render_info::*;
     #[path = "render_info_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod render_jobs {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::render_jobs::*;
+    #[path = "render_jobs_tests.rs"]
     mod tests;
 }
 #[path = "."]
@@ -680,6 +737,13 @@ pub(crate) mod tolerance_stack {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::tolerance_stack::*;
     #[path = "tolerance_stack_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod view_navigation {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::view_navigation::*;
+    #[path = "view_navigation_tests.rs"]
     mod tests;
 }
 #[path = "."]

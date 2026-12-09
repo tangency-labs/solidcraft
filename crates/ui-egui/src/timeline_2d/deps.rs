@@ -624,6 +624,7 @@ fn creates_body(f: &Feature) -> bool {
             | FeatureKind::Cone { .. }
             | FeatureKind::Wedge { .. }
             | FeatureKind::Pipe { .. }
+            | FeatureKind::CableBody { .. }
             | FeatureKind::Coil { .. }
             | FeatureKind::Import { .. }
     )
