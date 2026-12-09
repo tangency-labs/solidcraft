@@ -95,6 +95,32 @@ fn a_modelled_thread_is_listed_by_model_threads_and_in_its_reply() {
     );
 }
 
+/// A modelled tapped hole keeps its thread record as a Thread feature's modelled thread does:
+/// `model.threads` lists it (an internal M8 on the plate, along the hole's axis), and so does the
+/// model cache a reopened design is served from.
+#[test]
+fn a_modelled_tapped_hole_is_listed_by_model_threads() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 20, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [15, 15, 20], "direction": [0, 0, -1], "thread": "M8", "modeled": true}));
+    let check = |s: &mut Session, when: &str| {
+        let listed = run(s, "model.threads", json!({}));
+        let threads: Vec<&Value> = listed["threads"].as_array().into_iter().flatten().collect();
+        assert_eq!(threads.len(), 1, "{when}: model.threads lists the tapped thread: {listed}");
+        let t = threads[0];
+        assert!(t["designation"] == "M8" && t["body"] == "Plate" && t["internal"] == true, "{when}: {listed}");
+        assert!((t["axis"][2].as_f64().unwrap_or(0.0).abs() - 1.0).abs() < 1e-9, "{when}: along the hole's axis: {listed}");
+    };
+    check(&mut s, "built");
+    let saved = s.model.saved(&s.doc).expect("a checked model keeps its cache");
+    s.model = solidcraft_doc::Model::adopt(&s.doc, &saved).expect("the saved model cache is adopted");
+    check(&mut s, "reopened");
+    // A model cache saved before the record was kept lists none, so it is evaluated again.
+    let mut old_cache = s.model.saved(&s.doc).unwrap();
+    old_cache.records.as_object_mut().unwrap().remove("tapped_thread_records");
+    assert!(solidcraft_doc::Model::adopt(&s.doc, &old_cache).is_err());
+}
+
 /// #26387: the grouped modelled path cuts the bodies and returns before the per-face loop, so
 /// its records must be kept before that: model.threads lists both grouped threads.
 #[test]
@@ -511,6 +537,62 @@ fn a_modelled_tapped_hole_sets_its_wall_to_the_threads_minor_diameter() {
         let across = across_crests(&s, "Plate");
         assert!((across - crest).abs() < 1e-6, "{class:?}: {across} mm across the crests, not {crest}");
     }
+}
+
+/// A modelled tapped hole's groove is cut with continuous flanks, as a Thread feature cuts one:
+/// the flank is one face along the whole thread, not one per half turn. An M8 tapped through a
+/// 20 mm plate has the faces, and the volume, of the same thread cut by the Thread command in a
+/// hole drilled to M8's minor diameter.
+#[test]
+fn a_modelled_tapped_hole_is_cut_with_continuous_flanks() {
+    let plate = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 20, "body_name": "Plate"}));
+        s
+    };
+    let mut tapped = plate();
+    run(&mut tapped, "solid.hole", json!({"position": [15, 15, 20], "direction": [0, 0, -1], "thread": "M8", "modeled": true}));
+    let mut threaded = plate();
+    run(&mut threaded, "solid.hole", json!({"position": [15, 15, 20], "direction": [0, 0, -1], "diameter": 6.6468}));
+    run(&mut threaded, "solid.thread", json!({"face": [18.3234, 15, 10], "designation": "M8", "modeled": true}));
+    let (tapped_faces, thread_faces) =
+        (tapped.model.state().body("Plate").unwrap().body.face_count(), threaded.model.state().body("Plate").unwrap().body.face_count());
+    assert!(tapped_faces <= thread_faces + 4, "the tapped hole has {tapped_faces} faces, the Thread command's {thread_faces}");
+    let (a, b) = (exact_volume(&tapped, "Plate"), exact_volume(&threaded, "Plate"));
+    assert!((a - b).abs() < 1e-3 * b, "{a} vs {b} mm3");
+}
+
+/// A modelled tapped hole saved before they were cut with continuous flanks keeps its flank faces
+/// split at every half turn (`half_turn_flanks`, set by the format note) when it rebuilds and when
+/// it is edited, with the same volume as the new cut.
+#[test]
+fn a_tapped_hole_saved_with_half_turn_flanks_keeps_them_through_an_edit() {
+    let faces = |s: &Session| s.model.state().body("Plate").unwrap().body.face_count();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 20, "body_name": "Plate"}));
+    let params = json!({"position": [15, 15, 20], "direction": [0, 0, -1], "thread": "M8", "modeled": true});
+    let hole = run(&mut s, "solid.hole", params.clone())["feature"].as_u64().unwrap();
+    let (continuous, volume) = (faces(&s), exact_volume(&s, "Plate"));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    for f in saved["features"].as_array_mut().unwrap() {
+        if f["type"] == "hole" {
+            f["half_turn_flanks"] = json!(true);
+        }
+    }
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let half_turn = faces(&old);
+    assert!(half_turn > 2 * continuous, "{half_turn} faces with half-turn flanks, {continuous} with continuous ones");
+    assert!((exact_volume(&old, "Plate") - volume).abs() < 1e-3 * volume);
+    let mut edited = params;
+    edited["thread_depth"] = json!(15);
+    run(&mut old, "timeline.redefine", json!({"feature": hole, "command": "solid.hole", "params": edited.clone()}));
+    let mut new = Session::default();
+    run(&mut new, "solid.box", json!({"length": 30, "width": 30, "height": 20, "body_name": "Plate"}));
+    run(&mut new, "solid.hole", edited);
+    assert!(faces(&old) > 2 * faces(&new), "the edited hole keeps its half-turn faces: {} against {}", faces(&old), faces(&new));
+    run(&mut old, "timeline.edit", json!({"feature": hole, "set": {"thread_depth": "10"}}));
+    let solidcraft_doc::FeatureKind::Hole { half_turn_flanks, .. } = &old.doc.feature(hole).unwrap().kind else { panic!("a hole") };
+    assert!(*half_turn_flanks, "timeline.edit keeps the flag");
 }
 
 /// Modelled M4x0.7 threads with a face each turn, one Thread feature per hole through an 11 mm
