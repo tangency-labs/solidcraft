@@ -1606,6 +1606,8 @@ pub struct Session {
     /// Record this session's top-level commands in the crash journal (the app's own design;
     /// never previews or other scratch sessions). See [`crash`].
     pub crash_journal: bool,
+    /// Crash attribution for isolated work that may be discarded.
+    pub(crate) crash_compute: Option<crash::Compute>,
     /// Count the commands the person runs in this session for the app's usage statistics
     /// ([`usage`]): the app's own design only, like [`Session::crash_journal`].
     #[cfg(feature = "usage-stats")]
@@ -2442,6 +2444,7 @@ impl Session {
             last_link_stamps: Default::default(),
             command_check: None,
             crash_journal: false,
+            crash_compute: None,
             #[cfg(feature = "usage-stats")]
             count_usage: false,
         };
@@ -2496,6 +2499,7 @@ impl Session {
         // The design on screen stays journaled for crash reports at once, not from the app's
         // next frame, so commands sent right after `doc.open` or `file.new` are kept.
         let crash_journal = self.crash_journal;
+        let crash_compute = self.crash_compute.take();
         #[cfg(feature = "usage-stats")]
         let count_usage = self.count_usage;
         let replacements = self.replacements.wrapping_add(1);
@@ -2505,6 +2509,7 @@ impl Session {
         let redo_watch = self.redo_watch.take();
         *self = fresh;
         self.crash_journal = crash_journal;
+        self.crash_compute = crash_compute;
         #[cfg(feature = "usage-stats")]
         {
             self.count_usage = count_usage;
@@ -2844,6 +2849,25 @@ impl Session {
     /// the timeline; `None` means this sketch was opened without a temporary rollback.
     pub fn sketch_restore_marker(&self) -> Option<Option<usize>> {
         self.sketch_entry.as_ref().filter(|entry| Some(entry.sketch) == self.active_sketch).and_then(|entry| entry.restore_marker)
+    }
+
+    /// Live-model evaluations since this session started. For the engine's tests in tests/unit/.
+    #[doc(hidden)]
+    pub fn evaluations(&self) -> usize {
+        self.evaluations
+    }
+
+    /// The document as last saved or opened ([`Session::mark_saved`]). For the engine's tests in
+    /// tests/unit/.
+    #[doc(hidden)]
+    pub fn saved_doc(&self) -> &Arc<Document> {
+        &self.saved
+    }
+
+    /// This session's render jobs. For the engine's tests in tests/unit/.
+    #[doc(hidden)]
+    pub fn render_jobs_mut(&mut self) -> &mut render_jobs::Jobs {
+        &mut self.render_jobs
     }
 
     /// Mutable document (copy-on-write).
@@ -3718,6 +3742,8 @@ impl Session {
                 self.joint_issues = Default::default();
             }
         }
+        // Mirrored occurrences follow their sources, where the joints left them.
+        cmd::follow_mirrors(self);
         cmd::motion::associative::refresh(self);
         if let Some(id) = self.active_sketch
             && self.doc.feature(id).is_none()
@@ -4786,6 +4812,10 @@ impl Session {
     }
 
     fn execute_registered(&mut self, spec: &CommandSpec, params: &Value) -> Result<Value> {
+        self.run_copy_command(spec.id, params, |session| session.execute_registered_inner(spec, params))
+    }
+
+    fn execute_registered_inner(&mut self, spec: &CommandSpec, params: &Value) -> Result<Value> {
         if let Some(refusal) = self.provisional_refusal(spec) {
             return Err(refusal);
         }
@@ -4827,7 +4857,7 @@ impl Session {
         // Plugin data is transient view state, so it stays out of undo snapshots.
         // Restore it for every command error, including failures after guest publication.
         let plugin_panels_before = (spec.id == "plugin.run").then(|| self.plugin_state.panels.clone());
-        let result = self.execute_spec_inner(spec, params);
+        let result = self.run_copy_command(spec.id, params, |session| session.execute_spec_inner(spec, params));
         if result.is_err()
             && let Some(panels) = plugin_panels_before
         {
@@ -5524,7 +5554,7 @@ impl Session {
     }
 
     /// A scratch copy of the session (same design and model, no history or log) to try
-    /// commands on without touching this one.
+    /// commands on without touching this one. An active command can be named in a crash report.
     pub fn scratch(&self) -> Session {
         let mut redo_watch: RedoWatch = self.redo_watch.as_ref().map(|watch| watch.keys().map(|part| (*part, false)).collect()).unwrap_or_default();
         for step in &self.redo {
@@ -5694,9 +5724,42 @@ impl Session {
             last_link_stamps: Default::default(),
             command_check: self.command_check.clone(),
             crash_journal: false,
+            crash_compute: self.crash_copy_enabled().then(crash::Compute::default),
             #[cfg(feature = "usage-stats")]
             count_usage: false,
         }
+    }
+
+    fn crash_copy_enabled(&self) -> bool {
+        self.crash_journal || self.crash_compute.is_some()
+    }
+
+    /// A blank session for work such as opening a file beside the window.
+    /// It records active commands for crash diagnosis and has no recovery history of its own.
+    pub fn fresh_for_background_work(&self) -> Session {
+        Session { crash_compute: self.crash_copy_enabled().then(crash::Compute::fresh), ..Default::default() }
+    }
+
+    /// End the copy's crash trace before its design is adopted into an app tab.
+    pub fn finish_background_work(mut self) -> Self {
+        self.crash_compute = None;
+        self
+    }
+
+    /// Run a copy's command including any work its caller performs before or after executing it.
+    /// If this operation dies, the crash report can name the active command.
+    pub fn run_copy_command<T, E>(
+        &mut self,
+        id: &str,
+        params: &Value,
+        run: impl FnOnce(&mut Self) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let active = crash::compute_begin(self, id, params);
+        let result = run(self);
+        if let Some(active) = active {
+            crash::compute_done(self, active, result.is_ok());
+        }
+        result
     }
 
     /// [`Session::scratch`], showing the drawing open as this session does: a deferred drawing held
@@ -5876,6 +5939,7 @@ impl Session {
             last_link_stamps: Default::default(),
             command_check: self.command_check.clone(),
             crash_journal: false,
+            crash_compute: self.crash_copy_enabled().then(crash::Compute::default),
             #[cfg(feature = "usage-stats")]
             count_usage: false,
         }

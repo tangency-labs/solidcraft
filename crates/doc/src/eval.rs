@@ -17,8 +17,8 @@ use std::sync::{Arc, OnceLock};
 
 use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::tess::TessPlan;
 use solidcraft_geom::{Mesh, UnitVec3, regions_apart};
+use solidcraft_kernel::api::TessPlan;
 use solidcraft_kernel::api::record::brep::part::Contact;
 use solidcraft_kernel::{self as kernel, Body, BoolOp};
 use solidcraft_sketch::{CurveKind, Profile, SolveReport, find_profiles};
@@ -723,13 +723,44 @@ impl ModelBody {
         self.plan_mesh_at(crate::display_quality::current())
     }
 
-    /// The display plan's mesh at a given display quality.
+    /// The display plan's mesh at a given display quality. At the level that plans at the
+    /// reference mesh's own tolerance (Normal), it is [`ModelBody::mesh`] when that is made
+    /// already: the same triangles, not evaluated a second time (#28219).
     pub fn plan_mesh_at(&self, q: crate::display_quality::DisplayQuality) -> Option<Arc<Mesh>> {
         self.plan_mesh
             .get(q.index())?
             .get_or_init(|| match self.mesh_placement.as_deref() {
                 Some(placed) => placed.plan_mesh(q, &self.name),
-                None => self.display_plan_at(q).and_then(|plan| self.body.mesh_of(&plan).ok()).map(Arc::new),
+                None => {
+                    // Planned first, as before: no plan is still no mesh, and the plan's cell is
+                    // filled as it was.
+                    let plan = self.display_plan_at(q)?;
+                    // The reference mesh is `self.body.mesh(t)` at `t` = (display_tol,
+                    // DISPLAY_ANGLE) ([`placed_mesh::reference_mesh`]), and for a body solidcore
+                    // plans itself (not a mesh body, not one another kernel holds, not a placed
+                    // copy showing its original's mesh moved) `Body::mesh(t)` is
+                    // `mesh_of(mesh_plan_shared(t))`, made here, kept by the body's memo or
+                    // found in the kernel's recent meshes, to the bit. The plan here is
+                    // `mesh_plan_shared` of the same body at (q.chord(size), q.angle()). When
+                    // both tolerances have the same bits (Normal, for a finite size), both
+                    // meshes are the same function of the same inputs. An empty reference (the
+                    // default a failed `Body::mesh` leaves) is not taken. The reference is only
+                    // taken when made: making it here would plan the body a second time.
+                    let reference_tolerance = solidcraft_kernel::MeshTolerance { chord: self.display_tol(), angle: Some(kernel::DISPLAY_ANGLE) };
+                    let plan_tolerance = solidcraft_kernel::MeshTolerance { chord: q.chord(self.body.size()), angle: Some(q.angle()) };
+                    if let Some(reference) = self.mesh.get()
+                        && reference.triangle_count() != 0
+                        && !self.body.is_mesh()
+                        && self.body.held_body().is_none()
+                        && self.body.display_share().is_none()
+                        && reference_tolerance.key() == plan_tolerance.key()
+                    {
+                        return Some(reference.clone());
+                    }
+                    #[cfg(test)]
+                    cost_tests::count_plan_mesh();
+                    self.body.mesh_of(&plan).ok().map(Arc::new)
+                }
             })
             .clone()
     }
@@ -911,11 +942,7 @@ impl ModelBody {
     /// see [`crate::display_quality::refinement_for`]). Step 0 is the cached plan at `q`; finer
     /// steps are made on each call and kept by the viewport, which evicts them when it runs over
     /// its budget. `None` when the body has no plan at that step.
-    pub fn refined_display(
-        &self,
-        q: crate::display_quality::DisplayQuality,
-        k: u8,
-    ) -> Option<(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>)> {
+    pub fn refined_display(&self, q: crate::display_quality::DisplayQuality, k: u8) -> Option<(Arc<TessPlan>, Arc<Mesh>)> {
         if k == 0 {
             return Some((self.display_plan_at(q)?, self.plan_mesh_at(q)?));
         }
@@ -926,32 +953,22 @@ impl ModelBody {
     /// what [`ModelBody::refinement_identity`] names: a rigidly placed copy's definition, or the
     /// body itself. Every placement of a part, and every pose a motion study moves it to, is
     /// drawn from the one refinement ([`ModelBody::refined_in_place`]).
-    pub fn refined_source(
-        &self,
-        q: crate::display_quality::DisplayQuality,
-        k: u8,
-    ) -> Option<(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>)> {
+    pub fn refined_source(&self, q: crate::display_quality::DisplayQuality, k: u8) -> Option<(Arc<TessPlan>, Arc<Mesh>)> {
         let body = self.mesh_placement.as_deref().map_or(&self.body, placed_mesh::PlacedMesh::body);
-        let plan = match body.mesh_plan(&solidcraft_kernel::MeshTolerance { chord: q.refined_chord(body.size(), k), angle: Some(q.refined_angle(k)) })
-        {
-            Ok(plan) => plan,
+        match body.mesh_plan_and_mesh(&solidcraft_kernel::MeshTolerance { chord: q.refined_chord(body.size(), k), angle: Some(q.refined_angle(k)) }) {
+            Ok((plan, mesh)) => Some((plan, Arc::new(mesh))),
             Err(e) => {
                 log::debug!("{}: no display plan refined {k} steps ({e})", self.name);
-                return None;
+                None
             }
-        };
-        let mesh = body.mesh_of(&plan).ok()?;
-        Some((Arc::new(plan), Arc::new(mesh)))
+        }
     }
 
     /// A refinement [`ModelBody::refined_source`] made, in this body's place: moved by its
     /// placement, or the very same plan and mesh for a body that is its own definition.
-    pub fn refined_in_place(
-        &self,
-        (plan, mesh): &(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>),
-    ) -> (Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>) {
+    pub fn refined_in_place(&self, (plan, mesh): &(Arc<TessPlan>, Arc<Mesh>)) -> (Arc<TessPlan>, Arc<Mesh>) {
         match self.mesh_placement.as_deref() {
-            Some(placed) => (Arc::new(plan.transformed(placed.transform())), Arc::new(placed.moved(mesh))),
+            Some(placed) => (Arc::new(solidcraft_kernel::transformed_plan(plan, placed.transform())), Arc::new(placed.moved(mesh))),
             None => (plan.clone(), mesh.clone()),
         }
     }
@@ -3115,6 +3132,18 @@ pub struct FeatureResult {
 }
 
 impl FeatureResult {
+    /// The digest of the feature's inputs: its definition, the values it reads and every feature
+    /// before it. A saved result is taken only by a feature with the same fingerprint.
+    pub fn fingerprint(&self) -> u64 {
+        self.fingerprint
+    }
+
+    /// The kernel families evaluating the feature used, with this build's number for each: the tag
+    /// its saved result keeps ([`kernel::result_versions::tag`]). `None` when that is not known.
+    pub fn result_tag(&self) -> Option<Vec<(&'static str, u32)>> {
+        self.results.map(kernel::result_versions::tag)
+    }
+
     /// Whether this result's state was omitted from a thinned model cache and has not been
     /// reconstructed by [`Model::evaluate`] yet.
     pub fn is_unkept(&self) -> bool {
@@ -3349,6 +3378,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // section, tangent joints beside a corner, rails turning smooth sections), with or
         // without rails.
         "loft-pairing-16528".hash(&mut h);
+    }
+    if let FeatureKind::Extrude { thin: Some(_), extent, .. } = &f.kind
+        && extent.taper.is_some()
+    {
+        // Saved tapered thin extrudes predating a closed curve's wall keeping its thickness
+        // (#7016) rebuild once.
+        "thin-taper-7016".hash(&mut h);
     }
     if let FeatureKind::Loft { sections, .. } = &f.kind
         && sections.iter().any(|s| doc.feature(s.sketch.0).is_some_and(|g| g.component != f.component))
@@ -9903,6 +9939,11 @@ impl Model {
                 // What it used, as the evaluation that made it did when it was taken from one.
                 let results = match &cached {
                     Some(c) => c.results,
+                    // An import is a file read, whether or not this evaluation read it again
+                    // (an import kept from an earlier read calls no exchange operation).
+                    None if matches!(f.kind, FeatureKind::Import { .. }) => {
+                        Some(kernel::result_versions::take_used().with(kernel::result_versions::Family::Exchange))
+                    }
                     None => Some(kernel::result_versions::take_used()),
                 };
                 let internal = matches!(r, Err(kernel::KernelError::Internal(_)));
@@ -11192,6 +11233,47 @@ fn drafted_tool(
     let body = kernel::extrude_tapered_between(start_plane, r, from, to, 0.0, sign, taper, corner)?;
     Ok(roles.tool(body, None))
 }
+
+/// The thin wall `r` of one closed chain of curves of `ss` (its outline the chain's outer side,
+/// `hole` its inner side) drafted by `taper` over `len` along `sign` times the normal of
+/// `start_plane`, both sides leaning the way the outline does: the wall's section at every height
+/// is the section at the start moved out (or in) with its curves, so the wall is as thick across
+/// at the end as at the start. A profile with a hole leans the hole's side the other way, as the
+/// material round a hole does ([`drafted_tool`]), which made such a wall thicker as it rose
+/// (#7016). Built as the outline drafted, less the inner side drafted as an outline of its own;
+/// that one runs past both ends, so no face of it lies on a cap. Refused where the taper closes
+/// either side. The faces are named as [`drafted_tool`] names them: the caps by `caps` and their
+/// synonyms, the sides by the curves they run beside (`thin`).
+#[allow(clippy::too_many_arguments)]
+fn drafted_closed_wall(
+    ss: &SolvedSketch,
+    r: &Region2,
+    hole: &Loop2,
+    start_plane: &Plane,
+    len: f64,
+    sign: f64,
+    taper: f64,
+    corner: Option<kernel::DraftCorner>,
+    (caps, cap_synonyms): (&[Option<String>; 2], &[Vec<String>; 2]),
+    thin: Option<&crate::lineage::ThinWallRoles>,
+    notes: &mut Vec<String>,
+) -> Result<Traced> {
+    let outline = Region2 { outer: r.outer.clone(), holes: Vec::new() };
+    let inner = Region2 { outer: hole.clone(), holes: Vec::new() };
+    let roles =
+        crate::lineage::ProfileRoles { sketch: Some(ss), region: Some(&outline), caps: caps.clone(), cap_synonyms: cap_synonyms.clone(), thin };
+    let wall = drafted_tool(ss, &outline, start_plane, (0.0, len), sign, taper, corner, roles, notes)?;
+    // The inner side's caps lie outside the wall: they name nothing.
+    let roles = crate::lineage::ProfileRoles { sketch: Some(ss), region: Some(&inner), caps: [None, None], cap_synonyms: Default::default(), thin };
+    let past = CLOSED_WALL_PAST * len.max(1.0);
+    let cut = drafted_tool(ss, &inner, start_plane, (-past, len + past), sign, taper, corner, roles, notes)?;
+    let made = kernel::boolean(&wall.body, &cut.body, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("the taper closes the thin wall".into()))?;
+    Ok(Traced::step(made, &[&wall, &cut]))
+}
+
+/// How far past each end the inner side of a tapered closed thin wall is built before it is cut
+/// out ([`drafted_closed_wall`]), as a share of the extrude's length (of 1 mm for a shorter one).
+const CLOSED_WALL_PAST: f64 = 1e-3;
 
 /// The corner rule a taper takes for profile `r` of `ss` when the user chose none: preserve
 /// curvature, unless a corner of the profile cannot keep it exactly (a curve that is neither a
@@ -17462,14 +17544,17 @@ fn thin_curves(ss: &SolvedSketch, thin: &crate::ThinWall) -> Result<Vec<Vec<cad_
         .collect()
 }
 
-/// The regions a thin extrude's wall covers in its sketch.
-pub(crate) fn thin_regions(vals: &BTreeMap<String, Value>, ss: &SolvedSketch, thin: &crate::ThinWall) -> Result<Vec<Region2>> {
+/// The regions a thin extrude's wall covers in its sketch, each with whether it is the wall of
+/// one closed chain of curves that no other curve meets
+/// (`solidcraft_sketch::thin_wall_regions_closed`): its outline is the chain's outer side and its
+/// one hole the chain's inner side.
+fn thin_regions_closed(vals: &BTreeMap<String, Value>, ss: &SolvedSketch, thin: &crate::ThinWall) -> Result<Vec<(Region2, bool)>> {
     if thin.curves.is_empty() || thin.curves.len() > 1000 {
         return Err(DocError::Invalid("a thin extrude needs 1…1000 sketch curves".into()));
     }
     let (inside, outside) = thin_distances(vals, thin)?;
     let curves = thin_curves(ss, thin)?;
-    solidcraft_sketch::thin_wall_regions(&curves, inside, outside).map_err(|e| DocError::Invalid(format!("thin wall: {e}")))
+    solidcraft_sketch::thin_wall_regions_closed(&curves, inside, outside).map_err(|e| DocError::Invalid(format!("thin wall: {e}")))
 }
 
 /// The body one side of an extrude To Object from `sketch`, authored in `component`, runs to:
@@ -17755,8 +17840,15 @@ fn feature_tools_with_constructor(
         FeatureKind::Form { .. } => Ok(vec![form_tool(doc, vals, f, st)?.tool]),
         FeatureKind::Extrude { sketch, profiles, extent, operation, targets, thin } => {
             let ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
+            // Which regions are a closed curve's thin wall (see `thin_regions_closed`); none
+            // without a thin wall.
+            let mut closed_walls: Vec<bool> = Vec::new();
             let regions = match thin {
-                Some(thin) => thin_regions(vals, &ss, thin)?,
+                Some(thin) => {
+                    let (regions, closed): (Vec<Region2>, Vec<bool>) = thin_regions_closed(vals, &ss, thin)?.into_iter().unzip();
+                    closed_walls = closed;
+                    regions
+                }
                 None if SLIVERS.with(|s| s.wanted.get()) => {
                     let picked = select_profiles(&ss, profiles)?;
                     let all: Vec<Region2> = ss.profiles.iter().map(|p| p.region.clone()).collect();
@@ -18389,7 +18481,27 @@ fn feature_tools_with_constructor(
                 let mut notes = Vec::new();
                 let mut tools: Vec<Traced> = regions
                     .iter()
-                    .map(|r| {
+                    .enumerate()
+                    .map(|(k, r)| {
+                        // A closed curve's thin wall keeps its thickness (#7016): both of its
+                        // sides lean the way the outer one does. Its outline alone is drafted,
+                        // and its inner side, drafted the same way as an outline of its own,
+                        // is cut out of that.
+                        if let (Some(true), [hole]) = (closed_walls.get(k), r.holes.as_slice()) {
+                            return drafted_closed_wall(
+                                &ss,
+                                r,
+                                hole,
+                                &start_plane,
+                                len,
+                                sign,
+                                taper,
+                                extent.corner,
+                                (&caps, &cap_synonyms),
+                                thin_roles.as_ref(),
+                                &mut notes,
+                            );
+                        }
                         let roles = crate::lineage::ProfileRoles {
                             sketch: Some(&ss),
                             region: Some(r),
@@ -20456,7 +20568,7 @@ fn drop_scaled_threads(st: &mut ModelState, bodies: &[crate::BodyName], origin: 
 }
 
 /// Reflection in a plane (column-major).
-fn mirror_matrix(pl: &Plane) -> Mat {
+pub(crate) fn mirror_matrix(pl: &Plane) -> Mat {
     let n = pl.normal();
     let d = pl.origin.dot(n);
     let m = |i: usize, j: usize| {
@@ -27621,10 +27733,13 @@ fn eval_feature_kind(
             // as the copies of a tapped hole do.
             let unthreaded = hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, removed_nothing, None)?;
             if unthreaded > 0 {
-                let note = if unthreaded == 1 {
+                // The wording follows the spot count: one unthreaded spot of several is not the
+                // whole feature unthreaded.
+                let total = spots.len();
+                let note = if total <= 1 {
                     "the hole is not threaded: its wall cannot take the thread".to_string()
                 } else {
-                    format!("{unthreaded} holes are not threaded: their walls cannot take the thread")
+                    format!("{unthreaded} of {total} holes are not threaded: their walls cannot take the thread")
                 };
                 append_warning(warning, note);
             }

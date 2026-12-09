@@ -70,8 +70,15 @@ components. Any number of parts may be grounded, or none; opening a design never
 anything. A grounded part refuses Move until it is ungrounded, and `component.create` takes
 `grounded: true` or `false` to choose for itself.
 
-**Drag a part to put it somewhere else.** With the design active, press the left button on a part
-and drag: the part follows the pointer, the point you grabbed moving in the plane through it that
+**Assemble mode: drag and spin parts into place.** Parts move loosely only in Assemble mode, so an
+assembly never moves when you didn't mean it to. Click **Assemble › Assemble Mode › Start**. Leave
+with **Finish** or Esc twice. Starting a sketch or Annotate mode also leaves it. Outside the mode, a
+drag on a free part draws a selection box, and Move, Align and Joints still place parts from
+anywhere. In the mode, a right drag on a free part spins it about its centre like a trackball, as
+one undo step.
+
+**Drag a part to put it somewhere else.** In Assemble mode, with the design active, press the left
+button on a part and drag: the part follows the pointer, the point you grabbed moving in the plane through it that
 faces the view, and stays where you let go, with its position captured. The whole drag is one
 undo step, and Escape during the drag puts the part back. The drag moves the placement of the
 active component that holds the part, so with the design active a part inside a subassembly
@@ -1114,7 +1121,7 @@ you tick, each with how many it matches, or with nothing typed lists everything 
 **All kinds** clears them. **Select all** selects what was found, and **Hide others** hides every
 body it didn't find; the line under the field then says how many it hid, with **Undo**. Esc, **×**
 or the magnifier in the box ends the search and closes the box. Scripts and agents
-search the same way with `browser.find`.
+search the same way with `browser.find`; each match names the browser groups holding it in `groups`.
 
 ## Secondary joint alignment
 
