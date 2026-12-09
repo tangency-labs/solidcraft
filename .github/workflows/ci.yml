@@ -1576,9 +1576,11 @@ jobs:
       # With the feature its tests turn on (the app's dev-dependency on solidcraft-ui-kit enables
       # `test-support`, which only adds test helpers), so this reuses the test step's build instead
       # of compiling solidcraft-ui-kit, solidcraft-look, solidcraft-ui-egui and the app again
-      # (4m19s on this runner).
+      # (3-4.5 minutes on this runner). ui-kit is selected too: the app reaches it only through
+      # solidcraft-ui-egui outside its tests, and `--features dep/feature` reaches only a selected
+      # package or a direct dependency, so without `-p solidcraft-ui-kit` the feature was dropped.
       - name: Build the app
-        run: cargo build -p solidcraft --profile ci --locked --features solidcraft-ui-kit/test-support
+        run: cargo build -p solidcraft -p solidcraft-ui-kit --profile ci --locked --features solidcraft-ui-kit/test-support
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-app
