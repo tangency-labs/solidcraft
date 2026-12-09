@@ -542,8 +542,10 @@ pub(crate) fn follow_selection(app: &mut SolveApp) {
     if ours {
         close_panel(app);
     }
-    // A parts list's options open from a double-click only.
-    let kind = one.and_then(|object| editable_kind(app.session.drawing("drawing.inspect").ok()?, object)).filter(|kind| *kind != "parts_list");
+    // A table's editor opens from a double-click only.
+    let kind = one
+        .and_then(|object| page_for(app.session.drawing("drawing.inspect").ok()?, object))
+        .filter(|kind| !matches!(*kind, "parts_list" | "revision_table"));
     if let (Some(object), Some(kind)) = (one, kind) {
         edit_object(app, kind, object);
         app.drawing_workspace.shown_for = Some(object);
@@ -686,7 +688,7 @@ pub(crate) fn hide_body_in_view(app: &mut SolveApp, view: u64, body: solidcraft_
 /// Edit object `object` of the open drawing, as a double-click on it at `at` does (the menu's Edit,
 /// with `at` where the menu was opened).
 pub(crate) fn edit(app: &mut SolveApp, object: u64, at: egui::Pos2) {
-    let Some(kind) = app.session.drawing("drawing.inspect").ok().and_then(|drawing| editable_kind(drawing, object)) else { return };
+    let Some(kind) = app.session.drawing("drawing.inspect").ok().and_then(|drawing| page_for(drawing, object)) else { return };
     // A dimension's or a note's text is edited where it is drawn; the menu has no pointer on it,
     // so the box opens where the menu was opened.
     // From a row of the browser there is no place on the sheet to put the box: its options open.
@@ -787,9 +789,12 @@ pub(crate) fn title_cell_at(
     matches!(cell.kind, CellKind::Text(_)).then_some(cell)
 }
 
-/// What `object` of `drawing` is, as [`edit_object`] names it: one whose options the panel shows. A
-/// table is named a parts list, as its options are.
-fn editable_kind(drawing: &solidcraft_engine::doc::drawing::Drawing, object: u64) -> Option<&'static str> {
+/// Where object `object` of `drawing` is edited, by what it is, as [`edit_object`] names it: the one
+/// rule the selection and the sheet menu's Edit follow. A table is named by its kind: a parts list's
+/// options are a page of the right panel; a revision table has no page here (its rows are edited in
+/// the revision table's own window, #18983), so nothing opens for it.
+pub(crate) fn page_for(drawing: &solidcraft_engine::doc::drawing::Drawing, object: u64) -> Option<&'static str> {
+    use solidcraft_engine::doc::drawing::table::Kind;
     if drawing.view(object).is_some() {
         Some("view")
     } else if drawing.dimension(object).is_some() {
@@ -798,8 +803,11 @@ fn editable_kind(drawing: &solidcraft_engine::doc::drawing::Drawing, object: u64
         Some("note")
     } else if drawing.balloons.by_id(object).is_some() {
         Some("balloon")
-    } else if drawing.tables.by_id(object).is_some() {
-        Some("parts_list")
+    } else if let Some(table) = drawing.tables.by_id(object) {
+        Some(match table.kind {
+            Kind::PartsList(_) => "parts_list",
+            Kind::Revision => "revision_table",
+        })
     } else if drawing.revision_tag(object).is_some() {
         Some("revision_tag")
     } else if drawing.feature_frame(object).is_some() {
@@ -824,7 +832,7 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         _ => return,
     };
     let Ok(drawing) = app.session.drawing(command) else { return };
-    if editable_kind(drawing, object) != Some(kind) {
+    if page_for(drawing, object) != Some(kind) {
         return;
     }
     let params = serde_json::Value::Object(serde_json::Map::from_iter([
@@ -1837,6 +1845,28 @@ mod tests {
         h.app.run("drawing.create", serde_json::json!({})).unwrap();
         h.app.run("drawing.view.base", serde_json::json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[150,150]})).unwrap();
         h.app.session.open_drawing
+    }
+
+    /// A revision table is no parts list: its menu's Edit opens no parts-list page, and a parts
+    /// list's still opens its own (GMHW26's review of #18984). Each table is named by its kind.
+    #[test]
+    fn a_revision_tables_edit_never_opens_the_parts_list_page() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        drawing_with_a_view(&mut h).unwrap();
+        let table = |h: &mut Harness, kind: &str| {
+            let added = h.app.run("drawing.table.add", json!({"sheet": "Sheet 1", "kind": kind})).unwrap();
+            solidcraft_engine::doc::ids::decode(added["table"].as_str().unwrap()).unwrap()
+        };
+        let parts = table(&mut h, "parts_list");
+        let revisions = table(&mut h, "revision");
+        let drawing = h.app.session.drawing("test").unwrap();
+        assert_eq!(page_for(drawing, parts), Some("parts_list"));
+        assert_eq!(page_for(drawing, revisions), Some("revision_table"));
+        edit(&mut h.app, revisions, egui::Pos2::ZERO);
+        assert_eq!(h.app.drawing_workspace.options, None, "a revision table opens no page");
+        edit(&mut h.app, parts, egui::Pos2::ZERO);
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::PartsList(Some(parts))));
     }
 
     /// A placed dimension that reads the view's foreshortened length can be switched to the
