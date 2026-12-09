@@ -1893,8 +1893,8 @@ crates/render/src/job/led_strip.rs:LedStripOptions::rectangle dot=2
 crates/render/src/job/lighting.rs:AreaLight::area cross=1
 crates/render/src/job/lighting.rs:AreaLight::validate dot=1
 crates/render/src/job/mod.rs:RaytraceOptions::validate dot=1
-crates/render/src/job/photographic.rs:PhotographicState::detect hypot=1
-crates/render/src/job/photographic.rs:PhotographicState::flare hypot=2,powi=1
+crates/render/src/job/photographic/flare.rs:PhotographicState::detect hypot=1
+crates/render/src/job/photographic/flare.rs:PhotographicState::flare hypot=2,powi=1
 crates/render/src/job/textures.rs:PlanarFrame::mapped_normal components=3,cross=2,dot=3
 crates/render/src/job/textures.rs:PlanarFrame::uv dot=2
 crates/render/src/job/textures.rs:PlanarFrame::validate dot=1
