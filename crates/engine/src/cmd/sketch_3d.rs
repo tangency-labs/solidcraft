@@ -241,11 +241,11 @@ pub(super) fn trim_drawn(s: &mut Session, p: &Value, cmd: &str, wire: &str, pick
             WireTrimOutcome::Deleted(deleted) => TrimOutcome::Deleted { deleted, offset_released: Vec::new() },
             WireTrimOutcome::Shortened { id: trimmed } => {
                 join_in(sk, doc, id, std::slice::from_ref(&trimmed))?;
-                TrimOutcome::Trimmed { trimmed, offset_released: Vec::new() }
+                TrimOutcome::Trimmed { trimmed, offset_released: Vec::new(), follows: None }
             }
             WireTrimOutcome::Split { kept, created } => {
                 join_in(sk, doc, id, &[kept.clone(), created])?;
-                TrimOutcome::Trimmed { trimmed: kept, offset_released: Vec::new() }
+                TrimOutcome::Trimmed { trimmed: kept, offset_released: Vec::new(), follows: None }
             }
         };
         doc.prune_model_params();
