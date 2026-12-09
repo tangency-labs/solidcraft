@@ -79,6 +79,11 @@ impl MeshObject {
     fn tagged(&self) -> bool {
         !self.tri_faces.is_empty()
     }
+
+    /// No colour, see-through or face look of its own.
+    fn plain(&self) -> bool {
+        self.color.is_none() && self.transparency <= 0.0 && self.looks.is_empty()
+    }
 }
 
 fn esc(s: &str) -> String {
@@ -569,7 +574,8 @@ pub fn model_xml_parts_as(objects: &[MeshObject], parts: &[(String, Vec<usize>)]
         }
         let id = k + 2;
         let own = first.get(k).copied().unwrap_or(0);
-        let mat = if colored { format!(" pid=\"1\" pindex=\"{own}\"") } else { String::new() };
+        // An object with no colour of its own takes none, so it reads back as it was.
+        let mat = if colored && !o.plain() { format!(" pid=\"1\" pindex=\"{own}\"") } else { String::new() };
         let faces = if o.tagged() { format!(" ft:faces=\"{}\"", o.faces.max(1)) } else { String::new() };
         let _ = writeln!(x, "  <object id=\"{id}\" type=\"model\" name=\"{}\"{mat}{faces}>", esc(&o.name));
         x.push_str("   <mesh>\n    <vertices>\n");
@@ -602,7 +608,8 @@ pub fn model_xml_parts_as(objects: &[MeshObject], parts: &[(String, Vec<usize>)]
     for (name, kept) in &kept_parts {
         let id = objects.len() + 2 + built.len();
         if one_mesh(kept) {
-            one_mesh_object(&mut x, id, name, objects, kept, colored.then_some(first.as_slice()));
+            let painted = colored && kept.iter().any(|&k| objects.get(k).is_some_and(|o| !o.plain()));
+            one_mesh_object(&mut x, id, name, objects, kept, painted.then_some(first.as_slice()));
         } else {
             let _ = writeln!(x, "  <object id=\"{id}\" type=\"model\" name=\"{}\">", esc(name));
             x.push_str("   <components>\n");
@@ -1547,6 +1554,8 @@ pub(crate) mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(read.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Loose", "Bracket:1"]);
         assert_eq!(read[1].triangles.len(), 8);
+        // Loose has no colour of its own and takes none from the file's base materials.
+        assert_eq!((read[0].color, read[1].color), (None, Some([1.0, 0.0, 0.0])));
         // Components stay the default, and a part with a tagged member stays components.
         assert_eq!(model_xml_parts_as(&objects, &parts, &[], PartsAs::Components), model_xml_parts(&objects, &parts, &[]));
         let mut tagged = objects.clone();
