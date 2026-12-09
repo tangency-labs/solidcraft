@@ -12,7 +12,7 @@
 
 use solidcore_ops::sweep::centerline::straightened_planes;
 use solidcore_ops::sweep::controlled::Piece;
-use solidcore_record::{Loop2, Plane};
+use solidcore_record::{Loop2, Plane, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
@@ -65,4 +65,13 @@ pub fn loft_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg]
         })
         .collect::<Result<Vec<_>>>()?;
     crate::smlib_sweeps::loft_centerline(&matched, first, &pieces)
+}
+
+/// Whether `rail` (a polyline) runs through the middle of every one of `sections` (closed loops
+/// on their planes, in loft order) rather than along their outlines (T-5169): solidcore's
+/// ([`solidcore_ops::sweep::centerline::rail_through_middles`]). Such a rail cannot guide the
+/// loft, as it touches no section, but it is the loft's centerline.
+pub fn loft_rail_runs_through_middles(sections: &[(Plane, Loop2)], rail: &[Vec3]) -> bool {
+    let rail: Vec<[f64; 3]> = rail.iter().map(|p| (*p).into()).collect();
+    solidcore_ops::sweep::centerline::rail_through_middles(sections, &rail)
 }

@@ -410,6 +410,8 @@ impl EdgeName {
 mod lexer;
 mod parser;
 #[cfg(test)]
+pub(crate) use parser::FACE_PARSES;
+#[cfg(test)]
 mod tests;
 mod text;
 mod write;

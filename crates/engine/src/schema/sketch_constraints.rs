@@ -480,7 +480,8 @@ pub struct GlyphsResult {
     pub glyphs: Vec<Glyph>,
     /// The degrees of freedom left.
     pub dof: usize,
-    /// The planar sketch's own degrees of freedom, its drawn 3D curves' left out (#10608).
+    /// The planar sketch's own degrees of freedom, its drawn 3D curves' left out (#10608) and
+    /// its infinite lines' points sliding along them counted (#28843).
     pub planar_dof: usize,
     /// Whether nothing is left free.
     pub fully_constrained: bool,
@@ -537,7 +538,3 @@ pub struct SnapResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "sketch_constraints_tests.rs"]
-mod tests;

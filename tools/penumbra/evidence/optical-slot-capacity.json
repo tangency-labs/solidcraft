@@ -1,0 +1,71 @@
+{
+  "scope": "synthetic disjoint bodies, never registered with the app",
+  "linear_reorder_exact": [
+    "mesh-30",
+    "analytic-32",
+    "shadow-32-bit31"
+  ],
+  "production_four_slot_limit_unchanged": true,
+  "overlap_and_33_slots_refused": true,
+  "finite_light_shadow_compatibility_refused": true,
+  "radeon": {
+    "fixture": {
+      "analytics": 32,
+      "area_compatibility_refused": true,
+      "four_slot_host_unchanged": true,
+      "last_shadow_center": [
+        114.7453738618286,
+        19.483019316165525
+      ],
+      "last_shadow_slot": 31,
+      "late_center": [
+        220.13108498636518,
+        67.01302577892776
+      ],
+      "late_slot": 29,
+      "meshes": 30,
+      "overlap_refused": true,
+      "samples": 24
+    },
+    "late_center": {
+      "changed_linear_pixels_gt_0_01": 3211,
+      "local_9x9_mean_max_delta": 0.3059246838092804,
+      "alpha_exact": true
+    },
+    "last_shadow_center": {
+      "changed_linear_pixels_gt_0_01": 340,
+      "local_9x9_mean_max_delta": 0.12959162890911102,
+      "alpha_exact": true
+    }
+  },
+  "software": {
+    "fixture": {
+      "analytics": 32,
+      "area_compatibility_refused": true,
+      "four_slot_host_unchanged": true,
+      "last_shadow_center": [
+        114.7453738618286,
+        19.483019316165525
+      ],
+      "last_shadow_slot": 31,
+      "late_center": [
+        220.13108498636518,
+        67.01302577892776
+      ],
+      "late_slot": 29,
+      "meshes": 30,
+      "overlap_refused": true,
+      "samples": 24
+    },
+    "late_center": {
+      "changed_linear_pixels_gt_0_01": 3211,
+      "local_9x9_mean_max_delta": 0.30592474341392517,
+      "alpha_exact": true
+    },
+    "last_shadow_center": {
+      "changed_linear_pixels_gt_0_01": 340,
+      "local_9x9_mean_max_delta": 0.12959162890911102,
+      "alpha_exact": true
+    }
+  }
+}

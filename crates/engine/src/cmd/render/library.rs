@@ -301,8 +301,16 @@ pub(super) fn describe(_s: &mut Session, params: &Value) -> Result<Value> {
 pub(super) fn preview(_s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.library.preview";
     let input: LibraryPreviewParams = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
-    item("surfaces", &input.id, command)?;
-    let bytes = asset_bytes(&format!("{}/base_color", input.id), 2 * 1024 * 1024, command)?;
+    let (bytes, fidelity) = if input.id.starts_with("HDR-") {
+        item("hdr", &input.id, command)?;
+        let bytes = asset_bytes(&input.id, solidcraft_render::lighting::MAX_HDR_BYTES as u64, command)?;
+        let source = solidcraft_render::lighting::HdrSource::new(bytes).map_err(|e| bad(command, e.to_string()))?;
+        (hdr_thumbnail(source, command)?, "fixed_exposure_hdr_source_panorama_not_a_render")
+    } else {
+        item("surfaces", &input.id, command)?;
+        let bytes = asset_bytes(&format!("{}/base_color", input.id), 2 * 1024 * 1024, command)?;
+        (bytes, "authored_base_color_source_map_not_a_render")
+    };
     reply(
         command,
         LibraryPreview {
@@ -310,11 +318,81 @@ pub(super) fn preview(_s: &mut Session, params: &Value) -> Result<Value> {
             mime: "image/png".into(),
             sha256: HdrId::of(&bytes).to_string(),
             bytes,
-            fidelity: "authored_base_color_source_map_not_a_render".into(),
+            fidelity: fidelity.into(),
             document_changed: false,
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// Draw the selected source, not a synthetic studio or a composite of the CAD scene.
+/// The fixed display curve allows comparison across catalog entries. Filtering happens in
+/// linear light so tiny bright sources are represented rather than skipped by point sampling.
+fn hdr_thumbnail(source: solidcraft_render::lighting::HdrSource, command: &str) -> Result<Vec<u8>> {
+    use image::ImageEncoder as _;
+    use solidcraft_render::lighting::{HdrDecodeTask, HdrTaskPoll, environment::EnvironmentSource};
+
+    // Built-in maps declare their color space; do not make up colors for any future asset.
+    EnvironmentSource::from_hdr(source.clone(), 0.0, 1.0, false).map_err(|e| bad(command, e.to_string()))?;
+    let mut task = HdrDecodeTask::new(source).map_err(|e| bad(command, e.to_string()))?;
+    let hdr = loop {
+        if let HdrTaskPoll::Complete(hdr) = task.step(16384, || false).map_err(|e| bad(command, e.to_string()))? {
+            break hdr;
+        }
+    };
+    let (source_width, source_height) = (hdr.info().width as usize, hdr.info().height as usize);
+    let height = source_height.min(128);
+    let width = height * 2;
+    let mut rgb = Vec::with_capacity(width * height * 3);
+    for y in 0..height {
+        for x in 0..width {
+            let (left, right) = (x * source_width / width, (x + 1) * source_width / width);
+            let (top, bottom) = (y * source_height / height, (y + 1) * source_height / height);
+            let mut average = [0.0; 3];
+            for row in top..bottom {
+                for pixel in &hdr.pixels()[row * source_width + left..row * source_width + right] {
+                    for (sum, &channel) in average.iter_mut().zip(pixel) {
+                        *sum += f64::from(channel);
+                    }
+                }
+            }
+            // Chromaticity-preserving peak rolloff at EV 0: rgb / (1 + max(rgb)).
+            let normalization = ((right - left) * (bottom - top)) as f64 + average.into_iter().fold(0.0_f64, f64::max);
+            rgb.extend(average.map(|sum| solidcraft_color::srgb::encode8(sum / normalization)));
+        }
+    }
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes)
+        .write_image(&rgb, width as u32, height as u32, image::ExtendedColorType::Rgb8)
+        .map_err(|e| bad(command, e.to_string()))?;
+    Ok(bytes)
+}
+
+#[cfg(all(test, feature = "bundled-render-library"))]
+#[test]
+fn hdr_catalog_preview_is_bounded_distinct_and_read_only() {
+    use image::GenericImageView as _;
+    let mut session = Session::default();
+    let original = session.doc.clone();
+    let preview_bytes = |session: &mut Session, id: &str| {
+        let v = preview(session, &json!({"id": id})).unwrap();
+        assert_eq!(v["fidelity"], "fixed_exposure_hdr_source_panorama_not_a_render");
+        assert_eq!(v["document_changed"], false);
+        assert_eq!(v["mime"], "image/png");
+        let bytes: Vec<u8> = serde_json::from_value(v["bytes"].clone()).unwrap();
+        assert!(bytes.len() < 128 * 1024);
+        assert_eq!(v["sha256"], HdrId::of(&bytes).to_string());
+        assert_eq!(image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).unwrap().dimensions(), (256, 128));
+        bytes
+    };
+    let softbox = preview_bytes(&mut session, "HDR-001");
+    let dark_strip = preview_bytes(&mut session, "HDR-003");
+    assert_ne!(softbox, dark_strip);
+    assert_eq!(softbox, preview_bytes(&mut session, "HDR-001"));
+    assert!(preview(&mut session, &json!({"id":"HDR-999"})).is_err());
+    let surface = preview(&mut session, &json!({"id":"SURF-001"})).unwrap();
+    assert_eq!(surface["fidelity"], "authored_base_color_source_map_not_a_render");
+    assert!(Arc::ptr_eq(&original, &session.doc));
 }
 
 /// The key is matched against generated constants, never joined to a filesystem path.

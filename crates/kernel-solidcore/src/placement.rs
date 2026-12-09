@@ -189,8 +189,8 @@ impl Rigid {
             // The definition moves as the kernel moves it: its supports, leader and centre. A
             // procedural blend's bound takes in the motion's rounding, from its net ([`moved`]).
             Surface::Blend { definition } => Surface::Blend { definition: Box::new(self.blend(definition)?) },
-            // A screw sweep moves exactly with a proper rigid motion: its profile, axis and law
-            // direction; the pitch, stations and map stay, as does the handedness.
+            // A screw sweep moves exactly with a proper rigid motion: its profile, axis, law
+            // direction and offset source move. The pitch, stations and map stay.
             Surface::Sweep { definition } => Surface::Sweep { definition: Box::new(self.sweep(definition)?) },
         })
     }
@@ -202,6 +202,9 @@ impl Rigid {
         }
         let mut d = d.clone();
         d.profile = self.curve(&d.profile)?;
+        if let Some(offset) = &mut d.normal_offset {
+            offset.points = offset.points.map(|point| self.point(point));
+        }
         let SweepMotion::Screw { origin, axis, law, .. } = &mut d.motion;
         *origin = self.point(*origin);
         *axis = self.direction(*axis);
@@ -284,11 +287,11 @@ impl Rigid {
             Surface::RationalSpline { homogeneous, .. } => homogeneous.iter().flatten().all(|h| self.stored_homogeneous_fits(*h)),
             Surface::PlacedRevolution { matrix, .. } => self.placement_fits(matrix),
             Surface::Blend { .. } => true,
-            // A sweep's profile and axis point move; its axis, law direction and numbers that
-            // are not coordinates stay within the ceiling.
             Surface::Sweep { definition } => {
                 let SweepMotion::Screw { origin, .. } = &definition.motion;
-                self.curve_fits(&definition.profile) && self.stored_point_fits(*origin)
+                self.curve_fits(&definition.profile)
+                    && self.stored_point_fits(*origin)
+                    && definition.normal_offset.is_none_or(|offset| offset.points.into_iter().all(|point| self.stored_point_fits(point)))
             }
         }
     }
@@ -561,6 +564,45 @@ pub(crate) fn moved_record(brep: &Brep, motion: &Rigid) -> Option<Brep> {
         v.point = motion.point(v.point);
     }
     Some(out)
+}
+
+/// Whether `brep` is `source` moved by `motion`, whatever made it: the same record, its vertices
+/// and the numbers of its planes, lines and splines within `source`'s tolerance of where `motion`
+/// puts them (a motion made in several steps rounds otherwise).
+pub(crate) fn is_moved(brep: &Brep, source: &Brep, motion: &Rigid) -> bool {
+    let Some(mut moved) = moved_record(source, motion) else { return false };
+    let mut brep = brep.clone();
+    let (want, at) = (points_of(&mut moved), points_of(&mut brep));
+    if want.len() != at.len() {
+        return false;
+    }
+    for (want, at) in want.into_iter().zip(at) {
+        if want.iter().zip(&*at).all(|(a, b)| (a - b).abs() <= source.tolerance) {
+            *want = *at;
+        }
+    }
+    moved == brep
+}
+
+/// The vertices of a record and the numbers of its planes, lines and splines.
+fn points_of(brep: &mut Brep) -> Vec<&mut [f64; 3]> {
+    let mut points = Vec::new();
+    for s in brep.faces.iter_mut().flat_map(|f| std::iter::once(&mut f.surface).chain(&mut f.nurbs)) {
+        match s {
+            Surface::Plane { origin, u_axis, v_axis } => points.extend([origin, u_axis, v_axis]),
+            Surface::Spline { points: net, .. } => points.extend(net.iter_mut().flatten()),
+            _ => {}
+        }
+    }
+    for c in brep.edges.iter_mut().flat_map(|e| std::iter::once(&mut e.curve).chain(&mut e.nurbs)) {
+        match c {
+            Curve::Line { start, end } => points.extend([start, end]),
+            Curve::Spline { points: controls, .. } => points.extend(controls),
+            _ => {}
+        }
+    }
+    points.extend(brep.vertices.iter_mut().map(|v| &mut v.point));
+    points
 }
 
 /// A linear map that keeps handedness (rows of a matrix with positive determinant) and a

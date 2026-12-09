@@ -365,7 +365,7 @@ fn auto_constrain_finish(s: &mut Session, p: &Value) -> Result<Value> {
     if open && let Some(id) = id {
         let mut sk = sketch_store::read(&s.doc, id)?.clone();
         let rep = super::sketch::solve_current(&mut sk, &s.doc)?;
-        r["dof"] = Value::from(rep.dof);
+        r["dof"] = Value::from(rep.shown_dof());
         r["sketch"] = serde_json::to_value(super::sketch::solve_info(&rep)).unwrap_or(Value::Null);
     }
     s.active_sketch = None;
@@ -597,10 +597,14 @@ fn reference_line(sk: &Sketch, l: usize) -> bool {
     matches!(c.kind, CurveKind::Line { .. })
         && (c.construction
             || c.centerline
-            || c.link
-                .as_deref()
-                .and_then(|k| sk.link(k))
-                .is_some_and(|k| matches!(k.source, solidcraft_sketch::LinkSource::Axis { .. } | solidcraft_sketch::LinkSource::SketchAxis { .. })))
+            || c.link.as_deref().and_then(|k| sk.link(k)).is_some_and(|k| {
+                matches!(
+                    k.source,
+                    solidcraft_sketch::LinkSource::Axis { .. }
+                        | solidcraft_sketch::LinkSource::ConstructionAxis { .. }
+                        | solidcraft_sketch::LinkSource::SketchAxis { .. }
+                )
+            }))
 }
 
 fn toggle_diameter(s: &mut Session, p: &Value) -> Result<Value> {
@@ -810,11 +814,3 @@ fn snap(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 #[path = "sketch_constraints_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "sketch_fuzz_tests.rs"]
-mod fuzz;
-
-#[cfg(test)]
-#[path = "sketch_perf_tests.rs"]
-mod perf;

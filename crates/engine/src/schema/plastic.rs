@@ -514,7 +514,3 @@ pub struct RestParams {
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
-
-#[cfg(test)]
-#[path = "plastic_tests.rs"]
-mod tests;

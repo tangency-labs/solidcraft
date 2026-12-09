@@ -454,6 +454,63 @@ fn sweeps_through_stations() {
     assert_eq!(Brep::sweep_stations(&sq, &twist[..1], Ends::Capped).err(), Some(Error::Argument));
 }
 
+/// A D (an arc of radius 8 about z from -60 to 240 degrees and its chord) up 20 through a
+/// station a degree, turning `twist` and growing to `grow` times its size: the volume after the
+/// check passes and the faces on cylinders. With `hole` the D is a hole in a 40 square.
+fn d_through_stations(twist: f64, grow: f64, hole: bool) -> (f64, usize) {
+    let (a0, a1) = ((-60f64).to_radians(), 240f64.to_radians());
+    let at = |a: f64| [8.0 * a.cos(), 8.0 * a.sin(), 0.0];
+    let reference = [a0.cos(), a0.sin(), 0.0];
+    let arc = Curve::Arc { center: [0.0; 3], axis: [0.0, 0.0, 1.0], reference, radius: 8.0, start: 0.0, end: a1 - a0 };
+    let d = vec![arc, Curve::Line { start: at(a1), end: at(a0) }];
+    let profile = if hole {
+        // the hole runs the other way: its arc clockwise about z
+        let back =
+            Curve::Arc { center: [0.0; 3], axis: [0.0, 0.0, -1.0], reference: [a1.cos(), a1.sin(), 0.0], radius: 8.0, start: 0.0, end: a1 - a0 };
+        let mut p = polygon(&[[-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [20.0, 20.0, 0.0], [-20.0, 20.0, 0.0]]);
+        p.extend([Curve::Line { start: at(a0), end: at(a1) }, back]);
+        p
+    } else {
+        d
+    };
+    let n = 1 + (twist.abs().to_degrees().ceil() as usize).max(8);
+    let f = |i: usize| i as f64 / (n - 1) as f64;
+    let stations: Vec<Affine> = (0..n).map(|i| turn_up(twist * f(i), 1.0 + (grow - 1.0) * f(i), 20.0 * f(i))).collect();
+    let b = Brep::sweep_stations(&profile, &stations, Ends::Capped).unwrap();
+    let what = format!("D twist {twist} grow {grow} hole {hole}");
+    let volume = solid_volume(&b, &what);
+    let record = b.to_native().unwrap();
+    let cylinders = record.faces.iter().filter(|f| matches!(f.surface, solidcore_record::brep::Surface::Cylinder { .. })).count();
+    (volume, cylinders)
+}
+
+/// A sweep whose stations carry an arc about its axis onto one cylinder (turning about the arc's
+/// axis and moving along it: a twisted straight sweep's rim) makes that arc's wall the exact
+/// cylinder, facing out on a solid's rim and in on a hole's, with the volume the section's area
+/// times the height. A wall turning a whole turn or more, and a profile that grows (no longer
+/// on one cylinder), keep their B-spline walls.
+#[test]
+fn a_twisted_arc_about_the_axis_sweeps_its_cylinder() {
+    let (a0, a1) = ((-60f64).to_radians(), 240f64.to_radians());
+    let area = 32.0 * (a1 - a0) + 32.0 * (TAU - (a1 - a0)).sin();
+    for twist in [PI / 4.0, -PI / 4.0, 0.0] {
+        let (volume, cylinders) = d_through_stations(twist, 1.0, false);
+        assert_eq!(cylinders, 1, "twist {twist}");
+        assert_close(volume, 20.0 * area, 1e-7, &format!("twist {twist}"));
+        let (volume, cylinders) = d_through_stations(twist, 1.0, true);
+        assert_eq!(cylinders, 1, "hole, twist {twist}");
+        assert_close(volume, 20.0 * (1600.0 - area), 1e-7, &format!("hole, twist {twist}"));
+    }
+    // 300 degrees of arc turned 70 more: past a whole turn.
+    let (volume, cylinders) = d_through_stations(70f64.to_radians(), 1.0, false);
+    assert_eq!(cylinders, 0, "past a turn");
+    assert_close(volume, 20.0 * area, 1e-6, "past a turn");
+    // Grown to 1.2 times: the sections' arcs leave the first one's cylinder.
+    let (volume, cylinders) = d_through_stations(PI / 4.0, 1.2, false);
+    assert_eq!(cylinders, 0, "grown");
+    assert_close(volume, 20.0 * area * (1.0 + 0.2 + 0.04 / 3.0), 1e-6, "grown");
+}
+
 #[test]
 fn hostile_curve_lists_are_refused() {
     let nan = [Curve::Line { start: [0.0, f64::NAN, 0.0], end: [1.0, 0.0, 0.0] }];

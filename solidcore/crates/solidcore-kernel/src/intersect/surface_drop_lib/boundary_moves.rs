@@ -45,7 +45,11 @@
 //! 3. otherwise the polygon is made collinear through the knot again, C1 with the knots'
 //!    spacing (`(B - K) h_prev = (K - A) h_next` in that coordinate), by moving one
 //!    neighbour onto the line through the knot and the other neighbour: the one of the two
-//!    choices that stays in the domain and fits the budget, the smaller bound first;
+//!    choices that stays in the domain and fits the budget, the smaller bound first, and
+//!    neither where it would make the polygon turn more through the knot than it does
+//!    (tangency-labs/solidcraft#26766: a polygon that is collinear there with legs not in
+//!    the knots' ratio, as a trim that took a short end span out of the 3D curve leaves
+//!    it, is G1 as it is, and spacing one coordinate by the knots bends it);
 //! 4. otherwise neither neighbour moves for the collinearity;
 //! 5. every control point still outside the domain is clamped into it, so the curve (in the
 //!    convex hull of its control points) lies in the domain, as upstream's moves left it;
@@ -111,6 +115,31 @@ fn interior_basis_max() -> f64 {
     round_up(4.0 / 9.0)
 }
 
+/// Why [`MoveBound::speed_over_or_why`] proves no bound over a box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeedRefusal {
+    /// The box runs past the domain of an offset's net (or is empty).
+    PastNet,
+    /// The box holds a knot line of an offset's net where the net is only C0 (its normal may
+    /// jump there).
+    C0Knot,
+    /// A knot line in the box parts the offset's net: a knot past the degree's multiplicity
+    /// whose two rows there are not one ([`MoveBound::speed_over_across_knots`]).
+    KnotParts,
+    /// A weight of the rows about a knot line in the box is not positive.
+    KnotWeights,
+    /// The net's legs across a knot line in the box are in no positive ratio: it turns there.
+    KnotTurns,
+    /// The offset's jump across the knot lines in the box, as proved, is not under the
+    /// budget (the net is G1 there only to more than rounding).
+    KnotJump,
+    /// The net's partials are not proved over the box (its weights not proved positive, or a
+    /// bound not finite).
+    PartialsUnproved,
+    /// An offset's `|S_u x S_v|` is not proved positive over the box.
+    NormalUnproved,
+}
+
 /// What [`fix_boundary_curves_bounded`] may move a span by: the surface's net, for its
 /// partials, and the 3D distance a span may move in all.
 pub struct MoveBound {
@@ -127,6 +156,10 @@ pub struct MoveBound {
     refused: Cell<bool>,
     /// The pending polygon contains a span proved within tolerance before its fix-up.
     proved_span: Cell<bool>,
+    /// `Some((L_u, L_v))` for a plane, or an offset of one ([`MoveBound::of_refit`]): its
+    /// partials are constant, so these bound them over every box, and `net` (empty) is not
+    /// read.
+    exact: Option<(f64, f64)>,
 }
 
 type IV3 = V3<Ivl>;
@@ -186,6 +219,26 @@ fn has_c0_knot_inside(knots: &[f64], degree: usize, i: Ivl) -> bool {
     false
 }
 
+/// The distinct inner knots (not the knot vector's first or last value: the net's domain ends)
+/// of multiplicity at least `degree` strictly inside `(lo, hi)`, in order (the lines
+/// [`has_c0_knot_inside`] finds inside the net's domain).
+fn c0_lines_inside(knots: &[f64], degree: usize, lo: f64, hi: f64) -> Vec<f64> {
+    let (Some(&first), Some(&end)) = (knots.first(), knots.last()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<f64> = Vec::new();
+    let mut run = 0usize;
+    let mut last = f64::NAN;
+    for &k in knots {
+        run = if k == last { run + 1 } else { 1 };
+        last = k;
+        if run == degree.max(1) && lo < k && k < hi && first < k && k < end {
+            out.push(k);
+        }
+    }
+    out
+}
+
 fn plus(a: IV3, b: IV3) -> IV3 {
     V3 {
         x: a.x + b.x,
@@ -215,6 +268,7 @@ impl MoveBound {
                 spent: Cell::new(0.0),
                 refused: Cell::new(false),
                 proved_span: Cell::new(false),
+                exact: None,
             }),
             SurfaceKind::OffsetSurface(o) => {
                 if o.base_surface().procedural_definition().is_some() {
@@ -235,10 +289,139 @@ impl MoveBound {
                         spent: Cell::new(0.0),
                         refused: Cell::new(false),
                         proved_span: Cell::new(false),
+                        exact: None,
                     })
             }
             _ => None,
         }
+    }
+
+    /// The bound for a refit ([`crate::intersect::trace_refit`]): [`MoveBound::of`]; for an
+    /// offset sheet's net, the net's own; and for a plane `O + u su X + v sv Y` (an offset of
+    /// one is the plane moved along its constant normal, at the same parameters) its exact
+    /// bound, `|S_u| = |su| |X|` and `|S_v| = |sv| |Y|` (rounded up) over every box: the
+    /// partials are constant, and where the plane clamps a point into its domain they are zero
+    /// or one of these. Not used by the drop, whose fix-up on a plane stays upstream's
+    /// ([`MoveBound::of`] has none).
+    #[must_use]
+    pub fn of_refit(k: &Kernel, surface: &Surface) -> Option<Self> {
+        if let Some(bound) = Self::of(k, surface, 0.0) {
+            return Some(bound);
+        }
+        // an offset sheet's net (`surface::offset_definition`): the surface evaluates its net,
+        // the definition `S + d n` is only kept beside it (for its certified bound), so the
+        // net's own bound holds for what a refit moves on it
+        if let (Some(_), SurfaceKind::BSpline(b)) = (surface.offset_definition(), surface.kind()) {
+            return Nurbs::of(b).ok().map(|net| Self {
+                net,
+                offset: None,
+                budget: 0.0,
+                spent: Cell::new(0.0),
+                refused: Cell::new(false),
+                proved_span: Cell::new(false),
+                exact: None,
+            });
+        }
+        if surface.procedural_definition().is_some() {
+            return None;
+        }
+        let plane = match surface.kind() {
+            SurfaceKind::Plane(p) => p,
+            SurfaceKind::OffsetSurface(o) if o.offset_distance().is_finite() => {
+                match o.base_surface().kind() {
+                    SurfaceKind::Plane(p) => p,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let point = |x: f64| Ivl::new(x, x);
+        let speed = |scale: f64, axis: crate::geom::vector3d::Vec3| {
+            let n = norm_up(V3 {
+                x: point(axis.x),
+                y: point(axis.y),
+                z: point(axis.z),
+            });
+            round_up(scale.abs() * n)
+        };
+        let scale = plane.uv_scale();
+        let at = plane.position();
+        let (lu, lv) = (speed(scale.x, at.x_axis()), speed(scale.y, at.y_axis()));
+        if !(lu.is_finite() && lv.is_finite()) {
+            return None;
+        }
+        // (a plane holds no net of its own: an empty one, never read with `exact` set)
+        let net = Nurbs {
+            p: 0,
+            q: 0,
+            nu: 0,
+            nv: 0,
+            u: Vec::new(),
+            v: Vec::new(),
+            pw: Vec::new(),
+        };
+        Some(Self {
+            net,
+            offset: None,
+            budget: 0.0,
+            spent: Cell::new(0.0),
+            refused: Cell::new(false),
+            proved_span: Cell::new(false),
+            exact: Some((lu, lv)),
+        })
+    }
+
+    /// For an offset of a B-spline base that evaluates past its base's domain on the extended
+    /// base it holds ([`crate::surface::offset_surface::OffsetSurface::with_extended_base_surface`]):
+    /// the bound of that offset of the extension, over the extension's own domain, and the
+    /// base's domain (inside it the offset reads the base, [`MoveBound::of`]). `None` where
+    /// the surface is not such an offset, holds no extension yet, wraps or clamps instead of
+    /// extending (a periodic or singular offset), or the extension is not a B-spline without
+    /// a procedural definition.
+    #[must_use]
+    pub fn of_offset_extension(k: &Kernel, surface: &Surface) -> Option<(Self, Extent2d)> {
+        let SurfaceKind::OffsetSurface(o) = surface.kind() else {
+            return None;
+        };
+        if o.is_periodic() != [0, 0] || o.singularities() != 0 {
+            return None;
+        }
+        let d = o.offset_distance();
+        if !d.is_finite() {
+            return None;
+        }
+        let base = o.base_surface().natural_uv_domain_with_nurb(k).ok()?;
+        o.with_extended_base_surface(|ext| {
+            let ext = ext?;
+            if ext.procedural_definition().is_some() {
+                return None;
+            }
+            let SurfaceKind::BSpline(b) = ext.kind() else {
+                return None;
+            };
+            let domain = ext.natural_uv_domain_with_nurb(k).ok()?;
+            let net = Nurbs::of(b).ok()?;
+            Some((
+                Self {
+                    net,
+                    offset: Some((d, domain)),
+                    budget: 0.0,
+                    spent: Cell::new(0.0),
+                    refused: Cell::new(false),
+                    proved_span: Cell::new(false),
+                    exact: None,
+                },
+                base,
+            ))
+        })
+    }
+
+    /// For an offset, the domain of the net its bound reads (its base's, or its extension's):
+    /// [`MoveBound::speed_over`] proves nothing over a box past it. `None` for a B-spline
+    /// surface, whose bound reads its own net wherever it is asked.
+    #[must_use]
+    pub fn offset_domain(&self) -> Option<Extent2d> {
+        self.offset.as_ref().map(|(_, d)| *d)
     }
 
     /// Upper bounds of `|S_u|` and `|S_v|` over the box `[u0, u1] x [v0, v1]` (rounding
@@ -246,11 +429,276 @@ impl MoveBound {
     /// outside an offset's net, or holding a C0 knot of it, or weights or `|N|` not proved
     /// positive). Read by [`crate::intersect::trace_refit`] to turn a 3D budget into a UV one.
     #[must_use]
-    pub fn speed_over(&self, [u0, u1]: [f64; 2], [v0, v1]: [f64; 2]) -> Option<(f64, f64)> {
+    pub fn speed_over(&self, u: [f64; 2], v: [f64; 2]) -> Option<(f64, f64)> {
+        self.speed_over_or_why(u, v).ok()
+    }
+
+    /// [`MoveBound::speed_over`], saying why a bound is not proved.
+    ///
+    /// # Errors
+    ///
+    /// The [`SpeedRefusal`] (an empty box is [`SpeedRefusal::PastNet`]).
+    pub fn speed_over_or_why(
+        &self,
+        [u0, u1]: [f64; 2],
+        [v0, v1]: [f64; 2],
+    ) -> core::result::Result<(f64, f64), SpeedRefusal> {
         if !(u0 <= u1 && v0 <= v1) {
-            return None;
+            return Err(SpeedRefusal::PastNet);
         }
-        self.lipschitz(Ivl::new(u0, u1), Ivl::new(v0, v1))
+        self.lipschitz_or_why(Ivl::new(u0, u1), Ivl::new(v0, v1))
+    }
+
+    /// [`MoveBound::speed_over_or_why`] over a box that may hold knot lines where an offset's
+    /// net is only C0 (a knot of multiplicity its degree: the shell's extended base, whose old
+    /// end knots are inside its domain now): the box cut at each such line and bounded piece by
+    /// piece, the larger bound of each, valid where the net is proved G1 across every line
+    /// ([`MoveBound::knot_line_jump`]), with the offset's jump across the lines in the box, summed
+    /// (a segment in the box crosses each line once at most): within that, a segment between
+    /// two points of the box is as long in the offset as the bound times its length. A box
+    /// without such a line: [`MoveBound::speed_over_or_why`] and no jump.
+    ///
+    /// # Errors
+    ///
+    /// The [`SpeedRefusal`]: [`SpeedRefusal::C0Knot`] where a line is not proved G1.
+    pub fn speed_over_across_knots(
+        &self,
+        [u0, u1]: [f64; 2],
+        [v0, v1]: [f64; 2],
+    ) -> core::result::Result<(f64, f64, f64), SpeedRefusal> {
+        let Some((d, _)) = self.offset else {
+            return self
+                .speed_over_or_why([u0, u1], [v0, v1])
+                .map(|(a, b)| (a, b, 0.0));
+        };
+        if !(u0 <= u1 && v0 <= v1) {
+            return Err(SpeedRefusal::PastNet);
+        }
+        let ul = c0_lines_inside(&self.net.u, self.net.p, u0, u1);
+        let vl = c0_lines_inside(&self.net.v, self.net.q, v0, v1);
+        if ul.is_empty() && vl.is_empty() {
+            return self
+                .speed_over_or_why([u0, u1], [v0, v1])
+                .map(|(a, b)| (a, b, 0.0));
+        }
+        let mut jump = 0.0_f64;
+        for &kn in &ul {
+            let j = self.knot_line_jump(0, kn, [u0, u1], [v0, v1], d.abs())?;
+            jump = round_up(jump + j);
+        }
+        for &kn in &vl {
+            let j = self.knot_line_jump(1, kn, [u0, u1], [v0, v1], d.abs())?;
+            jump = round_up(jump + j);
+        }
+        let cuts = |lo: f64, hi: f64, lines: &[f64]| -> Vec<[f64; 2]> {
+            let mut out = Vec::new();
+            let mut a = lo;
+            for &l in lines {
+                out.push([a, l]);
+                a = l;
+            }
+            out.push([a, hi]);
+            out
+        };
+        let (mut lu, mut lv) = (0.0_f64, 0.0_f64);
+        for bu in cuts(u0, u1, &ul) {
+            for bv in cuts(v0, v1, &vl) {
+                let (su, sv) =
+                    self.lipschitz_or_why(Ivl::new(bu[0], bu[1]), Ivl::new(bv[0], bv[1]))?;
+                lu = lu.max(su);
+                lv = lv.max(sv);
+            }
+        }
+        if jump.is_finite() {
+            Ok((lu, lv, jump))
+        } else {
+            Err(SpeedRefusal::KnotJump)
+        }
+    }
+
+    /// The knot lines of an offset's net strictly inside the box where the net is only C0 and
+    /// not proved G1 to within `cap` ([`MoveBound::knot_line_jump`] refuses, or proves a jump
+    /// of `cap` or more: a crease, or a line that parts the net), as `(direction, knot)`, 0 a
+    /// line of constant u. Empty for a B-spline surface.
+    #[must_use]
+    pub fn unproved_knot_lines(
+        &self,
+        [u0, u1]: [f64; 2],
+        [v0, v1]: [f64; 2],
+        cap: f64,
+    ) -> Vec<(usize, f64)> {
+        let Some((d, _)) = self.offset else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (c, lines) in [
+            (0, c0_lines_inside(&self.net.u, self.net.p, u0, u1)),
+            (1, c0_lines_inside(&self.net.v, self.net.q, v0, v1)),
+        ] {
+            for kn in lines {
+                if !self
+                    .knot_line_jump(c, kn, [u0, u1], [v0, v1], d.abs())
+                    .is_ok_and(|j| j < cap)
+                {
+                    out.push((c, kn));
+                }
+            }
+        }
+        out
+    }
+
+    /// An upper bound of the jump of the offset by `d_abs` across the net's knot line `kn` of
+    /// direction `c` (0 a line of constant u) within the box, where the net is proved G1
+    /// across it; the reason where it is not ([`SpeedRefusal`]: a knot line that parts the net,
+    /// a weight not positive, legs in no positive ratio, or a normal not proved).
+    ///
+    /// The knot is of multiplicity the degree `p`, at places `f..f+p` of the knot vector, so
+    /// the net runs through row `i = f - 1` there (or of one more, a net joined there, whose
+    /// rows `f - 1` and `f` must be one, bit for bit: then the piece before ends on row `i`
+    /// and the one after starts on it, and the same holds with row `f + 1` after; more parts
+    /// the net), and its partial across
+    /// the line is, from before and after, `S_c^- = a sum_j N_j(t) (P_ij - P_(i-1)j)` and
+    /// `S_c^+ = b sum_j N_j(t) (P_(i+1)j - P_ij)` along the line (t the other parameter),
+    /// `a = p / (kn - u_i) > 0`, `b > 0`, for a polynomial net. For a rational one (positive
+    /// weights; a polynomial net stored with weights a rounding off 1 is one), in homogeneous
+    /// form `A / w`: `S_c^- = (a / w) sum_j N_j(t) (H_j^- - S d_j^-)`, `H_j^-` the leg of the
+    /// homogeneous points `(x w, y w, z w)` and `d_j^-` of the weights, and the same after
+    /// with `b`. With `lambda > 0` and `|H_j^- - lambda H_j^+| + max|S| |d_j^- - lambda d_j^+|
+    /// <= eps w_min` for every `j` (`w >= w_min`, the row's least weight, and `|S|` on the line
+    /// at most its points' largest length, a convex combination of them), `S_c^- = c
+    /// S_c^+ + e`, `c = a lambda / b > 0`, `|e| <= a eps` (the `N_j` sum to one); the partial
+    /// along the line `S_t` is one on both sides (row i). The
+    /// unit normals `n(x) = x / |x|` of `x = S_c^- x S_t` and of `c S_c^+ x S_t` (the same
+    /// as of `S_c^+ x S_t`, `c > 0`) differ by at most `2 |x - y| / |x| <= 2 a eps |S_t| /
+    /// |x|`, so the offset `S + d n` jumps by at most `d` times that: `|S_t|` bounded above
+    /// and `|x|` below over the box's strip before the line (its enclosure takes the span
+    /// before the line, whose limit at the line `S_c^-` is). Exactly G1 nets jump by
+    /// rounding only. The legs' rounding (a few units in the last place of the points) is
+    /// added to `eps`.
+    fn knot_line_jump(
+        &self,
+        c: usize,
+        kn: f64,
+        [u0, u1]: [f64; 2],
+        [v0, v1]: [f64; 2],
+        d_abs: f64,
+    ) -> core::result::Result<f64, SpeedRefusal> {
+        use SpeedRefusal::{KnotParts, KnotTurns, KnotWeights, NormalUnproved};
+        let n = &self.net;
+        let (kv, p, count, ocount) = if c == 0 {
+            (&n.u, n.p, n.nu, n.nv)
+        } else {
+            (&n.v, n.q, n.nv, n.nu)
+        };
+        let m = kv.iter().filter(|&&x| x == kn).count();
+        if p == 0 || m < p || m > p + 1 {
+            return Err(KnotParts);
+        }
+        let f = kv.iter().position(|&x| x == kn).ok_or(KnotParts)?;
+        // the rows the pieces before and after end and start on: one row for a knot of the
+        // degree's multiplicity, two for one more (a net joined there), which must be one
+        let il = f.checked_sub(1).ok_or(KnotParts)?;
+        let ir = if m == p { il } else { f };
+        if il == 0 || ir + 1 >= count {
+            return Err(KnotParts);
+        }
+        let before = *kv.get(il).ok_or(KnotParts)?;
+        let after = *kv.get(f + m).ok_or(KnotParts)?;
+        #[allow(clippy::cast_precision_loss)]
+        let pf = p as f64;
+        let a = round_up(pf / round_down(kn - before));
+        if !(before < kn && kn < after && a.is_finite() && a > 0.0) {
+            return Err(KnotParts);
+        }
+        let at = |row: usize, j: usize| -> Option<[f64; 4]> {
+            let idx = if c == 0 {
+                row * n.nv + j
+            } else {
+                j * n.nv + row
+            };
+            <[f64; 4]>::try_from(n.pw.get(idx * 4..idx * 4 + 4)?).ok()
+        };
+        // the homogeneous legs (x w, y w, z w) and the weights' steps either side, the row's
+        // least weight and its points' largest length (|S| on the line is at most that: S is a
+        // convex combination of the row's points)
+        let mut legs: Vec<([f64; 3], f64, [f64; 3], f64)> = Vec::new();
+        let (mut scale, mut w_min, mut s_max) = (0.0_f64, f64::INFINITY, 0.0_f64);
+        for j in 0..ocount {
+            let (Some(pm), Some(p0), Some(q0), Some(pp)) =
+                (at(il - 1, j), at(il, j), at(ir, j), at(ir + 1, j))
+            else {
+                return Err(KnotParts);
+            };
+            if p0 != q0 {
+                return Err(KnotParts);
+            }
+            for q in [pm, p0, pp] {
+                if !(q[3] > 0.0 && q[3].is_finite()) {
+                    return Err(KnotWeights);
+                }
+                scale = scale
+                    .max(q[0].abs())
+                    .max(q[1].abs())
+                    .max(q[2].abs())
+                    .max(q[3]);
+            }
+            w_min = w_min.min(p0[3]);
+            let e0 = [p0[0] / p0[3], p0[1] / p0[3], p0[2] / p0[3]];
+            s_max = s_max.max((e0[0] * e0[0] + e0[1] * e0[1] + e0[2] * e0[2]).sqrt());
+            legs.push((
+                [p0[0] - pm[0], p0[1] - pm[1], p0[2] - pm[2]],
+                p0[3] - pm[3],
+                [pp[0] - p0[0], pp[1] - p0[1], pp[2] - p0[2]],
+                pp[3] - p0[3],
+            ));
+        }
+        let dot = |x: [f64; 3], y: [f64; 3]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+        let (num, den) = legs.iter().fold((0.0, 0.0), |(nu, de), (l, _, r, _)| {
+            (nu + dot(*l, *r), de + dot(*r, *r))
+        });
+        let lambda = num / den;
+        if !(lambda > 0.0 && lambda.is_finite()) {
+            return Err(KnotTurns);
+        }
+        let mut eps = 0.0_f64;
+        for (l, dl, r, dr) in &legs {
+            let x = [
+                l[0] - lambda * r[0],
+                l[1] - lambda * r[1],
+                l[2] - lambda * r[2],
+            ];
+            eps = eps.max(dot(x, x).sqrt() + s_max * (dl - lambda * dr).abs());
+        }
+        // (the legs' and this sum's rounding: each coordinate a few units in the last place
+        // of the points, times 1 + lambda, and with S's share; then over the least weight)
+        let eps = round_up(
+            round_up(
+                eps * (1.0 + 1.0e-12)
+                    + 64.0 * f64::EPSILON * scale * (1.0 + s_max) * (1.0 + lambda),
+            ) / round_down(w_min),
+        );
+        // the strip before the line within the box
+        let (su_box, sv_box) = if c == 0 {
+            (Ivl::new(u0.max(before), kn), Ivl::new(v0, v1))
+        } else {
+            (Ivl::new(u0, u1), Ivl::new(v0.max(before), kn))
+        };
+        let part = partials_over(n, su_box, sv_box, 1)
+            .ok()
+            .flatten()
+            .ok_or(SpeedRefusal::PartialsUnproved)?;
+        let (su, sv) = (part.at(1, 0), part.at(0, 1));
+        let x_lo = norm_down(cross(su, sv));
+        let along = if c == 0 { norm_up(sv) } else { norm_up(su) };
+        if x_lo.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+            return Err(NormalUnproved);
+        }
+        let jump = round_up(d_abs * round_up(round_up(2.0 * round_up(a * eps)) * along) / x_lo);
+        if jump.is_finite() {
+            Ok(jump)
+        } else {
+            Err(SpeedRefusal::KnotJump)
+        }
     }
 
     /// Upper bounds of `|S_u|` and `|S_v|` over the box: the net's first partials, and for
@@ -261,33 +709,48 @@ impl MoveBound {
     /// it: the normal jumps there, which no bound on its derivatives covers; the net itself
     /// is continuous, so its own bound holds across one).
     fn lipschitz(&self, u: Ivl, v: Ivl) -> Option<(f64, f64)> {
+        self.lipschitz_or_why(u, v).ok()
+    }
+
+    /// [`MoveBound::lipschitz`], saying why a bound is not proved ([`SpeedRefusal`]).
+    fn lipschitz_or_why(&self, u: Ivl, v: Ivl) -> core::result::Result<(f64, f64), SpeedRefusal> {
+        if let Some(exact) = self.exact {
+            return Ok(exact);
+        }
         let order = if self.offset.is_some() { 2 } else { 1 };
         if let Some((_, dom)) = &self.offset {
             if u.lo < dom.u_min() || u.hi > dom.u_max() || v.lo < dom.v_min() || v.hi > dom.v_max()
             {
-                return None;
+                return Err(SpeedRefusal::PastNet);
             }
             if has_c0_knot_inside(&self.net.u, self.net.p, u)
                 || has_c0_knot_inside(&self.net.v, self.net.q, v)
             {
-                return None;
+                return Err(SpeedRefusal::C0Knot);
             }
         }
-        let p = partials_over(&self.net, u, v, order).ok().flatten()?;
+        let p = partials_over(&self.net, u, v, order)
+            .ok()
+            .flatten()
+            .ok_or(SpeedRefusal::PartialsUnproved)?;
         let (su, sv) = (p.at(1, 0), p.at(0, 1));
         let (mut lu, mut lv) = (norm_up(su), norm_up(sv));
         if let Some((d, _)) = self.offset {
             let (suu, suv, svv) = (p.at(2, 0), p.at(1, 1), p.at(0, 2));
             let n_lo = norm_down(cross(su, sv));
             if n_lo <= 0.0 {
-                return None;
+                return Err(SpeedRefusal::NormalUnproved);
             }
             let nu = norm_up(plus(cross(suu, sv), cross(su, suv)));
             let nv = norm_up(plus(cross(suv, sv), cross(su, svv)));
             lu = round_up(lu + round_up(round_up(d.abs() * nu) / n_lo));
             lv = round_up(lv + round_up(round_up(d.abs() * nv) / n_lo));
         }
-        (lu.is_finite() && lv.is_finite()).then_some((lu, lv))
+        if lu.is_finite() && lv.is_finite() {
+            Ok((lu, lv))
+        } else {
+            Err(SpeedRefusal::PartialsUnproved)
+        }
     }
 
     /// The largest bound of a span's total move in the last fix-up (0 before one), for the
@@ -453,7 +916,7 @@ pub fn fix_boundary_curves_bounded(
     } else {
         bound.budget
     };
-    if !flattens_monotone_crossing(&traced, &upstream, uv_domain) {
+    if !flattens_monotone_crossing(&traced, &upstream, uv_domain, (uv_tol_x, uv_tol_y)) {
         if let Some(spent) = polygon_bound(k, bound, &traced, &upstream, uv_domain, limit)? {
             for (p, q) in ctrl_poly.iter_mut().zip(upstream) {
                 *p = q;
@@ -514,6 +977,7 @@ pub fn fix_boundary_curves_bounded(
                 (l, h),
                 (h_prev, h_next),
                 uv_domain,
+                (uv_tol_x, uv_tol_y),
                 bound,
             )?;
         }
@@ -577,11 +1041,28 @@ fn polygon_bound(
 /// (and symmetrically `3 * db_along^2 / (2 * |b - kc|)` on the next span). A crossing whose
 /// induced radius falls below `1e-4` of the along-axis domain extent (Test #13's cusp scale)
 /// is kept from flattening; gentle isolines and sub-tolerance numerical drift are not.
+///
+/// Test #13 measures that radius on the surface, not in (u, v): a move across of `c` is
+/// `L_across c` there and a step along of `d` is `L_along d` (`L` the parameter's speed), so
+/// the induced radius is `L_along^2 / L_across` times the one in (u, v) and the cusp scale
+/// `L_along` times. Where the surface is faster across the knot's coordinate than along it the
+/// (u, v) estimate overstates the radius by `L_across / L_along`, which the drop's UV
+/// tolerances give: `uv_tol = approx_tol_3d / (L + 1)` per parameter, so `ratio` is
+/// `uv_tol_along / uv_tol_across`. The cusp scale is widened by that ratio only on a strongly
+/// uneven surface ([`uneven_widening`]); everywhere else the (u, v) estimate stands as upstream.
+///
+/// On such a surface a knot where one side already lies on the knot's coordinate (`a == kc` or
+/// `b == kc`: a span that arrives along the boundary, its tangent across zeroed by
+/// [`super::p1::DropPt::fix_boundary_tangents`]) and the other side crosses away from it does
+/// not turn back either: that is the corner the drop puts on a C0 knot line of the surface,
+/// where the span leaving the line takes the other side's tangent. Only the crossing side can
+/// then induce the radius.
 fn flattening_would_cusp(
     prev_span: [Point3; 4],
     next_span: [Point3; 4],
     axis: Axis,
     dom: &Extent2d,
+    (uv_tol_x, uv_tol_y): (f64, f64),
 ) -> bool {
     let (lo, hi) = (dom.min(), dom.max());
     let (l, h, along_axis, along_dom) = match axis {
@@ -594,12 +1075,24 @@ fn flattening_would_cusp(
     let [_, _, a_pt, k_pt] = prev_span;
     let [_, b_pt, _, _] = next_span;
     let (a, kc, b) = (coord(a_pt, axis), coord(k_pt, axis), coord(b_pt, axis));
+    let widen = match axis {
+        Axis::U => uneven_widening(uv_tol_y, uv_tol_x),
+        Axis::V => uneven_widening(uv_tol_x, uv_tol_y),
+    };
+    // A flat side (`a == kc` or `b == kc`) counts as not turning back only on a strongly
+    // uneven surface (the corner below); elsewhere the crossing must be strict, as upstream.
+    let turn = (kc - a) * (b - kc);
+    let not_turning_back = if widen.is_some() {
+        turn >= 0.0
+    } else {
+        turn > 0.0
+    };
     let monotone_in_domain =
-        l < kc && kc < h && l <= a && a <= h && l <= b && b <= h && (kc - a) * (b - kc) > 0.0;
+        l < kc && kc < h && l <= a && a <= h && l <= b && b <= h && not_turning_back;
     if !monotone_in_domain {
         return false;
     }
-    let cusp_scale = along_dom * 1e-4;
+    let cusp_scale = along_dom * 1e-4 * widen.unwrap_or(1.0);
     let da_along = (coord(k_pt, along_axis) - coord(a_pt, along_axis)).abs();
     let db_along = (coord(b_pt, along_axis) - coord(k_pt, along_axis)).abs();
     let a_move = (kc - a).abs();
@@ -608,9 +1101,28 @@ fn flattening_would_cusp(
         || 3.0 * db_along * db_along < 2.0 * b_move * cusp_scale
 }
 
+/// Least `uv_tol_along / uv_tol_across` at which the boundary fix-ups measure their cusp guard
+/// on the surface instead of in (u, v). The drop's UV tolerances are `approx_tol_3d / (L + 1)`
+/// per parameter (`L` its speed), so the ratio is how much faster the surface is across a
+/// boundary than along it. Below this the (u, v) estimate is close enough and ordinary drops
+/// keep upstream's flattening exactly; T-5017's shell faces run at 24.
+pub(super) const UNEVEN_SURFACE_RATIO: f64 = 4.0;
+
+/// The factor a boundary fix-up widens its cusp scale by, `tol_along / tol_across`, when that
+/// reaches [`UNEVEN_SURFACE_RATIO`]; `None` (keep the (u, v) estimate) otherwise.
+pub(super) fn uneven_widening(tol_along: f64, tol_across: f64) -> Option<f64> {
+    let ratio = tol_along / tol_across;
+    (ratio.is_finite() && ratio >= UNEVEN_SURFACE_RATIO).then_some(ratio)
+}
+
 /// Whether `moved` flattened at least one interior knot of `traced` where doing so would bend a
 /// strictly monotone in-domain crossing into a cusp-scale curve ([`flattening_would_cusp`]).
-fn flattens_monotone_crossing(traced: &[Point3], moved: &[Point3], dom: &Extent2d) -> bool {
+fn flattens_monotone_crossing(
+    traced: &[Point3],
+    moved: &[Point3],
+    dom: &Extent2d,
+    uv_tol: (f64, f64),
+) -> bool {
     let num_spans = traced.len() / 3;
     for ii in 1..num_spans {
         let idx = 3 * ii;
@@ -624,7 +1136,7 @@ fn flattens_monotone_crossing(traced: &[Point3], moved: &[Point3], dom: &Extent2
             continue;
         };
         for axis in [Axis::U, Axis::V] {
-            if flattening_would_cusp(prev_span, next_span, axis, dom)
+            if flattening_would_cusp(prev_span, next_span, axis, dom, uv_tol)
                 && (coord(ma, axis) == coord(mk, axis) || coord(mb, axis) == coord(mk, axis))
             {
                 return true;
@@ -642,6 +1154,23 @@ fn span_of(poly: &[Point3], s: usize) -> Option<[Point3; 4]> {
     }
 }
 
+/// The turn of the UV polygon through the knot point `k_pt`, from its leg `a_pt -> k_pt`
+/// to its leg `k_pt -> b_pt`, as `(|cross|, dot)` of the two legs: the turn's sine and
+/// cosine times the legs' lengths. A leg of no length gives `(0, 0)`.
+fn turn_through(a_pt: Point3, k_pt: Point3, b_pt: Point3) -> (f64, f64) {
+    let (ax, ay) = (k_pt.x - a_pt.x, k_pt.y - a_pt.y);
+    let (bx, by) = (b_pt.x - k_pt.x, b_pt.y - k_pt.y);
+    ((ax * by - ay * bx).abs(), ax * bx + ay * by)
+}
+
+/// Whether the turn `new` is a larger angle than the turn `old` (each as
+/// [`turn_through`] gives it, an angle in `[0, pi]`): the sign of the sine of their
+/// difference, `sin(new) cos(old) - cos(new) sin(old)`, which the legs' lengths scale by
+/// a positive number. A turn with a leg of no length is no larger and no smaller.
+fn turns_more(new: (f64, f64), old: (f64, f64)) -> bool {
+    new.0 * old.1 - new.1 * old.0 > 0.0
+}
+
 /// The moves of the neighbours of interior knot point `ii` across one boundary (module
 /// docs, steps 2 to 4), each tried against the span as traced (`traced`).
 #[allow(clippy::too_many_arguments)] // one knot's geometry, the domain and the bound
@@ -654,6 +1183,7 @@ fn fix_interior(
     (l, h): (f64, f64),
     (h_prev, h_next): (f64, f64),
     dom: &Extent2d,
+    uv_tol: (f64, f64),
     bound: &MoveBound,
 ) -> Result<()> {
     let bad = || SolidError::invalid_input(OP, "control point index");
@@ -690,7 +1220,8 @@ fn fix_interior(
 
     // 2. upstream's move: both neighbours onto the knot's coordinate, except where doing so
     // would bend a strictly monotone in-domain crossing into a cusp-scale curve
-    if !flattening_would_cusp(prev_span, next_span, axis, dom) {
+    let cusp = flattening_would_cusp(prev_span, next_span, axis, dom, uv_tol);
+    if !cusp {
         let flat_a = fits(old_prev, with(prev_span, 2, kc))?;
         let flat_b = fits(old_next, with(next_span, 1, kc))?;
         if flat_a.is_some() && flat_b.is_some() {
@@ -700,6 +1231,19 @@ fn fix_interior(
         }
     }
 
+    // A cusp with one side on the knot's coordinate is a corner: a span along the boundary
+    // meets one crossing away from it. Collinear through the knot would put the crossing side
+    // on the coordinate (step 2's flattening) or tilt the side along the boundary onto the
+    // crossing's slope, so the corner stays as traced.
+    let uneven = match axis {
+        Axis::U => uneven_widening(uv_tol.1, uv_tol.0),
+        Axis::V => uneven_widening(uv_tol.0, uv_tol.1),
+    }
+    .is_some();
+    if cusp && uneven && (a == kc || b == kc) {
+        return Ok(());
+    }
+
     // 3. collinear through the knot again, C1 with the knots' spacing
     if !(h_prev > 0.0 && h_next > 0.0 && h_prev.is_finite() && h_next.is_finite()) {
         return Ok(());
@@ -707,12 +1251,21 @@ fn fix_interior(
     let inside = |c: f64| c.is_finite() && l <= c && c <= h;
     let new_b = kc + (kc - a) * (h_next / h_prev);
     let new_a = kc - (b - kc) * (h_prev / h_next);
-    let move_b = if inside(new_b) && inside(a) {
+    // the spacing is the polygon's own only where it is C1 at the knot: a move that would
+    // make it turn more through the knot than it does is not one towards collinearity
+    let now = turn_through(a_pt, k_pt, b_pt);
+    let move_b = if inside(new_b)
+        && inside(a)
+        && !turns_more(turn_through(a_pt, k_pt, with_coord(b_pt, axis, new_b)), now)
+    {
         fits(old_next, with(next_span, 1, new_b))?
     } else {
         None
     };
-    let move_a = if inside(new_a) && inside(b) {
+    let move_a = if inside(new_a)
+        && inside(b)
+        && !turns_more(turn_through(with_coord(a_pt, axis, new_a), k_pt, b_pt), now)
+    {
         fits(old_prev, with(prev_span, 2, new_a))?
     } else {
         None
@@ -732,6 +1285,7 @@ fn fix_interior(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det;
     use crate::nurbs::b_spline_surface::p1::BSplineSurface;
     use crate::nurbs::math::CPoint;
 
@@ -833,6 +1387,64 @@ mod tests {
         }
     }
 
+    /// tangency-labs/solidcraft#26766: a polygon that runs straight through a knot on the
+    /// boundary, its legs there not in the knots' ratio (a trim took a short end span out of
+    /// the 3D curve and gave its length to the next span, whose leg at the knot stayed), is
+    /// G1 as traced. Spacing a neighbour's across coordinate by the knots would turn the
+    /// polygon at the knot by more than the validity check's 1 degree: nothing moves, on
+    /// every side.
+    #[test]
+    fn a_straight_run_with_legs_off_the_knots_ratio_is_not_bent_on_every_side() {
+        for side in 0..4 {
+            let b = plane(1.0, 1.0, 1e-5);
+            // one line of slope 0.1 down to the knot, 5e-7 from the boundary, and on: legs
+            // of 37e-6 and 4.67e-6 along (ratio 0.126), knot spans in the ratio 0.185
+            let (hp, hn) = (1.111e-4, 2.05e-5);
+            let slope = 0.1;
+            let (da, db) = (37.0e-6, 4.67e-6);
+            let knot = (0.5, 5e-7);
+            let mut p = poly(
+                side,
+                (knot.0 - da, knot.1 + da * slope),
+                knot,
+                (knot.0 + db, knot.1 - db * slope),
+            );
+            let traced = p.clone();
+            // the knots' spacing asks for the previous neighbour here (the next one's
+            // place by it is outside the domain): a turn of 0.032 rad, 1.8 degrees
+            let spaced = db * slope * (hp / hn);
+            let turn = (slope - spaced / da).abs();
+            assert!(turn > 1.5_f64.to_radians(), "side {side}: {turn} rad");
+            let _ = fix(&mut p, &[0.0, hp, hp + hn], &b);
+            assert_eq!(p, traced, "side {side}: a straight run was bent");
+            assert!(!b.refused(), "side {side}");
+        }
+    }
+
+    /// The turn of a polygon through a knot is compared without its legs' lengths.
+    #[test]
+    fn a_larger_turn_is_told_from_a_smaller_one() {
+        let k = Point3::new(0.0, 0.0, 0.0);
+        let a = Point3::new(-1.0, 0.0, 0.0);
+        let at = |deg: f64, len: f64| {
+            let r = deg.to_radians();
+            Point3::new(len * det::cos(r), len * det::sin(r), 0.0)
+        };
+        for (more, less) in [(10.0, 5.0), (95.0, 85.0), (170.0, 100.0), (5.0, 0.0)] {
+            let (big, small) = (
+                turn_through(a, k, at(more, 3.0)),
+                turn_through(a, k, at(less, 0.2)),
+            );
+            assert!(turns_more(big, small), "{more} against {less}");
+            assert!(!turns_more(small, big), "{less} against {more}");
+        }
+        let same = turn_through(a, k, at(30.0, 1.0));
+        assert!(!turns_more(same, same));
+        // a leg of no length turns by no angle that can be compared
+        assert!(!turns_more(turn_through(a, k, k), same));
+        assert!(!turns_more(same, turn_through(a, k, k)));
+    }
+
     /// Where neither choice fits the budget, nothing moves.
     #[test]
     fn nothing_moves_past_the_budget() {
@@ -884,6 +1496,72 @@ mod tests {
         let mut p = poly(0, (0.45, 2e-6), (0.5, 1e-7), (0.55, 2e-6));
         let r = fix_boundary_curves_bounded(&k, &mut p, &[0.0, 1.0, 2.0], &DOM, TOL, TOL, &b);
         assert!(matches!(r, Err(SolidError::Cancelled { .. })), "{r:?}");
+    }
+
+    /// A plane `O + u su X + v sv Y` has no bound for the drop (its fix-up stays upstream's)
+    /// but the exact one for a refit: `|S_u| = 3`, `|S_v| = 0.5` over any box, inside its
+    /// domain or past it; an offset of it the same.
+    #[test]
+    fn a_plane_has_its_exact_bound_for_a_refit() {
+        use crate::math::{Vec2, Vec3};
+        use crate::surface::offset_surface::OffsetSurface;
+        use crate::surface::plane::Plane;
+        let k = Kernel::default();
+        let dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let plane = Surface::from(Plane::new(
+            Point3::new(1.0, 2.0, 3.0),
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(0.0, 0.0, 7.0),
+            Vec2::new(3.0, 0.5),
+            &dom,
+        ));
+        assert!(MoveBound::of(&k, &plane, 1e-3).is_none());
+        let b = MoveBound::of_refit(&k, &plane).expect("plane bound");
+        assert!(b.offset_domain().is_none());
+        for (u, v) in [([0.0, 1.0], [0.0, 1.0]), ([-0.5, 0.1], [0.9, 1.5])] {
+            let (lu, lv) = b.speed_over(u, v).expect("speed");
+            assert!((3.0..3.0 + 1e-12).contains(&lu), "{lu}");
+            assert!((0.5..0.5 + 1e-12).contains(&lv), "{lv}");
+            assert_eq!(b.speed_over_across_knots(u, v).map(|s| s.2), Ok(0.0));
+            assert!(b.unproved_knot_lines(u, v, 1e-3).is_empty());
+        }
+        assert!(b.speed_over([1.0, 0.0], [0.0, 1.0]).is_none());
+        let off = Surface::from(OffsetSurface::new(&k, 0.25, plane, true, 0).expect("offset"));
+        if matches!(off.kind(), SurfaceKind::OffsetSurface(_)) {
+            let (lu, lv) = MoveBound::of_refit(&k, &off)
+                .expect("offset bound")
+                .speed_over([0.0, 1.0], [0.0, 1.0])
+                .expect("speed");
+            assert!((3.0..3.0 + 1e-12).contains(&lu) && (0.5..0.5 + 1e-12).contains(&lv));
+        }
+    }
+
+    /// An offset sheet's net (its definition `S + d n` kept beside it) has no bound for the
+    /// drop, but a refit reads the net's own: the surface evaluates the net.
+    #[test]
+    fn an_offset_sheet_net_has_its_net_bound_for_a_refit() {
+        use crate::surface::offset_definition::OffsetDefinition;
+        let k = Kernel::default();
+        let net = |z: f64| {
+            let pw = vec![
+                vec![CPoint::new(0.0, 0.0, z, 1.0), CPoint::new(0.0, 2.0, z, 1.0)],
+                vec![CPoint::new(4.0, 0.0, z, 1.0), CPoint::new(4.0, 2.0, z, 1.0)],
+            ];
+            BSplineSurface::from_data(1, 1, 1, 1, 3, 3, &pw, &[0., 0., 1., 1.], &[0., 0., 1., 1.])
+                .expect("net")
+        };
+        let mut sheet = Surface::from(net(0.5));
+        sheet.set_offset_definition(
+            OffsetDefinition::new(Surface::from(net(0.0)), 0.5, 1e-9).expect("definition"),
+        );
+        assert!(sheet.procedural_definition().is_some());
+        assert!(MoveBound::of(&k, &sheet, 1e-3).is_none());
+        let (lu, lv) = MoveBound::of_refit(&k, &sheet)
+            .expect("net bound")
+            .speed_over([0.0, 1.0], [0.0, 1.0])
+            .expect("speed");
+        assert!((4.0..4.0 + 1e-9).contains(&lu), "{lu}");
+        assert!((2.0..2.0 + 1e-9).contains(&lv), "{lv}");
     }
 
     /// A net carrying a procedural definition is evaluated exactly, not through its net:
@@ -1167,6 +1845,50 @@ mod tests {
                 "side {side}: bounded fix-up must preserve a cusp-scale monotone crossing"
             );
             assert!(!b.refused(), "side {side}");
+
+            // A corner at the knot: the previous side runs along the boundary (its neighbour
+            // already on the knot's coordinate, as a span arriving along it is zeroed across
+            // it) and the next side leaves it with the same cusp-scale crossing. Upstream
+            // flattens the leaving side, and so does the fix-up on an even surface; where the
+            // surface is 24 times faster across the boundary than along it (the UV tolerance
+            // along 24 times the one across, T-5017's shell) the corner stays as traced.
+            let corner_poly = || poly(side, (0.5 - 1e-6, 2e-7), (0.5, 2e-7), (0.5 + 1e-6, 4e-7));
+            let corner_traced = corner_poly();
+            let mut corner_up = corner_poly();
+            assert!(fix_boundary_curves(&mut corner_up, &DOM, TOL, TOL).expect("upstream"));
+            assert_ne!(
+                corner_up, corner_traced,
+                "side {side}: upstream flattens the leaving side"
+            );
+            let b_even = plane(1.0, 1.0, 1e-2);
+            let mut even = corner_poly();
+            let _ = fix(&mut even, &[0.0, 1.0, 2.0], &b_even);
+            assert_eq!(
+                even, corner_up,
+                "side {side}: on an even surface the corner flattens as upstream"
+            );
+            let (tol_x, tol_y) = if side < 2 {
+                (24.0 * TOL, TOL)
+            } else {
+                (TOL, 24.0 * TOL)
+            };
+            let b_corner = plane(1.0, 1.0, 1e-2);
+            let mut corner = corner_poly();
+            let _ = fix_boundary_curves_bounded(
+                &Kernel::default(),
+                &mut corner,
+                &[0.0, 1.0, 2.0],
+                &DOM,
+                tol_x,
+                tol_y,
+                &b_corner,
+            )
+            .expect("fix");
+            assert_eq!(
+                corner, corner_traced,
+                "side {side}: the leaving side of a corner keeps its crossing"
+            );
+            assert!(!b_corner.refused(), "side {side}");
 
             // Gentle isoline with tiny monotone drift (large flattened curvature radius):
             // still flattened as upstream.

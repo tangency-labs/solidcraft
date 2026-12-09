@@ -448,6 +448,49 @@ fn user_count(entry: &Value) -> usize {
 fn usage_sources(usage: &Value) -> Vec<String> {
     usage["sources"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
 }
+/// A library tile's tooltip: the look's name, category, finish, its users in the design and its
+/// availability, and for a look the design uses, where it comes from (#14856).
+fn library_tip(app: &SolveApp, id: &str, entry: &Value, used: &[Value]) -> String {
+    let p = preview_parameters(entry);
+    let usage = usage_for(entry, used).unwrap_or(entry);
+    let users = user_count(usage);
+    let names: Vec<_> = crate::dialogs_appearance::IN_DESIGN_USERS
+        .iter()
+        .filter_map(|key| usage[*key].as_array())
+        .flatten()
+        .take(128)
+        .filter_map(|user| user.as_str().or_else(|| user["body"].as_str()))
+        .collect();
+    let scalar = |value: &Value| value.as_f64().map(|n| format!("{n:.2}")).unwrap_or_else(|| "—".into());
+    // Where the look comes from, as the Appearance dialog's In This Design shows it (#14856).
+    let sources = crate::dialogs_appearance::sources_text(app, &usage_sources(usage));
+    let sources = if sources.is_empty() { String::new() } else { format!("\n{sources}") };
+    let tip = format!(
+        "{}\n{}\n{}: {} · {}: {}\n{}: {} · {}: {}\n{}: {} {}\n{}",
+        entry["name"].as_str().unwrap_or(id),
+        entry["category"].as_str().or_else(|| entry["family"].as_str()).unwrap_or(tr!(app, "render.library_in_design")),
+        tr!(app, "render.library_metallic"),
+        scalar(&p["pbr"]["metallic"]),
+        tr!(app, "render.library_roughness"),
+        scalar(&p["pbr"]["roughness"]),
+        tr!(app, "render.library_ior"),
+        scalar(&p["pbr"]["dielectric_ior"]),
+        tr!(app, "render.library_opacity"),
+        scalar(&p["opacity"]),
+        tr!(app, "render.library_users"),
+        users,
+        names.join(", "),
+        availability_label(
+            app,
+            entry.pointer("/projection/status").and_then(Value::as_str).or(Some(if entry["available"] == false {
+                "blocked"
+            } else {
+                "native_appearance"
+            }))
+        )
+    );
+    format!("{tip}{sources}")
+}
 fn usage_for<'a>(entry: &Value, used: &'a [Value]) -> Option<&'a Value> {
     let source = entry.get("resource").unwrap_or(entry);
     let parameters = preview_parameters(entry);
@@ -665,6 +708,12 @@ fn light_panel(app: &mut SolveApp, ui: &mut egui::Ui) {
         catalog_pages(app, ui, &mut view);
         if let Some(reason) = &reason {
             ui_kit::text(ui, reason, ui_kit::Text::Note("render:light:reason"));
+        }
+        if view.kind == "hdr"
+            && view.details.as_ref().is_some_and(|d| d["projection"]["status"] != "blocked")
+            && let Some(id) = view.selected.clone()
+        {
+            source_preview(app, ui, &mut view, &id);
         }
         let apply = ui_kit::button(ui, tr!(app, "render.stage_panels.apply"), ui_kit::Button::Enabled(view.selected.is_some() && reason.is_none()));
         crate::scenario::publish_target("render:light:review", apply.rect);
@@ -1128,50 +1177,7 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
     let selected_looks = selected_looks(app);
     entries.sort_by_key(|(_, _, entry)| !applicable(entry, &selected_looks, &used));
     let applicable_count = entries.iter().take_while(|(_, _, entry)| applicable(entry, &selected_looks, &used)).count();
-    let tips: Vec<_> = entries
-        .iter()
-        .map(|(_, id, entry)| {
-            let p = preview_parameters(entry);
-            let usage = usage_for(entry, &used).unwrap_or(entry);
-            let users = user_count(usage);
-            let names: Vec<_> = crate::dialogs_appearance::IN_DESIGN_USERS
-                .iter()
-                .filter_map(|key| usage[*key].as_array())
-                .flatten()
-                .take(128)
-                .filter_map(|user| user.as_str().or_else(|| user["body"].as_str()))
-                .collect();
-            let scalar = |value: &Value| value.as_f64().map(|n| format!("{n:.2}")).unwrap_or_else(|| "—".into());
-            // Where the look comes from, as the Appearance dialog's In This Design shows it (#14856).
-            let sources = crate::dialogs_appearance::sources_text(app, &usage_sources(usage));
-            let sources = if sources.is_empty() { String::new() } else { format!("\n{sources}") };
-            let tip = format!(
-                "{}\n{}\n{}: {} · {}: {}\n{}: {} · {}: {}\n{}: {} {}\n{}",
-                entry["name"].as_str().unwrap_or(id),
-                entry["category"].as_str().or_else(|| entry["family"].as_str()).unwrap_or(tr!(app, "render.library_in_design")),
-                tr!(app, "render.library_metallic"),
-                scalar(&p["pbr"]["metallic"]),
-                tr!(app, "render.library_roughness"),
-                scalar(&p["pbr"]["roughness"]),
-                tr!(app, "render.library_ior"),
-                scalar(&p["pbr"]["dielectric_ior"]),
-                tr!(app, "render.library_opacity"),
-                scalar(&p["opacity"]),
-                tr!(app, "render.library_users"),
-                users,
-                names.join(", "),
-                availability_label(
-                    app,
-                    entry.pointer("/projection/status").and_then(Value::as_str).or(Some(if entry["available"] == false {
-                        "blocked"
-                    } else {
-                        "native_appearance"
-                    }))
-                )
-            );
-            format!("{tip}{sources}")
-        })
-        .collect();
+    let tips: Vec<_> = entries.iter().map(|(_, id, entry)| library_tip(app, id, entry, &used)).collect();
     let identities: Vec<_> = entries.iter().map(|(_, id, _)| format!("render:library:{id}")).collect();
     let layout = ui_kit::CatalogLayout::new(ui, "render:library:catalog", 0);
     let mut selected = None;
@@ -1412,7 +1418,7 @@ pub(super) fn inspect(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             }
         }
-        if view.kind == "surfaces" {
+        if matches!(view.kind.as_str(), "surfaces" | "hdr") {
             source_preview(app, ui, &mut view, &id);
         }
         if !native_composition {
@@ -1437,6 +1443,7 @@ pub(super) fn inspect(app: &mut SolveApp, ui: &mut egui::Ui) {
 }
 fn source_preview(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id: &str) {
     if view.preview.as_ref().is_none_or(|preview| preview.id != id) && view.preview_error.is_none() {
+        view.preview = None;
         let result = (|| -> Result<SourcePreview, String> {
             let reply = app.run("render.library.preview", json!({"id":id}))?;
             let bytes: Vec<u8> = serde_json::from_value(reply["bytes"].clone()).map_err(|e| e.to_string())?;
@@ -1464,7 +1471,8 @@ fn source_preview(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id: &s
         }
     }
     if let Some(preview) = &view.preview {
-        ui.add(egui::Image::new(&preview.texture).max_size(egui::vec2(ui.available_width(), 64.0)).shrink_to_fit());
+        let height = if view.kind == "hdr" { 128.0 } else { 64.0 };
+        ui.add(egui::Image::new(&preview.texture).max_size(egui::vec2(ui.available_width(), height)).shrink_to_fit());
     }
     if let Some(error) = &view.preview_error {
         ui.small(error);
@@ -2743,6 +2751,19 @@ mod studio_browser_tests {
         // A library entry the design does not use has no source, so its tooltip gets no source line.
         assert!(usage_sources(&json!({"name":"ABS - Blue"})).is_empty());
         assert_eq!(crate::dialogs_appearance::sources_text(&h.app, &[]), "");
+        // The tooltip itself: the used look's ends with the assigned source line, after the six
+        // lines every tile has; an unused library entry's stops at those six.
+        let assigned = tr!(h.app, "appearance.source_assigned").to_string();
+        let tip = library_tip(&h.app, "ABS - Red", &view.entries[0], &used);
+        assert_eq!(tip.lines().count(), 7, "{tip}");
+        assert_eq!(tip.lines().last(), Some(assigned.as_str()), "{tip}");
+        view.collection = 0;
+        refresh(&mut h.app, &mut view).unwrap();
+        let unused = view.entries.iter().find(|entry| usage_for(entry, &used).is_none()).expect("a library entry the design does not use");
+        let tip = library_tip(&h.app, "unused", unused, &used);
+        assert_eq!(tip.lines().count(), 6, "{tip}");
+        let words = ["assigned", "material", "imported"].map(|s| crate::dialogs_appearance::sources_text(&h.app, &[s.to_string()]));
+        assert!(words.iter().all(|w| tip.lines().last() != Some(w.as_str())), "{tip}");
     }
     #[test]
     fn preferences_round_trip_favorites_and_recent_without_saving_them_in_design() {

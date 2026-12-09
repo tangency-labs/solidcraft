@@ -691,8 +691,9 @@ pub struct SheetPerforation {
     pub margin: f64,
     pub square: bool,
     /// The grid runs from the flat's right edge instead of its left: the field of a mirrored
-    /// copy, whose holes are the mirror image of its source's.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    /// copy, whose holes are the mirror image of its source's. A field saved without it runs
+    /// from the left: that is how every field is written while this is false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_right: bool,
     /// The field's outline in the flat: holes only inside these regions, margin clear of their
     /// edges, on a grid that starts from their bounding box. None: the whole flat.
@@ -758,6 +759,38 @@ impl BendInfo {
     pub fn included_angle_deg(&self) -> f64 {
         AngleDisplay::Included.of(self.angle_deg)
     }
+
+    /// The bend's note, `B1 UP 90° R2.5`: its number, direction, angle as `display` reads it and
+    /// inner radius, times `scale` (a drawing's units per mm) with at most `digits` decimals. The
+    /// one text a flat pattern's DXF and the folded sheet's bend notes both show.
+    pub fn note(&self, display: AngleDisplay, scale: f64, digits: usize) -> String {
+        format!(
+            "B{} {} {}° R{}",
+            self.index,
+            if self.up { "UP" } else { "DOWN" },
+            compact_number(display.of(self.angle_deg), 3),
+            compact_number(self.radius * scale, digits)
+        )
+    }
+}
+
+/// A number as a note shows it: at most `digits` decimals, none when they are zeros (`90`, `2.5`).
+pub fn compact_number(v: f64, digits: usize) -> String {
+    let t = format!("{v:.digits$}");
+    let t = t.trim_end_matches('0').trim_end_matches('.');
+    if t.is_empty() || t == "-0" { "0".into() } else { t.into() }
+}
+
+/// A bend of the flat ([`BendInfo`]) where the folded sheet has it: the point in the middle of
+/// its line on the sheet's surface round the bend, and the bend's axis. Read from the sheet's
+/// own fold, so a note placed there stays on the bend as the sheet changes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FoldedBend {
+    pub info: BendInfo,
+    /// The middle of the bend's line, on the sheet's surface round the bend (design coordinates).
+    pub at: Vec3,
+    /// A point of the bend's axis and its unit direction.
+    pub axis: (Vec3, Vec3),
 }
 
 /// Whether every segment of `lp` lies on one of `curves` (its ends and its middle, within
@@ -808,6 +841,13 @@ impl Letters {
 /// `sheet:<body>:<panel>:<top|bottom>`. No sheet names a face so now (a sheet made from surfaces
 /// reports what each face of its body was made for, and the model names the face, #7990), so such
 /// a name finds no face: a sketch attached by one has lost its face.
+/// Why `body` is refused by a sheet metal command or feature: it is no sheet metal body, and a
+/// plain solid of even thickness (modelled or imported) becomes one with Recognize Sheet Metal
+/// (#29495), so the refusal says so instead of reading as a fault of the command.
+pub fn not_sheet_metal(body: &str) -> String {
+    format!("`{body}` is not a sheet metal body; a solid of even thickness becomes one with Recognize Sheet Metal (sheet.recognize)")
+}
+
 pub fn sheet_face_name(body: &str, face: &str) -> String {
     format!("sheet:{body}:{face}")
 }

@@ -5,7 +5,8 @@
 //! off the wall (#18506); a chain round that would roll onto a round its end face misses refused,
 //! naming the size that builds (T-4583); a crease round too large for the narrow strip of an
 //! earlier round refused naming the size that builds, its sizing's work bounded
-//! (solidcore#3553).
+//! (solidcore#3553); a boss's foot round running past the block's rim, trimmed by the block's
+//! side continued (owner 2026-12-06: overflow builds).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
 
 mod common;
@@ -556,7 +557,11 @@ fn crease_refused(holes: bool, r: f64) -> (f64, u64) {
     let b = plate_with_cut_round_top(holes);
     let before = b.volume(1e-12).unwrap();
     let counted = cancel::CancelToken::after_polls(u64::MAX);
-    let refused = cancel::within(&counted, || round_the_crease(&b, r));
+    // the kernel's refusal alone: the one blend of its estimate a refusal then builds is not
+    // the search this counts
+    let refused = cancel::within(&counted, || {
+        with_estimated_sizes(|| round_the_crease(&b, r))
+    });
     let size = match refused {
         Err(Error::TooLarge {
             size,
@@ -602,5 +607,53 @@ fn a_crease_round_too_large_for_a_narrow_strip_is_refused_with_few_polls() {
         );
         assert_eq!(b.solid_count().unwrap(), 1, "holes {holes}");
         assert!(b.volume(1e-12).unwrap() < before, "holes {holes}");
+    }
+}
+
+/// A 40 x 60 x 20 block with a boss of radius 2.5 and height 10 on its top, centred 4 in from
+/// its +x side and 4.5 from its -y side (SolidCraft T-823's part).
+fn boss_near_the_rim() -> Body {
+    use solidcore::boolean::api_brep::boolean_union;
+    use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+    built(|k| {
+        let block = create_box(k, Vec3::new(0.0, 0.0, 0.0), 40.0, 60.0, 20.0)?;
+        let boss = create_cylinder(k, Vec3::new(36.0, 4.5, 20.0), 2.5, 10.0)?;
+        boolean_union(k, block, boss)
+    })
+}
+
+/// Owner 2026-12-06 (overflow builds): the boss's foot round rolls on the top out
+/// to 2.5 + r from the axis, past the +x side's rim (4 from the axis) and, at r 4, past the -y
+/// side's too (4.5 from it). The round keeps its surface, and each side, a plane, is continued
+/// up into the void to trim it: the whole ring less what lies past the sides. Pappus: the ring
+/// adds 2 pi A (2.5 + c r), A = (1 - pi/4) r^2 its section, c = (10 - 3 pi) / (3 (4 - pi)) its
+/// centroid's offset from the foot over r. What lies past the sides is the integral over rho of
+/// the section's height at rho, r - sqrt(r^2 - (rho - 2.5 - r)^2), times rho and the angle of
+/// the circle of radius rho past them, 2 acos(4 / rho) + 2 acos(4.5 / rho) less the arc past
+/// both, by quadrature (4e5 midpoints): 0.019653711339 at r 2 (past x = 40 only) and
+/// 4.564410213605 at r 4. Before, the kernel refused both as a concave overflow.
+#[test]
+fn a_boss_foot_round_past_the_blocks_rim_is_trimmed_by_its_sides() {
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    for (r, past_the_sides) in [(2.0, 0.019_653_711_339), (4.0, 4.564_410_213_605)] {
+        let b = boss_near_the_rim();
+        let base = volume(&b);
+        assert!(rel(base, 48_000.0 + pi * 2.5 * 2.5 * 10.0) < 1e-9, "{base}");
+        let foot = edge_at(&b, [33.5, 4.5, 20.0]);
+        let ring = 2.0
+            * pi
+            * (1.0 - pi / 4.0)
+            * r
+            * r
+            * (2.5 + (10.0 - 3.0 * pi) / (3.0 * (4.0 - pi)) * r);
+        let want = base + ring - past_the_sides;
+        blend(&b, Blend::Round, &[foot], &[r], &[], Corners::Filled).unwrap();
+        let v = volume(&b);
+        assert!((v - want).abs() < 1e-6, "r {r}: {v} vs {want}");
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "r {r}: the rounded body is valid"
+        );
     }
 }

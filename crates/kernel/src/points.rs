@@ -1,28 +1,42 @@
 //! The router's points and picks ([`solidcraft_kernel_api::Points`]), as
 //! `solidcraft_kernel::points`: distances and centroids of points, a polyline's closest point,
 //! stored picks checked against their face or edge, and flush contacts between bodies.
+// The stub build answers without reading the arguments.
+#![cfg_attr(not(feature = "solidcore"), allow(unused_variables))]
 
+use solidcraft_kernel_api::OpKind;
+#[cfg(feature = "solidcore")]
+use solidcraft_kernel_api::Points;
 use solidcraft_kernel_api::record::brep::Brep;
 use solidcraft_kernel_api::record::{Plane, Vec3};
-use solidcraft_kernel_api::{OpKind, Points};
 
 pub use solidcraft_kernel_api::points::{ClassifiedPoint, Distance, EdgeEnd, PointNormalFace, PointSetSummary, PointsRefused, UnitNormal};
 
+#[cfg(feature = "solidcore")]
 use crate::Body;
+#[cfg(not(feature = "solidcore"))]
+use crate::stub::{NO_KERNEL, unanswered};
 use crate::{Which, which};
+#[cfg(feature = "solidcore")]
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// The distance from `a` to `b`, with its proved rounding bound.
 pub fn point_distance(a: [f64; 3], b: [f64; 3]) -> Result<Distance, PointsRefused> {
     match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.point_distance(a, b),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(PointsRefused(NO_KERNEL.into())),
     }
 }
 
 /// The centre of the tight 3D box around the finite input points.
 pub fn point_bounds_center(points: impl IntoIterator<Item = [f64; 3]>) -> Option<[f64; 3]> {
     match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.point_bounds_center(points),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -30,42 +44,60 @@ pub fn point_bounds_center(points: impl IntoIterator<Item = [f64; 3]>) -> Option
 /// normal, `None` for a set that is a point or a line.
 pub fn best_fit_plane(points: &[[f64; 3]], tolerance: f64) -> Result<Option<([f64; 3], [f64; 3])>, PointsRefused> {
     match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.best_fit_plane(points, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(PointsRefused(NO_KERNEL.into())),
     }
 }
 
 /// The finite point where the line meets a plane.
 pub fn line_plane_point(plane: &Plane, origin: Vec3, direction: Vec3) -> Option<Vec3> {
     match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.line_plane_point(plane, origin, direction),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
 /// Approximate a polyline within the given tolerance and merge points closer than `min_step`.
 pub fn simplify_polyline(points: &[Vec3], tolerance: f64, min_step: f64) -> Vec<Vec3> {
     match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.simplify_polyline(points, tolerance, min_step),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("points::simplify_polyline", Vec::new()),
     }
 }
 
 /// Whether `a` and `b` meet: their rounded distance is not more than `tol`.
 pub fn points_meet(a: [f64; 3], b: [f64; 3], tol: f64) -> Result<bool, PointsRefused> {
     match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.points_meet(a, b, tol),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(PointsRefused(NO_KERNEL.into())),
     }
 }
 
 /// The vector from `from` to `to`.
 pub fn point_displacement(from: [f64; 2], to: [f64; 2]) -> Result<[f64; 2], PointsRefused> {
     match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.point_displacement(from, to),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(PointsRefused(NO_KERNEL.into())),
     }
 }
 
 /// The centroid and mean radial distance of a non-empty planar point set.
 pub fn centroid_and_mean_radius(points: &[[f64; 2]]) -> Result<PointSetSummary, PointsRefused> {
     match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.centroid_and_mean_radius(points),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(PointsRefused(NO_KERNEL.into())),
     }
 }
 
@@ -73,14 +105,20 @@ pub fn centroid_and_mean_radius(points: &[[f64; 2]]) -> Result<PointSetSummary, 
 /// for a polyline of no points.
 pub fn polyline_2d_closest_point(point: [f64; 2], points: &[[f64; 2]]) -> Result<Option<(f64, [f64; 2])>, PointsRefused> {
     match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.polyline_2d_closest_point(point, points),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(PointsRefused(NO_KERNEL.into())),
     }
 }
 
 /// A point of the trace within the axis's linearly varying radius.
 pub fn segment_band_contact(trace: [[f64; 2]; 2], axis: [[f64; 2]; 2], radii: [f64; 2]) -> Option<[f64; 2]> {
     match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.segment_band_contact(trace, axis, radii),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -88,7 +126,10 @@ pub fn segment_band_contact(trace: [[f64; 2]; 2], axis: [[f64; 2]; 2], radii: [f
 /// to a thousandth of the body's box diagonal.
 pub fn stored_face(record: &Brep, face: usize, point: [f64; 3]) -> Result<bool, PointsRefused> {
     match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.stored_face(record, face, point),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(PointsRefused(NO_KERNEL.into())),
     }
 }
 
@@ -96,7 +137,10 @@ pub fn stored_face(record: &Brep, face: usize, point: [f64; 3]) -> Result<bool, 
 /// thousandth of the body's box diagonal.
 pub fn stored_edge(record: &Brep, edge: usize, point: [f64; 3]) -> Result<bool, PointsRefused> {
     match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.stored_edge(record, edge, point),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(PointsRefused(NO_KERNEL.into())),
     }
 }
 
@@ -109,12 +153,17 @@ pub fn stored_edge(record: &Brep, edge: usize, point: [f64; 3]) -> Result<bool, 
 /// tolerance not positive, a record it cannot read.
 pub fn edge_end(record: &Brep, point: [f64; 3], direction: [f64; 3], tolerance: f64) -> Result<EdgeEnd, PointsRefused> {
     match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.edge_end(record, point, direction, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(PointsRefused(NO_KERNEL.into())),
     }
 }
 
 /// Centroids of `tool`'s planar faces that lie back to back on a planar face of `target`; `None`
-/// where either record doesn't convert or the kernel fails.
+/// where either record doesn't convert or the kernel fails. Bodies are a kernel's, so the stub
+/// build, which has none, has no such call.
+#[cfg(feature = "solidcore")]
 pub fn flush_contact_points(target: &Body, tool: &Body) -> Option<Vec<[f64; 3]>> {
     match which(OpKind::Points) {
         Which::Solidcore => Solidcore.flush_contact_points(target.record(), tool.record()),
@@ -126,7 +175,10 @@ pub fn flush_contact_points(target: &Body, tool: &Body) -> Option<Vec<[f64; 3]>>
 #[must_use]
 pub fn unit_direction(direction: [f64; 3]) -> Option<[f64; 3]> {
     match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.unit_direction(direction),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -141,7 +193,8 @@ pub fn same_direction(a: [f64; 3], b: [f64; 3]) -> bool {
     }
 }
 
-#[cfg(test)]
+// The stub build has no kernel to make a direction unit, so none is the same as another.
+#[cfg(all(test, feature = "solidcore"))]
 mod tests {
     use super::*;
 

@@ -33,17 +33,20 @@ solidcraft-feature-mesh-fit = { workspace = true }
 solidcraft-feature-drawing = { workspace = true }
 solidcraft-feature-plastic = { workspace = true }
 solidcraft-viewport = { workspace = true }
-solidcore-record = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-geom = { workspace = true }
+solidcraft-feature-forms = { workspace = true }
 solidcraft-feature-sheet-metal = { workspace = true }
+solidcraft-feature-route = { workspace = true }
 solidcraft-sketch = { workspace = true }
 cad-values = { workspace = true }
+cad-geom = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-profile = { workspace = true }
 solidcraft-render = { workspace = true }
 solidcraft-derive = { workspace = true }
 solidcraft-format = { workspace = true }
+solidcraft-image-orientation = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }

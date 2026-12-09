@@ -244,6 +244,8 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             scratch.doc.param_defs().into_iter().map(|p| p.name).chain(scratch.doc.text_params.iter().map(|p| p.name.clone())).collect();
         let text_names: BTreeSet<_> = scratch.doc.text_params.iter().map(|p| p.name.clone()).collect();
         if let Some(added) = scratch.doc_mut().feature_mut(id) {
+            // A copied Tab and Slot keeps its original's plate face history (#26957).
+            added.plate_face_history = feature.plate_face_history;
             for name in &mut added.param_names {
                 if text_names.contains(name) {
                     *name = model_parameter_name(&mut taken)?;

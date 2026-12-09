@@ -4,9 +4,10 @@
 //! the plane past a seam at `x` is the strip from `x` on, laid flat: a point (s, z) on it is
 //! `foot + dir · side · (s - x) + axis · z`, a rigid placement, so profile curves stay exact there.
 use cad_values::Vec3;
-use solidcore_record::brep::{Brep, Curve, Loop};
+use solidcore_record::brep::Curve;
+use solidcraft_kernel::Body;
+use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::offset::Surf;
-use solidcraft_kernel::services::brep::eval::CurveEval;
 use solidcraft_math::prelude::*;
 
 use super::angle;
@@ -49,26 +50,19 @@ pub(super) struct Flat {
     pub normal: Vec3,
 }
 
-/// The faces whose loops use record edge `edge`.
-fn faces_of_edge(rec: &Brep, edge: usize) -> Vec<usize> {
-    rec.faces
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| {
-            f.loops.iter().any(|l| match l {
-                Loop::Edges { edges } => edges.iter().any(|u| u.edge as usize == edge),
-                Loop::Vertex { .. } => false,
-            })
-        })
-        .map(|(i, _)| i)
+/// The faces of `body` whose loops use edge `edge`, in face order.
+fn faces_of_edge(body: &Body, edge: usize) -> Vec<usize> {
+    let topology = body.topology();
+    (0..topology.face_count())
+        .filter(|f| topology.face_edge_loops(*f).is_some_and(|loops| loops.iter().flatten().any(|(e, _)| *e as usize == edge)))
         .collect()
 }
 
 /// A straight edge's two ends, measured on its curve: a line, or a spline whose control points
 /// all lie within `tol` of the line through its first and last (a chamfer's or a boolean's
 /// straight edge; the curve lies in their hull).
-fn line_ends(rec: &Brep, edge: usize, tol: f64) -> Option<(Vec3, Vec3)> {
-    let e = rec.edges.get(edge)?;
+fn line_ends(body: &Body, edge: usize, tol: f64) -> Option<(Vec3, Vec3)> {
+    let e = body.edge_exact(edge)?;
     match &e.curve {
         Curve::Line { .. } => {}
         Curve::Spline { points, .. } => {
@@ -83,9 +77,9 @@ fn line_ends(rec: &Brep, edge: usize, tol: f64) -> Option<(Vec3, Vec3)> {
         }
         _ => return None,
     }
-    let c = CurveEval::new(e.parameters()).ok()?;
     let [t0, t1] = e.interval;
-    Some((c.point(t0)?, c.point(t1)?))
+    let point = |t: f64| super::curve_point(e.parameters(), t).ok().flatten();
+    Some((point(t0)?, point(t1)?))
 }
 
 /// The planes tangent to the outside wall face `face` (a rectangle in angle and height, angles
@@ -94,7 +88,7 @@ fn line_ends(rec: &Brep, edge: usize, tol: f64) -> Option<(Vec3, Vec3)> {
 /// the same heights, with its material on the wall's side. Any other neighbour is left out: the
 /// wrap stops at its seam.
 pub(super) fn tangent_flats(
-    rec: &Brep,
+    body: &Body,
     surfaces: &[Option<Surf>],
     face: usize,
     wall: &Axes,
@@ -103,16 +97,17 @@ pub(super) fn tangent_flats(
     tol: f64,
 ) -> Vec<Flat> {
     let mut out = Vec::new();
-    let Some(f) = rec.faces.get(face) else { return out };
-    let [Loop::Edges { edges }] = f.loops.as_slice() else { return out };
-    if rec.faces.len() > 50_000 {
+    let topology = body.topology();
+    let Some(loops) = topology.face_loops(face) else { return out };
+    let [TopoLoop::Edges(edges)] = loops.as_slice() else { return out };
+    if topology.face_count() > 50_000 {
         return out;
     }
     let along = |p: Vec3, q: Vec3| (q - p).normalized().is_some_and(|d| d.dot(wall.axis).abs() > 1.0 - 1e-9);
     let height = |p: Vec3| (p - wall.o).dot(wall.axis);
-    for u in edges {
-        let seam = u.edge as usize;
-        let Some((p, q)) = line_ends(rec, seam, tol) else { continue };
+    for (edge, _) in edges {
+        let seam = *edge as usize;
+        let Some((p, q)) = line_ends(body, seam, tol) else { continue };
         if !along(p, q) {
             continue;
         }
@@ -129,7 +124,7 @@ pub(super) fn tangent_flats(
         };
         let (normal, round) = wall.at(end);
         let dir = round * side;
-        let others: Vec<usize> = faces_of_edge(rec, seam).into_iter().filter(|g| *g != face).collect();
+        let others: Vec<usize> = faces_of_edge(body, seam).into_iter().filter(|g| *g != face).collect();
         let [g] = others.as_slice() else { continue };
         // Tangent, its material on the wall's side.
         let Some(Some(Surf::Plane { n, .. })) = surfaces.get(*g) else { continue };
@@ -137,12 +132,12 @@ pub(super) fn tangent_flats(
             continue;
         }
         // A rectangle: one loop of four lines, two along the axis and two square to it.
-        let Some(pf) = rec.faces.get(*g) else { continue };
-        let [Loop::Edges { edges: sides }] = pf.loops.as_slice() else { continue };
+        let Some(side_loops) = topology.face_loops(*g) else { continue };
+        let [TopoLoop::Edges(sides)] = side_loops.as_slice() else { continue };
         if sides.len() != 4 {
             continue;
         }
-        let ends: Option<Vec<(Vec3, Vec3)>> = sides.iter().map(|s| line_ends(rec, s.edge as usize, tol)).collect();
+        let ends: Option<Vec<(Vec3, Vec3)>> = sides.iter().map(|(s, _)| line_ends(body, *s as usize, tol)).collect();
         let Some(ends) = ends else { continue };
         let lengthwise = ends.iter().filter(|(a, b)| along(*a, *b)).count();
         let across = ends.iter().filter(|(a, b)| (*b - *a).normalized().is_some_and(|d| d.dot(wall.axis).abs() < 1e-9)).count();
@@ -186,7 +181,7 @@ mod tests {
         // Seen from a sketch tangent at x = -10, its x running towards -y.
         let axes = Axes { o: Vec3::ZERO, axis: Vec3::Z, radial: -Vec3::X, tangent: -Vec3::Y, r: 10. };
         let h = std::f64::consts::FRAC_PI_2;
-        let flats = tangent_flats(rec, &surfaces, wall, &axes, (-h, h), (0., 20.), 1e-7);
+        let flats = tangent_flats(&body, &surfaces, wall, &axes, (-h, h), (0., 20.), 1e-7);
         assert_eq!(flats.len(), 2, "{flats:?}");
         for f in &flats {
             assert!((f.x.abs() - 10. * h).abs() < 1e-9 && (f.x.signum() - f.side).abs() < 1e-12, "{f:?}");
@@ -207,6 +202,6 @@ mod tests {
         let rec = tube.record();
         let surfaces: Vec<Option<Surf>> = (0..rec.faces.len()).map(|f| surf_of(rec, f)).collect();
         let wall = surfaces.iter().position(|s| matches!(s, Some(Surf::Cylinder { .. }))).unwrap();
-        assert!(tangent_flats(rec, &surfaces, wall, &axes, (-h, h), (0., 20.), 1e-7).is_empty());
+        assert!(tangent_flats(&tube, &surfaces, wall, &axes, (-h, h), (0., 20.), 1e-7).is_empty());
     }
 }

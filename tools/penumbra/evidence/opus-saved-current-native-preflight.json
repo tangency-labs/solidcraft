@@ -1,0 +1,129 @@
+{
+  "older_interactive_source": "e89b8de3defd480643665f3897a6b24f30c86ee7",
+  "tiled_candidate_source": "4b554c857d8f5a12e61b3c28b43c0e5cc6fc0631",
+  "source_files_compared_for_stock_and_engine_baseline": 2005,
+  "design_unchanged": true,
+  "whole_original_rendered": false,
+  "backends": {
+    "radeon": {
+      "Master": {
+        "standard": {
+          "actual_first_refusal": "invalid parameters for `render.preflight`: render width exceeds limit: 3840 > 1024",
+          "admitted": false,
+          "authored_scene_bodies": 511,
+          "authored_scene_triangles": 729874,
+          "authored_setup": "OPUS Master",
+          "render_launched": false,
+          "untouched_input": true
+        },
+        "tiled_before_profile_fix": {
+          "actual_first_refusal": "invalid parameters for `render.preflight`: unsupported render feature: Progressive",
+          "admitted": false,
+          "authored_scene_bodies": 511,
+          "authored_scene_triangles": 729874,
+          "authored_setup": "OPUS Master",
+          "render_launched": false,
+          "untouched_input": true
+        },
+        "tiled_after_profile_fix": {
+          "actual_first_refusal": "LimitExceeded: experimental Render v2 geometry is empty or over its admission bound",
+          "admitted": false,
+          "authored_scene_bodies": 511,
+          "authored_scene_triangles": 729874,
+          "authored_setup": "OPUS Master",
+          "render_launched": false,
+          "untouched_input": true
+        }
+      },
+      "Pilot": {
+        "standard": {
+          "actual_first_refusal": "InvalidRequest: registered executor does not implement certified nested media",
+          "admitted": false,
+          "authored_scene_bodies": 511,
+          "authored_scene_triangles": 729874,
+          "authored_setup": "OPUS IV Audit Pilot 8 spp",
+          "render_launched": false,
+          "untouched_input": true
+        },
+        "tiled_before_profile_fix": {
+          "actual_first_refusal": "invalid parameters for `render.preflight`: unsupported render feature: Progressive",
+          "admitted": false,
+          "authored_scene_bodies": 511,
+          "authored_scene_triangles": 729874,
+          "authored_setup": "OPUS IV Audit Pilot 8 spp",
+          "render_launched": false,
+          "untouched_input": true
+        },
+        "tiled_after_profile_fix": {
+          "actual_first_refusal": "InvalidRequest: registered executor does not implement certified nested media",
+          "admitted": false,
+          "authored_scene_bodies": 511,
+          "authored_scene_triangles": 729874,
+          "authored_setup": "OPUS IV Audit Pilot 8 spp",
+          "render_launched": false,
+          "untouched_input": true
+        }
+      }
+    },
+    "software": {
+      "Master": {
+        "standard": {
+          "actual_first_refusal": "invalid parameters for `render.preflight`: render width exceeds limit: 3840 > 1024",
+          "admitted": false,
+          "authored_scene_bodies": 511,
+          "authored_scene_triangles": 729874,
+          "authored_setup": "OPUS Master",
+          "render_launched": false,
+          "untouched_input": true
+        },
+        "tiled_before_profile_fix": {
+          "actual_first_refusal": "invalid parameters for `render.preflight`: unsupported render feature: Progressive",
+          "admitted": false,
+          "authored_scene_bodies": 511,
+          "authored_scene_triangles": 729874,
+          "authored_setup": "OPUS Master",
+          "render_launched": false,
+          "untouched_input": true
+        },
+        "tiled_after_profile_fix": {
+          "actual_first_refusal": "LimitExceeded: experimental Render v2 geometry is empty or over its admission bound",
+          "admitted": false,
+          "authored_scene_bodies": 511,
+          "authored_scene_triangles": 729874,
+          "authored_setup": "OPUS Master",
+          "render_launched": false,
+          "untouched_input": true
+        }
+      },
+      "Pilot": {
+        "standard": {
+          "actual_first_refusal": "InvalidRequest: registered executor does not implement certified nested media",
+          "admitted": false,
+          "authored_scene_bodies": 511,
+          "authored_scene_triangles": 729874,
+          "authored_setup": "OPUS IV Audit Pilot 8 spp",
+          "render_launched": false,
+          "untouched_input": true
+        },
+        "tiled_before_profile_fix": {
+          "actual_first_refusal": "invalid parameters for `render.preflight`: unsupported render feature: Progressive",
+          "admitted": false,
+          "authored_scene_bodies": 511,
+          "authored_scene_triangles": 729874,
+          "authored_setup": "OPUS IV Audit Pilot 8 spp",
+          "render_launched": false,
+          "untouched_input": true
+        },
+        "tiled_after_profile_fix": {
+          "actual_first_refusal": "InvalidRequest: registered executor does not implement certified nested media",
+          "admitted": false,
+          "authored_scene_bodies": 511,
+          "authored_scene_triangles": 729874,
+          "authored_setup": "OPUS IV Audit Pilot 8 spp",
+          "render_launched": false,
+          "untouched_input": true
+        }
+      }
+    }
+  }
+}
