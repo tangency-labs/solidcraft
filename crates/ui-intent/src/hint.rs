@@ -78,4 +78,9 @@ pub struct Hints {
     pub anchor: Option<Anchor>,
     pub flow: Option<Flow>,
     pub continuous: Option<Continuous>,
+    /// The current selection supplies this action's inputs. A presenter may mark it without
+    /// moving or hiding actions. This is independent of pressed/checked state and never grants
+    /// activation permission. `None` means the node does not describe selection applicability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_applicable: Option<bool>,
 }

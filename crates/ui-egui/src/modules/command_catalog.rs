@@ -134,6 +134,7 @@ struct CommandFacts {
     disabled: Option<String>,
     checked: Option<bool>,
     pressed: bool,
+    selection_applicable: bool,
 }
 
 impl CommandFacts {
@@ -144,6 +145,7 @@ impl CommandFacts {
         Self {
             label: info.label,
             icon: info.icon,
+            selection_applicable: disabled.is_none() && !app.session.selection.is_empty() && command.for_selection(&app.session).is_some(),
             disabled,
             checked: command_state(&app.session, overlay, command.id).checked,
             pressed: ribbon_pressed(&app.session, overlay, command.id, app.preferences.viewport_section_status),
@@ -279,7 +281,7 @@ impl<'a> Section<'a> {
                     crate::keymap::display_for(self.app, command.id)
                 },
             }),
-            hints: Hints { priority: Some(priority), ..Hints::default() },
+            hints: Hints { priority: Some(priority), selection_applicable: Some(info.selection_applicable), ..Hints::default() },
         })
     }
 
@@ -677,6 +679,33 @@ mod tests {
         assert!(find(&full.modules[0].root, "catalog/model").is_some());
         workspace::enter(&mut h.app, "render").unwrap();
         assert!(find(&next_ribbon(&mut h).root, "catalog/render/jobs/render.start").is_some());
+    }
+
+    #[test]
+    fn selection_applicability_refreshes_cached_commands_without_reordering_them() {
+        use solidcraft_engine::Sel;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":30,"height":20})).unwrap();
+        h.app.session.selection.clear();
+        h.frames(2);
+        let initial = next_ribbon(&mut h);
+        let ids = ["catalog/model/modify/solid.fillet", "catalog/model/modify/solid.chamfer", "catalog/model/modify/solid.shell"];
+        let applicable = |ribbon: &Described| ids.map(|id| find(&ribbon.root, id).unwrap().hints.selection_applicable);
+        assert_eq!(applicable(&initial), [Some(false); 3]);
+        assert!(Arc::ptr_eq(&initial, &next_ribbon(&mut h)));
+        h.app.session.selection = vec![Sel::Edge { body: "Body1".into(), index: 0, point: Default::default() }];
+        let edge = next_ribbon(&mut h);
+        assert!(!Arc::ptr_eq(&initial, &edge), "selection alone invalidates the tab cache");
+        assert_eq!(applicable(&edge), [Some(true), Some(true), Some(false)]);
+        assert!(!action(&edge, ids[0]).pressed, "applicability is not the active tool");
+        assert!(Arc::ptr_eq(&edge, &next_ribbon(&mut h)));
+        h.app.session.selection = vec![Sel::Face { body: "Body1".into(), index: 0, point: Default::default() }];
+        assert_eq!(applicable(&next_ribbon(&mut h)), [Some(false), Some(false), Some(true)]);
+        h.app.session.selection.push(Sel::Edge { body: "Body1".into(), index: 0, point: Default::default() });
+        assert_eq!(applicable(&next_ribbon(&mut h)), [Some(false); 3], "mixed picks are not a complete command input");
+        h.app.session.selection.clear();
+        assert_eq!(next_ribbon(&mut h).root, initial.root, "clearing restores the original description and command order");
     }
 
     #[test]

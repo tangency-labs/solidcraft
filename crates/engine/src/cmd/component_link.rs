@@ -1942,7 +1942,8 @@ type FileReadResult = std::result::Result<(std::sync::Arc<Vec<u8>>, FileDigests,
 /// skips whole-file SHA-256 unless `need_whole` or non-design bytes require it, and runs cycle
 /// detection through the shared [`CycleWalkCache`].
 fn read_and_inspect_native_link(file: &Path, own: Option<&str>, need_whole: bool, cycle_cache: &CycleWalkCache) -> FileReadResult {
-    let abs = absolute(file);
+    // Match digest lookups made before or after a stored link resolves a directory alias.
+    let abs = link_target(file);
     let pre_generation = digests_cache().lock().ok().map(|cache| cache.generation);
     let pre_stamp = solidcraft_io::vfs::design_path_stamp(&abs.to_string_lossy(), own);
     let bytes = read_link(file, own, false).map_err(link_failure)?;
@@ -2287,7 +2288,8 @@ fn compute_file_sha256(file: &Path, own: Option<&str>, any: bool, need_whole: bo
 /// each time a tab is shown, so a file is read again only when its time or size changed since;
 /// the browser build keeps no times and reads it each time.
 fn file_digests(file: &Path, own: Option<&str>, any: bool, need_whole: bool) -> Option<FileDigests> {
-    let file = absolute(file);
+    // Keep file symlinks distinct, but share Phase 2A's entry across directory aliases.
+    let file = link_target(file);
     let (generation, stamp) = match lookup_cached_sha256(&file, own, any, need_whole)? {
         DigestLookup::Hit(known) => return Some(known),
         DigestLookup::Miss { generation, stamp } => (generation, stamp),
@@ -7427,7 +7429,8 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
                     configuration: l.configuration,
                     importer,
                     path,
-                    abs: absolute(&file),
+                    // Share the digest entry warmed by update_links across directory aliases.
+                    abs: link_target(&file),
                     shown,
                     any: l.importer.is_some(),
                     kept_sha256: l.file_sha256.clone(),
@@ -12482,7 +12485,7 @@ mod tests {
         let _ = read_and_inspect_native_link(&corrupt, None, false, &cycle_cache).unwrap();
         {
             let cache = digests_cache().lock().unwrap();
-            let entry = cache.entries.peek(&(absolute(&corrupt), false));
+            let entry = cache.entries.peek(&(link_target(&corrupt), false));
             assert!(entry.is_none_or(|e| e.link_paths.is_none()), "failed inspection must never cache link_paths");
         }
 
@@ -12499,7 +12502,7 @@ mod tests {
         std::fs::write(&part, solidcraft_io::write_design_container(&part_doc).unwrap()).unwrap();
 
         let root_str = root.to_string_lossy().into_owned();
-        let part_abs = absolute(&part);
+        let part_abs = link_target(&part);
         let part_bytes = std::fs::read(&part).unwrap();
         let part_hash = digest(part_bytes.as_slice());
 
@@ -12583,6 +12586,48 @@ mod tests {
         assert_eq!(file_sha256_against(&part, None, false, &legacy_digest).as_deref(), Some(legacy_digest.as_str()));
         assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 0, "Phase 2A should warm DIGESTS with whole-file SHA-256");
 
+        drop(_digest_guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn phase_two_digest_cache_shares_directory_aliases_but_keeps_file_symlinks_distinct() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-digest-directory-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("parts")).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let part = dir.join("parts/part.sc");
+        save_box(&part, 10.0);
+        let legacy_digest = DesignLink::file_digest(&std::fs::read(&part).unwrap());
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(dir.join("parts"), &alias).unwrap();
+        let aliased_part = alias.join("part.sc");
+        let file_link = dir.join("part-link.sc");
+        std::os::unix::fs::symlink(&part, &file_link).unwrap();
+
+        let _digest_guard = FILE_DIGEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (warm, lookup) in [(&part, &aliased_part), (&aliased_part, &part)] {
+            clear_file_digests();
+            FILE_HASH_COMPUTED.with(|n| n.replace(0));
+            let _ = read_and_inspect_native_link(warm, None, true, &CycleWalkCache::default()).unwrap();
+            assert_eq!(file_sha256_against(lookup, None, false, &legacy_digest).as_deref(), Some(legacy_digest.as_str()));
+            assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 0, "Phase 2A's digest survives a directory alias: {warm:?} -> {lookup:?}");
+            // A file symlink can be retargeted independently: it must keep its own cache entry.
+            assert_eq!(file_sha256_against(&file_link, None, false, &legacy_digest).as_deref(), Some(legacy_digest.as_str()));
+            assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 1, "a file symlink is a distinct source");
+        }
+        // The batched component list must use that same key, even for an unsaved host whose
+        // stored link still spells the directory alias.
+        let mut host = Session::default();
+        run(&mut host, "component.insert_design", json!({"path": &aliased_part, "name": "Part"}));
+        clear_file_digests();
+        let updated = run(&mut host, "component.update_links", json!({}));
+        assert_eq!(updated["failed"], json!([]), "{updated}");
+        FILE_HASH_COMPUTED.with(|n| n.replace(0));
+        let listed = run(&mut host, "component.links", json!({}));
+        assert_eq!(listed["links"][0]["changed"], false, "the aliased source is unchanged: {listed}");
+        assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 0, "the component list reuses Phase 2A's digest through an alias");
         drop(_digest_guard);
         let _ = std::fs::remove_dir_all(&dir);
     }

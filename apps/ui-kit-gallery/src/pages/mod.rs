@@ -85,6 +85,7 @@ pub static PAGES: &[Page] = &[
     inputs::ROWS,
     buttons::BUTTON,
     buttons::ICON_BUTTONS,
+    buttons::TOUCH_CONTROLS,
     buttons::TEXT_BUTTONS,
     buttons::FOOTER,
     buttons::KEYBOARD,

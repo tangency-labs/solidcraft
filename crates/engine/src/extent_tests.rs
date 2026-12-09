@@ -2340,6 +2340,44 @@ fn extend_to_face_on_an_edge_keeps_the_snapped_face_in_an_old_design() {
     near(volume(&mut old, "Tool"), 2.0 * 1.0 * (10.0 - to[2]), "old design");
 }
 
+/// A saved face name resolves the two faces at the edge without a distance tie. An old file
+/// naming the cone keeps its curved end (the integral of 8 + r); one naming the wall keeps
+/// the level z = -4 (2 * 1 * 14). Recovering unnamed wall picks must not replace either name.
+#[test]
+fn an_old_extended_edge_pick_keeps_its_explicit_cone_or_wall_name() {
+    let mut s = Session::default();
+    turned(&mut s, "Part", &[[0.0, -10.0], [10.0, -10.0], [10.0, 0.0], [2.0, 0.0], [6.0, -4.0], [6.0, -8.0], [0.0, -8.0]]);
+    let cone_volume = simpson(|x, y| 8.0 + (x * x + y * y).sqrt(), [3.0, 5.0], [-0.5, 0.5], 100);
+    let named_ends: Vec<_> = {
+        let state = s.model.state();
+        let part = state.body("Part").unwrap();
+        solidcraft_doc::naming::face_names(part)
+            .iter()
+            .enumerate()
+            .filter_map(|(face, name)| match solidcraft_kernel::face_surface(&part.body, face) {
+                Some(solidcraft_kernel::FaceSurface::Cone { .. }) => Some((name.clone(), cone_volume)),
+                Some(solidcraft_kernel::FaceSurface::Cylinder { radius, .. }) if (radius - 6.0).abs() < 1e-10 => {
+                    Some((name.clone(), 2.0 * 1.0 * 14.0))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(named_ends.len(), 2, "the conical bore and its cylindrical wall");
+    rectangle_at(&mut s, 10.0, [3.0, -0.5], [5.0, 0.5]);
+    run(&mut s, "solid.extrude", json!({"sketch": "P", "exact_regions": true, "to": [6, 0, -4], "body_name": "Tool", "extend_to_face": true}));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    crate::format_test_util::saved_without(&mut saved, "extend-to-face-edge-picks");
+    for (name, want) in named_ends {
+        for f in saved["features"].as_array_mut().unwrap().iter_mut().filter(|f| f["type"] == "extrude") {
+            f["face_names"] = json!([name]);
+        }
+        let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+        assert!(old.model.results.iter().all(|r| r.error.is_none()), "{:?}", old.model.results);
+        near(volume(&mut old, "Tool"), want, &name);
+    }
+}
+
 /// Test shape: a revolved wall. Sketch on the plane through the origin with x along −Z and y along +Y,
 /// so sketch (x, y) = (−z, r). The closed polyline (r, z) is
 /// (15, −10), (17, −10), (17, 7), (13, 7), (13, 5), (6, 12), (6, 14), (3, 14), (3, 10), (5, 10),

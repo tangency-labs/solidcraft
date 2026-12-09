@@ -162,7 +162,7 @@ pub fn paint_slots(
         }
         if slot.dot && editing.is_none() {
             let t = Tokens::get();
-            let icon = crate::NavigationMetrics::for_size(size).icon;
+            let icon = if slot.rect.height() >= t.space_24 * 2.0 { t.space_24 } else { crate::NavigationMetrics::for_size(size).icon };
             let at = pos2(slot.rect.left() + crate::NAV_MENU_LEFT + icon - 1.0, slot.rect.center().y - icon / 2.0 + 1.0);
             ui.painter().circle_filled(at, 3.8, t.dialog_body);
             ui.painter().circle_filled(at, 2.7, t.form_primary);

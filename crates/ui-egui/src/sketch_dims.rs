@@ -1007,7 +1007,9 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
         }
         crate::scenario::publish_count("arc_centre_guides", guides.len() as f64);
     }
-    let focus = std::mem::take(&mut t.dims_focus);
+    // On a tablet, focusing a newly shown box summons the software keyboard and moves the
+    // canvas during the drawing gesture. Tapping a field still opts into keyboard editing.
+    let focus = std::mem::take(&mut t.dims_focus) && !app.preferences.tablet_layout;
     // Egui processes ordinary Tab navigation before these floating text edits are drawn.
     // Remember the box that owned the keyboard and restore a focus within this tool after
     // drawing, so the last dimension wraps to the first rather than reaching the panels.

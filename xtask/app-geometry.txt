@@ -17,7 +17,6 @@ apps/solidcraft-cli/src/lib.rs:cmd_bench_open triangles=2
 apps/solidcraft-cli/src/lib.rs:cmd_export_snapshot triangles=1
 apps/solidcraft-cli/src/oracle.rs:our_mesh triangles=1
 apps/solidcraft-cli/src/recipe.rs:helix_path atan2=2,hypot=1
-apps/solidcraft/src/winit_pointers.rs:WinitPointers::note normalized=1
 crates/cadmpeg/src/export_textures.rs:coordinates components=5
 crates/cadmpeg/src/usd_meshes.rs:Reader::body_meshes triangles=2
 crates/design-preview/src/model.rs:Mesh::corners triangles=1

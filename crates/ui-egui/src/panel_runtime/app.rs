@@ -1580,6 +1580,7 @@ fn check_preference_source(
 /// Called on the actual hidden transition, including a control-channel Home
 /// open/close interval between paints. No tick, destruction or owner rebind.
 pub(crate) fn hide_app_host(app: &mut crate::SolveApp) {
+    app.shell.status_bar = None;
     if let Some(integration) = &mut app.panel_runtime
         && let Err(reason) = integration.hide_in_app()
     {
@@ -1746,20 +1747,23 @@ impl crate::SolveApp {
     pub(crate) fn prepare_workspace_panels(&mut self, ui: &egui::Ui, render_domain: egui::Rect, visible: bool) -> bool {
         let mut placement = render_domain;
         let status_bar = if crate::status_bar::shown(self) {
-            let height = crate::status_bar::HEIGHT.min(placement.height().max(0.0));
+            let height = self.module_status_height().min(placement.height().max(0.0));
             let bar = egui::Rect::from_min_max(egui::pos2(placement.left(), placement.bottom() - height), placement.max);
             placement.max.y = bar.top();
             Some(bar)
         } else {
             None
         };
-        let cards = if !self.embedded {
+        let cards = if !self.embedded && !crate::tablet_workspace::active(self) {
             let cards = crate::toolbar::shell_cards(self, placement);
             placement.min.y = cards.bottom.min(placement.bottom()).max(placement.top());
             vec![cards.workspace, cards.ribbon]
         } else {
             Vec::new()
         };
+        if crate::tablet_workspace::active(self) {
+            placement.min.y = crate::tablet_workspace::panel_top(placement);
+        }
         let gap = crate::ui_kit::Container::new(ui.ctx(), crate::ui_kit::Surface::Panel).gap();
         placement.min.x += gap.min(placement.width() / 2.0);
         placement.max.x -= gap.min(placement.width());
@@ -1787,7 +1791,7 @@ impl crate::SolveApp {
         // visibility to that document before the host delivers its lifecycle events.
         let restoring = self.panel_runtime.as_ref().and_then(|runtime| runtime.preferences.as_ref()).is_some_and(|prefs| prefs.pending.is_some());
         let refresh = if restoring { super::production::refresh_production(self) } else { Ok(()) };
-        match &mut self.panel_runtime {
+        let prepared = match &mut self.panel_runtime {
             Some(integration) => {
                 let result = (|| {
                     refresh?;
@@ -1805,7 +1809,21 @@ impl crate::SolveApp {
                 result.is_ok()
             }
             None => false,
+        };
+        // A restored layout replaces requested_open directly. Its closed panels
+        // need not receive a Close lifecycle event, so publish the same Browser
+        // and History visibility mirrors as an explicit layout replacement.
+        if restoring
+            && prepared
+            && self.panel_runtime.as_ref().and_then(|runtime| runtime.preferences.as_ref()).is_some_and(|prefs| prefs.pending.is_none())
+            && let Err(reason) = super::production::after_layout_replace(self, false)
+        {
+            if let Some(integration) = &mut self.panel_runtime {
+                integration.last_error = Some(reason);
+            }
+            return false;
         }
+        prepared
     }
 
     /// The caller keeps the app bar, ribbon, existing
@@ -1855,6 +1873,7 @@ impl crate::SolveApp {
         self.shell.browser = None;
         self.shell.history = None;
         self.shell.workspace_panels.clear();
+        crate::tablet_workspace::prepare(self, ui.ctx(), render_domain);
         crate::review_pins::register(self);
         self.publish_tab_accent(ui.ctx());
         crate::browser::publish_row_prefs(self, ui.ctx());

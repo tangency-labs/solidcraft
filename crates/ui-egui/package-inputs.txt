@@ -2,6 +2,8 @@ ATTRIBUTION.md
 assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf
 assets/fonts/craft-ui-kr/CraftUI-KR.otf
 assets/fonts/craft-ui-sc/CraftUI-SC.otf
+assets/fonts/noto-sans-arabic/NotoSansArabic-Regular.ttf
+assets/fonts/noto-sans-sc/NotoSansSC-Regular.otf
 assets/icons/ui/design/svg/help/help_combine.svg
 assets/icons/ui/design/svg/help/help_loft.svg
 assets/icons/ui/design/svg/help/help_mirror.svg

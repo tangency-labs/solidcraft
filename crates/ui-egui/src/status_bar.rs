@@ -24,6 +24,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
 }
 
 /// The bar's height (logical pixels).
+#[cfg(test)]
 pub(crate) const HEIGHT: f32 = crate::ui_kit::present::status_line::HEIGHT;
 
 /// The bar is drawn: the preference is on, outside the compact browser embed (which has no
@@ -153,6 +154,138 @@ pub(crate) fn toggle_menu(app: &mut SolveApp, target: Target) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn capture_host(h: &mut crate::scenario::Harness, name: &str, width: f32, height: f32) {
+        let Some(dir) = std::env::var_os("SOLIDCRAFT_TOUCH_HOST_EVIDENCE").map(std::path::PathBuf::from) else { return };
+        h.ctx = crate::fonts::test_context();
+        h.ctx.enable_accesskit();
+        solidcraft_theme::apply(&h.ctx);
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+        let mut textures = std::collections::HashMap::new();
+        let mut output = egui::FullOutput::default();
+        for _ in 0..8 {
+            output = h.ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), focused: true, ..Default::default() }, |ui| {
+                h.app.logic(ui.ctx());
+                h.app.ui(ui);
+            });
+            crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
+            output.textures_delta.clear();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::ui_kit::test_raster(&h.ctx, output.shapes, output.pixels_per_point, bounds, &textures).save(dir.join(format!("{name}.png"))).unwrap();
+    }
+
+    #[test]
+    fn touch_host_describes_the_same_status_nodes_with_its_actual_capabilities() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.call("ui.prefs", json!({"status_bar": true}));
+        let desktop = h.call("ui.describe", json!({"module":"status"}))["result"].clone();
+        assert_eq!(desktop["caps"]["screen"], "desktop");
+        assert_eq!(crate::scenario::rect_of("status:bar").unwrap().height(), 24.0);
+        capture_host(&mut h, "desktop-1280x720", 1280.0, 720.0);
+
+        h.app.set_ui_host(crate::UiHost::Touch);
+        h.settle();
+        let touch = h.call("ui.describe", json!({"module":"status"}))["result"].clone();
+        assert_eq!(touch["modules"], desktop["modules"], "one description, independent of presentation");
+        assert_eq!(touch["strings"], desktop["strings"]);
+        assert_eq!(touch["caps"]["screen"], "tablet");
+        assert_eq!(touch["caps"]["pointer_precision"], "coarse");
+        assert_eq!(touch["caps"]["text_entry"], "costly");
+        assert_eq!(touch["caps"]["hover"], false);
+        for source in ["finger", "pen", "mouse", "keyboard"] {
+            assert!(touch["caps"]["inputs"].as_array().unwrap().contains(&json!(source)));
+        }
+        assert!(!touch["caps"]["producible"].as_array().unwrap().contains(&json!("hover")));
+        for id in ["status:units", "status:navigation"] {
+            let rect = crate::scenario::rect_of(id).unwrap();
+            assert!(rect.width() >= 48.0 && rect.height() >= 48.0, "{id}: {rect:?}");
+        }
+        capture_host(&mut h, "touch-1280x720", 1280.0, 720.0);
+        capture_host(&mut h, "touch-480x720", 480.0, 720.0);
+        h.app.set_ui_host(crate::UiHost::Desktop);
+        h.settle();
+        assert_eq!(crate::scenario::rect_of("status:bar").unwrap().height(), 24.0);
+    }
+
+    #[test]
+    fn finger_and_pen_status_taps_use_the_shared_menu_path_once_without_moving_the_view() {
+        use crate::input_sources::{Phase as PointerPhase, PointerEvent, PointerFrame, Source};
+        use serde_json::json;
+        for source in [Source::Touch, Source::Pen] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.set_ui_host(crate::UiHost::Touch);
+            h.call("ui.prefs", json!({"status_bar": true}));
+            let camera = h.app.cam;
+            for (handle, target) in [("status:units", Target::Units), ("status:navigation", Target::Navigation)] {
+                for open in [true, false] {
+                    let rect = crate::scenario::rect_of(handle).unwrap();
+                    let pos = rect.center();
+                    for down in [true, false] {
+                        let phase = if down { PointerPhase::Down } else { PointerPhase::Up };
+                        let mut pointer = PointerEvent::new(source, 1, phase, pos, 0.0);
+                        pointer.buttons = u16::from(down);
+                        pointer.button = Some(0);
+                        let input = PointerFrame { events: vec![pointer], ..Default::default() };
+                        let mut events = vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: down, modifiers: Default::default() },
+                        ];
+                        // The native adapter reports the pen through pointer events. Only a
+                        // finger also supplies egui touch events (and loses its pointer on lift).
+                        if source == Source::Touch {
+                            events.push(egui::Event::Touch {
+                                device_id: egui::TouchDeviceId(1),
+                                id: egui::TouchId(1),
+                                phase: if down { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                                pos,
+                                force: Some(0.5),
+                            });
+                            if !down {
+                                events.push(egui::Event::PointerGone);
+                            }
+                        }
+                        h.frame_with_input(events, input);
+                    }
+                    h.settle();
+                    assert_eq!(h.app.viewport.context_menu.is_some(), open, "{source:?}: {handle}, open={open}");
+                    assert_eq!(h.app.menu.target, target);
+                    assert_eq!(h.app.cam, camera, "the status bar owns these contacts");
+                    assert_eq!(crate::scenario::rect_of("status:bar").unwrap().height(), h.app.module_status_height());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn touch_host_survives_preferences_and_logic_only_intents_without_showing_hidden_modules() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.app.set_ui_host(crate::UiHost::Touch);
+        h.app.home.open = false;
+        h.app.preferences.status_bar = true;
+        let saved = h.app.prefs();
+        h.app.load_prefs(&saved);
+        h.settle();
+        let described = h.call("ui.describe", json!({"module":"status"}))["result"].clone();
+        let instance = described["modules"][0]["instance"].clone();
+        h.app.home.open = true;
+        h.settle();
+        let (reply, _) = h.call_queued("ui.intent", json!({"node":"status/units","instance":instance,"act":"activate","phase":"commit"}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(h.app.viewport.context_menu.is_none());
+        let hidden = h.call("ui.describe", json!({"module":"status","all":true}))["result"].clone();
+        assert_eq!(hidden["caps"]["screen"], "tablet");
+        assert_eq!(hidden["modules"][0]["visible"], false);
+        assert!(h.app.shell.status_bar.is_none());
+        h.app.home.open = false;
+        h.settle();
+        assert_eq!(crate::scenario::rect_of("status:bar").unwrap().height(), h.app.module_status_height());
+    }
 
     #[test]
     fn status_line_intent_opens_and_closes_units() {

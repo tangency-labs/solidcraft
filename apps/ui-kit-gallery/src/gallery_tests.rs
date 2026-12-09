@@ -66,6 +66,64 @@ fn described_ui_page_presents_the_gallery_snapshot() {
 }
 
 #[test]
+fn touch_gallery_has_live_selected_and_disabled_controls_with_complete_targets() {
+    let ctx = context();
+    ctx.enable_accesskit();
+    let page = PAGES.iter().find(|page| page.id == "touch-controls").unwrap();
+    let mut demo = Demo { checked: false, ..Default::default() };
+    let mut draw = |events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 720.0))),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| (page.demo)(ui, &mut demo),
+        );
+        output.textures_delta.clear();
+        output
+    };
+    let output = draw(vec![]);
+    let preview = ctx.read_response(egui::Id::unique("gallery_touch_preview")).unwrap().rect;
+    let disabled = ctx.read_response(egui::Id::unique("gallery_touch_disabled")).unwrap().rect;
+    assert!(preview.height() >= 48.0 && disabled.height() >= 48.0);
+    assert!(ctx.content_rect().contains_rect(preview) && ctx.content_rect().contains_rect(disabled));
+    assert!(
+        output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.label() == Some("Extrude") && node.is_disabled() && node.description() == Some("Select a profile first.") })
+    );
+    let pointer = |pos, pressed| {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+        ]
+    };
+    draw(pointer(preview.center(), true));
+    draw(pointer(preview.center(), false));
+    let output = draw(vec![]);
+    assert!(
+        output
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.label() == Some("Preview") && node.toggled() == Some(egui::accesskit::Toggled::True) })
+    );
+    draw(pointer(disabled.center(), true));
+    draw(pointer(disabled.center(), false));
+    assert!(demo.checked);
+    assert_eq!(demo.last, "Preview");
+}
+
+#[test]
 fn every_page_draws_in_light_and_dark_with_the_theme_panel_open() {
     let ctx = context();
     let mut gallery = Gallery::new(&ctx);
@@ -210,7 +268,7 @@ fn an_edited_colour_carries_the_tokens_that_share_it() {
 fn described_replace_clears_the_collapsed_sketch_selection() {
     use solidcraft_ui_intent::{Act, Described, Intent, NodeKind, Phase, SelectMode};
     let mut d: Described = serde_json::from_str(include_str!("pages/described.json")).unwrap();
-    let mut hidden = Vec::new();
+    let mut hidden = std::collections::BTreeMap::new();
     fn tree(node: &mut solidcraft_ui_intent::Node) -> Option<&mut solidcraft_ui_intent::Node> {
         if matches!(&node.kind, NodeKind::Collection(c) if c.shape == solidcraft_ui_intent::CollectionShape::Tree) {
             return Some(node);
@@ -232,4 +290,52 @@ fn described_replace_clears_the_collapsed_sketch_selection() {
     }
     let NodeKind::Collection(c) = &tree_node.kind else { unreachable!() };
     assert!(c.window.rows[0].selected && !c.window.rows[1].selected);
+}
+
+#[test]
+fn described_parts_selection_preserves_the_collapsed_tree_selection() {
+    use solidcraft_ui_intent::{Act, Collection, Described, Intent, Node, NodeKind, Phase, SelectMode};
+
+    fn collection<'a>(node: &'a Node, id: &str) -> Option<&'a Collection> {
+        if node.id.as_str() == id
+            && let NodeKind::Collection(c) = &node.kind
+        {
+            return Some(c);
+        }
+        let NodeKind::Group { children, .. } = &node.kind else { return None };
+        children.iter().find_map(|child| collection(child, id))
+    }
+
+    let mut d: Described = serde_json::from_str(include_str!("pages/described.json")).unwrap();
+    let mut hidden = std::collections::BTreeMap::new();
+    let tree = collection(&d.root, "demo/features").unwrap();
+    let body = tree.window.rows[0].id.clone();
+    let sketch = tree.window.rows[1].id.clone();
+    let parts = collection(&d.root, "demo/parts").unwrap();
+    let first_part = parts.window.rows[0].id.clone();
+    let second_part = parts.window.rows[1].id.clone();
+    for (target, act) in [
+        (&first_part, Act::Select { ids: vec![first_part.clone()], mode: SelectMode::Replace }),
+        (&sketch, Act::Select { ids: vec![sketch.clone()], mode: SelectMode::Replace }),
+        (&body, Act::Expand(false)),
+    ] {
+        pages::described::apply(&mut d.root, &Intent { node: target.clone(), act, instance: d.instance.clone(), phase: Phase::Commit }, &mut hidden);
+    }
+    assert_eq!(collection(&d.root, "demo/features").unwrap().window.rows.len(), 1);
+    assert_eq!(hidden.len(), 1);
+    let hidden_rows = hidden.values().next().unwrap();
+    assert_eq!(hidden_rows.len(), 1);
+    assert!(hidden_rows[0].selected, "collapsing the tree preserves its selected sketch");
+
+    for (target, act) in [(&second_part, Act::Select { ids: vec![second_part.clone()], mode: SelectMode::Replace }), (&body, Act::Expand(true))] {
+        // The live gallery dispatches through the root, which contains both collections.
+        pages::described::apply(&mut d.root, &Intent { node: target.clone(), act, instance: d.instance.clone(), phase: Phase::Commit }, &mut hidden);
+    }
+    let parts = collection(&d.root, "demo/parts").unwrap();
+    assert!(!parts.window.rows[0].selected && parts.window.rows[1].selected, "Replace still replaces the parts-list selection");
+    let tree = collection(&d.root, "demo/features").unwrap();
+    assert_eq!(tree.window.rows.len(), 2);
+    assert!(!tree.window.rows[0].selected, "selecting a part does not select the tree's body");
+    assert!(tree.window.rows[1].selected, "selecting a part must not clear the collapsed tree's selected sketch");
+    assert!(hidden.is_empty(), "expanding restores the sketch to its collection");
 }

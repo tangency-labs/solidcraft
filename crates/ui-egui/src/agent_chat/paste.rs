@@ -31,6 +31,7 @@ pub trait Clipboard {
 /// The system's clipboard.
 pub struct System;
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl Clipboard for System {
     fn files(&mut self) -> Vec<PathBuf> {
         arboard::Clipboard::new().and_then(|mut c| c.get().file_list()).unwrap_or_default()
@@ -38,6 +39,16 @@ impl Clipboard for System {
     fn picture(&mut self) -> Option<Picture> {
         let i = arboard::Clipboard::new().and_then(|mut c| c.get_image()).ok()?;
         Some(Picture { width: i.width, height: i.height, rgba: i.bytes.into_owned() })
+    }
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+impl Clipboard for System {
+    fn files(&mut self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    fn picture(&mut self) -> Option<Picture> {
+        None
     }
 }
 
@@ -119,6 +130,13 @@ const SAME_PASTE_SECS: f64 = 1.5;
 /// the box doesn't type their names.
 pub fn handle(chat: &mut AgentChat, ui: &egui::Ui) -> Option<PanelAction> {
     let now = ui.input(|i| i.time);
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    if let Some(picture) = ui.input_mut(|input| take_picture_event(&mut input.events)) {
+        // The native integration already performed the explicit system clipboard read. Do not
+        // read it again on V-up (which could display another iPadOS paste permission prompt).
+        chat.text_pasted_at = Some(now);
+        return Some(PanelAction::AttachPicture(picture));
+    }
     let (text, released) = ui.input(|i| {
         let text = i.events.iter().find_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None });
         let released = i.events.iter().any(|e| {
@@ -152,9 +170,32 @@ pub fn handle(chat: &mut AgentChat, ui: &egui::Ui) -> Option<PanelAction> {
     }
 }
 
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+fn take_picture_event(events: &mut Vec<egui::Event>) -> Option<Picture> {
+    let index = events.iter().position(|event| matches!(event, egui::Event::PasteImage(_)))?;
+    let egui::Event::PasteImage(image) = events.remove(index) else { return None };
+    let [width, height] = image.size;
+    if width == 0 || height == 0 || width.checked_mul(height).is_none_or(|n| n > 16_777_216 || n != image.pixels.len()) {
+        return None;
+    }
+    let rgba = image.pixels.iter().flat_map(|pixel| pixel.to_srgba_unmultiplied()).collect();
+    Some(Picture { width, height, rgba })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_picture_paste_is_consumed_once_and_preserves_unrelated_input() {
+        let image = egui::ColorImage::new([1, 1], vec![egui::Color32::from_rgba_unmultiplied(255, 0, 0, 128)]);
+        let mut events = vec![egui::Event::Text("unrelated".into()), egui::Event::PasteImage(image.into())];
+        let picture = take_picture_event(&mut events).unwrap();
+        assert_eq!((picture.width, picture.height), (1, 1));
+        assert_eq!(picture.rgba, [255, 0, 0, 128]);
+        assert!(take_picture_event(&mut events).is_none());
+        assert_eq!(events, vec![egui::Event::Text("unrelated".into())]);
+    }
 
     #[derive(Default)]
     struct Fake {

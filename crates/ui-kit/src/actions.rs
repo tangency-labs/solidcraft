@@ -2,6 +2,7 @@
 use super::metrics::*;
 use crate::BackingTooltipExt as _;
 use crate::type_face::RichTextExt as _;
+use egui::class::HasClasses as _;
 use egui::{Response, RichText, Ui, vec2};
 use solidcraft_theme::Tokens;
 
@@ -64,6 +65,14 @@ fn button_appearance(ui: &Ui, response: Option<&Response>, tone: ButtonTone) -> 
         ButtonTone::Selected => selected_button_palette(&t),
         ButtonTone::Normal | ButtonTone::Ghost => (t.control_fill, t.form_ink),
     };
+    if crate::touch::active(ui.ctx()) {
+        (fill, ink) = match tone {
+            ButtonTone::Primary => (t.form_ink, t.dialog_body),
+            ButtonTone::Normal => (t.form_ink.gamma_multiply(0.06), t.form_ink),
+            ButtonTone::Ghost => (egui::Color32::TRANSPARENT, t.accent),
+            _ => (fill, ink),
+        };
+    }
     if enabled {
         if accented {
             let amount = if pressed {
@@ -73,7 +82,8 @@ fn button_appearance(ui: &Ui, response: Option<&Response>, tone: ButtonTone) -> 
             } else {
                 0.0
             };
-            fill = fill.lerp_to_gamma(t.form_ink, amount);
+            let shade = if crate::touch::active(ui.ctx()) && matches!(tone, ButtonTone::Primary) { t.dialog_body } else { t.form_ink };
+            fill = fill.lerp_to_gamma(shade, amount);
         } else if pressed {
             (fill, ink) = (t.selected_bg, t.selected_ink);
             // Some built-in themes share their hover and selection colours.
@@ -85,12 +95,21 @@ fn button_appearance(ui: &Ui, response: Option<&Response>, tone: ButtonTone) -> 
         }
         if matches!(tone, ButtonTone::Ghost) && (hovered || pressed || focused) {
             ink = if pressed { t.form_primary.lerp_to_gamma(t.form_ink, 0.24) } else { t.form_primary };
-        } else if solidcraft_theme::contrast_ratio(ink, fill) < 4.5 {
-            // Custom themes can use a light accent with light on-accent text. Select a readable
-            // foreground from that same theme for each interaction shade.
-            ink = [t.form_ink, t.on_accent, t.tab_on_fill_dark].into_iter().fold(ink, |best, candidate| {
-                if solidcraft_theme::contrast_ratio(candidate, fill) > solidcraft_theme::contrast_ratio(best, fill) { candidate } else { best }
-            });
+        } else {
+            // Touch secondary actions use a translucent neutral fill. Contrast must use
+            // its visible colour over the card, not the premultiplied transparent bytes.
+            let background = if crate::touch::active(ui.ctx()) { solidcraft_theme::composite(fill, t.dialog_body) } else { fill };
+            if solidcraft_theme::contrast_ratio(ink, background) < 4.5 {
+                // Custom themes can use a light accent with light on-accent text. Select a readable
+                // foreground from that same theme for each interaction shade.
+                ink = [t.form_ink, t.on_accent, t.tab_on_fill_dark].into_iter().fold(ink, |best, candidate| {
+                    if solidcraft_theme::contrast_ratio(candidate, background) > solidcraft_theme::contrast_ratio(best, background) {
+                        candidate
+                    } else {
+                        best
+                    }
+                });
+            }
         }
     }
     if !enabled {
@@ -105,6 +124,7 @@ fn button_appearance(ui: &Ui, response: Option<&Response>, tone: ButtonTone) -> 
     } else {
         t.control_border_stroke(t.control_border)
     };
+    let stroke = if crate::touch::active(ui.ctx()) && !focused { egui::Stroke::NONE } else { stroke };
     ButtonAppearance { fill, ink, stroke }
 }
 
@@ -120,13 +140,18 @@ fn styled_button(ui: &Ui, label: egui::WidgetText, tone: ButtonTone) -> egui::Bu
     // input before allocation. No extra UI scope or widget changes the button's identity.
     let response = ui.ctx().read_response(ui.next_auto_id());
     let mut appearance = button_appearance(ui, response.as_ref(), tone);
-    if Tokens::get().borders.bevel.is_none() && !matches!(tone, ButtonTone::Selected) {
+    if !crate::touch::active(ui.ctx()) && Tokens::get().borders.bevel.is_none() && !matches!(tone, ButtonTone::Selected) {
         // Native button padding already accounts for this state's border. Preserve its width
         // when changing the colour, or buttons outside a form grow and make toast actions wrap.
         let state = response.as_ref().map(Response::widget_state).unwrap_or_default();
         appearance.stroke.width = ui.style().visuals.widgets.state(state).bg_stroke.width;
     }
-    egui::Button::new(label.color(appearance.ink)).fill(appearance.fill).stroke(appearance.stroke)
+    let button = egui::Button::new(label.color(appearance.ink)).fill(appearance.fill).stroke(appearance.stroke);
+    if crate::touch::active(ui.ctx()) {
+        button.min_size(vec2(crate::touch::target_size(), crate::touch::target_size())).corner_radius(Tokens::get().space_12 as u8)
+    } else {
+        button
+    }
 }
 
 /// Icon action inside an existing rectangle. Tokens: `form_icon_inset, text, text_dim; icon palette`.
@@ -484,7 +509,7 @@ pub(super) fn draw_footer(
             let response = ui.add_enabled(!nothing_to_apply, |ui: &mut Ui| {
                 let mut button = styled_button(ui, solidcraft_ui_text::tr_label(label).into(), tone)
                     .frame(secondary_left)
-                    .selected(marked)
+                    .with_class_if(egui::Button::CLASS_SELECTED, marked)
                     .min_size(vec2(0.0, t.form_button_height));
                 if secondary_left {
                     ui.spacing_mut().button_padding = vec2(t.space_12, 0.0);
@@ -583,7 +608,7 @@ fn action_button(ui: &mut Ui, label: &str, kind: Action, look: &ActionLook, padd
 
 fn form_action_widget(ui: &Ui, text: RichText, tone: ButtonTone, selected: bool, min_size: egui::Vec2) -> egui::Button<'static> {
     styled_button(ui, text.into(), tone)
-        .selected(selected)
+        .with_class_if(egui::Button::CLASS_SELECTED, selected)
         .wrap_mode(egui::TextWrapMode::Extend)
         .corner_radius(Tokens::get().control_radius)
         .min_size(min_size)

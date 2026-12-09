@@ -309,6 +309,7 @@ mod file_load_ui_tests;
 mod fillet_spline_handle_tests;
 pub(crate) mod import_report;
 mod module_host;
+pub use module_host::UiHost;
 mod modules;
 pub mod mouse_gesture;
 use solidcraft_ui_kit::nav_bar;
@@ -477,6 +478,8 @@ pub mod starting;
 mod status_bar;
 #[cfg(test)]
 mod sweep_dialog_tests;
+mod tablet;
+mod tablet_workspace;
 pub(crate) mod test_boat;
 pub mod theme;
 pub use solidcraft_ui_kit::theme_accent;
@@ -714,6 +717,8 @@ pub struct Services {
     pub agent_http: Option<agent_chat::backend::HttpFn>,
     /// Optional streaming (SSE) HTTP for API agents; when `None`, falls back to `agent_http`.
     pub agent_http_stream: Option<agent_chat::backend::HttpStreamFn>,
+    /// Optional in-process tool server, supplied by a host that cannot launch the desktop bridge.
+    pub agent_mcp: Option<agent_chat::backend::McpFactory>,
     /// Show the designs the browser keeps for itself; None: the host has no such store.
     pub browser_files: Option<Box<dyn Fn()>>,
     /// The page runs in Safari, the one browser that reports a two-finger twist (Preferences
@@ -755,6 +760,16 @@ pub struct Services {
     pub open_path: Option<Box<dyn Fn(&str) -> Result<(), String>>>,
     /// A browser persists prepared design bytes and acknowledges them after the write ends.
     pub persist_design: Option<save_job::PersistDesign>,
+    /// Publish an interactively selected, completely written local file through the host.
+    /// None from the callback means this path needs no provider operation. Success is acknowledged
+    /// only when the provider finishes; cancellation/error must leave the design unsaved.
+    pub finish_saved_file: Option<save_job::FinishSavedFile>,
+    /// Present the platform share sheet for an already fully written local snapshot.
+    pub share_file: Option<Box<dyn Fn(&str) -> std::sync::mpsc::Receiver<Result<(), String>>>>,
+    /// Read a bounded system image only for an explicit Paste Picture action.
+    pub clipboard_image_png: Option<Box<dyn Fn() -> Option<Vec<u8>>>>,
+    /// Ask UIKit for another independent scene/window.
+    pub new_window: Option<Box<dyn Fn() -> Result<(), String>>>,
     /// Open a dialog for one file of a kind (its name, its extensions): on macOS a dialog allows
     /// only the types it names, so the agent chat's files need a dialog of their own. `None`: the
     /// Open dialog.
@@ -926,7 +941,7 @@ pub struct GraphicsRecovery {
 
 pub struct SolveApp {
     ui_runtime: ui_intent::Runtime<SolveApp>,
-    module_presentation: module_host::DesktopState,
+    module_presentation: module_host::HostState,
     /// Common panel foundation, internal opt-in; stays on the app across document tabs.
     pub(crate) panel_runtime: Option<panel_runtime::AppPanelRuntime>,
     /// Current immutable geometry while production content borrows the app.
@@ -1002,6 +1017,7 @@ pub struct SolveApp {
     /// A Save or Save As being written on a worker (see [`save_job`]).
     saving: Option<save_job::Saving>,
     host_saves: Vec<save_job::HostSaving>,
+    pending_exports: Vec<save_job::Published>,
     host_save_left_dirty: std::collections::HashSet<u64>,
     /// A signature check running on a worker (see [`verify_job`]).
     verifying: Option<verify_job::Verifying>,
@@ -1199,6 +1215,8 @@ pub struct SolveApp {
     pub link_folders_held: Vec<(u64, u64)>,
     /// Designs left by crashed apps, offered for recovery.
     pub recoverable: Vec<solidcraft_engine::recovery::Entry>,
+    /// Original folders for recoverable documents from another native window/session.
+    pub(crate) recovery_sources: std::collections::BTreeMap<String, std::path::PathBuf>,
     /// The recovery folder holding this launch's reopen-guard marker (#5064); `None` when
     /// there is no recovery folder. A reopened design that finishes opening is taken off it.
     pub reopen_guard_dir: Option<std::path::PathBuf>,
@@ -1325,8 +1343,8 @@ pub struct SolveApp {
     held_pen_line_press: Option<egui::Pos2>,
     /// The pen contact whose bare tip press goes on from the last frame (`Pointers::bare_tip_press`).
     tip_pressing: Option<i64>,
-    /// egui's click distance before a pen press widened it, to put back when the press ends.
-    click_dist_before_pen: Option<f32>,
+    /// egui's click distance and duration before the pen took the pointer, restored afterwards.
+    click_options_before_pen: Option<(f32, f64)>,
     /// A synthetic press is held: its drag never moves the real cursor (`navigation::wrap_cursor`).
     pub(crate) synthetic_press: bool,
     /// The synthetic buttons held, one bit per `egui::PointerButton`.
@@ -1533,6 +1551,7 @@ impl SolveApp {
             import_report: None,
             saving: None,
             host_saves: Vec::new(),
+            pending_exports: Vec::new(),
             host_save_left_dirty: Default::default(),
             verifying: None,
             thickness_measuring: None,
@@ -1629,6 +1648,7 @@ impl SolveApp {
             link_folders_prompt: Vec::new(),
             link_folders_held: Vec::new(),
             recoverable: Vec::new(),
+            recovery_sources: Default::default(),
             reopen_guard_dir: None,
             recovery_discard_all: false,
             quick_measure: Default::default(),
@@ -1685,7 +1705,7 @@ impl SolveApp {
             pointers: input_sources::Pointers::default(),
             pen_detector: pen_detection::Detector::default(),
             tip_pressing: None,
-            click_dist_before_pen: None,
+            click_options_before_pen: None,
             pen_buttons: pen_buttons::State::default(),
             pen_release: None,
             touch_nav_seen: None,
@@ -2267,7 +2287,12 @@ impl SolveApp {
         if id == "document.list" {
             return documents::command(self, id, &params);
         }
-        if self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() || edit_in_place::saving_finish_host(self) {
+        if self.file_load_holds()
+            || self.file_picker.is_some()
+            || self.saving.is_some()
+            || !self.pending_exports.is_empty()
+            || edit_in_place::saving_finish_host(self)
+        {
             return Err("a file operation is in progress".into());
         }
         if self.session.forms_prototype.is_some() {
@@ -2910,6 +2935,13 @@ impl SolveApp {
     /// What follows a command's run, whether it ran here or on a worker (a save): its echo,
     /// the status line when it failed, what opening and saving update, and the toolbar tab.
     pub(crate) fn finish_command(&mut self, id: &str, r: &Result<Value, String>) {
+        if save_job::publish_command(self, id, r) {
+            return;
+        }
+        self.finish_command_now(id, r);
+    }
+
+    fn finish_command_now(&mut self, id: &str, r: &Result<Value, String>) {
         self.finish_command_inner(id, r, true);
     }
 
@@ -3360,7 +3392,7 @@ impl SolveApp {
         }
         timeline::stop_playback(self);
         // A file is loading: the design waits for it.
-        if self.file_load_holds() || self.file_picker.is_some() {
+        if self.file_load_holds() || self.file_picker.is_some() || !self.pending_exports.is_empty() {
             return;
         }
         if id == "file.save_all" {
@@ -5828,12 +5860,33 @@ impl SolveApp {
     /// mode and pen clicks need are read from them, and they stay readable in [`Self::pointers`]
     /// for navigation and tools. The web app calls this before each frame.
     pub fn raw_input_hook_with_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
+        let cancelled = self.pointers.native_pen_pointer(ctx, raw, &input);
+        if input.lost || cancelled {
+            // A press deferred behind text input must not return after UIKit cancels it.
+            self.held_click.clear();
+            self.held_pen_release = None;
+            sketch_tools::cancel_trim_drag(self);
+            // A dragged two-point shape created its first point from this press. A separately
+            // tapped point has no draw_drag and must survive cancellation of the next contact.
+            if self.viewport.draw_drag.take().is_some()
+                && let Some(tool) = self.tool.as_mut()
+            {
+                tool.pts.clear();
+                sketch_dims::reset(tool);
+            }
+            self.viewport.tool_click = false;
+            self.viewport.draw_drag_handled = false;
+            if let Some(tool) = self.tool.as_mut() {
+                tool.brush.cancel();
+            }
+        }
         if input.lost {
             select_other::cancel_area_chip_touch(self, raw);
         } else {
             select_other::area_chip_input(self, raw);
         }
         pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
+        pencil::handle_interactions(self, ctx, &input);
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
         self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
         let taps = self.pointers.begin_frame(input, &raw.events);
@@ -5846,16 +5899,24 @@ impl SolveApp {
         // it went 12 points, which would make every pen drag start late.
         let (pressing, after) = self.pointers.bare_tip_press(self.tip_pressing);
         self.tip_pressing = after;
-        match (pressing, self.click_dist_before_pen) {
+        match (pressing, self.click_options_before_pen) {
             (true, None) => {
-                self.click_dist_before_pen = Some(ctx.options(|o| o.input_options.max_click_dist));
-                ctx.options_mut(|o| o.input_options.max_click_dist = input_sources::PEN_CLICK_DIST);
+                self.click_options_before_pen = Some(ctx.options(|o| (o.input_options.max_click_dist, o.input_options.max_click_duration)));
+                ctx.options_mut(|o| {
+                    o.input_options.max_click_dist = input_sources::PEN_CLICK_DIST;
+                    // egui sees a palm's Touch alongside the Pencil pointer. Keeping the tip
+                    // down must not become that finger's long-touch secondary click.
+                    o.input_options.max_click_duration = f64::INFINITY;
+                });
             }
             // A click held back after typing (`hold_click_after_typing`) replays this frame: it keeps
             // the distance it was pressed with.
-            (false, Some(before)) if self.held_click.is_empty() => {
-                self.click_dist_before_pen = None;
-                ctx.options_mut(|o| o.input_options.max_click_dist = before);
+            (false, Some((distance, duration))) if self.held_click.is_empty() => {
+                self.click_options_before_pen = None;
+                ctx.options_mut(|o| {
+                    o.input_options.max_click_dist = distance;
+                    o.input_options.max_click_duration = duration;
+                });
             }
             _ => {}
         }
@@ -6101,6 +6162,7 @@ impl SolveApp {
     /// Lay out the whole window.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         frame_watch::ui_begins(self);
+        let _touch_components = ui_kit::touch::host_style(ui.ctx(), tablet::chrome(self));
         let host = self.view_windows.current_window();
         let opening_host = self.view_windows.opening_host(Some(host));
         plugins::tick(self, ui.ctx(), false);

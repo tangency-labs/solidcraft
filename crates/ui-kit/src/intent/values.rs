@@ -185,35 +185,37 @@ impl Presenter<'_> {
             return false;
         }
         let current = self.state.drags.get(&node.id).map_or(&v.value, |drag| &drag.value);
-        let (r, value) = match (&v.ty, current) {
+        let (r, value, stepped) = match (&v.ty, current) {
             (ValueType::Number { unit, min, max, step }, ValueData::Number(x)) => {
                 let mut value = *x;
                 let suffix = unit.as_ref().map(|u| format!(" {u}")).unwrap_or_default();
                 let r = value_row(ui, id, title, |ui| {
                     crate::number_field_preserving(ui, &mut value, min.unwrap_or(f64::MIN)..=max.unwrap_or(f64::MAX), step.unwrap_or(0.01), &suffix)
                 });
-                (r, ValueData::Number(value))
+                (r, ValueData::Number(value), false)
             }
             (ValueType::Integer { min, max }, ValueData::Integer(x)) => {
                 let mut value = *x;
-                let r =
-                    value_row(ui, id, title, |ui| crate::whole_number_field(ui, &mut value, min.unwrap_or(i64::MIN)..=max.unwrap_or(i64::MAX), ""));
-                (r, ValueData::Integer(value))
+                let (r, stepped) = value_row(ui, id, title, |ui| {
+                    crate::fields::whole_number_field_with_step(ui, &mut value, min.unwrap_or(i64::MIN)..=max.unwrap_or(i64::MAX), "")
+                });
+                (r, ValueData::Integer(value), stepped)
             }
             (ValueType::Length, ValueData::Length(x)) => {
                 let mut value = *x;
                 let r = value_row(ui, id, title, |ui| crate::length_field(ui, &mut value, "mm", 2));
-                (r, ValueData::Length(value))
+                (r, ValueData::Length(value), false)
             }
             (ValueType::Angle, ValueData::Angle(x)) => {
                 let mut degrees = x.to_degrees();
                 let r = value_row(ui, id, title, |ui| crate::angle_field(ui, &mut degrees));
-                (r, ValueData::Angle(if degrees == x.to_degrees() { *x } else { degrees.to_radians() }))
+                (r, ValueData::Angle(if degrees == x.to_degrees() { *x } else { degrees.to_radians() }), false)
             }
             _ => return false,
         };
-        let changed =
-            r.changed() && *current != value && (r.has_focus() || r.dragged() || (r.contains_pointer() && ui.input(|i| i.pointer.any_released())));
+        let changed = r.changed()
+            && *current != value
+            && (stepped || r.has_focus() || r.dragged() || (r.contains_pointer() && ui.input(|i| i.pointer.any_released())));
         self.value_control(&node.id, v, &r, title, Role::SpinButton);
         self.number_change(ui, &node.id, &r, value, changed, v);
         if r.has_focus() {

@@ -178,6 +178,19 @@ pub enum UserEvent {
         cumulative_pass_nr: u64,
     },
 
+    /// Repaint within one independent UIKit app/context. ROOT is not globally unique.
+    #[cfg(target_os = "ios")]
+    RequestRepaintForWindow {
+        /// The root window owning the context.
+        window_id: WindowId,
+        /// The viewport within that context.
+        viewport_id: ViewportId,
+        /// Earliest requested repaint time.
+        when: Instant,
+        /// Pass number in that context when requested.
+        cumulative_pass_nr: u64,
+    },
+
     /// A request related to [`accesskit`](https://accesskit.dev/).
     #[cfg(feature = "accesskit")]
     AccessKitActionRequest(accesskit_winit::Event),
@@ -211,6 +224,22 @@ pub trait WinitApp {
     fn window(&self, window_id: WindowId) -> Option<Arc<Window>>;
 
     fn window_id_from_viewport_id(&self, id: ViewportId) -> Option<WindowId>;
+
+    /// Resolve a viewport inside the context that owns a native window.
+    #[cfg(target_os = "ios")]
+    fn window_id_from_viewport_in_window(
+        &self,
+        _window: WindowId,
+        id: ViewportId,
+    ) -> Option<WindowId> {
+        self.window_id_from_viewport_id(id)
+    }
+
+    /// Independent UIKit sessions each have an egui context.
+    #[cfg(target_os = "ios")]
+    fn egui_ctx_for_window(&self, _window: WindowId) -> Option<&egui::Context> {
+        self.egui_ctx()
+    }
 
     fn save(&mut self);
 

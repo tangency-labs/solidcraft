@@ -957,6 +957,7 @@ impl AgentChat {
     }
 
     pub(crate) fn disconnect_endpoint(&mut self, session: &mut solidcraft_engine::Session, id: &str) -> bool {
+        self.clear_endpoint_probes(id);
         #[cfg(not(target_arch = "wasm32"))]
         settings::forget_card_listing(&mut self.settings, id);
         if self.running_id == id {
@@ -965,6 +966,21 @@ impl AgentChat {
         } else {
             false
         }
+    }
+
+    fn clear_endpoint_probes(&mut self, id: &str) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.pending_model_probes.retain(|entry| entry.id != id);
+            if self.active_model_probe.as_ref().is_some_and(|probe| probe.agent_id == id)
+                && let Some(mut probe) = self.active_model_probe.take()
+            {
+                probe.backend.cancel();
+                probe.backend.shutdown(false);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = id;
     }
 
     fn clear_model_probes(&mut self, wait: bool) {
@@ -1757,6 +1773,11 @@ pub(crate) fn connect_on(
         chat.picking = Some(true);
         return;
     };
+    if !entry.data_sharing_allowed {
+        chat.notice(tr!("ipad.api.consent_required"), true);
+        chat.state = Some(State::Failed);
+        return;
+    }
     // An API agent's key comes from the keychain for this connection only.
     let key = if entry.kind.is_api() && entry.key {
         match services.secrets.as_ref().map(|s| s.get(&entry.id)) {
@@ -1783,10 +1804,16 @@ pub(crate) fn connect_on(
             chat.tools_tx = Some(tx);
         }
     }
+    if services.agent_mcp.is_some() && entry.kind.is_api() && chat.tools_tx.is_none() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        chat.tools_tx = Some(tx);
+        chat.tools_rx = Some(rx);
+    }
     let cli = bridge_cli();
-    if chat.tools_port.is_none() {
+    let embedded = services.agent_mcp.is_some() && entry.kind.is_api() && chat.tools_tx.is_some();
+    if !embedded && chat.tools_port.is_none() {
         chat.notice(tr!("ui.agent_chat_no_control"), true);
-    } else if cli.is_none() {
+    } else if !embedded && cli.is_none() {
         chat.notice(tr!("ui.agent_chat_no_cli"), true);
     }
     // Found, but it failed when asked its version (#9034): say why and how to reinstall it before
@@ -1796,8 +1823,8 @@ pub(crate) fn connect_on(
     }
     let allow_paths = configured_allow_paths(&preferences.agent_allowed_paths);
     let bridge = cli.zip(chat.tools_port).map(|((cli, cli_args), port)| acp::McpBridge { cli, cli_args, port, allow_paths });
-    chat.tools_available = Some(bridge.is_some());
-    chat.tools_bridged = bridge.is_some();
+    chat.tools_available = Some(embedded || bridge.is_some());
+    chat.tools_bridged = embedded || bridge.is_some();
     let wake = ctx.clone();
     let cwd = working_dir();
     let plans = cwd.join(acp::PLANS_FOLDER);
@@ -1810,7 +1837,7 @@ pub(crate) fn connect_on(
         kind @ (agents::Kind::Api | agents::Kind::Anthropic) => match http {
             Some(http) => {
                 let protocol = if kind == agents::Kind::Anthropic { agents::Protocol::Anthropic } else { agents::Protocol::OpenAi };
-                api_client::ApiBackend::start(
+                api_client::ApiBackend::start_with_tools(
                     api_client::ApiConfig {
                         name: entry.name.clone(),
                         protocol,
@@ -1825,6 +1852,7 @@ pub(crate) fn connect_on(
                         openai_responses: entry.openai_responses,
                     },
                     start,
+                    services.agent_mcp.clone(),
                 )
                 .map(|b| Box::new(b) as Box<dyn ChatBackend>)
             }
@@ -1947,7 +1975,10 @@ pub(crate) fn probe_missing_agents(app: &mut SolveApp) {
         .filter(|e| {
             let needs_models = app.preferences.agent_model_cache.get(&e.id).is_none_or(|c| c.is_empty());
             let needs_configs = !e.kind.is_api() && app.preferences.agent_config_cache.get(&e.id).is_none_or(|c| c.is_empty());
-            e.id != running_id && (needs_models || needs_configs) && if e.kind.is_api() { !e.base_url.trim().is_empty() } else { !e.argv.is_empty() }
+            e.data_sharing_allowed
+                && e.id != running_id
+                && (needs_models || needs_configs)
+                && if e.kind.is_api() { !e.base_url.trim().is_empty() } else { !e.argv.is_empty() }
         })
         .collect();
 }
@@ -1964,7 +1995,10 @@ pub(crate) fn startup_probe_targets(entries: &[agents::Entry], primary_id: &str,
         .filter(|e| {
             let needs_models = preferences.agent_model_cache.get(&e.id).is_none_or(|c| c.is_empty());
             let needs_configs = !e.kind.is_api() && preferences.agent_config_cache.get(&e.id).is_none_or(|c| c.is_empty());
-            e.id != primary_id && (needs_models || needs_configs) && if e.kind.is_api() { !e.base_url.trim().is_empty() } else { !e.argv.is_empty() }
+            e.data_sharing_allowed
+                && e.id != primary_id
+                && (needs_models || needs_configs)
+                && if e.kind.is_api() { !e.base_url.trim().is_empty() } else { !e.argv.is_empty() }
         })
         .cloned()
         .collect()
@@ -1972,6 +2006,9 @@ pub(crate) fn startup_probe_targets(entries: &[agents::Entry], primary_id: &str,
 
 #[cfg(not(target_arch = "wasm32"))]
 fn start_model_probe(entry: &agents::Entry, services: &crate::Services, ctx: &egui::Context) -> Option<Box<dyn ChatBackend>> {
+    if !entry.data_sharing_allowed {
+        return None;
+    }
     let key = if entry.kind.is_api() && entry.key { services.secrets.as_ref()?.get(&entry.id).ok()? } else { None };
     let wake = ctx.clone();
     let start = backend::StartContext { cwd: working_dir(), bridge: None, tools: None, wake: Box::new(move || wake.request_repaint()) };
@@ -1982,7 +2019,7 @@ fn start_model_probe(entry: &agents::Entry, services: &crate::Services, ctx: &eg
         kind @ (agents::Kind::Api | agents::Kind::Anthropic) => {
             let http = services.agent_http.clone()?;
             let protocol = if kind == agents::Kind::Anthropic { agents::Protocol::Anthropic } else { agents::Protocol::OpenAi };
-            api_client::ApiBackend::start(
+            api_client::ApiBackend::start_with_tools(
                 api_client::ApiConfig {
                     name: entry.name.clone(),
                     protocol,
@@ -1997,6 +2034,7 @@ fn start_model_probe(entry: &agents::Entry, services: &crate::Services, ctx: &eg
                     openai_responses: entry.openai_responses,
                 },
                 start,
+                None,
             )
             .ok()
             .map(|b| Box::new(b) as Box<dyn ChatBackend>)
@@ -2110,6 +2148,7 @@ pub fn disconnect(app: &mut SolveApp) {
 
 /// Revoking an endpoint's HTTP consent also stops its conversations in other document tabs.
 pub(super) fn disconnect_endpoint(app: &mut SolveApp, id: &str) {
+    app.agent_chat.clear_endpoint_probes(id);
     #[cfg(not(target_arch = "wasm32"))]
     settings::forget_card_listing(&mut app.agent_chat.settings, id);
     if app.agent_chat.running_id == id {
@@ -3010,6 +3049,11 @@ pub(super) fn format_prompt_with_quotes(text: &str, quotes: &[QuotePill]) -> Str
 /// Send what the user typed: now if the agent is ready, queued behind the running message if it
 /// is working, else once it is ready (starting it if needed).
 pub fn send(app: &mut SolveApp, ctx: &egui::Context, text: String) {
+    if agents::current(app).is_some_and(|entry| !entry.data_sharing_allowed) {
+        app.agent_chat.input = text;
+        app.agent_chat.notice(tr!("ipad.api.consent_required"), true);
+        return;
+    }
     // A message waits for its files: the words go back in the box until they are read.
     if !app.agent_chat.loading.is_empty() {
         if app.agent_chat.input.trim().is_empty() {
@@ -3502,10 +3546,18 @@ pub fn attach_rgba(app: &mut SolveApp, width: usize, height: usize, rgba: &[u8])
 }
 
 /// Attach the picture on the clipboard, if it holds one.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "ios", target_os = "android"))))]
 pub fn paste_picture(app: &mut SolveApp) -> std::result::Result<String, String> {
     let image = arboard::Clipboard::new().and_then(|mut c| c.get_image()).map_err(|_| tr!("ui.agent_chat_no_picture").to_string())?;
     attach_rgba(app, image.width, image.height, &image.bytes)
+}
+
+/// Paste a picture using the host's explicit, permission-respecting UIKit pasteboard read.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub fn paste_picture(app: &mut SolveApp) -> std::result::Result<String, String> {
+    let png = app.services.clipboard_image_png.as_ref().and_then(|read| read()).ok_or_else(|| tr!("ui.agent_chat_no_picture").to_string())?;
+    let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png).map_err(|error| error.to_string())?.into_rgba8();
+    attach_rgba(app, image.width() as usize, image.height() as usize, image.as_raw())
 }
 
 /// Files dropped on the chat attach to the next message; called before the app handles drops, so
@@ -5388,6 +5440,9 @@ pub fn control(app: &mut SolveApp, ctx: &egui::Context, p: &Value) -> Result<Val
     // Add an agent (as the Add agent dialog does), for tests and screenshots:
     // {id?, name, kind, command | base_url + model + request_timeout_s?}.
     if let Some(a) = p.get("add_agent") {
+        if cfg!(target_os = "ios") && a.get("ios_data_sharing").is_some() {
+            return Err(tr!("ipad.api.consent_required").to_string());
+        }
         let mut a = a.clone();
         // Seconds are rounded and clamped to 30 s ..= 1 h, not refused for being out of range.
         if let Some(t) = a.as_object_mut().and_then(|o| o.get_mut("request_timeout_s")) {
@@ -5401,12 +5456,21 @@ pub fn control(app: &mut SolveApp, ctx: &egui::Context, p: &Value) -> Result<Val
         c.key = false;
         c.allow_insecure_http &= c.kind == agents::Kind::Api;
         c.openai_responses &= c.kind == agents::Kind::Api;
-        if app
-            .preferences
-            .agents
-            .iter()
-            .any(|old| old.id == c.id && ((old.allow_insecure_http && !c.allow_insecure_http) || old.openai_responses != c.openai_responses))
-        {
+        if cfg!(target_os = "ios") {
+            // The control channel may keep an existing permission, never grant or transfer it.
+            c.ios_data_sharing = app
+                .preferences
+                .agents
+                .iter()
+                .find(|old| old.id == c.id && old.kind == c.kind && old.base_url == c.base_url)
+                .and_then(|old| old.ios_data_sharing.clone());
+        }
+        if app.preferences.agents.iter().any(|old| {
+            old.id == c.id
+                && ((old.allow_insecure_http && !c.allow_insecure_http)
+                    || old.openai_responses != c.openai_responses
+                    || (cfg!(target_os = "ios") && (!c.data_sharing_allowed() || old.base_url != c.base_url || old.kind != c.kind)))
+        }) {
             disconnect_endpoint(app, &c.id);
         }
         app.preferences.agents.retain(|x| x.id != c.id);

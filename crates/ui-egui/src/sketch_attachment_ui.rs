@@ -224,10 +224,10 @@ pub(crate) fn plane_description(doc: &solidcraft_engine::doc::Document, plane: &
 /// The name of the construction plane `candidate` names when it comes after `sketch` in the
 /// timeline: Redefine then moves the sketch to just after it (#14675).
 pub(crate) fn later_plane(doc: &solidcraft_engine::doc::Document, sketch: u64, candidate: Option<&Value>) -> Option<String> {
-    let name = candidate?.as_str()?;
+    let plane = doc.find_feature(candidate?.as_str()?)?;
     let here = doc.feature_index(sketch)?;
-    let at = doc.features.iter().position(|f| f.name == name && matches!(f.kind, FeatureKind::ConstructionPlane { .. }))?;
-    (at > here).then(|| name.to_string())
+    let at = doc.feature_index(plane.id)?;
+    (at > here && matches!(plane.kind, FeatureKind::ConstructionPlane { .. })).then(|| plane.name.clone())
 }
 
 fn face_label(app: &SolveApp, selection: &Sel) -> String {

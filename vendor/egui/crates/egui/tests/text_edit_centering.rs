@@ -217,3 +217,145 @@ fn a_prefix_shares_the_field_vertical_placement() {
         "in a top-aligned field the prefix row top {prefix} must match the text's {text}"
     );
 }
+
+/// A docked iPad keyboard reduces the viewport after a field has acquired focus.
+/// Clipping during that reflow must not dismiss the keyboard that caused it.
+#[test]
+fn keyboard_insets_keep_the_focused_ios_edit_alive_and_scroll_it_back_into_view() {
+    let ctx = Context::default();
+    let id = egui::Id::unique("keyboard_insets_field");
+    let mut value = "https://solidcraft-consent-ui.invalid/v1".to_owned();
+    let mut time = 0.0;
+    let mut frame = |height, events| {
+        time += 1.0 / 60.0;
+        let mut field = Rect::NOTHING;
+        let mut clip = Rect::NOTHING;
+        let mut output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, height))),
+                events,
+                time: Some(time),
+                ..Default::default()
+            },
+            |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).animated(false).show(
+                    ui,
+                    |ui| {
+                        ui.add_space(300.0);
+                        field = ui
+                            .add_sized(vec2(300.0, 40.0), TextEdit::singleline(&mut value).id(id))
+                            .rect;
+                        clip = ui.clip_rect();
+                        ui.add_space(100.0);
+                    },
+                );
+            },
+        );
+        output.textures_delta.clear();
+        (output.platform_output.ime, field, clip)
+    };
+    let (_, field, _) = frame(600.0, vec![]);
+    let at = field.center();
+    frame(
+        600.0,
+        vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let (ime, _, _) = frame(
+        600.0,
+        vec![
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerGone,
+        ],
+    );
+    assert!(ctx.memory(|memory| memory.has_focus(id)), "the real tap focuses the field");
+    assert!(ime.is_some(), "a visible focused field requests the keyboard");
+    let (ime, field, clip) = frame(160.0, vec![]);
+    assert!(!clip.intersects(field), "the keyboard initially clips the focused field");
+    if cfg!(target_os = "ios") {
+        assert!(ime.is_some(), "clipping after the keyboard appears must not disable IME");
+        let (ime, _, clip) = frame(160.0, vec![]);
+        let ime = ime.expect("the keyboard stays enabled during scroll reveal");
+        assert!(
+            clip.intersects(ime.cursor_rect),
+            "the cursor is revealed without another keystroke or tap"
+        );
+        frame(
+            160.0,
+            vec![
+                egui::Event::PointerMoved(pos2(20.0, 40.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, 600.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        for _ in 0..3 {
+            let (ime, _, clip) = frame(160.0, vec![]);
+            let ime = ime.expect("manual scrolling does not dismiss the keyboard");
+            assert!(
+                !clip.intersects(ime.cursor_rect),
+                "manual scrolling must not snap back to the edit"
+            );
+        }
+    } else {
+        assert!(ime.is_none(), "the existing desktop clipping policy is unchanged");
+    }
+    ctx.memory_mut(|memory| memory.surrender_focus(id));
+    assert!(frame(160.0, vec![]).0.is_none(), "blur still dismisses the keyboard");
+}
+
+#[test]
+#[cfg(target_os = "ios")]
+fn clipped_ios_text_edits_do_not_keep_ime_for_hidden_disabled_or_read_only_widgets() {
+    for case in ["clipped", "hidden", "disabled", "noninteractive", "readonly", "blurred"] {
+        let ctx = Context::default();
+        let id = egui::Id::unique(("clipped_ime_controls", case));
+        let mut value = "API endpoint".to_owned();
+        let raw = || RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 600.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw(), |ui| {
+            ui.memory_mut(|memory| memory.request_focus(id));
+            ui.add(TextEdit::singleline(&mut value).id(id));
+        });
+        output.textures_delta.clear();
+        assert!(output.platform_output.ime.is_some(), "{case}: initially focused and editable");
+        let mut output = ctx.run_ui(raw(), |ui| {
+            ui.set_clip_rect(Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 100.0)));
+            ui.add_space(300.0);
+            match case {
+                "hidden" => ui.set_invisible(),
+                "disabled" => ui.disable(),
+                "blurred" => ui.memory_mut(|memory| memory.surrender_focus(id)),
+                _ => {}
+            }
+            if case == "readonly" {
+                let mut text = value.as_str();
+                ui.add(TextEdit::singleline(&mut text).id(id));
+            } else {
+                ui.add(
+                    TextEdit::singleline(&mut value).id(id).interactive(case != "noninteractive"),
+                );
+            }
+        });
+        output.textures_delta.clear();
+        assert_eq!(output.platform_output.ime.is_some(), case == "clipped", "{case}");
+    }
+}

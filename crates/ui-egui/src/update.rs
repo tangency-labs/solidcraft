@@ -29,10 +29,10 @@ use crate::SolveApp;
 use crate::ui_kit;
 use solidcraft_theme::Tokens;
 
-/// The Mac App Store build (the `mas` cargo feature, issue #26091): the store updates the app, so
-/// it never checks, offers, downloads or installs an update, and Help and Preferences leave the
-/// update entries out (App Review guideline 2.4.5(vii)). Every other build leaves it false.
-pub const STORE_BUILD: bool = cfg!(feature = "mas");
+/// Store-managed builds never use the desktop updater. Android packages are installed by the
+/// Android package manager; they must never offer or execute a desktop installer. The Mac App
+/// Store build (`mas`, issue #26091) follows the same policy.
+pub const STORE_BUILD: bool = cfg!(any(feature = "mas", target_os = "android"));
 
 /// The repository releases come from.
 pub const REPO: &str = "tangency-labs/solidcraft";
@@ -1666,7 +1666,7 @@ mod install_tests;
 // The updater's behaviour, in a build that has it: the store build (`mas`) leaves it out.
 // (Two attributes: clippy counts a module as tests only under a plain `cfg(test)`.)
 #[cfg(test)]
-#[cfg(not(feature = "mas"))]
+#[cfg(not(any(feature = "mas", target_os = "android")))]
 mod tests;
 // What the store build leaves out, and that every other build keeps it.
 #[cfg(test)]

@@ -38,6 +38,8 @@ thread_local! {
     static CUSTOM: Cell<Option<Custom>> = const { Cell::new(None) };
     /// Paint-only panel palette. It never changes authored theme state or cache generations.
     static PANEL_TOKENS: Cell<Option<Tokens>> = const { Cell::new(None) };
+    /// Host metrics are applied after resolving the live palette, without changing its identity.
+    static CONTROL_METRICS: Cell<Option<fn(&mut Tokens)>> = const { Cell::new(None) };
     static CUSTOM_GENERATION: Cell<u64> = const { Cell::new(0) };
     /// The application bar's logo in the theme's accent instead of its own logo colours
     /// (Preferences › Interface › Logo), per thread like the rest.
@@ -504,6 +506,22 @@ pub fn scoped_panel_tokens(tokens: Tokens) -> impl Drop {
         }
     }
     Restore { previous: PANEL_TOKENS.replace(Some(tokens)), _thread: std::marker::PhantomData }
+}
+
+/// Override control dimensions for a host without replacing its live theme or tab palette.
+/// The function changes sizes only and must not read `Tokens::get` recursively. `None` restores
+/// ordinary metrics inside a nested desktop host. The guard belongs to the current UI thread.
+pub fn scoped_control_metrics(metrics: Option<fn(&mut Tokens)>) -> impl Drop {
+    struct Restore {
+        previous: Option<fn(&mut Tokens)>,
+        _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CONTROL_METRICS.set(self.previous);
+        }
+    }
+    Restore { previous: CONTROL_METRICS.replace(metrics), _thread: std::marker::PhantomData }
 }
 
 /// A tab's selection colours. This is deliberately separate from the global widget style:
@@ -1505,6 +1523,14 @@ impl Tokens {
     /// [`Tokens::get`] in another colour vision mode: the Colour vision preference previews the
     /// mode being chosen before it is applied (#7152).
     pub fn get_in(mode: ColorVision) -> Tokens {
+        let mut tokens = Self::palette_in(mode);
+        if let Some(metrics) = CONTROL_METRICS.get() {
+            metrics(&mut tokens);
+        }
+        tokens
+    }
+
+    fn palette_in(mode: ColorVision) -> Tokens {
         if let Some(tokens) = PANEL_TOKENS.get() {
             return tokens;
         }

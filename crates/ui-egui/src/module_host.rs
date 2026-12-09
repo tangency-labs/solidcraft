@@ -6,15 +6,58 @@ use crate::ui_intent::{
     ActKind, Described, Dimensions, Effect, Frame, Host, HostCaps, InputSource, InstanceEpoch, IntentSink, ModuleId, PointerPrecision, Role, Screen,
     TextEntry,
 };
-use crate::ui_kit::{PresentationState, present::status_line};
+use crate::ui_kit::{
+    PresentationState,
+    present::{status_line, touch_status_line},
+};
 pub(crate) use agent::Describe;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
+/// The platform chooses a form factor independently of the user's workspace layout.
+/// Only modules already migrated to the shared description use this host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UiHost {
+    #[default]
+    Desktop,
+    Touch,
+}
+
+impl UiHost {
+    fn caps(self) -> HostCaps {
+        use ActKind::*;
+        let touch = self == Self::Touch;
+        HostCaps {
+            inputs: if touch {
+                BTreeSet::from([InputSource::Finger, InputSource::Pen, InputSource::Mouse, InputSource::Keyboard])
+            } else {
+                BTreeSet::from([InputSource::Mouse, InputSource::Keyboard])
+            },
+            hover: !touch,
+            pointer_precision: if touch { PointerPrecision::Coarse } else { PointerPrecision::Fine },
+            text_entry: if touch { TextEntry::Costly } else { TextEntry::Cheap },
+            producible: [Activate, Set, Select, Pick, Move, Drop, Rename, Expand, Focus, Hover, Dismiss, Gesture, Canvas]
+                .into_iter()
+                .filter(|act| !touch || *act != Hover)
+                .collect(),
+            dimensions: Dimensions::Flat,
+            screen: if touch { Screen::Tablet } else { Screen::Desktop },
+        }
+    }
+
+    pub(crate) fn status_height(self) -> f32 {
+        match self {
+            Self::Desktop => status_line::HEIGHT,
+            Self::Touch => touch_status_line::height(),
+        }
+    }
+}
+
 #[derive(Default)]
-pub(super) struct DesktopState {
+pub(super) struct HostState {
+    host: UiHost,
     presentation: PresentationState,
     unplaced: BTreeSet<Role>,
     agent: agent::AgentView,
@@ -41,30 +84,17 @@ struct CatalogPaint {
     description: Arc<Described>,
 }
 
-struct DesktopHost<'a> {
+struct ModuleHost<'a> {
     ui: Option<&'a mut egui::Ui>,
     ctx: &'a egui::Context,
-    state: DesktopState,
+    state: HostState,
     presented: bool,
     status_rect: Option<egui::Rect>,
 }
 
-fn desktop_caps() -> HostCaps {
-    use ActKind::*;
-    HostCaps {
-        inputs: BTreeSet::from([InputSource::Mouse, InputSource::Keyboard]),
-        hover: true,
-        pointer_precision: PointerPrecision::Fine,
-        text_entry: TextEntry::Cheap,
-        producible: BTreeSet::from([Activate, Set, Select, Pick, Move, Drop, Rename, Expand, Focus, Hover, Dismiss, Gesture, Canvas]),
-        dimensions: Dimensions::Flat,
-        screen: Screen::Desktop,
-    }
-}
-
-impl Host for DesktopHost<'_> {
+impl Host for ModuleHost<'_> {
     fn caps(&self) -> HostCaps {
-        desktop_caps()
+        self.state.host.caps()
     }
 
     fn present(&mut self, frame: &Frame, sink: &IntentSink) {
@@ -82,7 +112,12 @@ impl Host for DesktopHost<'_> {
         for module in &frame.modules {
             // Classic placement until the layout catalogue supplies bands (D4, PR-28).
             match module.role {
-                Role::StatusLine => self.status_rect = Some(status_line::show(ui, module, sink, &status_spoken)),
+                Role::StatusLine => {
+                    self.status_rect = Some(match self.state.host {
+                        UiHost::Desktop => status_line::show(ui, module, sink, &status_spoken),
+                        UiHost::Touch => touch_status_line::show(ui, module, sink, &status_spoken),
+                    })
+                }
                 role if self.state.unplaced.insert(role) => log::warn!("UI role {role:?}: no placement yet"),
                 _ => {}
             }
@@ -147,7 +182,7 @@ impl SolveApp {
             return;
         }
         let mut rt = std::mem::take(&mut self.ui_runtime);
-        let mut host = DesktopHost { ui: None, ctx, state: std::mem::take(&mut self.module_presentation), presented: false, status_rect: None };
+        let mut host = ModuleHost { ui: None, ctx, state: std::mem::take(&mut self.module_presentation), presented: false, status_rect: None };
         self.module_presentation.catalog_opener = rect.map(|r| (node.clone(), r));
         let mut report = rt.dispatch_placement(self, &module, &mut host);
         self.ui_runtime = rt;
@@ -162,6 +197,16 @@ impl SolveApp {
 
     pub(crate) fn ribbon_opener(&self, node: &crate::ui_intent::NodeId) -> Option<egui::Rect> {
         self.module_presentation.catalog_opener.as_ref().filter(|(id, _)| id == node).map(|(_, rect)| *rect)
+    }
+
+    /// Select the presentation host at platform startup. This is not a saved layout preference
+    /// and does not change when a finger lifts or a keyboard is connected.
+    pub fn set_ui_host(&mut self, host: UiHost) {
+        self.module_presentation.host = host;
+    }
+
+    pub(crate) fn module_status_height(&self) -> f32 {
+        self.module_presentation.host.status_height()
     }
 
     pub(crate) fn describe_modules(&self, ctx: &egui::Context, query: Describe) -> Result<Value, String> {
@@ -183,7 +228,7 @@ impl SolveApp {
         });
         let visible = self.ui_runtime.last_frame().modules.iter().filter(|m| cached(&m.module) && selected(&m.module));
         let modules = visible.chain(search).map(|m| (m, true)).chain(other.modules.iter().map(|m| (m, search_shown(&m.module))));
-        agent::AgentView::describe(state.frame, modules)
+        agent::AgentView::describe(state.frame, state.host.caps(), modules)
     }
 
     pub(crate) fn record_search(
@@ -304,7 +349,7 @@ impl SolveApp {
         if painting {
             state.painted = Some((ctx.cumulative_frame_nr(), self.session.uid));
         }
-        let mut host = DesktopHost { ui, ctx, state, presented: false, status_rect: None };
+        let mut host = ModuleHost { ui, ctx, state, presented: false, status_rect: None };
         let mut report = rt.frame(self, &mut host);
         self.ui_runtime = rt;
         if painting {

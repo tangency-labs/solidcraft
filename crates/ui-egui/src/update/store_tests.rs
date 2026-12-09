@@ -1,4 +1,4 @@
-//! The Mac App Store build (`mas`, issue #26091) leaves the updater out; every other build keeps it.
+//! Android and the Mac App Store build (`mas`, issue #26091) leave the desktop updater out.
 
 use super::*;
 
@@ -22,7 +22,7 @@ fn the_store_build_is_never_a_default_feature() {
     }
 }
 
-#[cfg(feature = "mas")]
+#[cfg(any(feature = "mas", target_os = "android"))]
 #[test]
 fn the_store_build_never_checks_offers_or_installs() {
     assert!(!crate::help::listed("updates"));

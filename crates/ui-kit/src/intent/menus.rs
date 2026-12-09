@@ -80,13 +80,18 @@ impl Presenter<'_> {
         let mut entries = Entries { instance: self.instance, nodes: Default::default() };
         let items: Vec<_> = children.filter_map(|node| entries.item(node)).collect();
         let anchor = MenuAnchor::Rect(trigger.rect);
-        // Mixed galleries need the popup row editors for their value children.
-        let needs_editor = entries.nodes.values().any(|node| matches!(&node.kind, NodeKind::Value(v) if !matches!(v.value, ValueData::Bool(_))));
+        // Only command entries fit the icon grid. Values and readouts need their labeled controls.
+        let needs_controls = entries
+            .nodes
+            .values()
+            .any(|node| !matches!(node.kind, NodeKind::Action(_) | NodeKind::Menu { .. } | NodeKind::Group { .. } | NodeKind::ActionSet { .. }));
         let deep_submenu = items.iter().flat_map(|item| &item.children).any(|child| !child.children.is_empty());
-        let output = if grid && !needs_editor && !deep_submenu {
+        let output = if grid && !needs_controls && !deep_submenu {
             Menu::grid_popup(ui.ctx(), popup, anchor, &items, opening, &GridPin { pin: "", unpin: "", handle: "" })
         } else {
-            Menu::popup_controls(ui.ctx(), popup, anchor, &items, opening, &mut |ui, item| {
+            // Embedded form rows need room for both their label and their value column.
+            let minimum_width = if needs_controls { solidcraft_theme::Tokens::get().form_card_width } else { 0.0 };
+            Menu::popup_controls(ui.ctx(), popup, anchor, &items, opening, minimum_width, &mut |ui, item| {
                 let node = *entries.nodes.get(&item.id)?;
                 if matches!(node.kind, NodeKind::Action(_) | NodeKind::Menu { .. } | NodeKind::Group { .. } | NodeKind::ActionSet { .. }) {
                     return None;

@@ -1970,16 +1970,41 @@ mod tests {
         let named = "Edit Profile Sketch: Lid outline";
         assert_eq!(crate::timeline::profile_sketch_tip(&h.app, sketch).as_deref(), Some(named));
 
-        // The Browser button's tooltip.
+        // A named accessibility row is not evidence that its tooltip was painted.
+        let tooltip_drawn = |h: &Harness| {
+            let mut shown = false;
+            for clipped in &h.shapes {
+                crate::ui_kit::test_support::each_shape(&clipped.shape, &mut |shape| {
+                    if let egui::Shape::Text(text) = shape {
+                        shown |= text.galley.text() == named
+                            && !text.galley.elided
+                            && text.opacity_factor > 0.0
+                            && clipped.clip_rect.contains_rect(text.visual_bounding_rect());
+                    }
+                });
+            }
+            shown
+        };
+        assert!(!tooltip_drawn(&h), "the tooltip is not visible before hovering its button");
         let button = crate::scenario::handle_at(&format!("action:{pad_name}")).unwrap();
+        h.frame_with(vec![egui::Event::PointerMoved(button)]);
+        // Repeated PointerMoved events reset egui's hover delay even at the same position.
+        // Let the harness clock advance with the pointer at rest, without wall-clock sleeps.
         for _ in 0..40 {
-            h.frame_with(vec![egui::Event::PointerMoved(button)]);
-            if h.widget(named).is_some() {
+            h.frames(1);
+            if tooltip_drawn(&h) {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        assert!(h.widget(named).is_some(), "the sketch button's tooltip names the sketch");
+        assert!(tooltip_drawn(&h), "the sketch button's visible tooltip names the sketch without clipping");
+        let tree = h.output.accesskit_update.as_ref().expect("the Browser exposes its accessibility tree");
+        let row = tree
+            .nodes
+            .iter()
+            .map(|(_, node)| node)
+            .find(|node| node.role() == egui::accesskit::Role::TreeItem && node.label() == Some(pad_name.as_str()))
+            .expect("the feature row retains its own accessible name");
+        assert_eq!(row.description(), Some(named), "the sketch name describes the action without renaming the feature row");
 
         // The feature's right-click menu and the History menu: same label, the name on hover.
         let feature_menu = crate::context_menu::items(&h.app, &Target::Feature { id: pad });

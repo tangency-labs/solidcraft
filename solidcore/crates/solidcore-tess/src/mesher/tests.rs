@@ -1289,4 +1289,3 @@ fn dense_trimmed_periodic_bspline_face_plans_at_display_tolerance() {
         );
     }
 }
-

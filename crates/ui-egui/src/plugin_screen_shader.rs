@@ -19,6 +19,7 @@ pub(crate) type Picture = ([u32; 2], Vec<u8>);
 
 /// The shader of one running screen: loading, ready, or refused.
 pub(crate) enum Effect {
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
     Loading(crate::plugin_shaders::Pending),
     Ready(Box<Ready>),
     Failed,
@@ -49,6 +50,7 @@ pub(crate) struct Ready {
 }
 
 /// Start loading `plugin`'s screen shader `shader` off the window thread.
+#[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
 pub(crate) fn load(ctx: &egui::Context, rs: &egui_wgpu::RenderState, folder: String, plugin: &str, shader: &str) -> Effect {
     let pending: crate::plugin_shaders::Pending = Arc::default();
     let (slot, repaint, key, limit) = (pending.clone(), ctx.clone(), format!("{plugin}/{shader}"), rs.device.limits().max_texture_dimension_2d);

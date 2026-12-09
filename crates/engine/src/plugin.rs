@@ -16,6 +16,30 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+#[cfg(all(target_os = "ios", not(target_abi = "sim"), feature = "ios-development-plugins"))]
+compile_error!("ios-development-plugins is restricted to local iOS Simulator builds and must not be distributed");
+
+/// Downloaded packages are unavailable in the first mobile betas, including packages left by
+/// older builds. The iPad simulator feature is a development tool, never a review-time switch.
+pub const fn available() -> bool {
+    !cfg!(any(target_os = "ios", target_os = "android")) || cfg!(all(target_os = "ios", target_abi = "sim", feature = "ios-development-plugins"))
+}
+
+pub(crate) fn require_available() -> craft_plugin::Result<()> {
+    if available() {
+        Ok(())
+    } else {
+        Err(HostError::Unsupported {
+            reason: if cfg!(target_os = "android") {
+                "Downloaded plugins are disabled in this Android preview."
+            } else {
+                "Downloaded plugins are disabled in this iPad beta. Plugin experiments require a separate local simulator development build."
+            }
+            .into(),
+        })
+    }
+}
+
 static PROCESS_HOST_LIMITS: std::sync::OnceLock<HostLimits> = std::sync::OnceLock::new();
 /// The command line's and headless MCP's plugins: the plugins folder of every session of the process
 /// (`None`: the per-user one) and whether its grants are kept in that folder's grant store between
@@ -254,7 +278,7 @@ impl AppState {
     }
     /// The installed plugins' folder, if this platform has one.
     pub fn plugins_dir(&self) -> Option<PathBuf> {
-        if cfg!(target_arch = "wasm32") {
+        if !available() || cfg!(target_arch = "wasm32") {
             return None;
         }
         self.plugins_dir.clone().or_else(|| crate::recovery::data_dir().map(|p| p.join("plugins")))
@@ -572,6 +596,7 @@ pub struct Package {
 
 /// Reads through the caller's existing file scope; no permissions are added here.
 pub fn read_package(path: &str) -> Result<Package> {
+    require_available()?;
     let dir = Path::new(path);
     let folder = dir.file_name().and_then(|s| s.to_str()).ok_or_else(|| error("package needs an id folder"))?;
     let manifest_path = dir.join("plugin.json");
@@ -732,6 +757,7 @@ fn update_dialog_with_schema(
     complete: bool,
     schema: &Value,
 ) -> Result<dialog::Update> {
+    require_available()?;
     if session.disabled_plugins.contains(&package.manifest.id) {
         return Err(error("plugin is disabled"));
     }
@@ -841,6 +867,7 @@ pub fn run_workspace_hook(
     workspace: &str,
     entering: bool,
 ) -> Result<(crate::schema::plugin::RunResult, PanelUpdates)> {
+    require_available()?;
     let name = package.manifest.name.clone();
     let requested_limits = package.requested_limits.clone();
     let result = (|| {
@@ -951,6 +978,7 @@ fn run_package(
     ui_event: Option<&ui::UiEvent>,
     read_only: bool,
 ) -> Result<crate::schema::plugin::RunResult> {
+    require_available()?;
     let consent = session.plugin_state.user.dialog_folders.take();
     session.plugin_state.refresh_stored();
     if session.disabled_plugins.contains(&package.manifest.id) {
@@ -1058,7 +1086,7 @@ pub(crate) use events::{record_changed_link_reads, record_link_change, record_li
 pub mod folders;
 mod form;
 pub mod github;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub mod github_http;
 pub mod grant_store;
 pub use form::form_errors;

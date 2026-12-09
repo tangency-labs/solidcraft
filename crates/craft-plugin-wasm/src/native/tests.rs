@@ -4,6 +4,16 @@ use craft_plugin::{API, FileGrant, FilePermission};
 use serde_json::json;
 use std::collections::BTreeSet;
 
+/// Direct Wasmtime probes must use the same non-executable target as the iPad runtime.
+fn test_engine_config() -> Config {
+    let mut config = Config::new();
+    if cfg!(any(target_os = "ios", feature = "interpreter")) {
+        config.target("pulley64").unwrap();
+        config.signals_based_traps(false);
+    }
+    config
+}
+
 #[derive(Default)]
 struct App {
     user_data: BTreeMap<String, Value>,
@@ -916,6 +926,50 @@ fn edit_commands_commit_as_one_transaction_and_instances_are_fresh() {
     run(&mut app, &manifest(), &component("call $box"), "make", &json!({})).unwrap();
     assert_eq!((app.value, app.begins, app.commits, app.rollbacks), (3, 3, 2, 1));
 }
+
+#[cfg(any(target_os = "ios", feature = "interpreter"))]
+#[test]
+fn ipad_interpreter_executes_components_and_keeps_transaction_fuel_and_permission_limits() {
+    for tier in [Tier::Baseline, Tier::Optimized] {
+        assert!(engine_for(512 * 1024, tier, false, None).unwrap().is_pulley(), "even a requested baseline must not enable native code");
+    }
+    let mut app = App::default();
+    let request = manifest();
+    run(&mut app, &request, &component("call $box call $box"), "make", &json!({})).unwrap();
+    assert_eq!((app.value, app.commits), (2, 1));
+    assert!(matches!(run(&mut app, &request, &component("call $box unreachable"), "make", &json!({})), Err(HostError::Trap { .. })));
+    assert_eq!(
+        run(&mut app, &request, &component("call $box (loop $forever br $forever)"), "make", &json!({})).unwrap_err(),
+        HostError::Exhausted { limit: "fuel".into(), allowed: 100_000 },
+    );
+    let mut read_only = request.clone();
+    read_only.runtime.as_mut().unwrap().entries[0].effect = Effect::Read;
+    assert!(matches!(run(&mut app, &read_only, &component("call $box"), "make", &json!({})), Err(HostError::PermissionDenied { .. })));
+    assert_eq!((app.value, app.commits, app.rollbacks), (2, 1, 3), "all partial edits roll back under the interpreter too");
+    assert!(optimize_in_background().is_none(), "a completed call must never schedule native compilation");
+}
+
+#[cfg(any(target_os = "ios", feature = "interpreter"))]
+#[test]
+fn ipad_interpreter_imports_cached_bytecode_across_sessions_without_native_tiering() {
+    let (root, disk) = with_disk_cache();
+    let folder = import_folder(&[("bracket.smp", b"design bytes")]);
+    let bytes = importer_component();
+    for session in 0..2 {
+        *cache().compiled.lock().unwrap() = None;
+        let imported = import_with(&bytes, &importer_manifest(false), folder.join("bracket.smp"), false).unwrap();
+        assert_eq!(imported.design, b"design bytes");
+        let cached = cache().compiled.lock().unwrap();
+        let cached = cached.as_ref().unwrap();
+        assert!(cached.engine.is_pulley());
+        assert_eq!(cached.tier, Tier::Optimized);
+        assert_eq!((disk.cache_hits(), disk.cache_misses()), (session, 1));
+        assert!(!cache().optimizing.load(Ordering::Acquire));
+    }
+    assert!(optimize_in_background().is_none());
+    std::fs::remove_dir_all(folder).unwrap();
+    let _ = std::fs::remove_dir_all(root.parent().unwrap());
+}
 #[test]
 fn raised_host_call_budget_commits_three_hundred_calls_and_exhaustion_rolls_back() {
     let bytes = component(&"call $box ".repeat(300));
@@ -1490,6 +1544,9 @@ fn reading_a_granted_fifo_without_a_writer_is_refused_without_blocking() {
     use files::Host;
     let root = std::env::temp_dir().join(format!("craft-plugin-fifo-{}-{}", std::process::id(), NEXT_FILE.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&root).unwrap();
+    #[cfg(target_os = "ios")]
+    nix::unistd::mkfifo(&root.join("pipe"), nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR).unwrap();
+    #[cfg(not(target_os = "ios"))]
     assert!(std::process::Command::new("mkfifo").arg(root.join("pipe")).status().unwrap().success());
     let folder = Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: false };
     let (tx, rx) = mpsc::channel();
@@ -1544,7 +1601,7 @@ fn staged_writes_publish_in_guest_order_across_grant_aliases_and_normalize_separ
 }
 #[test]
 fn epoch_interrupt_is_distinct_from_fuel_exhaustion_in_diagnostics() {
-    let mut config = wasmtime::Config::new();
+    let mut config = test_engine_config();
     config.consume_fuel(true).epoch_interruption(true);
     let engine = wasmtime::Engine::new(&config).unwrap();
     let module = wasmtime::Module::from_binary(&engine, &wat::parse_str(r#"(module (func (export "run") (loop br 0)))"#).unwrap()).unwrap();
@@ -2399,6 +2456,7 @@ fn cached_tier(bytes: &[u8]) -> Option<Tier> {
     cache().compiled.lock().unwrap().as_ref().filter(|cached| cached.bytes.as_ref() == bytes).map(|cached| cached.tier)
 }
 #[test]
+#[cfg(not(any(target_os = "ios", feature = "interpreter")))]
 fn imports_never_wait_for_the_cranelift_swap_and_give_the_same_design_before_and_after() {
     let root = import_folder(&[("bracket.smp", b"design bytes")]);
     let manifest = importer_manifest(false);
@@ -2455,6 +2513,7 @@ fn preparation_is_reported_only_for_an_uncached_component() {
 }
 
 #[test]
+#[cfg(not(any(target_os = "ios", feature = "interpreter")))]
 fn a_component_winch_refuses_is_compiled_with_cranelift_and_runs() {
     // Relaxed SIMD is one of the proposals Wasmtime's Winch does not compile.
     let code = "call $box v128.const i64x2 0 0 v128.const i64x2 0 0 v128.const i64x2 0 0 f32x4.relaxed_madd drop";
@@ -3169,7 +3228,7 @@ fn a_changed_component_or_compile_setting_gets_its_own_cache_entry() {
     // configuration, fuel metering included.
     let module = wat::parse_str(r#"(module (func (export "run") (loop br 0)))"#).unwrap();
     for fuel in [true, false, true] {
-        let mut config = Config::new();
+        let mut config = test_engine_config();
         config.cache(Some(cache.clone())).consume_fuel(fuel).epoch_interruption(true);
         wasmtime::Module::new(&Engine::new(&config).unwrap(), &module).unwrap();
     }
@@ -3182,7 +3241,7 @@ fn fuel_still_stops_code_read_back_from_the_disk_cache() {
     let cache = open_disk_cache(&root).unwrap();
     let module = wat::parse_str(r#"(module (func (export "run") (loop br 0)))"#).unwrap();
     for _ in 0..2 {
-        let mut config = Config::new();
+        let mut config = test_engine_config();
         config.cache(Some(cache.clone())).consume_fuel(true).epoch_interruption(true);
         let engine = Engine::new(&config).unwrap();
         let module = wasmtime::Module::new(&engine, &module).unwrap();
@@ -3209,7 +3268,7 @@ fn a_damaged_or_mismatched_cache_entry_is_compiled_again() {
     // key points: Wasmtime checks the settings recorded in it and refuses it.
     let other_root = cache_folder();
     let other = open_disk_cache(&other_root).unwrap();
-    let mut config = Config::new();
+    let mut config = test_engine_config();
     config.cache(Some(other)).consume_fuel(false).epoch_interruption(true).wasm_memory64(false).wasm_multi_memory(false).max_wasm_stack(512 * 1024);
     config.async_stack_size(512 * 1024 + (1 << 20));
     Component::from_binary(&Engine::new(&config).unwrap(), &bytes).unwrap();
@@ -3268,6 +3327,7 @@ fn with_disk_cache() -> (PathBuf, wasmtime::Cache) {
     (root, disk)
 }
 #[test]
+#[cfg(not(any(target_os = "ios", feature = "interpreter")))]
 fn a_cache_miss_starts_on_winch_and_caches_the_cranelift_code_for_the_next_session() {
     let (root, disk) = with_disk_cache();
     let folder = import_folder(&[("bracket.smp", b"design bytes")]);

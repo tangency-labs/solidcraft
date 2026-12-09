@@ -73,9 +73,15 @@
 //! though, you might want to access some of the more niche stuff that [the application
 //! delegate][app-delegate] provides. This functionality is not exposed directly in Winit, since it
 //! would increase the API surface by quite a lot. Instead, Winit guarantees that it will not
-//! register an application delegate, so you can set up a custom one in a nib file instead.
+//! register an application delegate by default, so you can set up a custom one in a nib file instead.
+//! [`enable_scene_windows`] explicitly opts into winit's scene-discard delegate.
 //!
 //! [app-delegate]: https://developer.apple.com/documentation/uikit/uiapplicationdelegate?language=objc
+
+/// Native clipboard integration.
+pub mod clipboard;
+/// Native document pickers and sharing.
+pub mod documents;
 
 use std::os::raw::c_void;
 
@@ -432,4 +438,232 @@ pub enum StatusBarStyle {
     Default,
     LightContent,
     DarkContent,
+}
+
+/// A lifecycle transition belonging to one persistent UIKit scene session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SceneEventKind {
+    /// A session connected, possibly after a temporary disconnection.
+    Connected,
+    /// The scene became active and may accept input.
+    Active,
+    /// The scene stopped accepting input; another scene may still be active.
+    Inactive,
+    /// The scene entered the background. Checkpoint work before suspension.
+    Background,
+    /// UIKit detached the scene. The session can reconnect and must not be discarded.
+    Disconnected,
+    /// The user discarded the session, including discards delivered at a later launch.
+    Discarded,
+}
+
+/// One scene event. The session identifier survives scene disconnection and app relaunch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SceneEvent {
+    /// `UISceneSession.persistentIdentifier`, not a window pointer or a process-local index.
+    pub session_id: String,
+    /// The observed UIKit transition.
+    pub kind: SceneEventKind,
+}
+
+/// Opt into independent UIKit scenes and winit's application delegate for session discards.
+/// Call on the main thread before running the event loop. Do not combine with a custom app delegate.
+pub fn enable_scene_windows() {
+    if objc2_foundation::MainThreadMarker::new().is_some() {
+        crate::platform_impl::scene::enable_scene_windows();
+    }
+}
+
+/// Connected window scene identifiers. Disconnected sessions deliberately remain recoverable.
+pub fn connected_scene_sessions() -> Vec<String> {
+    crate::platform_impl::scene::connected_sessions()
+}
+
+/// Consume the scene notifications delivered since the previous call on the main thread.
+/// An integration should have one consumer and route events by `session_id`.
+pub fn take_scene_events() -> Vec<SceneEvent> {
+    crate::platform_impl::scene::take_events()
+}
+
+/// Create/update a particular session's native windows within `f` on the main thread.
+/// Scopes can nest, and the previous scene is restored even if the callback unwinds.
+pub fn with_scene_session<R>(session_id: &str, f: impl FnOnce() -> R) -> R {
+    crate::platform_impl::scene::with_session(session_id, f)
+}
+
+/// Lossless filesystem-safe encoding of a persistent scene identifier.
+/// Unlike a hash or character replacement, distinct identifiers cannot share recovery storage.
+pub fn scene_storage_key(session_id: &str) -> String {
+    use std::fmt::Write as _;
+    let mut encoded = String::with_capacity(session_id.len() * 2);
+    for byte in session_id.as_bytes() {
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
+}
+
+/// Ask UIKit to create another independently managed window scene (iOS 17+).
+/// Success means the request was submitted, not that UIKit has connected the scene yet.
+pub fn request_new_scene() -> Result<(), String> {
+    use objc2_foundation::{MainThreadMarker, NSError};
+    use objc2_ui_kit::{UIApplication, UISceneSessionActivationRequest};
+    let mtm = MainThreadMarker::new().ok_or("A scene must be requested on the main thread")?;
+    let application = UIApplication::sharedApplication(mtm);
+    // SAFETY: UIKit scene APIs are accessed on the checked main thread.
+    if !unsafe { application.supportsMultipleScenes() } {
+        return Err("The application does not support multiple window scenes".into());
+    }
+    let error = block2::RcBlock::new(|error: std::ptr::NonNull<NSError>| {
+        // SAFETY: UIKit supplies a live NSError for the duration of this callback.
+        tracing::error!("UIKit could not open a window: {}", unsafe {
+            error.as_ref()
+        });
+    });
+    // SAFETY: This is an iOS 17+ API; the requesting host opts into that deployment target.
+    unsafe {
+        let request = UISceneSessionActivationRequest::request();
+        application.activateSceneSessionForRequest_errorHandler(&request, Some(&error));
+    }
+    Ok(())
+}
+
+/// Ask UIKit to discard a session after the host has handled unsaved changes.
+/// The final `Discarded` notification, not this request, establishes that it closed.
+pub fn request_close_scene(session_id: &str) -> Result<(), String> {
+    use objc2_foundation::{MainThreadMarker, NSError};
+    use objc2_ui_kit::UIApplication;
+    let mtm = MainThreadMarker::new().ok_or("A scene must be closed on the main thread")?;
+    let application = UIApplication::sharedApplication(mtm);
+    // SAFETY: UIKit owns the session set, accessed on the checked main thread.
+    let sessions = unsafe { application.openSessions() };
+    let session = sessions
+        .iter()
+        .find(|session| {
+            // SAFETY: Each object is a UISceneSession from UIKit's typed set.
+            unsafe { session.persistentIdentifier() }.to_string() == session_id
+        })
+        .ok_or("The window session is no longer open")?;
+    let error = block2::RcBlock::new(|error: std::ptr::NonNull<NSError>| {
+        // SAFETY: UIKit supplies a live NSError for the duration of this callback.
+        tracing::error!("UIKit could not close a window: {}", unsafe {
+            error.as_ref()
+        });
+    });
+    // SAFETY: Session and block remain live through the call; UIKit retains the completion block.
+    unsafe {
+        application.requestSceneSessionDestruction_options_errorHandler(session, None, Some(&error))
+    };
+    Ok(())
+}
+
+/// A finite UIKit background-execution lease for an already-started asynchronous checkpoint.
+/// It is `Send`: a worker may drop it without synchronously waiting for the main thread.
+/// UIKit expiration and explicit completion end the underlying task at most once.
+#[derive(Debug)]
+pub struct BackgroundTask {
+    identifier: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    expired: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl BackgroundTask {
+    /// Begin on the main thread before starting a checkpoint worker.
+    /// `None` means UIKit did not grant background time; periodic recovery still matters.
+    pub fn begin(name: &str) -> Option<Self> {
+        use objc2_foundation::{MainThreadMarker, NSString};
+        use objc2_ui_kit::{UIApplication, UIBackgroundTaskInvalid};
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        };
+        let mtm = MainThreadMarker::new()?;
+        // SAFETY: UIKit's process-lifetime constant.
+        let invalid = unsafe { UIBackgroundTaskInvalid };
+        let identifier = Arc::new(AtomicUsize::new(invalid));
+        let expired = Arc::new(AtomicBool::new(false));
+        let expiry_identifier = identifier.clone();
+        let expiry_flag = expired.clone();
+        let handler = block2::RcBlock::new(move || {
+            expiry_flag.store(true, Ordering::Release);
+            Self::end_on_main(&expiry_identifier);
+        });
+        let name = NSString::from_str(name);
+        // SAFETY: The checked main thread starts a UIKit task. UIKit copies its expiration block.
+        let id = unsafe {
+            UIApplication::sharedApplication(mtm)
+                .beginBackgroundTaskWithName_expirationHandler(Some(&name), Some(&handler))
+        };
+        if id == invalid {
+            return None;
+        }
+        identifier.store(id, Ordering::Release);
+        Some(Self {
+            identifier,
+            expired,
+        })
+    }
+
+    /// Whether UIKit's finite background allowance has expired.
+    pub fn expired(&self) -> bool {
+        self.expired.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Finish the lease. Equivalent to dropping it on any thread.
+    pub fn finish(self) {}
+
+    fn end_on_main(identifier: &std::sync::atomic::AtomicUsize) {
+        use objc2_foundation::MainThreadMarker;
+        use objc2_ui_kit::{UIApplication, UIBackgroundTaskInvalid};
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        // SAFETY: UIKit's process-lifetime constant; actual API access is checked main-thread-only.
+        let invalid = unsafe { UIBackgroundTaskInvalid };
+        let id = identifier.swap(invalid, std::sync::atomic::Ordering::AcqRel);
+        if id != invalid {
+            // SAFETY: This identifier was granted by UIKit and atomically consumed exactly once.
+            unsafe { UIApplication::sharedApplication(mtm).endBackgroundTask(id) };
+        }
+    }
+}
+
+impl Drop for BackgroundTask {
+    fn drop(&mut self) {
+        if objc2_foundation::MainThreadMarker::new().is_some() {
+            Self::end_on_main(&self.identifier);
+        } else {
+            let identifier = self.identifier.clone();
+            let block = block2::RcBlock::new(move || Self::end_on_main(&identifier));
+            // SAFETY: NSOperationQueue copies the block. It captures only Send atomic state;
+            // UIKit access happens after end_on_main checks the actual executing main thread.
+            unsafe {
+                objc2_foundation::NSOperationQueue::mainQueue().addOperationWithBlock(&block)
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use super::scene_storage_key;
+
+    #[test]
+    fn persistent_scene_storage_does_not_alias_or_escape_its_directory() {
+        let ids = [
+            "session/one",
+            "session-one",
+            "session_one",
+            "../one",
+            "é",
+            "e",
+            "A",
+            "a",
+        ];
+        let keys: std::collections::BTreeSet<_> =
+            ids.iter().map(|id| scene_storage_key(id)).collect();
+        assert_eq!(keys.len(), ids.len());
+        assert!(keys
+            .iter()
+            .all(|key| key.bytes().all(|byte| byte.is_ascii_hexdigit())));
+        assert_eq!(scene_storage_key("A/B"), "412f42");
+    }
 }

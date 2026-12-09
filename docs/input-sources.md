@@ -14,21 +14,26 @@ The input is hostile. An event whose position is not finite is dropped. Every ot
 
 ## What each platform provides
 
-| | Web (`apps/solidcraft-web/src/pointer_stream.rs`) | Desktop (`apps/solidcraft/src/winit_pointers.rs`) |
-|---|---|---|
-| Mouse | yes, with buttons | yes, with buttons |
-| Touch | yes, with pressure and contact size | yes, with force |
-| Pen | tip, eraser, pressure, tangential pressure, tilt, altitude/azimuth, twist, hover | not from winit 0.30 (see below) |
-| Coalesced / predicted samples | yes, where the browser has them | no |
+| | Web (`apps/solidcraft-web/src/pointer_stream.rs`) | Desktop (`apps/solidcraft/src/winit_pointers.rs`) | Native iPad (same winit adapter) |
+|---|---|---|---|
+| Mouse | yes, with buttons | yes, with buttons | yes, where winit reports them |
+| Touch | yes, with pressure and contact size | yes, with force | yes, separate from Pencil |
+| Pen | tip, eraser, pressure, tangential pressure, tilt, altitude/azimuth, twist, hover | not from winit 0.30 (see below) | Pencil tip, pressure and altitude |
+| Coalesced / predicted samples | yes, where the browser has them | no | no |
 
 The web app reads the canvas's PointerEvents (`pointerdown`, `pointermove`, `pointerup`, `pointercancel`, `pointerover`, `pointerleave`, `getCoalescedEvents`, `getPredictedEvents`) in the window's capture phase, before eframe's listeners run a frame. It also reads Safari's `touchType` to tell which egui touches are an Apple Pencil's. The canvas has `touch-action: none`, so the browser doesn't take pen or finger gestures for scrolling or zooming the page. Button tracking for eframe (`mouse_buttons.rs`) is a separate problem and stays there.
 
 The desktop app gets every main-window event from eframe (`App::repaint_on_window_event`). winit 0.30 has no pen events. On Windows a pen's `WM_POINTER` messages arrive as touches, with the pen's pressure as their force. On macOS and X11 a tablet pen moves the mouse, and Wayland's tablet protocol isn't read. So on the desktop the pen's tilt, twist, barrel buttons, eraser and hover are missing, and on Windows a pen shows up as a touch. Fixing that needs native pen input, without patching winit or egui.
 
+The native iPad host reuses the winit adapter. On iOS, winit sets `Force::Calibrated::altitude_angle` only for `UITouchType::Pencil`; the adapter uses that explicit platform distinction to report `Source::Pen`. It remembers the source until release or cancellation, even when a later event has no force data, and names the matching egui touch so Pencil mode excludes it from finger navigation. A pressure-sensitive finger stays a finger. This distinction is enabled only on iOS; desktop input retains its existing classification. The native bridge also forwards hover position and available hover angles, plus the system-preferred double-tap and squeeze actions. Coalesced and predicted touch samples are not exposed. Physical Pencil behavior still needs hardware verification; Simulator tests cannot certify it.
+
+Native frames also set `native_touch_pointer`: egui-winit normally gives its mouse mirror to the first touch, which may be a resting finger. While a Pencil is down, the shared raw-input hook derives the widget pointer from that typed Pencil stream and keeps finger touches for navigation. A finger cannot take its pointer position or release it. Pencil cancellation and primary finger cancellation discard the held widget press without manufacturing a click; cancelling a palm cannot release an active Pencil. Focus loss and background occlusion discard all contacts, pending taps and navigation ownership.
+
 ## Behaviour that reads the source
 
 - Pen selection uses the reported source, with Pencil mode on or off: taps toggle picks, empty taps clear, and double-taps select the whole body or sketch (`pencil.rs`, `viewport.rs`). Pencil mode controls finger navigation and double-taps. Pen presses and lifts, fingers going down and mirrored pen touches all come from the stream.
-- Palm rejection (Pencil mode only): one touch that lands while the pen tip is down is a palm. It doesn't click, it doesn't move the view, and it isn't a finger tap, until it lifts. If a second touch lands while that palm is still down, both become fingers of one gesture, so two fingers still pan and pinch-zoom the view while the pen stays down. A palm that landed on a panel can't take the view this way. With Pencil mode off nothing changes.
+- Pencil mode (web and native iPad): a pen selects and draws, finger drags move the view (`pencil.rs`). In tablet layout, a short single-finger tap also selects through the common picker: model edges have a 14-point reach, compared with the mouse's ordinary 6 points. Tapping another edge adds it; tapping a selected edge removes it. Movement beyond the camera's 6-point drag threshold, multiple fingers, cancellation and Pencil strokes cannot become selection taps.
+- Palm rejection (Pencil mode only): one touch resting on the screen when the pen tip is down is a palm, including a finger that arrived before the Pencil. It doesn't click, move the view or become a tap until it lifts. If a second touch lands while that palm is still down, both become fingers of one gesture, so two fingers still pan and pinch-zoom while the pen stays down. A palm that landed on a panel can't take the view this way. Tablet Finger mode lets fingers use drawing tools again even after a Pencil has been used.
 - Sketch entry (`pencil::sketch_stroke`): with no tool or sketch open, a bare pen tip can start drawing on a picked planar face or visible plane. The pen starts drawing when egui recognizes a drag. Short taps still select. The first stroke becomes a line, and the view turns to face the sketch after lift. A stroke that starts in empty space still box-selects, even if it crosses a face later. This works without Pencil mode.
 - Mouse behaviour is the same as before. egui's events for the mouse are untouched.
 

@@ -273,13 +273,22 @@ fn commit(k: &mut EndPlate, params: Value, face: bool) {
     c.last = Some((k.params.clone(), k.face));
 }
 
+/// Whether the shared Undo or Redo controls can take a local sketch edit without discarding
+/// a pending drag or a parameter changed outside this sketch.
+pub(crate) fn available(k: &EndPlate, back: bool) -> bool {
+    let c = &k.canvas;
+    c.big.drag.is_none()
+        && c.last.as_ref().is_some_and(|(p, f)| *p == k.params && *f == k.face)
+        && if back { !c.undo.is_empty() } else { !c.redo.is_empty() }
+}
+
 /// Undo (`back`) or Redo of the last sketch edit while the editor is open: false when there is
 /// none to take back or again (or a drag is under way), and the key then works as before.
 pub(crate) fn step(k: &mut EndPlate, back: bool) -> bool {
-    let c = &mut k.canvas;
-    if c.big.drag.is_some() || c.last.as_ref().is_none_or(|(p, f)| *p != k.params || *f != k.face) {
+    if !available(k, back) {
         return false;
     }
+    let c = &mut k.canvas;
     let Some((params, face)) = (if back { c.undo.pop() } else { c.redo.pop() }) else { return false };
     let now = (std::mem::replace(&mut k.params, params), std::mem::replace(&mut k.face, face));
     if back { &mut c.redo } else { &mut c.undo }.push(now);

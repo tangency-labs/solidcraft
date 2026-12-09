@@ -1056,9 +1056,11 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // Pencil mode assigns finger gestures to navigation even when the separate preference is off.
     // Without a pen a finger is the only pointer, so a tool or a dialog keeps it; with a pen (one
     // used since the app started, or Pencil mode) the pen does their work and fingers move the view.
-    let pen = app.pen_seen || app.preferences.pencil_mode;
+    // The tablet's explicit Finger mode lets fingers use tools again after a Pencil was used.
+    let pen = app.preferences.pencil_mode || (!app.preferences.tablet_layout && app.pen_seen);
+    let finger_tool = crate::pencil::finger_uses_tool(app);
     let touch_enabled = (app.preferences.touchscreen_navigation || app.preferences.pencil_mode)
-        && (pen || (app.tool.is_none() && app.dialog.is_none()))
+        && (pen || finger_tool || (app.tool.is_none() && app.dialog.is_none()))
         && app.viewport.context_menu.is_none();
     let had_touch = app.viewport.touch.owned;
     // Pencil mode's palms (a touch that landed while the pen tip was down) stay out of the
@@ -1078,11 +1080,18 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             }))
         });
     }
-    let sources = TouchSources { ignore: &ignore, promote: &app.viewport.fingers.promote_now, holding: crate::select_other::holding(app) };
+    let sources = TouchSources {
+        ignore: &ignore,
+        promote: &app.viewport.fingers.promote_now,
+        tool_input: finger_tool,
+        holding: crate::select_other::holding(app),
+    };
     // Keep the pivot through lift, before the contact tracker resets its twist.
     let touch_twisting = app.preferences.touch_twist_turns && app.viewport.touch.owned && app.viewport.touch.twist.turning;
     let touch_flat = app.viewport.touch.twist_flat.unwrap_or_else(|| app.cam.aligned_standard_view(1e-4).is_some());
-    let touch = app.viewport.touch.frame(ui, resp.rect, &[axes, readout.unwrap_or(Rect::NOTHING)], inside, touch_enabled, caps.orbit, sources);
+    // Every contact must start off controls, including a second finger joining a canvas gesture.
+    let touch =
+        app.viewport.touch.frame(ui, resp.rect, &[axes, nav_bar, readout.unwrap_or(Rect::NOTHING)], inside, touch_enabled, caps.orbit, sources);
 
     // ---- navigation ----
     let trackpad_pan = app.preferences.trackpad_pans();
@@ -2413,6 +2422,8 @@ pub(crate) struct TouchNavigation {
     origin: Option<Pos2>,
     mode: Option<NavMode>,
     multiple: bool,
+    /// One finger belongs to a tablet sketch tool; only two fingers take navigation.
+    tool_input: bool,
     twist: TouchTwist,
     twist_flat: Option<bool>,
 }
@@ -2521,6 +2532,7 @@ struct TouchSources<'a> {
     ignore: &'a [(egui::TouchDeviceId, egui::TouchId)],
     /// Touches left out until now that join the gesture this frame, where each is now.
     promote: &'a [(egui::TouchDeviceId, egui::TouchId, Pos2)],
+    tool_input: bool,
     /// A hold owns one pointer. Keep tracking contacts so a second finger can still navigate.
     holding: bool,
 }
@@ -2528,7 +2540,7 @@ struct TouchSources<'a> {
 impl TouchNavigation {
     /// Touchscreen navigation has the fingers now: their presses are its, not a tool's.
     pub(crate) fn owned(&self) -> bool {
-        self.owned
+        self.owned && (!self.tool_input || self.multiple)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2545,6 +2557,12 @@ impl TouchNavigation {
         if !enabled || !ui.input(|i| i.focused) {
             *self = Self::default();
             return TouchMotion::default();
+        }
+        // A resting finger can become a palm when a Pencil lands after it. Forget its prior
+        // navigation position so it cannot move the camera or jump when promoted later.
+        self.contacts.retain(|(device, id, _)| !sources.ignore.contains(&(*device, *id)));
+        if self.contacts.is_empty() && !sources.ignore.is_empty() {
+            *self = Self::default();
         }
         let before = self.contacts.clone();
         let old_mode = self.mode;
@@ -2587,6 +2605,7 @@ impl TouchNavigation {
                         self.origin = Some(*pos);
                         self.mode = None;
                         self.multiple = false;
+                        self.tool_input = sources.tool_input;
                     }
                     if !visible(*pos) {
                         self.owned = false;
@@ -2595,6 +2614,8 @@ impl TouchNavigation {
                         self.owned = false;
                     } else if !self.contacts.iter().any(|(d, t, _)| d == device_id && t == id) {
                         self.contacts.push((*device_id, *id, *pos));
+                        // Keep this even if the second finger also lifts in this frame.
+                        self.multiple |= self.tool_input && self.contacts.len() >= 2;
                     }
                 }
                 egui::TouchPhase::Move => {
@@ -2702,6 +2723,7 @@ impl TouchNavigation {
                 self.multiple = true;
                 self.mode = Some(NavMode::Pan);
             } else if !self.multiple
+                && !self.tool_input
                 && !sources.holding
                 && let Some(origin) = self.origin
             {
@@ -6559,7 +6581,7 @@ mod tests {
         let mut time = 0.0;
         let mut touch = super::TouchNavigation::default();
         let palm = [(egui::TouchDeviceId(1), egui::TouchId(1))];
-        let sources = super::TouchSources { ignore: &palm, promote: &[], ..Default::default() };
+        let sources = super::TouchSources { ignore: &palm, ..Default::default() };
         touch_motion_frame_with(&mut touch, &ctx, vec![finger(1, Start, 300.0, 300.0)], &mut time, rect, sources);
         for step in 1..6 {
             let x = 300.0 + 20.0 * step as f32;
@@ -6585,7 +6607,7 @@ mod tests {
             vec![finger(1, Start, 300.0, 300.0)],
             &mut time,
             rect,
-            super::TouchSources { ignore: &palm, promote: &[], ..Default::default() },
+            super::TouchSources { ignore: &palm, ..Default::default() },
         );
         let promote = [(egui::TouchDeviceId(1), egui::TouchId(1), egui::pos2(300.0, 300.0))];
         touch_motion_frame_with(
@@ -6594,7 +6616,7 @@ mod tests {
             vec![finger(2, Start, 400.0, 300.0)],
             &mut time,
             rect,
-            super::TouchSources { ignore: &[], promote: &promote, ..Default::default() },
+            super::TouchSources { promote: &promote, ..Default::default() },
         );
         assert_eq!(touch.contacts.len(), 2);
         let motion = touch_motion_frame(&mut touch, &ctx, vec![finger(1, Move, 280.0, 310.0), finger(2, Move, 440.0, 310.0)], &mut time, rect);

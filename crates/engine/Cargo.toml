@@ -26,6 +26,8 @@ mesh-convert = ["solidcraft-doc/mesh-convert"]
 # through their dev-dependency on solidcraft-io.
 cadir = ["solidcraft-io/cadir"]
 plugins = ["dep:craft-plugin-wasm"]
+# Explicit local simulator development only; never enabled by an iPad beta/device build.
+ios-development-plugins = ["plugins"]
 # Optional authored texture/HDR bytes; the command registry and metadata remain available.
 bundled-render-library = []
 raytrace-cpu = ["solidcraft-render/raytrace-cpu"]
@@ -170,18 +172,22 @@ craft-plugin-wasm = { workspace = true, optional = true }
 # Every shipped app ships stripped and carries a symbol index for its crash reports instead
 # (src/crash_symbols.rs, docs/crash-reports.md): capture the frames' addresses, read the index, and
 # demangle the names it holds.
-backtrace = "0.3"
 flate2 = "1"
 rustc-demangle = "0.1"
-# Shared GitHub fetches for plugin installation and desktop updates.
-ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dev-dependencies]
 craft-plugin-wasm = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 wat = "1"
+
+[target.'cfg(all(any(unix, windows), not(any(target_os = "ios", target_os = "android"))))'.dependencies]
+# Desktop downloads are not available in mobile hosts; do not link their TLS implementation.
+ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# The symbol-index helper uses desktop dyld APIs unavailable in libc on iOS.
+# Mobile hosts use std::backtrace for ordinary unstripped development binaries.
+backtrace = "0.3"
 
 # Most integration tests share one binary, tests/integration.rs, which takes each file in tests/ as
 # a module: every test binary links this crate and everything below it, which took minutes and about

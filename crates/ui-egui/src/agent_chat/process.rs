@@ -186,6 +186,9 @@ impl AgentProcess {
         env_remove: &[&str],
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<AgentProcess, String> {
+        if cfg!(target_os = "android") {
+            return Err(tr!("android.agents.desktop_unavailable").to_string());
+        }
         let Some((program, args)) = argv.split_first() else { return Err("no agent command".into()) };
         let mut cmd = super::discover::command_for(std::path::Path::new(program));
         cmd.args(args).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -293,7 +296,7 @@ impl Drop for AgentProcess {
 }
 
 #[cfg(test)]
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 mod tests {
     use super::*;
 
@@ -379,5 +382,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(!alive(helper) && !alive(leader), "leader {leader} or helper {helper} still running");
+    }
+}
+
+#[cfg(test)]
+#[cfg(target_os = "android")]
+mod android_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_agents_are_refused_before_a_child_process_starts() {
+        let result = AgentProcess::spawn(&["/system/bin/sh".into(), "-c".into(), "exit 0".into()], &std::env::temp_dir(), &[], || {});
+        assert!(matches!(result, Err(error) if error == tr!("android.agents.desktop_unavailable")));
     }
 }

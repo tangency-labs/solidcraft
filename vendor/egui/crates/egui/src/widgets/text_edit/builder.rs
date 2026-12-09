@@ -997,10 +997,33 @@ impl<'t> TextEdit<'t> {
         };
 
         let should_paint_ime_visuals_the_legacy_way = ui.visuals().ime_composition.legacy_visuals;
+        let visible = ui.is_rect_visible(inner_rect);
+        let has_focus = ui.memory(|mem| mem.has_focus(id));
+        let primary_cursor_rect =
+            has_focus.then(|| state.cursor.range(&galley)).flatten().map(|range| {
+                cursor_rect(&galley, &range.primary, row_height)
+                    .translate(galley_pos.to_vec2() - vec2(galley.rect.left(), 0.0))
+            });
+        // SolidCraft: a docked mobile keyboard can clip its focused edit while the dialog reflows.
+        // Culling that edit's IME output would hide the keyboard again.
+        let keep_clipped_ime = cfg!(any(target_os = "ios", target_os = "android"))
+            && ui.is_visible()
+            && ui.is_enabled()
+            && has_focus
+            && interactive
+            && text.is_mutable()
+            && ui.memory(|mem| mem.owns_ime_events(id));
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let ime_clip_changed = {
+            let clip = keep_clipped_ime.then(|| ui.clip_rect());
+            let changed = state.ime_clip_rect != clip;
+            state.ime_clip_rect = clip;
+            changed
+        };
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        let ime_clip_changed = false;
 
-        if ui.is_rect_visible(inner_rect) {
-            let has_focus = ui.memory(|mem| mem.has_focus(id));
-
+        if visible {
             if has_focus
                 && (state.cursor_purpose.is_selection() || should_paint_ime_visuals_the_legacy_way)
                 && let Some(cursor_range) = state.cursor.range(&galley)
@@ -1015,15 +1038,9 @@ impl<'t> TextEdit<'t> {
                 text_color,
             );
 
-            if has_focus && let Some(cursor_range) = state.cursor.range(&galley) {
-                let primary_cursor_rect = cursor_rect(&galley, &cursor_range.primary, row_height)
-                    .translate(galley_pos.to_vec2() - vec2(galley.rect.left(), 0.0));
-
-                if response.changed() || selection_changed {
-                    // Scroll to keep primary cursor in view:
-                    ui.scroll_to_rect(primary_cursor_rect, None);
-                }
-
+            if let (Some(primary_cursor_rect), Some(cursor_range)) =
+                (primary_cursor_rect, state.cursor.range(&galley))
+            {
                 if text.is_mutable() && interactive {
                     let now = ui.input(|i| i.time);
                     if response.changed() || selection_changed {
@@ -1068,26 +1085,34 @@ impl<'t> TextEdit<'t> {
                             }
                         }
                     }
-                    if ui.memory(|mem| mem.owns_ime_events(id)) {
-                        // Set IME output (in screen coords) when text is editable and visible
-                        let to_global = ui
-                            .ctx()
-                            .layer_transform_to_global(ui.layer_id())
-                            .unwrap_or_default();
-                        ui.output_mut(|o| {
-                            o.ime = Some(crate::output::IMEOutput {
-                                purpose: if password {
-                                    IMEPurpose::Password
-                                } else {
-                                    IMEPurpose::Normal
-                                },
-                                rect: to_global * inner_rect,
-                                cursor_rect: to_global * primary_cursor_rect,
-                                should_interrupt_composition: false,
-                            });
-                        });
-                    }
                 }
+            }
+        }
+
+        if let Some(primary_cursor_rect) = primary_cursor_rect {
+            if (visible && (response.changed() || selection_changed))
+                || (keep_clipped_ime
+                    && ime_clip_changed
+                    && !ui.clip_rect().contains_rect(primary_cursor_rect))
+            {
+                // Reflow reveals the caret; ordinary user scrolling does not snap back.
+                ui.scroll_to_rect(primary_cursor_rect, None);
+            }
+            if (visible || keep_clipped_ime)
+                && text.is_mutable()
+                && interactive
+                && ui.memory(|mem| mem.owns_ime_events(id))
+            {
+                let to_global =
+                    ui.ctx().layer_transform_to_global(ui.layer_id()).unwrap_or_default();
+                ui.output_mut(|o| {
+                    o.ime = Some(crate::output::IMEOutput {
+                        purpose: if password { IMEPurpose::Password } else { IMEPurpose::Normal },
+                        rect: to_global * inner_rect,
+                        cursor_rect: to_global * primary_cursor_rect,
+                        should_interrupt_composition: false,
+                    });
+                });
             }
         }
 
@@ -1503,6 +1528,12 @@ fn events(
                         after_chars,
                     } => Some(CursorMutation::ImeCompositionCursorRange(
                         text.delete_surrounding_chars(cursor_range, *before_chars, *after_chars),
+                    )),
+                    ImeEvent::DeleteSurroundingUtf16 {
+                        before_units,
+                        after_units,
+                    } => Some(CursorMutation::ImeCompositionCursorRange(
+                        text.delete_surrounding_utf16(cursor_range, *before_units, *after_units),
                     )),
                 }
             }
