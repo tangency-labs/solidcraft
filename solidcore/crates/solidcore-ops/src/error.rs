@@ -904,6 +904,11 @@ impl Error {
                 OffsetRefusal::PastSide { largest } => {
                     resize(*largest, Distance, Bound::AtMost, true, None)
                 }
+                // a thread land first closes inside `limit`: a magnitude below its lower end keeps
+                // every land open (the refusal's own advice)
+                OffsetRefusal::SectionOrderLost { limit: [lo, _], .. } => {
+                    resize(*lo, Distance, Bound::AtMost, false, None)
+                }
                 // the kernel's `OffsetCollapses`, whose wall it bounds only within the
                 // resolution (a collapse) or only near one width (walls meeting across, which
                 // build again past it); a smaller draft angle
@@ -3215,6 +3220,13 @@ mod remedy_tests {
             (
                 offset(OffsetRefusal::FaceCloses { largest: 0.4 }),
                 UNSUPPORTED,
+            ),
+            (
+                offset(OffsetRefusal::SectionOrderLost {
+                    distance: 0.5,
+                    limit: [0.3, 0.31],
+                }),
+                Some(open(0.3, Distance, Bound::AtMost)),
             ),
             // the kernel's kind `Unsupported`
             (
