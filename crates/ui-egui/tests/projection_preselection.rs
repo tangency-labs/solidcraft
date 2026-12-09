@@ -122,7 +122,7 @@ fn external_point_drag_and_delete_cannot_edit_same_named_local_point() {
 #[test]
 fn axis_and_plane_preselection_projects_as_one_command() {
     let (mut h, _) = setup();
-    h.app.session.selection = vec![Sel::Axis { name: "X".into() }, Sel::Plane { name: "YZ".into() }];
+    h.app.session.selection = vec![Sel::Axis { name: "X".into(), feature: None }, Sel::Plane { name: "YZ".into(), feature: None }];
     let undo = h.app.session.undo.len();
     h.step(&json!({"start":"sketch.project"})).unwrap();
     assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", h.app.status);
@@ -154,7 +154,7 @@ fn mixed_local_and_external_selection_keeps_ordinary_project_picking() {
 #[test]
 fn oversized_preselection_does_not_silently_project_a_subset() {
     let (mut h, _) = setup();
-    h.app.session.selection = vec![Sel::Axis { name: "X".into() }; 1001];
+    h.app.session.selection = vec![Sel::Axis { name: "X".into(), feature: None }; 1001];
     let before = h.app.session.doc.to_json();
     let undo = h.app.session.undo.len();
     h.step(&json!({"start":"sketch.project"})).unwrap();

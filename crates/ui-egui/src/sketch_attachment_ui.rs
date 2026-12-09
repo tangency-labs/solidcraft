@@ -176,10 +176,12 @@ fn picked_plane(app: &SolveApp) -> Option<Sel> {
 fn pick(app: &SolveApp, selection: &Sel) -> Option<(Value, String)> {
     match selection {
         Sel::Face { .. } => Some((face_plane(app, selection)?, face_label(app, selection))),
-        Sel::Plane { name } => {
-            let known = Plane::named(name).is_some()
-                || app.session.doc.find_feature(name).is_some_and(|feature| matches!(feature.kind, FeatureKind::ConstructionPlane { .. }));
-            known.then(|| (json!(name), app.preferences.origin_plane_names.label(name).to_owned()))
+        Sel::Plane { name, feature } => {
+            // A construction plane by its id when the pick carries one: another can share its name (#28984).
+            let key = Sel::pick_key(name, *feature);
+            let known = (feature.is_none() && Plane::named(name).is_some())
+                || app.session.doc.find_feature(&key).is_some_and(|feature| matches!(feature.kind, FeatureKind::ConstructionPlane { .. }));
+            known.then(|| (json!(key), app.preferences.origin_plane_names.label(name).to_owned()))
         }
         _ => None,
     }

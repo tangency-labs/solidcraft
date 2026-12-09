@@ -399,6 +399,12 @@ fn construct<'a>(st: &'a ModelState, name: &str) -> Result<&'a ConstructGeom> {
     st.construct.iter().find(|c| c.name == name).map(|c| &c.geom).ok_or_else(|| DocError::Unknown(format!("construction `{name}`")))
 }
 
+/// The component of the feature that made the construction [`construct`] finds by `name`, whose
+/// frame its geometry is in. A name it does not find reads as the reading feature's component.
+fn construct_owner(ctx: &Ctx, name: &str) -> u64 {
+    ctx.st.construct.iter().find(|c| c.name == name).and_then(|c| ctx.doc.feature(c.feature)).map_or(ctx.component, |f| f.component)
+}
+
 /// The body and face a face reference picks, as the model is now.
 pub(crate) fn face_pick<'a>(st: &'a ModelState, g: &GeoRef) -> Result<(&'a ModelBody, usize)> {
     match g {
@@ -1239,7 +1245,19 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
             let plane = crate::eval::construction_planes_in_frame(ctx.doc, ctx.st, ctx.component, plane)?;
             Ok(ObjectAt::Plane(ctx.doc.resolve_plane_in(ctx.vals, &plane, ctx.depth + 1, ctx.component, Some(ctx.st))?))
         }
-        g @ (GeoRef::ConstructPoint { .. } | GeoRef::Origin) => Ok(ObjectAt::Point(point(ctx, g)?)),
+        // A construction point of another component, where that component puts it, as for a plane.
+        g @ GeoRef::ConstructPoint { name } => {
+            let p = point(ctx, g)?;
+            let owner = construct_owner(ctx, name);
+            if owner == ctx.component || ctx.doc.occurrences.is_empty() {
+                return Ok(ObjectAt::Point(p));
+            }
+            let inverse =
+                crate::mat_inverse(&ctx.doc.component_transform(ctx.component)).ok_or_else(|| bad("the feature's component frame is invalid"))?;
+            let relative = crate::mat_mul(&inverse, &ctx.doc.component_transform(owner));
+            Ok(ObjectAt::Point(crate::apply_point(&relative, p)))
+        }
+        GeoRef::Origin => Ok(ObjectAt::Point(point(ctx, &GeoRef::Origin)?)),
         _ => Err(bad("not supported yet: To / From Object on this reference; give a plane or a construction point")),
     }
 }
