@@ -762,3 +762,118 @@ only after the user starts it, and always gives them back on Escape.
 
 A docked panel showing a screen (the same frames in a plugin panel, with the pointer) builds on the
 same worker and contract, as its own small step.
+
+## Amendment 6: overlay play
+
+| | |
+|---|---|
+| Status | Draft, open for comment |
+| Started | 2026-12-09 |
+| Builds on | Amendment 5, view overlays (#27798) |
+| Implements | `shaders@0.3` |
+
+Amendment 5 lets a plugin character live over the view: it walks, naps, climbs the edges of panels
+and menus, and can be clicked. Three more kinds of play come up as soon as it does: riding the
+pointer and falling off when it is shaken, hiding behind the part or in a hole in it, and
+getting bored when nobody has touched the app for a while and spinning the view. The first needs
+nothing new. The other two each add one small, generic thing with its own switch, so each can be
+agreed or turned down on its own. Like amendment 5, this is additive and needs the owner's yes before any code.
+
+### Riding the pointer
+
+A character hops onto the pointer, hangs from it by its front paws and swings as the pointer moves;
+shake the pointer hard and it lets go, falls, turns in the air and lands on its feet. All of that
+is the shader's own: `sc.pointer` gives the pointer, `sc.time` and `sc.frame` the step, and the
+`state` grid from `shaders@0.2` keeps the swing, the speed and the fall from frame to frame. The
+host adds nothing. When the pointer leaves the view, `sc.pointer` becomes (-1, -1) and the shader
+lets go. A study of it keeps its whole state in 15 numbers (where it is, how fast it moves and
+turns, the pointer's last place and speed, and a timer), and in 200 random shakes it landed on its
+feet every time, because it finishes turning upright before it may touch down. The shader is not
+told the pointer's shape or whether a tool is running, and doesn't need to be.
+
+The one thing riding could break is clicking, since the sprite sits under the pointer the whole
+time. Amendment 5's click rule already covers it: a box that has carried the pointer takes no
+clicks until the pointer is outside it, so every click while it rides goes to the view.
+
+### The shape of the model
+
+So that a character can hide behind the part, walk along its outline, sit on its faces or duck into
+a hole, the host may give an overlay a coarse depth picture of the model as it is on screen. It is
+generic: the host says nothing about what is a hole, a face or an edge. The shader finds what it
+wants in the picture itself.
+
+```wgsl
+var sc_depth: texture_2d<f32>;  // 1 texel per 4 points of the view; 0 where there is no model,
+                                // else 1/255..1 from the nearest to the farthest visible model point
+```
+
+| | |
+|---|---|
+| What it holds | One value per 4 by 4 points of the view: how far the visible model is there, stored in 8 bits. 0 means no model (background, grid, sketches and every other overlay). Other values run from 1/255 for the nearest visible point to 1 for the farthest, for this frame, so the picture has no size or scale: a part 10 mm or 10 m across gives the same picture at the same zoom. |
+| What it never holds | Colours, materials, names, ids, edges, sketch geometry, hidden bodies or anything behind the nearest face. Nothing about the model that the person can't see on screen. |
+| When | Updated when the view or the model changes, at most every frame. Every texel is 0 whenever the switch below is off. Never in renders, exported pictures or prints. |
+| Who gets it | Only an `overlay` shader whose manifest entry asks with `"depth": true`, and only while the person has turned on a second switch under it in Preferences › Plugins, "Let it see the shape of the model" (`overlay_depth`, off by default). The plugin's own code never gets it: the host binds it to the shader only, and a shader's output is pixels and its `state` grid, which stays on the graphics card and is never handed to the plugin. |
+| Drawing | Unchanged: the same boxes and band as amendment 5. The shader uses the picture to leave out the parts of its character that are behind the model; it never draws on the depth picture itself. |
+
+Why this is safe enough to propose: it is the first thing an overlay learns about the model. It
+shows the visible shape coarsely (a 1920 by 1080 view gives 480 by 270 values in 256 steps) with
+no scale and no meaning attached, so it says less than the screen already shows. A shader has no
+network, no files and no way to send what it knows back to the plugin's code, so the picture can
+only ever become pixels in the overlay's boxes. Because it is model data, it is its own decision,
+with its own switch; nothing else in this amendment depends on it.
+
+### Turning the view while idle
+
+So that a bored character can bat the view gizmo and set the view spinning, the host can turn the
+view slowly while nobody is using the app, and puts it back exactly on the first touch.
+
+```wgsl
+fn idle_turn() -> f32  // optional: degrees per second about the view's vertical axis, 0 for none
+```
+
+| | |
+|---|---|
+| Finding the gizmo | Amendment 5's edges gain `kind` 3: the view gizmo (the orientation axes and the button above them), listed like a floating bar. |
+| When it turns | Only when all of these hold: the switch below is on; nothing has been pressed, moved, scrolled or touched in the app for 5 minutes; the window is in front; no tool, command, dialog or menu is open; reduced motion is off; and `idle_turn()` returned a value other than 0 (read back a frame late, as the click box is). The speed is clamped to 30 degrees per second, and the turn stops by itself after two full turns. |
+| How | The host turns the camera about the view's vertical axis through its orbit centre, through the one camera path (`navigation::handle`), as an orbit with the pointer would. The plugin never moves the camera itself. |
+| Putting it back | On the first input of any kind, the host first restores the exact view it saved when the turn began (position, target, up direction, projection and zoom), then handles that input as usual. The turn never enters undo, never marks the design changed, and never changes a saved or named view. |
+| Who gets it | Only an `overlay` shader whose manifest entry asks with `"idle_turn": true`, while the person has turned on "Let it turn the view when I'm away" under it in Preferences › Plugins (`overlay_idle_turn`, off by default). Renders, exports and prints never see a turned view, since nothing renders while it is idle and the view is restored before any command runs. |
+
+### Tests
+
+Each on the desktop renderer, with test overlays:
+
+1. **Riding takes no clicks.** A click target that follows the pointer for half a second is
+   clicked with the pointer still in it: the view picks, `sc.clicks` is unchanged.
+2. **The depth picture is coarse.** For a 1920 by 1080 point view, `sc_depth` is 480 by 270, every
+   value is a multiple of 1/255, background and sketches are 0, and a body hidden behind another
+   adds nothing.
+3. **It has no scale.** The same part at 1x and 1000x, each zoomed to fit, gives byte-equal depth
+   pictures.
+4. **It stays off.** Every texel is 0 with the switch off or with `"depth"` missing from the
+   manifest, and a render, an exported picture and a print are byte-equal with it on and off.
+5. **It never reaches the plugin.** No call, event or value the plugin's code receives changes
+   when the depth picture is switched on.
+6. **The idle turn waits.** With the switch on and `idle_turn()` returning 20, the view does not
+   turn before 5 minutes without input, while a tool or dialog is open, with reduced motion on, or
+   with the switch off.
+7. **The idle turn undoes itself.** After a turn of any length, one pointer move restores the
+   camera exactly (bit-equal position, target, up, projection, zoom), the undo history and the
+   design's changed state are as before, and every saved view is unchanged.
+8. **The idle turn is capped.** `idle_turn()` returning 1000 turns at 30 degrees per second, and
+   the turn stops after 720 degrees.
+
+### Alternatives considered
+
+- **Only a pretend spin.** The character could paw at the gizmo while the gizmo wiggles as a
+  picture and the view stays still. The gizmo is host UI, so the host would have to animate its
+  own controls on a plugin's behalf, which puts the character's behaviour back in the host.
+- **A camera command for plugins.** A plugin able to turn the view at any time could leave the
+  view somewhere the person did not choose. The idle turn happens only while nobody is there, and
+  is always put back.
+- **A list of holes.** The host could list round holes as outlines on screen. That is a cat's
+  need dressed as API: it helps one game and nothing else, and every new trick (sit on a face,
+  walk the silhouette, hide behind a boss) would need another list. A coarse depth picture with no
+  meaning attached serves all of them.
+- **The full-resolution depth buffer or model data.** More than any character needs; the
+  quarter-size, 8-bit, scale-free picture is enough to hide and climb convincingly.
