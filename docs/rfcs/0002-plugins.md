@@ -288,3 +288,120 @@ Phase 1 therefore builds the host as `craft-plugin` plus `craft-plugin-wasm` aga
 8. **Result annotations.** Text a plugin adds to command results can steer a model, so it needs its own threat model.
 9. **Recorded macros.** A plugin kind or a core feature?
 10. **Version numbers.** Decided: `craft:plugin@0.1.0`.
+
+## Amendment 1: plugin features, a first phase
+
+| | |
+|---|---|
+| Status | Draft, open for comment |
+| Started | 2026-12-09 |
+| Discussion | [#20885](https://github.com/tangency-labs/solidcraft/issues/20885) |
+| Implements | `features@0.1`, the first part of phase 3 |
+
+Section 4 plans parametric plugin features for "Later", and phase 3 lists them without a shape.
+This amendment proposes the smallest first part, so the cases waiting on it can start. It is a
+design proposal and needs the owner's yes before any code.
+
+Five plugins have asked for it in #20885: pipe routing, a PCB board body, woodworking joinery,
+cabinets, and a thread-modelling plugin. The thread case shows the gap most plainly: someone makes
+thread A, adds features after it, and later wants thread B. Today the plugin's output is plain
+features with no memory of how they were made, so the only way is to remove the newer history,
+run the plugin again and redo what came after. What they want is one step in the timeline whose
+parameters they can open and change, with everything after it rebuilt and kept, as for a native
+feature.
+
+### What a plugin declares
+
+```json
+"capabilities": ["features@0.1"],
+"entries": [
+  {"name": "thread", "kind": "feature", "label": "Thread",
+   "input_schema": {"type": "object", "x-solidcraft-icon": "icons/thread.svg",
+                    "properties": {"face": {"type": "string", "format": "face"},
+                                   "size": {"type": "string"}, "pitch": {"type": "number"}}}}
+]
+```
+
+An entry of `"kind": "feature"` is placed in slots and run like any entry. The difference is what
+it leaves behind: one timeline row instead of loose features. Its input schema is an ordinary
+entry schema, so the same form, checks and MCP contract apply. The schema's `x-solidcraft-icon`
+is the row's icon, as it is the entry's icon today.
+
+### The row
+
+| | |
+|---|---|
+| What is stored | A `Plugin` feature row: the plugin id, entry name and version that last ran it, the `api_version`, the parameters, the label and icon, and the recorded script (below). One new file in `crates/doc/src/format/pending/`, as for any format change. |
+| Parameters | Stored as the form left them, expressions included (`Tall - 100 mm`), and picks as persistent names, as a native feature stores them. The host works out the values and the current references before each run, so a change to a design parameter behind an expression reaches the plugin. |
+| Place | The row is added where the timeline's roll marker is, like any feature, and keeps its place. Later rows stay later. |
+| Look | Drawn by the timeline's one code path for rows: the plugin's icon and label, a plugin badge, and the usual failed, suppressed and rolled-back states. |
+| Editing | Edit on the row opens the entry's form, filled with the stored parameters, through the same mechanism that reopens a native command's form. OK changes the stored parameters as one undo step, and the timeline rebuilds from that row through its normal path: everything after it is rebuilt, nothing is removed. |
+
+### Running on rebuild
+
+Whenever the timeline rebuilds through the row (the row was created or edited, or anything before
+it changed), the host calls the entry's `evaluate(params, ctx)` with the worked-out values. The
+plugin builds its result with ordinary model commands through `run`, as a one-shot command does.
+
+| | |
+|---|---|
+| Output | The commands a run issues become the row's own steps, kept inside the row. Each run replaces the row's previous steps and nothing else, so edits the row makes to existing bodies (a cut, a lengthened board) are replayed in place, as a native cut's are. |
+| Names | The row's steps are named after the row and their order (`P12.1`, `P12.2`, ...), so a run that issues the same kinds of command in the same order gives its faces and edges the same names. A chamfer or pattern after the row that points at them keeps working when the parameters change, under the existing naming rules. |
+| What a run may do | Read the model and run model commands. Nothing else: no dialogs, forms, files, plugin storage writes or notices. A run is a pure function of its inputs, so rebuilding twice gives the same result. |
+| Limits | The same fuel, memory and host-call limits as an ordinary call. A run that traps, runs out, or issues a command that fails leaves the row failed with the plugin's message and none of its steps applied. Later rows rebuild as they do after any failed feature. Nothing crashes, and the design still saves and opens. |
+
+### Without the plugin
+
+Phase 1 of plugin features has one fallback, `recorded_script`. After every successful run the
+host stores the exact model commands the run issued, with their worked-out values, in the row.
+When the plugin is missing, turned off, or built for another `api_version`, the host replays
+that list instead of calling the plugin. The geometry comes back as it was last built. The row
+shows a notice naming the plugin, and its parameters can be read but not edited until the plugin
+is back. Opening a design never downloads or runs anything.
+
+A recorded script only holds native commands, which section 4 already asks of a plugin's output.
+If the replay fails because something before the row changed while the plugin was away, the row
+fails with a message, as above.
+
+### Not in this phase
+
+`recorded_mesh`, `suppress_with_warning` and `error_on_rebuild`; rows that insert components or
+library parts (the routing case); re-running when the plugin's own design data changes rather
+than the timeline (the PCB case); more host calls per run than an ordinary call; choosing which
+plugin version a row uses; skipping a run whose inputs have not changed; and the web build. Each
+is a later step on the same row.
+
+### Tests
+
+The repository's tests use a small test plugin, built in the tests, whose feature entry cuts a
+helical groove into a picked cylindrical face from a size and a pitch.
+
+1. **One row, one undo.** Running the entry adds one row with the plugin's icon and label at the
+   roll marker. One Undo removes it and its geometry.
+2. **Edit in place.** With a chamfer on the groove's end and a pattern of the grooved hole after
+   the row, changing size and pitch in the row's form rebuilds both, keeps every later row, and
+   gives the groove's faces the same names. One Undo brings the old groove back.
+3. **Expressions.** A pitch of `P / 4`: changing `P` in Parameters re-runs the row with the new
+   value.
+4. **Upstream changes.** Changing the cylinder's diameter before the row re-runs it.
+5. **No plugin.** With the plugin removed, the design opens, the recorded script replays to the
+   same faces and edges, the row shows its notice, Edit is refused with a message, and a save and
+   reopen keeps the row unchanged. Put the plugin back and Edit works again.
+6. **Failures.** A run that traps, loops past its fuel, or issues a failing command leaves the row
+   failed with its message and none of its steps applied, later rows rebuild, and nothing panics.
+7. **A run stays pure.** Opening a form, writing storage or reading a file during a run is refused.
+8. **Hostile parameters.** The row's stored parameters edited to nonsense in the file never panic
+   on open or rebuild.
+
+The public plugins that offered to test this in #20885 (the joinery and woodwork plugins, whose
+output is already native features) are the first real test beds once the host side exists.
+
+### Alternatives considered
+
+- **Keep today's way: plain features plus an "update" entry.** It is what plugins do now, and it
+  is the problem: the update deletes and re-adds its features at the end of the timeline, so
+  order and later references break.
+- **A recorded macro as a core feature.** It would replay commands but couldn't change them, so
+  thread A could never become thread B.
+- **All four fallbacks at once.** `recorded_script` covers every case in #20885 whose output is
+  native features, which section 4 asks for anyway. The others wait until a plugin needs them.
