@@ -195,7 +195,10 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
         let mut r = if op == BooleanOp::Union {
             sm::boolean_union_constrained(k, ca, cb)?
         } else {
-            sm::boolean(k, ca, cb, operation(op))?.result
+            match sm::boolean(k, ca, cb, operation(op)) {
+                Ok(out) => out.result,
+                Err(e) => return witnesses.refute_open_empty(k, e),
+            }
         };
         after_boolean(k, &mut r)?;
         Ok(match finished(k, r, expect, contract)? {
@@ -400,7 +403,10 @@ fn intersect_pair(
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let witnesses = Witnesses::of(k, &a, &b, BooleanOp::Intersect, expect)?;
-    let mut r = sm::boolean_intersection(k, a, b)?;
+    let mut r = match sm::boolean_intersection(k, a, b) {
+        Ok(r) => r,
+        Err(e) => return witnesses.refute_open_empty(k, e),
+    };
     after_boolean(k, &mut r)?;
     Ok(match finished(k, r, expect, contract)? {
         Done::Empty => witnesses.refute(k),
@@ -438,6 +444,26 @@ impl Witnesses {
             }
         }
         Done::Empty
+    }
+
+    /// Not upstream (#1036): the kernel's refusal of an empty difference or intersection whose
+    /// intersection loop is left open (`LoopLeftOpenAcrossCut` with `empty_result`), which is
+    /// not known to be empty, read as an empty result is: refuted where a vertex of an operand
+    /// shows material, else the kernel's refusal. One reading of what the kernel returned, no
+    /// second boolean. Any other error is the kernel's.
+    fn refute_open_empty(self, k: &Kernel, e: SolidError) -> KernelResult<Done> {
+        if matches!(
+            e.boolean_failure(),
+            Some(BooleanFailure::LoopLeftOpenAcrossCut {
+                empty_result: true,
+                ..
+            })
+        ) {
+            if let refuted @ Done::Refused(_) = self.refute(k) {
+                return Ok(refuted);
+            }
+        }
+        Err(e)
     }
 }
 

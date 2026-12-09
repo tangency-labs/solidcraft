@@ -3127,14 +3127,24 @@ fn editing_stages(
             );
         }
     }
-    // An empty result is left to ops, which refutes it where an operand's vertex shows material.
-    if let (Some(conflict), false) = (open_loop, primary.face_list().is_empty()) {
+    // Not upstream (#1036): an empty difference or intersection with the loop left open is
+    // not known to be empty: its faces took their classes by flooding across the gap, so an
+    // empty result is refused too, with the same conflict. ops reads an operand's vertex first
+    // and reports the empty result refuted where one shows material. An empty union is left
+    // as it was.
+    let empty_unproved = matches!(
+        operation,
+        BooleanOperation::Difference | BooleanOperation::Intersection
+    );
+    let empty_result = primary.face_list().is_empty();
+    if let (Some(conflict), true) = (open_loop, !empty_result || empty_unproved) {
         return Err(SolidError::boolean(
             OP,
             BooleanFailure::LoopLeftOpenAcrossCut {
                 face: conflict.face,
                 edge: conflict.edge,
                 in_other: conflict.in_other,
+                empty_result,
             },
         ));
     }

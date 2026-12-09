@@ -22,6 +22,8 @@ use solidcore::boolean::api_brep::{
 };
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::curve::curve::Curve;
+use solidcore::error::boolean::BooleanFailure;
+use solidcore::error::topology::TopologyFailure;
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::mass::integrator::properties::{brep_volume, face_area, PropertyAttributes};
@@ -205,7 +207,9 @@ fn outcome(k: &mut Kernel, op: usize) -> solidcore::Result<f64> {
 /// along the coincident sides asks for 0.985 mm (#23570; before it, with 1001 from a later
 /// `MergeCurveClasses`, the coincident side faces, WR-473); taking
 /// the coincident section edges for crossings per span pair (WR-647, the flag's former per-span crossing rule)
-/// gave A − B an empty body here.
+/// gave A − B an empty body here. With the gap measured on the curve the edge keeps (#28719)
+/// the sides close within tolerance, the loop is still left open, and the difference and the
+/// intersection, whose results are not known to be empty, refuse by the open loop.
 /// The right volumes follow from the operands: A ∩ B is the skin through sections 2..4
 /// (both skins are ruled through the same sections there), A − B = A − A ∩ B and
 /// A ∪ B = A + B − A ∩ B.
@@ -226,14 +230,29 @@ fn issue_17200_no_dangling_vertex_after_failed_squeeze() {
             ),
             // a typed refusal: the later `MergeCurveClasses`' 1001, or (#23570) the merge's
             // refusal to grow an edge past pointer test 59's limit, which closing the loop along
-            // the coincident sides asks for in all three (0.985 mm against 0.01); never
+            // the coincident sides asks for in all three (0.985 mm against 0.01) where the gap
+            // is measured on a curve a split trimmed in place; or, for the difference and the
+            // intersection, the open loop's refusal, which an empty result no longer escapes.
+            // The union is still refused, by a topology error with no named cause yet (no
+            // radial sector for a new edge use where the coincident sides meet); the edge merge
+            // refusal it gave before came from that misread gap, not from the operands. Never
             // "topology handle is unknown"
             Err(e) => assert!(
                 matches!(e, solidcore::SolidError::Failed(_))
                     && ((e.operation()
                         == "boolean::topology_intersector::p3::merge_curve_classes"
                         && e.sm_status() == Some(1001))
-                        || e.is_edge_merge_overreach()),
+                        || e.is_edge_merge_overreach()
+                        || (op != 2
+                            && matches!(
+                                e.boolean_failure(),
+                                Some(BooleanFailure::LoopLeftOpenAcrossCut { .. })
+                            ))
+                        || (op == 2
+                            && matches!(
+                                e.topology_failure(),
+                                Some(TopologyFailure::NoSectorForNewEdgeuse)
+                            ))),
                 "op {op}: {e:?}"
             ),
         }

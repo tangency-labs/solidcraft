@@ -3696,6 +3696,63 @@ fn an_intersection_answered_empty_while_a_vertex_lies_in_the_other_operand_is_re
     }
 }
 
+/// An empty result whose intersection loop closes stays an empty success (`Ok(None)`), though
+/// an empty difference or intersection with the loop left open is refused: a solid less its
+/// own copy, a solid less one that strictly contains it, and the intersection of two disjoint
+/// solids, each for a box and a cylinder. No vertex of an operand shows material in the result.
+#[test]
+fn an_empty_difference_or_intersection_with_its_loop_closed_is_empty() {
+    all_fixes();
+    let a_box = || make_box([0.0, 0.0, 0.0], [2.0, 3.0, 4.0]).unwrap();
+    let a_cylinder = || solidcore_ops::make_cylinder([0.0, 0.0, 0.0], 1.5, 4.0).unwrap();
+    let cases: Vec<(&str, Body, Body, BooleanOp)> = vec![
+        (
+            "a box less its copy",
+            a_box(),
+            a_box().copy().unwrap(),
+            BooleanOp::Subtract,
+        ),
+        (
+            "a box less a box around it",
+            a_box(),
+            make_box([-1.0, -1.0, -1.0], [4.0, 5.0, 6.0]).unwrap(),
+            BooleanOp::Subtract,
+        ),
+        (
+            "two disjoint boxes' intersection",
+            a_box(),
+            make_box([5.0, 0.0, 0.0], [2.0, 3.0, 4.0]).unwrap(),
+            BooleanOp::Intersect,
+        ),
+        (
+            "a cylinder less its copy",
+            a_cylinder(),
+            a_cylinder().copy().unwrap(),
+            BooleanOp::Subtract,
+        ),
+        (
+            "a cylinder less a box around it",
+            a_cylinder(),
+            make_box([-2.0, -2.0, -1.0], [4.0, 4.0, 6.0]).unwrap(),
+            BooleanOp::Subtract,
+        ),
+        (
+            "two disjoint cylinders' intersection",
+            a_cylinder(),
+            solidcore_ops::make_cylinder([4.0, 0.0, 0.0], 1.5, 4.0).unwrap(),
+            BooleanOp::Intersect,
+        ),
+    ];
+    for (what, a, b, op) in cases {
+        let r = boolean(a, b, op);
+        assert!(
+            matches!(r, Ok(None)),
+            "{what}: {:?}",
+            r.map(|r| r.is_some())
+        );
+    }
+}
+
 /// A cylinder of radius `r` and height `h` about +Z from base centre `base`, its seam turned
 /// `seam_deg` about its axis (SolidCraft's cylinders put the seam where the sketch put it).
 #[allow(clippy::disallowed_methods)] // the test's own placement, not ops computing geometry

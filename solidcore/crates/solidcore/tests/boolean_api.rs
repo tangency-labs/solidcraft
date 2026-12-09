@@ -523,6 +523,59 @@ fn a_bore_minus_its_copy_is_empty_when_the_sector_steps_off() {
     }
 }
 
+/// An empty result whose intersection loop closes stays an empty success, though an empty
+/// difference or intersection with the loop left open is refused: a solid less its own copy,
+/// a solid less one that strictly contains it, and the intersection of two disjoint solids,
+/// each for a box and a cylinder. Each result holds no material, so it keeps no face.
+#[test]
+fn an_empty_difference_or_intersection_with_its_loop_closed_is_an_empty_success() {
+    type Pair = fn(&mut Kernel) -> solidcore::Result<(Brep, Brep, bool)>;
+    let cases: [(&str, Pair); 6] = [
+        ("a box less its copy", |k| {
+            let a = api::create_box(k, Point3::new(0.0, 0.0, 0.0), 2.0, 3.0, 4.0)?;
+            let copy = solidcore::topology::brep::p3::brep_copy(k, &a)?;
+            Ok((a, copy, true))
+        }),
+        ("a box less a box around it", |k| {
+            let a = api::create_box(k, Point3::new(0.0, 0.0, 0.0), 2.0, 3.0, 4.0)?;
+            let c = api::create_box(k, Point3::new(-1.0, -1.0, -1.0), 4.0, 5.0, 6.0)?;
+            Ok((a, c, true))
+        }),
+        ("two disjoint boxes' intersection", |k| {
+            let a = api::create_box(k, Point3::new(0.0, 0.0, 0.0), 2.0, 3.0, 4.0)?;
+            let b = api::create_box(k, Point3::new(5.0, 0.0, 0.0), 2.0, 3.0, 4.0)?;
+            Ok((a, b, false))
+        }),
+        ("a cylinder less its copy", |k| {
+            let a = api::create_cylinder(k, Point3::new(0.0, 0.0, 0.0), 1.5, 4.0)?;
+            let copy = solidcore::topology::brep::p3::brep_copy(k, &a)?;
+            Ok((a, copy, true))
+        }),
+        ("a cylinder less a box around it", |k| {
+            let a = api::create_cylinder(k, Point3::new(0.0, 0.0, 0.0), 1.5, 4.0)?;
+            let c = api::create_box(k, Point3::new(-2.0, -2.0, -1.0), 4.0, 4.0, 6.0)?;
+            Ok((a, c, true))
+        }),
+        ("two disjoint cylinders' intersection", |k| {
+            let a = api::create_cylinder(k, Point3::new(0.0, 0.0, 0.0), 1.5, 4.0)?;
+            let b = api::create_cylinder(k, Point3::new(4.0, 0.0, 0.0), 1.5, 4.0)?;
+            Ok((a, b, false))
+        }),
+    ];
+    for (what, pair) in cases {
+        let mut k = Kernel::default();
+        let (a, b, difference) = pair(&mut k).unwrap();
+        let r = if difference {
+            boolean_difference(&mut k, a, b)
+        } else {
+            boolean_intersection(&mut k, a, b)
+        };
+        let r = r.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let faces = solidcore::topology::brep::p1::faces(&r, None).unwrap();
+        assert!(faces.is_empty(), "{what}: {} faces", faces.len());
+    }
+}
+
 // ---- a box edge cutting a small sphere's circle just inside its tangent ---------------
 
 /// `|sphere(0, r) ∩ {y <= -delta} ∩ {z >= zmin}|`, by the midpoint rule over slices in y

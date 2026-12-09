@@ -376,6 +376,9 @@ pub enum BooleanFailure {
         edge: crate::topology::EdgeId,
         /// Whether the face and edge are the other operand's.
         in_other: bool,
+        /// Not upstream (#1036): whether the result came out empty (a difference or an
+        /// intersection, which an open loop leaves not known to be empty).
+        empty_result: bool,
     },
     /// A shell vertex of one operand classifies to no region of the other: it lies on the
     /// other's boundary (a face, an edge or a vertex) or the classification found nothing.
