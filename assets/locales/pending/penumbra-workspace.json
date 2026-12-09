@@ -1,0 +1,74 @@
+{
+  "en": {
+    "render.penumbra.title": "Penumbra Render (experimental)",
+    "render.penumbra.help": "Renders a scene-linear EXR. Unsupported settings are reported rather than silently removed.",
+    "render.penumbra.method": "Choose GPU Raytrace to use the shot’s lighting and materials.",
+    "render.penumbra.start_device": "Initialize Penumbra",
+    "render.penumbra.manual": "Use the current advanced sampling settings",
+    "render.penumbra.render": "Render with Penumbra"
+  },
+  "es": {
+    "render.penumbra.title": "Penumbra Render (experimental)",
+    "render.penumbra.help": "Genera un EXR lineal. Si un ajuste no es compatible, Penumbra lo indica en vez de eliminarlo sin avisar.",
+    "render.penumbra.method": "Elige trazado de rayos por GPU para usar las luces y materiales de la toma.",
+    "render.penumbra.start_device": "Inicializar Penumbra",
+    "render.penumbra.manual": "Usar los ajustes avanzados de muestreo actuales",
+    "render.penumbra.render": "Renderizar con Penumbra"
+  },
+  "ar": {
+    "render.penumbra.title": "Penumbra Render (تجريبي)",
+    "render.penumbra.help": "يُنتج ملف EXR بألوان خطية خاصة بالمشهد. يُبلّغ عن الإعدادات غير المدعومة بدلًا من حذفها دون تنبيه.",
+    "render.penumbra.method": "اختر تتبّع الأشعة باستخدام معالج الرسوميات لاستخدام إضاءة اللقطة وموادها.",
+    "render.penumbra.start_device": "تهيئة Penumbra",
+    "render.penumbra.manual": "استخدام إعدادات أخذ العينات المتقدمة الحالية",
+    "render.penumbra.render": "التصيير باستخدام Penumbra"
+  },
+  "he": {
+    "render.penumbra.title": "Penumbra Render (ניסיוני)",
+    "render.penumbra.help": "מפיק קובץ EXR ליניארי במרחב הצבע של הסצנה. הגדרות שאינן נתמכות מדווחות ולא מוסרות ללא הודעה.",
+    "render.penumbra.method": "בחרו במעקב קרניים באמצעות המעבד הגרפי כדי להשתמש בתאורה ובחומרים של הצילום.",
+    "render.penumbra.start_device": "אתחול Penumbra",
+    "render.penumbra.manual": "שימוש בהגדרות הדגימה המתקדמות הנוכחיות",
+    "render.penumbra.render": "עיבוד תמונה באמצעות Penumbra"
+  },
+  "ja": {
+    "render.penumbra.title": "Penumbra Render（試験機能）",
+    "render.penumbra.help": "シーンリニアの EXR を出力します。未対応の設定は黙って除外せず、通知します。",
+    "render.penumbra.method": "ショットの照明とマテリアルを使うには、GPU レイトレーシングを選択します。",
+    "render.penumbra.start_device": "Penumbra を初期化",
+    "render.penumbra.manual": "現在の詳細サンプリング設定を使う",
+    "render.penumbra.render": "Penumbra でレンダリング"
+  },
+  "vi": {
+    "render.penumbra.title": "Penumbra Render (thử nghiệm)",
+    "render.penumbra.help": "Kết xuất EXR tuyến tính theo cảnh. Các thiết lập không được hỗ trợ sẽ được báo rõ thay vì bị bỏ qua mà không thông báo.",
+    "render.penumbra.method": "Chọn dò tia bằng GPU để dùng ánh sáng và vật liệu của góc chụp.",
+    "render.penumbra.start_device": "Khởi tạo Penumbra",
+    "render.penumbra.manual": "Dùng thiết lập lấy mẫu nâng cao hiện tại",
+    "render.penumbra.render": "Kết xuất bằng Penumbra"
+  },
+  "zh": {
+    "render.penumbra.title": "Penumbra Render（实验性）",
+    "render.penumbra.help": "输出场景线性 EXR。对于不支持的设置，会明确提示，而不是静默移除。",
+    "render.penumbra.method": "选择 GPU 光线追踪以使用当前镜头的灯光和材质。",
+    "render.penumbra.start_device": "初始化 Penumbra",
+    "render.penumbra.manual": "使用当前的高级采样设置",
+    "render.penumbra.render": "使用 Penumbra 渲染"
+  },
+  "de": {
+    "render.penumbra.title": "Penumbra Render (experimentell)",
+    "render.penumbra.help": "Rendert eine szenenlineare EXR-Datei. Nicht unterstützte Einstellungen werden gemeldet und nicht stillschweigend entfernt.",
+    "render.penumbra.method": "Wähle GPU-Raytracing, um Beleuchtung und Materialien der Aufnahme zu verwenden.",
+    "render.penumbra.start_device": "Penumbra initialisieren",
+    "render.penumbra.manual": "Aktuelle erweiterte Sampling-Einstellungen verwenden",
+    "render.penumbra.render": "Mit Penumbra rendern"
+  },
+  "ko": {
+    "render.penumbra.title": "Penumbra Render (실험 기능)",
+    "render.penumbra.help": "장면 선형 EXR을 렌더링합니다. 지원하지 않는 설정은 알림 없이 제거하지 않고 표시합니다.",
+    "render.penumbra.method": "샷의 조명과 재질을 사용하려면 GPU 레이 트레이싱을 선택하세요.",
+    "render.penumbra.start_device": "Penumbra 초기화",
+    "render.penumbra.manual": "현재 고급 샘플링 설정 사용",
+    "render.penumbra.render": "Penumbra로 렌더링"
+  }
+}

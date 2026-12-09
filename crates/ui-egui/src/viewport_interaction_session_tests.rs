@@ -3,7 +3,6 @@
 
 use super::*;
 use serde_json::json;
-use solidcraft_engine::Session;
 
 // ---- The readers as they were before #28121: each made its own copy of the session. ----
 
@@ -131,7 +130,7 @@ fn settle(app: &mut SolveApp) {
 /// a plane and a point, the root a point of its own. A joint preview between A's top and B's
 /// bottom moves B, and its construction with it.
 fn joint_preview() -> SolveApp {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     crate::test_support::grounded_boxes(&[("A", 0), ("B", 30)], |id, p| s.execute(id, &p).unwrap());
     let mut app = SolveApp::new(s, crate::Services::default());
     app.run("component.activate", json!({"component":"B"})).unwrap();
