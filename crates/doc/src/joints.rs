@@ -4616,28 +4616,68 @@ fn build<'a>(
     Built { tree, placed, closing, dof, afloat, pattern_placed }
 }
 
+/// Where a solution is written: the design itself, or a copy of a design that is shared, made
+/// at the first write (`Cow`), so that a solution that moves nothing copies nothing.
+pub(crate) trait SolutionTarget {
+    fn read(&self) -> &Document;
+    fn write(&mut self) -> &mut Document;
+}
+
+impl SolutionTarget for Document {
+    fn read(&self) -> &Document {
+        self
+    }
+
+    fn write(&mut self) -> &mut Document {
+        self
+    }
+}
+
+impl SolutionTarget for std::borrow::Cow<'_, Document> {
+    fn read(&self) -> &Document {
+        self
+    }
+
+    fn write(&mut self) -> &mut Document {
+        self.to_mut()
+    }
+}
+
 impl Document {
     /// Apply a solution: occurrence transforms (in their parents) for the occurrences it places,
     /// and the values of the joints that moved to close loops. Returns true when something moved.
     pub fn apply_joint_solution(&mut self, sol: &Solution) -> bool {
+        Self::write_joint_solution(self, sol)
+    }
+
+    /// A copy of the design with `sol` applied as [`Self::apply_joint_solution`] applies it, or
+    /// None when that moves nothing. The copy is made at the first write: until then the solution
+    /// reads the design as it is, so one that moves nothing copies nothing (#28896).
+    pub fn with_joint_solution(&self, sol: &Solution) -> Option<Document> {
+        let mut next = std::borrow::Cow::Borrowed(self);
+        Self::write_joint_solution(&mut next, sol).then(|| next.into_owned())
+    }
+
+    fn write_joint_solution(doc: &mut impl SolutionTarget, sol: &Solution) -> bool {
         // Joints and occurrences are indexed once (the first of each id, as a search finds):
         // searching them for each of a large design's thousands of values and occurrences took
         // 20 ms on every change to the design.
         let mut joint_at = std::collections::HashMap::new();
-        for (i, j) in self.assembly.joints.iter().enumerate() {
+        for (i, j) in doc.read().assembly.joints.iter().enumerate() {
             joint_at.entry(j.id).or_insert(i);
         }
         let mut changed = false;
         for (id, q) in &sol.values {
-            if let Some(j) = joint_at.get(id).and_then(|&i| self.assembly.joints.get_mut(i)) {
+            if let Some(j) = joint_at.get(id).and_then(|&i| doc.write().assembly.joints.get_mut(i)) {
                 j.values.clone_from(q);
                 changed = true;
             }
         }
-        let parents: BTreeMap<u64, u64> = self.occurrences.iter().map(|o| (o.id, o.parent)).collect();
-        let inactive = self.inactive_pattern_occurrences();
+        let design = doc.read();
+        let parents: BTreeMap<u64, u64> = design.occurrences.iter().map(|o| (o.id, o.parent)).collect();
+        let inactive = design.inactive_pattern_occurrences();
         let (mut occurrence_at, mut first_of) = (std::collections::HashMap::new(), std::collections::HashMap::new());
-        for (i, o) in self.occurrences.iter().enumerate() {
+        for (i, o) in design.occurrences.iter().enumerate() {
             occurrence_at.entry(o.id).or_insert(i);
             if !inactive.contains(&o.id) {
                 first_of.entry(o.component).or_insert(i);
@@ -4651,7 +4691,7 @@ impl Document {
             let (mut c, mut d) = (parents.get(&occ).copied().unwrap_or(0), 0usize);
             while c != 0 && d < 1000 {
                 d += 1;
-                c = first_of.get(&c).and_then(|&i| self.occurrences.get(i)).map_or(0, |o| o.parent);
+                c = first_of.get(&c).and_then(|&i| design.occurrences.get(i)).map_or(0, |o| o.parent);
             }
             d
         };
@@ -4661,23 +4701,25 @@ impl Document {
             let occ = &occ;
             let parent = parents.get(occ).copied().unwrap_or(0);
             // Through the active parent transforms as this loop has left them, as the solver read them.
-            let occurrences = &self.occurrences;
+            let occurrences = &doc.read().occurrences;
             let pw = if parent == 0 {
                 IDENTITY
             } else {
                 crate::assembly::transform_through(parent, |c| first_of.get(&c).and_then(|&i| occurrences.get(i)))
             };
             let Some(local) = mat_inverse(&pw).map(|inv| mat_mul(&inv, world)) else { continue };
-            if let Some(o) = occurrence_at.get(occ).and_then(|&i| self.occurrences.get_mut(i)) {
+            let at = occurrence_at.get(occ).copied();
+            let moves = at.and_then(|i| occurrences.get(i)).is_some_and(|o| {
                 let (dt, da) = mismatch(&o.transform, &local);
-                if dt > 1e-9 || da > 1e-10 {
-                    o.transform = local;
-                    changed = true;
-                }
+                dt > 1e-9 || da > 1e-10
+            });
+            if moves && let Some(o) = at.and_then(|i| doc.write().occurrences.get_mut(i)) {
+                o.transform = local;
+                changed = true;
             }
         }
         // After the occurrences: a copy's pose is in the frame of the occurrence it is inside.
-        changed |= self.apply_placed(&sol.placed);
+        changed |= Self::apply_placed(doc, &sol.placed);
         changed
     }
 
