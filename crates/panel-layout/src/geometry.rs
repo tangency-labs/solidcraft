@@ -723,7 +723,7 @@ pub fn allocate_layout(layout: &Layout, registry: &PanelRegistry, env: &Allocati
         x: env.scroll.x.min((extent.width - env.capacity.size.width).max(0.0)),
         y: env.scroll.y.min((extent.height - env.capacity.size.height).max(0.0)),
     };
-    let origin = Point { x: env.capacity.origin.x - scroll.x, y: env.capacity.origin.y - scroll.y };
+    let origin = Point { x: origin_x, y: env.capacity.origin.y - scroll.y };
     let mut result = AllocatedGeometry { sections: Vec::new(), extent, scroll };
     for ((column, sizes), (x, inset)) in columns.iter().zip(heights).zip(column_x.into_iter().zip(insets)) {
         let mut y = f64::from(origin.y) + f64::from(inset);
