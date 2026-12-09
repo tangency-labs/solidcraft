@@ -1315,6 +1315,7 @@ fn create_uv_trim_curve_fitted(
                 // successfully constructed and selected a UVTrimCurve for this Edgeuse -
                 // set output
                 finish(
+                    k,
                     b,
                     e,
                     ii,
@@ -1469,6 +1470,7 @@ fn create_uv_trim_curve_fitted(
 
             // successfully constructed and set a UVTrimCurve for this Edgeuse
             finish(
+                k,
                 b,
                 e,
                 ii,
@@ -1554,7 +1556,9 @@ fn set_create_fail(
 
 /// The end of a successful `CreateUVTrimCurve`: sets the outputs and, when a larger
 /// tolerance was needed (`ii > 1`), the edge tolerance from the actual gaps.
+#[allow(clippy::too_many_arguments)]
 fn finish(
+    k: &Kernel,
     b: &mut Brep,
     e: EdgeId,
     ii: u32,
@@ -1574,7 +1578,9 @@ fn finish(
 
     // If we had to use a bigger tolerance, update the Edge's tolerance according to the
     // actual gaps.
-    if ii > 1 {
+    // Not upstream (#21131): hold the tolerance raise during a check's trim build
+    // (`Kernel::with_held_trim_raise`) or on a validate-only body, matching `get_or_create_uv_trim_curve`.
+    if ii > 1 && !k.caches.hold_trim_raise.get() && !b.validate_only() {
         let error = if want_deviation {
             crate::geom::vector3d::sqrt(
                 *max_dist_to_surf * *max_dist_to_surf + max_drop_approx_dev * max_drop_approx_dev,
@@ -4042,7 +4048,9 @@ pub fn raised_trim_bound(
                 }
             }
         }
-        return trim_deviation_bound(k, b, eu, trim, tol, over, None);
+        // (its only caller, `cover_raised_trims`, raises past `tol` alone: any bound at most
+        // `tol` is alike to it, so the bisection may leap, [`trim_deviation_bound_with`])
+        return trim_deviation_bound_with(k, b, eu, trim, tol, over, None, true, true);
     };
     line_trim_bound(k, b, eu, l, tol, over)
 }
@@ -4507,7 +4515,7 @@ pub fn trim_deviation_bound(
     [enough, over]: [f64; 2],
     budget: Option<usize>,
 ) -> Result<Option<f64>> {
-    trim_deviation_bound_with(k, b, eu, trim, fit, [enough, over], budget, true)
+    trim_deviation_bound_with(k, b, eu, trim, fit, [enough, over], budget, true, false)
 }
 
 fn trim_deviation_bound_exact(
@@ -4519,7 +4527,7 @@ fn trim_deviation_bound_exact(
     [enough, over]: [f64; 2],
     budget: Option<usize>,
 ) -> Result<Option<f64>> {
-    trim_deviation_bound_with(k, b, eu, trim, fit, [enough, over], budget, false)
+    trim_deviation_bound_with(k, b, eu, trim, fit, [enough, over], budget, false, false)
 }
 
 fn trim_deviation_bound_with(
@@ -4531,6 +4539,7 @@ fn trim_deviation_bound_with(
     [enough, over]: [f64; 2],
     budget: Option<usize>,
     any_within_enough: bool,
+    leap: bool,
 ) -> Result<Option<f64>> {
     let Some((e, surface)) = trim_pair_surface(b, eu)? else {
         return Ok(None);
@@ -4553,6 +4562,7 @@ fn trim_deviation_bound_with(
             floor,
             [enough, over],
             budget,
+            leap,
         )
     } else {
         crate::query::curve_surface_gap::trim_image_gap_bound_within(
@@ -4954,7 +4964,19 @@ pub(crate) fn evaluate_binormal_in(
         // (EvaluateBinormal), which would seem to invite infinite recursion. However,
         // that method calls this one only with bUse3DOnly set to TRUE, so this will
         // never happen. (status ignored upstream, passed on by the fork)
-        let fetch = get_or_create_uv_trim_curve(k, brep.get_mut()?, eu, false, false, true)?;
+        //
+        // Not upstream (tangency-labs/solidcore#3399): a trim built here that would raise its
+        // edge is fitted again tightly (`Caches::refit_raising_trims`, [`refit_raising_trim`]),
+        // as a boolean's cover test fits its trims. Fitted at the edge's own tolerance, the
+        // trim lies anywhere within that tolerance of the edge, and `SetUVTrimCurve` raises the
+        // edge to twice its distance: an r1 fillet's stitch over a box union's corner
+        // (`issue_17896_plane_line_trims_are_not_copied`) raised a 4e-5 edge to 6.54e-5 for a
+        // trim fitted 3.27e-5 from it, and kept 4e-5 where the same fit came out 1.97e-5 away;
+        // which of the two the fit gives turns on the last bits of the edge's geometry.
+        let refit = k.caches.refit_raising_trims.replace(true);
+        let fetch = get_or_create_uv_trim_curve(k, brep.get_mut()?, eu, false, false, true);
+        k.caches.refit_raising_trims.set(refit);
+        let fetch = fetch?;
         fetch.status?;
     }
     let b = brep.get();
@@ -7486,5 +7508,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(format!("{:?}", kept.curve), format!("{trim:?}"));
+    }
+
+    #[test]
+    fn finish_respects_hold_trim_raise_and_validate_only() {
+        let call_finish = |k: &Kernel, b: &mut Brep, e: EdgeId| {
+            let mut max_dist = 1.0e-2;
+            let mut max_dev = None;
+            finish(k, b, e, 2, false, &mut max_dist, &mut max_dev, 0.0).unwrap();
+            b.edge(e).unwrap().tolerance
+        };
+
+        let (k, mut held_brep, edges) = sphere_edges(Point3::ZERO);
+        let (e, _, _) = edges[0];
+        let orig_tol = held_brep.edge(e).unwrap().tolerance;
+        assert_eq!(orig_tol, 1e-5);
+        let held_tol = k.with_held_trim_raise_ref(|k| call_finish(k, &mut held_brep, e));
+        assert_eq!(held_tol, orig_tol);
+
+        let (k, mut val_brep, edges) = sphere_edges(Point3::ZERO);
+        let (e, _, _) = edges[0];
+        val_brep.set_validate_only(true);
+        let val_tol = call_finish(&k, &mut val_brep, e);
+        assert_eq!(val_tol, orig_tol);
+
+        let (k, mut normal_brep, edges) = sphere_edges(Point3::ZERO);
+        let (e, _, _) = edges[0];
+        let normal_tol = call_finish(&k, &mut normal_brep, e);
+        assert!(
+            normal_tol > orig_tol,
+            "expected ordinary finish(ii=2) to raise tolerance from {orig_tol}, got {normal_tol}"
+        );
     }
 }

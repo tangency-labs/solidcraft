@@ -506,7 +506,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 /// Edit a sketch: clone it, apply `f`, solve with the document's dimension values and store
 /// it. With `strict`, an edit that makes the constraints unsolvable is rejected.
-pub(super) fn edit<T>(
+pub fn edit<T>(
     s: &mut Session,
     p: &Value,
     cmd: &str,
@@ -958,7 +958,8 @@ pub(super) fn solve_current(sk: &mut Sketch, doc: &solidcraft_doc::Document) -> 
     Ok(doc.solve_sketch_with_analysis(&values, sk, &stored, None, Analysis::Freedom)?)
 }
 
-/// Copies of the whole design [`edit_solved`] made on this thread (#27954).
+/// Copies of the whole design [`edit_solved`] made on this thread (#27954), and the one an
+/// insert's texts are linked into (#28869).
 #[cfg(test)]
 pub(super) mod design_copies {
     use std::cell::Cell;
@@ -2081,10 +2082,12 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
         || entry.pending_move_records != s.pending_move_records
         || entry.visibility != s.visibility
         || section.is_some();
+    let folded_steps = s.undo.get(start..).unwrap_or_default().iter().map(|snap| snap.steps).sum::<usize>().max(1);
     s.undo.truncate(start);
     if changed {
         s.undo.push(Snapshot {
             label: "Edit Sketch".into(),
+            steps: folded_steps,
             doc: Arc::new(before),
             active_sketch: None,
             sketching_view: None,
@@ -6125,7 +6128,7 @@ fn construction(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, ConstructionResult { changed: n.0, construction: n.1, sketch: info, param_warnings: Vec::new() })
 }
 
-fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.delete";
     let ids = string_list(cmd, p, "entities")?;
     if ids.is_empty() {
@@ -6140,9 +6143,28 @@ fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         super::sketch_3d::ink::delete_strokes(s, id, &ids)?;
         return reply(cmd, DeleteResult { deleted: ids.len(), sketch: None, broken_links: Vec::new(), param_warnings: Vec::new() });
     }
+    // The last piece cut from a projected edge takes the edge's hidden source with it (#8979),
+    // and the link stays for its other edges, as when Trim takes a whole projected edge.
+    let mut ids = ids;
+    let mut sources_gone = false;
+    if let Ok(target) = sketch_store::target(s, p, cmd)
+        && let Ok(sk) = sketch_store::read(&s.doc, target)
+    {
+        let cut = sk.cut_sources();
+        let sources: Vec<String> = sk
+            .curves
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| cut.get(*i).copied().unwrap_or(false) && !ids.contains(&c.id))
+            .filter(|(_, c)| sk.curves.iter().filter(|q| q.cut_from.as_deref() == Some(c.id.as_str())).all(|q| ids.contains(&q.id)))
+            .map(|(_, c)| c.id.clone())
+            .collect();
+        sources_gone = !sources.is_empty();
+        ids.extend(sources);
+    }
     // Explicit preservation records removed source edges; the default breaks the remaining link.
     let preserve = match p.get("preserve_projection_link") {
-        None => false,
+        None => sources_gone,
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(bad(cmd, "`preserve_projection_link` must be a boolean")),
     };
@@ -6986,52 +7008,12 @@ fn solve_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 #[cfg(test)]
-#[path = "sketch_flip_tests.rs"]
-mod flip_tests;
-
-#[cfg(test)]
-#[path = "sketch_rect_tests.rs"]
-mod rect_tests;
-
-#[cfg(test)]
-#[path = "sketch_rounded_rect_tests.rs"]
-mod rounded_rect_tests;
-
-#[cfg(test)]
 #[path = "sketch_ux_tests.rs"]
 mod ux_tests;
 
 #[cfg(test)]
-#[path = "sketch_axis_ref_tests.rs"]
-mod axis_ref_tests;
-#[cfg(test)]
-#[path = "sketch_centre_align_tests.rs"]
-mod centre_align_tests;
-#[cfg(test)]
-#[path = "sketch_circle_edge_tests.rs"]
-mod circle_edge_tests;
-#[cfg(test)]
 #[path = "sketch_drag_live_tests.rs"]
 mod drag_live_tests;
 #[cfg(test)]
-#[path = "sketch_ids_tests.rs"]
-mod ids_tests;
-#[cfg(test)]
 #[path = "sketch_infinite_tests.rs"]
 mod infinite_tests;
-#[cfg(test)]
-#[path = "sketch_line_circle_tests.rs"]
-mod line_circle_tests;
-#[cfg(test)]
-#[path = "sketch_point_expr_tests.rs"]
-mod point_expr_tests;
-#[cfg(test)]
-#[path = "sketch_redundant_tests.rs"]
-mod redundant_tests;
-#[cfg(test)]
-#[path = "sketch_symmetry_point_tests.rs"]
-mod symmetry_point_tests;
-
-#[cfg(test)]
-#[path = "sketch_pierce_tests.rs"]
-mod pierce_tests;

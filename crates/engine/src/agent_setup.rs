@@ -58,12 +58,14 @@ enum Shape {
     OpenCode,
     /// Codex: `[mcp_servers.name]` with `command` and `args`, in `config.toml`.
     Codex,
+    /// Muse Code: `"mcpServers"` with `"type": "stdio"`; a new file also needs `"schema_version": 1`.
+    Muse,
 }
 
 impl Shape {
     fn list_key(self) -> &'static str {
         match self {
-            Shape::McpServers | Shape::ClaudeCode | Shape::Copilot => "mcpServers",
+            Shape::McpServers | Shape::ClaudeCode | Shape::Copilot | Shape::Muse => "mcpServers",
             Shape::VsCode => "servers",
             Shape::Zed => "context_servers",
             Shape::OpenCode => "mcp",
@@ -74,7 +76,7 @@ impl Shape {
     fn entry(self, exe: &str, args: &[&str]) -> Value {
         match self {
             Shape::McpServers | Shape::Zed | Shape::Codex => json!({"command": exe, "args": args}),
-            Shape::ClaudeCode | Shape::VsCode => json!({"type": "stdio", "command": exe, "args": args}),
+            Shape::ClaudeCode | Shape::VsCode | Shape::Muse => json!({"type": "stdio", "command": exe, "args": args}),
             Shape::Copilot => json!({"type": "local", "command": exe, "args": args, "tools": ["*"]}),
             Shape::OpenCode => {
                 let mut cmd = vec![exe];
@@ -92,7 +94,8 @@ struct Target {
 }
 
 /// The names `--client` takes.
-pub const CLIENTS: &[&str] = &["opencode", "claude-desktop", "claude-code", "cursor", "codex", "gemini", "copilot", "windsurf", "zed", "vscode"];
+pub const CLIENTS: &[&str] =
+    &["opencode", "claude-desktop", "claude-code", "cursor", "codex", "gemini", "copilot", "windsurf", "zed", "vscode", "muse"];
 
 /// The server entries to write: `solidcraft`, and `solidcraft-live` with `--live`.
 fn servers(live: bool) -> Vec<(&'static str, Vec<&'static str>)> {
@@ -251,6 +254,11 @@ fn detect(env: &Env, only: Option<&str>) -> Vec<Target> {
     if want("vscode") {
         add(&mut v, "vscode", vscode_dir(env), "mcp.json", Shape::VsCode);
     }
+    if want("muse") {
+        // Muse Code reads `$XDG_CONFIG_HOME/muse/settings.json`, else `~/.config/muse/settings.json`,
+        // on every system: https://meta-models.github.io/muse-code-sdk/next/guides/extend/mcp-servers/
+        add(&mut v, "muse", env.config_home().map(|c| c.join("muse")), "settings.json", Shape::Muse);
+    }
     v
 }
 
@@ -270,11 +278,14 @@ enum Verdict {
     Custom,
 }
 
-/// Whether `command` runs a SolidCraft CLI (under this name or the pre-rename one).
+/// Whether `command` runs a SolidCraft CLI (under this name or the pre-rename one), or is the
+/// SolidCraft app's own executable. Older `mcp setup` runs under a package's launcher wrote the
+/// app's executable (`solidcraft.exe`), which opens the window instead of serving MCP (#29089):
+/// such an entry is ours and stale, so a later setup corrects it.
 fn is_solidcraft_cli(command: &str) -> bool {
     let name = command.rsplit(['/', '\\']).next().unwrap_or(command).to_ascii_lowercase();
     let stem = name.strip_suffix(".exe").unwrap_or(&name);
-    stem == "solidcraft-cli"
+    stem == "solidcraft-cli" || stem == "solidcraft"
 }
 
 /// The command and arguments of an entry, whether it spells them as `command` + `args` or as
@@ -506,7 +517,8 @@ fn edit_json(text: &mut String, shape: Shape, exe: &str, live: bool, mode: Mode)
     let mut out = Vec::new();
     let key = shape.list_key();
     if text.trim().is_empty() {
-        *text = "{}\n".into();
+        // Muse Code refuses to start with a settings file that has no `schema_version`.
+        *text = if shape == Shape::Muse { "{\n  \"schema_version\": 1\n}\n".into() } else { "{}\n".into() };
     }
     let root = root_object(text)?;
     // The list object: found, or created holding nothing yet.
@@ -732,6 +744,71 @@ pub fn setup(args: &[String], env: &Env, exe: &str) -> Result<(Vec<String>, bool
     Ok((lines, ok))
 }
 
+/// Where an assistant stands with SolidCraft's server.
+#[derive(Clone, Debug, PartialEq)]
+pub enum State {
+    /// The `solidcraft` entry is there, for this CLI.
+    Connected,
+    /// No `solidcraft` entry yet.
+    NotConnected,
+    /// The entry points at an older path to the CLI.
+    Outdated,
+    /// The user's own `solidcraft` entry: left alone.
+    Custom,
+    /// The file cannot be read or parsed: left alone.
+    Unreadable(String),
+}
+
+impl State {
+    /// Whether Connect has something to do.
+    pub fn connectable(&self) -> bool {
+        matches!(self, State::NotConnected | State::Outdated)
+    }
+}
+
+/// One assistant found on this machine (one configuration file of it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Assistant {
+    /// The `--client` name.
+    pub client: &'static str,
+    pub file: PathBuf,
+    pub state: State,
+}
+
+/// Every assistant found now, with its state for the CLI at `exe`. Nothing is written. The same
+/// detection the start-up registration ([`quiet`]) and `mcp setup` use, run again on each call,
+/// so an assistant installed after SolidCraft is found.
+pub fn assistants(env: &Env, exe: &str) -> Vec<Assistant> {
+    detect(env, None)
+        .into_iter()
+        .map(|t| {
+            let state = match configure_file(&t, exe, false, true, Mode::Add) {
+                Ok((_, changes)) => match changes.iter().find(|(n, _)| *n == "solidcraft").map(|(_, c)| c) {
+                    Some(Change::Added) => State::NotConnected,
+                    Some(Change::Updated) => State::Outdated,
+                    Some(Change::Unchanged) => State::Connected,
+                    _ => State::Custom,
+                },
+                Err(e) => State::Unreadable(e),
+            };
+            Assistant { client: t.client, file: t.file, state }
+        })
+        .collect()
+}
+
+/// Add (or refresh) the `solidcraft` entry in one assistant's file, as [`assistants`] found it.
+pub fn connect(env: &Env, exe: &str, client: &str, file: &Path) -> Result<(), String> {
+    let t = detect(env, Some(client)).into_iter().find(|t| t.file == file).ok_or_else(|| format!("{client}: not found on this machine"))?;
+    configure_file(&t, exe, false, false, Mode::Add).map(|_| ())
+}
+
+/// The server entry to paste into an assistant [`assistants`] does not know, in the
+/// `mcpServers` form most of them read.
+pub fn snippet(exe: &str) -> String {
+    let exe = serde_json::to_string(exe).unwrap_or_default();
+    format!("{{\n  \"mcpServers\": {{\n    \"solidcraft\": {{\n      \"command\": {exe},\n      \"args\": [\"mcp\"]\n    }}\n  }}\n}}\n")
+}
+
 /// What a quiet run did: the clients that got a new entry, and the ones that took one out.
 #[derive(Debug, Default, PartialEq)]
 pub struct Quiet {
@@ -814,6 +891,15 @@ mod tests {
         // Another program under that name: theirs.
         let other = r#"{"mcpServers": {"solidcraft": {"command": "node", "args": ["mcp"]}}}"#;
         assert_eq!(edit(other, Shape::McpServers).1, [("solidcraft", Change::Custom)]);
+        // The app's own executable, as `mcp setup` under a package's launcher wrote it (#29089):
+        // ours and stale, so it is corrected to the CLI.
+        for app in [r"C:\\Pkg\\solidcraft.exe", "/Applications/SolidCraft.app/Contents/MacOS/SolidCraft"] {
+            let wrong = format!(r#"{{"mcpServers": {{"solidcraft": {{"command": "{app}", "args": ["mcp"]}}}}}}"#);
+            let (t, c) = edit(&wrong, Shape::McpServers);
+            assert_eq!(c, [("solidcraft", Change::Updated)], "{app}");
+            let v: Value = serde_json::from_str(&t).unwrap();
+            assert_eq!(v["mcpServers"]["solidcraft"]["command"], EXE, "{app}");
+        }
         // Already right: the text is untouched.
         let same = format!(r#"{{"mcpServers": {{"solidcraft": {{"command": "{EXE}", "args": ["mcp"]}}}}}}"#);
         let (t, c) = edit(&same, Shape::McpServers);
@@ -1019,5 +1105,53 @@ mod tests {
         assert_eq!(quiet(&env, EXE, true).removed, ["cursor", "gemini"]);
         assert!(!std::fs::read_to_string(h.join(".cursor/mcp.json")).unwrap().contains("solidcraft"));
         let _ = std::fs::remove_dir_all(&h);
+    }
+    #[test]
+    fn an_assistant_installed_after_the_first_run_is_found_and_connected() {
+        let h = std::env::temp_dir().join(format!("solidcraft-later-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&h);
+        std::fs::create_dir_all(h.join(".cursor")).unwrap();
+        let env = Env { home: Some(h.clone()), appdata: None, local_appdata: None, xdg_config: Some(h.join("xdg")), codex_home: None };
+        // The start-up registration sets up what is there.
+        assert_eq!(quiet(&env, EXE, false).added, ["cursor"]);
+        // Muse Code is installed afterwards: the next look finds it, not yet set up.
+        std::fs::create_dir_all(h.join("xdg/muse")).unwrap();
+        let found = assistants(&env, EXE);
+        let states: Vec<(&str, State)> = found.iter().map(|a| (a.client, a.state.clone())).collect();
+        assert_eq!(states, [("cursor", State::Connected), ("muse", State::NotConnected)]);
+        let muse = &found[1];
+        assert_eq!(muse.file, h.join("xdg/muse/settings.json"));
+        assert!(muse.state.connectable() && !found[0].state.connectable());
+        assert!(!muse.file.exists(), "looking writes nothing");
+        connect(&env, EXE, "muse", &muse.file).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&muse.file).unwrap()).unwrap();
+        assert_eq!(v["schema_version"], 1, "Muse Code will not start without it");
+        assert_eq!(v["mcpServers"]["solidcraft"], json!({"type": "stdio", "command": EXE, "args": ["mcp"]}));
+        assert_eq!(assistants(&env, EXE)[1].state, State::Connected);
+        // An old path shows as outdated, and connecting refreshes it.
+        let cursor = h.join(".cursor/mcp.json");
+        std::fs::write(&cursor, std::fs::read_to_string(&cursor).unwrap().replace(EXE, "/gone/solidcraft-cli")).unwrap();
+        assert_eq!(assistants(&env, EXE)[0].state, State::Outdated);
+        connect(&env, EXE, "cursor", &cursor).unwrap();
+        assert_eq!(assistants(&env, EXE)[0].state, State::Connected);
+        // A file that does not parse is reported, not changed.
+        std::fs::write(&cursor, "{ nope").unwrap();
+        assert!(matches!(assistants(&env, EXE)[0].state, State::Unreadable(_)));
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn an_existing_muse_settings_file_keeps_its_contents() {
+        let src = "{\n  \"schema_version\": 1,\n  \"model\": \"x\"\n}\n";
+        let (t, c) = edit(src, Shape::Muse);
+        assert_eq!(c, [("solidcraft", Change::Added)]);
+        let v: Value = serde_json::from_str(&t).unwrap();
+        assert_eq!((v["schema_version"].clone(), v["model"].clone()), (json!(1), json!("x")));
+    }
+
+    #[test]
+    fn the_snippet_for_other_assistants_is_an_mcp_servers_entry() {
+        let v: Value = serde_json::from_str(&snippet(EXE)).unwrap();
+        assert_eq!(v, json!({"mcpServers": {"solidcraft": {"command": EXE, "args": ["mcp"]}}}));
     }
 }

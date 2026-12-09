@@ -1,7 +1,7 @@
 use super::*;
 
 fn app() -> SolveApp {
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("solid.box", &json!({"length":40,"width":30,"height":20})).unwrap();
     let mut app = SolveApp::new(session, crate::Services::default());
     app.home.open = false;
@@ -52,7 +52,7 @@ fn body_rename_reuses_the_published_model_scene() {
 
 #[test]
 fn rename_keeps_instance_rows_in_each_view() {
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     let component = session.execute("component.create", &json!({"name": "Support"})).unwrap()["component"].as_u64().unwrap();
     session.execute("solid.cylinder", &json!({"radius": 10, "height": 20, "body_name": "Sleeve"})).unwrap();
     session.execute("component.activate", &json!({"component": 0})).unwrap();
@@ -266,7 +266,7 @@ fn face_feedback_reuses_geometry_but_retains_fresh_pick_points() {
 /// new hover used to dominate the frame; cached membership must still follow real edits.
 #[test]
 fn active_assembly_membership_is_reused_and_follows_edits_and_activation() {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     let a = s.execute("component.create", &json!({"name":"A"})).unwrap()["component"].as_u64().unwrap();
     s.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
     s.execute("component.create", &json!({"name":"Child"})).unwrap();
@@ -317,7 +317,7 @@ fn opening_does_not_draw_bodies_before_their_meshes_are_shown() {
 /// never by copying the whole world first.
 #[test]
 fn opening_shows_the_bodies_meshed_so_far_in_order_adding_to_the_picture_before() {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     for k in 0..5 {
         s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"corner":[20 * k, 0, 0],"operation":"new"})).unwrap();
     }
@@ -354,7 +354,7 @@ fn opening_shows_the_bodies_meshed_so_far_in_order_adding_to_the_picture_before(
 /// minute.
 #[test]
 fn opening_makes_the_plan_mesh_of_a_part_placed_many_times_once_for_its_copies() {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     let part = s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap()["component"].clone();
     s.execute("solid.cylinder", &json!({"base":[0,0,0],"radius":5,"height":20})).unwrap();
     s.execute("component.activate", &json!({"component":0})).unwrap();
@@ -377,7 +377,7 @@ fn opening_makes_the_plan_mesh_of_a_part_placed_many_times_once_for_its_copies()
 /// thread: counted over the bodies shown so far, it was the part's only copy.
 #[test]
 fn a_copy_shown_before_its_parts_other_copies_is_still_drawn_as_an_instance() {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     let part = s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap()["component"].clone();
     s.execute("solid.cylinder", &json!({"base":[0,0,0],"radius":5,"height":20})).unwrap();
     s.execute("component.activate", &json!({"component":0})).unwrap();
@@ -399,7 +399,7 @@ fn a_copy_shown_before_its_parts_other_copies_is_still_drawn_as_an_instance() {
 /// moved every point of its part's mesh (a second for a hundred copies of a large assembly).
 #[test]
 fn opening_works_out_each_placed_copys_box_off_the_window_thread() {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     let part = s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap()["component"].clone();
     s.execute("solid.cylinder", &json!({"base":[0,0,0],"radius":5,"height":20})).unwrap();
     s.execute("component.activate", &json!({"component":0})).unwrap();
@@ -420,7 +420,7 @@ fn opening_works_out_each_placed_copys_box_off_the_window_thread() {
 }
 
 fn wireframe_cylinder() -> SolveApp {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
     s.execute("sketch.circle.center", &json!({"center":[0,0],"radius":10})).unwrap();
     s.execute("sketch.finish", &json!({})).unwrap();
@@ -616,7 +616,7 @@ fn orbit_skips_origin_occlusion_raycasts_and_recomputes_when_rested() {
 
 #[test]
 fn origin_hidden_by_body_culls_bodies_behind_origin_and_keeps_front_occluders() {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     // With yaw = 0, pitch = 0, Camera::back() is -Y, so the eye sits at (0, -80, 0) looking along +Y.
     // Place a body strictly behind the origin along the view ray (y in [30, 40]).
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [-5, 30, -5], "operation": "new"})).unwrap();

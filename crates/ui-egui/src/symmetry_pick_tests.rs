@@ -407,6 +407,13 @@ fn another_sketchs_curve_is_projected_even_when_ids_collide() {
         "tangent to the projection: {:?}",
         h.app.status
     );
+    // The click is one undo step (#28355): the constraint and the projection go together,
+    // and no projection is left behind without its constraint.
+    let constraints = sk.constraints.len();
+    h.app.run("edit.undo", json!({})).unwrap();
+    let sk = h.app.session.doc.sketch(sid).unwrap();
+    assert!(sk.links.is_empty(), "the projection is undone with the constraint: {:?}", sk.links.len());
+    assert_eq!(sk.constraints.len(), constraints - 1, "the constraint is undone");
 }
 
 #[test]
@@ -480,6 +487,21 @@ fn repicking_an_already_projected_curve_uses_its_projection() {
     // The drawn line is parallel to the copy now: vertical, as the foreign line is.
     let (a, b) = (point(&h, "l1.start"), point(&h, "l1.end"));
     assert!((a.x - b.x).abs() < 1e-6, "parallel to the copy: {a:?} {b:?}");
+    // A frozen projection does not follow its source, so the pick projects the source as it is
+    // now. Here the source has not moved: that is refused as already there, and the frozen
+    // copy, which still lies on the source, is the pick.
+    let link = h.app.session.doc.sketch(active).unwrap().links[0].id.clone();
+    h.app.run("sketch.freeze_link", json!({"link":link})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[20,-30],[60,-10]],"infer":false,"connect":false})).unwrap();
+    h.settle();
+    let before = constraints(&h);
+    h.app.start("sketch.constraint.parallel");
+    let line = h.call("ui.at", json!({"sketch":[40,-20]}))["result"].clone();
+    h.step(&json!({ "click": line })).unwrap();
+    let foreign = h.call("ui.at", json!({"sketch":[-10,0]}))["result"].clone();
+    h.step(&json!({ "click": foreign })).unwrap();
+    assert_eq!(h.app.session.doc.sketch(active).unwrap().links.len(), 1, "still one link");
+    assert_eq!(constraints(&h), before + 1, "the frozen copy is picked: {:?}", h.app.status);
 }
 
 /// A click that hits both a body's edge and a foreign sketch's curve takes the edge: the
@@ -563,11 +585,39 @@ fn two_points_and_a_selected_origin_axis_apply_symmetry_at_once() {
             let spot = h.call("ui.at", json!({ "sketch": xy }))["result"].clone();
             h.step(&json!({ "click": spot, "shift": n > 0 })).unwrap();
         }
-        assert!(h.app.session.selection.contains(&solidcraft_engine::Sel::Axis { name: "Y".into() }), "{order:?}: {:?}", h.app.session.selection);
+        assert!(
+            h.app.session.selection.contains(&solidcraft_engine::Sel::Axis { name: "Y".into(), feature: None }),
+            "{order:?}: {:?}",
+            h.app.session.selection
+        );
         assert_eq!(h.app.session.selection.len(), 3, "{order:?}: {:?}", h.app.session.selection);
         h.step(&json!({ "start": "sketch.constraint.symmetry" })).unwrap();
         let (p, q) = (point(&h, "p"), point(&h, "q"));
         assert!((p.x + q.x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6, "{order:?}: mirrored in the Y axis: {p:?} {q:?} ({:?})", h.app.status);
         assert!(h.app.tool.is_none(), "{order:?}: no tool is left waiting for picks");
     }
+}
+
+/// A point, another sketch's line and a line of this sketch: the point is the centre the two
+/// lines mirror through, as with two lines of this sketch. The other sketch's line goes to the
+/// command as a reference (#28355), and its kind still takes part in choosing the roles; read as
+/// unknown, the last line became the symmetry line and the command refused the point and line.
+#[test]
+fn a_point_another_sketchs_line_and_a_line_take_the_point_as_the_centre() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-10,0],[-10,20]]})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[12,2],[12,22]],"ids":["right"]})).unwrap();
+    h.app.run("sketch.point", json!({"point":[0,10],"id":"c"})).unwrap();
+    h.app.cam.distance = 120.0;
+    h.settle();
+    let sid = h.app.session.active_sketch.unwrap();
+    let before = h.app.session.doc.sketch(sid).unwrap().constraints.len();
+    pick_in_order(&mut h, &[[0., 10.], [-10., 14.], [12., 16.]]);
+    assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "the constraint is made: {:?}", h.app.status);
+    let sk = h.app.session.doc.sketch(sid).unwrap();
+    assert_eq!(sk.links.len(), 1, "the other sketch's line is projected");
+    assert!(sk.constraints.len() > before, "the symmetry is made: {:?}", h.app.status);
 }

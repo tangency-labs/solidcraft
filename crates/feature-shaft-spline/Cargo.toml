@@ -15,9 +15,9 @@ thiserror = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-kernel-api = { workspace = true }
 solidcraft-math = { workspace = true }
+cad-geom = { workspace = true }
 cad-values = { workspace = true }
 serde = { workspace = true }
-solidcore-record = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

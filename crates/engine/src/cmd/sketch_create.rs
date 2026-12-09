@@ -35,10 +35,6 @@ use crate::{EngineError, Result, Session};
 #[path = "sketch_text_move_tests.rs"]
 mod text_move_tests;
 
-#[cfg(test)]
-#[path = "sketch_text_expr_tests.rs"]
-mod text_expr_tests;
-
 const MIDPOINT_LINE_CONTRACT: TypedContract<MidpointLineParams> = TypedContract::new();
 const ARC_TANGENT_CONTRACT: TypedContract<ArcTangentParams> = TypedContract::new();
 const TWO_TANGENT_CONTRACT: TypedContract<TwoTangentCircleParams> = TypedContract::new();
@@ -237,7 +233,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&BLEND_CONTRACT)
         .output(output_schema_for::<DrawResult>)
         .params(concat!(
-            "a, b: end points of two curves (\"l1.end\", \"a2.start\"), continuity?: g1|g2|g3|g4 (default g1: a tangent spline; g2…g4 match the reference curves' curvature, curvature rate and 4th derivative as well, as one Bézier of degree 5, 7 or 9)",
+            "a, b: end points of two curves (\"l1.end\", \"a2.start\"), continuity?: g1|g2|g3|g4 (default g1: a tangent spline; g2…g4 match the reference curves' curvature, curvature rate and 4th derivative as well, as one Bézier of degree 5, 7 or 9); construction?",
             created_doc!()
         )),
     CommandSpec::new("sketch.centerline", "Centerline", crate::checked!("sketch.centerline", centerline))
@@ -356,7 +352,8 @@ fn text_style(p: &Value, cmd: &str, old: TextStyle) -> Result<TextStyle> {
 }
 
 /// What a text's `at` must be.
-pub(crate) const AT_MUST: &str = "`at` must be the baseline start [x, y], each a number or an expression";
+#[doc(hidden)]
+pub const AT_MUST: &str = "`at` must be the baseline start [x, y], each a number or an expression";
 
 /// One number of a text, from a command's parameter `key`. A number is that number (mm, or
 /// degrees for the angle). A string is an expression over the design's parameters: a bare number
@@ -828,6 +825,7 @@ fn blend(s: &mut Session, p: &Value) -> Result<Value> {
             let sp = sk.add_curve(CurveKind::Spline { pts, control: true, degree, periodic: false, nurbs: None, handles: Vec::new() }, None)?;
             (sp, Vec::new())
         };
+        mark_construction(sk, &[sp], p);
         solve_new_only(sk, first_new);
         Ok((ids_of(sk, &[sp]), cons))
     })?;
@@ -2192,6 +2190,27 @@ mod blend_tests {
         assert!(start.x.abs() < 1e-9 && start.y != 0.0, "the normal line at the shared end gives the tangent, {start:?}");
     }
 
+    /// #29333: `construction: true` makes the blend construction geometry, at every continuity
+    /// and whatever the two lines are.
+    #[test]
+    fn blend_curve_with_construction_is_construction_geometry() {
+        for (first, second) in [(false, false), (false, true), (true, false), (true, true)] {
+            for continuity in ["g1", "g2"] {
+                let mut s = new_sketch();
+                let a = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "construction": first}))["curves"])[0].clone();
+                let b = ids(&run(&mut s, "sketch.line", json!({"points": [[20, 5], [30, 5]], "construction": second}))["curves"])[0].clone();
+                let r = run(
+                    &mut s,
+                    "sketch.blend_curve",
+                    json!({"a": format!("{a}.end"), "b": format!("{b}.start"), "continuity": continuity, "construction": true}),
+                );
+                let sp = ids(&r["curves"])[0].clone();
+                let sk = sketch(&s);
+                assert!(sk.curves[sk.curve_index(&sp).unwrap()].construction, "{first} {second} {continuity}: {r}");
+            }
+        }
+    }
+
     #[test]
     fn blend_curve_refuses_hostile_orders_and_degenerate_references() {
         let mut s = new_sketch();
@@ -2290,15 +2309,3 @@ mod blend_tests {
         assert!(m["bodies"][0]["faces"].as_u64().unwrap_or(0) >= 3, "a solid with the blend as a side: {m}");
     }
 }
-
-#[cfg(test)]
-#[path = "sketch_knots_tests.rs"]
-mod knots_tests;
-
-#[cfg(test)]
-#[path = "sketch_fit_tolerance_tests.rs"]
-mod fit_tolerance_tests;
-
-#[cfg(test)]
-#[path = "sketch_spline_degree_tests.rs"]
-mod spline_degree_tests;
