@@ -600,6 +600,47 @@ impl Brep {
         r
     }
 
+    /// [`Brep::chamfer_sides`] with each edge's own direction, `firsts[i]` for the edge nearest
+    /// `edges[i]`: its first distance is along the one of its two faces whose outward normal
+    /// leans most along that direction.
+    pub fn chamfer_sides_firsts(
+        &self,
+        edges: &[[f64; 3]],
+        tolerance: f64,
+        distance: f64,
+        second: ChamferSecond,
+        firsts: &[[f64; 3]],
+    ) -> Result<Brep> {
+        if edges.is_empty() || edges.len() > MAX_POINTS {
+            return Err(Error::Argument);
+        }
+        let r = core::blend::chamfer_sides_firsts(self.core(), edges, tolerance, distance, second, firsts).map(Brep::made_core);
+        trace::made("chamfer_sides_firsts", &[self], &r, || {
+            let second = match second {
+                ChamferSecond::Distance(d) => json!({"distance": d}),
+                ChamferSecond::Angle(a) => json!({"angle": a}),
+            };
+            json!({"edges": trace::picks(self, PickKind::Edge, edges, tolerance), "distance": distance, "second": second, "firsts": firsts})
+        });
+        r
+    }
+
+    /// [`Brep::chamfer_sides_firsts`] taking edge indices directly in SMLib's edge order.
+    pub fn chamfer_sides_firsts_edges(&self, edges: &[usize], distance: f64, second: ChamferSecond, firsts: &[[f64; 3]]) -> Result<Brep> {
+        if edges.is_empty() || edges.len() > MAX_POINTS {
+            return Err(Error::Argument);
+        }
+        let r = core::blend::chamfer_sides_firsts_edges(self.core(), edges, distance, second, firsts).map(Brep::made_core);
+        trace::made("chamfer_sides_firsts", &[self], &r, || {
+            let second = match second {
+                ChamferSecond::Distance(d) => json!({"distance": d}),
+                ChamferSecond::Angle(a) => json!({"angle": a}),
+            };
+            json!({"edges": traced_edge_indices(edges), "distance": distance, "second": second, "firsts": firsts})
+        });
+        r
+    }
+
     /// A thread's end chamfered: the cut by the cone through the circle `distance` in from the
     /// crest's (out from it in a `bore`) on the end's flat face and the circle `depth` down the
     /// crest's wall, the crest the circle of `radius` about `axis` (the end face's outward
