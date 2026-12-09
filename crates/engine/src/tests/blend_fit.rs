@@ -259,9 +259,12 @@ fn shallow_ellipse_boss_round_builds_at_and_below_its_height() {
 fn shallow_circle_boss_refuses_a_round_above_its_height() {
     let mut s = shallow_boss_on_plate("sketch.circle.center", json!({"center": [0, 0], "radius": 4}));
     let error = s.execute("solid.fillet", &json!({"edges": [[4, 0, 2]], "radius": 0.6, "tangent_chain": true})).unwrap_err().to_string();
-    // A circular boss already refused through the rail-misses-edge fit, which keeps a margin of
-    // a thousand edge tolerances below the 0.3 mm height, so it names 0.29 mm.
-    assert!(error.contains("it builds at a radius of 0.29 mm"), "{error}");
+    // A circular boss already refused through the rail-misses-edge fit, whose estimate keeps a
+    // margin of a thousand edge tolerances below the 0.3 mm height (0.29 mm). The radius named is
+    // the one next under the height that "reduce to fit" takes (it steps by 0.0001 mm for a
+    // 0.6 mm round), which builds: 0.2999 mm (#27832: the refusal named 0.29 mm and reduce then
+    // built a larger radius).
+    assert!(error.contains("it builds at a radius of 0.2999 mm"), "{error}");
     assert!(!error.contains("SMLib"), "{error}");
 }
 
@@ -1006,4 +1009,18 @@ fn a_round_builds_through_the_point_where_a_ridge_touches_its_face() {
     let expected = (1.0 - PI / 4.0) * r * r * 60.0 - r.det_powi(3) * (5.0 / 6.0 - PI / 4.0) * (1.0 / 2.0 + 1.0 / 0.3);
     let removed = before - volume(&mut s);
     assert!((removed - expected).abs() < 1e-3, "removed {removed}, expected {expected}");
+}
+
+/// #27832: with the ridge's top 1.0043 mm below the block's top, the wall is 1.0043 mm high at
+/// its lowest and a 2 mm round is refused as too large. The refusal named the kernel's estimate
+/// (the bound less its 0.01 mm margin, 0.9943) while `fit: reduce` then built 1.004 mm, the
+/// largest of its 0.001 mm steps under the bound; the refusal names the radius reduce builds.
+#[test]
+fn a_refused_round_names_the_radius_reduce_to_fit_builds() {
+    let mut s = ridge_before_a_wall(1.0043);
+    let error = s.execute("solid.fillet", &json!({"edges": [[10, 20, 15]], "radius": 2})).unwrap_err().to_string();
+    assert!(error.contains("it builds at a radius of 1.004 mm"), "{error}");
+    let out = run(&mut s, "solid.fillet", json!({"edges": [[10, 20, 15]], "radius": 2, "fit": "reduce"}));
+    let applied = out["radius_applied"].as_f64().unwrap_or_else(|| panic!("{out}"));
+    assert!((applied - 1.004).abs() < 1e-9, "{out}");
 }

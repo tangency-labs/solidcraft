@@ -11160,12 +11160,20 @@ fn what_is_not_a_plate_s_full_round_stays_refused() {
                 builds,
                 ..
             }) if reason.is_some() => {
-                // the kernel's 2.99 (the full round less its margin), built at; with the
-                // setback 2.99 does not build at its corner, so no size is named (0)
+                // a round: 2.999, built at: the size next under the full round's 3 that a
+                // search for the largest takes (its steps are 0.001 for these rounds), not the
+                // kernel's 2.99 (3 less its margin), which that search then passed (#27832);
+                // with the setback neither builds at its corner, so no size is named (0). A
+                // chamfer: the kernel's 2.99, built at
                 if *case == "plate setback" {
                     assert!(!*builds && *size == 0.0, "{case}: {r:?}");
                 } else {
-                    assert!(*builds && (size - 2.99).abs() < 1e-9, "{case}: {r:?}");
+                    let named = if *kind == FitKind::Radius {
+                        2.999
+                    } else {
+                        2.99
+                    };
+                    assert!(*builds && (size - named).abs() < 1e-9, "{case}: {r:?}");
                 }
                 assert_eq!((kind, why), (&fit, &reason), "{case}: {r:?}");
             }

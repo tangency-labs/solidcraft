@@ -96,13 +96,16 @@ pub enum Error {
     /// sizes, a point at the middle of the edge it was found for, a point on the limiting face,
     /// and why there is no room, when the refusal names them. `builds` says whether the blend
     /// was built at that size ([`crate::blend`]'s refusals of one size build the kernel's
-    /// estimate once, with the blend's own contract, and name it only where it builds), or the
+    /// estimate once, with the blend's own contract, and name it only where it builds; a
+    /// round whose refusal has a bound, `below`, is built first at the size next under the
+    /// bound that [`crate::largest_that_fits`] takes, which is named where it builds), or the
     /// size is the kernel's estimate of the largest that fits, not shown to build (building is
     /// not monotone in the size, so the estimate itself can be refused).
     TooLarge {
         /// The size: one the blend built at (`builds`), else the kernel's estimate of the
-        /// largest that fits; 0 where a blend of one size was built at that estimate and
-        /// refused, so no size is named.
+        /// largest that fits; 0 where a blend of one size was built at that estimate (and,
+        /// for a round with a bound, at the size next under it) and refused, so no size is
+        /// named.
         size: f64,
         /// What the size sizes.
         kind: FitKind,
@@ -114,6 +117,10 @@ pub enum Error {
         why: Option<RoomReason>,
         /// Whether the blend was built at `size`.
         builds: bool,
+        /// The kernel's open bound the size was taken under, where its refusal has one (the
+        /// size at which a rail of the blend first reaches a boundary of its face, say): no
+        /// size at or past it fits. The kernel's estimate is this less its fit margin.
+        below: Option<f64>,
     },
     /// A blend whose surface the kernel could not certify within its tolerance in the work a
     /// certificate is allowed (`BlendFailure::NotCertified`): the round is refused (not built),
@@ -2822,6 +2829,7 @@ mod remedy_tests {
                     face: None,
                     why: None,
                     builds: true,
+                    below: None,
                 },
                 Some(closed(1.5, Distance, Bound::AtMost, None)),
             ),
@@ -2833,6 +2841,7 @@ mod remedy_tests {
                     face: None,
                     why: Some(RoomReason::BallDoesNotFit),
                     builds: false,
+                    below: None,
                 },
                 Some(closed(1.5, FitMeasure::Chord, Bound::AtMost, None)),
             ),
@@ -2845,6 +2854,7 @@ mod remedy_tests {
                     face: None,
                     why: None,
                     builds: false,
+                    below: None,
                 },
                 SOME_SIZE,
             ),

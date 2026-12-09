@@ -19,7 +19,10 @@ use solidcore::Vec3;
 use common::*;
 use solidcore_ops::blend::{blend, Blend, Corners};
 use solidcore_ops::boolean::boolean;
-use solidcore_ops::{make_box, Body, BooleanOp, CheckLevel, Error, RoomReason};
+use solidcore_ops::{
+    largest_that_fits, make_box, with_estimated_sizes, Body, BooleanOp, CheckLevel, Error,
+    FitRefusal, RoomReason, FIT_CANDIDATES,
+};
 
 /// The prism of the polygon `pts` (in xy, counter-clockwise) from z = 0 to `h`.
 fn prism(pts: &[(f64, f64)], h: f64) -> Body {
@@ -246,4 +249,64 @@ fn a_ridge_below_or_above_the_top_is_rounded_or_refused_as_before() {
     let edges = [edge_at(&above, LEFT), edge_at(&above, RIGHT)];
     blend(&above, Blend::Round, &edges, &[2.0], &[], Corners::Filled).unwrap();
     assert!(above.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// The issue's second part: with the ridge's top a little below the block's top, a round too
+/// large for the wall was refused naming one size (the kernel's estimate: the bound, the
+/// wall's least height, less its fit margin of 0.01), and a search for the largest size that
+/// builds, as a fillet's reduce-to-fit runs it, then built a larger one (it steps by 0.001 for
+/// a round asked at 2, and climbs past the estimate). The refusal names the size that search
+/// builds: the search's own size next under the bound.
+#[test]
+fn a_refused_round_names_the_size_a_search_for_the_largest_builds() {
+    all_fixes();
+    // the wall is 1.0043 high under the ridge's top: the round's rail on it reaches the ridge
+    // at that radius
+    let low = 1.0043;
+    let round = |r: f64| {
+        let b = part(-low);
+        let e = edge_at(&b, LEFT);
+        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).map(|_| ())
+    };
+    let refused = round(2.0).unwrap_err();
+    let Error::TooLarge {
+        size,
+        builds: true,
+        below: Some(bound),
+        why: Some(RoomReason::RunsIntoMaterial),
+        ..
+    } = refused
+    else {
+        panic!("{refused:?}")
+    };
+    assert!((bound - low).abs() < 1e-6, "{bound}");
+    assert!((size - 1.004).abs() < 1e-12, "{size}");
+    round(size).unwrap();
+    round(size + 0.001).unwrap_err();
+    // the kernel's estimate alone, as a search reads it: the bound less the margin
+    let estimated = with_estimated_sizes(|| round(2.0)).unwrap_err();
+    let Error::TooLarge {
+        size: estimate,
+        builds: false,
+        ..
+    } = estimated
+    else {
+        panic!("{estimated:?}")
+    };
+    assert!((estimate - (bound - 0.01)).abs() < 1e-9, "{estimate}");
+    let search = largest_that_fits(
+        2.0,
+        Some(estimate),
+        FIT_CANDIDATES,
+        |r| with_estimated_sizes(|| round(r)),
+        |e| match e {
+            Error::TooLarge { size, .. } => FitRefusal::TooLarge {
+                named: (*size > 0.0).then_some(*size),
+            },
+            _ => FitRefusal::Failed,
+        },
+    )
+    .unwrap();
+    let found = search.found.map(|(found, ())| found);
+    assert_eq!(found, Some(size), "after {} blends", search.tried);
 }

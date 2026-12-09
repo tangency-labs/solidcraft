@@ -958,8 +958,9 @@ const BOSS_ROUND_FITS: f64 = 3217.0 / 86.0;
 
 /// A round at C too large for the face y = -65 is refused as its rail leaving its face, and the
 /// refusal names the largest size at which its rails stay on the faces it rolls on, y = -65 and
-/// the boss it rolled onto: the closed form [`BOSS_ROUND_FITS`], open, so less the fit margin
-/// (the bound of the convex case above). Not the width of the side it rolled off (25, less the
+/// the boss it rolled onto: the closed form [`BOSS_ROUND_FITS`], open, so the size next under it
+/// that a search for the largest takes, inside the fit margin (the bound of the convex case
+/// above). Not the width of the side it rolled off (25, less the
 /// margin), at which it builds. The named size builds, as do radii between the built ones and
 /// it, with the closed-form rails and volume.
 #[test]
@@ -983,10 +984,13 @@ fn a_boss_round_too_large_names_the_size_that_fits_the_boss() {
                     size < BOSS_ROUND_FITS && size > BOSS_ROUND_FITS - 0.02,
                     "r {r}: fit {size}, the closed form {BOSS_ROUND_FITS}"
                 );
-                // exactly: the fit margin is a thousand of the edge's tolerances (1e-5)
+                // exactly: the size next under the closed form that a search for the largest
+                // takes (its steps are 0.01 for these rounds), inside the fit margin (a
+                // thousand of the edge's tolerances, 0.01) the kernel's estimate keeps
+                // (#27832: the refusal named 37.397 and the search then built 37.4)
                 assert!(
-                    (size - (BOSS_ROUND_FITS - 0.01)).abs() < 1e-9,
-                    "r {r}: fit {size}, the closed form {BOSS_ROUND_FITS} less 0.01"
+                    (size - 37.4).abs() < 1e-9,
+                    "r {r}: fit {size}, the closed form {BOSS_ROUND_FITS}"
                 );
                 named.push(size);
             }
