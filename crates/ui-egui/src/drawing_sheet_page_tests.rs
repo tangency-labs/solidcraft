@@ -869,6 +869,15 @@ fn double_click_the_projection_symbol(h: &mut Harness) {
     h.frames(4);
 }
 
+/// What the title block of the plate's sheet labels its cell `name`, as the window heads the cell's
+/// field: read from the block, so a relabelled cell (Language is "Lang.") is still found.
+fn title_cell_label(h: &Harness, name: &str) -> String {
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    let block = drawing.sheets[0].title_block.as_ref().expect("the sheet has a title block");
+    let cell = block.cells.iter().find(|cell| cell.name == name).unwrap_or_else(|| panic!("no {name} cell"));
+    cell.label.as_ref().map_or_else(|| cell.name.clone(), |label| label.text.clone())
+}
+
 /// Types `text` in the Title Block window's field labelled `label` (nothing: clears it).
 fn type_in_title_block_window(h: &mut Harness, label: &str, text: &str) {
     let field = reveal_in_title_block_window(h, label).center();
@@ -962,7 +971,8 @@ fn the_title_block_window_changes_nothing_on_cancel_or_escape_and_clears_typed_t
 
     double_click_the_projection_symbol(&mut h);
     type_in_title_block_window(&mut h, "Title", "");
-    type_in_title_block_window(&mut h, "Language", "EN");
+    let language = title_cell_label(&h, "language");
+    type_in_title_block_window(&mut h, &language, "EN");
     h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
     h.frames(4);
     assert_eq!(typed(&h, "title"), None, "a cleared field shows the cell's own value again");
@@ -1015,7 +1025,8 @@ fn ok_in_the_title_block_window_leaves_untouched_typed_text_as_it_is_stored() {
     h.app.run("drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": {"title": " X "}})).unwrap();
     assert_eq!(sheet(&h).title_block_overrides.get("title").map(String::as_str), Some(" X "), "the engine keeps it as typed");
     double_click_the_projection_symbol(&mut h);
-    type_in_title_block_window(&mut h, "Language", "FR");
+    let language = title_cell_label(&h, "language");
+    type_in_title_block_window(&mut h, &language, "FR");
     h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
     h.frames(4);
     let record = sheet(&h);
