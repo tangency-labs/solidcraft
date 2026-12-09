@@ -186,3 +186,81 @@ fn mirror_of_components_preview_shows_the_copy_across_the_plane() {
         assert!((built.bounds.min.x + 30.0).abs() < 1e-6, "{how}: {:?}", built.bounds);
     }
 }
+
+/// #29475: a 20 × 18 × 200 mm rail in a component turned 90° about Y, so it stands upright in
+/// its own frame (z 0 … 200) and lies along X in the world (x 0 … 200), as an imported part with
+/// its own placement does. The component is left active, as when picking one of its faces.
+fn turned_rail() -> Session {
+    let mut s = solidcraft_engine_app::session();
+    let created = run(&mut s, "component.create", json!({"name": "Rail", "grounded": false}));
+    let (component, occurrence) = (created["component"].as_u64().unwrap(), created["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.box", json!({"length": 20, "width": 18, "height": 200, "corner": [-10, -9, 0], "body_name": "Rail"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [0, 1, 0], "angle": "90 deg", "origin": [0, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": component, "occurrence": occurrence}));
+    s
+}
+
+/// The world bounds of every triangle a preview draws.
+fn drawn_bounds(built: &crate::preview::Built) -> (Vec3, Vec3) {
+    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    for record in built.scene.tris.as_chunks::<{ crate::gpu::TRI_SIZE }>().0 {
+        for k in 0..3 {
+            let v = f64::from(f32::from_le_bytes(record[k * 4..k * 4 + 4].try_into().unwrap()));
+            lo[k] = lo[k].min(v);
+            hi[k] = hi[k].max(v);
+        }
+    }
+    (Vec3::new(lo[0], lo[1], lo[2]), Vec3::new(hi[0], hi[1], hi[2]))
+}
+
+fn assert_drawn_within(built: &crate::preview::Built, lo: [f64; 3], hi: [f64; 3], what: &str) {
+    let (dlo, dhi) = drawn_bounds(built);
+    for (k, (got, want)) in [dlo.x, dlo.y, dlo.z].into_iter().zip(lo).chain([dhi.x, dhi.y, dhi.z].into_iter().zip(hi)).enumerate() {
+        assert!(
+            (got - want).abs() < 0.01,
+            "{what}: drawn from {dlo:?} to {dhi:?}, want {lo:?} to {hi:?} (bound {k}); the component's own frame stands the rail at z 0 … 200"
+        );
+    }
+}
+
+/// #29475: once the window's check has evaluated a Join, the preview shows the joined body
+/// (`compute_whole`, lit as the view lights its target). It must be drawn where the view shows
+/// the rail and where Done puts it, extended 10 mm along X, not upright in the component's frame
+/// (z 0 … 210) as it was. Both ways the dialog starts a Join: from the end face, and from a sketch
+/// on it.
+#[test]
+fn joined_preview_in_a_turned_component_is_drawn_where_the_view_shows_it() {
+    let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::dark());
+    for from_sketch in [false, true] {
+        let mut s = turned_rail();
+        let extrude = if from_sketch {
+            let sketch =
+                run(&mut s, "sketch.create", json!({"plane": {"face": [200.0, 0.0, 0.0]}, "project_edges": true}))["sketch"].as_u64().unwrap();
+            run(&mut s, "sketch.finish", json!({}));
+            json!({"sketch": sketch, "profiles": "all", "operation": "join", "distance": 10})
+        } else {
+            json!({"face": [200.0, 0.0, 0.0], "operation": "join", "distance": 10})
+        };
+        let commands = vec![("solid.extrude".to_string(), extrude.clone())];
+        let built = crate::preview::compute_whole(&s, &commands, colors, &["Rail".to_string()]).unwrap();
+        assert_eq!(built.error, None);
+        assert_drawn_within(&built, [0.0, -9.0, -10.0], [210.0, 9.0, 10.0], "the joined preview");
+        // Done puts it there too.
+        run(&mut s, "solid.extrude", extrude);
+        let bbox = &s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["bbox"];
+        assert!((bbox["max"][0].as_f64().unwrap() - 210.0).abs() < 1e-6, "{bbox}");
+    }
+}
+
+/// #29475: a fillet's preview is the whole result too (`compute` draws it with `compute_whole`):
+/// a 2 mm round on a long edge of the turned rail is drawn along X, where the view shows it.
+#[test]
+fn whole_preview_of_a_fillet_in_a_turned_component_is_drawn_where_the_view_shows_it() {
+    let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::dark());
+    let s = turned_rail();
+    let commands = vec![("solid.fillet".to_string(), json!({"edges": [[100.0, 9.0, 10.0]], "radius": 2}))];
+    let built = crate::preview::compute(&s, &commands, colors).unwrap();
+    assert_eq!(built.error, None);
+    assert_drawn_within(&built, [0.0, -9.0, -10.0], [200.0, 9.0, 10.0], "the fillet preview");
+}
