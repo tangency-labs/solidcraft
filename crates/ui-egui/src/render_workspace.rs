@@ -2556,9 +2556,8 @@ fn decode_render_image_filtered(
 }
 
 fn reduced_display(app: &SolveApp) -> bool {
-    displayed_image(app).is_some_and(|display| {
-        display.image.as_ref().is_ok_and(|texture| texture.size() != [display.info.width as usize, display.info.height as usize])
-    })
+    displayed_image(app)
+        .is_some_and(|display| display.image.as_ref().is_ok_and(|texture| texture.size() != display.sensor_size.map(|size| size as usize)))
 }
 
 /// The image has its own per-document orthographic camera. Shared navigation can temporarily
