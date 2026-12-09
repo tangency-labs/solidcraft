@@ -3653,6 +3653,104 @@ fn a_tapered_two_half_bead_shrinks_both_halves() {
     assert_eq!(zones, 4, "two zones, a face per half");
 }
 
+/// A rounded end of a face of two halves shrinks both halves with the legs, as a tapered one
+/// does: a round over the bead's reach `R` (the feet, `SETBACK` from the edge: each half's
+/// farthest point is nearer), so two rounds on a 50 mm span keep `A (50 - 2 R / 3)`, `A` the two
+/// halves' section area. The body is sound (a face per half, six section faces), and each
+/// section face keeps the two halves and which it is (the zones with their leg law, each as long
+/// as the reach).
+#[test]
+fn a_rounded_two_half_bead_shrinks_both_halves() {
+    use solidcore::blend::foot_blend::{close_bead_body, BeadWeld, WELD_FIT_TOLERANCE};
+    let face = BeadFace::Halves([0.6, -0.4]);
+    let tol = WELD_FIT_TOLERANCE;
+    let mut k = kernel();
+    let (b, at) = corner(&mut k, FRAC_PI_2);
+    let edge = pick(&k, &b, at);
+    let before = smb(&k, &b);
+    let blend = FootBlend::of_edge(&k, &b, edge, None).unwrap();
+    let (lo, hi) = (blend.interval().min(), blend.interval().max());
+    let span = [lo + 0.1 * (hi - lo), lo + 0.6 * (hi - lo)];
+    let (legs, ends) = ([SETBACK; 2], [BeadEnd::Round; 2]);
+    let mut body = Brep::new_with_infinite_region().unwrap();
+    body.set_editing_enabled(true);
+    let made = blend
+        .add_span(&mut k, &mut body, legs, face, tol, span, ends)
+        .unwrap();
+    close_bead_body(&mut k, &mut body, tol).unwrap();
+    let weld = BeadWeld {
+        legs,
+        face,
+        spans: vec![span],
+        ends,
+        tol,
+    };
+    blend.define_faces(&mut body, &made, &weld).unwrap();
+    assert!(smb(&k, &b) == before, "the corner changed");
+    assert_sound(&mut k, &mut body, "the rounded two-half bead");
+    let chamfer = ChamferDefinition::new(ChamferSize::Distances(legs), FRAC_PI_2).unwrap();
+    let area = section_area_of(&chamfer, face);
+    let reach = SETBACK;
+    let want = area * (0.5 * LENGTH - 2.0 * reach / 3.0);
+    let got = volume_to(&k, &mut body, 1e-8);
+    assert!(((got - want) / want).abs() <= 1e-4, "{got} against {want}");
+    let found = foot_faces(&body);
+    assert_eq!(found.len(), 6, "two zones and the middle, a face per half");
+    let mut zones = 0;
+    for (_, s) in &found {
+        let def = s.procedural_blend().unwrap().foot_blend().unwrap();
+        assert_eq!(def.face(), face);
+        assert!(def.half().is_some());
+        if let Some(r) = def.ramp() {
+            zones += 1;
+            assert_eq!(r.shape, BeadEnd::Round);
+            let long = zone_length(def, r);
+            assert!((long - reach).abs() <= 1e-6, "a zone of {long} not {reach}");
+        }
+    }
+    assert_eq!(zones, 4, "two zones, a face per half");
+}
+
+/// Unequal legs (4 and 6) under a face of two halves: each foot at its own leg from the root,
+/// and the halves meet on the chord's middle, at the section's middle point and, at the joint's
+/// ends (stations) and between them, on the section face's middle column.
+#[test]
+fn unequal_legs_with_two_halves_meet_on_the_chord_middle() {
+    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
+    let (face, legs) = (BeadFace::Halves([0.4, -0.3]), [4.0, 6.0]);
+    let mut k = kernel();
+    let (b, at) = corner(&mut k, FRAC_PI_2);
+    let edge = pick(&k, &b, at);
+    let blend = FootBlend::of_edge(&k, &b, edge, None).unwrap();
+    let (lo, hi) = (blend.interval().min(), blend.interval().max());
+    let net = blend
+        .section_face(&k, legs, face, WELD_FIT_TOLERANCE)
+        .unwrap();
+    for (f, within) in [(0.0, 1e-9), (0.37, WELD_FIT_TOLERANCE), (1.0, 1e-9)] {
+        let t = lo + f * (hi - lo);
+        let s = blend.station(&k, t, legs, None).unwrap();
+        for (foot, leg) in s.feet.iter().zip(legs) {
+            assert!(
+                (foot.distance(s.root) - leg).abs() <= 1e-9,
+                "f {f}: a foot {} from the root, not {leg}",
+                foot.distance(s.root)
+            );
+        }
+        let m = s.feet[0] + (s.feet[1] - s.feet[0]) * 0.5;
+        let section = blend.end_section(&k, t, legs, face).unwrap();
+        let off = section.evaluate_point(0.5).unwrap().distance(m);
+        assert!(off <= 1e-9, "f {f}: the section's middle {off} off");
+        let p = net
+            .evaluate_point(&k, solidcore::math::Point2::new(t, 0.5))
+            .unwrap();
+        assert!(
+            p.distance(m) <= within,
+            "f {f}: the face's middle column {} off",
+            p.distance(m)
+        );
+    }
+}
+
 /// A rounded end is a leg law over one bead reach `R`: the share `sin(theta)` with the zone's
 /// fraction from the tip `x = 1 - cos(theta)`, so on the plates each toe at its distance `d`
 /// from the edge, `(1 - x) R` back from where the zone starts, keeps `d^2 + ((1 - x) R)^2 =

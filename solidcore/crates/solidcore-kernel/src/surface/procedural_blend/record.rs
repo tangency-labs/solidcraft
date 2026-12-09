@@ -1583,8 +1583,10 @@ pub struct FootRampRecord {
 /// (the supports and the face's side on each, the leader and the face's piece of it, the legs,
 /// the sagitta (and the second half's, for a face of two halves), the weld's spans and end
 /// shapes, the face's leg law at a shaped end, the fit
-/// tolerance and the motions its net took) and its net. A kind of its own, not fields added to an older record, so no reader
-/// that predates it can read a bead as another kind.
+/// tolerance and the motions its net took) and its net. A kind of its own, so no reader that
+/// predates it can read a bead as another kind. A face of two halves is fields added to it
+/// (`second_half`, `half`): a reader older than the halves would read a half's face as one arc
+/// over the whole chord, and recertifying that face against its net refuses it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FootBlendRecord {
     /// The supports S1, S2, by value (faces: NURBS forms with their kinds).

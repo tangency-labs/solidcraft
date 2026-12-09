@@ -5345,9 +5345,8 @@ impl FootBlend {
     /// its proved feet ([`FootBlend::cut_curves`]). Two halves give one curve with a kink at
     /// its middle knot (the bead's faces split there, [`FootBlend::add_span_capped`]): not a
     /// valid single edge of a body; [`Self::end_section_curves`] gives a curve per half. A caller
-    /// that reverses the section (runs it from foot 2 to foot 1, a joint whose supports come the
-    /// other way round) must also swap the halves it builds against it, [`BeadFace::swapped`],
-    /// so each half stays at its own foot.
+    /// that needs the section from foot 2 to foot 1 (a joint whose supports come the other way
+    /// round) reverses the built curve geometrically, which keeps each half at its own foot.
     ///
     /// # Errors
     ///

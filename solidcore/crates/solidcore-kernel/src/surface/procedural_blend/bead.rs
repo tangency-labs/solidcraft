@@ -244,16 +244,6 @@ impl BeadFace {
         }
     }
 
-    /// The face seen from the other foot: the halves change places, so each stays beside its
-    /// own foot when a section is reversed; an arc is unchanged.
-    #[must_use]
-    pub fn swapped(self) -> Self {
-        match self {
-            Self::Arc(s) => Self::Arc(s),
-            Self::Halves([a, b]) => Self::Halves([b, a]),
-        }
-    }
-
     /// Whether some part of the face is concave (a negative sagitta).
     #[must_use]
     pub fn any_concave(self) -> bool {
