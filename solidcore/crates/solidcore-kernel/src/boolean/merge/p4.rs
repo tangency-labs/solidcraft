@@ -3777,13 +3777,6 @@ fn manifold_boolean_translated(
                     &mut *kernels.primary,
                     a,
                     &mut env,
-                )?;
-                // Not upstream (#28719): also collapse any remaining two-edge sliver whose
-                // two edges are certified coincident within the larger edge tolerance.
-                crate::topology::brep::p3::collapse_proved_coincident_two_edge_faces(
-                    &mut *kernels.primary,
-                    a,
-                    &mut env,
                 )
             });
             a.set_editing_enabled(editing);

@@ -26,7 +26,7 @@ use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
 use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::topology::api_files::rebuild_native;
-use solidcore::topology::brep::p3::brep_copy;
+use solidcore::topology::brep::p3::{brep_copy, collapse_proved_coincident_two_edge_faces};
 use solidcore::topology::brep::p4::shrink_folded_faces;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
 use solidcore::Result as KernelResult;
@@ -90,7 +90,9 @@ fn finished(k: &mut Kernel, r: Brep, expect: Expect, contract: Contract) -> Kern
 /// then comes back in place of the [`Error::NotSolidBecause`] the check would have given.
 fn after_boolean(k: &mut Kernel, r: &mut Brep) -> KernelResult<()> {
     shrink_folded_faces(k, r)?;
-    update_tolerances_after_boolean(k, r).map(|_| ())
+    update_tolerances_after_boolean(k, r)?;
+    collapse_proved_coincident_two_edge_faces(k, r)?;
+    Ok(())
 }
 
 /// What the operands make a boolean's result: a solid when every operand is one under

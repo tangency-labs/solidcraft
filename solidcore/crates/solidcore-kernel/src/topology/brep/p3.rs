@@ -4895,21 +4895,18 @@ pub(crate) fn collapse_certified_two_edge_faces_among(
     collapse_two_edge_faces_among_inner(k, b, env, faces, false)
 }
 
-/// Collapses any remaining two-edge face whose two edges share the same two distinct vertices
-/// and are certified coincident within the larger of their tolerances
-/// ([`Curve::proved_together`]). Such a face fails `SmFace` test 33 ("Face has Coincident
-/// Edges"). The larger-tolerance edge is kept; the other edge's face uses move onto it and
-/// receive fresh UV trim curves on their surviving face. Each collapse runs inside a B-rep
-/// snapshot so a failed trim rebuild restores the face untouched.
+/// Collapses any two-edge sliver face that fails `SmFace` test 33 ("Face has Coincident
+/// Edges") and whose two edges share the same two distinct vertices and are certified
+/// coincident within the larger of their tolerances ([`Curve::proved_together`]). The
+/// larger-tolerance edge is kept; the other edge's face uses move onto it and receive
+/// fresh UV trim curves on their surviving face. Each collapse runs inside a B-rep
+/// snapshot and is kept only if local Level-2 validation on the surviving faces and kept
+/// edge does not regress.
 ///
 /// # Errors
 ///
 /// Cancellation or unported dependencies, and those of the initial topology reads.
-pub fn collapse_proved_coincident_two_edge_faces(
-    k: &mut Kernel,
-    b: &mut Brep,
-    env: &mut NotifyEnv<'_>,
-) -> Result<bool> {
+pub fn collapse_proved_coincident_two_edge_faces(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
     let faces = p1::faces(b, None)?;
     let mut collapsed = false;
     for f in faces {
@@ -4958,7 +4955,16 @@ pub fn collapse_proved_coincident_two_edge_faces(
         ) else {
             continue;
         };
-        if eu1::face(b, rest_keep[0])? == eu1::face(b, rest_gone[0])? {
+        let (Some(face_keep), Some(face_gone)) =
+            (eu1::face(b, rest_keep[0])?, eu1::face(b, rest_gone[0])?)
+        else {
+            continue;
+        };
+        if face_keep == face_gone {
+            continue;
+        }
+        // Only act on faces that actually fail SmFace test 33 (coincident edges).
+        if crate::topology::face::assert_tests::assert_test_face33(k, b, f)? {
             continue;
         }
         let (Some(c_keep), Some(c_gone)) =
@@ -4975,25 +4981,46 @@ pub fn collapse_proved_coincident_two_edge_faces(
         if !proved {
             continue;
         }
+        let before = local_sliver_failure_counts(k, b, &[face_keep, face_gone], &[keep, gone])?;
         let Ok(saved) = b.snapshot() else {
             continue;
         };
         let attempt = (|| -> Result<bool> {
-            if reversed {
-                edge::reverse_orientation(k, b, gone)?;
-            }
-            let Some(drop_pair) = collapse_two_edge_face_edges(k, b, env, f, keep, gone)? else {
+            let edited = edit_brep(k, b, |k, b, scope| {
+                if reversed {
+                    edge::reverse_orientation(k, b, gone)?;
+                }
+                let Some(drop_pair) = collapse_two_edge_face_edges(k, b, scope.env, f, keep, gone)?
+                else {
+                    return Ok(false);
+                };
+                for eu in drop_pair {
+                    eu1::delete_uv_trim_curve(b, eu)?;
+                }
+                for eu in drop_pair {
+                    if eu1::uv_trim_curve(b, eu)?.0.is_none() {
+                        crate::topology::edgeuse::p3::get_or_create_uv_trim_curve(
+                            k, b, eu, false, false, true,
+                        )?
+                        .status?;
+                    }
+                }
+                Ok(true)
+            })?;
+            if !edited {
                 return Ok(false);
-            };
-            for eu in drop_pair {
-                eu1::delete_uv_trim_curve(b, eu)?;
             }
-            for eu in drop_pair {
-                if eu1::uv_trim_curve(b, eu)?.0.is_none() {
-                    crate::topology::edgeuse::p3::get_or_create_uv_trim_curve(
-                        k, b, eu, false, false, true,
-                    )?
-                    .status?;
+            crate::topology::brep::validation::update_tolerances_after_boolean(k, b)?;
+            if let Some(ref before_counts) = before {
+                if let Some(after_counts) =
+                    local_sliver_failure_counts(k, b, &[face_keep, face_gone], &[keep])?
+                {
+                    if after_counts
+                        .iter()
+                        .any(|(key, &n)| n > before_counts.get(key).copied().unwrap_or(0))
+                    {
+                        return Ok(false);
+                    }
                 }
             }
             Ok(true)
@@ -5008,6 +5035,33 @@ pub fn collapse_proved_coincident_two_edge_faces(
         }
     }
     Ok(collapsed)
+}
+
+type SliverFailureCounts = std::collections::BTreeMap<(i64, u64, u64), usize>;
+
+fn local_sliver_failure_counts(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    edges: &[EdgeId],
+) -> Result<Option<SliverFailureCounts>> {
+    if b.naming() == crate::topology::NamingScheme::Unknown {
+        return Ok(None);
+    }
+    let check = crate::topology::brep::validation::check_brep_local(
+        k,
+        b,
+        crate::topology::brep::validation::CheckLevel::Level2,
+        faces,
+        edges,
+    )?;
+    let mut counts = std::collections::BTreeMap::new();
+    for r in check.failures() {
+        *counts
+            .entry((r.reporting_type, r.list_index, r.test_index))
+            .or_insert(0) += 1;
+    }
+    Ok(Some(counts))
 }
 
 fn collapse_two_edge_faces_among_inner(
