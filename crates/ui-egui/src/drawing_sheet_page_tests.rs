@@ -977,6 +977,87 @@ fn the_title_block_window_changes_nothing_on_cancel_or_escape_and_clears_typed_t
     assert_eq!(h.app.session.undo.len(), before.1 + 1, "nothing changed is no step");
 }
 
+/// An undo while the title block's window is open (#19010 review): the fields not edited show the
+/// drawing as it now is, an edited one keeps its text, and OK sends only the edited one, so the
+/// value the undo took back is not put back.
+#[test]
+fn an_undo_under_the_title_block_window_refreshes_its_fields_and_ok_sends_only_the_edited_ones() {
+    use crate::drawing_workspace::title_block::field;
+    let (mut h, _) = plate_sheet();
+    let organization = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().properties.text("organization").map(str::to_owned);
+    let typed = |h: &Harness, name: &str| h.app.session.drawing("drawing.inspect").unwrap().sheets[0].title_block_overrides.get(name).cloned();
+    double_click_the_projection_symbol(&mut h);
+    type_in_title_block_window(&mut h, "Organization", "ACME Tools");
+    h.step(&json!({"click": {"handle": "dialog:Apply"}})).unwrap();
+    h.frames(4);
+    assert_eq!(organization(&h).as_deref(), Some("ACME Tools"), "Apply sets it");
+    assert_eq!(field(&h.app, "Organization"), Some(("ACME Tools".to_owned(), false)));
+    type_in_title_block_window(&mut h, "Title", "MOUNTING PLATE");
+
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(4);
+    assert_eq!(organization(&h), None, "the undo takes Apply back");
+    assert_eq!(field(&h.app, "Organization"), Some((String::new(), false)), "the field not edited follows the undo");
+    assert_eq!(field(&h.app, "Title"), Some(("MOUNTING PLATE".to_owned(), true)), "the edited field keeps its text");
+
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.frames(4);
+    assert_eq!(organization(&h), None, "OK doesn't put back what the undo took back");
+    assert_eq!(typed(&h, "title").as_deref(), Some("MOUNTING PLATE"), "OK sends the edited field");
+}
+
+/// Text typed over a cell with spaces round it, which the window doesn't touch, stays as it is
+/// stored when OK sends another field (#19010 review): only edited fields are trimmed and sent.
+#[test]
+fn ok_in_the_title_block_window_leaves_untouched_typed_text_as_it_is_stored() {
+    let (mut h, _) = plate_sheet();
+    let sheet = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().sheets[0].clone();
+    h.app.run("drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": {"title": " X "}})).unwrap();
+    assert_eq!(sheet(&h).title_block_overrides.get("title").map(String::as_str), Some(" X "), "the engine keeps it as typed");
+    double_click_the_projection_symbol(&mut h);
+    type_in_title_block_window(&mut h, "Language", "FR");
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.frames(4);
+    let record = sheet(&h);
+    assert_eq!(record.title_block_overrides.get("language").map(String::as_str), Some("FR"));
+    assert_eq!(record.title_block_overrides.get("title").map(String::as_str), Some(" X "), "the untouched text isn't rewritten");
+}
+
+/// The window says a cell is overridden when text is typed over it, even when the cell reads an
+/// empty value without it (#19010 review): Legal owner reads the drawing's Organization, unset here.
+#[test]
+fn the_title_block_window_says_a_cell_with_an_empty_value_is_overridden() {
+    use crate::drawing_workspace::title_block::field;
+    let (mut h, _) = plate_sheet();
+    double_click_the_projection_symbol(&mut h);
+    assert_eq!(field(&h.app, "Legal owner"), Some((String::new(), false)), "nothing typed over it yet");
+    type_in_title_block_window(&mut h, "Legal owner", "ACME Tools");
+    assert_eq!(field(&h.app, "Legal owner"), Some(("ACME Tools".to_owned(), true)), "its value is empty, and it says it is overridden");
+}
+
+/// Two steps run as one gesture with a full undo history: a refused second step takes the first
+/// back (#19010 review). The history's length stays the same once it is full, so the take-back
+/// can't go by it.
+#[test]
+fn a_refused_step_of_one_gesture_is_taken_back_when_the_undo_history_is_full() {
+    let (mut h, _) = plate_sheet();
+    let top = h.app.session.undo.last().cloned().expect("the plate's steps are in the history");
+    // The engine keeps 200 steps (`MAX_UNDO`).
+    while h.app.session.undo.len() < 200 {
+        h.app.session.undo.push(top.clone());
+    }
+    h.app.run("drawing.properties.set", json!({"values": {"project": "Full"}})).unwrap();
+    assert_eq!(h.app.session.undo.len(), 200, "the history is full: a step drops the oldest");
+    let before = h.app.session.doc.to_json();
+    let steps = [
+        ("drawing.properties.set", json!({"values": {"organization": "ACME Tools"}})),
+        ("drawing.sheet.set", json!({"sheet": "No such sheet", "title_block_overrides": {"title": "X"}})),
+    ];
+    assert!(crate::params_dialog::run_as_one(&mut h.app, &steps).is_err(), "the second step is refused");
+    assert_eq!(h.app.session.doc.to_json(), before, "the first step is taken back");
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().properties.text("project"), Some("Full"), "the step before the gesture stays");
+}
+
 /// The window says where each cell of the built-in block takes its value from, and lists the
 /// drawing properties the block reads (its identification number and its legal owner's), in the
 /// design properties' order.

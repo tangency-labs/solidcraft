@@ -5,11 +5,15 @@
 //! Drawing Browser. A single-line text cell is still typed over where it is
 //! ([`super::edit_title_cell`]), by the same rule ([`typed_over`]).
 //!
-//! OK and Apply run `drawing.properties.set` and `drawing.sheet.set` for what changed, in one undo
-//! step; Cancel, the close button and Esc change nothing. The cells' values are read once, when the
-//! window opens and after Apply: reading them can weigh the model (a cell that shows its mass).
+//! OK and Apply run `drawing.properties.set` and `drawing.sheet.set` for the fields edited, in one
+//! undo step; Cancel, the close button and Esc change nothing. The cells' values are read when the
+//! window opens, after Apply and when the drawing changes under it (an undo): reading them can weigh
+//! the model (a cell that shows its mass). A field not edited then shows the drawing as it now is.
+
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
+use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::drawing::Drawing;
 use solidcraft_engine::doc::ids::encode;
 use solidcraft_engine::doc::metadata::{Owner, keys};
@@ -29,6 +33,8 @@ struct Cell {
     own: String,
     /// The text typed over it, as edited; empty for none.
     typed: String,
+    /// The text typed over it as the window read it: `typed` differs once it is edited.
+    read: String,
     /// Where its value comes from ([`sources`]).
     sources: Vec<Msg>,
 }
@@ -38,6 +44,8 @@ struct Property {
     key: &'static str,
     label: &'static str,
     value: String,
+    /// Its value as the window read it: `value` differs once it is edited.
+    read: String,
 }
 
 /// The open window: its sheet, what it edits, and where it opened. Every app window draws the
@@ -49,6 +57,8 @@ pub(crate) struct Draft {
     window: solidcraft_views::WindowId,
     properties: Vec<Property>,
     cells: Vec<Cell>,
+    /// The design the fields were read from: another one (an undo, a redo) reads them again.
+    doc: Arc<Document>,
     /// Why the last OK or Apply was refused.
     error: Option<String>,
 }
@@ -135,12 +145,13 @@ impl Draft {
             .filter_map(|cell| {
                 let CellKind::Text(text) = &cell.kind else { return None };
                 let listed = shown.iter().find(|listed| listed["name"].as_str() == Some(cell.name.as_str()))?;
-                let typed = listed["value"].is_string().then(|| listed["text"].as_str()).flatten();
+                let typed = listed["value"].is_string().then(|| listed["text"].as_str()).flatten().unwrap_or_default();
                 Some(Cell {
                     name: cell.name.clone(),
                     label: cell.label.as_ref().map_or_else(|| cell.name.clone(), |label| label.text.clone()),
                     own: listed["value"].as_str().or(listed["text"].as_str()).unwrap_or_default().to_owned(),
-                    typed: typed.unwrap_or_default().to_owned(),
+                    typed: typed.to_owned(),
+                    read: typed.to_owned(),
                     sources: sources(&text.content),
                 })
             })
@@ -150,7 +161,8 @@ impl Draft {
             .into_iter()
             .filter_map(|key| {
                 let label = labels.iter().find(|(name, _)| *name == key)?.1;
-                Some(Property { key, label, value: drawing.properties.text(key).unwrap_or_default().to_owned() })
+                let value = drawing.properties.text(key).unwrap_or_default().to_owned();
+                Some(Property { key, label, read: value.clone(), value })
             })
             .collect();
         Some(Draft {
@@ -160,17 +172,40 @@ impl Draft {
             window: app.view_windows.current_window(),
             properties,
             cells,
+            // Read after the cells: reading them must not count as a change of the design.
+            doc: app.session.doc.clone(),
             error: None,
         })
     }
 
-    /// The commands that make the drawing what the fields say, set against the drawing as it is
-    /// now: its changed properties, then the changed text over its cells. None when nothing changed.
+    /// The window's fields read again from the drawing as it now is, the edited ones kept as they
+    /// were edited: None without the sheet or its title block.
+    fn reread(self, app: &mut SolveApp) -> Option<Draft> {
+        let mut fresh = Draft::read(app, self.sheet)?;
+        for edited in self.properties.into_iter().filter(|property| property.value != property.read) {
+            if let Some(property) = fresh.properties.iter_mut().find(|property| property.key == edited.key) {
+                property.value = edited.value;
+            }
+        }
+        for edited in self.cells.into_iter().filter(|cell| cell.typed != cell.read) {
+            if let Some(cell) = fresh.cells.iter_mut().find(|cell| cell.name == edited.name) {
+                cell.typed = edited.typed;
+            }
+        }
+        fresh.window = self.window;
+        fresh.error = self.error;
+        Some(fresh)
+    }
+
+    /// The commands that make the drawing what the edited fields say, set against the drawing as it
+    /// is now: its changed properties, then the changed text over its cells. A field not edited
+    /// sends nothing, so a value the window read stays as it is stored. None when nothing changed.
     fn steps(&self, drawing: &Drawing) -> Vec<(&'static str, Value)> {
         let mut steps = Vec::new();
         let values: Map<String, Value> = self
             .properties
             .iter()
+            .filter(|property| property.value != property.read)
             .filter(|property| property.value != drawing.properties.text(property.key).unwrap_or_default())
             .map(|property| (property.key.to_owned(), json!(property.value)))
             .collect();
@@ -181,6 +216,7 @@ impl Draft {
         let texts: Map<String, Value> = self
             .cells
             .iter()
+            .filter(|cell| cell.typed != cell.read)
             .filter_map(|cell| {
                 let wanted = typed_over(&cell.own, &cell.typed);
                 (wanted != sheet.title_block_overrides.get(&cell.name).map(String::as_str))
@@ -218,6 +254,25 @@ pub(crate) fn open_on(app: &mut SolveApp, sheet: u64, point: Vec2) -> bool {
     on_block && open(app, sheet)
 }
 
+impl Cell {
+    /// Whether the window says the cell is overridden: text typed over it that it keeps, even when
+    /// the value it reads without that text is empty.
+    fn overridden(&self) -> bool {
+        typed_over(&self.own, &self.typed).is_some()
+    }
+}
+
+/// The open window's field labelled `label` as it reads now, and whether it says its cell is
+/// overridden (for the tests).
+#[cfg(test)]
+pub(crate) fn field(app: &SolveApp, label: &str) -> Option<(String, bool)> {
+    let draft = app.drawing_workspace.title_block.as_ref()?;
+    let property = draft.properties.iter().find(|property| solidcraft_ui_text::tr_by_id(property.label) == label);
+    property
+        .map(|property| (property.value.clone(), false))
+        .or_else(|| draft.cells.iter().find(|cell| cell.label == label).map(|cell| (cell.typed.clone(), cell.overridden())))
+}
+
 /// Whether the window is open.
 #[cfg(test)]
 pub(crate) fn is_open(app: &SolveApp) -> bool {
@@ -237,7 +292,14 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         && super::active(app)
         && app.session.open_drawing == Some(draft.drawing)
         && drawing.as_ref().is_some_and(|d| d.sheets.iter().any(|s| s.id == draft.sheet && s.title_block.is_some()));
-    let Some(drawing) = drawing.filter(|_| here) else { return };
+    let Some(mut drawing) = drawing.filter(|_| here) else { return };
+    if !Arc::ptr_eq(&draft.doc, &app.session.doc) {
+        // The design changed under the window (an undo, a redo, a box typed in place).
+        let Some(fresh) = draft.reread(app) else { return };
+        draft = fresh;
+        let Some(now) = app.session.doc.drawing(draft.drawing).cloned() else { return };
+        drawing = now;
+    }
     let changed = !draft.steps(&drawing).is_empty();
     let (closed, action) =
         ui_kit::Window::new(egui::Id::unique(("sc_drawing_title_block", draft.sheet)), "drawing_edit_table", tr!("ui.drawing_title_block.title"))
@@ -273,12 +335,12 @@ fn body(ui: &mut egui::Ui, draft: &mut Draft) {
     }
     ui_kit::section_heading(ui, tr!("ui.drawing_title_block.cells"));
     for cell in &mut draft.cells {
-        ui.push_id(cell.name.as_str(), |ui| {
+        ui.push_id(cell.name.clone(), |ui| {
             ui_kit::text_row(ui, &cell.label, &mut cell.typed, &cell.own);
             let from: Vec<&str> = cell.sources.iter().copied().map(solidcraft_ui_text::tr).collect();
             ui_kit::caption(ui, &cell.label, &from.join(" · "));
             // D26's state word, with what clearing the text brings back.
-            if !cell.own.is_empty() && typed_over(&cell.own, &cell.typed).is_some() {
+            if cell.overridden() {
                 ui_kit::caption(ui, &cell.label, &tr!("ui.drawing_title_block.overridden", value = &cell.own));
             }
         });
