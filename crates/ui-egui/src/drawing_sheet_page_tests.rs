@@ -464,6 +464,37 @@ fn note_tool_places_text_on_the_active_sheet() {
     assert_eq!(note.content.0, vec![solidcraft_engine::geom::cell::Part::Text("Deburr all edges".to_owned())]);
 }
 
+/// The click that makes a section or a detail view is the tool's own: it never also selects the view
+/// under it, nor opens that view's options. Both tools put themselves away on that click, so the page
+/// asks whether they are in hand before they run, as it asks every other tool.
+#[test]
+fn the_click_that_makes_a_section_or_detail_view_selects_nothing() {
+    let (mut h, front) = plate_sheet();
+    let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    let views = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().views.len();
+    // A section of the front view (centred on (140, 180), 50 x 10 mm): the line across it, then
+    // the side above the line, clicked on the front view itself.
+    let before = views(&h);
+    assert!(crate::drawing_workspace::start_section(&mut h.app, front));
+    h.frames(2);
+    click_paper(&mut h, 100.0, 180.0);
+    click_paper(&mut h, 180.0, 180.0);
+    click_paper(&mut h, 140.0, 183.0);
+    assert_eq!(views(&h), before + 1, "the section is made");
+    assert!(h.app.session.selection.is_empty(), "the section's last click selects nothing: {:?}", h.app.session.selection);
+    assert!(!crate::drawing_workspace::inspector_visible(&h.app), "nor opens a view's options");
+    // A detail of the front view, placed with a click on the front view too.
+    let before = views(&h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.view.detail.planned"));
+    h.frames(2);
+    click_paper(&mut h, 130.0, 180.0);
+    click_paper(&mut h, 133.0, 180.0);
+    click_paper(&mut h, 150.0, 182.0);
+    assert_eq!(views(&h), before + 1, "the detail is made");
+    assert!(h.app.session.selection.is_empty(), "the detail's last click selects nothing: {:?}", h.app.session.selection);
+    assert!(!crate::drawing_workspace::inspector_visible(&h.app), "nor opens a view's options");
+}
+
 /// A note saved before alignments keeps its layout in the Notes tool's panel: its own entry is selected
 /// and OK changes nothing; choosing Centre is per-line centring (`centre`), a different layout, and only
 /// then does the edit set it. A note with an alignment has no such entry.

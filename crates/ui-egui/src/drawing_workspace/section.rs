@@ -91,9 +91,8 @@ pub(crate) fn params(parent: u64, a: Vec2, b: Vec2, arrows: &str) -> serde_json:
 fn preview(painter: &egui::Painter, at: OnScreen, a: Vec2, b: Vec2, arrows: Option<&str>) {
     let stroke = Stroke::new(1.5, Tokens::get().accent);
     painter.line_segment([at.screen(a), at.screen(b)], stroke);
-    let d = b - a;
-    let Some(arrows) = arrows.filter(|_| d.len() > 0.0) else { return };
-    let left = Vec2::new(-d.y, d.x) * (ARROW_MM / d.len());
+    let (Some(arrows), Some(across)) = (arrows, (b - a).perp().normalized()) else { return };
+    let left = across * ARROW_MM;
     let towards = if arrows == "left" { left } else { -left };
     for end in [a, b] {
         let from = at.screen(end);
@@ -125,7 +124,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         (Some((_, a)), None) => {
             let b = end_at(a, point, painter.ctx().input(|i| i.modifiers.shift));
             preview(painter, at, a, b, None);
-            if clicked && (b - a).len() >= LEAST_MM {
+            if clicked && a.dist(b) >= LEAST_MM {
                 draft.end = Some(b);
             }
         }
@@ -140,7 +139,12 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                         super::close_panel(app);
                         return;
                     }
-                    Err(error) => app.set_status(error, true),
+                    // A refused line is drawn again, for the same view: sent as it is, it would
+                    // only be refused again.
+                    Err(error) => {
+                        app.set_status(error, true);
+                        draft = Draft { sheet: draft.sheet, parent: draft.parent, ..Draft::default() };
+                    }
                 }
             }
         }
@@ -237,6 +241,33 @@ mod tests {
         assert_eq!(h.app.drawing_workspace.section.and_then(|d| d.start), Some((front, Vec2::new(20.0, 150.0))));
         on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(60.0, 150.0), true);
         on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(40.0, 200.0), true);
+        let d = h.app.session.drawing("drawing.inspect").unwrap().clone();
+        assert_eq!(d.views.iter().filter(|v| matches!(v.kind, ViewKind::Section { parent, .. } if parent == front)).count(), 1);
+        assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    }
+
+    /// A cutting line the drawing refuses, here one beside the view that misses the part, is drawn
+    /// again: the status says why, and the next click starts a new line for the same view instead of
+    /// sending the refused one again. A line across the view then makes the section in one undo step.
+    #[test]
+    fn a_refused_line_is_drawn_again() {
+        let (mut h, sheet, front, objects) = front_view();
+        assert!(crate::drawing_workspace::start_section(&mut h.app, front));
+        let painter = egui::Painter::new(egui::Context::default(), egui::LayerId::background(), egui::Rect::EVERYTHING);
+        let at = OnScreen::for_test();
+        let undo = h.app.session.undo.len();
+        // The front view is 50 x 10 mm round (150, 150): a line at 170 runs beside it.
+        on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(110.0, 170.0), true);
+        on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(190.0, 170.0), true);
+        on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(150.0, 190.0), true);
+        assert_eq!(h.app.session.undo.len(), undo, "the line is refused, nothing is made");
+        let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(said.contains("cross"), "the status says why: {said}");
+        let draft = h.app.drawing_workspace.section.unwrap_or_default();
+        assert_eq!((draft.start, draft.end, draft.parent, draft.sheet), (None, None, Some(front), Some(sheet)), "back to the first click, for the same view");
+        on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(110.0, 150.0), true);
+        on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(190.0, 150.0), true);
+        on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(150.0, 190.0), true);
         let d = h.app.session.drawing("drawing.inspect").unwrap().clone();
         assert_eq!(d.views.iter().filter(|v| matches!(v.kind, ViewKind::Section { parent, .. } if parent == front)).count(), 1);
         assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
