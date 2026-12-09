@@ -45,7 +45,8 @@
 //! - the two edges share no end vertex, or none the classification met;
 //! - the classified interval or the edge's does not end at the vertex at exactly one of
 //!   its ends (a closed edge);
-//! - the solution is within the vertex's tolerance of the vertex on both curves already;
+//! - the solution is within the vertex's tolerance of the vertex on both curves already,
+//!   at either of the shared vertices the classification met;
 //! - the pair of curves has no certain bound, or the bound is past the tolerance;
 //! - the stretches to both of two shared vertices are proved (two edges within the
 //!   tolerance of each other from end to end: a contact at one vertex does not account
@@ -179,7 +180,9 @@ pub(crate) fn contact_at_shared_vertex<O: ClassObject>(
         let Some(e_v) = end_at(k, target, &edge.interval, point, tol_v)? else {
             continue;
         };
-        // a solution at the vertex already is the classifier's own contact there
+        // a solution at the vertex already is the classifier's own contact there: it is
+        // kept as it is, also where the edges share a second vertex the stretch to which
+        // is proved too (the contact is at this vertex, not moved to the other)
         let mut at_vertex = true;
         for (c, e) in [(c0, e0), (c1, e1)] {
             at_vertex = at_vertex
@@ -187,7 +190,7 @@ pub(crate) fn contact_at_shared_vertex<O: ClassObject>(
                 && (target.evaluate_point(k, e)? - point).length() <= tol_v;
         }
         if at_vertex {
-            continue;
+            return Ok(None);
         }
         let stretch_c = Extent1d::from_min_max(min2(min2(c0, c1), c_v), max2(max2(c0, c1), c_v));
         let stretch_e = Extent1d::from_min_max(min2(min2(e0, e1), e_v), max2(max2(e0, e1), e_v));
@@ -450,5 +453,109 @@ mod tests {
         }
         let at_v = RANGE.last().copied().unwrap();
         assert!(contact(&[at_v], 2e-5, true, true).is_none());
+    }
+
+    /// The edge of `f` from `v1` to `v2`, either way round.
+    fn edge_between(b: &Brep, f: crate::topology::FaceId, v1: VertexId, v2: VertexId) -> EdgeId {
+        crate::topology::face::p4::edges(b, f, None, false, None)
+            .unwrap()
+            .into_iter()
+            .find(|&e| {
+                let (s, t) = edge::start_end_vertices(b, e).unwrap();
+                (s, t) == (Some(v1), Some(v2)) || (s, t) == (Some(v2), Some(v1))
+            })
+            .unwrap()
+    }
+
+    /// Two edges of one face that share both end vertices and lie on each other from end
+    /// to end (a box face's edge from v1 to v2 laid onto the edge from v0 to v1, its end
+    /// at v2 re-pointed to v0). The stretch from a solution at either shared vertex to the
+    /// other is proved (the curves are the same), yet the solution stays where the
+    /// classifier found it: it is not moved to the other vertex.
+    #[test]
+    fn a_solution_at_either_of_two_shared_vertices_is_kept() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 2.0, 3.0, 4.0).unwrap();
+        let f = b.faces().ids().next().unwrap();
+        let vs = crate::topology::face::p4::vertices(&b, f, None, false, None).unwrap();
+        let (v0, v1, v2) = (vs[0], vs[1], vs[2]);
+        let own = edge_between(&b, f, v0, v1);
+        let other = edge_between(&b, f, v1, v2);
+        let (curve, interval) = {
+            let e = b.edge(own).unwrap();
+            (e.curve.clone(), e.interval)
+        };
+        {
+            let e = b.edge_mut(other).unwrap();
+            e.curve = curve;
+            e.interval = interval;
+        }
+        for eu in edge::edgeuses(&b, other, None, None).unwrap() {
+            let vu = crate::topology::edgeuse::p1::vertexuse(&b, eu)
+                .unwrap()
+                .unwrap();
+            if b.vertexuse(vu).unwrap().vertex == Some(v2) {
+                b.vertexuse_mut(vu).unwrap().vertex = Some(v0);
+            }
+        }
+        let (s, t) = edge::start_end_vertices(&b, other).unwrap();
+        assert!((s, t) == (Some(v0), Some(v1)) || (s, t) == (Some(v1), Some(v0)));
+
+        let curves = [edge::curve(&b, own).unwrap().unwrap().clone()];
+        let none: [Option<Curve>; 1] = [None];
+        let geometry = IntersectObjects {
+            b: &b,
+            other: &b,
+            side: false,
+            curves_3d: &curves,
+            uv1: &none,
+            uv2: &none,
+        };
+        let source = curves.first().unwrap();
+        let target = edge::curve(&b, other).unwrap().unwrap();
+        let tolerance = 1e-5;
+        // the whole of the two edges is within the tolerance of each other: a stretch
+        // from one shared vertex to the other is proved
+        let bound = coincidence_bound(source, &interval, target, &interval).unwrap();
+        assert!(bound <= tolerance, "{bound}");
+
+        let handle = IntersectObject::Curve(0);
+        let mut cc = CurveClassification::with_curve_interval(&k, handle, interval, tolerance);
+        cc.set_own_edge(Some(IntersectObject::Topology(EntityRef::Edge(own), false)));
+        let ivl = cc.at_mut(0).unwrap();
+        for (end, v) in [(&mut ivl.start, v0), (&mut ivl.end, v1)] {
+            end.set_class_object(
+                PointClassType::Vertex,
+                Some(IntersectObject::Topology(EntityRef::Vertex(v), false)),
+            );
+        }
+        let boundary = BoundaryEdge {
+            edge: IntersectObject::Topology(EntityRef::Edge(other), false),
+            curve: IntersectObject::EdgeCurve(other, false),
+            interval,
+            zone_tol_3d: edge::tolerance(&b, other).unwrap(),
+            face_gap: None,
+            seam: None,
+        };
+        for v in [v0, v1] {
+            let record = b.vertex(v).unwrap();
+            let t = end_at(&k, source, &interval, record.point, record.tolerance)
+                .unwrap()
+                .unwrap();
+            // the same curve and interval: the same parameter on both
+            let out = contact_at_shared_vertex(
+                &k,
+                &geometry,
+                &cc,
+                source,
+                handle,
+                &boundary,
+                &solution(other, &[(t, t)]),
+                tolerance,
+            )
+            .unwrap();
+            assert!(out.is_none(), "the solution at {v:?} is kept");
+        }
     }
 }
