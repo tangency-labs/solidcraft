@@ -744,6 +744,13 @@ fn extend_rec(
                 }
             }
         }
+        // A far target can overflow the scaled step `du` (or the far row built from it): refuse
+        // a net that is not finite rather than return it.
+        let finite =
+            |c: &CPoint| c.x.is_finite() && c.y.is_finite() && c.z.is_finite() && c.w.is_finite();
+        if !qw.iter().flatten().all(finite) {
+            return Err(SolidError::nurbs(OP, NurbsFailure::Parameter));
+        }
         let qs = reorient(Surface::new(qw, idx.p, idx.q, uq, vq)?, udir);
         if keep_source {
             return Ok(qs);
@@ -1925,6 +1932,37 @@ mod tests {
                     (&kept[..src.len() - 1], &src[..src.len() - 1])
                 };
                 assert_eq!(bits(a), bits(b), "{dir:?} {end:?}");
+            }
+        }
+    }
+
+    /// A finite target so far out that the ruled step overflows (`du` or the far row reaches
+    /// infinity) is refused, not returned as a net with infinite or NaN control points: by the
+    /// source-keeping extension and by `extend_by_param_dist`'s G1R alike, at both ends.
+    #[test]
+    fn ruled_extension_refuses_a_target_whose_step_overflows() {
+        let refused = SolidError::nurbs(OP_EXTEND, NurbsFailure::Parameter);
+        for w in [
+            |i: usize, j: usize| 1.0 + 0.25 * (i * j) as f64,
+            |_: usize, _: usize| 1.0,
+        ] {
+            let s = weighted_srf(w);
+            for (dir, end, par) in [
+                (Direction::U, CurveEnd::End, f64::MAX),
+                (Direction::U, CurveEnd::Start, -f64::MAX),
+                (Direction::V, CurveEnd::End, f64::MAX),
+                (Direction::V, CurveEnd::Start, -f64::MAX),
+            ] {
+                assert_eq!(
+                    extend_ruled_keeping_source(&s, par, dir, end).unwrap_err(),
+                    refused,
+                    "{dir:?} {end:?}"
+                );
+                assert_eq!(
+                    extend_by_param_dist(&s, par, dir, end, ExtendContinuity::G1R).unwrap_err(),
+                    refused,
+                    "{dir:?} {end:?}"
+                );
             }
         }
     }
