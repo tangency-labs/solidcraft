@@ -1760,9 +1760,7 @@ fn resolve_feature_names_in(v: &mut Value, field: Option<&str>, doc: &solidcraft
                 matches!(name.to_ascii_uppercase().as_str(), "X" | "Y" | "Z") || solidcraft_doc::construct::DatumRef::parse_key(name).is_some()
             };
             let wanted: Option<fn(&FeatureKind) -> bool> = match o.get("type").and_then(Value::as_str) {
-                Some("construction") if matches!(field, Some("axis" | "axis_ref")) => {
-                    Some(|k| matches!(k, FeatureKind::ConstructionAxis { .. }))
-                }
+                Some("construction") if matches!(field, Some("axis" | "axis_ref")) => Some(|k| matches!(k, FeatureKind::ConstructionAxis { .. })),
                 Some("construction") => Some(|k| matches!(k, FeatureKind::ConstructionPlane { .. })),
                 Some("axis") => Some(|k| matches!(k, FeatureKind::ConstructionAxis { .. })),
                 Some("construct_point") => Some(|k| matches!(k, FeatureKind::ConstructionPoint { .. })),
