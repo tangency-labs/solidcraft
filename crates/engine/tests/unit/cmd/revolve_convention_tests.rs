@@ -364,7 +364,9 @@ fn construction_axis_revolve_follows_the_axis() {
     profile(&mut s, false);
     run(&mut s, "solid.revolve", json!({"sketch":"Profile","axis":"Axis1","angle":"180 deg","operation":"new","profiles":[0],"name":"Turn"}));
     let turn = s.doc.find_feature("Turn").unwrap();
-    assert!(matches!(&turn.kind, FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::Construction { name }, .. } if name == "Axis1"));
+    assert!(
+        matches!(&turn.kind, FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::Construction { feature }, .. } if *feature == s.doc.find_feature("Axis1").unwrap().id)
+    );
     let reopened = Document::from_json(&s.doc.to_json()).unwrap();
     assert_eq!(reopened.find_feature("Turn").unwrap().kind, turn.kind);
     let volume = |s: &Session| solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().volume;
