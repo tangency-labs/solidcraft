@@ -5170,10 +5170,21 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
             }
             sides.extend(group);
         }
-        // Construction offsets (#29333). The offset records keep each output's line type when
-        // they rebuild it, so the curves stay construction when the distance changes.
-        let outputs: Vec<usize> = sides.iter().flat_map(|(_, side)| side.curves.iter()).filter_map(|id| sk.curve_index(id)).collect();
+        // Construction offsets (#29333). A rebuild keeps a live output's line type. An output
+        // with no curve yet (a corner arc a smaller distance brings back) takes its role's
+        // flags, so the roles of these offsets are construction too.
+        let made: std::collections::HashSet<&String> = sides.iter().flat_map(|(_, side)| side.curves.iter()).collect();
+        let outputs: Vec<usize> = made.iter().filter_map(|id| sk.curve_index(id)).collect();
         mark_construction(sk, &outputs, p);
+        if bool_(p, "construction").unwrap_or(false) {
+            for topology in sk.offsets.iter_mut().filter_map(|record| record.topology.as_mut()) {
+                if topology.roles.iter().any(|role| made.contains(&role.output)) {
+                    for role in &mut topology.roles {
+                        role.flags.construction = true;
+                    }
+                }
+            }
+        }
         // Parameters made for distances that only trimmed (unlinked) offsets used drive nothing.
         let used = |name: &String| sides.iter().any(|(_, side): &(usize, Side)| side.param.as_ref() == Some(name));
         let param = used(&param).then_some(param);

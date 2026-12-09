@@ -2236,6 +2236,7 @@ impl SolveApp {
             crate::sketch_view::prepare_sheet_start(self, id, &mut params)?;
         }
         crate::sketch_tools::projection_policy(self, id, &mut params);
+        crate::sketch_palette::construction_policy(self, id, &mut params);
         crate::plugins::sync_policy(self);
         if plugins::busy(self) && matches!(id.to_ascii_lowercase().as_str(), "plugin.install" | "plugin.remove") {
             return Err(plugins::busy_message(self));

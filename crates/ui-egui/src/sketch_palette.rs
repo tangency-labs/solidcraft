@@ -179,10 +179,17 @@ fn takes_drawing_line_type(id: &str) -> bool {
         )
 }
 
-/// Offset and Blend Curve make curves from curves already there. They follow Construction mode
-/// as the drawing tools do (#29333), but Centerline and Infinite are line types for lines drawn.
-fn follows_construction_mode(id: &str) -> bool {
-    matches!(id, "sketch.offset" | "sketch.blend_curve")
+/// Offset and Blend Curve make curves from curves already there. In Construction mode they make
+/// construction curves, as the drawing tools do (#29333): the command is asked for them, so they
+/// are made in its own undo step. Centerline and Infinite are line types for lines drawn, so they
+/// leave these commands alone. A caller's own `construction` is kept.
+pub fn construction_policy(app: &SolveApp, id: &str, params: &mut Value) {
+    if matches!(id, "sketch.offset" | "sketch.blend_curve")
+        && mode(app) == 1
+        && let Some(params) = params.as_object_mut()
+    {
+        params.entry("construction").or_insert(json!(true));
+    }
 }
 
 /// Curves a drawing command just made take the drawing line type.
@@ -191,7 +198,7 @@ pub fn apply_mode(app: &mut SolveApp, id: &str, result: &Value) {
         return;
     }
     let m = mode(app);
-    if m == 0 || !(takes_drawing_line_type(id) || (m == 1 && follows_construction_mode(id))) {
+    if m == 0 || !takes_drawing_line_type(id) {
         return;
     }
     // Drawing reports its curves as `curves`; Project and the other link commands report them per

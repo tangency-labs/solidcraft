@@ -214,6 +214,39 @@ fn offset_with_construction_makes_construction_curves_that_stay_after_a_distance
     assert!(ids(&r["curves"]).iter().all(|id| !sk.curves[sk.curve_index(id).unwrap()].construction), "{r}");
 }
 
+/// #29333: a construction offset of a rounded square 3 mm in has no corner arcs, because the
+/// 2 mm fillets shrink away. At 1 mm the arcs come back, and they are construction too, like the
+/// sides.
+#[test]
+fn construction_offset_corner_arcs_that_come_back_are_construction() {
+    let mut s = new_sketch();
+    let sides = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}))["curves"]);
+    for i in 0..4 {
+        run(&mut s, "sketch.fillet", json!({"a": sides[i], "b": sides[(i + 1) % 4], "radius": 2}));
+    }
+    let r = run(&mut s, "sketch.offset", json!({"curves": [sides[0]], "distance": 3, "side": [0, 0], "construction": true}));
+    let live = |s: &Session| {
+        let sk = sketch(s);
+        let topology = sk.offsets.iter().find_map(|o| o.topology.clone()).expect("a topology offset");
+        topology
+            .roles
+            .iter()
+            .filter(|role| !role.retired)
+            .map(|role| {
+                let curve = &sk.curves[sk.curve_index(&role.output).unwrap()];
+                (matches!(curve.kind, CurveKind::Arc { .. }), curve.construction)
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = live(&s);
+    assert!(before.iter().all(|(arc, construction)| !arc && *construction), "{r}: {before:?}");
+    let param = r["param"].as_str().unwrap().to_string();
+    assert_eq!(run(&mut s, "parameters.change", json!({"name": param, "expression": 1}))["errors"], json!([]));
+    let after = live(&s);
+    assert_eq!(after.iter().filter(|(arc, _)| *arc).count(), 4, "{after:?}");
+    assert!(after.iter().all(|(_, construction)| *construction), "{after:?}");
+}
+
 #[test]
 fn offset_leaves_out_only_a_curve_on_a_corner_of_a_shape_the_picks_close() {
     let (mut s, [arc, top, right, bottom, left]) = arch();
