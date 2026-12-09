@@ -381,7 +381,7 @@ pub enum JunctionShape {
 
 impl JunctionShape {
     /// The names a junction relief takes, in the order its refusals list them.
-    pub const NAMES: [&'static str; 5] = ["straight", "rectangular", "obround", "tear", "notch"];
+    pub const NAMES: &[&str] = &["straight", "rectangular", "obround", "tear", "notch"];
 
     /// The shape named `s` (any case, spaces round it); none for a name a junction does not take.
     pub fn parse(s: &str) -> Option<JunctionShape> {
