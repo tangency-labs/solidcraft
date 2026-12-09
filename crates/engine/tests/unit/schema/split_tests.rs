@@ -304,7 +304,7 @@ fn split_body_cuts_with_picked_faces_or_the_whole_surface_body() {
         assert!(near(&cube_parts(&s), [437.5, 562.5]), "{p}: {:?}", cube_parts(&s));
         let saved = s.doc.to_json();
         assert!(saved.contains(&format!("\"tool_sheet\": \"{sheet}\"")), "{saved}");
-        let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+        let reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
         assert!(reopened.model.result(id).unwrap().error.is_none(), "{p}");
         assert!(near(&cube_parts(&reopened), [437.5, 562.5]), "{p}: {:?}", cube_parts(&reopened));
     }
@@ -435,7 +435,7 @@ fn split_body_cuts_with_several_whole_surface_bodies() {
         assert!(near(&cube_parts(&s), &want), "{p}: {:?}", cube_parts(&s));
         let saved = s.doc.to_json();
         assert!(saved.contains("\"tool_bodies\""), "{saved}");
-        let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+        let reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
         assert!(reopened.model.result(id).unwrap().error.is_none(), "{p}");
         assert!(near(&cube_parts(&reopened), &want), "{p}: {:?}", cube_parts(&reopened));
     }
@@ -542,7 +542,7 @@ fn split_body_splits_a_surface_body_into_its_regions() {
     let id = s.execute("solid.split_body", &both).unwrap_or_else(|e| panic!("{both}: {e}"))["feature"].as_u64().unwrap();
     let want = [pad2, pad, whole - pad - pad2];
     assert!(near(&areas(&s), &want), "{:?}", areas(&s));
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert!(reopened.model.result(id).unwrap().error.is_none());
     assert!(near(&areas(&reopened), &want), "{:?}", areas(&reopened));
 }

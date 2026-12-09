@@ -155,6 +155,7 @@ fn crease_audit(mesh: &MeshData) -> Result<Value, Box<dyn Error>> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let mut args = std::env::args_os().skip(1);
     let baseline = PathBuf::from(args.next().ok_or("usage: opus_quality_fixture BASELINE.sc NEW_OUTPUT_DIRECTORY")?);
     let output = PathBuf::from(args.next().ok_or("missing new output directory")?);

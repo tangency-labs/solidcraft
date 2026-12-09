@@ -2212,6 +2212,52 @@ fn a_study_turning_a_crank_whole_turns_ends_where_it_started() {
     assert!(near(place(&s, "Piston", s0), s0) && near(place(&s, "Rod", p0), p0), "{:?}", place(&s, "Piston", s0));
 }
 
+/// A study's steps played one after another start from the pose the step before left
+/// (`motion_warm`), and each shows the pose the solve from the design gives, to well within the
+/// solver's tolerance: every step of a slider-crank's turn forward, a scrub back, and the jump
+/// from the last step to the first (which solves from the design, the nearer start).
+#[test]
+fn a_study_step_after_another_starts_where_it_left_and_shows_the_same_pose() {
+    let (mut s, ..) = slider_crank();
+    run(&mut s, "motion.study", json!({"name": "Turn", "steps": 120, "keys": [{"joint": "Crank", "points": [[0, 0], [120, 360]]}]}));
+    type Moves = std::collections::BTreeMap<u64, solidcraft_doc::Mat>;
+    let study = json!(s.doc.assembly.studies[0].id);
+    let max_gap = |a: &Moves, b: &Moves| {
+        assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>());
+        a.iter().zip(b.values()).flat_map(|((_, x), y)| x.iter().flatten().zip(y.iter().flatten()).map(|(p, q)| (p - q).abs())).fold(0.0, f64::max)
+    };
+    // Where each part is shown: its move, else where the design has it. A part a step puts back
+    // within rounding of the design's placement may be a move on one side and none on the other.
+    let shown = |s: &Session| -> Moves {
+        let moves = s.drag_preview.as_ref().map(|d| &d.moves);
+        s.doc.occurrences.iter().map(|o| (o.id, moves.and_then(|m| m.get(&o.id)).copied().unwrap_or(o.transform))).collect()
+    };
+    let mut order: Vec<u32> = (0..=120).collect();
+    order.extend([100, 60, 61, 0, 120, 0]);
+    let mut warm_steps = 0;
+    for (n, &step) in order.iter().enumerate() {
+        let from = s.play_preview.as_ref().and_then(|p| p.warm.as_ref());
+        // Started warm (on the copy the last step left, not on the design) when the last step is
+        // nearer than the design, at 0°.
+        let start = crate::study_step_copy(&s, &study, f64::from(step), from);
+        let started_warm = !std::sync::Arc::ptr_eq(&start.doc, &s.doc);
+        let nearer = from.is_some_and(|w| (f64::from(step) - w.step()).abs() < f64::from(step));
+        assert_eq!(started_warm, nearer, "step {step} after {:?}", from.map(crate::WarmStart::step));
+        warm_steps += usize::from(started_warm);
+        let r = run(&mut s, "motion.play", json!({"study": "Turn", "step": step, "preview": true}));
+        assert!(r["stopped_by_loop"].is_null() && r["conflicts"] == 0, "step {step}: {r}");
+        let warm = s.play_preview.as_ref().and_then(|p| p.warm.as_ref()).expect("a clean step leaves a warm start");
+        assert_eq!(warm.step(), f64::from(step));
+        let mut cold = s.scratch();
+        run(&mut cold, "motion.play", json!({"study": "Turn", "step": step, "preview": true}));
+        let gap = max_gap(&shown(&s), &shown(&cold));
+        assert!(gap < 1e-7, "step {step} (#{n}) is {gap} from the pose solved from the design");
+    }
+    // All but the first two (step 1 is as near the design as step 0), step 0 after 61 and after
+    // 120, and 120 after 0 (as near the design's 0° as step 0's).
+    assert_eq!(warm_steps, order.len() - 5, "steps started warm");
+}
+
 /// The loop solver's work is capped however far a drive takes the crank: past the cap the drive
 /// fails with the budget's error, rather than running on, or searching for a stop the same
 /// budget can't reach and naming a joint whose loop never came apart.
