@@ -6835,7 +6835,7 @@
   "sketch.hint.constraint.horizontal_vertical": "Horizontāls/vertikāls: izvēlieties līniju, divus punktus vai punktu un līniju; turiet Shift, lai izvēlētos līnijas viduspunktu",
   "sketch.hint.constraint.midpoint": "Viduspunkts: izvēlieties punktu un līniju vai divas līnijas, lai otru centrētu uz pirmās",
   "sketch.hint.constraint.vertical": "Vertikāli: atlasiet līniju, divus punktus vai punktu un līniju; turiet Shift, lai atlasītu līnijas viduspunktu",
-  "sketch.hint.create3d": "3D skice: noklikšķiniet punktus, lai zīmētu 3D līniju; labais klikšķis vai Esc, lai pabeigtu. Klikšķis tukšā vietā nonāk XY plaknē. Lai no tās izietu, piesaistiet modelim vai pēc tam noklikšķiniet uz uzzīmēta punkta un velciet tā bultiņas",
+  "sketch.hint.create3d": "3D skice: noklikšķiniet punktus, lai zīmētu 3D līniju; labais klikšķis vai Esc, lai pabeigtu. Klikšķis tukšā vietā nonāk XY plaknē. Lai no tās izietu, piesaistiet modelim vai pēc tam noklikšķiniet uz uzzīmēta punkta un velciet to skata plaknē (Pārvietot/kopēt to pārvieto pa X, Y vai Z)",
   "sketch.hint.dimension": "Izmērs: izvēlieties vienu vai divus elementus un ievadiet vērtību (vai vispirms noklikšķiniet, lai to novietotu); noklikšķiniet uz izmēra, lai to rediģētu; Enter lieto",
   "sketch.hint.erase_ink": "Noklikšķiniet uz triepieniem vai velciet pāri tiem, lai tos dzēstu. Izvēlieties krāsu, lai atkal zīmētu.",
   "sketch.hint.extend": "Pagarināt: noklikšķiniet uz līknes pie pagarināmā gala (Shift: noklikšķiniet uz divām līknēm, lai abas pagarinātu līdz to krustpunktam)",

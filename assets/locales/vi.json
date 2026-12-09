@@ -6836,7 +6836,7 @@
   "sketch.hint.constraint.horizontal_vertical": "Horizontal/Vertical: pick a line, two points, or a point and a line; hold Shift to pick a line midpoint",
   "sketch.hint.constraint.midpoint": "MidPoint: pick a point and a line, or two lines to center the second on the first",
   "sketch.hint.constraint.vertical": "Thẳng đứng: chọn một đường thẳng, hai điểm, hoặc một điểm và một đường thẳng; giữ Shift để chọn trung điểm của đường thẳng",
-  "sketch.hint.create3d": "3D Phác thảo: nhấp các điểm để vẽ đường thẳng 3D; nhấp chuột phải hoặc nhấn Esc để kết thúc. Nhấp vào chỗ trống sẽ đặt điểm trên mặt phẳng XY. Để rời mặt phẳng này, hãy bắt điểm vào mô hình, hoặc sau đó nhấp một điểm đã vẽ và kéo các mũi tên của nó",
+  "sketch.hint.create3d": "3D Phác thảo: nhấp các điểm để vẽ đường thẳng 3D; nhấp chuột phải hoặc nhấn Esc để kết thúc. Nhấp vào chỗ trống sẽ đặt điểm trên mặt phẳng XY. Để rời mặt phẳng này, hãy bắt điểm vào mô hình, hoặc sau đó nhấp một điểm đã vẽ và kéo nó trong mặt phẳng của khung nhìn (Di chuyển/Sao chép dời nó theo X, Y hoặc Z)",
   "sketch.hint.dimension": "Dimension: pick one or two entities and type the value (or click to place it first); click a dimension to edit it; Enter applies",
   "sketch.hint.erase_ink": "Nhấp vào hoặc kéo qua các nét vẽ để xóa. Chọn màu để vẽ tiếp.",
   "sketch.hint.extend": "Extend: click a curve near the end to extend (Shift: click two curves to extend both to where they meet)",

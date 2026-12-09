@@ -6835,7 +6835,7 @@
   "sketch.hint.constraint.horizontal_vertical": "Horitzontal/vertical: trieu una línia, dos punts, o un punt i una línia; manteniu Majúscules per triar el punt mitjà d'una línia",
   "sketch.hint.constraint.midpoint": "Punt mitjà: trieu un punt i una línia o un arc, o dues línies per centrar la segona a la primera",
   "sketch.hint.constraint.vertical": "Vertical: trieu una línia, dos punts, o un punt i una línia; manteniu Majúscules per triar el punt mitjà d'una línia",
-  "sketch.hint.create3d": "Bocet 3D: feu clic en punts per dibuixar una línia 3D; clic dret o Esc per acabar. Un clic a l'espai buit cau al pla XY. Per sortir-ne, encaixeu-vos al model o feu clic després en un punt dibuixat i arrossegueu-ne les fletxes",
+  "sketch.hint.create3d": "Bocet 3D: feu clic en punts per dibuixar una línia 3D; clic dret o Esc per acabar. Un clic a l'espai buit cau al pla XY. Per sortir-ne, encaixeu-vos al model o feu clic després en un punt dibuixat i arrossegueu-lo en el pla de la vista (Moure/copiar el mou al llarg de X, Y o Z)",
   "sketch.hint.dimension": "Cota: trieu una o dues entitats (les arestes i vèrtexs del model es projecten) i escriviu el valor (o feu clic per col·locar-la primer); feu clic en una cota per editar-la; Retorn l'aplica",
   "sketch.hint.erase_ink": "Feu clic o arrossegueu sobre els traços per esborrar-los. Trieu un color per tornar a dibuixar.",
   "sketch.hint.extend": "Estendre: feu clic en una corba a prop de l'extrem per estendre-la (Majúscules: feu clic en dues corbes per estendre-les totes dues fins on es troben)",

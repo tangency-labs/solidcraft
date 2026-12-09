@@ -6836,7 +6836,7 @@
   "sketch.hint.constraint.horizontal_vertical": "Horizontal/Vertical: pick a line, two points, or a point and a line; hold Shift to pick a line midpoint",
   "sketch.hint.constraint.midpoint": "MidPoint: pick a point and a line or an arc, or two lines to center the second on the first",
   "sketch.hint.constraint.vertical": "Vertical: pick a line, two points, or a point and a line; hold Shift to pick a line midpoint",
-  "sketch.hint.create3d": "3D Sketch: click points to draw a 3D line; right-click or Esc to finish. A click in empty space lands on the XY plane. To leave it, snap to the model, or click a drawn point afterwards and drag its arrows",
+  "sketch.hint.create3d": "3D Sketch: click points to draw a 3D line; right-click or Esc to finish. A click in empty space lands on the XY plane. To leave it, snap to the model, or click a drawn point afterwards and drag it in the plane of the view (Move/Copy moves it along X, Y or Z)",
   "sketch.hint.dimension": "Dimension: pick one or two entities (model edges and vertices are projected) and type the value (or click to place it first); click a dimension to edit it; Enter applies",
   "sketch.hint.erase_ink": "Click or drag over strokes to erase them. Choose a color to draw again.",
   "sketch.hint.extend": "Extend: click a curve near the end to extend (Shift: click two curves to extend both to where they meet)",

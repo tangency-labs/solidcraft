@@ -6835,7 +6835,7 @@
   "sketch.hint.constraint.horizontal_vertical": "Horizontal/Vertical: elige una línea, dos puntos, o un punto y una línea; mantén Shift para elegir el punto medio de una línea",
   "sketch.hint.constraint.midpoint": "Punto medio: elige un punto y una línea o un arco, o dos líneas para centrar la segunda en la primera",
   "sketch.hint.constraint.vertical": "Vertical: selecciona una línea, dos puntos, o un punto y una línea; mantén Shift pulsado para seleccionar el punto medio de una línea",
-  "sketch.hint.create3d": "Boceto 3D: haz clic en puntos para dibujar una línea 3D; clic derecho o Esc para terminar. Un clic en el espacio vacío cae en el plano XY. Para salir, ajusta al modelo, o haz clic en un punto dibujado después y arrastra sus flechas",
+  "sketch.hint.create3d": "Boceto 3D: haz clic en puntos para dibujar una línea 3D; clic derecho o Esc para terminar. Un clic en el espacio vacío cae en el plano XY. Para salir, ajusta al modelo, o haz clic en un punto dibujado después y arrástralo en el plano de la vista (Mover/copiar lo mueve a lo largo de X, Y o Z)",
   "sketch.hint.dimension": "Cota: elige una o dos entidades (las aristas y vértices del modelo se proyectan) y escribe el valor (o pulsa para colocarla primero); pulsa una cota para editarla; Intro aplica",
   "sketch.hint.erase_ink": "Haz clic o arrastra sobre los trazos para borrarlos. Elige un color para dibujar de nuevo.",
   "sketch.hint.extend": "Extender: pulsa una curva cerca del final para extenderla (Shift: pulsa dos curvas para extender ambas hasta donde se encuentran)",

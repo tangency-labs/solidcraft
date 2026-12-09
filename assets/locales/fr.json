@@ -6835,7 +6835,7 @@
   "sketch.hint.constraint.horizontal_vertical": "Horizontal/Vertical : sélectionnez une ligne, deux points, ou un point et une ligne ; maintenez Maj pour sélectionner le milieu d’une ligne",
   "sketch.hint.constraint.midpoint": "Milieu : sélectionnez un point et une ligne, ou deux lignes pour centrer la seconde sur la première",
   "sketch.hint.constraint.vertical": "Verticale : choisissez une ligne, deux points, ou un point et une ligne ; maintenez Maj pour choisir le milieu d’une ligne",
-  "sketch.hint.create3d": "Esquisse 3D : cliquez sur des points pour tracer une ligne 3D ; faites un clic droit ou appuyez sur Échap pour terminer. Un clic dans le vide se place sur le plan XY. Pour en sortir, accrochez-vous au modèle, ou cliquez ensuite sur un point tracé et faites glisser ses flèches.",
+  "sketch.hint.create3d": "Esquisse 3D : cliquez sur des points pour tracer une ligne 3D ; faites un clic droit ou appuyez sur Échap pour terminer. Un clic dans le vide se place sur le plan XY. Pour en sortir, accrochez-vous au modèle, ou cliquez ensuite sur un point tracé et faites-le glisser dans le plan de la vue (Déplacer/Copier le déplace selon X, Y ou Z).",
   "sketch.hint.dimension": "Cotation : sélectionnez une ou deux entités et saisissez la valeur (ou cliquez d’abord pour placer la cote) ; cliquez sur une cote pour la modifier ; Entrée applique la valeur",
   "sketch.hint.erase_ink": "Cliquez ou faites glisser sur des traits pour les effacer. Choisissez une couleur pour dessiner à nouveau.",
   "sketch.hint.extend": "Prolonger : cliquez près de l’extrémité d’une courbe pour la prolonger (Maj : cliquez sur deux courbes pour les prolonger jusqu’à leur intersection)",

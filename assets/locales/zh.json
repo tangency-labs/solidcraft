@@ -6836,7 +6836,7 @@
   "sketch.hint.constraint.horizontal_vertical": "水平/竖直：选择一条直线、两个点，或一个点和一条直线；按住 Shift 可选取直线中点",
   "sketch.hint.constraint.midpoint": "中点：选择一个点和一条直线，或选择两条直线，使第二条的中点落在第一条上",
   "sketch.hint.constraint.vertical": "竖直：选择一条直线、两个点，或一个点和一条直线；按住 Shift 可选取直线中点",
-  "sketch.hint.create3d": "3D 草图：单击各点以绘制三维直线；右键单击或按 Esc 结束。在空白处单击时，点落在 XY 平面上。要离开该平面，请捕捉到模型，或之后单击已绘制的点并拖动其箭头",
+  "sketch.hint.create3d": "3D 草图：单击各点以绘制三维直线；右键单击或按 Esc 结束。在空白处单击时，点落在 XY 平面上。要离开该平面，请捕捉到模型，或之后单击已绘制的点并在视图平面内拖动它（移动/复制可沿 X、Y 或 Z 移动它）",
   "sketch.hint.dimension": "尺寸：选择一个或两个图元并输入数值（也可先单击放置尺寸）；单击已有尺寸可编辑；按 Enter 应用",
   "sketch.hint.erase_ink": "单击或拖过笔画以将其擦除。选择颜色即可继续绘制。",
   "sketch.hint.extend": "延伸：单击曲线靠近端点的位置进行延伸（Shift：依次单击两条曲线，将两者延伸到相交处）",

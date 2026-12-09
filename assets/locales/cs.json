@@ -6194,7 +6194,7 @@
   "sketch.hint.constraint.horizontal_vertical": "Vodorovně/svisle: vyberte úsečku, dva body, nebo bod a úsečku; podržením Shift vyberete střed úsečky",
   "sketch.hint.constraint.midpoint": "Střed: vyberte bod a úsečku, nebo dvě úsečky, aby se druhá vystředila na první",
   "sketch.hint.constraint.vertical": "Svisle: vyberte čáru, dva body, nebo bod a čáru; podržením Shift vyberete střed čáry",
-  "sketch.hint.create3d": "3D náčrt: klikáním na body kreslete 3D čáru; pravým tlačítkem nebo Esc ukončíte. Kliknutí do prázdna dopadne na rovinu XY. Mimo ni se dostanete přichycením k modelu, nebo když potom kliknete na nakreslený bod a táhnete jeho šipky",
+  "sketch.hint.create3d": "3D náčrt: klikáním na body kreslete 3D čáru; pravým tlačítkem nebo Esc ukončíte. Kliknutí do prázdna dopadne na rovinu XY. Mimo ni se dostanete přichycením k modelu, nebo když potom kliknete na nakreslený bod a táhnete ho v rovině pohledu (Přesunout/kopírovat ho posune podél X, Y nebo Z)",
   "sketch.hint.dimension": "Kóta: vyberte jeden nebo dva prvky a zadejte hodnotu (nebo ji kliknutím nejprve umístěte); kliknutím na kótu ji upravíte; Enter potvrdí",
   "sketch.hint.extend": "Prodloužit: klikněte na křivku blízko konce, který se má prodloužit (Shift: klikněte na dvě křivky a obě se prodlouží k průsečíku)",
   "sketch.hint.fallback": "Klikněte do náčrtu",
