@@ -6368,6 +6368,56 @@ fn chamfer_sloped_basin_rim_recomputes() {
     assert!(rel(volume(&mut s), expected(2.0)) < 1e-8);
 }
 
+/// #15937: a disc of radius 60 and height 20 with a waist turned 3 mm deep into its side (a circle
+/// of radius 18 1/6 about r = 75 1/6, z = 10 revolved as a cut, which meets the side at z = 0 and
+/// z = 20), its top edge and then its bottom edge chamfered 0.5 mm, failed ("status 1001"). Each
+/// edge loses, by Pappus, the section between the top (or bottom), the waist's arc and the line
+/// joining the points 0.5 mm from the edge along each; the waist itself takes the circle's
+/// segment inside r = 60.
+#[test]
+fn a_chamfer_where_a_turned_waist_meets_the_end_of_a_disc_builds() {
+    let (cx, cz, rr) = (451.0 / 6.0, 10.0, 109.0 / 6.0);
+    let on_arc = |t: f64| [cx + rr * t.cos(), cz + rr * t.sin()];
+    // The swept volume of a closed (r, z) polygon: 2 pi times its area times its centroid's r.
+    let swept = |p: &[[f64; 2]]| {
+        let mr: f64 = p.iter().zip(p.iter().cycle().skip(1)).map(|(u, w)| (u[0] + w[0]) * (u[0] * w[1] - w[0] * u[1])).sum();
+        PI * mr.abs() / 3.0
+    };
+    let n = 20_000;
+    // The waist: the circle's arc from (60, 0) round through (57, 10) to (60, 20), closed by r = 60.
+    let (t0, t1) = ((-10.0f64).atan2(60.0 - cx), (10.0f64).atan2(60.0 - cx));
+    let t0 = if t0 < 0.0 { t0 + 2.0 * PI } else { t0 };
+    let waist: Vec<[f64; 2]> = (0..=n).map(|i| on_arc(t1 + (t0 - t1) * i as f64 / n as f64)).collect();
+    let base = PI * 3600.0 * 20.0 - swept(&waist);
+    // The top edge at (60, 20): 0.5 in along the top, and 0.5 (as a chord) down the arc.
+    let tb = t1 + 2.0 * (0.25 / rr).asin();
+    let mut top = vec![[60.0, 20.0], [59.5, 20.0]];
+    top.extend((0..=n).map(|i| on_arc(tb + (t1 - tb) * i as f64 / n as f64)));
+    let chamfer = swept(&top);
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Disc"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 60}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Disc", "distance": 20}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Waist"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [cx, -cz], "radius": rr}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Waist", "axis": "Z", "operation": "cut"}));
+    assert!(rel(volume(&mut s), base) < 1e-6, "{} vs {base}", volume(&mut s));
+    for (i, z) in [20, 0].into_iter().enumerate() {
+        if let Err(e) = s.execute("solid.chamfer", &json!({"edges": [[-60, 0, z]], "distance": ".5"})) {
+            panic!("the edge at z = {z}: {e}");
+        }
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "{m}");
+        assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+        assert_eq!(m["bodies"][0]["faces"].as_u64(), Some(4 + i as u64), "{m}");
+        let removed = base - volume(&mut s);
+        let want = chamfer * (i + 1) as f64;
+        assert!(rel(removed, want) < 1e-4, "the edge at z = {z}: removed {removed} vs {want}");
+    }
+}
+
 /// Chamfers with two distances or a distance and an angle.
 #[test]
 fn unequal_chamfers() {
