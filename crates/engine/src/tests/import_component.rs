@@ -249,6 +249,61 @@ fn a_step_assembly_comes_in_as_nested_components_with_its_instances() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A board: a `resistor` component placed three times, its placements renamed `R1`, `R2` and
+/// `C7` as a board's reference designators, exported as `board.step` in `dir`.
+fn board_file(dir: &std::path::Path) -> String {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "resistor", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 1, "height": 1, "body_name": "Res"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    for x in [5, 10] {
+        run(&mut s, "occurrence.copy", json!({"component": "resistor", "translate": [x, 0, 0]}));
+    }
+    let placed: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.parent == 0).map(|o| o.id).collect();
+    assert_eq!(placed.len(), 3);
+    for (id, name) in placed.iter().zip(["R1", "R2", "C7"]) {
+        s.doc_mut().occurrences.iter_mut().find(|o| o.id == *id).unwrap().name = name.to_string();
+    }
+    let path = dir.join("board.step").to_string_lossy().to_string();
+    run(&mut s, "file.export", json!({"path": path}));
+    path
+}
+
+/// The names of the placements of the component named `name`, in the order they were made.
+fn placement_names(s: &mut Session, name: &str) -> Vec<String> {
+    let list = components(s);
+    let id = component(&list, name)["id"].as_u64().unwrap();
+    s.doc.occurrences.iter().filter(|o| o.component == id).map(|o| o.name.clone()).collect()
+}
+
+/// An assembly's placements keep the names the file gives them (#29257: a board tool writes its
+/// reference designators there): exported and inserted again, they are the names they had, and
+/// the bodies of the later placements are named after them. A name a writer makes from
+/// its own tree (`=>[0:1:1:9]`) with a bare number for an id says nothing, so that placement
+/// gets the component's name and its number.
+#[test]
+fn a_step_assemblys_placements_keep_the_names_the_file_gives_them() {
+    let dir = temp_dir("occurrence-names");
+    let path = board_file(&dir);
+    let text = std::fs::read_to_string(&path).unwrap();
+    for name in ["R1", "R2", "C7"] {
+        assert!(text.contains(&format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('{name}','{name}',")), "{name}: {text}");
+    }
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!(placement_names(&mut s, "resistor"), ["R1", "R2", "C7"]);
+    let mut bodies: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    bodies.sort();
+    assert_eq!(bodies, ["Res", "Res (board:1/C7)", "Res (board:1/R2)"]);
+
+    let labelled = dir.join("labelled.step");
+    std::fs::write(&labelled, text.replace("NEXT_ASSEMBLY_USAGE_OCCURRENCE('C7','C7',", "NEXT_ASSEMBLY_USAGE_OCCURRENCE('3','=>[0:1:1:9]',")).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": labelled.to_string_lossy()}));
+    assert_eq!(placement_names(&mut s, "resistor"), ["R1", "R2", "resistor:3"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The import's bodies by name, sorted.
 fn body_names(s: &Session) -> Vec<String> {
     let mut names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();

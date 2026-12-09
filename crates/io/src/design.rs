@@ -3799,6 +3799,7 @@ mod tests {
         };
         let tree = vec![solidcraft_kernel::StepNode {
             name: "block".into(),
+            occurrence: None,
             transform: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]],
             metadata: Default::default(),
             bodies: vec![0],

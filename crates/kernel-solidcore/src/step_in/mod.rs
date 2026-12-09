@@ -74,7 +74,8 @@ pub struct ImportedBody {
     /// name; empty for a solid outside any product).
     pub path: Vec<String>,
     /// The name of the assembly occurrence (instance) that holds the body: the usage's name in
-    /// the file, else its id. `None` for a body of a root product or outside any product.
+    /// the file, else its id, as [`StepNode::occurrence`]. `None` for a body of a root product or
+    /// outside any product, and when the usage's name and id are both placeholders.
     pub instance: Option<String>,
     /// The body is a closed solid (false: faces were left out, or the file had a surface model).
     pub closed: bool,
@@ -148,6 +149,11 @@ impl StepMetadata {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StepNode {
     pub name: String,
+    /// The name of the usage that places this product in its parent: the file's name for the
+    /// occurrence (a board tool's reference designator, `R1`), else its id, whichever says
+    /// something ([`placeholder_occurrence`]). `None` for a root, and when neither does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<String>,
     /// Placement in the parent (column-major 4×4, millimetres).
     pub transform: [[f64; 4]; 4],
     /// Product metadata the file gives this product (part number, description, revision, free
@@ -1585,11 +1591,11 @@ impl Reader {
         }
     }
 
-    /// The name of an assembly occurrence: the usage's name, else its id.
+    /// The name of an assembly occurrence: the usage's name, else its id, the first that is no
+    /// placeholder ([`placeholder_occurrence`]).
     fn occurrence_name(&self, nauo: u64) -> Option<String> {
         let p = self.ex.get(nauo)?.params();
-        let name = p.get(1).and_then(Param::as_str).filter(|s| !s.trim().is_empty()).or_else(|| p.first().and_then(Param::as_str))?;
-        Some(name.trim().to_string()).filter(|n| !n.is_empty())
+        [p.get(1), p.first()].into_iter().flatten().filter_map(Param::as_str).map(str::trim).find(|n| !placeholder_occurrence(n)).map(str::to_string)
     }
 
     fn product_name(&self, pd: u64) -> String {
@@ -1879,6 +1885,7 @@ impl Reader {
         let name = self.product_name(pd);
         let mut node = StepNode {
             name: name.clone(),
+            occurrence: instance.map(str::to_string),
             transform: local,
             metadata: StepMetadata::default(),
             bodies: Vec::new(),
@@ -1984,6 +1991,21 @@ fn generic_name(n: &str) -> bool {
                 && n.get(prefix.len()..)
                     .is_some_and(|s| s.chars().all(|c| c.is_ascii_digit() || c.is_ascii_whitespace() || matches!(c, '_' | '-' | '(' | ')')))
         })
+}
+
+/// An occurrence name that says nothing about the occurrence: a [`placeholder_name`], or a label a
+/// writer makes from the place of the occurrence in its own document (`=>[0:1:1:9]`, which board
+/// tools' exports give inner occurrences).
+fn placeholder_occurrence(n: &str) -> bool {
+    placeholder_name(n) || writer_label(n)
+}
+
+/// `=>[` and `]` around numbers joined by `:`.
+fn writer_label(n: &str) -> bool {
+    n.trim()
+        .strip_prefix("=>[")
+        .and_then(|s| s.strip_suffix(']'))
+        .is_some_and(|tag| tag.split(':').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
 }
 
 fn usable(text: &str) -> bool {
@@ -2499,6 +2521,7 @@ impl LiveReading {
             }
             tree.push(StepNode {
                 name: "Import".into(),
+                occurrence: None,
                 transform: identity,
                 metadata: StepMetadata::default(),
                 bodies,
@@ -2525,6 +2548,7 @@ impl LiveReading {
                 rd.rep_bodies(UNLISTED, &identity, &[], "Import", None, &mut bodies, 0);
                 tree.push(StepNode {
                     name: "Import".into(),
+                    occurrence: None,
                     transform: identity,
                     metadata: StepMetadata::default(),
                     bodies,
