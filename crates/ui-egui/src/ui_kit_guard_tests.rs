@@ -1004,9 +1004,7 @@ mod checkbox_in_use {
                 crate::dialogs_motion::window_rows(app, ui, editor);
             }),
             "appearance" => ui_kit::scope(ui, |ui| {
-                crate::dialogs::tool_body::desktop_fields(ui, |host| {
-                    crate::dialogs_appearance::rows(app, host, appearance, inputs, &mut Default::default())
-                });
+                crate::dialogs::tool_body::desktop_fields(ui, |host| crate::dialogs_appearance::rows(app, host, appearance, inputs));
             }),
             "preferences" => crate::prefs::show(app, ui.ctx()),
             "menu" => {
@@ -1856,6 +1854,8 @@ fn desktop_tool_panels_route_to_the_complete_description() {
                 call.as_str(),
                 "crate::dialogs_parts::prepare_preview"
                     | "crate::dialogs_save_mesh::prepare_images"
+                    // The Flange window's Profile Sketch choice, kept in egui's persisted memory.
+                    | "crate::dialogs_sheet::remember_profile_sketch"
                     | "crate::dialogs_motion::window_rows"
                     | "crate::material_editor::rows"
                     | "error_rows"
@@ -1918,7 +1918,7 @@ fn tool_body_source(path: &str) -> bool {
             || TOOL_HELPERS.split_ascii_whitespace().any(|prefix| stem.starts_with(prefix)))
 }
 
-const TOOL_HELPERS: &str = "plugin_menu weld_panel/ boundary_curves command_sketch cut_bodies hole_presets personal_sheet_rules sheet_rule_library op_auto
+const TOOL_HELPERS: &str = "plugin_menu weld_panel/ boundary_curves command_sketch hole_presets personal_sheet_rules sheet_rule_library op_auto
     pattern_components primitive_placement sketch_modify_ui sketch_text sketch_attachment_ui material_editor material_card_review rule_editor weld_panel_sections";
 const KIT_FIELDS: &str = "form_row row expr_row expr_row_positive text_row hint_row hint_row_positive checkbox_grid choice_row count_row step_row
     checked_row checked_expr_row dropdown checkbox segmented segmented_icons slider number_field action_row value_row range_track text_field hint_field

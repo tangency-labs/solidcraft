@@ -34,6 +34,11 @@ esac
 BASENAME="solidcraft-$VERSION-freebsd-$ARCH"
 echo "==> SolidCraft $VERSION for FreeBSD $ARCH"
 
+# The package ships stripped, so the line tables the release profile keeps (for Windows' .pdb)
+# would be thrown away here: leave them out. Measured on a clean 16-vCPU build of the app and the
+# CLI: 14m20s with them, 12m41s without, and 2.3 GB instead of 0.6 GB for the unstripped app the
+# linker writes. The crash symbol index reads the symbol table, which stays (docs/crash-reports.md).
+export CARGO_PROFILE_RELEASE_DEBUG="${CARGO_PROFILE_RELEASE_DEBUG:-false}"
 # The release VM has 12 GB; full parallelism on the biggest crates runs it out of memory.
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 if [ "$SKIP_BUILD" = 0 ]; then
@@ -76,7 +81,7 @@ tar -C "$WORK/cli" -czf "$DIST/solidcraft-cli-$VERSION-freebsd-$ARCH.tar.gz" "so
 echo "wrote $DIST/solidcraft-cli-$VERSION-freebsd-$ARCH.tar.gz"
 
 for f in bin/solidcraft bin/solidcraft-cli share/solidcraft/SolidCraft.sym.gz "share/applications/$APP_ID.desktop" "share/applications/$APP_ID.workshop-links.desktop" \
-  "share/icons/hicolor/256x256/apps/$APP_ID.png" share/doc/solidcraft/LICENSE-MIT \
+  "share/icons/hicolor/256x256/apps/$APP_ID.png" "share/icons/hicolor/256x256/mimetypes/$APP_ID.part.png" share/doc/solidcraft/LICENSE-MIT \
   share/doc/solidcraft/LICENSE-APACHE share/doc/solidcraft/THIRD-PARTY-LICENSES.txt; do
   if [ ! -e "$STAGE/$f" ]; then echo "error: $f is missing from the package" >&2; exit 1; fi
 done
