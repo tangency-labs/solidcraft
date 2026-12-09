@@ -3015,7 +3015,8 @@ pub(crate) fn edge_reach(size: f64) -> f64 {
 /// with an edge there make it ambiguous. The polylines short-list the edges; which body a pick
 /// means is decided on the exact curves.
 pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
-    let a = p.get("edges").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`edges` must be a list"))?;
+    let key = if cmd == "solid.chamfer" && p.get("edges").is_none() && p.get("flip_edges").is_some() { "flip_edges" } else { "edges" };
+    let a = p.get(key).and_then(Value::as_array).ok_or_else(|| bad(cmd, format!("`{key}` must be a list")))?;
     if a.is_empty() || a.len() > 1000 {
         return Err(bad(cmd, "select 1…1000 edges"));
     }
@@ -3135,10 +3136,10 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
                 continue;
             }
         };
-        // The nth pick seen at this point is the nth remembered there.
+        // The nth pick seen at this point is the nth remembered there for this parameter key.
         let nth = seen.iter().filter(|q| **q == pt).count();
         seen.push(pt);
-        let picked = crate::frames::picked_world(pt, nth).filter(|_| placed);
+        let picked = crate::frames::picked_world_for(key, pt, nth).filter(|_| placed);
         let shown = picked.unwrap_or(pt);
         let own = match e.get("body").and_then(Value::as_str) {
             Some(n) => Some(agrees(st.bodies.iter().position(|b| b.name == n).ok_or_else(|| bad(cmd, format!("no body `{n}`")))?)?),
@@ -3717,6 +3718,9 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.chamfer";
+    if p.get("edges").is_none() {
+        return Err(bad(cmd, "`edges` must be a list"));
+    }
     let picks = edge_points(s, p, cmd)?;
     let distance = req_expr(cmd, p, "distance")?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
@@ -3738,7 +3742,7 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, "give either `flip: true` or `flip_edges`, not both"));
             }
             let mut sub = serde_json::Map::new();
-            sub.insert("edges".into(), list.clone());
+            sub.insert("flip_edges".into(), list.clone());
             if let Some(body) = p.get("body") {
                 sub.insert("body".into(), body.clone());
             }
@@ -3747,13 +3751,21 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let flipped = edge_points(s, &Value::Object(sub), cmd)?;
             let st = s.model.state();
+            let pick_whole_edges: Vec<Vec<usize>> = picks
+                .resolved
+                .iter()
+                .map(|r| match r {
+                    Some((pb, Some(pe))) => st.bodies.get(*pb).map_or_else(Vec::new, |b| b.whole_edge(*pe)),
+                    _ => Vec::new(),
+                })
+                .collect();
             let mut flags = vec![false; picks.points.len()];
             for (fi, (f_pt, f_res)) in flipped.points.iter().zip(&flipped.resolved).enumerate() {
                 let mut matched = false;
                 for (pi, (p_pt, p_res)) in picks.points.iter().zip(&picks.resolved).enumerate() {
                     let same = match (f_res, p_res) {
                         (Some((fb, Some(fe))), Some((pb, Some(pe)))) if fb == pb => {
-                            *fe == *pe || st.bodies.get(*pb).is_some_and(|b| b.whole_edge(*pe).contains(fe))
+                            *fe == *pe || pick_whole_edges.get(pi).is_some_and(|w| w.contains(fe))
                         }
                         (Some((fb, _)), Some((pb, _))) if fb == pb => st.bodies.get(*pb).is_some_and(|b| {
                             solidcraft_kernel::blend_edges(&b.body, &[*f_pt, *p_pt]).is_ok_and(|ids| ids.len() == 2 && ids[0] == ids[1])

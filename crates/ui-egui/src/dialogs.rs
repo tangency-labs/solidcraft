@@ -3294,14 +3294,25 @@ impl Dialog {
         // Ticked or unticked here, the box decides over an edited feature's saved choice.
         self.extra.remove("tangent_chain");
         let Some(inp) = self.inputs.first_mut() else { return };
+        let was_flipped = std::mem::take(&mut self.flipped_edges);
+        // Independent overrides on explicit picks survive chain toggles; derived chain overrides
+        // are rebuilt from the current seed overrides so stale propagated edges are discarded.
+        for pick in &self.picked_edges {
+            if was_flipped.iter().any(|y| selection::same_item(y, pick)) && !self.flipped_edges.iter().any(|y| selection::same_item(y, pick)) {
+                self.flipped_edges.push(pick.clone());
+            }
+        }
         let mut items = Vec::new();
         for pick in &self.picked_edges {
-            let flipped = self.flipped_edges.iter().any(|y| selection::same_item(y, pick));
+            let flipped = was_flipped.iter().any(|y| selection::same_item(y, pick));
             for x in fillet_edges(s, pick, *chain) {
-                if flipped && !self.flipped_edges.iter().any(|y| selection::same_item(y, &x)) {
-                    self.flipped_edges.push(x.clone());
-                }
                 if !items.iter().any(|y| selection::same_item(y, &x)) {
+                    if flipped
+                        && !self.picked_edges.iter().any(|p| selection::same_item(p, &x))
+                        && !self.flipped_edges.iter().any(|y| selection::same_item(y, &x))
+                    {
+                        self.flipped_edges.push(x.clone());
+                    }
                     items.push(x);
                 }
             }

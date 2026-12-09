@@ -25549,7 +25549,21 @@ fn replay_planned(
                         (FeatureKind::Chamfer { distance2, angle, flip, edge_flips, .. }, _)
                             if st.blend_flips.contains_key(&src.id) || !edge_flips.is_empty() =>
                         {
-                            let all = st.blend_flips.get(&src.id).map(Vec::as_slice).unwrap_or(edge_flips.as_slice());
+                            let all = match st.blend_flips.get(&src.id) {
+                                Some(evaluated) => evaluated.as_slice(),
+                                None => {
+                                    // Before its chamfer has run (or when the source chamfer failed):
+                                    // the authored flags pair with the picks, so validate their count.
+                                    if edge_flips.len() != edges.len() {
+                                        return Err(DocError::Invalid(format!(
+                                            "`edge_flips` gives {} flips for {} picked edges: one per edge, in the order of `edges`",
+                                            edge_flips.len(),
+                                            edges.len()
+                                        )));
+                                    }
+                                    edge_flips.as_slice()
+                                }
+                            };
                             let used_flips: Vec<bool> = idx.iter().map(|i| all.get(*i).copied().unwrap_or(*flip)).collect();
                             let nb = chamfer_with(vals, &mb.body, &moved, r, distance2, angle, *flip, Some(&used_flips))?;
                             mb.traced().then(nb)
@@ -29615,24 +29629,29 @@ fn eval_feature_kind(
                 let beyond = if chain { Ok(Vec::new()) } else { chain_beyond_picks(&mb.body, picked_edges) };
                 let (edges, flips): (Vec<Vec3>, Option<Vec<bool>>) = if each_flip.is_some() {
                     if chain {
-                        // Expand each pick's tangent chain separately so propagated edges inherit
-                        // their seed pick's flip flag, while explicit picks keep their own.
+                        // Expand each tangent loop once so propagated edges inherit the flip of
+                        // the seed that first reaches them, while explicit picks keep their own.
                         let mut out_edges = Vec::with_capacity(picked_edges.len());
                         let mut out_flips = Vec::with_capacity(picked_edges.len());
                         let mut seen = std::collections::BTreeSet::new();
+                        let mut expanded_seen = std::collections::BTreeSet::new();
                         let pick_ids = kernel::blend_edges(&mb.body, picked_edges)?;
-                        for (p, edge_id) in picked_edges.iter().copied().zip(pick_ids) {
+                        for (p, &edge_id) in picked_edges.iter().copied().zip(&pick_ids) {
                             if seen.insert(edge_id) {
                                 out_edges.push(p);
                                 out_flips.push(flip_of.get(&key(ti, &p)).copied().unwrap_or(default_flip));
                             }
                         }
-                        for p in picked_edges {
+                        for (p, &edge_id) in picked_edges.iter().zip(&pick_ids) {
+                            if !expanded_seen.insert(edge_id) {
+                                continue;
+                            }
                             let seed_flip = flip_of.get(&key(ti, p)).copied().unwrap_or(default_flip);
                             let expanded = kernel::tangent_chain(&mb.body, &[*p])?;
                             let expanded_ids = kernel::blend_edges(&mb.body, &expanded)?;
-                            for (q, edge_id) in expanded.into_iter().zip(expanded_ids) {
-                                if seen.insert(edge_id) {
+                            for (q, id) in expanded.into_iter().zip(expanded_ids) {
+                                expanded_seen.insert(id);
+                                if seen.insert(id) {
                                     out_edges.push(q);
                                     out_flips.push(seed_flip);
                                 }

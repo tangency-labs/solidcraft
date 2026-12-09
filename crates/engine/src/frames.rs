@@ -354,6 +354,8 @@ struct Mapper<'a> {
     changed: bool,
     /// Picks go into the sketch's frame (`Here`), not the frame of the body under them.
     here: bool,
+    /// The command parameter key currently being mapped (`"edges"`, `"flip_edges"`, ...).
+    key: &'static str,
 }
 
 impl Mapper<'_> {
@@ -383,7 +385,7 @@ impl Mapper<'_> {
         // picked and the bodies whose faces meet there, so a face of that body is found and a
         // body that only shares its place in the model does not make the pick ambiguous (#419).
         if !self.here {
-            remember(out.as_ref().and_then(vec3).unwrap_or(p), p, under.map(|(_, names)| names).unwrap_or_default());
+            remember(self.key, out.as_ref().and_then(vec3).unwrap_or(p), p, under.map(|(_, names)| names).unwrap_or_default());
         }
         out
     }
@@ -808,6 +810,8 @@ fn refuse(reason: impl Into<String>) {
 
 /// A pick of the running command.
 struct Pick {
+    /// The command parameter key that carried this pick (`"edges"`, `"flip_edges"`, ...).
+    key: &'static str,
     /// The point the command sees.
     local: Vec3,
     /// Where it was picked.
@@ -824,12 +828,12 @@ const MAX_PICK_BODIES: usize = 64;
 
 /// Remember where a pick was made and the bodies whose faces meet there, against the point the
 /// command sees.
-fn remember(local: Vec3, world: Vec3, names: Vec<String>) {
+fn remember(key: &'static str, local: Vec3, world: Vec3, names: Vec<String>) {
     let bodies: Vec<String> = names.into_iter().take(MAX_PICK_BODIES).collect();
     PICKS.with(|picks| {
         let mut picks = picks.borrow_mut();
         if picks.len() < MAX_PICKS {
-            picks.push(Pick { local, world, bodies });
+            picks.push(Pick { key, local, world, bodies });
         }
     });
 }
@@ -850,6 +854,12 @@ pub(crate) fn picked_nth(point: Vec3, nth: usize) -> Option<Vec<String>> {
 /// on parts placed apart can be the same point in their own frames).
 pub(crate) fn picked_world(point: Vec3, nth: usize) -> Option<Vec3> {
     PICKS.with(|picks| picks.borrow().iter().filter(|p| p.local == point).nth(nth).map(|p| p.world))
+}
+
+/// As [`picked_world`], restricted to picks remembered under parameter `key` (so two pick lists
+/// such as `edges` and `flip_edges` keep separate provenance when mapped to the same local point).
+pub(crate) fn picked_world_for(key: &str, point: Vec3, nth: usize) -> Option<Vec3> {
+    PICKS.with(|picks| picks.borrow().iter().filter(|p| p.key == key && p.local == point).nth(nth).map(|p| p.world))
 }
 
 /// Start a command with picks from the viewport and map them into their components' frames.
@@ -1614,7 +1624,7 @@ fn map_local_with_input(
     } else {
         obj
     };
-    let mut m = Mapper { s, world, f: command_frames, first, changed: id == TRANSFORM_FACE, here: false };
+    let mut m = Mapper { s, world, f: command_frames, first, changed: id == TRANSFORM_FACE, here: false, key: "" };
     let body = obj.get("body").or_else(|| obj.get("face_body")).and_then(Value::as_str).map(str::to_string);
     let mut out: Map<String, Value> = obj.clone();
     // A literal start in free space belongs to the active component. With a named body, leave
@@ -1697,11 +1707,12 @@ fn map_local_with_input(
             if is_pick != pass {
                 continue;
             }
+            m.key = *k;
             let new = match kind {
                 Pick if free_hole_position && *k == "position" => {
                     let local = m.make(v);
                     if let Some(p) = crate::params::vec3(v) {
-                        remember(local.as_ref().and_then(vec3).unwrap_or(p), p, Vec::new());
+                        remember(k, local.as_ref().and_then(vec3).unwrap_or(p), p, Vec::new());
                     }
                     local
                 }

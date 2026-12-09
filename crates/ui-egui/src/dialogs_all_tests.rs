@@ -5847,4 +5847,55 @@ fn chamfer_dialog_flips_individual_edges_undoes_and_reopens_with_flips() {
     assert_eq!(d.flipped_edges.len(), 1, "one flipped edge restored: {:?}", d.flipped_edges);
     assert!(!crate::dialogs::chamfer_edge_flipped(d, &front));
     assert!(crate::dialogs::chamfer_edge_flipped(d, &back));
+
+    // Rebuilding tangent-chain flips discards stale propagated entries when a seed is unflipped
+    // with Tangent Chain off, then Tangent Chain is turned back on.
+    let mut h2 = Harness::new();
+    h2.app.home.open = false;
+    h2.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "B"})).unwrap();
+    h2.app.run("solid.fillet", json!({"edges": [[0.0, 0.0, 5.0]], "radius": 3.0, "tangent_chain": false})).unwrap();
+    let seed = pick_edge(&h2, Vec3::new(20.0, 0.0, 10.0));
+    h2.app.session.selection = vec![seed.clone()];
+    h2.app.start("solid.chamfer");
+    {
+        let d = h2.app.dialog.as_mut().unwrap();
+        let Kind::Fillet { chamfer: true, ctype, radius, distance2, chain, .. } = &mut d.kind else {
+            panic!("Chamfer dialog");
+        };
+        *ctype = 1;
+        *radius = "1 mm".into();
+        *distance2 = "3 mm".into();
+        *chain = true;
+    }
+    h2.frames(3);
+    assert!(h2.app.dialog.as_ref().unwrap().inputs[0].items.len() > 1, "tangent chain expanded");
+    h2.step(&json!({"click": {"handle": "dialog:list_toggle:Edges"}})).unwrap();
+    h2.frames(2);
+    h2.step(&json!({"click": {"handle": "dialog:list:Edges:0:flip"}})).unwrap();
+    h2.frames(2);
+    assert!(h2.app.dialog.as_ref().unwrap().flipped_edges.len() > 1, "chain flipped together");
+    // Turn Tangent Chain off -> unflip seed -> turn Tangent Chain back on.
+    {
+        let d = h2.app.dialog.as_mut().unwrap();
+        if let Kind::Fillet { chain, .. } = &mut d.kind {
+            *chain = false;
+        }
+        d.sync_fillet_chain(&h2.app.session);
+    }
+    h2.frames(2);
+    h2.step(&json!({"click": {"handle": "dialog:list:Edges:0:flip"}})).unwrap();
+    h2.frames(2);
+    {
+        let d = h2.app.dialog.as_mut().unwrap();
+        if let Kind::Fillet { chain, .. } = &mut d.kind {
+            *chain = true;
+        }
+        d.sync_fillet_chain(&h2.app.session);
+    }
+    {
+        let d = h2.app.dialog.as_ref().unwrap();
+        assert!(d.flipped_edges.is_empty(), "stale derived chain flips discarded: {:?}", d.flipped_edges);
+        let cmds = apply_commands(&h2.app, d).unwrap();
+        assert!(cmds[0].1.get("flip_edges").is_none(), "no stale flip_edges emitted: {}", cmds[0].1);
+    }
 }

@@ -8195,4 +8195,16 @@ fn chamfer_edge_flips_evaluates_propagates_patterns_and_round_trips() {
     let chain_body = chain_model.state().bodies[0].name.clone();
     let (cy_min, cy_max) = top_y_bounds(&chain_model.state(), &chain_body);
     assert!((cy_min - 1.0).abs() < 1e-3 && (cy_max - 17.0).abs() < 1e-3, "tangent chain top y: ({cy_min}, {cy_max})");
+
+    // 6. Pattern replay of a chamfer whose authored edge_flips count does not match edges fails
+    // instead of silently falling back to `flip`.
+    let mut bad_pat_doc = pat_doc.clone();
+    if let Some(FeatureKind::Chamfer { edge_flips, .. }) = bad_pat_doc.feature_mut(boss_chamfer).map(|f| &mut f.kind) {
+        *edge_flips = vec![true];
+    }
+    let pattern_id = bad_pat_doc.features.last().unwrap().id;
+    let mut bad_pat_model = Model::new();
+    bad_pat_model.evaluate(&bad_pat_doc);
+    assert!(bad_pat_model.result(boss_chamfer).and_then(|r| r.error.as_ref()).is_some());
+    assert!(bad_pat_model.result(pattern_id).and_then(|r| r.error.as_ref()).is_some(), "pattern replay must reject mismatched authored edge_flips");
 }

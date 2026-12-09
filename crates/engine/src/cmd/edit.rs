@@ -1987,6 +1987,27 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     resolve_feature_names(&mut v, &s.doc, cmd)?;
     let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
     nf.id = f.id;
+    // A Chamfer with per-edge flips ignores the feature-wide `flip` at evaluation, so changing
+    // `flip` while keeping inherited `edge_flips` (or ending with both `flip: true` and non-empty
+    // `edge_flips`) is refused, while allowing an atomic switch from `flip: true` to `flip: false`
+    // with an explicit `edge_flips` list.
+    if let (FeatureKind::Chamfer { flip: old_flip, .. }, FeatureKind::Chamfer { flip: new_flip, edge_flips, edges, .. }) = (&f.kind, &nf.kind) {
+        if new_flip != old_flip && !edge_flips.is_empty() && !sets_path(set, "edge_flips") {
+            return Err(bad(
+                cmd,
+                "`flip` does not apply to a chamfer with per-edge flips: set `edge_flips` or use `timeline.redefine` with `flip_edges` instead",
+            ));
+        }
+        if *new_flip && !edge_flips.is_empty() {
+            return Err(bad(cmd, "give either `flip: true` or `edge_flips`, not both"));
+        }
+        if !edge_flips.is_empty() && edge_flips.len() != edges.len() && sets_path(set, "edge_flips") {
+            return Err(bad(
+                cmd,
+                format!("`edge_flips` gives {} flips for {} picked edges: one per edge, in the order of `edges`", edge_flips.len(), edges.len()),
+            ));
+        }
+    }
     if set.get("body_names").is_some() {
         nf.requested_body_names = nf.body_names.clone();
         while nf.requested_body_names.last().is_some_and(String::is_empty) {
@@ -2148,6 +2169,29 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         let before = s.model.state_before(id);
         nf.edge_refs = solidcraft_doc::edge_refs(&before, body, &solidcraft_doc::plain(a));
         nf.edge_names = solidcraft_doc::edge_names_for(&before, body, &solidcraft_doc::plain(a));
+        // Keep per-edge chamfer flips aligned when `edges` is reordered, trimmed or extended
+        // without an explicit replacement `edge_flips` list.
+        if !sets_path(set, "edge_flips")
+            && let (
+                FeatureKind::Chamfer { edges: new_edges, edge_flips: new_flips, .. },
+                FeatureKind::Chamfer { edges: old_edges, edge_flips: old_flips, flip: old_flip, .. },
+            ) = (&mut nf.kind, &f.kind)
+            && !old_flips.is_empty()
+        {
+            *new_flips = new_edges
+                .iter()
+                .enumerate()
+                .map(|(i, pt)| {
+                    let prev = nf
+                        .edge_names
+                        .get(i)
+                        .filter(|name| !name.is_empty())
+                        .and_then(|name| f.edge_names.iter().position(|old| old == name))
+                        .or_else(|| old_edges.iter().position(|e| e == pt));
+                    prev.and_then(|j| old_flips.get(j).copied()).unwrap_or(*old_flip)
+                })
+                .collect();
+        }
     }
     // New or reordered flange edges (or edges re-sent at the same coordinates): their names now, so
     // each edge's own angle and height stay with the edge they were given for.

@@ -554,22 +554,63 @@ fn chamfer_look(d: &Dialog, distance: usize) -> ArrowLook {
     chamfer_arrow_looks(chamfer_editing(d))[distance.min(1)]
 }
 
+/// Target edge for [`chamfer_face_dirs`]: either the dialog's anchor edge at a point, or a
+/// specific picked edge selection (keeping its exact body/index identity when two edges share a
+/// point).
+pub(crate) enum ChamferAt<'a> {
+    Anchor(Vec3),
+    Edge(&'a Sel, Vec3),
+}
+
+impl From<Vec3> for ChamferAt<'_> {
+    fn from(at: Vec3) -> Self {
+        Self::Anchor(at)
+    }
+}
+
 /// The directions Distance 1 and Distance 2 of a chamfer run from its edge at `at`: along the
 /// face that faces up most, or the other one with Flip, and along the remaining face (the
 /// kernel's `chamfer_tool_sides` picks them the same way). None for any other dialog.
-pub(crate) fn chamfer_face_dirs(app: &SolveApp, d: &Dialog, at: Vec3) -> Option<(Vec3, Vec3)> {
+pub(crate) fn chamfer_face_dirs<'a>(app: &SolveApp, d: &Dialog, target: impl Into<ChamferAt<'a>>) -> Option<(Vec3, Vec3)> {
     let Kind::Fillet { chamfer: true, ctype, .. } = &d.kind else { return None };
-    let anchor = anchor_item(app, d)?;
-    let Sel::Edge { body, index, .. } = &anchor else { return None };
+    let (anchor, explicit, at) = match target.into() {
+        ChamferAt::Anchor(at) => (Some(anchor_item(app, d)?), None, at),
+        ChamferAt::Edge(item, at) => (None, Some(item), at),
+    };
+    let item = explicit.or(anchor.as_ref())?;
+    let Sel::Edge { body, index, .. } = item else { return None };
     let st = crate::open_meshing::session_world(&app.session);
     let mesh = st.body(body)?.mesh();
     let sides = edge_sides(&mesh, *index, at)?;
     let [(n1, _), (n2, _)] = sides.as_slice() else { return None };
     let (t1, t2) = edge_face_dirs(&sides, at)?;
     // A chamfer with one distance measures it along both faces, so Flip does not move its arrow.
-    let flip = if *ctype == 0 { false } else { crate::dialogs::chamfer_edge_flipped(d, &anchor) };
+    let flip = if *ctype == 0 { false } else { crate::dialogs::chamfer_edge_flipped(d, item) };
     let up = Vec3::new(1e-6, 1e-3, 1.0);
     Some(if (n2.dot(up) > n1.dot(up)) != flip { (t2, t1) } else { (t1, t2) })
+}
+
+/// First-face indicator `(at, dir)` for every non-anchor picked edge of an unequal Chamfer
+/// dialog, so toggling any edge's flip reflects in the viewport (#28323).
+pub(crate) fn chamfer_other_edge_indicators(app: &SolveApp, d: &Dialog) -> Vec<(Vec3, Vec3)> {
+    if !matches!(d.kind, Kind::Fillet { chamfer: true, ctype: 1 | 2, .. }) {
+        return Vec::new();
+    }
+    let Some(anchor) = anchor_item(app, d) else { return Vec::new() };
+    let Some(items) = d.inputs.first().map(|i| i.items.as_slice()) else { return Vec::new() };
+    let mut seen: Vec<&Sel> = Vec::new();
+    let mut out = Vec::new();
+    for item in items {
+        let Sel::Edge { point, .. } = item else { continue };
+        if crate::selection::same_item(item, &anchor) || seen.iter().any(|s| crate::selection::same_item(s, item)) {
+            continue;
+        }
+        seen.push(item);
+        if let Some((first_dir, _)) = chamfer_face_dirs(app, d, ChamferAt::Edge(item, *point)) {
+            out.push((*point, first_dir));
+        }
+    }
+    out
 }
 
 /// Whether a dynamically registered canvas handle owns this point before navigation.
@@ -1225,6 +1266,22 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     }
     if dragged2 {
         set_chamfer_editing(d, 1);
+    }
+    // For an unequal chamfer with several picked edges, draw a first-face indicator on each
+    // non-anchor edge so per-edge flips have viewport feedback on every edge (#28323).
+    if let Kind::Fillet { chamfer: true, ctype: 1 | 2, radius, .. } = &d.kind
+        && let Some(l1) = crate::length_input::eval(&app.session.doc, radius, ValueKind::Length).ok().filter(|v| v.is_finite())
+    {
+        let min = 40.0 * 2.0 * half_height / f64::from(proj.rect.height().max(1.0));
+        let col = t.manipulator.gamma_multiply(0.75);
+        for (at, first_dir) in chamfer_other_edge_indicators(app, d) {
+            let Some(eb) = proj.to_screen(at) else { continue };
+            let (tail, head) = arrow_ends(at, first_dir, l1, min, true);
+            let Some(tail_s) = (if l1.abs() < min { proj.to_screen(tail) } else { Some(eb) }) else { continue };
+            let Some(tip_s) = proj.to_screen(head) else { continue };
+            measure_end(painter, eb);
+            arrow_wide(painter, tail_s, tip_s, col, 1.8);
+        }
     }
     // A rectangular pattern's second direction gets its own arrow for Spacing 2 (#2462), as the
     // first direction's arrow sets Spacing.

@@ -985,12 +985,29 @@ fn call_with_copy(
             };
             let mut s = copy_for_edit(&first()?)?;
             let (edges, order) = faces(&mut s, &p["edges"])?;
+            let flips: Option<Vec<bool>> = if p["flips"].is_null() {
+                None
+            } else {
+                let arr = p["flips"].as_array().ok_or_else(|| bad("flips"))?;
+                let mut v = Vec::with_capacity(arr.len());
+                for item in arr {
+                    v.push(item.as_bool().ok_or_else(|| bad("flips"))?);
+                }
+                if v.len() != edges.len() {
+                    return Err(bad("flips"));
+                }
+                Some(v)
+            };
             let mut along = Vec::new();
-            for &edge in &edges {
+            for (i, &edge) in edges.iter().enumerate() {
                 let pair = edge_faces_along_ordered(&s.body, &order, edge, direction)
                     .map_err(|e| Stop::Fail(format!("chamfer face query: {e}")))?;
                 let [(a, da), (b, db)] = pair;
-                along.push(if da >= db { a } else { b });
+                let flipped = flips
+                    .as_ref()
+                    .and_then(|f| f.get(i).copied())
+                    .unwrap_or(false);
+                along.push(if (da >= db) == flipped { b } else { a });
             }
             let r = chamfer_sides_ordered(&s.body, &order, &edges, &along, distance, second);
             in_place(Slot { order: None, ..s }, r)

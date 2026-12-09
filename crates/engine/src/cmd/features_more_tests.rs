@@ -5728,6 +5728,90 @@ fn chamfer_flip_edges_flips_picked_edges_individually() {
     );
     let (ymin, ymax) = top_y_bounds(&s, "B");
     assert!((ymin - 1.0).abs() < 1e-4 && (ymax - 17.0).abs() < 1e-4, "moved component flip_edges: ({ymin}, {ymax})");
+
+    // 7. Pick provenance stays separate for `edges` and `flip_edges` across components with
+    // identical local boxes: picking B in `edges` and A's coincident local point in `flip_edges`
+    // without `body` must be refused instead of flipping B.
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "CompA", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "A"}));
+    run(&mut s, "component.activate", json!({"component": "Root"}));
+    run(&mut s, "component.create", json!({"name": "CompB", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "B"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "CompB:1", "translate": [100.0, 0.0, 0.0]}));
+    run(&mut s, "component.activate", json!({"component": "Root"}));
+    let err = s
+        .execute(
+            "solid.chamfer",
+            &json!({
+                "edges": [[115.0, 0.0, 10.0]],
+                "distance": 1.0,
+                "distance2": 3.0,
+                "flip_edges": [[15.0, 0.0, 10.0]],
+                "tangent_chain": false
+            }),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("not one of `edges`"), "unexpected error: {err}");
+
+    // 8. timeline.edit refuses changing `flip` on a chamfer with per-edge flips, and remaps
+    // `edge_flips` when `edges` is reordered or trimmed without replacement flags.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "B"}));
+    run(
+        &mut s,
+        "solid.chamfer",
+        json!({
+            "edges": [[15.0, 0.0, 10.0], [15.0, 20.0, 10.0]],
+            "distance": 1.0,
+            "distance2": 3.0,
+            "flip_edges": [[15.0, 20.0, 10.0]],
+            "tangent_chain": false
+        }),
+    );
+    let cid = s.doc.features.last().unwrap().id;
+    let err = s.execute("timeline.edit", &json!({"feature": cid, "set": {"flip": true}})).unwrap_err();
+    assert!(err.to_string().contains("per-edge flips"), "unexpected edit flip error: {err}");
+
+    // Reordering edges [front, back] -> [back, front] keeps back flipped and front unflipped.
+    run(&mut s, "timeline.edit", json!({"feature": cid, "set": {"edges": [[15.0, 20.0, 10.0], [15.0, 0.0, 10.0]]}}));
+    let solidcraft_doc::FeatureKind::Chamfer { edge_flips, .. } = &s.doc.feature(cid).unwrap().kind else {
+        panic!("expected Chamfer");
+    };
+    assert_eq!(edge_flips, &[true, false], "reordered edges remap edge_flips");
+    let (ymin, ymax) = top_y_bounds(&s, "B");
+    assert!((ymin - 1.0).abs() < 1e-4 && (ymax - 17.0).abs() < 1e-4, "reordered top y: ({ymin}, {ymax})");
+
+    // Removing back edge leaves only front edge (unflipped).
+    run(&mut s, "timeline.edit", json!({"feature": cid, "set": {"edges": [[15.0, 0.0, 10.0]]}}));
+    let solidcraft_doc::FeatureKind::Chamfer { edge_flips, .. } = &s.doc.feature(cid).unwrap().kind else {
+        panic!("expected Chamfer");
+    };
+    assert_eq!(edge_flips, &[false], "trimmed edges remap edge_flips");
+    let (ymin, ymax) = top_y_bounds(&s, "B");
+    assert!((ymin - 1.0).abs() < 1e-4 && (ymax - 20.0).abs() < 1e-4, "trimmed top y: ({ymin}, {ymax})");
+
+    // Omitting `edges` while passing `flip_edges` is still refused, and an atomic timeline.edit
+    // from `flip: true` to `flip: false` + `edge_flips` succeeds.
+    let err = s.execute("solid.chamfer", &json!({"distance": 1.0, "flip_edges": [[15.0, 0.0, 10.0]]})).unwrap_err();
+    assert!(err.to_string().contains("`edges`"), "missing edges must fail: {err}");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "B"}));
+    run(
+        &mut s,
+        "solid.chamfer",
+        json!({
+            "edges": [[15.0, 0.0, 10.0], [15.0, 20.0, 10.0]],
+            "distance": 1.0,
+            "distance2": 3.0,
+            "flip": true,
+            "tangent_chain": false
+        }),
+    );
+    let cid = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": cid, "set": {"flip": false, "edge_flips": [false, true]}}));
+    let (ymin, ymax) = top_y_bounds(&s, "B");
+    assert!((ymin - 1.0).abs() < 1e-4 && (ymax - 17.0).abs() < 1e-4, "atomic flip -> edge_flips: ({ymin}, {ymax})");
 }
 
 /// #24659: a pick where a seam splits a rim in two is on one edge (the pieces are one edge to
