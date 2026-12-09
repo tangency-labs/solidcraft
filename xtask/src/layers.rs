@@ -62,6 +62,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("profile", Class::Standalone),
     // a saved design's picture and summary for file browsers, read without the kernel (no workspace dependencies)
     ("design-preview", Class::Standalone),
+    // a picture file's header and EXIF orientation, for doc and render alike (no workspace dependencies)
+    ("image-orientation", Class::Standalone),
     ("sketch", Class::Layer(1)),
     // one crate a feature area: SolidCraft's own code on plain values and the shared maths, reaching the
     // kernel only through the adapter's router (above it in the same layer, INTRA_LAYER_ORDER)
@@ -101,6 +103,10 @@ pub const TABLE: &[(&str, Class)] = &[
     // the one boundary to cadmpeg (RFC 0021): FreeCAD, Rhino, OpenUSD and IGES files read into records
     ("cadmpeg", Class::Layer(3)),
     ("engine", Class::Layer(4)),
+    // command families in crates of their own, each built on the engine, and the crate that hands
+    // every family to the engine for each program (solidcraft_engine_app::install)
+    ("engine-cam", Class::Layer(4)),
+    ("engine-app", Class::Layer(4)),
     ("ui-egui", Class::Layer(5)),
     ("gpu", Class::Layer(5)),
     ("mcp", Class::Layer(5)),
@@ -194,6 +200,10 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel", "feature-weld"],
     &["feature-holes", "feature-fabrication"],
     &["feature-sheet-metal", "feature-plastic"],
+    // a command family builds on the engine; engine-app installs every family
+    &["engine", "engine-cam", "engine-app"],
+    // the engine's integration tests install every family first (dev only: cargo refuses a normal cycle)
+    &["engine-app", "engine"],
 ];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {
