@@ -3764,7 +3764,11 @@ pub(crate) fn cylinder_chart_in(b: &Body, q: &Query, f: usize, host: usize, tol:
     face_chart(b, q, &shape, f, sag, tol).ok().map(|(r, _)| r)
 }
 
-/// A point of face `f`: halfway along the first edge of its outer loop.
+/// A point of face `f` that names it: inside the face, on it alone (#29448), so a message that
+/// gives it can be passed back as a pick (`skip`, `faces`) and find this face. Read on the face's
+/// exact surface by the kernel: halfway along the first edge of its outer loop, moved across the
+/// edge on the surface, a quarter as far each round for a narrow face. Where no such point is
+/// found, that edge point.
 fn face_point(q: &Query, f: usize) -> Option<Vec3> {
     let face = q.record().faces.get(f)?;
     let first = face.loops.iter().find_map(|l| match l {
@@ -3773,7 +3777,24 @@ fn face_point(q: &Query, f: usize) -> Option<Vec3> {
     })?;
     let e = first.edge as usize;
     let [t0, t1] = q.edge_interval(e)?;
-    q.edge_at(e, 0.5 * (t0 + t1)).map(|d| d.0)
+    let (on_edge, along) = q.edge_at(e, 0.5 * (t0 + t1))?;
+    Some(inside_face(q, f, on_edge, along).unwrap_or(on_edge))
+}
+
+/// A point on face `f` alone near `p`, a point of its edge running along `along`: `p` moved across
+/// the edge, on the face's surface, by a millimetre or a quarter as far each round down to 1e-5 mm.
+fn inside_face(q: &Query, f: usize, p: Vec3, along: Vec3) -> Option<Vec3> {
+    const ON: f64 = 1e-7;
+    let uv = q.face_uv(f, p, 1e-6)?;
+    let across = q.face_normal(f, uv)?.cross(along).normalized()?;
+    let surface = solidcraft_kernel::query::FaceSurface::of(q.record(), f).ok()?;
+    std::iter::successors(Some(1.0_f64), |s| Some(s * 0.25).filter(|s| *s >= 1e-5)).find_map(|step| {
+        [across, -across].into_iter().find_map(|d| {
+            let c: Vec3 = surface.closest_point((p + d * step).into(), uv).ok()?.point.into();
+            let alone = q.faces_at(c, step * 1e-3).iter().all(|(_, g)| *g == f);
+            (q.face_contains(f, c, ON) && alone).then_some(c)
+        })
+    })
 }
 
 impl SurfaceConversion {
