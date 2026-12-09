@@ -209,6 +209,15 @@ pub(crate) fn first_chain(doc: &Document, occurrence: u64) -> Vec<&Occurrence> {
     chain
 }
 
+/// [`occurrence_world`](super::occurrence_world) of every occurrence of `doc`, in their order,
+/// with the lookups made once for all of them instead of a search of the design for each step.
+pub fn occurrence_worlds(doc: &Document) -> Vec<Mat> {
+    let (index, poses) = (Index::of(doc), Poses::of(doc));
+    #[cfg(test)]
+    tests::PASSES.with(|passes| passes.set(passes.get() + 1));
+    doc.occurrences.iter().map(|o| poses.as_ref().map_or_else(|| index.designed(o.id), |poses| poses.along(&index.chain(o.id)))).collect()
+}
+
 /// A design's occurrences by id, and each component's first: what a walk of many placements
 /// needs looked up, where searching the design for each would cost the design every time.
 struct Index<'a> {
@@ -286,6 +295,25 @@ impl<'a> Index<'a> {
             component = x.component;
         }
         Some(m)
+    }
+
+    /// [`occurrence_world_as_designed`], looked up: the same walk, so the same product.
+    fn designed(&self, occurrence: u64) -> Mat {
+        let mut m = IDENTITY;
+        let mut cur = self.at.get(&occurrence).copied();
+        #[cfg(test)]
+        tests::PROBES.with(|probes| probes.set(probes.get() + 1));
+        for _ in 0..1000 {
+            let Some(o) = cur else { break };
+            m = mat_mul(&o.transform, &m);
+            if o.parent == 0 {
+                break;
+            }
+            cur = self.first.get(&o.parent).copied();
+            #[cfg(test)]
+            tests::PROBES.with(|probes| probes.set(probes.get() + 1));
+        }
+        m
     }
 
     /// World transform of occurrence `occurrence`, as the world shows it.
@@ -734,6 +762,14 @@ impl Expanded {
     /// design has.
     pub(crate) fn fold(&self, doc: &Document, mut sol: Solution) -> Solution {
         let mut dof: ByCopy<usize> = ByCopy::new();
+        // The occurrences with a copy the solve places from something fixed: a drive still moves
+        // those, whatever another copy of the same occurrence does (#26373).
+        let from_fixed: BTreeSet<u64> = self
+            .bodies
+            .iter()
+            .filter(|body| sol.world.contains_key(&body.id) && !sol.ungrounded.contains(&body.id))
+            .map(|body| body.occurrence)
+            .collect();
         for body in &self.bodies {
             if let Some(world) = sol.world.remove(&body.id) {
                 sol.placed.push(PlacedCopy { occurrence: body.occurrence, through: body.through.clone(), inner: body.inner, world });
@@ -741,7 +777,14 @@ impl Expanded {
             if let Some(d) = sol.dof.remove(&body.id) {
                 dof.insert(body.occurrence, body.through.clone(), body.inner, d);
             }
+            // A copy placed through a hold nothing fixed reaches leaves its occurrence afloat.
+            if sol.ungrounded.remove(&body.id) {
+                sol.ungrounded.insert(body.occurrence);
+            }
         }
+        // Afloat is the occurrence's only when no copy of it is placed from something fixed: a
+        // drive must not refuse a chain that has a grounded part, nor drop that part's placement.
+        sol.ungrounded.retain(|occurrence| !from_fixed.contains(occurrence));
         if let Some(first) = self.bodies.first() {
             sol.fixed.retain(|o| *o < first.id);
             // An error that names a copy by the id the solver has for it names what it is.

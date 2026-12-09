@@ -668,8 +668,14 @@ fn curved_strip_join_union_is_one_valid_solid() {
         fixes: UpstreamFixes::all(),
         ..Kernel::default()
     };
-    let mut body = load(&mut k, include_bytes!("data/curved_strip_join_body.smb"));
-    let mut kept = load(&mut k, include_bytes!("data/curved_strip_join_kept.smb"));
+    let mut body = load(
+        &mut k,
+        include_bytes!("../../solidcore-kernel/tests/data/curved_strip_join_body.smb"),
+    );
+    let mut kept = load(
+        &mut k,
+        include_bytes!("../../solidcore-kernel/tests/data/curved_strip_join_kept.smb"),
+    );
     let body_v = enclose_volume(&k, &mut body, WIDTH).unwrap();
     let kept_v = enclose_volume(&k, &mut kept, WIDTH).unwrap();
 

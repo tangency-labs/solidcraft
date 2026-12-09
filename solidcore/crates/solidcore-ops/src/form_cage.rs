@@ -1,6 +1,6 @@
 //! Generate subdivision control cages through the kernel's coordinate primitives.
 
-use solidcore::geom::form_cage as kernel;
+use solidcore::form_cage as kernel;
 use solidcore_convert::{record_vec3, vec3};
 use solidcore_record::Vec3;
 
@@ -9,6 +9,7 @@ pub use kernel::projection::Projection;
 pub use kernel::{Primitive, MAX_FACES, MAX_POINTS};
 pub use solidcore::geom::regularized_fit::solve as fit_displacements;
 use solidcore::geom::spline_interpolation;
+pub use solidcore::geom::spline_interpolation::closed_curve as interpolate_closed_curve;
 pub use solidcore::geom::spline_interpolation::curve as interpolate_curve;
 
 /// Coordinates and oriented quad faces of a generated control cage.

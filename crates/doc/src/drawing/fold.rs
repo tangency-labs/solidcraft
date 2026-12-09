@@ -13,11 +13,12 @@
 //! (2nd ed.), §27.8 (a length scaled by its largest component before squaring, so that it can't
 //! overflow).
 
+use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::validate_plane;
+use solidcraft_kernel::affine;
 
 use crate::{DocError, Result};
 
@@ -203,6 +204,26 @@ pub fn auxiliary_basis(parent: &Plane, toward: Vec2, projection: Projection) -> 
     let across = fold_line * f.x - n * w.x;
     let up = fold_line * f.y - n * w.y;
     Ok(Plane { origin: parent.origin, x: positive_zeros(across), y: positive_zeros(up) })
+}
+
+/// The basis of a view of `parent` that looks along `look` (a direction in the design's frame): the
+/// viewer on the side `-look` of the model, its paper y the parent's paper y squared to `look` (so
+/// paper x stays horizontal as the parent's does), through the parent's origin. Where `look` runs
+/// along the parent's y, "up" is the way the parent looks, as a top view stands on a front view.
+/// The frame is the kernel's ([`affine::frame_axes`]).
+///
+/// # Errors
+///
+/// [`DocError::Invalid`] for a parent [`validate_plane`] refuses, or a `look` not finite or of no length.
+pub fn looking_basis(parent: &Plane, look: [f64; 3]) -> Result<Plane> {
+    let refuse = |reason: &str| DocError::Invalid(format!("no view along a reference: {reason}"));
+    validate_plane(parent).map_err(|_| refuse("a parent basis not finite or not orthonormal within 1e-8"))?;
+    let (_, y, n) = axes(parent);
+    let toward_viewer = [-look[0], -look[1], -look[2]];
+    let [across, up] = affine::frame_axes(toward_viewer, [y.x, y.y, y.z])
+        .or_else(|_| affine::frame_axes(toward_viewer, [-n.x, -n.y, -n.z]))
+        .map_err(|_| refuse("a direction not finite or of no length"))?;
+    Ok(Plane { origin: parent.origin, x: positive_zeros(Vec3::from(across)), y: positive_zeros(Vec3::from(up)) })
 }
 
 /// The side of `parent` (a unit on its paper) an auxiliary view of `what` sits on to see it square

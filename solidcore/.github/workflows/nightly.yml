@@ -58,4 +58,4 @@ jobs:
         run: >-
           cargo test --profile goldens -p goldens --lib -- --ignored --exact
           solidcraft::tests::every_case_reaches_a_verdict_without_a_harness_error
-          solidcraft::tests::deferrals_name_a_plan_unit
+          solidcraft::tests::deferrals_name_a_registered_unit

@@ -29,7 +29,7 @@ use crate::vec::Vec3Geom as _;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use solidcore::surface::face_surface::analytic_label;
+use solidcore::surface::face_surface::{analytic_label, wound_label};
 use solidcore_record::brep::blend::BlendDefinition;
 
 use solidcore_record::brep::{Brep, Curve as BCurve, Curve2, Edge, Face, Frame, Loop, Shell, Surface as BSurface};
@@ -405,6 +405,12 @@ pub struct Written {
     /// The ADVANCED_FACE of each record face, in the record's face order (0 for a face no shell
     /// lists, which a valid record has none of).
     pub faces: Vec<u64>,
+    /// The EDGE_CURVE of each record edge, in the record's edge order (0 for an edge no written
+    /// face uses).
+    pub edges: Vec<u64>,
+    /// The VERTEX_POINT of each record vertex, in the record's vertex order (0 for a vertex no
+    /// written edge ends at).
+    pub vertices: Vec<u64>,
 }
 
 /// A solid of a record: the outer shell of a material region and the shells of the voids inside it.
@@ -461,7 +467,11 @@ pub fn layout(b: &Brep) -> R<Layout> {
 /// that form: a cylinder's rim rounded is a torus, and STEP has the surface where the record has
 /// its rational net, which a reader measures a little off (volume, bounding box). The proof is
 /// the kernel's ([`analytic_label`]: the form lies on the surface and the surface evaluates as
-/// the form). A form with no proved kind, or a horn or spindle torus whose pole topology must
+/// the form). A cylinder or cone face that winds round its axis more than a turn (a thread's
+/// crest) is on a form that laps over itself, which a reader cannot put its edges on (#17080: it
+/// read a helix of two turns back within one, 6 mm off); it is labelled too where each of its
+/// turns proves the one surface ([`wound_label`]), so STEP has the cylinder its boundary winds
+/// round. A form with no proved kind, or a horn or spindle torus whose pole topology must
 /// remain a spline, keeps its NURBS. The record itself is not changed, `b` borrowed where no
 /// face is such a form.
 fn analytic_rounds(b: &Brep) -> R<Cow<'_, Brep>> {
@@ -485,7 +495,14 @@ fn analytic_rounds(b: &Brep) -> R<Cow<'_, Brep>> {
         let invalid = |e: solidcore_record::brep::Invalid| format!("a round's analytic surface: {}", e.0);
         let form = face.nurbs.as_ref().unwrap_or(&face.surface);
         let net = solidcore_convert::surface(form).map_err(invalid)?;
-        if let Some(label) = analytic_label(&k, &net, face.domain).map_err(|e| format!("a round's analytic surface: {e}"))? {
+        let proof = |e: solidcore::error::SolidError| format!("a round's analytic surface: {e}");
+        let label = match analytic_label(&k, &net, face.domain).map_err(proof)? {
+            Some(label) => Some(label),
+            // a face that winds round its axis more than a turn, on the form that laps over itself
+            None if face.nurbs.is_none() => wound_label(&k, &net, face.domain).map_err(proof)?,
+            None => None,
+        };
+        if let Some(label) = label {
             let label = solidcore_convert::record_surface(label).map_err(invalid)?;
             // A horn or spindle has a singular circle parametrisation on the axis.
             // Keep its NURBS and pole topology instead of promoting it to a ring torus.
@@ -557,6 +574,8 @@ fn named_brep(g: &mut GeomWriter<'_>, b: &Brep, name: &str, use_form: fn(&BSurfa
         out.sheets = Some(w.g.w.add_distinct("SHELL_BASED_SURFACE_MODEL", &[item_name, list(sheets)]));
     }
     out.faces = w.faces.iter().map(|f| f.map_or(0, |(id, _)| id)).collect();
+    out.edges = w.edges.iter().map(|e| e.unwrap_or(0)).collect();
+    out.vertices = w.vertices.iter().map(|v| v.unwrap_or(0)).collect();
     Ok(out)
 }
 
