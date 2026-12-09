@@ -990,6 +990,9 @@ pub struct Dialog {
     pub(crate) new_sketch: bool,
     /// Its handle drags, for Undo and Redo while it is open (#22838).
     pub(crate) drag_undo: crate::dialog_drag_undo::DragUndo,
+    /// The pull or edge drag that opened this window (its token, [`crate::drag_extrude::token`]):
+    /// only that gesture moves its value or applies it on release.
+    pub(crate) gesture: Option<u64>,
     /// Loft and Surface Loft: the shape handles the engine last gave and the one being dragged
     /// (#16528). UI state only, never saved or sent with a command.
     pub(crate) loft_shape: crate::loft_handles::LoftShape,
@@ -1378,6 +1381,7 @@ impl Dialog {
             op_auto: Default::default(),
             anchor_hint: None,
             started_from_sketch: None,
+            gesture: None,
             picked_from_sketch: None,
             profile_invert_sketch: None,
             auto: None,
@@ -11556,11 +11560,16 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
         ProfileSel::Curves { loops, sides } => loops
             .iter()
             .enumerate()
-            .filter_map(|(k, l)| {
+            .flat_map(|(k, l)| {
                 // Each loop with its own saved sides, which pick its region when a change made a
                 // twin bounded by the same curves (#23291).
                 let sides = if sides.len() == loops.len() { sides.get(k).cloned().into_iter().collect() } else { Vec::new() };
-                solidcraft_engine::doc::profile_selection_indices(ss, &ProfileSel::Curves { loops: vec![l.clone()], sides }).ok()?.first().copied()
+                // A loop no region has exactly any more shows what the feature builds from it (#29098).
+                match solidcraft_engine::doc::profile_selection_indices_lenient(ss, &ProfileSel::Curves { loops: vec![l.clone()], sides }) {
+                    Ok((found, notes)) if notes.is_empty() => found.into_iter().take(1).collect(),
+                    Ok((found, _)) => found,
+                    Err(_) => Vec::new(),
+                }
             })
             .collect(),
         ProfileSel::Points { points } => points.iter().filter_map(|q| solidcraft_engine::doc::sketch::profile_at_point(ps, *q)).collect(),
@@ -12730,6 +12739,8 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             // A hole with hardware is edited in the Hardware window (above).
             hardware: _,
             far,
+            // The bolt a clearance hole was sized for: it reopens as one (#17948).
+            clearance,
         } => {
             let mut d = start("solid.hole")?;
             let free_start = *from_position || *position_in_component;
@@ -12774,6 +12785,38 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                         opts.drill = Some(diameter.to_string());
                     }
                 }
+                // A clearance hole reopens as one, with its bolt size and fit (#17948). Its
+                // diameter is an override only when it isn't the table's for them, as when it was
+                // made; a tapped hole is tapped whatever it was drilled to.
+                // A record of a size or fit the window doesn't list (a hand-edited file, a later
+                // build's) is left out: the hole reopens from its numbers, as before.
+                let fit_of = |c: &solidcraft_engine::doc::HoleClearance| crate::dialogs_hole::CLEARANCE_FITS.iter().position(|fit| fit.1 == c.fit);
+                let clearance = clearance
+                    .as_ref()
+                    .filter(|_| thread.is_none())
+                    .filter(|c| fit_of(c).is_some() && solidcraft_engine::cmd::clearance_sizes().contains(&c.size));
+                if let Some(c) = clearance {
+                    opts.clearance = true;
+                    opts.clearance_size.clone_from(&c.size);
+                    opts.clearance_fit = fit_of(c).unwrap_or(crate::dialogs_hole::NORMAL_FIT);
+                    // The table's diameter is a plain number equal to it; one that names
+                    // parameters is the hole's own, and stays one.
+                    let table = crate::dialogs_hole::clearance_table_diameter(opts);
+                    let plain = solidcraft_engine::doc::expr::references(diameter.as_str()).is_empty();
+                    let saved = s.doc.eval(diameter, ValueKind::Length).ok();
+                    if !plain || !table.zip(saved).is_some_and(|(t, d)| (t - d).abs() <= 1e-9) {
+                        opts.clearance_diameter = Some(diameter.to_string());
+                    }
+                }
+                // The screw head the recess of Hole Type `kind` was sized to, by its place in
+                // `SCREW_HEADS`; 0 (none) for a recess typed by hand.
+                let head_of = |kind: usize| {
+                    let head = clearance.and_then(|c| c.head.as_deref());
+                    crate::dialogs_hole::SCREW_HEADS
+                        .iter()
+                        .position(|h| h.1.is_some_and(|standard| Some(standard) == head && crate::dialogs_hole::head_hole_kind(standard) == kind))
+                        .unwrap_or(0)
+                };
                 opts.thread_full_depth = thread_depth.is_none();
                 if let Some(depth) = thread_depth {
                     opts.thread_depth = depth.to_string();
@@ -12784,8 +12827,11 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 match hole {
                     HoleKind::Counterbore { cb_diameter: a, cb_depth: b, tip_angle, bridge } => {
                         *kind = 1;
-                        // The saved counterbore is kept as typed: a head would refill it.
-                        opts.head = 0;
+                        // The head it was sized to, filled for its bolt size already: the saved
+                        // counterbore shows as saved, and a new size or head fills it again. One
+                        // typed by hand has none.
+                        opts.head = head_of(1);
+                        opts.head_filled = (opts.head != 0).then(|| (opts.head, opts.clearance_size.trim().to_string()));
                         opts.bridge = bridge.as_ref().map(ToString::to_string).unwrap_or_default();
                         *cb_diameter = a.to_string();
                         *cb_depth = b.to_string();
@@ -12796,6 +12842,9 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     }
                     HoleKind::Countersink { cs_diameter: a, cs_angle: b, tip_angle, head_clearance } => {
                         *kind = 2;
+                        // As a counterbore's head (above).
+                        opts.head = head_of(2);
+                        opts.head_filled = (opts.head != 0).then(|| (opts.head, opts.clearance_size.trim().to_string()));
                         *cs_diameter = a.to_string();
                         *cs_angle = b.to_string();
                         opts.head_clearance = head_clearance.as_ref().map(ToString::to_string).unwrap_or_default();

@@ -454,9 +454,11 @@ dependencies = [
  "solidcore-forms",
  "solidcore-kernel",
  "solidcore-local",
+ "solidcore-meshfit",
  "solidcore-numerics",
  "solidcore-offset",
  "solidcore-sweep",
+ "solidcore-threads",
 ]
 
 [[package]]
@@ -532,6 +534,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-meshfit"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
+ "spade",
+]
+
+[[package]]
 name = "solidcore-numerics"
 version = "0.1.0"
 
@@ -557,6 +567,7 @@ dependencies = [
  "serde_json",
  "solidcore",
  "solidcore-convert",
+ "solidcore-failure",
  "solidcore-record",
 ]
 
@@ -619,6 +630,13 @@ dependencies = [
  "solidcore-record",
  "spade",
  "thiserror",
+]
+
+[[package]]
+name = "solidcore-threads"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
 ]
 
 [[package]]

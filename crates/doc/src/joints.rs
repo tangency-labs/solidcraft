@@ -2541,6 +2541,8 @@ const TRAVEL_STEPS_PER_WORK: f64 = 36.0;
 /// The most `MAX_LOOP_WORK`s one solve may spend however far its held values travel: the solve's
 /// own and fifteen half turns' more. A longer drive fails rather than running on.
 const MAX_LOOP_WORK_TRAVEL: usize = 16;
+/// Residual evaluations between two looks at whether the solve's watcher cancelled it.
+const CANCEL_CHECK_EVERY: usize = 1024;
 
 /// The residual evaluations one solve of the loops has spent, of the ones it may spend. The work
 /// a held value's path needs grows with how far it travels: a crank followed a full turn from
@@ -2551,17 +2553,29 @@ struct LoopWork {
     spent: std::cell::Cell<usize>,
     limit: std::cell::Cell<usize>,
     ran_out: std::cell::Cell<bool>,
+    /// The solve's watcher cancelled it: no budget is left, however much was allowed.
+    cancelled: std::cell::Cell<bool>,
 }
 
 impl LoopWork {
     fn new() -> Self {
-        Self { spent: std::cell::Cell::new(0), limit: std::cell::Cell::new(MAX_LOOP_WORK), ran_out: std::cell::Cell::new(false) }
+        Self {
+            spent: std::cell::Cell::new(0),
+            limit: std::cell::Cell::new(MAX_LOOP_WORK),
+            ran_out: std::cell::Cell::new(false),
+            cancelled: std::cell::Cell::new(false),
+        }
     }
 
-    /// Spend one evaluation: false once the budget is gone.
+    /// Spend one evaluation: false once the budget is gone. A watched solve that was cancelled
+    /// (`crate::progress::cancelled`, a Motion Study step solving beside the window) has no
+    /// budget left either: it stops at the next check rather than following the loops to the end.
     fn spend(&self) -> bool {
         self.spent.set(self.spent.get().saturating_add(1));
-        let ok = self.spent.get() <= self.limit.get();
+        if self.spent.get().is_multiple_of(CANCEL_CHECK_EVERY) && crate::progress::cancelled() {
+            self.cancelled.set(true);
+        }
+        let ok = self.left();
         if !ok {
             self.ran_out.set(true);
         }
@@ -2570,7 +2584,7 @@ impl LoopWork {
 
     /// Whether there is budget left.
     fn left(&self) -> bool {
-        self.spent.get() <= self.limit.get()
+        !self.cancelled.get() && self.spent.get() <= self.limit.get()
     }
 
     /// Raise the budget for a path of `steps` follow steps: one `MAX_LOOP_WORK` for the solve and
