@@ -204,7 +204,16 @@ pub enum PlaneRef {
         /// Exact attachment identity for newly certified faces; absent on legacy designs.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         anchor: Option<Box<crate::FaceAnchor>>,
+        /// The plane's origin is the middle of the face (its area centroid) as the face is now,
+        /// found again on each evaluation, instead of where `plane` was captured. Offset Plane
+        /// from a face sets it; absent in older designs and on sketches, which keep their origin.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        centred: bool,
     },
+    /// The plane sketch `sketch` lies on, found again on each evaluation, with its axes and its
+    /// origin at the middle of the sketch's geometry: the centre of the box round its curves in
+    /// its own axes, or the sketch's own origin when it has none. Offset Plane from a sketch.
+    Sketch { sketch: crate::SketchId },
 }
 
 /// Complete source curves of an outer boundary and each of its holes. Unlike a
@@ -282,6 +291,11 @@ pub enum ProfileSel {
     /// whatever curves its outline is drawn with after a change gave the face more or fewer
     /// edges. An outline that bounds no profile is an error, never a guess.
     LinkedFaces { links: Vec<String> },
+    /// A list that mixes forms (an index, a point, a curve pick), each entry kept as its own form
+    /// is kept alone in a list and found again that way on every evaluation, so a point still
+    /// finds its region and a curve pick its curves after a parameter change. An entry is a
+    /// selection of one profile and never a mixed list itself; the profiles come in entry order.
+    Mixed { picks: Vec<ProfileSel> },
 }
 
 /// The side of a sketch curve a region lies on: inside or outside a circle or arc (toward its
@@ -667,16 +681,19 @@ pub struct Extent {
     /// feature's warning says so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corner: Option<solidcraft_kernel::DraftCorner>,
-    /// To Object: end at the face (or vertex/point) at this point, instead of `distance`.
+    /// To Object: end at the face (or vertex/point) at this point, instead of `distance`. With
+    /// `to_ref` it is only a point on the reference, so it names no face.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(pick_if = to_ref.is_none())]
     pub to: Option<FacePick>,
     /// Offset past the To Object face (expression; negative stops short).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[walk(length = "To offset")]
     pub to_offset: Option<Expr>,
     /// From Object: start at the face (or point) here instead of the sketch plane (plus
-    /// `start_offset`).
+    /// `start_offset`). With `from_ref` it is only a point on the reference, so it names no face.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(pick_if = from_ref.is_none())]
     pub from: Option<FacePick>,
     /// Two Sides: the second side runs through all bodies instead of `distance2`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -746,6 +763,15 @@ pub struct Extent {
     /// they keep the bodies they were built with.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub to_snapped_face: bool,
+}
+
+impl Extent {
+    /// Which of the To, From and second side's To picks name a face, in that order, as the
+    /// feature's `face_names` hold them: a point on a construction plane or point names none.
+    /// The second side's To takes no reference, so it names a face whenever it is set.
+    pub fn named_picks(&self) -> [bool; 3] {
+        [self.to.is_some() && self.to_ref.is_none(), self.from.is_some() && self.from_ref.is_none(), self.to2.is_some()]
+    }
 }
 
 /// A To / From Object that is a construction plane or point, not a body face: see
@@ -1772,9 +1798,15 @@ pub enum FeatureKind {
         /// (`format/pending/thread-series.rs`); an edit drops it, and a hole made now never has it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         face_as_drawn: bool,
-        /// To Object: drill down to the face (or point) here instead of `depth`.
+        /// To Object: drill down to the face (or point) here instead of `depth`. With `to_ref` it is
+        /// only a point on the reference, so it names no face.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(pick_if = to_ref.is_none())]
         to: Option<FacePick>,
+        /// To Object on a construction plane or point (#8527), found again on each evaluation so
+        /// the hole follows it; `to` then holds a point on it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_ref: Option<ObjectRef>,
         /// Up to two straight edges of the face (#37): the hole's centre sits at each one's
         /// distance from its edge, measured in the face's plane, and follows the edges when the
         /// part changes. `position` keeps where it was placed.
@@ -1807,6 +1839,13 @@ pub enum FeatureKind {
         /// All, or a depth or To Object that ends on the far face. None: no far seat.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         far: Option<HoleSeat>,
+        /// The bolt a clearance hole was made for (#17948): the size, fit and screw head
+        /// `solid.hole` sized it from, so Edit Hole reopens it as a clearance hole and a new size
+        /// sizes it again. A record only: the hole is drilled from its `diameter` and `hole`, and
+        /// a rebuild never changes them from this. None: a hole made from its numbers (every
+        /// hole of an older design).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clearance: Option<HoleClearance>,
     },
     /// A thread on a cylindrical face. Cosmetic by default (no geometry change; drawn and
     /// exported as an annotation); `modeled` cuts the groove between its teeth into the face,
@@ -1832,6 +1871,11 @@ pub enum FeatureKind {
         /// their half-turn faces and groove-before-chamfer order for saved references.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         continuous_flanks: bool,
+        /// Chamfered ends (`tip`) cut as a Chamfer of the threaded rim cuts them, by its cone
+        /// (`solidcraft_kernel::chamfer_end`). Missing in older designs: they keep the ring their
+        /// thread cut its ends with, and so their faces and the names saved on them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cone_tip: bool,
         /// A point near the end of the face the thread starts at; `None`: the face's only free
         /// end (no material past it), or the end the pick at `face` lies near.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2218,6 +2262,17 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         targets: Vec<BodyName>,
     },
+    /// A cable's body along a saved cable route (#3719): the route's outside diameter swept
+    /// along the cable where the parts are placed now. A route that holds its cable's lengths
+    /// lays the cable as the least-bending curve of those lengths through its anchors
+    /// (`solidcraft_feature_route::shape`); one without lays it along its anchors, rounding the
+    /// corners it may round. It reads every anchor's placement, so it rebuilds when a joint
+    /// moves a part the route is tied to. Only the root's timeline holds one: the route's
+    /// anchors are placements from the root.
+    CableBody {
+        /// The route's id ([`crate::routes::CableRoute::id`]).
+        route: u64,
+    },
     /// A separate fabrication plate attached to two planar support faces.
     FrameGusset {
         supports: Vec<crate::gusset::Support>,
@@ -2358,6 +2413,13 @@ pub enum FeatureKind {
         /// unset. None: those fields are the feature's one group (`frame::member_groups`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         groups: Vec<crate::frame::MemberGroup>,
+        /// Each member's own turn about its line, in degrees, by its line's (or pair's) id: the member is turned further
+        /// about the centre of its profile's box, as a Rotate step turns it (so it stays where it is), not about the
+        /// anchor as the group's `angle` turns it; its orientation adds to the group's. `placed_profile` adds it to
+        /// the Rotate steps' turn ([`crate::frame::member_turns`]). Straight stock only. A member without one is not
+        /// turned further; an id no longer in the frame is passed over.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        turns: std::collections::BTreeMap<String, f64>,
     },
     /// Trim or extend frame members (#4003) to other members (butt joints), planes or planar
     /// faces: each member's end that meets a target is rebuilt flat against it, `gap` short of
@@ -3447,6 +3509,9 @@ pub enum FeatureKind {
         #[serde(default = "zero_expr")]
         #[walk(length = "Tolerance")]
         tolerance: Expr,
+        /// Whether an open sheet is the intended result; does not change what gets sewn.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_open: bool,
         /// Source-scoped refined Form seam. Ordinary Stitch has no seam record.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         form_seam: Option<Box<crate::forms::RefinedWeldSeam>>,
@@ -4929,6 +4994,19 @@ pub enum HoleSeat {
     },
 }
 
+/// What a clearance hole was sized from (#17948), by the names the Hole window lists: the bolt
+/// size (`M4`, whatever way `solid.hole` was given it), the ISO 273 fit (`close`, `normal` or
+/// `loose`) and the standard of the screw head its counterbore or countersink was sized to
+/// (`ISO 4762`), if any. A tapped hole has none. The diameter and the recess the hole has are
+/// its own fields; these say only what they were made from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct HoleClearance {
+    pub size: String,
+    pub fit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+}
+
 /// The press-in hardware a sheet metal hole is for (#17752), kept so that a drawing's hole
 /// callout or table can name it: its kind, its thread as written (`M3`), its length when it has
 /// one (a stud's or a standoff's) and the id of the part (`nut.m3`, see
@@ -5154,7 +5232,9 @@ pub enum PatternKind {
     /// Copies along a chain of sketch curves, or along a chain of a body's edges: instance k
     /// moves by path(s + k·spacing) − path(s). `s` is the start point when one is set. With none,
     /// a pattern made now (`from_seed`) uses where the patterned bodies sit on the path, and one
-    /// saved before uses the path's start.
+    /// saved before uses the path's start. A pattern of features uses where those features sit
+    /// either way (#18476); one of only fillets or chamfers, which have no centre of their own,
+    /// or whose centre cannot be found, uses the path's start.
     Path {
         path_sketch: SketchId,
         path: Vec<String>,
@@ -5197,9 +5277,12 @@ pub enum PatternKind {
         follow_frame: bool,
         /// With no start point, measure the copies from where the patterned bodies sit on the
         /// path, so they follow it instead of keeping the offset from its start (#22097). Every
-        /// Pattern on Path made now sets it. One saved before measures from the path's start.
-        /// On a closed path the copies continue past the end onto the start, either way. On an
-        /// open path, copies measured from the bodies carry on straight past its ends.
+        /// Pattern on Path made now sets it. One saved before measures its bodies from the path's
+        /// start. A pattern of features measures from where those features sit even when this is
+        /// false: the flag only recorded the body rule (#18476). Only fillets or chamfers, or
+        /// features whose centre cannot be found, measure from the path's start. On a closed path the copies
+        /// continue past the end onto the start, either way. On an open path, copies measured
+        /// from the bodies or the features carry on straight past its ends.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         from_seed: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -5407,6 +5490,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMidsurface { .. } => "MidsurfaceFeature",
             FeatureKind::BoundingSolid { .. } => "BoundingSolidFeature",
             FeatureKind::Pipe { .. } => "PipeFeature",
+            FeatureKind::CableBody { .. } => "CableBodyFeature",
             FeatureKind::FrameEndCap { .. } => "EndCapFeature",
             FeatureKind::FrameEndPlate { .. } => "EndPlateFeature",
             FeatureKind::FrameMemberTurn { .. } => "MemberTurnFeature",
@@ -5517,6 +5601,7 @@ impl FeatureKind {
             FeatureKind::DeleteFace { .. } => "delete_face",
             FeatureKind::BoundingSolid { .. } => "bounding_solid",
             FeatureKind::Pipe { .. } => "pipe",
+            FeatureKind::CableBody { .. } => "cable_body",
             FeatureKind::FrameEndCap { .. } => "frame_end_cap",
             FeatureKind::FrameEndPlate { .. } => "frame_end_plate",
             FeatureKind::FrameMemberTurn { .. } => "frame_member_turn",
@@ -5631,6 +5716,7 @@ impl FeatureKind {
             "MidsurfaceFeature" => "surface_midsurface",
             "BoundingSolidFeature" => "bounding_solid",
             "PipeFeature" => "pipe",
+            "CableBodyFeature" => "cable_body",
             "EndCapFeature" => "frame_end_cap",
             "EndPlateFeature" => "frame_end_plate",
             "MemberTurnFeature" => "frame_member_turn",
@@ -5753,6 +5839,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMidsurface { .. } => DefaultFeatureKind::Midsurface,
             FeatureKind::BoundingSolid { .. } => DefaultFeatureKind::BoundingSolid,
             FeatureKind::Pipe { .. } => DefaultFeatureKind::Pipe,
+            FeatureKind::CableBody { .. } => DefaultFeatureKind::CableBody,
             FeatureKind::FrameEndCap { .. } => DefaultFeatureKind::EndCap,
             FeatureKind::FrameEndPlate { .. } => DefaultFeatureKind::EndPlate,
             FeatureKind::FrameMemberTurn { .. } => DefaultFeatureKind::Rotate,
@@ -5907,6 +5994,7 @@ define_default_feature_kinds!(
     Midsurface => ("Midsurface", "feature_name.Midsurface", Some("cmd.surface_midsurface")),
     BoundingSolid => ("BoundingSolid", "feature_name.BoundingSolid", Some("cmd.solid_bounding_solid")),
     Pipe => ("Pipe", "feature_name.Pipe", Some("ui.pipe")),
+    CableBody => ("Cable", "feature_name.Cable", Some("ui.cable_body")),
     EndCap => ("EndCap", "feature_name.EndCap", Some("cmd.frame_end_cap")),
     EndPlate => ("EndPlate", "feature_name.EndPlate", Some("cmd.frame.end_plate")),
     Rotate => ("Rotate", "feature_name.Rotate", Some("cmd.frame_rotate_member")),
@@ -7172,56 +7260,84 @@ impl Document {
     /// that has not been through a command since then. `new` may be a reserved name: a rename
     /// is deliberate, and the body then has what the design keeps under it.
     pub fn rename_body_keys(&mut self, old: &str, new: &str) {
-        for drawing in &mut self.drawings {
-            std::sync::Arc::make_mut(drawing).rename_body(old, new);
+        self.rename_body_keys_slice(&[(old, new)]);
+    }
+
+    /// Update all document maps, tables, and browser lists for a batch of accepted `(old, new)`
+    /// body renames in order, running one pass over list collections (`appearances.faces`,
+    /// `configs.columns`, `browser_groups`, `named_selections`, `browser_order`).
+    pub fn rename_body_keys_batch(&mut self, pairs: &[(String, String)]) {
+        if pairs.is_empty() {
+            return;
         }
-        if is_counted_body_name(old) {
-            self.reserved_body_names.insert(old.to_string());
+        let refs: Vec<(&str, &str)> = pairs.iter().map(|(old, new)| (old.as_str(), new.as_str())).collect();
+        self.rename_body_keys_slice(&refs);
+    }
+
+    fn rename_body_keys_slice(&mut self, pairs: &[(&str, &str)]) {
+        if pairs.is_empty() {
+            return;
         }
-        if let Some(m) = self.materials.remove(old) {
-            self.materials.insert(new.to_string(), m);
+        for &(old, new) in pairs {
+            for drawing in &mut self.drawings {
+                std::sync::Arc::make_mut(drawing).rename_body(old, new);
+            }
+            if is_counted_body_name(old) {
+                self.reserved_body_names.insert(old.to_string());
+            }
+            if let Some(m) = self.materials.remove(old) {
+                self.materials.insert(new.to_string(), m);
+            }
+            if let Some(shape) = self.collision_shapes.remove(old) {
+                self.collision_shapes.insert(new.to_string(), shape);
+            }
+            if self.edgeless_bodies.remove(old) {
+                self.edgeless_bodies.insert(new.to_string());
+            }
+            if self.triangle_edge_bodies.remove(old) {
+                self.triangle_edge_bodies.insert(new.to_string());
+            }
+            if let Some(mut face) = self.print_faces.remove(old) {
+                face.body = new.to_string();
+                self.print_faces.insert(new.to_string(), face);
+            }
+            if let Some(rule) = self.plastic.assigned.remove(old) {
+                self.plastic.assigned.insert(new.to_string(), rule);
+            }
+            if let Some(c) = self.appearances.bodies.remove(old) {
+                self.appearances.bodies.insert(new.to_string(), c);
+            }
+            if let Some(o) = self.body_offsets.remove(old) {
+                self.body_offsets.insert(new.to_string(), o);
+            }
+            if let Some(c) = self.body_components.remove(old) {
+                self.body_components.insert(new.to_string(), c);
+            }
         }
-        if let Some(shape) = self.collision_shapes.remove(old) {
-            self.collision_shapes.insert(new.to_string(), shape);
-        }
-        if self.edgeless_bodies.remove(old) {
-            self.edgeless_bodies.insert(new.to_string());
-        }
-        if self.triangle_edge_bodies.remove(old) {
-            self.triangle_edge_bodies.insert(new.to_string());
-        }
-        if let Some(mut face) = self.print_faces.remove(old) {
-            face.body = new.to_string();
-            self.print_faces.insert(new.to_string(), face);
-        }
-        if let Some(rule) = self.plastic.assigned.remove(old) {
-            self.plastic.assigned.insert(new.to_string(), rule);
-        }
-        if let Some(c) = self.appearances.bodies.remove(old) {
-            self.appearances.bodies.insert(new.to_string(), c);
-        }
-        for f in self.appearances.faces.iter_mut().filter(|f| f.body == old) {
-            f.body = new.to_string();
+        let renames: std::collections::HashMap<&str, &str> = pairs.iter().copied().collect();
+        let targets: std::collections::HashSet<&str> = pairs.iter().map(|&(_, new)| new).collect();
+        for f in &mut self.appearances.faces {
+            if let Some(&new) = renames.get(f.body.as_str()) {
+                f.body = new.to_string();
+            }
         }
         for column in &mut self.configs.columns {
             match column {
-                crate::config::Column::Material(body) | crate::config::Column::Appearance(body) if *body == old => {
-                    *body = new.to_string();
+                crate::config::Column::Material(body) | crate::config::Column::Appearance(body) => {
+                    if let Some(&new) = renames.get(body.as_str()) {
+                        *body = new.to_string();
+                    }
                 }
-                crate::config::Column::FaceAppearance(target) if target.body == old => {
-                    target.body = new.to_string();
+                crate::config::Column::FaceAppearance(target) => {
+                    if let Some(&new) = renames.get(target.body.as_str()) {
+                        target.body = new.to_string();
+                    }
                 }
                 _ => {}
             }
         }
-        if let Some(o) = self.body_offsets.remove(old) {
-            self.body_offsets.insert(new.to_string(), o);
-        }
-        if let Some(c) = self.body_components.remove(old) {
-            self.body_components.insert(new.to_string(), c);
-        }
         let rename = |e: &mut BrowserEntry| {
-            if e.is_item(old) {
+            if let Some(&new) = e.as_item().and_then(|name| renames.get(name)) {
                 *e = BrowserEntry::item(new);
             }
         };
@@ -7241,10 +7357,12 @@ impl Document {
             };
             let Some(o) = item.as_object_mut() else { continue };
             let named = o.get(key).and_then(serde_json::Value::as_str).map(str::to_string);
-            if named.as_deref() == Some(old) {
-                o.insert(key.into(), serde_json::Value::from(new));
-            } else if named.as_deref() == Some(new) {
-                o.insert("gone".into(), serde_json::Value::Bool(true));
+            if let Some(named) = named.as_deref() {
+                if let Some(&new) = renames.get(named) {
+                    o.insert(key.into(), serde_json::Value::from(new));
+                } else if targets.contains(named) {
+                    o.insert("gone".into(), serde_json::Value::Bool(true));
+                }
             }
         }
         for (_, v) in self.browser_order.iter_mut().filter(|(k, _)| k.ends_with("/bodies")) {
@@ -8680,6 +8798,7 @@ impl Document {
             | PlaneRef::AlongPath { .. }
             | PlaneRef::Perpendicular { .. }
             | PlaneRef::SquareToLine { .. }
+            | PlaneRef::Sketch { .. }
             | PlaneRef::ThroughPoint { .. } => {
                 let st = st.ok_or_else(|| DocError::Invalid("this plane is built from the model: evaluate first".into()))?;
                 crate::construct::resolve_geo_plane(&crate::construct::Ctx { doc: self, vals, st, depth, component }, p)

@@ -5,7 +5,8 @@ use crate::kernel::history::{BodyHistory, EdgeOrigin, FaceOrigin};
 use crate::{DocError, Document, FeatureId, FeatureKind, Result, kernel};
 use solidcraft_feature_forms::hierarchy::FreeRimSide;
 use solidcraft_geom::bspline::CurveN;
-use solidcraft_kernel::api::record::brep::{Curve, Shell};
+use solidcraft_kernel::api::record::brep::Curve;
+use solidcraft_kernel::api::topology::TopoShell;
 use solidcraft_kernel::curves::{rational_rim_gap, rational_rim_to_native_gap};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,10 +41,7 @@ impl PreparedRefinedWeld {
     /// unchanged producers. This check binds the history indices to the
     /// actual native operands, including the canonical ordering.
     pub fn matches_operands(&self, operands: [&kernel::Body; 2]) -> bool {
-        self.operands
-            .iter()
-            .zip(operands)
-            .all(|(expected, actual)| !actual.is_mesh() && (expected.same(actual) || expected.record() == actual.record()))
+        self.operands.iter().zip(operands).all(|(expected, actual)| !actual.is_mesh() && expected.same_content(actual))
     }
 }
 
@@ -143,7 +141,7 @@ impl<'a> Rim<'a> {
         let body = &operand.body;
         if body.is_mesh()
             || !body.is_surface()
-            || !matches!(body.record().shells.as_slice(), [Shell::Faces { wires, .. }] if wires.is_empty())
+            || !matches!(body.topology().shells().as_slice(), [TopoShell::Faces { wires, .. }] if wires.is_empty())
             || body.face_count() != operand.owners.len()
             || body.face_count() > MAX_TOPOLOGY
             || body.edge_count() > MAX_TOPOLOGY
@@ -259,7 +257,8 @@ fn check_history(
     owners: [&[usize]; 2],
     expected: &BTreeMap<usize, usize>,
 ) -> Result<Vec<RefinedWeldFace>> {
-    let [Shell::Faces { faces: shell, wires }] = body.record().shells.as_slice() else {
+    let shells = body.topology().shells();
+    let [TopoShell::Faces { faces: shell, wires }] = shells.as_slice() else {
         return Err(invalid("refined Weld did not produce one closed native shell"));
     };
     if body.is_mesh()
@@ -273,9 +272,9 @@ fn check_history(
         return Err(invalid("refined Weld did not produce one bounded closed native shell"));
     }
     let mut senses = vec![None; body.face_count()];
-    for face in shell {
-        let sense = senses.get_mut(face.face as usize).ok_or_else(|| invalid("missing sewn Weld shell face"))?;
-        if sense.replace(face.forward).is_some() {
+    for &(face, forward) in shell {
+        let sense = senses.get_mut(face as usize).ok_or_else(|| invalid("missing sewn Weld shell face"))?;
+        if sense.replace(forward).is_some() {
             return Err(invalid("sewn Weld shell repeated a face"));
         }
     }

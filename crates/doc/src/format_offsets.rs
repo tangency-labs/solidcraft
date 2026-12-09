@@ -271,6 +271,34 @@ mod tests {
     }
 
     #[test]
+    fn a_mixed_list_judges_each_pick_as_it_is_judged_alone() {
+        let mut good = fixture();
+        let offset = json!({"type":"offset_boundaries","associations":["o1"]});
+        good["features"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"extrude","profiles":{"type":"mixed","picks":[offset, {"type":"indices","indices":[0]}]}}));
+        assert!(validate_raw(&good).is_ok());
+        let damaged_picks = [
+            json!([]),
+            json!(vec![json!({"type":"indices","indices":[0]}); 129]),
+            json!([{"type":"offset_boundaries","associations":["o1", "o1"]}]),
+            json!([{"type":"mixed","picks":[{"type":"indices","indices":[0]}]}]),
+            json!([{"type":"sided_curves","loops":[]}]),
+            json!({"type":"indices","indices":[0]}),
+        ];
+        for picks in damaged_picks {
+            let mut damaged = good.clone();
+            damaged["features"][1]["profiles"]["picks"] = picks.clone();
+            assert!(validate_raw(&damaged).is_err(), "{picks}");
+        }
+        // `picks` beside another kind is a stray key, as before.
+        let mut stray = good.clone();
+        stray["features"][1]["profiles"] = json!({"type":"offset_boundaries","associations":["o1"],"picks":[]});
+        assert!(validate_raw(&stray).is_err());
+    }
+
+    #[test]
     fn formats_one_through_eleven_keep_legacy_offset_geometry_and_ids() {
         let mut sketch = solidcraft_sketch::Sketch::new();
         let center = sketch.add_point(cad_values::Vec2::new(4., 7.), Some("center")).unwrap();

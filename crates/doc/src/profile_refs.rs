@@ -184,7 +184,9 @@ pub fn profile_selection_indices_lenient(ss: &SolvedSketch, selection: &ProfileS
 /// What a feature's profile selection falls back to when evaluated: one note per curve loop that
 /// no longer bounds a profile exactly; empty when everything matched exactly (or nothing did).
 pub fn profile_fallback_notes(ss: &SolvedSketch, selection: &ProfileSel) -> Vec<String> {
-    if !matches!(selection, ProfileSel::Curves { .. } | ProfileSel::SidedCurves { .. }) || profile_selection_indices(ss, selection).is_ok() {
+    if !matches!(selection, ProfileSel::Curves { .. } | ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. })
+        || profile_selection_indices(ss, selection).is_ok()
+    {
         return Vec::new();
     }
     profile_selection_indices_lenient(ss, selection).map(|(_, notes)| notes).unwrap_or_default()
@@ -467,6 +469,24 @@ fn selection_indices(ss: &SolvedSketch, selection: &ProfileSel, mut notes: Optio
         ProfileSel::TextRegions { links } => text_region_indices(ss, links)?,
         ProfileSel::SidedCurves { loops } => sided_indices(ss, loops, notes)?,
         ProfileSel::LinkedFaces { links } => linked_face_indices(ss, links)?,
+        ProfileSel::Mixed { picks } => {
+            if picks.is_empty() || picks.len() > MAX_SELECTIONS {
+                return Err(DocError::Invalid("a mixed profile selection needs a bounded, non-empty list of picks".into()));
+            }
+            let mut indices = Vec::with_capacity(picks.len());
+            for pick in picks {
+                if matches!(pick, ProfileSel::Mixed { .. }) {
+                    return Err(DocError::Invalid("a mixed profile selection cannot hold another".into()));
+                }
+                for index in selection_indices(ss, pick, notes.as_deref_mut())? {
+                    // Picks a change of the regions brought into one region name it once.
+                    if !indices.contains(&index) {
+                        indices.push(index);
+                    }
+                }
+            }
+            indices
+        }
         ProfileSel::Points { points } => {
             let mut indices = Vec::with_capacity(points.len());
             for point in points {

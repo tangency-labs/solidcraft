@@ -1772,8 +1772,12 @@ impl FootBlend {
             SolidError::Failed(failure) => failure,
             other => return Ok(other),
         };
-        let Some(fit) = failure.fit else {
-            return Ok(SolidError::Failed(failure));
+        // where no size builds, the search runs as for a size of 0, below which it finds none;
+        // an error of its evaluations is returned as for any size
+        let fit = match (failure.fit, failure.none_builds) {
+            (Some(fit), _) => fit,
+            (None, Some(measure)) => Fit::closed(0.0, measure, Bound::AtMost, None),
+            (None, None) => return Ok(SolidError::Failed(failure)),
         };
         let size = match fit.measure {
             FitMeasure::Leg if no_toe => {
@@ -1806,7 +1810,7 @@ impl FootBlend {
         // the same fit at the size found: its bound and whether it is met hold for it too
         let mut fit = fit;
         fit.size = size;
-        failure.fit = Some(fit);
+        failure.set_fit(fit);
         Ok(SolidError::Failed(failure))
     }
 

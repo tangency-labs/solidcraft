@@ -96,6 +96,7 @@ pub use design::write_design_container_with_provenance;
 pub use design::write_design_container_with_thumbnail;
 pub use design::write_drawing_container;
 pub use design::write_recovery_container;
+pub use design::write_recovery_container_reusing;
 pub use design::written_design_provenance_chain;
 pub use glb::DEFAULT_COLOR as GLB_DEFAULT_COLOR;
 pub use glb::GlbOptions;
@@ -303,13 +304,16 @@ pub use sdf::sdf_model;
 pub use sdf::sdf_robot;
 pub use threemf::MAX_3MF_BYTES;
 pub use threemf::MeshObject;
+pub use threemf::PartsAs;
 pub use threemf::model_xml;
 pub use threemf::model_xml_parts;
+pub use threemf::model_xml_parts_as;
 pub use threemf::model_xml_with;
 pub use threemf::read_3mf;
 pub use threemf::weld;
 pub use threemf::write_3mf;
 pub use threemf::write_3mf_parts;
+pub use threemf::write_3mf_parts_as;
 pub use threemf::write_3mf_with;
 pub use urdf::UrdfOptions;
 pub use urdf::UrdfPackage;
@@ -1366,9 +1370,20 @@ fn weld_eps(b: &solidcraft_kernel::Body) -> f64 {
     weld_distance(b.size())
 }
 
-/// Unit-density [`MassProperties`] of a body from its welded display mesh at standard quality,
-/// the mesh URDF links take their inertia from; `None` when that mesh does not close (an open
-/// surface).
+/// Unit-density mass properties about a closed body's centre for reports and robot exports.
+/// Use the kernel's exact integral when available. Mesh bodies and bodies held by a kernel
+/// without an inertia integral use their welded mesh.
+pub fn inertia_properties(b: &solidcraft_kernel::Body) -> Result<Option<MassProperties>> {
+    if let Some(inertia) = solidcraft_kernel::measure_inertia(b)? {
+        // The same integration cached the volume and centroid.
+        let m = solidcraft_kernel::measure_mass(b)?;
+        return Ok(Some(MassProperties { volume: m.volume, centroid: m.centroid, inertia }));
+    }
+    mass_properties(b)
+}
+
+/// Unit-density [`MassProperties`] of the body's welded display mesh at standard quality.
+/// Returns `None` when that mesh does not close.
 pub fn mass_properties(b: &solidcraft_kernel::Body) -> Result<Option<MassProperties>> {
     let m = display_mesh_at(b, MeshQuality::Standard)?;
     let (positions, triangles) = weld(&m.positions, &m.triangles, weld_eps(b));
@@ -2137,6 +2152,23 @@ pub fn export_with_parts_noted(
     quality: MeshQuality,
     thumbnail: Option<&[u8]>,
 ) -> Result<(Vec<u8>, Vec<String>)> {
+    export_with_parts_as_noted(state, bodies, parts, PartsAs::Components, format, name, meta, quality, thumbnail)
+}
+
+/// [`export_with_parts_noted`], with a 3MF's parts written as `parts_as` says
+/// ([`model_xml_parts_as`]): [`PartsAs::OneMesh`] for a file a slicer is sent (#28199).
+#[allow(clippy::too_many_arguments)]
+pub fn export_with_parts_as_noted(
+    state: &ModelState,
+    bodies: &[String],
+    parts: &[(String, Vec<String>)],
+    parts_as: PartsAs,
+    format: Format,
+    name: &str,
+    meta: &Metadata,
+    quality: MeshQuality,
+    thumbnail: Option<&[u8]>,
+) -> Result<(Vec<u8>, Vec<String>)> {
     let sel = selected(state, bodies)?;
     let (bytes, notes) = match format {
         Format::StlBinary | Format::StlAscii => {
@@ -2179,7 +2211,7 @@ pub fn export_with_parts_noted(
             let (kept_bodies, objs): (Vec<_>, Vec<_>) = items.into_iter().unzip();
             let index = |n: &String| kept_bodies.iter().position(|b| &b.name == n);
             let parts: Vec<(String, Vec<usize>)> = parts.iter().map(|(p, names)| (p.clone(), names.iter().filter_map(index).collect())).collect();
-            let bytes = write_3mf_parts(&objs, &parts, &threemf_metadata(meta), thumbnail)?;
+            let bytes = write_3mf_parts_as(&objs, &parts, &threemf_metadata(meta), thumbnail, parts_as)?;
             (bytes, notes)
         }
         Format::Design => return Err(IoError::Format("sc (save the document instead)".into())),

@@ -1,0 +1,56 @@
+{
+  "radeon": {
+    "molded_fwhm_deg": [
+      23.488523938482945,
+      5.811648454045697
+    ],
+    "rubber_fwhm_deg": [
+      33.08024855773875,
+      6.238910457990419
+    ],
+    "rubber_to_smooth_peak": 0.04215723700244114,
+    "paint_center_to_shoulder_boost": 30.188004088802657,
+    "paint_shoulder_ratio": 1.0647867365927057,
+    "all_coverage_identical": true,
+    "reopen_png_exr_identical": true,
+    "native_vs_independent_l2": {
+      "matte": 2.1232494252914349e-07,
+      "satin": 2.226088200980352e-07,
+      "rubber": 2.4190556936421876e-07,
+      "smooth_reference": 2.8115281554915485e-07,
+      "paint_base": 2.967591720849242e-07
+    },
+    "negative_controls": {
+      "matched_plastic": "molded plastic finish was lost",
+      "smooth_rubber": "matte rubber contrast was lost",
+      "brightness_only_paint": "independent clearcoat lobe was lost"
+    }
+  },
+  "software": {
+    "molded_fwhm_deg": [
+      23.48852451684955,
+      5.811646837978718
+    ],
+    "rubber_fwhm_deg": [
+      33.080248322854835,
+      6.238910367875316
+    ],
+    "rubber_to_smooth_peak": 0.042157242769583526,
+    "paint_center_to_shoulder_boost": 30.188003798888325,
+    "paint_shoulder_ratio": 1.0647867468185206,
+    "all_coverage_identical": true,
+    "reopen_png_exr_identical": true,
+    "native_vs_independent_l2": {
+      "matte": 2.081651817127258e-07,
+      "satin": 1.8763676516907058e-07,
+      "rubber": 1.839044073976519e-07,
+      "smooth_reference": 1.110198677992925e-07,
+      "paint_base": 1.941477052740995e-07
+    },
+    "negative_controls": {
+      "matched_plastic": "molded plastic finish was lost",
+      "smooth_rubber": "matte rubber contrast was lost",
+      "brightness_only_paint": "independent clearcoat lobe was lost"
+    }
+  }
+}
