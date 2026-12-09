@@ -567,7 +567,7 @@ fn root_of_halvings(
     (b, fb): (f64, f64),
     halvings: u32,
 ) -> Result<Option<f64>> {
-    let last = (b - a) * 0.5_f64.powi(i32::try_from(halvings).unwrap_or(i32::MAX)) * 0.5;
+    let last = (b - a) * det::powi(0.5_f64, i32::try_from(halvings).unwrap_or(i32::MAX)) * 0.5;
     let eps = smos_max(2.0 * f64::EPSILON * b.abs(), last);
     let Some((mut ra, mut rb)) = narrowed(h, (a, fa), (b, fb), eps)? else {
         return Ok(None);
