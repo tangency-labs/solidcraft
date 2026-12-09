@@ -1838,7 +1838,7 @@ pub(crate) fn model_ref(app: &SolveApp, h: &Hit) -> Option<Value> {
             ss.sketch.wire_index(wire).and_then(|i| ss.sketch.wires.get(i)).filter(|w| w.pts.len() == 1)?;
             json!({"sketch": sketch, "point": wire})
         }
-        Hit::Axis { name } => json!({"axis": name}),
+        Hit::Axis { name, .. } => json!({"axis": name}),
         Hit::Plane { name, .. } => json!({"plane": name}),
         _ => return None,
     })
@@ -2064,7 +2064,7 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                         *point,
                     ))
                 }
-                Hit::Plane { name, point } if !decal && seen(name) => Some((json!(name), *point)),
+                Hit::Plane { name, point, .. } if !decal && seen(name) => Some((json!(name), *point)),
                 _ => None,
             });
             // Empty space while sketching: the sketch plane.

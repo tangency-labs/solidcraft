@@ -404,7 +404,7 @@ fn switching_from_a_sketch_to_a_feature_restores_partial_markers_and_sketch_chan
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(h.app.dialog.is_some());
-        h.app.session.selection = vec![solidcraft_engine::Sel::Axis { name: "X".into() }];
+        h.app.session.selection = vec![solidcraft_engine::Sel::Axis { name: "X".into(), feature: None }];
         *h.app.session.model.cache.lock().unwrap() = Default::default();
         let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         solidcraft_engine::doc::progress::watch(window.clone(), || crate::dialogs::cancel(&mut h.app));
@@ -413,7 +413,7 @@ fn switching_from_a_sketch_to_a_feature_restores_partial_markers_and_sketch_chan
         assert_eq!(h.app.session.model.state().bodies.len(), bodies);
         assert_eq!(h.app.session.doc.sketch(sketches[0]).unwrap(), &changed);
         assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), history);
-        assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Axis { name: "X".into() }]);
+        assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Axis { name: "X".into(), feature: None }]);
     }
 }
 

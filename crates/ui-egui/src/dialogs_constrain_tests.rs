@@ -273,7 +273,7 @@ fn a_datum_reference_names_its_part() {
     app.start("assembly.constraint.create");
     let mut d = app.dialog.take().unwrap();
     d.active = 0;
-    d.pick(&app.session, Sel::Plane { name: "Plate:1/XY".into() });
+    d.pick(&app.session, Sel::Plane { name: "Plate:1/XY".into(), feature: None });
     d.active = 1;
     // The block now stands on the plate's XY plane (z 0 to 20, through the plate): its top, at z 20,
     // is its own face (its bottom lies on the plate's).
