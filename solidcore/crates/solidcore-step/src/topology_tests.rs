@@ -1996,6 +1996,92 @@ fn a_cylinder_face_that_winds_is_written_as_its_cylinder() {
     }
 }
 
+fn rational_spline_cylinder(w: &mut W, r: f64, z0: f64, z1: f64, quarters: usize, u_circ: bool) -> u64 {
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4, SQRT_2};
+    let n_circ = 2 * quarters + 1;
+    let circ_pt = |i: usize, z: f64| {
+        let (angle, radius) = (i as f64 * FRAC_PI_4, if i.is_multiple_of(2) { r } else { r * SQRT_2 });
+        [radius * det::cos(angle), radius * det::sin(angle), z]
+    };
+    let circ_w = |i: usize| real(if i.is_multiple_of(2) { 1.0 } else { FRAC_1_SQRT_2 });
+    let circ_mults: Vec<&str> = (0..=quarters).map(|i| if i == 0 || i == quarters { "3" } else { "2" }).collect();
+    let circ_knots: Vec<String> = (0..=quarters).map(|i| real(i as f64)).collect();
+    let (u_deg, v_deg, u_mults, v_mults, u_knots, v_knots, rows, w_rows) = if u_circ {
+        let rows: Vec<String> = (0..n_circ).map(|i| format!("(#{},#{})", w.pt(circ_pt(i, z0)), w.pt(circ_pt(i, z1)))).collect();
+        let w_rows: Vec<String> = (0..n_circ)
+            .map(|i| {
+                let wi = circ_w(i);
+                format!("({wi},{wi})")
+            })
+            .collect();
+        (2, 1, circ_mults.join(","), "2,2".to_string(), circ_knots.join(","), "0.,1.".to_string(), rows, w_rows)
+    } else {
+        let rows: Vec<String> = [z0, z1]
+            .iter()
+            .map(|&z| {
+                let pts: Vec<u64> = (0..n_circ).map(|i| w.pt(circ_pt(i, z))).collect();
+                format!("({})", list(&pts))
+            })
+            .collect();
+        let w_row = format!("({})", (0..n_circ).map(circ_w).collect::<Vec<_>>().join(","));
+        (1, 2, "2,2".to_string(), circ_mults.join(","), "0.,1.".to_string(), circ_knots.join(","), rows, vec![w_row.clone(), w_row])
+    };
+    w.add(format!(
+        "(BOUNDED_SURFACE()B_SPLINE_SURFACE({u_deg},{v_deg},({}),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS(({u_mults}),({v_mults}),({u_knots}),({v_knots}),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
+        rows.join(","),
+        w_rows.join(",")
+    ))
+}
+
+#[test]
+fn a_multi_turn_rational_bspline_cylinder_surface_maps_to_cylinder_and_builds_pcurves() {
+    let radius = 4.2;
+    for (u_circ, z0, z1) in [(true, -1.0, 12.0), (false, -1.0, 12.0), (true, 12.0, -1.0), (false, 12.0, -1.0)] {
+        let mut w = W::default();
+        let (low_curve, [low_start, low_end]) = rising_quarters(&mut w, radius, 0.0, 0.0, 0.35, 20);
+        let (high_curve, [high_start, high_end]) = rising_quarters(&mut w, radius, 0.0, 0.5, 0.35, 20);
+        let (ls, le, hs, he) = (w.vertex(low_start), w.vertex(low_end), w.vertex(high_start), w.vertex(high_end));
+        let low = w.add(format!("EDGE_CURVE('',#{ls},#{le},#{low_curve},.T.)"));
+        let high = w.add(format!("EDGE_CURVE('',#{hs},#{he},#{high_curve},.T.)"));
+        let start = w.line_edge((ls, low_start), (hs, high_start), true, 1.0);
+        let end = w.line_edge((le, low_end), (he, high_end), true, 1.0);
+        let surface = rational_spline_cylinder(&mut w, radius, z0, z1, 24, u_circ);
+        let uses = [(low, true), (end, true), (high, false), (start, false)].map(|(e, forward)| w.oe(e, forward));
+        let bound = w.bound(&uses, true, true);
+        let face = w.face(&[bound], surface, true);
+        let shell = w.add(format!("OPEN_SHELL('',(#{face}))"));
+        let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('multi-turn spline cylinder',(#{shell}))"));
+        let s = one_solid(&w.file_with_uncertainty(&[model], 1e-4));
+        assert_eq!(s.brep.faces.len(), 1);
+        assert!(!s.notes.iter().any(|n| n.contains("pcurves failed")), "{:?}", s.notes);
+        assert!(
+            matches!(&s.brep.faces[0].surface, BSurface::RationalSpline { u_knots, v_knots, .. }
+                if (u_knots.last().copied().unwrap_or_default() - u_knots.first().copied().unwrap_or_default() - 20.0).abs() < 1e-9
+                    && (v_knots.last().copied().unwrap_or_default() - v_knots.first().copied().unwrap_or_default() - 7.5).abs() < 1e-6),
+            "expected wound-trimmed 5-turn surface, got {:?}",
+            s.brep.faces[0].surface
+        );
+    }
+
+    // A single-turn (<= 2*pi) rational spline cylinder is promoted via revolution recognition.
+    let mut w = W::default();
+    let (p0, p1, p2, p3) = ([radius, 0.0, 0.0], [-radius, 0.0, 0.0], [-radius, 0.0, 2.0], [radius, 0.0, 2.0]);
+    let (v0, v1, v2, v3) = (w.vertex(p0), w.vertex(p1), w.vertex(p2), w.vertex(p3));
+    let bot = arc_about_z(&mut w, (v0, v1), radius, 0.0);
+    let top = arc_about_z(&mut w, (v3, v2), radius, 2.0);
+    let left = w.line_edge((v0, p0), (v3, p3), true, 1.0);
+    let right = w.line_edge((v1, p1), (v2, p2), true, 1.0);
+    let surface = rational_spline_cylinder(&mut w, radius, -1.0, 12.0, 4, true);
+    let uses = [(bot, true), (right, true), (top, false), (left, false)].map(|(e, forward)| w.oe(e, forward));
+    let bound = w.bound(&uses, true, true);
+    let face = w.face(&[bound], surface, true);
+    let shell = w.add(format!("OPEN_SHELL('',(#{face}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('single-turn spline cylinder',(#{shell}))"));
+    let s = one_solid(&w.file_with_uncertainty(&[model], 1e-4));
+    assert!(!s.notes.iter().any(|n| n.contains("pcurves failed")), "{:?}", s.notes);
+    assert!(matches!(&s.brep.faces[0].surface, BSurface::Cylinder { radius: r, .. } if (*r - radius).abs() < 1e-6), "{:?}", s.brep.faces[0].surface);
+}
+
 /// A thread's crest in a bore: one cylinder face (radius 5) from a circle at z = 0 up to a rim at
 /// z = 8, less the thread's groove, 1 high, which starts at a wall along the axis from z = 2 to 3
 /// and winds a turn and a half up (4 a turn) to run out through the rim. The face's second loop
@@ -8987,4 +9073,98 @@ fn an_equal_length_foldback_and_zigzag_in_control_net_are_unfolded() {
     long_knots.extend([1.0, 1.0, 1.0, 1.0]);
     let long_curve = BCurve::Spline { knots: long_knots, points: long_pts };
     assert!(unfolded_curve(&long_curve, tol).is_none());
+}
+
+/// #28425: a whole-turn `SURFACE_OF_REVOLUTION` face (stretched torus: ellipse of radii 8 and 16
+/// turned about Z at radius 30) imports closed with exact Pappus volume and area and passes
+/// SMLib's validity check regardless of which meridian carries its seam edge.
+#[test]
+fn surface_of_revolution_whole_turn_with_oblique_seam_meridian() {
+    let step_at = |theta_deg: f64| -> String {
+        let th = theta_deg.to_radians();
+        let (c, s) = (solidcore::math::det::cos(th), solidcore::math::det::sin(th));
+        format!(
+            "ISO-10303-21;\n\
+             HEADER;\n\
+             FILE_DESCRIPTION(('t'),'2;1');\n\
+             FILE_NAME('t.step','2026-01-01T00:00:00',(''),(''),'','','');\n\
+             FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\n\
+             ENDSEC;\n\
+             DATA;\n\
+             #1=CARTESIAN_POINT('',(30.,0.,0.));\n\
+             #2=DIRECTION('',(0.,-1.,0.));\n\
+             #3=DIRECTION('',(1.,0.,0.));\n\
+             #4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+             #5=ELLIPSE('',#4,8.,16.);\n\
+             #6=CARTESIAN_POINT('',(0.,0.,0.));\n\
+             #7=DIRECTION('',(0.,0.,1.));\n\
+             #8=AXIS1_PLACEMENT('',#6,#7);\n\
+             #9=SURFACE_OF_REVOLUTION('',#5,#8);\n\
+             #10=CARTESIAN_POINT('',({:.15},{:.15},0.));\n\
+             #11=VERTEX_POINT('',#10);\n\
+             #12=CARTESIAN_POINT('',({:.15},{:.15},0.));\n\
+             #13=DIRECTION('',({:.15},{:.15},0.));\n\
+             #14=DIRECTION('',({:.15},{:.15},0.));\n\
+             #15=AXIS2_PLACEMENT_3D('',#12,#13,#14);\n\
+             #16=ELLIPSE('',#15,8.,16.);\n\
+             #17=CARTESIAN_POINT('',(0.,0.,0.));\n\
+             #18=DIRECTION('',(0.,0.,1.));\n\
+             #19=DIRECTION('',({:.15},{:.15},0.));\n\
+             #20=AXIS2_PLACEMENT_3D('',#17,#18,#19);\n\
+             #21=CIRCLE('',#20,38.);\n\
+             #22=EDGE_CURVE('',#11,#11,#16,.T.);\n\
+             #23=EDGE_CURVE('',#11,#11,#21,.T.);\n\
+             #24=ORIENTED_EDGE('',*,*,#22,.F.);\n\
+             #25=ORIENTED_EDGE('',*,*,#23,.T.);\n\
+             #26=ORIENTED_EDGE('',*,*,#22,.T.);\n\
+             #27=ORIENTED_EDGE('',*,*,#23,.F.);\n\
+             #28=EDGE_LOOP('',(#24,#25,#26,#27));\n\
+             #29=FACE_OUTER_BOUND('',#28,.T.);\n\
+             #30=ADVANCED_FACE('',(#29),#9,.T.);\n\
+             #31=CLOSED_SHELL('',(#30));\n\
+             #32=MANIFOLD_SOLID_BREP('torus',#31);\n\
+             #33=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n\
+             #34=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n\
+             #35=(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.));\n\
+             #36=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(4.E-5),#33,'distance_accuracy_value','confusion accuracy');\n\
+             #37=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#36))GLOBAL_UNIT_ASSIGNED_CONTEXT((#33,#34,#35))REPRESENTATION_CONTEXT('c','3D'));\n\
+             #38=ADVANCED_BREP_SHAPE_REPRESENTATION('torus',(#32),#37);\n\
+             ENDSEC;\n\
+             END-ISO-10303-21;\n",
+            38.0 * c,
+            38.0 * s,
+            30.0 * c,
+            30.0 * s,
+            s,
+            -c,
+            c,
+            s,
+            c,
+            s
+        )
+    };
+    let expected_vol = 2.0 * PI * 30.0 * PI * 8.0 * 16.0;
+    // Pappus surface area: 2π * R * perimeter(ellipse(a=16, b=8)), where the ellipse perimeter
+    // uses the exact Gauss-Kummer series π(a+b) * Σ (binom(1/2, n))^2 * h^n with h = ((a-b)/(a+b))^2.
+    let (a, b) = (16.0_f64, 8.0_f64);
+    let h = ((a - b) / (a + b)) * ((a - b) / (a + b));
+    let mut series = 1.0_f64;
+    let mut term = 1.0_f64;
+    for n in 1..25 {
+        let c = (0.5 - (n - 1) as f64) / (n as f64);
+        term *= c * c * h;
+        series += term;
+    }
+    let expected_area = 2.0 * PI * 30.0 * PI * (a + b) * series;
+    for deg in [0.0, 45.0, 53.13010235415598, 90.0, 135.0, 217.0] {
+        let s = one_solid(&p21::parse(&step_at(deg)).unwrap());
+        assert!(s.notes.is_empty(), "deg={deg}: unexpected notes {:?}", s.notes);
+        let (body, _) = solidcore_ops::Body::from_record(&s.brep, false).unwrap();
+        let check = body.check(solidcore_ops::CheckLevel::All).unwrap();
+        assert_eq!(check.failures, 0, "deg={deg}: check failed: {check:?}");
+        let vol = body.volume(1e-7).unwrap();
+        let area = body.area(1e-7).unwrap();
+        assert!((vol - expected_vol).abs() / expected_vol < 1e-6, "deg={deg}: vol {vol} vs {expected_vol}");
+        assert!((area - expected_area).abs() / expected_area < 1e-6, "deg={deg}: area {area} vs {expected_area}");
+    }
 }

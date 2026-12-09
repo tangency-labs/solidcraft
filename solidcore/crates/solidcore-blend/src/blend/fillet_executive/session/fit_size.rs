@@ -24,7 +24,8 @@
 //! the executive its candidates in the fork's order; it notes them as the fork does. The
 //! fork's map of faces is keyed by face pointer; the port visits faces in id order (the
 //! least size is noted either way; ties keep the first face's solver). Every loop is bounded by fixed counts (32 steps, 60 bisections,
-//! 60 or 40 golden-section steps, halvings down to a millionth of the radius); there is no
+//! 60 or 40 golden-section steps, a root search of at most 65 steps, halvings down to a
+//! millionth of the radius); there is no
 //! recursion. The knife chamfer's limit is a closed form over the body's vertices, line ends
 //! and circle points, one pass over its faces and edges.
 
@@ -499,10 +500,10 @@ fn ball_touching(
         Ok(Some(value))
     };
     let mut lo = 0.0;
-    match h(&mut st, solver, 0.0)? {
-        Some(h_lo) if h_lo > 0.0 => {}
+    let mut h_lo = match h(&mut st, solver, 0.0)? {
+        Some(h_lo) if h_lo > 0.0 => h_lo,
         _ => return Ok(None), // q not on the ball's side of the other face
-    }
+    };
     for i in 1..=STEPS {
         let hi = max * i as f64 / STEPS as f64;
         let Some(h_hi) = h(&mut st, solver, hi)? else {
@@ -510,21 +511,13 @@ fn ball_touching(
         };
         if h_hi > 0.0 {
             lo = hi;
+            h_lo = h_hi;
             continue;
         }
-        let (mut a, mut b) = (lo, hi);
-        for _ in 0..60 {
-            let mid = 0.5 * (a + b);
-            let Some(h_mid) = h(&mut st, solver, mid)? else {
-                return Ok(None);
-            };
-            if h_mid > 0.0 {
-                a = mid;
-            } else {
-                b = mid;
-            }
-        }
-        let rho = 0.5 * (a + b);
+        let Some(rho) = root_between(&mut |rho| h(&mut st, solver, rho), (lo, h_lo), (hi, h_hi))?
+        else {
+            return Ok(None);
+        };
         // the fork's pdChord: h at rho again for its foot
         let _ = h(&mut st, solver, rho)?;
         let chord = q.distance(st.foot_at);
@@ -532,6 +525,127 @@ fn ball_touching(
     }
     Ok(None)
 }
+
+/// Not the fork's: the fork's root of `h` between `a` and `b` (`h(a) > 0 >= h(b)`, their values
+/// given), found in fewer evaluations. The fork bisected 60 times, one evaluation each (on a
+/// pair of planes, a drop and two evaluations), to the resolution of the doubles: halving
+/// stalls at adjacent doubles after some 47 of them, and the answer is the middle of the last
+/// bracket. Here a bracket `[ra, rb]` of the same sign change is first narrowed to `2 eps`
+/// (`eps = 2 EPSILON b`) by regula falsi with the Illinois rule (the value kept at an end the
+/// last two steps did not move is halved), each point moved no further from the bracket's
+/// middle than leaves it as narrow as halving would after as many steps, plus one (the
+/// projection of the ITP search: Oliveira and Takahashi, ACM TOMS 47, 2020), and at least
+/// `eps` inside it; that takes a few evaluations where `h` is smooth, never more than halving
+/// to `2 eps` plus one. Then the fork's 60 halvings are replayed: a middle at or below `ra`
+/// takes `h > 0`, one at or above `rb` takes `h <= 0` (as `h` has them where its sign changes
+/// once in `[a, b]`), and only a middle inside `(ra, rb)` is evaluated, narrowing it; inside
+/// a bracket of `2 eps`, a handful of doubles, that is a few more. So the answer is the
+/// fork's own wherever `h` changes sign once between `a` and `b`, bit for bit, and its
+/// refusals name the same sizes. `None` where `h` has no value at a point it is asked at, as
+/// for the bisection.
+///
+/// # Errors
+/// Those of `h`.
+fn root_between(
+    h: &mut dyn FnMut(f64) -> Result<Option<f64>>,
+    (a, fa): (f64, f64),
+    (b, fb): (f64, f64),
+) -> Result<Option<f64>> {
+    let Some((mut ra, mut rb)) = narrowed(h, (a, fa), (b, fb))? else {
+        return Ok(None);
+    };
+    // the fork's 60 halvings of [a, b], evaluating only inside (ra, rb)
+    let (mut lo, mut hi) = (a, b);
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        let above = if mid <= ra {
+            true
+        } else if mid >= rb {
+            false
+        } else {
+            let Some(h_mid) = h(mid)? else {
+                return Ok(None);
+            };
+            if h_mid > 0.0 {
+                ra = mid;
+                true
+            } else {
+                rb = mid;
+                false
+            }
+        };
+        if above {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(Some(0.5 * (lo + hi)))
+}
+
+/// [`root_between`]'s first stage: a bracket `[a, b]` of the root of `h` (`h(a) > 0 >= h(b)`)
+/// no wider than `2 eps`, `eps = 2 EPSILON b`, by Illinois regula falsi with the ITP
+/// projection, in at most as many evaluations as halving to that width takes, plus one.
+/// `None` where `h` has no value at a point it is asked at.
+///
+/// # Errors
+/// Those of `h`.
+fn narrowed(
+    h: &mut dyn FnMut(f64) -> Result<Option<f64>>,
+    (mut a, mut fa): (f64, f64),
+    (mut b, mut fb): (f64, f64),
+) -> Result<Option<(f64, f64)>> {
+    let eps = 2.0 * f64::EPSILON * b.abs();
+    let w0 = b - a;
+    // halving's count to a bracket of 2 eps, plus one; `scale` is eps 2^(that count): the
+    // projection's radius about the middle is `scale - width / 2`, `scale` halved each step
+    let (mut most, mut halved, mut scale) = (1_usize, w0, 2.0 * eps);
+    while halved > 2.0 * eps && most <= ITP_MOST {
+        halved *= 0.5;
+        scale *= 2.0;
+        most += 1;
+    }
+    let mut last = 0_i8;
+    for _ in 0..most {
+        let width = b - a;
+        if !(width > 2.0 * eps) {
+            break;
+        }
+        let middle = 0.5 * (a + b);
+        let reach = (scale - 0.5 * width).max(0.0);
+        scale *= 0.5;
+        let mut x = (fa * b - fb * a) / (fa - fb);
+        if !x.is_finite() {
+            x = middle;
+        }
+        // into [middle - reach, middle + reach], then at least eps inside the bracket
+        x = x.min(middle + reach).max(middle - reach);
+        x = x.min(b - eps).max(a + eps);
+        let Some(fx) = h(x)? else {
+            return Ok(None);
+        };
+        if fx > 0.0 {
+            a = x;
+            fa = fx;
+            if last > 0 {
+                fb *= 0.5;
+            }
+            last = 1;
+        } else {
+            b = x;
+            fb = fx;
+            if last < 0 {
+                fa *= 0.5;
+            }
+            last = -1;
+        }
+    }
+    Ok(Some((a, b)))
+}
+
+/// The most halvings [`root_between`] allows for: a bracket as wide as `b` to `4 EPSILON b`
+/// takes 51.
+const ITP_MOST: usize = 64;
 
 /// Not the fork's (#20314): the radius at which the corner of two constant balls `a` and `b`
 /// that roll on one face, meeting at `corner`, leaves that face: the ball of that radius
@@ -1858,14 +1972,14 @@ pub fn knife_chamfer_distance_through(r: f64, x: f64, y: f64) -> f64 {
 /// A face's surface, as [`knife_chamfer_keeps_nothing`] needs it: a plane (a point and its
 /// normal) or a circular cylinder (a point of its axis, the axis and the radius).
 #[derive(Clone, Copy)]
-enum Support {
+pub(crate) enum Support {
     Plane(Point3, Vec3),
     Cylinder(Point3, Vec3, f64),
 }
 
 /// A circle's centre, unit normal and radius when `curve` is one (an `SmCircle`, or an
 /// ellipse whose radii agree); `None` for any other kind.
-fn circle_of(curve: &crate::curve::curve::Curve) -> Option<(Point3, Vec3, f64)> {
+pub(crate) fn circle_of(curve: &crate::curve::curve::Curve) -> Option<(Point3, Vec3, f64)> {
     match curve.kind() {
         crate::curve::curve::CurveKind::Ellipse(c) if c.is_circle() => {
             let at = c.position();
@@ -2068,7 +2182,7 @@ pub(super) fn unseeded_wall_fit(
 
 /// The face's surface when it is a plane or a circular cylinder (a cone that is a cylinder,
 /// or a circle extruded along its normal); `None` for any other kind or no surface.
-fn support_of(target: &Brep, f: FaceId) -> Result<Option<Support>> {
+pub(crate) fn support_of(target: &Brep, f: FaceId) -> Result<Option<Support>> {
     let Some(surface) = crate::topology::face::p2::surface(target, f)? else {
         return Ok(None);
     };
@@ -2414,7 +2528,105 @@ pub fn knife_chamfer_keeps_nothing(k: &Kernel, target: &Brep, e: EdgeId) -> Resu
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
-    use super::knife_chamfer_distance_through;
+    use super::{knife_chamfer_distance_through, root_between};
+
+    /// The most points the replay of the halvings evaluates in these cases, inside a bracket
+    /// of `4 EPSILON b`: one per halving that still splits its doubles, about `log2` of them.
+    const REPLAY_MOST: usize = 8;
+
+    /// The fork's search: 60 halvings of `[a, b]` (`h(a) > 0 >= h(b)`).
+    fn bisected(h: impl Fn(f64) -> f64, (mut a, mut b): (f64, f64)) -> f64 {
+        for _ in 0..60 {
+            let mid = 0.5 * (a + b);
+            if h(mid) > 0.0 {
+                a = mid;
+            } else {
+                b = mid;
+            }
+        }
+        0.5 * (a + b)
+    }
+
+    /// The root search finds the root the 60 halvings find, bit for bit, in a few evaluations
+    /// where `h` is smooth (straight, as between two planes, or curved), and never in more
+    /// than the halvings to `4 EPSILON b` take, plus one, plus the few the replay of the
+    /// halvings evaluates inside that bracket: steep at one end of the bracket, kinked at the
+    /// root, or with its root at the top. Where `h` has no value at a point it asks, none.
+    #[test]
+    fn the_root_search_finds_the_halvings_root_in_a_few_steps() {
+        type Case = (&'static str, fn(f64) -> f64, (f64, f64), Option<usize>);
+        let cases: [Case; 6] = [
+            ("straight", |x| 7.5 - x, (7.265625, 7.5), Some(3)),
+            ("straight, inside", |x| 0.09 - x, (0.0, 0.3125), Some(3)),
+            (
+                "curved",
+                |x| crate::math::det::cos(x) - x,
+                (0.0, 1.0),
+                Some(10),
+            ),
+            (
+                "steep at one end",
+                |x| crate::math::det::cbrt(1e-3 - x),
+                (0.0, 0.03125),
+                None,
+            ),
+            (
+                "kinked",
+                |x| if x < 0.3 { 0.3 - x } else { 1e-6 * (0.3 - x) },
+                (0.0, 0.5),
+                None,
+            ),
+            (
+                "root at the top",
+                |x| if x < 5.0 { 5.0 - x } else { 0.0 },
+                (4.6875, 5.0),
+                None,
+            ),
+        ];
+        for (what, h, (a, b), smooth) in cases {
+            let calls = std::cell::Cell::new(0);
+            let mut counted = |x: f64| {
+                calls.set(calls.get() + 1);
+                Ok(Some(h(x)))
+            };
+            let found = root_between(&mut counted, (a, h(a)), (b, h(b)))
+                .unwrap()
+                .unwrap();
+            let halved = bisected(h, (a, b));
+            eprintln!(
+                "{what}: {} evaluations, {found:e} vs {halved:e}",
+                calls.get()
+            );
+            assert_eq!(
+                found.to_bits(),
+                halved.to_bits(),
+                "{what}: {found} vs {halved}"
+            );
+            // the halvings from b - a to 4 EPSILON b, plus one, plus the replay's few
+            let (mut halvings, mut w) = (0, b - a);
+            while w > 4.0 * f64::EPSILON * b {
+                w *= 0.5;
+                halvings += 1;
+            }
+            assert!(
+                calls.get() <= halvings + 1 + REPLAY_MOST,
+                "{what}: {} evaluations, halving takes {halvings}",
+                calls.get()
+            );
+            // (the narrowing's few where `h` is smooth, plus the replay's)
+            if let Some(most) = smooth {
+                assert!(
+                    calls.get() <= most + REPLAY_MOST,
+                    "{what}: {} evaluations",
+                    calls.get()
+                );
+            }
+        }
+        let mut none = |_: f64| Ok(None);
+        assert!(root_between(&mut none, (0.0, 1.0), (1.0, -1.0))
+            .unwrap()
+            .is_none());
+    }
 
     /// The contacts of the ball of radius `d` touching the plane `y = 0` from below and the
     /// circle of radius `r` about `(0, -r)` from outside: its centre `(-b, -d)` with
