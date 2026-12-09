@@ -1389,8 +1389,6 @@ crates/geom/src/arcfit.rs:bound components=4,dot=1,sqrt=1
 crates/geom/src/arcfit.rs:dist_to dot=1
 crates/geom/src/ball.rs:circumcentre3 components=1,cross=3
 crates/geom/src/ball.rs:circumcentre4 components=2,cross=4,dot=1
-crates/geom/src/bspline.rs:HPoint::add components=3
-crates/geom/src/bspline.rs:HPoint::sub components=3
 crates/geom/src/bvh.rs:MeshIndex::triangles_only triangles=2
 crates/geom/src/bvh.rs:farthest_along components=2
 crates/geom/src/bvh.rs:nearest_along components=2
@@ -1584,7 +1582,6 @@ crates/io/src/vrml_in.rs:Reader::face triangles=2
 crates/io/src/vrml_in.rs:Reader::indexed_triangle_set triangles=2
 crates/io/src/vrml_in.rs:Reader::push_triangle triangles=2
 crates/kernel-api/src/assembly.rs:Assembly::line components=5,sqrt=1
-crates/kernel-api/src/brep_values.rs:sketch_record_curve components=3
 crates/kernel-api/src/face_surface.rs:dot components=5
 crates/kernel-probe/src/lib.rs:ProbeBox::tessellate triangles=1
 crates/kernel-probe/src/lib.rs:ProbeKernel::split_body components=9
@@ -1620,10 +1617,6 @@ crates/kernel-solidcore/src/bridge.rs:pair_with dot=1
 crates/kernel-solidcore/src/bridge.rs:shape components=2,dot=6
 crates/kernel-solidcore/src/bridge.rs:support_faces cross=1,dot=1,normalized=1
 crates/kernel-solidcore/src/bridge.rs:third_derivative components=1,dot=6
-crates/kernel-solidcore/src/build.rs:PathSeg::along cross=1,normalized=3
-crates/kernel-solidcore/src/build.rs:PathSeg::end normalized=1
-crates/kernel-solidcore/src/build.rs:PathSeg::points_after_start normalized=1
-crates/kernel-solidcore/src/build.rs:PathSeg::tangents cross=2,normalized=8
 crates/kernel-solidcore/src/build.rs:arc_corners cross=1,dot=1
 crates/kernel-solidcore/src/build.rs:canonical_revolve_axis cross=1,dot=3,normalized=2
 crates/kernel-solidcore/src/build.rs:frame_ok dot=1
@@ -1636,7 +1629,6 @@ crates/kernel-solidcore/src/build.rs:offset_polygon normalized=1
 crates/kernel-solidcore/src/build.rs:offset_segments cross=1,dot=2
 crates/kernel-solidcore/src/build.rs:resplit_numbered_loops dot=4
 crates/kernel-solidcore/src/build.rs:revolved cross=3,dot=4,normalized=1
-crates/kernel-solidcore/src/build.rs:rotate_about components=1,cross=1,dot=1
 crates/kernel-solidcore/src/build.rs:true_offset normalized=1
 crates/kernel-solidcore/src/continuity.rs:FaceSurface::project cross=1,normalized=1
 crates/kernel-solidcore/src/continuity.rs:across cross=1
@@ -1693,9 +1685,6 @@ crates/kernel-solidcore/src/meshbody.rs:finish_mesh triangles=2
 crates/kernel-solidcore/src/meshbody.rs:mesh_ray cross=1,dot=1,normalized=1,raycast=1,triangles=1
 crates/kernel-solidcore/src/meshbody.rs:weld_mesh normalized=1,triangles=2
 crates/kernel-solidcore/src/native/preview.rs:native_preview_mesh triangles=2
-crates/kernel-solidcore/src/offset.rs:Surf::same dot=5
-crates/kernel-solidcore/src/offset.rs:axes cross=1,normalized=1
-crates/kernel-solidcore/src/offset.rs:surf_from cross=2,dot=2,normalized=2
 crates/kernel-solidcore/src/offset_backend.rs:area cross=1
 crates/kernel-solidcore/src/offset_backend.rs:draft dot=1,normalized=2
 crates/kernel-solidcore/src/offset_backend.rs:faces_under closest_on_triangle=1,triangles=1
@@ -1707,7 +1696,6 @@ crates/kernel-solidcore/src/planar_sources.rs:PlaneIndex::new dot=1
 crates/kernel-solidcore/src/planar_sources.rs:actual_planes cross=1
 crates/kernel-solidcore/src/planar_sources.rs:same_support cross=1,dot=3
 crates/kernel-solidcore/src/plane_fit.rs:loop_area components=9
-crates/kernel-solidcore/src/point_path.rs:SpaceBezier::along normalized=1
 crates/kernel-solidcore/src/point_path.rs:curve_path cross=1,dot=1
 crates/kernel-solidcore/src/point_path.rs:face_section_along cross=2,normalized=1
 crates/kernel-solidcore/src/polybool.rs:coplanar_groups cross=1,dot=3,normalized=1,triangles=6
