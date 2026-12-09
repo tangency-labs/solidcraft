@@ -38,7 +38,7 @@ fn n(v: &Value) -> usize {
 /// and in the component's frame, which is the world's with no components placed.
 #[test]
 fn an_extruded_cubic_reads_its_net_counts_knots_and_points() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     sheet(&mut s);
     let r = run(&mut s, "model.control_net", json!({"body": "Sheet", "face": {"index": 0}}));
     assert_eq!((r["version"].as_u64(), r["body"].as_str(), n(&r["face"])), (Some(1), Some("Sheet"), 0), "{r}");
@@ -88,7 +88,7 @@ fn an_extruded_cubic_reads_its_net_counts_knots_and_points() {
 /// refused with its reason, in the glossary's words, and nothing panics.
 #[test]
 fn faces_with_no_net_and_hostile_picks_are_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
     let e = error(&mut s, "model.control_net", json!({"body": "Box", "face": {"index": 0}}));
     assert!(e.contains("plane") && e.contains("control net") && !e.contains("pole"), "{e}");
@@ -142,7 +142,7 @@ fn faces_with_no_net_and_hostile_picks_are_refused() {
 /// surface's), and an edit of it would not take the face.
 #[test]
 fn a_trimmed_spline_face_reads_but_is_not_editable() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [20, 8], [40, 0]]}));
     run(&mut s, "sketch.line", json!({"points": [[40, 0], [0, 0]]}));
@@ -162,7 +162,7 @@ fn a_trimmed_spline_face_reads_but_is_not_editable() {
 /// row shows it until `clear` ends it.
 #[test]
 fn a_shown_net_draws_its_polygon_and_points_until_cleared() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     sheet(&mut s);
     let r = run(&mut s, "inspect.control_net", json!({"faces": [[0, 0, 10]]}));
     let net = &r["nets"][0];
@@ -201,7 +201,7 @@ fn a_shown_net_draws_its_polygon_and_points_until_cleared() {
 /// leaves it, and it leaves them.
 #[test]
 fn control_nets_show_beside_the_other_analyses() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     sheet(&mut s);
     run(&mut s, "inspect.isocurve", json!({"faces": [[0, 0, 10]]}));
     run(&mut s, "inspect.control_net", json!({"faces": [[0, 0, 10]]}));
@@ -230,7 +230,7 @@ fn num(v: &Value) -> f64 {
 /// design is untouched.
 #[test]
 fn a_clean_net_checks_with_no_findings() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     sheet(&mut s);
     let r = run(&mut s, "inspect.control_net_check", json!({"face": [0, 0, 10]}));
     assert_eq!((r["version"].as_u64(), r["body"].as_str()), (Some(1), Some("Sheet")), "{r}");
@@ -253,7 +253,7 @@ fn a_clean_net_checks_with_no_findings() {
 /// surface (half the distance, inside both presets). The ids stay the same on a second call.
 #[test]
 fn two_points_0_02_apart_are_found_with_stable_ids() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     sheet_through(&mut s, json!([[0, 0], [10, 10], [10.02, 10], [30, 0]]), "Slip");
     let r = run(&mut s, "inspect.control_net_check", json!({"face": [0, 0, 10], "preset": "machine"}));
     let near: Vec<&Value> = r["findings"].as_array().into_iter().flatten().filter(|f| f["kind"] == "near_coincident").collect();
@@ -276,7 +276,7 @@ fn two_points_0_02_apart_are_found_with_stable_ids() {
 /// refused with their reason, and nothing panics.
 #[test]
 fn a_control_net_check_refuses_bad_tolerances_and_faces() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     sheet(&mut s);
     let e = error(&mut s, "inspect.control_net_check", json!({"face": [0, 0, 10], "preset": "print", "tolerance_mm": 0.1}));
     assert!(e.contains("not both"), "{e}");
@@ -313,7 +313,7 @@ fn a_control_net_check_refuses_bad_tolerances_and_faces() {
 /// the status pill, which goes away with it.
 #[test]
 fn a_shown_net_follows_a_rename_and_leaves_the_count_with_its_body() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     sheet(&mut s);
     run(&mut s, "inspect.control_net", json!({"faces": [[0, 0, 10]]}));
     run(&mut s, "body.rename", json!({"body": "Sheet", "name": "Panel"}));

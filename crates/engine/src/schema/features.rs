@@ -19,8 +19,8 @@ use super::motion::require;
 use super::types::{
     AngleExpr, AxisDirExpr, CombineOperation, ConventionParam, Direction3, DirectionParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRefs,
     FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr,
-    NumberExpr, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3,
-    ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToPoint, ToolFacesParam, TouchingParam,
+    NumberExpr, OffsetBase, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3,
+    PointExpr3, ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToPoint, ToolFacesParam, TouchingParam,
     feature_common, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
@@ -1099,8 +1099,9 @@ pub struct CombineResult {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct OffsetPlaneParams {
-    /// The plane it is parallel to.
-    pub base: PlaneOrFace,
+    /// The plane it is parallel to: a plane, a planar face (the plane's origin at its middle) or
+    /// a sketch (its plane, the origin at the middle of its geometry).
+    pub base: OffsetBase,
     /// How far from `base`, along its normal (negative: the other way). Required unless
     /// `through` is given; not with `through` (`null` counts as not given).
     #[serde(default)]
@@ -1110,6 +1111,12 @@ pub struct OffsetPlaneParams {
     /// toroidal face. `null` counts as not given.
     #[serde(default)]
     pub through: Option<GeoRefParam>,
+    /// With a planar face as `base`: true (the default) puts the plane's origin at the face's
+    /// middle, which it follows as the face changes; false keeps it where the world origin falls
+    /// on the face, as Offset Planes made before had it, so an edit leaves such a plane where it
+    /// is. `null` counts as not given.
+    #[serde(default)]
+    pub centred: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: PlaneCommon,
 }
@@ -2298,7 +2305,7 @@ fn thread_tip<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Erro
 
 fn thread_tip_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Chamfered ends, on any thread, cosmetic or modelled: on a shaft a chamfered end as in ISO 4753, the last teeth tapering into the cone; in a hole a countersunk entry. none; start (the end the thread starts from, which must be free: not with an `offset`, which starts the thread inside the face); or both (each free end the thread reaches). Default: none.",
+        "description": "Chamfered ends, on any thread, cosmetic or modelled: on a shaft a chamfered end as in ISO 4753, the last teeth tapering into the cone; in a hole a countersunk entry. none; start (the end the thread starts from, which must be free: not with an `offset`, which starts the thread inside the face); or both (each free end the thread reaches). A modelled thread's chamfered end is the same cut as a Chamfer of that rim after the Thread: the cone trims the thread's first teeth. Default: none.",
         "type": ["string", "null"],
         "enum": ["none", "start", "both", null]
     })
@@ -2352,6 +2359,10 @@ fn single_face_selection<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>
 
 fn continuous_flanks<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     thread_bool(d, "continuous_flanks")
+}
+
+fn cone_tip<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    thread_bool(d, "cone_tip")
 }
 
 /// Thread's `starts`, a whole number from 1 to 8, with the handler's message. `null` is left out.
@@ -2545,6 +2556,11 @@ pub struct ThreadParams {
     #[serde(default, deserialize_with = "continuous_flanks", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub continuous_flanks: Option<bool>,
+    /// False keeps the ring older designs cut their chamfered ends with, and so their faces; true
+    /// cuts them as a Chamfer of the threaded rim does. Default: true.
+    #[serde(default, deserialize_with = "cone_tip", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub cone_tip: Option<bool>,
     /// True: an automatic size keeps the rule of designs saved before a hole was sized by its
     /// nominal diameter (a 12 mm hole is M14). Set on those threads, so they stay as they were when
     /// edited. Ignored with a `designation`. Default: false.

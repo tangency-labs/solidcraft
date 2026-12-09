@@ -383,6 +383,78 @@ pub(crate) struct NetSurface {
     memo: Box<MiddleMemo>,
 }
 
+/// Not upstream: a [`NetSurface`]'s data for [`Ahead`]'s workers, without its memo (which
+/// is the caller's thread's alone). Taken on the caller's thread before the workers start
+/// ([`NetCopies::prime`]); each worker builds its own net from it once, its memo empty: an
+/// enclosure through a memo is the one worked out afresh, bit for bit ([`NetSurface`]).
+struct NetCopies {
+    seed: std::sync::OnceLock<NetSeed>,
+}
+
+/// [`NetCopies`]'s data, with a number no other seed has (a worker's net is kept by it).
+struct NetSeed {
+    id: u64,
+    net: Nurbs,
+    ends: EndContinuation,
+    offset: Option<Ivl>,
+    far_from_origin: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+std::thread_local! {
+    /// The net a worker built last ([`NetCopies::with`]), by its seed's number.
+    static WORKER_NET: Cell<Option<(u64, NetSurface)>> =
+        const { Cell::new(None) };
+}
+
+impl NetCopies {
+    fn new() -> Self {
+        Self {
+            seed: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Takes `net`'s data for the workers.
+    fn prime(&self, net: &NetSurface) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let _ = self.seed.get_or_init(|| NetSeed {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            net: net.net.clone(),
+            ends: net.ends,
+            offset: net.offset,
+            far_from_origin: net.far_from_origin,
+        });
+    }
+
+    /// `f` on this worker's net; `None` before [`NetCopies::prime`] (and in the browser
+    /// build, which has no workers).
+    fn with<T>(&self, f: impl FnOnce(&NetSurface) -> T) -> Option<T> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = f;
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let seed = self.seed.get()?;
+            let net = match WORKER_NET.with(Cell::take) {
+                Some((id, net)) if id == seed.id => net,
+                _ => NetSurface {
+                    net: seed.net.clone(),
+                    ends: seed.ends,
+                    offset: seed.offset,
+                    far_from_origin: seed.far_from_origin,
+                    memo: Box::default(),
+                },
+            };
+            let answer = f(&net);
+            WORKER_NET.with(|w| w.set(Some((seed.id, net))));
+            Some(answer)
+        }
+    }
+}
+
 impl NetSurface {
     /// The net of `surface`, or `None` when it has none (an offset, a step surface, a surface
     /// in a volume, a curve-bounded one) or its net's parameters are not the surface's: the
@@ -1591,16 +1663,49 @@ fn gap_at(sides: &Sides<'_>, s: &NetSurface, at: Ivl, t: f64) -> Result<Option<f
 /// in, [`curve_derivs_over`]), to its point at `y`, the span's that starts there. `None`
 /// when it is not enclosed.
 fn jump_size(cn: &NurbsCurve, y: f64) -> Result<Option<f64>> {
+    step_at_knot(cn, y, 0)
+}
+
+/// How far the curve `cn`'s first derivative steps at its knot `y` ([`kinks`]), rounded up:
+/// [`jump_size`] of `C'`, the one-sided derivatives taken as that takes the one-sided
+/// points. A joint of two spans that is smooth in fact (a curve cut into Bézier pieces)
+/// steps by the rounding of its control points only.
+fn turn_size(cn: &NurbsCurve, y: f64) -> Result<Option<f64>> {
+    step_at_knot(cn, y, 1)
+}
+
+/// The size, rounded up, of the step of the curve `cn`'s derivative of order `d` at its
+/// knot `y`: from its enclosure over the last units in the last place before `y` (the
+/// span's that ends there, which holds that span's limit at `y`) to its value at `y` (the
+/// span's that starts there). `None` when it is not enclosed.
+fn step_at_knot(cn: &NurbsCurve, y: f64, d: usize) -> Result<Option<f64>> {
     let before = y - (y.abs() * f64::EPSILON).max(f64::MIN_POSITIVE);
     if !(before.is_finite() && before < y) {
         return Ok(None);
     }
-    let after = curve_derivs_over(cn, Ivl::from(y), 0, None)?;
-    let limit = curve_derivs_over(cn, Ivl::new(before, y), 0, None)?;
-    let (Some(&after), Some(&limit)) = (after.first(), limit.first()) else {
+    let after = curve_derivs_over(cn, Ivl::from(y), d, None)?;
+    let limit = curve_derivs_over(cn, Ivl::new(before, y), d, None)?;
+    let (Some(&after), Some(&limit)) = (after.get(d), limit.get(d)) else {
         return Ok(None);
     };
     Ok(norm_upper(minus(after, limit)))
+}
+
+/// The times `ψ` may cross one parameter of the curve in the piece `[a, b]`, `p1` its
+/// derivative there: once where it does not turn there (the identity, or `ψ'` of one
+/// sign), else as often as a polynomial of its degree may on each of its spans the piece
+/// meets.
+fn crossings(sides: &Sides<'_>, [a, b]: [f64; 2], p1: Ivl) -> usize {
+    if is_identity(sides.psi) || p1.lo >= 0.0 || p1.hi <= 0.0 {
+        return 1;
+    }
+    let knots = sides
+        .psi
+        .u
+        .chunk_by(|x, y| x == y)
+        .filter(|run| run.first().is_some_and(|&x| a < x && x < b))
+        .count();
+    sides.psi.p.max(1).saturating_mul(knots + 1)
 }
 
 /// The end values and the first-order term of a piece `[a, b]` that `g` jumps in
@@ -1632,19 +1737,7 @@ fn across_jumps(
         .copied()
         .filter(|&y| r0.lo <= y && y <= r0.hi)
         .collect();
-    // (the times `ψ` may cross one parameter of the curve in the piece: once where it does
-    // not turn there, else as often as a polynomial of its degree may on each of its spans)
-    let crossings = if identity || p1.lo >= 0.0 || p1.hi <= 0.0 {
-        1
-    } else {
-        let knots = sides
-            .psi
-            .u
-            .chunk_by(|x, y| x == y)
-            .filter(|run| run.first().is_some_and(|&x| a < x && x < b))
-            .count();
-        sides.psi.p.max(1).saturating_mul(knots + 1)
-    };
+    let crossings = crossings(sides, [a, b], p1);
     if of_trim.len() + crossings.saturating_mul(of_curve.len()) < 2 {
         return Ok(Some((ends, term)));
     }
@@ -1760,12 +1853,34 @@ fn cached_trim_endpoint(
 /// parameter at no piece's end, and only its enclosure says what the piece sweeps. A corner
 /// inside the enclosure, were it only by the enclosure's rounding, is taken as crossed: the
 /// first-order term holds either way.
+///
+/// The first-order term falls only with the piece's length, so a piece across a corner of
+/// the curve is cut until that term closes it, and so is each half that still holds the
+/// corner. Where the corner is a joint that is smooth in fact, the second-order term with
+/// the joint's own step added ([`across_joints`]) is far smaller. It is tried where the
+/// first-order bound is above `enough`, the bound the caller needs, and taken only where it
+/// is at most `enough`: a piece then closes where it would have been cut, with a bound the
+/// caller accepts as it is, and every other piece is bounded as before.
 fn piece_reparametrised(
     sides: &Sides<'_>,
     s: &NetSurface,
     a: f64,
     b: f64,
     centre: bool,
+    endpoint: impl FnMut(f64) -> Result<Option<f64>>,
+) -> Result<Option<PieceBound>> {
+    piece_reparametrised_within(sides, s, a, b, centre, f64::NEG_INFINITY, endpoint)
+}
+
+/// [`piece_reparametrised`] for a caller that needs a bound of at most `enough`
+/// ([`bisect_core`] closes such a piece as it stands).
+fn piece_reparametrised_within(
+    sides: &Sides<'_>,
+    s: &NetSurface,
+    a: f64,
+    b: f64,
+    centre: bool,
+    enough: f64,
     mut endpoint: impl FnMut(f64) -> Result<Option<f64>>,
 ) -> Result<Option<PieceBound>> {
     let Sides {
@@ -1818,15 +1933,117 @@ fn piece_reparametrised(
             return Ok(None);
         };
         let first_order = (ends, h * Ivl::from(m));
-        let Some((ends, term)) = across_jumps(sides, s, [a, b], [r0, p1], first_order, endpoint)?
+        let Some((first_ends, term)) =
+            across_jumps(sides, s, [a, b], [r0, p1], first_order, endpoint)?
         else {
             return Ok(None);
         };
-        return Ok(PieceBound::with(ends, term, slack));
+        let first = PieceBound::with(first_ends, term, slack);
+        let within = |p: &PieceBound| (Ivl::from(p.ends) + Ivl::from(p.with_slack)).hi <= enough;
+        if ends <= enough && !first.as_ref().is_some_and(within) {
+            let cpp = plus(scaled(*c2, p1 * p1), scaled(*c1, p2));
+            let second = across_joints(sides, s, [a, b], [r0, p1], &wd, cpp, surf_centre)?;
+            let second = second.and_then(|(term, slack)| PieceBound::with(ends, term, slack));
+            if second.as_ref().is_some_and(within) {
+                return Ok(second);
+            }
+        }
+        return Ok(first);
     }
     let cpp = plus(scaled(*c2, p1 * p1), scaled(*c1, p2));
     let term = second_term(s, &wd, cp, cpp, h, surf_centre)?;
     Ok(term.and_then(|(term, slack)| PieceBound::with(ends, term, slack)))
+}
+
+/// The second-order term, with the surface's slack, of a piece `[a, b]` that holds corners
+/// of the curve and no other ([`piece_reparametrised`]): `h² / 8 sup |g''| + h / 4 Σ |e_i|`,
+/// the `e_i` the steps of `g'` at the corners. `r0` is the range `ψ` sweeps over the piece
+/// and `p1` its derivative there, `wd` the trim's derivatives, `cpp` the second of `C o ψ`
+/// with `C`'s hulled over the spans `r0` meets. `None` where the piece has a
+/// corner of the trim, a jump of either, or a knot line the surface is not C¹ across, or
+/// the term is not enclosed.
+///
+/// `g` is continuous on the piece, and C¹ apart from the parameters `s_i` where `ψ` crosses
+/// a corner `y` of the curve: the trim has no corner inside the piece, `ψ` has none at all
+/// ([`bound_trim_pair`] refuses one that has), the surface is C¹ over the trim's box, and
+/// the curve is continuous at a corner. Between those parameters `g'` is Lipschitz with
+/// `g''` in the enclosure `cpp - (S o W)''` where it exists (the spans' second derivatives
+/// hulled, as the second-order term has them). With `ℓ` the chord of the end values,
+/// `d = g - ℓ` vanishes at both ends, has `d'' = g''`, and `d'` steps by `e_i` at `s_i`, so
+///
+/// `d(t) = -∫ G(t, s) g''(s) ds - Σ G(t, s_i) e_i`,
+///
+/// with `G(t, s) = (min(t, s) - a)(b - max(t, s)) / h` the Green's function of `-d''` with
+/// zero ends: `0 <= G <= h / 4` and `∫ G(t, s) ds = (t - a)(b - t) / 2 <= h² / 8`. Hence
+/// `|g| <= |ℓ| + h² / 8 sup |g''| + h / 4 Σ |e_i|`, and `|ℓ|` is at most the larger end
+/// value.
+///
+/// At `s_i` the step is `e_i = (C'(y+) - C'(y-)) ψ'(s_i)`: `S o W` and `ψ` are C¹ there.
+/// Its size is at most the curve's own step ([`turn_size`]) times the largest `|ψ'|` over
+/// the piece. Each corner in `r0` is counted as often as `ψ` may cross it
+/// ([`crossings`]); where `ψ` only touches it, or stays on it, `ψ' = 0` there and `g'` does
+/// not step. A corner that is in `r0` by the enclosure's rounding alone is counted too,
+/// which only adds to the bound.
+fn across_joints(
+    sides: &Sides<'_>,
+    s: &NetSurface,
+    [a, b]: [f64; 2],
+    [r0, p1]: [Ivl; 2],
+    wd: &[V3<Ivl>],
+    cpp: V3<Ivl>,
+    centre: bool,
+) -> Result<Option<(Ivl, f64)>> {
+    if sides.trim_kinks.iter().any(|&x| a < x && x < b)
+        || sides.trim_jumps.iter().any(|&x| a <= x && x <= b)
+        || sides.curve_jumps.iter().any(|&y| r0.lo <= y && y <= r0.hi)
+    {
+        return Ok(None);
+    }
+    let mut steps = Ivl::from(0.0);
+    for &y in sides
+        .curve_kinks
+        .iter()
+        .filter(|&&y| r0.lo < y && y < r0.hi)
+    {
+        let Some(size) = turn_size(sides.curve, y)? else {
+            return Ok(None);
+        };
+        steps = steps + Ivl::from(size);
+    }
+    let speed = p1.lo.abs().max(p1.hi.abs());
+    let times = crossings(sides, [a, b], p1) as f64;
+    let h = Ivl::from(b) - Ivl::from(a);
+    let partials = match s.partials_with(wd, 2, 1, centre) {
+        Ok(p) => p,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let Some((second, slack)) = second_order_term(partials, wd, cpp, h) else {
+        return Ok(None);
+    };
+    let joints = h * Ivl::from(0.25) * Ivl::from(times) * Ivl::from(speed) * steps;
+    Ok(Some((second + joints, slack)))
+}
+
+/// `h² / 8 sup |c2 - (S o W)''|` with the surface's slack, where the surface is C¹ across
+/// every knot line the trim's box crosses and `p` are its partials there:
+/// `(S o W)'' = S_uu u'^2 + 2 S_uv u'v' + S_vv v'^2 + S_u u'' + S_v v''`. `None` when it is
+/// not enclosed.
+fn second_order_term(
+    (p, slack): (Partials<Ivl>, f64),
+    wd: &[V3<Ivl>],
+    c2: V3<Ivl>,
+    h: Ivl,
+) -> Option<(Ivl, f64)> {
+    let (w1, w2) = (wd.get(1)?, wd.get(2)?);
+    let (u1, v1) = (w1.x, w1.y);
+    let (u2, v2) = (w2.x, w2.y);
+    let mut swpp = scaled(p.at(2, 0), u1 * u1);
+    swpp = plus(swpp, scaled(p.at(1, 1), Ivl::from(2.0) * u1 * v1));
+    swpp = plus(swpp, scaled(p.at(0, 2), v1 * v1));
+    swpp = plus(swpp, scaled(p.at(1, 0), u2));
+    swpp = plus(swpp, scaled(p.at(0, 1), v2));
+    norm_upper(minus(c2, swpp)).map(|m| (h * h * Ivl::from(m) * Ivl::from(0.125), slack))
 }
 
 /// The second-order term of a piece of length `h` of `g = C~ - S(W)`, where `wd` are `W`'s
@@ -1844,21 +2061,12 @@ fn second_term(
     h: Ivl,
     centre: bool,
 ) -> Result<Option<(Ivl, f64)>> {
-    let (Some(w1), Some(w2)) = (wd.get(1), wd.get(2)) else {
+    let (Some(w1), Some(_)) = (wd.get(1), wd.get(2)) else {
         return Ok(None);
     };
     let (u1, v1) = (w1.x, w1.y);
-    let (u2, v2) = (w2.x, w2.y);
-    // The second order, where the surface is C^1 across every knot line the box crosses:
-    // (S o W)'' = S_uu u'^2 + 2 S_uv u'v' + S_vv v'^2 + S_u u'' + S_v v''
-    let second_order = |(p, slack): (Partials<Ivl>, f64)| {
-        let mut swpp = scaled(p.at(2, 0), u1 * u1);
-        swpp = plus(swpp, scaled(p.at(1, 1), Ivl::from(2.0) * u1 * v1));
-        swpp = plus(swpp, scaled(p.at(0, 2), v1 * v1));
-        swpp = plus(swpp, scaled(p.at(1, 0), u2));
-        swpp = plus(swpp, scaled(p.at(0, 1), v2));
-        norm_upper(minus(c2, swpp)).map(|m| (h * h * Ivl::from(m) * Ivl::from(0.125), slack))
-    };
+    // The second order, where the surface is C^1 across every knot line the box crosses
+    let second_order = |p: (Partials<Ivl>, f64)| second_order_term(p, wd, c2, h);
     let term = match s.partials_with(wd, 2, 1, centre) {
         Ok(p) => {
             let Some(term) = second_order(p) else {
@@ -2138,7 +2346,41 @@ fn bisect_with_ends(
 /// the ones the bisection would reach, so their end values are the same numbers; the bound,
 /// the largest over other pieces, is a bound all the same but not the same number: only for a
 /// caller that takes every bound at most `enough` alike.
+#[allow(clippy::too_many_arguments)]
 fn bisect_core(
+    range: [f64; 2],
+    first_pieces: usize,
+    corners: &[f64],
+    relative: f64,
+    floor: f64,
+    limits: [f64; 2],
+    budget: Option<usize>,
+    collapse_unproved: bool,
+    leap: bool,
+    piece: impl FnMut(f64, f64) -> Result<Option<PieceBound>>,
+    ends: Option<&mut dyn FnMut(f64) -> Result<Option<f64>>>,
+) -> Result<(BisectOutcome, u64)> {
+    bisect_core_with(
+        range,
+        first_pieces,
+        corners,
+        relative,
+        floor,
+        limits,
+        budget,
+        collapse_unproved,
+        leap,
+        piece,
+        ends,
+        None,
+    )
+}
+
+/// [`bisect_core`], with `ahead` (where given) working pieces out on worker threads before
+/// the bisection reaches them ([`Ahead`]): the bisection takes each piece's bound from there
+/// where it was worked out, and is otherwise [`bisect_core`]'s, step for step.
+#[allow(clippy::too_many_arguments)]
+fn bisect_core_with(
     [lo, hi]: [f64; 2],
     first_pieces: usize,
     corners: &[f64],
@@ -2150,6 +2392,7 @@ fn bisect_core(
     leap: bool,
     mut piece: impl FnMut(f64, f64) -> Result<Option<PieceBound>>,
     mut ends: Option<&mut dyn FnMut(f64) -> Result<Option<f64>>>,
+    mut ahead: Option<&mut Ahead<'_>>,
 ) -> Result<(BisectOutcome, u64)> {
     if !(lo.is_finite() && hi.is_finite() && lo < hi) || first_pieces == 0 {
         return Ok((BisectOutcome::Unproved, 0));
@@ -2200,7 +2443,11 @@ fn bisect_core(
             };
             let mut slack = f64::INFINITY;
             let mut levels = 1_u32;
-            match piece(a, b) {
+            let got = match ahead.as_deref_mut() {
+                Some(ahead) => ahead.take(a, b, depth, &stack, &mut piece),
+                None => piece(a, b),
+            };
+            match got {
                 Ok(Some(p)) => {
                     let bound = (Ivl::from(p.ends) + Ivl::from(p.with_slack)).hi;
                     if p.ends > over {
@@ -2323,6 +2570,161 @@ fn bisect_core(
         BisectOutcome::Unproved
     };
     Ok((outcome, evaluated))
+}
+
+/// Not upstream: the pieces [`bisect_core_with`] reaches next, worked out ahead on worker
+/// threads beside each other ([`crate::beside::work_beside`]). A piece's bound is a function
+/// of its two ends alone (its end values and its second term, from the pair's data), so the
+/// bound a worker works out is the one the bisection would work out itself, bit for bit: the
+/// bisection takes it in its own order, decides every cut, close, park and stop as before,
+/// and counts the piece as before. Pieces worked out ahead that the bisection never reaches
+/// (it stops early, or a piece closes whose halves were worked out) are dropped.
+///
+/// The pieces worked out together are the one the bisection needs now, those next on its
+/// stack not yet worked out, and, while that is fewer than [`AHEAD_LEAST`], the halves of
+/// those (the pieces it reaches next where they do not close). Halves are only a guess: they
+/// are added while at least half of those worked out so far were taken, as a bisection that
+/// closes most of its pieces would only wait for halves it throws away. The first
+/// [`AHEAD_AFTER`] pieces are worked out one after another: most bisections end within them,
+/// and there handing pieces to the workers costs more than it saves.
+pub(crate) struct Ahead<'a> {
+    k: &'a Kernel,
+    /// A piece's bound on a worker's kernel (the cancel poll included); `None` where the
+    /// worker could not work it out (the bisection then works it out itself).
+    piece: &'a AheadPiece<'a>,
+    /// Made ready before the workers start (their copies of the net).
+    prime: &'a dyn Fn(),
+    /// Bounds worked out ahead, by the piece's ends' bits, with the work each counted.
+    #[allow(clippy::type_complexity)]
+    ready: std::collections::HashMap<
+        (u64, u64),
+        (Option<Result<Option<PieceBound>>>, crate::kernel::Counted),
+    >,
+    /// Whether pieces are worked out ahead: `None` while the first pieces are worked out
+    /// one after another ([`Ahead::serial`] of them so far).
+    on: Option<bool>,
+    /// The pieces worked out one after another before `on` is decided.
+    serial: usize,
+    /// The halves worked out ahead (by their ends' bits) that the bisection has not taken
+    /// yet, and how many halves were worked out ahead and taken so far.
+    guessed: std::collections::HashSet<(u64, u64)>,
+    guesses: usize,
+    guessed_taken: usize,
+}
+
+/// [`Ahead`]'s bound of a piece on a worker's kernel.
+type AheadPiece<'p> = dyn Fn(&Kernel, f64, f64) -> Option<Result<Option<PieceBound>>> + Sync + 'p;
+
+/// The fewest pieces [`Ahead`] works out together where the stack holds fewer (halves added):
+/// one piece for each of the side-by-side workers, so a batch is one round of them.
+const AHEAD_LEAST: usize = 8;
+
+/// The most pieces [`Ahead`] works out together.
+const AHEAD_MOST: usize = 64;
+
+/// The pieces a bisection works out one after another before [`Ahead`] works pieces out
+/// beside it.
+const AHEAD_AFTER: usize = 32;
+
+impl<'a> Ahead<'a> {
+    fn new(k: &'a Kernel, piece: &'a AheadPiece<'a>, prime: &'a dyn Fn()) -> Self {
+        Self {
+            k,
+            piece,
+            prime,
+            ready: std::collections::HashMap::new(),
+            // (nothing is worked out beside each other here: no net copies, no lists)
+            on: crate::beside::declines(k).then_some(false),
+            serial: 0,
+            guessed: std::collections::HashSet::new(),
+            guesses: 0,
+            guessed_taken: 0,
+        }
+    }
+
+    /// The bound of the piece `[a, b]` at `depth`: worked out ahead, or by `piece` itself
+    /// (which polls the cancel token, as the kernel's poll here does for a piece worked out
+    /// ahead).
+    fn take(
+        &mut self,
+        a: f64,
+        b: f64,
+        depth: u32,
+        stack: &[(f64, f64, u32, f64)],
+        piece: &mut impl FnMut(f64, f64) -> Result<Option<PieceBound>>,
+    ) -> Result<Option<PieceBound>> {
+        if let Some(found) = self.taken(a, b) {
+            return found;
+        }
+        match self.on {
+            Some(true) => {}
+            Some(false) => return piece(a, b),
+            None if self.serial < AHEAD_AFTER => {
+                self.serial += 1;
+                return piece(a, b);
+            }
+            None => self.on = Some(true),
+        }
+        let key = |x: f64, y: f64| (x.to_bits(), y.to_bits());
+        let mut batch = vec![(a, b, depth)];
+        for &(x, y, d, _) in stack.iter().rev() {
+            if batch.len() >= AHEAD_MOST {
+                break;
+            }
+            if !self.ready.contains_key(&key(x, y)) {
+                batch.push((x, y, d));
+            }
+        }
+        let needed = batch.len();
+        let mut next = 0;
+        // (halves only while at least half the halves worked out ahead were taken: where the
+        // bisection closes most pieces, their halves are work thrown away that it waits for)
+        let guess = self.guesses < AHEAD_LEAST || 2 * self.guessed_taken >= self.guesses;
+        while guess && batch.len() < AHEAD_LEAST {
+            let Some(&(x, y, d)) = batch.get(next) else {
+                break;
+            };
+            next += 1;
+            let m = 0.5 * (x + y);
+            if d < MAX_DEPTH && x < m && m < y {
+                batch.push((x, m, d + 1));
+                batch.push((m, y, d + 1));
+            }
+        }
+        (self.prime)();
+        let piece_on = self.piece;
+        let made = crate::beside::work_beside(self.k, batch.len(), |wk, j| {
+            let &(x, y, _) = batch.get(j)?;
+            piece_on(wk, x, y)
+        });
+        let Some(made) = made else {
+            self.on = Some(false);
+            return piece(a, b);
+        };
+        for (j, (&(x, y, _), answer)) in batch.iter().zip(made).enumerate() {
+            if j >= needed {
+                self.guesses += 1;
+                self.guessed.insert(key(x, y));
+            }
+            self.ready.insert(key(x, y), answer);
+        }
+        self.taken(a, b).unwrap_or_else(|| piece(a, b))
+    }
+
+    /// The bound of `[a, b]` worked out ahead, its work added to the kernel's counts, after
+    /// the kernel's cancel poll.
+    fn taken(&mut self, a: f64, b: f64) -> Option<Result<Option<PieceBound>>> {
+        let (bound, counted) = self.ready.remove(&(a.to_bits(), b.to_bits()))?;
+        if self.guessed.remove(&(a.to_bits(), b.to_bits())) {
+            self.guessed_taken += 1;
+        }
+        let bound = bound?;
+        if let Err(e) = self.k.check_cancelled(OP) {
+            return Some(Err(e));
+        }
+        self.k.work_counters.add_counted(&counted);
+        Some(bound)
+    }
 }
 
 /// The most levels of halves [`bisect_core`] cuts a piece into at once with `leap` (16
@@ -7707,7 +8109,7 @@ fn bound_trim_pair(
                     false,
                     |a, b| {
                         k.check_cancelled(OP)?;
-                        piece_reparametrised(&sides, net, a, b, true, end)
+                        piece_reparametrised_within(&sides, net, a, b, true, enough_gap, end)
                     },
                     Some(&mut look),
                 )?
@@ -7839,9 +8241,24 @@ fn bound_trim_pair(
             let mut cache = cache.borrow_mut();
             cached_trim_endpoint(&mut cache, t, || reparametrised_endpoint(&sides, net, t))
         };
+        // (the workers' pieces read copies of the net, its memo a cache of their own: an
+        // enclosure through the memo is the one worked out afresh, [`NetSurface`])
+        let copies = NetCopies::new();
+        let prime = || copies.prime(net);
+        let beside_piece = |wk: &Kernel, a: f64, b: f64| {
+            if let Err(e) = wk.check_cancelled(OP) {
+                return Some(Err(e));
+            }
+            copies.with(|net| {
+                piece_reparametrised_within(&sides, net, a, b, centre, enough_gap, |t| {
+                    reparametrised_endpoint(&sides, net, t)
+                })
+            })
+        };
+        let mut ahead = Ahead::new(k, &beside_piece, &prime);
         let bisect_result = {
             let mut look = polled_end(k, end);
-            bisect_core(
+            bisect_core_with(
                 range,
                 FIRST_PIECES,
                 cuts,
@@ -7853,9 +8270,10 @@ fn bound_trim_pair(
                 leap,
                 |a, b| {
                     k.check_cancelled(OP)?;
-                    piece_reparametrised(&sides, net, a, b, centre, end)
+                    piece_reparametrised_within(&sides, net, a, b, centre, enough_gap, end)
                 },
                 Some(&mut look),
+                Some(&mut ahead),
             )
         };
         *endpoints = cache.into_inner();
@@ -10061,6 +10479,115 @@ mod tests {
         .unwrap()
         .expect("the gap is enclosed");
         (bound, pieces)
+    }
+
+    /// [`reparametrised_pieces`] for a caller that needs a bound of at most `enough`.
+    fn reparametrised_pieces_within(
+        curve: &NurbsCurve,
+        trim: &NurbsCurve,
+        psi: &NurbsCurve,
+        net: &NetSurface,
+        floor: f64,
+        enough: f64,
+    ) -> (f64, usize) {
+        let range = [0.0, 1.0];
+        let sides = Sides {
+            curve,
+            trim,
+            psi,
+            curve_kinks: kinks(curve, 0.0, 1.0),
+            trim_kinks: kinks(trim, 0.0, 1.0),
+            curve_jumps: jumps(curve, 0.0, 1.0),
+            trim_jumps: jumps(trim, 0.0, 1.0),
+            range,
+        };
+        let mut pieces = 0;
+        let bound = bisect(
+            range,
+            FIRST_PIECES,
+            &[],
+            CLOSE_RELATIVE,
+            floor,
+            [enough, f64::INFINITY],
+            None,
+            |a, b| {
+                pieces += 1;
+                piece_reparametrised_within(&sides, net, a, b, false, enough, |t| {
+                    reparametrised_endpoint(&sides, net, t)
+                })
+            },
+        )
+        .unwrap()
+        .expect("the gap is enclosed");
+        (bound, pieces)
+    }
+
+    /// tangency-labs/solidcraft#23139: a joint of the curve that is smooth in fact costs no
+    /// piece where the bound needed is within reach of the second order. The curve is one
+    /// parabola over a straight trim on a plane, `lift (2 t - t²)` above it, cut into two
+    /// Bézier pieces at `0.99` (de Casteljau's points, so its two spans meet with one
+    /// tangent up to their rounding). Through a fitted `ψ` the gap rises to `lift` at the
+    /// end with `|g''| = 2 lift`: a first piece, `1 / 32` long, has a second-order term of
+    /// `lift / 4096`, so each is within `1.001 lift` as it stands, the last one too, whose
+    /// larger end value is `lift`. Across the joint that piece was bounded to the first
+    /// order, `lift + h sup |g'| = lift (1 + 2 / 32²)`, above `1.001 lift`, and cut.
+    ///
+    /// A corner that is one keeps its cost: the curve of two straight pieces that meet
+    /// `lift` above the trim at `0.51` has, over the first piece `[0.5, 0.53125]`, end
+    /// values of `0.9804 lift` and `0.9566 lift` and no second derivative on either side,
+    /// and its bound is `lift`, not the `0.99 lift` asked for.
+    #[test]
+    fn a_smooth_joint_of_the_curve_costs_no_piece_through_psi() {
+        let t = Top::new();
+        let lift = 2.0e-4;
+        let (a, b) = ([0.2, 0.3], [0.8, 0.35]);
+        let half = [0.5, 0.325];
+        let data = |c: &Curve, two_d: bool| exact_curve_data(c, two_d).unwrap().unwrap().0;
+        let probes = [a, half, b].map(|f| Point2::new(t.uv(f).x, t.uv(f).y));
+        let net = NetSurface::of_exact(&t.k, &t.surface, &probes)
+            .unwrap()
+            .unwrap();
+        let psi = hermite_psi(&[(0.0, 0.0), (1.0, 1.0)], [0.0, 1.0]).unwrap();
+        assert!(!is_identity(&psi));
+        let trim = Top::curve(&[t.uv(a), t.uv(b)], 1, vec![0.0, 0.0, 1.0, 1.0], true);
+        let wn = data(&trim, true);
+
+        // (the parabola's Bézier points, and de Casteljau's at the joint)
+        let y = 0.99;
+        let [b0, b1, b2] = [t.point(a, 0.0), t.point(half, lift), t.point(b, lift)];
+        let between = |p: Point3, q: Point3| p + (q - p) * y;
+        let (l1, r1) = (between(b0, b1), between(b1, b2));
+        let joint = between(l1, r1);
+        let smooth = Top::curve(
+            &[b0, l1, joint, r1, b2],
+            2,
+            vec![0.0, 0.0, 0.0, y, y, 1.0, 1.0, 1.0],
+            false,
+        );
+        let cn = data(&smooth, false);
+        assert_eq!(kinks(&cn, 0.0, 1.0), [y]);
+        let (g, pieces) = reparametrised_pieces_within(&cn, &wn, &psi, &net, 1e-9, 1.001 * lift);
+        assert_eq!(pieces, FIRST_PIECES, "the pieces of the bisection");
+        assert!(
+            g >= lift * (1.0 - 1.0e-12) && g <= 1.001 * lift,
+            "{g:e} against {lift:e}"
+        );
+
+        let corner = 0.51;
+        let peak = [0.2 + 0.6 * corner, 0.3 + 0.05 * corner];
+        let cornered = Top::curve(
+            &[t.point(a, 0.0), t.point(peak, lift), t.point(b, 0.0)],
+            1,
+            vec![0.0, 0.0, corner, 1.0, 1.0],
+            false,
+        );
+        let cn = data(&cornered, false);
+        assert_eq!(kinks(&cn, 0.0, 1.0), [corner]);
+        let (g, _) = reparametrised_pieces_within(&cn, &wn, &psi, &net, 1e-9, 0.99 * lift);
+        assert!(
+            g >= lift * (1.0 - 1.0e-12) && g <= lift * (1.0 + 2.0 * CLOSE_RELATIVE),
+            "{g:e} against {lift:e}"
+        );
     }
 
     /// tangency-labs/solidcraft#25065: a corner of the curve at a piece's end, at equal

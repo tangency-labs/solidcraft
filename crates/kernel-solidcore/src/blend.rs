@@ -885,18 +885,22 @@ fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) ->
 /// `Ok(None)` when no radius fits. One radius for all (as [`fillet_max`]) when the groups,
 /// each reduced to fit, are too large together, or there are too many to search (each search is
 /// up to 22 fillets, and this runs in the live preview). Any failure other than a refusal as too
-/// large is the error.
-pub fn fillet_max_each(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Option<(Vec<f64>, Body)>> {
+/// large is the error. `hint`: the largest radius the refusal of `radius` for all the edges named
+/// ([`named_fit`]), tried first when they are searched together, as [`fillet_max_why`] takes it
+/// (T-5606: without it the search bisects from half the radius, each size refused above the
+/// largest that fits costing a whole blend).
+pub fn fillet_max_each(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<Option<(Vec<f64>, Body)>> {
     let _span = solidcraft_profile::span("kernel", "fillet_max_each");
     // A search of sizes: its refusals name solidcore's estimates ([`largest_that_fits`]).
-    solidcore_ops::with_estimated_sizes(|| fillet_max_each_estimated(body, edges, radius, turn))
+    solidcore_ops::with_estimated_sizes(|| fillet_max_each_estimated(body, edges, radius, turn, hint))
 }
 
 /// [`fillet_max_each`], under [`solidcore_ops::with_estimated_sizes`].
-fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Option<(Vec<f64>, Body)>> {
+fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<Option<(Vec<f64>, Body)>> {
     const MAX_GROUPS: usize = 8;
     const MAX_SEARCHES: usize = 2;
-    let one = || -> Result<Option<(Vec<f64>, Body)>> { Ok(fillet_max(body, edges, radius, turn)?.map(|(r, b)| (vec![r; edges.len()], b))) };
+    let one =
+        || -> Result<Option<(Vec<f64>, Body)>> { Ok(fillet_max_why(body, edges, radius, turn, hint)?.found.map(|(r, b)| (vec![r; edges.len()], b))) };
     let Some(groups) = interacting_groups(body, edges).filter(|g| g.len() > 1 && g.len() <= MAX_GROUPS) else { return one() };
     let mut radii = vec![radius; edges.len()];
     let mut searches = 0;
@@ -1016,6 +1020,18 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fl
         return Err(KernelError::Invalid("select 1…1000 edges".into()));
     }
     crate::blend_smlib::chamfer_sides(body, edges, d1, side, flip)
+}
+
+/// A thread's end chamfered ([`solidcraft_kernel_api::EndChamfer`]): the cut by its cone, the
+/// construction of an equal chamfer of a rim a modelled thread's groove crosses.
+pub fn chamfer_end(body: &Body, end: &solidcraft_kernel_api::EndChamfer) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "chamfer_end");
+    body.require_brep("chamfer")?;
+    let ok = |x: f64| x.is_finite() && x > 1e-6 && x < 1e6;
+    if !(ok(end.radius) && ok(end.distance) && ok(end.depth)) || !(end.centre.is_finite() && end.axis.is_finite()) || end.wall.is_nan() {
+        return Err(KernelError::Invalid("a chamfered end's radius, distance and depth must be positive".into()));
+    }
+    crate::blend_smlib::chamfer_end(body, end)
 }
 
 /// [`chamfer`], and where SMLib refuses the equal chamfer of a single edge as too large or fails
