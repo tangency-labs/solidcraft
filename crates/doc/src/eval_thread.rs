@@ -1746,7 +1746,11 @@ fn cut_tip(st: &mut ModelState, on: &ThreadOn, (tip, angle, depth): (ThreadTip, 
     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     let taper = on.taper.map(|d0| (d0, on.from));
     let tips = tip_ends(t, &groove, (on.cyl.start, on.cyl.end), on.ends, (tip, on.from), angle, depth, taper)?;
-    let input = if cone_tip { chamfer_ends(mb.traced(), t, on.cyl.radius, false, &tips)? } else { legacy_chamfer_ends(mb.traced(), t, &groove, on.cyl.radius, &tips)? };
+    let input = if cone_tip {
+        chamfer_ends(mb.traced(), t, on.cyl.radius, false, &tips)?
+    } else {
+        legacy_chamfer_ends(mb.traced(), t, &groove, on.cyl.radius, &tips)?
+    };
     if let Some(slot) = st.bodies.get_mut(i) {
         *slot = mb.remade(input);
     }
