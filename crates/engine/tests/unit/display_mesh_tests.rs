@@ -24,7 +24,7 @@ const HOLES: [[f64; 2]; 4] = [[30.0, 20.0], [1500.0, 20.0], [2970.0, 980.0], [30
 /// A 3000 x 1000 x 2 sheet with bend radius 1, four holes of diameter 4 and a 40 mm flange on
 /// each long side.
 fn large_sheet() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sheet.manage_rules", json!({"name": "AL2", "thickness": "2 mm", "k_factor": "0.5", "bend_radius": "1 mm", "active": true}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [3000, 1000]}));
@@ -160,7 +160,7 @@ fn what_reads_the_display_mesh_of_a_large_sheet_answers_as_before() {
 #[test]
 fn a_torus_exports_a_closed_oriented_mesh_at_both_seams() {
     use std::collections::BTreeMap;
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.torus", json!({"major":20,"minor":2,"center":[100,-40,30],"body_name":"Ring"}));
     let path = std::env::temp_dir().join(format!("solidcraft-torus-seams-{}.stl", std::process::id()));
     run(&mut s, "file.export", json!({"path":path.to_string_lossy()}));
@@ -213,7 +213,7 @@ fn a_torus_exports_a_closed_oriented_mesh_at_both_seams() {
 #[test]
 fn a_small_round_on_a_large_part_is_not_reported_as_a_chord() {
     // #25524: the R 1 quarter circles of a 190 mm box came out as one straight segment.
-    let mut s = crate::Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &solidcraft_derive::json!({"length": 190, "width": 100, "height": 20})).expect("box");
     s.execute("solid.fillet", &solidcraft_derive::json!({"edges": [[190, 100, 10]], "radius": 1})).expect("fillet");
     let edges = s.execute("model.edges", &solidcraft_derive::json!({"body": "Body1"})).expect("edges");
@@ -235,7 +235,7 @@ fn short_arc_edges_report_exact_arc_length_and_midpoint() {
 
     // Case 1: #25739 clip.json — 6 mm disk with a 3 mm half-size square hole clipped by a 3.7 mm
     // circle and 0.1 mm corner fillet arcs (~36.4° each, 16 top+bottom short arc edges).
-    let mut s = crate::Session::default();
+    let mut s = crate::session();
     let r_fillet = 0.1_f64;
     let x_line = 2.1330729007701543_f64;
     let x_arc = 2.1923249257915476_f64;
@@ -285,7 +285,7 @@ fn short_arc_edges_report_exact_arc_length_and_midpoint() {
     // Case 2: a 10° arc (smaller than DISPLAY_ANGLE = 20°) of radius 0.2 mm on a 10 mm part —
     // even when the display polyline is a single chord, model.edges must still report exact
     // arc length and exact midpoint off the chord.
-    let mut s = crate::Session::default();
+    let mut s = crate::session();
     let r = 0.2_f64;
     let theta = 10.0_f64.to_radians();
     let a_start = [10.0 - r * (1.0 - theta.cos()), r * theta.sin()];

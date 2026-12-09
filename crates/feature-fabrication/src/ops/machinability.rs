@@ -9,7 +9,7 @@
 use crate::Result;
 use crate::machinability as k;
 use cad_values::Vec3;
-use solidcore_record::brep::Brep;
+use solidcraft_kernel::api::record::brep::Brep;
 use solidcraft_kernel::query::Query;
 
 pub use k::MAX_SETUPS;

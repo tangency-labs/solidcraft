@@ -26,6 +26,7 @@ fn render(document: Document, output: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() == 3 && args.first().is_some_and(|value| value == "--reopen") {
         let bytes = fs::read(Path::new(&args[1]))?;

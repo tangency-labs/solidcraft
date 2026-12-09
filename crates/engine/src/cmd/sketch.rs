@@ -506,7 +506,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 /// Edit a sketch: clone it, apply `f`, solve with the document's dimension values and store
 /// it. With `strict`, an edit that makes the constraints unsolvable is rejected.
-pub(super) fn edit<T>(
+pub fn edit<T>(
     s: &mut Session,
     p: &Value,
     cmd: &str,
