@@ -2,5 +2,25 @@
   "en": {
     "prefs.sketch.tool_hints": "Show tool hints",
     "prefs.sketch.tool_hints_note": "While a sketch or drawing tool runs, show its guidance (for example \"Dimension: pick one or two entities and type the value\") at the bottom of the view. Off hides it; errors, warnings and other messages still appear."
+  },
+  "ar": {
+    "prefs.sketch.tool_hints": "إظهار تلميحات الأدوات",
+    "prefs.sketch.tool_hints_note": "أثناء عمل أداة الرسم، تُعرض إرشاداتها (مثل \"البعد: اختر عنصرًا أو عنصرين واكتب القيمة\") أسفل العرض. عند الإيقاف تُخفى؛ وتظل الأخطاء والتحذيرات والرسائل الأخرى ظاهرة."
+  },
+  "he": {
+    "prefs.sketch.tool_hints": "הצגת רמזי כלים",
+    "prefs.sketch.tool_hints_note": "בזמן שכלי שרטוט פועל, ההנחיות שלו (למשל \"מידה: בחרו ישות או שתיים והקלידו את הערך\") מוצגות בתחתית התצוגה. כשהאפשרות כבויה הן מוסתרות; שגיאות, אזהרות והודעות אחרות ממשיכות להופיע."
+  },
+  "ja": {
+    "prefs.sketch.tool_hints": "ツールのヒントを表示",
+    "prefs.sketch.tool_hints_note": "スケッチや作図ツールの実行中、操作の案内(例:「寸法:1 つまたは 2 つの要素を選んで値を入力」)をビューの下部に表示します。オフにすると非表示になります。エラー、警告、その他のメッセージは引き続き表示されます。"
+  },
+  "vi": {
+    "prefs.sketch.tool_hints": "Hiện gợi ý công cụ",
+    "prefs.sketch.tool_hints_note": "Khi một công cụ phác thảo hoặc vẽ đang chạy, hướng dẫn của nó (ví dụ \"Kích thước: chọn một hoặc hai đối tượng và nhập giá trị\") được hiện ở cuối khung nhìn. Tắt sẽ ẩn đi; lỗi, cảnh báo và các thông báo khác vẫn hiện."
+  },
+  "zh": {
+    "prefs.sketch.tool_hints": "显示工具提示",
+    "prefs.sketch.tool_hints_note": "草图或绘图工具运行时，在视图底部显示其操作提示（例如“尺寸：选取一个或两个对象并输入数值”）。关闭后隐藏；错误、警告和其他消息仍会显示。"
   }
 }

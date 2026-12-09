@@ -3186,9 +3186,14 @@ fn tool_hints_can_be_turned_off_in_preferences() {
     assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.dimension"), "the tool runs");
     assert!(h.app.status_is_tool_hint, "its hint is still the status");
     assert!(crate::scenario::rect_of("toast").is_none(), "the hint is not drawn");
-    h.call("ui.prefs", json!({"sketch_tool_hints": true}));
+    // The confirmation of a dimension still shows: only the next-step guidance is a hint.
+    h.step(&json!({"click":{"world":[12.5,0,0]}})).unwrap();
+    type_value(&mut h, "30");
+    h.step(&json!({"key":"Enter"})).unwrap();
     h.frames(2);
-    assert!(crate::scenario::rect_of("toast").is_some(), "turned back on, the hint shows again");
+    assert_eq!(h.app.status.as_ref().map(|s| (s.0.clone(), s.2)), Some((tr!("sketch.dimension_applied").to_string(), false)));
+    assert!(!h.app.status_is_tool_hint, "the confirmation is an ordinary status");
+    assert!(crate::scenario::rect_of("toast").is_some(), "the confirmation is drawn");
     h.step(&json!({"key":"Escape"})).unwrap();
     crate::dim_view::cancel();
 }
