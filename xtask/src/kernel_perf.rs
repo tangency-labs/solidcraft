@@ -188,7 +188,7 @@ pub(crate) fn needs_confirming(pr: &Value, base: &Value) -> bool {
 /// run's and the confirming runs' (only the first when it needed no confirming).
 /// The result-version check: a feature whose result this build makes otherwise than main, with the
 /// same inputs, must carry a raised result number (`RESULT_VERSIONS` in
-/// crates/kernel/src/result_versions.rs). A model saved by one build is taken by another up to the
+/// crates/kernel/src/result_versions.rs, raised by a file in its `result_versions/pending/`). A model saved by one build is taken by another up to the
 /// first feature whose fingerprint differs or whose tag holds a number the other build does not
 /// have; past it everything is evaluated again, so only features before it are checked: the first
 /// whose bodies (`digest`) differ fails, with what to raise. Read from the `features` both runs
@@ -224,8 +224,9 @@ pub(crate) fn unversioned(pr: &Value, base: &Value) -> Option<String> {
             format!(
                 "result changed without a new result number: feature {} ({name}) makes other bodies than on main from the same inputs, \
                  and the kernel families it calls keep their numbers ({}), so a design saved by main would keep main's result for it. \
-                 Raise the number of the family whose operations now give another result ({}) in RESULT_VERSIONS, \
-                 crates/kernel/src/result_versions.rs; if the feature's own code changed and not the kernel's, change its fingerprint \
+                 Raise the number of the family whose operations now give another result ({}) in RESULT_VERSIONS by adding one \
+                 file, crates/kernel/src/result_versions/pending/<family>-<what-changed>.txt, holding `<family>: <why>` (never \
+                 edit the table); if the feature's own code changed and not the kernel's, change its fingerprint \
                  (fingerprint() in crates/doc/src/eval.rs) instead",
                 k + 1,
                 families.join(", "),
@@ -587,7 +588,8 @@ fn renumber_help(failing: &[&Finding], blocking: bool, nightly_base: Option<&str
              with those results, up to the first feature whose inputs or numbers differ, and evaluates the rest. Each case above makes \
              another result for a feature whose inputs and numbers are the same as on main, so a design saved by main would show \
              main's result for it, not this build's. **What to do:** raise the number the message names by one in `RESULT_VERSIONS` \
-             (crates/kernel/src/result_versions.rs) in this pull request. Designs then rebuild that family's features once when they \
+             by adding one file to this pull request, `crates/kernel/src/result_versions/pending/<family>-<what-changed>.txt`, \
+             holding one line, `<family>: <why>` (its README.md; never edit the table, so two pull requests never conflict). Designs then rebuild that family's features once when they \
              open. If the change is the feature's own code and not the kernel's, change its fingerprint in fingerprint() \
              (crates/doc/src/eval.rs) instead, so only that kind of feature is rebuilt. {}{local}.\n",
             if unversioned == 1 { "this case".to_string() } else { format!("these {unversioned} cases") },
@@ -868,10 +870,10 @@ pub(crate) fn versions_verdict(what: &str, findings: &[Finding], blocking: bool)
 }
 
 /// Whether the gate's mode (`KERNEL_PERF_GATE`) lets a failing verdict fail the check: not in
-/// `warn` (a run that reports, as the nightly does) or `older` (compared with an older main run),
-/// as [`enforce`] decides.
+/// `warn` (a run that reports, as the nightly does), as [`enforce`] decides. `older` (compared with
+/// an older main run) blocks: the merge queue would fail the same finding.
 pub(crate) fn blocks(mode: Option<&str>) -> bool {
-    !matches!(mode, Some("warn" | "older"))
+    mode != Some("warn")
 }
 
 /// Adds a line for each acceptance that names no case, labelled as the mode says (FAIL only when
@@ -894,20 +896,24 @@ fn fail_label(blocking: bool) -> &'static str {
 /// The note that opens a report the check does not fail, in each mode, saying why it does not.
 const WARN_NOTE: &str = "_Shown, not failed (KERNEL_PERF_GATE=warn): this run reports what it finds without failing the check. \
      What is below would fail a run that blocks._";
-const OLDER_NOTE: &str = "_Shown, not failed: main's last recorded run is of an older main commit, and main has changed kernel code since \
-     (its newer runs were cancelled by later pushes or are still running), so a difference may come from main, not from \
-     this change. Nothing to do unless your change touches the cases below. A new CI run, or a re-run of all jobs, \
-     compares with main's newer run once it has finished._";
 
 /// The gate's verdict as the mode says: `warn` (the repository variable KERNEL_PERF_GATE, for a
-/// rollout that reports before it blocks) passes a failing verdict, saying so; so does `older` (CI
-/// compared with an older main run, from before kernel changes on main); anything else fails it.
+/// rollout that reports before it blocks) passes a failing verdict, saying so; anything else fails
+/// it. `older` (CI compared with main's last run before kernel changes on main) fails it too, and
+/// says which run it compared with: a merge group compares with main's run of its own base and
+/// fails the same finding, so passing it here only moved the failure into the merge queue. Main's
+/// own changes landed through that same check, so a difference is almost surely this change's.
 pub(crate) fn enforce(md: String, pass: bool, mode: Option<&str>) -> Result<String, String> {
     match (pass, mode) {
         (true, _) => Ok(md),
         // The note comes first: it decides how the rest reads.
         (false, Some("warn")) => Ok(format!("{WARN_NOTE}\n\n{md}")),
-        (false, Some("older")) => Ok(format!("{OLDER_NOTE}\n\n{md}")),
+        (false, Some("older")) => Err(format!(
+            "{md}\n_Compared with main's last finished rig run before this change's base (its run of the base itself was \
+             cancelled or still running). Main's changes since passed this same check in the merge queue, so the difference \
+             above is almost surely this change's, and the merge queue would fail it too. If your change cannot reach the \
+             case, run CI again once main's newer run has finished._\n"
+        )),
         (false, _) => Err(md),
     }
 }
@@ -1209,10 +1215,6 @@ pub(crate) fn annotations_against(
     let blocking = blocks(mode);
     let level = if blocking { "error" } else { "warning" };
     let why = match mode {
-        Some("older") => {
-            "Not blocking: CI compared with an older main run, and main has changed kernel code since, so this difference may \
-             come from main, not from your change. Nothing to do unless your change touches this case; the job summary says more."
-        }
         Some("warn") => "Not blocking (KERNEL_PERF_GATE=warn): this run reports what it finds. The job summary says what it means and what to do.",
         _ => "",
     };
@@ -1896,15 +1898,17 @@ echo 'RESULT'
         assert!(cmp(&timeless, &case(1.0, 100, 100, 6)).fails.iter().any(|m| m.starts_with("more kernel calls")));
     }
 
-    /// The rollout mode passes a failing verdict and says so; any other mode, or none, fails it.
+    /// The rollout mode passes a failing verdict and says so; any other mode, `older` too, or none, fails it.
     #[test]
-    fn the_warning_only_rollout_reports_without_failing() {
+    fn only_the_warning_only_rollout_reports_without_failing() {
         assert_eq!(enforce("ok".into(), true, Some("warn")), Ok("ok".into()));
         let warned = enforce("bad".into(), false, Some("warn")).unwrap();
         assert!(warned.ends_with("bad") && warned.starts_with("_Shown, not failed (KERNEL_PERF_GATE=warn)"), "{warned}");
         assert_eq!(enforce("bad".into(), false, None), Err("bad".into()));
-        let older = enforce("bad".into(), false, Some("older")).unwrap();
-        assert!(older.ends_with("bad") && older.starts_with("_Shown, not failed"), "{older}");
+        // Compared with an older main run, a finding still fails: the merge queue would fail it.
+        let older = enforce("bad".into(), false, Some("older")).unwrap_err();
+        assert!(older.starts_with("bad") && older.contains("last finished rig run before"), "{older}");
+        assert_eq!(enforce("ok".into(), true, Some("older")), Ok("ok".into()));
         assert_eq!(enforce("bad".into(), false, Some("fail")), Err("bad".into()));
         assert_eq!(enforce("bad".into(), false, Some("WARN ")), Err("bad".into()), "only the exact word");
     }
@@ -2241,7 +2245,7 @@ echo 'RESULT'
     #[test]
     fn a_finding_the_check_passes_is_a_warning_that_says_it_does_not_block() {
         let slow = Finding { case: "fillets/2852".into(), fails: vec!["slower: 0.38 s vs 0.05 s (7.6×)".into()], ..Finding::default() };
-        for mode in ["older", "warn"] {
+        for mode in ["warn"] {
             let lines = annotations_as(std::slice::from_ref(&slow), &BTreeMap::new(), Some(mode));
             assert_eq!(lines.len(), 1, "{lines:?}");
             assert!(
@@ -2334,7 +2338,7 @@ echo 'RESULT'
     fn a_report_the_check_passes_starts_with_why_and_never_says_fail() {
         let slow = Finding { case: "fillets/2852".into(), fails: vec!["slower: 0.38 s vs 0.05 s (7.6×)".into()], ..Finding::default() };
         let stale: BTreeMap<String, String> = [("fillets/other".to_string(), "3x why".to_string())].into();
-        for mode in ["older", "warn"] {
+        for mode in ["warn"] {
             let (md, pass) = verdict_with("fillets", std::slice::from_ref(&slow), &stale, 2, true, blocks(Some(mode)));
             let md = enforce(md, pass, Some(mode)).expect("a mode that does not block passes");
             assert!(md.starts_with("_Shown, not failed"), "{md}");
@@ -2346,11 +2350,11 @@ echo 'RESULT'
         assert!(md.contains("| fillets/2852 | **FAIL** |") && md.contains("**Why this fails.**"), "{md}");
     }
 
-    /// #28168 for main's result-number check, which pull requests still run: against an older
-    /// main run, main may have changed that result itself, so the row is "shown (not blocking)",
-    /// its help says why, and its annotation is a warning. Blocking, it stays FAIL and an error.
+    /// Main's result-number check, which pull requests still run: in a run that does not block the
+    /// row is "shown (not blocking)" and its help says why; against an older main run (`older`) it
+    /// is an error, as the merge queue would fail it (c689a2c1db); blocking, it stays FAIL.
     #[test]
-    fn a_result_number_against_an_older_main_run_is_shown_not_failed() {
+    fn a_result_number_is_shown_only_where_the_check_does_not_block() {
         let f = Finding {
             case: "fillets/x".into(),
             unversioned: Some("result changed without a new result number: feature 2".into()),
@@ -2361,11 +2365,7 @@ echo 'RESULT'
         assert!(md.contains("| fillets/x | shown (not blocking) | result changed") && !md.contains("**FAIL**"), "{md}");
         assert!(md.contains("**Why this case is flagged, without blocking, on its result number.**"), "{md}");
         let notes = annotations_as(std::slice::from_ref(&f), &BTreeMap::new(), Some("older"));
-        assert!(
-            notes[0].starts_with("::warning title=Result number (not blocking)%3A fillets/x::Not blocking: CI compared with an older main run"),
-            "{}",
-            notes[0]
-        );
+        assert!(notes[0].starts_with("::error title=Result number%3A fillets/x::result changed"), "{}", notes[0]);
         let (md, _) = versions_verdict("fillets", std::slice::from_ref(&f), true);
         assert!(md.contains("| fillets/x | **FAIL** |") && md.contains("**Why this case fails on its result number.**"), "{md}");
         assert!(
@@ -2401,7 +2401,7 @@ echo 'RESULT'
     }
 
     /// An acceptance that names no case is FAIL and fails the check only when the check blocks;
-    /// on a run that only shows (the nightly's `warn`, or `older`) it is labelled "shown (not
+    /// on a run that only shows (the nightly's `warn`) it is labelled "shown (not
     /// blocking)", as every other finding there, and the run still passes. A list naming only
     /// real cases adds nothing.
     #[test]
@@ -2413,7 +2413,7 @@ echo 'RESULT'
             blocking.contains("**FAIL**: tests/kernel-cases/SLOWDOWNS_ACCEPTED accepts `ladder/01-primitives/999-none`, which is not a case"),
             "{blocking}"
         );
-        for mode in [Some("warn"), Some("older")] {
+        for mode in [Some("warn")] {
             let mut shown = String::new();
             assert!(!unknown_acceptances(&mut shown, &unknown, blocks(mode)));
             assert!(shown.contains("shown (not blocking): tests/kernel-cases/SLOWDOWNS_ACCEPTED accepts"), "{mode:?}: {shown}");
@@ -2421,6 +2421,10 @@ echo 'RESULT'
             // The check's verdict is the mode's: a run that does not block passes with the line.
             assert!(enforce(shown.clone(), false, mode).is_ok(), "{mode:?}");
         }
+        // against an older main run the line fails the check, as every other finding there
+        let mut older = String::new();
+        assert!(!unknown_acceptances(&mut older, &unknown, blocks(Some("older"))));
+        assert!(older.contains("**FAIL**") && enforce(older, false, Some("older")).is_err());
         let mut none = String::new();
         assert!(unknown_acceptances(&mut none, &[], true));
         assert!(none.is_empty());

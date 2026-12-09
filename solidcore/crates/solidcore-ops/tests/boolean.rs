@@ -36,6 +36,15 @@ fn near(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-7 * b.abs().max(1.0)
 }
 
+/// The body in a gzipped `.smb` file.
+fn smb_gz(gz: &[u8]) -> Body {
+    let mut smb = Vec::new();
+    flate2::read::GzDecoder::new(gz)
+        .read_to_end(&mut smb)
+        .unwrap();
+    Body::from_smb(smb, false).unwrap()
+}
+
 #[test]
 fn two_overlapping_boxes() {
     all_fixes();
@@ -93,6 +102,61 @@ fn a_list_unions_level_by_level() {
     let u = union_all(boxes).unwrap();
     assert!(near(volume(&u), 5.5), "{}", volume(&u));
     assert_eq!(union_all(Vec::new()).unwrap_err(), Error::Argument);
+}
+
+/// #26689: the join of 40 patterned thread coils. Its first 12 bodies meet at the last level
+/// of `union_all` as these two bodies (96 and 36 faces), whose coils cross. `boolean` unites
+/// them; `union_all` refused them with "the end vertex given has no shell in the region given".
+/// Both must build the same body. The list in the other order copies faces the other way and
+/// builds other faces, so it must enclose the same volume; that volume lies between the larger
+/// body's and the sum of both, as the coils overlap.
+#[test]
+fn union_all_unites_two_crossing_coil_stacks_as_boolean_does() {
+    all_fixes();
+    let pair = || {
+        [
+            smb_gz(include_bytes!("data/issue_26689_coils_a.smb.gz")),
+            smb_gz(include_bytes!("data/issue_26689_coils_b.smb.gz")),
+        ]
+    };
+    let [a, b] = pair();
+    let (va, vb) = (volume(&a), volume(&b));
+    let by_boolean = boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    let by_list = union_all(pair().into()).unwrap_or_else(|e| panic!("union_all: {e:?}"));
+    assert_eq!(by_list.solid_count().unwrap(), 1);
+    let report = by_list.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(by_list.counts().unwrap(), by_boolean.counts().unwrap());
+    assert!(near(volume(&by_list), volume(&by_boolean)));
+    let v = volume(&by_list);
+    assert!(va.max(vb) < v && v < va + vb, "{v} against {va} and {vb}");
+    let [a, b] = pair();
+    let reversed = union_all(vec![b, a]).unwrap_or_else(|e| panic!("union_all b, a: {e:?}"));
+    assert_eq!(reversed.solid_count().unwrap(), 1);
+    assert!(near(volume(&reversed), v));
+}
+
+/// #26689: the join of the first 14 of those coils meets at the last level of `union_all` as
+/// these two bodies (93 and 53 faces), each of which passes the validity check. Their union
+/// builds a 2D curve that fails `SmBSplineCurve` Test #13 (`Bad CurveCusp`), a failure despite
+/// the word "Warning" in its text (`labels.rs`, `WARNINGS`). `union_all` must give a valid
+/// body or refuse with the test the result fails, never return a body the check refuses.
+#[test]
+fn union_all_never_returns_a_union_the_check_refuses() {
+    all_fixes();
+    let a = smb_gz(include_bytes!("data/issue_26689_coils14_a.smb.gz"));
+    let b = smb_gz(include_bytes!("data/issue_26689_coils14_b.smb.gz"));
+    for operand in [&a, &b] {
+        let report = operand.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{}", report.text);
+    }
+    match union_all(vec![a, b]) {
+        Ok(united) => {
+            let report = united.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{}", report.text);
+        }
+        Err(e) => assert!(e.not_solid_test().is_some(), "{e:?}"),
+    }
 }
 
 /// #27212: a torus of radii 300 and 80 about z cut by a box over y > -1e-5, whose face passes
@@ -9490,6 +9554,161 @@ fn a_cut_tangent_to_a_flat_at_a_point_of_its_spline_outline_makes_one_vertex_the
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// tangency-labs/solidcraft#27975: a blind cylinder cut whose flat end face lands at
+/// `y = -8.0`, grazing a cavity's cylindrical arc face (`y_min ≈ -8.0000027`, within the
+/// 1e-5 contact tolerance) must split the cavity face cleanly and return a valid solid
+/// whose volume sits monotonically between `height = 28.99` and `height = 29.01`.
+#[test]
+fn cylinder_cut_end_face_tangent_to_cavity_cylinder() {
+    all_fixes();
+    let v = |x: f64, y: f64| Vec2::new(x, y);
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let deg = |d: f64| d * PI / 180.0;
+    let make_target = || {
+        let outer = Loop2 {
+            segs: vec![
+                line(v(-20.0, -20.0), v(20.0, -20.0)),
+                line(v(20.0, -20.0), v(20.0, 20.0)),
+                line(v(20.0, 20.0), v(-20.0, 20.0)),
+                line(v(-20.0, 20.0), v(-20.0, -20.0)),
+            ],
+        };
+        let hole = Loop2 {
+            segs: vec![
+                line(v(8.0, -4.93), v(4.93, -8.0)),
+                line(v(4.93, -8.0), v(3.1460482294880463, -6.084933205607042)),
+                Seg2::Arc {
+                    center: v(5e-5, -0.0001),
+                    radius: 6.85,
+                    start: deg(297.34000000000003),
+                    sweep: -deg(297.34000000000003 - 292.65999999999997),
+                },
+                line(
+                    v(2.6390940664145384, -6.321330054451896),
+                    v(2.070550139026354, -7.72741831861739),
+                ),
+                Seg2::Arc {
+                    center: v(4.410682195484292e-5, -9.999244314007482e-5),
+                    radius: 7.999902733372651,
+                    start: -1.308999676577793,
+                    sweep: -0.523603951535935,
+                },
+                line(v(-2.070544229719008, -7.727396265010318), v(-4.93, -8.0)),
+                line(v(-4.93, -8.0), v(-8.0, -4.93)),
+                line(v(-8.0, -4.93), v(8.0, -4.93)),
+            ],
+        };
+        let region = Region2 {
+            outer,
+            holes: vec![hole],
+        };
+        extrude_planar_regions(&Plane::XY, &[region], -50.0, 50.0).unwrap()
+    };
+    let cut_at = |height: f64| {
+        let cyl_plane = Plane {
+            origin: solidcore_record::Vec3::new(0.0, 21.0, 25.0),
+            x: solidcore_record::Vec3::new(1.0, 0.0, 0.0),
+            y: solidcore_record::Vec3::new(0.0, 0.0, 1.0),
+        };
+        let cyl_region = Region2 {
+            outer: Loop2 {
+                segs: vec![Seg2::Arc {
+                    center: Vec2::new(0.0, 0.0),
+                    radius: 9.0,
+                    start: 0.6131,
+                    sweep: 2.0 * PI,
+                }],
+            },
+            holes: vec![],
+        };
+        let cyl = extrude_planar_regions(&cyl_plane, &[cyl_region], 0.0, height).unwrap();
+        let out = boolean(make_target(), cyl, BooleanOp::Subtract)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "height {height}: boolean failed: {e:?} detail={:?}",
+                    session::take_failure_detail()
+                )
+            })
+            .expect("non-empty cut");
+        let check = out.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "height {height}: {}", check.text);
+        assert_eq!(out.solid_count().unwrap(), 1, "height {height}");
+        volume(&out)
+    };
+    let v_short = cut_at(28.99);
+    let v_tangent = cut_at(29.0);
+    let v_deep = cut_at(29.01);
+    assert!(
+        v_short > v_tangent && v_tangent > v_deep,
+        "volumes must decrease monotonically across tangency: 28.99={v_short}, 29.0={v_tangent}, 29.01={v_deep}"
+    );
+
+    // Sweep the graze depth across the contact tolerance band (at least 4e-6, 5e-6 and 6e-6 plus
+    // both sides): every depth must either produce a body that passes `CheckLevel::All` with
+    // monotonic volume or refuse cleanly, never return an invalid body.
+    let ymin = -9.999244314007482e-5 - 7.999902733372651;
+    let try_cut_at = |height: f64| {
+        let cyl_plane = Plane {
+            origin: solidcore_record::Vec3::new(0.0, 21.0, 25.0),
+            x: solidcore_record::Vec3::new(1.0, 0.0, 0.0),
+            y: solidcore_record::Vec3::new(0.0, 0.0, 1.0),
+        };
+        let cyl_region = Region2 {
+            outer: Loop2 {
+                segs: vec![Seg2::Arc {
+                    center: Vec2::new(0.0, 0.0),
+                    radius: 9.0,
+                    start: 0.6131,
+                    sweep: 2.0 * PI,
+                }],
+            },
+            holes: vec![],
+        };
+        let cyl = extrude_planar_regions(&cyl_plane, &[cyl_region], 0.0, height).unwrap();
+        boolean(make_target(), cyl, BooleanOp::Subtract)
+    };
+    let mut prev_vol: Option<(f64, f64)> = None;
+    for (d, must_succeed) in [
+        (1e-6, true),
+        (2.7258e-6, true),
+        (4e-6, true),
+        (5e-6, true),
+        (6e-6, false),
+        (8e-6, true),
+        (2e-5, true),
+    ] {
+        let height = 21.0 - (ymin + d);
+        match try_cut_at(height) {
+            Ok(Some(out)) => {
+                let check = out.check(CheckLevel::All).unwrap();
+                assert!(
+                    check.is_valid(),
+                    "d={d:e} (height {height}): {}",
+                    check.text
+                );
+                assert_eq!(out.solid_count().unwrap(), 1, "d={d:e}");
+                let vol = volume(&out);
+                if let Some((prev_d, prev_v)) = prev_vol {
+                    // Increasing `d` shortens `height = 21.0 - (ymin + d)`, so less material is
+                    // removed and the remaining volume increases monotonically.
+                    assert!(
+                        vol > prev_v,
+                        "volume did not increase from d={prev_d:e} ({prev_v}) to d={d:e} ({vol})"
+                    );
+                }
+                prev_vol = Some((d, vol));
+            }
+            Ok(None) => panic!("d={d:e}: unexpected empty cut"),
+            Err(e) => {
+                assert!(
+                    !must_succeed,
+                    "d={d:e} (height {height}): expected valid cut, got {e:?}"
+                );
+            }
+        }
+    }
+}
+
 /// solidcraft#28439: two large crossing cylinders whose radii differ by 4 parts in 10^9
 /// (5000 mm along X and 4999.99998 mm along Y, both 30000 mm long) intersect and cut cleanly
 /// without failing SMLib's `Test #36` ("Face Surface Seam has suspicious Edge near seam").
@@ -9621,6 +9840,140 @@ fn large_near_equal_crossing_cylinders_intersect_and_cut() {
         vol_r >= lo - 1.0 && vol_r <= hi + 1.0,
         "rotated intersect vol {vol_r} outside [{lo}, {hi}]"
     );
+}
+
+/// tangency-labs/solidcraft#27976: a Ø18 cylinder cut ending at `x = -8.0` slices
+/// 0.002 mm past the `+X` crest (`x = -7.998`) of an inner R7 cylindrical arc. For the
+/// default `solid.cylinder` seam (`ref = [0, -1, 0], start = 0.6131`), the lower rim leaf
+/// midpoint lands on the stationary penetration extremum between the two 0.439 mm-spaced
+/// crossings; `local_curve_intersect` escapes that saddle (`saddle_crossing_seeds`) so
+/// both top and bottom cylinder-cylinder branches are found and the cut closes cleanly
+/// with identical volume across all seam orientations and monotonically decreasing volume
+/// across `height ∈ {28.99, 29.0, 29.01}`.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
+fn cylinder_cut_ending_slightly_inside_inner_arc_closes_loop() {
+    all_fixes();
+    let outer = vec![
+        Curve::Line {
+            start: [-19.5, 40.0, -50.0],
+            end: [20.0, -39.5, -50.0],
+        },
+        Curve::Line {
+            start: [20.0, -39.5, -50.0],
+            end: [-20.0, -39.5, -50.0],
+        },
+        Curve::Line {
+            start: [-20.0, -39.5, -50.0],
+            end: [-19.5, 40.0, -50.0],
+        },
+    ];
+    let c = [-14.998_f64, -25.812_f64, -51.0];
+    let r = 7.0_f64;
+    let a0 = 344.928_f64.to_radians();
+    let sweep = (360.0 + 4.682 - 344.928_f64).to_radians();
+    let a1 = a0 + sweep;
+    let p0 = [c[0] + r * det::cos(a0), c[1] + r * det::sin(a0), -51.0];
+    let p1 = [c[0] + r * det::cos(a1), c[1] + r * det::sin(a1), -51.0];
+    let inner = vec![
+        Curve::Line {
+            start: [7.789, -15.231, -51.0],
+            end: p0,
+        },
+        Curve::Arc {
+            center: c,
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r,
+            start: a0,
+            end: a1,
+        },
+        Curve::Line {
+            start: p1,
+            end: [7.789, -15.231, -51.0],
+        },
+    ];
+    let make_target = || {
+        let outer_body = extrude(
+            &outer,
+            [0.0, 0.0, 1.0],
+            100.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let inner_body = extrude(
+            &inner,
+            [0.0, 0.0, 1.0],
+            102.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        boolean(outer_body, inner_body, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let mut ref_vol_29: Option<f64> = None;
+    for reference in [
+        [0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0],
+    ] {
+        let make_tool = |height: f64| {
+            let rim = [Curve::Arc {
+                center: [21.0, -19.99, 25.0],
+                axis: [-1.0, 0.0, 0.0],
+                reference,
+                radius: 9.0,
+                start: 0.6131,
+                end: 0.6131 + TAU,
+            }];
+            extrude(
+                &rim,
+                [-1.0, 0.0, 0.0],
+                height,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap()
+        };
+        let mut vols = [0.0_f64; 3];
+        for (i, h) in [28.99, 29.0, 29.01].into_iter().enumerate() {
+            let body = boolean(make_target(), make_tool(h), BooleanOp::Subtract)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "ref={reference:?} h={h}: failed: {e:?}, detail: {:?}",
+                        session::take_failure_detail()
+                    )
+                })
+                .expect("non-empty cut");
+            let check = body.check(CheckLevel::All).unwrap();
+            assert!(
+                check.is_valid(),
+                "ref={reference:?} h={h}: invalid {check:?}"
+            );
+            assert_eq!(body.solid_count().unwrap(), 1, "ref={reference:?} h={h}");
+            vols[i] = volume(&body);
+        }
+        assert!(
+            vols[0] > vols[1] && vols[1] > vols[2],
+            "ref={reference:?}: volumes must decrease monotonically: {vols:?}"
+        );
+        if let Some(first_vol) = ref_vol_29 {
+            assert!(
+                (vols[1] - first_vol).abs() <= 1e-4,
+                "ref={reference:?}: h=29 volume {} differs from {first_vol}",
+                vols[1]
+            );
+        } else {
+            ref_vol_29 = Some(vols[1]);
+        }
+    }
 }
 
 /// solidcraft#28340: intersecting a plate whose cylindrical hole carries a coarse vertex

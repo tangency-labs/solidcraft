@@ -223,8 +223,10 @@ Pull requests, merge groups and batches keep the rig's correctness checks (the c
 recorded for the same cases on its own rig run of the main commit the change is merged onto (every
 run on main keeps its `results.json`, 90 days): no build and no repeated run. When main has no
 finished run of that commit (a newer push cancelled it), a main run of a commit with the same kernel
-code and cases counts; failing that, main's last run before it is compared in report-only mode, and
-with none the check is left out with a warning.
+code and cases counts; failing that, main's last run before it is compared, and fails the same way
+(main's changes since passed this check in the merge queue, so a difference is the change's), and
+with none the check is left out with a warning. The base is fetched after the build, so a main run
+still going when the change's run starts has that long to finish.
 
 | A case fails when the change makes it | Measured |
 |---|---|
@@ -240,11 +242,13 @@ Every failure says where the time or the calls went, what it means and what to d
 numbers go to `perf.json` beside `results.json`. Nightly, the verdict goes to the shard's job summary
 and the issue.
 
-**Red means failed, yellow means shown** (#28168). When a check does not block, because CI compared
-with an older main run (`KERNEL_PERF_GATE=older`: a difference may come from main) or the run only
-reports (`warn`, as the nightly does), the report opens with why, a case is marked "shown (not
+**Red means failed, yellow means shown** (#28168). When a check does not block, because the run
+only reports (`warn`, as the nightly does), the report opens with why, a case is marked "shown (not
 blocking)" instead of FAIL, and its annotation is a yellow warning titled "(not blocking)" that says
-why first. A red error annotation always means the check failed. Every finding ends with the
+why first. A red error annotation always means the check failed. A pull request compared with an
+older main run (`KERNEL_PERF_GATE=older`) is blocked like any other: main's changes since passed
+this check in the merge queue, which would fail the same finding, and the report's note says which
+run it compared with. Every finding ends with the
 command that checks its case on your machine, in its annotation and in the job summary:
 
 - **A pull request's finding:** `cargo xtask perf --area <area>` (or `--ladder`) before you push
@@ -284,7 +288,9 @@ the rest. So the rig also compares each case's features, on pull requests and me
 fingerprint, tag and a digest of the bodies after the feature, read from what the commands already
 computed) with main's: up to the first feature whose fingerprint or numbers differ, a feature whose
 bodies changed fails, and no acceptance covers it. The message names the families the feature
-called: raise the one whose operations now give another result. If the feature's own code changed
+called: raise the one whose operations now give another result, by adding one file,
+`crates/kernel/src/result_versions/pending/<family>-<what-changed>.txt`, holding `<family>: <why>`
+(its `README.md`; never edit the table). If the feature's own code changed
 and not the kernel's, change its fingerprint in `fingerprint()` (`crates/doc/src/eval.rs`) instead.
 A main run from before the check recorded no features, so it checks nothing then.
 
