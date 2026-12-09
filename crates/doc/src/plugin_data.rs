@@ -164,9 +164,27 @@ impl Files {
         self.unread.iter().map(|(key, why)| (key.as_str(), why.as_str()))
     }
 
-    /// `doc.open` reports the same omissions the desktop shows.
+    /// `doc.open` keeps the full list, including every omitted name and reason.
     pub fn warnings(&self) -> Vec<String> {
-        self.omitted().map(|(key, why)| format!("Plugin file {key} was not loaded: {why}. Saving would lose plugin data.")).collect()
+        self.omitted()
+            .map(|(key, why)| {
+                format!("Plugin file {key} was not loaded: {why}. Use Save As to keep your changes; the original file won't be overwritten.")
+            })
+            .collect()
+    }
+
+    /// The omitted count and first name/reason for a single desktop or save warning.
+    pub fn omission_summary(&self) -> Option<(usize, &str, &str)> {
+        self.unread.first_key_value().map(|(file, reason)| (self.unread.len(), file.as_str(), reason.as_str()))
+    }
+
+    /// Keep save replies bounded without dropping the full omission evidence from the design.
+    pub fn summary_warning(&self) -> Option<String> {
+        self.omission_summary().map(|(count, file, reason)| {
+            format!(
+                "{count} plugin files were not loaded (first: {file}: {reason}). Use Save As to keep your changes; the original file won't be overwritten."
+            )
+        })
     }
 
     /// Why replacing the source would discard supported data left out while opening.

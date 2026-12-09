@@ -3401,7 +3401,7 @@ fn check_plugin_data_destination(s: &Session, path: &str, design_save: bool) -> 
         }
     }
     if s.doc.plugin_data.protected_sources().any(|source| identities.contains(std::path::Path::new(source))) {
-        return Err(EngineError::Other(format!("{path}: {why}; use file.save_as to save your work to a different file")));
+        return Err(EngineError::Other(format!("{path}: {why}; use Save As to save your work to a different file")));
     }
     Ok(())
 }
@@ -3567,7 +3567,7 @@ fn write_bytes(
             out.not_kept = Some(lost);
         }
     }
-    notes.extend(s.doc.plugin_data.warnings());
+    notes.extend(s.doc.plugin_data.summary_warning());
     if !notes.is_empty() {
         out.warnings.get_or_insert_with(Vec::new).extend(notes);
     }
@@ -4638,7 +4638,7 @@ fn export_to_stamped(
     // A design with components exports as a STEP assembly; otherwise bodies as placed.
     let bytes = if format == Format::Design {
         check_plugin_data_destination(s, path, false)?;
-        warnings.extend(s.doc.plugin_data.warnings());
+        warnings.extend(s.doc.plugin_data.summary_warning());
         if !bodies.is_empty() {
             return Err(bad(cmd, "design JSON exports the complete document; omit bodies"));
         }
@@ -7395,6 +7395,40 @@ Shape { geometry Box { size 2 2 2 } }",
         let reopened = solidcraft_io::read_design(&std::fs::read(json_copy).unwrap()).unwrap();
         assert!(reopened.plugin_data.save_error().is_some());
         assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn plugin_data_open_keeps_all_omissions_but_save_reports_one_summary() {
+        let dir = std::env::temp_dir().join(format!("sc_plugin_data_warning_summary_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut raw: Value = serde_json::from_str(&Document::new("Many omitted files").to_json()).unwrap();
+        let files: std::collections::BTreeMap<_, _> = (0..2048).map(|i| (format!("tool/broken-{i:04}.bin"), "!")).collect();
+        raw["plugin_data"] = json!(files);
+        let path = dir.join("original.json");
+        let original = raw.to_string();
+        std::fs::write(&path, &original).unwrap();
+        let mut session = Session::default();
+        let opened = session.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        let warnings = opened["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 2048, "doc.open retains every omitted name and reason");
+        assert!(warnings.first().unwrap().as_str().unwrap().contains("tool/broken-0000.bin"));
+        assert!(warnings.last().unwrap().as_str().unwrap().contains("tool/broken-2047.bin"));
+        let target = dir.join("copy.sc");
+        session.execute("file.save_as", &json!({"path": target.to_string_lossy()})).unwrap();
+        for command in ["file.save", "file.export"] {
+            let result = session.execute(command, &json!({"path": target.to_string_lossy(), "format": "json"})).unwrap();
+            let warnings = result["warnings"].as_array().unwrap();
+            assert_eq!(warnings.len(), 1, "{command} reports one omission summary");
+            let summary = warnings[0].as_str().unwrap();
+            assert!(summary.contains("2048 plugin files") && summary.contains("tool/broken-0000.bin"), "{summary}");
+            assert!(summary.contains("Use Save As") && !summary.contains("tool/broken-0001.bin"), "{summary}");
+        }
+        assert!(warnings.iter().all(|w| w.as_str().unwrap().contains("Use Save As")));
+        let error =
+            session.execute("file.save_as", &json!({"path": path.to_string_lossy(), "format": "json", "overwrite": true})).unwrap_err().to_string();
+        assert!(error.contains("use Save As") && !error.contains("file.save_as"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -1294,7 +1294,7 @@ impl PluginHost for SolidCraftHost {
                 let resolved = resolve_grant_paths(params, &named).map_err(|e| HostError::PermissionDenied { permission: e.to_string() })?;
                 let folders = folders.iter().cloned();
                 let scope = match solidcraft_io::vfs::current_scope() {
-                    Some(caller) => solidcraft_io::vfs::PathScope::new(folders).intersect(&caller),
+                    Some(caller) => solidcraft_io::vfs::PathScope::new(folders).without_hidden().intersect(&caller),
                     None => solidcraft_io::vfs::PathScope::new(folders).without_hidden(),
                 };
                 (scope, Some(resolved))

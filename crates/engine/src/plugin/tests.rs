@@ -1265,8 +1265,8 @@ fn native_file_commands_preserve_caller_scope_and_default_hidden_restrictions() 
     let actual: Vec<_> = results.iter().map(|(mode, succeeded, written, _)| (*mode, *succeeded, *written)).collect();
     assert_eq!(
         actual,
-        vec![("automatic", false, false), ("unscoped", false, false), ("explicit", true, true)],
-        "native file commands must preserve caller restrictions and default hidden-child policy: {results:?}",
+        vec![("automatic", false, false), ("unscoped", false, false), ("explicit", false, false)],
+        "native file commands must preserve caller restrictions and exclude hidden children even for explicit callers: {results:?}",
     );
 }
 

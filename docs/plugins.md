@@ -1929,8 +1929,8 @@ message catalog (`plugin_error.*`) in the window's language; the command line an
 `allowed`). The engine's own numbers for a stopped run (fuel used and left) go to the debug log.
 
 Native `file` and `doc` commands also stay within the caller's file scope. Plugin grants cannot widen it.
-Automatic/default scopes exclude hidden descendants; explicit caller approval remains effective within the plugin's
-approved folders. Named grants and read-only input grants retain these caller restrictions.
+Plugin scopes exclude hidden descendants, including when the caller explicitly approves a folder.
+Named grants and read-only input grants retain these caller restrictions.
 
 ## Plugin data in a design
 

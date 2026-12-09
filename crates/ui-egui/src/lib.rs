@@ -4932,11 +4932,9 @@ impl SolveApp {
                 self.set_status(message, false);
             }
         }
-        let warnings: Vec<_> =
-            self.session.doc.plugin_data.omitted().map(|(file, reason)| tr!("plugin_data.not_loaded", file = file, reason = reason)).collect();
-        for warning in warnings {
-            self.messages.push(&warning, false, now_ms());
-            self.set_status(warning, false);
+        if let Some((count, file, reason)) = self.session.doc.plugin_data.omission_summary() {
+            let warning = tr!("plugin_data.not_loaded", count = &count.to_string(), file = file, reason = reason);
+            self.set_localized_status(warning, false);
         }
     }
 
