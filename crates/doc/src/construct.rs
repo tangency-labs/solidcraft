@@ -406,10 +406,10 @@ fn construct<'a>(ctx: &Ctx<'a>, id: crate::FeatureId) -> Result<&'a ConstructGeo
         .ok_or_else(|| DocError::Unknown(format!("construction `{}` (it must come earlier in the timeline)", ctx.doc.feature_label(id.0))))
 }
 
-/// The component of the feature that made the construction [`construct`] finds by `name`, whose
-/// frame its geometry is in. A name it does not find reads as the reading feature's component.
-fn construct_owner(ctx: &Ctx, name: &str) -> u64 {
-    ctx.st.construct.iter().find(|c| c.name == name).and_then(|c| ctx.doc.feature(c.feature)).map_or(ctx.component, |f| f.component)
+/// The component of the construction feature `feature`, whose frame its geometry is in. A deleted
+/// feature reads as the reading feature's component.
+fn construct_owner(ctx: &Ctx, feature: u64) -> u64 {
+    ctx.doc.feature(feature).map_or(ctx.component, |f| f.component)
 }
 
 /// The body and face a face reference picks, as the model is now.
@@ -1253,9 +1253,9 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
             Ok(ObjectAt::Plane(ctx.doc.resolve_plane_in(ctx.vals, &plane, ctx.depth + 1, ctx.component, Some(ctx.st))?))
         }
         // A construction point of another component, where that component puts it, as for a plane.
-        g @ GeoRef::ConstructPoint { name } => {
+        g @ GeoRef::ConstructPoint { feature } => {
             let p = point(ctx, g)?;
-            let owner = construct_owner(ctx, name);
+            let owner = construct_owner(ctx, *feature);
             if owner == ctx.component || ctx.doc.occurrences.is_empty() {
                 return Ok(ObjectAt::Point(p));
             }
