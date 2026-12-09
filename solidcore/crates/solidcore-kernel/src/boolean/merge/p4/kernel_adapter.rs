@@ -1694,6 +1694,7 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
             kernels.primary,
             primary,
             self.merge.intersector.copied_edges.iter().copied(),
+            crate::heal::bad_gaps::TrimAvailability::Lazy,
         )?;
         Ok(())
     }

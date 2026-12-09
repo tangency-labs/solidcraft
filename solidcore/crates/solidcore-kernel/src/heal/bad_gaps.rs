@@ -906,7 +906,13 @@ fn try_heal_vertex(
 
 /// A smaller vertex tolerance must still cover the trim ends on all incident
 /// edges, including edges whose own tolerance was already inside the limit.
-fn trim_ends_within(k: &Kernel, b: &Brep, v: VertexId, width: f64) -> Result<bool> {
+fn trim_ends_within(
+    k: &Kernel,
+    b: &Brep,
+    v: VertexId,
+    width: f64,
+    trims: TrimAvailability,
+) -> Result<bool> {
     let point = b.vertex(v)?.point;
     for e in vertex::edges(b, v, None)? {
         let (start, end) = edge::start_end_vertices(b, e)?;
@@ -916,7 +922,10 @@ fn trim_ends_within(k: &Kernel, b: &Brep, v: VertexId, width: f64) -> Result<boo
                 continue;
             }
             let Some(trim) = eu1::uv_trim_curve(b, eu)?.0 else {
-                return Ok(false);
+                if trims == TrimAvailability::Required {
+                    return Ok(false);
+                }
+                continue;
             };
             // Each shared trim is proved on the face of the use which stores it.
             if b.edgeuse(eu)?.uv_trim_curve.is_none() {
@@ -953,6 +962,14 @@ fn trim_ends_within(k: &Kernel, b: &Brep, v: VertexId, width: f64) -> Result<boo
     Ok(true)
 }
 
+/// A constructed face may still need its lazy trims. Its support is certified
+/// against the edge, and every stored trim must fit the smaller tolerance.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrimAvailability {
+    Required,
+    Lazy,
+}
+
 /// Remove excess width only from edge tolerances at or past the body's limit. The edge's
 /// tube covers both the distance to each surface and the distance to every trim;
 /// at each end, the vertex bounds the two incident curve ends' separation by
@@ -962,6 +979,7 @@ pub(crate) fn tighten_wide_tolerances(
     k: &mut Kernel,
     b: &mut Brep,
     candidates: impl IntoIterator<Item = EdgeId>,
+    trims: TrimAvailability,
 ) -> Result<(usize, usize)> {
     let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
     let mut ends = BTreeMap::new();
@@ -981,7 +999,7 @@ pub(crate) fn tighten_wide_tolerances(
         // edge that passes them. An edge any of them refuses is as it was without the gap
         // being read. Where one of them fails with an error the edge's own gap decides, as
         // it did before them: none, the edge is left; a gap, the error stands.
-        let others = match other_needs(k, b, e, limit) {
+        let others = match other_needs(k, b, e, limit, trims) {
             Ok(others) => others,
             Err(err) if err.is_unported_or_cancelled() => return Err(err),
             Err(err) => {
@@ -1028,7 +1046,7 @@ pub(crate) fn tighten_wide_tolerances(
         for e in vertex::edges(b, v, None)? {
             needed = needed.max(b.edge(e)?.tolerance);
         }
-        if needed < limit && trim_ends_within(k, b, v, needed)? {
+        if needed < limit && trim_ends_within(k, b, v, needed, trims)? {
             let edges = vertex::edges(b, v, None)?;
             let faces = super::tolerance_defects::affected_faces(b, &edges, &[v])?;
             if super::tolerance_defects::try_non_regressing_local(k, b, &faces, &edges, |b| {
@@ -1048,18 +1066,22 @@ type OtherNeeds = (f64, Vec<(VertexId, f64)>);
 
 /// The width edge `e` needs for [`tighten_wide_tolerances`] but for its edge/face gap, and the
 /// bounds at its vertices that prove it, or `None` where the edge is not tightened whatever
-/// that gap is: an edge use without its trim, a trim whose gap is not enclosed, a vertex whose
-/// bound is not, or a width of `limit` or more.
-fn other_needs(k: &Kernel, b: &mut Brep, e: EdgeId, limit: f64) -> Result<Option<OtherNeeds>> {
-    // A mated pair can store its common trim on either use.
-    let mut all_trimmed = true;
-    for &eu in &b.edge(e)?.edgeuses {
-        if eu1::is_loop_edgeuse(b, eu)? && eu1::uv_trim_curve(b, eu)?.0.is_none() {
-            all_trimmed = false;
+/// that gap is: a required trim is missing, a stored trim's gap is not enclosed, a vertex's
+/// bound is not enclosed, or the required width reaches `limit`.
+fn other_needs(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    limit: f64,
+    trims: TrimAvailability,
+) -> Result<Option<OtherNeeds>> {
+    if trims == TrimAvailability::Required {
+        // A mated pair can store its common trim on either use.
+        for &eu in &b.edge(e)?.edgeuses {
+            if eu1::is_loop_edgeuse(b, eu)? && eu1::uv_trim_curve(b, eu)?.0.is_none() {
+                return Ok(None);
+            }
         }
-    }
-    if !all_trimmed {
-        return Ok(None);
     }
     let Some(trim_gap) = crate::query::api_queries::edge_trim_gap_bound(k, b, e, limit)? else {
         return Ok(None);
