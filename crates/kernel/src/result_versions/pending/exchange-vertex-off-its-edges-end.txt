@@ -1,0 +1,1 @@
+exchange: a STEP vertex on its face, at an edge whose curve ends off that face, covers its gap from the curve's end as far as the edge's gap asks (#29152)
