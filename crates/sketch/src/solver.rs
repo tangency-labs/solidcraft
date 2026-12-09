@@ -4790,6 +4790,15 @@ fn keep_symmetry_lengths(
 /// a defining point of an infinite line that is a variable, used by no other curve, and not
 /// carried with a group. Whether its slide really moves nothing is up to the rows that read it.
 fn slide_candidates(sk: &Sketch, lay: &Layout, left_out: &[bool]) -> Vec<(usize, usize)> {
+    // How many curves use each point, in one pass over the curves.
+    let mut uses = vec![0_usize; sk.points.len()];
+    for c in &sk.curves {
+        for p in c.kind.point_ids() {
+            if let Some(n) = uses.get_mut(p) {
+                *n = n.saturating_add(1);
+            }
+        }
+    }
     let mut out = Vec::new();
     for (l, curve) in sk.curves.iter().enumerate() {
         let CurveKind::Line { a, b } = curve.kind else { continue };
@@ -4799,7 +4808,7 @@ fn slide_candidates(sk: &Sketch, lay: &Layout, left_out: &[bool]) -> Vec<(usize,
         for p in [a, b] {
             let variable = lay.pvar.get(p).copied().flatten().is_some();
             let carried = left_out.get(p).copied().unwrap_or(false);
-            if variable && !carried && sk.curves.iter().filter(|c| c.kind.uses(p)).count() == 1 {
+            if variable && !carried && uses.get(p).copied() == Some(1) {
                 out.push((p, l));
             }
         }
@@ -4815,7 +4824,7 @@ fn slide_moves_no_row(j: &Mat, points: &[(usize, usize)], d: Vec2) -> bool {
         let (mut value, mut size) = (0.0_f64, 0.0_f64);
         for &(cx, cy) in points {
             let (x, y) = (j.get(r, cx), j.get(r, cy));
-            value += x * d.x + y * d.y;
+            value += cad_geom::sketch::along(Vec2::new(x, y), d);
             size += x.abs() + y.abs();
         }
         value.abs() <= 1e-7 * (1.0 + size)
@@ -5346,11 +5355,17 @@ fn solve_inner(
             if let Some((rows, at)) = &near_rows {
                 poses.push((rows, at.as_slice()));
             }
-            // The point's slide, and the line's direction at each pose.
+            // The point's slide, and the line's direction at each pose. A slide some row reads is
+            // only judged with a pose a short way off to hold it to second order; without one
+            // (a component too large to step, say) it stays a freedom.
             let slides_at = |cols: &[(usize, usize)], l: usize| {
+                let read = cols.iter().any(|&(cx, cy)| (0..j.rows).any(|r| j.get(r, cx) != 0.0 || j.get(r, cy) != 0.0));
+                if read && near_rows.is_none() {
+                    return false;
+                }
                 poses.iter().all(|(m, at)| {
                     let (a, b) = State { sk, lay: &lay, x: at }.line(l);
-                    (b - a).normalized().is_some_and(|d| slide_moves_no_row(m, cols, d))
+                    cad_geom::sketch::line_direction(a, b).is_some_and(|d| slide_moves_no_row(m, cols, d))
                 })
             };
             for &(p, l, v) in &here {
@@ -5374,7 +5389,7 @@ fn solve_inner(
                 }
                 if !floating {
                     let (a, b) = State { sk, lay: &lay, x: base }.line(l);
-                    let Some(d) = (b - a).normalized() else { continue };
+                    let Some(d) = cad_geom::sketch::line_direction(a, b) else { continue };
                     let terms: Vec<(usize, f64)> =
                         [(in_rest(v), -d.y), (in_rest(v + 1), d.x)].into_iter().filter_map(|(c, k)| c.map(|c| (c, k))).collect();
                     let fixed = functional_fixed(&reduced, &terms) && near_pose.is_none_or(|n| functional_fixed(&n.reduced, &terms));

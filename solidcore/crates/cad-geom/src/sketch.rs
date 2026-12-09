@@ -383,9 +383,35 @@ pub fn plane_turned_over(p: &Plane) -> Plane {
     }
 }
 
+/// The unit direction of the line from `a` to `b`, as a sketch's infinite line through them
+/// runs; `None` where they coincide.
+pub fn line_direction(a: Vec2, b: Vec2) -> Option<Vec2> {
+    crate::vec_geom::Vec2Geom::normalized(b - a)
+}
+
+/// How far `v` reaches along the unit direction `d` (`v · d`): what moving a point along `d`
+/// changes a value whose gradient on the point is `v` by, per unit moved.
+pub fn along(v: Vec2, d: Vec2) -> f64 {
+    crate::vec_geom::Vec2Geom::dot(v, d)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A line from (1, 2) to (4, 6) runs along (0.6, 0.8); (5, 5) reaches 7 along it, and a
+    /// gradient across it (-0.8, 0.6) none. Two coinciding points give no direction.
+    #[test]
+    fn a_lines_direction_and_how_far_a_gradient_reaches_along_it() {
+        let d = line_direction(Vec2::new(1.0, 2.0), Vec2::new(4.0, 6.0)).unwrap();
+        assert!(
+            (d.x - 0.6).abs() < 1e-15 && (d.y - 0.8).abs() < 1e-15,
+            "{d:?}"
+        );
+        assert!((along(Vec2::new(5.0, 5.0), d) - 7.0).abs() < 1e-12);
+        assert!(along(Vec2::new(-0.8, 0.6), d).abs() < 1e-15);
+        assert!(line_direction(Vec2::new(3.0, 3.0), Vec2::new(3.0, 3.0)).is_none());
+    }
 
     /// A plane at (1, 2, 3) with x along world y and y along world z: sketch (2, 5) is
     /// (1, 2 + 2, 3 + 5) = (1, 4, 8), and at weight 0.5 its homogeneous form is (0.5, 2, 4, 0.5).
