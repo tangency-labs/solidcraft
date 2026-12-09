@@ -9,7 +9,7 @@ use solidcraft_kernel::api::record::Vec2;
 #[test]
 fn angular_drag_keeps_the_horizontal_construction_line() {
     for live in [false, true] {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = crate::session();
         for (id, params) in [
             ("sketch.create", json!({"plane":"XY"})),
             ("sketch.line", json!({"points":[[0,0],[20,0]],"ids":["reference"],"construction":true})),
@@ -48,7 +48,7 @@ fn an_end_dragged_off_a_horizontal_construction_line_leaves_it_whole() {
     ];
     for construction in through_origin {
         for live in [false, true] {
-            let mut s = solidcraft_engine::Session::default();
+            let mut s = crate::session();
             s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
             for (id, params) in construction.iter().cloned().chain([
                 ("sketch.line", json!({"points":[[10,0],[10,10]],"ids":["l"],"infer":false})),
@@ -87,7 +87,7 @@ fn a_midpoint_line_dragged_off_its_angle_leaves_the_horizontal_line_alone() {
         for (end, to, reached) in
             [("l1.end", [14.0, 3.0], [11.617647, 6.970588]), ("l1.end", [5.0, 12.0], [8.970588, 5.382353]), ("l1.start", [-3.0, -12.0], [-7.5, -4.5])]
         {
-            let mut s = solidcraft_engine::Session::default();
+            let mut s = crate::session();
             for (id, params) in [
                 ("sketch.create", json!({"plane":"XY"})),
                 ("sketch.line", json!({"points":[[-10,-6],[10,6]],"infer":false})),
@@ -221,7 +221,7 @@ fn grab(s: &solidcraft_engine::Session, line: &str, fraction: f64) -> Vec2 {
 
 #[test]
 fn a_live_line_grab_can_move_in_a_large_staircase() {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = crate::session();
     s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
     let mut points = vec![[10, 0], [10, 20]];
     for i in 0..43 {
@@ -252,7 +252,7 @@ fn a_live_line_grab_can_move_in_a_large_staircase() {
 #[test]
 fn a_free_line_grabbed_slightly_off_its_edge_still_translates_rigidly() {
     for from in [Vec2::new(15.0, 12.0), Vec2::new(32.0, 11.0)] {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = crate::session();
         s.execute("sketch.create", &json!({"plane":"XZ"})).unwrap();
         s.execute("sketch.line", &json!({"points":[[10,10],[30,10]],"ids":["free"],"infer":false})).unwrap();
         let to = from + Vec2::new(3.0, 5.0);
@@ -404,7 +404,7 @@ fn the_coupler_edge_follows_with_both_ends_free_to_rotate() {
 /// redundant constraints each), the upper one hanging off the lower one's moving side and tied
 /// to a fixed pivot by a 30 mm rod: one degree of freedom (#4585).
 fn parallelograms() -> solidcraft_engine::Session {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = crate::session();
     let run = |s: &mut solidcraft_engine::Session, id: &str, p: serde_json::Value| {
         s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     };
@@ -480,7 +480,7 @@ fn a_linkage_held_by_redundant_parallelograms_follows_the_cursor() {
 
 #[test]
 fn a_drag_that_would_fling_points_far_away_leaves_them_near_the_sketch() {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = crate::session();
     for (id, params) in [
         ("sketch.create", json!({"plane":"XY"})),
         ("sketch.line", json!({"points":[[2,-27],[-2,22],[-10,-10],[2,13]]})),
@@ -506,7 +506,7 @@ fn a_drag_that_would_fling_points_far_away_leaves_them_near_the_sketch() {
 #[test]
 fn an_end_dragged_past_its_lines_midpoint_leaves_the_line_a_length() {
     for live in [false, true] {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = crate::session();
         for (id, params) in [
             ("sketch.create", json!({"plane":"XY"})),
             ("sketch.line", json!({"points":[[-10,-6],[10,6]],"infer":false})),

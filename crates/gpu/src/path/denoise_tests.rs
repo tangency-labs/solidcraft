@@ -707,7 +707,7 @@ fn gpu_denoise_preflight_reports_limits_without_changing_document() {
     let Some(context) = context() else {
         return;
     };
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.set_render_job_host(Some(solidcraft_render::job::CpuHost::cooperative())).unwrap();
     session.register_render_job_host(solidcraft_render::job::ImageHost::with_executor(Arc::new(Executor { context })).unwrap()).unwrap();
     session.execute("solid.box", &serde_json::json!({"length":2,"width":2,"height":1})).unwrap();

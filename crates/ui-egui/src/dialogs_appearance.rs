@@ -737,14 +737,13 @@ fn target_names(targets: &[Sel]) -> String {
 #[cfg(test)]
 mod tests {
     use cad_values::Vec3;
-    use solidcraft_engine::Session;
 
     use super::*;
     use crate::Services;
     use crate::dialogs::apply_commands;
 
     fn app() -> SolveApp {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0]})).unwrap();
         SolveApp::new(s, Services::default())

@@ -73,10 +73,11 @@ struct Item {
     exact: Option<Exact>,
 }
 
-/// A picked item's record edges or faces, point, or bounded sketch line.
+/// A picked item's record edges or faces, whole body, point, or bounded sketch line.
 enum Exact {
     Edges { body: String, edges: Vec<usize> },
     Faces { body: String, faces: Vec<usize> },
+    Body { body: String },
     Point(Vec3),
     Segment { start: Vec3, end: Vec3 },
 }
@@ -335,7 +336,6 @@ fn face_slot(b: &solidcraft_doc::ModelBody, m: &Mesh, shape: &Shape, pts: &[Vec3
 
 /// `sel` in the placed model `st`.
 fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<Item> {
-    let plain = |geo, dir, json| Some(Item { geo, dir, json, shape: Shape::Other, slot: None, exact: None });
     match sel {
         Sel::Plane { name } => {
             let (point, normal) = plane_named(s, name)?;
@@ -482,7 +482,15 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
                 Err(_) if !perforated => m.measure().volume,
                 Err(_) => return None,
             };
-            plain(Geo::Tris(tris), None, json!({"type": "body", "name": name, "closed": closed, "volume_mm3": closed.then_some(v)}))
+            let exact = Some(Exact::Body { body: name.clone() });
+            Some(Item {
+                geo: Geo::Tris(tris),
+                dir: None,
+                json: json!({"type": "body", "name": name, "closed": closed, "volume_mm3": closed.then_some(v)}),
+                shape: Shape::Other,
+                slot: None,
+                exact,
+            })
         }
         Sel::SketchCurve { id, sketch } => {
             sketch_curve(sketch_of(s, st, *sketch, |sk| sk.curve_index(id).is_some() || sk.wire_index(id).is_some())?, id)
@@ -626,8 +634,9 @@ fn closest(a: &Item, b: &Item) -> Option<(Vec3, Vec3)> {
 }
 
 /// Finds the closest points on exact geometry. The kernel measures body faces, edges and
-/// vertices against one another, and bounded sketch lines against trimmed body faces.
-/// Returns `None` for unsupported pairs and mesh bodies, whose triangles are their geometry.
+/// vertices against one another, bounded sketch lines against trimmed body faces, and two whole
+/// bodies against each other. Returns `None` for unsupported pairs and mesh bodies, whose
+/// triangles are their geometry.
 fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::result::Result<Option<solidcraft_kernel::BodyDistance>, String> {
     use solidcraft_kernel::{BodyDistance, Members, edges_closest, faces_closest, point_closest, segment_closest};
     let body = |name: &str| st.body(name).map(|b| &b.body).ok_or_else(|| format!("no body named '{name}'"));
@@ -660,6 +669,13 @@ fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::re
         }
         (Some(Exact::Faces { body: x, faces }), Some(Exact::Segment { start, end })) => {
             segment_closest(*start, *end, body(x)?, Members::Faces(faces)).map(swap)
+        }
+        // Two whole bodies: the kernel's own minimum distance between their exact faces, edges
+        // and vertices (#28236). A mesh body gives `None`, and keeps the display mesh's answer.
+        (Some(Exact::Body { body: x }), Some(Exact::Body { body: y })) => {
+            let (a, b) = (body(x)?, body(y)?);
+            let (faces, to): (Vec<usize>, Vec<usize>) = ((0..a.face_count()).collect(), (0..b.face_count()).collect());
+            faces_closest(a, &faces, b, &to)
         }
         _ => Ok(None),
     };
