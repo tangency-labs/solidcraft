@@ -2770,3 +2770,62 @@ fn editing_an_extrude_moves_it_into_a_new_component_and_back() {
     assert_eq!(component_of(&h, "Main"), 0);
     assert!(!h.app.session.doc.components.iter().any(|c| c.id == component));
 }
+
+/// The end of another sketch's line picked as To Object stays that sketch's point (#29553):
+/// 0.59.0 sent the place it snapped to, so the extrude kept that height when a dimension moved
+/// the point. The extrude here was saved that way, to (30, 0, 25). Reopened, the side sketch's
+/// line is hovered, which wakes its ends, and its top end is clicked into To Object: the command
+/// gets `{sketch, point}`, and the extrude follows the point to 40 mm. It reopens with the point.
+#[test]
+fn a_picked_sketch_point_to_object_follows_the_point() {
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    use solidcraft_engine::doc::construct::GeoRef;
+    use solidcraft_engine::geom::Vec3Geom as _;
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("parameters.add", json!({"name":"H","expression":"25 mm"})).unwrap();
+    // On XZ the sketch's y runs down the world's Z: the line stands from z 5 to z 25 at x 30.
+    let side = h.app.run("sketch.create", json!({"plane":"XZ","name":"Side"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points":[[30,-5],[30,-25]],"ids":["post"],"infer":false})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["origin","post.end"],"type":"horizontal","value":"30"})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["origin","post.end"],"type":"vertical","value":"H"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let top = solidcraft_engine::doc::construct::sketch_point_position(&state, side, "post.end").unwrap();
+    assert!(top.dist(Vec3::new(30.0, 0.0, 25.0)) < 1e-6, "{top:?}");
+    let mut h = make_in(h, json!({"to":[30, 0, 25]}));
+    assert_eq!(extent(&h).to_ref, None, "saved as the place");
+    open(&mut h);
+    let d = h.app.dialog.as_mut().unwrap();
+    let to = d.inputs.iter().position(|i| i.label == "To Object").expect("the To Object input");
+    d.inputs[to].items.clear();
+    d.active = to;
+    h.call("ui.view", json!({"view":"home"}));
+    h.settle();
+    h.app.cam.target = Vec3::new(15.0, 0.0, 12.0);
+    h.app.cam.distance = 160.0;
+    h.frames(4);
+    // Over the line, then onto its top end, which the line woke.
+    h.step(&json!({"move":{"world":[30, 0, 15]}})).unwrap();
+    h.step(&json!({"move":{"world":[30, 0, 25]}})).unwrap();
+    h.step(&json!({"click":{"world":[30, 0, 25]}})).unwrap();
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    // The reopened extrude is redefined with its parameters.
+    let commands = crate::dialogs::apply_commands(&h.app, d).unwrap();
+    assert_eq!(commands[0].1["params"]["to"], json!({"sketch": side, "point": "post.end"}), "{commands:?}");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    assert_eq!(extent(&h).to_ref.map(|r| r.0), Some(GeoRef::SketchPoint { sketch: side, point: "post.end".into() }));
+    h.app.run("parameters.change", json!({"name":"H","expression":"40 mm"})).unwrap();
+    h.frames(2);
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let volume = solidcraft_engine::doc::kernel::measure(&state.body("Main").unwrap().body).unwrap().volume;
+    assert!((volume - 4000.0).abs() < 1e-6, "10 x 10 x 40 mm: {volume}");
+    open(&mut h);
+    let d = h.app.dialog.as_ref().unwrap();
+    let picked = d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()).cloned();
+    assert_eq!(picked, Some(Sel::ExternalSketchPoint { sketch: side, id: "post.end".into() }));
+}

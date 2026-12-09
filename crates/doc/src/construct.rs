@@ -1216,14 +1216,15 @@ pub(crate) fn plane(ctx: &Ctx, g: &GeoRef) -> Result<Plane> {
 /// Where an extrude's To / From Object reference ([`crate::ObjectRef`]) is now.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ObjectAt {
-    /// A construction point or the origin.
+    /// A construction point, a sketch point or the origin.
     Point(Vec3),
     /// An origin or construction plane.
     Plane(Plane),
 }
 
-/// [`ObjectAt`] of `r` in the model `ctx.st`. A construction plane later in the timeline is
-/// refused: it would be read as it is defined, and moving it would not rebuild the extrude.
+/// [`ObjectAt`] of `r` in the model `ctx.st`. A construction plane or a sketch later in the
+/// timeline is refused: it would be read as it is defined, and moving it would not rebuild the
+/// extrude.
 pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
     use crate::walk::Walk;
     let mut later = None;
@@ -1245,10 +1246,22 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
             let plane = crate::eval::construction_planes_in_frame(ctx.doc, ctx.st, ctx.component, plane)?;
             Ok(ObjectAt::Plane(ctx.doc.resolve_plane_in(ctx.vals, &plane, ctx.depth + 1, ctx.component, Some(ctx.st))?))
         }
-        // A construction point of another component, where that component puts it, as for a plane.
-        g @ GeoRef::ConstructPoint { name } => {
+        // A construction point, or a point of another sketch (#29553), where its component puts
+        // it, as for a plane: the end follows the point when the design changes.
+        g @ (GeoRef::ConstructPoint { .. } | GeoRef::SketchPoint { .. }) => {
+            let owner = match g {
+                GeoRef::ConstructPoint { name } => construct_owner(ctx, name),
+                GeoRef::SketchPoint { sketch, .. } => {
+                    // Not drawn yet where the timeline stands: refused, as a later plane is.
+                    if ctx.st.sketch(*sketch).is_none() {
+                        let name = ctx.doc.feature(*sketch).map_or_else(|| sketch.to_string(), |f| f.name.clone());
+                        return Err(bad(format!("`{name}` must come before the feature that uses it in the timeline")));
+                    }
+                    ctx.doc.feature(*sketch).map_or(ctx.component, |f| f.component)
+                }
+                _ => ctx.component,
+            };
             let p = point(ctx, g)?;
-            let owner = construct_owner(ctx, name);
             if owner == ctx.component || ctx.doc.occurrences.is_empty() {
                 return Ok(ObjectAt::Point(p));
             }
@@ -1260,7 +1273,7 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
             Ok(ObjectAt::Point(affine::apply_point(&relative, p.into()).into()))
         }
         GeoRef::Origin => Ok(ObjectAt::Point(point(ctx, &GeoRef::Origin)?)),
-        _ => Err(bad("not supported yet: To / From Object on this reference; give a plane or a construction point")),
+        _ => Err(bad("not supported yet: To / From Object on this reference; give a plane, a construction point or a sketch point")),
     }
 }
 

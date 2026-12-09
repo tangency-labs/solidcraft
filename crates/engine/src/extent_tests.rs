@@ -1533,6 +1533,44 @@ fn extrude_to_a_construction_point_follows_it() {
     assert_block(&mut s, "Post", (20.0 * 10.0 * 40.0, 0.0, 40.0));
 }
 
+/// To and From Object on points of another sketch end on the planes through them, parallel to
+/// the profile, and follow the points when a dimension moves them, also after a save and reload
+/// (#29553): the extrude keeps the points, not where they were when they were picked. A sketch
+/// later in the timeline is refused.
+#[test]
+fn extrude_between_points_of_another_sketch_follows_them() {
+    let mut s = base_rectangle();
+    run(&mut s, "parameters.add", json!({"name": "F", "expression": "5 mm"}));
+    // On XZ, beside the profile: the sketch's y runs down the world's Z, so the points sit at
+    // negative y to stand above the profile.
+    let side = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Side"}))["sketch"].as_u64().unwrap();
+    for (x, h) in [(50, "F"), (60, "H")] {
+        let point = run(&mut s, "sketch.point", json!({"point": [x, -10]}))["point"].as_str().unwrap().to_string();
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", point], "type": "horizontal", "value": x.to_string()}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", point], "type": "vertical", "value": h}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let params = json!({"sketch": "Base", "from": {"sketch": side, "point": "p1"}, "to": {"sketch": side, "point": "p2"}, "body_name": "Post"});
+    let post = run(&mut s, "solid.extrude", params.clone())["feature"].as_u64().unwrap();
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 20.0, 5.0, 25.0));
+    let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let mut cold = Session::new(doc);
+    for current in [&mut s, &mut cold] {
+        run(current, "parameters.change", json!({"name": "H", "expression": "40 mm"}));
+        run(current, "parameters.change", json!({"name": "F", "expression": "8 mm"}));
+        assert_block(current, "Post", (20.0 * 10.0 * 32.0, 8.0, 40.0));
+    }
+    // A sketch drawn after the extrude is not there yet where the extrude stands.
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Later"}));
+    run(&mut s, "sketch.point", json!({"point": [50, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let later = s.doc.find_feature("Later").unwrap().id;
+    let mut params = params;
+    params["to"] = json!({"sketch": later, "point": "p1"});
+    let err = s.execute("timeline.redefine", &json!({"feature": post, "command": "solid.extrude", "params": params})).unwrap_err().to_string();
+    assert!(err.contains("must come before"), "{err}");
+}
+
 /// From Object on one construction plane and To Object on another: the extrusion runs between
 /// them and follows both (#8527).
 #[test]
