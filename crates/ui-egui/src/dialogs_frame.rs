@@ -1848,10 +1848,13 @@ fn path_point(s: &Session, sel: &Sel) -> Option<cad_values::Vec3> {
             let (sketch, point) = id.split_once(':')?;
             crate::primitive_placement::world_point(s, &Sel::ExternalSketchPoint { sketch: sketch.parse().ok()?, id: point.to_string() })
         }
-        Sel::ConstructionPoint { name } => match s.world_state().ok()?.construct.iter().find(|c| c.name == *name)?.geom {
-            solidcraft_engine::doc::construct::ConstructGeom::Point(p) => Some(p),
-            _ => None,
-        },
+        // The point picked, by its feature id when the pick carries one (#28984).
+        Sel::ConstructionPoint { name, feature } => {
+            match s.world_state().ok()?.construct.iter().find(|c| feature.map_or(c.name == *name, |id| c.feature == id))?.geom {
+                solidcraft_engine::doc::construct::ConstructGeom::Point(p) => Some(p),
+                _ => None,
+            }
+        }
         _ => crate::primitive_placement::world_point(s, sel),
     }
 }
@@ -2159,7 +2162,7 @@ pub fn trim_commands(app: &SolveApp, t: &Trim, inputs: &[SelInput], extra: &Map<
             (None, face @ Sel::Face { point, .. }) => json!({
                 "plane": crate::sketch_attachment_ui::face_plane(app, face).unwrap_or_else(|| json!({"face": [point.x, point.y, point.z]}))
             }),
-            (None, Sel::Plane { name }) => json!({"plane": name}),
+            (None, Sel::Plane { name, feature }) => json!({"plane": Sel::pick_key(name, *feature)}),
             // A point: the end square to the member through it.
             (None, pick) if is_point(pick) => {
                 let fixed = t.point_refs.iter().find(|(s, _)| s == pick).map(|(_, r)| r.clone());
@@ -2198,7 +2201,7 @@ pub fn trim_commands(app: &SolveApp, t: &Trim, inputs: &[SelInput], extra: &Map<
 
 /// The body of a member in the current model, by its feature and line.
 fn body_of(app: &SolveApp, r: &TrimMemberRef) -> Option<String> {
-    let id = app.session.doc.find_feature(&r.feature)?.id;
+    let id = app.session.doc.feature(r.feature.0)?.id;
     let st = app.session.model.state();
     let record = st.frame_members.iter().find(|m| m.feature == id && m.line == r.line)?;
     st.body(&record.body).filter(|b| b.feature == id).map(|b| b.name.clone())
@@ -2216,9 +2219,9 @@ pub fn trim_for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec
     for target in to {
         match target {
             TrimTarget::Member { member, side: None } if let Some(name) = body_of(app, member) => picks.push(Sel::Body { name }),
-            TrimTarget::Plane { plane: PlaneRef::Origin { name } } => picks.push(Sel::Plane { name: name.clone() }),
+            TrimTarget::Plane { plane: PlaneRef::Origin { name } } => picks.push(Sel::Plane { name: name.clone(), feature: None }),
             TrimTarget::Plane { plane: PlaneRef::Construction { feature, placement: None } } if let Some(f) = app.session.doc.feature(feature.0) => {
-                picks.push(Sel::Plane { name: f.name.clone() })
+                picks.push(Sel::Plane { name: f.name.clone(), feature: Some(f.id) })
             }
             TrimTarget::Member { member, side } => {
                 t.kept.push(json!({"member": {"feature": member.feature.to_string(), "line": member.line}, "side": side}))

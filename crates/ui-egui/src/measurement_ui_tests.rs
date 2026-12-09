@@ -203,7 +203,8 @@ fn a_datum_plane_and_a_point_measure_their_distance() {
     h.app.set_origin_shown(false);
     h.app.ui.show_browser = false;
     h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Box"})).unwrap();
-    h.app.session.selection = vec![Sel::Plane { name: "XY".into() }, Sel::Vertex { body: "Box".into(), point: [5.0, 5.0, 10.0].into() }];
+    h.app.session.selection =
+        vec![Sel::Plane { name: "XY".into(), feature: None }, Sel::Vertex { body: "Box".into(), point: [5.0, 5.0, 10.0].into() }];
     h.app.start("inspect.measure");
     h.settle();
     let d = result(&h)["distance_mm"].as_f64().unwrap();

@@ -8,15 +8,16 @@
 //! The router's own parts live here: [`held_kernel`], the registration of the kernels compiled in;
 //! [`which`], the kernel that runs each operation; and the families whose dispatch moved up
 //! ([`affine`], [`assemble`], [`curves`], [`developables`], [`dxf`], exchange ([`step_string`],
-//! [`step_brep_with_forms`]), [`hatch`], [`morph`], [`nets`], [`planar`], [`points`], [`probe`],
-//! [`profiles`], [`projection`], [`query`], [`runtime`], [`sections`], [`tessellate`], [`threads`];
-//! the primitives, [`box_solid`] and its kind; the extrusions and revolutions, [`extrude`],
-//! [`revolve`] and their kinds; the [`boolean`]; the fillets and chamfers, [`fillet`], [`chamfer`]
-//! and their kinds; [`shell`], [`thicken`], [`offset_faces`], [`transform_face`], [`draft`]; the
-//! splits and [`trim_keep`]; the sweeps, [`sweep`] and its kinds, and the lofts, [`loft`] and its
-//! kinds; the sheets made from curves, [`extrude_sheet`] and its kin; the model cache's
-//! [`decode_native_body`]; what a report says of the route, [`kernel_route`] and its kin; the
-//! blends solidcore's adapter used to route part-way through, [`fillet_g2`] and its kin), each
+//! [`step_brep_with_forms`]), [`form_maths`], [`hatch`], [`morph`], [`nets`], [`planar`],
+//! [`points`], [`probe`], [`profiles`], [`projection`], [`query`], [`runtime`], [`sections`],
+//! [`tessellate`], [`threads`]; the primitives, [`box_solid`] and its kind; the extrusions and
+//! revolutions, [`extrude`], [`revolve`] and their kinds; the [`boolean`]; the fillets and
+//! chamfers, [`fillet`], [`chamfer`] and their kinds; [`shell`], [`thicken`], [`offset_faces`],
+//! [`transform_face`], [`draft`]; the splits and [`trim_keep`]; the sweeps, [`sweep`] and its
+//! kinds, and the lofts, [`loft`] and its kinds; the sheets made from curves, [`extrude_sheet`] and
+//! its kin; the model cache's [`decode_native_body`]; what a report says of the route,
+//! [`kernel_route`] and its kin; the blends solidcore's adapter used to route part-way through,
+//! [`fillet_g2`] and its kin), each
 //! calling a kernel's adapter through the kernel interface. Every other item is still the
 //! adapter's, re-exported under the path it always had (§12, step 10: the split moved the code and
 //! changed no caller); an item defined here shadows the adapter's of the same name. The rest of the
@@ -24,7 +25,8 @@
 //!
 //! Some calls kernel-api has no method for yet are plain forwards to solidcore's adapter, whose
 //! version stays the one implementation: the closest point on a body, [`point_closest`]; the cap
-//! check after a split, [`splitface::has_cap_at`]; joining pieces, [`ops::join_pieces`].
+//! check after a split, [`splitface::has_cap_at`]; joining pieces, [`ops::join_pieces`]; the rigid
+//! transform, [`transform`]; the offset of faces picked by index, [`surfaces::offset_faces`].
 //!
 //! solidcore comes with the `solidcore` feature, on by default. Without it (the stub build that
 //! `cargo xtask kernel-stub` reads, §3 "The acceptance test") the router has no kernel: no
@@ -88,6 +90,7 @@ pub mod evaluate;
 /// Open CASCADE beside solidcore, for measurement: which kernel runs what it takes.
 #[cfg(feature = "backend-occt")]
 pub mod foreign;
+pub mod form_maths;
 #[cfg(feature = "solidcore")]
 pub mod hatch;
 pub mod held_kernel;
@@ -95,10 +98,10 @@ pub mod held_kernel;
 mod modelling;
 #[cfg(feature = "solidcore")]
 pub use modelling::{
-    boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_sides, chamfer_sides_carrying_face, cylinder, draft, extrude, extrude_planar_regions,
-    extrude_tapered, extrude_tapered_between, extrude_whole_sides, fillet, fillet_each, fillet_removing, fillet_setback, loft, loft_regions,
-    loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, offset_faces, revolve, revolve_joining_arcs,
-    revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, shell, sphere, split_body, split_body_by_faces,
+    boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, cylinder, draft, extrude,
+    extrude_planar_regions, extrude_tapered, extrude_tapered_between, extrude_whole_sides, fillet, fillet_each, fillet_removing, fillet_setback,
+    loft, loft_regions, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, offset_faces, revolve,
+    revolve_joining_arcs, revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, shell, sphere, split_body, split_body_by_faces,
     split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix, sweep_helix_radial,
     sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, thicken, torus, transform_face, trim_keep, wedge,
 };
@@ -119,7 +122,9 @@ pub use solidcraft_kernel_api::fit::{
 pub use solidcraft_kernel_api::validation::Validation;
 /// kernel-api's value types the application names at the root, in every build: the same items the
 /// solidcore adapter re-exports, so the stub build has them too.
-pub use solidcraft_kernel_api::{ChamferSide, Construction, Continuity, DraftCorner, ErrorCode, FilletTurn, RailFit, SweepOrientation, TrimKeep};
+pub use solidcraft_kernel_api::{
+    ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletTurn, RailFit, SweepOrientation, TrimKeep,
+};
 pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
 /// Meshes fitted as solids and repaired, by the kernel that runs the call.
 pub mod mesh_fit;
@@ -129,6 +134,8 @@ pub mod morph;
 pub mod nets;
 #[cfg(feature = "solidcore")]
 pub mod ops;
+#[cfg(feature = "solidcore")]
+pub use ops::transform;
 #[cfg(feature = "solidcore")]
 pub mod planar;
 pub mod points;
@@ -167,6 +174,8 @@ mod surface_ops;
 pub use surface_ops::{
     blend_between, copy_faces, extend, morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces, stitch, unstitch,
 };
+#[cfg(feature = "solidcore")]
+pub mod surfaces;
 #[cfg(feature = "solidcore")]
 pub mod tessellate;
 #[cfg(feature = "solidcore")]

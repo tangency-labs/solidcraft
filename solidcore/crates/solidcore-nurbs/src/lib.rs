@@ -57,35 +57,6 @@ pub const MAX_EVAL_POINTS: usize = 1 << 18;
 /// Basis slots for the highest evaluable degree.
 pub const W: usize = MAX_SPLINE_DEGREE + 1;
 
-/// The one-ulp steps (`solidcore-numerics`), re-exported so `cad_nurbs::next_up` keeps naming
-/// the one copy.
-pub use solidcore_numerics::{next_down, next_up};
-
-/// `x^n` for an integer `n`, the same bits on every target: binary exponentiation from the
-/// low bit of `|n|`, then one reciprocal for a negative `n`. These are the products, in the
-/// order, of `__powidf2` (compiler-builtins, libgcc), which `f64::powi` calls on Linux and
-/// macOS when `n` is not a constant, and of LLVM's expansion of a constant `powi`; on
-/// `*-pc-windows-msvc` `f64::powi` calls the C runtime's `pow(x, n as f64)` instead, which
-/// rounds differently. The kernel takes it as `det::powi`.
-#[must_use]
-#[inline]
-pub fn powi(x: f64, n: i32) -> f64 {
-    let mut base = x;
-    let mut e = n.unsigned_abs();
-    let mut acc = 1.0_f64;
-    loop {
-        if e & 1 != 0 {
-            acc *= base;
-        }
-        e >>= 1;
-        if e == 0 {
-            break;
-        }
-        base *= base;
-    }
-    if n < 0 {
-        1.0 / acc
-    } else {
-        acc
-    }
-}
+/// The one-ulp steps and `powi` (`solidcore-numerics`), re-exported so `solidcore_nurbs::next_up`
+/// and `solidcore_nurbs::powi` keep naming the one copy.
+pub use solidcore_numerics::{next_down, next_up, powi};

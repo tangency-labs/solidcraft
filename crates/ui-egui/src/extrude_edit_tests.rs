@@ -2401,14 +2401,18 @@ fn extrude_body_name_row_shows_for_new_body_and_a_typed_name_is_sent() {
 /// OK keeps it: the extrude still follows the plane when it moves (#8527).
 #[test]
 fn edited_extrude_to_a_reference_shows_it_and_keeps_it() {
-    for (to, shown) in [
-        (json!({"plane":"Ceiling"}), solidcraft_engine::Sel::Plane { name: "Ceiling".into() }),
-        (json!({"construct_point":"Tip"}), solidcraft_engine::Sel::ConstructionPoint { name: "Tip".into() }),
-    ] {
+    for to in [json!({"plane":"Ceiling"}), json!({"construct_point":"Tip"})] {
         let mut h = crate::scenario::Harness::new();
         h.app.run("parameters.add", json!({"name":"H","expression":"25 mm"})).unwrap();
         h.app.run("construct.plane.offset", json!({"base":"XY","offset":"H","name":"Ceiling"})).unwrap();
         h.app.run("construct.point.vertex", json!({"point":{"point":[5,5,25]},"name":"Tip"})).unwrap();
+        // Both are saved by their feature id, so they show with it (#28953).
+        let id = |name: &str| h.app.session.doc.find_feature(name).unwrap().id;
+        let shown = if to.get("plane").is_some() {
+            solidcraft_engine::Sel::Plane { name: "Ceiling".into(), feature: Some(id("Ceiling")) }
+        } else {
+            solidcraft_engine::Sel::ConstructionPoint { name: "Tip".into(), feature: Some(id("Tip")) }
+        };
         let mut h = make_in(h, json!({"to": to}));
         let stored = extent(&h).to_ref;
         assert!(stored.is_some());
@@ -2615,7 +2619,7 @@ fn other_feature_windows_take_a_name_as_the_feature_is_made() {
         let d = h.app.dialog.as_mut().unwrap_or_else(|| panic!("{command}: a window"));
         if command == "solid.mirror" {
             d.inputs[0].items = vec![solidcraft_engine::Sel::Body { name: "Body1".into() }];
-            d.inputs[1].items = vec![solidcraft_engine::Sel::Plane { name: "YZ".into() }];
+            d.inputs[1].items = vec![solidcraft_engine::Sel::Plane { name: "YZ".into(), feature: None }];
         }
         d.extra.insert("feature_edit_name".into(), json!("  Mine "));
         h.frames(2);
@@ -2765,4 +2769,21 @@ fn editing_an_extrude_moves_it_into_a_new_component_and_back() {
     assert!(h.app.dialog.is_none());
     assert_eq!(component_of(&h, "Main"), 0);
     assert!(!h.app.session.doc.components.iter().any(|c| c.id == component));
+}
+
+/// An extrude To Next opens with To Next chosen and keeps it on OK; choosing Distance takes it off.
+#[test]
+fn extent_type_to_next_is_kept_on_an_edit() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":2,"corner":[-5,-5,20],"body_name":"Lid"})).unwrap();
+    let mut h = make_in(h, json!({"to_next":true}));
+    assert!(extent(&h).to_next);
+    open(&mut h);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.extra.get("to_next"), Some(&json!(true)));
+    let (_, p) = crate::dialogs::apply_commands(&h.app, d).unwrap().remove(0);
+    assert_eq!(p["params"].get("to_next"), Some(&json!(true)), "{p}");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    assert!(extent(&h).to_next, "OK keeps To Next");
 }
