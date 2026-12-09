@@ -1232,6 +1232,23 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if *tip != ThreadTip::None {
                 cut_tip(st, &on, (*tip, angle, depth), *cone_tip)?;
             }
+            // A taper thread is tapped in a hole near its drill, not at the pipe's outside diameter
+            // as a pipe is threaded: say so, the thread stays as asked.
+            if let (true, Some(taper), Ok(drill)) = (on.info.internal, on.thread.taper, on.thread.tap_drill()) {
+                let widest = drill + taper * (on.info.end - on.info.start).abs();
+                if 2.0 * on.cyl.radius > widest + 0.05 {
+                    let note = format!(
+                        "this {} mm hole is wider than a {} thread is tapped in (its tap drill is {} mm); the thread is listed as asked",
+                        show_mm(2.0 * on.cyl.radius),
+                        on.info.designation,
+                        show_mm(drill)
+                    );
+                    *warning = Some(match warning.take() {
+                        Some(w) => format!("{w}; {note}"),
+                        None => note,
+                    });
+                }
+            }
             st.threads.push(on.info);
             continue;
         }
