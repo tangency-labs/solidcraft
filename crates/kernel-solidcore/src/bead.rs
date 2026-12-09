@@ -6,7 +6,7 @@
 //! Edges and faces are named by their indices in the body's record, as every other pick is.
 
 pub use solidcore_ops::bead::{
-    AngleRange, BeadStop, BeadStretch, Between, CutShort, End, Meet, MeetRead, Placed, Run, Size, StopCause, legs_and_throat,
+    AngleRange, BeadStop, BeadStretch, Between, CutShort, End, Meet, MeetRead, Placed, PlacedStop, Run, Size, StopCause, legs_and_throat,
 };
 use solidcore_record::Vec3;
 
@@ -125,16 +125,25 @@ fn forms_of(parts: &[&Body]) -> Result<Vec<crate::body::OpsForm>> {
 /// One weld's beads among the separate `parts`, as one body: edges of one part
 /// ([`Placed::Run`]) and joints between two parts' faces ([`Placed::Between`]), the parts named by
 /// their places in `parts` and faces and edges by their record indices; `sagitta`, `spans` and
-/// `ends` as [`weld`]'s. Every part is left as it was.
+/// `ends` as [`weld`]'s. Each joint with a limit in `stops` (one per joint, or none) stops where
+/// the angle between its faces passes it (radians) or a leg runs off its face, and where it
+/// stops comes back with the body (#24180 W20). Every part is left as it was.
 ///
 /// # Errors
-/// As [`weld`]'s, for each joint; a mesh part.
-pub fn weld_among(parts: &[&Body], joints: &[Placed], sagitta: f64, spans: &[[f64; 2]], ends: [End; 2]) -> Result<Body> {
+/// As [`weld`]'s, for each joint; a mesh part; `stops` neither empty nor one per joint.
+pub fn weld_among(
+    parts: &[&Body],
+    joints: &[Placed],
+    sagitta: f64,
+    spans: &[[f64; 2]],
+    ends: [End; 2],
+    stops: &[Option<f64>],
+) -> Result<(Body, Vec<PlacedStop>)> {
     let forms = forms_of(parts)?;
     let pairs: Vec<(&solidcore_ops::Body, &solidcore_ops::Order)> = forms.iter().map(|f| (&f.0, &f.1)).collect();
-    let bead = guard(WHAT, || solidcore_ops::bead::weld_among(&pairs, joints, sagitta, spans, ends).map_err(kernel_error))?;
+    let (bead, stopped) = guard(WHAT, || solidcore_ops::bead::weld_among_within(&pairs, joints, sagitta, spans, ends, stops).map_err(kernel_error))?;
     let (record, _) = bead.to_record().map_err(kernel_error)?;
-    Body::from_record(record)
+    Ok((Body::from_record(record)?, stopped))
 }
 
 /// The angle (radians) between the two faces of the joint `between` among `parts`, at the middle

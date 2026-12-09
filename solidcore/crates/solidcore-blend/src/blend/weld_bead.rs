@@ -1448,11 +1448,47 @@ pub fn beads_among_with_notices(
     ends: [BeadEnd; 2],
     corner: OutsideCorner,
 ) -> Result<(Brep, Vec<BeadNotice>)> {
+    beads_among_within(k, parts, joints, sizes, sagitta, spans, &[], ends, corner)
+}
+
+/// [`beads_among_with_notices`] with each joint's bead only within stretches of it (#24180
+/// W20: a fillet weld round a branch tube on a main tube, two parts, stops where the angle
+/// between the faces passes its limit or a leg runs off its face, [`joint_stretches`]):
+/// `within` is one per joint, or empty; each the joint's stretches, fractions of its length as
+/// `spans` are (`None`: the whole joint), in order and not overlapping. The weld's spans are cut
+/// to them, as [`bead_body_within`] cuts them, a span cut ending in `ends` as any span's end
+/// does. A joint whose stretches hold none of the weld builds nothing. A joint's end is in a
+/// corner only where its own spans reach it, so only a joint cut short of a corner leaves it;
+/// a joint dropped whole leaves the others' corners to the joints still meeting there.
+///
+/// # Errors
+///
+/// Those of [`beads_among`]; native invalid input for `within` neither empty nor one per
+/// joint, a stretch whose ends are not finite, outside `[0, 1]` or in the wrong order, a joint's
+/// stretches out of order or overlapping, and stretches that leave no joint any of the weld.
+#[allow(clippy::too_many_arguments)]
+pub fn beads_among_within(
+    k: &mut Kernel,
+    parts: &mut [&mut Brep],
+    joints: &[BeadJoint],
+    sizes: &[ChamferSize],
+    sagitta: f64,
+    spans: &[BeadSpan],
+    within: &[Option<Vec<[f64; 2]>>],
+    ends: [BeadEnd; 2],
+    corner: OutsideCorner,
+) -> Result<(Brep, Vec<BeadNotice>)> {
     use crate::blend::foot_blend::WELD_FIT_TOLERANCE;
     if joints.is_empty() || sizes.len() != joints.len() {
         return Err(SolidError::invalid_input(
             OP,
             "beads take joints and one size per joint",
+        ));
+    }
+    if !within.is_empty() && within.len() != joints.len() {
+        return Err(SolidError::invalid_input(
+            OP,
+            "one stretch list per joint, or none",
         ));
     }
     for (i, joint) in joints.iter().enumerate() {
@@ -1468,6 +1504,24 @@ pub fn beads_among_with_notices(
             }
         }
     }
+    // each joint's spans within its stretches; a joint left none builds nothing
+    let along = spans_along(spans)?;
+    let (mut kept, mut kept_sizes, mut spans) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, (joint, &size)) in joints.iter().zip(sizes).enumerate() {
+        let mine = within_stretch(&along, within.get(i).and_then(Option::as_deref))?;
+        if !mine.is_empty() {
+            kept.push(joint.clone());
+            kept_sizes.push(size);
+            spans.push(mine);
+        }
+    }
+    if kept.is_empty() {
+        return Err(SolidError::invalid_input(
+            OP,
+            "no joint's stretch holds any of the weld",
+        ));
+    }
+    let (joints, sizes) = (&kept[..], &kept_sizes[..]);
     // the joints' ends, gathered where they lie within the fit tolerance of each other
     let mut found_ends: Vec<(usize, bool, Point3)> = Vec::new();
     for (i, joint) in joints.iter().enumerate() {
@@ -1536,9 +1590,6 @@ pub fn beads_among_with_notices(
             site,
         });
     }
-    let along = spans_along(spans)?;
-    let reached = ends_reached(&along);
-    let spans = vec![along; joints.len()];
     let mut corners = Vec::new();
     for c in found {
         let mut meeting: Vec<usize> = c.ends.iter().map(|e| e.0).collect();
@@ -1550,11 +1601,17 @@ pub fn beads_among_with_notices(
         }
         // a closed joint whose ends both meet others there, as at a vertex: refused where its
         // spans reach both (an end no span reaches is a free end, not in the corner)
-        let [first, last] = reached;
         let active: Vec<usize> = c
             .ends
             .iter()
-            .filter(|&&(_, at_start)| if at_start { first } else { last })
+            .filter(|&&(i, at_start)| {
+                let [first, last] = ends_reached(spans_of(&spans, i));
+                if at_start {
+                    first
+                } else {
+                    last
+                }
+            })
             .map(|e| e.0)
             .collect();
         let mut distinct = active.clone();
@@ -2719,21 +2776,10 @@ pub fn bead_stretches(
     max_angle: f64,
     legs: Option<[f64; 2]>,
 ) -> Result<Vec<BeadStretch>> {
-    if !max_angle.is_finite() {
-        return Err(SolidError::invalid_input(
-            OP,
-            "an angle that is not a number",
-        ));
-    }
     let interval = edge::interval(target, edge_id)?;
-    let (lo, hi) = (interval.min(), interval.max());
     // the evaluation copy: a curve borrowed from the edge record measures no length
     let curve = edge::evaluation_curve(target, edge_id)?
         .ok_or_else(|| SolidError::invalid_input(OP, "an edge with no curve"))?;
-    let length = curve.length(k, &interval, LENGTH_ACCURACY)?;
-    if length.is_nan() || length <= 0.0 {
-        return Err(SolidError::invalid_input(OP, "an edge of no length"));
-    }
     // the toes' check: the foot blend, and a copy of the part the toes are classified on
     let mut toes = match legs {
         Some(legs) => Some((
@@ -2743,15 +2789,115 @@ pub fn bead_stretches(
         )),
         None => None,
     };
+    stretches_along(
+        k,
+        &curve,
+        &interval,
+        max_angle,
+        &mut |t| {
+            let [a, b] = bead_pair(k, target, edge_id, pair, t)?;
+            let (a, b) = (a.into, b.into);
+            Ok(det::atan2(a.cross(b).length(), a.dot(b)))
+        },
+        &mut |t| match toes.as_mut() {
+            Some((blend, copy, legs)) => blend.toes_on_faces_at(k, copy, *legs, t),
+            None => Ok(true),
+        },
+    )
+}
+
+/// [`bead_stretches`] for any joint of [`beads_among`] (#24180 W20: a fillet weld round a
+/// branch tube on a main tube, the two tubes two parts): on an edge of one part
+/// ([`BeadJoint::Edge`]) [`bead_stretches`]' own; between two faces of two parts
+/// ([`BeadJoint::Faces`]) the angle between the supports read along the joint as
+/// [`crate::blend::foot_blend::FootBlend::angle_at`] reads it, and with `legs` the toes
+/// classified each on its own part's face
+/// ([`crate::blend::foot_blend::FootBlend::toes_on_bodies_at`]). Each stretch is fractions of
+/// the joint's length along its foot blend's leader over its interval (the joint's curve, in
+/// its own parameter), as [`beads_among`] places a span on it. Every part is only read: the toes
+/// are classified on a standing copy of each.
+///
+/// shortcut: sampled as [`bead_stretches`] is (see there).
+///
+/// # Errors
+///
+/// Those of [`bead_stretches`]; native invalid input for a joint naming a part not given;
+/// those of the joint's foot blend ([`crate::blend::foot_blend::FootBlend::of_faces`]).
+pub fn joint_stretches(
+    k: &Kernel,
+    parts: &[&mut Brep],
+    joint: &BeadJoint,
+    max_angle: f64,
+    legs: Option<[f64; 2]>,
+) -> Result<Vec<BeadStretch>> {
+    let [a, b] = match joint {
+        BeadJoint::Edge { body, edge, pair } => {
+            return bead_stretches(k, part(parts, *body)?, *edge, *pair, max_angle, legs)
+        }
+        BeadJoint::Faces { bodies, .. } => *bodies,
+    };
+    let blend = joint.blend(k, parts)?;
+    let mut copies = [
+        part(parts, a)?.clone_standing_for_self()?,
+        part(parts, b)?.clone_standing_for_self()?,
+    ];
+    let curve = Curve::from(blend.leader().clone());
+    stretches_along(
+        k,
+        &curve,
+        blend.interval(),
+        max_angle,
+        &mut |t| blend.angle_at(k, t),
+        &mut |t| match legs {
+            Some(legs) => {
+                let [first, second] = &mut copies;
+                blend.toes_on_bodies_at(k, [first, second], legs, t)
+            }
+            None => Ok(true),
+        },
+    )
+}
+
+/// The stretches of a joint (`curve` over `interval`) a bead may run on, in order: where
+/// `angle_at` (radians) is at most `max_angle` and `toes_at` holds ([`bead_stretches`], whose
+/// sampling and stops these are). A place whose angle is refused as invalid input (no inside
+/// corner there) is past any limit; where every station's is, the first refusal.
+///
+/// shortcut: sampled stations ([`bead_stretches`]), so an excursion between two is missed;
+/// enclose the angle and the toes between stations if a joint that turns that fast is ever met.
+///
+/// # Errors
+///
+/// Native invalid input for a limit that is not finite or a joint of no length; where no
+/// station's angle is read, the first refusal; any other error of `angle_at` and `toes_at`;
+/// those of the arc lengths.
+fn stretches_along(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    max_angle: f64,
+    angle_at: &mut dyn FnMut(f64) -> Result<f64>,
+    toes_at: &mut dyn FnMut(f64) -> Result<bool>,
+) -> Result<Vec<BeadStretch>> {
+    if !max_angle.is_finite() {
+        return Err(SolidError::invalid_input(
+            OP,
+            "an angle that is not a number",
+        ));
+    }
+    let (lo, hi) = (interval.min(), interval.max());
+    let length = curve.length(k, interval, LENGTH_ACCURACY)?;
+    if length.is_nan() || length <= 0.0 {
+        return Err(SolidError::invalid_input(OP, "an edge of no length"));
+    }
     // the first refusal read, and whether any station bounds an inside corner
     let (mut refused, mut read) = (None, false);
     // the angle at `t` (none past any limit) and whether the bead may run there
     let mut look = |t: f64| -> Result<(Option<f64>, bool)> {
-        let angle = match bead_pair(k, target, edge_id, pair, t) {
-            Ok([a, b]) => {
+        let angle = match angle_at(t) {
+            Ok(angle) => {
                 read = true;
-                let (a, b) = (a.into, b.into);
-                det::atan2(a.cross(b).length(), a.dot(b))
+                angle
             }
             Err(e) if e.kind() == ErrorKind::InvalidInput => {
                 refused.get_or_insert(e);
@@ -2759,11 +2905,7 @@ pub fn bead_stretches(
             }
             Err(e) => return Err(e),
         };
-        let inside = angle <= max_angle
-            && match toes.as_mut() {
-                Some((blend, copy, legs)) => blend.toes_on_faces_at(k, copy, *legs, t)?,
-                None => true,
-            };
+        let inside = angle <= max_angle && toes_at(t)?;
         Ok((Some(angle), inside))
     };
     // shortcut: sampled stations (see above), so an excursion between two is missed; enclose

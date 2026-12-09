@@ -2244,6 +2244,33 @@ impl FootBlend {
         legs: [f64; 2],
         t: f64,
     ) -> Result<bool> {
+        self.toes_at(k, Toes::One(target), legs, t)
+    }
+
+    /// [`FootBlend::toes_on_faces_at`] with each support's face on its own body (support `i`'s
+    /// face a face of `targets[i]`, as [`FootBlend::of_faces`] makes them), with the same rule
+    /// for a station not made: no toe at the leg is off, any other miss holds. Each target is
+    /// left as it came in; the caller passes standing copies
+    /// ([`Brep::clone_standing_for_self`]), as [`FootBlend::toes_on_bodies`] classifies on.
+    ///
+    /// (not upstream, #24180 W20: a fillet weld round a branch tube on a main tube, two parts,
+    /// stops where its leg runs off its face, `solidcore_blend::blend::weld_bead::joint_stretches`.)
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FootBlend::toes_on_faces_at`].
+    pub fn toes_on_bodies_at(
+        &self,
+        k: &Kernel,
+        targets: [&mut Brep; 2],
+        legs: [f64; 2],
+        t: f64,
+    ) -> Result<bool> {
+        self.toes_at(k, Toes::Two(targets), legs, t)
+    }
+
+    /// [`FootBlend::toes_on_faces_at`] on `targets`, one body or two.
+    fn toes_at(&self, k: &Kernel, mut targets: Toes<'_>, legs: [f64; 2], t: f64) -> Result<bool> {
         check_legs(legs)?;
         // no toe at the leg is off; a station not made otherwise (a solve that does not
         // converge from the root alone) is left to the build, as `toes_held` leaves it
@@ -2256,7 +2283,8 @@ impl FootBlend {
             Err(_) => return Ok(true),
         };
         for (i, side) in self.sides.iter().enumerate() {
-            let (Some(face), Some(&uv), Some(&foot)) = (side.face, s.uv.get(i), s.feet.get(i))
+            let (Some(face), Some(&uv), Some(&foot), Some(target)) =
+                (side.face, s.uv.get(i), s.feet.get(i), targets.get(i))
             else {
                 continue;
             };
