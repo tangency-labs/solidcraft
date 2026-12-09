@@ -70,9 +70,11 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
         if cfg!(target_arch = "wasm32") || caps.pen {
             ui_kit::text(ui, tr!(app, "ui.pen_discovery_hint"), ui_kit::Text::Hint("pen_discovery_hint"));
         }
-        // Only the web app reads pens yet (docs/input-sources.md).
-        #[cfg(target_arch = "wasm32")]
-        super::sketch::check(ui, "pencil_mode", "prefs.pencil_mode", Some("prefs.pencil_navigation_tip"), &mut app.preferences.pencil_mode);
+        // On the desktop, once the platform has reported a pen: where a pen still arrives as a
+        // finger (Windows), Pencil mode would take it for one (docs/input-sources.md).
+        if cfg!(target_arch = "wasm32") || caps.pen {
+            super::sketch::check(ui, "pencil_mode", "prefs.pencil_mode", Some("prefs.pencil_navigation_tip"), &mut app.preferences.pencil_mode);
+        }
         right_click(app, ui);
     });
 }
