@@ -2893,6 +2893,181 @@ fn a_round_notch_a_tolerance_over_a_revolved_cones_seam_is_cut() {
     }
 }
 
+/// SolidCraft's #28719: a sleeve, the cylinder R 22 from z = 0 to 20 with a slot debossed 0.2
+/// into its side at y = 22 and the slot's floor edges chamfered, cuts a band, the ring r 21 to
+/// 22 from z = 4 to 10. Two sleeves: the one SolidCraft's boolean was handed
+/// (`data/issue_28719_sleeve.smb.gz`, the stadium of half circles r 0.5 about x = 0, z = 6 and
+/// 8, chamfered 0.2), and sleeves built here from SolidCraft's debossed ones
+/// (`data/issue_28719_debossed_sleeves.bodies.json.gz`: `slot`, that stadium; `round`, a
+/// circle r 1 about z = 7). SolidCraft wraps the sketch round the wall and fits the slot's
+/// curved walls as splines, which ops has no operation for; the chamfer (mitred), the band and
+/// the cut are built here as SolidCraft builds them.
+///
+/// The band's outside lies on the sleeve's side, so the boolean classifies the sleeve's rim
+/// edges against the sleeve's own curves. A 0.2 chamfer on the 0.2 deep slot meets the rim at
+/// each half circle's apex, and the merge splits the rim edge there. The split trims the edge's
+/// curve in place to the piece the edge keeps, and that curve is the one the rim's
+/// classification reads: an interval on the other piece, its midpoint evaluated after the
+/// split, clamped to the split point, was given the piece it does not run along, and its gap to
+/// that piece measured on the trimmed curve, as the piece's chord (0.707), so the cut was
+/// refused as an intersection loop left open. The merge splits the rim at the apexes when the
+/// sleeve comes through its record, as SolidCraft hands its bodies to the boolean (the
+/// record's order of faces and edge uses; the sleeve as built, or through its SMB, which keeps
+/// the kernel's order, is cut with no vertex there).
+///
+/// The pocket lies wholly inside the band (r >= 21.8, z from 5.5 to 8.5), so the cut is the
+/// cylinder less the sleeve: V = pi 22^2 20 - V(sleeve), each volume read at relative accuracy
+/// 1e-11, so V is within 1e-11 of their sum. For the 0.2 slot V = 0.421859683247021.
+///
+/// The 0.2 chamfer's top rail touches the rim at the apexes and crosses it at a vertex 0.087
+/// from the upper apex. The cut split at the apex keeps the wall between that vertex and the
+/// apex as a face of two edges, the rim's and the rail's, within tolerance of each other (area
+/// under 1e-6). With SolidCraft's sleeve the cut is valid through the geometry tests (level 1),
+/// and the coincident edge tests (level 2, 33 and 34) find that face. With the sleeve built
+/// here, which differs from SolidCraft's by rounding, that face's loop reads turned the wrong
+/// way on its surface (the loop orientation test, level 0, 3), and the boolean refuses the cut
+/// rather than return it, as [`Error::FaceBetweenCoincidentEdges`]: the chamfer is as deep as
+/// the pocket, so its rail meets the wall's rim within tolerance, and a slightly smaller chamfer
+/// builds. Which way that face's loop reads turns on where the two trims fall within the edges'
+/// tolerance band, not on rounding: the loop's signed area on the surface is certified to
+/// 1e-18, but the face's area in space, 5.1e-7 for SolidCraft's sleeve (read the right way) and
+/// 8.3e-8 for the one built here (read the wrong way), is 7% or less of that band, about 7e-6
+/// (4e-5 along the 0.17 loop), so SolidCraft's sleeve is held to either outcome. It is the
+/// chamfer's to place that vertex at the apex. A 0.19 chamfer and the
+/// round pocket stay as they were.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_band_cut_by_a_sleeve_whose_slot_chamfer_meets_its_rim_is_cut() {
+    all_fixes();
+    let band = || {
+        let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+        let ring = [
+            line([21.0, 0.0, 10.0], [22.0, 0.0, 10.0]),
+            line([22.0, 0.0, 10.0], [22.0, 0.0, 4.0]),
+            line([22.0, 0.0, 4.0], [21.0, 0.0, 4.0]),
+            line([21.0, 0.0, 4.0], [21.0, 0.0, 10.0]),
+        ];
+        revolve(&ring, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap()
+    };
+    let whole = PI * 22.0 * 22.0 * 20.0;
+    // the cut, valid through `level`, of `counts`, its volume the closed form's
+    let cut = |what: &str, tool: Body, level: CheckLevel, counts: [usize; 3]| {
+        let want = whole - tool.volume(1e-11).unwrap();
+        let cut = boolean(band(), tool, BooleanOp::Subtract).unwrap().unwrap();
+        let report = cut.check(level).unwrap();
+        assert!(report.is_valid(), "{what}: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1, "{what}");
+        assert_eq!(cut.counts().unwrap(), counts, "{what}");
+        let v = cut.volume(1e-11).unwrap();
+        let bound = 1e-11 * (v + whole);
+        assert!(
+            (v - want).abs() <= bound,
+            "{what}: volume {v}, closed form {want}, bound {bound}"
+        );
+        (cut, v)
+    };
+    let bound = |v: f64| 1e-11 * (v + whole);
+
+    // SolidCraft's sleeve
+    let mut smb = Vec::new();
+    flate2::read::GzDecoder::new(&include_bytes!("data/issue_28719_sleeve.smb.gz")[..])
+        .read_to_end(&mut smb)
+        .unwrap();
+    let sleeve = Body::from_smb(smb, false).unwrap();
+    // The face of two edges reads turned the right way here, but by rounding: the sleeve built
+    // here differs from this one by rounding and its face reads turned the wrong way. So the
+    // cut is either of two outcomes, and no other: valid through the geometry tests, failing
+    // only the coincident edge tests, of the closed form's volume; or the refusal of the face
+    // between coincident edges.
+    let want = whole - sleeve.volume(1e-11).unwrap();
+    let outcome = boolean(band(), sleeve, BooleanOp::Subtract);
+    if let Ok(Some(handed)) = &outcome {
+        let report = handed.check(CheckLevel::Geometry).unwrap();
+        assert!(report.is_valid(), "SolidCraft's sleeve: {}", report.text);
+        assert_eq!(handed.solid_count().unwrap(), 1);
+        assert_eq!(handed.counts().unwrap(), [13, 26, 15]);
+        let v = handed.volume(1e-11).unwrap();
+        assert!((v - want).abs() <= bound(v), "{v} {want}");
+        assert!((v - 0.421_859_683_247_021).abs() <= bound(v), "{v}");
+        let full = handed.check(CheckLevel::All).unwrap();
+        assert_eq!(full.failed_tests(), [33, 34], "{}", full.text);
+    } else {
+        assert!(
+            matches!(outcome, Err(Error::FaceBetweenCoincidentEdges)),
+            "SolidCraft's sleeve: {outcome:?}"
+        );
+    }
+
+    // sleeves built here: the pocket's floor edges, those on the cylinder inside the wall,
+    // chamfered `size`
+    let debossed = traced_operands("issue_28719_debossed_sleeves");
+    let chamfered = |key: &str, size: f64| {
+        let sleeve = debossed(key);
+        let (record, order) = sleeve.to_record().unwrap();
+        let floor: Vec<u32> = (0..record.faces.len())
+            .filter(|&f| {
+                matches!(record.faces[f].surface, Surface::Cylinder { radius, .. } if radius < 22.0)
+            })
+            .map(|f| u32::try_from(f).unwrap())
+            .collect();
+        let edges: Vec<usize> = (0..record.edges.len())
+            .filter(|&e| record.edges[e].uses.iter().any(|u| floor.contains(&u.face)))
+            .collect();
+        let sizes = vec![size; edges.len()];
+        let options = solidcore_ops::BlendOptions {
+            turn: solidcore_ops::Turn::Mitre,
+            ..solidcore_ops::BlendOptions::default()
+        };
+        solidcore_ops::blend_ordered(
+            &sleeve,
+            &order,
+            Blend::Chamfer,
+            &edges,
+            &sizes,
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .unwrap();
+        let report = sleeve.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{key} {size}: {}", report.text);
+        sleeve
+    };
+    let through_record = |b: &Body| {
+        Body::from_record(&b.to_record().unwrap().0, true)
+            .unwrap()
+            .0
+    };
+    for (key, size, built, recorded) in [
+        ("slot", 0.2, [11, 22, 13], None),
+        ("slot", 0.19, [10, 20, 12], Some([10, 20, 12])),
+        ("round", 0.2, [6, 10, 6], Some([8, 14, 8])),
+    ] {
+        let tool = chamfered(key, size);
+        let read = through_record(&tool);
+        let (_, w) = cut(&format!("{key} {size}"), tool, CheckLevel::All, built);
+        if let Some(counts) = recorded {
+            let (_, v) = cut(
+                &format!("{key} {size} read"),
+                read,
+                CheckLevel::Geometry,
+                counts,
+            );
+            assert!((v - w).abs() <= bound(v), "{key} {size}: {v} {w}");
+        } else {
+            // the face of two edges whose loop reads turned the wrong way: refused, by its type
+            let refused = boolean(band(), read, BooleanOp::Subtract);
+            assert!(
+                matches!(refused, Err(Error::FaceBetweenCoincidentEdges)),
+                "{key} {size}: {refused:?}"
+            );
+        }
+        if (key, built) == ("slot", [11, 22, 13]) {
+            assert!((w - 0.421_859_683_247_021).abs() <= bound(w), "{w}");
+        }
+    }
+}
+
 /// SolidCraft's cone of #22814, as `solid.cone` and `solid.fillet` build it (the operands its
 /// boolean was handed, `data/issue_22814_*.smb`): the frustum of
 /// [`a_round_notch_a_tolerance_over_a_revolved_cones_seam_is_cut`], its top rim rounded r 0.05,

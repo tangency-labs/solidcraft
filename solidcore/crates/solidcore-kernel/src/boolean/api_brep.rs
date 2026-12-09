@@ -94,7 +94,7 @@
 //!   [`Brep::refresh_cached_topology`]; nothing else changes.
 
 use crate::boolean::merge::MergeOptions;
-use crate::error::boolean::BooleanStage;
+use crate::error::boolean::{BooleanFailure, BooleanStage};
 use crate::error::{Result, SolidError};
 use crate::geom::a_object::BooleanOperation;
 use crate::kernel::Kernel;
@@ -1202,8 +1202,9 @@ fn is_manifold_solid(brep: &Brep) -> Result<bool> {
 ///
 /// # Errors
 ///
-/// [`SolidError::Failed`] ([`crate::error::boolean::BooleanFailure::Defect`]) for a result
-/// that fails either check; those of the check.
+/// [`SolidError::Failed`] ([`BooleanFailure::Defect`]) for a result that fails either check;
+/// [`SolidError::Failed`] ([`BooleanFailure::FaceBetweenCoincidentEdges`]) for a two-edge face
+/// whose loop turns the wrong way; those of the checks.
 fn solid_result_holds(
     k: &mut Kernel,
     result: &mut Brep,
@@ -1231,6 +1232,30 @@ fn solid_result_holds(
             "the result of two solids keeps faces that bound no material: every region of it \
              is void, so its volume is 0 though faces are left",
         ));
+    }
+    // Not upstream (#28719): a face of the result bounded by one loop of two edges (they join
+    // the same two vertices) has no corner to read its side from, and when the two edges run
+    // within their tolerances of each other its loop can cross itself on the surface. Its
+    // orientation is then read from its trims as the validity check reads it (the loop test of
+    // `check_face`), and a face whose loop it finds turned the wrong way or undecided is the
+    // merge's defect. Such faces are few, so the test costs little.
+    for f in result.face_list().to_vec() {
+        if crate::topology::face::p2::loops(result, f, false, None)?.len() != 1
+            || crate::topology::face::p4::edges(result, f, None, false, None)?.len() != 2
+        {
+            continue;
+        }
+        let tol = result.face(f)?.tolerance;
+        match crate::topology::trimming_tools::check_face(&*k, result, f, tol, None, true) {
+            Ok(()) => {}
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => {
+                return Err(SolidError::boolean(
+                    OP_BOOLEAN,
+                    BooleanFailure::FaceBetweenCoincidentEdges,
+                ));
+            }
+        }
     }
     let mut crowded = Vec::new();
     for e in brep_p1::edges(result, None)? {

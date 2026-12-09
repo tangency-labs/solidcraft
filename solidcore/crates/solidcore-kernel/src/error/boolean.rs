@@ -391,6 +391,14 @@ pub enum BooleanFailure {
         /// The distance of the other B-rep's vertex from the curve where its drop stopped.
         other_gap: f64,
     },
+    /// Not upstream (#28719): the result has a face bounded by one loop of two edges that join
+    /// the same two vertices and run within their tolerances of each other, and its loop, read
+    /// from its trims as the validity check reads it, turns against the face or has no turn:
+    /// the face between the two edges has no side the result can hold. It comes where an edge
+    /// of one operand meets a face of the other tangentially, at a tolerance's distance (a
+    /// chamfer as deep as the pocket it rims, its rail touching the pocket's rim). The message
+    /// is [`Self::FACE_BETWEEN_COINCIDENT_EDGES`]. Class `failed`.
+    FaceBetweenCoincidentEdges,
 }
 
 impl BooleanFailure {
@@ -403,6 +411,15 @@ impl BooleanFailure {
     pub const LOOP_LEFT_OPEN: &'static str = "the intersection loop is left open across the \
         cut: the curves where the two bodies meet do not close within a tolerance the result \
         can carry, so the faces on either side of the gap cannot take one class";
+
+    /// Not upstream (#28719): the message of [`Self::FaceBetweenCoincidentEdges`], what the
+    /// user can change included.
+    pub const FACE_BETWEEN_COINCIDENT_EDGES: &'static str = "the result would keep a face \
+        between two edges that run within their tolerance of each other, so the face has no \
+        side the result can hold: an edge of one body meets a face of the other tangentially, \
+        such as a chamfer or round as deep as the wall it ends on, whose edge then touches the \
+        wall's rim. Make the two clearly meet or clearly miss: a slightly smaller chamfer or \
+        round builds";
 
     /// The entity the failure names, if any.
     #[must_use]
@@ -450,7 +467,8 @@ impl BooleanFailure {
             | Self::EdgeListLimit { .. }
             | Self::CoincidentFacesNotSettled { .. }
             | Self::IntervalEdgeNotMade
-            | Self::OverlapGroupNotReplaced => None,
+            | Self::OverlapGroupNotReplaced
+            | Self::FaceBetweenCoincidentEdges => None,
         }
     }
 
@@ -493,7 +511,8 @@ impl BooleanFailure {
             | Self::TreeOperatorWithoutOperands
             | Self::UnknownTreeOperator { .. }
             | Self::VertexInNoRegion
-            | Self::VertexPairNotDropped { .. } => SM_ERR,
+            | Self::VertexPairNotDropped { .. }
+            | Self::FaceBetweenCoincidentEdges => SM_ERR,
             Self::EdgeWithoutCurve
             | Self::EntityMissing { .. }
             | Self::FaceWithoutSurface
@@ -538,7 +557,8 @@ impl BooleanFailure {
             | Self::SolidLeaks { .. }
             | Self::StageFailed { .. }
             | Self::TreeBooleanFailed
-            | Self::VertexInNoRegion => ErrorKind::Failed,
+            | Self::VertexInNoRegion
+            | Self::FaceBetweenCoincidentEdges => ErrorKind::Failed,
             Self::Defect { .. } => ErrorKind::StageFailed,
             Self::DegenerateCurveOnEdges
             | Self::EdgeListLimit { .. }
@@ -606,6 +626,7 @@ impl core::fmt::Display for BooleanFailure {
             Self::EdgeMergeOverreaches { .. } | Self::LoopLeftOpenAcrossCut { .. } => {
                 f.write_str(Self::LOOP_LEFT_OPEN)
             }
+            Self::FaceBetweenCoincidentEdges => f.write_str(Self::FACE_BETWEEN_COINCIDENT_EDGES),
             Self::EdgeNotSplit => f.write_str(
                 "the edge was not split at the parameter the intersector picked: the split \
                  finds it at an end of the edge",

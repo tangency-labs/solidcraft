@@ -435,6 +435,12 @@ pub enum Error {
     /// one class (`docs/booleans.md` §8). The operation refuses rather than return a body
     /// that keeps or drops a face set wholesale. Status `SM_ERR`.
     LoopLeftOpen(OpenLoop),
+    /// Not upstream (#28719): a Boolean whose result would keep a face between two edges that
+    /// run within their tolerance of each other (the kernel's
+    /// `BooleanFailure::FaceBetweenCoincidentEdges`): an edge of one operand meets a face of the
+    /// other tangentially, such as a chamfer as deep as the pocket it rims. The operation
+    /// refuses rather than return a body that fails the validity check. Status `SM_ERR`.
+    FaceBetweenCoincidentEdges,
     /// A record the conversion cannot carry to the kernel, and why.
     Record(String),
     /// The kernel panicked; the session caught it: the call, then the panic's message.
@@ -739,6 +745,7 @@ impl Error {
             Error::ChangedMeanwhile => "ChangedMeanwhile",
             Error::NotOneFoot { .. } => "NotOneFoot",
             Error::LoopLeftOpen(..) => "LoopLeftOpen",
+            Error::FaceBetweenCoincidentEdges => "FaceBetweenCoincidentEdges",
             Error::Record(..) => "Record",
             Error::Internal(..) => "Internal",
             Error::Unported(..) => "Unported",
@@ -1619,6 +1626,9 @@ impl std::fmt::Display for Error {
             Error::LoopLeftOpen(_) => f.write_str(
                 solidcore::error::boolean::BooleanFailure::LOOP_LEFT_OPEN,
             ),
+            Error::FaceBetweenCoincidentEdges => f.write_str(
+                solidcore::error::boolean::BooleanFailure::FACE_BETWEEN_COINCIDENT_EDGES,
+            ),
             Error::NotOneFoot { found } => write!(
                 f,
                 "a classification found {found} nearest points on the face's surface, where one is needed"
@@ -1771,6 +1781,14 @@ fn typed(e: SolidError) -> Error {
                 operation: e.operation(),
                 reason: MassFailure::MESH_VOLUME_SIGN_UNCERTAIN_REASON,
             }
+        }
+        // Not upstream (#28719): a face between two coincident edges, by its type
+        e if matches!(
+            e.boolean_failure(),
+            Some(BooleanFailure::FaceBetweenCoincidentEdges)
+        ) =>
+        {
+            Error::FaceBetweenCoincidentEdges
         }
         // a Boolean whose intersection loop is left open across the cut, by its type
         e if matches!(
