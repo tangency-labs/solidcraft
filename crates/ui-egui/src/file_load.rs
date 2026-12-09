@@ -60,6 +60,10 @@ pub enum Kind {
     ExportMesh,
     /// Export a sheet of the open drawing to a file or a control-channel reply.
     ExportSheet,
+    /// File › Export and a body's right-click Export… (`file.export`, `file_load::export`). With
+    /// `status_error`, a failure is said again on the status line after the command's own
+    /// message, as File › Export always said it; the right-click one leaves the command's.
+    Export { status_error: bool },
     /// Read the active design's linked designs again (`component.update_links`, with the
     /// request's options: `component` or `components` reads only those links).
     UpdateLinks,
@@ -71,7 +75,7 @@ impl Kind {
     /// An export: it runs on a copy of the design, never adopts the worker's session, and once it has
     /// published its file it is finished, whatever a late Cancel says.
     fn exports(&self) -> bool {
-        matches!(self, Kind::ExportDxf | Kind::ExportMesh | Kind::ExportSheet)
+        matches!(self, Kind::ExportDxf | Kind::ExportMesh | Kind::ExportSheet | Kind::Export { .. })
     }
 }
 
@@ -236,6 +240,7 @@ impl Request {
             // Printing writes the whole drawing's PDF that asks for actual size.
             Kind::ExportSheet if self.print => ("drawing.print", Value::Object(self.options.clone())),
             Kind::ExportSheet => ("drawing.export", Value::Object(self.options.clone())),
+            Kind::Export { .. } => ("file.export", self.params()),
             Kind::UpdateLinks => ("component.update_links", Value::Object(self.options.clone())),
             Kind::ReloadCloud => ("pointcloud.reload", Value::Object(self.options.clone())),
         }
@@ -720,7 +725,7 @@ pub(crate) struct FileOperation {
 /// The long work inside one feature the running request is in (a large STEP file read), if any.
 fn work(r: &Running) -> Option<(&'static str, usize, usize)> {
     let phase = r.phase.load(Ordering::Relaxed);
-    r.work().filter(|(_, d, t)| matches!(r.request.kind, Kind::ExportDxf | Kind::ExportMesh) || (phase == 0 && d < t))
+    r.work().filter(|(_, d, t)| matches!(r.request.kind, Kind::ExportDxf | Kind::ExportMesh | Kind::Export { .. }) || (phase == 0 && d < t))
 }
 
 fn steps(r: &Running) -> Option<(usize, usize)> {
@@ -942,6 +947,13 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
                 }
                 r
             }
+            // As it always ran here: `run` gives the command's own echo and failure message.
+            Kind::Export { .. } => {
+                let (command, params) = request.command();
+                let r = app.run(command, params);
+                say_export(app, &request, &r);
+                r
+            }
             Kind::UpdateLinks | Kind::ReloadCloud => {
                 let (command, params) = request.command();
                 solidcraft_engine::io::vfs::allowing_hosts(&request.allow_hosts, || app.run(command, params))
@@ -964,6 +976,59 @@ fn report_export(app: &mut SolveApp, request: &Request, result: &Value) {
     } else if !request.path.is_empty() {
         app.set_localized_status(crate::drawing_workspace::export::saved_status(crate::display_user_path(&request.path), result), false);
     }
+}
+
+/// File › Export (`status_error`) or a body's right-click Export… to `path`, with `file.export`'s
+/// `params`: on a copy of the design on the file worker, as Save As Mesh is ([`Kind::Export`]),
+/// so a large STEP file no longer holds the window while it is written. Once written it is said
+/// as when it ran here ([`export_landed`]). What `SolveApp::run` refuses or holds stays as it
+/// was: with a save under way, a file operation holding the design ("Wait for files to open"), or
+/// a tab showing its saved model while it rebuilds, it goes through `run`.
+pub(crate) fn export(app: &mut SolveApp, path: &str, params: Value, status_error: bool) {
+    let Value::Object(options) = params else { return };
+    let mut request = Request::new(path, Kind::Export { status_error });
+    request.options = options;
+    if app.saving.is_some() || crate::edit_in_place::saving_finish_host(app) || app.file_load_holds() || app.session.provisional {
+        let (command, params) = request.command();
+        let r = app.run(command, params);
+        say_export(app, &request, &r);
+        return;
+    }
+    // The session the copy is taken from, as `run` has it before a command.
+    crate::plugins::sync_policy(app);
+    crate::dialogs_library::sync(&mut app.session, &app.preferences);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = queue(app, request);
+    #[cfg(target_arch = "wasm32")]
+    let _ = begin_request(app, request);
+}
+
+/// What File › Export and the right-click Export… say once `file.export` has run: where the file
+/// went with its warnings ([`crate::toolbar::exported`]), and for File › Export a failure again.
+fn say_export(app: &mut SolveApp, request: &Request, r: &Result<Value, String>) {
+    let Kind::Export { status_error } = request.kind else { return };
+    match r {
+        Ok(result) => crate::toolbar::exported(app, &request.path, result),
+        Err(e) if status_error => app.set_status(e.clone(), true),
+        Err(_) => {}
+    }
+}
+
+/// An export written on the file worker ([`Kind::Export`]), said as `SolveApp::run` said it: what
+/// the command wrote in the copy's log (`said`, an exporter plugin's warning), the command's echo
+/// or its failure on the status line, the bug report's step and the plugins' event, then
+/// [`say_export`]. What `run` does after a command that changes the design (the sketch's camera,
+/// the sheet's views) is left out: an export changes nothing, and it lands later.
+fn export_landed(app: &mut SolveApp, request: &Request, said: Vec<String>, r: Result<Value, String>) -> Result<Value, String> {
+    let (command, params) = request.command();
+    for line in said {
+        app.session.echo(line);
+    }
+    app.finish_command(command, &r);
+    crate::plugin_events::command_completed(app, command, r.is_ok());
+    crate::issue_report::ticket::step_params(app, command, &params);
+    say_export(app, request, &r);
+    r
 }
 
 /// Queue a file operation and start it when nothing runs (the desktop app).
@@ -1353,13 +1418,13 @@ fn start(app: &mut SolveApp) {
     // Drawing exports need the sheet as shown, including deferred views.
     let mut scratch = if matches!(request.kind, Kind::ExportDxf | Kind::ExportSheet) {
         app.session.scratch_as_shown()
-    } else if insert || update || request.kind == Kind::ExportMesh {
+    } else if insert || update || matches!(request.kind, Kind::ExportMesh | Kind::Export { .. }) {
         app.session.scratch()
     } else {
         app.session.fresh_for_background_work()
     };
     // Save the positions shown by a motion preview, as the direct export does.
-    if request.kind == Kind::ExportMesh {
+    if matches!(request.kind, Kind::ExportMesh | Kind::Export { .. }) {
         scratch.pending_poses.clone_from(&app.session.pending_poses);
     }
     // A view DXF without planes of its own is cut by the Section Analysis on show (#22913).
@@ -1386,8 +1451,9 @@ fn start(app: &mut SolveApp) {
     if insert {
         scratch.selection = app.session.selection.clone();
     }
-    if update {
-        // Link paths are kept relative to the design's own file.
+    // Link paths are kept relative to the design's own file: a design JSON writes its links so, and
+    // a URDF or MJCF reads its linked designs from there, as `file.export` does on the window.
+    if update || matches!(request.kind, Kind::Export { .. }) {
         scratch.path.clone_from(&app.session.path);
     }
     let base = app.session.doc.clone();
@@ -2296,8 +2362,13 @@ fn quiet(app: &SolveApp, r: &Running) -> bool {
 
 fn landing(app: &SolveApp, r: &Running) -> Land {
     let Some(job) = r.ready.as_ref() else { return Land::Wait };
-    // An in-memory sheet reply is for the snapshot the worker started with.
-    if r.cancelled() || job.is_err() || matches!(r.request.kind, Kind::ExportDxf | Kind::ExportMesh) || r.request.sheet_in_reply() {
+    // An in-memory sheet reply is for the snapshot the worker started with. A written file is said
+    // at once, whatever was done meanwhile: it is the design as it was asked for.
+    if r.cancelled()
+        || job.is_err()
+        || matches!(r.request.kind, Kind::ExportDxf | Kind::ExportMesh | Kind::Export { .. })
+        || r.request.sheet_in_reply()
+    {
         return Land::Now;
     }
     if app.preferences.file_operations_wait {
@@ -2484,6 +2555,11 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
             }
         } else {
             match job {
+                Ok(mut made) if matches!(request.kind, Kind::Export { .. }) => {
+                    let said = std::mem::take(&mut made.session.log);
+                    let r = export_landed(app, request, said, Ok(made.result));
+                    request.answer(r);
+                }
                 Ok(made) if request.kind.exports() && request.print => {
                     crate::drawing_workspace::print::written(app, &request.path, &made.result);
                     request.answer(Ok(made.result));
@@ -2716,6 +2792,8 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     if request.reads_again() {
                         // Said as when the command ran here (the status line, the run's messages).
                         app.finish_command(request.command().0, &Err(e));
+                    } else if matches!(request.kind, Kind::Export { .. }) {
+                        let _ = export_landed(app, request, Vec::new(), Err(e));
                     } else if let Kind::Recover { id, dir } = &request.kind {
                         reoffer(app, id, dir.as_deref());
                         let shown = crate::i18n::tr_diagnostic(&e);
@@ -2860,7 +2938,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     });
     // Anchored at its top: the card grows downwards (the saved preview) and Cancel stays put.
     let top = egui::pos2(centre.x, (centre.y - 120.0).max(cover.top() + 8.0));
-    let title = if cancelled && r.request.kind == Kind::ExportMesh {
+    let title = if cancelled && matches!(r.request.kind, Kind::ExportMesh | Kind::Export { .. }) {
         tr!("file_load.stopping")
     } else if cancelled && export {
         solidcraft_ui_text::tr_label("dxf.cancelling")
@@ -2873,6 +2951,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             Kind::Recover { .. } => "file_load.recovering",
             Kind::ExportDxf => "dxf.exporting",
             Kind::ExportMesh => "cmd.file_save_mesh",
+            Kind::Export { .. } => "cmd.file_export",
             Kind::ExportSheet => "drawing_export.exporting",
             Kind::UpdateLinks => "file_load.updating_links",
             Kind::ReloadCloud => "file_load.reloading_cloud",
@@ -2882,7 +2961,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::Insert | Kind::InsertDesign => "import",
         Kind::Open => "open",
         Kind::Recover { .. } => "restore",
-        Kind::ExportDxf | Kind::ExportMesh | Kind::ExportSheet => "export",
+        Kind::ExportDxf | Kind::ExportMesh | Kind::ExportSheet | Kind::Export { .. } => "export",
         Kind::UpdateLinks => "update",
         Kind::ReloadCloud => "import",
     };
@@ -2915,7 +2994,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 let (labels, current, detail) = load_steps(cad, phase, r.progress.work(), (done, total));
                 let labels = labels.map(solidcraft_ui_text::tr_by_id);
                 ui_kit::steps(ui, "file_load", &labels, current, detail.as_deref());
-            } else if r.request.kind != Kind::ExportMesh || cancelled || work.is_some() {
+            } else if !matches!(r.request.kind, Kind::ExportMesh | Kind::Export { .. }) || cancelled || work.is_some() {
                 let status = if cancelled && export {
                     solidcraft_ui_text::tr_label("dxf.cancel_wait").to_string()
                 } else if cancelled {
