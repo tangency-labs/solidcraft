@@ -605,12 +605,17 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
             given.ok_or(WeldBuildRefusal::NoSize("a or z"))?
         }
     };
-    let h = s.size.get("h").copied().unwrap_or(FACE_HEIGHT);
-    let face = match s.face.as_str() {
-        "convex" => FilletFace::Convex { height: h },
-        "concave" => FilletFace::Concave { depth: h },
-        _ => FilletFace::Flat,
+    let face_of = |face: &str, h: &str| {
+        let h = s.size.get(h).copied().unwrap_or(FACE_HEIGHT);
+        match face {
+            "convex" => FilletFace::Convex { height: h },
+            "concave" => FilletFace::Concave { depth: h },
+            _ => FilletFace::Flat,
+        }
     };
+    let face = face_of(&s.face, "h");
+    // each half its own face (W23): the second `face2` (else the first's shape) at `h2`
+    let second = s.different_halves.then(|| face_of(s.face2.as_deref().unwrap_or(&s.face), "h2"));
     let end = match s.ends.as_str() {
         "tapered" => End::Taper,
         "rounded" => End::Round,
@@ -629,6 +634,7 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
         ends: [end; 2],
         family: Family::of_weld(&s.symbol_standard, s.quality.as_deref()),
         level,
+        second,
     };
     use crate::weld_fillet::FilletRefusal as R;
     match fillet_weld(&weld) {
@@ -654,6 +660,9 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
         Err(e @ (R::FacesApart { .. } | R::NoCorner { .. } | R::NoFace { .. })) if order.len() == 2 => {
             if row.is_some() {
                 return Err(WeldBuildRefusal::NotBuiltYet("intermittent lengths on a fillet across a gap between two parts"));
+            }
+            if second.is_some() {
+                return Err(WeldBuildRefusal::NotBuiltYet("a face set on each half, across a gap between two parts"));
             }
             let pair = [parts[order[0]].1, parts[order[1]].1];
             let legs = match size {

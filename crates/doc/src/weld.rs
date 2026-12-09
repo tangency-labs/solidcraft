@@ -434,7 +434,7 @@ impl WeldSettings {
             length_mm: spans.map(|s| s.length_mm),
             intermittent: spans.and_then(|s| u16::try_from(s.count).ok().map(|count| Intermittent { count: Some(count), pitch_mm: s.pitch_mm })),
             // ISO 2553 gives a weld face one contour: halves of different shapes show none
-            contour: (!self.halves_differ()).then(|| match self.face.as_str() {
+            contour: (!self.halves_differ()).then_some(match self.face.as_str() {
                 "flat" => Contour::Flush,
                 "concave" => Contour::Concave,
                 _ => Contour::Convex,
