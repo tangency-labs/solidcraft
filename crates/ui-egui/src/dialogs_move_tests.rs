@@ -1,14 +1,14 @@
 //! The Move window's main value: the one the canvas box shows and the keyboard types into.
 //! It follows the move type, because each type uses a different value.
 use serde_json::json;
-use solidcraft_engine::{PickMode, Session};
+use solidcraft_engine::PickMode;
 
 use super::*;
 use crate::Services;
 use crate::dialogs::Dialog;
 
 fn move_dialog(mode: usize) -> Dialog {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
     let mut app = SolveApp::new(s, Services::default());
     app.start("solid.move");
@@ -226,7 +226,7 @@ fn rotate_handle_follows_an_offset_axis_and_preserves_full_turns() {
 /// box before enough geometry is picked to draw a handle.
 #[test]
 fn every_move_type_has_somewhere_to_put_its_value_box() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
     let app = SolveApp::new(s, Services::default());
     for mode in [FREE, TRANSLATE, ROTATE, POINT_TO_POINT, POINT_TO_POSITION] {
@@ -323,7 +323,7 @@ fn point_placement_picks_planar_spatial_and_construction_points() {
 /// dragging it, the angle of a ring after turning it; typing then edits that value.
 #[test]
 fn the_box_shows_the_dragged_axis() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
     let app = SolveApp::new(s, Services::default());
     let mut d = move_dialog(FREE);
@@ -590,7 +590,7 @@ fn move_reference_box_selection_can_still_use_an_inactive_body() {
 #[test]
 fn inch_move_lengths_agree_in_the_triad_and_every_numeric_move_route() {
     for mode in [FREE, TRANSLATE, POINT_TO_POSITION] {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length":20,"width":20,"height":20})).unwrap();
         s.execute("document.units", &json!({"units":"in"})).unwrap();
         let mut app = SolveApp::new(s, Services::default());
@@ -2347,7 +2347,7 @@ fn a_click_on_an_arrow_puts_the_box_on_its_axis() {
 #[test]
 fn editing_a_move_keeps_its_parametric_origin() {
     for axis in [[0, 0, 1], [1, 1, 0]] {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("parameters.change", &json!({"name": "pivot", "expression": "10 mm"})).unwrap();
         s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "body_name": "B"})).unwrap();
         let result = s.execute("solid.move", &json!({"bodies": ["B"], "origin": ["pivot", "10 mm", 0], "axis": axis, "angle": "90 deg"})).unwrap();
@@ -2364,7 +2364,7 @@ fn editing_a_move_keeps_its_parametric_origin() {
 /// Reopening and applying a Move of a body in a turned placement leaves the body where it was.
 #[test]
 fn editing_a_placed_body_move_preserves_its_world_transform() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     let part = s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
     s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 8, "corner": [100,0,0], "body_name": "B"})).unwrap();
     s.execute("occurrence.move", &json!({"occurrence": part["occurrence"], "axis": [1,0,0], "angle": "90 deg", "translate": [10,20,30]})).unwrap();
@@ -2384,7 +2384,7 @@ fn editing_a_placed_body_move_preserves_its_world_transform() {
 
 #[test]
 fn editing_a_copy_of_a_turned_instance_keeps_its_captured_frame() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
     s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 8, "body_name": "B"})).unwrap();
     s.execute("component.activate", &json!({"component": "root"})).unwrap();
@@ -2572,7 +2572,7 @@ fn going_back_to_an_earlier_ring_starts_its_angle_over_and_keeps_the_turns() {
 /// A dragged angle stays within one turn: a full turn is back at 0, not 360 (or -580).
 #[test]
 fn a_dragged_angle_stays_within_one_turn() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
     let app = SolveApp::new(s, Services::default());
     for (from, by, want) in [
@@ -2599,7 +2599,7 @@ fn a_dragged_angle_stays_within_one_turn() {
 /// reaches exactly zero on the way back. A click on a ring changes nothing.
 #[test]
 fn a_ring_dragged_back_to_its_start_is_back_at_its_angle() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
     let app = SolveApp::new(s, Services::default());
     let rx_of = |d: &Dialog| match &d.kind {
@@ -3230,6 +3230,36 @@ fn rigid_joint_component_is_fully_constrained_in_move_copy() {
 }
 
 #[test]
+fn a_grounded_component_moves_in_move_copy_and_stays_grounded() {
+    // A design's first component is grounded when it is made; Move/Copy must still move it.
+    let (mut h, base, part, _) = jointed_pair_harness("rigid", [0.0, 0.0, 1.0]);
+    open_on_occurrence(&mut h.app, vec![base], false);
+    {
+        let d = h.app.dialog.as_ref().unwrap();
+        let c = constraint(&h.app, d);
+        assert!(matches!(c, MoveConstraint::Free), "a grounded component is free to move here, got {c:?}");
+        assert!(can_edit_values(&h.app, d));
+        assert!(triad(&h.app, d).is_some(), "a grounded component shows the triad");
+    }
+    type_x(&mut h, "10 mm");
+    h.frames(2);
+    let cmds = commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let moved = cmds.iter().find(|(id, _)| id == "occurrence.move").expect("expected occurrence.move");
+    assert_eq!(moved.1["occurrence"], json!(base));
+    assert_eq!(moved.1["move_grounded"], json!(true), "the move must say it may move a grounded part: {cmds:?}");
+    for (id, p) in cmds {
+        h.app.run(&id, p).unwrap();
+    }
+    h.settle();
+    let center = |h: &mut crate::scenario::Harness, occ: u64| {
+        h.app.run("occurrence.properties", json!({"occurrence": occ})).unwrap()["total"]["center_of_mass"][0].as_f64().unwrap()
+    };
+    assert!((center(&mut h, base) - 10.0).abs() < 1e-4, "the grounded base moved 10 mm along X");
+    assert!((center(&mut h, part) - 10.0).abs() < 1e-4, "the part joined to it follows");
+    assert!(h.app.session.doc.occurrences.iter().any(|o| o.id == base && o.grounded), "the base stays grounded");
+}
+
+#[test]
 fn slider_joint_limits_triad_drag_and_drives_joint() {
     let (mut h, _, part, joint_id) = jointed_pair_harness("slider", [1.0, 0.0, 0.0]);
     open_on_occurrence(&mut h.app, vec![part], false);
@@ -3554,7 +3584,7 @@ fn point_to_point_copies_to_each_to_point() {
 /// told apart by where it is; taking one row out leaves the other two.
 #[test]
 fn the_to_list_shows_each_point_picked_on_one_face() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
     let mut app = SolveApp::new(s, Services::default());
     app.start("solid.move");
@@ -4019,4 +4049,50 @@ fn empty_taps_leave_pattern_markers_available_for_selection() {
         h.frames_after_preview(4);
         assert_eq!(h.app.dialog.is_none(), source != Source::Mouse, "only a tap away from the pattern markers finishes");
     }
+}
+
+/// #28157: clearing X/Y/Z, RX/RY/RZ, or Angle in Move must treat the empty field as 0 instead of
+/// failing with `expression: empty expression`.
+#[test]
+fn clearing_move_fields_defaults_to_zero_without_error() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let app = SolveApp::new(s, Services::default());
+
+    // Translate: cleared X and Z default to 0 mm while Y stays 15 mm.
+    let mut translate = move_dialog(TRANSLATE);
+    if let Kind::Move { x, y, z, .. } = &mut translate.kind {
+        x.clear();
+        *y = "15 mm".into();
+        z.clear();
+    }
+    let p = params(&app, &translate).expect("Translate with cleared X/Z must not error");
+    assert_eq!(p["translate"], json!(["0 mm", "15 mm", "0 mm"]));
+    assert_eq!(len(&app, "").unwrap(), 0.0);
+
+    // Free Move: cleared translation and rotation axes default to 0.
+    let mut free = move_dialog(FREE);
+    if let Kind::Move { x, y, z, rx, ry, rz, .. } = &mut free.kind {
+        x.clear();
+        *y = "5 mm".into();
+        z.clear();
+        rx.clear();
+        *ry = "30 deg".into();
+        rz.clear();
+    }
+    let steps = commands(&app, &free).expect("Free Move with cleared axes must not error");
+    assert_eq!(steps.len(), 1, "Free Move emits one combined solid.move step");
+    assert_eq!(steps[0].1["translate"], json!(["0 mm", "5 mm", "0 mm"]));
+    assert_eq!(steps[0].1["axis"], json!([0, 1, 0]));
+    assert_eq!(steps[0].1["angle"], json!("30 deg"));
+
+    // Rotate: cleared Angle defaults to 0 deg.
+    let mut rotate = move_dialog(ROTATE);
+    rotate.inputs[1].items = vec![Sel::Axis { name: "Z".into() }];
+    if let Kind::Move { angle, .. } = &mut rotate.kind {
+        angle.clear();
+    }
+    let p = params(&app, &rotate).expect("Rotate with cleared Angle must not error");
+    assert_eq!(p["angle"], json!("0 deg"));
+    assert_eq!(ang(&app, "").unwrap(), 0.0);
 }

@@ -1,6 +1,6 @@
 # A swappable kernel layer in SolidCraft
 
-Status: approved by the owner in full. He approved phase 1, the seam (§12), on 2026-11-24, and on 2026-11-26 every later phase of §12 as well: "I asked for it". Phase 1 is the kernel interface in SolidCraft, the solidcore adapter behind it, and SolidCraft calling the kernel only through that interface. No second kernel is planned or being built. On 2026-11-28 he amended the body format: "basically if solidcore is deleted it should still work". A body now lives in its own kernel's form, and the record is an exchange format only (§3; the stages are in §12). The later sections describe what the seam must allow, so that the interface is right the first time; they are not a plan to add another kernel.
+Status: approved by the owner in full. He approved phase 1, the seam (§12), on 2026-11-24, and on 2026-11-26 every later phase of §12 as well: "I asked for it". Phase 1 is the kernel interface in SolidCraft, the solidcore adapter behind it, and SolidCraft calling the kernel only through that interface. No second kernel is planned or being built. On 2026-11-28 he amended the body format: "basically if solidcore is deleted it should still work". A body now lives in its own kernel's form, and the record is an exchange format only (§3; the stages are in §12). On 2026-12-07 he amended where maths lives: solidcore is cut into as many crates as we can, the app may use solidcore's kernel-free maths crates directly, and SolidCraft keeps no maths library of its own (§3, "One maths library: solidcore's crates"). The later sections describe what the seam must allow, so that the interface is right the first time; they are not a plan to add another kernel.
 
 ## Why we're doing this
 
@@ -36,10 +36,13 @@ kernel. I want high cohesion and low coupling:
 
 **What changes for contributors.**
 
-- **No new direct solidcore imports in app crates.** A CI check enforces it
-  (`xtask/kernel-coupling.txt`, checked by `cargo xtask layers`). The list only shrinks: when you
-  remove uses, `cargo xtask layers --kernel-coupling-shrink` updates it.
-- **Kernel geometry still goes in solidcore.** App code reaches it through `kernel-api`.
+- **No new direct solidcore imports in app crates,** except solidcore's kernel-free maths crates
+  (`solidcore-numerics`, `solidcore-geom`, `solidcore-nurbs`) and `cad-values` (§3). A CI check
+  enforces it (`xtask/kernel-coupling.txt`, checked by `cargo xtask layers`). The list only
+  shrinks: when you remove uses, `cargo xtask layers --kernel-coupling-shrink` updates it.
+- **All geometry maths goes in solidcore,** in every app crate, feature crates included. App code
+  calls a kernel operation through `kernel-api`, or a maths function in one of solidcore's open
+  crates; it does not write its own.
 - **Existing code isn't blocked.** It moves over stage by stage (§12).
 - **Saved designs keep working.** The timeline stays the source of truth, so any kernel replays
   it (§3).
@@ -101,6 +104,7 @@ Decisions the owner has made. The rest of this document follows them; the open q
 | 2026-11-24 | **Run-time selection comes later.** In phase 1, build features alone decide which kernels are compiled in, and solidcore is the only one. The launch-time switch, per-operation routes and hot swap described below are later work. This supersedes the launch-time switch in the compile-time decision above. |
 | 2026-11-24 | **STEP stays in solidcore** (§2, §10). |
 | 2026-11-28 | **A body lives in its own kernel's form; the record is an exchange format only.** "Basically if solidcore is deleted it should still work": high cohesion, low coupling. The app holds an opaque handle and talks to a body only through `kernel-api`. Only the composition root names a concrete kernel. Save files stay kernel-neutral. Kernel-specific geometry lives in its kernel, and generic maths in a kernel-neutral crate. This replaces "the record is the body format" in §3 and §10, and answers §13 question 1. The stages are in §12, and the acceptance test is in §3. |
+| 2026-12-07 | **One maths library, solidcore's, cut into crates.** "Create-itize everything we can... then sure have a facade, and let the adapter use whatever the heck it wants." solidcore is split into the planned crates (numerics, base, geom, nurbs, geometry, intersect, brep) behind the `solidcore` facade. App crates may depend directly on the kernel-free ones (numerics, geom, nurbs) for maths. Kernel operations still go through `kernel-api` and the router. The adapter may depend on any solidcore crate. `cad-geom`, `cad-nurbs` and `cad-refusals` fold into solidcore's crates; `cad-values` stays as solidcore's value crate. Geometry maths lives in solidcore, in every app crate, feature crates included, and SolidCraft's `crates/math` and the maths in `crates/geom` move there. This replaces "Generic maths goes in a kernel-neutral crate" and "A feature's maths is the app's" in §3, and narrows the 2026-11-24 rule that only the adapter depends on solidcore crates. |
 | 2026-11-26 | **Build all of it.** Every later phase of §12 is approved too (steps 6 to 16: smlib onto `solidcore-ops`, the adapter split, sweep and loft in the trait, exchange, measurement, run-time selection and designs recording their kernel). Each step still follows §12's rules. Still no second kernel. |
 
 Contents:
@@ -185,7 +189,8 @@ these rules:
 - adapters depend on `kernel-api` and their own kernel, never on `crates/kernel` or on each other;
 - only `crates/kernel` depends on adapters;
 - only `crates/kernel-solidcore` depends on solidcore crates, the record included (§3, §10), once
-  stage 5 of §12 is done. Until then, the kernel-coupling ratchet (`xtask/kernel-coupling.txt`,
+  stage 5 of §12 is done. The exception is solidcore's open maths crates and `cad-values` (§3,
+  "One maths library"), which any crate may name. The adapter may name any solidcore crate. Until then, the kernel-coupling ratchet (`xtask/kernel-coupling.txt`,
   added in stage 0) freezes every app crate's solidcore dependencies and references, so they only
   fall.
 
@@ -424,29 +429,31 @@ Each conversion is counted per call site, so the rig shows what each stage still
 - **A missing kernel or another version replays.** When the tag is unknown, or that kernel isn't
   compiled in, the design replays its timeline. It never refuses to open.
 
-### Kernel-specific geometry in the kernel, generic maths in a neutral crate
+### Kernel-specific geometry in the kernel, all maths in solidcore's crates
 
-"One implementation in solidcore" now reads:
+"One implementation in solidcore" now reads (amended 2026-12-07; the text it replaces put generic
+maths in kernel-neutral `cad-*` crates and left a feature's maths in its feature crate):
 
 - **Kernel-specific geometry lives in its kernel.** A body's topology, surfaces and curves, and the
   maths of blends, booleans and the other operations, are solidcore's, in `solidcore/`, with one
   implementation each.
-- **Generic maths goes in a kernel-neutral crate.** These are value types and maths with no
-  topology: `Vec3`, `Vec2`, `Plane`, `Seg2`/`Loop2`/`Region2`, the mesh data shape (positions,
-  normals, triangles, `tri_face`, edge polylines), and the per-feature data. They are defined once,
-  in a crate that belongs to no kernel, and both the app and solidcore depend on it. They are not
-  copied into a SolidCraft version, which would be a second implementation of one job.
-- **A feature's maths is the app's.** Maths on plain values one feature owns (a cell grid's layout
-  in a sketch region, hole spacing, frame member lines, a tube cope's template, a shaft spline's
-  teeth, a flat pattern) lives in that feature's SolidCraft crate (`crates/feature-*`). It is not
-  a kernel job and not a `kernel-api` family, so no second kernel re-implements it; it hands the
-  kernel bodies, curves or surfaces only to build or cut, through `kernel-api`. A feature crate
-  depends on no `solidcore*` crate: its plain values are `cad-values`', and the maths several
-  features share is SolidCraft's own, in `crates/math`, which no kernel depends on either. Each
-  side keeps its own maths, so a kernel behind the interface needs none of ours.
-- **The rule for new code:** if it computes on a body, its curves or its surfaces, it goes in the
-  kernel. If it is one feature's maths on plain values, it goes in that feature's crate. If it is
-  plain-value maths the kernel needs too, it goes in the neutral crate.
+- **All other geometry maths lives in solidcore's crates too.** Vectors and their measures,
+  frames, transforms, intervals, splines and their fits: one implementation each, in the solidcore
+  crate whose layer it belongs to ("One maths library" below). SolidCraft keeps no maths library of
+  its own. `crates/math` and the maths in `crates/geom` move into solidcore's crates, and no
+  `cad-*` copy sits beside them.
+- **A feature decides; solidcore computes.** A feature crate (`crates/feature-*`) keeps what is
+  the feature's: its parameters, tables and defaults, which faces or edges it works on, how it
+  names what it makes, and the order of the calls. The geometry it needs (a cam profile from its
+  follower law, a flat pattern, shaft spline teeth, a tube cope's template, frame member lines) is
+  computed in solidcore. Where an operation any CAD app could use fits, it is that operation, as
+  the dome and the weld bead below are; otherwise it is a kernel operation named for what it
+  builds. The feature reaches a kernel operation through `kernel-api`, and a plain maths function
+  in solidcore's open crates directly.
+- **The rule for new code:** if it computes anything from coordinates (a point, a direction, a
+  length, an angle, a curve, a solve), it goes in solidcore, whichever app crate needs it. The app
+  holds state, choices and the sequence of calls. `cargo xtask app-geometry` scans every app crate
+  for it (§10).
 - **Three cases the rule decides, so nobody decides them again (owner, 2026-12-02):**
   - **A dome is a kernel operation.** It builds a face over a body's own face, on that face's
     surface and boundary, so it computes on a body. It lives in solidcore behind a general
@@ -458,7 +465,18 @@ Each conversion is counted per call site, so the rig shows what each stage still
     marks, lengths and spacing, and which edges get a bead.
   - **Mesh reconstruction is a feature.** Recognising a mechanical part in a mesh and choosing
     what to rebuild it as is `crates/feature-mesh-fit`'s. It is not a kernel operation and not
-    an interface family; the kernel only builds the bodies it asks for.
+    an interface family; the kernel only builds the bodies it asks for. Since 2026-12-07 the fits
+    it runs on the mesh's points (planes, cylinders, spheres and the rest) are solidcore's maths;
+    the feature keeps the choices.
+  - **Forms maths is solidcore's (2026-12-07).** Catmull-Clark subdivision and everything computed
+    on a control cage (the subdivision stencils and limit evaluation, Match, cage fitting,
+    symmetry, pipe networks and the form services) is geometry any CAD app with subdivision
+    modelling needs, so it lives in a solidcore crate: where it is in `solidcore-kernel` today,
+    and in its own crate when the split reaches it. `crates/feature-forms` keeps only the feature
+    glue: the commands and their parameters, the cage as document state, which cage elements an
+    edit picks, naming, and the calls into solidcore through `kernel-api`. The maths that came into
+    `crates/feature-forms` from `crates/geom` moves into that solidcore crate too, and nothing more
+    moves out of solidcore into the app.
 
 #### The neutral crate: `cad-values` (amendment, 2026-12-01)
 
@@ -471,8 +489,7 @@ The neutral crate is `cad-values`, at `solidcore/crates/cad-values`. Why there, 
   the solidcore crates removed keeps it, as it keeps serde.
 - **It holds plain values and computes nothing.** Like the record, it has clippy's
   `disallowed-methods` ban on square roots, trigonometry and the rest. A function that measures
-  or builds goes in a kernel; maths on plain values that several kernels would share is a later
-  decision, and until then stays solidcore's.
+  or builds goes in solidcore's maths crates (2026-12-07, "One maths library" below).
 - **solidcore-record re-exports it under the record's own paths.** `solidcore_record::Vec3` and
   `cad_values::Vec3` are one type, so no caller changes when a type moves, and nothing converts.
 
@@ -508,6 +525,86 @@ What moves, one landable pull request each, with no path change for any caller:
 
 Steps 1 and 2 change no type and no behaviour, so they need no rig or ladder run (gates: the
 naming corpus on solidcore and through the loopback, the app tests of the crates touched).
+
+#### One maths library: solidcore's crates (amendment, 2026-12-07)
+
+The owner, 2026-12-07: "create-itize everything we can... then sure have a facade, and let the
+adapter use whatever the heck it wants." The `cad-*` crates had become a second set of maths
+libraries with SolidCraft's name on them, even though they sit in `solidcore/crates/` today and
+solidcore calls them. From now on there is one maths library, solidcore's, cut into crates.
+
+**The cut.** `solidcore-kernel` is split into the crates `solidcore/layers.toml` already plans,
+bottom to top: `solidcore-numerics`, `solidcore-base`, `solidcore-geom`, `solidcore-nurbs`,
+`solidcore-geometry`, `solidcore-intersect` and `solidcore-brep`. `solidcore-sweep`,
+`solidcore-blend` and `solidcore-offset` are cut already. Each cut moves code and changes no
+logic, and its gate is the corpus identical. The `solidcore` facade stays and re-exports them all,
+so `solidcore::<module>::...` paths keep working for anyone who wants one crate.
+
+**Who may name which crate.**
+
+| Crate | May be named by |
+|---|---|
+| `solidcore-numerics`, `solidcore-geom`, `solidcore-nurbs` (the open maths crates) | any crate, app crates included |
+| `cad-values` (plain values, no maths), `cad-mesh` (display data, no maths) | any crate |
+| `solidcore-base`, `-geometry`, `-intersect`, `-brep`, `-sweep`, `-blend`, `-offset`, `solidcore`, `-ops`, `-tess`, `-step`, `-cadir`, `-record`, `-convert` | the adapter (`crates/kernel-solidcore`, `crates/smlib`) and solidcore's own crates |
+
+- **The open maths crates are kernel-free.** They hold maths on plain numbers and on `cad-values`'
+  types: no body, no topology, no record and no kernel error. They depend only on one another (in
+  layer order), `cad-values` and outside crates, never on `solidcore-base` or anything above it.
+  That is what lets an app crate, and a build with no kernel behind `kernel-api`, use them. The
+  cut gives them their own error types where they borrow the kernel's today, and moves the
+  vectors and scalar helpers they need below `solidcore-base`.
+- **Kernel operations still go through `kernel-api` and the router.** A fillet, a boolean, a
+  section, a mass measure or an evaluation of a body's surface is a kernel operation, so another
+  kernel can sit behind it. Calling an open maths crate is never a way to do a kernel operation in
+  the app: a function that reads a body's curves or surfaces belongs to a kernel.
+- **The adapter may use any solidcore crate.** It does not have to go through `solidcore-ops` or
+  the facade. It is the one place that is meant to know solidcore.
+- **The `cad-*` crates fold into solidcore's.** No crate is kept as a re-export of another (§5 of
+  `solidcore/docs/layers.md`: no compatibility shim), so each moves once:
+  - `cad-nurbs` becomes `solidcore-nurbs`, and the kernel's `nurbs` module and the Bernstein
+    helpers of `offset::construction` move into it. Its `next_up` and `next_down` move down to
+    `solidcore-numerics`.
+  - `cad-geom` splits by layer: the certified interval, the dual numbers and the eigen solve go to
+    `solidcore-numerics`; affine maps, frames, placements, the ray frame and the closed-mesh mass
+    go to `solidcore-geom`. The constraint residuals go with the sketch solver's maths, in
+    `solidcore-geom`.
+  - `cad-refusals` folds into `solidcore-failure`, beside `ErrorKind`. The app names it through
+    `kernel-api`, as it names the rest of a kernel's failures.
+  - `cad-values` keeps its name and its crate. It is data and computes nothing, about 2,500 app
+    references name it, and the lanes moved them there this week. Renaming it would touch more than
+    1,000 files and conflict with most open pull requests, for no change in what it holds. It is
+    solidcore's value crate, at the bottom of its layers.
+  - `cad-mesh` keeps its name too: it is display data with no maths.
+
+  Why fold rather than re-export: a re-export leaves two names for one crate, the app's ledgers
+  then have to know both, and nothing ever removes the shim. Folding `cad-geom`, `cad-nurbs` and
+  `cad-refusals` touches 73 app references in 15 files, which one mechanical pull request
+  per crate can carry. Renaming `cad-values` is the one move where the churn outweighs the
+  benefit, so it stays.
+- **SolidCraft's own maths crates go.** `crates/math` (about 3,000 lines, "SolidCraft's shared
+  maths on plain values") and the maths in `crates/geom` (about 34,000 lines, vectors, planes,
+  frames, meshes and their measures) move into the open maths crates where they are plain maths,
+  and into the kernel where they read a body. Each move takes the solidcore copy where one exists
+  and deletes the app's (one job per pull request, the corpus identical). What is left in
+  `crates/geom` is state and display. `crates/math` folds into `cad-geom` first, so it goes
+  wherever `cad-geom` goes when it is cut. It was made on 2026-12-03
+  (https://github.com/tangency-labs/solidcraft/pull/25735) under the old rule that a feature
+  crate names no solidcore crate but `cad-values`, and it copies kernel maths: its interval type
+  is the kernel's `Ivl`, its `Rigid2` is the kernel's `develop::rigid`, and its line and plane
+  intersections are `geom_utility`'s. The same move turned about 480 `det::` calls in the
+  feature crates back into plain `std` calls.
+- **Transcendental functions go through `det`.** Every sine, cosine, arctangent, power,
+  exponential and logarithm on a model value, in any crate, calls `cad_geom::det` (later
+  `solidcore-numerics`' `det`), never `std`. `det` is the one place a pinned maths library will
+  give every platform the same bits, so a call that bypasses it stays platform-dependent after
+  the pin lands. solidcore already follows this (about 2,200 `det::` calls and no stray `std`
+  calls in the kernel). Display-only code (camera, gizmos, render) may use `std`.
+- **scx.** Brett's RFC (https://github.com/tangency-labs/solidcraft/issues/28332) proposes scx's
+  base crates for the app. The cut above is where those meet: when a solidcore crate is cut, its
+  scx counterpart is measured against it job by job, and the better code becomes the one crate.
+  Each such pull request changes kernel results, so it goes through the rig, the naming corpus and
+  the goldens.
 
 ### The acceptance test
 
@@ -573,6 +670,18 @@ lazy, so a body another kernel made exports it only when something asks for it.
   record anyway, for names and display.
 - **Backends don't convert directly into each other.** They always go through the record, so N
   backends need N adapters, not N².
+- **Built (2026-12-07): an operation routed to a kernel imports its operands.** A kernel the
+  route asks for an operation on a body it did not make imports that body from its record
+  (`HeldKernel::import`, which gives the kernel's id of each record face and edge). The import
+  happens once per record and kernel, kept by the record's identity while the record lives. The
+  result's history is renumbered through those ids exactly. An import that does not map the
+  record one to one is refused, so solidcore runs the operation, counted. A body another kernel
+  holds is imported the same way, from the record that kernel exports (canonical order), and so
+  is the sheet of a split's face tool. A failure that solidcore's rerun refuses too is counted as
+  a refusal both make, not as a fallback. The router decides what to import and counts it
+  (`crates/kernel`, `held_kernel::holds_all`); the adapter makes and keeps the import and
+  renumbers through it (`adopt::import`). One operation at a time is measured this way with
+  `cargo xtask naming-corpus --kernel loopback --route fillet=loopback`.
 
 ### Exact bodies: crossing in memory
 
@@ -1388,17 +1497,23 @@ kernel-neutral crate (§3), and its body types (`brep::*`, `history::*`) are rea
 ### End state and enforcement
 
 - **Only `crates/kernel-solidcore` depends on** `solidcore-ops`, `solidcore-tess`,
-  `solidcore-step` and `solidcore-cadir`. It reaches no crate below ops, so
-  `xtask/solidcore-seam.txt` is empty and stays empty.
-- **No app crate depends on any solidcore crate,** `solidcore-record` included (§3). The value
-  types come from the kernel-neutral crate. Until stage 5 of §12, `solidcore-record` is allowed
-  where `xtask/kernel-coupling.txt` lists it, and nowhere new.
+  `solidcore-step` and `solidcore-cadir`. Since 2026-12-07 it may also name any crate behind the
+  facade, so `xtask/solidcore-seam.txt` no longer applies to the adapter; for every other crate it
+  is empty and stays empty.
+- **No app crate depends on a solidcore crate other than the open maths crates**
+  (`solidcore-numerics`, `solidcore-geom`, `solidcore-nurbs`) and `cad-values` and `cad-mesh`
+  (§3, "One maths library"). `solidcore-record` is not one of them. Until stage 5 of §12,
+  `solidcore-record` is allowed where `xtask/kernel-coupling.txt` lists it, and nowhere new.
+- **No app crate computes geometry.** `cargo xtask app-geometry` scans every crate outside
+  `solidcore/`, the feature crates, `crates/sketch` and `crates/math` included, and its ledger only
+  shrinks (§3). Moving a site to another app crate is a new site there, and adding maths to a
+  listed site fails as a new site would.
 - **`xtask/solidcore-public.txt` becomes a list per crate:**
 
   ```text
   # crate                      may depend on
-  crates/kernel-solidcore      solidcore-ops solidcore-tess solidcore-step solidcore-cadir solidcore-record
-  *                            (none: the value types come from the kernel-neutral crate, §3)
+  crates/kernel-solidcore      any solidcore crate (2026-12-07)
+  *                            solidcore-numerics solidcore-geom solidcore-nurbs cad-values cad-mesh
   crates/viewport              solidcore-tess   # display-format exception, if approved
   crates/viewport-gpu          solidcore-tess   # display-format exception, if approved
   ```

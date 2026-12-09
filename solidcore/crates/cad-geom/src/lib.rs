@@ -6,19 +6,60 @@
 //!
 //! Every function keeps the arithmetic of the kernel code it came from, operation for operation
 //! and in the same order, so its results are bit-identical; solidcore's tests pin that.
+//!
+//! It also thins a triangle mesh for drawing ([`simplify`], display levels of detail), which an
+//! application with no kernel needs as much as one with a kernel.
 #![forbid(unsafe_code)]
 
+pub mod aabb2;
 pub mod affine;
+pub mod arc_fit;
+pub mod bezier;
+pub mod box2;
+pub mod chain;
 pub mod constraint;
+pub mod cylinder;
 pub mod det;
+pub mod drawing_break;
 pub mod eigen;
 pub mod exact;
+pub mod forms;
 pub mod frame;
+pub mod hash;
 pub mod interval;
 pub mod mass;
+pub mod mesh_qualification;
+pub mod numbered;
+pub mod path;
 pub mod planar;
+pub mod plane_geom;
+pub mod profile;
 pub mod ray_frame;
+pub mod retained_triangle;
+pub mod rigid;
+pub mod ring;
+pub mod run;
+pub mod simplify;
+pub mod sketch;
+pub mod surf;
+pub mod values;
+pub mod vec_geom;
 pub mod vector;
+
+#[cfg(test)]
+mod unit_vec3_tests;
+
+/// The vector maths traits ([`vec_geom`]), for a glob import.
+pub mod prelude {
+    pub use crate::plane_geom::PlaneGeom as _;
+    pub use crate::profile::{Loop2Geom as _, Region2Geom as _, Seg2Geom as _};
+    pub use crate::vec_geom::Vec2Geom as _;
+    pub use crate::vec_geom::Vec3Geom as _;
+}
+
+pub use aabb2::Aabb2;
+pub use box2::Box2;
+pub use values::{Aabb3, UnitVec3};
 
 /// A computation refused for its input (numbers that are not finite, a map that cannot be
 /// formed). Its words are the kernel's for the same refusal.

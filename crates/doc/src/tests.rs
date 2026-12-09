@@ -71,6 +71,87 @@ mod weld_tests {
         assert_eq!(back.welds, doc.welds);
         assert!(back.welds[0].settings.density.is_none());
     }
+    /// A spot weld whose points carry source ids (#24180).
+    fn spots(sources: &[Option<(&str, Option<&str>)>]) -> crate::weld::WeldSettings {
+        use crate::weld::{PickSource, WeldPick, WeldSettings};
+        let mut settings = WeldSettings { weld_type: "spot".into(), process: Some("21".into()), ..WeldSettings::default() };
+        settings.size = [("d".into(), 5.)].into_iter().collect();
+        let picks = sources.iter().enumerate().map(|(i, source)| WeldPick {
+            point: Some([i as f64 * 20., 0., 2.]),
+            edge: None,
+            face: None,
+            body: None,
+            index: None,
+            name: None,
+            from_edges: None,
+            source: source.map(|(id, system)| PickSource { id: id.into(), system: system.map(Into::into) }),
+        });
+        settings.picks.insert("point".into(), picks.collect());
+        settings
+    }
+    /// A point's source id is saved on the point, apart from the weld's label, and read back; spots
+    /// in one weld keep their own; a design saved before has none and saves none.
+    #[test]
+    fn a_spot_s_source_id_round_trips_on_its_point() {
+        let mut weld = record();
+        weld.label = Some("Door".into());
+        weld.settings = spots(&[Some(("SP001", Some("BIW"))), Some(("SP002", Some("BIW"))), Some(("SP001", None)), None]);
+        weld.symbol = None;
+        weld.settings.validate().unwrap();
+        let mut doc = Document::new("Sourced");
+        doc.welds.push(weld);
+        let text = serde_json::to_string(&doc).unwrap();
+        let back = crate::format::read(&text).unwrap();
+        assert_eq!(back.welds, doc.welds);
+        let ids: Vec<_> = back.welds[0].settings.sources().map(ToString::to_string).collect();
+        assert_eq!(ids, ["`SP001` of `BIW`", "`SP002` of `BIW`", "`SP001`"]);
+        assert_eq!(back.welds[0].label.as_deref(), Some("Door"));
+        let mut plain = record();
+        plain.settings = spots(&[None]);
+        plain.symbol = None;
+        assert!(!serde_json::to_string(&plain).unwrap().contains("source"), "a point with no id saves no field");
+    }
+    /// A source id is text on a spot weld's fixed point, once in its system: anything else is refused,
+    /// in the settings and when a design is read.
+    #[test]
+    fn a_source_id_is_checked() {
+        use crate::weld::MAX_SOURCE_BYTES;
+        let long = "a".repeat(MAX_SOURCE_BYTES + 1);
+        for (id, system) in [("", None), (" SP1", None), ("SP\n1", None), (long.as_str(), None), ("SP1", Some("")), ("SP1", Some(long.as_str()))] {
+            assert!(spots(&[Some((id, system))]).validate().is_err(), "{id:?} {system:?}");
+        }
+        spots(&[Some((&"a".repeat(MAX_SOURCE_BYTES), Some("S")))]).validate().unwrap();
+        // the same id twice in one system, or twice with none; the same id in two systems is two spots
+        assert!(spots(&[Some(("SP1", Some("A"))), Some(("SP1", Some("A")))]).validate().unwrap_err().contains("on two points"));
+        assert!(spots(&[Some(("SP1", None)), Some(("SP1", None))]).validate().is_err());
+        spots(&[Some(("SP1", Some("A"))), Some(("SP1", Some("B"))), Some(("SP1", None))]).validate().unwrap();
+        // not on another weld type, another pick group or a pick that is no fixed point
+        let mut stud = spots(&[Some(("SP1", None))]);
+        stud.weld_type = "stud".into();
+        assert!(stud.validate().is_err());
+        let mut area = spots(&[Some(("SP1", None))]);
+        let picks = area.picks.remove("point").unwrap();
+        area.picks.insert("area".into(), picks);
+        assert!(area.validate().is_err());
+        let mut face = spots(&[Some(("SP1", None))]);
+        let pick = &mut face.picks.get_mut("point").unwrap()[0];
+        (pick.face, pick.point, pick.body, pick.index) = (pick.point, None, Some("Body1".into()), Some(0));
+        assert_eq!(face.validate().unwrap_err(), "a source id belongs to a fixed point");
+        // two welds of a saved design with one id: refused as a repeated identity
+        let mut doc = Document::new("Twice");
+        for (id, number) in [(42, 1), (43, 2)] {
+            let mut weld = record();
+            (weld.id, weld.number, weld.symbol) = (id, number, None);
+            weld.settings = spots(&[Some(("SP1", Some("A")))]);
+            doc.welds.push(weld);
+        }
+        assert!(crate::format::read(&serde_json::to_string(&doc).unwrap()).is_err());
+        assert_eq!(
+            crate::weld::source_taken(&doc.welds[..1], &doc.welds[1].settings).map(|(weld, source)| (weld.id, source.id.as_str())),
+            Some((42, "SP1"))
+        );
+        assert!(crate::weld::source_taken(&doc.welds[..1], &spots(&[Some(("SP1", Some("B"))), None])).is_none());
+    }
     #[test]
     fn weld_settings_validate_names_sizes_and_spans() {
         use crate::weld::{WeldSettings, WeldSpans};
@@ -108,6 +189,7 @@ mod weld_tests {
             index: Some(3),
             name: None,
             from_edges: None,
+            source: None,
         };
         for root in crate::weld::ROOTS {
             let mut butt = settings.clone();
@@ -888,7 +970,7 @@ fn a_sketch_whose_face_point_is_on_no_face_warns() {
         let a = sk.add_point(Vec2::new(1.0, 1.0), None).unwrap();
         let b = sk.add_point(Vec2::new(3.0, 3.0), None).unwrap();
         sk.add_line_pts(a, b, None).unwrap();
-        let plane = PlaneRef::Face { plane: top, at, name: None, anchor: None };
+        let plane = PlaneRef::Face { plane: top, at, name: None, anchor: None, centred: false };
         let id = doc.add_feature(FeatureKind::Sketch { plane, sketch: sk }, None).unwrap();
         let mut m = Model::new();
         m.evaluate(&doc);
@@ -925,7 +1007,7 @@ fn a_sketch_on_a_face_saved_by_a_guessed_name_stays_on_the_same_plane() {
         let a = sk.add_point(Vec2::new(1.0, 1.0), None).unwrap();
         let b = sk.add_point(Vec2::new(3.0, 3.0), None).unwrap();
         sk.add_line_pts(a, b, None).unwrap();
-        let plane = PlaneRef::Face { plane: top, at, name: Some(name.into()), anchor: None };
+        let plane = PlaneRef::Face { plane: top, at, name: Some(name.into()), anchor: None, centred: false };
         let id = doc.add_feature(FeatureKind::Sketch { plane, sketch: sk }, Some("On top")).unwrap();
         let mut m = Model::new();
         m.evaluate(&doc);
@@ -2438,6 +2520,7 @@ fn errors_are_reported_not_fatal() {
             symmetric: false,
             convention: Default::default(),
             join_profile_arcs: false,
+            join_profile_curves: false,
             to: None,
         },
         None,
@@ -4298,6 +4381,86 @@ fn an_extruded_ellipse_or_spline_is_one_wall_named_by_its_curve() {
     }
 }
 
+/// A spline in a revolved profile turns into one face named by its sketch curve alone, as an
+/// extruded one is one wall (#27291): not a face (and a ring of edges) for each span between its
+/// fit points. A Revolve saved before `join_profile_curves` (with `join_profile_arcs` or without)
+/// keeps its face per span and their names, so the names its design stored still resolve.
+#[test]
+fn a_revolved_spline_is_one_face_named_by_its_curve() {
+    for (join_profile_arcs, join_profile_curves) in [(true, true), (true, false), (false, false)] {
+        let mut sk = Sketch::new();
+        // The spline from (5, 0) to (5, 30) through two points between (three spans), closed by
+        // lines over the axis.
+        let pts: Vec<usize> =
+            [(5., 0.), (8., 10.), (6., 20.), (5., 30.)].iter().map(|&(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
+        let (top, bottom) = (sk.add_point(Vec2::new(0., 30.), None).unwrap(), sk.add_point(Vec2::new(0., 0.), None).unwrap());
+        let curve = sk
+            .add_curve(
+                solidcraft_sketch::CurveKind::Spline {
+                    pts: pts.clone(),
+                    control: false,
+                    degree: 3,
+                    periodic: false,
+                    nurbs: None,
+                    handles: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        sk.add_line_pts(pts[3], top, None).unwrap();
+        sk.add_line_pts(top, bottom, None).unwrap();
+        sk.add_line_pts(bottom, pts[0], None).unwrap();
+        let id = sk.curves[curve].id.clone();
+        let mut doc = Document::new("one revolved face");
+        let s = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        let f = doc
+            .add_feature(
+                FeatureKind::Revolve {
+                    sketch: crate::SketchId(s),
+                    profiles: ProfileSel::All,
+                    axis: AxisRef::SketchAxis { axis: "y".into() },
+                    angle: "360 deg".into(),
+                    operation: Operation::NewBody,
+                    targets: vec![],
+                    angle2: None,
+                    symmetric: false,
+                    convention: Default::default(),
+                    join_profile_arcs,
+                    join_profile_curves,
+                    to: None,
+                },
+                None,
+            )
+            .unwrap();
+        let names = |doc: &Document| {
+            let mut m = Model::new();
+            m.evaluate(doc);
+            assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+            let st = m.state();
+            assert_eq!(st.bodies.len(), 1);
+            let mut names = crate::naming::face_names(&st.bodies[0]).as_ref().clone();
+            names.sort();
+            names
+        };
+        let first = names(&doc);
+        let wall = format!("F{f}:side:{id}");
+        if join_profile_curves {
+            assert_eq!(first.iter().filter(|n| **n == wall).count(), 1, "{first:?}");
+            // The spline's face and the two discs the lines to the axis turn into.
+            assert_eq!(first.len(), 3, "{first:?}");
+            assert!(first.iter().all(|n| !n.contains('#')), "no piece names: {first:?}");
+        } else {
+            // As saved before: a face for each of the spline's three spans, and the two discs.
+            assert_eq!(first.len(), 5, "{first:?}");
+            // Named as before: the spline's curve, told apart by the faces next to them.
+            assert_eq!(first.iter().filter(|n| n.starts_with(&wall)).count(), 3, "{first:?}");
+            assert_eq!(first.iter().filter(|n| n.starts_with(&format!("{wall}#"))).count(), 2, "{first:?}");
+        }
+        assert_eq!(names(&doc), first, "a second build");
+        assert_eq!(names(&Document::from_json(&doc.to_json()).unwrap()), first, "reopened");
+    }
+}
+
 /// A construction plane of one component carries its place into the sketch of another (#11734):
 /// the sketch lies where the plane is, not where the plane's numbers fall in the sketch's own,
 /// placed component.
@@ -4523,7 +4686,7 @@ fn saved_partial_arc_conversion_rebuilds_and_reports_obsolete_wall_references() 
     let sketch = doc
         .add_feature(
             FeatureKind::Sketch {
-                plane: PlaneRef::Face { plane, at: spot.point, name: Some(faces[face].clone()), anchor: None },
+                plane: PlaneRef::Face { plane, at: spot.point, name: Some(faces[face].clone()), anchor: None, centred: false },
                 sketch: Sketch::new(),
             },
             None,
@@ -6459,6 +6622,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                     at: Vec3::new(25.0, 5.0, 10.0),
                     name: None,
                     anchor: None,
+                    centred: false,
                 },
             },
             Some("PlanePre"),
@@ -6542,6 +6706,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                     at: Vec3::new(5.0, 45.0, 10.0),
                     name: None,
                     anchor: None,
+                    centred: false,
                 },
             },
             Some("PlaneJPre"),

@@ -1,4 +1,5 @@
-//! Weld graphics: saved and undoable, with no timeline feature or body.
+//! Welds: saved and undoable, with no timeline feature. Each weld that builds adds its beads to
+//! the model after every feature (`solidcraft_doc::weld_beads`).
 use super::CommandSpec;
 use crate::params::{bad, req_expr};
 use crate::schema::weld::{
@@ -59,6 +60,10 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if s.doc.welds.len() >= MAX_WELDS {
         return Err(bad(CMD, "too many weld graphics"));
+    }
+    // A source id names one spot in the design: existing welds stay as they are.
+    if let Some((weld, source)) = solidcraft_doc::weld::source_taken(&s.doc.welds, &settings) {
+        return Err(bad(CMD, format!("the source id {source} is already on a point of weld {}", weld.name())));
     }
     let number = solidcraft_doc::weld::next_number(&s.doc.welds).ok_or_else(|| bad(CMD, "too many weld numbers"))?;
     if s.doc.next_item_id()? > solidcraft_doc::MAX_FEATURE_ID {
@@ -184,7 +189,9 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
     if !raw.contains_key("size") {
         let sizes = match raw.get("weld_type").and_then(Value::as_str) {
             Some("butt") => serde_json::json!({"h":1}),
-            Some("edge" | "seam") => serde_json::json!({"w":6}),
+            // an edge weld's width only when asked: without it the cap spans the stack
+            Some("edge") => serde_json::json!({}),
+            Some("seam") => serde_json::json!({"w":6}),
             Some("plug") => serde_json::json!({"h":20}),
             Some("spot" | "stud") => serde_json::json!({"d":5}),
             Some("surfacing") => serde_json::json!({"t":2}),

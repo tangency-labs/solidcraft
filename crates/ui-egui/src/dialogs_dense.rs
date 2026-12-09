@@ -22,6 +22,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::PartSize(_) => Some("parts.resize"),
         Kind::SaveMesh(k) => Some(crate::dialogs_save_mesh::command_id(k)),
         Kind::UrdfExport(_) => Some("file.export"),
+        Kind::SdfExport(_) => Some("file.export"),
         Kind::Package(_) => Some("file.package"),
         Kind::ViewDxf { .. } => Some("file.export_view_dxf"),
         Kind::ViewNavigator(_) => Some("view.navigator"),
@@ -740,6 +741,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
     match &mut d.kind {
         Kind::Part(part) => crate::dialogs_parts::prepare_preview(ctx, app, part),
         Kind::SaveMesh(mesh) => crate::dialogs_save_mesh::prepare_images(ctx, app, mesh),
+        Kind::Sheet(sheet @ crate::dialogs_sheet::Sm::Flange { .. }) => crate::dialogs_sheet::remember_profile_sketch(app, ctx, sheet, false),
         Kind::Motion(motion @ crate::dialogs_motion::Mo::Configurations { .. }) => {
             crate::dialogs_motion::window_rows(app, ui, motion);
             error_rows(app, ctx, d, ui);
@@ -765,6 +767,9 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         crate::tool_form::groups::stack(ui, body);
     } else {
         body(ui);
+    }
+    if let Kind::Sheet(sheet) = &mut d.kind {
+        crate::dialogs_sheet::remember_profile_sketch(app, ctx, sheet, true);
     }
     error_rows(app, ctx, d, ui);
     enter
@@ -892,11 +897,12 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     let hole_form = matches!(d.kind, Kind::Hole { .. }).then(|| (d.kind.clone(), to_object_on(&d.inputs)));
     let project_tool = matches!(d.kind, Kind::SketchProject { .. });
     match &mut d.kind {
-        Kind::Appearance(k) => enter |= crate::dialogs_appearance::rows(app, host, k, &mut d.inputs, &mut d.mode_drafts),
+        Kind::Appearance(k) => enter |= crate::dialogs_appearance::rows(app, host, k, &d.inputs),
         Kind::Motion(k) => enter |= crate::dialogs_motion::rows(app, host, k, &mut d.inputs),
         Kind::PartSize(k) => enter |= crate::dialogs_part_size::rows(app, host, k),
         Kind::SaveMesh(k) => enter |= crate::dialogs_save_mesh::rows(app, host, k, &mut d.inputs),
         Kind::UrdfExport(f) => enter |= crate::dialogs_urdf::rows(host, f),
+        Kind::SdfExport(f) => crate::dialogs_sdf::rows(host, f),
         Kind::Package(f) => crate::dialogs_package::rows(host, f),
         Kind::ViewDxf { dashed, tolerance, zero_origin } => crate::dialogs_view_dxf::rows(app, host, dashed, tolerance, zero_origin),
         Kind::ViewNavigator(form) => crate::view_gizmo::rows(app, host, form, &d.inputs),
@@ -1269,7 +1275,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         }
         Kind::PatternCirc { count, angle } => {
             enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);
-            enter |= render(host, [Field::expr("total_angle", "Total angle", angle, "")]);
+            enter |= render(
+                host,
+                [Field::step("total_angle", "Total angle", angle, "", "10 deg", &(|text, delta| angle_step(text, delta, 10.0, Some(360.0))))],
+            );
             solid_pattern_alignment_row(host, &mut d.extra, 0);
             pattern_join_option(host, d);
             pattern_skip_group(app, d, host);
@@ -1422,6 +1431,10 @@ pub(crate) fn name_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<Str
 /// view.
 pub(super) fn names_when_new(d: &Dialog) -> bool {
     if d.editing.is_some() {
+        return false;
+    }
+    // Mirrored components are placements, with no feature to name.
+    if matches!(d.kind, Kind::Mirror) && d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
         return false;
     }
     matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. })
@@ -1761,7 +1774,32 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         Kind::Mirror => {
             // Feature replay retains the source operation; Join is for body copies.
-            if !d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES) {
+            if d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
+                let current = usize::from(d.extra.get("as").and_then(Value::as_str) == Some("opposite_hand"));
+                let mut selected = current;
+                render(
+                    host,
+                    [Field::choice(
+                        "mirror_as",
+                        tr!("ui.mirror_copy_as"),
+                        &mut selected,
+                        &[tr!("ui.mirror_same_part"), tr!("ui.mirror_opposite_hand")],
+                    )],
+                );
+                if selected != current {
+                    if selected == 1 {
+                        d.extra.insert("as".into(), json!("opposite_hand"));
+                    } else {
+                        d.extra.remove("as");
+                    }
+                }
+                let mut follow = d.extra.get("follow").and_then(Value::as_bool).unwrap_or(true);
+                let before = follow;
+                render(host, [Field::toggle("mirror_follow", tr!("ui.mirror_keep_mirrored"), &mut follow)]);
+                if follow != before {
+                    d.extra.insert("follow".into(), json!(follow));
+                }
+            } else if !d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES) {
                 let mut selected = usize::from(d.extra.get("combine").and_then(Value::as_bool).unwrap_or(false));
                 let mut picked = false;
                 render(host, [Field::segments_picked("mirror_operation", "Operation", &mut selected, &["New Body", "Join"], &mut picked)]);
@@ -3572,7 +3610,7 @@ mod tests {
         assert!(flagged(), "1.5 mm is not past the least, the 2 mm radius");
         let mut copy = solidcraft_engine::Session::new((*h.app.session.doc).clone());
         let refused = copy.execute("solid.fillet", &parameters(&h)).unwrap_err().to_string();
-        assert!(refused.contains("setback must be more than the radius (2 mm)"), "the kernel refuses what the field flags: {refused}");
+        assert!(refused.contains("setback must be more than 2 mm"), "the kernel refuses what the field flags: {refused}");
         assert_eq!(
             crate::dialogs::fillet_plain_error(&refused, true),
             Some(crate::dialogs::FilletRefusal::InField),
@@ -3656,6 +3694,25 @@ mod tests {
             crate::dialogs::fillet_plain_error(none, false),
             Some(crate::dialogs::FilletRefusal::Plain(solidcraft_ui_text::tr_by_id("ui.fillet_error_no_radius").to_string()))
         );
+        // #28674: a corner the kernel refuses at any size (a convex and a concave round meeting at a
+        // vertex, #10876) or a face that narrows to a point is not told to try another radius either.
+        for any_size in [
+            "invalid input: not supported yet: a convex and a concave round meeting at a vertex of four edges are not supported \
+             unless one continues the other across a tangent seam: they lie on opposite sides of their faces there and have no \
+             crossing to mitre on, at any size (#10876)",
+            "body `Body1`: the operation failed: SMLib fillet: a face beside its edge narrows to a point at (-33.000, -13.000, \
+             12.000), where the edge touches another edge of that face tangentially, so no blend of any size fits there",
+        ] {
+            assert_eq!(
+                crate::dialogs::fillet_plain_error(any_size, false),
+                Some(crate::dialogs::FilletRefusal::Plain(solidcraft_ui_text::tr_by_id("ui.fillet_error_no_radius").to_string())),
+                "{any_size}"
+            );
+        }
+        // The kernel's own words already name the point, so the dialog shows them as they are.
+        let narrows = "invalid input: the fillet cannot be built: a face beside its edge narrows to a point at (-33.000, -13.000, \
+                       12.000), where the edge touches another edge of that face tangentially, so no fillet of any size fits there";
+        assert_eq!(crate::dialogs::fillet_plain_error(narrows, false), None);
     }
 
     /// #10849: an oversized fillet refusal carrying SMLib's largest fitting size names that size

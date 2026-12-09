@@ -14,7 +14,7 @@ use crate::weld_motion_tests::{UP, at, block, dir, face_at, moved_read_back, sam
 
 /// A face pick: the face `index` of part `body`, picked at `p`.
 fn face(body: &str, index: usize, p: [f64; 3]) -> WeldPick {
-    WeldPick { point: None, edge: None, face: Some(p), body: Some(body.into()), index: Some(index), name: None, from_edges: None }
+    WeldPick { point: None, edge: None, face: Some(p), body: Some(body.into()), index: Some(index), name: None, from_edges: None, source: None }
 }
 
 /// The settings of a weld of `weld_type` with `size` and `picks`, saved as a record and read back.
@@ -254,6 +254,27 @@ fn a_fillet_across_a_gap_refuses_a_pair_of_picks_on_one_face() {
 }
 
 #[test]
+fn an_edge_weld_round_a_flush_tab_takes_its_face_from_its_record() {
+    // a 20 × 6 tab flush in a slot 0.3 wider all round; its top and the plate's picked
+    let plate =
+        solidcraft_kernel::boolean(&block([-30.0, -30.0, -6.0], [30.0, 30.0, 0.0]), &block([-10.3, -3.3, -7.0], [10.3, 3.3, 1.0]), BoolOp::Cut)
+            .unwrap()
+            .unwrap();
+    let tab = block([-10.0, -3.0, -40.0], [10.0, 3.0, 0.0]);
+    let (t, p) = ([0.0, 0.0, 0.0], [15.0, 0.0, 0.0]);
+    let area = vec![face("tab", face_at(&tab, UP, t), t), face("plate", face_at(&plate, UP, p), p)];
+    let cap = |sizes: &[(&str, f64)]| {
+        let s = saved("edge", sizes, vec![("area", area.clone())], |s| s.face = "convex".into());
+        let bodies = built(&s, &[("tab", &tab), ("plate", &plate)]);
+        assert_eq!(bodies.len(), 1);
+        bodies[0].volume_at(1e-9).unwrap()
+    };
+    // `c` read: sides 1 high rising 1 more stand over the cap rising 2 from nothing at its toes
+    let (crowned, convex) = (cap(&[("w", 6.3), ("h", 2.0), ("c", 1.0)]), cap(&[("w", 6.3), ("h", 2.0)]));
+    assert!(crowned > convex + 1.0, "{crowned} against {convex}");
+}
+
+#[test]
 fn a_butt_weld_between_two_plates_builds_from_its_record() {
     let build = |there: bool| {
         let [left, right] = placed([block([-40.0, -8.0, 0.0], [-0.5, 0.0, 120.0]), block([0.5, -8.0, 0.0], [40.0, 0.0, 120.0])], there);
@@ -404,9 +425,10 @@ fn a_fillet_s_size_is_taken_up_to_an_edge_a_face_or_a_vertex() {
             .iter()
             .position(|(_, pts)| pts.len() > 1 && pts.iter().all(|q| (q.z - p[2]).abs() < 1e-9 && ([q.x, q.y][fixed] - p[fixed]).abs() < 1e-9))
             .unwrap();
-        WeldPick { point: None, edge: Some(p), face: None, body: Some(name.into()), index: Some(index), name: None, from_edges: None }
+        WeldPick { point: None, edge: Some(p), face: None, body: Some(name.into()), index: Some(index), name: None, from_edges: None, source: None }
     };
-    let vertex = |p: [f64; 3]| WeldPick { point: Some(p), edge: None, face: None, body: None, index: None, name: None, from_edges: None };
+    let vertex =
+        |p: [f64; 3]| WeldPick { point: Some(p), edge: None, face: None, body: None, index: None, name: None, from_edges: None, source: None };
     let near = |r: Result<f64, WeldBuildRefusal>, want: f64| matches!(r, Ok(v) if (v - want).abs() < 1e-9);
     let plate_edge = edge("base", &base, [12.0, 0.0, 8.0], 0);
     let plate_end = [12.0, 0.0, 4.0];
@@ -638,17 +660,45 @@ fn an_edge_weld_takes_its_face_size_ends_and_sides_from_its_record() {
         &parts,
     );
     assert_eq!(both.len(), 2, "one weld on each side");
+    // concave `h` 0.5 with no `c`: a 0.5 dip below toes 0.7 high, the 0.2 mark in the middle (as
+    // before `c`)
     let want = (6.0 * 0.7 - segment(0.5) / 30.0) * 30.0;
     for (body, (lo, hi)) in both.iter().zip([(0.0, 0.7), (-15.7, -15.0)]) {
         let bb = body.exact_bounds().unwrap();
         assert!((bb.min.z - lo).abs() < 1e-6 && (bb.max.z - hi).abs() < 1e-6, "{bb:?}");
         assert!((volume(body) - want).abs() < 1e-6 * want, "concave: {} against {want}", volume(body));
     }
+    // `h` the face's highest point, `c` its bulge: sides 1 high, rising 1 more
+    let crowned = built(&saved("edge", &[("w", 6.0), ("h", 2.0), ("c", 1.0)], vec![("area", area())], |s| s.face = "convex".into()), &parts);
+    let want = 6.0 * 30.0 + segment(1.0);
+    assert!((volume(&crowned[0]) - want).abs() < 1e-6 * want, "convex h 2 c 1: {}", volume(&crowned[0]));
     let other = built(&saved("edge", &[("w", 6.0)], vec![("area", area())], |s| s.side = "other".into()), &parts);
     assert!(other.len() == 1 && other[0].exact_bounds().unwrap().max.z < -15.0 + 1e-6, "the other side only");
     let rounded = built(&saved("edge", &[("w", 6.0)], vec![("area", area())], |s| s.ends = "rounded".into()), &parts);
     let bb = rounded[0].exact_bounds().unwrap();
     assert!(bb.min.y > -1e-6 && bb.max.y < 30.0 + 1e-6 && volume(&rounded[0]) < segment(1.5), "rounded ends within the path: {bb:?}");
+    // a width narrower than the stack: the cap on the joint; wider: the stack
+    let narrow = built(&saved("edge", &[("w", 2.0)], vec![("area", area())], |_| ()), &parts);
+    let bb = narrow[0].exact_bounds().unwrap();
+    assert!((bb.min.x - 2.0).abs() < 1e-6 && (bb.max.x - 4.0).abs() < 1e-6, "w 2 on the joint: {bb:?}");
+    let wide = built(&saved("edge", &[("w", 10.0)], vec![("area", area())], |_| ()), &parts);
+    let bb = wide[0].exact_bounds().unwrap();
+    assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 6.0).abs() < 1e-6, "w 10 spans the stack: {bb:?}");
+}
+
+/// #28084: an edge weld with no `w` (the panel's empty width, and older designs once their hidden
+/// 6 mm is dropped) spans the whole stack, here 10 wide, with no notice.
+#[test]
+fn an_edge_weld_with_no_width_spans_the_whole_stack() {
+    let [a, b] = [block([0.0, 0.0, -15.0], [5.0, 30.0, 0.0]), block([5.0, 0.0, -15.0], [10.0, 30.0, 0.0])];
+    let (p, q) = ([2.5, 15.0, 0.0], [7.5, 15.0, 0.0]);
+    let area = vec![face("a", face_at(&a, UP, p), p), face("b", face_at(&b, UP, q), q)];
+    let s = saved("edge", &[], vec![("area", area)], |_| ());
+    let built = build_weld(&s, &[("a", &a), ("b", &b)]).unwrap();
+    assert!(built.notices.is_empty(), "{:?}", built.notices);
+    let [cap] = &built.bodies[..] else { panic!("one cap: {}", built.bodies.len()) };
+    let bb = cap.exact_bounds().unwrap();
+    assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 10.0).abs() < 1e-6, "the whole 10 mm stack: {bb:?}");
 }
 
 #[test]

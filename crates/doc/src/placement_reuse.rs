@@ -30,7 +30,7 @@ impl Model {
             && !doc.has_capture_position_timeline()
             && !self.has_pending_import_checks()
             && self.placement_inputs.as_ref().is_some_and(|inputs| {
-                inputs.state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &self.state()))
+                inputs.state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &self.state_without_beads()))
                     && !self.is_stale()
                     && (Arc::ptr_eq(doc, &inputs.document) || (same_geometry_inputs(doc, &inputs.document) && invertible_placements(doc)))
             });
@@ -45,7 +45,7 @@ impl Model {
         self.evaluate(doc);
         self.mark_fingerprinted(doc);
         if !self.no_cache && self.primed.is_empty() && self.placement_local && invertible_placements(doc) {
-            self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state()) });
+            self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state_without_beads()) });
         }
         true
     }
@@ -53,16 +53,27 @@ impl Model {
     /// [`Model::refingerprint`] for a shared document: a proof that held for the results before
     /// is kept for `doc`, since nothing was built differently (pinned body names, say). The
     /// first `keep` results keep their fingerprints: [`Model::pinned_prefix`] of the document
-    /// before the pins, or 0.
+    /// before the pins, or 0. Nothing built differently, nothing read differently: the parameter
+    /// values are those the evaluation just read, and are not worked out again.
     pub fn refingerprint_shared(&mut self, doc: &Arc<Document>, keep: usize) {
         let proven = !self.no_cache
             && self.primed.is_empty()
-            && self.placement_inputs.as_ref().is_some_and(|inputs| inputs.state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &self.state())))
+            && self
+                .placement_inputs
+                .as_ref()
+                .is_some_and(|inputs| inputs.state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &self.state_without_beads())))
             && !self.is_stale();
-        self.refingerprint_from(doc, keep);
+        let known = self.evaluated_values.clone();
+        #[cfg(test)]
+        if let Some(known) = &known {
+            // Worked out apart from the counts a test reads of this call.
+            let (afresh, _) = super::cost_tests::measure(|| super::evaluation_values(doc).0);
+            assert_eq!(**known, afresh, "refingerprint_shared: the parameters changed since the evaluation");
+        }
+        self.refingerprint_with(doc, keep, known);
         self.mark_fingerprinted(doc);
         if proven && self.placement_local && invertible_placements(doc) {
-            self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state()) });
+            self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state_without_beads()) });
         }
     }
 }
@@ -327,7 +338,8 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &HashMap<
             start: _,
             start_fraction: _,
             follow_frame: _,
-            // Reads only where the patterned bodies sit, which the caller requires to be local.
+            // Bodies: where they sit, which the caller requires to be local. Features: their
+            // tools, which `local_replayed_features` requires to be local (#18476).
             from_seed: _,
             skip: _,
             skip_members: _,
@@ -394,6 +406,8 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         return false;
     }
     match &f.kind {
+        // It reads its anchors' placements from the root.
+        FeatureKind::CableBody { route: _ } => false,
         FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _, body_index: _ }
         | FeatureKind::MeshImport { file: _, meshes: _ } => no_attachments(f),
         FeatureKind::Sketch { plane, sketch } => {
@@ -475,6 +489,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             symmetric: _,
             convention: _,
             join_profile_arcs: _,
+            join_profile_curves: _,
             to,
         } => {
             no_attachments(f)
@@ -586,6 +601,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             position_in_component: _,
             face_as_drawn: _,
             far: _,
+            clearance: _,
         } => {
             no_edge_attachments(f)
                 && to.is_none()
@@ -604,6 +620,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             offset: _,
             modeled: _,
             continuous_flanks: _,
+            cone_tip: _,
             from: _,
             up_to,
             series: _,
@@ -744,8 +761,17 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             end_setback: _,
             start_extension: _,
             end_extension: _,
+            profile,
+        } => {
+            // A flange from a profile sketch (#3516) is reused only with its own sketch.
+            no_face_attachments(f)
+                && profile.is_none_or(|sk| own_sketch(doc, components, sk.0, f.component))
+                && match body {
+                    Some(name) => body_owned_by(doc, before, &name.0, f.component),
+                    None => modified_or_created_bodies_owned_by(doc, before, after, f.component, true),
+                }
         }
-        | FeatureKind::SheetHem { edges: _, length: _, gap: _, flip: _, body } => {
+        FeatureKind::SheetHem { edges: _, length: _, gap: _, flip: _, body } => {
             no_face_attachments(f)
                 && match body {
                     Some(name) => body_owned_by(doc, before, &name.0, f.component),
@@ -832,6 +858,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             pairs,
             next_pair: _,
             groups: _,
+            turns: _,
         } => {
             let profile_ok = match profile {
                 crate::frame::MemberProfile::Library { profile: _ } => true,
@@ -1014,7 +1041,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         components,
         occurrences: _,
         assembly: _,
-        // Route centrelines read placements; no feature reads the routes.
+        // Route centrelines read placements; the one feature that reads a route (a cable's
+        // body) reads placements too, so `local_geometry` never accepts it.
         cable_routes: _,
         // Drawings draw the model; they feed none of it.
         drawings: _,

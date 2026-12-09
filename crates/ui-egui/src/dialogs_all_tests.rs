@@ -86,6 +86,29 @@ fn profile_refill_of_a_curve_pick_follows_its_sides_when_a_change_makes_a_twin()
     assert_eq!(profile_indices(ss, &profiles), vec![here]);
 }
 
+/// A loop that no region has exactly any more, as after a sketch pattern grows, is built from its
+/// closest match; the dialog refills with that region instead of none (#29098).
+#[test]
+fn profile_refill_of_a_curve_loop_follows_its_closest_match() {
+    use solidcraft_engine::doc::FeatureKind;
+    let mut h = Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [4, 4]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let made = h.app.run("solid.extrude", json!({"sketch": sketch, "profiles": [0], "distance": 2})).unwrap();
+    let feature = made["feature"].as_u64().unwrap();
+    let Some(FeatureKind::Extrude { profiles, .. }) = h.app.session.doc.feature(feature).map(|f| f.kind.clone()) else { panic!("an extrude") };
+    let mut loops = match profiles {
+        ProfileSel::Curves { loops, .. } => loops,
+        _ => vec![h.app.session.world_state().unwrap().sketch(sketch).unwrap().profiles[0].outer_curves.clone()],
+    };
+    // One of its sides is now a curve the sketch no longer has.
+    loops[0][0] = "gone".into();
+    let state = h.app.session.world_state().unwrap();
+    let selection = ProfileSel::Curves { loops, sides: Vec::new() };
+    assert_eq!(profile_indices(state.sketch(sketch).unwrap(), &selection), vec![0]);
+}
+
 #[test]
 fn profile_refill_resolves_each_region_once_for_extrude_and_sweep() {
     for command in ["solid.extrude", "solid.sweep"] {
@@ -304,6 +327,58 @@ fn point_at_edge_and_plane_picks_a_construction_axis() {
         let points = solidcraft_engine::view::construction_points(&h.app.session);
         assert_eq!(points.len(), 1);
         assert!(points[0].2.dist(Vec3::new(20.0, 10.0, 0.0)) < 1e-9, "{:?}", points[0].2);
+    }
+}
+
+#[test]
+fn point_through_two_edges_accepts_preselected_axes() {
+    for (first, second, expected) in [("DiagA", "DiagB", Vec3::new(30.0, 20.0, 20.0)), ("X", "Y", Vec3::ZERO)] {
+        let mut h = Harness::new();
+        h.app.run("construct.axis.two_points", json!({"a":{"point":[0,0,20]},"b":{"point":[60,40,20]},"name":"DiagA"})).unwrap();
+        h.app.run("construct.axis.two_points", json!({"a":{"point":[60,0,20]},"b":{"point":[0,40,20]},"name":"DiagB"})).unwrap();
+        let a = Sel::Axis { name: first.into() };
+        let b = Sel::Axis { name: second.into() };
+        h.app.session.selection = vec![a.clone(), b.clone()];
+        let d = Dialog::for_command(&h.app, "construct.point.two_edges").unwrap();
+        assert_eq!(d.inputs[0].items, vec![a], "{first}, {second}: First edge takes axis");
+        assert_eq!(d.inputs[1].items, vec![b], "{first}, {second}: Second edge takes axis");
+        let commands = apply_commands(&h.app, &d).unwrap();
+        assert_eq!(commands[0].1["a"], json!({"axis": first}));
+        assert_eq!(commands[0].1["b"], json!({"axis": second}));
+        for (command, params) in commands {
+            h.app.run(&command, params).unwrap();
+        }
+        let points = solidcraft_engine::view::construction_points(&h.app.session);
+        assert_eq!(points.len(), 1);
+        assert!(points[0].2.dist(expected) < 1e-9, "{first}, {second}: {:?}", points[0].2);
+    }
+}
+
+#[test]
+fn point_through_two_edges_picks_construction_axes() {
+    for browser in [true, false] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.tree.collapsed.insert("c0/features".into());
+        h.app.run("construct.axis.two_points", json!({"a":{"point":[0,0,20]},"b":{"point":[60,40,20]},"name":"DiagA"})).unwrap();
+        h.app.run("construct.axis.two_points", json!({"a":{"point":[60,0,20]},"b":{"point":[0,40,20]},"name":"DiagB"})).unwrap();
+        h.app.session.selection = vec![Sel::Axis { name: "DiagA".into() }];
+        h.app.start("construct.point.two_edges");
+        h.frames(4);
+        let axis_b = Sel::Axis { name: "DiagB".into() };
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.candidate(&h.app.session, &Hit::Axis { name: "DiagB".into() }), Some(axis_b.clone()));
+        assert!(fits(d.inputs[0].accept, &Sel::Edge { body: "Body1".into(), index: 0, point: Vec3::ZERO }));
+        assert!(fits(d.inputs[0].accept, &Sel::SketchCurve { id: "l1".into(), sketch: None }));
+        let target = if browser { json!({"handle":"row:DiagB"}) } else { json!({"world":[60,0,20]}) };
+        h.step(&json!({"click":target})).unwrap();
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items, vec![axis_b], "browser: {browser}");
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none());
+        let points = solidcraft_engine::view::construction_points(&h.app.session);
+        assert_eq!(points.len(), 1);
+        assert!(points[0].2.dist(Vec3::new(30.0, 20.0, 20.0)) < 1e-9, "{:?}", points[0].2);
     }
 }
 
@@ -980,7 +1055,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         | "Bend Line Position" | "From Snap" | "To Snap" | "Joint" | "Joint 1" | "Joint 2" | "Gear 1" | "Gear 2" | "Pinion" | "Rack" | "Screw"
         | "Nut" | "Cam" | "Follower" | "Anchor" | "Bolt Pattern" => Role::ComboBox,
         "Inset By" | "Extent Type" => Role::ComboBox,
-        "Measure" if command == "sheet.jog" => Role::ComboBox,
+        "ui.sheet_jog.measure" => Role::ComboBox,
         "Thickness Placement" if command == "frame.gusset" => return None, // icon buttons, checked by the gusset interaction test
         "Outline" => Role::ComboBox,
         "Style" if command == "solid.dogbone" => Role::ComboBox,
@@ -1899,7 +1974,7 @@ form_case!(path_flange, "sheet.path_flange", ["Bend Radius"]);
 form_case!(tab, "sheet.tab", []);
 form_case!(hem, "sheet.hem", ["Type", "Length", "ui.sheet_gap"]);
 form_case!(fold, "sheet.fold", ["Bend Line Position", "Angle", "Bend Radius"]);
-form_case!(jog, "sheet.jog", ["Offset", "Measure", "Bend Line Position", "Angle", "Bend Radius"]);
+form_case!(jog, "sheet.jog", ["Offset", "ui.sheet_jog.measure", "Bend Line Position", "Angle", "Bend Radius"]);
 form_case!(unfold, "sheet.unfold", []);
 form_case!(refold, "sheet.refold", []);
 form_case!(sheet_convert, "sheet.convert", ["Rule"]);
@@ -2862,7 +2937,7 @@ fn picked_geometry_list_resolves_only_visible_labels() {
                 clearable: true,
                 expanded: Some(expanded),
                 chain: None,
-                listed: expanded.then_some(PickList { count, label: &label, missing: 0 }),
+                listed: expanded.then_some(PickList { count, label: &label, missing: 0, turn: None }),
             };
             crate::tool_form::render(ui, [Field::accessory("test_pick", Accessory::GeometryPick(&pick, &mut outcome))]);
         });
@@ -4872,7 +4947,7 @@ fn a_pattern_of_whole_components_bodies_offers_and_places_the_components() {
 
 /// #27872: a pattern started with a component selected in the Browser opens with Object Type
 /// Components and that component, not with its bodies. Bodies still holds the bodies, a selection
-/// that also holds a body opens as Bodies, and Mirror (which takes no components) is unchanged.
+/// that also holds a body opens as Bodies, and Mirror takes the component too (#8400).
 #[test]
 fn a_pattern_opened_on_a_selected_component_patterns_the_component() {
     let mut h = Harness::new();
@@ -4916,12 +4991,29 @@ fn a_pattern_opened_on_a_selected_component_patterns_the_component() {
     assert_eq!(d.inputs[0].items, bodies);
     h.app.dialog = None;
 
-    h.app.session.selection = component;
+    h.app.session.selection = component.clone();
     h.app.start("solid.mirror");
     h.frames(2);
+    let d = h.app.dialog.as_mut().unwrap();
+    assert_eq!(d.inputs[0].accept, crate::selection::OCCURRENCES);
+    assert_eq!(d.inputs[0].items, component);
+    assert_eq!(d.inputs[1].accept, crate::selection::PLANES | crate::selection::PLANAR_FACES);
+    d.inputs[1].items = vec![Sel::Plane { name: "YZ".into() }];
+    // What Join was set to for bodies is not sent with components.
+    d.extra.insert("combine".into(), json!(true));
+    d.extra.insert("name".into(), json!("Twin"));
+    d.extra.insert("feature_edit_name".into(), json!("Twin"));
+    d.extra.insert("as".into(), json!("opposite_hand"));
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1, json!({"plane": "YZ", "components": [first.to_string()], "as": "opposite_hand"}));
+    h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+    assert_eq!(h.app.session.doc.occurrences.len(), 2);
+
+    mirror_object_type(&mut h, "Bodies");
     let d = h.app.dialog.as_ref().unwrap();
-    assert_eq!(d.inputs[0].accept, crate::selection::BODIES);
     assert_eq!(d.inputs[0].items, bodies);
+    let commands = apply_commands(&h.app, d).unwrap();
+    assert!(commands[0].1.get("as").is_none() && commands[0].1.get("components").is_none());
 }
 
 /// #22513: Delete offers Bodies and Faces side by side. Modify ▸ Delete with nothing selected opens
@@ -5256,6 +5348,70 @@ fn a_parameter_tapped_hole_sends_its_class_row() {
             assert_eq!(p["thread_class"], sent, "the Class row {row:?}");
         }
     }
+}
+
+/// #17948: Edit Hole reopens a clearance hole as one, with its bolt size, fit and screw head, and
+/// its counterbore as saved (a depth typed over the head's stays); a new size fills the counterbore
+/// from the head again, and OK sizes the hole for the new bolt. ISO 273 normal fit M5: 5.5 mm;
+/// ISO 4762 M5 (dk 8.5, k 5) with the 0.5 mm gap: Ø9.5 × 5.5. A counterbore made from its numbers
+/// reopens with no head and keeps them.
+#[test]
+fn editing_a_clearance_hole_sizes_its_counterbore_for_a_new_bolt() {
+    use solidcraft_engine::doc::{FeatureKind, HoleKind};
+    crate::i18n::install();
+    let ctx = crate::fonts::test_context();
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":40,"height":10})).unwrap();
+    h.app.run("solid.hole", json!({"position":[10,20,10],"clearance":"M3","fit":"loose","head":"ISO 4762","cb_depth":"4 mm"})).unwrap();
+    let bolt = h.app.session.doc.features.last().unwrap().id;
+    h.app.run("solid.hole", json!({"position":[30,20,10],"diameter":"3.4 mm","type":"counterbore","cb_diameter":"7 mm","cb_depth":"3 mm"})).unwrap();
+    let plain = h.app.session.doc.features.last().unwrap().id;
+    // The Head row as the window draws it.
+    let draw = |d: &mut Dialog| {
+        let Kind::Hole { kind, opts, cb_diameter, cb_depth, .. } = &mut d.kind else { panic!("expected Hole") };
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| crate::dialogs_hole::head_row(ui, opts, *kind, cb_diameter, cb_depth));
+        output.textures_delta.clear();
+        (opts.clearance, opts.clearance_size.clone(), opts.clearance_fit, opts.head, cb_diameter.clone(), cb_depth.clone())
+    };
+    let mut d = for_feature(&h.app, plain, None).unwrap();
+    assert_eq!(draw(&mut d), (false, "M4".to_string(), crate::dialogs_hole::NORMAL_FIT, 0, "7 mm".to_string(), "3 mm".to_string()));
+    let mut d = for_feature(&h.app, bolt, None).unwrap();
+    assert_eq!(draw(&mut d), (true, "M3".to_string(), 2, 1, "6.5 mm".to_string(), "4 mm".to_string()), "as saved");
+    let Kind::Hole { opts, .. } = &mut d.kind else { panic!("expected Hole") };
+    assert_eq!(opts.clearance_diameter, None, "the table's diameter for M3, loose fit");
+    opts.clearance_size = "M5".into();
+    opts.clearance_fit = crate::dialogs_hole::NORMAL_FIT;
+    assert_eq!(draw(&mut d), (true, "M5".to_string(), 1, 1, "9.5 mm".to_string(), "5.5 mm".to_string()), "filled for M5");
+    for (cmd, p) in apply_commands(&h.app, &d).unwrap() {
+        assert_eq!(cmd, "timeline.redefine");
+        assert_eq!((&p["params"]["clearance"], &p["params"]["head"]), (&json!("M5"), &json!("ISO 4762")));
+        h.app.run(&cmd, p).unwrap();
+    }
+    let length = |e: &solidcraft_engine::doc::Expr| h.app.session.doc.eval(e, ValueKind::Length).unwrap();
+    match &h.app.session.doc.feature(bolt).unwrap().kind {
+        FeatureKind::Hole { diameter, hole: HoleKind::Counterbore { cb_diameter, cb_depth, .. }, clearance: Some(c), .. } => {
+            assert_eq!((length(diameter), length(cb_diameter), length(cb_depth)), (5.5, 9.5, 5.5));
+            assert_eq!((c.size.as_str(), c.fit.as_str(), c.head.as_deref()), ("M5", "normal", Some("ISO 4762")));
+        }
+        other => panic!("not a clearance counterbore: {other:?}"),
+    }
+    // A diameter that names a parameter is the hole's own, even at the table's value (M4 normal
+    // fit: 4.5 mm), and stays one through the edit.
+    h.app.run("parameters.add", json!({"name":"bolt_d","expression":"4.5 mm"})).unwrap();
+    h.app.run("solid.hole", json!({"position":[10,6,10],"clearance":"M4","diameter":"bolt_d"})).unwrap();
+    let d = for_feature(&h.app, h.app.session.doc.features.last().unwrap().id, None).unwrap();
+    let Kind::Hole { opts, .. } = &d.kind else { panic!("expected Hole") };
+    assert_eq!((opts.clearance, opts.clearance_diameter.as_deref()), (true, Some("bolt_d")));
+    // A countersink sized to a countersunk head reopens with that head (ISO 10642 M6: theoretical
+    // dk 13.44, so Ø14.44 with the gap each side, 90°).
+    h.app.run("solid.hole", json!({"position":[27,31,10],"clearance":"M6","head":"ISO 10642"})).unwrap();
+    let mut d = for_feature(&h.app, h.app.session.doc.features.last().unwrap().id, None).unwrap();
+    let Kind::Hole { kind, opts, cs_diameter, cs_angle, .. } = &mut d.kind else { panic!("expected Hole") };
+    let countersunk = crate::dialogs_hole::SCREW_HEADS.iter().position(|h| h.1 == Some("ISO 10642")).unwrap();
+    assert_eq!((*kind, opts.clearance, opts.head), (2, true, countersunk));
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| crate::dialogs_hole::head_row(ui, opts, 2, cs_diameter, cs_angle));
+    output.textures_delta.clear();
+    assert_eq!((cs_diameter.as_str(), cs_angle.as_str()), ("14.44 mm", "90 deg"));
 }
 
 #[test]

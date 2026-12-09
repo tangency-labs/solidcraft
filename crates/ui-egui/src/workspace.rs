@@ -5,6 +5,10 @@ use solidcraft_engine::CommandSpec;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_theme::{AccentRamp, TabAccent, TabStyle, TabTable, Tokens};
 
+#[cfg(test)]
+#[path = "workspace_active_body_tests.rs"]
+mod active_body_tests;
+
 pub const RENDER_TABS: &[&str] = &["RENDER"];
 
 pub fn render_tab(tab: &str) -> bool {
@@ -824,6 +828,8 @@ pub const SECTIONS: &[Section] = &[
         promoted: 2,
         ids: &["mesh.reduce", "mesh.convert", "mesh.section_stack", "file.insert_mesh", "file.save_mesh"],
     },
+    // Assemble mode (#28099): drag parts into place, and spin free ones, until Finish.
+    Section { tab: "ASSEMBLE", panel: "ASSEMBLE MODE", promoted: 2, ids: &["assemble.begin", "assemble.finish"] },
     Section {
         tab: "ASSEMBLE",
         panel: "COMPONENTS",
@@ -1162,6 +1168,8 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("annotation.frame.add", "GD&T"),
     ("annotation.plane.add", "Plane"),
     ("appearance.assign", "Appearance"),
+    ("assemble.begin", "Start"),
+    ("assemble.finish", "Finish"),
     ("component.activate.parent", "Parent"),
     ("component.capture_position", "Capture Pos."),
     ("component.create", "New Comp."),
@@ -1408,10 +1416,23 @@ fn active_body<'a>(app: &'a crate::SolveApp, state: &'a solidcraft_engine::doc::
         Sel::Face { body, .. } | Sel::Edge { body, .. } => Some(body.as_str()),
         _ => None,
     });
-    // The owners in one pass: asked body by body, each one searched the timeline, and the
-    // ribbon asks this several times a frame.
     selected.or_else(|| {
-        let owners = app.session.doc.model_body_components(state);
+        let doc = &app.session.doc;
+        // The search below goes from the last body back, so when the last body is the active
+        // component's, as it is after modelling there, it is the answer: its own owner settles
+        // it, without indexing the whole timeline for every body. The ribbon asks this several
+        // times a frame. `model_body_components` gives each body its `model_body_component`
+        // (a feature id the timeline repeats: its first feature, in both).
+        let last = state.bodies.last()?;
+        #[cfg(test)]
+        active_body_tests::count_owners(1, 0);
+        if doc.model_body_component(last) == app.session.active_component {
+            return Some(last.name.as_str());
+        }
+        // The owners in one pass: asked body by body, each one searched the timeline.
+        #[cfg(test)]
+        active_body_tests::count_owners(state.bodies.len(), doc.features.len());
+        let owners = doc.model_body_components(state);
         state.bodies.iter().zip(owners).rev().find(|(_, c)| *c == app.session.active_component).map(|(b, _)| b.name.as_str())
     })
 }
@@ -1983,7 +2004,7 @@ mod tests {
         assert!(!plugin_workspace_enabled(&h.app, "plugin:manufacture/cam"));
         assert!(plugin_workspace_enabled(&h.app, "plugin:manufacture/assembly"));
 
-        h.app.session = solidcraft_engine::Session::default();
+        h.app.session = solidcraft_engine_app::session();
         assert_ne!(h.app.session.uid, uid);
         assert!(plugin_workspace_enabled(&h.app, "plugin:manufacture/cam"));
         assert!(!plugin_workspace_enabled(&h.app, "plugin:manufacture/assembly"));
@@ -2004,7 +2025,7 @@ mod tests {
         assert!(plugin_workspace_enabled(&h.app, "plugin:manufacture/drawing"));
         assert!(!plugin_workspace_enabled(&h.app, "plugin:manufacture/cam"));
 
-        h.app.session = solidcraft_engine::Session::default();
+        h.app.session = solidcraft_engine_app::session();
         assert!(!plugin_workspace_enabled(&h.app, "plugin:manufacture/drawing"));
         assert!(plugin_workspace_enabled(&h.app, "plugin:manufacture/cam"));
     }
@@ -2118,7 +2139,7 @@ mod tests {
             enter(&mut h.app, "design").unwrap();
             assert_eq!(crate::plugin_workspaces::pending_hooks(&h.app).len(), 2, "both enter and exit hooks belong to the old design");
             if replace_session {
-                h.app.session = solidcraft_engine::Session::default();
+                h.app.session = solidcraft_engine_app::session();
             } else {
                 h.app.session.document_id.push_str("-replacement");
             }
@@ -2152,7 +2173,7 @@ mod tests {
         crate::plugin_workspaces::discovered(&mut h.app, &[workspace_plugin()]);
         enter(&mut h.app, "plugin:manufacture/cam").unwrap();
         let reply = crate::plugin_workspaces::hook_reply_channel(&mut h.app, "plugin:manufacture/cam");
-        h.app.session = solidcraft_engine::Session::default();
+        h.app.session = solidcraft_engine_app::session();
         h.app.set_status("Replacement design", false);
         let status = h.app.status.clone();
         reply.send(Err("previous design hook failed".into())).unwrap();
@@ -2183,7 +2204,7 @@ mod tests {
     /// Every Construct command appears once, under its entity heading, including filtered menus.
     #[test]
     fn construct_groups_keep_every_command_in_planes_axes_points_order() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let (commands, _) = layout("MODEL", "CONSTRUCT", &specs).unwrap();
         let grouped = grouped_commands("MODEL", "CONSTRUCT", &commands);
         assert_eq!(grouped.iter().filter_map(|(h, _)| *h).collect::<Vec<_>>(), ["ui.construct_planes", "ui.construct_axes", "ui.construct_points"]);
@@ -2286,7 +2307,7 @@ mod tests {
         h.step(&json!({"click":{"handle":"tab:DRAWING PARTS"}})).unwrap();
         assert!(crate::scenario::handle_at("button:assembly.bom").is_none(), "BOM stays in the Assembly list");
         assert!(
-            layout("DRAWING PARTS", "ASSEMBLY", &solidcraft_engine::command_specs())
+            layout("DRAWING PARTS", "ASSEMBLY", &solidcraft_engine_app::command_specs())
                 .is_some_and(|(commands, _)| commands.iter().any(|command| command.id == "assembly.bom"))
         );
         assert_eq!(h.app.ui.tab, "DRAWING PARTS");
@@ -2300,7 +2321,7 @@ mod tests {
     #[test]
     fn drawing_ribbon_has_the_designed_views_and_planned_commands_do_not_run() {
         let mut h = crate::scenario::Harness::new();
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let (views, count) = layout("DRAWING LAYOUT", "VIEWS", &specs).unwrap();
         let buttons = crate::toolbar_custom::buttons(&h.app, "DRAWING LAYOUT", "VIEWS", &views, count);
         assert_eq!(
@@ -2463,7 +2484,7 @@ mod tests {
 
     #[test]
     fn modify_groups_order_commands_and_keep_unlisted_commands_at_the_end() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let (commands, _) = layout("MODEL", "MODIFY", &specs).unwrap();
         let grouped = grouped_commands("MODEL", "MODIFY", &commands);
         assert_eq!(grouped.iter().filter_map(|(h, _)| *h).collect::<Vec<_>>(), ["Edges", "Faces", "Bodies", "Specialise"]);
@@ -2502,7 +2523,7 @@ mod tests {
     /// is in the section's menu, after the four promoted commands, so no one's default ribbon changes.
     #[test]
     fn constrain_joins_the_joints_menu_without_changing_its_buttons() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let (commands, count) = layout("ASSEMBLE", "JOINTS", &specs).unwrap();
         let ids: Vec<&str> = commands.iter().map(|c| c.id).collect();
         assert_eq!(ids.get(..count), Some(&["joint.create", "joint.as_built", "joint.origin", "joint.rigid_group"][..]), "{ids:?}");
@@ -2511,7 +2532,7 @@ mod tests {
 
     #[test]
     fn promoted_long_labels_have_compact_ribbon_names() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let english: std::collections::BTreeMap<String, String> =
             serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/locales/en.json"))).unwrap();
         for section in SECTIONS {
@@ -2527,12 +2548,12 @@ mod tests {
             }
         }
         for (id, label) in RIBBON_LABELS {
-            assert!(solidcraft_engine::find_command(id).is_some(), "unknown command {id}");
+            assert!(solidcraft_engine_app::find_command(id).is_some(), "unknown command {id}");
             assert!(label.chars().count() <= 13, "{id}: {label}");
             assert!(english.values().any(|value| value == label), "untranslated ribbon label {label}");
         }
-        assert_eq!(ribbon_button_label(solidcraft_engine::find_command("sketch.create").unwrap()), "New Sketch");
-        assert_eq!(solidcraft_engine::find_command("sketch.create").unwrap().label, "Create Sketch");
+        assert_eq!(ribbon_button_label(solidcraft_engine_app::find_command("sketch.create").unwrap()), "New Sketch");
+        assert_eq!(solidcraft_engine_app::find_command("sketch.create").unwrap().label, "Create Sketch");
         let construction = crate::sketch_families::family("sketch.construction_line").unwrap();
         assert_eq!(ribbon_family_label(construction), "X-Lines");
         assert_eq!(construction.label, "Construction Line");
@@ -2541,7 +2562,7 @@ mod tests {
     /// Make Group sits in Sketch › Modify and in Sketch › Constrain (#4069).
     #[test]
     fn make_group_is_in_sketch_modify_and_constrain() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         for panel in ["MODIFY", "CONSTRAIN"] {
             let (commands, _) = layout("SKETCH", panel, &specs).unwrap();
             assert!(commands.iter().any(|c| c.id == "sketch.group.make"), "SKETCH/{panel}");
@@ -2557,7 +2578,7 @@ mod tests {
             let unique: std::collections::BTreeSet<_> = g.ids.iter().collect();
             assert_eq!(unique.len(), g.ids.len());
             for id in g.ids {
-                assert!(solidcraft_engine::find_command(id).is_some(), "unknown grid id {id}");
+                assert!(solidcraft_engine_app::find_command(id).is_some(), "unknown grid id {id}");
             }
         }
         // The small-icon grid keeps the gallery's commands first, in its order.
@@ -2566,7 +2587,7 @@ mod tests {
 
     #[test]
     fn every_placed_command_is_reachable_and_every_layout_id_exists() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let lists: Vec<_> = SECTIONS.iter().map(|s| (s, layout(s.tab, s.panel, &specs).unwrap())).collect();
         // Agent-only commands keep their placement but no ribbon place (`agent_only_commands_are_on_no_ribbon_panel`).
         for c in specs.iter().filter(|c| !c.tab.is_empty() && !c.tab.starts_with("RENDER") && !AGENT_ONLY.contains(&c.id)) {
@@ -2589,7 +2610,7 @@ mod tests {
 
     #[test]
     fn model_defaults_and_shared_commands_follow_the_map() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         for (panel, expected) in [
             ("SKETCH", vec!["sketch.create"]),
             ("CREATE", vec!["solid.extrude", "solid.revolve", "solid.hole"]),
@@ -2621,10 +2642,10 @@ mod tests {
     /// inventory prints the placement a spec declares (#133).
     #[test]
     fn no_command_is_advertised_at_a_tab_the_ribbon_removed() {
-        for c in solidcraft_engine::command_specs() {
+        for c in solidcraft_engine_app::command_specs() {
             assert!(!matches!(c.tab, "MESH" | "UTILITIES"), "{} declares the removed {} tab", c.id, c.tab);
         }
-        let spec = solidcraft_engine::find_command("file.save_mesh").expect("file.save_mesh is registered");
+        let spec = solidcraft_engine_app::find_command("file.save_mesh").expect("file.save_mesh is registered");
         assert_eq!((spec.tab, spec.panel), ("INSERT", "FILES"), "Save As Mesh declares the panel that shows it");
         assert_eq!(destination(spec), Some(("INSERT", "FILES")));
     }
@@ -2687,7 +2708,7 @@ mod tests {
     /// Rotate Member sits in Weldments' MODIFY panel, after CREATE, as a button of its own.
     #[test]
     fn weldments_modify_panel_lists_rotate_member() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let (modify, n) = layout("WELDMENTS", "MODIFY", &specs).unwrap();
         assert_eq!(modify.iter().take(n).map(|c| c.id).collect::<Vec<_>>(), ["frame.rotate_member"]);
         let at = |p: &str| panels("WELDMENTS").iter().position(|q| *q == p);
@@ -2699,7 +2720,7 @@ mod tests {
     /// a sheet body, but keeps the ordinary tab look.
     #[test]
     fn weldments_tab_holds_frame_member_and_follows_a_member_body() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         assert_eq!(panels("WELDMENTS"), ["SKETCH", "CREATE", "MODIFY", "CONFIGURE"]);
         let (create, n) = layout("WELDMENTS", "CREATE", &specs).unwrap();
         assert_eq!(create.iter().take(n).map(|c| c.id).collect::<Vec<_>>(), ["frame.member", "weld.create", "frame.end_cap", "frame.plate"]);
@@ -2909,7 +2930,7 @@ mod tests {
     /// fresh document reaches Sheet Metal (to flange a sketch or convert a solid) by its tab.
     #[test]
     fn parameters_and_configurations_are_on_model_and_sheet_metal_and_the_sheet_tab_opens_fresh() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         for tab in ["MODEL", "SHEET METAL", "SKETCH", "MANAGE"] {
             let ids = panel_ids(tab, &specs);
             assert!(ids.contains(&"parameters.change"), "{tab}: Parameters");
@@ -2925,7 +2946,7 @@ mod tests {
         h.step(&json!({"click":{"handle":"tab:SHEET METAL"}})).unwrap();
         h.frames(2);
         assert_eq!(h.app.ui.tab, "SHEET METAL");
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let (create, _) = layout("SHEET METAL", "CREATE", &specs).unwrap();
         assert!(create.iter().any(|c| c.id == "sheet.convert"), "Convert to Sheet Metal is in the Sheet Metal tab's Create panel");
         for id in ["sheet.flange", "parameters.change", "config.table"] {
@@ -2984,7 +3005,7 @@ mod tests {
     fn parameters_and_configurations_open_separately() {
         use serde_json::json;
         let mut h = crate::scenario::Harness::new();
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let (commands, _) = layout("MANAGE", "CONFIGURATIONS", &specs).unwrap();
         assert!(commands.iter().any(|c| c.id == "config.configure"));
         h.step(&json!({"click":{"handle":"tab:MANAGE"}})).unwrap();
@@ -3034,7 +3055,7 @@ mod tests {
             ("SURFACE", "EDIT", &["surface.trim", "surface.untrim", "surface.extend", "surface.stitch"][..]),
         ] {
             for id in commands {
-                let command = solidcraft_engine::find_command(id).unwrap();
+                let command = solidcraft_engine_app::find_command(id).unwrap();
                 assert_eq!(destination(command), Some((tab, panel)), "{id}");
                 assert_eq!((command.tab, command.panel), (tab, panel), "{id}");
             }
@@ -3044,7 +3065,7 @@ mod tests {
     /// Weld graphics are available beside the frame members they describe.
     #[test]
     fn weld_create_is_next_to_frame_member_in_the_create_section() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let (commands, _) = layout("WELDMENTS", "CREATE", &specs).unwrap();
         assert_eq!(commands.iter().take(2).map(|c| c.id).collect::<Vec<_>>(), ["frame.member", "weld.create"]);
     }
@@ -3052,7 +3073,7 @@ mod tests {
     /// Shared assembly, sheet and plastic commands remain reachable in their ribbon sections.
     #[test]
     fn ribbon_sections_keep_shared_commands_reachable() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let ids = |tab, panel| layout(tab, panel, &specs).unwrap().0.iter().map(|c| c.id).collect::<Vec<_>>();
         let joints = ids("ASSEMBLE", "JOINTS");
         assert_eq!(joints.first().copied(), Some("joint.create"));
@@ -3099,11 +3120,11 @@ mod tests {
     #[test]
     fn insert_design_is_on_the_assemble_panel_and_inserts_a_saved_part() {
         use serde_json::json;
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         assert!(layout("ASSEMBLE", "COMPONENTS", &specs).unwrap().0.iter().any(|c| c.id == "component.insert_design"));
         let mut h = crate::scenario::Harness::new();
         let part = h.dir.join("part1.solidcraft");
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
         s.execute("file.save", &json!({"path": part})).unwrap();
         s.execute("file.export", &json!({"path": h.dir.join("part2.step")})).unwrap();
@@ -3276,10 +3297,10 @@ mod tests {
     /// fail. Agents, scripts and MCP still run it.
     #[test]
     fn agent_only_commands_are_on_no_ribbon_panel() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         assert!(AGENT_ONLY.contains(&"surface.offset_curve"));
         for id in AGENT_ONLY {
-            let spec = solidcraft_engine::find_command(id).unwrap_or_else(|| panic!("{id} must stay a command for agents"));
+            let spec = solidcraft_engine_app::find_command(id).unwrap_or_else(|| panic!("{id} must stay a command for agents"));
             assert_eq!(destination(spec), None, "{id}");
             for section in SECTIONS {
                 let (commands, _) = layout(section.tab, section.panel, &specs).unwrap();

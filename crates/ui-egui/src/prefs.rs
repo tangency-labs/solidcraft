@@ -22,6 +22,9 @@ pub fn stored(get: impl Fn(&str) -> Option<String>) -> Option<String> {
     get(STORAGE_KEY)
 }
 
+#[cfg(test)]
+#[path = "prefs_button_job_lists_tests.rs"]
+mod button_job_lists_tests;
 mod design;
 #[macro_use]
 mod fields;
@@ -3424,6 +3427,7 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
         columns.push(ui_kit::Column::new(tr!("ui.3d_mouse_buttons_held"), 2.0).flex());
     }
     let mut shown = Vec::new();
+    let job_lists = ButtonJobLists::default();
     ui_kit::table_fitted(ui, "space_mouse_buttons", &columns, tr!("ui.3d_mouse_buttons_hint"), |ui, table| {
         if !ui_kit::settings_search::suppress_chrome(ui) {
             table.headers(ui, |_, _| false);
@@ -3454,17 +3458,18 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
                 let (mut choice, mut long_choice) = (None, None);
                 let response = table.row(ui, &number.to_string(), false, |row| {
                     row.cell(|ui| ui_kit::text(ui, &name, ui_kit::Text::Cell));
-                    choice = row.cell(|ui| ui_kit::named_control(ui, &name, |ui| button_job_picker(app, ui, number, false, current.as_ref())));
+                    choice =
+                        row.cell(|ui| ui_kit::named_control(ui, &name, |ui| button_job_picker(app, ui, &job_lists, number, false, current.as_ref())));
                     if has_held {
                         long_choice = row.cell(|ui| {
                             ui_kit::named_control(ui, &long_name, |ui| {
                                 if locked {
-                                    ui.add_enabled_ui(false, |ui| button_job_picker(app, ui, number, true, None))
+                                    ui.add_enabled_ui(false, |ui| button_job_picker(app, ui, &job_lists, number, true, None))
                                         .response
                                         .backing_on_disabled_hover_text(tr!("ui.3d_mouse_buttons_held_modifier"));
                                     None
                                 } else {
-                                    button_job_picker(app, ui, number, true, current_long.as_ref())
+                                    button_job_picker(app, ui, &job_lists, number, true, current_long.as_ref())
                                 }
                             })
                         });
@@ -3597,10 +3602,39 @@ fn picked_label(entries: &[(String, String)], current: &str, fallback: impl FnOn
     entries.iter().find(|(value, _)| value == current).map_or_else(fallback, |(_, label)| label.clone())
 }
 
+/// A button picker's jobs with each job's (value, label), as `button_job_entries` lists them.
+type ButtonJobList = (Vec<Option<crate::space_mouse::ButtonJob>>, Vec<(String, String)>);
+
+#[cfg(test)]
+thread_local! {
+    /// How often a picker's rows were built, and how many pickers were drawn (the tests count both).
+    static BUTTON_JOB_LISTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BUTTON_JOB_PICKERS_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The pickers' rows for one Buttons table, built on first use and shared by all its pickers: one
+/// list for the press column and one for the held column, instead of one per picker each frame
+/// (#28119). The rows depend only on `long`, on `app`, which the table only reads while it draws,
+/// and on the fixed command list, so each picker gets the very rows it used to build itself.
+#[derive(Default)]
+struct ButtonJobLists {
+    press: std::cell::OnceCell<ButtonJobList>,
+    held: std::cell::OnceCell<ButtonJobList>,
+}
+
+impl ButtonJobLists {
+    fn get(&self, app: &SolveApp, long: bool) -> &ButtonJobList {
+        let cell = if long { &self.held } else { &self.press };
+        cell.get_or_init(|| button_job_entries(app, long))
+    }
+}
+
 /// A button's jobs, in the order its picker offers them (nothing, the 3D mouse settings, the
 /// views, the keys, then any command), with each job's (value, label).
-fn button_job_entries(app: &SolveApp, long: bool) -> (Vec<Option<crate::space_mouse::ButtonJob>>, Vec<(String, String)>) {
+fn button_job_entries(app: &SolveApp, long: bool) -> ButtonJobList {
     use crate::space_mouse::{ButtonJob, ButtonKey};
+    #[cfg(test)]
+    BUTTON_JOB_LISTS_BUILT.with(|built| built.set(built.get() + 1));
     let views = ["home", "fit", "top", "front", "right", "left", "back", "bottom", "iso"].map(|view| ButtonJob::View(view.into()));
     let keys =
         [ButtonKey::Esc, ButtonKey::Shift, ButtonKey::Ctrl, ButtonKey::Alt, ButtonKey::Enter, ButtonKey::Delete, ButtonKey::Tab, ButtonKey::Space]
@@ -3612,25 +3646,34 @@ fn button_job_entries(app: &SolveApp, long: bool) -> (Vec<Option<crate::space_mo
     (jobs, distinct_job_labels(app, entries))
 }
 
-/// A button's job, chosen in the kit's searchable dropdown from `button_job_entries`. `Some` with
-/// the new job when one is picked.
+/// The job a picker's chosen `value` names: the first of `jobs` whose `button_job_value` it is,
+/// else `None`.
+fn picked_job(jobs: &[Option<crate::space_mouse::ButtonJob>], value: &str) -> Option<Option<crate::space_mouse::ButtonJob>> {
+    jobs.iter().find(|job| button_job_value(job.as_ref()) == value).cloned()
+}
+
+/// A button's job, chosen in the kit's searchable dropdown from `button_job_entries`, shared
+/// through `lists`. `Some` with the new job when one is picked.
 fn button_job_picker(
     app: &SolveApp,
     ui: &mut egui::Ui,
+    lists: &ButtonJobLists,
     number: u8,
     long: bool,
     current: Option<&crate::space_mouse::ButtonJob>,
 ) -> Option<Option<crate::space_mouse::ButtonJob>> {
-    let (jobs, entries) = button_job_entries(app, long);
+    #[cfg(test)]
+    BUTTON_JOB_PICKERS_DRAWN.with(|drawn| drawn.set(drawn.get() + 1));
+    let (jobs, entries) = lists.get(app, long);
     let options: Vec<_> = entries.iter().map(|(value, label)| ui_kit::SearchOption { value, label, handle: None }).collect();
     let filter_id = egui::Id::unique(("sc_space_mouse_button_filter", number, long));
     let mut filter: String = ui.data_mut(|data| data.get_temp(filter_id).unwrap_or_default());
     let id = if long { format!("sc_space_mouse_button_{number}_long") } else { format!("sc_space_mouse_button_{number}") };
-    let shown = picked_label(&entries, &button_job_value(current), || button_job_label(app, long, current));
+    let shown = picked_label(entries, &button_job_value(current), || button_job_label(app, long, current));
     let chosen = ui_kit::searchable_dropdown(ui, &id, &shown, &mut filter, &options, None, None);
     ui.data_mut(|data| data.insert_temp(filter_id, filter));
     let chosen = chosen?;
-    jobs.into_iter().find(|job| button_job_value(job.as_ref()) == chosen)
+    picked_job(jobs, &chosen)
 }
 
 /// The control channel's `ui.prefs`: `open` (a page name) opens the dialog there, `button`
@@ -5256,6 +5299,18 @@ mod tests {
         }
     }
 
+    /// The Encryption note wraps inside the window instead of running past its edge (#29070).
+    #[test]
+    fn the_encryption_note_stays_inside_the_preferences_window() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        super::control(&mut h.app, &serde_json::json!({"open": "Security"})).unwrap();
+        h.frames(5);
+        let window = crate::scenario::rect_of("prefs:window").unwrap();
+        let note = crate::scenario::rect_of("prefs:security:encryption_note").unwrap();
+        assert!(note.left() >= window.left() && note.right() <= window.right(), "{note:?} outside {window:?}");
+    }
+
     #[test]
     fn invalid_legacy_panel_preferences_recover_before_shared_host_setup() {
         let mut app = SolveApp::new(Default::default(), Default::default());
@@ -6531,6 +6586,23 @@ mod tests {
                 output.textures_delta.clear();
             }
         }
+    }
+
+    /// A long checkbox label on the General page wraps inside the page: it takes more than one
+    /// line and stays within the page's width (#29066).
+    #[test]
+    fn a_long_label_on_the_general_page_wraps_inside_the_page() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1000,"height":720}));
+        open_at(&mut h.app, PAGE_GENERAL);
+        h.frames(6);
+        reveal_preference(&mut h, "prefs:cadmpeg_import");
+        let rect = |handle: &str| crate::scenario::rect_of(handle).unwrap();
+        // "Export STEP and IGES with cadmpeg" below it has a label short enough for one line.
+        let (long, short, page) = (rect("prefs:cadmpeg_import"), rect("prefs:cadmpeg_export"), rect("dialog:page_body"));
+        assert!(long.left() >= page.left() && long.right() <= page.right() + 0.5, "the label stays inside the page: {long:?} in {page:?}");
+        assert!(long.height() > short.height() + 1.0, "the label takes a second line: {long:?}, one line is {short:?}");
     }
 
     #[test]
@@ -13256,6 +13328,27 @@ mod tests {
         assert!(!h.app.preferences.mark_orbit_point);
     }
 
+    #[test]
+    fn orbit_around_selection_is_off_by_default_and_can_be_turned_on() {
+        let old: Prefs = serde_json::from_value(json!({"nav":"solidworks"})).unwrap();
+        assert!(!old.orbit_around_selection, "saved preferences from before the option keep the old orbit point");
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open":"Navigation"}));
+        scroll_to_and_click(&mut h, "prefs:orbit_around_selection");
+        assert!(h.app.preferences.orbit_around_selection);
+        h.call("ui.prefs", json!({"button":"apply"}));
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&h.app.prefs());
+        assert!(restored.preferences.orbit_around_selection);
+        assert!(!old.orbit_keep_selection_centre, "Keep the orbit center is off by default");
+        h.call("ui.prefs", json!({"open":"Navigation"}));
+        scroll_to_and_click(&mut h, "prefs:orbit_keep_selection_centre");
+        assert!(h.app.preferences.orbit_keep_selection_centre);
+        h.call("ui.prefs", json!({"button":"defaults"}));
+        assert!(!h.app.preferences.orbit_around_selection);
+        assert!(!h.app.preferences.orbit_keep_selection_centre);
+    }
+
     /// An agent's slow commands compute off the window thread unless a person turned that off:
     /// a settings file without the setting follows the default, one that has it keeps its value.
     #[test]
@@ -16304,6 +16397,7 @@ mod settings_search_tests {
                 ("Orbit around", crate::prefs::PAGE_NAVIGATION, "prefs:orbit_around:View center"),
                 ("Under the cursor", crate::prefs::PAGE_NAVIGATION, "prefs:orbit_around:Under the cursor"),
                 ("Origin", crate::prefs::PAGE_NAVIGATION, "prefs:orbit_around:Origin"),
+                ("Orbit around the selection", crate::prefs::PAGE_NAVIGATION, "prefs:orbit_around_selection"),
                 ("View navigator", crate::prefs::PAGE_NAVIGATION, "prefs:navigator:Signed axes"),
                 ("Axes", crate::prefs::PAGE_NAVIGATION, "prefs:navigator:Signed axes"),
                 ("Turn Around button", crate::prefs::PAGE_NAVIGATION, "prefs:navigator_turn_around"),
@@ -16322,8 +16416,9 @@ mod settings_search_tests {
                 h.frames(5);
                 let (_, _, hits) = nav(&h.ctx);
                 let matching: Vec<_> = hits.iter().enumerate().filter(|(_, hit)| hit.page == page).collect();
-                // Axes matches both the navigator's choice and the Turn Around checkbox's label.
-                let expected = if query == "Axes" { 2 } else { 1 };
+                // Axes matches both the navigator's choice and the Turn Around checkbox's label;
+                // Orbit around matches both its choice and the Orbit around the selection checkbox.
+                let expected = if matches!(query, "Axes" | "Orbit around") { 2 } else { 1 };
                 assert_eq!(matching.len(), expected, "{theme}: {query} has the expected indexed settings");
                 let cursor = if query == "Axes" {
                     assert!(matching.iter().any(|(_, hit)| hit.label == tr!(h.app, "prefs.navigator_turn_around")));
@@ -16331,6 +16426,13 @@ mod settings_search_tests {
                         .iter()
                         .find(|(_, hit)| hit.label == tr!(h.app, "prefs.navigation.axes_signed"))
                         .expect("the signed-axes choice matches Axes")
+                        .0
+                } else if query == "Orbit around" {
+                    assert!(matching.iter().any(|(_, hit)| hit.label == tr!(h.app, "nav.orbit_around_selection.label")));
+                    matching
+                        .iter()
+                        .find(|(_, hit)| hit.label != tr!(h.app, "nav.orbit_around_selection.label"))
+                        .expect("the Orbit around choice matches Orbit around")
                         .0
                 } else {
                     matching[0].0
