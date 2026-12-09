@@ -91,6 +91,11 @@ pub(crate) struct Counts {
     /// Prior feature states whose bodies `Model::evaluate` read to know which solids they hold
     /// before letting go of a superseded body's forms.
     pub held_states_read: usize,
+    /// Expressions read to tell whether they are just a number ([`crate::expr::is_literal`]).
+    pub literal_reads: usize,
+    /// Parameter values a refingerprint worked out afresh, not taken from the evaluation
+    /// ([`super::Model::refingerprint_from`]).
+    pub refingerprint_values: usize,
 }
 
 thread_local! {
@@ -139,6 +144,8 @@ thread_local! {
             release_states_scanned: 0,
             feature_maps: 0,
             held_states_read: 0,
+            literal_reads: 0,
+            refingerprint_values: 0,
         })
     };
 }
@@ -210,6 +217,16 @@ fn plan_meshes<R>(f: impl FnOnce() -> R) -> (R, usize) {
 /// A search on this thread through all of a design's features for one.
 pub(crate) fn count_feature_search() {
     count(|c| c.feature_searches += 1);
+}
+
+/// An expression read on this thread to tell whether it is just a number.
+pub(crate) fn count_literal_read() {
+    count(|c| c.literal_reads += 1);
+}
+
+/// Parameter values worked out afresh on this thread to fingerprint results again.
+pub(crate) fn count_refingerprint_values() {
+    count(|c| c.refingerprint_values += 1);
 }
 
 /// The flat of a sheet made from surfaces laid out on this thread: its pieces cut.
@@ -291,6 +308,8 @@ pub(crate) fn add(delta: Counts) {
         release_states_scanned,
         feature_maps,
         held_states_read,
+        literal_reads,
+        refingerprint_values,
     } = delta;
     count(|c| {
         c.moved += moved;
@@ -336,6 +355,8 @@ pub(crate) fn add(delta: Counts) {
         c.release_states_scanned += release_states_scanned;
         c.feature_maps += feature_maps;
         c.held_states_read += held_states_read;
+        c.literal_reads += literal_reads;
+        c.refingerprint_values += refingerprint_values;
     });
 }
 
@@ -450,6 +471,69 @@ fn joint_face_measurements_never_follow_a_replaced_body_or_stale_offset() {
         assert!((moved[3][2] - 11.0).abs() < 1e-9);
     });
     assert_eq!(work.joint_faces, 0, "offsets are applied after the shared face measurements");
+}
+
+/// A parameter sweep resolves every joint origin of the design at each value (#28891): one
+/// resolver groups the bodies by component once, where `resolve_origin` searches every body of
+/// the model, and the timeline for each, for every origin. Same frames to the bit, same errors.
+#[test]
+fn origin_resolver_matches_resolve_origin_without_searching_the_timeline_per_origin() {
+    use crate::joints::{JointOrigin, OriginResolver, Snap};
+    let mut doc = Document::new("many parts");
+    let mut parts = Vec::new();
+    for k in 0..6 {
+        let part = doc.add_component(Some(&format!("Part {k}")), 0).unwrap();
+        blocks_with_cuts(&mut doc, part, 3, 1);
+        parts.push((part, doc.occurrences.iter().find(|o| o.component == part).unwrap().id));
+    }
+    blocks_with_cuts(&mut doc, 0, 20, 0);
+    parts.push((0, 0));
+    // Faces and edges picked on, beside and far from each part's blocks (one not finite), a
+    // point, a face name that is gone and an occurrence that is gone.
+    let mut origins = Vec::new();
+    for &(part, occ) in &parts {
+        let y = 100.0 * part as f64;
+        for pick in [Vec3::new(5.0, y + 5.0, 4.0), Vec3::new(25.0, y + 5.0, 0.0), Vec3::new(1e6, y, 0.0), Vec3::new(f64::NAN, y, 0.0)] {
+            origins.push(JointOrigin::new(occ, Snap::FaceCenter { pick, face: None, x: None }));
+            origins.push(JointOrigin::new(occ, Snap::Edge { pick, edge: None, face: None, corner: None, axis: None }));
+        }
+        origins.push(JointOrigin::new(occ, Snap::Point { point: Vec3::new(1.0, y, 2.0), z: None, x: None }));
+        origins.push(JointOrigin::new(occ, Snap::FaceCenter { pick: Vec3::new(5.0, y + 5.0, 4.0), face: Some("gone".into()), x: None }));
+    }
+    origins.push(JointOrigin::new(9999, Snap::FaceCenter { pick: Vec3::ZERO, face: None, x: None }));
+    let same = |a: &Result<Mat>, b: &Result<Mat>| match (a, b) {
+        (Ok(a), Ok(b)) => a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| x.to_bits() == y.to_bits()),
+        (Err(a), Err(b)) => a.to_string() == b.to_string(),
+        _ => false,
+    };
+    // Each way on its own evaluation, so that neither reads frames the other kept.
+    let (mut old_model, mut new_model) = (Model::new(), Model::new());
+    old_model.evaluate(&doc);
+    new_model.evaluate(&doc);
+    let (old_st, new_st) = (old_model.state(), new_model.state());
+    let old: Vec<_> = origins.iter().map(|o| joints::resolve_origin(&doc, &old_st, o)).collect();
+    let resolver = OriginResolver::new(&doc, &new_st);
+    let new: Vec<_> = origins.iter().map(|o| resolver.resolve(o)).collect();
+    for ((o, a), b) in origins.iter().zip(&old).zip(&new) {
+        assert!(same(a, b), "{o:?}: {a:?} against {b:?}");
+    }
+    assert!(old.iter().filter(|r| r.is_ok()).count() > 20 && old.iter().filter(|r| r.is_err()).count() > 5, "{old:?}");
+    // Once the frames are kept, the old way still searches the timeline for every body of the
+    // model for each origin on a body; the resolver not once.
+    let found: Vec<_> = origins.iter().zip(&old).filter(|(o, r)| r.is_ok() && !matches!(o.snap, Snap::Point { .. })).map(|(o, _)| o).collect();
+    let before = counted(|| {
+        for o in &found {
+            let _ = joints::resolve_origin(&doc, &old_st, o);
+        }
+    });
+    let resolver = OriginResolver::new(&doc, &old_st);
+    let after = counted(|| {
+        for o in &found {
+            let _ = resolver.resolve(o);
+        }
+    });
+    assert!(before.feature_searches >= found.len() * old_st.bodies.len(), "{before:?}");
+    assert_eq!(after.feature_searches, 0, "{after:?}");
 }
 
 /// Every solve of a drag resolves its edge origins again: they share the joint faces' one
@@ -1073,7 +1157,7 @@ fn a_sketch_on_a_face_still_sees_the_placed_bodies() {
     // A face pick reads the model as the sketch's component sees it: the other components'
     // bodies are moved into its frame, as before.
     let top = Plane::new(Vec3::new(0.0, 0.0, 10.0), Vec3::X, Vec3::Y).unwrap();
-    let face = PlaneRef::Face { plane: top, at: Vec3::new(5.0, 5.0, 10.0), name: None, anchor: None };
+    let face = PlaneRef::Face { plane: top, at: Vec3::new(5.0, 5.0, 10.0), name: None, anchor: None, centred: false };
     doc.add_feature(line_sketch(face, Vec2::new(3.0, 3.0)), None).unwrap();
     let work = counted(|| model.evaluate(&doc));
     assert!(work.moved >= parts * 2 - 2, "{work:?}");
@@ -1108,7 +1192,7 @@ fn sketch_on_a_turned_occurrence() -> (Document, Model, u64, u64, FaceAnchor, Pl
     let anchor = doc.capture_face_anchor(raw, index, &picked, &path, 0, &[]).unwrap();
     let source = LinkSource::Face { body: raw.name.clone(), at: apply_point(&doc.component_transform(comp), Vec3::new(30., 60., 8.)) };
     let resolved = crate::project::resolve(&doc, &BTreeMap::new(), &world, &picked, LinkKind::Project, &source).unwrap();
-    let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor.clone())) };
+    let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor.clone())), centred: false };
     let mut sketch = Sketch::new();
     let a = sketch.add_point(Vec2::ZERO, None).unwrap();
     let b = sketch.add_point(Vec2::new(3., 3.), None).unwrap();
@@ -1730,8 +1814,14 @@ fn pinning_body_names_fingerprints_as_the_full_pass_does() {
         let mut partial = model.clone();
         partial.refingerprint_shared(&new, start);
         let mut full = model.clone();
-        full.refingerprint_shared(&new, 0);
+        let listed = counted(|| full.refingerprint_shared(&new, 0));
         assert_eq!(fps(&partial), fps(&full), "round {round}");
+        // The parameters the evaluation read stand for the pinned design: not worked out again,
+        // and the fingerprints are those of the parameters worked out afresh.
+        assert_eq!(listed.refingerprint_values, 0, "round {round}");
+        let mut fresh = model.clone();
+        assert_eq!(counted(|| fresh.refingerprint_from(&new, 0)).refingerprint_values, 1, "round {round}");
+        assert_eq!(fps(&fresh), fps(&full), "round {round}");
         assert_ne!(fps(&partial), fps(&model), "round {round}: the names are fingerprinted");
         // The pinned fingerprints prove themselves for the next pin, as the full pass's do.
         assert_eq!(partial.fingerprinted.as_ref().map(|(_, d)| *d), full.fingerprinted.as_ref().map(|(_, d)| *d));
@@ -2135,6 +2225,35 @@ fn an_extrude_from_a_face_without_a_name_extrudes_again_when_any_part_moves() {
     doc.feature_mut(extrude).unwrap().face_names.clear();
     let mut model = Model::new();
     model.evaluate(&doc);
+    assert!((centroid_of(&model, extrude).z - 7.0).abs() < 1e-6, "{:?}", centroid_of(&model, extrude));
+    place(&mut doc, other, rigid(Vec3::new(0.0, 40.0, 3.0), Vec3::ZERO, Vec3::Z, 0.0));
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 1);
+}
+
+/// A From on a construction plane names no face (#8527), and the plane can stand on any part:
+/// moving any part extrudes again, as a From face without a name does.
+#[test]
+fn an_extrude_from_a_construction_plane_extrudes_again_when_any_part_moves() {
+    let mut doc = Document::new("from a plane");
+    let (_, other, sketch) = two_plates_and_a_sketch(&mut doc, "XY", [Vec2::new(2.0, 2.0), Vec2::new(8.0, 8.0)]);
+    let extent = serde_json::json!({
+        "distance": "6",
+        "from": [5.0, 5.0, 4.0],
+        "from_ref": {"type": "plane", "plane": {"type": "offset", "base": {"type": "origin", "name": "XY"}, "distance": "4"}},
+    });
+    let kind = FeatureKind::Extrude {
+        thin: None,
+        sketch: SketchId(sketch),
+        profiles: ProfileSel::All,
+        extent: serde_json::from_value(extent).unwrap(),
+        operation: Operation::NewBody,
+        targets: vec![],
+    };
+    let extrude = doc.add_feature(kind, None).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
     assert!((centroid_of(&model, extrude).z - 7.0).abs() < 1e-6, "{:?}", centroid_of(&model, extrude));
     place(&mut doc, other, rigid(Vec3::new(0.0, 40.0, 3.0), Vec3::ZERO, Vec3::Z, 0.0));
     model.evaluate(&doc);
@@ -3714,6 +3833,7 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         points: None,
         auto_thread_diameter: false,
         saved_drill_for: None,
+        clearance: None,
         thread: modelled.then(|| "M8".into()),
         thread_depth: modelled.then(|| "6".into()),
         hand: crate::thread_forms::ThreadHand::Right,
@@ -4343,6 +4463,7 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         measure_from: Default::default(),
         auto_thread_diameter: false,
         saved_drill_for: None,
+        clearance: None,
         hardware: None,
         from_position: false,
         position_in_component: false,
@@ -4496,6 +4617,7 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         measure_from: Default::default(),
         auto_thread_diameter: false,
         saved_drill_for: None,
+        clearance: None,
         hardware: None,
         from_position: false,
         position_in_component: false,
@@ -8140,7 +8262,7 @@ fn captured_face_anchor_and_sketch_link_digests_stay_invariant_across_rigid_moti
     assert!(anchor.placement.is_some(), "cross-component anchor captures its placement");
 
     // 1. In-place sketch on Cap's face with an auto_face border link.
-    let face_plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor.clone())) };
+    let face_plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor.clone())), centred: false };
     let resolved = crate::project::resolve_anchored_face(&doc, &state, &picked, LinkKind::Project, &anchor).unwrap();
     let mut face_sk = Sketch::new();
     let p0 = face_sk.add_point(Vec2::new(-4.0, -4.0), None).unwrap();
@@ -8429,11 +8551,22 @@ fn name_feature_inputs_and_param_defs_preserve_order_and_units() {
     doc.feature_mut(f1).unwrap().param_names = vec![String::new(), "custom_w".into()];
     doc.name_feature_inputs(f1);
     assert_eq!(doc.feature(f1).unwrap().param_names, vec!["d1", "custom_w", "d3"]);
-    let defs = doc.param_defs();
+    let mut defs = Vec::new();
+    let inch = counted(|| defs = doc.param_defs());
     let by_name: BTreeMap<&str, (&str, &str)> = defs.iter().map(|p| (p.name.as_str(), (p.expr.as_str(), p.unit.as_str()))).collect();
     assert_eq!(by_name.get("d1"), Some(&("10", "mm")));
     assert_eq!(by_name.get("custom_w"), Some(&("d2", "in")));
     assert_eq!(by_name.get("d3"), Some(&("30", "mm")));
+    assert_eq!(inch.literal_reads, 3, "a design in inches reads each named length input");
+    // In a design in mm every length input is in mm, a bare number or not: no input is read to
+    // tell (every command builds this list for every named input).
+    doc.units = "mm".into();
+    let mm = counted(|| defs = doc.param_defs());
+    let by_name: BTreeMap<&str, (&str, &str)> = defs.iter().map(|p| (p.name.as_str(), (p.expr.as_str(), p.unit.as_str()))).collect();
+    assert_eq!(by_name.get("d1"), Some(&("10", "mm")));
+    assert_eq!(by_name.get("custom_w"), Some(&("d2", "mm")));
+    assert_eq!(by_name.get("d3"), Some(&("30", "mm")));
+    assert_eq!(mm.literal_reads, 0);
 }
 
 /// `ShapeIndex` (used by `check_kept`, `Checks::detach`, `replaced`, and `added_bytes`) matches
@@ -10539,6 +10672,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 thread: None,
                 auto_thread_diameter: false,
                 saved_drill_for: None,
+                clearance: None,
                 thread_depth: None,
                 hand: Default::default(),
                 thread_class: None,
@@ -12547,6 +12681,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     thread: None,
                     auto_thread_diameter: false,
                     saved_drill_for: None,
+                    clearance: None,
                     thread_depth: None,
                     hand: Default::default(),
                     thread_class: None,
@@ -13296,7 +13431,7 @@ fn sketch_on_face_and_edge_projection_do_not_scan_prior_states_or_move_unrelated
         l.face_name = Some(anchor.target.name.clone());
         l.auto_face = true;
     }
-    let plane = PlaneRef::Face { plane: picked, at: Vec3::new(105.0, 5.0, 10.0), name: None, anchor: Some(Box::new(anchor)) };
+    let plane = PlaneRef::Face { plane: picked, at: Vec3::new(105.0, 5.0, 10.0), name: None, anchor: Some(Box::new(anchor)), centred: false };
     let sk_id = doc.add_feature(FeatureKind::Sketch { plane, sketch }, Some("OnMotor")).unwrap();
     doc.feature_mut(sk_id).unwrap().component = 0;
 
