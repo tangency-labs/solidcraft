@@ -10998,6 +10998,77 @@ fn a_break_preserves_exact_round_holes_on_a_rail_and_removes_the_middle_hole() {
     assert!(String::from_utf8(svg).unwrap().contains("A1.5 1.5"));
 }
 
+/// #29148: Break View on a side view of a plain cylinder (900 × 30 mm) or hollow tube succeeds,
+/// draws break lines across the cylinder's silhouette, shortens the paper span, and keeps the full
+/// 900 mm linear dimension.
+#[test]
+fn a_break_shortens_a_plain_cylinder_and_tube_and_keeps_full_length_dimension() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 30, "height": 900, "axis": "X", "body_name": "Shaft"}));
+    run(&mut s, "drawing.create", json!({}));
+    let made = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:5", "position_mm": [150, 150]}));
+    let front = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let sheet = s.drawing("test").unwrap().view(front).unwrap().sheet;
+    let dim = run(
+        &mut s,
+        "drawing.dimension.add",
+        json!({"view": made["view"], "kind": {"linear": {"a": {"centre": [0, 0, 15]}, "b": {"centre": [900, 0, 15]}, "direction": "horizontal"}}}),
+    );
+    assert_eq!(dim["text"], "900.00", "{dim}");
+    assert!((dim["value"].as_f64().unwrap() - 900.0).abs() < 1e-6, "{dim}");
+
+    // Validate before the scene cache is warmed, then warm the cache and save the real break.
+    let break_params = json!({"view": made["view"], "angle_rad": -std::f64::consts::FRAC_PI_2, "breaks": [{"start": 200, "end": 700, "gap_mm": 5}]});
+    let mut candidate = (**s.drawing("test").unwrap()).clone();
+    Arc::make_mut(candidate.views.iter_mut().find(|v| v.id == front).unwrap()).breaks = Some(scene_break(200.0, 700.0));
+    validate_broken_view(&s, &candidate, front).unwrap();
+
+    let unbroken = settled(&mut s, sheet);
+    assert_eq!(unbroken.views.iter().find(|v| v.view == front).unwrap().status, Status::Drawn);
+    assert!(s.drawing_scenes.views[&front].drawn.exact_break_strokes, "side view of cylinder has exact break strokes");
+
+    let broken_reply = run(&mut s, "drawing.view.break", break_params);
+    assert_eq!(broken_reply["count"], 1);
+    assert!((broken_reply["shortening_mm"].as_f64().unwrap() - 95.0).abs() < 1e-6, "{broken_reply}");
+    let drawn = settled(&mut s, sheet);
+    assert_eq!(drawn.views.iter().find(|v| v.view == front).unwrap().status, Status::Drawn);
+    let group = drawn.scene.groups.iter().find(|g| g.object == front && g.kind == ObjectKind::View).unwrap();
+    let (low, high, _) = reach(group);
+    // Unbroken at 1:5 is 180 mm × 6 mm; removing 500 model mm (100 paper mm) with a 5 mm gap
+    // leaves an 85 mm × 6 mm view.
+    assert!(((high.x - low.x) - 85.0).abs() < 1e-6, "shortened width: {low:?}..{high:?}");
+    assert!(((high.y - low.y) - 6.0).abs() < 1e-6, "cylinder diameter height: {low:?}..{high:?}");
+    let inspected_dim = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dim["dimension"]}));
+    assert_eq!(inspected_dim["text"], "900.00", "{inspected_dim}");
+    assert!((inspected_dim["value"].as_f64().unwrap() - 900.0).abs() < 1e-6, "{inspected_dim}");
+
+    // Cutting a bore through the shaft (a hollow tube) still builds its broken side view.
+    with_the_model(&mut s, |s| {
+        run(s, "solid.cylinder", json!({"diameter": 20, "height": 902, "base": [-1, 0, 0], "axis": "X", "operation": "cut", "targets": ["Shaft"]}));
+    });
+    let tube_drawn = settled(&mut s, sheet);
+    assert_eq!(tube_drawn.views.iter().find(|v| v.view == front).unwrap().status, Status::Drawn);
+
+    // A vertical Z-axis cylinder broken horizontally works as well.
+    let mut sv = Session::default();
+    run(&mut sv, "solid.cylinder", json!({"diameter": 30, "height": 900, "body_name": "Pin"}));
+    run(&mut sv, "drawing.create", json!({}));
+    let mv = run(&mut sv, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:5", "position_mm": [150, 150]}));
+    let vfront = ids::decode(mv["view"].as_str().unwrap()).unwrap();
+    let vsheet = sv.drawing("test").unwrap().view(vfront).unwrap().sheet;
+    run(
+        &mut sv,
+        "drawing.view.break",
+        json!({"view": mv["view"], "angle_rad": 0.0, "shortening_axis": [0, 1], "breaks": [{"start": 200, "end": 700, "gap_mm": 5}]}),
+    );
+    let vdrawn = settled(&mut sv, vsheet);
+    assert_eq!(vdrawn.views.iter().find(|v| v.view == vfront).unwrap().status, Status::Drawn);
+    let vgroup = vdrawn.scene.groups.iter().find(|g| g.object == vfront && g.kind == ObjectKind::View).unwrap();
+    let (vlow, vhigh, _) = reach(vgroup);
+    assert!(((vhigh.x - vlow.x) - 6.0).abs() < 1e-6, "vertical pin width: {vlow:?}..{vhigh:?}");
+    assert!(((vhigh.y - vlow.y) - 85.0).abs() < 1e-6, "vertical pin shortened height: {vlow:?}..{vhigh:?}");
+}
+
 #[test]
 fn broken_rail_arc_strokes_keep_their_closed_flag_width_and_source_index() {
     let frame = ViewFrame::new(NamedView::Front.basis(), "1:2".parse().unwrap(), Vec2::new(50.0, 10.0), Vec2::ZERO).unwrap();
