@@ -451,7 +451,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "from?: [x,y,z] near the end of the face the thread starts at (default: the face's only free end, the one with no material past it; else the end the `face` point lies within a third of the face of; a pick in the middle of a face whose ends are alike is refused); ",
             "modeled?: bool (default false; the face is first set to the thread's own size, a shaft's to its major diameter and a hole's to its minor, the middle of the class's limits with a class, else the basic size (a taper thread's shaft thinner than its pipe, its major diameter, is set to the pipe and its hole wider than its tap drill to the drill, so its crests follow its taper; a thicker pipe or a narrower hole stays as it is), and the thread service's groove of the series, at the middle of the class with one, is cut there; a knuckle thread is refused: its round form is no polygon); ",
             "to_bottom?: bool (modelled internal threads, default false: at a blind hole's bottom the groove runs down to the bottom, its last turn trimmed at the bottom's plane, rather than stopping clear of it, as a printed part wants; a square end only, not with `ease_out`; a bottom that rises back along the hole, or one the kernel can't check, keeps the stop clear of it and the reply's warning says so); ",
-            "continuous_flanks?: bool (default true; false keeps the historical half-turn faces and groove-before-chamfer construction). Cosmetic: the model is unchanged, model.threads lists it. Modeled: cuts the thread profile into the body: past a free end the groove runs out a pitch into the air (or through a chamfer); ",
+            "continuous_flanks?: bool (default true; false keeps the historical half-turn faces and groove-before-chamfer construction); ",
+            "cone_tip?: bool (default true: chamfered ends are cut as a Chamfer of the threaded rim cuts them; false keeps the ring older designs cut them with, and their faces). Cosmetic: the model is unchanged, model.threads lists it. Modeled: cuts the thread profile into the body: past a free end the groove runs out a pitch into the air (or through a chamfer); ",
             "at a shoulder, a head or a blind hole's bottom it stops with its section clear of it, never cutting into it; ",
             "the face is set to the thread's size with the kernel's face move, so what opens in it (a cross hole, a slot) stays open: a 6.2 mm shaft threaded M6 is an M6 shaft, a 12 mm hole threaded M12 is narrowed to M12's minor diameter; a face that can't be set to it is refused, saying why",
         )),
@@ -481,8 +482,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&OFFSET_PLANE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "base: XY|XZ|YZ|construction plane name or id, or a planar face {face: [x,y,z], body?, index?, path?}; ",
+            "base: XY|XZ|YZ|construction plane name or id, a planar face {face: [x,y,z], body?, index?, path?} (the plane's origin at the face's middle), or a sketch {sketch: id or name} (its plane, the origin at the middle of its geometry); ",
             "offset: expr, or through: a point ref (vertex, sketch point, construction point) the plane goes through, parallel to base; ",
+            "centred?: bool (a face base: false keeps the origin where the world origin falls on the face, as older Offset Planes have it); ",
             "name?",
         )),
     CommandSpec::new("construct.plane.at_angle", "Plane at Angle", crate::checked!("construct.plane.at_angle", plane_angle)).begins_edit()
@@ -3038,15 +3040,25 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
     // Per pick: the body it was found on, where it was picked, and how far from that body's edge.
     let mut found: Vec<(usize, String, Vec3, Vec3, f64)> = Vec::new();
     let mut seen: Vec<Vec3> = Vec::new();
+    // Per body named by a `{body, index}` pick, its edges' midpoints, listed on its first such pick
+    // (where a failure to list them is still met) and kept for the rest.
+    let mut mids: std::collections::BTreeMap<&str, Vec<Vec3>> = std::collections::BTreeMap::new();
     for (entry, e) in a.iter().enumerate() {
         let pt = match edge_ref_form(e).map_err(|why| bad(cmd, why))? {
             EdgeRefForm::Point(pt) => pt,
             EdgeRefForm::Index { body, index } => {
                 let idx = index as usize;
                 let b = st.body(body).ok_or_else(|| bad(cmd, format!("no body `{body}`")))?;
-                let tol = (b.body.size() * 2e-3).max(1e-3);
-                let edges = b.body.edges(tol)?;
-                let mid = edges.get(idx).ok_or_else(|| bad(cmd, format!("{body} has no edge {idx}")))?.mid;
+                let listed = match mids.entry(body) {
+                    std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(v) => {
+                        let tol = (b.body.size() * 2e-3).max(1e-3);
+                        #[cfg(test)]
+                        fillet_connected_rounds_tests::EDGE_LISTS.with(|n| n.set(n.get() + 1));
+                        v.insert(b.body.edges(tol)?.into_iter().map(|edge| edge.mid).collect())
+                    }
+                };
+                let mid = *listed.get(idx).ok_or_else(|| bad(cmd, format!("{body} has no edge {idx}")))?;
                 if let Some(i) = st.bodies.iter().position(|m| m.name == b.name) {
                     found.push((agrees(i)?, b.name.clone(), mid, mid, 0.0));
                 }
@@ -5981,9 +5993,25 @@ fn plane_offset(s: &mut Session, p: &Value) -> Result<Value> {
         Some(point) => PlaneRef::ThroughPoint { base: Box::new(base), point: Box::new(point) },
         None => PlaneRef::Offset { base: Box::new(base), distance },
     };
-    // A planar body face: attached exactly, as a sketch on that face is, so the plane follows it.
+    // A sketch: the plane it lies on, centred on its geometry, found again as the sketch changes.
+    if let Some(sketch) = p.get("base").and_then(|b| b.get("sketch")) {
+        if p.get("base").and_then(Value::as_object).is_some_and(|b| b.len() > 1) {
+            return Err(bad(cmd, "a sketch base is {\"sketch\": id or name} alone"));
+        }
+        let sketch = sketch_id(s, Some(sketch), cmd, "base.sketch")?;
+        let base = PlaneRef::Sketch { sketch: solidcraft_doc::SketchId(sketch) };
+        return add_feature(s, p, FeatureKind::ConstructionPlane { plane: offset(base) });
+    }
+    // A planar body face: attached exactly, as a sketch on that face is, so the plane follows it,
+    // with its origin at the face's middle. `centred: false` keeps it where the world origin
+    // falls on the face, as Offset Planes made before had it, so editing one leaves it there.
+    let centred = match p.get("centred") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(centred)) => *centred,
+        Some(_) => return Err(bad(cmd, "`centred` must be true or false")),
+    };
     if let Some(face) = p.get("base").filter(|b| b.get("face").is_some()) {
-        let base = super::sketch::face::capture(s, face, cmd)?;
+        let base = if centred { super::sketch::face::capture_centred(s, face, cmd)? } else { super::sketch::face::capture(s, face, cmd)? };
         super::sketch::face::capture_positions(s, &base)?;
         let mut plane = offset(base);
         if let PlaneRef::ThroughPoint { point, .. } = &mut plane {
@@ -8312,6 +8340,11 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(bad(cmd, "`continuous_flanks` must be a boolean")),
     };
+    let cone_tip = match p.get("cone_tip") {
+        None => true,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(bad(cmd, "`cone_tip` must be a boolean")),
+    };
     let kind = FeatureKind::Thread {
         face: FacePick(*face),
         designation,
@@ -8320,6 +8353,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         offset,
         modeled,
         continuous_flanks,
+        cone_tip,
         from,
         up_to,
         series,

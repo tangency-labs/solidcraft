@@ -1018,6 +1018,18 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fl
     crate::blend_smlib::chamfer_sides(body, edges, d1, side, flip)
 }
 
+/// A thread's end chamfered ([`solidcraft_kernel_api::EndChamfer`]): the cut by its cone, the
+/// construction of an equal chamfer of a rim a modelled thread's groove crosses.
+pub fn chamfer_end(body: &Body, end: &solidcraft_kernel_api::EndChamfer) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "chamfer_end");
+    body.require_brep("chamfer")?;
+    let ok = |x: f64| x.is_finite() && x > 1e-6 && x < 1e6;
+    if !(ok(end.radius) && ok(end.distance) && ok(end.depth)) || !(end.centre.is_finite() && end.axis.is_finite()) || end.wall.is_nan() {
+        return Err(KernelError::Invalid("a chamfered end's radius, distance and depth must be positive".into()));
+    }
+    crate::blend_smlib::chamfer_end(body, end)
+}
+
 /// [`chamfer`], and where SMLib refuses the equal chamfer of a single edge as too large or fails
 /// it as an operation, the concave chamfer whose contact line runs off the flat face it rolls on,
 /// built by carrying that face on ([`concave_overflow_round`]) as [`fillet_removing`] builds such
