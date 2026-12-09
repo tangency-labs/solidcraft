@@ -1,6 +1,6 @@
 use super::*;
 use crate::linkage::surface_jet;
-use solidcore_record::brep::{Curve, Frame, Surface};
+use solidcraft_kernel_api::record::brep::{Curve, Frame, Surface};
 use solidcraft_kernel_services::eval_surface::ExactSurface;
 
 /// solidcore's surface evaluator behind kernel-api's trait, which [`surface_jet`] takes.
