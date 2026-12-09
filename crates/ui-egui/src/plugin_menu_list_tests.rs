@@ -85,6 +85,8 @@ fn lists_the_dialog_cannot_draw_leave_the_entry_to_the_agent() {
 
 fn list_plugin() -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
+    // Tall enough for every box open at once: nothing scrolls out of reach.
+    h.call("ui.resize", json!({"width":1600,"height":1800}));
     let mut arbor = entry("arbor", "edit", json!([]));
     arbor.input_schema = list_schema(false);
     h.app.plugin_menu.listed = vec![listed("watch", vec![arbor])];
@@ -117,6 +119,10 @@ fn boxes_start_folded_add_opens_one_and_items_move_and_go() {
     h.frames(2);
     assert_eq!(sent(&h), [("pivot".into(), 0.4), ("shaft".into(), 1.0), ("shaft".into(), 2.0)]);
     assert!(shown("plugin_dialog:list:sections:1:up"), "the box stays open where it moved");
+    // The handles a frame draws, not ones left from before the move.
+    crate::scenario::clear_handles();
+    h.frames(2);
+    assert!(shown("plugin_dialog:list:sections:0:remove"), "the first box's bin is drawn");
     h.step(&json!({"click":{"handle":"plugin_dialog:list:sections:0:remove"}})).unwrap();
     h.frames(2);
     assert_eq!(sent(&h), [("shaft".into(), 1.0), ("shaft".into(), 2.0)]);
