@@ -11,6 +11,7 @@ use solidcraft_kernel::{Body, BoolOp};
 use super::{WeldBuildRefusal, WeldNotice, build_weld};
 use crate::weld::{WeldPick, WeldRecord, WeldSettings, WeldSpans};
 use crate::weld_motion_tests::{UP, at, block, dir, face_at, moved_read_back, same_moved, same_moved_within, sheet, sheets, vee_plates};
+use crate::weld_spot::SpotNotice;
 
 /// A face pick: the face `index` of part `body`, picked at `p`.
 fn face(body: &str, index: usize, p: [f64; 3]) -> WeldPick {
@@ -499,6 +500,43 @@ fn a_resistance_spot_weld_builds_from_its_record() {
 fn a_projection_weld_builds_from_its_record() {
     let build = |there| on_sheets("spot", Some("23"), &[("d", 4.0)], "point", &[[-10.0, 0.0, 2.5], [10.0, 0.0, 2.5]], there);
     same_moved(&build(false), &build(true), "projection");
+}
+
+/// W24 wiring: a resistance spot, a projection weld and a resistance seam picked on the upper sheet's
+/// top, with the lower sheet named by its underside, on sheets 0.5 apart (the upper from 2 to 3)
+/// build from their records instead of being refused, and tell the gap: the lower sheet, the one
+/// after the picked sheet along the weld's line, lies 0.5 from it (#24180: beyond the zone
+/// tolerance the weld builds with a notice).
+#[test]
+fn resistance_welds_on_sheets_apart_build_and_tell_the_gap() {
+    let (lower, upper) = (sheet(0.0, 1.5), sheet(2.0, 1.0));
+    let parts = [("lower", &lower), ("upper", &upper)];
+    let top = face_at(&upper, UP, [0.0, 0.0, 3.0]);
+    let area = vec![face("lower", face_at(&lower, UP, [0.0; 3]), [0.0; 3])];
+    for (weld_type, process, size, kind, points) in [
+        ("spot", None, ("d", 5.0), "point", vec![[2.0, 3.0, 3.0], [-8.0, -6.0, 3.0]]),
+        ("spot", Some("23"), ("d", 4.0), "point", vec![[-10.0, 0.0, 3.0], [10.0, 0.0, 3.0]]),
+        ("seam", None, ("w", 5.0), "line", vec![[-10.0, 0.0, 3.0], [0.0, 0.0, 3.0], [5.0, 5.0, 3.0]]),
+    ] {
+        let picks = points.iter().map(|&p| face("upper", top, p)).collect();
+        let s = saved(weld_type, &[size], vec![(kind, picks), ("area", area.clone())], |s| s.process = process.map(Into::into));
+        let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{weld_type} {process:?}: {e}"));
+        assert!(!got.bodies.is_empty());
+        let gaps: Vec<f64> = got
+            .notices
+            .iter()
+            .filter_map(|n| match n {
+                WeldNotice::FitUp { part, notice: SpotNotice::Gap { gap, .. }, .. } if part == "lower" => Some(*gap),
+                // the seam's path turns a corner, told as before
+                WeldNotice::Seam(_) => None,
+                n => panic!("{weld_type} {process:?}: {n:?}"),
+            })
+            .collect();
+        // one per spot or projection, one for the seam
+        let want = if weld_type == "seam" { 1 } else { points.len() };
+        assert_eq!(gaps.len(), want, "{weld_type} {process:?}: {:?}", got.notices);
+        assert!(gaps.iter().all(|g| (g - 0.5).abs() < 1e-9), "{gaps:?}");
+    }
 }
 
 #[test]
