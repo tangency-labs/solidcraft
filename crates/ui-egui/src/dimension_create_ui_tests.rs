@@ -1486,22 +1486,37 @@ fn assert_live(h: &Harness) {
 #[test]
 fn clicks_on_the_far_side_of_circles_dimension_to_their_far_edges() {
     use solidcraft_engine::sketch::{ConstraintKind as K, TwoCircles};
-    let circles = [
-        ("sketch.circle.center", json!({"center":[0,0],"radius":5})),
-        ("sketch.circle.center", json!({"center":[20,0],"radius":3})),
-    ];
-    let line_circle = [
-        ("sketch.line", json!({"points":[[-10,-10],[30,-10]],"infer":false})),
-        ("sketch.circle.center", json!({"center":[10,5],"radius":5})),
-    ];
+    let circles = [("sketch.circle.center", json!({"center":[0,0],"radius":5})), ("sketch.circle.center", json!({"center":[20,0],"radius":3}))];
+    let line_circle =
+        [("sketch.line", json!({"points":[[-10,-10],[30,-10]],"infer":false})), ("sketch.circle.center", json!({"center":[10,5],"radius":5}))];
     type Check = fn(&K) -> bool;
     let cases: [(&[(&str, serde_json::Value)], [f64; 2], [[f64; 2]; 2], Check); 4] = [
         // Centres 20 apart, radii 5 and 3: far edges 28 apart, near edges 12.
-        (&circles, [10., 0.], [[-5., 0.], [23., 0.]], |k| matches!(k, K::CircleCircleDistance { value, circles: TwoCircles::Overall, .. } if (value - 28.).abs() < 1e-6)),
-        (&circles, [10., 0.], [[5., 0.], [17., 0.]], |k| matches!(k, K::CircleCircleDistance { value, circles: TwoCircles::Apart, .. } if (value - 12.).abs() < 1e-6)),
-        (&circles, [10., 0.], [[-5., 0.], [17., 0.]], |k| matches!(k, K::CircleCircleDistance { value, circles: TwoCircles::FarA, .. } if (value - 22.).abs() < 1e-6)),
+        (
+            &circles,
+            [10., 0.],
+            [[-5., 0.], [23., 0.]],
+            |k| matches!(k, K::CircleCircleDistance { value, circles: TwoCircles::Overall, .. } if (value - 28.).abs() < 1e-6),
+        ),
+        (
+            &circles,
+            [10., 0.],
+            [[5., 0.], [17., 0.]],
+            |k| matches!(k, K::CircleCircleDistance { value, circles: TwoCircles::Apart, .. } if (value - 12.).abs() < 1e-6),
+        ),
+        (
+            &circles,
+            [10., 0.],
+            [[-5., 0.], [17., 0.]],
+            |k| matches!(k, K::CircleCircleDistance { value, circles: TwoCircles::FarA, .. } if (value - 22.).abs() < 1e-6),
+        ),
         // The centre 15 above the line, radius 5: its top is 20 from the line.
-        (&line_circle, [10., 0.], [[0., -10.], [10., 10.]], |k| matches!(k, K::LineCircleDistance { value, far: true, .. } if (value - 20.).abs() < 1e-6)),
+        (
+            &line_circle,
+            [10., 0.],
+            [[0., -10.], [10., 10.]],
+            |k| matches!(k, K::LineCircleDistance { value, far: true, .. } if (value - 20.).abs() < 1e-6),
+        ),
     ];
     for (setup, centre, picks, check) in cases {
         let mut h = sketch_with(setup, centre);

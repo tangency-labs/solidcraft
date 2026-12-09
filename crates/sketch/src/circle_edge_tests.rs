@@ -296,7 +296,9 @@ fn the_dimensions_are_drawn_between_the_facing_edge_points() {
 fn far_edges_of_two_circles_measure_past_their_centres() {
     use TwoCircles::*;
     // Centres 20 apart, radii 5 and 3.
-    for (far_a, far_b, edges, value) in [(true, true, Overall, 28.0), (true, false, FarA, 22.0), (false, true, FarB, 18.0), (false, false, Apart, 12.0)] {
+    for (far_a, far_b, edges, value) in
+        [(true, true, Overall, 28.0), (true, false, FarA, 22.0), (false, true, FarB, 18.0), (false, false, Apart, 12.0)]
+    {
         assert_eq!(TwoCircles::picked(20.0, 5.0, 3.0, far_a, far_b), edges);
         assert_eq!((edges.far_a(), edges.far_b()), (far_a, far_b));
         assert!((edges.gap(20.0, 5.0, 3.0) - value).abs() < 1e-12, "{edges:?}");
