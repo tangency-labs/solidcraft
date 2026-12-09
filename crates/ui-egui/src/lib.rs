@@ -2272,7 +2272,10 @@ impl SolveApp {
         if self.session.provisional && solidcraft_engine::waits_for_rebuild(id) {
             return file_load::wait_for_rebuild(self, id, params);
         }
-        if matches!(id, "view.next_tab" | "view.previous_tab") && self.agent_chat.following_document && !self.preferences.agent_shared_session {
+        if matches!(id, "view.next_tab" | "view.previous_tab")
+            && (self.agent_chat.following_document || agent_chat::dispatching_turn(self).is_some())
+            && !self.preferences.agent_shared_session
+        {
             return Err(documents::per_tab_cycle_refusal(id));
         }
         // `new_tab`: the design opens in a tab of its own and the active one stays as it was.
@@ -2609,7 +2612,19 @@ impl SolveApp {
                 }
                 // The command and the preference are one setting.
                 "diagnostics.validation" => self.preferences.validation = self.session.validation(),
-                "view.grid" => self.ui.show_grid = v.get("on").and_then(Value::as_bool).unwrap_or(!self.ui.show_grid),
+                "view.grid" => {
+                    if let Some(sketch) = crate::sketch_view::active_sketch(self) {
+                        let current = !viewport::active_view(self).hide_grid;
+                        let on = v.get("on").and_then(Value::as_bool).unwrap_or(!current);
+                        if on != current
+                            && let Err(error) = self.run("sketch.options", json!({"sketch": sketch, "grid": on}))
+                        {
+                            self.set_status(error, true);
+                        }
+                    } else {
+                        self.ui.show_grid = v.get("on").and_then(Value::as_bool).unwrap_or(!self.ui.show_grid);
+                    }
+                }
                 "view.ground_shadow" if v.get("mode").is_none() => {
                     self.ui.ground_shadow = v.get("on").and_then(Value::as_bool).unwrap_or(!self.ui.ground_shadow);
                 }
@@ -2632,7 +2647,14 @@ impl SolveApp {
                     }
                 }
                 "view.review" => review_pins::set_open(self, v.get("visible").and_then(Value::as_bool)),
-                "view.next_tab" | "view.previous_tab" => documents::cycle(self, id == "view.next_tab"),
+                "view.next_tab" | "view.previous_tab" => {
+                    let from_assistant = self.agent_chat.following_document || agent_chat::dispatching_turn(self).is_some();
+                    if from_assistant && !self.preferences.agent_follow_opened_tabs {
+                        documents::cycle_background(self, id == "view.next_tab");
+                    } else {
+                        documents::cycle(self, id == "view.next_tab");
+                    }
+                }
                 "view.toolbar_reset_all" => toolbar_custom::reset_all(self),
                 "view.ribbon_tabs_only" => {
                     let on = v.get("on").and_then(Value::as_bool).unwrap_or(!self.preferences.ribbon_tabs_only);
@@ -4788,6 +4810,12 @@ impl SolveApp {
             return self.cam.aligned_standard_view(ORTHO_FACE_TOLERANCE).is_none();
         }
         self.ui.perspective
+    }
+
+    /// Whether the grid is shown in the painted or active view: the open sketch's Sketch Grid
+    /// option while editing a sketch in that view, or the viewport's Grid switch otherwise (#28838).
+    pub fn grid_shown(&self) -> bool {
+        if crate::sketch_view::active_sketch(self).is_some() { !viewport::active_view(self).hide_grid } else { self.ui.show_grid }
     }
 
     /// Now on the clock the status message ages on: the wall clock ([`now_ms`]), or the frame

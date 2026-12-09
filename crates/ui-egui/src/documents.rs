@@ -497,6 +497,10 @@ impl Documents {
         self.slots.iter_mut().filter_map(Option::as_mut)
     }
 
+    pub(crate) fn background_slots(&self) -> impl Iterator<Item = &DocSlot> {
+        self.slots.iter().filter_map(Option::as_ref)
+    }
+
     /// The tab at `index` when it is not the shown one.
     pub(crate) fn slot(&self, index: usize) -> Option<&DocSlot> {
         self.slots.get(index).and_then(Option::as_ref)
@@ -928,6 +932,35 @@ pub fn cycle(app: &mut SolveApp, forward: bool) {
     }
     let a = app.docs.active;
     switch(app, if forward { (a + 1) % n } else { (a + n - 1) % n });
+}
+
+fn tab_for_index(app: &SolveApp, index: usize) -> Option<u64> {
+    if index == app.docs.active { Some(app.docs.current_tab()) } else { app.docs.slots.get(index).and_then(Option::as_ref).map(|slot| slot.tab) }
+}
+
+/// Cycle the active Assistant turn's target tab without switching the visible foreground tab
+/// (`agent_follow_opened_tabs == false` in shared-session mode).
+pub(crate) fn cycle_background(app: &mut SolveApp, forward: bool) {
+    let n = app.docs.slots.len();
+    if n < 2 || app.docs.save_prompt_busy() {
+        return;
+    }
+    let tool_turn = crate::agent_chat::dispatching_turn(app);
+    let origin_tab = tool_turn
+        .as_ref()
+        .and_then(|turn| crate::agent_chat::turn_target_tab(app, turn))
+        .or_else(|| app.agent_chat.target_tab())
+        .unwrap_or_else(|| app.docs.current_tab());
+    let current_idx = (0..n).find(|&idx| tab_for_index(app, idx) == Some(origin_tab)).unwrap_or(app.docs.active);
+    let next_idx = if forward { (current_idx + 1) % n } else { (current_idx + n - 1) % n };
+    let Some(tab_id) = tab_for_index(app, next_idx) else {
+        return;
+    };
+    if let Some(turn) = tool_turn.as_ref() {
+        crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, tab_id);
+    } else {
+        crate::agent_chat::rebind_turn_to_background_tab(app, tab_id);
+    }
 }
 
 /// Make the app show `view` of the shown design: the one place a view change reaches the app, so
@@ -2492,22 +2525,31 @@ pub(crate) fn reuse_path(app: &mut SolveApp, path: &str) -> Result<bool, String>
         app.docs.slots.iter().position(|s| s.as_ref().is_some_and(|s| matches(&s.session)))
     };
     let Some(index) = index else { return Ok(false) };
-    if index != app.docs.active
+    let tool_turn = crate::agent_chat::dispatching_turn(app);
+    let from_assistant = tool_turn.is_some() || app.agent_chat.following_document;
+    let origin_tab = tool_turn
+        .as_ref()
+        .and_then(|turn| crate::agent_chat::turn_target_tab(app, turn))
+        .or_else(|| app.agent_chat.target_tab())
+        .unwrap_or_else(|| app.docs.current_tab());
+    let target_tab = tab_for_index(app, index);
+    if from_assistant && !app.preferences.agent_shared_session && target_tab != Some(origin_tab) {
+        return Err(ALREADY_OPEN_IN_OTHER_TAB_ERR.into());
+    }
+    if from_assistant
         && !app.preferences.agent_follow_opened_tabs
-        && app.agent_chat.following_document
         && !app.edit_in_place.pending_matches(path)
+        && (index != app.docs.active || target_tab != Some(origin_tab))
     {
-        let Some(tab_id) = app.docs.slots[index].as_ref().map(|slot| slot.tab) else {
+        let Some(tab_id) = target_tab else {
             return Ok(false);
         };
-        if !app.preferences.agent_shared_session && app.agent_chat.target_tab() != Some(tab_id) {
-            return Err(ALREADY_OPEN_IN_OTHER_TAB_ERR.into());
+        if let Some(turn) = tool_turn.as_ref() {
+            crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, tab_id);
+        } else {
+            crate::agent_chat::rebind_turn_to_background_tab(app, tab_id);
         }
-        crate::agent_chat::rebind_turn_to_background_tab(app, tab_id);
         return Ok(true);
-    }
-    if app.agent_chat.following_document && index != app.docs.active && !app.preferences.agent_shared_session {
-        return Err(ALREADY_OPEN_IN_OTHER_TAB_ERR.into());
     }
     if app.file_picker_busy() {
         return Err("finish choosing a file before switching designs".into());
@@ -2791,7 +2833,9 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
         }
         return Ok(reply);
     }
-    if app.agent_chat.following_document && !app.preferences.agent_follow_opened_tabs {
+    let tool_turn = crate::agent_chat::dispatching_turn(app);
+    let from_assistant = tool_turn.is_some() || app.agent_chat.following_document;
+    if from_assistant && !app.preferences.agent_follow_opened_tabs {
         open_tab_behind(app, Session::default())?;
         let at = app.docs.active + 1;
         let result = {
@@ -2810,7 +2854,11 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
         };
         return match result {
             Ok((tab_id, reply)) => {
-                crate::agent_chat::rebind_turn_to_background_tab(app, tab_id);
+                if let Some(turn) = tool_turn.as_ref() {
+                    crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, tab_id);
+                } else {
+                    crate::agent_chat::rebind_turn_to_background_tab(app, tab_id);
+                }
                 Ok(reply)
             }
             Err(e) => {
@@ -2899,8 +2947,34 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
             return Err("document.activate: that design is outside the folders this caller may use".into());
         }
     }
-    if app.agent_chat.following_document && at != app.docs.active && !app.preferences.agent_shared_session {
+    let tool_turn = crate::agent_chat::dispatching_turn(app);
+    let from_assistant = tool_turn.is_some() || app.agent_chat.following_document;
+    let origin_tab = tool_turn
+        .as_ref()
+        .and_then(|turn| crate::agent_chat::turn_target_tab(app, turn))
+        .or_else(|| app.agent_chat.target_tab())
+        .unwrap_or_else(|| app.docs.current_tab());
+    let target_tab = tab_for_index(app, at);
+    if from_assistant && !app.preferences.agent_shared_session && target_tab != Some(origin_tab) {
         return Err(ALREADY_OPEN_IN_OTHER_TAB_ERR.into());
+    }
+    if from_assistant && !app.preferences.agent_follow_opened_tabs && at != app.docs.active {
+        let Some(tab_id) = target_tab else {
+            return Err("document.activate: the design could not be activated".into());
+        };
+        if let Some(turn) = tool_turn.as_ref() {
+            crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, tab_id);
+        } else {
+            crate::agent_chat::rebind_turn_to_background_tab(app, tab_id);
+        }
+        let sessions = open_sessions(app);
+        let s = &sessions[at];
+        return reply(serde_json::to_value(DocumentActivateResult {
+            document_id: s.document_id.clone(),
+            name: tab_name(app, s),
+            path: s.path.clone(),
+            param_warnings: Vec::new(),
+        }));
     }
     if at != app.docs.active {
         if app.docs.group.is_some() || app.docs.save_prompt_busy() {
@@ -2910,7 +2984,7 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
         if app.docs.active != at {
             return Err("document.activate: the design could not be shown".into());
         }
-    } else if app.preferences.agent_shared_session && app.agent_chat.following_document {
+    } else if app.preferences.agent_shared_session && from_assistant {
         crate::agent_chat::switch_shared_turn_to_active_tab(app);
     }
     // Shown means on screen: the File / Start page steps aside, as Back to the design does (#24254).

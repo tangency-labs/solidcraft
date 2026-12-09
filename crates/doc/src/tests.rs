@@ -71,6 +71,87 @@ mod weld_tests {
         assert_eq!(back.welds, doc.welds);
         assert!(back.welds[0].settings.density.is_none());
     }
+    /// A spot weld whose points carry source ids (#24180).
+    fn spots(sources: &[Option<(&str, Option<&str>)>]) -> crate::weld::WeldSettings {
+        use crate::weld::{PickSource, WeldPick, WeldSettings};
+        let mut settings = WeldSettings { weld_type: "spot".into(), process: Some("21".into()), ..WeldSettings::default() };
+        settings.size = [("d".into(), 5.)].into_iter().collect();
+        let picks = sources.iter().enumerate().map(|(i, source)| WeldPick {
+            point: Some([i as f64 * 20., 0., 2.]),
+            edge: None,
+            face: None,
+            body: None,
+            index: None,
+            name: None,
+            from_edges: None,
+            source: source.map(|(id, system)| PickSource { id: id.into(), system: system.map(Into::into) }),
+        });
+        settings.picks.insert("point".into(), picks.collect());
+        settings
+    }
+    /// A point's source id is saved on the point, apart from the weld's label, and read back; spots
+    /// in one weld keep their own; a design saved before has none and saves none.
+    #[test]
+    fn a_spot_s_source_id_round_trips_on_its_point() {
+        let mut weld = record();
+        weld.label = Some("Door".into());
+        weld.settings = spots(&[Some(("SP001", Some("BIW"))), Some(("SP002", Some("BIW"))), Some(("SP001", None)), None]);
+        weld.symbol = None;
+        weld.settings.validate().unwrap();
+        let mut doc = Document::new("Sourced");
+        doc.welds.push(weld);
+        let text = serde_json::to_string(&doc).unwrap();
+        let back = crate::format::read(&text).unwrap();
+        assert_eq!(back.welds, doc.welds);
+        let ids: Vec<_> = back.welds[0].settings.sources().map(ToString::to_string).collect();
+        assert_eq!(ids, ["`SP001` of `BIW`", "`SP002` of `BIW`", "`SP001`"]);
+        assert_eq!(back.welds[0].label.as_deref(), Some("Door"));
+        let mut plain = record();
+        plain.settings = spots(&[None]);
+        plain.symbol = None;
+        assert!(!serde_json::to_string(&plain).unwrap().contains("source"), "a point with no id saves no field");
+    }
+    /// A source id is text on a spot weld's fixed point, once in its system: anything else is refused,
+    /// in the settings and when a design is read.
+    #[test]
+    fn a_source_id_is_checked() {
+        use crate::weld::MAX_SOURCE_BYTES;
+        let long = "a".repeat(MAX_SOURCE_BYTES + 1);
+        for (id, system) in [("", None), (" SP1", None), ("SP\n1", None), (long.as_str(), None), ("SP1", Some("")), ("SP1", Some(long.as_str()))] {
+            assert!(spots(&[Some((id, system))]).validate().is_err(), "{id:?} {system:?}");
+        }
+        spots(&[Some((&"a".repeat(MAX_SOURCE_BYTES), Some("S")))]).validate().unwrap();
+        // the same id twice in one system, or twice with none; the same id in two systems is two spots
+        assert!(spots(&[Some(("SP1", Some("A"))), Some(("SP1", Some("A")))]).validate().unwrap_err().contains("on two points"));
+        assert!(spots(&[Some(("SP1", None)), Some(("SP1", None))]).validate().is_err());
+        spots(&[Some(("SP1", Some("A"))), Some(("SP1", Some("B"))), Some(("SP1", None))]).validate().unwrap();
+        // not on another weld type, another pick group or a pick that is no fixed point
+        let mut stud = spots(&[Some(("SP1", None))]);
+        stud.weld_type = "stud".into();
+        assert!(stud.validate().is_err());
+        let mut area = spots(&[Some(("SP1", None))]);
+        let picks = area.picks.remove("point").unwrap();
+        area.picks.insert("area".into(), picks);
+        assert!(area.validate().is_err());
+        let mut face = spots(&[Some(("SP1", None))]);
+        let pick = &mut face.picks.get_mut("point").unwrap()[0];
+        (pick.face, pick.point, pick.body, pick.index) = (pick.point, None, Some("Body1".into()), Some(0));
+        assert_eq!(face.validate().unwrap_err(), "a source id belongs to a fixed point");
+        // two welds of a saved design with one id: refused as a repeated identity
+        let mut doc = Document::new("Twice");
+        for (id, number) in [(42, 1), (43, 2)] {
+            let mut weld = record();
+            (weld.id, weld.number, weld.symbol) = (id, number, None);
+            weld.settings = spots(&[Some(("SP1", Some("A")))]);
+            doc.welds.push(weld);
+        }
+        assert!(crate::format::read(&serde_json::to_string(&doc).unwrap()).is_err());
+        assert_eq!(
+            crate::weld::source_taken(&doc.welds[..1], &doc.welds[1].settings).map(|(weld, source)| (weld.id, source.id.as_str())),
+            Some((42, "SP1"))
+        );
+        assert!(crate::weld::source_taken(&doc.welds[..1], &spots(&[Some(("SP1", Some("B"))), None])).is_none());
+    }
     #[test]
     fn weld_settings_validate_names_sizes_and_spans() {
         use crate::weld::{WeldSettings, WeldSpans};
@@ -108,6 +189,7 @@ mod weld_tests {
             index: Some(3),
             name: None,
             from_edges: None,
+            source: None,
         };
         for root in crate::weld::ROOTS {
             let mut butt = settings.clone();

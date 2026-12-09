@@ -140,9 +140,10 @@ fn a_design_saved_with_sides_naming_the_projected_outline_opens_again() {
         boss["profiles"]["sides"] = old_sides;
         // as this build's validator reads them, those sides are damage...
         assert!(solidcraft_doc::Document::from_json(&file.to_string()).is_err(), "{tag}: the check of a current design");
-        // ...but a design the last release saved has them mended as it opens (this change is in
-        // the format after it)
-        file["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT - 1));
+        // ...but a design a release before the mend saved has them mended as it opens. The mend
+        // came in format 84 (`format/v84/curve-pick-sides-match-loops.rs`), so the file says 83:
+        // `FORMAT - 1` is 84 itself once a later change is pending, and 84 is not mended.
+        file["format"] = json!(solidcraft_doc::format::format_string(83));
         file.as_object_mut().unwrap().remove("format_pending");
         let doc = solidcraft_doc::Document::from_json(&file.to_string()).unwrap_or_else(|e| panic!("{tag}: {e}"));
         let mut t = Session::new(doc);
