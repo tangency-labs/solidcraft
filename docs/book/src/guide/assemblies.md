@@ -70,18 +70,26 @@ components. Any number of parts may be grounded, or none; opening a design never
 anything. A grounded part refuses Move until it is ungrounded, and `component.create` takes
 `grounded: true` or `false` to choose for itself.
 
-**Drag a part to put it somewhere else.** With the design active, press the left button on a part
-and drag: the part follows the pointer, the point you grabbed moving in the plane through it that
+**Assemble mode: drag and spin parts into place.** Parts move loosely only in Assemble mode, so an
+assembly never moves when you didn't mean it to. Click **Assemble › Assemble Mode › Start**. Leave
+with **Finish** or Esc twice. Starting a sketch or Annotate mode also leaves it. Outside the mode, a
+drag on a free part draws a selection box, and Move, Align and Joints still place parts from
+anywhere. In the mode, a right drag on a free part spins it about its centre like a trackball, as
+one undo step.
+
+**Drag a part to put it somewhere else.** In Assemble mode, press the left button on a part and
+drag: the part follows the pointer, the point you grabbed moving in the plane through it that
 faces the view, and stays where you let go, with its position captured. The whole drag is one
-undo step, and Escape during the drag puts the part back. The drag moves the placement of the
-active component that holds the part, so with the design active a part inside a subassembly
-moves the whole subassembly; activate the subassembly to move the part inside it. Moving a
+undo step, and Escape during the drag puts the part back. The drag moves the outermost placement
+holding the part that is not grounded, whichever component is active: a part inside a free
+subassembly moves the whole subassembly, and a part inside a grounded one moves inside it. Moving a
 definition shared by several placements moves it in all of them, as Move does. A grounded part
 does not move, and a part that joints hold to something grounded moves only as far as its joints
 allow (below). Dragging any member of a chain joined to nothing grounded moves the whole chain,
 preserving its joint values. Shared nested definitions move in every instance; the selected
-instance follows the pointer even when its parent is rotated differently from the first one. A drag that starts on empty space, on a part that can't move, or
-with Shift, Ctrl (Cmd) or Alt held draws a selection box instead. A drag over a selected part
+instance follows the pointer even when its parent is rotated differently from the first one. A drag that starts on a part that can't move
+(grounded, or a body that is in no component) moves nothing, and the status line says why. A drag
+that starts on empty space, or with Shift, Ctrl (Cmd) or Alt held, draws a selection box instead. A drag over a selected part
 grabs that part, even where another part is in front of it: select a copy's row in the Browser
 to drag it off a grounded copy placed on top of it. Other uncaptured moves stay
 pending. Scripts and agents do the same with `occurrence.drag {occurrence or path, at, point}`,
@@ -1114,7 +1122,7 @@ you tick, each with how many it matches, or with nothing typed lists everything 
 **All kinds** clears them. **Select all** selects what was found, and **Hide others** hides every
 body it didn't find; the line under the field then says how many it hid, with **Undo**. Esc, **×**
 or the magnifier in the box ends the search and closes the box. Scripts and agents
-search the same way with `browser.find`.
+search the same way with `browser.find`; each match names the browser groups holding it in `groups`.
 
 ## Secondary joint alignment
 

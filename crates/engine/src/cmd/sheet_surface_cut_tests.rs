@@ -908,6 +908,51 @@ fn a_hole_through_a_plate_that_runs_into_its_bend_is_cut_from_both() {
     assert!((exact_volume(&s) - want).abs() < 1e-5 * removed, "{} vs {want}", exact_volume(&s));
 }
 
+/// #15881: a 100 x 60 base flange sketched on XY (2.5 mm sheet up from z = 0, R 2.5, K 0.44)
+/// with a 20 mm flange down from its edge y = 60, and a 12 mm circle sketched on its top at
+/// (50, 56), cut 10 mm down, failed: the cut is square to the plate but runs on through the bend
+/// into the flange. The bend's axis runs along x at y = 55, z = -2.5, its metal 2.5 to 5 from it;
+/// the flange's metal is y 57.5 to 60. The cut takes its shadow: through the plate, the disc's
+/// cap short of the tangent line y = 55; in the bend, each fibre the drill meets, which loses the
+/// drill's widest chord over it; in the flange, down to z = -7.5, the drill's chord at y = 57.5
+/// through its thickness.
+#[test]
+fn a_hole_cut_down_through_a_base_flange_into_its_bend_and_flange_is_cut_from_each() {
+    let mut s = session();
+    rule(&mut s, "Steel", 2.5, 0.44, 2.5, 2.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Outline", "body_name": "Plate"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 60, 0]], "height": 20}));
+    let v0 = exact_volume(&s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 2.5, "name": "Hole"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [50, 56], "radius": 6}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Hole", "profiles": [0], "operation": "cut", "direction": "negative", "distance": "10 mm", "exact_regions": true}),
+    );
+    let (r, d, t): (f64, f64, f64) = (6.0, 1.0, 2.5);
+    let cap = r * r * (d / r).acos() - d * (r * r - d * d).sqrt();
+    // the fibre turned phi from the plate runs from 2.5 to 5 from the axis, y - 56 = rho cos phi - 1
+    // along it; the drill meets it with its chord at the fibre's nearest point to its centre
+    let chord = |phi: f64| {
+        let (near, far) = (2.5 * phi.cos() - d, 5.0 * phi.cos() - d);
+        let gap = if near <= 0.0 && far >= 0.0 { 0.0 } else { near.abs().min(far.abs()) };
+        2.0 * (r * r - gap * gap).max(0.0).sqrt()
+    };
+    let bend = simpson(chord, 0.0, PI / 2.0, 200_000) * (5.0 * 5.0 - 2.5 * 2.5) / 2.0;
+    let flange = 2.0 * (r * r - 1.5f64.powi(2)).sqrt() * 5.0 * t;
+    let removed = cap * t + bend + flange;
+    let v = exact_volume(&s);
+    assert!(((v0 - v) - removed).abs() < 1e-5 * removed, "removed {} vs {removed}", v0 - v);
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+}
+
 /// A drill that stops inside a bend is refused, and the sheet stays as it was.
 #[test]
 fn a_drill_that_stops_inside_a_bend_is_refused() {

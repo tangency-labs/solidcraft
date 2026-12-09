@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
+use cad_values::Plane;
 use serde::{Deserialize, Deserializer, Serialize};
-use solidcore_record::Plane;
 use solidcraft_geom::drawing_view::{Invalid, NamedView, Scale, basis_looking};
 use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_render::VisualStyle;

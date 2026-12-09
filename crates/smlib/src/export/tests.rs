@@ -1034,11 +1034,30 @@ mod long_spline_tests {
         }
     }
 
-    /// A rational spline over the cap still gets a refusal that says why and names the record's
-    /// size limit (the record's own check refused it before, as "spline degree or size").
+    /// A rational spline between 4096 and the record's own cap (`b::MAX_SPLINE_CONTROLS`) is kept
+    /// untouched without growing the edge's tolerance (#28105).
+    #[test]
+    fn a_rational_spline_within_the_record_cap_is_kept() {
+        let circle = b::Curve::Circle { frame: b::Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 5.0 };
+        for n in [5_185, b::MAX_SPLINE_CONTROLS] {
+            let rational = b::Curve::RationalSpline {
+                knots: [vec![0.0; 2], (1..n - 1).map(|i| i as f64).collect(), vec![n as f64 - 1.0; 2]].concat(),
+                homogeneous: (0..n).map(|i| [i as f64, 0.0, 0.0, if i % 2 == 0 { 1.0 } else { 1.2 }]).collect(),
+            };
+            let r = long_spline::within_cap(rational.clone(), None, [0.0, (n - 1) as f64], 1e-3).unwrap();
+            assert_eq!((&r.curve, r.nurbs.as_ref(), r.bound), (&rational, None, 0.0));
+            assert!(b::check_curve(&r.curve, &mut b::Budget::input()).is_ok());
+
+            let r = long_spline::within_cap(circle.clone(), Some(rational.clone()), [0.0, (n - 1) as f64], 1e-3).unwrap();
+            assert_eq!((&r.curve, r.nurbs.as_ref(), r.bound), (&circle, Some(&rational), 0.0));
+        }
+    }
+
+    /// A rational spline over the record's cap still gets a refusal that says why and names the
+    /// record's size limit (the record's own check refused it before, as "spline degree or size").
     #[test]
     fn a_rational_spline_over_the_cap_names_the_size_limit_and_rational() {
-        let n = long_spline::MAX_POINTS + 1;
+        let n = b::MAX_SPLINE_CONTROLS + 1;
         let rational = b::Curve::RationalSpline {
             knots: [vec![0.0; 2], (1..n - 1).map(|i| i as f64).collect(), vec![n as f64 - 1.0; 2]].concat(),
             homogeneous: (0..n).map(|i| [i as f64, 0.0, 0.0, 1.0]).collect(),
@@ -1046,14 +1065,17 @@ mod long_spline_tests {
         let e = long_spline::within_cap(rational, None, [0.0, 1.0], 1e-3).err().unwrap();
         let text = e.to_string();
         assert!(matches!(e, ExportError::Unsupported(_)), "{text}");
-        assert!(text.contains("rational") && text.contains(&format!("{n} control points")) && text.contains("4096"), "{text}");
+        assert!(
+            text.contains("rational") && text.contains(&format!("{n} control points")) && text.contains(&b::MAX_SPLINE_CONTROLS.to_string()),
+            "{text}"
+        );
     }
 
-    /// A rational spline over the cap is refused with the reason, whether it is the edge's curve or
-    /// the NURBS form of its circle or ellipse: not left for the record's check to fail it.
+    /// A rational spline over the record's cap is refused with the reason, whether it is the edge's
+    /// curve or the NURBS form of its circle or ellipse: not left for the record's check to fail it.
     #[test]
     fn a_rational_spline_over_the_cap_is_refused_with_its_reason() {
-        let n = long_spline::MAX_POINTS + 5;
+        let n = b::MAX_SPLINE_CONTROLS + 5;
         let rational = b::Curve::RationalSpline {
             knots: [vec![0.0; 2], (1..n - 1).map(|i| i as f64).collect(), vec![n as f64 - 1.0; 2]].concat(),
             homogeneous: (0..n).map(|i| [i as f64, 0.0, 0.0, 1.0]).collect(),
