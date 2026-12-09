@@ -8,7 +8,10 @@
 //! operand), and the pieces the operation keeps are chained end to start into loops. The point
 //! test is an exact winding count: the signed crossings of a ray from the point, solved for a
 //! line and for an arc (where `y(θ) = p.y` is one arcsine), with a crossing at a joint counted
-//! once. Nothing here approximates a boundary by a polygon.
+//! once and an arc end on the ray is half-open like a line's (owned when the arc is above the ray
+//! just inside it), with a grazing end taking the second-order side — which does not depend on the
+//! direction of travel — so a cusp the ray runs through still balances. Nothing here approximates a
+//! boundary by a polygon.
 //!
 //! **Coincident edges** — a wall both operands share — are the case crossings cannot report. A
 //! piece is *shared* when its two ends and its middle all lie on one piece of the other operand
@@ -214,12 +217,18 @@ fn reversed(lp: &[Piece]) -> Vec<Piece> {
 /// How many times a loop winds around `p`, by counting the signed crossings of the ray from `p`
 /// towards +x: a piece crossing upward counts +1, downward −1. Exact for lines and arcs, and a
 /// crossing at a joint of two pieces is counted once, by the piece whose other end is strictly
-/// above the ray, as the crossing number counts it.
+/// above the ray, as the crossing number counts it. An arc end on the ray follows the same
+/// half-open rule as a line: it is owned by this piece only when the arc is above the ray just
+/// inside that end — travelling up into a start, or down into an end — so exactly one of the two
+/// pieces at a transverse joint counts it. At a grazing end the tangent is horizontal and the
+/// side is second-order (`-sin θ`), which does not depend on the direction the arc is traversed;
+/// two arcs meeting in a cusp on the ray must balance the rest of the loop rather than leaving it
+/// uncounted.
 fn winding_of(loops: &[Piece], p: Vec2) -> f64 {
     loops.iter().map(|piece| crossings(piece, p)).sum()
 }
 
-fn crossings(piece: &Piece, p: Vec2) -> f64 {
+pub(crate) fn crossings(piece: &Piece, p: Vec2) -> f64 {
     match *piece {
         Piece::Line { a, b } => {
             if (a.y > p.y) == (b.y > p.y) {
@@ -243,21 +252,37 @@ fn crossings(piece: &Piece, p: Vec2) -> f64 {
             // crossing.
             let whole = sweep.abs() >= TAU - 1e-9;
             let mut total = 0.0;
+            let mut first: Option<Vec2> = None;
             for theta in [base, PI - base] {
                 let q = c + Vec2::from_angle(theta) * r;
+                // At a tangent to the ray both solutions of `sin θ = s` are the same point.
+                if first.is_some_and(|q0| q.dist(q0) <= ON_TOL) {
+                    continue;
+                }
+                if first.is_none() {
+                    first = Some(q);
+                }
                 if !(q.x > p.x) || piece.dist(q) > ON_TOL {
                     continue;
                 }
                 let Some(t) = param_on(piece, q) else { continue };
-                // A crossing at a joint is the other piece's to count, so that the loop counts
-                // each joint once whatever the pieces either side are.
-                if !whole && ((t <= eps && !(piece.end().y > p.y)) || (t >= 1.0 - eps && !(piece.start().y > p.y))) {
-                    continue;
-                }
-                // A grazing crossing (the ray tangent to the arc) changes no winding, and the
-                // two solutions of `sin θ = s` are the same point there.
+                // Half-open endpoint rule, as for a line: an end on the ray is owned by this
+                // piece only when the arc is above the ray just inside it — travelling up into
+                // a start, or down into an end. At a grazing end the tangent is horizontal, so
+                // "above" is second-order: the side -sin θ. An interior crossing always counts.
                 let dy = theta.cos() * sweep.signum();
-                if dy > 1e-9 {
+                let tangent = dy.abs() <= 1e-9;
+                if !whole && t <= eps {
+                    let above = if tangent { -theta.sin() > 0.0 } else { dy > 0.0 };
+                    if above {
+                        total += 1.0;
+                    }
+                } else if !whole && t >= 1.0 - eps {
+                    let above = if tangent { -theta.sin() > 0.0 } else { dy < 0.0 };
+                    if above {
+                        total -= 1.0;
+                    }
+                } else if dy > 1e-9 {
                     total += 1.0;
                 } else if dy < -1e-9 {
                     total -= 1.0;
