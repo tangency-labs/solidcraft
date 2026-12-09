@@ -33,6 +33,8 @@ pub(crate) mod component {
 }
 #[path = "."]
 pub(crate) mod config {
+    #[path = "config_certificate_tests.rs"]
+    mod certificate_tests;
     #[path = "config_style_tests.rs"]
     mod style_tests;
 }
@@ -72,6 +74,7 @@ pub(crate) mod features {
     mod lineage_face_tests;
     mod loft_centerline_tests;
     mod loft_rails_tests;
+    mod model_axis_tests;
     mod offset_chain_tangent_tests;
     mod offset_edit_guard_tests;
     mod offset_ends_tests;
@@ -87,6 +90,16 @@ pub(crate) mod features {
     mod stacked_face_tests;
     mod sweep_options_tests;
     mod sweep_rails_tests;
+    mod thin_extrude_tests;
+}
+#[path = "."]
+pub(crate) mod file {
+    mod sdf_tests;
+    /// The helpers of src/cmd/urdf_tests.rs that sdf_tests uses; the URDF tests stay in the library.
+    #[allow(dead_code)]
+    mod urdf_tests {
+        include!("../../../src/cmd/urdf_test_helpers.rs");
+    }
 }
 #[path = "."]
 pub(crate) mod free_occurrences {
@@ -109,6 +122,11 @@ pub(crate) mod hole_stacks {
 pub(crate) mod holes {
     #[path = "holes_tests.rs"]
     mod tests;
+}
+#[path = "."]
+pub(crate) mod inspect {
+    #[path = "pbr_appearance_tests.rs"]
+    mod pbr_tests;
 }
 mod kernel_heal_tests;
 #[path = "."]
@@ -135,6 +153,9 @@ pub(crate) mod notes {
 pub(crate) mod parameter_sweep {
     #[path = "parameter_sweep_tests.rs"]
     mod tests;
+}
+pub(crate) mod render {
+    mod light_union_tests;
 }
 #[path = "."]
 pub(crate) mod sheet {

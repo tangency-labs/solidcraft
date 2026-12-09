@@ -17,7 +17,7 @@ circumcircle cad-geom/src/constraint.rs:circumcenter
 circumradius cad-geom/src/constraint.rs:circumradius
 clamped_acos cad-geom/src/vector.rs:clamped_acos
 closed_mesh_mass_properties cad-geom/src/mass.rs:closed_mesh_mass_properties
-closest_on_triangle solidcore-tess/src/simplify/nearest.rs:closest_on_triangle
+closest_on_triangle cad-geom/src/simplify/nearest.rs:closest_on_triangle
 det3 cad-geom/src/vector.rs:triple_product
 distance_along cad-geom/src/affine.rs:distance_along
 find_span cad-nurbs/src/knot_span.rs:find_span
