@@ -124,6 +124,11 @@ that leaves the volume unchanged has missed, a join that adds a body did not tou
 that the design follows its parameters, `check_parameters {\"set\": {name: value}}` tries the values and puts the design \
 back (volume, errors, cylinder axes), or change them in one `batch` with `coalesce_parameters: true` (one rebuild), `measure`, \
 then set them back the same way before saving.\n\n\
+Fit: you cannot judge fit from pictures. After building a part of two or more bodies, and before a screenshot or \
+saving, run `inspect.interference {}` on what you built (`inspect.interference {\"bodies\": [...], \"against\": \"*\"}` checks \
+the bodies you added or moved against the rest; a step's delta hint names them), and fix or declare every overlap: an \
+unintended one is a mistake (move, resize or combine the bodies), and one that is meant to be there is declared with \
+its reason, `exclude_pairs: [[a, b, \"why\"]]`.\n\n\
 Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
 (`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
 The user's current selection comes with every reply; when they say 'this', 'these' or 'the selected', use it.\n\n\
@@ -154,6 +159,11 @@ Verify: `measure {}` after each stage and compare volume and bbox with your numb
 that leaves the volume unchanged has missed, a join that adds a body did not touch. Positions of holes and bosses come from \
 `body_topology` (cylinder origin, axis and radius), not from the volume or the centre of mass of a symmetric part. To check that the design follows its parameters, change them in one `batch` with \
 `coalesce_parameters: true` (one rebuild), `measure`, then set them back the same way before saving.\n\n\
+Fit: you cannot judge fit from pictures. After building a part of two or more bodies, and before a screenshot or \
+saving, run `inspect.interference {}` on what you built (`inspect.interference {\"bodies\": [...], \"against\": \"*\"}` checks \
+the bodies you added or moved against the rest; a step's delta hint names them), and fix or declare every overlap: an \
+unintended one is a mistake (move, resize or combine the bodies), and one that is meant to be there is declared with \
+its reason, `exclude_pairs: [[a, b, \"why\"]]`.\n\n\
 Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
 (`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
 The user's current selection comes with every reply; when they say 'this', 'these' or 'the selected', use it.\n\n\
