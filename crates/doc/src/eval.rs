@@ -2539,6 +2539,8 @@ pub struct StepEvaluationLedger<'a> {
     model: &'a Model,
     seen_primed: std::collections::HashSet<usize>,
     seen_states: std::collections::HashSet<usize>,
+    seen_copy_bodies: std::collections::HashSet<usize>,
+    ancestors_seeded: bool,
     payloads_seeded: bool,
     seen_ready: std::collections::HashSet<usize>,
     seen_moved: std::collections::HashSet<u64>,
@@ -2546,18 +2548,95 @@ pub struct StepEvaluationLedger<'a> {
 }
 
 impl StepEvaluationLedger<'_> {
+    fn seed_live_ancestors(&mut self) {
+        if self.ancestors_seeded {
+            return;
+        }
+        self.ancestors_seeded = true;
+        let live_state = self.model.state();
+        let mut pending_states: Vec<Arc<ModelState>> = Vec::with_capacity(self.model.results.len().saturating_add(1));
+        let mut pending_bodies: Vec<Arc<ModelBody>> = Vec::new();
+        let mut visited_states = std::collections::HashSet::with_capacity(self.model.results.len().saturating_add(1));
+        for state in std::iter::once(&live_state).chain(self.model.results.iter().map(|r| &r.state)) {
+            if visited_states.insert(Arc::as_ptr(state) as usize) {
+                pending_states.push(Arc::clone(state));
+            }
+        }
+        while !pending_states.is_empty() || !pending_bodies.is_empty() {
+            while let Some(state) = pending_states.pop() {
+                for body in &state.bodies {
+                    if let Some(before) = body.names.origin_before() {
+                        let ptr = Arc::as_ptr(before) as usize;
+                        self.seen_states.insert(ptr);
+                        if visited_states.insert(ptr) {
+                            pending_states.push(Arc::clone(before));
+                        }
+                    }
+                    if let Some(source) = body.names.copy_source()
+                        && self.seen_copy_bodies.insert(Arc::as_ptr(source) as usize)
+                    {
+                        pending_bodies.push(Arc::clone(source));
+                    }
+                }
+            }
+            while let Some(body) = pending_bodies.pop() {
+                if let Some(before) = body.names.origin_before() {
+                    let ptr = Arc::as_ptr(before) as usize;
+                    self.seen_states.insert(ptr);
+                    if visited_states.insert(ptr) {
+                        pending_states.push(Arc::clone(before));
+                    }
+                }
+                if let Some(source) = body.names.copy_source()
+                    && self.seen_copy_bodies.insert(Arc::as_ptr(source) as usize)
+                {
+                    pending_bodies.push(Arc::clone(source));
+                }
+            }
+        }
+    }
+
     fn seed_payloads(&mut self) {
         if self.payloads_seeded {
             return;
         }
         self.payloads_seeded = true;
-        let mut visited = std::collections::HashSet::with_capacity(self.model.results.len().saturating_add(1));
         let live_state = self.model.state();
+        let mut visited = std::collections::HashSet::with_capacity(self.model.results.len().saturating_add(1));
+        let mut visited_bodies = std::collections::HashSet::new();
+        let mut pending_states: Vec<Arc<ModelState>> = Vec::with_capacity(self.model.results.len().saturating_add(1));
+        let mut pending_bodies: Vec<Arc<ModelBody>> = Vec::new();
         for state in std::iter::once(&live_state).chain(self.model.results.iter().map(|r| &r.state)) {
-            if !visited.insert(Arc::as_ptr(state) as usize) {
-                continue;
+            if visited.insert(Arc::as_ptr(state) as usize) {
+                pending_states.push(Arc::clone(state));
             }
-            for b in &state.bodies {
+        }
+        while !pending_states.is_empty() || !pending_bodies.is_empty() {
+            while let Some(state) = pending_states.pop() {
+                for b in &state.bodies {
+                    let (ready, moved) = b.body.shape_keys();
+                    if let Some(k) = ready {
+                        self.seen_ready.insert(k);
+                    }
+                    if let Some(k) = moved {
+                        self.seen_moved.insert(k);
+                    }
+                    if let Some(before) = b.names.origin_before()
+                        && visited.insert(Arc::as_ptr(before) as usize)
+                    {
+                        pending_states.push(Arc::clone(before));
+                    }
+                    if let Some(source) = b.names.copy_source()
+                        && visited_bodies.insert(Arc::as_ptr(source) as usize)
+                    {
+                        pending_bodies.push(Arc::clone(source));
+                    }
+                }
+                for s in &state.sketches {
+                    self.seen_sketches.insert(Arc::as_ptr(s) as usize);
+                }
+            }
+            while let Some(b) = pending_bodies.pop() {
                 let (ready, moved) = b.body.shape_keys();
                 if let Some(k) = ready {
                     self.seen_ready.insert(k);
@@ -2565,14 +2644,22 @@ impl StepEvaluationLedger<'_> {
                 if let Some(k) = moved {
                     self.seen_moved.insert(k);
                 }
-            }
-            for s in &state.sketches {
-                self.seen_sketches.insert(Arc::as_ptr(s) as usize);
+                if let Some(before) = b.names.origin_before()
+                    && visited.insert(Arc::as_ptr(before) as usize)
+                {
+                    pending_states.push(Arc::clone(before));
+                }
+                if let Some(source) = b.names.copy_source()
+                    && visited_bodies.insert(Arc::as_ptr(source) as usize)
+                {
+                    pending_bodies.push(Arc::clone(source));
+                }
             }
         }
     }
 
-    /// Measures the unshared bytes `kept` would add beyond the live model and any previously
+    /// Measures the unshared bytes `kept` would add beyond the live model (including states
+    /// reachable through `NamingOrigin::before` and `NameCell::copy_source`) and any previously
     /// admitted evaluations. Returns `Some(added_bytes)` and records `kept` when it fits within
     /// `remaining_budget`; returns `None` without mutating the ledger when it exceeds the budget.
     pub fn try_charge(&mut self, kept: &KeptEvaluation, remaining_budget: usize) -> Option<usize> {
@@ -2587,11 +2674,20 @@ impl StepEvaluationLedger<'_> {
         if bytes > remaining_budget {
             return None;
         }
-        // Pass 1 (O(features)): count container heap for states not shared with the live model
-        // or already admitted steps. On long timelines whose per-feature `Vec<ModelBody>` states
-        // were rebuilt, this trips the budget immediately without scanning every body payload.
+        // Fast path: if every direct result state is already live, all of its naming ancestors
+        // are already live too, so no state or payload heap is unshared.
+        if kept.0.results.values().all(|r| self.seen_states.contains(&(Arc::as_ptr(&r.state) as usize))) {
+            self.seen_primed.insert(primed_ptr);
+            return Some(bytes);
+        }
+        // Seed live naming ancestors once so ancestor states still pinned by the live model are
+        // deduplicated, while unshared ancestors retained only by `kept` are charged accurately.
+        self.seed_live_ancestors();
         let mut new_state_ptrs = std::collections::HashSet::new();
-        let mut new_states = Vec::new();
+        let mut new_copy_body_ptrs = std::collections::HashSet::new();
+        let mut new_states: Vec<Arc<ModelState>> = Vec::new();
+        let mut pending_states: Vec<Arc<ModelState>> = Vec::new();
+        let mut pending_bodies: Vec<Arc<ModelBody>> = Vec::new();
         for r in kept.0.results.values() {
             let ptr = Arc::as_ptr(&r.state) as usize;
             if self.seen_states.contains(&ptr) || !new_state_ptrs.insert(ptr) {
@@ -2601,10 +2697,60 @@ impl StepEvaluationLedger<'_> {
             if bytes > remaining_budget {
                 return None;
             }
-            new_states.push(&r.state);
+            pending_states.push(Arc::clone(&r.state));
+        }
+        while !pending_states.is_empty() || !pending_bodies.is_empty() {
+            while let Some(state) = pending_states.pop() {
+                for body in &state.bodies {
+                    if let Some(before) = body.names.origin_before() {
+                        let ptr = Arc::as_ptr(before) as usize;
+                        if !self.seen_states.contains(&ptr) && new_state_ptrs.insert(ptr) {
+                            bytes = bytes.saturating_add(before.container_bytes());
+                            if bytes > remaining_budget {
+                                return None;
+                            }
+                            pending_states.push(Arc::clone(before));
+                        }
+                    }
+                    if let Some(source) = body.names.copy_source() {
+                        let ptr = Arc::as_ptr(source) as usize;
+                        if !self.seen_copy_bodies.contains(&ptr) && new_copy_body_ptrs.insert(ptr) {
+                            bytes = bytes.saturating_add(std::mem::size_of::<ModelBody>().saturating_add(32));
+                            if bytes > remaining_budget {
+                                return None;
+                            }
+                            pending_bodies.push(Arc::clone(source));
+                        }
+                    }
+                }
+                new_states.push(state);
+            }
+            while let Some(body) = pending_bodies.pop() {
+                if let Some(before) = body.names.origin_before() {
+                    let ptr = Arc::as_ptr(before) as usize;
+                    if !self.seen_states.contains(&ptr) && new_state_ptrs.insert(ptr) {
+                        bytes = bytes.saturating_add(before.container_bytes());
+                        if bytes > remaining_budget {
+                            return None;
+                        }
+                        pending_states.push(Arc::clone(before));
+                    }
+                }
+                if let Some(source) = body.names.copy_source() {
+                    let ptr = Arc::as_ptr(source) as usize;
+                    if !self.seen_copy_bodies.contains(&ptr) && new_copy_body_ptrs.insert(ptr) {
+                        bytes = bytes.saturating_add(std::mem::size_of::<ModelBody>().saturating_add(32));
+                        if bytes > remaining_budget {
+                            return None;
+                        }
+                        pending_bodies.push(Arc::clone(source));
+                    }
+                }
+            }
         }
         if new_states.is_empty() {
             self.seen_primed.insert(primed_ptr);
+            self.seen_copy_bodies.extend(new_copy_body_ptrs);
             return Some(bytes);
         }
         // Pass 2: charge unshared B-rep and sketch payloads retained by the new states.
@@ -2643,6 +2789,7 @@ impl StepEvaluationLedger<'_> {
         }
         self.seen_primed.insert(primed_ptr);
         self.seen_states.extend(new_state_ptrs);
+        self.seen_copy_bodies.extend(new_copy_body_ptrs);
         self.seen_ready.extend(new_ready);
         self.seen_moved.extend(new_moved);
         self.seen_sketches.extend(new_sketches);
@@ -9166,6 +9313,8 @@ impl Model {
             model: self,
             seen_primed: std::collections::HashSet::new(),
             seen_states,
+            seen_copy_bodies: std::collections::HashSet::new(),
+            ancestors_seeded: false,
             payloads_seeded: false,
             seen_ready: std::collections::HashSet::new(),
             seen_moved: std::collections::HashSet::new(),

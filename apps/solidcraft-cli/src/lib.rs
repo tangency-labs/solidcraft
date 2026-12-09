@@ -866,7 +866,8 @@ fn command_may_undo(id: &str) -> bool {
 /// Scripts without one never consume kept step evaluations, so disabling them avoids pinning
 /// superseded model states across an edit's evaluation (#29271).
 fn script_may_undo(script: &Value) -> bool {
-    let Some(list) = script.as_array() else {
+    let steps = script.as_array().or_else(|| script.get("commands").and_then(Value::as_array));
+    let Some(list) = steps else {
         return true;
     };
     list.iter().any(|step| step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).is_none_or(command_may_undo))
@@ -2900,5 +2901,29 @@ mod dispatch_tests {
         assert!(!is_cli_name(OsStr::new("solidcraft")));
         assert!(!is_cli_name(OsStr::new("SolidCraft")));
         assert!(!is_cli_name(OsStr::new("")));
+    }
+
+    #[test]
+    fn script_may_undo_inspects_array_and_commands_wrapper() {
+        use super::script_may_undo;
+        use serde_json::json;
+
+        let renames = json!([
+            {"command": "body.rename", "params": {"body": "Box1", "name": "A"}},
+            {"command": "body.rename", "params": {"body": "Box2", "name": "B"}},
+        ]);
+        assert!(!script_may_undo(&renames));
+        assert!(!script_may_undo(&json!({"commands": renames})));
+
+        let with_undo = json!([
+            {"command": "body.rename", "params": {"body": "Box1", "name": "A"}},
+            {"command": "edit.undo", "params": {}},
+        ]);
+        assert!(script_may_undo(&with_undo));
+        assert!(script_may_undo(&json!({"commands": with_undo})));
+
+        // Unsupported script forms fall back conservatively to keeping step evaluations.
+        assert!(script_may_undo(&json!({"other": []})));
+        assert!(script_may_undo(&json!("not-a-script")));
     }
 }

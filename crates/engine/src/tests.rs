@@ -11823,23 +11823,23 @@ fn step_evaluation_byte_budget_bounds_unshared_states_and_keeps_undo_exact() {
     let before_doc = s.doc.to_json();
     let before_vol = volume(&mut s);
 
-    // Renaming the first body rebuilds every downstream `Arc<ModelState>` while sharing the
-    // underlying B-rep geometry. The ledger must charge the unshared state/body containers.
+    // Renaming the first body rebuilds every downstream `Arc<ModelState>` while preserving
+    // `NamingOrigin::before` links to the original states. A second rename replaces the first
+    // renamed states (which nothing in the live model points to any more), so all 8 of them
+    // (36 body slots) are charged as unshared containers.
     run(&mut s, "body.rename", json!({"body": "Box0", "name": "Box0Renamed"}));
-    let kept1 = s.undo.last().and_then(|step| step.evaluated.as_ref()).expect("first rename kept evaluation within default budget");
-    let unshared1 = s.model.step_evaluation_ledger().try_charge(kept1, usize::MAX).expect("unbounded charge succeeds");
-    assert!(
-        unshared1 >= 36 * std::mem::size_of::<solidcraft_doc::ModelBody>(),
-        "expected unshared container bytes for 8 rebuilt states (36 body slots), got {unshared1}"
-    );
-
-    // A second rename adds a second superseded evaluation; a budget sized for only one keeps
-    // the newest undo step and drops the older one, and a zero budget drops both.
     run(&mut s, "body.rename", json!({"body": "Box1", "name": "Box1Renamed"}));
     assert_eq!(s.undo.iter().filter(|step| step.evaluated.is_some()).count(), 2);
 
     let newest = s.undo.last().and_then(|step| step.evaluated.as_ref()).expect("second rename kept evaluation");
     let newest_bytes = s.model.step_evaluation_ledger().try_charge(newest, usize::MAX).expect("unbounded charge succeeds");
+    assert!(
+        newest_bytes >= 36 * std::mem::size_of::<solidcraft_doc::ModelBody>(),
+        "expected unshared container bytes for 8 rebuilt states (36 body slots), got {newest_bytes}"
+    );
+
+    // A budget sized for only the newest step keeps it and drops the older one, and a zero
+    // budget drops both.
     s.trim_step_evaluations_with(STEP_EVALUATIONS, newest_bytes);
     assert_eq!(
         s.undo.iter().filter(|step| step.evaluated.is_some()).count(),
@@ -11847,6 +11847,17 @@ fn step_evaluation_byte_budget_bounds_unshared_states_and_keeps_undo_exact() {
         "budget matching one superseded model keeps only the newest step evaluation"
     );
     assert!(s.undo.last().is_some_and(|step| step.evaluated.is_some()));
+
+    // Against an empty live model (e.g. after deleting every feature), a captured evaluation
+    // retains both the renamed result states (36 body slots) and the original
+    // `NamingOrigin::before` ancestor states (28 body slots) — the ledger must charge both sets.
+    let empty = Session::default();
+    let kept_live = s.model.kept_evaluation().expect("settled model after renames");
+    let full_retained = empty.model.step_evaluation_ledger().try_charge(&kept_live, usize::MAX).expect("unbounded charge succeeds");
+    assert!(
+        full_retained >= (36 + 28) * std::mem::size_of::<solidcraft_doc::ModelBody>(),
+        "expected ledger to charge both renamed states and NamingOrigin::before ancestors (64 body slots), got {full_retained}"
+    );
 
     s.trim_step_evaluations_with(STEP_EVALUATIONS, 0);
     assert!(s.undo.iter().all(|step| step.evaluated.is_none()), "zero budget drops all step evaluations");
