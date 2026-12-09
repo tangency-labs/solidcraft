@@ -6144,6 +6144,7 @@ mod chain_adjacency {
             tolerance: None,
             role: DimensionRole::Normal,
             count: None,
+            suppressed: false,
         });
     }
 
