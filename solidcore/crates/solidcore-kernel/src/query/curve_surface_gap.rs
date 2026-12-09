@@ -7393,7 +7393,12 @@ impl TrimPair {
         let ds = moved_points_room(&self.net.net.pw, &net.pw, points, m)?;
         let slack = 2.0 * g;
         let room = Ivl::from(dc) + Ivl::from(ds) + Ivl::from(self.c_slack);
-        if !(room.hi <= slack) {
+        // (a NaN room is not within the slack either)
+        if room
+            .hi
+            .partial_cmp(&slack)
+            .is_none_or(std::cmp::Ordering::is_gt)
+        {
             return None;
         }
         let far_from_origin = is_far_from_origin(&net);
@@ -8076,14 +8081,13 @@ fn bound_trim_pair(
     // once, before the structured bound, which adds the same distance: #20643)
     // (a pair moved onto the grid carries the residual of the pair it was moved from: its net
     // is not on `surface`)
-    let to_surface = match pair.grid_residual {
-        Some(residual) => residual,
-        None => {
-            let Some(r) = bisection_residual(k, surface, net, nurbs_uv_box(wn))? else {
-                return Ok(TrimBoundOutcome::Unproved);
-            };
-            r
-        }
+    let to_surface = if let Some(residual) = pair.grid_residual {
+        residual
+    } else {
+        let Some(r) = bisection_residual(k, surface, net, nurbs_uv_box(wn))? else {
+            return Ok(TrimBoundOutcome::Unproved);
+        };
+        r
     };
     // (#22467: pure exact-input memoisation of `bound_trim_pair` for move pairs. Every input
     // that affects the outcome is encoded in `memo_key`, the pair's data bit for bit and, for
@@ -13132,8 +13136,10 @@ mod tests {
                 copy.to_bits()
             );
             // (and on a kernel that keeps no memo: the memo changes the work, not the bound)
-            let mut unkept = Kernel::default();
-            unkept.memoize_curve_caches = false;
+            let unkept = Kernel {
+                memoize_curve_caches: false,
+                ..Kernel::default()
+            };
             assert_eq!(
                 gate(&unkept, &s, &rail).to_bits(),
                 copy.to_bits(),
