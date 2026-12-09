@@ -5237,7 +5237,7 @@ pub fn intersect_shell_vertices<O: ClassObject + SolutionObject + Ord>(
 /// upstream dereferences.
 pub fn intersect_wire_lamina_edges<O: ClassObject + SolutionObject + Ord>(
     k: &Kernel,
-    geometry: &mut impl IntersectorBrep<O>,
+    geometry: &mut impl super::p2::IntersectorBrepP2<O>,
     brep1: O,
     brep2: O,
     do_lamina: bool,
@@ -5246,6 +5246,8 @@ pub fn intersect_wire_lamina_edges<O: ClassObject + SolutionObject + Ord>(
     mgr: &mut ProtoTopologyManager<O>,
 ) -> Result<()> {
     let edge_list = geometry.brep_edges(brep1)?;
+
+    build_trees_ahead(k, geometry, brep2, &edge_list, do_lamina)?;
 
     for edge in edge_list {
         let mut process_this = geometry.edge_is_wire(edge)?;
@@ -5380,6 +5382,92 @@ pub fn intersect_wire_lamina_edges<O: ClassObject + SolutionObject + Ord>(
 
     Ok(())
 }
+
+/// Not upstream: the trees [`intersect_wire_lamina_edges`]'s solves ask for, built before
+/// the first of them. Every face of `brep2` whose box meets the box of an edge the loop
+/// solves (each grown by both tolerances) gets the tree its surface keeps, built as a
+/// solve's `GetTree` builds it on the standing face (brep2's editing off), in face order.
+/// The solves then read copies of those trees, and none is built inside the loop.
+///
+/// Nothing is built where a box cannot be made (the solves then build what they ask for,
+/// as before); a build that fails leaves the face to the solve, which meets the same
+/// failure where it asks for that tree.
+///
+/// # Errors
+///
+/// Those of switching brep2's editing; a cancel or a stop of a build.
+fn build_trees_ahead<O: ClassObject + SolutionObject + Ord>(
+    k: &Kernel,
+    geometry: &mut impl super::p2::IntersectorBrepP2<O>,
+    brep2: O,
+    edges: &[O],
+    do_lamina: bool,
+) -> Result<()> {
+    let mut boxes = Vec::new();
+    for &edge in edges {
+        let solved = match (geometry.edge_is_wire(edge), do_lamina) {
+            (Ok(true), _) => true,
+            (Ok(false), false) => false,
+            (Ok(false), true) => match geometry.edge_is_lamina(edge) {
+                Ok(lamina) => lamina,
+                Err(_) => return Ok(()),
+            },
+            (Err(_), _) => return Ok(()),
+        };
+        if !solved {
+            continue;
+        }
+        let Some(tolerance) = geometry.topology_tolerance(edge) else {
+            return Ok(());
+        };
+        let Ok(edge_box) = geometry.edge_bounding_box(k, edge) else {
+            return Ok(());
+        };
+        boxes.push((edge_box, tolerance));
+    }
+    if boxes.is_empty() {
+        return Ok(());
+    }
+    let Ok(faces) = geometry.brep_faces(brep2) else {
+        return Ok(());
+    };
+    let mut wanted = Vec::new();
+    for face in faces {
+        let Some(face_tolerance) = geometry.topology_tolerance(face) else {
+            return Ok(());
+        };
+        let Ok(face_box) = geometry.face_calculate_bounding_box(k, face, false) else {
+            return Ok(());
+        };
+        if boxes
+            .iter()
+            .any(|(b, t)| !face_box.are_disjoint(b, AHEAD_BOX_GROWTH * (t + face_tolerance)))
+        {
+            wanted.push(face);
+        }
+    }
+    let old_edit = geometry.set_editing_enabled(brep2, false)?;
+    let mut stopped = Ok(());
+    for face in wanted {
+        let built = k.check_real_cancelled(OP_FACE_CACHES).and_then(|()| {
+            geometry
+                .face_cache_target(face)
+                .and_then(|target| target.prepare_tree(k))
+                .map(|_| ())
+        });
+        // (a build's other failures are the solve's to meet where it asks for the tree)
+        if let Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) = built {
+            stopped = Err(e);
+            break;
+        }
+    }
+    geometry.set_editing_enabled(brep2, old_edit)?;
+    stopped
+}
+
+/// How many times the two tolerances [`build_trees_ahead`] grows the boxes by: the solve's
+/// own box tests grow them by less, so no face a solve reaches is left out.
+const AHEAD_BOX_GROWTH: f64 = 4.0;
 
 /// `EvaluatePoint` of the curve behind `curve` at `t`. Upstream does not check the
 /// status (`SM_UNDEF` on failure); the fork passes it on (e7ebc8d: `SER`).
