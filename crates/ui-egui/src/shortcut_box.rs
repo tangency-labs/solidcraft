@@ -806,6 +806,24 @@ mod tests {
         }
     }
 
+    /// Installed Slicers only answers with what it found: picked from search, it says so in the
+    /// status line instead of doing nothing visible (#29524).
+    #[test]
+    fn installed_slicers_picked_from_search_shows_what_it_found() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        assert!(ids(&search(&app, "installed slicers")).contains(&"file.slicers"));
+        activate_command(&mut app, "file.slicers");
+        let (text, _, error) = app.status.clone().expect("picking Installed Slicers shows a status line");
+        assert!(!error, "{text}");
+        let found = app.session.execute("file.slicers", &json!({})).expect("file.slicers runs");
+        assert_eq!(text, app.slicers_found_status(&found));
+        // The text for each answer, with slicers made up: the machine running the test may have none.
+        assert_eq!(app.slicers_found_status(&json!({"slicers": []})), "No slicer found");
+        let two =
+            json!({"slicers": [{"id": "prusa", "name": "PrusaSlicer", "program": "/a"}, {"id": "orca", "name": "OrcaSlicer", "program": "/b"}]});
+        assert_eq!(app.slicers_found_status(&two), "Slicers found: PrusaSlicer, OrcaSlicer");
+    }
+
     #[test]
     fn a_schema_requires_values_when_it_names_a_required_key_on_every_branch() {
         let check = |schema: Value| requires(&schema, &schema, 0);
