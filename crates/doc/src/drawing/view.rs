@@ -986,8 +986,9 @@ impl Drawing {
         }
         let resolved = self.resolve_view(view.id)?;
         view.break_map(resolved.scale.value)?;
-        require(resolved.visual_style.value == VisualStyle::Visible && resolved.reference_style.value == VisualStyle::Visible, || {
-            "not supported yet: broken views with hidden lines or shading".into()
+        let lines_only = |style: VisualStyle| matches!(style, VisualStyle::Visible | VisualStyle::VisibleHidden);
+        require(lines_only(resolved.visual_style.value) && lines_only(resolved.reference_style.value), || {
+            "not supported yet: broken views with shading".into()
         })?;
         require(resolved.overlays.value.is_empty(), || "not supported yet: overlays on a broken view".into())?;
         require(view.centre_marks.is_none(), || "not supported yet: automatic centre marks on a broken view".into())
@@ -1003,12 +1004,22 @@ impl Drawing {
                 && child.kind.parent().is_some_and(|id| broken.binary_search(&id).is_ok())
         });
         require(!marked_child, || "not supported yet: a section trace or detail marker on a broken parent view".into())?;
-        let linear = self
-            .dimensions
-            .iter()
-            .filter(|dimension| broken.binary_search(&dimension.view).is_ok())
-            .all(|dimension| matches!(dimension.kind, DimensionKind::Linear { .. } | DimensionKind::Length { .. }));
-        require(linear, || "not supported yet: a non-linear dimension on a broken view".into())?;
+        let linear = self.dimensions.iter().filter(|dimension| broken.binary_search(&dimension.view).is_ok()).all(|dimension| {
+            // Each of these is laid out between its anchors, which the break moves with the
+            // geometry; a shaft's length between its end faces and its diameter between its
+            // silhouettes are among them.
+            matches!(
+                dimension.kind,
+                DimensionKind::Linear { .. }
+                    | DimensionKind::Length { .. }
+                    | DimensionKind::Faces { .. }
+                    | DimensionKind::Silhouettes { .. }
+                    | DimensionKind::Cylinder { .. }
+            )
+        });
+        require(linear, || {
+            "not supported yet: a non-linear dimension (an angle, radial, sphere, cone, chain, baseline or ordinate one) on a broken view".into()
+        })?;
         let mut contents = self.with_contents(broken);
         contents.views.clear();
         contents.dimensions.clear();
