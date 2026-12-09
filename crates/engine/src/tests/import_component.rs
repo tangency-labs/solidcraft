@@ -1983,7 +1983,11 @@ fn split_to_files_refuses_a_dangling_symlink_target() {
 /// A STEP file of one part, `Block`: a 10 mm cube with the body `Block`.
 fn block_file(dir: &std::path::Path) -> String {
     let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
-    let products = vec![ExportProduct { name: "Block".into(), bodies: vec![ExportBody { name: "Block".into(), body: &block, color: None }], children: Vec::new() }];
+    let products = vec![ExportProduct {
+        name: "Block".into(),
+        bodies: vec![ExportBody { name: "Block".into(), body: &block, color: None }],
+        children: Vec::new(),
+    }];
     let path = dir.join("block.step").to_string_lossy().to_string();
     std::fs::write(&path, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
     path
