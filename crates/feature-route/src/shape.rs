@@ -16,6 +16,14 @@ use cad_geom::vector::{EFF_ZERO_SQ, angle_between};
 use cad_values::Vec3;
 use solidcraft_math::Vec3Geom;
 
+/// How far the cable turns between two points the swept arcs pass through, radians: the finest
+/// the fitted arcs resolve a solved centreline for sweeping. Exact arcs sweep to tori, which
+/// hold for any bend wider than the cable's radius; a spline's swept control net folds back on
+/// the inside of a bend several times wider. The Cable feature's body and a route check's
+/// overlap analysis both read this, so one solved cable is swept the same way wherever its
+/// body is asked for. See [`Shape::arcs`].
+pub const SWEEP_ARC_TURN: f64 = 0.2;
+
 /// How an anchor holds the cable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hold {

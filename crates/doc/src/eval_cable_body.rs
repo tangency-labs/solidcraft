@@ -12,13 +12,8 @@
 
 use super::*;
 use crate::routes::{CableRoute, RouteAnchor};
-use solidcraft_feature_route::shape::{Hold, ShapeAnchor, ShapeError, ShapeOptions, shape};
+use solidcraft_feature_route::shape::{Hold, SWEEP_ARC_TURN, ShapeAnchor, ShapeError, ShapeOptions, shape};
 use solidcraft_feature_route::{LaidError, RoundedOutcome, Unrounded, laid_arcs};
-
-/// How far the cable turns between two points the swept arcs pass through, radians. Exact arcs
-/// sweep to tori, which hold for any bend wider than the cable's radius; a spline's swept control
-/// net folds back on the inside of a bend several times wider.
-const TURN_PER_ARC_PAIR: f64 = 0.2;
 
 fn invalid(why: impl Into<String>) -> DocError {
     DocError::Invalid(why.into())
@@ -36,16 +31,23 @@ pub(super) fn tool(doc: &Document, f: &Feature, route: u64) -> Result<Traced> {
         .map(|d| d / 2.0)
         .ok_or_else(|| invalid(format!("cable route `{}` needs the cable's outside diameter for its body", route.name)))?;
     let placed = route.anchors.iter().enumerate().map(|(i, a)| placed_anchor(doc, route, i, a)).collect::<Result<Vec<_>>>()?;
-    let region = Region2 { outer: Loop2::circle(Vec2::ZERO, radius), holes: Vec::new() };
     let segs: Vec<kernel::PathSeg> = match &route.lengths {
         Some(lengths) => solved(route, &placed, lengths)?,
         None => laid(route, &placed)?,
     };
+    let body = swept_cable_body(radius, &segs)?;
+    Ok(crate::lineage::pipe_tool(body, Loop2::circle(Vec2::ZERO, radius).segs.len()))
+}
+
+/// The cable's body: a round section of `radius` swept along `segs`, starting square to the path
+/// at its first point. The Cable feature's body and a route check's overlap analysis share this,
+/// so both sweep the same cable the same way.
+pub fn swept_cable_body(radius: f64, segs: &[kernel::PathSeg]) -> Result<kernel::Body> {
     let first = segs.first().ok_or_else(|| invalid("the cable has no length"))?;
     let (t, _) = first.tangents().ok_or_else(|| invalid("the cable's first anchors are at one point"))?;
     let plane = Plane::from_normal(first.start(), t).ok_or_else(|| invalid("the cable's section plane"))?;
-    let body = kernel::sweep(&plane, &region, &segs)?;
-    Ok(crate::lineage::pipe_tool(body, region.outer.segs.len()))
+    let region = Region2 { outer: Loop2::circle(Vec2::ZERO, radius), holes: Vec::new() };
+    Ok(kernel::sweep(&plane, &region, segs)?)
 }
 
 /// Anchor `i` of `route` in the world, where its part is placed in the design: its point and,
@@ -103,7 +105,7 @@ fn solved(route: &CableRoute, placed: &[(Vec3, Option<Vec3>)], lengths: &[f64]) 
         ShapeError::Unsettled { .. } => invalid(format!("the shape of the cable of route `{}` did not settle where the parts are now", route.name)),
     })?;
     solved
-        .arcs(TURN_PER_ARC_PAIR)
+        .arcs(SWEEP_ARC_TURN)
         .ok_or_else(|| invalid(format!("the shape of the cable of route `{}` turns too sharply to sweep where the parts are now", route.name)))
 }
 

@@ -350,13 +350,20 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
 
 /// One body a route check measures its route's tube against: the body's tessellation in its own
 /// coordinates (with its chord tolerance), its offset in its component, the occurrence path
-/// placing it, and that occurrence's name.
+/// placing it, and that occurrence's name. The body itself and its exact box are kept for the
+/// checks that decide on the exact geometry, not the tessellation.
 pub(super) struct AgainstBody {
     pub(super) name: String,
+    /// The body's own name, on the part `name` names.
+    pub(super) body_name: String,
     pub(super) mesh: Arc<Mesh>,
     pub(super) chord: f64,
     pub(super) path: Vec<u64>,
     pub(super) offset: Mat,
+    /// The body itself, for the exact checks.
+    pub(super) body: solidcraft_kernel::Body,
+    /// Its exact box in its own frame.
+    pub(super) exact_box: Aabb3,
 }
 
 /// The bodies under `occurrences` (each with everything below it), for a check that measures
@@ -367,7 +374,19 @@ pub(super) fn against_bodies(s: &Session, occurrences: &[u64]) -> Result<Vec<Aga
     let name = |path: &[u64]| {
         path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id)).map_or_else(|| "root".to_string(), |o| o.name.clone())
     };
-    Ok(bodies.into_iter().map(|b| AgainstBody { name: name(&b.path), mesh: b.mesh, chord: b.chord, path: b.path, offset: b.offset }).collect())
+    Ok(bodies
+        .into_iter()
+        .map(|b| AgainstBody {
+            name: name(&b.path),
+            body_name: b.name.clone(),
+            mesh: b.mesh,
+            chord: b.chord,
+            path: b.path,
+            offset: b.offset,
+            body: b.body.clone(),
+            exact_box: b.exact_box,
+        })
+        .collect())
 }
 
 /// Where a body stands in the world of `doc`: the occurrences of its path, one after the other,
