@@ -6612,6 +6612,9 @@ pub(crate) struct BarDocked {
     pub(crate) at: egui::Pos2,
     /// The size it had when last drawn (the guess before it ever was), which it is placed from.
     drawn: egui::Vec2,
+    /// What it wanted beyond that ([`Panel::wanted_height`](crate::ui_kit::Panel::wanted_height)).
+    wanted: f32,
+    window: egui::Id,
     /// The room the card is held to: beside a bar at the bottom of the view it ends level with the
     /// bar, and a form too tall for the room above scrolls.
     pub(crate) room: egui::Rect,
@@ -6631,21 +6634,23 @@ pub(crate) fn bar_docked(
     let bar = crate::canvas::nav_bar_in(ctx, bounds)?;
     let drawn = ctx.memory(|m| m.area_rect(window)).map_or(guess, |r| r.size());
     // Placed for its whole height: a card held short by the room below its top would stay short.
-    let r = crate::canvas::dialog_by_bar(bar, bounds, side, drawn + egui::vec2(0.0, crate::ui_kit::Panel::wanted_height(ctx, window)))?;
+    let wanted = crate::ui_kit::Panel::wanted_height(ctx, window);
+    let r = crate::canvas::dialog_by_bar(bar, bounds, side, drawn + egui::vec2(0.0, wanted))?;
     // The card keeps its surface's gap from the bottom of its room.
     let gap = crate::ui_kit::Container::new(ctx, crate::ui_kit::Surface::Feature).gap();
     let room =
         if bar.center().y < bounds.center().y { bounds } else { egui::Rect::from_min_max(bounds.min, egui::pos2(bounds.right(), r.bottom() + gap)) };
-    Some(BarDocked { at: egui::pos2(r.right(), r.top().max(bounds.top())), drawn, room })
+    Some(BarDocked { at: egui::pos2(r.right(), r.top().max(bounds.top())), drawn, wanted, window, room })
 }
 
 /// After a dialog docked beside the bar is drawn at `rect`: placed for another size (it grew or
-/// shrank, or opened for the first time), it is drawn again this frame at its new size, so its
-/// edge never leaves the bar's for a frame.
+/// shrank, or opened for the first time, or its body now wants more room than it has), it is
+/// drawn again this frame at its new size, so its edge never leaves the bar's for a frame.
 pub(crate) fn settle_bar_docked(ctx: &egui::Context, placed: Option<BarDocked>, moved: egui::Vec2, rect: Option<egui::Rect>) {
     if let (Some(placed), Some(rect)) = (placed, rect)
         && moved == egui::Vec2::ZERO
-        && (rect.size() - placed.drawn).abs().max_elem() > 0.5
+        && ((rect.size() - placed.drawn).abs().max_elem() > 0.5
+            || (crate::ui_kit::Panel::wanted_height(ctx, placed.window) - placed.wanted).abs() > 0.5)
     {
         ctx.request_discard("docked dialog resized");
         ctx.request_repaint();
