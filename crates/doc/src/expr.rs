@@ -863,7 +863,7 @@ fn rename_where(s: &str, old: &str, new: &str, rename: impl Fn(&[Tok], usize, &s
             // Written straight after a number, a name that starts like an exponent would join it:
             // `2x` with `x` renamed to `e3` would read as 2000. A space keeps the product.
             let after_number = i.checked_sub(1).and_then(|k| spans.get(k)).is_some_and(|(t, _, end)| matches!(t, Tok::Num(_)) && end == a);
-            if after_number && reads_as_exponent(new, s.get(*b..).unwrap_or_default()) {
+            if after_number && joins_number(new, s.get(*a..*b).unwrap_or_default(), s.get(*b..).unwrap_or_default()) {
                 out.push(' ');
             }
             out.push_str(new);
@@ -874,12 +874,23 @@ fn rename_where(s: &str, old: &str, new: &str, rename: impl Fn(&[Tok], usize, &s
     out
 }
 
-/// Whether `name` and the text after it would join a number written straight before them as its
-/// exponent: `e` or `E`, then a digit or a sign (`e3`, and `e` before `+1`). A plain number wants
-/// a digit after the sign; a mixed number (`2 1/8`) stops being one at the sign alone.
-fn reads_as_exponent(name: &str, rest: &str) -> bool {
-    let mut cs = name.chars().chain(rest.chars()).map(ascii_form);
-    matches!(cs.next(), Some('e' | 'E')) && cs.next().is_some_and(|c| c.is_ascii_digit() || c == '+' || c == '-')
+/// Whether the name `new`, written where `old` was straight after a number and before `rest`,
+/// would change how that number reads, so that a space has to keep them apart. `e` or `E` and then
+/// a digit, or a sign and a digit, is the number's exponent (`2e3`, `2e+1`). `e` or `E` and then a
+/// sign alone is no exponent, but a mixed number (`2 1/8`) stops being one there
+/// ([`mixed_fraction`]); where `old` stood so already, a space would make it one.
+fn joins_number(new: &str, old: &str, rest: &str) -> bool {
+    // Whether `name` and the text after it start as an exponent, and as what stops a mixed number.
+    let starts = |name: &str| {
+        let mut cs = name.chars().chain(rest.chars()).map(ascii_form);
+        let e = matches!(cs.next(), Some('e' | 'E'));
+        let (second, third) = (cs.next(), cs.next());
+        let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+        let sign = matches!(second, Some('+' | '-'));
+        (e && (digit(second) || (sign && digit(third))), e && (digit(second) || sign))
+    };
+    let (exponent, stops_mixed) = starts(new);
+    exponent || (stops_mixed && !starts(old).1)
 }
 
 /// Is the expression just a number (with an optional unit), like `20`, `20 mm` or `-1.5 in`?
@@ -2465,6 +2476,14 @@ mod tests {
             let lookup = |n: &str| if n == name { Ok(Value::num(7.0)) } else { Err(DocError::Expr(format!("unknown parameter `{n}`"))) };
             eval_with(s, &lookup).map(|v| v.v).map_err(|e| e.to_string())
         };
+        // Before a sign alone, `e` is no exponent, but a mixed number stops being one there:
+        // `2 1/8e+e` is 2 × 1/8 × e + e. A name that stood so still stands so, and a name that
+        // did not is kept apart, so each expression keeps its value (#29596 review).
+        assert_eq!(rename_reference("2 1/8e+e", "e", "E"), "2 1/8E+E");
+        assert_eq!((worth("2 1/8e+e", "e"), worth("2 1/8E+E", "E")), (Ok(8.75), Ok(8.75)));
+        assert_eq!(rename_reference("2 1/8x+x", "x", "e"), "2 1/8 e+e");
+        assert_eq!((worth("2 1/8x+x", "x"), worth("2 1/8 e+e", "e")), (Ok(21.875), Ok(21.875)));
+        assert_eq!(rename_reference("2e+e", "e", "e3"), "2 e3+e3");
         let renames = [
             ("2x", "e3"),
             ("2x + 1", "E3"),
