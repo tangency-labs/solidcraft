@@ -1321,6 +1321,7 @@ fn read_surfaces(
         return err("a mesh body has no faces to convert: make it a solid first");
     }
     let q = Query::of(b);
+    let face_names = crate::naming::face_names(mb);
     let size = b.size();
     if !(size.is_finite() && size > 0.0) {
         return err("the body has no size");
@@ -2084,7 +2085,13 @@ fn read_surfaces(
         match shape(f) {
             Ok(s) => shaped.insert(f, s),
             Err(why) => {
-                return err(format!("the face at {} can't be a panel: {why}. Skip it to leave it out", at(face_point(&q, f).unwrap_or_default())));
+                // Named too (#29448): the point is on the face's edge, which the face beside it
+                // shares, so the name is what `skip` finds this face by.
+                let point = at(face_point(&q, f).unwrap_or_default());
+                return err(match face_names.get(f) {
+                    Some(name) => format!("the face `{name}` at {point} can't be a panel: {why}. Skip it (`{name}`) to leave it out"),
+                    None => format!("the face at {point} can't be a panel: {why}. Skip it to leave it out"),
+                });
             }
         };
     }
