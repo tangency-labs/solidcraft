@@ -1512,6 +1512,26 @@ fn holes_under_names_the_part_with_a_hole_under_its_toe() {
     );
 }
 
+/// Parts with no hole (no face of more than one loop) answer [`holes_under`] at once, without
+/// finding their joints, which every fillet weld would pay for (#24180 W19 item 2): the web's
+/// side and the base's bottom, which don't meet, answer none, where building the weld refuses.
+#[test]
+fn holes_under_answers_none_at_once_for_parts_with_no_hole() {
+    use solidcore_ops::bead::holes_under;
+    let w = make_box([45.0, 0.0, 10.0], [10.0, LENGTH, 50.0]).unwrap();
+    let base = make_box([0.0; 3], [100.0, LENGTH, 10.0]).unwrap();
+    let (side, web_order) = record_face_at(&w, [45.0, 50.0, 35.0]);
+    let (bottom, base_order) = record_face_at(&base, [20.0, 10.0, 0.0]);
+    let parts = [(&w, &web_order), (&base, &base_order)];
+    let apart = Placed::Meet(Meet {
+        parts: [0, 1],
+        faces: [side, bottom],
+        size: Size::Legs([LEG, LEG]),
+    });
+    assert!(weld_among(&parts, &[apart], 0.0, &[], [End::Square; 2]).is_err());
+    assert_eq!(holes_under(&parts, &[apart], 0.0, &[]).unwrap(), []);
+}
+
 /// One body whose station toe lands inside a hole (x from 38 to 44, y from 44 to 56): the exact
 /// flat bead's own toe check ignores the hole too, so the exact bead is built, not left to the
 /// foot blend's fitted net. A convex face 1 high tells them apart: over the hole it is the same

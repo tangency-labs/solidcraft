@@ -24,6 +24,7 @@ use solidcore::curve::line::Line;
 use solidcore::error::{FitMeasure, TargetEdge};
 use solidcore::surface::procedural_blend::bead::{equal_legs_for_throat, BeadDefinition, BeadSpan};
 use solidcore::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
+use solidcore::topology::face::p2 as face_p2;
 use solidcore::topology::FaceId;
 use solidcore::{Brep, Kernel, Point3, SolidError};
 
@@ -561,7 +562,8 @@ fn place(
 
 /// Which toes of the beads [`weld_among`] would build for `joints` among `parts` over `spans`
 /// lie over a hole of their face (#24180 W19 item 2): one [`HoleUnder`] for each joint and part.
-/// The parts are only read.
+/// Parts with no face of more than one loop answer none at once, their joints not checked. The
+/// parts are only read.
 ///
 /// # Errors
 /// [`Error::Argument`] for no joints, a span or size not usable, or an index past its list; the
@@ -574,6 +576,19 @@ pub fn holes_under(
 ) -> Result<Vec<HoleUnder>> {
     if joints.is_empty() || !sagitta.is_finite() || !spans.iter().flatten().all(|v| v.is_finite()) {
         return Err(Error::Argument);
+    }
+    // parts with no face of more than one loop have no hole: none, without finding the joints
+    // (every fillet weld asks this); a face whose loops aren't read counts as one that may have
+    let holed = parts.iter().any(|&(body, _)| {
+        let b = body.lock();
+        let any = b
+            .faces()
+            .ids()
+            .any(|f| face_p2::loops(&b, f, false, None).map_or(true, |l| l.len() > 1));
+        any
+    });
+    if !holed {
+        return Ok(Vec::new());
     }
     let mut copies = Vec::with_capacity(parts.len());
     for &(body, order) in parts {
