@@ -291,6 +291,8 @@ fn length_mm(s: &str, px_mm: f64) -> Option<f64> {
 struct Out {
     g: Vec<Geom2>,
     warnings: Vec<CurveWarning>,
+    /// The texts marked as fields: each one's place in `g` and its field's name.
+    fields: Vec<(usize, String)>,
 }
 
 /// A cubic of an imported drawing that is kept as drawn although SolidCraft's curve check
@@ -388,14 +390,18 @@ impl Out {
         if (b - a).cross(c - a).abs() < 1e-12 { self.push(Geom2::Line(a, b)) } else { self.push(Geom2::Conic { a, apex: c, b, rho: 0.5 }) }
     }
     /// The characters of a `text` element, drawn at `at` in its font size `h`: nothing when it
-    /// has none.
-    fn text(&mut self, characters: &str, (t, at, h): (Tf, Vec2, f64)) -> Result<()> {
+    /// has none. A text marked as a field is recorded under the field's name.
+    fn text(&mut self, characters: &str, (t, at, h, field): (Tf, Vec2, f64, Option<String>)) -> Result<()> {
         let text = characters.trim();
         if text.is_empty() {
             return Ok(());
         }
         let k = t.uniform().unwrap_or(1.0);
-        self.push(Geom2::Text { text: text.to_string(), at: t.apply(at), height: h * 0.7 * k, angle: t.vec(Vec2::X).angle() })
+        self.push(Geom2::Text { text: text.to_string(), at: t.apply(at), height: h * 0.7 * k, angle: t.vec(Vec2::X).angle() })?;
+        if let Some(field) = field {
+            self.fields.push((self.g.len() - 1, field));
+        }
+        Ok(())
     }
     /// Ellipse `c + rx·cos t·u + ry·sin t·v` (u at angle `phi`) from `t0` sweeping `dt`.
     fn elliptic(&mut self, t: Tf, c: Vec2, rx: f64, ry: f64, phi: f64, t0: f64, dt: f64) -> Result<()> {
@@ -824,7 +830,7 @@ impl SvgReader<'_> {
         // The viewport the elements of this range stand in, in user units: the one the reference
         // that points at them stands in, else the one the root element establishes.
         let mut containing = target.map(|r| r.containing).unwrap_or_default();
-        let mut pending_text: Option<(Tf, Vec2, f64)> = None;
+        let mut pending_text: Option<(Tf, Vec2, f64, Option<String>)> = None;
         // The characters read so far for that `text` element, and how deep the element stands: it
         // has ended when the reading is back at that depth.
         let mut text_run = TextRun::default();
@@ -998,7 +1004,12 @@ impl SvgReader<'_> {
                 }
                 "text" => {
                     let size = attr(&a, "font-size").and_then(|v| user_units(v, self.px_mm)).unwrap_or(16.0);
-                    pending_text = Some((tf, Vec2::new(l.x("x"), l.y("y")), size));
+                    let field = ["data-field", "editable", "EditableText"]
+                        .iter()
+                        .find_map(|key| attr(&a, key))
+                        .map(|name| name.trim().chars().take(MAX_FIELD_CHARS).collect::<String>())
+                        .filter(|name| !name.is_empty());
+                    pending_text = Some((tf, Vec2::new(l.x("x"), l.y("y")), size, field));
                 }
                 "use" => {
                     // A reference draws the element it points at, where the reference stands
@@ -1094,6 +1105,23 @@ pub fn read_svg_drawing(text: &str) -> Result<SvgDrawing> {
 /// `dpi` dots per inch instead of the 96 of CSS: a file drawn at 72 dpi then comes in at the size
 /// it was drawn at (#20240). Lengths with their own unit (`mm`, `in`, `pt`…) keep it.
 pub fn read_svg_drawing_at(text: &str, dpi: f64) -> Result<SvgDrawing> {
+    let out = read_svg_out(text, dpi)?;
+    Ok(SvgDrawing { geometry: out.g, warnings: out.warnings })
+}
+
+/// [`read_svg`], with the texts a template marks as fields that fill in: each one's place in the
+/// geometry and its field's name, from a `data-field` attribute or FreeCAD's documented
+/// `freecad:editable` (`freecad:EditableText` in older files) on the `text` element.
+pub fn read_svg_with_fields(text: &str) -> Result<(Vec<Geom2>, Vec<(usize, String)>)> {
+    let out = read_svg_out(text, SVG_DEFAULT_DPI)?;
+    Ok((out.g, out.fields))
+}
+
+/// The most characters of a field's name a template's text keeps.
+const MAX_FIELD_CHARS: usize = 64;
+
+/// Read an SVG document at `dpi`: its geometry, the warnings about its curves and the texts marked as fields.
+fn read_svg_out(text: &str, dpi: f64) -> Result<Out> {
     if text.len() > MAX_DRAWING_BYTES {
         return Err(IoError::Invalid("the SVG file is too large".into()));
     }
@@ -1102,13 +1130,13 @@ pub fn read_svg_drawing_at(text: &str, dpi: f64) -> Result<SvgDrawing> {
         px_mm: px_mm_at(dpi),
         ids: HashMap::new(),
         indexed: false,
-        out: Out { g: Vec::new(), warnings: Vec::new() },
+        out: Out { g: Vec::new(), warnings: Vec::new(), fields: Vec::new() },
         chain: Vec::new(),
         work: 0,
         use_bytes: 0,
     };
     reader.read_span(0..text.len(), Tf::ID, 0, None)?;
-    Ok(SvgDrawing { geometry: reader.out.g, warnings: reader.out.warnings })
+    Ok(reader.out)
 }
 
 /// The elements a file names with `id`, and where each one is in the file, so that a reference
@@ -1797,7 +1825,7 @@ mod tests {
                 px_mm: PX_MM,
                 ids: ids.clone(),
                 indexed: true,
-                out: Out { g: Vec::new(), warnings: Vec::new() },
+                out: Out { g: Vec::new(), warnings: Vec::new(), fields: Vec::new() },
                 chain: Vec::new(),
                 work: 0,
                 use_bytes: initial,

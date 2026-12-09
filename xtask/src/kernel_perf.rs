@@ -785,19 +785,22 @@ pub(crate) fn versions_verdict(what: &str, findings: &[Finding]) -> (String, boo
 }
 
 /// The gate's verdict as the mode says: `warn` (the repository variable KERNEL_PERF_GATE, for a
-/// rollout that reports before it blocks) passes a failing verdict, saying so; so does `older` (CI
-/// compared with an older main run, from before kernel changes on main); anything else fails it.
+/// rollout that reports before it blocks) passes a failing verdict, saying so; anything else fails
+/// it. `older` (CI compared with main's last run before kernel changes on main) fails it too, and
+/// says which run it compared with: a merge group compares with main's run of its own base and
+/// fails the same finding, so passing it here only moved the failure into the merge queue. Main's
+/// own changes landed through that same check, so a difference is almost surely this change's.
 pub(crate) fn enforce(md: String, pass: bool, mode: Option<&str>) -> Result<String, String> {
     match (pass, mode) {
         (true, _) => Ok(md),
         (false, Some("warn")) => {
             Ok(format!("{md}\n_The gate is in its warning-only rollout (KERNEL_PERF_GATE=warn): this would fail the check, and does not yet._\n"))
         }
-        (false, Some("older")) => Ok(format!(
-            "{md}\n_Shown, not failed: main's last recorded run is of an older main commit, and main has changed kernel code since \
-             (its newer runs were cancelled by later pushes or are still running), so a difference may come from main, not from \
-             this change. Nothing to do unless your change touches the cases above; running CI again later compares with \
-             main's newer run._\n"
+        (false, Some("older")) => Err(format!(
+            "{md}\n_Compared with main's last finished rig run before this change's base (its run of the base itself was \
+             cancelled or still running). Main's changes since passed this same check in the merge queue, so the difference \
+             above is almost surely this change's, and the merge queue would fail it too. If your change cannot reach the \
+             case, run CI again once main's newer run has finished._\n"
         )),
         (false, _) => Err(md),
     }
@@ -1690,15 +1693,17 @@ echo 'RESULT'
         assert!(cmp(&timeless, &case(1.0, 100, 100, 6)).fails.iter().any(|m| m.starts_with("more kernel calls")));
     }
 
-    /// The rollout mode passes a failing verdict and says so; any other mode, or none, fails it.
+    /// The rollout mode passes a failing verdict and says so; any other mode, `older` too, or none, fails it.
     #[test]
-    fn the_warning_only_rollout_reports_without_failing() {
+    fn only_the_warning_only_rollout_reports_without_failing() {
         assert_eq!(enforce("ok".into(), true, Some("warn")), Ok("ok".into()));
         let warned = enforce("bad".into(), false, Some("warn")).unwrap();
         assert!(warned.starts_with("bad") && warned.contains("warning-only rollout"), "{warned}");
         assert_eq!(enforce("bad".into(), false, None), Err("bad".into()));
-        let older = enforce("bad".into(), false, Some("older")).unwrap();
-        assert!(older.starts_with("bad") && older.contains("Shown, not failed"), "{older}");
+        // Compared with an older main run, a finding still fails: the merge queue would fail it.
+        let older = enforce("bad".into(), false, Some("older")).unwrap_err();
+        assert!(older.starts_with("bad") && older.contains("last finished rig run before"), "{older}");
+        assert_eq!(enforce("ok".into(), true, Some("older")), Ok("ok".into()));
         assert_eq!(enforce("bad".into(), false, Some("fail")), Err("bad".into()));
         assert_eq!(enforce("bad".into(), false, Some("WARN ")), Err("bad".into()), "only the exact word");
     }
