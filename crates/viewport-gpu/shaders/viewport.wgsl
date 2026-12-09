@@ -1165,10 +1165,10 @@ fn brushing(p: vec3<f32>, n: vec3<f32>, metallic: f32, roughness: f32, turn_at: 
     // brushed flag in the look is the upgrade if polished-but-rough metals need to stay plain.
     let strength = smoothstep(0.5, 1.0, metallic) * smoothstep(0.18, 0.28, roughness) * (1.0 - smoothstep(0.6, 0.75, roughness));
     // Rings about world Z, so one groove direction runs over a curved face (a sphere, a freeform
-    // surface) with no seam; a face looking up or down, where Z gives no direction, turns to Y over a wide band (a hard
-    // switch shows as a disc at a sphere's pole): its strokes run along X.
-    let up_down = smoothstep(0.8, 0.99, abs(n.z));
-    let axis = normalize(vec3<f32>(0.0, up_down, 1.0 - up_down));
+    // surface) with no seam; a face looking up or down, where Z gives no direction, takes Y: its
+    // strokes run along X.
+    var axis = vec3<f32>(0.0, 0.0, 1.0);
+    if (abs(n.z) > 0.985) { axis = vec3<f32>(0.0, 1.0, 0.0); }
     var across = cross(n, normalize(cross(n, axis)));
     var s = dot(p, across);
     var along = Along(dot(p, cross(across, n)), 0.0, 0.0);
