@@ -8616,9 +8616,12 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
                 {
                     app.set_status(what, false);
                 }
-                // Edit Link says how many constraints the new source couldn't keep (#29459).
-                if cmd == "sketch.repair_link" {
-                    app.set_status(crate::sketch_link_edit::status(&reply), false);
+                // Edit Link (#29459): the line type of the link's curves as they are now, and how
+                // many constraints the new source couldn't keep.
+                if cmd == "sketch.repair_link"
+                    && let Err(error) = crate::sketch_link_edit::repaired(app, d, &reply)
+                {
+                    return Err(error);
                 }
             }
             Err(error) => {
@@ -10958,7 +10961,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             if let Some(link) = edit {
-                return crate::sketch_link_edit::commands(app, link, &refs, *projection_link, *construction);
+                return crate::sketch_link_edit::commands(app, link, &refs, *projection_link);
             }
             ("sketch.intersect", json!({"refs": refs, "projection_link": projection_link, "construction": construction}))
         }
@@ -10967,7 +10970,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             let refs =
                 crate::tools::projection_preselection(sels(d, 0)).ok_or_else(|| "select geometry or bodies that can be projected".to_string())?;
             if let Some(link) = edit {
-                return crate::sketch_link_edit::commands(app, link, &refs, *projection_link, *construction);
+                return crate::sketch_link_edit::commands(app, link, &refs, *projection_link);
             }
             ("sketch.project", json!({"refs": refs, "projection_link": projection_link, "construction": construction}))
         }

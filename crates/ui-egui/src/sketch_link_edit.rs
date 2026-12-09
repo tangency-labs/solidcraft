@@ -12,6 +12,10 @@ use crate::dialogs::{Dialog, Kind};
 
 /// Edit `link` of `sketch` (the sketch being edited when `None`): its sketch opens first.
 pub(crate) fn open(app: &mut SolveApp, sketch: Option<u64>, link: &str) {
+    // An open dialog (Edit Text among them) ends as Cancel ends it, putting back what it showed.
+    if app.dialog.is_some() {
+        crate::dialogs::cancel(app);
+    }
     if let Some(sketch) = sketch
         && app.session.active_sketch != Some(sketch)
     {
@@ -57,22 +61,36 @@ fn dialog(app: &SolveApp, command: &str, sketch: u64, link: &str) -> Option<Dial
     Some(d)
 }
 
-/// What OK runs for `link`: the new source (`refs`, which must be one), then the line type of
-/// its curves when Construction changed, then Break Link when Link was turned off.
-pub(crate) fn commands(app: &SolveApp, link: &str, refs: &[Value], linked: bool, construction: bool) -> Result<Vec<(String, Value)>, String> {
+/// What OK runs for `link`: the new source (`refs`, which must be one), named in the placement
+/// the view shows as Project and Intersect name theirs, then Break Link when Link was turned off.
+/// Construction follows the source change ([`repaired`]): its curves are known only then.
+pub(crate) fn commands(app: &SolveApp, link: &str, refs: &[Value], linked: bool) -> Result<Vec<(String, Value)>, String> {
     let [source] = refs else { return Err(crate::tr!("ui.edit_link_one_source").to_string()) };
-    let mut cmds = vec![("sketch.repair_link".to_string(), json!({"link": link, "ref": source}))];
-    if let Some(sk) = app.session.active_sketch.and_then(|id| app.session.doc.sketch(id).ok()) {
-        let curves: Vec<&solidcraft_engine::sketch::Curve> = sk.link_curves(link).into_iter().filter_map(|c| sk.curves.get(c)).collect();
-        if curves.iter().any(|c| c.construction != construction) {
-            let ids: Vec<&str> = curves.iter().map(|c| c.id.as_str()).collect();
-            cmds.push(("sketch.construction".to_string(), json!({"curves": ids, "value": construction})));
-        }
-    }
+    let mut repair = json!({"link": link, "ref": source});
+    crate::sketch_tools::projection_paths(app, &mut repair);
+    let mut cmds = vec![("sketch.repair_link".to_string(), repair)];
     if !linked {
         cmds.push(("sketch.break_link".to_string(), json!({"link": link})));
     }
     Ok(cmds)
+}
+
+/// Once the Edit Link dialog `d` gave its link a new source (`reply`): the link's curves now take
+/// the dialog's Construction (new ones and ones of another kind too), and the status line says
+/// what changed.
+pub(crate) fn repaired(app: &mut SolveApp, d: &Dialog, reply: &Value) -> Result<(), String> {
+    if let Kind::SketchProject { construction, edit: Some(_), .. } | Kind::SketchIntersect { construction, edit: Some(_), .. } = &d.kind {
+        let curves: Vec<&str> = reply.get("curves").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+        let sketch = app.session.active_sketch.and_then(|id| app.session.doc.sketch(id).ok());
+        let differs = sketch.is_some_and(|sk| {
+            curves.iter().any(|id| sk.curve_index(id).and_then(|c| sk.curves.get(c)).is_some_and(|c| c.construction != *construction))
+        });
+        if differs {
+            app.run("sketch.construction", json!({"curves": curves, "value": construction}))?;
+        }
+    }
+    app.set_status(status(reply), false);
+    Ok(())
 }
 
 /// What the status line says once `sketch.repair_link` replied `reply`: the source changed, and

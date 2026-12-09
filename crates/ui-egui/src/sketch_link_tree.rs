@@ -639,8 +639,36 @@ mod tests {
         }
     }
 
-    /// Edit Link on included 3D geometry, which has no dialog, starts its pick in the model; OK on
-    /// the Project dialog with Construction switched on turns the link's curves to construction.
+    /// Edit Link's new source in a sketch whose component is placed twice is named in the copy the
+    /// view shows, as Project names it: without it the engine can't tell the copies apart.
+    #[test]
+    fn edit_link_names_the_shown_copy_of_a_twice_placed_sketch() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let a1 = h.app.run("component.create", json!({"name":"A"})).unwrap()["occurrence"].as_u64().unwrap();
+        let source = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points":[[2,0],[8,0]],"ids":["first"]})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[2,5],[8,5]],"ids":["second"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let a2 = h.app.run("occurrence.copy", json!({"occurrence":a1})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("occurrence.move", json!({"occurrence":a2,"translate":[50,0,0]})).unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        h.app.run("component.create", json!({"name":"B"})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let r = h.call("engine.execute", json!({"command":"sketch.project","params":{"refs":[{"sketch":source,"curve":"first"}]}}))["result"].clone();
+        let link = r["links"][0]["link"].as_str().unwrap().to_string();
+        let picked = json!({"sketch": source, "curve": "second"});
+        let cmds = crate::sketch_link_edit::commands(&h.app, &link, &[picked], true).unwrap();
+        assert_eq!(cmds[0].1["ref"]["path"], json!([a1]), "{:?}", cmds[0].1);
+        h.app.run(&cmds[0].0, cmds[0].1.clone()).unwrap();
+        let receiver = h.app.session.active_sketch.unwrap();
+        let stored = h.app.session.doc.sketch(receiver).unwrap().link(&link).unwrap();
+        assert_eq!(stored.placement.as_ref().map(|p| p.source.clone()), Some(vec![a1]));
+    }
+
+    /// Edit Link on included 3D geometry, which has no dialog, starts its pick in the model. OK on the Project dialog with
+    /// Construction switched on turns the link's curves to construction, also when the new source
+    /// (an edge for a face with a hole) drops some of them.
     #[test]
     fn edit_link_picks_included_geometry_and_keeps_the_dialog_switches() {
         let (mut h, sketch, face, _, _) = harness();
@@ -666,9 +694,14 @@ mod tests {
             assert!(!*construction, "Construction shows the curves as they are");
             *construction = true;
         }
-        pick_and_ok(&mut h, json!([5, 5, 10]));
+        let before = h.app.session.doc.sketch(sketch).unwrap().link_curves(&face).len();
+        // A:1's front top edge: one line for the face's five curves.
+        pick_and_ok(&mut h, json!([20, 0, 10]));
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
         let sk = h.app.session.doc.sketch(sketch).unwrap();
-        assert!(sk.link_curves(&face).into_iter().all(|c| sk.curves[c].construction), "the curves are construction now");
+        let now = sk.link_curves(&face);
+        assert!(now.len() < before, "the edge drops curves: {before} -> {}", now.len());
+        assert!(now.into_iter().all(|c| sk.curves[c].construction), "the curves are construction now");
         assert!(sk.link(&face).is_some(), "Link stays on: the link stays");
     }
 }

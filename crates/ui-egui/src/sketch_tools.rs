@@ -2122,7 +2122,9 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                 }
                 "sketch.repair_link" => {
                     let Some(link) = REPAIR.with(|l| l.borrow().clone()) else { return };
-                    if let Ok(reply) = app.run(cmd, json!({"link": link, "ref": r})) {
+                    let mut params = json!({"link": link, "ref": r});
+                    projection_paths(app, &mut params);
+                    if let Ok(reply) = app.run(cmd, params) {
                         REPAIR.with(|l| *l.borrow_mut() = None);
                         app.set_status(crate::sketch_link_edit::status(&reply), false);
                         ENDED.with(|e| e.set(true));

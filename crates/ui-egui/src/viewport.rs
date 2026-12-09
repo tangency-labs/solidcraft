@@ -8232,7 +8232,13 @@ fn double_click_link(app: &mut SolveApp) -> bool {
     let Some(active) = crate::sketch_view::active_sketch(app) else { return false };
     let Ok(sk) = app.session.doc.sketch(active) else { return false };
     let link = match app.viewport.hover.clone() {
-        Some(Hit::SketchCurve { sketch, id, .. }) if sketch == active => sk.curves.iter().find(|c| c.id == id).and_then(|c| c.link.clone()),
+        // Included 3D geometry off the sketch plane is a wire.
+        Some(Hit::SketchCurve { sketch, id, .. }) if sketch == active => sk
+            .curves
+            .iter()
+            .find(|c| c.id == id)
+            .and_then(|c| c.link.clone())
+            .or_else(|| sk.wires.iter().find(|w| w.id == id).and_then(|w| w.link.clone())),
         Some(Hit::SketchPoint { sketch, id, .. }) if sketch == active => sk.points.iter().find(|p| p.id == id).and_then(|p| p.link.clone()),
         _ => None,
     };
