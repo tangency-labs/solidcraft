@@ -764,6 +764,14 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: Rect) {
     if let Some(nav) = app.viewport.layout.as_ref().map(|l| l.navigation).filter(|n| n.is_positive() && n.intersects(column.expand(4.0))) {
         column = column.translate(vec2(0.0, nav.top() - 6.0 - column.bottom()));
     }
+    if let Some(axis) = app.viewport.layout.as_ref().map(|l| l.axis_view).filter(|a| a.is_positive() && a.intersects(column.expand(4.0))) {
+        column = column.translate(vec2(0.0, axis.top() - 6.0 - column.bottom()));
+    }
+    if app.preferences.show_view_angles
+        && let Some(readout) = crate::view_angles::readout_rect(&ctx, view).filter(|chip| chip.is_positive() && chip.intersects(column.expand(4.0)))
+    {
+        column = column.translate(vec2(0.0, readout.top() - 6.0 - column.bottom()));
+    }
     let bottom = column.bottom();
     // Each row slides to its place: the rows above one that went move down into its place.
     let mut target = bottom - pad;

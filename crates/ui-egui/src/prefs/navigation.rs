@@ -445,9 +445,37 @@ fn view(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
         if app.preferences.navigator_style == NavigatorStyle::Custom && app.view_gizmo.shape.is_none() {
             ui_kit::text(ui, tr!(app, "view_gizmo.pick_body_hint"), ui_kit::Text::Note("navigator_body_hint"));
         }
+        let width = ["prefs.navigator_position", "ui.animation_speed", "prefs.home_fit_size"]
+            .into_iter()
+            .map(|id| ui_kit::ContentWidth::label(ui, app.tr_by_id(id)))
+            .fold(0.0, f32::max);
+        ui_kit::settings_form(ui, width, |ui| {
+            let (label, help) = (tr!(app, "prefs.navigator_position").to_owned(), tr!(app, "prefs.navigator_position_help").to_owned());
+            ui_kit::row(ui, &label, |ui| {
+                let options = NavigatorPosition::ALL.map(|value| solidcraft_ui_text::tr_by_id(value.label_id()));
+                crate::ui_kit::settings_search::note_choices(ui, &options);
+                let choice = &mut app.preferences.navigator_position;
+                ui_kit::settings_control_width(ui, t.space_24 * 7.0 + t.space_12, |ui| {
+                    let response = ui_kit::dropdown_menu(ui, "pref_navigator_position", solidcraft_ui_text::tr_by_id(choice.label_id()), |ui| {
+                        for (index, value) in NavigatorPosition::ALL.into_iter().enumerate() {
+                            if ui_kit::list_picker(
+                                ui,
+                                &format!("navigator_position_{index}"),
+                                solidcraft_ui_text::tr_by_id(value.label_id()),
+                                *choice == value,
+                            )
+                            .clicked()
+                            {
+                                *choice = value;
+                            }
+                        }
+                    })
+                    .backing_on_hover_text(help);
+                    crate::scenario::publish_target("prefs:navigator_position", response.rect);
+                });
+            });
+        });
         setting::look_at_anim(app, ui);
-        let width =
-            ["ui.animation_speed", "prefs.home_fit_size"].into_iter().map(|id| ui_kit::ContentWidth::label(ui, app.tr_by_id(id))).fold(0.0, f32::max);
         ui_kit::settings_form(ui, width, |ui| {
             setting::look_at_speed(app, ui);
             let (label, note) = (tr!(app, "prefs.home_fit_size").to_owned(), tr!(app, "prefs.home_fit_size_note").to_owned());

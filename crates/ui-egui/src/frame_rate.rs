@@ -224,6 +224,16 @@ pub(crate) fn paint(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, 
     {
         r = r.translate(vec2(0.0, nav.top() - 6.0 - r.bottom()));
     }
+    // Above the view navigator (and its view-angles readout, when shown) when it occupies the
+    // bottom-right corner (#28233).
+    if let Some(axis) = app.viewport.layout.as_ref().map(|l| l.axis_view).filter(|a| a.is_positive() && r.intersects(a.expand(4.0))) {
+        r = r.translate(vec2(0.0, axis.top() - 6.0 - r.bottom()));
+    }
+    if app.preferences.show_view_angles
+        && let Some(readout) = crate::view_angles::readout_rect(ctx, rect).filter(|chip| chip.is_positive() && r.intersects(chip.expand(4.0)))
+    {
+        r = r.translate(vec2(0.0, readout.top() - 6.0 - r.bottom()));
+    }
     let id = egui::Id::unique("sc_frame_rate");
     let clicked = ui.interact(r, id, Sense::click()).backing_on_hover_text(tr!("perf.click_for_details")).clicked();
     if clicked {
@@ -249,7 +259,7 @@ fn details(app: &SolveApp, painter: &egui::Painter, view: Rect, below: Rect, dra
     let lines = if drawn.gpu.is_some() { 8.0 } else { 7.0 } + 0.8;
     let w = 300.0_f32.min(below.right() - view.left() - MARGIN);
     let h = pad * 2.0 + row + label_h + graph_h + 6.0 + hist_h + row + lines * row;
-    if w < 160.0 || h > view.height() - below.height() - 30.0 {
+    if w < 160.0 || h > view.height() - below.height() - 30.0 || below.top() - 6.0 - h < view.top() {
         return None;
     }
     let panel = Rect::from_min_size(pos2(below.right() - w, below.top() - 6.0 - h), vec2(w, h));

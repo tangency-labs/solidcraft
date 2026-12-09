@@ -92,6 +92,7 @@ const PROFILE_KEYS: &[&str] = &[
     "nav_bridge_port",
     "navigation_bar",
     "navigator_fit",
+    "navigator_position",
     "navigator_style",
     "navigator_turn_around",
     "orbit_around",

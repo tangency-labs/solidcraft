@@ -1,0 +1,66 @@
+{
+  "en": {
+    "prefs.navigator_position": "Navigator position",
+    "prefs.navigator_position.bottom_left": "Bottom left",
+    "prefs.navigator_position.bottom_right": "Bottom right",
+    "prefs.navigator_position.top_left": "Top left",
+    "prefs.navigator_position.top_right": "Top right",
+    "prefs.navigator_position_help": "Which corner of the 3D view the navigator sits in. Top right is the default."
+  },
+  "ar": {
+    "prefs.navigator_position": "موضع المتصفح",
+    "prefs.navigator_position.bottom_left": "أسفل اليسار",
+    "prefs.navigator_position.bottom_right": "أسفل اليمين",
+    "prefs.navigator_position.top_left": "أعلى اليسار",
+    "prefs.navigator_position.top_right": "أعلى اليمين",
+    "prefs.navigator_position_help": "الزاوية في العرض ثلاثي الأبعاد التي يظهر فيها متصفح العرض. أعلى اليمين هو الإعداد الافتراضي."
+  },
+  "de": {
+    "prefs.navigator_position": "Navigatorposition",
+    "prefs.navigator_position.bottom_left": "Unten links",
+    "prefs.navigator_position.bottom_right": "Unten rechts",
+    "prefs.navigator_position.top_left": "Oben links",
+    "prefs.navigator_position.top_right": "Oben rechts",
+    "prefs.navigator_position_help": "In welcher Ecke der 3D-Ansicht der Navigator angezeigt wird. Oben rechts ist die Standardeinstellung."
+  },
+  "he": {
+    "prefs.navigator_position": "מיקום הניווט",
+    "prefs.navigator_position.bottom_left": "למטה משמאל",
+    "prefs.navigator_position.bottom_right": "למטה מימין",
+    "prefs.navigator_position.top_left": "למעלה משמאל",
+    "prefs.navigator_position.top_right": "למעלה מימין",
+    "prefs.navigator_position_help": "באיזו פינה של התצוגה התלת-ממדית מוצג ניווט התצוגה. למעלה מימין היא ברירת המחדל."
+  },
+  "ja": {
+    "prefs.navigator_position": "ナビゲーターの位置",
+    "prefs.navigator_position.bottom_left": "左下",
+    "prefs.navigator_position.bottom_right": "右下",
+    "prefs.navigator_position.top_left": "左上",
+    "prefs.navigator_position.top_right": "右上",
+    "prefs.navigator_position_help": "3D ビューでナビゲーターを配置する隅を選びます。既定は右上です。"
+  },
+  "ko": {
+    "prefs.navigator_position": "탐색기 위치",
+    "prefs.navigator_position.bottom_left": "왼쪽 아래",
+    "prefs.navigator_position.bottom_right": "오른쪽 아래",
+    "prefs.navigator_position.top_left": "왼쪽 위",
+    "prefs.navigator_position.top_right": "오른쪽 위",
+    "prefs.navigator_position_help": "3D 뷰에서 탐색기를 표시할 모서리를 선택합니다. 기본값은 오른쪽 위입니다."
+  },
+  "vi": {
+    "prefs.navigator_position": "Vị trí khối điều hướng",
+    "prefs.navigator_position.bottom_left": "Dưới trái",
+    "prefs.navigator_position.bottom_right": "Dưới phải",
+    "prefs.navigator_position.top_left": "Trên trái",
+    "prefs.navigator_position.top_right": "Trên phải",
+    "prefs.navigator_position_help": "Chọn góc hiển thị khối điều hướng trong khung nhìn 3D. Mặc định là Trên phải."
+  },
+  "zh": {
+    "prefs.navigator_position": "导航器位置",
+    "prefs.navigator_position.bottom_left": "左下角",
+    "prefs.navigator_position.bottom_right": "右下角",
+    "prefs.navigator_position.top_left": "左上角",
+    "prefs.navigator_position.top_right": "右上角",
+    "prefs.navigator_position_help": "选择导航器在 3D 视图中显示的角落。默认为右上角。"
+  }
+}

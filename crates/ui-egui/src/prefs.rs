@@ -863,6 +863,39 @@ impl NavigatorStyle {
     }
 }
 
+/// Which corner of the 3D viewport displays the view navigator (#28233).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavigatorPosition {
+    TopLeft,
+    /// The default corner, as before. Also what a value this version doesn't know reads as (`lenient`).
+    #[default]
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl NavigatorPosition {
+    pub const ALL: [Self; 4] = [Self::TopLeft, Self::TopRight, Self::BottomLeft, Self::BottomRight];
+
+    pub fn is_left(self) -> bool {
+        matches!(self, Self::TopLeft | Self::BottomLeft)
+    }
+
+    pub fn is_top(self) -> bool {
+        matches!(self, Self::TopLeft | Self::TopRight)
+    }
+
+    pub fn label_id(self) -> &'static str {
+        match self {
+            Self::TopLeft => "prefs.navigator_position.top_left",
+            Self::TopRight => "prefs.navigator_position.top_right",
+            Self::BottomLeft => "prefs.navigator_position.bottom_left",
+            Self::BottomRight => "prefs.navigator_position.bottom_right",
+        }
+    }
+}
+
 /// How the custom view gizmo colours its body.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -5629,6 +5662,40 @@ mod tests {
             assert_eq!(super::lenient(&saved).length_decimals, 4, "{removed}");
             assert!(serde_json::to_value(&p).unwrap().get(removed).is_none(), "{removed} is not written back");
         }
+    }
+
+    #[test]
+    fn navigator_position_defaults_persists_validates_and_resets() {
+        assert_eq!(Prefs::default().navigator_position, NavigatorPosition::TopRight);
+        assert_eq!(serde_json::from_value::<Prefs>(json!({})).unwrap().navigator_position, NavigatorPosition::TopRight);
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        assert_eq!(app.preferences.navigator_position, NavigatorPosition::TopRight);
+        for (id, value) in [
+            ("top_left", NavigatorPosition::TopLeft),
+            ("bottom_left", NavigatorPosition::BottomLeft),
+            ("bottom_right", NavigatorPosition::BottomRight),
+            ("top_right", NavigatorPosition::TopRight),
+        ] {
+            let reply = control(&mut app, &json!({"navigator_position": id})).unwrap();
+            assert_eq!(reply["navigator_position"], id);
+            assert_eq!(app.preferences.navigator_position, value);
+            let saved = serde_json::to_value(&app.preferences).unwrap();
+            assert_eq!(saved["navigator_position"], id);
+            assert_eq!(lenient(&saved).navigator_position, value);
+            let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            restored.load_prefs(&app.prefs());
+            assert_eq!(restored.preferences.navigator_position, value);
+        }
+        for invalid in [json!("center"), json!("upper_left"), json!(1), json!(true)] {
+            assert!(control(&mut app, &json!({"navigator_position": invalid})).is_err());
+            assert_eq!(app.preferences.navigator_position, NavigatorPosition::TopRight);
+            assert_eq!(lenient(&json!({"navigator_position": invalid})).navigator_position, NavigatorPosition::TopRight);
+        }
+        app.load_prefs(&json!({"preferences": {"navigator_position": "future_corner"}}).to_string());
+        assert_eq!(app.preferences.navigator_position, NavigatorPosition::TopRight);
+        app.preferences.navigator_position = NavigatorPosition::BottomLeft;
+        defaults(&mut app, PAGE_NAVIGATION);
+        assert_eq!(app.preferences.navigator_position, NavigatorPosition::TopRight);
     }
 
     #[test]
@@ -12589,6 +12656,33 @@ mod tests {
         h.call("ui.click", json!({"x":axis.x,"y":axis.y}));
         assert!(h.app.cam.back().dist(Vec3::Y) < 1e-6, "original axes retain click-again reversal");
         assert_eq!(h.app.session.doc.to_json(), design);
+    }
+
+    #[test]
+    fn navigator_position_picker_follows_preferences_transactions() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width": 1400, "height": 900}));
+        h.call("ui.prefs", json!({"open": "Navigation"}));
+        super::reveal_preference(&mut h, "prefs:navigator_position");
+        assert!(crate::scenario::rect_of("prefs:navigator_position").is_some(), "Navigator position dropdown rendered");
+        // Live edit through Preferences draft does not save until Apply/OK.
+        h.call("ui.prefs", json!({"navigator_position": "top_left"}));
+        assert_eq!(h.app.preferences.navigator_position, NavigatorPosition::TopLeft);
+        let mut unsaved = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        unsaved.load_prefs(&h.app.prefs());
+        assert_eq!(unsaved.preferences.navigator_position, NavigatorPosition::TopRight, "unapplied change is not saved");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert_eq!(h.app.preferences.navigator_position, NavigatorPosition::TopRight);
+        // Applying persists the choice; Defaults restores TopRight while Cancel keeps the applied value.
+        h.call("ui.prefs", json!({"open": "Navigation", "navigator_position": "bottom_left"}));
+        h.call("ui.prefs", json!({"button": "apply"}));
+        let mut saved = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        saved.load_prefs(&h.app.prefs());
+        assert_eq!(saved.preferences.navigator_position, NavigatorPosition::BottomLeft);
+        h.call("ui.prefs", json!({"button": "defaults"}));
+        assert_eq!(h.app.preferences.navigator_position, NavigatorPosition::TopRight);
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert_eq!(h.app.preferences.navigator_position, NavigatorPosition::BottomLeft);
     }
 
     #[test]
