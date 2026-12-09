@@ -7,6 +7,7 @@
 //! | [`CurveClassification::intersect_edges`] | `SmCurveClassification::IntersectEdges` |
 //! | [`CurveClassification::intersect_edges_mut`] | `SmCurveClassification::IntersectEdges` over a mutable adapter |
 //! | [`CurveClassification::intersect_ts_bound`] | `SmCurveClassification::IntersectTSBound` |
+//! | [`CurveClassification::ts_bound_edgeuse_hits`], [`CurveClassification::insert_edgeuse_hits_mut`] | one edge use of `IntersectTSBound`, inserted over a mutable adapter |
 //!
 //! Deviations: topology is supplied as borrowed views resolved from arena ids, and
 //! the caller supplies the face's trim cache (in its own handle space, mapped to the
@@ -17,7 +18,10 @@
 //! clearing is represented by a private copy for a lifted 2D source. Concrete
 //! curve-on-surface dispatch is preserved; [`CurveClassification::intersect_edges`]
 //! inserts through a read-only adapter (its mutable edits defer) and
-//! [`CurveClassification::intersect_edges_mut`] through a mutable one. Each target
+//! [`CurveClassification::intersect_edges_mut`] through a mutable one; so does
+//! [`CurveClassification::intersect_ts_bound`], and a caller that holds the face's B-rep
+//! mutably solves each edge use with [`CurveClassification::ts_bound_edgeuse_hits`] and
+//! inserts with [`CurveClassification::insert_edgeuse_hits_mut`]. Each target
 //! edge's curve cache is built at that edge's live zone tolerance, as upstream's
 //! `SmTol::GetApproxTol3d(&m_crCurve)` reads it from the curve's owning edge; the
 //! classification curve's cache has no owner in reach through the caller's geometry and
@@ -1229,6 +1233,54 @@ impl<O: ClassObject> CurveClassification<O> {
         self.p9_edgeuse(k, geometry, source_handle, surface, edgeuse, true)
     }
 
+    /// The hits of one edge use of `IntersectTSBound`, without their insertion: those of
+    /// [`Self::ts_bound_edgeuse`] when `cached`, else those of the loop-use branch of
+    /// [`Self::intersect_ts_bound`]. A caller that holds the face's B-rep mutably inserts
+    /// them with [`Self::insert_edgeuse_hits_mut`], so the insertion's edit (an edge-end
+    /// vertex raised to its edge's tolerance) is made on that B-rep.
+    ///
+    /// # Errors
+    /// As [`Self::intersect_ts_bound`].
+    pub fn ts_bound_edgeuse_hits(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        surface: &Surface,
+        edgeuse: BoundaryEdgeuse<O>,
+        cached: bool,
+    ) -> Result<EdgeuseHits<O>> {
+        let source_handle = self
+            .curve()
+            .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::NoSourceCurve))?;
+        self.p9_edgeuse_hits(k, geometry, source_handle, surface, edgeuse, cached)
+    }
+
+    /// `sm_InsertSolutions` of [`Self::ts_bound_edgeuse_hits`] through a mutable adapter
+    /// ([`insert_solutions_mut`]): an edge-end vertex whose tolerance is below its edge's
+    /// is raised to the edge's (`SmVertex::SetTolerance`, when
+    /// [`Self::ok_to_set_tolerance`]), as upstream's `IntersectTSBound` does.
+    ///
+    /// # Errors
+    /// As [`insert_solutions_mut`].
+    pub fn insert_edgeuse_hits_mut(
+        &mut self,
+        k: &Kernel,
+        geometry: &mut impl ClassGeometryMut<O>,
+        hits: EdgeuseHits<O>,
+    ) -> Result<()> {
+        let Some(mut solutions) = hits.solutions else {
+            return Ok(());
+        };
+        insert_solutions_mut(
+            k,
+            geometry,
+            self,
+            &mut solutions,
+            hits.edge,
+            Some(hits.tol2d),
+        )
+    }
+
     fn p9_vertex(
         &mut self,
         k: &Kernel,
@@ -1299,6 +1351,29 @@ impl<O: ClassObject> CurveClassification<O> {
         eu: BoundaryEdgeuse<O>,
         cached: bool,
     ) -> Result<()> {
+        let hits = self.p9_edgeuse_hits(k, geometry, source_handle, surface, eu, cached)?;
+        let Some(mut solutions) = hits.solutions else {
+            return Ok(());
+        };
+        insert_solutions(
+            k,
+            geometry,
+            self,
+            &mut solutions,
+            hits.edge,
+            Some(hits.tol2d),
+        )
+    }
+
+    fn p9_edgeuse_hits(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        source_handle: O,
+        surface: &Surface,
+        eu: BoundaryEdgeuse<O>,
+        cached: bool,
+    ) -> Result<EdgeuseHits<O>> {
         let trim_handle = eu.trim_curve.ok_or_else(|| {
             if !cached {
                 return SolidError::intersect(OP, IntersectFailure::EdgeuseWithoutTrimCurve);
@@ -1359,22 +1434,32 @@ impl<O: ClassObject> CurveClassification<O> {
                 tol3d,
                 &mut solutions,
             )?;
-            let mut named_solutions: Vec<_> = solutions
-                .as_slice()
-                .iter()
-                .map(|s| named(s, source_handle, trim_handle))
-                .collect();
-            insert_solutions(
-                k,
-                geometry,
-                self,
-                &mut named_solutions,
-                eu.edge.edge,
-                Some(tol2d),
-            )?;
         }
-        Ok(())
+        Ok(EdgeuseHits {
+            solutions: (!solutions.is_empty()).then(|| {
+                solutions
+                    .as_slice()
+                    .iter()
+                    .map(|s| named(s, source_handle, trim_handle))
+                    .collect()
+            }),
+            edge: eu.edge.edge,
+            tol2d,
+        })
     }
+}
+
+/// The hits of one edge use's UV trim curve with the 2D source of `IntersectTSBound`
+/// ([`CurveClassification::ts_bound_edgeuse_hits`]), for `sm_InsertSolutions`.
+#[derive(Debug, Clone)]
+pub struct EdgeuseHits<O> {
+    /// The solutions, culled or refined in 3D and named by the source and the trim
+    /// curve; `None` when the trim curve met nothing (nothing is inserted).
+    solutions: Option<Vec<Solution<O>>>,
+    /// The edge use's edge, the insertion's target.
+    edge: O,
+    /// The 2D intersection tolerance the solutions were found at.
+    tol2d: f64,
 }
 
 #[cfg(test)]
