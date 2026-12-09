@@ -2875,7 +2875,7 @@ fn design_images(part: &Session, shown: &str) -> LinkedImages {
             Some(k) => {
                 // The frame unmirrored: a mirrored image's bottom-left corner is its bottom-right.
                 let (bl, br, tl) = if c.flip { (k[1], k[0], k[2]) } else { (k[0], k[1], k[3]) };
-                let [w, h] = c.pixels;
+                let [w, h] = c.shown_pixels();
                 let aspect = if w == 0 { 1.0 } else { f64::from(h) / f64::from(w) };
                 let at = |p: cad_values::Vec3| [p.x, p.y, p.z];
                 let (Some(plane), Some((width, stretched))) =

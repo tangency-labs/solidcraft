@@ -1,5 +1,5 @@
 //! Drawing objects presented through the shared Browser.
-use egui::{Id, Rect};
+use egui::Id;
 use solidcraft_engine::doc::drawing::{
     Drawing, Sheet, table,
     view::{View, ViewKind},
@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use crate::SolveApp;
 use crate::ui_kit::{
-    Mark, Row, Text,
+    Mark, MenuAnchor, Row, Text,
     browser::{Event, Node, NodeMenu, RowOut, Rows},
 };
 
@@ -26,7 +26,7 @@ pub(crate) fn show(app: &mut SolveApp, rows: &mut Rows<'_>) {
         let item = Row { icon: "ws_drawing", label: &drawing.name, name: true, ..Row::default() };
         let (open, menu_at) = branch(app, rows, &key, item, true, NodeMenu::Host);
         if let Some(at) = menu_at {
-            open_sheet_menu(app, drawing.id, MenuRow::Drawing, Rect::from_min_max(at, at));
+            open_sheet_menu(app, drawing.id, MenuRow::Drawing, MenuAnchor::Point(at));
         }
         if open {
             let active = active_sheet(app);
@@ -189,7 +189,7 @@ fn show_sheet(app: &mut SolveApp, rows: &mut Rows<'_>, drawing: &Drawing, sheet:
                     app.set_status(error, true);
                 }
             }
-            Event::Menu { at, .. } => open_sheet_menu(app, drawing.id, MenuRow::Sheet(sheet.id), Rect::from_min_max(at, at)),
+            Event::Menu { at, .. } => open_sheet_menu(app, drawing.id, MenuRow::Sheet(sheet.id), MenuAnchor::Point(at)),
             _ => {}
         }
     }
