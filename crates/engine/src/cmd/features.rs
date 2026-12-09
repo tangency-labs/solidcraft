@@ -3779,6 +3779,25 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    static COMBINE_DESIGN_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Every body's world name, source name, part, placement and frame, as a combine reads them.
+fn combine_frames(s: &Session) -> Vec<(String, String, u64, Vec<u64>, solidcraft_doc::Mat)> {
+    #[cfg(test)]
+    COMBINE_DESIGN_READS.with(|c| c.set(c.get() + 1));
+    s.doc.body_frames_with_source(&s.model.state())
+}
+
+/// Every placement of every part, as a combine reads them.
+fn combine_placements(s: &Session) -> Vec<(u64, Vec<u64>, solidcraft_doc::Mat)> {
+    #[cfg(test)]
+    COMBINE_DESIGN_READS.with(|c| c.set(c.get() + 1));
+    s.doc.placements()
+}
+
 /// The bodies a combine changes or consumes, as one placement of a part: a body of a part that is
 /// placed more than once is copied at its placement into a component of its own (no link), and its
 /// placement is removed from the part, so the other placements keep their link and place.
@@ -3794,15 +3813,15 @@ fn separate_placements(
 ) -> Result<(String, Vec<String>, Vec<(String, String, Vec3)>)> {
     // (name as given, is the target)
     let wanted: Vec<(String, bool)> = std::iter::once((target.to_string(), true)).chain(tools.iter().map(|t| (t.clone(), false))).collect();
+    // The design changes only when a body is separated: its frames and placements are read once,
+    // and again after each separation, not for every body (#28849).
+    let mut frames = combine_frames(s);
+    let mut placements: Option<Vec<(u64, Vec<u64>, solidcraft_doc::Mat)>> = None;
     // Each body by its part, placement and source name, which stay as the others are separated.
     let mut keys = Vec::new();
-    {
-        let state = s.model.state();
-        let frames = s.doc.body_frames_with_source(&state);
-        for (name, is_target) in &wanted {
-            let key = frames.iter().find(|f| f.0 == *name).map(|f| (f.2, f.3.clone(), f.1.clone()));
-            keys.push((name.clone(), *is_target, key));
-        }
+    for (name, is_target) in &wanted {
+        let key = frames.iter().find(|f| f.0 == *name).map(|f| (f.2, f.3.clone(), f.1.clone()));
+        keys.push((name.clone(), *is_target, key));
     }
     let mut done: Vec<(String, String, Vec3)> = Vec::new();
     let mut names: Vec<String> = Vec::new();
@@ -3812,36 +3831,27 @@ fn separate_placements(
             names.push(name);
             continue;
         };
-        let shared = s.doc.placements().iter().filter(|(c, ..)| *c == comp).count() > 1;
+        let shared = placements.get_or_insert_with(|| combine_placements(s)).iter().filter(|(c, ..)| *c == comp).count() > 1;
         let own = if is_target { s.active_component == comp } else { keep_tools || Some(comp) == target_component };
         // A cut's or intersect's tool that is a further placement is kept, with a warning (#20040).
-        let kept_tool = !is_target && !join && {
-            let state = s.model.state();
-            s.doc.body_frames_with_source(&state).iter().any(|f| f.0 == name && f.0 != f.1)
-        };
+        let kept_tool = !is_target && !join && frames.iter().any(|f| f.0 == name && f.0 != f.1);
         if !shared || own || kept_tool {
             if is_target {
                 target_component = Some(comp);
             }
             // The name now: separating other placements renumbers them. The target is a body of
             // the model: a further placement of it is its source's body.
-            let state = s.model.state();
-            let current = s.doc.body_frames_with_source(&state).into_iter().find(|f| f.2 == comp && f.3 == path && f.1 == source);
-            drop(state);
-            let own_name = current.map(|f| if is_target { f.1 } else { f.0 });
+            let current = frames.iter().find(|f| f.2 == comp && f.3 == path && f.1 == source);
+            let own_name = current.map(|f| if is_target { f.1.clone() } else { f.0.clone() });
             names.push(own_name.unwrap_or(name));
             continue;
         }
         // The name now (earlier separations can renumber the placements), and where it stands.
-        let (_, world) = {
-            let state = s.model.state();
-            let frames = s.doc.body_frames_with_source(&state);
-            match frames.iter().find(|f| f.2 == comp && f.3 == path && f.1 == source) {
-                Some(f) => (f.0.clone(), f.4),
-                None => {
-                    names.push(name);
-                    continue;
-                }
+        let world = match frames.iter().find(|f| f.2 == comp && f.3 == path && f.1 == source) {
+            Some(f) => f.4,
+            None => {
+                names.push(name);
+                continue;
             }
         };
         let occurrence = match path.as_slice() {
@@ -3861,19 +3871,15 @@ fn separate_placements(
             ));
         }
         // Which body of the part it is, to find its copy in the independent one.
-        let index = {
-            let state = s.model.state();
-            let frames = s.doc.body_frames_with_source(&state);
-            frames.iter().filter(|f| f.2 == comp && f.3 == path).position(|f| f.1 == source)
-        };
+        let index = frames.iter().filter(|f| f.2 == comp && f.3 == path).position(|f| f.1 == source);
         let made = s.execute("component.paste_new", &json!({"component": comp, "occurrence": occurrence}))?;
         let copy_comp = made["component"].as_u64().ok_or_else(|| bad(cmd, format!("`{name}` could not be copied")))?;
         let copy_occurrence = made["occurrence"].as_u64();
         s.doc_mut().remove_occurrences(&std::collections::BTreeSet::from([occurrence]));
         s.refresh();
+        frames = combine_frames(s);
+        placements = None;
         let copy = {
-            let state = s.model.state();
-            let frames = s.doc.body_frames_with_source(&state);
             let first = copy_occurrence.map(|o| vec![o]);
             let found = frames.iter().filter(|f| f.2 == copy_comp && first.as_ref().is_none_or(|p| f.3.last() == p.last())).nth(index.unwrap_or(0));
             found.map(|f| f.0.clone())
