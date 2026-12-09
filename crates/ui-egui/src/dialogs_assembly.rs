@@ -4857,7 +4857,7 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         let status_tip = joint_status_tip(app, id, &name, &tip, "");
         let r = node_row(
             rows,
-            Spec { key: &joint_key, ..Default::default() },
+            Spec { key: &joint_key, item: true, class: crate::browser::class::JOINT, ..Default::default() },
             Row {
                 depth: depth + 1,
                 eye: Some(visible),
@@ -4884,7 +4884,11 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
             let _ = app.run("browser.visibility", json!({ "joints": [id], "visible": !visible }));
         // The slower second click on the only selected joint renames it and keeps it selected.
         } else if r.clicked && !(r.slow_rename && app.tree.picked_joints == [id]) {
-            pick_joint(app, id, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
+            if r.keyed {
+                pick_joint_by_key(app, id);
+            } else {
+                pick_joint(app, id, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
+            }
         }
         if r.slow_rename {
             crate::browser::start_inline_rename(app, crate::context_menu::RenameWhat::Joint(id), r.name_at());
@@ -4910,7 +4914,7 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         let link_key = format!("link:{index}");
         let r = node_row(
             rows,
-            Spec { key: &link_key, ..Default::default() },
+            Spec { key: &link_key, item: true, class: crate::browser::class::LINK, ..Default::default() },
             Row { depth: depth + 1, icon, label: &label, name: true, selected, dim: !folder_shown, ..Default::default() },
         );
         if let (Some(resp), Some(tip)) = (&r.resp, &tip) {
@@ -5050,6 +5054,13 @@ pub fn pick_joint(app: &mut SolveApp, id: u64, add: bool) {
     }
 }
 
+/// An arrow key moving onto a joint's Browser row: the joint becomes the pick, alone. Unlike a
+/// plain click, it never unpicks the joint already picked alone.
+pub fn pick_joint_by_key(app: &mut SolveApp, id: u64) {
+    app.tree.picked_joints.clear();
+    pick_joint(app, id, false);
+}
+
 /// A placement's Joints folder (#9130): the design's joints that attach this placement (it is
 /// one of the two they join), each beside the placement it joins this one to. The rows are the
 /// same joints as the root Joints folder's and act the same: a click picks the joint, a
@@ -5094,7 +5105,7 @@ pub fn component_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::R
         let status_tip = joint_status_tip(app, id, &j.name, &tip, "");
         let r = node_row(
             rows,
-            Spec { key: &joint_key, ..Default::default() },
+            Spec { key: &joint_key, item: true, class: crate::browser::class::JOINT, ..Default::default() },
             Row {
                 depth: depth + 1,
                 eye: Some(visible),
@@ -5120,7 +5131,11 @@ pub fn component_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::R
             let _ = app.run("browser.visibility", json!({ "joints": [id], "visible": !visible }));
         // The slower second click on the only selected joint renames it and keeps it selected.
         } else if r.clicked && !(r.slow_rename && app.tree.picked_joints == [id]) {
-            pick_joint(app, id, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
+            if r.keyed {
+                pick_joint_by_key(app, id);
+            } else {
+                pick_joint(app, id, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
+            }
         }
         if r.slow_rename {
             crate::browser::start_inline_rename(app, crate::context_menu::RenameWhat::Joint(id), r.name_at());

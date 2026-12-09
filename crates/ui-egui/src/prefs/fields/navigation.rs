@@ -17,6 +17,10 @@ macro_rules! navigation_preferences {
             /// the selection, Left/Right fold or unfold, and the arrows do not turn the view (#17931).
             /// Off: the arrows always turn the view, as before.
             browser_arrow_keys: bool = true, PAGE_NAVIGATION => check_tr("prefs.browser_arrow_keys");
+            /// With `browser_arrow_keys`, the arrows stop on every Browser row, folders and rows that are
+            /// no item included, which take the keyboard and select nothing (#27402 follow-up). Off: they
+            /// pass over those rows, as before.
+            browser_arrow_keys_every_row: bool = true, PAGE_NAVIGATION => check_tr("prefs.browser_arrow_keys_every_row");
             /// Browser-only wheel classification; native platforms keep their scroll phases.
             browser_scroll_wheel: BrowserScrollWheel = BrowserScrollWheel::Automatic, PAGE_NAVIGATION;
             /// The browser's one-time question to make a smooth mouse wheel zoom was answered "don't ask again".

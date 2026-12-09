@@ -605,7 +605,7 @@ fn note_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, no
         let row_key = format!("note:{id}");
         let r = node_row(
             rows,
-            Spec { key: &row_key, ..Default::default() },
+            Spec { key: &row_key, item: true, class: crate::browser::class::NOTE, ..Default::default() },
             Row {
                 depth,
                 eye: Some(!hidden),

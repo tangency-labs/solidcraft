@@ -1489,7 +1489,7 @@ fn a_subassembly_of_parts_defined_elsewhere_can_be_isolated_and_zoomed_to() {
 /// part Left first closes it, then selects the assembly holding it; Left again closes the assembly,
 /// Right opens it and Right again goes in to its first row, the Origin folder, which selects
 /// nothing. Down goes on to the part, and Left comes out to the assembly once more. From the
-/// closed assembly Left goes on out to the design's own row, which selects nothing either.
+/// closed assembly Left goes on out to the design's own row, which picks the design.
 #[test]
 fn left_goes_out_to_the_assembly_holding_a_part_and_right_goes_back_in() {
     let mut h = Harness::new();
@@ -1528,7 +1528,8 @@ fn left_goes_out_to_the_assembly_holding_a_part_and_right_goes_back_in() {
     key(&mut h, "ArrowLeft");
     assert!(crate::scenario::handle_at(&format!("row:occurrence:{outer}/{inner}")).is_none(), "Left closes the assembly");
     key(&mut h, "ArrowLeft");
-    assert_eq!(h.app.session.selection, assembly, "out to the design's row: the selection stays");
+    assert_eq!(h.app.tree.picked_components, [0], "out to the design's row, which picks the design as a click does");
+    assert!(h.app.session.selection.is_empty());
     assert!(crate::scenario::handle_at(&format!("row:occurrence:{outer}")).is_some(), "the design's row stays open");
 }
 
@@ -1560,4 +1561,29 @@ fn left_from_a_body_stops_on_its_folder_and_closes_it() {
     assert_eq!(h.app.session.selection, body);
     key(&mut h, "ArrowLeft");
     assert_eq!(h.app.session.selection, vec![Sel::Occurrence { path: vec![part] }], "then goes out to the part");
+}
+
+/// With `browser_arrow_keys_every_row` off, the keys pass over folders as before: Left from a body
+/// goes straight out to the part holding it, past its Bodies folder, and Up from the part's first
+/// body goes to the part.
+#[test]
+fn with_every_row_off_the_keys_pass_over_folders_as_before() {
+    let mut h = Harness::new();
+    h.app.preferences.browser_components_open = true;
+    h.app.preferences.look_at_anim = false;
+    h.app.preferences.browser_arrow_keys_every_row = false;
+    let part = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[20,0,0]})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.frames(3);
+    let key = |h: &mut Harness, key: &str| {
+        h.step(&json!({"key": key})).unwrap();
+        h.frames(2);
+    };
+    h.step(&json!({"click": {"handle": "row:Body2"}})).unwrap();
+    h.frames(2);
+    key(&mut h, "ArrowLeft");
+    assert_eq!(h.app.session.selection, vec![Sel::Occurrence { path: vec![part] }], "out to the part, past the folder");
+    assert!(crate::scenario::handle_at("row:Body2").is_some(), "the folder stays open");
 }

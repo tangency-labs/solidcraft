@@ -1,0 +1,26 @@
+{
+  "en": {
+    "prefs.browser_arrow_keys_every_row": "Arrow keys stop on every Browser row, folders included"
+  },
+  "ar": {
+    "prefs.browser_arrow_keys_every_row": "تتوقف مفاتيح الأسهم عند كل صف في المستعرض، بما في ذلك المجلدات"
+  },
+  "de": {
+    "prefs.browser_arrow_keys_every_row": "Pfeiltasten halten an jeder Zeile des Browsers, auch an Ordnern"
+  },
+  "he": {
+    "prefs.browser_arrow_keys_every_row": "מקשי החצים עוצרים בכל שורה בדפדפן, כולל תיקיות"
+  },
+  "ja": {
+    "prefs.browser_arrow_keys_every_row": "矢印キーをフォルダーを含むブラウザのすべての行で止める"
+  },
+  "ko": {
+    "prefs.browser_arrow_keys_every_row": "화살표 키가 폴더를 포함한 브라우저의 모든 행에서 멈춤"
+  },
+  "vi": {
+    "prefs.browser_arrow_keys_every_row": "Phím mũi tên dừng ở mọi hàng trong Trình duyệt, kể cả thư mục"
+  },
+  "zh": {
+    "prefs.browser_arrow_keys_every_row": "方向键在浏览器的每一行停留，包括文件夹"
+  }
+}

@@ -85,7 +85,7 @@ pub(crate) fn browser_rows(app: &mut SolveApp, rows: &mut Rows<'_>, sketch: u64,
         let key = format!("pattern:{sketch}:{}:{}", crate::sketch_group_tree::placement_key(occurrence), pattern.id);
         let response = node_row(
             rows,
-            Spec { key: &key, ..Default::default() },
+            Spec { key: &key, item: true, class: crate::browser::class::SKETCH_PATTERN, ..Default::default() },
             Row { depth, icon: pattern.icon, label: &pattern.label, name: true, selected: pattern.selected, dim, ..Default::default() },
         );
         if let Some(rect) = response.rect {

@@ -565,7 +565,7 @@ fn folder_row(app: &mut SolveApp, rows: &mut Rows<'_>, folders: &[TimelineGroup]
     };
     let r = node_row(
         rows,
-        Spec { key: &key, ..Default::default() },
+        Spec { key: &key, item: true, class: crate::browser::class::HISTORY_FOLDER, ..Default::default() },
         Row {
             depth,
             fold: Some(open),

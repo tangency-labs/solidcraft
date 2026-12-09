@@ -609,12 +609,15 @@ fn esc_cancels_the_browser_delete_confirmation_and_the_arrow_keys_work_after() {
     assert!(h.app.menu.confirm.is_none(), "Esc closed the confirmation");
     assert!(h.app.session.doc.occurrences.iter().any(|o| o.id == occurrence), "Esc kept the component");
     let before = h.app.session.selection.clone();
-    // The clicked row may be the first or the last one the keys can reach.
-    for key in ["ArrowDown", "ArrowUp"] {
-        h.step(&json!({"key": key})).unwrap();
-        h.frames(3);
-        if h.app.session.selection != before {
-            break;
+    // The clicked row may be the first or the last one the keys can reach, and the keys stop on
+    // the folders between items too, which select nothing: a few presses each way.
+    'keys: for key in ["ArrowDown", "ArrowUp"] {
+        for _ in 0..6 {
+            h.step(&json!({"key": key})).unwrap();
+            h.frames(3);
+            if h.app.session.selection != before {
+                break 'keys;
+            }
         }
     }
     assert_ne!(h.app.session.selection, before, "the arrow keys move the Browser's selection again");

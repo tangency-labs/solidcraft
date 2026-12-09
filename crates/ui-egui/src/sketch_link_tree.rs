@@ -126,7 +126,8 @@ fn act(app: &mut SolveApp, sketch: u64, entry: Entry, (eye, clicked, secondary):
 pub(crate) fn browser_rows(app: &mut SolveApp, rows: &mut Rows<'_>, sketch: u64, depth: usize, dim: bool) {
     for entry in entries(app, sketch) {
         let key = format!("sketch-link:{sketch}:{}", entry.link);
-        let hit = node_row(rows, Spec { key: &key, ..Default::default() }, row(&entry, depth, dim));
+        let spec = Spec { key: &key, item: true, class: crate::browser::class::SKETCH_LINK, ..Default::default() };
+        let hit = node_row(rows, spec, row(&entry, depth, dim));
         if let Some(rect) = hit.rect {
             crate::scenario::publish_handle(&format!("browser:sketch-link:{sketch}:{}", entry.link), rect.center());
         }
