@@ -132,6 +132,7 @@ use crate::offset::offset_geometry_creation::{OffsetGeometryCreation, SsiData};
 use crate::query::curve_surface_gap::point_face_gap_bound;
 use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1::{self as bp1, SetRegionVoidType};
 use crate::topology::brep::p4::shrink_geometry;
@@ -4935,24 +4936,20 @@ fn rim_vertex_move_fits(
                 plane.project_point_to_uv_domain(point)
             } else {
                 let uv_domain = brep.face(f)?.uv_domain;
-                let solutions = match other_surface.drop_point_fast::<NoObject>(
+                // Clone for evaluation so `drop_point` handles analytic and B-spline neighbours
+                // alike without needing an owned face tolerance; `point_face_gap_bound` certifies
+                // the resulting gap on `f`.
+                let eval_surface = other_surface.clone_for_evaluation()?;
+                match eval_surface.drop_point::<NoObject>(
                     k,
-                    &uv_domain,
-                    SolverOperation::Minimize,
                     point,
-                    None,
-                    tolerance,
-                    None,
-                    SolutionRequested::Single,
+                    &uv_domain,
+                    &DropPointOptions::default(),
                 ) {
-                    Ok(s) => s,
+                    Ok(dropped) if dropped.success => dropped.result_uv,
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    Err(_) => return Ok(false),
-                };
-                let Some(sol) = solutions.get(0) else {
-                    return Ok(false);
-                };
-                Point2::new(sol.start.param(0)?, sol.start.param(1)?)
+                    Ok(_) | Err(_) => return Ok(false),
+                }
             };
             if !point_face_gap_bound(k, brep, f, point, uv)?.is_some_and(|gap| gap <= tolerance) {
                 return Ok(false);
@@ -8227,6 +8224,79 @@ mod tests {
         assert_eq!(
             (b.faces().len(), b.edges().len(), b.vertices().len()),
             (6, 12, 8)
+        );
+    }
+
+    #[test]
+    fn rim_vertex_move_fits_certifies_bspline_and_cone_neighbours() {
+        let mut k = Kernel::default();
+        let origin = crate::math::Point3::new(100_000.0, -200_000.0, 50_000.0);
+        let mut cyl =
+            crate::primitive::api_primitives::create_cylinder(&mut k, origin, 20_000.0, 30_000.0)
+                .unwrap();
+        let side = crate::query::api_queries::get_faces(&cyl)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                matches!(
+                    cyl.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                    SurfaceKind::Cone(_)
+                )
+            })
+            .unwrap();
+        let seam = face_edges(&cyl, side)
+            .unwrap()
+            .into_iter()
+            .find(|&e| {
+                edge::faces(&cyl, e, None)
+                    .unwrap()
+                    .iter()
+                    .all(|&g| g == side)
+            })
+            .unwrap();
+        let (Some(v), _) = edge::start_end_vertices(&cyl, seam).unwrap() else {
+            panic!("cylinder seam must have start vertex");
+        };
+        let rim = vertex::edges(&cyl, v, None)
+            .unwrap()
+            .into_iter()
+            .find(|&e| e != seam)
+            .unwrap();
+        let other = edge::faces(&cyl, rim, None)
+            .unwrap()
+            .into_iter()
+            .find(|&g| g != side)
+            .unwrap();
+
+        // Convert the adjacent cap face to an explicit B-spline surface so `rim_vertex_move_fits`
+        // must project and certify against a B-spline neighbour far from the origin.
+        let orig = cyl.face(other).unwrap().surface.as_ref().unwrap().clone();
+        let bs = crate::blend::fillet_section::station::as_b_spline(&k, &orig)
+            .unwrap()
+            .unwrap()
+            .into_owned();
+        let bs_domain = bs.natural_uv_domain();
+        {
+            let rec = cyl.face_mut(other).unwrap();
+            rec.surface = Some(Surface::from(bs));
+            rec.uv_domain = bs_domain;
+        }
+        vertex::set_tolerance(&mut cyl, v, 1e-4, true, true).unwrap();
+        edge::set_tolerance(&mut cyl, seam, 1e-4, true, true).unwrap();
+        edge::set_tolerance(&mut cyl, rim, 1e-4, true, true).unwrap();
+
+        let p0 = vertex::point(&cyl, v).unwrap();
+        // Small tangential shift on the B-spline cap stays within tolerance and is certified.
+        let p_near = Vec3::new(p0.x + 2e-9, p0.y, p0.z);
+        assert!(
+            rim_vertex_move_fits(&k, &cyl, side, seam, v, p_near).unwrap(),
+            "B-spline neighbour within tolerance must be certified"
+        );
+        // Shift normal to the B-spline cap past tolerance must be refused.
+        let p_far = Vec3::new(p0.x, p0.y, p0.z + 1e-3);
+        assert!(
+            !rim_vertex_move_fits(&k, &cyl, side, seam, v, p_far).unwrap(),
+            "B-spline neighbour outside tolerance must be refused"
         );
     }
 }
