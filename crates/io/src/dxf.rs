@@ -2705,6 +2705,34 @@ mod tests {
         );
     }
 
+    /// An arc's centre and angles and a lightweight polyline's vertices are in the entity's own
+    /// coordinate system, as a circle's centre is. With the Z axis reversed that system's X axis
+    /// is -X, so the entity is the mirror image of its stored numbers and must import as its
+    /// plain twin does.
+    #[test]
+    fn sketch_import_places_reversed_ocs_arcs_and_polylines_in_world_xy() {
+        let read = |entities: &str| read_dxf(&format!("0~SECTION~2~ENTITIES~{entities}0~ENDSEC~0~EOF~").replace('~', "\n")).unwrap();
+        let near = |p: Vec2, x: f64, y: f64| p.dist(Vec2::new(x, y)) < 1e-12;
+        // A quarter arc about (-4, 2) from 0 to 90 degrees is, mirrored, the quarter about (4, 2)
+        // from 90 to 180 degrees.
+        let arc = read("0~ARC~10~-4~20~2~40~1~50~0~51~90~210~0~220~0~230~-1~");
+        assert!(matches!(arc.as_slice(), [Geom2::Arc { c, a, b }] if near(*c, 4.0, 2.0) && near(*a, 4.0, 3.0) && near(*b, 3.0, 2.0)), "{arc:?}");
+        assert_eq!(arc, read("0~ARC~10~4~20~2~40~1~50~90~51~180~"));
+        // An arc across 0 degrees is, mirrored, one across 180 degrees.
+        assert_eq!(read("0~ARC~10~-4~20~2~40~1~50~350~51~10~230~-1~"), read("0~ARC~10~4~20~2~40~1~50~170~51~190~"));
+        // The usual Z axis, written or not, changes nothing.
+        assert_eq!(read("0~ARC~10~-4~20~2~40~1~50~0~51~90~230~1~"), read("0~ARC~10~-4~20~2~40~1~50~0~51~90~"));
+        // A polyline's vertices mirror, and its bulge turns the other way: the half circle over
+        // (-1, 0) to (-3, 0) is the one over (1, 0) to (3, 0).
+        let polyline = read("0~LWPOLYLINE~90~3~70~0~10~-1~20~0~42~1~10~-3~20~0~10~-3~20~5~210~0~220~0~230~-1~");
+        assert_eq!(polyline, read("0~LWPOLYLINE~90~3~70~0~10~1~20~0~42~-1~10~3~20~0~10~3~20~5~"));
+        assert!(
+            matches!(polyline.as_slice(), [Geom2::Arc { c, a, b }, Geom2::Line(p, q)]
+                if near(*c, 2.0, 0.0) && near(*a, 3.0, 0.0) && near(*b, 1.0, 0.0) && near(*p, 3.0, 0.0) && near(*q, 3.0, 5.0)),
+            "{polyline:?}"
+        );
+    }
+
     #[test]
     fn existing_input_byte_cap_is_inclusive_before_parsing() {
         let prefix = "0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n999\n";
