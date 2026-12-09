@@ -6170,6 +6170,78 @@ fn counterbore_for_a_cap_screw_head() {
     assert!(rel(v3 - volume(&mut s), removed(4.5, 9.0, 5.0)) < 1e-3);
 }
 
+/// #17948: a clearance hole keeps the bolt it was sized for (the size and fit as the table lists
+/// them, and the head by its standard), so an edit can size it again: a redefine for M5 drills the
+/// M5 hole and counterbore. ISO 273 normal fit: M3 3.4 mm, M5 5.5 mm; ISO 4762 heads (M3 dk 5.5,
+/// k 3; M5 dk 8.5, k 5) with the 0.5 mm gap: counterbores Ø6.5 × 3.5 and Ø9.5 × 5.5. The record
+/// never resizes the hole by itself; a hole made from its numbers has none; `timeline.edit` can't
+/// change it.
+#[test]
+fn a_clearance_hole_keeps_the_bolt_it_was_sized_for() {
+    use solidcraft_doc::{FeatureKind, HoleClearance, HoleKind};
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10}));
+    // The size written with its pitch, the fit and the head by their other names.
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 20, 10], "clearance": "m3x0.5", "fit": "medium", "head": "socket_head_cap_screw", "name": "Bolt"}),
+    );
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [30, 20, 10], "diameter": 4, "type": "counterbore", "cb_diameter": 8, "cb_depth": 3, "name": "Plain"}),
+    );
+    let mm = |s: &Session, e: &solidcraft_doc::Expr| (s.doc.eval(e, solidcraft_doc::expr::Kind::Length).unwrap() * 1e6).round() / 1e6;
+    let hole = |s: &Session, name: &str| {
+        let f = s.doc.features.iter().find(|f| f.name == name).unwrap();
+        match &f.kind {
+            FeatureKind::Hole { clearance, diameter, hole: HoleKind::Counterbore { cb_diameter, cb_depth, .. }, .. } => {
+                (clearance.clone(), [mm(s, diameter), mm(s, cb_diameter), mm(s, cb_depth)])
+            }
+            other => panic!("{name}: not a counterbore: {other:?}"),
+        }
+    };
+    let bolt = |size: &str| Some(HoleClearance { size: size.into(), fit: "normal".into(), head: Some("ISO 4762".into()) });
+    assert_eq!(hole(&s, "Bolt"), (bolt("M3"), [3.4, 6.5, 3.5]));
+    assert_eq!(hole(&s, "Plain"), (None, [4.0, 8.0, 3.0]));
+    let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let record = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "Bolt").map(|f| f["clearance"].clone());
+    assert_eq!(record, Some(json!({"size": "M3", "fit": "normal", "head": "ISO 4762"})));
+    // An edit of its numbers keeps the record and resizes nothing else.
+    run(&mut s, "timeline.edit", json!({"feature": "Bolt", "set": {"diameter": "3.6 mm"}}));
+    assert_eq!(hole(&s, "Bolt"), (bolt("M3"), [3.6, 6.5, 3.5]));
+    let refused =
+        s.execute("timeline.edit", &json!({"feature": "Bolt", "set": {"clearance": {"size": "M5", "fit": "normal"}}})).unwrap_err().to_string();
+    assert!(refused.contains("timeline.redefine"), "{refused}");
+    assert_eq!(hole(&s, "Bolt"), (bolt("M3"), [3.6, 6.5, 3.5]));
+    // A new bolt: the hole and its counterbore are the M5's.
+    let v = volume(&mut s);
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "Bolt", "command": "solid.hole", "params": {"position": [10, 20, 10], "clearance": "M5", "head": "ISO 4762"}}),
+    );
+    assert_eq!(hole(&s, "Bolt"), (bolt("M5"), [5.5, 9.5, 5.5]));
+    let removed = |hole: f64, cb: f64, k: f64| PI / 4.0 * (hole * hole * (10.0 - k) + cb * cb * k);
+    assert!(rel(v - volume(&mut s), removed(5.5, 9.5, 5.5) - removed(3.6, 6.5, 3.5)) < 1e-3);
+    // `clearance: null` takes the record away and leaves the hole as it is.
+    run(&mut s, "timeline.edit", json!({"feature": "Bolt", "set": {"clearance": null}}));
+    assert_eq!(hole(&s, "Bolt"), (None, [5.5, 9.5, 5.5]));
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "Bolt", "command": "solid.hole", "params": {"position": [10, 20, 10], "clearance": "M5", "head": "ISO 4762"}}),
+    );
+    // Redefined from its numbers, it is no clearance hole any more.
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "Bolt", "command": "solid.hole", "params": {"position": [10, 20, 10], "diameter": 5.5, "type": "counterbore", "cb_diameter": 9.5, "cb_depth": 5.5}}),
+    );
+    assert_eq!(hole(&s, "Bolt"), (None, [5.5, 9.5, 5.5]));
+}
+
 /// #17728: a countersunk screw's head (ISO 10642) gets a 90° countersink as wide as its head plus
 /// `head_gap` each side, so the head sits `head_gap` below the face.
 #[test]
