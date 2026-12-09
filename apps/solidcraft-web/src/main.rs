@@ -2039,6 +2039,19 @@ mod tests {
     }
 
     #[test]
+    fn f11_is_left_to_the_browser_and_the_app_keeps_its_own_keys() {
+        // F11 is the browser's fullscreen key, so the page leaves it to the browser: taking it
+        // as well made one press both go fullscreen and enter Clean Window, and the next press
+        // only left fullscreen (#26128).
+        assert!(browser_owns_key("F11", false));
+        // Ctrl+Tab and Ctrl+Shift+Tab (the event's key is "Tab" either way) switch browser tabs.
+        assert!(browser_owns_key("Tab", true));
+        // Tab and Shift+Tab move between the app's fields; Ctrl with other keys stays the app's.
+        assert!(!browser_owns_key("Tab", false));
+        assert!(!browser_owns_key("s", true));
+    }
+
+    #[test]
     fn ctrl_w_closes_the_design_not_the_tab() {
         // Ctrl+W and ⌘W (either case of the key) close the design shown.
         assert!(closes_design("w", true, false, false, true));
