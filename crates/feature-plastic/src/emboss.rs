@@ -668,7 +668,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
         let (rec, alo, ahi) = turned.unwrap_or((rec, alo, ahi));
         // A partial outside wall carries the wrap on onto the planes tangent to it (#5358).
         let flats = if whole.is_none() && outside && outline.is_none() {
-            flat::tangent_flats(&rec, &surfaces, fi, &flat::Axes { o, axis, radial, tangent, r }, (alo, ahi), (lo, hi), tol)
+            flat::tangent_flats(body, &surfaces, fi, &flat::Axes { o, axis, radial, tangent, r }, (alo, ahi), (lo, hi), tol)
         } else {
             Vec::new()
         };

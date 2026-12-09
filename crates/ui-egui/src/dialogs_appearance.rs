@@ -493,17 +493,9 @@ fn live_if_changed(app: &mut SolveApp, k: &mut Ap, inputs: &[SelInput], before: 
     }
 }
 
-/// The dialog's rows (after the Objects input); applies drops and Apply at once, and previews a
-/// changed look on the picked objects.
-pub(crate) fn rows(
-    app: &mut SolveApp,
-    host: &mut impl ToolBody,
-    k: &mut Ap,
-    inputs: &mut [SelInput],
-    drafts: &mut crate::dialogs::ModeDrafts,
-) -> bool {
-    let before = look_state(k);
-    // Apply To: bodies or faces (the input follows).
+/// Apply To: bodies or faces, or the component the Browser handed over. It sits above the Objects
+/// input, which follows it (#29019).
+pub(crate) fn apply_to_row(host: &mut impl ToolBody, k: &mut Ap, inputs: &mut [SelInput], drafts: &mut crate::dialogs::ModeDrafts) {
     if let Some(component) = &k.component {
         let mut switch = false;
         host.show([
@@ -524,6 +516,12 @@ pub(crate) fn rows(
             }
         }
     }
+}
+
+/// The dialog's rows (after the Objects input); applies drops and Apply at once, and previews a
+/// changed look on the picked objects.
+pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[SelInput]) -> bool {
+    let before = look_state(k);
     let previous = (k.color, k.opacity);
     let caption = k.look.clone().unwrap_or_else(|| hex(k.color));
     let pbr = k.pbr.is_some();
@@ -1058,6 +1056,9 @@ mod tests {
         for label in ["Bodies", "Apply To", "Colour", "Opacity", "Surface response", "Library", "Search"] {
             assert!(crate::scenario::rect_of(&format!("dialog:row:{label}")).is_some(), "missing row {label}");
         }
+        // Apply To says what the selection below it takes, so it comes first (#29019).
+        let top = |label: &str| crate::scenario::rect_of(&format!("dialog:row:{label}")).unwrap().min.y;
+        assert!(top("Apply To") < top("Bodies"), "Apply To sits above the selection it changes");
         h.step(&json!({"click":{"handle":"dialog:Apply To"}})).unwrap();
         h.frames(2);
         for option in ["Bodies", "Faces"] {

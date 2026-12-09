@@ -11396,6 +11396,7 @@ pub fn select_profiles(ss: &SolvedSketch, sel: &ProfileSel) -> Result<Vec<Region
         | ProfileSel::WholeBoundaries { .. }
         | ProfileSel::TextRegions { .. }
         | ProfileSel::LinkedFaces { .. }
+        | ProfileSel::Mixed { .. }
         | ProfileSel::SidedCurves { .. } => crate::profile_selection_indices_lenient(ss, sel)?
             .0
             .into_iter()
@@ -13197,10 +13198,10 @@ fn unrecorded_touches(pieces: &[Body], touches: &[Vec<usize>]) -> Result<Vec<[us
 
 /// Which of `groups` (of positions in `mb`'s material regions) hold material of the body named
 /// as `mb` before the feature: a face of theirs came from one of its faces. `None` where the
-/// body's lineage is not known.
+/// body's lineage is not known or its record cannot be read.
 fn groups_from_body(mb: &ModelBody, groups: &[Vec<usize>]) -> Option<Vec<bool>> {
     let from = mb.lineage()?.faces_from_body(&mb.name);
-    let record = mb.body.record();
+    let record = mb.body.try_record().ok()?;
     let regions = record.material_regions();
     let holds = |k: usize| {
         let shells = regions.get(k).and_then(|&r| record.regions.get(r)).map(|r| r.shells.as_slice()).unwrap_or_default();
@@ -26064,7 +26065,8 @@ fn edge_pick(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) -> kernel:
         return kernel::points::EdgeEnd::NotEdge;
     }
     let reach = pick_reach(st, face);
-    kernel::points::edge_end(b.body.record(), [p.x, p.y, p.z], [n.x, n.y, n.z], reach).unwrap_or(kernel::points::EdgeEnd::NotEdge)
+    let Ok(record) = b.body.try_record() else { return kernel::points::EdgeEnd::NotEdge };
+    kernel::points::edge_end(record, [p.x, p.y, p.z], [n.x, n.y, n.z], reach).unwrap_or(kernel::points::EdgeEnd::NotEdge)
 }
 
 /// The body of `face` when that face is not a plane (with `n`: not a plane square to `n`), so To
@@ -29945,9 +29947,32 @@ fn construction_state<'a>(doc: &Document, st: &'a ModelState, comp: u64) -> Resu
     if comp == 0 && !doc.occurrences.is_empty() {
         // Where the design has each body: what is built on it must not depend on the pose a
         // flexible subassembly stands in (`Document::placements_as_designed`).
-        return Ok(std::borrow::Cow::Owned(world_state_as_designed(doc, st)?));
+        return Ok(std::borrow::Cow::Owned(designed_world_reusing(doc, st)?));
     }
     state_in_frame(doc, st, comp)
+}
+
+/// [`world_state_as_designed`] for [`construction_state`], placing again only the bodies its last
+/// call in this evaluation did not place. Each root construction, Move turn and pattern on an edge
+/// of a design with components built the whole placed model afresh, one B-rep transform per placed
+/// body, though the bodies of the components rarely change between two of them (#28144).
+///
+/// The model is the one placing every body gives: a body is taken from the evaluator's
+/// [`FrameBodies`] only when it is the very same body (its shared mesh and data, colour, paint and
+/// split lines) under the very same matrix, bit for bit ([`PlacedBodies::taken`], as
+/// [`world_state_reusing`] does for the model shown), and placing a body reads nothing else; every
+/// other part of the model (names, frames, sketches, constructions, threads) is worked out again.
+/// A body that fails to be placed is never kept, so it fails again with the same error.
+fn designed_world_reusing(doc: &Document, st: &ModelState) -> Result<ModelState> {
+    let cache = st.frame_bodies.upgrade();
+    // Not held while the bodies are placed: copies of the evaluator may share the cache, and one
+    // that finds it taken places its bodies afresh.
+    let mut placed = cache.as_ref().map(|c| std::mem::take(&mut c.lock().unwrap_or_else(|e| e.into_inner()).designed)).unwrap_or_default();
+    let world = world_state_placed(doc, st, &mut placed, doc.placements_as_designed(), false);
+    if let Some(c) = &cache {
+        c.lock().unwrap_or_else(|e| e.into_inner()).designed = placed;
+    }
+    world
 }
 
 /// The line a Move's turn picked on the edge or round face `about` turns about now: where `about`
@@ -30716,6 +30741,9 @@ pub(crate) struct FrameBodies {
     pending: bool,
     /// Entries changed since the last superseded-form release sweep.
     dirty: bool,
+    /// The bodies the last [`construction_state`] of this evaluation placed where the design has
+    /// them ([`designed_world_reusing`]). An evaluation starts without them.
+    designed: PlacedBodies,
 }
 
 impl FrameBodies {
@@ -30725,10 +30753,11 @@ impl FrameBodies {
     /// An evaluation begins; its generation starts when it first moves a body.
     pub(crate) fn next_generation(&mut self) {
         self.pending = true;
+        self.designed = PlacedBodies::default();
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.now.by_source.is_empty() && self.before.by_source.is_empty()
+        self.now.by_source.is_empty() && self.before.by_source.is_empty() && self.designed.by_source.is_empty()
     }
 
     pub(crate) fn take_dirty(&mut self) -> bool {
@@ -30739,7 +30768,7 @@ impl FrameBodies {
     /// `keep_ids` (the model's active and rolled-back states).
     pub(crate) fn release_superseded(&self, keep_ids: &std::collections::HashSet<usize>) {
         self.before.release_superseded(keep_ids);
-        for (source, moved) in self.now.by_source.values() {
+        for (source, moved) in self.now.by_source.values().chain(self.designed.by_source.values()) {
             if !keep_ids.contains(&source.body.solid_id()) && !keep_ids.contains(&moved.body.solid_id()) {
                 moved.body.release_kernel_form();
             }
@@ -30750,6 +30779,7 @@ impl FrameBodies {
     pub(crate) fn release_kernel_forms(&self) {
         self.now.release_kernel_forms();
         self.before.release_kernel_forms();
+        self.designed.release_kernel_forms();
     }
 
     fn begin(&mut self) {
@@ -30935,6 +30965,8 @@ fn world_state_placed(
     // command in a design with placed components more than the copies.
     let reused: Vec<_> = jobs.iter().map(|(b, bm, name)| placed_before.taken(b, bm, name)).collect();
     let fresh: Vec<_> = jobs.iter().zip(&reused).filter(|(_, r)| r.is_none()).map(|(job, _)| job).collect();
+    #[cfg(test)]
+    cost_tests::construction_state::count_placed(fresh.len());
     let mut placed_fresh = kernel::map_on_threads(&fresh, 16, |(b, bm, name)| placed_before.placed(b, bm, name.clone())).into_iter();
     let mut moved = reused.into_iter().map(|r| match r {
         Some(placed) => Some(Ok(placed)),
