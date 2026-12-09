@@ -693,6 +693,8 @@ jobs:
           cargo test -p xtask skills --locked
       - name: Design format pending changes
         run: bash scripts/test-format-pending.sh
+      - name: Kernel result pending changes
+        run: bash scripts/test-result-versions-pending.sh
       - name: Web app offline use and updates (headless Chrome)
         # Not blocking while #14591 is open: the check "the open v3 page was given another build's
         # file after the update" fails in about one queue batch in a few, with no PR to blame. A
@@ -915,7 +917,7 @@ jobs:
           # Pull requests archive only the affected packages (scripts/ci/affected.py).
           scope=(--workspace)
           if [ "$FULL" != true ]; then scope=(); for p in $PACKAGES; do scope+=(-p "$p"); done; fi
-          cargo nextest archive "${scope[@]}" --cargo-profile ci --locked --archive-file tests.tar.zst
+          cargo nextest archive "${scope[@]}" --lib --bins --tests --cargo-profile ci --locked --archive-file tests.tar.zst
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextest-archive
@@ -1027,7 +1029,7 @@ jobs:
           tool: cargo-nextest
       - name: Build the tests for the target/ disk (a push to main the queue already tested)
         if: needs.changes.outputs.warm == 'true'
-        run: cargo nextest run --workspace --cargo-profile ci --locked --no-run
+        run: cargo nextest run --workspace --lib --bins --tests --cargo-profile ci --locked --no-run
       - name: Run tests
         if: needs.changes.outputs.warm != 'true'
         env:
@@ -1080,7 +1082,10 @@ jobs:
           # that passes. nextest's exit code 100 is "tests failed"; any other is its own error
           # (a build error, a bad filter) and fails the step at once.
           status=0
-          cargo nextest run "${scope[@]}" --cargo-profile ci --locked --profile ci --no-tests=pass \
+          # Test targets only (--lib --bins --tests): no example has tests, and building the
+          # workspace's ~100 examples (85 in solidcraft-gpu) only linked binaries nothing runs.
+          # Clippy (--all-targets) still checks that every example compiles.
+          cargo nextest run "${scope[@]}" --lib --bins --tests --cargo-profile ci --locked --profile ci --no-tests=pass \
             --ignore-default-filter -E "($base) & not ($excluded)" || status=$?
           if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
           cargo xtask known-failing --junit "$junit" --nextest-exit "$status"
@@ -1404,7 +1409,12 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: doc-tests
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
+          # Only this job's own later runs on main read what it saves: pull requests skip it, and the
+          # merge queue's batch/* pushes cannot read main's cache on Blacksmith (no default-branch
+          # fallback for push events). Those saves, 1.6-2 GB a push, were most of what filled the
+          # repository's cache store, which then dropped every entry within about 1.5 hours,
+          # including the ones pull requests restore. The job keeps its compiler cache (sticky disk).
+          save-if: false
       - name: Set up compiler cache
         id: sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
@@ -1473,7 +1483,12 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: oracle
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
+          # Only this job's own later runs on main read what it saves: pull requests skip it, and the
+          # merge queue's batch/* pushes cannot read main's cache on Blacksmith (no default-branch
+          # fallback for push events). Those saves, 1.6-2 GB a push, were most of what filled the
+          # repository's cache store, which then dropped every entry within about 1.5 hours,
+          # including the ones pull requests restore. The job keeps its compiler cache (sticky disk).
+          save-if: false
       - name: Set up compiler cache
         id: sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
@@ -1534,12 +1549,16 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: windows-fxc
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
+          # No run ever restores what this job saves: it runs only in the merge queue (batch/* pushes,
+          # which cannot read main's cache on Blacksmith) and nightly, and the store drops entries
+          # within about 1.5 hours, long before the next night.
+          save-if: false
       # One test at a time: WARP's shader JIT crashes now and then (a null read in
       # d3d10warp.dll's JIT optimizer, about 1 run in 60) when several devices compile compute
       # pipelines at once, which the parallel tests do. Minidumps showed it in WARP itself, not
       # in SolidCraft or FXC; serial runs never hit it.
-      - run: cargo test -p solidcraft-gpu --profile ci --locked -- --test-threads=1
+      # Test targets only: the crate's 85 examples have no tests (clippy checks they compile).
+      - run: cargo test -p solidcraft-gpu --lib --bins --tests --profile ci --locked -- --test-threads=1
 
   # The Windows app starts D3D12 first and only the backend it uses (a Vulkan driver crashed the
   # app at startup on Intel). Start the real app on the runner (its D3D12 adapter is WARP) with
@@ -1561,14 +1580,23 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: windows-build
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
+          # No run ever restores what this job saves: it runs only in the merge queue (batch/* pushes,
+          # which cannot read main's cache on Blacksmith) and nightly, and the store drops entries
+          # within about 1.5 hours, long before the next night.
+          save-if: false
       - name: Backend order and probing on Windows
         run: cargo test -p solidcraft --profile ci --locked -- startup::tests gpu_probe::tests native_crash::tests native_frame::tests
       # On Windows a reset loses the reply sent before it, so only here does this test see one (#10967).
       - name: Control channel refusals on Windows
         run: cargo test -p solidcraft-control --profile ci --locked -- server::tests::a_connection_past_the_limit_reads_why
+      # With the feature its tests turn on (the app's dev-dependency on solidcraft-ui-kit enables
+      # `test-support`, which only adds test helpers), so this reuses the test step's build instead
+      # of compiling solidcraft-ui-kit, solidcraft-look, solidcraft-ui-egui and the app again
+      # (3-4.5 minutes on this runner). ui-kit is selected too: the app reaches it only through
+      # solidcraft-ui-egui outside its tests, and `--features dep/feature` reaches only a selected
+      # package or a direct dependency, so without `-p solidcraft-ui-kit` the feature was dropped.
       - name: Build the app
-        run: cargo build -p solidcraft --profile ci --locked
+        run: cargo build -p solidcraft -p solidcraft-ui-kit --profile ci --locked --features solidcraft-ui-kit/test-support
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-app
@@ -1620,7 +1648,7 @@ jobs:
       batch_base: ${{ needs.changes.outputs.batch_base }}
     permissions:
       contents: read
-      # The rig's speed and quality gate downloads main's recorded results (another run's artifacts).
+      # The rig's result-number check downloads main's recorded results (another run's artifacts).
       actions: read
 
   # A build without the `usage-stats` feature (distribution packagers, universities; see

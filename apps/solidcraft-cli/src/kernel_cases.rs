@@ -1328,6 +1328,7 @@ mod tests {
     /// (two per side) with no open edge, and its commands call into the kernel.
     #[test]
     fn a_case_reports_its_work_and_mesh() {
+        solidcraft_engine_app::install();
         let root = std::env::temp_dir().join(format!("kc-work-{}", std::process::id()));
         let dir = case_dir(
             &root,
@@ -1352,6 +1353,7 @@ mod tests {
     /// counting costs little: the same cylinder gives fewer triangles without `watertight`.
     #[test]
     fn the_counted_mesh_is_coarse_unless_the_case_asks() {
+        solidcraft_engine_app::install();
         let root = std::env::temp_dir().join(format!("kc-tally-{}", std::process::id()));
         let triangles = |name: &str, want: Value| {
             let dir = case_dir(
@@ -1530,7 +1532,7 @@ mod tests {
 
     #[test]
     fn construction_is_graded_as_the_point_line_or_plane_it_is() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         let script = json!({"commands": [
             {"command": "construct.point.three_planes", "params": {"a": "XY", "b": "XZ", "c": "YZ", "name": "Pin"}},
             {"command": "construct.axis.two_planes", "params": {"a": "XZ", "b": "YZ", "name": "Spine"}},

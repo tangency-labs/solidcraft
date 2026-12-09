@@ -180,10 +180,14 @@ pub fn tiled_final_host() -> Result<ImageHost> {
     let base = Executor { gpu, caustic: None, workload: Workload::TiledFinal, brush: Vec::new(), layout: None };
     ImageHost::with_executor(Arc::new(TiledExecutor { base }))
 }
-struct TiledExecutor {
+pub(super) struct TiledExecutor {
     base: Executor,
 }
 impl TiledExecutor {
+    pub(super) fn new(base: Executor) -> Self {
+        Self { base }
+    }
+
     fn layout(request: &ImageRequest, mut options: JobOptions) -> Result<(FilmPlan, ImageRequest, JobOptions)> {
         options.validate()?;
         let plan = FilmPlan::new(request.width, request.height, options.supersampling)?;
@@ -265,6 +269,29 @@ impl ImageExecutor for TiledExecutor {
         cancel.check()
     }
     fn begin(&self, scene: ProductScene, request: ImageRequest, options: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
+        self.begin_inner(scene, request, options, cancel, false)
+    }
+}
+
+impl TiledExecutor {
+    pub(super) fn begin_progressive(
+        &self,
+        scene: ProductScene,
+        request: ImageRequest,
+        options: JobOptions,
+        cancel: CancelToken,
+    ) -> Result<Box<dyn ImageWork>> {
+        self.begin_inner(scene, request, options, cancel, true)
+    }
+
+    fn begin_inner(
+        &self,
+        scene: ProductScene,
+        request: ImageRequest,
+        options: JobOptions,
+        cancel: CancelToken,
+        progressive: bool,
+    ) -> Result<Box<dyn ImageWork>> {
         let (plan, tile, local_options) = Self::layout(&request, options)?;
         self.admit(&scene, &request, options)?;
         let (run, studio, sun, rgb, glass) = prepare_run(&self.base, &scene, &request, &tile, local_options, plan, &cancel)?;
@@ -311,6 +338,8 @@ impl ImageExecutor for TiledExecutor {
             y: 0,
             finished_tiles: 0,
             band_row: None,
+            provisional: (progressive && local_options.samples > 3).then_some(Provisional::default()),
+            preview: None,
         }))
     }
 }
@@ -338,6 +367,23 @@ fn merge_tile(plan: FilmPlan, x: u32, w: u32, h: u32, raw: &[[f32; 4]], band: &m
     }
 }
 
+#[derive(Default)]
+struct Provisional {
+    request: Option<ImageRequest>,
+    checkpoint: Option<(u32, PngTask)>,
+}
+
+fn provisional_size(output: [u32; 2], capacity: u32) -> [u32; 2] {
+    // Scale both dimensions by a common power of two; the camera uses the
+    // original sensor aspect, including when integer dimensions round down.
+    let [mut w, mut h] = output;
+    while w * h > capacity {
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    [w, h]
+}
+
 struct TiledWork {
     run: Option<Run>,
     studio: Studio,
@@ -359,8 +405,46 @@ struct TiledWork {
     y: u32,
     finished_tiles: u32,
     band_row: Option<u32>,
+    provisional: Option<Provisional>,
+    preview: Option<ImageWorkPreview>,
 }
 impl TiledWork {
+    fn provisional_step(&mut self, units: usize) -> Result<()> {
+        let mut state = self.provisional.take().ok_or_else(|| JobError::new(ErrorCode::Internal, "missing provisional render state"))?;
+        let run = self.run.as_mut().ok_or_else(|| JobError::new(ErrorCode::Internal, "missing provisional tile run"))?;
+        if let Some((sample, mut png)) = state.checkpoint.take() {
+            match png.step(units)? {
+                TaskPoll::Complete(png) => self.preview = Some(ImageWorkPreview { png, samples_per_pixel: sample }),
+                TaskPoll::Pending(_) => state.checkpoint = Some((sample, png)),
+            }
+        } else {
+            if state.request.is_none() {
+                let mut request = self.request.clone();
+                let [tw, th] = self.plan.sampled_tile_size();
+                [request.width, request.height] = provisional_size(self.plan.output, tw * th);
+                let [w, h] = [request.width, request.height];
+                let camera =
+                    camera_window_aspect(&request, self.options, &self.studio, self.sun, self.rgb, &self.glass, [w, h, 0, 0], self.plan.output)?;
+                run.reset_tile(&camera, w * h).map_err(device_error)?;
+                state.request = Some(request);
+            }
+            run.pass().map_err(device_error)?;
+            if matches!(run.sample, 3 | 12) {
+                let request = state.request.as_ref().ok_or_else(|| JobError::new(ErrorCode::Internal, "missing provisional checkpoint raster"))?;
+                let raw = run.snapshot().map_err(device_error)?;
+                state.checkpoint = Some((run.sample, encode_png(request, self.options, &raw, &self.cancel)?));
+            }
+        }
+        let last = if self.options.samples > 12 { 12 } else { 3 };
+        if state.checkpoint.is_none() && run.sample == last {
+            let [w, h] = self.plan.tile;
+            self.reset_tile(w, h)?;
+        } else {
+            self.provisional = Some(state);
+        }
+        Ok(())
+    }
+
     fn trace_progress(&self, sample: u32) -> TaskPoll {
         TaskPoll::Pending(Progress {
             phase: Phase::Running,
@@ -388,11 +472,18 @@ impl TiledWork {
     }
 }
 impl ImageWork for TiledWork {
+    fn take_preview(&mut self) -> Option<ImageWorkPreview> {
+        self.preview.take()
+    }
     fn take_linear_exr(&mut self) -> Option<Vec<u8>> {
         self.exr_bytes.take()
     }
     fn step(&mut self, units: usize) -> Result<TaskPoll> {
         self.cancel.check()?;
+        if self.provisional.is_some() {
+            self.provisional_step(units)?;
+            return Ok(self.trace_progress(0));
+        }
         if let Some(png) = &mut self.png {
             return png.step(units);
         }
@@ -458,6 +549,14 @@ mod tests {
         assert_eq!(p.sampled_tile_size(), [512, 256]);
         assert_eq!(p.tile_count(), 1020);
         assert!(p.scanline_band_bytes() <= 16 << 20);
+    }
+
+    #[test]
+    fn provisional_raster_covers_whole_sensor_within_tile_allocation() {
+        assert_eq!(provisional_size([7680, 4320], 131_072), [480, 270]);
+        assert_eq!(provisional_size([3840, 2160], 32_768), [240, 135]);
+        assert_eq!(provisional_size([1, 8192], 320), [1, 256]);
+        assert_eq!(provisional_size([8, 8], 64), [8, 8]);
     }
 
     #[test]

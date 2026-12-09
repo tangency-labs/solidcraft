@@ -76,9 +76,11 @@ fn look(s: &Session) -> Look {
         }
     }
     // In its own part's frame: an origin that turns over on its part is a lost reference; a part
-    // the joints place anew is only its consequence.
+    // the joints place anew is only its consequence. The bodies are grouped by component once for
+    // every origin, as the solver groups them.
+    let origins = solidcraft_doc::joints::OriginResolver::new(&s.doc, &st);
     let frame = |o: &solidcraft_doc::joints::JointOrigin, joint: Option<&solidcraft_doc::joints::Joint>| -> std::result::Result<Frame, String> {
-        let f = solidcraft_doc::joints::resolve_origin(&s.doc, &st, o).map_err(|e| e.to_string())?;
+        let f = origins.resolve(o).map_err(|e| e.to_string())?;
         let f = joint.map_or(f, |j| j.offset_frame_a(f));
         Ok((Vec3::new(f[3][0], f[3][1], f[3][2]), Vec3::new(f[2][0], f[2][1], f[2][2])))
     };

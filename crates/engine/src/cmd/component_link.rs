@@ -89,7 +89,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "path: a .sc design, or a file an installed importer plugin reads (format?: its plugin.entry, default the importer that claims the extension; options?: its declared options) → a new component linked to it, holding its solid bodies as placed in that design, its canvases and decals where the design shows them, and a copy of its design properties; \
          document?: the design itself, as its JSON, for a design open in the session that has no file yet: its bodies come in as they are and the link names no file (not with path); \
-         configuration?: a row name or id (null or omitted: the saved source state); parameters?: {name: expression} values to build the design with on top of the row (kept with the link; refused outside the limits the design declares); name? (default: the design's name); parent?: component id or name (default: the active one); \
+         configuration?: a row name or id (null or omitted: the saved source state); configuration_identity?: expected row creation identity, an unsigned integer or null for a legacy row without one (requires an explicit non-null configuration; omitted: unchecked); \
+         parameters?: {name: expression} values to build the design with on top of the row (kept with the link; refused outside the limits the design declares); \
+         name? (default: the design's name); parent?: component id or name (default: the active one); \
          translate?: [x,y,z] in mm from the destination parent's origin (default [0,0,0], also with reuse); \
          axis?: [x,y,z], angle?: radians or \"30 deg\", origin?: [x,y,z]; \
          matrix?: [12 or 16 numbers] (row-major 3x4 or 4x4, its translation column numbers or length expressions) or to_matrix?: [12 or 16 numbers]; \
@@ -1992,19 +1994,24 @@ fn configuration_key<'a>(p: &'a Value, default: Option<u64>, cmd: &str) -> Resul
 }
 
 /// Resolve a name once. Links keep the row's stable id through source row renames.
-fn configuration_id(bytes: &[u8], key: Option<RowKey<'_>>) -> Result<Option<SelectedConfiguration>> {
+fn configuration_id(bytes: &[u8], key: Option<RowKey<'_>>, expected: Option<Option<u64>>) -> Result<Option<SelectedConfiguration>> {
     let Some(key) = key else { return Ok(None) };
     let doc = solidcraft_io::read_design(bytes).map_err(|e| EngineError::Other(e.to_string()))?;
-    doc.configs
+    let selected = doc
+        .configs
         .row(key)
-        .map(|row| Some(SelectedConfiguration { row: Some(row.id), identity: doc.configs.row_identity(row.id), parameters: None }))
-        .ok_or_else(|| EngineError::Other(format!("configuration `{key}` does not exist in the source design")))
+        .map(|row| SelectedConfiguration { row: Some(row.id), identity: doc.configs.row_identity(row.id), parameters: None })
+        .ok_or_else(|| EngineError::Other(format!("configuration `{key}` does not exist in the source design")))?;
+    if expected.is_some_and(|identity| identity != selected.identity) {
+        return Err(EngineError::Other(format!("configuration `{key}` was replaced; select a configuration again")));
+    }
+    Ok(Some(selected))
 }
 
 /// Validate a generator preview with the same source selection and evaluation as insertion.
 pub(super) fn validate_generator(s: &Session, file: &Path, row: Option<&str>, parameters: &std::collections::BTreeMap<String, String>) -> Result<()> {
     let bytes = read_link(file, s.path.as_deref(), false)?;
-    let selected = configuration_id(&bytes, row.map(RowKey::Name))?;
+    let selected = configuration_id(&bytes, row.map(RowKey::Name), None)?;
     let selected = with_parameters(selected, parameters);
     design_bodies(&Source::File(file.to_path_buf()), &bytes, selected, s.validation(), false, false)?;
     Ok(())
@@ -2875,7 +2882,7 @@ fn design_images(part: &Session, shown: &str) -> LinkedImages {
             Some(k) => {
                 // The frame unmirrored: a mirrored image's bottom-left corner is its bottom-right.
                 let (bl, br, tl) = if c.flip { (k[1], k[0], k[2]) } else { (k[0], k[1], k[3]) };
-                let [w, h] = c.pixels;
+                let [w, h] = c.shown_pixels();
                 let aspect = if w == 0 { 1.0 } else { f64::from(h) / f64::from(w) };
                 let at = |p: cad_values::Vec3| [p.x, p.y, p.z];
                 let (Some(plane), Some((width, stretched))) =
@@ -4073,6 +4080,18 @@ fn placement_transform(s: &Session, p: &Value, cmd: &str) -> Result<(solidcraft_
     Ok((transform, None))
 }
 
+fn expected_configuration_identity(p: &Value, cmd: &str) -> Result<Option<Option<u64>>> {
+    let expected_identity = match p.get("configuration_identity") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(value) => Some(Some(value.as_u64().ok_or_else(|| bad(cmd, "`configuration_identity` must be an unsigned integer or null"))?)),
+    };
+    if expected_identity.is_some() && p.get("configuration").is_none_or(Value::is_null) {
+        return Err(bad(cmd, "`configuration_identity` requires an explicit, non-null `configuration`"));
+    }
+    Ok(expected_identity)
+}
+
 /// `component.insert_design`: links a design file in as a new component, or with `reuse` as one
 /// more occurrence of a component already linked to that file, when there is one.
 pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
@@ -4087,6 +4106,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("unknown parameter `{key}`")));
         }
     }
+    let expected_identity = expected_configuration_identity(p, cmd)?;
     let given_parameters = link_parameters(p, &std::collections::BTreeMap::new(), cmd)?;
     // The design to link: a file, or the design the caller holds in memory (one open in this
     // session that has no file yet, #16829).
@@ -4160,7 +4180,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let configuration = match &selected_bytes {
-        Some(bytes) => configuration_id(bytes, selection).map_err(|e| bad(cmd, e.to_string()))?,
+        Some(bytes) => configuration_id(bytes, selection, expected_identity).map_err(|e| bad(cmd, e.to_string()))?,
         None => None,
     };
     let configuration = with_parameters(configuration, &given_parameters);
@@ -6204,13 +6224,14 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     link_refused(s.path.as_deref(), given).map_err(|e| bad(cmd, e.to_string()))?;
     let same_source = same_link_source(s, &link, &file);
     let selection = configuration_key(p, if same_source { link.configuration } else { None }, cmd)?;
+    let expected_identity = expected_configuration_identity(p, cmd)?;
     // The same path, an alias of this assembly, or a design that links back to it by any chain
     // is refused: the one cycle rule Insert Design and Update Links use too.
     let bytes = read_link_checked(&file, s.path.as_deref()).map_err(|e| match e {
         EngineError::LinkCycle { .. } => e,
         _ => bad(cmd, e.to_string()),
     })?;
-    let configuration = configuration_id(&bytes, selection).map_err(|e| bad(cmd, e.to_string()))?;
+    let configuration = configuration_id(&bytes, selection, expected_identity).map_err(|e| bad(cmd, e.to_string()))?;
     let no_parameters = std::collections::BTreeMap::new();
     let configuration = with_parameters(configuration, &link_parameters(p, if same_source { &link.parameters } else { &no_parameters }, cmd)?);
     if same_source && p.get("configuration").is_none() && configuration.and_then(|c| c.identity) != link.configuration_identity {
@@ -6266,24 +6287,18 @@ fn sync_names(s: &mut Session, comp: u64, feature: u64, source_name: &str, sourc
         s.model.result(feature).map(|r| r.state.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect()).unwrap_or_default();
     let slots = s.doc.feature(feature).map(|f| f.body_name_slots(made.len())).unwrap_or_default();
     let alive: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect();
-    let survivors = made.iter().zip(slots).filter(|(name, _)| alive.contains(name));
-    for (old, slot) in survivors.map(|(n, slot)| (n.clone(), slot)).collect::<Vec<_>>() {
-        let old = &old;
-        let Some(target) = source.get(slot).map(|n| n.trim()).filter(|n| !n.is_empty()) else { continue };
-        if old == target {
-            continue;
-        }
-        let before = s.doc.clone();
-        // Syncing a linked body's name doesn't move a body local history removed (#28147).
-        match super::browser::rename_one(s, "component.relink", old, target, false) {
-            Ok(_) => s.refresh(),
-            Err(e) => {
-                s.doc = before;
-                s.refresh();
-                warnings.push(format!("body {old} keeps its name instead of {target}: {e}"));
-            }
-        }
-    }
+    let candidates: Vec<(String, usize, String)> = made
+        .iter()
+        .zip(slots)
+        .filter(|(name, _)| alive.contains(name))
+        .filter_map(|(old, slot)| {
+            let target = source.get(slot).map(|n| n.trim()).filter(|n| !n.is_empty())?;
+            (old != target).then(|| (old.clone(), slot, target.to_string()))
+        })
+        .collect();
+    // Syncing linked bodies' names doesn't move a body local history removed (#28147); apply
+    // all accepted renames in a single pass and refresh inside rename_import_bodies_batch.
+    super::browser::rename_import_bodies_batch(s, "component.relink", feature, &candidates, warnings);
     let name = source_name.trim();
     let own = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone());
     let taken = s.doc.features.iter().any(|f| f.name == name && f.id != feature);

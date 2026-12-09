@@ -1114,6 +1114,13 @@ impl Body {
         Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
     }
 
+    /// Leave the subtract's check for the feature, preserving its target identity.
+    pub(crate) fn left_cut_unchecked(self, what: &str, operands: &[&Body], target_id: usize) -> Body {
+        let mut unchecked = crate::validation::Unchecked::new(&self.record, what, operands);
+        unchecked.cut_target = Some(target_id);
+        Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
+    }
+
     /// The body of a schema 4 record (a solid, or a surface body of open shells): checked for
     /// structure (references, loops, regions, canonical order; a record from a file is checked
     /// against the file budgets where it is read). Its faces face as the
@@ -1720,6 +1727,26 @@ impl Body {
     /// Share this immutable record with a query that outlives the body handle.
     pub fn shared_record(&self) -> std::sync::Arc<Brep> {
         self.record.arc().clone()
+    }
+
+    /// Whether `other` has the same content: the same topology and the same geometry, item for
+    /// item in canonical order, whatever its colour, paint or history. [`Body::same_shape`] is
+    /// the quick yes; otherwise the two records are compared (read, and counted, for a body
+    /// another kernel holds).
+    pub fn same_content(&self, other: &Body) -> bool {
+        self.same_shape(other) || *self.record() == *other.record()
+    }
+
+    /// Whether an open edge of the body (a sheet's rim) is a circle lying whole within `tol` of
+    /// the plane through `point` with normal `outward`: solidcore's exact bound
+    /// (`mid_joint::rim_on_plane`), no points sampled.
+    ///
+    /// # Errors
+    /// The kernel's refusal of a plane that is not finite, a normal of zero length, or a
+    /// tolerance that is not finite or is negative.
+    pub fn rim_on_plane(&self, point: Vec3, outward: Vec3, tol: f64) -> Result<bool> {
+        let on = solidcore_ops::face_pair::OutwardPlane { point: point.into(), outward: outward.into() };
+        solidcore_ops::mid_joint::rim_on_plane(self.record(), &on, tol).map_err(|e| ops_failure("a rim on a plane", e))
     }
 
     /// Whether the body is one manifold solid, as SMLib checks its form ([`Body::smlib`]).
@@ -2881,6 +2908,35 @@ impl Body {
         record_outline(&self.record)
     }
 
+    /// Two boxes, one of which holds every point [`Body::edges`] and [`Body::edge_polylines`]
+    /// give, up to the rounding of evaluating them, read from the record's curves without
+    /// sampling them or moving the record (#28212; `record_edge_bounds` says why a record's box
+    /// holds them). The same box twice, but for a body placed lazily and not moved yet: its edges
+    /// are then its part's moved by the placement (a circle's frame made orthonormal again, which
+    /// the part's box allows for), in the part's box moved by it, or the part's own, in the
+    /// part's box, should the move fail; the record is not moved for either. `None` where no box
+    /// is proved: a mesh body, a body another kernel holds, and the curves `record_edge_bounds`
+    /// refuses. A body with no edge has empty boxes.
+    pub fn edge_point_bounds(&self) -> Option<[Aabb3; 2]> {
+        if self.mesh.is_some() {
+            return None;
+        }
+        match &self.record {
+            RecordCell::Held(_) => None,
+            RecordCell::Moved(lazy) if lazy.made.get().is_none() => {
+                let part = record_edge_bounds(lazy.source())?;
+                if part.is_empty() {
+                    return Some([part, part]);
+                }
+                let (lo, hi) =
+                    solidcore_ops::affine::transformed_box(&lazy.matrix, [part.min.x, part.min.y, part.min.z], [part.max.x, part.max.y, part.max.z])
+                        .ok()?;
+                Some([Aabb3 { min: v3(lo), max: v3(hi) }, part])
+            }
+            RecordCell::Ready(_) | RecordCell::Moved(_) => record_edge_bounds(self.record()).map(|b| [b, b]),
+        }
+    }
+
     /// The box of a body another kernel holds: the one kept for it, else the one its kernel gives
     /// ([`solidcraft_kernel_api::HeldBody::bounds`]), kept. `None` when no other kernel holds it
     /// or its kernel gives no box. Its kernel is asked with the cell unlocked: a kernel may keep
@@ -3964,6 +4020,19 @@ impl Body {
         Ok(best)
     }
 
+    /// Whether an edge of a body whose [`Body::outline_bounds`] is `outline` (a caller may keep
+    /// it) can lie within `reach` of `p`, as [`Body::nearest_edge`] measures: false only when `p`
+    /// is outside that box grown by `reach` and a twentieth of its diagonal. Every edge's points
+    /// lie in the box, but it takes 17 points of a circle's or an ellipse's arc, so it can miss up
+    /// to about 1 % of its extent there; the twentieth covers that. Anything not finite: true.
+    #[must_use]
+    pub fn outline_may_reach(outline: Aabb3, p: Vec3, reach: f64) -> bool {
+        if !p.is_finite() || outline.is_empty() || !outline.min.is_finite() || !outline.max.is_finite() {
+            return true;
+        }
+        outline.inflated(reach + outline.diagonal() * 0.05).contains(p)
+    }
+
     /// Where `p` lies against the body, decided exactly on its faces' surfaces and edges' curves
     /// (SMLib's point classification at the body's own tolerance, no mesh): on the boundary when
     /// within that tolerance of a face, an edge or a vertex, else inside its material or outside
@@ -4036,6 +4105,28 @@ impl Body {
             Err(solidcore_ops::Error::Argument) => Ok(None),
             Err(e) => Err(KernelError::Failed(format!("point on face: {e}"))),
         }
+    }
+
+    /// The area of face `face_index` and the centroid of that area, from its exact surface and
+    /// trim: solidcore's one integration of the area and its first moments
+    /// ([`solidcore_ops::Body::face_centroid`]) at [`FACE_AREA_ACCURACY`]; no mesh. `None` for a
+    /// mesh body, an index out of range or a face of no area. Where an Offset Plane from a face
+    /// has its origin.
+    ///
+    /// # Errors
+    ///
+    /// [`KernelError::Failed`] for the kernel's failure (a face it cannot integrate).
+    pub fn face_centroid(&self, face_index: usize) -> Result<Option<(f64, Vec3)>> {
+        let Some(form) = self.ops_body() else { return Ok(None) };
+        let (body, order) = &*form;
+        if face_index >= self.record.faces.len() {
+            return Ok(None);
+        }
+        guard("face centroid", || match body.face_centroid(order, face_index, FACE_AREA_ACCURACY) {
+            Ok(c) if c.area > 0.0 => Ok(Some((c.area, Vec3::new(c.centroid[0], c.centroid[1], c.centroid[2])))),
+            Ok(_) | Err(solidcore_ops::Error::Argument | solidcore_ops::Error::Refused { .. }) => Ok(None),
+            Err(e) => Err(KernelError::Failed(format!("face centroid: {e}"))),
+        })
     }
 
     /// The area of face `face_index` from its exact surface and trim (#22556): solidcore's
@@ -5229,13 +5320,23 @@ fn edge_end_points(e: &brep::Edge) -> Result<[Vec3; 2]> {
     Ok([at(t0)?, at(t1)?])
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only: curve points [`edge_points`] evaluated on this thread.
+    pub(crate) static EDGE_POINTS_EVALUATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Points of an edge's curve over its interval, within `chord` of it: lines by their ends, the
 /// rest at the evaluator's points (capped).
-fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
+pub(crate) fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     const MAX_POINTS: usize = 4096;
     let curve = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
     let [t0, t1] = e.interval;
-    let at = |t: f64| curve.point(t).ok_or_else(|| KernelError::Invalid(format!("edge curve has no point at {t}")));
+    let at = |t: f64| {
+        #[cfg(test)]
+        EDGE_POINTS_EVALUATED.with(|n| n.set(n.get() + 1));
+        curve.point(t).ok_or_else(|| KernelError::Invalid(format!("edge curve has no point at {t}")))
+    };
     if let Curve::Line { .. } = e.curve {
         return Ok(vec![at(t0)?, at(t1)?]);
     }
@@ -5243,23 +5344,28 @@ fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     // of its turn than a display facet may (#25524): `chord` follows the part's size, so a small
     // round on a large part would be left as one straight segment. Below a micron, only `chord`.
     let half_turn = (DISPLAY_ANGLE * 0.5).cos();
-    let mut ts = vec![t0, t1];
-    let mut k = 0;
-    while k + 1 < ts.len() && ts.len() < MAX_POINTS {
-        let (a, b) = (ts[k], ts[k + 1]);
+    // Depth first, the left half first. `done` holds the points from `t0` up to the start of the
+    // segment looked at, `ahead` the points after it, the nearest last: the segment runs from the
+    // last of `done` to the last of `ahead`. A split pushes its midpoint onto `ahead` rather than
+    // inserting it in the middle of one list, and each point is evaluated once, when it is made,
+    // and kept with its parameter (the curve gives the same numbers each time it is asked).
+    let mut done = vec![(t0, at(t0)?)];
+    let mut ahead = vec![(t1, at(t1)?)];
+    while done.len() + ahead.len() < MAX_POINTS {
+        let (Some(&(a, pa)), Some(&(b, pb))) = (done.last(), ahead.last()) else { break };
         let m = 0.5 * (a + b);
-        let (pa, pb, pm) = (at(a)?, at(b)?, at(m)?);
+        let pm = at(m)?;
         let (first, second) = (pa.dist(pm), pm.dist(pb));
         // The turn between the two half chords, by the law of cosines: half the segment's own.
         let across = pa.dist(pb);
         let turns = first.min(second) > 1e-3 && (across * across - first * first - second * second) / (2.0 * first * second) < half_turn;
         if turns || pm.dist(pa.lerp(pb, 0.5)) > chord {
-            ts.insert(k + 1, m);
-        } else {
-            k += 1;
+            ahead.push((m, pm));
+        } else if let Some(next) = ahead.pop() {
+            done.push(next);
         }
     }
-    ts.into_iter().map(at).collect()
+    Ok(done.into_iter().chain(ahead.into_iter().rev()).map(|(_, p)| p).collect())
 }
 
 /// Grow `b` by a curve's hull over `interval`: the control points of its piece there for splines
@@ -5344,6 +5450,94 @@ fn record_outline(record: &Brep) -> Aabb3 {
         curve_hull(e.parameters(), e.interval, &mut b);
     }
     b
+}
+
+/// The box of every point [`edge_points`] samples a record's edges at ([`Body::edge_point_bounds`]):
+/// each edge's curve (`parameters()`, as it samples it) at parameters within its interval,
+/// evaluated by `CurveEval::point`. `None` when an edge's curve gives no such box, or a number in
+/// it is not finite.
+///
+/// Why it holds them, in exact arithmetic (the rounding of the evaluation is the caller's margin):
+/// - a line, `start + (end - start) t`: each coordinate runs between its values at the
+///   interval's ends;
+/// - a circle or an ellipse, `origin + r0 cos t x + r1 sin t y`: coordinate `i` is within
+///   `|x_i| |r0| + |y_i| |r1|` of the origin's, and within `max(|r0|, |r1|)` once its axes are
+///   orthonormal (a rigid move makes them so: [`crate::placement::moved`]); the box takes the
+///   larger of the two;
+/// - a polyline: on a segment between two of its points, or its first or last point;
+/// - a spline: with the interval within its domain `[knots[p], knots[n]]` (degree `p` at least
+///   1, `n` points, knots finite and not decreasing) the basis functions there are at least zero
+///   and sum to one, and with every weight above zero each point is a convex combination of the
+///   control points (their homogeneous coordinates divided by their weights). An interval past
+///   the domain (where it continues as its end span's polynomial) or a weight that is not above
+///   zero gives no box;
+/// - an intersection curve is solved off its leader, by any amount: no box.
+fn record_edge_bounds(record: &Brep) -> Option<Aabb3> {
+    let mut b = Aabb3::EMPTY;
+    for e in &record.edges {
+        edge_curve_bounds(e.parameters(), e.interval, &mut b)?;
+    }
+    Some(b)
+}
+
+/// Grows `b` by a box holding `c` at parameters within `interval` ([`record_edge_bounds`]).
+fn edge_curve_bounds(c: &Curve, [t0, t1]: [f64; 2], b: &mut Aabb3) -> Option<()> {
+    if !(t0.is_finite() && t1.is_finite()) {
+        return None;
+    }
+    let (lo, hi) = (t0.min(t1), t0.max(t1));
+    match c {
+        Curve::Line { start, end } => {
+            let (s, d) = (v3(*start), v3(*end) - v3(*start));
+            hold_point(b, s + d * lo)?;
+            hold_point(b, s + d * hi)
+        }
+        Curve::Circle { frame, radius } => hold_conic(b, frame, [*radius, *radius]),
+        Curve::Ellipse { frame, radii } => hold_conic(b, frame, *radii),
+        Curve::Polyline { points } => points.iter().try_for_each(|p| hold_point(b, v3(*p))),
+        Curve::Spline { knots, points } => {
+            within_knots(knots, points.len(), lo, hi)?;
+            points.iter().try_for_each(|p| hold_point(b, v3(*p)))
+        }
+        Curve::RationalSpline { knots, homogeneous } => {
+            within_knots(knots, homogeneous.len(), lo, hi)?;
+            homogeneous.iter().try_for_each(|h| {
+                let w = h[3];
+                if !(w > 0.0) {
+                    return None;
+                }
+                hold_point(b, Vec3::new(h[0] / w, h[1] / w, h[2] / w))
+            })
+        }
+        Curve::SurfaceIntersection { .. } => None,
+    }
+}
+
+/// Grows `b` by `p`; `None` for a point that is not finite.
+fn hold_point(b: &mut Aabb3, p: Vec3) -> Option<()> {
+    if !p.is_finite() {
+        return None;
+    }
+    b.add(p);
+    Some(())
+}
+
+/// Grows `b` by the box of a conic on `frame` with radii `r0` and `r1` ([`record_edge_bounds`]).
+fn hold_conic(b: &mut Aabb3, frame: &brep::Frame, [r0, r1]: [f64; 2]) -> Option<()> {
+    let ([x0, x1, x2], [y0, y1, y2]) = (frame.x_axis, frame.y_axis);
+    let round = r0.abs().max(r1.abs());
+    let half = |x: f64, y: f64| (x.abs() * r0.abs() + y.abs() * r1.abs()).max(round);
+    let reach = Vec3::new(half(x0, y0), half(x1, y1), half(x2, y2));
+    hold_point(b, v3(frame.origin) - reach)?;
+    hold_point(b, v3(frame.origin) + reach)
+}
+
+/// `Some` when `[lo, hi]` lies within the domain `[knots[p], knots[n]]` of a spline with `n`
+/// points, its degree `p` at least 1 and its knots finite and not decreasing.
+fn within_knots(knots: &[f64], n: usize, lo: f64, hi: f64) -> Option<()> {
+    let p = knots.len().checked_sub(n + 1).filter(|&p| p >= 1)?;
+    let rising = knots.iter().all(|k| k.is_finite()) && knots.windows(2).all(|w| matches!(w, [a, b] if a <= b));
+    (rising && *knots.get(p)? <= lo && hi <= *knots.get(n)?).then_some(())
 }
 
 /// solidcore-ops' error of a query: an argument it refuses is the caller's input, anything else
