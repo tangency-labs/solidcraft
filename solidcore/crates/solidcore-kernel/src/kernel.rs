@@ -251,7 +251,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 71;
+const COUNTERS: usize = 72;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -1312,6 +1312,7 @@ impl WorkCounters {
             line_solves,
             line_solves_at_limit,
             line_searches_reused,
+            edge_source_caches_built,
             line_components,
             line_strips,
             line_strip_boxes,
@@ -1385,6 +1386,7 @@ impl WorkCounters {
             line_solves,
             line_solves_at_limit,
             line_searches_reused,
+            edge_source_caches_built,
             line_components,
             line_strips,
             line_strip_boxes,
