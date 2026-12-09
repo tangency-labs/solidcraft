@@ -4906,9 +4906,32 @@ fn solve_inner(
     let candidates = if analysis == Analysis::StatusOnly { Vec::new() } else { slide_candidates(sk, &lay, &left_out.point_mask(sk.points.len())) };
     let mut slides = vec![false; sk.points.len()];
     let mut offset_fixed = vec![false; sk.points.len()];
-    for &(p, _) in &candidates {
-        if let Some(v) = lay.pvar.get(p).copied().flatten()
-            && !blocks.iter().any(|(_, bv)| bv.contains(&v) || bv.contains(&(v + 1)))
+    // Per variable: some block reads it (in one pass over the blocks); the candidate whose point
+    // it is the first variable of, so each component finds its own among its variables; and
+    // whether it is a point's first variable.
+    let mut read_var = vec![false; if candidates.is_empty() { 0 } else { lay.n }];
+    let mut candidate_at: Vec<Option<(usize, usize)>> = vec![None; read_var.len()];
+    let mut point_start = vec![false; read_var.len()];
+    if !candidates.is_empty() {
+        for v in blocks.iter().flat_map(|(_, bv)| bv) {
+            if let Some(slot) = read_var.get_mut(*v) {
+                *slot = true;
+            }
+        }
+        for v in lay.pvar.iter().flatten() {
+            if let Some(slot) = point_start.get_mut(*v) {
+                *slot = true;
+            }
+        }
+    }
+    let is_read = |v: usize| read_var.get(v).copied().unwrap_or(false);
+    for &(p, l) in &candidates {
+        let Some(v) = lay.pvar.get(p).copied().flatten() else { continue };
+        if let Some(slot) = candidate_at.get_mut(v) {
+            *slot = Some((p, l));
+        }
+        if !is_read(v)
+            && !is_read(v + 1)
             && let Some(slot) = slides.get_mut(p)
         {
             *slot = true;
@@ -5334,10 +5357,7 @@ fn solve_inner(
         // anchor, whose slide is the translation along the line (no row reads that) less the
         // other points' slides: it slides moving nothing when theirs together move no row. Its
         // translation moves the line, so no offset of it is fixed.
-        let here: Vec<(usize, usize, usize)> = candidates
-            .iter()
-            .filter_map(|&(p, l)| lay.pvar.get(p).copied().flatten().filter(|v| vars.binary_search(v).is_ok()).map(|v| (p, l, v)))
-            .collect();
+        let here: Vec<(usize, usize, usize)> = vars.iter().filter_map(|&v| candidate_at.get(v).copied().flatten().map(|(p, l)| (p, l, v))).collect();
         if !here.is_empty() {
             let floating = matches!(pin, Pin::Floating(_));
             let base: &[f64] = lifted.as_deref().unwrap_or(&x);
@@ -5358,31 +5378,57 @@ fn solve_inner(
             // The point's slide, and the line's direction at each pose. A slide some row reads is
             // only judged with a pose a short way off to hold it to second order; without one
             // (a component too large to step, say) it stays a freedom.
-            let slides_at = |cols: &[(usize, usize)], l: usize| {
+            // The residuals here, for a read slide's step below.
+            let scale = vars.iter().filter_map(|v| base.get(*v)).fold(0.0_f64, |m, x| m.max(x.abs()));
+            let mut at_base = base.to_vec();
+            let here_residuals = system(sk, &lay, &reading, &mut at_base, false).0;
+            let slides_at = |moved: &[usize], l: usize| {
+                let cols: Vec<(usize, usize)> = moved.iter().filter_map(|&w| in_rest(w).zip(in_rest(w + 1))).collect();
+                if cols.len() != moved.len() {
+                    return false;
+                }
                 let read = cols.iter().any(|&(cx, cy)| (0..j.rows).any(|r| j.get(r, cx) != 0.0 || j.get(r, cy) != 0.0));
                 if read && near_rows.is_none() {
                     return false;
                 }
-                poses.iter().all(|(m, at)| {
+                let first_order = poses.iter().all(|(m, at)| {
                     let (a, b) = State { sk, lay: &lay, x: at }.line(l);
-                    cad_geom::sketch::line_direction(a, b).is_some_and(|d| slide_moves_no_row(m, cols, d))
-                })
+                    cad_geom::sketch::line_direction(a, b).is_some_and(|d| slide_moves_no_row(m, &cols, d))
+                });
+                // A row may read the slide at second order so weakly that the pose a short way
+                // off barely sees it (a distance to a point far off, square across the line). The
+                // points slid a real step along the line, half the gap between its own points,
+                // leave every row's residual where it was only when no row reads the slide.
+                first_order
+                    && (!read || {
+                        let (a, b) = State { sk, lay: &lay, x: base }.line(l);
+                        let mut y = base.to_vec();
+                        let slid = moved.iter().all(|&w| {
+                            let p = Vec2::new(base.get(w).copied().unwrap_or(f64::NAN), base.get(w + 1).copied().unwrap_or(f64::NAN));
+                            let Some(to) = cad_geom::sketch::slid_along(a, b, p) else { return false };
+                            for (k, value) in [(w, to.x), (w + 1, to.y)] {
+                                match y.get_mut(k) {
+                                    Some(slot) => *slot = value,
+                                    None => return false,
+                                }
+                            }
+                            true
+                        });
+                        slid && {
+                            let there = system(sk, &lay, &reading, &mut y, false).0;
+                            there.len() == here_residuals.len()
+                                && there.iter().zip(&here_residuals).all(|(r1, r0)| (r1 - r0).abs() <= 1e-9 * (1.0 + scale))
+                        }
+                    })
             };
             for &(p, l, v) in &here {
                 let slide = if pin.anchor() == Some(v) {
                     // The other points of the component, each slid along the line.
-                    let others: Vec<(usize, usize)> = (0..sk.points.len())
-                        .filter_map(|q| lay.pvar.get(q).copied().flatten())
-                        .filter(|w| *w != v && vars.binary_search(w).is_ok())
-                        .filter_map(|w| in_rest(w).zip(in_rest(w + 1)))
-                        .collect();
+                    let others: Vec<usize> = vars.iter().copied().filter(|w| *w != v && point_start.get(*w).copied().unwrap_or(false)).collect();
                     let points = vars.iter().filter(|w| lay.is_point(**w)).count();
                     (others.len() + 1) * 2 == points && slides_at(&others, l)
                 } else {
-                    match (in_rest(v), in_rest(v + 1)) {
-                        (Some(cx), Some(cy)) => slides_at(&[(cx, cy)], l),
-                        _ => false,
-                    }
+                    slides_at(&[v], l)
                 };
                 if let Some(slot) = slides.get_mut(p) {
                     *slot = slide;

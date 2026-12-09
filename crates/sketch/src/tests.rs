@@ -5789,6 +5789,18 @@ fn freedoms_that_are_not_a_slide_along_an_infinite_line_stay() {
     let x = sk.add_point(v(1.0, 2.0) + v(-d.y, d.x) * 10.0, None).unwrap();
     sk.add_constraint(ConstraintKind::Distance { p, q: x, value: 10.0 }, None).unwrap();
     assert_eq!(crate::solve(&mut sk).shown_dof(), 4);
+    // The same with the tied point fixed and far off, square across: the distance reads the
+    // slide to second order so weakly that a pose a short way off barely sees it. Only the
+    // other point's slide is no freedom.
+    for far in [100.0, 1000.0] {
+        let mut sk = Sketch::new();
+        let (p, _) = infinite(&mut sk, v(0.0, 0.0), v(10.0, 0.0));
+        let r = sk.add_point(v(0.0, far), None).unwrap();
+        sk.add_constraint(ConstraintKind::Fix { p: r }, None).unwrap();
+        sk.add_constraint(ConstraintKind::Distance { p, q: r, value: far }, None).unwrap();
+        let rep = crate::solve(&mut sk);
+        assert!(rep.ok() && (rep.dof, rep.sliding, rep.shown_dof()) == (3, 1, 2), "{far}: {rep:?}");
+    }
     // A line through the origin still free to turn about it, with a point on it held at a height:
     // its turn is its one freedom (the point slides along the line as it turns).
     let mut sk = Sketch::new();
