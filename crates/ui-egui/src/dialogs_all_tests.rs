@@ -799,18 +799,31 @@ fn check_form(command: &str, labels: &[&str]) {
 /// Draw the dialog's form three times, as the card does, with its header and footer.
 fn draw_form(h: &mut Harness, d: &mut Dialog, command: &str) {
     let spec = solidcraft_engine::find_command(command).unwrap();
-    // Align folds Options (Bodies, Object Type, the axes) until the user opens it: click it open once.
-    let mut open_options = command == "solid.align";
-    for _ in 0..if open_options { 4 } else { 3 } {
+    // Align folds Options (Bodies, Object Type, the axes) until the user opens it: click it open, one
+    // pointer step a frame.
+    let mut clicking = (command == "solid.align").then_some(0);
+    for _ in 0..if clicking.is_some() { 6 } else { 3 } {
+        let at = scenario::rect_of("dialog:section:Options").map(|r| r.center());
         scenario::clear_handles();
-        let click = open_options.then(|| scenario::rect_of("dialog:section:Options")).flatten().map(|r| r.center());
-        let events = click.map_or_else(Vec::new, |pos| {
-            open_options = false;
-            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-            vec![egui::Event::PointerMoved(pos), button(true), button(false)]
-        });
+        let events = match (clicking, at) {
+            (Some(step @ 0..=2), Some(pos)) => {
+                clicking = Some(step + 1);
+                let button =
+                    |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                match step {
+                    0 => vec![egui::Event::PointerMoved(pos)],
+                    1 => vec![button(true)],
+                    _ => vec![button(false)],
+                }
+            }
+            _ => Vec::new(),
+        };
         let mut out = h.ctx.run_ui(
-            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 1600.0))), events, ..Default::default() },
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 1600.0))),
+                events,
+                ..Default::default()
+            },
             |ui| {
                 ui.set_width(264.0);
                 ui_kit::scope(ui, |ui| {
