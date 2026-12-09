@@ -1,15 +1,19 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <title>Manufacture tool</title>
-  <path d="M5.56 29.26L32 44.53L32 52.53L5.56 37.26Z" fill="#b8c3cf"/>
-  <path d="M32 44.53L58.44 29.26L58.44 37.26L32 52.53Z" fill="#8e9faf"/>
-  <path d="M32 14L58.44 29.26L32 44.53L5.56 29.26Z" fill="#e2e8ef"/>
-  <path d="M32 14L58.44 29.26L58.44 37.26L32 52.53L5.56 37.26L5.56 29.26Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M5.56 29.26L32 44.53L58.44 29.26" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M32 44.53L32 52.53" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M27.5 4L36.5 4L36.5 25L27.5 25Z" fill="#328bd3"/>
-  <path d="M27.5 4L32 4L32 25L27.5 25Z" fill="#236ead"/>
-  <path d="M27.5 4L36.5 4L36.5 25L27.5 25Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M27.5 9.5L36.5 12.5" fill="none" stroke="#b9ddf8" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M27.5 15L36.5 18" fill="none" stroke="#b9ddf8" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M27.5 20.5L36.5 23.5" fill="none" stroke="#b9ddf8" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <title>Tool Library</title>
+  <path d="M24.4 20.15L24.4 47.15A7.6 4.39 0 0 0 39.6 47.15L39.6 20.15Z" fill="#b8c3cf"/>
+  <path d="M34.66 20.15L34.66 47.15A7.6 4.39 0 0 0 39.6 47.15L39.6 20.15Z" fill="#8e9faf"/>
+  <path d="M24.4 20.15A7.6 4.39 0 1 0 39.6 20.15A7.6 4.39 0 1 0 24.4 20.15Z" fill="#e2e8ef"/>
+  <path d="M24.4 20.15A7.6 4.39 0 1 0 39.6 20.15A7.6 4.39 0 1 0 24.4 20.15Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <defs><clipPath id="cam_tool_flutes"><path d="M24.4 20.15L24.4 47.15A7.6 4.39 0 0 0 39.6 47.15L39.6 20.15Z" fill="none"/></clipPath></defs>
+  <g clip-path="url(#cam_tool_flutes)">
+  <path d="M39.43 28.76L39.21 29.37L38.89 30.02L38.48 30.69L37.99 31.38L37.42 32.09L36.78 32.79L36.08 33.49L35.33 34.16L34.54 34.82L33.71 35.44L32.86 36.01L32 36.54L31.14 37.01L30.29 37.42L29.46 37.75L28.67 38.02L27.92 38.21L27.22 38.33L26.58 38.36L26.01 38.32L25.52 38.19L25.11 37.99L24.79 37.71L24.57 37.37" fill="none" stroke="#236ead" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M39.43 36.16L39.21 36.77L38.89 37.42L38.48 38.09L37.99 38.78L37.42 39.49L36.78 40.19L36.08 40.89L35.33 41.56L34.54 42.22L33.71 42.84L32.86 43.41L32 43.94L31.14 44.41L30.29 44.82L29.46 45.15L28.67 45.42L27.92 45.61L27.22 45.73L26.58 45.76L26.01 45.72L25.52 45.59L25.11 45.39L24.79 45.11L24.57 44.77" fill="none" stroke="#236ead" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M39.43 43.56L39.21 44.17L38.89 44.82L38.48 45.49L37.99 46.18L37.42 46.89L36.78 47.59L36.08 48.29L35.33 48.96L34.54 49.62L33.71 50.24L32.86 50.81L32 51.34L31.14 51.81L30.29 52.22L29.46 52.55L28.67 52.82L27.92 53.01L27.22 53.13L26.58 53.16L26.01 53.12L25.52 52.99L25.11 52.79L24.79 52.51L24.57 52.17" fill="none" stroke="#236ead" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+  </g>
+  <path d="M24.4 20.15L24.4 47.15A7.6 4.39 0 0 0 39.6 47.15L39.6 20.15" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M20.5 17.15L20.5 23.15A11.5 6.64 0 0 0 43.5 23.15L43.5 17.15Z" fill="#b8c3cf"/>
+  <path d="M36.02 17.15L36.02 23.15A11.5 6.64 0 0 0 43.5 23.15L43.5 17.15Z" fill="#8e9faf"/>
+  <path d="M20.5 17.15A11.5 6.64 0 1 0 43.5 17.15A11.5 6.64 0 1 0 20.5 17.15Z" fill="#e2e8ef"/>
+  <path d="M20.5 17.15A11.5 6.64 0 1 0 43.5 17.15A11.5 6.64 0 1 0 20.5 17.15Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M20.5 17.15L20.5 23.15A11.5 6.64 0 0 0 43.5 23.15L43.5 17.15" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
 </svg>

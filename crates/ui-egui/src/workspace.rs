@@ -979,9 +979,9 @@ pub const SECTIONS: &[Section] = &[
     Section { tab: "ANNOTATE", panel: "FINISH ANNOTATE", promoted: 2, ids: &["annotation.finish", "annotation.cancel"] },
     // Manufacturing: the machine's tool library and the setups, then the operations that cut.
     Section { tab: "MANUFACTURE", panel: "SETUP", promoted: 2, ids: &["cam.setup.create", "cam.library.list"] },
-    Section { tab: "MANUFACTURE", panel: "MILLING", promoted: 3, ids: &["cam.op.face", "cam.op.contour", "cam.op.pocket", "cam.op.vcarve"] },
+    Section { tab: "MANUFACTURE", panel: "MILLING", promoted: 3, ids: &["cam.op.face", "cam.op.contour", "cam.op.pocket", "cam.op.vcarve", "cam.op.engagement_driven"] },
     Section { tab: "MANUFACTURE", panel: "DRILLING", promoted: 2, ids: &["cam.op.drill"] },
-    Section { tab: "MANUFACTURE", panel: "ACTIONS", promoted: 3, ids: &["cam.list", "cam.toolpath", "cam.simulate", "cam.post"] },
+    Section { tab: "MANUFACTURE", panel: "ACTIONS", promoted: 3, ids: &["cam.list", "cam.toolpath", "cam.simulate", "cam.post", "cam.engagement"] },
     Section {
         tab: "MANAGE",
         panel: "PARAMETERS",
@@ -1528,10 +1528,10 @@ pub fn tab_icon(tab: &str) -> &'static str {
         "MODEL" => "extrude",
         "SURFACE" => "surface_extrude",
         "ASSEMBLE" => "joint",
+        "MANUFACTURE" => "cam_tool",
         "INSERT" => "import",
         "INSPECT" => "measure",
         "ANNOTATE" => "drawing_gdt",
-        "MANUFACTURE" => "cam_setup",
         "MANAGE" => "params",
         "VIEW" => "camera",
         _ => SPECIALTY_TABS.iter().find(|o| o.tab == tab).map_or("", |o| o.icon),

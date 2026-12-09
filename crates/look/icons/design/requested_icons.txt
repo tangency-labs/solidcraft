@@ -47,6 +47,7 @@ c_symmetry	false
 c_tangent	false
 c_vertical	false
 cam	false
+cam_clearing	false
 cam_contour	false
 cam_drill	false
 cam_face	false
@@ -54,6 +55,7 @@ cam_pocket	false
 cam_post	false
 cam_setup	false
 cam_tool	false
+cam_toolpath	false
 cam_vcarve	false
 camera	false
 canvas	false

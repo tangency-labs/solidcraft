@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 mod check;
+mod engagement;
 mod gcode;
 mod offset;
 mod ops;
@@ -24,6 +25,7 @@ mod sim;
 mod tool;
 
 pub use check::verify;
+pub use engagement::{EngagementParams, EngagementReport, MAX_SAMPLES, MoveEngagement, MoveKind, engagement, radial_depth};
 pub use gcode::{Operation, Program, emit, parse};
 pub use offset::offset_regions;
 pub use ops::{

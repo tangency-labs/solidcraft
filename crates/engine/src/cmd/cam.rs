@@ -15,7 +15,10 @@ use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, expr, num, req_expr, str_, vec3};
-use crate::schema::manufacture::{OpSetEnabledParams, OpSetEnabledResult, VCarveResult};
+use crate::schema::manufacture::{
+    CamEngagementDrivenParams, CamEngagementDrivenResult, CamEngagementParams, CamEngagementResult, MoveEngagementReply, OpSetEnabledParams,
+    OpSetEnabledResult, OperationEngagementReply, VCarveResult,
+};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session, toollib};
 
@@ -29,15 +32,21 @@ const TOLERANCE: f64 = 0.01;
 const MAX_POINTS: usize = 500_000;
 const OP_SET_ENABLED_CONTRACT: TypedContract<OpSetEnabledParams> = TypedContract::new();
 
-/// Parameter documentation of an operation: its own inputs, then what every operation takes.
+/// Parameter documentation of an operation: its own inputs, then what every operation takes, and
+/// what the command returns. A command whose reply differs from the usual one gives it as a
+/// second argument.
 macro_rules! op_doc {
     ($own:literal) => {
+        op_doc!($own, "operation: id, name, and its toolpath's cut_length, rapid_length, cut_minutes")
+    };
+    ($own:literal, $reply:literal) => {
         concat!(
             $own,
             "; library?: the machine's tool library file (default: this machine's); sketch: id or name, with profiles?: as solid.extrude (default all) — or faces: [{body?, point: [x, y, z]}], planar faces square to Z (a pocket's floor, a part's top; their holes are islands, or what a drill drills); tool: number, from this design or the machine's library (the design then keeps a copy); spindle_rpm?, feed?: mm/min, plunge_feed?: mm/min \
              (defaults: the tool's own; plunge_feed else feed/3); bottom?, top?: exprs in the setup's Z (a sketch gives the top and needs `bottom`; faces give both from the face and its body); \
              retract?: expr (default top + 2 mm); clearance?: expr (default 10 mm above the top and the body); stepdown?: expr (default: the tool's own, else half its diameter); coolant?: bool; \
-             setup?: id or name (default: the only setup); name? → operation: id, name, and its toolpath's cut_length, rapid_length, cut_minutes"
+             setup?: id or name (default: the only setup); name? → ",
+            $reply
         )
     };
 }
@@ -49,6 +58,12 @@ const SETUP_DOC: &str = "name?; axis?: +x|-x|+y|-y|+z|-z or [x, y, z], the direc
      rs274) → setup: id, name";
 
 const VCARVE_CONTRACT: TypedContract<crate::schema::manufacture::VCarveParams> = TypedContract::new();
+
+/// The parameters `cam.engagement` takes (see `schema::manufacture`).
+const ENGAGEMENT_CONTRACT: TypedContract<CamEngagementParams> = TypedContract::new();
+
+/// The parameters `cam.op.engagement_driven` takes (see `schema::manufacture`).
+const ENGAGEMENT_DRIVEN_CONTRACT: TypedContract<CamEngagementDrivenParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("cam.tool.define", "Define Tool", tool_define).icon("cam_tool")
@@ -86,6 +101,15 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("cam.op.face", "Face", op_face).at("MANUFACTURE", "MILLING").icon("cam_face").params(op_doc!("stepover?: expr (default: the tool's own, else half its diameter; at most the diameter); faces the box around the profiles or faces — or, without them, boundary?: stock|part (default stock), from the stock's top down to the part's; limit?: over|inside the boundary (default over); margin?: expr, how far over or inside (default: over by the tool's radius, inside by 0)")),
     CommandSpec::new("cam.op.contour", "2D Contour", op_contour).at("MANUFACTURE", "MILLING").icon("cam_contour").params(op_doc!("side?: outside|inside|on (default outside: the profiles are the part); climb?: bool (default true); stock_to_leave?: expr; ramp_angle?: angle expr (default 3 deg; 0 plunges straight down)")),
     CommandSpec::new("cam.op.pocket", "2D Pocket", op_pocket).at("MANUFACTURE", "MILLING").icon("cam_pocket").params(op_doc!("stepover?: expr (default: the tool's own, else 40% of its diameter; at most the diameter); climb?: bool (default true); stock_to_leave?: expr; ramp_angle?: angle expr (default 3 deg; 0 plunges straight down); inner profiles are islands")),
+    CommandSpec::new("cam.op.engagement_driven", "Engagement-Driven", crate::checked!("cam.op.engagement_driven", op_engagement_driven))
+        .at("MANUFACTURE", "MILLING")
+        .icon("cam_clearing")
+        .contract(&ENGAGEMENT_DRIVEN_CONTRACT)
+        .output(output_schema_for::<CamEngagementDrivenResult>)
+        .params(op_doc!(
+            "max_arc?: angle expr, the engaged arc above which a step is refused (default 90 deg; above 0 and at most 360 deg); min_cut?: expr, the shortest cut worth taking (default: a tenth of the tool's diameter); wall_allowance?, floor_allowance?: expr (default 0); tolerance?: expr, the chord error on curved boundaries (default 0.01 mm; above 0 and at most 1 mm); climb?: bool (default true); max_steps?: number, the most passes generated (default 5000; 1 to 20000); max_feed?: expr, the most any move runs at (default: the operation's cutting feed); ramp_angle?: angle expr (default 3 deg; 0 plunges straight down); inner profiles are islands; creating checks the parameters, the tool and that the tool fits, and stores the operation without working out its path, so it is quick; the path is worked out by cam.list and cam.toolpath, which measure each step against the material still there and take tens of seconds on a part-sized pocket; whether the limit can be held is reported there, not here",
+            "operation: id and name only — no path is worked out here; its cut stats and rest come from cam.list and cam.toolpath, which run off the window thread"
+        )),
     CommandSpec::new("cam.op.drill", "Drill", op_drill).at("MANUFACTURE", "DRILLING").icon("cam_drill").params(op_doc!("peck?: expr (depth per peck; default one pass); dwell?: seconds at the bottom; drills at the centre of each profile at the plunge feed")),
     CommandSpec::new("cam.op.vcarve", "V-Carve", crate::checked!("cam.op.vcarve", op_vcarve))
         .at("MANUFACTURE", "MILLING")
@@ -95,8 +119,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(op_doc!("depth_limit: expr (required; the flat floor depth, at most the flute length); step?: expr (default 0.2 mm; the distance between the V rings — stepdown is not used by the V rings)")),
     CommandSpec::new("cam.op.edit", "Edit Operation", op_edit).icon("edit").params(
         "op: id or name; setup?: id or name; then any input of the operation's own command to change it (name, tool, spindle_rpm, feed, \
-         plunge_feed, coolant, stepdown, sketch with profiles?, faces, boundary, limit, margin, stepover, side, climb, stock_to_leave, ramp_angle, peck, dwell, depth_limit, step); a height \
-         (top, bottom, retract, clearance) or peck given as null goes back to automatic → the operation's toolpath lengths and time",
+         plunge_feed, coolant, stepdown, sketch with profiles?, faces, boundary, limit, margin, stepover, side, climb, stock_to_leave, ramp_angle, peck, dwell, depth_limit, step, \
+         max_arc, min_cut, wall_allowance, floor_allowance, tolerance, max_steps, max_feed); a height \
+         (top, bottom, retract, clearance) or peck given as null goes back to automatic → the operation's toolpath lengths and time, except an engagement-driven one, which replies id, name and setup only (its path and rest come from cam.list and cam.toolpath)",
     ),
     CommandSpec::new("cam.op.move", "Move Operation", op_move).icon("move")
         .params("op: id or name; to: position in the setup's order (0 is cut first) — or by: places later (negative: earlier); setup?: id or name → order: the setup's operation names"),
@@ -109,14 +134,27 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("op: id or name; enabled: bool; setup?: id or name → operation, name, enabled"),
     CommandSpec::new("cam.list", "Manufacture", list)
         .at("MANUFACTURE", "ACTIONS")
-        .icon("cam_setup")
+        .icon("list")
         .noundo()
-        .params("→ tools and setups with their operations; each operation with its toolpath's lengths and time, or the error that stops it"),
-    CommandSpec::new("cam.toolpath", "Show Toolpaths", toolpath).at("MANUFACTURE", "ACTIONS").icon("cam_contour").noundo().params(
+        .params("→ tools and setups with their operations; each operation with its toolpath's lengths and time, or the error that stops it; warnings: [line, …], one line per warning (a v-carve's, or each level an engagement-driven clearing left material at), and rest_area: the engagement-driven clearing's uncut area in mm²"),
+    CommandSpec::new("cam.toolpath", "Show Toolpaths", toolpath).at("MANUFACTURE", "ACTIONS").icon("cam_toolpath").noundo().params(
         "setup?: id or name; op?: id or name (default every enabled operation); points?: bool (default true) → operations: [{id, name, cut_length, \
-         rapid_length, cut_minutes, lowest_z, disabled?: true when a disabled operation is named, points: [[x, y, z, cutting]] in world coordinates}]",
+         rapid_length, cut_minutes, lowest_z, disabled?: true when a disabled operation is named, warnings: [line, …] (a v-carve's, or each level an engagement-driven clearing left material at), rest_area: the engagement-driven clearing's uncut area in mm², points: [[x, y, z, cutting]] in world coordinates}]",
     ),
-    CommandSpec::new("cam.simulate", "Simulate", simulate).at("MANUFACTURE", "ACTIONS").icon("cam_setup").noundo().params(
+    CommandSpec::new("cam.engagement", "Engagement Check", crate::checked!("cam.engagement", engagement_check))
+        .at("MANUFACTURE", "ACTIONS")
+        .icon("measure")
+        .noundo()
+        .contract(&ENGAGEMENT_CONTRACT)
+        .output(output_schema_for::<CamEngagementResult>)
+        .params(
+            "op?: id or name (default: every operation of the setup); setup?: id or name (default: the only setup); \
+             limit?: angle, the engaged arc above which a move is reported (default 90 deg); step?: length between samples \
+             along a move (default: half the tool's radius); samples?: 1 to 200000 (default 20000); moves?: bool, also list \
+             every cutting move (default true) → per operation its largest engaged arc, the radial depth that reads as, its \
+             chip thickness and how many moves are over the limit, and each move's own; checked: engagement-checked",
+        ),
+    CommandSpec::new("cam.simulate", "Simulate", simulate).at("MANUFACTURE", "ACTIONS").icon("play").noundo().params(
         "setup?: id or name; stock?: {min: [x, y, z], max: [x, y, z]} in the setup's work coordinates (default: the setup's stock); cell?: column \
          width in mm (default: the stock's longer side / 300) → per enabled operation removed_volume, rapid_collisions, max_engagement and warnings; and \
          against the bodies: max_gouge, gouge_area (cut into the part), max_leftover, leftover_volume (left on it); field?: bool, also the cut stock as columns {frame, origin, cell, nx, ny, floor, z: [nx × ny heights], \
@@ -847,6 +885,51 @@ fn round_hole(lp: &Loop2) -> Option<(Vec2, f64)> {
     (lp.segs.iter().all(same) && (turned - std::f64::consts::TAU).abs() < 1e-6).then_some((center, radius))
 }
 
+/// The areas an operation cuts: the selected profiles with the ones a kept profile already
+/// carries as a hole dropped. That hole is where the operation leaves the area uncut, so the
+/// profile is not a second area. A profile that is not a hole of a kept region is an area of
+/// its own and stays — a sketch draws the loose parts inside a plate's holes as profiles too,
+/// and a washer in a hole is material. Largest first, so a profile inside a region that is
+/// itself dropped is judged against the profile that survives: an island in the hole of a
+/// dropped hole is still a part.
+fn cut_regions(regions: Vec<Region2>) -> Vec<Region2> {
+    if regions.len() < 2 {
+        return regions;
+    }
+    let area = |r: Option<&Region2>| r.map_or(0.0, |r| r.outer.signed_area().abs());
+    let mut order: Vec<usize> = (0..regions.len()).collect();
+    order.sort_by(|&a, &b| area(regions.get(b)).total_cmp(&area(regions.get(a))));
+    let mut kept: Vec<Region2> = Vec::with_capacity(regions.len());
+    for i in order {
+        let Some(r) = regions.get(i) else { continue };
+        if kept.iter().any(|k| k.holes.iter().any(|h| same_loop(h, &r.outer))) {
+            continue;
+        }
+        kept.push(r.clone());
+    }
+    kept
+}
+
+/// A sketch's regions as [`cut_regions`] leaves them. A drill skips it: it still takes every
+/// profile it selects, each one a hole to drill.
+fn keep_cut_regions(g: &mut Geometry, op: &CamOperation) {
+    if matches!(op.geometry, CamGeometry::Sketch { .. }) && !matches!(op.kind, CamOperationKind::Drill { .. }) {
+        g.regions = cut_regions(std::mem::take(&mut g.regions));
+    }
+}
+
+/// Whether two loops are the same boundary, whichever way round each runs and wherever each
+/// starts: the same enclosed area, and every segment's ends and middle lie on the other loop.
+fn same_loop(a: &Loop2, b: &Loop2) -> bool {
+    const TOL: f64 = 1e-6;
+    let length: f64 = a.segs.iter().map(|s| s.length()).sum();
+    if (a.signed_area().abs() - b.signed_area().abs()).abs() > TOL * (1.0 + length) {
+        return false;
+    }
+    let on = |q: Vec2, lp: &Loop2| lp.segs.iter().map(|s| s.point_at(s.closest_param(q)).dist(q)).fold(f64::INFINITY, f64::min) <= TOL;
+    a.segs.iter().all(|s| on(s.start(), b) && on(s.mid(), b)) && b.segs.iter().all(|s| on(s.start(), a) && on(s.mid(), a))
+}
+
 /// Where an operation cuts, in its setup's work coordinates.
 struct Geometry {
     regions: Vec<Region2>,
@@ -930,28 +1013,45 @@ fn geometry(s: &Session, at: &Resolved, source: &CamGeometry) -> std::result::Re
 /// for drilling, the top (the face) and the bottom (the bottom of its body). Retract
 /// and clearance are 2 mm and 10 mm above the top (clearance above the whole body and the
 /// stock). Facing without a sketch or faces covers the stock, from its top to the part's.
-/// A worked-out toolpath and the warnings its cut leaves.
+/// A worked-out toolpath and what its cut reports beyond the path.
 struct BuildOut {
     path: Toolpath,
+    /// The warnings the cut leaves, as text for every operation kind: a v-carve's narrow stroke or
+    /// uncut middle, and every level an engagement-driven plan stopped at with material left.
     warnings: Vec<String>,
+    /// The area an engagement-driven plan leaves uncut over every depth level (mm²). A pocket the
+    /// tool reaches everywhere still reports the exact offset round-trip's hairline rim — a fraction
+    /// of a square millimetre on a small pocket — beside the sharp corners no cutter reaches, which
+    /// dominate it. Absent for every other operation.
+    rest_area: Option<f64>,
 }
 
 pub(crate) fn build(s: &Session, setup: &Setup, op: &CamOperation) -> Result<Toolpath> {
-    Ok(build_with_warnings(s, setup, op)?.path)
+    build_report(s, setup, op).map(|out| out.path)
 }
 
-fn build_with_warnings(s: &Session, setup: &Setup, op: &CamOperation) -> Result<BuildOut> {
+/// [`build`] with what a plan reports beyond its path: `cam.list` and `cam.toolpath` return every
+/// operation's warnings as lines, and an engagement-driven clearing's rest as its own field.
+fn build_report(s: &Session, setup: &Setup, op: &CamOperation) -> Result<BuildOut> {
     let at = resolve(s, setup).map_err(|e| EngineError::Other(format!("setup `{}`: {e}", setup.name)))?;
     build_in(s, &at, op)
 }
 
-/// [`build`] in a setup already worked out.
-fn build_in(s: &Session, at: &Resolved, op: &CamOperation) -> Result<BuildOut> {
+/// The cheap part of building an operation: its tool, its regions and heights, and the feeds and
+/// stepdown. Working out a toolpath starts here; checking that an operation can be stored without
+/// one stops after this.
+struct Prepared {
+    tool: Tool,
+    geometry: Geometry,
+    cut: Cut,
+}
+
+fn prepare(s: &Session, at: &Resolved, op: &CamOperation) -> Result<Prepared> {
     let fail = |why: String| EngineError::Other(format!("operation `{}`: {why}", op.name));
-    let tool = s.doc.manufacture.tool(op.tool).ok_or_else(|| fail(format!("there is no tool {} in the library", op.tool)))?;
+    let tool = s.doc.manufacture.tool(op.tool).ok_or_else(|| fail(format!("there is no tool {} in the library", op.tool)))?.clone();
     let len = |what: &str, e: &str| s.doc.eval(e, Kind::Length).map_err(|e| fail(format!("{what}: {e}")));
-    let angle = |e: &str| s.doc.eval(e, Kind::Angle).map_err(|e| fail(format!("ramp_angle: {e}")));
-    let g = geometry(s, at, &op.geometry).map_err(fail)?;
+    let mut g = geometry(s, at, &op.geometry).map_err(fail)?;
+    keep_cut_regions(&mut g, op);
     let picked = matches!(op.geometry, CamGeometry::Faces { .. });
     // Only a contour can use the outline of a face on the far side.
     if g.facing_away && !matches!(op.kind, CamOperationKind::Contour { .. }) {
@@ -959,7 +1059,7 @@ fn build_in(s: &Session, at: &Resolved, op: &CamOperation) -> Result<BuildOut> {
     }
     let stock_top = at.stock.map(|(_, hi)| hi.z);
     let (auto_top, auto_bottom) = match (&op.kind, g.body_z) {
-        (CamOperationKind::Pocket { .. }, Some((_, hi))) if picked => (Some(hi), Some(g.z)),
+        (CamOperationKind::Pocket { .. } | CamOperationKind::EngagementDriven { .. }, Some((_, hi))) if picked => (Some(hi), Some(g.z)),
         (CamOperationKind::Contour { .. }, Some((lo, hi))) if picked => (Some(hi), Some(lo)),
         (CamOperationKind::Drill { .. }, Some((lo, _))) if picked => (Some(g.z), Some(lo)),
         (CamOperationKind::Face { .. }, _) if picked => (Some(g.z), Some(g.z)),
@@ -998,7 +1098,112 @@ fn build_in(s: &Session, at: &Resolved, op: &CamOperation) -> Result<BuildOut> {
         bottom,
     };
     let cut = Cut { heights, feeds: Feeds { cut: op.cut_feed, plunge: op.plunge_feed }, stepdown: len("stepdown", &op.stepdown)? };
+    Ok(Prepared { tool, geometry: g, cut })
+}
+
+/// The engagement-driven parameters, evaluated and validated: the plan and the cheap check that
+/// a creating or editing command runs share the same limits.
+struct EngagementValues {
+    max_arc: f64,
+    ramp_angle: f64,
+    wall_allowance: f64,
+    floor_allowance: f64,
+    min_cut: f64,
+    tolerance: f64,
+    max_steps: usize,
+    max_feed: f64,
+}
+
+fn engagement_values(s: &Session, kind: &CamOperationKind) -> Result<EngagementValues> {
+    let CamOperationKind::EngagementDriven {
+        max_arc,
+        min_cut,
+        wall_allowance,
+        floor_allowance,
+        tolerance,
+        climb: _,
+        max_steps,
+        max_feed,
+        ramp_angle,
+    } = kind
+    else {
+        return Err(EngineError::Other("not an engagement-driven operation".into()));
+    };
+    let len = |what: &str, e: &str| s.doc.eval(e, Kind::Length).map_err(|e| EngineError::Other(format!("{what}: {e}")));
+    let angle = |what: &str, e: &str| s.doc.eval(e, Kind::Angle).map_err(|e| EngineError::Other(format!("{what}: {e}")));
+    let number = |what: &str, e: &str| s.doc.eval(e, Kind::Unitless).map_err(|e| EngineError::Other(format!("{what}: {e}")));
+    let max_arc = angle("max_arc", max_arc)?;
+    if !(max_arc > 0.0) || max_arc > std::f64::consts::TAU || !max_arc.is_finite() {
+        return Err(EngineError::Other("`max_arc` must be above 0 and at most 360 deg".into()));
+    }
+    let min_cut = len("min_cut", min_cut)?;
+    if !(min_cut > 0.0) || !min_cut.is_finite() {
+        return Err(EngineError::Other("`min_cut` must be above 0".into()));
+    }
+    let tolerance = len("tolerance", tolerance)?;
+    if !(tolerance > 0.0) || tolerance > 1.0 || !tolerance.is_finite() {
+        return Err(EngineError::Other("`tolerance` must be above 0 and at most 1 mm".into()));
+    }
+    let wall_allowance = len("wall_allowance", wall_allowance)?;
+    if !(wall_allowance >= 0.0) || !wall_allowance.is_finite() {
+        return Err(EngineError::Other("`wall_allowance` must be 0 or more".into()));
+    }
+    let floor_allowance = len("floor_allowance", floor_allowance)?;
+    if !(floor_allowance >= 0.0) || !floor_allowance.is_finite() {
+        return Err(EngineError::Other("`floor_allowance` must be 0 or more".into()));
+    }
+    let ramp_angle = angle("ramp_angle", ramp_angle)?;
+    if !(ramp_angle >= 0.0) || ramp_angle > std::f64::consts::FRAC_PI_2 || !ramp_angle.is_finite() {
+        return Err(EngineError::Other("`ramp_angle` must be between 0 and 90 degrees".into()));
+    }
+    let max_steps = number("max_steps", max_steps)?;
+    let cap = cam::MAX_STEPS;
+    if !max_steps.is_finite() || max_steps.fract() != 0.0 || !(1.0..=cap as f64).contains(&max_steps) {
+        return Err(EngineError::Other(format!("`max_steps` must be a whole number from 1 to {cap}")));
+    }
+    let max_feed = number("max_feed", max_feed)?;
+    if !(max_feed > 0.0) || max_feed > 1.0e6 || !max_feed.is_finite() {
+        return Err(EngineError::Other("`max_feed` must be above 0 and at most 1e6 mm/min".into()));
+    }
+    Ok(EngagementValues { max_arc, ramp_angle, wall_allowance, floor_allowance, min_cut, tolerance, max_steps: max_steps as usize, max_feed })
+}
+
+/// Whether an engagement-driven operation can be stored without planning it: every parameter, the
+/// tool, and whether the tool's centre has anywhere to go (the area inset by its radius and the
+/// wall allowance). What only a plan can answer — whether the limit holds — is left to the reads.
+fn check_engagement(s: &Session, setup: &Setup, op: &CamOperation) -> Result<()> {
+    let at = resolve(s, setup).map_err(|e| EngineError::Other(format!("setup `{}`: {e}", setup.name)))?;
+    check_engagement_in(s, &at, op)
+}
+
+fn check_engagement_in(s: &Session, at: &Resolved, op: &CamOperation) -> Result<()> {
+    let fail = |why: String| EngineError::Other(format!("operation `{}`: {why}", op.name));
+    let prepared = prepare(s, at, op)?;
+    let values = engagement_values(s, &op.kind).map_err(|e| fail(e.to_string()))?;
+    let radius = prepared.tool.radius();
+    // An empty region has two causes, named apart: no room for the tool itself, or no room once
+    // the wall allowance is left standing.
+    let reachable = cam::offset_regions(&prepared.geometry.regions, radius, values.tolerance).map_err(|e| fail(e.to_string()))?;
+    if reachable.is_empty() {
+        return Err(fail("the tool does not fit the profile".into()));
+    }
+    let allowed =
+        cam::offset_regions(&prepared.geometry.regions, radius + values.wall_allowance, values.tolerance).map_err(|e| fail(e.to_string()))?;
+    if allowed.is_empty() {
+        return Err(fail("the wall allowance leaves no room to cut".into()));
+    }
+    Ok(())
+}
+
+/// [`build_report`] in a setup already worked out.
+fn build_in(s: &Session, at: &Resolved, op: &CamOperation) -> Result<BuildOut> {
+    let Prepared { tool, geometry: g, cut } = prepare(s, at, op)?;
+    let fail = |why: String| EngineError::Other(format!("operation `{}`: {why}", op.name));
+    let len = |what: &str, e: &str| s.doc.eval(e, Kind::Length).map_err(|e| fail(format!("{what}: {e}")));
+    let angle = |what: &str, e: &str| s.doc.eval(e, Kind::Angle).map_err(|e| fail(format!("{what}: {e}")));
+    let picked = matches!(op.geometry, CamGeometry::Faces { .. });
     let regions = &g.regions;
+    let mut rest_area: Option<f64> = None;
     let (path, warnings) = match &op.kind {
         CamOperationKind::Face { stepover, inside, margin } => {
             let (mut min, mut max) = (Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY));
@@ -1011,7 +1216,7 @@ fn build_in(s: &Session, at: &Resolved, op: &CamOperation) -> Result<BuildOut> {
                 None if *inside => 0.0,
                 None => tool.radius(),
             };
-            cam::face(min, max, tool, &cam::FaceParams { stepover: len("stepover", stepover)?, inside: *inside, margin }, &cut)
+            cam::face(min, max, &tool, &cam::FaceParams { stepover: len("stepover", stepover)?, inside: *inside, margin }, &cut)
                 .map_err(|e| fail(e.to_string()))
                 .map(|path| (path, Vec::new()))
         }
@@ -1021,7 +1226,7 @@ fn build_in(s: &Session, at: &Resolved, op: &CamOperation) -> Result<BuildOut> {
                 climb: *climb,
                 stock_to_leave: len("stock_to_leave", stock_to_leave)?,
                 tolerance: TOLERANCE,
-                ramp_angle: angle(ramp_angle)?,
+                ramp_angle: angle("ramp_angle", ramp_angle)?,
             };
             // Round a picked face means round the part: its holes are other operations' work.
             let outer: Vec<Region2>;
@@ -1031,7 +1236,7 @@ fn build_in(s: &Session, at: &Resolved, op: &CamOperation) -> Result<BuildOut> {
             } else {
                 regions
             };
-            cam::contour(regions, tool, &params, &cut).map_err(|e| fail(e.to_string())).map(|path| (path, Vec::new()))
+            cam::contour(regions, &tool, &params, &cut).map_err(|e| fail(e.to_string())).map(|path| (path, Vec::new()))
         }
         CamOperationKind::Pocket { stepover, climb, stock_to_leave, ramp_angle } => {
             let params = PocketParams {
@@ -1039,9 +1244,29 @@ fn build_in(s: &Session, at: &Resolved, op: &CamOperation) -> Result<BuildOut> {
                 climb: *climb,
                 stock_to_leave: len("stock_to_leave", stock_to_leave)?,
                 tolerance: TOLERANCE,
-                ramp_angle: angle(ramp_angle)?,
+                ramp_angle: angle("ramp_angle", ramp_angle)?,
             };
-            cam::pocket(regions, tool, &params, &cut).map_err(|e| fail(e.to_string())).map(|path| (path, Vec::new()))
+            cam::pocket(regions, &tool, &params, &cut).map_err(|e| fail(e.to_string())).map(|path| (path, Vec::new()))
+        }
+        CamOperationKind::EngagementDriven { climb, .. } => {
+            let values = engagement_values(s, &op.kind)?;
+            let params = cam::AdaptiveParams {
+                cut,
+                max_arc: values.max_arc,
+                ramp_angle: values.ramp_angle,
+                wall_allowance: values.wall_allowance,
+                floor_allowance: values.floor_allowance,
+                min_cut: values.min_cut,
+                tolerance: values.tolerance,
+                climb: *climb,
+                max_steps: values.max_steps,
+                max_feed: values.max_feed,
+            };
+            // The profiles' inner loops are the region's own holes, which the plan takes as islands.
+            let plan = cam::plan(regions, &[], &tool, &params).map_err(|e| fail(e.to_string()))?;
+            rest_area = Some(plan.rest.iter().map(|r| r.area).sum());
+            let warnings = plan.warnings.iter().map(cam::Warning::message).collect();
+            Ok((plan.path, warnings))
         }
         CamOperationKind::Drill { peck, dwell } => {
             let peck = peck.as_ref().map(|e| len("peck", e)).transpose()?;
@@ -1056,7 +1281,7 @@ fn build_in(s: &Session, at: &Resolved, op: &CamOperation) -> Result<BuildOut> {
             if points.is_empty() {
                 return Err(fail(format!("the picked faces have no round holes a {} mm drill can make", tool.diameter)));
             }
-            cam::drill(&points, tool, &DrillParams { peck, dwell: *dwell }, &cut).map_err(|e| fail(e.to_string())).map(|path| (path, Vec::new()))
+            cam::drill(&points, &tool, &DrillParams { peck, dwell: *dwell }, &cut).map_err(|e| fail(e.to_string())).map(|path| (path, Vec::new()))
         }
         CamOperationKind::VCarve { depth_limit, step, clearance_tool, clearance_stock, clearance_stepover, clearance_stepdown, inlay, gap } => {
             // Phase 1 cuts only the V rings; the clearance tool and inlay arrive later.
@@ -1072,12 +1297,12 @@ fn build_in(s: &Session, at: &Resolved, op: &CamOperation) -> Result<BuildOut> {
             let depth_limit = len("depth_limit", depth_limit)?;
             let step = step.as_ref().map(|e| len("step", e)).transpose()?.unwrap_or(0.2);
             let report =
-                cam::vcarve(regions, tool, &VCarveParams { depth_limit, step, tolerance: TOLERANCE, ramp_angle: 3.0_f64.to_radians() }, &cut)
+                cam::vcarve(regions, &tool, &VCarveParams { depth_limit, step, tolerance: TOLERANCE, ramp_angle: 3.0_f64.to_radians() }, &cut)
                     .map_err(|e| fail(e.to_string()))?;
             Ok((report.path, report.warnings))
         }
     }?;
-    Ok(BuildOut { path, warnings })
+    Ok(BuildOut { path, warnings, rest_area })
 }
 
 /// The faces an operation is to cut, from `faces: [{body?, point}]`: each the face holding the point.
@@ -1106,8 +1331,22 @@ fn stats_json(path: &Toolpath) -> Value {
     json!({"cut_length": st.cut_length, "rapid_length": st.rapid_length, "cut_minutes": st.cut_minutes, "lowest_z": st.lowest_z, "moves": path.moves.len()})
 }
 
+/// Whether adding an operation works out its toolpath (as every operation but the engagement-driven
+/// clearing does) or only checks that it can be stored without one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddPath {
+    Plan,
+    Check,
+}
+
 /// Reads what every operation takes and adds the operation once its toolpath has been worked out.
 fn add_op(s: &mut Session, p: &Value, cmd: &str, label: &str, kind: impl FnOnce(&Tool) -> CamOperationKind) -> Result<Value> {
+    add_op_with(s, p, cmd, label, AddPath::Plan, kind)
+}
+
+/// [`add_op`], with the expensive path optionally left to the reads: a check only works out what
+/// [`prepare`] needs and never plans.
+fn add_op_with(s: &mut Session, p: &Value, cmd: &str, label: &str, path: AddPath, kind: impl FnOnce(&Tool) -> CamOperationKind) -> Result<Value> {
     let si = setup_index(s, p, cmd)?;
     let setup = s.doc.manufacture.setups.get(si).ok_or_else(|| bad(cmd, "no such setup"))?.clone();
     if setup.operations.len() >= MAX_OPERATIONS {
@@ -1175,8 +1414,12 @@ fn add_op(s: &mut Session, p: &Value, cmd: &str, label: &str, kind: impl FnOnce(
         tools.push(tool.clone());
         tools.sort_by_key(|t| t.number);
     }
-    let path = match build(s, &setup, &op) {
-        Ok(path) => path,
+    let built = match path {
+        AddPath::Plan => build_report(s, &setup, &op).map(Some),
+        AddPath::Check => check_engagement(s, &setup, &op).map(|()| None),
+    };
+    let built = match built {
+        Ok(built) => built,
         Err(e) => {
             if from_library {
                 s.doc_mut().manufacture.tools.retain(|t| t.number != tool.number);
@@ -1189,10 +1432,21 @@ fn add_op(s: &mut Session, p: &Value, cmd: &str, label: &str, kind: impl FnOnce(
     if let Some(target) = s.doc_mut().manufacture.setups.get_mut(si) {
         target.operations.push(op);
     }
-    let mut out = stats_json(&path);
+    let mut out = match &built {
+        Some(done) => stats_json(&done.path),
+        None => json!({}),
+    };
     out["operation"] = json!(id);
     out["name"] = json!(name);
     out["setup"] = json!(setup.id);
+    if let Some(done) = built {
+        if let Some(rest) = done.rest_area {
+            out["rest_area"] = json!(rest);
+        }
+        if !done.warnings.is_empty() {
+            out["warnings"] = json!(done.warnings);
+        }
+    }
     Ok(out)
 }
 
@@ -1268,6 +1522,44 @@ fn op_pocket(s: &mut Session, p: &Value) -> Result<Value> {
         climb,
         stock_to_leave: leave,
         ramp_angle: ramp,
+    })
+}
+
+/// A plain number (a feed, a count) as an expression.
+fn number_expr(v: f64) -> Expr {
+    Expr::new(format!("{}", (v * 1e6).round() / 1e6))
+}
+
+/// An engagement-driven clearing. Its parameters are stored as expressions and only checked here:
+/// working out the path is left to `cam.list` and `cam.toolpath`, which run off the window thread,
+/// because planning a part-sized pocket takes the generator tens of seconds.
+fn op_engagement_driven(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "cam.op.engagement_driven";
+    // A key given as `null` is left out; one that is not an expression at all is refused, not
+    // ignored, so a misspelt value cannot silently fall back to a default.
+    let own = |k: &str| -> Result<Option<Expr>> {
+        match p.get(k) {
+            Some(v) if !v.is_null() => req_expr(cmd, p, k).map(Some),
+            _ => Ok(None),
+        }
+    };
+    let (max_arc, min_cut) = (own("max_arc")?, own("min_cut")?);
+    let (wall_allowance, floor_allowance, tolerance) = (own("wall_allowance")?, own("floor_allowance")?, own("tolerance")?);
+    let (max_steps, max_feed, ramp) = (own("max_steps")?, own("max_feed")?, own("ramp_angle")?);
+    let climb = match p.get("climb") {
+        None | Some(Value::Null) => true,
+        Some(_) => bool_(p, "climb").ok_or_else(|| bad(cmd, "`climb` must be true or false"))?,
+    };
+    add_op_with(s, p, cmd, "Engagement", AddPath::Check, |tool| CamOperationKind::EngagementDriven {
+        max_arc: max_arc.unwrap_or_else(|| "90 deg".into()),
+        min_cut: min_cut.unwrap_or_else(|| mm(tool.diameter * 0.1).into()),
+        wall_allowance: wall_allowance.unwrap_or_else(|| mm(0.0).into()),
+        floor_allowance: floor_allowance.unwrap_or_else(|| mm(0.0).into()),
+        tolerance: tolerance.unwrap_or_else(|| mm(TOLERANCE).into()),
+        climb,
+        max_steps: max_steps.unwrap_or_else(|| number_expr(5000.0)),
+        max_feed: max_feed.unwrap_or_else(|| number_expr(num(p, "feed").or(tool.feed).unwrap_or(1.0))),
+        ramp_angle: ramp.unwrap_or_else(|| "3 deg".into()),
     })
 }
 
@@ -1380,7 +1672,26 @@ fn op_edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let unknown = |k: &str| bad(cmd, format!("a {} operation has no `{k}`", op.kind.label()));
     let mut kind = op.kind.clone();
-    for k in ["stepover", "side", "climb", "stock_to_leave", "ramp_angle", "peck", "dwell", "limit", "margin", "depth_limit", "step"] {
+    for k in [
+        "stepover",
+        "side",
+        "climb",
+        "stock_to_leave",
+        "ramp_angle",
+        "peck",
+        "dwell",
+        "limit",
+        "margin",
+        "depth_limit",
+        "step",
+        "max_arc",
+        "min_cut",
+        "wall_allowance",
+        "floor_allowance",
+        "tolerance",
+        "max_steps",
+        "max_feed",
+    ] {
         if !has(k) {
             continue;
         }
@@ -1393,15 +1704,24 @@ fn op_edit(s: &mut Session, p: &Value) -> Result<Value> {
                 *margin = if p.get(k).is_some_and(Value::is_null) { None } else { Some(margin_param(s, p, cmd)?) }
             }
             (CamOperationKind::Contour { side, .. }, "side") => *side = side_param(p, cmd)?,
-            (CamOperationKind::Contour { climb, .. } | CamOperationKind::Pocket { climb, .. }, "climb") => {
-                *climb = bool_(p, k).ok_or_else(|| bad(cmd, "`climb` must be true or false"))?
-            }
+            (
+                CamOperationKind::Contour { climb, .. } | CamOperationKind::Pocket { climb, .. } | CamOperationKind::EngagementDriven { climb, .. },
+                "climb",
+            ) => *climb = bool_(p, k).ok_or_else(|| bad(cmd, "`climb` must be true or false"))?,
             (CamOperationKind::Contour { stock_to_leave, .. } | CamOperationKind::Pocket { stock_to_leave, .. }, "stock_to_leave") => {
                 *stock_to_leave = checked(k, Kind::Length)?
             }
             (CamOperationKind::Contour { ramp_angle, .. } | CamOperationKind::Pocket { ramp_angle, .. }, "ramp_angle") => {
                 *ramp_angle = checked(k, Kind::Angle)?
             }
+            (CamOperationKind::EngagementDriven { ramp_angle, .. }, "ramp_angle") => *ramp_angle = checked(k, Kind::Angle)?.into(),
+            (CamOperationKind::EngagementDriven { max_arc, .. }, "max_arc") => *max_arc = checked(k, Kind::Angle)?.into(),
+            (CamOperationKind::EngagementDriven { min_cut, .. }, "min_cut") => *min_cut = checked(k, Kind::Length)?.into(),
+            (CamOperationKind::EngagementDriven { wall_allowance, .. }, "wall_allowance") => *wall_allowance = checked(k, Kind::Length)?.into(),
+            (CamOperationKind::EngagementDriven { floor_allowance, .. }, "floor_allowance") => *floor_allowance = checked(k, Kind::Length)?.into(),
+            (CamOperationKind::EngagementDriven { tolerance, .. }, "tolerance") => *tolerance = checked(k, Kind::Length)?.into(),
+            (CamOperationKind::EngagementDriven { max_steps, .. }, "max_steps") => *max_steps = checked(k, Kind::Unitless)?.into(),
+            (CamOperationKind::EngagementDriven { max_feed, .. }, "max_feed") => *max_feed = checked(k, Kind::Unitless)?.into(),
             (CamOperationKind::Drill { peck, .. }, "peck") => *peck = optional(k)?,
             (CamOperationKind::Drill { dwell, .. }, "dwell") => {
                 *dwell = num(p, k).filter(|d| (0.0..=3600.0).contains(d)).ok_or_else(|| bad(cmd, "`dwell` must be 0 to 3600 seconds"))?
@@ -1414,12 +1734,19 @@ fn op_edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     op.kind = kind;
-    let path = build(s, &setup, &op).map_err(|e| bad(cmd, e.to_string()))?;
+    // The engagement-driven plan is slow: editing its parameters checks them and the tool fit and
+    // leaves the path to the reads, as creating it does.
+    let mut out = if matches!(op.kind, CamOperationKind::EngagementDriven { .. }) {
+        check_engagement(s, &setup, &op).map_err(|e| bad(cmd, e.to_string()))?;
+        json!({})
+    } else {
+        let path = build(s, &setup, &op).map_err(|e| bad(cmd, e.to_string()))?;
+        stats_json(&path)
+    };
     let (id, name) = (op.id, op.name.clone());
     if let Some(slot) = s.doc_mut().manufacture.setups.get_mut(si).and_then(|x| x.operations.get_mut(oi)) {
         *slot = op;
     }
-    let mut out = stats_json(&path);
     out["operation"] = json!(id);
     out["name"] = json!(name);
     out["setup"] = json!(setup.id);
@@ -1486,9 +1813,12 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
                     // The kind's own inputs (stepover, side…) beside its name.
                     v["inputs"] = v["kind"].take();
                     v["kind"] = json!(op.kind.label());
-                    match build_with_warnings(s, setup, op) {
+                    match build_report(s, setup, op) {
                         Ok(out) => {
                             v["toolpath"] = stats_json(&out.path);
+                            if let Some(rest) = out.rest_area {
+                                v["rest_area"] = json!(rest);
+                            }
                             if !out.warnings.is_empty() {
                                 v["warnings"] = json!(out.warnings);
                             }
@@ -1540,6 +1870,9 @@ fn toolpath(s: &mut Session, p: &Value) -> Result<Value> {
         if op.disabled {
             v["disabled"] = json!(true);
         }
+        if let Some(rest) = built.rest_area {
+            v["rest_area"] = json!(rest);
+        }
         if !built.warnings.is_empty() {
             v["warnings"] = json!(built.warnings);
         }
@@ -1565,6 +1898,119 @@ fn toolpath(s: &mut Session, p: &Value) -> Result<Value> {
 /// Most exact ray casts when the bodies are sampled for the comparison: a stock column against
 /// a body is one, and each is a B-rep query.
 const MAX_PART_WORK: u64 = 500_000;
+
+/// The engaged arc of every cutting move of an operation, against the material it still has to
+/// cut: exact at each sample (see `solidcraft_cam::engagement`), sampled along each move.
+fn engagement_check(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "cam.engagement";
+    let setup = setup(s, p, cmd)?;
+    if setup.operations.is_empty() {
+        return Err(bad(cmd, format!("setup `{}` has no operation", setup.name)));
+    }
+    let only = match key(p, "op") {
+        Some(k) => Some(op_position(setup, &k).ok_or_else(|| bad(cmd, format!("no operation `{k}`")))?),
+        None => None,
+    };
+    let limit = match expr(p, "limit") {
+        Some(e) => s.doc.eval(&e, Kind::Angle).map_err(|e| bad(cmd, format!("limit: {e}")))?,
+        None => std::f64::consts::FRAC_PI_2,
+    };
+    let step = expr(p, "step");
+    let max_samples = match num(p, "samples") {
+        Some(v) if v.fract() == 0.0 && (1.0..=cam::MAX_SAMPLES as f64).contains(&v) => v as usize,
+        Some(_) => return Err(bad(cmd, format!("`samples` must be a whole number from 1 to {}", cam::MAX_SAMPLES))),
+        None => 20_000,
+    };
+    let with_moves = bool_(p, "moves").unwrap_or(true);
+    let at = resolve(s, setup).map_err(|e| bad(cmd, e))?;
+    let mut operations = Vec::new();
+    for (i, op) in setup.operations.iter().enumerate() {
+        if only.is_some_and(|o| o != i) {
+            continue;
+        }
+        let fail = |why: String| EngineError::Other(format!("operation `{}`: {why}", op.name));
+        let tool = s.doc.manufacture.tool(op.tool).cloned().ok_or_else(|| fail(format!("there is no tool {} in the library", op.tool)))?;
+        let path = build_in(s, &at, op)?.path;
+        let material = engagement_material(s, &at, op, &tool)?;
+        let step = match &step {
+            Some(e) => s.doc.eval(e, Kind::Length).map_err(|e| bad(cmd, format!("step: {e}")))?,
+            None => (tool.radius() * 0.5).clamp(0.05, 5.0),
+        };
+        let report = cam::engagement(&material, &tool, &path, &cam::EngagementParams { limit, step, max_samples, rpm: Some(op.spindle_rpm) })
+            .map_err(cam_error)?;
+        let moves = report
+            .moves
+            .iter()
+            .map(|m| {
+                let w = at.frame.world(m.at);
+                MoveEngagementReply {
+                    index: m.index,
+                    kind: match m.kind {
+                        cam::MoveKind::Cut => "cut",
+                        cam::MoveKind::Plunge => "plunge",
+                        cam::MoveKind::Ramp => "ramp",
+                    }
+                    .to_string(),
+                    samples: m.samples,
+                    max_arc_deg: m.max_arc.to_degrees(),
+                    max_depth: m.max_depth,
+                    max_chip: m.max_chip,
+                    at: [w.x, w.y, w.z],
+                    over: m.over,
+                }
+            })
+            .collect();
+        operations.push(OperationEngagementReply {
+            id: op.id,
+            name: op.name.clone(),
+            kind: op.kind.label().to_string(),
+            tool: op.tool,
+            cut_moves: report.cut_moves,
+            samples: report.samples,
+            max_arc_deg: report.max_arc.to_degrees(),
+            max_depth: cam::radial_depth(report.max_arc, tool.radius()),
+            over_limit: report.over_limit,
+            moves: if with_moves { moves } else { Vec::new() },
+        });
+    }
+    let result = CamEngagementResult { setup: setup.id, checked: "engagement-checked".into(), limit_deg: limit.to_degrees(), operations };
+    serde_json::to_value(result).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// The material an operation leaves to cut: the area its profiles enclose, holes as islands.
+///
+/// A pocket and an inside contour cut that area itself, and facing cuts the rectangle round it,
+/// so all three can be measured. A contour outside its profiles and a drill cut material on the
+/// other side of the profiles, which this analysis does not model yet.
+fn engagement_material(s: &Session, at: &Resolved, op: &CamOperation, tool: &Tool) -> Result<Vec<Region2>> {
+    let fail = |why: String| EngineError::Other(format!("operation `{}`: {why}", op.name));
+    let outside = fail(
+        "engagement is measured on pockets, on contours inside their profiles and on facing; a contour outside its profiles or a drill cuts material outside them".into(),
+    );
+    if matches!(op.kind, CamOperationKind::Contour { side: Side::Outside | Side::On, .. } | CamOperationKind::Drill { .. }) {
+        return Err(outside);
+    }
+    let mut g = geometry(s, at, &op.geometry).map_err(fail)?;
+    keep_cut_regions(&mut g, op);
+    let CamOperationKind::Face { inside, margin, .. } = &op.kind else {
+        return Ok(g.regions);
+    };
+    let (mut min, mut max) = (Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY));
+    for q in g.regions.iter().flat_map(|r| r.outer.polyline(TOLERANCE)) {
+        (min, max) = (Vec2::new(min.x.min(q.x), min.y.min(q.y)), Vec2::new(max.x.max(q.x), max.y.max(q.y)));
+    }
+    let margin = match margin {
+        Some(e) => s.doc.eval(e, Kind::Length).map_err(|e| fail(format!("margin: {e}")))?,
+        None if *inside => 0.0,
+        None => tool.radius(),
+    };
+    let grow = if *inside { -margin } else { margin };
+    let (lo, hi) = (Vec2::new(min.x - grow, min.y - grow), Vec2::new(max.x + grow, max.y + grow));
+    Ok(vec![Region2 {
+        outer: Loop2::polygon(&[Vec2::new(lo.x, lo.y), Vec2::new(hi.x, lo.y), Vec2::new(hi.x, hi.y), Vec2::new(lo.x, hi.y)]),
+        holes: Vec::new(),
+    }])
+}
 
 fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "cam.simulate";
