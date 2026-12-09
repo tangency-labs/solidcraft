@@ -318,3 +318,27 @@ fn a_sample_takes_no_snap_outside_drawing() {
     assert!(!near(p, PROJECTED), "{p:?}");
     assert_eq!(crate::sketch_tools::cloud_snap(), None);
 }
+
+/// The snap is a drawing mode, so it is switched in the Sketch Palette under Snap while a sketch
+/// is open, not on a Preferences page, and it is kept as a preference (#14352). A design with no
+/// point cloud doesn't show the row.
+#[test]
+fn the_sketch_palette_switches_the_snap_under_snap() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.settle();
+    assert!(crate::scenario::rect_of("sketch_palette:toggle:snap").is_some());
+    assert!(crate::scenario::rect_of("sketch_palette:toggle:snap_to_point_clouds").is_none(), "no cloud, no row");
+    h.app.session.doc_mut().point_clouds.push(cloud(true));
+    h.settle();
+    assert!(!h.app.preferences.sketch_snap_to_point_clouds);
+    let snap = crate::scenario::rect_of("sketch_palette:toggle:snap").expect("palette's Snap row");
+    let row = crate::scenario::rect_of("sketch_palette:toggle:snap_to_point_clouds").expect("palette's Snap to point clouds row");
+    assert!(row.top() >= snap.bottom(), "row {row:?} must come under Snap {snap:?}");
+    for on in [true, false] {
+        h.step(&json!({"click": {"handle": "sketch_palette:toggle:snap_to_point_clouds"}})).unwrap();
+        h.settle();
+        assert_eq!(h.app.preferences.sketch_snap_to_point_clouds, on);
+    }
+}

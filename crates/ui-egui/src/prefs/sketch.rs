@@ -76,7 +76,6 @@ fn snapping(app: &mut SolveApp, ui: &mut egui::Ui) {
                     &mut app.preferences.sketch_snap_to_visible_grid,
                 );
                 setting::sketch_square_rectangles(app, ui);
-                setting::sketch_snap_to_point_clouds(app, ui);
             });
         });
         let label_width = ui_kit::ContentWidth::label(ui, tr!(app, "prefs.hold_stop_snapping"));

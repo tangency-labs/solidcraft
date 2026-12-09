@@ -139,10 +139,6 @@ macro_rules! sketch_preferences {
             /// Snap a drawing point to where the two most recent centre or midpoint guides cross.
             /// Off: the guides stay visual and the cursor does not move (#8694).
             sketch_recent_snap: bool = false, PAGE_SKETCH;
-            /// While drawing, a sketch point snaps to a shown point-cloud sample near the cursor, projected
-            /// straight onto the sketch plane (#14352). The point keeps plain coordinates: moving, reloading
-            /// or deleting the cloud leaves it where it is. Off (the default): clouds take no snap.
-            sketch_snap_to_point_clouds: bool = false, PAGE_SKETCH => check_tr("prefs.sketch_snap_to_point_clouds");
             /// A point snaps to the crossings of the lines the grid draws, and to the finer lattice
             /// between them. Off: the point snaps to the finer lattice only.
             sketch_snap_to_visible_grid: bool = true, PAGE_SKETCH;

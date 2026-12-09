@@ -974,7 +974,7 @@ pub fn refine_snap(
             locked = Some((m, "Mid", Some(format!("mid:{id}")), vec![SnapTarget::Curve(id)], None));
         }
     }
-    // A shown point-cloud sample under the cursor (#14352), when Sketch preferences ask for it:
+    // A shown point-cloud sample under the cursor (#14352), when the Sketch Palette asks for it:
     // the point goes where the sample projects straight onto the sketch plane, not where the
     // cursor's ray meets the plane. The model's vertices and the sketch's own crossings and
     // midpoints come first. The pick already leaves out hidden, filtered and clipped samples and
