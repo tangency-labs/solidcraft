@@ -624,6 +624,12 @@ impl Body {
         unanswered("Body::face_and_dist_at", None)
     }
 
+    /// Each face's box: none in the stub build.
+    #[must_use]
+    pub fn face_boxes(&self) -> Option<Vec<cad_geom::Aabb3>> {
+        unanswered("Body::face_boxes", None)
+    }
+
     /// The face within `tol` of `p`: none in the stub build.
     #[must_use]
     pub fn face_at(&self, _p: Vec3, _tol: f64) -> Option<usize> {

@@ -3760,6 +3760,16 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // before #26197, rebuild once.
         "loft-section-frame-26197".hash(&mut h);
     }
+    // A sketch on a face reads its projection again from a piece of its face, or makes it again
+    // from an outline it cannot be matched to, only while nothing outside it names its curves,
+    // which features after it decide
+    // ([`crate::project::sketch_curves_unnamed`]): a sketch that may do so is another result.
+    if let FeatureKind::Sketch { sketch, .. } = &f.kind
+        && sketch.links.iter().any(|l| l.auto_face)
+        && crate::project::sketch_curves_unnamed(doc, f.id)
+    {
+        "sketch-curves-unnamed".hash(&mut h);
+    }
     let owned;
     let names: &[String] = match &cached {
         Some(entry) => &entry.2,
@@ -7421,7 +7431,9 @@ fn reads_none_of(f: &Feature, st: &ModelState, moved: &[(u64, Vec<ModelBody>)], 
         FeatureKind::Mirror { features, bodies, plane, .. } if features.is_empty() && placement_reuse::local_plane(plane, 0) => {
             bodies.iter().map(|b| b.0.clone()).collect()
         }
-        FeatureKind::Extrude { extent, .. } if extent.to.is_some() || extent.from.is_some() || extent.to2.is_some() => return false,
+        FeatureKind::Extrude { extent, .. } if extent.to.is_some() || extent.from.is_some() || extent.to2.is_some() || extent.to_next => {
+            return false;
+        }
         FeatureKind::Revolve { to: Some(_), .. } | FeatureKind::Revolve { axis: AxisRef::Model { .. }, .. } => return false,
         FeatureKind::Form { definition, .. } if definition.profile.is_some() || definition.matching.is_some() || definition.pipe.is_some() => {
             return false;
@@ -8129,7 +8141,8 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         }
         // A surface extrude To Next runs into whichever body is in its way, respecting any pinned
         // placements captured when it was created.
-        FeatureKind::SurfaceExtrude { to_next: true, extent, .. } => {
+        FeatureKind::SurfaceExtrude { to_next: true, extent, .. }
+        | FeatureKind::Extrude { extent: extent @ crate::Extent { to_next: true, .. }, .. } => {
             if hash_pinned_components(doc, f.component, st, &extent.picked_placements, &mut reads, components, &mut h) {
                 has_captured_anchor = true;
             } else {
@@ -18676,7 +18689,7 @@ fn feature_tools_with_constructor(
             // middle of the profiles. The points are in this feature's component frame, so the
             // model is seen from there: a target in another, moved component where it is shown.
             let n = ss.plane.normal();
-            let tst = if extent.to.is_some() || extent.from.is_some() || extent.to2.is_some() {
+            let tst = if extent.to.is_some() || extent.from.is_some() || extent.to2.is_some() || extent.to_next {
                 state_in_frame_pinned_to(doc, st, f.component, &extent.picked_placements)?
             } else {
                 std::borrow::Cow::Borrowed(st)
@@ -18762,6 +18775,17 @@ fn feature_tools_with_constructor(
                 Some(tp) => val(vals, tp, Kind::Angle)? != 0.0,
                 None => false,
             };
+            // To Next: each profile region runs on until it first meets a solid body's material,
+            // or, where it starts inside it, until it leaves it.
+            if extent.to_next {
+                let curved_from = from_face.is_some_and(|(bi, fi)| {
+                    tst.bodies.get(bi).is_some_and(|t| !matches!(kernel::face_surface(&t.body, fi), Some(kernel::FaceSurface::Plane { .. }) | None))
+                });
+                let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
+                let toward = if extent.direction == crate::Direction::Negative { -1.0 } else { 1.0 };
+                let ends = ToNextEnds { slanted_from: slanted_from.is_some() || curved_from, tapered, thin: thin.is_some() };
+                return extrude_to_next(&tst, &ss, &regions, start, toward, *operation, extent, &ends, trim_operand, to_body);
+            }
             // The plane To Object ends on, when it is flat: a face's plane, square to the
             // extrusion or at a slant to it (but not within 5 degrees of running along it), or
             // the plane parallel to the sketch through a point or an edge (#18825).
@@ -26338,7 +26362,10 @@ fn hole_threads(
     copy: bool,
     collect: Option<&mut TapBatch>,
 ) -> Result<usize> {
-    let FeatureKind::Hole { thread: Some(d), thread_depth, diameter, hand, thread_class, modeled, ease_out, .. } = &src.kind else { return Ok(0) };
+    let FeatureKind::Hole { thread: Some(d), thread_depth, diameter, hand, thread_class, modeled, ease_out, half_turn_flanks, .. } = &src.kind else {
+        return Ok(0);
+    };
+    let continuous_flanks = !*half_turn_flanks;
     // The size the thread comes to now: a text parameter or expression evaluated, a designation
     // as written.
     let evaluated = doc.eval_thread_designation(d, vals);
@@ -26455,7 +26482,7 @@ fn hole_threads(
             return Ok(0);
         }
         if !own.failed
-            && let Some(next) = thread::cut_apart_taps(st, &own.ons, false)?
+            && let Some(next) = thread::cut_apart_taps(st, &own.ons, continuous_flanks)?
         {
             *st = next;
             record_taps(st, id, &own.ons);
@@ -26471,7 +26498,7 @@ fn hole_threads(
         let done = plan(st, p, walls).and_then(|t| match t {
             Tapped::Cut(on) => on.into_iter().try_for_each(|o| {
                 let info = o.info.clone();
-                thread::cut(st, o, (crate::thread_forms::ThreadTip::None, None, None))?;
+                thread::cut_with_flanks(st, o, (crate::thread_forms::ThreadTip::None, None, None), continuous_flanks, false)?;
                 st.modelled_threads.entry(id).or_default().push(info);
                 Ok(())
             }),
@@ -26514,6 +26541,7 @@ fn hole_threads_copies(
     reaches: &[Vec<f64>],
 ) -> Result<usize> {
     let modeled = matches!(&src.kind, FeatureKind::Hole { modeled: true, .. });
+    let continuous_flanks = !matches!(&src.kind, FeatureKind::Hole { half_turn_flanks: true, .. });
     if modeled && axes.len() > 1 {
         let mut batch = TapBatch::default();
         for (on, reach) in axes.iter().zip(reaches) {
@@ -26522,7 +26550,7 @@ fn hole_threads_copies(
             }
         }
         if !batch.failed
-            && let Some(next) = thread::cut_apart_taps(st, &batch.ons, false)?
+            && let Some(next) = thread::cut_apart_taps(st, &batch.ons, continuous_flanks)?
         {
             *st = next;
             record_taps(st, id, &batch.ons);
@@ -26928,6 +26956,127 @@ fn meets_footprint(st: &ModelState, (bi, fi): (usize, usize), plane: &Plane, reg
 /// The body at `p` when the face there is not planar.
 fn curved_target_any(st: &ModelState, p: Vec3) -> Option<usize> {
     curved_face(st, face_at(st, p, None), None)
+}
+
+/// What else an extrude To Next was asked to do, each refused with it.
+struct ToNextEnds {
+    slanted_from: bool,
+    tapered: bool,
+    thin: bool,
+}
+
+/// The bodies a To Next runs into, by their place in `st`: every solid body, as a surface
+/// extrude To Next takes. A component's envelope only stands in for its contents and a mesh body
+/// has no faces to end on: neither stops anything.
+fn to_next_bodies(st: &ModelState) -> Vec<usize> {
+    st.bodies.iter().enumerate().filter(|(_, b)| !b.envelope && !b.body.is_mesh()).map(|(i, _)| i).collect()
+}
+
+/// An extrude To Next ([`crate::Extent::to_next`]) of `regions` from the level `start`, one way
+/// (`toward`: 1 along the sketch normal, -1 against it): each region's prism, run past every body
+/// of `st` and cut where it first meets their material, or, where it starts inside, where it
+/// leaves it ([`kernel::extrude_to_next`]). The bodies it ends on go in `to_body` for a Join.
+#[allow(clippy::too_many_arguments)]
+fn extrude_to_next(
+    st: &ModelState,
+    ss: &SolvedSketch,
+    regions: &[Region2],
+    start: f64,
+    toward: f64,
+    operation: Operation,
+    extent: &crate::Extent,
+    ends: &ToNextEnds,
+    operand: fn(&ModelBody) -> Traced,
+    to_body: &mut Vec<String>,
+) -> Result<Vec<Traced>> {
+    let with = if extent.to.is_some() || extent.to2.is_some() {
+        Some("To Object")
+    } else if extent.through_all || extent.through_all2 {
+        Some("Through All")
+    } else if extent.direction == crate::Direction::Symmetric || extent.distance2.is_some() {
+        Some("two sides or a symmetric extrude")
+    } else if ends.tapered {
+        Some("a taper")
+    } else if ends.thin {
+        Some("a thin wall")
+    } else if ends.slanted_from {
+        Some("From Object on a slanted or curved face")
+    } else {
+        None
+    };
+    if let Some(with) = with {
+        return Err(DocError::Invalid(format!("not supported yet: To Next with {with}")));
+    }
+    let picked = to_next_bodies(st);
+    if picked.is_empty() {
+        return Err(DocError::Invalid("To Next needs a solid body in the extrude's way, and the model has none; use a Distance".into()));
+    }
+    let bodies: Vec<&ModelBody> = picked.iter().filter_map(|&i| st.bodies.get(i)).collect();
+    let kernel_bodies: Vec<&kernel::Body> = bodies.iter().map(|b| &b.body).collect();
+    let operands: Vec<Traced> = bodies.iter().map(|b| operand(b)).collect();
+    // Past every body, so a part that meets none still runs out to the far end.
+    let far = start + toward * through_all_distance(st, &ss.plane, start, &[])?;
+    extrude_within_reach([start, far])?;
+    let along = ss.plane.normal() * toward;
+    let face_name = |k: usize, face: usize| -> String {
+        let Some(b) = bodies.get(k) else { return format!("face {face}") };
+        match crate::naming::face_names(b).get(face).filter(|n| !n.is_empty()) {
+            Some(name) => format!("face {name} of {}", b.name),
+            None => format!("face {} of {}", face + 1, b.name),
+        }
+    };
+    let mut out = Vec::new();
+    for (r, region) in regions.iter().enumerate() {
+        let which = if regions.len() > 1 { format!("profile region {}", r + 1) } else { "the profile".to_string() };
+        for tool in centered_extrude(&ss.plane, region, start, far, Some(ss), None, CapRoles::ByHeight, None)? {
+            let refused = |why: String| Err(DocError::Invalid(why));
+            match kernel::extrude_to_next(&tool.body, &kernel_bodies, along)? {
+                kernel::ToNextEnd::Stopped { body, hit, inside } => {
+                    if operation == Operation::Cut && !inside {
+                        return refused(format!(
+                            "{which} starts outside the bodies, so a Cut To Next stops at the first face it meets and cuts nothing; use Through All or To Object"
+                        ));
+                    }
+                    let inputs: Vec<&Traced> = std::iter::once(&tool).chain(operands.iter()).collect();
+                    out.push(Traced::step(*body, &inputs));
+                    if !extent.to_body_apart {
+                        for b in hit.iter().filter_map(|&k| bodies.get(k)) {
+                            if !to_body.contains(&b.name) {
+                                to_body.push(b.name.clone());
+                            }
+                        }
+                    }
+                }
+                kernel::ToNextEnd::Missed { near } => {
+                    return refused(format!(
+                        "part of {which} meets no body To Next (it runs on past ({:.3}, {:.3}, {:.3})); use Through All or To Object",
+                        near.x, near.y, near.z
+                    ));
+                }
+                kernel::ToNextEnd::NoBody => {
+                    return refused(format!("{which} meets no body To Next; use Through All or To Object"));
+                }
+                kernel::ToNextEnd::RunsOnPast { body, face } => {
+                    return refused(format!(
+                        "part of {which} runs on past the side of {}, which covers only part of it, so it has no next face there; split the profile, or use To Object",
+                        face_name(body, face)
+                    ));
+                }
+                kernel::ToNextEnd::Unproved { body, face } => {
+                    return refused(format!(
+                        "not supported yet: To Next past {}, whose surface is not proved to face the profile all over; use To Object",
+                        face_name(body, face)
+                    ));
+                }
+                kernel::ToNextEnd::Mixed => {
+                    return refused(format!(
+                        "{which} starts partly inside a body and partly outside; split the profile where it crosses the body's face, or use To Object"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Tools run through `target`, cut back to its surface: each tool less the body, keeping the
@@ -30577,7 +30726,18 @@ fn eval_sketch(
     let placed = crate::project::Placed { raw: st, component: f.component };
     let mut warns = {
         let _sp = solidcraft_profile::span("sketch", "links");
-        crate::project::refresh_sketch_links_with(doc, vals, placed, &fst, &plane, &mut sk, anchor, lost_names, Some(&(f.component, link_frame)))?
+        crate::project::refresh_sketch_links_with(
+            doc,
+            vals,
+            placed,
+            &fst,
+            &plane,
+            &mut sk,
+            anchor,
+            lost_names,
+            Some(&(f.component, link_frame)),
+            Some(f.id),
+        )?
     };
     drop(fst);
     {

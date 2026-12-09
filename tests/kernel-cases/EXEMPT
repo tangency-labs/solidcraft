@@ -839,6 +839,7 @@ weld.create                       a weld record; its beads are built by the weld
 weld.delete                       removes a weld graphic record: crates/engine/src/tests.rs
 weld.execution_class              the design's EN 1090-2 class, a record, no geometry: crates/engine/src/schema/weld.rs::tests::weld_execution_class_is_set_read_undone_cleared_and_saved
 weld.export                       reads the saved weld records into a JSON or CSV list, nothing built: crates/engine/src/cmd/weld_export_tests.rs
+weld.import_points                places a CSV file's spot-weld points and builds each with the weld builders before saving: crates/doc/src/weld_import_place_tests.rs and crates/engine/src/cmd/weld_import_tests.rs
 weld.size_up_to                   a fillet's size up to a picked edge, face or vertex, measured on the parts: crates/doc/src/weld_build_tests.rs and crates/engine/src/schema/weld.rs
 weld.status                       reads where each weld stands with its parts, nothing saved: crates/doc/src/weld_follow_tests.rs and crates/engine/src/schema/weld.rs
 weld.symbol.place                 moves a weld symbol's 3D place, no geometry: crates/engine/src/schema/weld.rs::tests::weld_symbol_place

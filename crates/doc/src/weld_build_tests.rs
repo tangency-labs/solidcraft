@@ -11,6 +11,7 @@ use solidcraft_kernel::{Body, BoolOp};
 use super::{WeldBuildRefusal, WeldNotice, build_weld};
 use crate::weld::{WeldPick, WeldRecord, WeldSettings, WeldSpans};
 use crate::weld_motion_tests::{UP, at, block, dir, face_at, moved_read_back, same_moved, same_moved_within, sheet, sheets, vee_plates};
+use crate::weld_spot::SpotNotice;
 
 /// A face pick: the face `index` of part `body`, picked at `p`.
 fn face(body: &str, index: usize, p: [f64; 3]) -> WeldPick {
@@ -529,6 +530,106 @@ fn a_resistance_spot_weld_builds_from_its_record() {
 fn a_projection_weld_builds_from_its_record() {
     let build = |there| on_sheets("spot", Some("23"), &[("d", 4.0)], "point", &[[-10.0, 0.0, 2.5], [10.0, 0.0, 2.5]], there);
     same_moved(&build(false), &build(true), "projection");
+}
+
+/// W24 wiring: a resistance spot, a projection weld and a resistance seam picked on the upper sheet's
+/// top, with the lower sheet named by its underside, on sheets 0.5 apart (the upper from 2 to 3)
+/// build from their records instead of being refused, and tell the gap: the lower sheet, the one
+/// after the picked sheet along the weld's line, lies 0.5 from it (#24180: beyond the zone
+/// tolerance the weld builds with a notice).
+#[test]
+fn resistance_welds_on_sheets_apart_build_and_tell_the_gap() {
+    let (lower, upper) = (sheet(0.0, 1.5), sheet(2.0, 1.0));
+    let parts = [("lower", &lower), ("upper", &upper)];
+    let top = face_at(&upper, UP, [0.0, 0.0, 3.0]);
+    let area = vec![face("lower", face_at(&lower, UP, [0.0; 3]), [0.0; 3])];
+    for (weld_type, process, size, kind, points) in [
+        ("spot", None, ("d", 5.0), "point", vec![[2.0, 3.0, 3.0], [-8.0, -6.0, 3.0]]),
+        ("spot", Some("23"), ("d", 4.0), "point", vec![[-10.0, 0.0, 3.0], [10.0, 0.0, 3.0]]),
+        ("seam", None, ("w", 5.0), "line", vec![[-10.0, 0.0, 3.0], [0.0, 0.0, 3.0], [5.0, 5.0, 3.0]]),
+    ] {
+        let picks = points.iter().map(|&p| face("upper", top, p)).collect();
+        let s = saved(weld_type, &[size], vec![(kind, picks), ("area", area.clone())], |s| s.process = process.map(Into::into));
+        let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{weld_type} {process:?}: {e}"));
+        assert!(!got.bodies.is_empty());
+        let gaps: Vec<f64> = got
+            .notices
+            .iter()
+            .filter_map(|n| match n {
+                WeldNotice::FitUp { part, notice: SpotNotice::Gap { gap, .. }, .. } if part == "lower" => Some(*gap),
+                // the seam's path turns a corner, told as before
+                WeldNotice::Seam(_) => None,
+                n => panic!("{weld_type} {process:?}: {n:?}"),
+            })
+            .collect();
+        // one per spot or projection, one for the seam
+        let want = if weld_type == "seam" { 1 } else { points.len() };
+        assert_eq!(gaps.len(), want, "{weld_type} {process:?}: {:?}", got.notices);
+        assert!(gaps.iter().all(|g| (g - 0.5).abs() < 1e-9), "{gaps:?}");
+    }
+}
+
+/// W24 wiring review: a spot and a projection weld from one click on the upper sheet's top, no sheet
+/// below named, over a bracket 3.5 below the flush pair (found by the spot's line too): the bracket
+/// lies apart from the stack, so it is not one of it. Each builds on the two sheets as without
+/// the bracket, a ball look included (a ball takes two sheets), and tells nothing.
+#[test]
+fn a_part_found_apart_under_a_one_click_spot_is_not_of_its_stack() {
+    let [lower, upper] = sheets(false);
+    let bracket = block([-20.0, -20.0, -6.0], [20.0, 20.0, -5.0]);
+    let top = face_at(&upper, UP, [0.0, 0.0, 2.5]);
+    for (process, look, size) in [(None, "marks_ball", 5.0), (None, "marks", 5.0), (Some("23"), "marks", 4.0)] {
+        let points = [[2.0, 3.0, 2.5], [-8.0, -6.0, 2.5]];
+        let picks = points.iter().map(|&p| face("upper", top, p)).collect();
+        let s = saved("spot", &[("d", size)], vec![("point", picks)], |s| {
+            s.process = process.map(Into::into);
+            s.spot_look = look.into();
+        });
+        let with =
+            build_weld(&s, &[("lower", &lower), ("upper", &upper), ("bracket", &bracket)]).unwrap_or_else(|e| panic!("{process:?} {look}: {e}"));
+        assert!(with.notices.is_empty(), "{process:?} {look}: {:?}", with.notices);
+        let without = built(&s, &[("lower", &lower), ("upper", &upper)]);
+        assert_eq!(with.bodies.len(), without.len(), "{process:?} {look}");
+        for (a, b) in with.bodies.iter().zip(&without) {
+            let (va, vb) = (a.volume_at(1e-9).unwrap(), b.volume_at(1e-9).unwrap());
+            assert!((va - vb).abs() <= 1e-6 * vb, "{process:?} {look}: {va} against {vb}");
+        }
+    }
+}
+
+/// W24 wiring review: a spot under an upper sheet tilted 5° about y through the spot (touching
+/// it there), picked on the lower sheet's underside, is built exactly on the faces (the curved
+/// site's bodies, the pin cut by the tilted face) and tells both of the upper sheet's faces
+/// tilted by 5°.
+#[test]
+fn a_spot_under_a_tilted_sheet_touching_it_is_exact_and_tells_the_tilt() {
+    let lower = sheet(0.0, 1.5);
+    let tilted = solidcraft_kernel::transform_matrix(
+        &sheet(1.5, 1.0),
+        solidcraft_kernel::affine::rotation([0.0, 0.0, 1.5], [0.0, 1.0, 0.0], 5f64.to_radians()).unwrap(),
+    )
+    .unwrap();
+    let under = face_at(&lower, [0.0, 0.0, -1.0], [0.0; 3]);
+    let s =
+        saved("spot", &[("d", 5.0)], vec![("point", vec![face("lower", under, [0.0; 3])]), ("area", vec![face("upper", 0, [0.0, 0.0, 1.5])])], |s| {
+            s.spot_look = "marks_pin".into()
+        });
+    let got = build_weld(&s, &[("lower", &lower), ("upper", &tilted)]).unwrap();
+    assert_eq!(got.notices.len(), 2, "{:?}", got.notices);
+    for n in &got.notices {
+        let WeldNotice::FitUp { part, notice: SpotNotice::Tilted { angle, .. }, .. } = n else {
+            panic!("{n:?}");
+        };
+        assert!(part == "upper" && (angle - 5f64.to_radians()).abs() < 1e-9, "{n:?}");
+    }
+    let site = crate::weld_spot::spot_site_curved(&[&lower, &tilted], 0, under, [0.0; 3], 5.0).unwrap();
+    let style = crate::weld_spot::SpotLook::MarksThinPin.style().within(5.0, site.room);
+    let want = crate::weld_spot::spot_weld_on(&[&lower, &tilted], &site, 5.0, style).unwrap();
+    assert_eq!(got.bodies.len(), want.len());
+    for (a, b) in got.bodies.iter().zip(&want) {
+        let (va, vb) = (a.volume_at(1e-9).unwrap(), b.body.volume_at(1e-9).unwrap());
+        assert!((va - vb).abs() <= 1e-6 * vb, "{va} against {vb}");
+    }
 }
 
 #[test]

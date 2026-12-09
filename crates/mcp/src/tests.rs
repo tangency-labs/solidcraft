@@ -8017,6 +8017,51 @@ fn a_batch_step_is_checked_against_its_schema_as_call_command_is() {
     }
 }
 
+/// A `batch` step that names a tool takes that tool's arguments as its `params`, and they are
+/// checked as the tool's own call checks them, before anything runs. Unchecked, what the step's
+/// mapping did not know was dropped and the tool ran without it: a `call_command` or `execute`
+/// step whose `params` came as text or as a list ran its command with none (a sketch asked for
+/// on XZ was made on the default plane), `set_parameter` lost a misspelt `unit`, and
+/// `new_design` given `title` for `name` started a design with no name.
+#[test]
+fn a_batch_step_that_names_a_tool_is_checked_against_that_tools_schema_as_its_own_call_is() {
+    let mut s = server();
+    let size = json!({"length": 10, "width": 10, "height": 10});
+    let cases = [
+        (
+            "call_command",
+            json!({"id": "sketch.create", "params": "{\"plane\": \"XZ\"}"}),
+            "call_command: argument `params` must be of type \"object\"",
+        ),
+        ("execute", json!({"command": "sketch.create", "params": ["XZ"]}), "execute: argument `params` must be of type \"object\""),
+        ("set_parameter", json!({"name": "w", "value": 5, "units": "deg"}), "set_parameter: unknown argument `units`"),
+        ("new_design", json!({"title": "plate"}), "new_design: unknown argument `title`"),
+        ("undo", json!([1]), "undo: arguments must be an object"),
+    ];
+    for (name, arguments, why) in cases {
+        let called = raw_tool(&mut s, name, arguments.clone());
+        assert!(called["error"]["message"].as_str().unwrap_or_default().contains(why), "{name}: {called}");
+        let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "solid.box", "params": size}, {"command": name, "params": arguments}]}));
+        assert_eq!(r["result"]["isError"], json!(true), "{name}: {r}");
+        let reply: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap_or_default()).unwrap();
+        assert_eq!((&reply["failed"]["index"], &reply["completed"], &reply["not_run"]), (&json!(1), &json!(0), &json!([0, 1])), "{name}: {reply}");
+        assert!(reply["failed"]["error"].as_str().unwrap_or_default().contains(why), "{name}: {reply}");
+    }
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 0, "the refused batches ran nothing");
+
+    // Arguments the tool takes go through as before, and `params: null` still reads as none.
+    tool(
+        &mut s,
+        "batch",
+        json!({"commands": [
+            {"command": "call_command", "params": {"id": "solid.box", "params": size}},
+            {"command": "set_parameter", "params": {"name": "w", "value": 5, "unit": "mm"}},
+            {"command": "measure", "params": null},
+        ]}),
+    );
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 1);
+}
+
 #[test]
 fn initialize_advertises_resource_subscribe_and_list_changed_capabilities() {
     let mut s = server();
