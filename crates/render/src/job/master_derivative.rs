@@ -49,13 +49,20 @@ pub fn filter_native_master(
     let mut dec = Decoder::new(native, width, height, cancel)?;
     while !dec.step(native, cancel)? {}
     let mut pixels = dec.finish()?;
-    // A raw master may preserve transport radiance at zero coverage. This
-    // derivative advertises associated RGB, so reject rather than discard or
-    // feed that radiance to the filter. Both signs of zero are valid.
-    if pixels.iter().any(|p| p[3] == 0. && p[..3].iter().any(|rgb| *rgb != 0.)) {
-        return Err(invalid("filtered derivative requires zero RGB at zero coverage"));
+    // The raw master may retain transport radiance outside its coverage.
+    // Normalize only the derivative's decoded copy, before RGB reaches the
+    // filter. Preserve alpha, partial coverage and already-zero channel bits.
+    let mut rgb = Vec::with_capacity(n);
+    for pixel in &mut pixels {
+        if pixel[3] == 0. {
+            for channel in &mut pixel[..3] {
+                if *channel != 0. {
+                    *channel = 0.;
+                }
+            }
+        }
+        rgb.push([pixel[0], pixel[1], pixel[2]]);
     }
-    let rgb: Vec<_> = pixels.iter().map(|p| [p[0], p[1], p[2]]).collect();
     let output = filter([w, h], &rgb, cancel)?;
     cancel.check()?;
     if output.len() != n || output.iter().any(|rgb| !valid_rgb(rgb)) {
@@ -129,18 +136,26 @@ mod tests {
         assert!(filter_native_master(&src, 11, 11, &c, |_, _, _| panic!("called backend")).is_err());
     }
     #[test]
-    fn rejects_nonzero_rgb_at_zero_coverage_before_filtering() {
+    fn zero_coverage_transport_is_removed_only_from_the_derivative() {
         let c = CancelToken::default();
-        let pixel = [1., 0., 0., 0.];
+        let pixel = [1., -0., 0.25, -0.];
+        let associated = [0.0_f32, -0., 0., -0.];
         let mut raw = ExrTask::new(1, 1, vec![pixel], c.clone()).unwrap();
         assert!(raw.step(1).unwrap());
         let source = raw.finish().unwrap().0;
-        // Raw masters preserve the original transport data, even if it cannot be filtered.
+        let unchanged = source.clone();
+        let result = filter_native_master(&source, 1, 1, &c, |size, rgb, _| {
+            assert_eq!(size, [1, 1]);
+            assert_eq!(rgb[0].map(f32::to_bits), [0.0_f32, -0., 0.].map(f32::to_bits));
+            Ok(vec![[1.; 3]])
+        })
+        .unwrap();
+        assert_eq!(result.protected_pixels(), 1);
+        assert_eq!(result.pixels()[0].map(f32::to_bits), associated.map(f32::to_bits));
+        assert_eq!(source, unchanged);
         let mut dec = Decoder::new(&source, 1, 1, &c).unwrap();
         assert!(dec.step(&source, &c).unwrap());
-        assert_eq!(dec.finish().unwrap(), [pixel]);
-        let result = filter_native_master(&source, 1, 1, &c, |_, _, _| panic!("called backend with non-associated RGB"));
-        assert_eq!(result.err().unwrap().code, ErrorCode::InvalidRequest);
+        assert_eq!(dec.finish().unwrap()[0].map(f32::to_bits), pixel.map(f32::to_bits));
     }
     #[test]
     fn zero_coverage_accepts_signed_zero_and_keeps_its_bits() {
