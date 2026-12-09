@@ -1610,7 +1610,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             }
             let line = match items(inputs, 1).first() {
                 Some(Sel::SketchCurve { id, .. }) => json!(id),
-                Some(sel @ Sel::Axis { name }) if matches!(name.as_str(), "X" | "Y" | "Z") => {
+                Some(sel @ Sel::Axis { name, .. }) if matches!(name.as_str(), "X" | "Y" | "Z") => {
                     if let Some(axis) = crate::tools::sketch_axis_of(app, name) {
                         json!(axis)
                     } else if sketch_dir(app, sel).is_some() {
