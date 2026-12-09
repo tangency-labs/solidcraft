@@ -697,6 +697,71 @@ fn view_dxf_arcs_turn_a_run_of_lines_into_an_arc_that_runs_counter_clockwise() {
     assert_eq!(arcs::recognise(ring(c, 10., 3, 0., quarter), 0.01).len(), 3);
 }
 
+/// An outline of straight edges and rounded corners is one closed chain: its corners are arcs and
+/// its edges lines, wherever the chain happens to begin (#29064).
+#[test]
+fn view_dxf_arcs_find_the_rounded_corners_of_an_outline_and_keep_its_edges_as_lines() {
+    let quarter = std::f64::consts::FRAC_PI_2;
+    // An 80 x 60 plate with R5 corners, each corner 16 chords, going round counter-clockwise.
+    let corners = [(35., 25., 0.), (-35., 25., 1.), (-35., -25., 2.), (35., -25., 3.)];
+    let mut outline: Vec<(Vec2, Vec2)> = Vec::new();
+    for (x, y, turn) in corners {
+        outline.extend(ring(Vec2::new(x, y), 5., 16, turn * quarter, (turn + 1.) * quarter));
+    }
+    for corner in 0..4 {
+        let (from, to) = (outline[corner * 16 + 15].1, outline[(corner * 16 + 16) % 64].0);
+        outline.push((from, to));
+    }
+    for begin in [0, 7, 16, 40, 65] {
+        let mut turned = outline.clone();
+        turned.rotate_left(begin);
+        let shapes = arcs::recognise(turned, 0.01);
+        let arcs: Vec<_> =
+            shapes.iter().filter_map(|shape| if let DxfShape::Arc { c, r, a0, a1 } = shape { Some((*c, *r, *a0, *a1)) } else { None }).collect();
+        let lines = shapes.iter().filter(|shape| matches!(shape, DxfShape::Line(..))).count();
+        assert_eq!((arcs.len(), lines, shapes.len()), (4, 4, 8), "begun at {begin}: {shapes:?}");
+        for (x, y, turn) in corners {
+            let found = arcs.iter().find(|(c, ..)| (*c - Vec2::new(x, y)).len() < 1e-6).unwrap_or_else(|| panic!("no arc about {x}, {y}: {arcs:?}"));
+            assert!(
+                (found.1 - 5.).abs() < 1e-6
+                    && (found.2 - turn * 90.).abs() < 1e-6
+                    && ((found.3 - (turn + 1.) * 90. + 180.).rem_euclid(360.) - 180.).abs() < 1e-6,
+                "{found:?}"
+            );
+        }
+    }
+    // A disc with a flat cut across it: one arc and one line, the arc meeting the line at sharp corners.
+    let mut cut = ring(Vec2::new(0., 0.), 25., 96, 0.3, std::f64::consts::TAU - 0.3);
+    cut.push((cut[95].1, cut[0].0));
+    let shapes = arcs::recognise(cut, 0.01);
+    assert_eq!(shapes.len(), 2, "{shapes:?}");
+    assert!(shapes.iter().any(|shape| matches!(shape, DxfShape::Arc { r, .. } if (r - 25.).abs() < 1e-6)), "{shapes:?}");
+    // A short arc closed by a line, the chain beginning halfway along the arc: too few of its
+    // chords lie on either side of the seam to be found there, so it is found round the seam.
+    let mut wedge = ring(Vec2::new(0., 0.), 5., 4, 0., std::f64::consts::FRAC_PI_3);
+    wedge.push((wedge[3].1, wedge[0].0));
+    wedge.rotate_left(2);
+    let shapes = arcs::recognise(wedge, 0.1);
+    assert_eq!(shapes.len(), 2, "{shapes:?}");
+    assert!(shapes.iter().any(|shape| matches!(shape, DxfShape::Arc { a0, a1, .. } if a0.abs() < 1e-6 && (a1 - 60.).abs() < 1e-6)), "{shapes:?}");
+    // A long arc before a straight run ends where the arc ends, to the chord.
+    let mut long = ring(Vec2::new(0., 0.), 500., 2999, 0., 3.);
+    long.push((long[2998].1, long[2998].1 + Vec2::new(-40., -300.)));
+    let shapes = arcs::recognise(long, 0.01);
+    assert_eq!(shapes.len(), 2, "{} shapes", shapes.len());
+    assert!(shapes.iter().any(|shape| matches!(shape, DxfShape::Arc { a0, a1, .. } if a0.abs() < 1e-6 && (a1 - 3_f64.to_degrees()).abs() < 1e-6)));
+    // A polygon's sides are no arcs run by run either, and a slot's two half circles are two arcs.
+    let hexagon = arcs::recognise(ring(Vec2::new(0., 0.), 10., 6, 0., std::f64::consts::TAU), 0.01);
+    assert!(hexagon.iter().all(|shape| matches!(shape, DxfShape::Line(..))) && hexagon.len() == 6, "{hexagon:?}");
+    let mut slot = ring(Vec2::new(10., 0.), 4., 32, -quarter, quarter);
+    slot.extend(ring(Vec2::new(-10., 0.), 4., 32, quarter, 3. * quarter));
+    slot.push((slot[31].1, slot[32].0));
+    slot.push((slot[63].1, slot[0].0));
+    let shapes = arcs::recognise(slot, 0.01);
+    assert_eq!(shapes.iter().filter(|shape| matches!(shape, DxfShape::Arc { .. })).count(), 2, "{shapes:?}");
+    assert_eq!(shapes.len(), 4, "{shapes:?}");
+}
+
 #[test]
 fn view_dxf_curves_arcs_write_a_round_hole_as_one_circle_and_the_default_still_writes_lines() {
     let mut s = sample();
@@ -717,6 +782,28 @@ fn view_dxf_curves_arcs_write_a_round_hole_as_one_circle_and_the_default_still_w
     assert!(as_lines.len() > 40);
     let err = s.execute(CMD, &json!({"camera": top, "curves": "splines"})).unwrap_err().to_string();
     assert!(err.contains("curves must be lines or arcs"), "{err}");
+}
+
+/// A plate with rounded corners and a hole, seen from above: four lines, four arcs and a circle (#29064).
+#[test]
+fn view_dxf_curves_arcs_write_a_plates_rounded_corners_as_arcs() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":80,"width":60,"height":5,"body_name":"Plate"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 2.5], [80, 0, 2.5], [80, 60, 2.5], [0, 60, 2.5]], "radius": 5}));
+    run(&mut s, "solid.cylinder", json!({"radius":10,"height":5,"base":[40,30,0],"operation":"cut","targets":["Plate"]}));
+    let top = camera(StandardView::Top);
+    for tolerance in [0.01, 0.1] {
+        let shapes =
+            solidcraft_io::read_dxf(run(&mut s, CMD, json!({"camera": top, "curves": "arcs", "tolerance": tolerance}))["dxf"].as_str().unwrap())
+                .unwrap();
+        let count = |kind: fn(&solidcraft_io::Geom2) -> bool| shapes.iter().filter(|g| kind(g)).count();
+        let (lines, arcs, circles) = (
+            count(|g| matches!(g, solidcraft_io::Geom2::Line(..))),
+            count(|g| matches!(g, solidcraft_io::Geom2::Arc { .. })),
+            count(|g| matches!(g, solidcraft_io::Geom2::Circle(..))),
+        );
+        assert_eq!((lines, arcs, circles, shapes.len()), (4, 4, 1, 9), "tolerance {tolerance}: {shapes:?}");
+    }
 }
 
 /// With `curves: "arcs"` and dashed hidden lines, each kind of entity sits on its own layer: the
