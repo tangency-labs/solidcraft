@@ -1,0 +1,1 @@
+offset: a face of revolution offsets as its profile's offset turned, continuous at the profile's knots up to G3, and a smooth pole is taken from the face's net (#28775, #28776)
