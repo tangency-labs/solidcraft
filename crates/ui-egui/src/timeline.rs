@@ -620,12 +620,17 @@ pub(crate) fn feature_of_sel(doc: &Document, sel: &solidcraft_engine::Sel) -> Op
     use solidcraft_engine::Sel;
     match sel {
         Sel::Feature { id } => Some(*id),
-        Sel::Plane { .. } | Sel::Axis { .. } | Sel::ConstructionPoint { .. } => {
-            // As a command finds it: by the pick's id, or by its name when it carries none (#28984).
-            let same_kind = |f: &&solidcraft_engine::doc::Feature| {
-                std::mem::discriminant(&solidcraft_engine::browser_find::construction_sel(f)) == std::mem::discriminant(sel)
+        Sel::Plane { name, feature } | Sel::Axis { name, feature } | Sel::ConstructionPoint { name, feature } => {
+            let same_kind = |f: &solidcraft_engine::doc::Feature| {
+                f.kind.is_construction()
+                    && std::mem::discriminant(&solidcraft_engine::browser_find::construction_sel(f)) == std::mem::discriminant(sel)
             };
-            sel.construction_key().and_then(|key| doc.find_feature(&key)).filter(|f| f.kind.is_construction()).filter(same_kind).map(|f| f.id)
+            match feature {
+                // The picked feature by its id (#28984).
+                Some(id) => doc.feature(*id).filter(|f| same_kind(f)).map(|f| f.id),
+                // A pick that names it (`select.set`): the first of its kind with that name.
+                None => doc.features.iter().find(|f| f.name == *name && same_kind(f)).map(|f| f.id),
+            }
         }
         _ => None,
     }

@@ -155,14 +155,16 @@ fn parallel_construction_plane_is_a_target_and_a_crossing_one_is_not() {
     let mut h = scene();
     assert!(!click(&mut h, |_| Hit::Plane { name: "YZ".into(), point: Vec3::new(0.0, 5.0, 5.0), feature: None }));
     assert!(to_object(dialog(&h)).is_none());
-    assert!(click(&mut h, |_| Hit::Plane { name: "Lid".into(), point: Vec3::new(5.0, 5.0, 25.0), feature: None }));
+    // As the view picks it: with its feature id (#28984).
+    let lid = h.app.session.doc.find_feature("Lid").unwrap().id;
+    assert!(click(&mut h, |_| Hit::Plane { name: "Lid".into(), point: Vec3::new(5.0, 5.0, 25.0), feature: Some(lid) }));
     let d = dialog(&h);
     // The plane itself, so the extrude follows it when it moves (#8527).
-    assert_eq!(to_object(d), Some(&Sel::Plane { name: "Lid".into(), feature: None }));
+    assert_eq!(to_object(d), Some(&Sel::Plane { name: "Lid".into(), feature: Some(lid) }));
     assert_eq!(distance(d), "25 mm");
     // The profile plane itself is nowhere to go: the target stays.
     assert!(!click(&mut h, |_| Hit::Plane { name: "XY".into(), point: Vec3::new(5.0, 5.0, 0.0), feature: None }));
-    assert_eq!(to_object(dialog(&h)), Some(&Sel::Plane { name: "Lid".into(), feature: None }));
+    assert_eq!(to_object(dialog(&h)), Some(&Sel::Plane { name: "Lid".into(), feature: Some(lid) }));
 }
 
 #[test]
