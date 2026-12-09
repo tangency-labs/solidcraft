@@ -249,7 +249,6 @@
     "ui.plugin_workspace.tabs": "Pluginaren tresnak",
     "ui.plugin_workspace.unavailable": "Lan-eremu hau ez dago erabilgarri uneko diseinu edo eragiketarako.",
     "ui.plugin_workspace.unknown": "Pluginaren lan-eremu hau ez dago erabilgarri.",
-    "ui.plugin_workspace.updated": "Plugin hau aldatu egin da. Berrabiarazi SolidCraft bere lan-eremuan sartu aurretik.",
-    "ui.create": "Sortu"
+    "ui.plugin_workspace.updated": "Plugin hau aldatu egin da. Berrabiarazi SolidCraft bere lan-eremuan sartu aurretik."
   }
 }
