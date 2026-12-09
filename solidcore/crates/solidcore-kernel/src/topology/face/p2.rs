@@ -5410,9 +5410,22 @@ mod tests {
     /// at their ends, where `sm_InsertSolutions` raises each end vertex to its edge's
     /// tolerance (`SmVertex::SetTolerance`). The raise is made on the face's B-rep, through
     /// the boundary pass of the line's classification, rather than refused there as an
-    /// edit the pass could not make.
+    /// edit the pass could not make. Here the face's trimmed cache is up to date, so the
+    /// pass takes its cached branch.
     #[test]
     fn an_internal_point_raises_a_vertex_below_its_edges_tolerance() {
+        internal_point_raises_the_vertices_below_their_edges_tolerance(false);
+    }
+
+    /// As [`an_internal_point_raises_a_vertex_below_its_edges_tolerance`], with the face's
+    /// kept trimmed cache marked modified while its B-rep is edited: the cache is reused
+    /// as it is, and the boundary pass takes its branch over every vertex use and edge use.
+    #[test]
+    fn an_internal_point_raises_a_vertex_below_its_edges_tolerance_without_the_cache() {
+        internal_point_raises_the_vertices_below_their_edges_tolerance(true);
+    }
+
+    fn internal_point_raises_the_vertices_below_their_edges_tolerance(face_modified: bool) {
         use crate::primitive::api_primitives::create_box;
         let mut k = Kernel::default();
         let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 50.0, 50.0, 50.0).unwrap();
@@ -5440,7 +5453,22 @@ mod tests {
         for &e in &edges {
             b.edge_mut(e).unwrap().tolerance = edge_tol;
         }
+        if face_modified {
+            // keep the face's trimmed cache, mark it modified, and edit the B-rep, so
+            // the lookup reuses it as it is
+            crate::query::face::p2::face_surface_cache(&k, &mut b, f)
+                .unwrap()
+                .release();
+            b.face(f)
+                .unwrap()
+                .surface
+                .as_ref()
+                .unwrap()
+                .mark_trim_cache_face_modified();
+            b.set_editing_enabled(true);
+        }
         let p = calculate_an_internal_point(&k, &mut b, f).unwrap();
+        b.set_editing_enabled(false);
         assert!(
             (p.z - 50.0).abs() < 1e-9 && p.x > 0.0 && p.x < 50.0 && p.y > 0.0 && p.y < 50.0,
             "{p:?}"
@@ -5453,6 +5481,16 @@ mod tests {
             .collect();
         tols.sort_by(f64::total_cmp);
         assert_eq!(tols, [vertex_tol, vertex_tol, edge_tol, edge_tol]);
+        // the raised two are the ends of one edge, the one the line runs along
+        let raised: Vec<_> = face_vertices
+            .iter()
+            .copied()
+            .filter(|&v| b.vertex(v).unwrap().tolerance == edge_tol)
+            .collect();
+        assert!(edges.iter().any(|&e| {
+            let ends = crate::topology::edge::vertices(&b, e, None).unwrap();
+            ends.len() == 2 && raised.iter().all(|&v| ends.contains(&Some(v)))
+        }));
     }
 
     /// A whole ball's first constant-V line is its pole row, one point, on which the
