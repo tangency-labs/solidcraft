@@ -734,9 +734,33 @@ impl<'keys> ManifoldKernelAdapter<'keys> {
             });
         }
         let options = self.merge.options;
-        manifold_boolean(
+        let assigned = manifold_boolean(
             kernels, primary, other, self, state, attributes, options, manifold, operation, lock,
-        )
+        )?;
+        if assigned
+            && options.boolean_post_process
+            && !options.imprinting
+            && !options.imprint_and_classify_faces
+            && matches!(
+                operation,
+                BooleanOperation::Union
+                    | BooleanOperation::Difference
+                    | BooleanOperation::Intersection
+                    | BooleanOperation::ExclusiveOr
+                    | BooleanOperation::Slice
+            )
+        {
+            if let Some(body) = primary.as_mut() {
+                // The merge has restored the result to world coordinates. Certify the
+                // copied boundaries at the coordinates and tolerances the result keeps.
+                crate::heal::bad_gaps::tighten_copied_edge_tolerances(
+                    kernels.primary,
+                    body,
+                    &self.merge.intersector.copied_edges,
+                )?;
+            }
+        }
+        Ok(assigned)
     }
 
     /// The geometry identity used by the canonical B-rep cache, including shared
