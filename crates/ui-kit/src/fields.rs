@@ -2028,10 +2028,45 @@ fn cell_editor_frame(
     response
 }
 
+/// Where the larger cell editor drawn open in this pass is kept: its id and the frame.
+fn larger_cell_editor_id() -> egui::Id {
+    egui::Id::unique("sc_larger_cell_editor")
+}
+
+/// Record that the larger editor of the cell `id` is open in this pass.
+fn note_larger_cell_editor(ctx: &egui::Context, id: egui::Id) {
+    // Read the frame first: the context is locked while its data is written.
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(larger_cell_editor_id(), (id, frame)));
+}
+
+/// Close the larger editor a cell had open in the last pass ([`wide_cell_editor`] or
+/// [`expandable_cell_editor`]) and keep the typing in its cell, which stays in edit with the
+/// focus. Returns whether one was open. For an Escape that a window routes before it draws its
+/// cells (#28413): egui has taken the focus from the editor by then, so it is handed back.
+pub fn close_larger_cell_editor(ctx: &egui::Context) -> bool {
+    let Some((id, frame)) = ctx.data(|d| d.get_temp::<(egui::Id, u64)>(larger_cell_editor_id())) else { return false };
+    ctx.data_mut(|d| d.remove::<(egui::Id, u64)>(larger_cell_editor_id()));
+    if frame.saturating_add(1) < ctx.cumulative_frame_nr() || !ctx.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id)) {
+        return false;
+    }
+    let now = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        d.insert_temp(id.with("expanded"), false);
+        d.insert_temp(id.with("compact"), now);
+    });
+    ctx.memory_mut(|m| {
+        m.move_focus(egui::FocusDirection::None);
+        m.request_focus(id);
+    });
+    true
+}
+
 /// Table cell editor that opens wide while it has the focus and its text no longer fits
 /// (#9358): over the cells to its right up to `right`, wrapping onto as many lines as the text
 /// needs, with `note` (the live value, or an error when its flag is set) under it. Otherwise,
-/// and when there is no room to its right, it is [`cell_editor`]. Enter does not break the
+/// when there is no room to its right, and once [`close_larger_cell_editor`] closed it (until
+/// that edit of the cell ends), it is [`cell_editor`]. Enter does not break the
 /// line: the caller commits on it as for the cell. Tokens: cell_editor tokens, popup frame.
 pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, invalid: bool, right: f32, note: (&str, bool)) -> Response {
     let t = Tokens::get();
@@ -2043,9 +2078,23 @@ pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &st
     let font = egui::FontId::monospace(t.font_label);
     let text_width = ui.fonts_mut(|f| f.layout_no_wrap(value.clone(), font.clone(), t.form_ink)).size().x;
     let fits = text_width + 2.0 * inset <= cell.width();
-    if !focused || fits || right <= cell.right() || !ui.is_rect_visible(cell) {
+    // Closed by `close_larger_cell_editor`, it stays in its cell for the rest of that edit only:
+    // the mark is the frame it was last drawn compact in, and it holds while the editor is
+    // drawn in every frame and keeps the focus. The cell's next edit opens wide again.
+    let compact_id = id.with("compact");
+    let now = ui.ctx().cumulative_frame_nr();
+    let marked = ui.data(|d| d.get_temp::<u64>(compact_id));
+    let kept_focus = ui.memory(|m| m.had_focus_last_frame(id));
+    let compact = focused && marked.is_some_and(|at| at == now || (at.saturating_add(1) >= now && kept_focus));
+    if compact {
+        ui.data_mut(|d| d.insert_temp(compact_id, now));
+    } else if marked.is_some() {
+        ui.data_mut(|d| d.remove::<u64>(compact_id));
+    }
+    if !focused || fits || compact || right <= cell.right() || !ui.is_rect_visible(cell) {
         return cell_editor(ui, id, value, hint, invalid);
     }
+    note_larger_cell_editor(ui.ctx(), id);
     // The cell keeps its place in the row; the editor itself floats over it.
     let (rect, _) = ui.allocate_exact_size(cell.size(), egui::Sense::hover());
     ui.painter().rect_filled(rect, t.control_radius, if invalid { t.form_error_fill } else { t.input_fill() });
@@ -2218,6 +2267,7 @@ pub fn expandable_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hin
         let width = (text_width + 2.0 * t.form_inset).max(width);
         let height = (ui.fonts_mut(|f| f.row_height(&font)) + ui.spacing().extra_text_line_spacing) * 5.0 + t.space_8;
         let ctx = ui.ctx().clone();
+        note_larger_cell_editor(&ctx, id);
         let shown = Container::new(&ctx, Surface::Popup)
             .area(id.with("expanded_popup"))
             .fixed_pos(response.rect.min)
@@ -2428,11 +2478,28 @@ impl Default for Slider {
     }
 }
 
+/// The static display suffix a slider's formatter appends to an unscaled value (such as `"×"`,
+/// `"pt"` or `"°"`), or `None` when the formatter has no suffix or scales the number (such as
+/// `"100%"` for `1.0`).
+fn format_suffix(format: fn(f64) -> String) -> Option<String> {
+    let split = |v: f64| -> Option<(f64, String)> {
+        let s: String = format(v).chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
+        let num_end = s.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))).unwrap_or(s.len());
+        let num: f64 = s.get(..num_end)?.parse().ok()?;
+        let suffix = s.get(num_end..)?.to_string();
+        Some((num, suffix))
+    };
+    let (n1, s1) = split(1.0)?;
+    let (n2, s2) = split(2.0)?;
+    if !s1.is_empty() && s1 == s2 && (n1 - 1.0).abs() < 1e-6 && (n2 - 2.0).abs() < 1e-6 { Some(s1) } else { None }
+}
+
 /// A number typed into a slider's value box, read as egui's own parser reads it: spaces are
-/// ignored and "−" is a minus.
-fn typed_number(text: &str) -> Option<f64> {
+/// ignored, "−" is a minus, and an unscaled display suffix (such as `"×"` or `"pt"`) is stripped.
+fn typed_number(text: &str, suffix: Option<&str>) -> Option<f64> {
     let text: String = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
-    text.parse().ok()
+    let trimmed = suffix.and_then(|s| text.strip_suffix(s)).unwrap_or(&text);
+    trimmed.parse().ok()
 }
 
 /// Whether `event` changes the text of a focused editor.
@@ -2453,6 +2520,11 @@ fn edits_text(event: &egui::Event) -> bool {
 pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, options: Slider) -> Response {
     let edits_only = options.off_endpoint || options.logarithmic;
     slider_with_clamping(ui, value, range, options, edits_only)
+}
+
+/// Keep saved values outside the slider's range or between its steps until the user edits them.
+pub fn slider_preserving<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, options: Slider) -> Response {
+    slider_with_clamping(ui, value, range, options, true)
 }
 
 pub(crate) fn slider_with_clamping<T: egui::emath::Numeric>(
@@ -2499,6 +2571,12 @@ pub(crate) fn slider_with_clamping<T: egui::emath::Numeric>(
         let shown = Rc::new(RefCell::new(String::new()));
         if options.show_value {
             let (current, ctx) = (Rc::clone(&shown), ui.ctx().clone());
+            let suffix = format_suffix(options.format);
+            // Match egui's effective step and integer mode: `Slider::new` enables integer
+            // mode (`step = 1.0`) for integral `T`, `step_by` overrides that unless
+            // `options.integer` later calls `widget.integer()` (which sets `step = 1.0`).
+            let integer = options.integer || T::INTEGRAL;
+            let step = if options.integer { Some(1.0) } else { options.step.or(T::INTEGRAL.then_some(1.0)) };
             widget = widget
                 .custom_formatter(move |v, _| {
                     let text = (options.format)(v);
@@ -2517,11 +2595,27 @@ pub(crate) fn slider_with_clamping<T: egui::emath::Numeric>(
                         }
                     }
                     ctx.data_mut(|data| data.insert_temp(edited, true));
-                    typed_number(text)
+                    let mut parsed = typed_number(text, suffix.as_deref())?;
+                    // Quantize to the stored representation (clamping, step grid, integer and `T`)
+                    // so `DragValue`'s `EditState::value` equals what `Slider::get_value` reads
+                    // back on the next frame instead of clobbering typed text mid-edit on `f32`
+                    // or stepped sliders (#28681).
+                    let (lo, hi) = (limits.0.min(limits.1), limits.0.max(limits.1));
+                    parsed = parsed.clamp(lo, hi);
+                    if let Some(step) = step.filter(|s| s.is_finite() && *s > 0.0) {
+                        let start = limits.0;
+                        parsed = (start + ((parsed - start) / step).round() * step).clamp(lo, hi);
+                    }
+                    if integer {
+                        parsed = parsed.round().clamp(lo, hi);
+                    }
+                    Some(T::from_f64(parsed).to_f64())
                 });
         }
         if let Some(step) = options.step {
-            widget = widget.step_by(step);
+            // When a step grid is specified, disable egui's smart aim so pixel drags round
+            // cleanly onto every step instead of skipping odd half-steps (#28681).
+            widget = widget.step_by(step).smart_aim(false);
         }
         if options.integer {
             widget = widget.integer();
