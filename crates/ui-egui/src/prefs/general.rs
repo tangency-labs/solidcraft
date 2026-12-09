@@ -221,9 +221,12 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 .backing_on_hover_text(tr!(app, "prefs.show_discord_button_help"));
             crate::scenario::publish_target("prefs:show_discord_button", discord.rect);
         });
-        ui_kit::settings_section(ui, "updates", tr!(app, "prefs.updates"), |ui| {
-            crate::update::prefs_rows(app, ui);
-        });
+        // The Mac App Store updates the store build itself: no Updates section there.
+        if !crate::update::STORE_BUILD {
+            ui_kit::settings_section(ui, "updates", tr!(app, "prefs.updates"), |ui| {
+                crate::update::prefs_rows(app, ui);
+            });
+        }
         ui_kit::settings_section(ui, "crash_reports", tr!(app, "prefs.general.crash_reports"), |ui| {
             ui.horizontal(|ui| {
                 let count = app.crashes.saved_count();
