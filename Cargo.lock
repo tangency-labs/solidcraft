@@ -6148,6 +6148,7 @@ dependencies = [
  "solidcore-numerics",
  "solidcore-offset",
  "solidcore-sweep",
+ "solidcore-threads",
 ]
 
 [[package]]
@@ -6291,6 +6292,13 @@ dependencies = [
  "solidcore-record",
  "spade",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcore-threads"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
 ]
 
 [[package]]
