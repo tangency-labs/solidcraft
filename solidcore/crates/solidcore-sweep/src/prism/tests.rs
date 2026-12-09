@@ -14,7 +14,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use super::extrude::{
     extrude_region, half_planes_about, level_on_plane, plane_gap, plane_rise,
-    symmetric_offset_intervals, symmetric_offset_probe_points,
+    symmetric_offset_intervals, symmetric_offset_probe_points, HOLDS_AXIS,
 };
 use super::extrude::{plane_raised, slab_sides};
 use super::measure::{equivalent, section};
@@ -5198,16 +5198,25 @@ fn a_plane_holding_a_turns_axis_gives_a_point_on_each_half() {
     for (got, want) in [(a, Vec3::new(-r, -r, 2.0)), (b, Vec3::new(r, r, 2.0))] {
         assert!((got - want).length() <= 4.0 * f64::EPSILON, "{got:?}");
     }
-    // An axis at a slant to the plane, or along it but off it, is not held; nor an axis or a
-    // plane with no direction.
-    let slant = Vec3::new(0.0, 1e-6, 1.0);
-    assert!(half_planes_about(at, slant, &diagonal).is_err());
-    assert!(half_planes_about(
-        Vec3::new(1e-6, 0.0, 0.0),
-        Vec3::new(0.0, 0.0, 1.0),
-        &diagonal
-    )
-    .is_err());
+    // An axis about 1e-8 off the plane, at a slant or beside it, as a solve can leave it, is held;
+    // one about 1e-5 off is not. Off the plane x = y is along its normal (1, -1, 0) / √2: a step
+    // (off, -off, 0) is √2 · off from it.
+    for off in [1e-8, 1e-5] {
+        let held = off < HOLDS_AXIS;
+        let slant = Vec3::new(off, -off, 1.0);
+        assert_eq!(
+            half_planes_about(at, slant, &diagonal).is_ok(),
+            held,
+            "{off}"
+        );
+        let beside = Vec3::new(off, -off, 2.0);
+        assert_eq!(
+            half_planes_about(beside, Vec3::new(0.0, 0.0, 1.0), &diagonal).is_ok(),
+            held,
+            "{off}"
+        );
+    }
+    // Nor an axis or a plane with no direction.
     assert!(half_planes_about(at, Vec3::new(0.0, 0.0, 0.0), &diagonal).is_err());
     assert!(half_planes_about(at, Vec3::new(f64::NAN, 0.0, 1.0), &diagonal).is_err());
     // The xy plane square to the z axis does not hold it.

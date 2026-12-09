@@ -99,8 +99,11 @@ const OP_SLAB: &str = "prism::extrude::slab_sides";
 const OP_HALVES: &str = "prism::extrude::half_planes_about";
 
 /// How far off a plane a turn's axis may lie and the plane still hold it ([`half_planes_about`]):
-/// the axis within this angle (radians) of the plane, its origin within this distance of it.
-pub const HOLDS_AXIS: f64 = 1e-9;
+/// the axis within this angle (radians) of the plane, its origin within this distance (mm) of it.
+/// A sketch line or a placement from a solve is only as exact as the solve: SolidCraft's sketch
+/// solver accepts a solution with residuals up to 1e-6 mm (`ACCEPT` in its `solver.rs`), so an
+/// axis it holds on a plane can lie that far off it.
+pub const HOLDS_AXIS: f64 = 1e-6;
 
 /// Halvings of a free-form span past which [`span_extremes`] refuses: at 2^-60 of the span's
 /// parameter a piece's enclosure has long reached its rounding (it shrinks to about a quarter
